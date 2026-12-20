@@ -45,7 +45,9 @@ echo Se der erro falando de "linker" ou "MSVC", instale o
 echo "Desktop development with C++" do Visual Studio Build Tools:
 echo https://visualstudio.microsoft.com/pt-br/visual-cpp-build-tools/
 echo.
-call npm run build
+rem --no-sign: instalador local nao precisa de assinatura; quem assina
+rem as atualizacoes e o GitHub, com a chave guardada nos secrets.
+call npm run build -- --no-sign
 if errorlevel 1 (
   echo.
   echo [ERRO] A compilacao falhou. Copie a mensagem de erro inteira

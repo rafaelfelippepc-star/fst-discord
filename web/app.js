@@ -92,6 +92,20 @@ try {
 function saveSettings() {
   try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch {}
 }
+// Dentro do aplicativo de PC, os atalhos escolhidos aqui valem tambem
+// FORA dele (jogo em foco): a pagina manda tecla/botao para o app, que
+// registra globalmente. No navegador comum, nao faz nada.
+function syncGlobalShortcuts() {
+  try {
+    const invoke = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
+    if (!invoke) return;
+    invoke("set_global_shortcuts", {
+      ptt: settings.pttCode || "",
+      mute: settings.muteCode || "",
+      deafen: settings.deafenCode || "",
+    }).catch(() => {});
+  } catch {}
+}
 
 /* === lógica pura (testável) — início ===
    Funções sem DOM/rede: o harness testes-logica.mjs extrai este bloco
@@ -2536,6 +2550,7 @@ const handleGlobalShortcut = createGlobalShortcutHandler({
   toggleMute: () => setMuted(!voice.muted),
   toggleDeafen: () => setDeafened(!voice.deafened),
 });
+syncGlobalShortcuts();
 for (const nome of ["fst-global-ptt", "fst-global-mute", "fst-global-deafen", "fst-global-shortcut"])
   window.addEventListener(nome, (e) => handleGlobalShortcut(nome, e.detail));
 
@@ -2768,6 +2783,7 @@ function assignShortcut(kind, code, label) {
   settings[SHORTCUTS[kind].codeKey] = code;
   settings[SHORTCUTS[kind].labelKey] = label;
   saveSettings();
+  syncGlobalShortcuts();
   return true;
 }
 let testMicStream = null, testCamStream = null, testMeterTimer = null;
@@ -3148,6 +3164,7 @@ function init() {
       settings[SHORTCUTS[kind].codeKey] = "";
       settings[SHORTCUTS[kind].labelKey] = "";
       saveSettings();
+      syncGlobalShortcuts();
       finishShortcutCapture();
       return;
     }

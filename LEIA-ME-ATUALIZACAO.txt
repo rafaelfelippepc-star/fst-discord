@@ -1,17 +1,15 @@
-FST — GitHub + atualizacao automatica do app
+FST — atalho global = configuracao dentro do FST (sem F9 separado)
 
+Agora a tecla ou o botao do mouse que voce escolhe nas configuracoes
+de voz DENTRO do FST vale tambem fora do aplicativo, com o jogo em
+foco. Nao existe mais tecla separada do app.
+
+Como aplicar:
 1. Extraia por cima da pasta fst-discord-v2.
-2. Crie um repositorio VAZIO e PUBLICO no github.com (ex.: fst-discord).
-3. Rode PREPARAR-GITHUB.bat e cole a URL do repositorio. Ele gera a
-   chave de assinatura, grava a chave publica no app, envia o codigo
-   (login do GitHub abre no navegador) e abre a pagina dos secrets:
-   cadastre TAURI_SIGNING_PRIVATE_KEY (conteudo do arquivo aberto no
-   Bloco de Notas) e TAURI_SIGNING_PRIVATE_KEY_PASSWORD (senha da chave).
-4. Compile/instale o app uma ultima vez pelo desktop\COMPILAR-APP.bat
-   (esta versao ja sabe se atualizar sozinha).
-5. Para publicar atualizacoes futuras: PUBLICAR-ATUALIZACAO.bat,
-   informe a nova versao e pronto — o GitHub compila e publica, e
-   quem tem o app recebe ao abrir, com botao Atualizar agora.
-
-NUNCA mande senha do GitHub nem a chave privada no chat, e nao apague
-%USERPROFILE%\.fst\updater.key (sem ela, atualizacao futura nao e aceita).
+2. Reinicie o servidor (INICIAR.bat ou INICIAR-COM-LINK.bat) para a
+   pagina nova entrar, e de Ctrl+F5 se estiver no navegador.
+3. Feche o app pela bandeja (Sair), rode desktop\COMPILAR-APP.bat e
+   instale o .exe gerado por cima.
+4. Abra o app: ao carregar, ele ja sincroniza seu atalho atual.
+   Para trocar, e so escolher outra tecla/botao nas configuracoes
+   de voz dentro do FST — vale na hora, dentro e fora.

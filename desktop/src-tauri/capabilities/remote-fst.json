@@ -1,0 +1,19 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "remote-fst",
+  "description": "Pagina do servidor FST (local, link HTTPS ou dominio proprio) pode SOMENTE sincronizar os atalhos globais escolhidos nas configuracoes de voz.",
+  "windows": [
+    "main"
+  ],
+  "remote": {
+    "urls": [
+      "http://localhost:3000/*",
+      "http://127.0.0.1:3000/*",
+      "https://*.trycloudflare.com/*",
+      "https://*.duckdns.org/*"
+    ]
+  },
+  "permissions": [
+    "allow-set-global-shortcuts"
+  ]
+}

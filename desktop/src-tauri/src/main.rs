@@ -49,10 +49,10 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             server_url: "http://localhost:3000".into(),
-            ptt_shortcut: "F9".into(),
+            ptt_shortcut: String::new(),
             ptt_mouse: String::new(),
-            mute_shortcut: "Ctrl+Shift+M".into(),
-            deafen_shortcut: "Ctrl+Shift+D".into(),
+            mute_shortcut: String::new(),
+            deafen_shortcut: String::new(),
             autostart: false,
             minimize_to_tray: true,
         }
@@ -323,6 +323,91 @@ fn connect(
     Ok(())
 }
 
+/// Converte o e.code do navegador ("KeyV", "Digit1", "F9", "Space") no
+/// formato acelerador do Tauri ("V", "1", "F9", "Space"). None = nao vira
+/// atalho global (modificador sozinho, tecla exotica).
+fn acelerador_de_codigo(code: &str) -> Option<String> {
+    let code = code.trim();
+    if let Some(letra) = code.strip_prefix("Key") {
+        if letra.len() == 1 {
+            return Some(letra.to_string());
+        }
+    }
+    if let Some(num) = code.strip_prefix("Digit") {
+        if num.len() == 1 {
+            return Some(num.to_string());
+        }
+    }
+    if let Some(num) = code.strip_prefix("Numpad") {
+        if num.len() == 1 {
+            return Some(format!("Num{num}"));
+        }
+    }
+    let simples = [
+        "Space", "Enter", "Tab", "CapsLock", "Home", "End", "PageUp",
+        "PageDown", "Insert", "Pause", "ScrollLock",
+    ];
+    if simples.contains(&code)
+        || (code.starts_with('F')
+            && code[1..].parse::<u32>().map(|n| (1..=24).contains(&n)).unwrap_or(false))
+    {
+        return Some(code.to_string());
+    }
+    match code {
+        "ArrowUp" => Some("Up".into()),
+        "ArrowDown" => Some("Down".into()),
+        "ArrowLeft" => Some("Left".into()),
+        "ArrowRight" => Some("Right".into()),
+        "Minus" => Some("-".into()),
+        "Equal" => Some("=".into()),
+        "BracketLeft" => Some("[".into()),
+        "BracketRight" => Some("]".into()),
+        "Semicolon" => Some(";".into()),
+        "Quote" => Some("'".into()),
+        "Comma" => Some(",".into()),
+        "Period" => Some(".".into()),
+        "Slash" => Some("/".into()),
+        "Backslash" => Some("\\".into()),
+        "Backquote" => Some("`".into()),
+        _ => None,
+    }
+}
+
+/// A pagina do FST manda os atalhos escolhidos nas configuracoes de voz
+/// (tecla ou botao do mouse) e eles passam a valer GLOBALMENTE, com o
+/// jogo em foco. E a unica configuracao: nao ha tecla separada do app.
+#[tauri::command]
+fn set_global_shortcuts(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ptt: String,
+    mute: String,
+    deafen: String,
+) -> Result<(), String> {
+    let mut cfg = state.config.lock().unwrap().clone();
+    if ptt.starts_with("Mouse") {
+        cfg.ptt_mouse = ptt.clone();
+        cfg.ptt_shortcut = String::new();
+    } else {
+        cfg.ptt_mouse = String::new();
+        cfg.ptt_shortcut = acelerador_de_codigo(&ptt).unwrap_or_default();
+    }
+    cfg.mute_shortcut = acelerador_de_codigo(&mute).unwrap_or_default();
+    cfg.deafen_shortcut = acelerador_de_codigo(&deafen).unwrap_or_default();
+    register_shortcuts(&app, &cfg)?;
+    aplicar_ptt_mouse(&cfg.ptt_mouse);
+    save_config_file(&app, &cfg)?;
+    log_diag(
+        &app,
+        &format!(
+            "atalhos sincronizados da pagina: ptt_tecla={:?} ptt_mouse={:?} mutar={:?} ensurdecer={:?}",
+            cfg.ptt_shortcut, cfg.ptt_mouse, cfg.mute_shortcut, cfg.deafen_shortcut
+        ),
+    );
+    *state.config.lock().unwrap() = cfg;
+    Ok(())
+}
+
 #[tauri::command]
 fn open_config(app: AppHandle) -> Result<(), String> {
     open_config_window(&app)
@@ -526,7 +611,8 @@ fn main() {
             get_config,
             save_config,
             connect,
-            open_config
+            open_config,
+            set_global_shortcuts
         ])
         .run(tauri::generate_context!())
         .expect("erro ao rodar o aplicativo FST");

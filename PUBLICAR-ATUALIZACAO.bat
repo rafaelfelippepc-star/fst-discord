@@ -14,7 +14,7 @@ powershell -NoProfile -Command "$c=Get-Content 'desktop\src-tauri\tauri.conf.jso
 set /p "VERSAO=Nova versao (ex.: 2.0.1): "
 if not defined VERSAO ( echo Sem versao, cancelando. & pause & exit /b 1 )
 
-powershell -NoProfile -Command "$v='%VERSAO%'; $f='desktop\src-tauri\tauri.conf.json'; $c=Get-Content $f -Raw; $c=$c -replace '\"version\": \"[0-9.]+\"',('\"version\": \"'+$v+'\"'); Set-Content $f $c -Encoding utf8; $f='desktop\package.json'; $c=Get-Content $f -Raw; $c=$c -replace '\"version\": \"[0-9.]+\"',('\"version\": \"'+$v+'\"'); Set-Content $f $c -Encoding utf8; $f='desktop\src-tauri\Cargo.toml'; $c=Get-Content $f -Raw; $c=$c -replace '(?m)^version = \"[0-9.]+\"',('version = \"'+$v+'\"'); Set-Content $f $c -Encoding utf8"
+powershell -NoProfile -Command "$v='%VERSAO%'; $f='desktop\src-tauri\tauri.conf.json'; $c=Get-Content $f -Raw; $c=$c -replace '\"version\": \"[0-9.]+\"',('\"version\": \"'+$v+'\"'); [IO.File]::WriteAllText((Resolve-Path $f), $c, (New-Object Text.UTF8Encoding $false)); $f='desktop\package.json'; $c=Get-Content $f -Raw; $c=$c -replace '\"version\": \"[0-9.]+\"',('\"version\": \"'+$v+'\"'); [IO.File]::WriteAllText((Resolve-Path $f), $c, (New-Object Text.UTF8Encoding $false)); $f='desktop\src-tauri\Cargo.toml'; $c=Get-Content $f -Raw; $c=$c -replace '(?m)^version = \"[0-9.]+\"',('version = \"'+$v+'\"'); [IO.File]::WriteAllText((Resolve-Path $f), $c, (New-Object Text.UTF8Encoding $false))"
 if errorlevel 1 ( echo [ERRO] Nao consegui gravar a versao. & pause & exit /b 1 )
 
 git add -A
