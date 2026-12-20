@@ -111,3 +111,35 @@ self.addEventListener("fetch", (event) => {
   // versão nova assim que o servidor atualiza.
   event.respondWith(fetch(req));
 });
+
+// Notificação push (menção/DM/chamada com o app fechado): o servidor
+// manda o payload cifrado; aqui só mostra e, ao tocar, foca/abre o FST.
+self.addEventListener("push", (event) => {
+  let data = {};
+  try { data = event.data ? event.data.json() : {}; } catch { /* payload estranho */ }
+  const title = data.title || "FST";
+  const options = {
+    body: data.body || "Você tem novidade no FST.",
+    icon: "/icon-192.png",
+    badge: "/icon-192.png",
+    tag: data.tag || "fst",
+    renotify: true,
+    data: { url: data.url || "/" },
+  };
+  event.waitUntil(self.registration.showNotification(title, options));
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const url = (event.notification.data && event.notification.data.url) || "/";
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    for (const client of windows) {
+      if ("focus" in client) {
+        await client.focus();
+        return;
+      }
+    }
+    if (self.clients.openWindow) await self.clients.openWindow(url);
+  })());
+});

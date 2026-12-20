@@ -1,0 +1,22 @@
+Supressão de ruído forte (RNNoise) — procedência e licenças
+=============================================================
+
+Arquivos vendorizados (servidos pelo próprio servidor FST, sem CDN):
+  web/rnnoise-worklet.js  (AudioWorklet)
+  web/rnnoise.wasm        (WebAssembly do RNNoise)
+  sha256 do rnnoise.wasm: 8b60a2ab88fdae2d1a9f940249d0eb072f28ba8e796f7304347b4e07839c8853
+
+Origem: pacote npm @sapphi-red/web-noise-suppressor v0.3.5
+(https://www.npmjs.com/package/@sapphi-red/web-noise-suppressor),
+baixado do registro oficial do npm em 2026-12-20. O worklet é o
+dist/rnnoise/workletProcessor.js do pacote (só removido o comentário
+de sourceMappingURL) e o wasm é o dist/rnnoise.wasm, sem alteração.
+
+Licenças:
+- @sapphi-red/web-noise-suppressor: MIT (Copyright (c) 2022 翠 / green).
+- @shiguredo/rnnoise-wasm (build WASM do RNNoise dentro do worklet):
+  Apache-2.0 (Shiguredo Inc.), conforme o aviso embutido no arquivo.
+- RNNoise (xiph/rnnoise): BSD-3-Clause (Xiph.Org Foundation).
+
+O processamento roda 100% no aparelho de cada pessoa (AudioWorklet +
+WASM locais): nenhum áudio sai para nuvem ou serviço externo.

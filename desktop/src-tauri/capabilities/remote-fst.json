@@ -16,6 +16,7 @@
   "permissions": [
     "allow-set-global-shortcuts",
     "allow-avisar-bandeja",
-    "allow-verificar-atualizacao-agora"
+    "allow-verificar-atualizacao-agora",
+    "allow-set-game-presence"
   ]
 }

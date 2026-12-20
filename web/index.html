@@ -44,7 +44,7 @@ try {
     </div>
     <div id="channel-list"></div>
     <div id="voice-status" class="hidden">
-      <div class="vs-head"><span class="vs-dot"></span><b id="vs-channel">Voz</b></div>
+      <div class="vs-head"><span class="vs-dot"></span><b id="vs-channel">Voz</b><span class="spacer"></span><span id="ping-indicator" class="ping-indicator" title="Ping: medindo…"></span></div>
       <div class="vs-actions">
         <button class="vc-btn" id="vs-cam" title="Ligar/desligar câmera">📹</button>
         <button class="vc-btn" id="vs-screen" title="Compartilhar tela">🖥️</button>
@@ -54,7 +54,6 @@ try {
     <div id="user-panel">
       <div class="avatar" id="my-avatar">?</div>
       <div class="who"><b id="my-name">Convidado</b><span id="my-status">Online</span></div>
-      <span id="ping-indicator" class="ping-indicator" title="Ping: medindo…"></span>
       <button class="icon-btn" id="btn-mic" title="Mutar microfone">🎙️</button>
       <button class="icon-btn" id="btn-deafen" title="Ensurdecer">🎧</button>
       <button class="icon-btn" id="btn-settings" title="Configurações">⚙️</button>
@@ -68,7 +67,8 @@ try {
       <h2 id="channel-title">geral</h2>
       <span class="topic" id="channel-topic"></span>
       <span class="spacer"></span>
-      <button class="head-btn neutral hidden" id="btn-admin" title="Painel do admin (só dono)">👑 Admin</button>
+      <button class="head-btn neutral hidden" id="btn-admin" title="Painel do admin">👑 Admin</button>
+      <button class="head-btn hidden" id="btn-dm-call" title="Ligar para esta pessoa (chamada de voz só de vocês dois)">📞 Ligar</button>
       <button class="head-btn" id="btn-yt" title="YouTube juntos">▶ YouTube juntos</button>
       <button class="head-btn neutral" id="btn-chat" title="Mostrar/ocultar o chat de texto">💬 Chat <span id="chat-badge" class="chat-badge hidden">0</span></button>
       <button class="head-btn neutral" id="btn-members" title="Mostrar/ocultar membros">👥</button>
@@ -343,6 +343,9 @@ try {
       <h4>Processamento de voz</h4>
       <label class="set-check"><input id="set-echo" type="checkbox" checked> Cancelamento de eco</label>
       <label class="set-check"><input id="set-noise" type="checkbox" checked> Supressão de ruído (do navegador)</label>
+      <label class="set-check"><input id="set-noise-strong" type="checkbox"> Supressão de ruído forte (RNNoise)
+        <small class="set-sub">Estilo Krisp: apaga teclado, ventilador e barulho de fundo rodando 100% no seu aparelho (sem nuvem). Substitui a supressão do navegador enquanto estiver ligada. Não vale no modo música/voz em estéreo. Custa um pouco de CPU (bem menos que um jogo aberto).</small>
+      </label>
       <label class="set-check"><input id="set-agc" type="checkbox" checked> Ganho automático de volume (AGC)</label>
 
       <h4>Modo de entrada</h4>
@@ -455,18 +458,45 @@ try {
         <input id="set-nick" type="text" maxlength="32" autocomplete="off">
       </label>
       <label class="set-check"><input id="set-notif" type="checkbox" checked> Notificar quando mencionarem meu @apelido</label>
+      <label class="set-check"><input id="set-game-presence" type="checkbox"> Mostrar o jogo que estou jogando (só no aplicativo de PC)
+        <small class="set-sub">Desligado por padrão. Ligando, o aplicativo de PC procura os jogos da turma abertos (Lost Ark, Rust, Dota 2, CS2) e mostra "jogando X há Y" para o grupo. Nada é detectado no navegador/celular, e sua atividade manual continua valendo quando nenhum jogo está aberto.</small>
+      </label>
+      <label class="set-label">Outros jogos para detectar (opcional, um por linha: Nome=processo.exe)
+        <textarea id="set-game-extra" rows="2" maxlength="600" placeholder="Ex.: Valorant=VALORANT-Win64-Shipping.exe"></textarea>
+      </label>
+      <p class="set-sub"><b>🔔 Notificações neste aparelho (push)</b> — menção, DM e chamada chegam mesmo com o FST fechado, enviadas pelo servidor do FST. No iPhone, instale o FST na tela inicial primeiro (Safari → Compartilhar → Adicionar à Tela de Início) e ative por lá. Se o link do servidor mudar, pode precisar ativar de novo neste aparelho.</p>
+      <div class="set-test">
+        <button class="btn-small" id="btn-push-enable">🔔 Ativar notificações neste aparelho</button>
+        <button class="btn-small" id="btn-push-test">Enviar teste</button>
+        <button class="btn-small" id="btn-push-disable">Desativar neste aparelho</button>
+      </div>
+      <p class="set-sub" id="push-status">Verificando este aparelho…</p>
     </div>
     <button class="btn-primary" id="settings-save">Salvar e aplicar</button>
     <button class="btn-secondary" id="settings-close">Fechar sem salvar</button>
   </div>
 </div>
 
-<!-- Modal: painel do admin (só aparece para quem entrou como dono) -->
+<!-- Chamada direta pela DM: tocando, ligando ou em andamento -->
+<div class="modal-backdrop hidden" id="call-modal">
+  <div class="modal call-modal" role="dialog" aria-label="Chamada">
+    <div class="call-avatar" id="call-avatar">?</div>
+    <h3 id="call-title">Chamada</h3>
+    <p class="set-sub" id="call-subtitle"></p>
+    <div class="call-actions">
+      <button class="btn-primary hidden" id="call-accept">📞 Atender</button>
+      <button class="btn-primary hidden" id="call-accept-cam">📹 Atender com câmera</button>
+      <button class="btn-secondary" id="call-hangup">Desligar</button>
+    </div>
+  </div>
+</div>
+
+<!-- Modal: painel do admin (dono completo; moderador limitado às permissões) -->
 <div class="modal-backdrop hidden" id="admin-modal">
   <div class="modal admin-modal" role="dialog" aria-label="Painel do admin">
     <div class="admin-head">
       <h3>👑 Painel do admin</h3>
-      <span class="set-sub" id="admin-subtitle">Só você, como dono, vê esta tela.</span>
+      <span class="set-sub" id="admin-subtitle">Pedindo os dados ao servidor…</span>
       <span class="spacer"></span>
       <button class="btn-small" id="admin-refresh">↻ Atualizar</button>
       <button class="btn-small" id="admin-close">✕ Fechar</button>
@@ -478,6 +508,7 @@ try {
         <button class="admin-nav-item" data-admin-tab="roles">🏷️ Cargos</button>
         <button class="admin-nav-item" data-admin-tab="channels">💬 Canais</button>
         <button class="admin-nav-item" data-admin-tab="log">📜 Registro</button>
+        <button class="admin-nav-item hidden" data-admin-tab="sessions" id="admin-tab-sessions">🖥️ Sessões</button>
         <button class="admin-nav-item" data-admin-tab="server">🛠️ Servidor</button>
       </nav>
       <div class="admin-content">
@@ -489,12 +520,13 @@ try {
           <div id="admin-people"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
         </section>
         <section class="admin-pane hidden" id="admin-pane-roles">
-          <p class="set-sub">Cargo é <b>só visual/organização</b> (nome colorido + etiqueta ao lado do nome) — <b>não dá permissão nenhuma</b>. Uma pessoa tem no máximo um cargo; atribua na aba <b>Pessoas</b>.</p>
+          <p class="set-sub">Cargo tem nome/cor <b>e permissões</b> (marque abaixo). Sem permissão marcada, é só visual. Uma pessoa tem no máximo um cargo; atribua na aba <b>Pessoas</b>. ⚠️ A permissão vale para o <b>apelido</b>: quem tiver cargo com poder deve criar um <b>código pessoal</b> (Configurações → Conta), senão qualquer um pode entrar com o apelido dele e usar o poder. Senhas, backup e configurações do servidor continuam <b>só do dono</b>.</p>
           <div class="admin-row-form">
             <input id="admin-new-role-name" type="text" maxlength="24" placeholder="Nome do cargo (ex.: Admin, Membro, Convidado)" autocomplete="off">
             <input id="admin-new-role-color" type="color" value="#f0b232" title="Cor do cargo">
             <button class="btn-small" id="admin-create-role">＋ Criar cargo</button>
           </div>
+          <div class="perm-grid" id="admin-new-role-perms"></div>
           <div id="admin-roles"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
         </section>
         <section class="admin-pane hidden" id="admin-pane-channels">
@@ -511,6 +543,10 @@ try {
         <section class="admin-pane hidden" id="admin-pane-log">
           <input id="admin-log-search" type="text" placeholder="🔍 Buscar no registro (ação, pessoa, motivo…)" autocomplete="off">
           <div id="admin-log"><p class="set-sub">Pedindo o registro ao servidor…</p></div>
+        </section>
+        <section class="admin-pane hidden" id="admin-pane-sessions">
+          <p class="set-sub">Conexões abertas agora (só o dono vê). Derrubar desconecta só aquela conexão, sem banir — a pessoa pode voltar. IP aparece mascarado.</p>
+          <div id="admin-sessions"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
         </section>
         <section class="admin-pane hidden" id="admin-pane-server">
           <h4>Nome e ícone do servidor</h4>
@@ -607,6 +643,42 @@ try {
             <input id="admin-current-owner-password" type="password" maxlength="128" autocomplete="current-password">
           </label>
           <p class="set-sub">Precedência: se o .bat define FST_SENHA / FST_DONO_SENHA, a variável manda enquanto existir; a senha salva nesta tela fica guardada (só hash, nunca texto puro) e passa a valer quando você tirar a variável do .bat e reiniciar o servidor. Sem a variável, a troca aqui vale na hora para as próximas entradas. Quem já está dentro continua dentro.</p>
+
+          <h4>🤖 Automod (moderação automática)</h4>
+          <p class="set-sub">Vale para todo mundo, menos dono e moderadores (cargo com alguma permissão). Tudo que ele barrar fica no <b>Registro</b> — nada é apagado em silêncio.</p>
+          <label class="set-label">Palavras/frases proibidas (uma por linha; ignora maiúsculas e acentos)
+            <textarea id="admin-automod-words" rows="4" maxlength="6000" placeholder="Ex.:&#10;palavra proibida&#10;frase inteira proibida"></textarea>
+          </label>
+          <label class="set-label">Quando achar uma palavra proibida
+            <select id="admin-automod-action">
+              <option value="delete">Apagar a mensagem e avisar a pessoa</option>
+              <option value="log">Só registrar no log (mensagem fica)</option>
+            </select>
+          </label>
+          <label class="set-check"><input id="admin-automod-block-links" type="checkbox"> Bloquear links de quem não tem cargo</label>
+          <label class="set-label">Anti-flood: mensagens seguidas
+            <input id="admin-automod-flood-count" type="number" min="3" max="50" step="1" value="8">
+          </label>
+          <label class="set-label">…em quantos segundos
+            <input id="admin-automod-flood-window" type="number" min="2" max="120" step="1" value="5">
+          </label>
+          <label class="set-label">Pausa automática ao estourar (segundos)
+            <input id="admin-automod-flood-pause" type="number" min="5" max="3600" step="1" value="30">
+          </label>
+          <div class="set-test">
+            <button class="btn-small" id="admin-automod-save">Salvar automod</button>
+          </div>
+
+          <h4>🗂️ Arquivos enviados (uploads)</h4>
+          <div id="admin-uploads"><p class="set-sub">Pedindo os números ao servidor…</p></div>
+          <label class="set-label">Cota total da pasta uploads (GB)
+            <input id="admin-uploads-quota-gb" type="number" min="0.01" max="1024" step="0.5" value="2">
+          </label>
+          <p class="set-sub">Ao atingir a cota, envios novos são recusados com aviso — nada é apagado sozinho. Limpar órfãos apaga só arquivos que nenhuma mensagem/perfil/servidor referencia.</p>
+          <div class="set-test">
+            <button class="btn-small" id="admin-uploads-quota-save">Salvar cota</button>
+            <button class="btn-small danger" id="admin-uploads-cleanup">🧹 Limpar arquivos órfãos…</button>
+          </div>
 
           <h4>Backup</h4>
           <p class="set-sub">Baixa uma cópia dos dados (canais, mensagens, DMs, perfis, banidos e registro) <b>sem os hashes</b> de código pessoal e das senhas. Como contém conversas, guarde o arquivo com cuidado. O link de download é de uso único e vence em 5 minutos.</p>

@@ -16,6 +16,7 @@
     "allow-open-config",
     "allow-set-global-shortcuts",
     "allow-verificar-atualizacao-agora",
-    "allow-avisar-bandeja"
+    "allow-avisar-bandeja",
+    "allow-set-game-presence"
   ]
 }

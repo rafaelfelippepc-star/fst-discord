@@ -1,6 +1,6 @@
 [package]
 name = "fst"
-version = "2.1.0"
+version = "2.3.0"
 edition = "2021"
 description = "FST — Discord caseiro (Fracos e sem talento): chat, voz, vídeo, tela e YouTube juntos, em Rust"
 license = "MIT"
@@ -16,6 +16,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 futures-util = { version = "0.3", features = ["sink"] }
+p256 = { version = "0.14.0", features = ["ecdh", "ecdsa"] }
+aes-gcm = "0.11.1"
 
 [profile.release]
 opt-level = 2

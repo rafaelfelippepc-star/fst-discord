@@ -518,8 +518,10 @@ R.send({ event: "owner_action", action: "rename_channel", channel_id: tempChan.c
 check("dono renomeia canal", !!(await B2.waitFor(m => m.event === "channel_updated" &&
   m.channel.id === tempChan.channel.id && m.channel.name === "renomeado")));
 R.send({ event: "owner_action", action: "delete_channel", channel_id: tempChan.channel.id });
-check("dono apaga canal de texto", !!(await B2.waitFor(m => m.event === "channel_deleted" &&
-  m.channel_id === tempChan.channel.id)));
+// 2.2.0: apagar canal manda a lista filtrada (channel_deleted vazaria
+// canal privado); o canal some da lista de quem podia ver
+check("dono apaga canal de texto", !!(await B2.waitFor(m => m.event === "channels_updated" &&
+  !(m.channels || []).some(c => c.id === tempChan.channel.id))));
 // outro dono é intocável
 const D2 = new Client(3202, "Duda", "user-d2"); await D2.open();
 D2.send({ event: "hello", name: "Duda", user_id: "user-d2", dono_senha: "dono123" });

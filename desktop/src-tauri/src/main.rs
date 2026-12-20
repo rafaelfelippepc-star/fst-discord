@@ -47,6 +47,21 @@ struct Config {
     deafen_shortcut: String,
     autostart: bool,
     minimize_to_tray: bool,
+    /// Presença de jogo: mostrar "jogando X" p/ o grupo (desligado por
+    /// padrão; a página sincroniza a preferência das configurações).
+    #[serde(default)]
+    game_presence: bool,
+    /// Jogos extras além dos da turma (Nome + processo .exe).
+    #[serde(default)]
+    game_extra: Vec<GameDef>,
+}
+
+/// Um jogo detectável pelo nome do processo.
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+struct GameDef {
+    name: String,
+    process: String,
 }
 
 impl Default for Config {
@@ -59,6 +74,8 @@ impl Default for Config {
             deafen_shortcut: String::new(),
             autostart: false,
             minimize_to_tray: true,
+            game_presence: false,
+            game_extra: Vec::new(),
         }
     }
 }
@@ -513,6 +530,137 @@ fn set_global_shortcuts(
     resultado_atalhos
 }
 
+/// Jogos da turma detectados pelo nome do processo (Windows).
+const JOGOS_DA_TURMA: [(&str, &str); 4] = [
+    ("Lost Ark", "lostark.exe"),
+    ("Rust", "rustclient.exe"),
+    ("Dota 2", "dota2.exe"),
+    ("CS2", "cs2.exe"),
+];
+
+/// A página sincroniza a preferência de presença de jogo (desligada por
+/// padrão nas configurações do FST). Só guarda; quem detecta é a thread.
+#[tauri::command]
+fn set_game_presence(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+    extra: Vec<GameDef>,
+) -> Result<(), String> {
+    let extra: Vec<GameDef> = extra
+        .into_iter()
+        .filter(|g| {
+            let p = g.process.trim().to_lowercase();
+            p.ends_with(".exe")
+                && p.len() <= 80
+                && p.chars().all(|c| c.is_ascii_alphanumeric() || "._- ".contains(c))
+        })
+        .take(20)
+        .map(|g| GameDef {
+            name: g.name.trim().chars().take(40).collect(),
+            process: g.process.trim().to_lowercase(),
+        })
+        .collect();
+    let mut cfg = state.config.lock().unwrap().clone();
+    cfg.game_presence = enabled;
+    cfg.game_extra = extra;
+    save_config_file(&app, &cfg)?;
+    *state.config.lock().unwrap() = cfg;
+    if !enabled {
+        dispatch_to_page(
+            &app,
+            "window.dispatchEvent(new CustomEvent('fst-game-presence', { detail: { game: '' } }))",
+        );
+    }
+    Ok(())
+}
+
+/// Nomes de processo abertos agora (minúsculos). Windows: tasklist do
+/// sistema, sem janela. Fora do Windows: lista vazia (sem detecção).
+fn processos_abertos() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = std::process::Command::new("tasklist")
+            .args(["/fo", "csv", "/nh"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if let Ok(out) = out {
+            return String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let first = line.split(',').next()?;
+                    Some(first.trim_matches('"').trim().to_lowercase())
+                })
+                .filter(|p| p.ends_with(".exe"))
+                .collect();
+        }
+        Vec::new()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Thread da presença de jogo: a cada 15s, se ligado nas configurações,
+/// procura os jogos da turma (+ extras) nos processos abertos e avisa a
+/// página quando muda (fst-game-presence). Desligado: não roda tasklist
+/// nenhum e garante um aviso vazio ao desligar.
+fn iniciar_presenca_jogo(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut ultimo = String::new();
+        let mut avisou_desligado = true;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            let cfg = app.state::<AppState>().config.lock().unwrap().clone();
+            if !cfg.game_presence {
+                if !avisou_desligado || !ultimo.is_empty() {
+                    ultimo = String::new();
+                    avisou_desligado = true;
+                    dispatch_to_page(
+                        &app,
+                        "window.dispatchEvent(new CustomEvent('fst-game-presence', { detail: { game: '' } }))",
+                    );
+                }
+                continue;
+            }
+            avisou_desligado = false;
+            let abertos = processos_abertos();
+            let mut achado = String::new();
+            for (nome, processo) in JOGOS_DA_TURMA {
+                if abertos.iter().any(|p| p == processo) {
+                    achado = nome.to_string();
+                    break;
+                }
+            }
+            if achado.is_empty() {
+                for g in &cfg.game_extra {
+                    if abertos.iter().any(|p| p == &g.process) {
+                        achado = if g.name.is_empty() {
+                            g.process.trim_end_matches(".exe").to_string()
+                        } else {
+                            g.name.clone()
+                        };
+                        break;
+                    }
+                }
+            }
+            if achado != ultimo {
+                ultimo = achado.clone();
+                let detail = serde_json::json!({ "game": achado }).to_string();
+                dispatch_to_page(
+                    &app,
+                    &format!(
+                        "window.dispatchEvent(new CustomEvent('fst-game-presence', {{ detail: {detail} }}))"
+                    ),
+                );
+            }
+        }
+    });
+}
+
 #[tauri::command]
 fn open_config(app: AppHandle) -> Result<(), String> {
     open_config_window(&app)
@@ -756,6 +904,7 @@ fn main() {
                 eprintln!("FST desktop: {e}");
             }
             aplicar_ptt_mouse(&cfg.ptt_mouse);
+            iniciar_presenca_jogo(handle.clone());
             #[cfg(windows)]
             iniciar_hook_mouse(&handle);
             // Titulo da janela definido em codigo, so com caracteres
@@ -884,6 +1033,7 @@ fn main() {
             connect,
             open_config,
             set_global_shortcuts,
+            set_game_presence,
             verificar_atualizacao_agora,
             avisar_bandeja
         ])

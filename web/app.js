@@ -28,14 +28,14 @@ function statusDotHtml(status) {
 function avatarWithStatusHtml(user, cls = "avatar") {
   return `<span class="avatar-wrap">${avatarHtml(user.name, cls, user.avatar)}${statusDotHtml(user.status)}</span>`;
 }
-// Cargo visual de um apelido (um por pessoa; não é permissão).
+// Cargo de um apelido (um por pessoa; pode ter permissões).
 function roleForName(name) {
   return roleForNameFrom(state.roles, state.userRoles, name);
 }
 function roleBadgeHtml(name) {
   const role = roleForName(name);
   if (!role || !validRoleColor(role.color)) return "";
-  return ` <span class="role-badge" style="color:${role.color};border-color:${role.color}" title="Cargo: ${escapeHtml(role.name)} (só visual)">${escapeHtml(role.name)}</span>`;
+  return ` <span class="role-badge" style="color:${role.color};border-color:${role.color}" title="Cargo: ${escapeHtml(role.name)}${role.permissions && role.permissions.length ? " (moderador)" : ""}">${escapeHtml(role.name)}</span>`;
 }
 // Nome com coroa/dourado quando é o dono; senão, na cor do cargo (se
 // tiver), sempre com a etiqueta do cargo ao lado.
@@ -48,6 +48,8 @@ function nameHtml(name, isOwner) {
     return `<span class="role-name" style="color:${role.color}">${escapeHtml(name)}</span>${badge}`;
   return escapeHtml(name) + badge;
 }
+function can(perm) { return hasPerm(state.myPermissions, state.isOwner, perm); }
+function isMod() { return isModeratorClient(state.myPermissions, state.isOwner); }
 function isOwnerName(name) {
   const u = state.users.find((x) => x.name.toLowerCase() === String(name || "").toLowerCase());
   return !!(u && u.is_owner);
@@ -102,6 +104,9 @@ const defaultSettings = {
   density: "confortavel",            // "confortavel" | "compacta"
   reduceMotion: false,               // reduzir animações
   collapsedCats: {},                 // categoria dobrada (só para mim)
+  noiseStrong: false,                // RNNoise local (desligado por padrão)
+  gamePresence: false,               // mostrar jogo (só app de PC; desligado)
+  gameExtra: "",                     // jogos extras "Nome=processo.exe"
 };
 let settings = { ...defaultSettings };
 try {
@@ -206,6 +211,8 @@ const SOUND_PATTERNS = {
   undeafen: [329.63, 440.0],
   mention: [880.0, 1318.5],   // mais brilhante: mencionaram você
   message: [739.99],          // um toque só, discreto
+  ring: [880.0, 880.0],       // chamada DM tocando (repete enquanto toca)
+  callEnd: [392.0, 329.63],   // chamada encerrada/recusada
 };
 // Só toca com sons ligados, volume > 0 e depois da primeira interação
 // (regra de autoplay do navegador: sem gesto, sem AudioContext).
@@ -434,8 +441,44 @@ function validPersonalCode(code) {
 // Mutado/ensurdecido pelo dono: os OUTROS clientes calam o áudio dessa
 // pessoa (estado autoritativo do servidor, via presença). Assim, mesmo
 // um cliente modificado da própria pessoa não se faz ouvir.
-function isServerSilenced(user) {
-  return !!(user && (user.server_muted || user.server_deafened));
+function isServerSilenced(user, now) {
+  if (!user) return false;
+  if (user.server_muted || user.server_deafened) return true;
+  // castigo temporário: ouvintes também calam essa pessoa
+  const until = Number(user.timeout_until_ms) || 0;
+  return until > (now ?? Date.now());
+}
+// --- permissões por cargo (pacote 2.2.0) ---
+const PERMISSION_DEFS = [
+  ["view_private", "🔒 Ver todos os canais privados"],
+  ["delete_messages", "🗑️ Apagar mensagens dos outros"],
+  ["pin_messages", "📌 Fixar mensagens"],
+  ["move_voice", "🔊 Mover/desconectar da voz e mutar forçado"],
+  ["kick", "🚪 Expulsar (30 min)"],
+  ["timeout", "⏳ Castigo temporário e modo lento"],
+  ["manage_channels", "💬 Gerenciar canais e categorias"],
+];
+function hasPerm(perms, isOwner, perm) {
+  return !!isOwner || (Array.isArray(perms) && perms.includes(perm));
+}
+function isModeratorClient(perms, isOwner) {
+  return !!isOwner || (Array.isArray(perms) && perms.length > 0);
+}
+function anyRoleHasPerm(roles, perm) {
+  return (roles || []).some((r) => Array.isArray(r.permissions) &&
+    r.permissions.includes(perm));
+}
+function timeoutRemainingLabel(untilMs, now) {
+  const secs = Math.max(0, Math.ceil(((Number(untilMs) || 0) - (now ?? Date.now())) / 1000));
+  if (secs >= 86400) return Math.ceil(secs / 86400) + " dia(s)";
+  if (secs >= 3600) return Math.ceil(secs / 3600) + " hora(s)";
+  if (secs >= 60) return Math.ceil(secs / 60) + " minuto(s)";
+  return secs + " segundo(s)";
+}
+function quotaPercent(bytes, quota) {
+  const q = Number(quota) || 0;
+  if (q <= 0) return 0;
+  return Math.min(100, Math.round(((Number(bytes) || 0) / q) * 100));
 }
 // Plano de volume de um peer: volume por pessoa de 0 a 200%.
 // Até 100% efetivo, caminho de sempre (volume do elemento de áudio,
@@ -481,7 +524,7 @@ function passwordSourceLabel(info, envName) {
     return `Definida no .bat (${envName}) — a variável manda enquanto existir. Você pode salvar uma senha aqui: ela fica guardada (hash) e passa a valer quando tirar a variável do .bat e reiniciar.${info.panel_saved ? " Já existe uma senha salva neste painel." : ""}`;
   return "Definida neste painel (guardada só como hash). Dá para trocar por aqui.";
 }
-// --- cargos, boas-vindas e AFK (só visual; cargo não é permissão) ---
+// --- cargos (nome/cor + permissões), boas-vindas e AFK ---
 function validRoleColor(color) {
   return /^#[0-9a-fA-F]{6}$/.test(String(color || "").trim());
 }
@@ -630,6 +673,63 @@ function autocompleteContext(value, cursor) {
 function foldStartsWith(hay, query) {
   return foldText(hay).startsWith(foldText(query));
 }
+
+// --- pacote 2.3.0: jogo, chamada DM e push ---
+// "há 5 min" / "há 2h10" a partir de uma duração em ms.
+function formatGameDuration(ms) {
+  const min = Math.max(0, Math.floor((Number(ms) || 0) / 60000));
+  if (min < 1) return "agora";
+  if (min < 60) return `há ${min} min`;
+  const h = Math.floor(min / 60), resto = min % 60;
+  return resto ? `há ${h}h${String(resto).padStart(2, "0")}` : `há ${h}h`;
+}
+// Rótulo de presença: jogo detectado manda; senão atividade manual;
+// senão sala de voz; senão status. nowMs já no relógio do servidor.
+function presenceSubLabel(u, voiceChannelName, nowMs) {
+  if (u && u.game) {
+    const desde = u.game_since_ms != null ? formatGameDuration(nowMs - u.game_since_ms) : "";
+    return `🎮 jogando ${u.game}${desde && desde !== "agora" ? " " + desde : ""}`;
+  }
+  if (u && u.activity) return u.activity;
+  if (voiceChannelName) return "🔊 " + voiceChannelName;
+  return statusLabel(u ? u.status : "offline");
+}
+// Jogos extras digitados pela pessoa: "Nome=processo.exe" por linha ou
+// vírgula; sem "=", o nome sai do próprio executável. Teto de 20.
+function parseExtraGames(text) {
+  const out = [];
+  for (const part of String(text || "").split(/[\n,;]+/)) {
+    const item = part.trim();
+    if (!item) continue;
+    const eq = item.indexOf("=");
+    let name = eq > 0 ? item.slice(0, eq).trim() : "";
+    let process = (eq > 0 ? item.slice(eq + 1) : item).trim().toLowerCase();
+    if (!process) continue;
+    if (!process.endsWith(".exe")) process += ".exe";
+    if (!/^[a-z0-9._ -]+\.exe$/.test(process)) continue;
+    if (!name) name = process.replace(/\.exe$/, "").replace(/[-_]+/g, " ");
+    out.push({ name: name.slice(0, 40), process });
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+// Chave pública VAPID (base64url) -> Uint8Array p/ pushManager.subscribe.
+function urlBase64ToUint8Array(base64String) {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(base64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+// ArrayBuffer -> base64url (chaves da inscrição de push).
+function arrayBufferToBase64Url(buffer) {
+  const bytes = new Uint8Array(buffer || []);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
 /* === lógica pura (testável) — fim === */
 
 // ---------------------------------------------------------------------------
@@ -745,6 +845,7 @@ const state = {
   voiceChatChannel: null, // chat de texto da sala de voz aberto (id)
   profiles: {}, profile: null, // apelido(minúsc.) -> perfil; meu perfil
   isOwner: false, donoEnabled: false,
+  myPermissions: [], myTimeout: null, // permissões do meu cargo / castigo
   donoSenha: sessionStorage.getItem("fst-dono-senha") || "",
   dmCurrent: null, dms: {}, dmUnread: {}, dmTyping: {}, // DM 1x1 por apelido
   currentChannel: "geral",
@@ -754,12 +855,13 @@ const state = {
   entryBlocked: false, // banido/expulso: não reconectar em loop
   bans: null, ownerLog: null, // null = ainda não pedido/sem resposta
   ownerPins: null, // apelidos com código pessoal (só dono recebe)
-  admin: null, // snapshot do painel do admin (só dono recebe)
+  admin: null, // snapshot do painel (dono completo; moderador limitado)
   adminTab: "overview",
-  roles: [], userRoles: {}, // cargos visuais (um por apelido)
+  roles: [], userRoles: {}, // cargos (um por apelido, com permissões)
   server: { name: "FST", subtitle: "Fracos e sem talento", icon: null,
             afk_enabled: true, afk_minutes: 60, afk_channel_id: null,
             rules_enabled: false, rules_text: "", rules_version: 1 },
+  vapidPublicKey: "", // chave pública de push (welcome/config)
   effectiveSpeakerId: null, // saída escolhida se existir; "" = padrão
   wantVoiceChannel: null, // canal de voz para (re)entrar após conectar
 };
@@ -916,6 +1018,7 @@ async function loadConfig() {
   try {
     const r = await fetch("/api/config");
     const cfg = await r.json();
+    if (cfg.vapid_public_key) state.vapidPublicKey = cfg.vapid_public_key;
     state.senhaRequired = !!cfg.senha_required;
     state.donoEnabled = !!cfg.dono_enabled;
     if (Array.isArray(cfg.ice_servers) && cfg.ice_servers.length) state.iceServers = cfg.ice_servers;
@@ -1049,7 +1152,11 @@ function handleServerEvent(msg) {
       state.profile = msg.profile || null;
       state.dms = msg.dms || {};
       state.isOwner = !!msg.is_owner;
+      state.myPermissions = Array.isArray(msg.my_permissions) ? msg.my_permissions : [];
+      state.myTimeout = msg.my_timeout || null;
       state.donoEnabled = !!msg.dono_enabled;
+      if (msg.vapid_public_key) state.vapidPublicKey = msg.vapid_public_key;
+      syncGamePresenceToApp();
       if (Array.isArray(msg.roles)) state.roles = msg.roles;
       if (msg.user_roles && typeof msg.user_roles === "object") state.userRoles = msg.user_roles;
       if (msg.server && typeof msg.server === "object") state.server = { ...state.server, ...msg.server };
@@ -1160,6 +1267,9 @@ function handleServerEvent(msg) {
       const meNow = state.users.find((u) => u.id === state.clientId);
       if (meNow) {
         state.isOwner = !!meNow.is_owner;
+        if (Array.isArray(meNow.permissions)) state.myPermissions = meNow.permissions;
+        state.myTimeout = meNow.timeout_until_ms > Date.now()
+          ? { until_ms: meNow.timeout_until_ms } : null;
         if (!!meNow.server_muted !== voice.serverMuted || !!meNow.server_deafened !== voice.serverDeafened) {
           voice.serverMuted = !!meNow.server_muted;
           voice.serverDeafened = !!meNow.server_deafened;
@@ -1308,6 +1418,7 @@ function handleServerEvent(msg) {
       break;
     case "owner_ok":
       state.isOwner = true;
+      state.myPermissions = PERMISSION_DEFS.map(([id]) => id);
       if (Array.isArray(msg.bans)) state.bans = normalizeBans(msg.bans);
       if (Array.isArray(msg.owner_log)) state.ownerLog = normalizeOwnerLog(msg.owner_log);
       if (Array.isArray(msg.owner_pins)) state.ownerPins = msg.owner_pins.map(String);
@@ -1359,6 +1470,11 @@ function handleServerEvent(msg) {
     case "roles_updated":
       if (Array.isArray(msg.roles)) state.roles = msg.roles;
       if (msg.user_roles && typeof msg.user_roles === "object") state.userRoles = msg.user_roles;
+      if (!state.isOwner) {
+        const myRole = roleForName(state.name);
+        state.myPermissions = (myRole && myRole.permissions) || [];
+      }
+      updateAdminVisibility();
       renderChannels(); renderMembers(); renderVoiceTiles();
       if (!state.dmCurrent) renderMessages(false);
       if (adminIsOpen()) setTimeout(requestAdminSnapshot, 350);
@@ -1367,6 +1483,10 @@ function handleServerEvent(msg) {
       if (msg.server && typeof msg.server === "object") state.server = { ...state.server, ...msg.server };
       if (Array.isArray(msg.channels)) state.channels = msg.channels;
       if (Array.isArray(msg.categories)) state.categories = msg.categories;
+      if (!state.dmCurrent && !channelById(state.currentChannel)) {
+        const firstText = state.channels.find((c) => c.type === "text");
+        if (firstText) state.currentChannel = firstText.id;
+      }
       maybeShowRules();
       applyServerIdentity();
       renderChannels(); renderMembers();
@@ -1393,7 +1513,12 @@ function handleServerEvent(msg) {
     case "channels_updated":
       if (Array.isArray(msg.channels)) state.channels = msg.channels;
       if (Array.isArray(msg.categories)) state.categories = msg.categories;
-      renderChannels();
+      if (!state.dmCurrent && !channelById(state.currentChannel)) {
+        const firstText = state.channels.find((c) => c.type === "text");
+        if (firstText) selectTextChannel(firstText.id);
+      }
+      if (voice.channelId && !voice.channelId.startsWith("call:") && !channelById(voice.channelId)) leaveVoice(false);
+      renderChannels(); renderMembers();
       if (adminIsOpen()) setTimeout(requestAdminSnapshot, 350);
       break;
     case "rules_accepted":
@@ -1408,6 +1533,23 @@ function handleServerEvent(msg) {
         layout.previews[msg.from_id] = { image: msg.image, at: Date.now() };
         renderVoiceTiles();
       }
+      break;
+    case "dm_call_ringing":
+    case "dm_call_incoming":
+    case "dm_call_accepted":
+    case "dm_call_ended":
+      handleDmCallEvent(msg);
+      break;
+    case "push_status":
+      toast(msg.subscribed
+        ? "🔔 Notificações ativadas neste aparelho."
+        : "🔕 Notificações desativadas neste aparelho.");
+      refreshPushStatus();
+      break;
+    case "push_test_result":
+      toast(msg.delivered > 0
+        ? "🔔 Teste enviado — confira a notificação neste aparelho."
+        : "O teste não chegou a nenhum aparelho. Ative as notificações neste aparelho primeiro.", 6000);
       break;
     case "signal":
       handleSignal(msg).catch((e) => console.warn("signal", e));
@@ -1481,22 +1623,24 @@ function renderChannels() {
   const cats = [...(state.categories || [])].sort((a, b) =>
     (a.position || 0) - (b.position || 0) || a.name.localeCompare(b.name));
   const catIds = new Set(cats.map((c) => c.id));
-  const dragAttrs = (c) => state.isOwner
-    ? ` draggable="true" data-drag-channel="${escapeHtml(c.id)}" title="Arraste para reordenar ou mudar de categoria (dono)"` : "";
+  const canManage = can("manage_channels");
+  const canCreate = canManage || !anyRoleHasPerm(state.roles, "manage_channels");
+  const dragAttrs = (c) => canManage
+    ? ` draggable="true" data-drag-channel="${escapeHtml(c.id)}" title="Arraste para reordenar ou mudar de categoria"` : "";
   const textRow = (c) => {
     const unread = state.unread[c.id] || 0;
     return `<div class="channel ${!state.dmCurrent && !state.voiceChatChannel && c.id === state.currentChannel ? "active" : ""} ${unread ? "unread" : ""}" data-text-channel="${escapeHtml(c.id)}"${dragAttrs(c)}>
-      <span class="hash">#</span><span>${escapeHtml(c.name)}</span>
+      <span class="hash">${c.private ? "🔒" : "#"}</span><span>${escapeHtml(c.name)}</span>${c.slowmode_secs ? `<span class="slow-tag" title="Modo lento: uma mensagem a cada ${c.slowmode_secs}s por pessoa">🐌 ${c.slowmode_secs}s</span>` : ""}
       ${unread ? `<span class="badge">${unread}</span>` : ""}
-      ${state.isOwner ? `<button class="chan-menu-btn" data-chan-menu="${escapeHtml(c.id)}" title="Opções do canal (dono)">⋯</button>` : ""}</div>`;
+      ${canManage || can("timeout") ? `<button class="chan-menu-btn" data-chan-menu="${escapeHtml(c.id)}" title="Opções do canal">⋯</button>` : ""}</div>`;
   };
   const voiceRow = (c) => {
     const occupants = state.users.filter((u) => u.voice_channel === c.id);
     const unread = state.unread[c.id] || 0;
     let html = `<div class="channel ${voice.channelId === c.id ? "active" : ""}" data-voice-channel="${escapeHtml(c.id)}" title="${c.afk ? "Sala AFK: quem fica mudo por " + escapeHtml(afkMinutesLabel(state.server.afk_minutes || 60)) + " cai aqui" : "Clique para entrar na voz"}"${dragAttrs(c)}>
-      <span class="hash">${c.afk ? "💤" : "🔊"}</span><span>${escapeHtml(c.name)}</span>${c.afk ? `<span class="afk-tag" title="Sala AFK automática">AFK</span>` : ""}
+      <span class="hash">${c.afk ? "💤" : c.private ? "🔒" : "🔊"}</span><span>${escapeHtml(c.name)}</span>${c.afk ? `<span class="afk-tag" title="Sala AFK automática">AFK</span>` : ""}
       <button class="chan-menu-btn voice-chat-btn ${state.voiceChatChannel === c.id ? "on" : ""}" data-voice-chat="${escapeHtml(c.id)}" title="Chat de texto desta sala de voz">💬${unread ? `<span class="badge">${unread}</span>` : ""}</button>
-      ${state.isOwner ? `<button class="chan-menu-btn" data-chan-menu="${escapeHtml(c.id)}" title="Opções do canal (dono)">⋯</button>` : ""}</div>`;
+      ${canManage ? `<button class="chan-menu-btn" data-chan-menu="${escapeHtml(c.id)}" title="Opções do canal">⋯</button>` : ""}</div>`;
     if (occupants.length) {
       html += `<div class="voice-occupants">` + occupants.map((u) => `
         <div class="occupant" data-occupant="${escapeHtml(u.id)}" title="Clique para opções">
@@ -1504,7 +1648,7 @@ function renderChannels() {
           <span>${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}</span>
           ${voice.channelId === c.id && u.id !== state.clientId ? qualityDotHtml(u.id) : ""}
           ${voice.channelId === c.id && voice.peers.get(u.id)?.iceWarn ? `<span class="occ-ice-warn" title="${escapeHtml(iceWarnText(u.name))}">⚠️ sem conexão direta</span>` : ""}
-          <span class="occ-icons">${u.muted || u.deafened ? `<span title="${u.server_muted || u.server_deafened ? "Mutado pelo dono (ninguém ouve)" : "Microfone mutado"}">${ICON_MIC_OFF}</span>` : ""}${u.deafened ? `<span title="${u.server_deafened ? "Ensurdecido pelo dono" : "Ensurdecido (headset mutado)"}">${ICON_HEADSET_OFF}</span>` : ""}${u.camera ? "📹" : ""}${u.screen ? `<span class="occ-live" title="Transmitindo a tela">🔴 AO VIVO 👁 ${countWatchers(state.users, u.id)}</span>` : ""}</span>
+          <span class="occ-icons">${u.timeout_until_ms > Date.now() ? `<span title="De castigo (ninguém ouve)">⏳</span>` : ""}${u.muted || u.deafened ? `<span title="${u.server_muted || u.server_deafened ? "Mutado pelo dono (ninguém ouve)" : "Microfone mutado"}">${ICON_MIC_OFF}</span>` : ""}${u.deafened ? `<span title="${u.server_deafened ? "Ensurdecido pelo dono" : "Ensurdecido (headset mutado)"}">${ICON_HEADSET_OFF}</span>` : ""}${u.camera ? "📹" : ""}${u.screen ? `<span class="occ-live" title="Transmitindo a tela">🔴 AO VIVO 👁 ${countWatchers(state.users, u.id)}</span>` : ""}</span>
         </div>`).join("") + `</div>`;
     }
     return html;
@@ -1518,14 +1662,14 @@ function renderChannels() {
   let html = "";
   const hasCats = cats.length > 0;
   // sem categorias: lista plana de sempre; com categorias: agrupado
-  html += `<div class="chan-group" data-drop-cat=""><span>Canais de texto</span><button data-create="text" title="Criar canal de texto">＋</button></div>`;
+  html += `<div class="chan-group" data-drop-cat=""><span>Canais de texto</span>${canCreate ? `<button data-create="text" title="Criar canal de texto">＋</button>` : ""}</div>`;
   html += groupHtml("text", null);
   for (const cat of cats) {
     const collapsed = !!(settings.collapsedCats || {})[cat.id];
     const inner = groupHtml("text", cat.id) + groupHtml("voice", cat.id);
     html += `<div class="chan-group chan-cat" data-cat-head="${escapeHtml(cat.id)}" data-drop-cat="${escapeHtml(cat.id)}" title="Clique para ${collapsed ? "abrir" : "dobrar"} a categoria">
       <span>${collapsed ? "▸" : "▾"} ${escapeHtml(cat.name)}</span>
-      ${state.isOwner ? `<button data-cat-menu="${escapeHtml(cat.id)}" title="Opções da categoria (dono)">⋯</button>` : ""}</div>`;
+      ${canManage ? `<button data-cat-menu="${escapeHtml(cat.id)}" title="Opções da categoria">⋯</button>` : ""}</div>`;
     if (!collapsed) html += inner || `<div class="chan-empty">categoria vazia</div>`;
   }
   const dmNames = Object.keys(state.dms).sort((a, b) => a.localeCompare(b));
@@ -1540,12 +1684,10 @@ function renderChannels() {
         ${unread ? `<span class="badge">${unread}</span>` : ""}</div>`;
     }
   }
-  html += `<div class="chan-group" data-drop-cat=""><span>Canais de voz</span><button data-create="voice" title="Criar canal de voz">＋</button></div>`;
+  html += `<div class="chan-group" data-drop-cat=""><span>Canais de voz</span>${canCreate ? `<button data-create="voice" title="Criar canal de voz">＋</button>` : ""}</div>`;
   html += groupHtml("voice", null);
-  if (hasCats && state.isOwner)
-    html += `<div class="chan-group"><button class="chan-new-cat" data-new-category title="Criar categoria (dono)">＋ Nova categoria</button></div>`;
-  else if (state.isOwner)
-    html += `<div class="chan-group"><button class="chan-new-cat" data-new-category title="Criar categoria para agrupar canais (dono)">＋ Nova categoria</button></div>`;
+  if (canManage)
+    html += `<div class="chan-group"><button class="chan-new-cat" data-new-category title="Criar categoria para agrupar canais">＋ Nova categoria</button></div>`;
   wrap.innerHTML = html;
   wrap.querySelectorAll("[data-text-channel]").forEach((el) =>
     el.addEventListener("click", () => selectTextChannel(el.dataset.textChannel)));
@@ -1593,7 +1735,7 @@ function renderChannels() {
       const u = userById(el.dataset.occupant);
       if (u && u.id !== state.clientId) openMemberMenu(u, e.clientX, e.clientY);
     }));
-  if (state.isOwner) wireChannelDrag(wrap);
+  if (canManage) wireChannelDrag(wrap);
   updateSpeakingUi();
 }
 // Arrastar canal (só dono): soltar sobre outro canal = antes dele;
@@ -1649,7 +1791,7 @@ function wireChannelDrag(wrap) {
 }
 function openCategoryMenu(catId, x, y) {
   const cat = (state.categories || []).find((c) => c.id === catId);
-  if (!cat || !state.isOwner) return;
+  if (!cat || !can("manage_channels")) return;
   const cats = [...state.categories].sort((a, b) => (a.position || 0) - (b.position || 0));
   const idx = cats.findIndex((c) => c.id === catId);
   const moveCat = (dir) => {
@@ -1661,7 +1803,7 @@ function openCategoryMenu(catId, x, y) {
   };
   openContextMenu(x, y,
     `<div class="ctx-head">📁 ${escapeHtml(cat.name)}</div>
-     <div class="ctx-sub">Categoria (ações de dono)</div>`,
+     <div class="ctx-sub">Categoria</div>`,
     [
       { label: "✏️ Renomear categoria", fn: () => {
           const name = prompt("Novo nome da categoria:", cat.name);
@@ -1686,10 +1828,12 @@ function renderMembers() {
     (u.id === state.clientId || (u.status !== "invisible" && u.status !== "offline")));
   wrap.innerHTML = `<h4>Online — ${online.length}</h4>` + online.map((u) => {
     const vc = u.voice_channel ? channelById(u.voice_channel) : null;
-    const sub = u.activity || (vc ? "🔊 " + vc.name : statusLabel(u.status));
-    return `<div class="member" data-member="${escapeHtml(u.id)}" title="Clique para mensagem direta${state.isOwner ? " e ações de dono" : ""}">
+    const sub = presenceSubLabel(u, vc ? vc.name : null, Date.now() + state.serverOffsetMs);
+    const timeoutTag = u.timeout_until_ms > Date.now()
+      ? ` <span class="timeout-tag" title="De castigo por mais ${escapeHtml(timeoutRemainingLabel(u.timeout_until_ms))}">⏳ castigo</span>` : "";
+    return `<div class="member" data-member="${escapeHtml(u.id)}" title="Clique para mensagem direta${isMod() ? " e ações de moderação" : ""}">
       ${avatarWithStatusHtml(u)}
-      <div class="m-info"><b>${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}</b>
+      <div class="m-info"><b>${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}${timeoutTag}</b>
       <span class="m-activity">${escapeHtml(sub)}</span></div>
     </div>`;
   }).join("");
@@ -1704,6 +1848,7 @@ function renderMembers() {
 function selectTextChannel(id) {
   state.currentChannel = id;
   state.dmCurrent = null;
+  $("btn-dm-call").classList.add("hidden");
   state.voiceChatChannel = null;
   state.unread[id] = 0;
   clearReply();
@@ -1715,7 +1860,10 @@ function selectTextChannel(id) {
   if (c) {
     document.querySelector("#chat-header .hash").textContent = "#";
     $("channel-title").textContent = c.name;
-    $("channel-topic").textContent = c.topic || "";
+    $("channel-topic").textContent =
+      (c.private ? "🔒 canal privado" : "") +
+      (c.slowmode_secs ? `${c.private ? " · " : ""}🐌 modo lento ${c.slowmode_secs}s` : "") +
+      (c.topic ? `${c.private || c.slowmode_secs ? " · " : ""}${c.topic}` : "");
     $("msg-input").placeholder = `Conversar em #${c.name}`;
   }
   renderChannels(); renderMessages(); renderTyping(); updatePinsUi();
@@ -1732,6 +1880,7 @@ function selectVoiceChat(id) {
   state.voiceChatChannel = id;
   state.currentChannel = id;
   state.dmCurrent = null;
+  $("btn-dm-call").classList.add("hidden");
   state.unread[id] = 0;
   clearReply();
   closeHeadPanels();
@@ -1757,6 +1906,7 @@ function selectDm(nick) {
   clearReply();
   closeHeadPanels();
   $("btn-pins").classList.add("hidden");
+  $("btn-dm-call").classList.remove("hidden");
   $("search-input").classList.add("hidden");
   document.querySelector("#chat-header .hash").textContent = "@";
   $("channel-title").textContent = nick;
@@ -1825,7 +1975,9 @@ function messageEl(m) {
   const quote = m.reply_to
     ? `<div class="reply-quote" data-reply-target="${escapeHtml(m.reply_to.id)}" title="Ir até a mensagem original">↩ <b>@${escapeHtml(m.reply_to.author)}</b> ${escapeHtml(m.reply_to.content)}</div>`
     : "";
-  const canDelete = !isDm && (mine || state.isOwner);
+  const canDelete = !isDm && (mine || can("delete_messages"));
+  const canPin = !isDm && (can("pin_messages") ||
+    !anyRoleHasPerm(state.roles, "pin_messages"));
   const authorRole = m.system ? null : roleForName(author);
   const authorColor = authorRole && validRoleColor(authorRole.color)
     ? authorRole.color : colorFor(author);
@@ -1843,12 +1995,12 @@ function messageEl(m) {
     </div>
     ${isDm ? "" : `<div class="msg-actions">
       <button data-reply title="Responder">↩️</button>
-      <button data-pin class="${isPinned ? "pinned" : ""}" title="${isPinned ? "Desafixar" : "Fixar"} mensagem">📌</button>
+      ${canPin ? `<button data-pin class="${isPinned ? "pinned" : ""}" title="${isPinned ? "Desafixar" : "Fixar"} mensagem">📌</button>` : ""}
       ${REACTION_EMOJIS.map((e) => `<button data-react="${e}" title="Reagir com ${e}">${e}</button>`).join("")}
       <button data-react-logo title="Reagir com o logo do FST"><img src="logo.png" alt="FST"></button>
       <button data-react-more title="Reagir com outro emoji">😀＋</button>
       ${mine ? `<button data-edit title="Editar">✏️</button>` : ""}
-      ${canDelete ? `<button data-delete title="${mine ? "Apagar" : "Apagar (dono)"}">🗑️</button>` : ""}
+      ${canDelete ? `<button data-delete title="${mine ? "Apagar" : "Apagar (moderação)"}">🗑️</button>` : ""}
     </div>`}`;
   const img = div.querySelector("[data-lightbox]");
   if (img) img.addEventListener("click", () => openLightbox(img.dataset.lightbox));
@@ -1867,7 +2019,7 @@ function messageEl(m) {
   }
   if (!isDm) {
     div.querySelector("[data-reply]").addEventListener("click", () => setReply(m));
-    div.querySelector("[data-pin]").addEventListener("click", () =>
+    div.querySelector("[data-pin]")?.addEventListener("click", () =>
       send({ event: isPinned ? "unpin_message" : "pin_message", channel_id: m.channel_id, message_id: m.id }));
     const quoteEl = div.querySelector("[data-reply-target]");
     if (quoteEl) quoteEl.addEventListener("click", () => jumpToMessage(m.channel_id, m.reply_to.id));
@@ -2287,7 +2439,9 @@ function openProfileCard(name) {
   const prof = state.profiles[nick.toLowerCase()] || {};
   const online = state.users.find((u) => u.name.toLowerCase() === nick.toLowerCase());
   const status = online ? online.status : (prof.status === "invisible" ? "offline" : prof.status || "offline");
-  const activity = online ? online.activity : prof.activity;
+  const activity = online && online.game
+    ? presenceSubLabel(online, null, Date.now() + state.serverOffsetMs)
+    : (online ? online.activity : prof.activity);
   const since = memberSinceLabel(nick);
   const isMe = nick.toLowerCase() === String(state.name || "").toLowerCase();
   $("profile-card").innerHTML = `
@@ -2356,43 +2510,94 @@ function closeContextMenu() { $("context-menu").classList.add("hidden"); }
 function ownerAction(action, extra = {}) {
   send({ event: "owner_action", action, ...extra });
 }
+function promptTimeout(name, targetId, identity) {
+  const mins = prompt(
+    `Castigo para ${name}: quantos minutos? (1 a 10080 = 7 dias; ex.: 10, 60, 1440)`, "10");
+  if (mins === null) return;
+  const duration = Math.floor(Number(mins) || 0);
+  if (duration < 1 || duration > 10080) { toast("Use de 1 a 10080 minutos."); return; }
+  const reason = prompt("Motivo (opcional, a pessoa vê):", "");
+  if (reason === null) return;
+  ownerAction("timeout", {
+    ...(targetId ? { target_id: targetId } : identity),
+    duration_minutes: duration, reason: reason.trim(),
+  });
+}
 function openMemberMenu(u, x, y) {
   const items = [
     { label: `👤 Ver perfil`, fn: () => openProfileCard(u.name) },
     { label: `💬 Mensagem direta`, fn: () => selectDm(u.name) },
   ];
-  if (state.isOwner && !u.is_owner) {
+  if (!u.is_owner && isMod()) {
     items.push({ sep: true });
-    items.push(u.server_muted
-      ? { label: "🎙️ Liberar microfone (dono)", fn: () => ownerAction("server_unmute", { target_id: u.id }) }
-      : { label: "🔇 Mutar forçado (dono)", fn: () => ownerAction("server_mute", { target_id: u.id }) });
-    items.push(u.server_deafened
-      ? { label: "🎧 Liberar áudio (dono)", fn: () => ownerAction("server_undeafen", { target_id: u.id }) }
-      : { label: "🔕 Ensurdecer forçado (dono)", fn: () => ownerAction("server_deafen", { target_id: u.id }) });
-    if (u.voice_channel) {
-      for (const c of state.channels.filter((c) => c.type === "voice" && c.id !== u.voice_channel))
-        items.push({ label: `↪️ Mover para 🔊 ${escapeHtml(c.name)}`, fn: () => ownerAction("move", { target_id: u.id, channel_id: c.id }) });
-      items.push({ label: "📞 Desconectar da voz (dono)", danger: true, fn: () => ownerAction("disconnect_voice", { target_id: u.id }) });
+    if (can("move_voice")) {
+      items.push(u.server_muted
+        ? { label: "🎙️ Liberar microfone", fn: () => ownerAction("server_unmute", { target_id: u.id }) }
+        : { label: "🔇 Mutar forçado", fn: () => ownerAction("server_mute", { target_id: u.id }) });
+      items.push(u.server_deafened
+        ? { label: "🎧 Liberar áudio", fn: () => ownerAction("server_undeafen", { target_id: u.id }) }
+        : { label: "🔕 Ensurdecer forçado", fn: () => ownerAction("server_deafen", { target_id: u.id }) });
+      if (u.voice_channel) {
+        for (const c of state.channels.filter((c) => c.type === "voice" && c.id !== u.voice_channel))
+          items.push({ label: `↪️ Mover para ${c.private ? "🔒" : "🔊"} ${escapeHtml(c.name)}`, fn: () => ownerAction("move", { target_id: u.id, channel_id: c.id }) });
+        items.push({ label: "📞 Desconectar da voz", danger: true, fn: () => ownerAction("disconnect_voice", { target_id: u.id }) });
+      }
     }
-    items.push({ sep: true });
-    items.push({ label: "🚪 Expulsar do servidor (dono)", danger: true, fn: () => {
-      if (confirm(`Expulsar ${u.name} do servidor? A pessoa cai agora, mas pode entrar de novo depois.`))
-        ownerAction("kick", { target_id: u.id });
-    } });
-    items.push({ label: "⛔ Banir do servidor (dono)", danger: true, fn: () => {
-      if (confirm(`Banir ${u.name} do servidor? A pessoa cai e não consegue entrar de novo até você desbanir em Configurações → Dono do servidor.`))
-        ownerAction("ban", { target_id: u.id });
-    } });
+    if (can("timeout")) {
+      if (u.timeout_until_ms > Date.now())
+        items.push({ label: "⏳ Remover castigo", fn: () => ownerAction("untimeout", { target_id: u.id }) });
+      else
+        items.push({ label: "⏳ Castigo temporário…", fn: () => promptTimeout(u.name, u.id) });
+    }
+    if (can("kick"))
+      items.push({ label: "🚪 Expulsar do servidor", danger: true, fn: () => {
+        if (confirm(`Expulsar ${u.name} do servidor? A pessoa cai agora, mas pode entrar de novo depois.`))
+          ownerAction("kick", { target_id: u.id });
+      } });
+    if (state.isOwner)
+      items.push({ label: "⛔ Banir do servidor (dono)", danger: true, fn: () => {
+        if (confirm(`Banir ${u.name} do servidor? A pessoa cai e não consegue entrar de novo até você desbanir no painel.`))
+          ownerAction("ban", { target_id: u.id });
+      } });
   }
   const vc = u.voice_channel ? channelById(u.voice_channel) : null;
   openContextMenu(x, y,
     `<div class="ctx-head">${nameHtml(u.name, u.is_owner)}</div>
-     <div class="ctx-sub">${escapeHtml(u.activity || statusLabel(u.status))}${vc ? " · 🔊 " + escapeHtml(vc.name) : ""}${u.server_muted ? " · mutado pelo dono" : ""}${u.server_deafened ? " · ensurdecido pelo dono" : ""}</div>`,
+     <div class="ctx-sub">${escapeHtml(presenceSubLabel(u, null, Date.now() + state.serverOffsetMs))}${vc ? " · 🔊 " + escapeHtml(vc.name) : ""}${u.server_muted ? " · mutado pelo dono" : ""}${u.server_deafened ? " · ensurdecido pelo dono" : ""}</div>`,
     items);
+}
+function promptSlowmode(c) {
+  const secs = prompt(
+    `Modo lento em #${c.name}: segundos entre mensagens por pessoa (0 desliga, máx. 3600). Dono/moderadores são isentos.`,
+    String(c.slowmode_secs || 0));
+  if (secs === null) return;
+  const n = Math.floor(Number(secs) || 0);
+  if (n < 0 || n > 3600) { toast("Use de 0 a 3600 segundos."); return; }
+  ownerAction("set_slowmode", { channel_id: c.id, seconds: n });
+}
+function promptChannelPrivacy(c) {
+  if (c.private) {
+    if (confirm(`Tornar "${c.name}" público? Todo mundo volta a ver o canal.`))
+      ownerAction("set_channel_privacy", { channel_id: c.id, private: false, allowed_role_ids: [] });
+    return;
+  }
+  if (!state.roles.length) {
+    toast("Crie um cargo no painel (Admin → Cargos) antes de privatizar um canal.", 6000);
+    return;
+  }
+  const list = state.roles.map((r, i) => `${i + 1}. ${r.name}`).join("\n");
+  const answer = prompt(
+    `Tornar "${c.name}" privado. Quais cargos podem ver/entrar? Digite os números separados por vírgula (dono e quem tem "ver canais privados" sempre veem):\n${list}`,
+    "1");
+  if (answer === null) return;
+  const ids = answer.split(",").map((s) => state.roles[Number(s.trim()) - 1])
+    .filter(Boolean).map((r) => r.id);
+  if (!ids.length) { toast("Nenhum cargo válido escolhido."); return; }
+  ownerAction("set_channel_privacy", { channel_id: c.id, private: true, allowed_role_ids: ids });
 }
 function openChannelMenu(channelId, x, y) {
   const c = channelById(channelId);
-  if (!c || !state.isOwner) return;
+  if (!c || !(can("manage_channels") || can("timeout"))) return;
   const group = sortedChannelsClient(state.channels.filter((x) =>
     x.type === c.type && (x.category_id || null) === (c.category_id || null)));
   const idx = group.findIndex((x) => x.id === c.id);
@@ -2406,7 +2611,8 @@ function openChannelMenu(channelId, x, y) {
       index: dir < 0 ? j : j,
     });
   };
-  const items = [
+  const items = [];
+  if (can("manage_channels")) items.push(
     { label: "✏️ Renomear canal", fn: () => {
         const name = prompt("Novo nome do canal:", c.name);
         if (name && name.trim()) ownerAction("rename_channel", { channel_id: c.id, name: name.trim() });
@@ -2416,26 +2622,30 @@ function openChannelMenu(channelId, x, y) {
         if (topic !== null)
           ownerAction("set_channel_topic", { channel_id: c.id, topic: topic.trim() });
       } },
+    { label: c.private ? "🔓 Tornar público" : "🔒 Tornar privado…", fn: () => promptChannelPrivacy(c) },
     { label: "⬆️ Mover para cima", fn: () => moveInGroup(-1) },
     { label: "⬇️ Mover para baixo", fn: () => moveInGroup(1) },
-  ];
-  for (const cat of state.categories || []) {
+  );
+  if (c.type === "text" && can("timeout"))
+    items.push({ label: `🐌 Modo lento${c.slowmode_secs ? ` (${c.slowmode_secs}s)` : ""}…`,
+      fn: () => promptSlowmode(c) });
+  for (const cat of can("manage_channels") ? (state.categories || []) : []) {
     if (cat.id !== c.category_id)
       items.push({ label: `📁 Mover para a categoria ${escapeHtml(cat.name)}`,
         fn: () => ownerAction("move_channel", {
           channel_id: c.id, category_id: cat.id, index: 9999 }) });
   }
-  if (c.category_id)
+  if (c.category_id && can("manage_channels"))
     items.push({ label: "📁 Tirar da categoria",
       fn: () => ownerAction("move_channel", {
         channel_id: c.id, category_id: "", index: 9999 }) });
-  items.push({ label: "🗑️ Apagar canal", danger: true, fn: () => {
+  if (can("manage_channels")) items.push({ label: "🗑️ Apagar canal", danger: true, fn: () => {
       if (confirm(`Apagar o canal "${c.name}" para todo mundo?${c.type === "text" ? " O histórico dele some junto." : " Quem estiver na voz sai."}`))
         ownerAction("delete_channel", { channel_id: c.id });
     } });
   openContextMenu(x, y,
-    `<div class="ctx-head">${c.type === "voice" ? "🔊" : "#"} ${escapeHtml(c.name)}</div>
-     <div class="ctx-sub">Ações de dono</div>`,
+    `<div class="ctx-head">${c.private ? "🔒" : c.type === "voice" ? "🔊" : "#"} ${escapeHtml(c.name)}</div>
+     <div class="ctx-sub">${c.private ? "Canal privado — só cargos autorizados veem" : "Opções do canal"}${c.slowmode_secs ? ` · 🐌 modo lento ${c.slowmode_secs}s` : ""}</div>`,
     items);
 }
 
@@ -2703,7 +2913,7 @@ function resetPinAsOwner(nick) {
   toast(`Pedido de remoção do código de ${nick} enviado.`);
   setTimeout(requestOwnerAdmin, 700);
 }
-// --- painel do admin (só dono; dados vêm do snapshot do servidor) ---
+// --- painel do admin (dono completo; moderador limitado; snapshot do servidor) ---
 let pendingServerPassword = null;
 let pendingOwnerPassword = null;
 function adminIsOpen() {
@@ -2712,13 +2922,20 @@ function adminIsOpen() {
 }
 function updateAdminVisibility() {
   const btn = $("btn-admin");
-  if (btn) btn.classList.toggle("hidden", !state.isOwner);
+  if (btn) {
+    btn.classList.toggle("hidden", !isMod());
+    btn.textContent = state.isOwner ? "👑 Admin" : "🛡️ Admin";
+  }
   const row = $("owner-panel-row");
-  if (row) row.classList.toggle("hidden", !state.isOwner);
-  if (!state.isOwner && adminIsOpen()) closeAdmin();
+  if (row) row.classList.toggle("hidden", !isMod());
+  const sessionsTab = $("admin-tab-sessions");
+  if (sessionsTab) sessionsTab.classList.toggle("hidden", !state.isOwner);
+  const serverTab = document.querySelector('[data-admin-tab="server"]');
+  if (serverTab) serverTab.classList.toggle("hidden", !state.isOwner);
+  if (!isMod() && adminIsOpen()) closeAdmin();
 }
 function openAdmin() {
-  if (!state.isOwner) { toast("O painel do admin é só para quem entrou como dono."); return; }
+  if (!isMod()) { toast("O painel é para o dono e moderadores (cargo com permissão)."); return; }
   $("settings-modal").classList.add("hidden");
   $("admin-modal").classList.remove("hidden");
   renderAdmin();
@@ -2726,7 +2943,7 @@ function openAdmin() {
 }
 function closeAdmin() { $("admin-modal").classList.add("hidden"); }
 function requestAdminSnapshot() {
-  if (!state.isOwner) return;
+  if (!isMod()) return;
   if (!send({ event: "owner_action", action: "admin_snapshot" }))
     toast("Você ainda não entrou. Aguarde a conexão.");
 }
@@ -2734,11 +2951,11 @@ function setAdminTab(tab) {
   state.adminTab = tab;
   document.querySelectorAll("[data-admin-tab]").forEach((btn) =>
     btn.classList.toggle("active", btn.dataset.adminTab === tab));
-  for (const name of ["overview", "people", "roles", "channels", "log", "server"]) {
+  for (const name of ["overview", "people", "roles", "channels", "log", "sessions", "server"]) {
     const pane = $("admin-pane-" + name);
     if (pane) pane.classList.toggle("hidden", name !== tab);
   }
-  if (tab === "log") requestAdminSnapshot(); // registro fresco ao abrir
+  if (tab === "log" || tab === "sessions") requestAdminSnapshot(); // fresco ao abrir
 }
 function clearAdminPasswordFields() {
   for (const id of ["admin-server-password-new", "admin-server-password-confirm",
@@ -2783,7 +3000,7 @@ function renderAdmin() {
   const snap = state.admin;
   const sub = $("admin-subtitle");
   if (sub) sub.textContent = snap
-    ? `Servidor v${snap.overview.version} · ligado há ${formatUptime(snap.overview.uptime_ms)} · atualizado agora`
+    ? `${state.isOwner ? "👑 Dono" : "🛡️ Moderador (limitado às suas permissões)"} · servidor v${snap.overview.version} · ligado há ${formatUptime(snap.overview.uptime_ms)} · atualizado agora`
     : "Pedindo os dados ao servidor…";
   if (!snap) return;
   renderAdminOverview(snap);
@@ -2791,7 +3008,7 @@ function renderAdmin() {
   renderAdminRoles(snap);
   renderAdminChannels(snap);
   renderAdminLog(snap);
-  renderAdminServer(snap);
+  if (state.isOwner) { renderAdminSessions(snap); renderAdminServer(snap); }
 }
 function renderAdminOverview(snap) {
   const o = snap.overview;
@@ -2808,12 +3025,13 @@ function renderAdminOverview(snap) {
     [formatBytes(o.data_file_bytes), "tamanho do data.json"],
     [`${o.upload_files} arquivos · ${formatBytes(o.upload_bytes)}`, "pasta de uploads"],
     [`${o.banned} banidos · ${o.kicked} expulsos`, "moderação ativa"],
+    [`${o.active_timeouts || 0} castigo(s) · ${o.private_channels || 0} canal(is) privado(s)`, "permissões"],
   ];
   $("admin-overview").innerHTML =
     `<div class="admin-cards">` + cards.map(([v, label]) =>
       `<div class="admin-card"><b>${escapeHtml(String(v))}</b><span>${escapeHtml(label)}</span></div>`
     ).join("") + `</div>
-    <p class="set-sub">Os números vêm do servidor no momento em que o painel abre ou você clica em Atualizar. Identidade continua sendo por apelido: banir/expulsar vale para o par apelido + navegador da pessoa.</p>`;
+    <p class="set-sub">Os números vêm do servidor no momento em que o painel abre ou você clica em Atualizar. Identidade continua sendo por apelido (+ código pessoal): permissão de cargo vale para o apelido — quem tem poder deve ter código pessoal.</p>`;
 }
 function renderAdminPeople(snap) {
   const query = foldText(($("admin-people-search").value || "").trim());
@@ -2839,6 +3057,8 @@ function renderAdminPeople(snap) {
       p.kicked_until_ms ? `<span class="admin-tag bad">expulso até ${escapeHtml(fmtOwnerWhen(p.kicked_until_ms))}</span>` : "",
       p.server_muted ? `<span class="admin-tag bad">👑🔇 mutado</span>` : "",
       p.server_deafened ? `<span class="admin-tag bad">👑🔕 ensurdecido</span>` : "",
+      p.timeout_until_ms > Date.now() ? `<span class="admin-tag bad">⏳ castigo até ${escapeHtml(fmtOwnerWhen(p.timeout_until_ms))}</span>` : "",
+      p.permissions && p.permissions.length ? `<span class="admin-tag">🛡️ moderador</span>` : "",
     ].join("");
     const where = p.voice_channels && p.voice_channels.length
       ? " · 🔊 " + p.voice_channels.map((id) => escapeHtml(adminChannelName(id))).join(", ")
@@ -2849,7 +3069,12 @@ function renderAdminPeople(snap) {
       .filter((c) => !(p.voice_channels || []).includes(c.id))
       .map((c) => `<option value="${escapeHtml(c.id)}">🔊 ${escapeHtml(c.name)}</option>`).join("");
     const actions = [];
-    if (canAct && session) {
+    if (canAct && can("timeout")) {
+      actions.push(p.timeout_until_ms > Date.now()
+        ? `<button class="btn-small" data-admin-act="untimeout" data-person="${index}">Remover castigo</button>`
+        : `<button class="btn-small" data-admin-act="timeout" data-person="${index}">⏳ Castigo…</button>`);
+    }
+    if (canAct && session && can("move_voice")) {
       actions.push(p.server_muted
         ? `<button class="btn-small" data-admin-act="server_unmute" data-person="${index}">Liberar mic</button>`
         : `<button class="btn-small" data-admin-act="server_mute" data-person="${index}">Mutar</button>`);
@@ -2862,16 +3087,16 @@ function renderAdminPeople(snap) {
           `<button class="btn-small" data-admin-act="move" data-person="${index}">Mover</button>`);
         actions.push(`<button class="btn-small" data-admin-act="disconnect_voice" data-person="${index}">Sair da voz</button>`);
       }
+    }
+    if (canAct && session && state.isOwner)
       actions.push(`<button class="btn-small" data-admin-act="disconnect" data-person="${index}">Desconectar</button>`);
-    }
-    if (canAct && p.user_id) {
+    if (canAct && p.user_id && can("kick"))
       actions.push(`<button class="btn-small" data-admin-act="kick" data-person="${index}">Expulsar 30min</button>`);
-      if (!p.banned)
-        actions.push(`<button class="btn-small danger" data-admin-act="ban" data-person="${index}">Banir</button>`);
-    }
-    if (p.banned && p.user_id)
+    if (canAct && p.user_id && state.isOwner && !p.banned)
+      actions.push(`<button class="btn-small danger" data-admin-act="ban" data-person="${index}">Banir</button>`);
+    if (p.banned && p.user_id && state.isOwner)
       actions.push(`<button class="btn-small" data-admin-act="unban" data-person="${index}">Desbanir</button>`);
-    if (p.has_pin)
+    if (p.has_pin && state.isOwner)
       actions.push(`<button class="btn-small" data-admin-act="reset_pin" data-person="${index}">Remover código</button>`);
     const roleOptions = `<option value="">sem cargo</option>` +
       (snap.roles || []).map((r) =>
@@ -2881,7 +3106,7 @@ function renderAdminPeople(snap) {
         <small>${escapeHtml(p.activity || statusLabel(p.status || "offline"))}${where}${seen}${banInfo}</small>
       </div>
       <div class="admin-actions">
-        <select data-admin-role="${index}" title="Cargo de ${escapeHtml(p.name)} (só visual)">${roleOptions}</select>
+        ${state.isOwner ? `<select data-admin-role="${index}" title="Cargo de ${escapeHtml(p.name)}">${roleOptions}</select>` : ""}
         ${actions.join("")}</div>
     </div>`;
   }).join("");
@@ -2893,25 +3118,47 @@ function renderAdminPeople(snap) {
       if (person) ownerAction("assign_role", { name: person.name, role_id: sel.value });
     }));
 }
+function permCheckboxesHtml(prefix, index, selected, disabled) {
+  const sel = new Set(selected || []);
+  return `<div class="perm-grid">` + PERMISSION_DEFS.map(([id, label]) =>
+    `<label class="set-check"><input type="checkbox" data-${prefix}-perm="${index}" value="${id}" ${sel.has(id) ? "checked" : ""} ${disabled ? "disabled" : ""}> ${label}</label>`
+  ).join("") + `</div>`;
+}
+function collectPerms(selector) {
+  return [...document.querySelectorAll(selector + ":checked")].map((el) => el.value);
+}
 function renderAdminRoles(snap) {
   const roles = snap.roles || [];
   const counts = {};
   for (const id of Object.values(snap.user_roles || {})) counts[id] = (counts[id] || 0) + 1;
-  $("admin-roles").innerHTML = roles.length ? roles.map((r, index) => `
-    <div class="admin-row">
+  const newPerms = $("admin-new-role-perms");
+  if (newPerms && !newPerms.innerHTML)
+    newPerms.innerHTML = permCheckboxesHtml("new-role", 0, [], !state.isOwner);
+  const createForm = document.querySelector("#admin-pane-roles .admin-row-form");
+  if (createForm) createForm.classList.toggle("hidden", !state.isOwner);
+  if (newPerms) newPerms.classList.toggle("hidden", !state.isOwner);
+  $("admin-roles").innerHTML = roles.length ? roles.map((r, index) => {
+    const perms = r.permissions || [];
+    const permText = perms.length
+      ? "🛡️ " + PERMISSION_DEFS.filter(([id]) => perms.includes(id))
+          .map(([, label]) => label).join(" · ")
+      : "só visual — sem permissão";
+    return `<div class="admin-row">
       <div class="admin-main">
         <b style="color:${escapeHtml(r.color)}">${escapeHtml(r.name)}</b>
         <span class="admin-tag">${counts[r.id] || 0} pessoa(s)</span>
-        <small>cargo só visual — não dá permissão nenhuma</small>
+        <small>${escapeHtml(permText)}</small>
+        ${permCheckboxesHtml("role", index, perms, !state.isOwner)}
       </div>
-      <div class="admin-actions">
+      ${state.isOwner ? `<div class="admin-actions">
         <input type="text" maxlength="24" value="${escapeHtml(r.name)}" data-role-name="${index}" title="Nome do cargo">
         <input type="color" value="${escapeHtml(r.color)}" data-role-color="${index}" title="Cor do cargo">
         <button class="btn-small" data-role-save="${index}">Salvar</button>
         <button class="btn-small danger" data-role-delete="${index}">🗑️ Apagar</button>
-      </div>
-    </div>`).join("")
-    : `<p class="set-sub">Nenhum cargo ainda. Crie o primeiro acima (ex.: Admin, Membro, Convidado) e atribua na aba Pessoas.</p>`;
+      </div>` : ""}
+    </div>`;
+  }).join("")
+    : `<p class="set-sub">Nenhum cargo ainda.${state.isOwner ? " Crie o primeiro acima (ex.: Moderador, Membro) e atribua na aba Pessoas." : ""}</p>`;
   $("admin-roles").querySelectorAll("[data-role-save]").forEach((btn) =>
     btn.addEventListener("click", () => {
       const i = Number(btn.dataset.roleSave);
@@ -2919,12 +3166,15 @@ function renderAdminRoles(snap) {
       const name = document.querySelector(`[data-role-name="${i}"]`).value.trim();
       const color = document.querySelector(`[data-role-color="${i}"]`).value;
       if (!name) { toast("Dê um nome ao cargo."); return; }
-      ownerAction("update_role", { role_id: role.id, name, color });
+      ownerAction("update_role", {
+        role_id: role.id, name, color,
+        permissions: collectPerms(`[data-role-perm="${i}"]`),
+      });
     }));
   $("admin-roles").querySelectorAll("[data-role-delete]").forEach((btn) =>
     btn.addEventListener("click", () => {
       const role = state.admin.roles[Number(btn.dataset.roleDelete)];
-      if (role && confirm(`Apagar o cargo "${role.name}"? Quem tinha ele fica sem cargo.`))
+      if (role && confirm(`Apagar o cargo "${role.name}"? Quem tinha ele fica sem cargo (e sem as permissões).`))
         ownerAction("delete_role", { role_id: role.id });
     }));
 }
@@ -2944,6 +3194,8 @@ function adminPersonAction(btn) {
     if (session) ownerAction(action, { target_id: session });
     return;
   }
+  if (action === "timeout") { promptTimeout(p.name, null, identity); return; }
+  if (action === "untimeout") { ownerAction("untimeout", identity); return; }
   if (action === "disconnect") {
     if (confirm(`Desconectar ${p.name} do servidor? A pessoa cai agora, mas pode entrar de novo.`))
       ownerAction("disconnect", identity);
@@ -2976,21 +3228,24 @@ function renderAdminChannels(snap) {
     const cat = cats.find((c) => c.id === id);
     return cat ? cat.name : "";
   };
+  const manage = can("manage_channels");
+  const createBox = document.querySelector("#admin-pane-channels .admin-create-channel");
+  if (createBox) createBox.classList.toggle("hidden", !manage);
   let html = `<h4>Categorias</h4>
-    <div class="admin-row-form">
+    ${manage ? `<div class="admin-row-form">
       <input id="admin-new-category-name" type="text" maxlength="32"
         placeholder="Nome da categoria (ex.: Jogos, Conversa)" autocomplete="off">
       <button class="btn-small" id="admin-create-category">＋ Criar categoria</button>
-    </div>
+    </div>` : ""}
     <p class="set-sub">Arraste os canais na barra lateral para reordenar e mudar de categoria — ou use os botões ↑ ↓ e o seletor aqui (funciona no celular). Clique no nome da categoria na barra lateral para dobrar/abrir (só para você).</p>`;
   html += cats.map((cat, ci) => `<div class="admin-row">
       <div class="admin-main"><b>📁 ${escapeHtml(cat.name)}</b>
         <small>${snap.channels.filter((c) => c.category_id === cat.id).length} canal(is)</small></div>
-      <div class="admin-actions">
+      <div class="admin-actions">${manage ? `
         <button class="btn-small" data-admin-cat="up" data-cat="${ci}" ${ci === 0 ? "disabled" : ""} title="Mover categoria para cima">⬆️</button>
         <button class="btn-small" data-admin-cat="down" data-cat="${ci}" ${ci === cats.length - 1 ? "disabled" : ""} title="Mover categoria para baixo">⬇️</button>
         <button class="btn-small" data-admin-cat="rename" data-cat="${ci}">✏️ Renomear</button>
-        <button class="btn-small danger" data-admin-cat="delete" data-cat="${ci}">🗑️ Apagar</button>
+        <button class="btn-small danger" data-admin-cat="delete" data-cat="${ci}">🗑️ Apagar</button>` : ""}
       </div>
     </div>`).join("");
   html += `<h4>Canais</h4>`;
@@ -3008,11 +3263,11 @@ function renderAdminChannels(snap) {
       (x.category_id || null) === (c.category_id || null));
     const gi = group.findIndex((x) => x.id === c.id);
     return `<div class="admin-row">
-      <div class="admin-main"><b>${c.type === "voice" ? (c.afk ? "💤" : "🔊") : "#"} ${escapeHtml(c.name)}</b>
-        <span class="admin-tag">${c.type === "voice" ? "voz" : "texto"}</span>${c.afk ? `<span class="admin-tag on">sala AFK</span>` : ""}${c.category_id ? `<span class="admin-tag">📁 ${escapeHtml(catName(c.category_id))}</span>` : ""}
+      <div class="admin-main"><b>${c.private ? "🔒" : c.type === "voice" ? (c.afk ? "💤" : "🔊") : "#"} ${escapeHtml(c.name)}</b>
+        <span class="admin-tag">${c.type === "voice" ? "voz" : "texto"}</span>${c.private ? `<span class="admin-tag">🔒 privado</span>` : ""}${c.slowmode_secs ? `<span class="admin-tag">🐌 ${c.slowmode_secs}s</span>` : ""}${c.afk ? `<span class="admin-tag on">sala AFK</span>` : ""}${c.category_id ? `<span class="admin-tag">📁 ${escapeHtml(catName(c.category_id))}</span>` : ""}
         <small>${info}</small>
       </div>
-      <div class="admin-actions">
+      <div class="admin-actions">${manage ? `
         <button class="btn-small" data-admin-chan="up" data-channel="${index}" ${gi <= 0 ? "disabled" : ""} title="Mover para cima">⬆️</button>
         <button class="btn-small" data-admin-chan="down" data-channel="${index}" ${gi >= group.length - 1 ? "disabled" : ""} title="Mover para baixo">⬇️</button>
         <select data-admin-chan-cat="${index}" title="Categoria do canal">
@@ -3021,8 +3276,10 @@ function renderAdminChannels(snap) {
         </select>
         ${c.type === "voice" && !c.afk ? `<button class="btn-small" data-admin-chan="afk" data-channel="${index}" title="Quem ficar mudo tempo demais cai nesta sala">💤 Marcar como AFK</button>` : ""}
         <button class="btn-small" data-admin-chan="topic" data-channel="${index}">📝 Tópico</button>
+        <button class="btn-small" data-admin-chan="privacy" data-channel="${index}">${c.private ? "🔓 Público" : "🔒 Privado…"}</button>
         <button class="btn-small" data-admin-chan="rename" data-channel="${index}">✏️ Renomear</button>
-        <button class="btn-small danger" data-admin-chan="delete" data-channel="${index}" ${lastText ? "disabled title=\"Não dá para apagar o último canal de texto\"" : ""}>🗑️ Apagar</button>
+        <button class="btn-small danger" data-admin-chan="delete" data-channel="${index}" ${lastText ? "disabled title=\"Não dá para apagar o último canal de texto\"" : ""}>🗑️ Apagar</button>` : ""}
+        ${c.type === "text" && can("timeout") ? `<button class="btn-small" data-admin-chan="slowmode" data-channel="${index}">🐌 Modo lento${c.slowmode_secs ? ` (${c.slowmode_secs}s)` : ""}…</button>` : ""}
       </div>
     </div>`;
   }).join("") || `<p class="set-sub">Nenhum canal.</p>`;
@@ -3032,8 +3289,8 @@ function renderAdminChannels(snap) {
     if (!name) { toast("Dê um nome à categoria."); return; }
     ownerAction("create_category", { name });
   };
-  $("admin-create-category").addEventListener("click", createCat);
-  $("admin-new-category-name").addEventListener("keydown", (e) => {
+  $("admin-create-category")?.addEventListener("click", createCat);
+  $("admin-new-category-name")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") createCat();
   });
   $("admin-channels").querySelectorAll("[data-admin-cat]").forEach((btn) =>
@@ -3085,6 +3342,10 @@ function renderAdminChannels(snap) {
           channel_id: c.id,
         });
         toast(`💤 "${c.name}" virou a sala AFK.`);
+      } else if (act === "privacy") {
+        promptChannelPrivacy(c);
+      } else if (act === "slowmode") {
+        promptSlowmode(c);
       } else if (act === "rename") {
         const name = prompt("Novo nome do canal:", c.name);
         if (name && name.trim()) ownerAction("rename_channel", { channel_id: c.id, name: name.trim() });
@@ -3111,6 +3372,15 @@ const ADMIN_ACTION_LABELS = {
   create_category: "criou a categoria", rename_category: "renomeou a categoria",
   delete_category: "apagou a categoria", set_rules: "editou as regras",
   afk_move: "moveu para o AFK",
+  timeout: "deu castigo em", untimeout: "removeu o castigo de",
+  set_slowmode: "configurou modo lento em",
+  set_channel_privacy: "mudou a privacidade de",
+  disconnect_session: "derrubou a sessão de",
+  set_automod: "configurou o automod", set_uploads_quota: "mudou a cota de uploads",
+  cleanup_orphans: "limpou arquivos órfãos",
+  automod_block: "🤖 automod barrou mensagem de",
+  automod_flood: "🤖 automod pausou (flood)",
+  delete_message: "apagou mensagem de",
   set_server_password: "trocou a senha de entrada",
   set_owner_password: "trocou a senha de dono",
 };
@@ -3126,6 +3396,60 @@ function renderAdminLog(snap) {
       ${e.detail ? `<small>${escapeHtml(e.detail)}</small>` : ""}
     </div></div>`).join("")
     : `<p class="set-sub">${query ? "Nada no registro bate com a busca." : "Nenhuma ação de dono registrada ainda."}</p>`;
+}
+function renderAdminSessions(snap) {
+  const el = $("admin-sessions");
+  if (!el) return;
+  const sessions = snap.sessions || [];
+  el.innerHTML = sessions.length ? sessions.map((s, i) => {
+    const mine = s.client_id === state.clientId;
+    const tags = [
+      s.is_owner ? `<span class="admin-tag">👑 dono</span>` : "",
+      s.is_moderator && !s.is_owner ? `<span class="admin-tag">🛡️ moderador</span>` : "",
+      mine ? `<span class="admin-tag on">esta sessão</span>` : "",
+    ].join("");
+    return `<div class="admin-row">
+      <div class="admin-main"><b>${escapeHtml(s.name)}</b>${tags}
+        <small>desde ${escapeHtml(fmtOwnerWhen(s.connected_at_ms))} · ${escapeHtml(s.device || "?")} · IP ${escapeHtml(s.ip || "?")}${s.voice_channel ? ` · 🔊 ${escapeHtml(adminChannelName(s.voice_channel))}` : ""}</small>
+      </div>
+      <div class="admin-actions">${mine ? "" :
+        `<button class="btn-small danger" data-kill-session="${i}">Derrubar sessão</button>`}</div>
+    </div>`;
+  }).join("") : `<p class="set-sub">Nenhuma conexão aberta.</p>`;
+  el.querySelectorAll("[data-kill-session]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const s = (state.admin.sessions || [])[Number(btn.dataset.killSession)];
+      if (s && confirm(`Derrubar a sessão de ${s.name} (${s.device})? Só essa conexão cai, sem banir; a pessoa pode voltar.`))
+        ownerAction("disconnect_session", { client_id: s.client_id });
+    }));
+}
+function renderAdminAutomodUploads(snap) {
+  const am = snap.automod;
+  if (am) {
+    const fill = (id, v) => { const el = $(id); if (el && document.activeElement !== el) el.value = v ?? ""; };
+    fill("admin-automod-words", (am.words || []).join("\n"));
+    fill("admin-automod-action", am.action || "delete");
+    const links = $("admin-automod-block-links");
+    if (links && document.activeElement !== links) links.checked = !!am.block_links_no_role;
+    fill("admin-automod-flood-count", am.flood_count ?? 8);
+    fill("admin-automod-flood-window", am.flood_window_secs ?? 5);
+    fill("admin-automod-flood-pause", am.flood_pause_secs ?? 30);
+  }
+  const up = snap.uploads;
+  const el = $("admin-uploads");
+  if (el && up) {
+    const kinds = up.by_kind || {};
+    const kindBytes = (k) => (kinds[k] && kinds[k].bytes) || 0;
+    const pct = quotaPercent(up.bytes, up.quota_bytes);
+    el.innerHTML = `
+      <p class="set-sub"><b>${escapeHtml(formatBytes(up.bytes))}</b> de ${escapeHtml(formatBytes(up.quota_bytes))} (${pct}%) · ${up.files} arquivo(s)</p>
+      <div class="quota-bar"><div style="width:${pct}%"></div></div>
+      <p class="set-sub">Anexos ${escapeHtml(formatBytes(kindBytes("attachments")))} · avatares ${escapeHtml(formatBytes(kindBytes("avatars")))} · banners ${escapeHtml(formatBytes(kindBytes("banners")))} · ícone ${escapeHtml(formatBytes(kindBytes("server_icon")))}</p>
+      <p class="set-sub">Órfãos conhecidos: <b>${up.orphan_files || 0} arquivo(s) · ${escapeHtml(formatBytes(up.orphan_bytes || 0))}</b> (a limpeza também varre arquivos soltos sem registro; nunca apaga arquivo referenciado).</p>`;
+    const quotaInput = $("admin-uploads-quota-gb");
+    if (quotaInput && document.activeElement !== quotaInput)
+      quotaInput.value = ((up.quota_bytes || 0) / 1073741824).toFixed(2).replace(/\.00$/, "");
+  }
 }
 function renderAdminServer(snap) {
   const srv = snap.server || {};
@@ -3165,6 +3489,7 @@ function renderAdminServer(snap) {
     afkSel.innerHTML = snap.channels.filter((c) => c.type === "voice").map((c) =>
       `<option value="${escapeHtml(c.id)}" ${c.id === srv.afk_channel_id ? "selected" : ""}>${c.afk ? "💤" : "🔊"} ${escapeHtml(c.name)}</option>`).join("");
   }
+  renderAdminAutomodUploads(snap);
   const pw = snap.passwords || {};
   $("admin-server-password-status").textContent =
     passwordSourceLabel(pw.server, "FST_SENHA");
@@ -3284,7 +3609,9 @@ function updateOwnerSettingsUi() {
   if (!el) return;
   el.textContent = state.isOwner
     ? "👑 Você está como dono nesta sessão. Clique num membro ou no ⋯ de um canal para usar os poderes."
-    : state.donoEnabled
+    : isMod()
+      ? "🛡️ Você é moderador (cargo com permissão): use o botão Admin e o clique nas pessoas/canais. Senhas, backup e servidor seguem só do dono."
+      : state.donoEnabled
       ? "Este servidor tem senha de dono. Digite abaixo para entrar como dono."
       : "Este servidor não tem senha de dono configurada (variável FST_DONO_SENHA) — ninguém é dono e o comportamento é o de sempre.";
   renderOwnerAdmin();
@@ -3304,7 +3631,9 @@ const SCREEN_PRESETS = {
 function micConstraints() {
   const audio = {
     echoCancellation: settings.echo,
-    noiseSuppression: settings.noise,
+    // RNNoise forte substitui a supressão do navegador (duas juntas
+    // comem a voz); no estéreo/música ele não entra e o navegador volta
+    noiseSuppression: settings.noise && !(settings.noiseStrong && !settings.voiceStereo),
     autoGainControl: settings.agc,
   };
   if (settings.voiceStereo) audio.channelCount = { ideal: 2 };
@@ -3318,13 +3647,71 @@ async function acquireMic() {
   return stream;
 }
 
+// RNNoise local (supressão forte estilo Krisp): worklet + WASM servidos
+// pelo próprio servidor FST (sem CDN), rodando no aparelho de cada um.
+// Custo aproximado: um quadro de 10 ms processado por vez — fração de
+// um núcleo moderno, bem menos que o jogo aberto. Exige 48 kHz.
+let rnnoiseWasmPromise = null;
+let rnnoiseWarned = false;
+async function createRnnoiseNode(ctx) {
+  if (!ctx.audioWorklet) throw new Error("sem AudioWorklet");
+  if (ctx.sampleRate !== 48000) throw new Error("sampleRate " + ctx.sampleRate);
+  if (!rnnoiseWasmPromise) {
+    rnnoiseWasmPromise = (async () => {
+      const resp = await fetch("rnnoise.wasm");
+      if (!resp.ok) throw new Error("rnnoise.wasm " + resp.status);
+      return resp.arrayBuffer();
+    })();
+  }
+  const wasmBinary = await rnnoiseWasmPromise;
+  if (!ctx._fstRnnoiseModule) {
+    ctx._fstRnnoiseModule = ctx.audioWorklet.addModule("rnnoise-worklet.js");
+  }
+  await ctx._fstRnnoiseModule;
+  return new AudioWorkletNode(ctx, "@sapphi-red/web-noise-suppressor/rnnoise", {
+    numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
+    processorOptions: { wasmBinary, maxChannels: 1 },
+  });
+}
+function destroyRnnoiseNode(node) {
+  if (!node) return;
+  try { node.port.postMessage("destroy"); } catch {}
+  try { node.disconnect(); } catch {}
+}
+// Insere o RNNoise entre source e gain (assíncrono: a voz começa sem
+// ele e o nó entra quando o WASM carrega; se falhar, segue sem e avisa
+// uma vez). gen protege contra troca de pipeline no meio do caminho.
+function insertRnnoise(ctx, source, gain, isCurrent) {
+  createRnnoiseNode(ctx).then((node) => {
+    if (!isCurrent()) { destroyRnnoiseNode(node); return; }
+    try { source.disconnect(gain); } catch {}
+    source.connect(node);
+    node.connect(gain);
+    if (voice.micSource === source) voice.denoiseNode = node;
+    else if (micTest && micTest.source === source) micTest.denoiseNode = node;
+  }).catch((e) => {
+    console.warn("RNNoise indisponível:", e);
+    if (!rnnoiseWarned) {
+      rnnoiseWarned = true;
+      toast("Supressão forte (RNNoise) não carregou neste navegador — seguindo com a supressão comum.", 6000);
+    }
+  });
+}
+
 function setupMicPipeline(rawStream) {
   if (voice.micRawStream) voice.micRawStream.getTracks().forEach((t) => t.stop());
   voice.micRawStream = rawStream;
-  if (!voice.audioCtx) voice.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (!voice.audioCtx) {
+    // 48 kHz: exigência do RNNoise e padrão de voz no WebRTC
+    try { voice.audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 }); }
+    catch { voice.audioCtx = new (window.AudioContext || window.webkitAudioContext)(); }
+  }
   const ctx = voice.audioCtx;
   if (ctx.state === "suspended") ctx.resume().catch(() => {});
   if (voice.micSource) { try { voice.micSource.disconnect(); } catch {} }
+  destroyRnnoiseNode(voice.denoiseNode); voice.denoiseNode = null;
+  voice.pipelineGen = (voice.pipelineGen || 0) + 1;
+  const gen = voice.pipelineGen;
   voice.micSource = ctx.createMediaStreamSource(rawStream);
   voice.micAnalyser = ctx.createAnalyser();
   voice.micAnalyser.fftSize = 512;
@@ -3334,9 +3721,13 @@ function setupMicPipeline(rawStream) {
   if (settings.voiceStereo) {
     try { dest.channelCount = 2; dest.channelCountMode = "explicit"; } catch {}
   }
-  voice.micSource.connect(voice.micAnalyser);
   voice.micSource.connect(voice.inputGain);
+  voice.inputGain.connect(voice.micAnalyser); // medidor/VAD pós-processamento
   voice.inputGain.connect(dest);
+  if (settings.noiseStrong && !settings.voiceStereo) {
+    insertRnnoise(ctx, voice.micSource, voice.inputGain,
+      () => voice.pipelineGen === gen && voice.micRawStream === rawStream);
+  }
   voice.processedStream = dest.stream;
   voice.processedTrack = dest.stream.getAudioTracks()[0];
   // "speech" ajuda o navegador a tratar como voz (mono); no estéreo, sem dica
@@ -3411,8 +3802,10 @@ async function joinVoice(channelId) {
   layout.chatOpen = false;      // palco ocupa o centro; chat fica no botão 💬
   layout.membersOpen = false;
   $("voice-status").classList.remove("hidden");
-  $("voice-channel-name").textContent = ch ? ch.name : "Voz";
-  $("vs-channel").textContent = ch ? ch.name : "Voz";
+  const roomName = ch ? ch.name
+    : channelId.startsWith("call:") ? `Chamada com ${dmCall.peer || "…"}` : "Voz";
+  $("voice-channel-name").textContent = roomName;
+  $("vs-channel").textContent = roomName;
   send({ event: "voice_join", channel_id: channelId, muted: voice.muted, deafened: voice.deafened });
   playSound("join", { force: true });
   updateMicGate();
@@ -3422,6 +3815,11 @@ async function joinVoice(channelId) {
 }
 
 function leaveVoice(notify = true) {
+  if (dmCall.phase === "active" && voice.channelId === dmCall.room) {
+    if (notify && dmCall.id) send({ event: "dm_call_end", call_id: dmCall.id });
+    dmCall.id = null; dmCall.phase = null; dmCall.room = null;
+    hideCallModal();
+  }
   const wasInVoice = !!voice.channelId;
   if (voice.channelId && notify) send({ event: "voice_leave" });
   voice.channelId = null;
@@ -3548,7 +3946,7 @@ function updatePingIndicator() {
   el.className = "ping-indicator " + level;
   el.innerHTML = [4, 7, 10, 13].map((h, i) =>
     `<span class="ping-bar${i < bars ? " on" : ""}" style="height:${h}px"></span>`).join("")
-    + `<span class="ping-ms">${Math.round(ms)} ms</span>`;
+    + `<span class="ping-ms">${ms < 1 ? "&lt;1" : Math.round(ms)} ms</span>`;
   el.title = `Ping com o servidor: ${Math.round(ms)} ms`;
 }
 
@@ -5053,7 +5451,11 @@ async function openSettings() {
   $("set-output-vol-label").textContent = settings.outputVol + "%";
   $("set-echo").checked = settings.echo;
   $("set-noise").checked = settings.noise;
+  $("set-noise-strong").checked = !!settings.noiseStrong;
   $("set-agc").checked = settings.agc;
+  $("set-game-presence").checked = !!settings.gamePresence;
+  $("set-game-extra").value = settings.gameExtra || "";
+  refreshPushStatus();
   $("set-mode-vad").checked = settings.mode === "vad";
   $("set-mode-ptt").checked = settings.mode === "ptt";
   $("set-vad").value = settings.vadSensitivity;
@@ -5112,6 +5514,7 @@ function stopMicTest() {
   micTest = null;
   clearInterval(test.timer);
   try { test.source.disconnect(); } catch {}
+  destroyRnnoiseNode(test.denoiseNode);
   try { test.gain.disconnect(); } catch {}
   if (test.audioEl) { test.audioEl.pause(); test.audioEl.srcObject = null; }
   if (test.stream) test.stream.getTracks().forEach((tr) => tr.stop());
@@ -5134,9 +5537,10 @@ async function toggleMicTest() {
     toast("Este navegador/contexto não permite microfone. Use localhost ou HTTPS.", 7000);
     return;
   }
+  const strongOn = $("set-noise-strong").checked && !settings.voiceStereo;
   const audio = {
     echoCancellation: $("set-echo").checked,
-    noiseSuppression: $("set-noise").checked,
+    noiseSuppression: $("set-noise").checked && !strongOn,
     autoGainControl: $("set-agc").checked,
   };
   if (settings.voiceStereo) audio.channelCount = { ideal: 2 };
@@ -5152,7 +5556,11 @@ async function toggleMicTest() {
     return;
   }
   const ownCtx = !voice.audioCtx;
-  const ctx = voice.audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+  let ctx = voice.audioCtx;
+  if (!ctx) {
+    try { ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 }); }
+    catch { ctx = new (window.AudioContext || window.webkitAudioContext)(); }
+  }
   if (ctx.state === "suspended") ctx.resume().catch(() => {});
   const source = ctx.createMediaStreamSource(stream);
   const analyser = ctx.createAnalyser();
@@ -5160,9 +5568,12 @@ async function toggleMicTest() {
   const gain = ctx.createGain();
   gain.gain.value = Number($("set-input-vol").value || 100) / 100;
   const dest = ctx.createMediaStreamDestination();
-  source.connect(analyser);
   source.connect(gain);
+  gain.connect(analyser);
   gain.connect(dest);
+  if (strongOn) {
+    insertRnnoise(ctx, source, gain, () => !!(micTest && micTest.source === source));
+  }
   const audioEl = new Audio();
   audioEl.srcObject = dest.stream;
   audioEl.volume = clamp(Number($("set-output-vol").value || 100) / 100, 0, 1);
@@ -5204,7 +5615,10 @@ async function saveAndApplySettings() {
   settings.outputVol = Number($("set-output-vol").value);
   settings.echo = $("set-echo").checked;
   settings.noise = $("set-noise").checked;
+  settings.noiseStrong = $("set-noise-strong").checked;
   settings.agc = $("set-agc").checked;
+  settings.gamePresence = $("set-game-presence").checked;
+  settings.gameExtra = $("set-game-extra").value.slice(0, 600);
   settings.mode = $("set-mode-ptt").checked ? "ptt" : "vad";
   settings.vadSensitivity = Number($("set-vad").value);
   settings.pttDelayMs = Number($("set-ptt-delay").value);
@@ -5254,7 +5668,9 @@ async function saveAndApplySettings() {
 
   const micChanged = prev.micId !== settings.micId ||
     prev.echo !== settings.echo || prev.noise !== settings.noise || prev.agc !== settings.agc ||
+    prev.noiseStrong !== settings.noiseStrong ||
     prev.voiceStereo !== settings.voiceStereo;
+  syncGamePresenceToApp();
   if (micChanged && voice.channelId) {
     if (prev.micId === settings.micId && voice.micRawStream) {
       // só processamento: reaplica constraints na trilha atual
@@ -5262,9 +5678,13 @@ async function saveAndApplySettings() {
       try {
         await track.applyConstraints({
           echoCancellation: settings.echo,
-          noiseSuppression: settings.noise,
+          noiseSuppression: settings.noise && !(settings.noiseStrong && !settings.voiceStereo),
           autoGainControl: settings.agc,
         });
+        if (prev.noiseStrong !== settings.noiseStrong) {
+          // pipeline novo com/sem o nó RNNoise (stream novo, sem corte)
+          await reacquireMicAndReplace();
+        }
       } catch {
         await reacquireMicAndReplace();
       }
@@ -5353,6 +5773,234 @@ async function enter() {
   if (!state.ws || state.ws.readyState > WebSocket.OPEN) connect();
   else if (state.ws.readyState === WebSocket.OPEN)
     send({ event: "hello", name: state.name, user_id: myUserId, senha: state.senha, dono_senha: state.donoSenha, pin_code: state.pinCode });
+}
+
+// ---------------------------------------------------------------------------
+// Chamada direta pela DM (pacote 2.3.0)
+// ---------------------------------------------------------------------------
+const dmCall = {
+  id: null, peer: "", phase: null, // "ringing-out" | "ringing-in" | "active"
+  room: null, ringTimer: null, wantCamera: false,
+};
+function callAvatarHtml(nick) {
+  const prof = state.profiles[nick.toLowerCase()] || {};
+  return prof.avatar
+    ? `<img src="${escapeHtml(prof.avatar)}" alt="">`
+    : escapeHtml(nick.charAt(0).toUpperCase());
+}
+function showCallModal(title, subtitle, incoming) {
+  $("call-avatar").innerHTML = callAvatarHtml(dmCall.peer || "?");
+  $("call-title").textContent = title;
+  $("call-subtitle").textContent = subtitle;
+  $("call-accept").classList.toggle("hidden", !incoming);
+  $("call-accept-cam").classList.toggle("hidden", !incoming);
+  $("call-hangup").textContent = incoming ? "Recusar" : "Desligar";
+  $("call-modal").classList.remove("hidden");
+}
+function hideCallModal() {
+  $("call-modal").classList.add("hidden");
+  if (dmCall.ringTimer) { clearInterval(dmCall.ringTimer); dmCall.ringTimer = null; }
+}
+function startRingSound() {
+  stopRingSound();
+  playSound("ring", { force: true });
+  dmCall.ringTimer = setInterval(() => playSound("ring", { force: true }), 2400);
+}
+function stopRingSound() {
+  if (dmCall.ringTimer) { clearInterval(dmCall.ringTimer); dmCall.ringTimer = null; }
+}
+function resetDmCall() {
+  dmCall.id = null; dmCall.peer = ""; dmCall.phase = null;
+  dmCall.room = null; dmCall.wantCamera = false;
+  hideCallModal();
+}
+function startDmCall(nick) {
+  if (!nick) return;
+  if (dmCall.id) { toast("📞 Você já está numa chamada."); return; }
+  if (!send({ event: "dm_call", to: nick })) {
+    toast("Sem conexão com o servidor para ligar.");
+    return;
+  }
+  dmCall.peer = nick;
+  dmCall.phase = "ringing-out";
+  showCallModal(`Ligando para ${nick}…`, "Aguardando atender (30 segundos).", false);
+}
+function acceptDmCall(withCamera) {
+  if (!dmCall.id || dmCall.phase !== "ringing-in") return;
+  dmCall.wantCamera = !!withCamera;
+  send({ event: "dm_call_accept", call_id: dmCall.id });
+  showCallModal(`Conectando com ${dmCall.peer}…`, "Entrando na chamada.", false);
+  stopRingSound();
+}
+function hangupDmCall() {
+  if (!dmCall.id) { resetDmCall(); return; }
+  const event = dmCall.phase === "ringing-in" ? "dm_call_decline"
+    : dmCall.phase === "ringing-out" ? "dm_call_cancel" : "dm_call_end";
+  send({ event, call_id: dmCall.id });
+  if (dmCall.phase === "active" && voice.channelId === dmCall.room) leaveVoice(true);
+  resetDmCall();
+}
+function handleDmCallEvent(msg) {
+  switch (msg.event) {
+    case "dm_call_ringing":
+      dmCall.id = msg.call_id;
+      dmCall.phase = "ringing-out";
+      if (msg.to) dmCall.peer = msg.to;
+      showCallModal(`Ligando para ${dmCall.peer}…`,
+        voice.channelId ? "Você sai da sala atual se a pessoa atender." : "Aguardando atender (30 segundos).",
+        false);
+      break;
+    case "dm_call_incoming": {
+      if (dmCall.id && dmCall.id !== msg.call_id) {
+        send({ event: "dm_call_decline", call_id: msg.call_id });
+        return;
+      }
+      dmCall.id = msg.call_id;
+      dmCall.peer = msg.from || "";
+      dmCall.phase = "ringing-in";
+      showCallModal(`${dmCall.peer} está te ligando`,
+        voice.channelId
+          ? "Você está numa sala de voz: atender move você para a chamada (sua sala continua lá)."
+          : "Chamada de voz só de vocês dois.",
+        true);
+      startRingSound();
+      notifyTray("📞 Chamada no FST", `${dmCall.peer} está te ligando.`);
+      break;
+    }
+    case "dm_call_accepted": {
+      stopRingSound();
+      dmCall.id = msg.call_id;
+      dmCall.room = msg.room;
+      dmCall.peer = msg.peer || dmCall.peer;
+      dmCall.phase = "active";
+      hideCallModal();
+      toast(`📞 Em chamada com ${dmCall.peer}. Desligar: botão 📞 na barra da voz ou sair da sala.`, 6000);
+      const wantCam = dmCall.wantCamera;
+      joinVoice(msg.room).then(async () => {
+        $("vs-channel").textContent = `Chamada com ${dmCall.peer}`;
+        $("voice-channel-name").textContent = `Chamada com ${dmCall.peer}`;
+        if (wantCam && !voice.camStream) await toggleCamera().catch(() => {});
+      }).catch(() => {});
+      break;
+    }
+    case "dm_call_ended": {
+      const wasActive = dmCall.phase === "active";
+      const room = dmCall.room;
+      const peer = dmCall.peer;
+      stopRingSound();
+      if (wasActive && voice.channelId && voice.channelId === room) leaveVoice(false);
+      if (dmCall.id) {
+        playSound("callEnd", { force: true });
+        const labels = {
+          "recusada": `${peer} recusou a chamada.`,
+          "cancelada": "Chamada cancelada.",
+          "sem resposta": `${peer} não atendeu.`,
+          "desconectou": `${peer} desconectou — chamada encerrada.`,
+          "encerrada": "Chamada encerrada.",
+        };
+        toast("📞 " + (labels[msg.reason] || "Chamada encerrada."));
+      }
+      resetDmCall();
+      break;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Presença de jogo: a página manda a preferência para o app de PC, que
+// detecta os processos e devolve eventos fst-game-presence. No
+// navegador, invoke não existe e nada acontece.
+// ---------------------------------------------------------------------------
+function syncGamePresenceToApp() {
+  try {
+    const invoke = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
+    if (typeof invoke !== "function") return;
+    const r = invoke("set_game_presence", {
+      enabled: !!settings.gamePresence,
+      extra: parseExtraGames(settings.gameExtra),
+    });
+    if (r && r.catch) r.catch(() => {});
+  } catch { /* app antigo sem o comando: segue sem presença de jogo */ }
+}
+window.addEventListener("fst-game-presence", (e) => {
+  const game = (e.detail && e.detail.game) || "";
+  if (state.authed) send({ event: "game_presence", game });
+});
+
+// ---------------------------------------------------------------------------
+// Push no celular (Web Push): inscrição deste aparelho
+// ---------------------------------------------------------------------------
+function pushSupported() {
+  return "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+}
+async function currentPushSubscription() {
+  if (!pushSupported()) return null;
+  const reg = await navigator.serviceWorker.ready;
+  return reg.pushManager.getSubscription();
+}
+async function refreshPushStatus() {
+  const el = $("push-status");
+  if (!el) return;
+  if (!pushSupported()) {
+    el.textContent = "Este navegador/aparelho não suporta notificações push. No iPhone, instale o FST na tela inicial e ative por lá; no Android, use o Chrome.";
+    return;
+  }
+  try {
+    const sub = await currentPushSubscription();
+    el.textContent = sub
+      ? "✅ Notificações ativadas neste aparelho. Menção, DM e chamada chegam com o FST fechado (com o servidor ligado)."
+      : "Notificações ainda não ativadas neste aparelho.";
+  } catch {
+    el.textContent = "Não consegui verificar as notificações deste aparelho.";
+  }
+}
+async function enablePush() {
+  if (!pushSupported()) {
+    toast("Este aparelho/navegador não suporta push. No iPhone: instale na tela inicial primeiro.", 7000);
+    return;
+  }
+  if (!state.vapidPublicKey) {
+    toast("Servidor ainda não mandou a chave de push — entre no FST e tente de novo.", 6000);
+    return;
+  }
+  try {
+    const permission = await Notification.requestPermission();
+    if (permission !== "granted") {
+      toast("Permissão de notificação negada pelo aparelho.", 6000);
+      return;
+    }
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(state.vapidPublicKey),
+      });
+    }
+    const json = sub.toJSON();
+    send({
+      event: "push_subscribe",
+      endpoint: sub.endpoint,
+      p256dh: (json.keys && json.keys.p256dh) || arrayBufferToBase64Url(sub.getKey("p256dh")),
+      auth: (json.keys && json.keys.auth) || arrayBufferToBase64Url(sub.getKey("auth")),
+    });
+    toast("🔔 Ativando notificações neste aparelho…");
+  } catch (e) {
+    toast("Não consegui ativar o push (" + e.name + "). No iPhone, precisa estar instalado na tela inicial.", 7000);
+  }
+}
+async function disablePush() {
+  try {
+    const sub = await currentPushSubscription();
+    if (sub) {
+      send({ event: "push_unsubscribe", endpoint: sub.endpoint });
+      await sub.unsubscribe();
+    }
+    toast("🔕 Notificações desativadas neste aparelho.");
+  } catch {
+    toast("Não consegui desativar neste aparelho.", 5000);
+  }
+  refreshPushStatus();
 }
 
 function init() {
@@ -5520,11 +6168,37 @@ function init() {
   $("admin-create-role").addEventListener("click", () => {
     const name = $("admin-new-role-name").value.trim();
     if (!name) { toast("Dê um nome ao cargo."); return; }
-    ownerAction("create_role", { name, color: $("admin-new-role-color").value });
+    ownerAction("create_role", {
+      name, color: $("admin-new-role-color").value,
+      permissions: collectPerms('[data-new-role-perm="0"]'),
+    });
     $("admin-new-role-name").value = "";
   });
   $("admin-new-role-name").addEventListener("keydown", (e) => {
     if (e.key === "Enter") $("admin-create-role").click();
+  });
+  $("admin-automod-save").addEventListener("click", () => {
+    ownerAction("set_automod", {
+      words: $("admin-automod-words").value.split("\n").map((s) => s.trim()).filter(Boolean),
+      action_mode: $("admin-automod-action").value,
+      block_links_no_role: $("admin-automod-block-links").checked,
+      flood_count: Math.floor(Number($("admin-automod-flood-count").value) || 8),
+      flood_window_secs: Math.floor(Number($("admin-automod-flood-window").value) || 5),
+      flood_pause_secs: Math.floor(Number($("admin-automod-flood-pause").value) || 30),
+    });
+  });
+  $("admin-uploads-quota-save").addEventListener("click", () => {
+    const gb = Number($("admin-uploads-quota-gb").value) || 0;
+    if (gb <= 0) { toast("Informe a cota em GB (ex.: 2)."); return; }
+    ownerAction("set_uploads_quota", { quota_bytes: Math.round(gb * 1073741824) });
+  });
+  $("admin-uploads-cleanup").addEventListener("click", () => {
+    const up = state.admin && state.admin.uploads;
+    const preview = up
+      ? `Prévia: ${up.orphan_files || 0} órfão(s) conhecidos (${formatBytes(up.orphan_bytes || 0)}), mais arquivos soltos sem registro que a varredura achar.`
+      : "A varredura acha os órfãos na hora.";
+    if (confirm(`Limpar arquivos órfãos da pasta uploads?\n${preview}\nArquivo referenciado por mensagem/perfil/servidor NUNCA é apagado. Não tem desfazer.`))
+      ownerAction("cleanup_orphans", { confirm: true });
   });
   $("admin-server-identity-save").addEventListener("click", () => {
     const name = $("admin-server-name").value.trim();
@@ -5625,6 +6299,16 @@ function init() {
   $("screen-quality").addEventListener("change", onScreenQualityChange);
 
   $("btn-settings").addEventListener("click", openSettings);
+  $("btn-dm-call").addEventListener("click", () => startDmCall(state.dmCurrent));
+  $("call-accept").addEventListener("click", () => acceptDmCall(false));
+  $("call-accept-cam").addEventListener("click", () => acceptDmCall(true));
+  $("call-hangup").addEventListener("click", hangupDmCall);
+  $("btn-push-enable").addEventListener("click", enablePush);
+  $("btn-push-disable").addEventListener("click", disablePush);
+  $("btn-push-test").addEventListener("click", () => {
+    if (!send({ event: "push_test" })) toast("Entre no FST para enviar o teste.");
+    else toast("🔔 Enviando teste…");
+  });
   $("vc-settings").addEventListener("click", openSettings);
   $("settings-close").addEventListener("click", closeSettings);
   $("settings-save").addEventListener("click", saveAndApplySettings);
@@ -5678,7 +6362,7 @@ function init() {
 
   $("set-test-mic").addEventListener("click", () => toggleMicTest());
   // trocar dispositivo/processamento encerra o teste (ele usava os antigos)
-  for (const id of ["set-mic-id", "set-speaker-id", "set-echo", "set-noise",
+  for (const id of ["set-mic-id", "set-speaker-id", "set-echo", "set-noise", "set-noise-strong",
                     "set-agc", "set-input-vol", "set-output-vol"]) {
     $(id).addEventListener("change", () => { if (micTest) stopMicTest(); });
   }

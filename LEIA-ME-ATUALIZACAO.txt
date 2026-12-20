@@ -1,84 +1,55 @@
-FST 2.1.0 — PACOTE 1 de 3: chat e servidor (delta sobre a 2.0.9)
-==================================================================
+FST 2.3.0 - VOZ E CELULAR (pacote 3 de 3, delta sobre a 2.2.0)
+=============================================================
+Só os itens deste pacote: 11, 26, 27 e 28 da auditoria.
+(Inclui também a correção de layout do ping no painel do usuário,
+igual à que já foi na 2.2.0, para não regredir.)
 
-O QUE VEM NESTE PACOTE (só os itens novos)
-------------------------------------------
-3.  Formatação estilo Discord: **negrito**, *itálico*, _itálico_,
-    __sublinhado__, ~~riscado~~, `código`, bloco de código (```),
-    > citação e ||spoiler|| (clique para revelar). Renderização
-    segura (HTML de quem escreve é sempre escapado). Vale em canal,
-    DM, bio e regras.
-8.  Autocompletar: @ pessoas, # canais, : emojis pelo nome (inclui
-    :fst:), / comandos da casa — setas + Enter/Tab, Esc fecha.
-    Comandos: /dado (ou /dado 20), /moeda, /flip, /shrug, /me ação
-    e /ajuda. Dado/moeda saem como mensagem do SISTEMA (ninguém
-    forja o resultado) e ficam no histórico.
-    Prévia de transmissão: antes de clicar em Assistir, o quadro
-    mostra uma miniatura ao vivo (320px, a cada ~4s). Custo:
-    ~10–40 KB por miniatura para cada pessoa vendo a prévia — bem
-    menos que a live; quem só vê a prévia NÃO conta como espectador.
-    Quem transmite desliga em Configurações → Voz e vídeo → Tela
-    compartilhada ("Mostrar prévia da minha transmissão").
-16. Chat da sala de voz: cada sala tem conversa de texto própria
-    (botão "💬 Chat da sala" no palco e 💬 na lista, com não-lidas).
-    Só escreve quem está na sala; histórico guardado e visível ao
-    entrar. Reações/responder/fixar funcionam igual.
-17. Categorias e ordem: dono cria categorias, arrasta canais para
-    dentro/fora e reordena (celular: botões ⬆️⬇️ e seletor no painel
-    admin → Canais). Categorias dobráveis por pessoa (local).
-    Tópico do canal editável pelo dono (menu do canal ou painel).
-22. Regras do servidor: painel admin → Servidor, texto editável,
-    liga/desliga (desligadas por padrão — atualizar não trava
-    ninguém). Quem nunca aceitou a versão atual vê a tela e só
-    conversa/entra na voz após "Entendi e aceito"; aceite registrado
-    por apelido. Opção de pedir aceite de novo ao editar. Dono nunca
-    fica travado.
-25. Perfil completo: clicar no nome/avatar abre cartão com foto
-    grande, banner, bio, cargo com cor, status/atividade, desde
-    quando está no servidor e botões DM/mencionar. Banner e bio em
-    Configurações → Meu perfil (banner recortado em 800×240 no
-    navegador).
-37. Acessibilidade (local, Configurações → Aparência): fonte das
-    mensagens 12–20px, densidade confortável/compacta, reduzir
-    animações (respeita também o sistema). Todos os temas ok.
+11. SUPRESSÃO DE RUÍDO FORTE (RNNoise, estilo Krisp)
+    Configurações -> Voz e vídeo -> Processamento de voz, desligada
+    por padrão. Roda 100% no aparelho de cada pessoa (AudioWorklet +
+    WebAssembly servidos pelo próprio servidor, sem CDN/nuvem;
+    procedência e licenças em web/rnnoise-LICENSE.txt). Substitui a
+    supressão do navegador enquanto ligada, vale no testar microfone
+    e com apertar-para-falar, e não entra no modo música/estéreo.
+    Custo: fração de um núcleo, bem menos que o jogo aberto.
 
-INSTALAÇÃO (delta sobre a 2.0.9 — não apague nada)
---------------------------------------------------
-1. Extraia este zip POR CIMA da pasta do projeto (substituindo os
-   arquivos). NÃO apague target, data.json nem uploads — o histórico,
-   perfis e configurações continuam; dados antigos abrem sem
-   migração manual (categorias começam vazias, regras desligadas,
-   banner/bio vazios).
-2. Feche o servidor e ligue de novo pelo LIGAR-FST.bat (a primeira
-   compilação recompila só o FST, não as dependências).
-3. Publique a versão 2.1.0 pelo PUBLICAR-ATUALIZACAO.bat e espere o
-   GitHub Actions ficar verde.
-4. Reabra o app (ele oferece a atualização) e confira em
-   Configurações → Sobre: aplicativo e servidor na 2.1.0.
+26. PRESENÇA AUTOMÁTICA DE JOGO
+    Configurações -> Outros, desligada por padrão. Só no aplicativo
+    de PC (Windows): detecta Lost Ark, Rust, Dota 2 e CS2 abertos
+    (mais os extras que você listar como Nome=processo.exe) e mostra
+    "jogando X há Y" para o grupo. Navegador/celular não detectam
+    nada; atividade manual continua valendo sem jogo aberto.
 
-TESTE RÁPIDO (2 minutos)
-------------------------
-- Mande "**oi** *tudo* ||segredo||" num canal e clique no spoiler.
-- Digite "@" e "/" no campo de mensagem e navegue com as setas;
-  rode /dado 20 e /moeda.
-- Entre numa sala de voz, abra o 💬 Chat da sala e mande um link.
-- No painel admin → Canais, crie uma categoria e arraste um canal.
-- Clique no seu nome: cartão de perfil; troque banner/bio nas
-  configurações.
-- Transmita a tela e peça para alguém NÃO clicar em Assistir:
-  ele deve ver a miniatura atualizando no quadro.
-- (Opcional) Painel admin → Servidor: escreva as regras, ligue e
-  entre com um apelido novo para ver a tela de aceite.
+27. CHAMADA DIRETA PELA DM
+    Botão "Ligar" no topo da conversa DM. Toca com som, atender com
+    ou sem câmera, recusar, timeout de 30s, ocupado com aviso. Os
+    dois caem numa sala temporária só deles (fora da lista de canais,
+    terceiros não veem nem entram). Quem está em outra sala recebe
+    o aviso sem ser arrancado dela.
 
-LIMITES HONESTOS
-----------------
-- Identidade continua por apelido: perfil, banner, bio e aceite das
-  regras são por apelido (quem entrar com apelido alheio sem código
-  pessoal herda os três).
-- Cargo continua só visual neste pacote; permissões por cargo vêm no
-  pacote 2.
-- A prévia é miniatura a cada ~4s, não vídeo ao vivo; o custo
-  multiplica pelo número de pessoas vendo a prévia.
-- Arrastar canais funciona no PC; no celular use os botões do painel.
-- O app de PC (Tauri) não mudou neste pacote: a prova dele continua
-  sendo o GitHub Actions no Windows ao publicar.
+28. NOTIFICAÇÃO PUSH NO CELULAR
+    Configurações -> Outros -> "Ativar notificações neste aparelho"
+    (+ botão de teste). Menção, DM e chamada chegam com o FST
+    fechado, enviadas pelo seu servidor (Web Push/VAPID, payload
+    cifrado, sem serviço pago). Só avisa quem está offline e agrupa
+    para não spammar.
+    Limites honestos: Android/Chrome funciona bem; iPhone exige o
+    FST instalado na tela inicial (iOS 16.4+) e ativar por lá, e a
+    Apple pode atrasar/limitar. Tudo depende do seu PC ligado. A
+    inscrição é por endereço: se o link do túnel mudar, pode
+    precisar ativar de novo no aparelho.
+    Dependências novas do servidor: p256 e aes-gcm (RustCrypto);
+    o envio usa o curl que já vem no Windows. A chave privada e as
+    inscrições ficam só no data.json e não vão no backup do painel.
+
+INSTALAR
+1. Extrair por cima da pasta com a 2.2.0 (não apagar target,
+   data.json nem uploads).
+2. Reiniciar pelo LIGAR-FST.bat (primeira compilação baixa as
+   dependências novas de push; pode demorar um pouco mais).
+3. Publicar a 2.3.0 pelo PUBLICAR-ATUALIZACAO.bat e esperar o
+   Actions verde (o app de PC ganha a detecção de jogo).
+4. Reabrir o app, atualizar e conferir Sobre v2.3.0 dos dois lados.
+5. Teste rápido: ligar o RNNoise e testar o microfone com barulho
+   de fundo; ligar a presença de jogo e abrir um jogo; ligar para
+   alguém pela DM; ativar o push no celular e enviar o teste.

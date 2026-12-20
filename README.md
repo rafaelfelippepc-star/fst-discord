@@ -311,11 +311,11 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
 - **Canais**: texto/voz com nº de mensagens ou ocupantes; criar,
   renomear e apagar (o último canal de texto não pode ser apagado)
 - **Registro**: ações do dono com busca por texto, atualizado ao abrir
-- **Cargos**: criar/editar/apagar cargos (nome + cor) e atribuir na aba
-  **Pessoas** (um cargo por pessoa). O nome aparece na cor do cargo com
-  uma etiqueta ao lado — na lista de membros, no chat, na sala de voz e
-  nos quadros. ⚠️ Cargo é **só visual/organização: não dá permissão
-  nenhuma** (quem manda continua sendo só o dono, com a coroa 👑)
+- **Cargos**: criar/editar/apagar cargos (nome + cor + **permissões**,
+  veja a seção 2.2.0 abaixo) e atribuir na aba **Pessoas** (um cargo
+  por pessoa). O nome aparece na cor do cargo com uma etiqueta ao
+  lado — na lista de membros, no chat, na sala de voz e nos quadros.
+  Cargo sem permissão marcada continua só visual
 - **Servidor**: aviso para todo mundo (faixa na tela de todos +
   registro), troca das senhas de entrada e de dono pela tela e
   backup num clique
@@ -356,6 +356,55 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   DMs — guarde com cuidado. Não é um backup restaurável com um clique:
   é a cópia dos dados para guardar/recuperar manualmente
 
+### 🛡️ Permissões, canais privados e moderação (2.2.0)
+- **Permissões por cargo** (painel → **Cargos**, só o dono edita):
+  🔒 ver todos os canais privados · 🗑️ apagar mensagens dos outros ·
+  📌 fixar mensagens · 🔊 mover/desconectar da voz e mutar forçado ·
+  🚪 expulsar · ⏳ castigo temporário e modo lento · 💬 gerenciar
+  canais e categorias. O dono sempre pode tudo. Quem tem alguma
+  permissão é **moderador**: ganha o botão 🛡️ Admin limitado ao que
+  pode (pessoas/canais/registro), mas **não** vê senhas, backup,
+  sessões, automod nem configurações do servidor — isso segue só dono.
+  Tudo é conferido **no servidor**; cliente modificado não ganha poder
+- ⚠️ A permissão vale para o **apelido**. Quem tiver cargo com poder
+  deve criar um **código pessoal** (Configurações → Conta), senão
+  qualquer um entra com o apelido dele e usa o poder
+- **Canais privados** 🔒 (texto e voz; ⋯ do canal ou painel → Canais):
+  escolha quais cargos podem ver/entrar. Quem não tem acesso **não vê
+  o canal na lista, não recebe as mensagens, não posta e não entra na
+  voz** — validado no servidor. A sala AFK não pode ser privada.
+  Limite honesto: o **link direto de um anexo** (URL com id aleatório)
+  continua abrindo para quem tiver o link — não compartilhe anexo de
+  canal privado fora dele
+- **Regra de transição**: enquanto **nenhum** cargo tiver "fixar" ou
+  "gerenciar canais", fixar e criar canal seguem como sempre (todo
+  mundo). Ao conceder a permissão a algum cargo, só dono/quem tem
+  passa a poder. Sem permissões configuradas, nada muda no uso
+- **Castigo temporário** (⏳, clique na pessoa ou painel → Pessoas):
+  de 1 minuto a 7 dias, com motivo. A pessoa não posta, não manda DM,
+  não reage e **ninguém ouve ela na voz**; vê o prazo/motivo, ganha
+  selo ⏳ visível, persiste se reconectar (por apelido) e pode ser
+  removido antes. Fica no registro
+- **Modo lento** 🐌 por canal de texto (⋯ do canal): segundos entre
+  mensagens por pessoa (0 desliga), imposto pelo servidor com aviso
+  de espera; dono/moderadores isentos; selo no canal
+- **Automod** (painel → Servidor, só dono): palavras/frases proibidas
+  (ignora maiúsculas/acentos; apagar+avisar ou só registrar),
+  bloqueio de links para quem não tem cargo e anti-flood (X mensagens
+  em Y segundos = pausa curta). Dono/moderadores isentos. **Tudo fica
+  no Registro** — nada é apagado em silêncio
+- **Sessões** (painel → Sessões, só dono): conexões abertas com
+  apelido, desde quando, aparelho/navegador resumido, IP mascarado,
+  sala de voz e dono/moderador. **Derrubar sessão** desconecta só
+  aquela conexão, sem banir; fica no registro
+- **Arquivos e cota** (painel → Servidor, só dono): peso da pasta
+  `uploads` por tipo (anexos/avatares/banners/ícone), **limpar
+  órfãos** com prévia e confirmação (nunca apaga arquivo referenciado
+  por mensagem/perfil/servidor; apagar mensagem com anexo remove o
+  arquivo se ninguém mais referencia) e **cota total** configurável
+  (padrão 2 GB; ao estourar, envio novo é recusado com aviso, sem
+  apagar nada sozinho)
+
 ### ▶ YouTube juntos
 - Botão **▶ YouTube juntos** → cole qualquer link (`youtube.com/watch`,
   `youtu.be`, `shorts`, `live`, com ou sem `?t=1m30s`) → **Tocar agora**
@@ -392,6 +441,51 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   `no-cache` + ETag (revalida sempre; se nada mudou, responde 304 sem
   baixar de novo), inclusive atrás do túnel e no app de PC. O service
   worker do PWA **não** guarda a página em cache, de propósito
+
+### 🎙️ Ruído forte, jogo, chamada DM e push (2.3.0)
+
+- **Supressão de ruído forte (RNNoise)** — Configurações → Voz e
+  vídeo → Processamento de voz, **desligada por padrão**. Estilo Krisp:
+  apaga teclado/ventilador/fundo rodando **100% no aparelho de cada
+  pessoa** (AudioWorklet + WebAssembly servidos pelo próprio servidor
+  FST, sem CDN e sem nuvem; procedência/licenças em
+  `web/rnnoise-LICENSE.txt`). Substitui a supressão do navegador
+  enquanto ligada, vale no testar microfone e com PTT, e **não** entra
+  no modo música/voz em estéreo. Custo aproximado: um quadro de 10 ms
+  por vez, fração de um núcleo moderno — bem menos que o jogo aberto.
+  Exige navegador com AudioWorklet a 48 kHz; se não carregar, avisa e
+  segue com a supressão comum
+- **Presença automática de jogo** — Configurações → Outros,
+  **desligada por padrão**. Só no **aplicativo de PC** (Windows): ele
+  procura a cada 15s os jogos da turma abertos (Lost Ark, Rust,
+  Dota 2, CS2, mais os extras que você listar como
+  `Nome=processo.exe`) e mostra **"🎮 jogando X há Y"** na lista de
+  membros/perfil. No navegador/celular nada é detectado, e a atividade
+  manual continua valendo quando nenhum jogo está aberto. Limite
+  honesto: é pelo nome do processo — jogo aberto minimizado conta, e
+  processo com nome diferente do esperado não é achado
+- **Chamada direta pela DM** — botão **📞 Ligar** no topo da conversa
+  DM: toca com som e janela de atender/recusar (com ou sem câmera),
+  timeout de 30s, ocupado/recusado/sem resposta com aviso claro.
+  Aceitando, os dois caem numa **sala temporária só deles** (não entra
+  na lista de canais e terceiros não veem nem entram). Quem está em
+  outra sala de voz recebe o aviso sem ser arrancado dela; atender
+  move para a chamada. Castigo temporário impede ligar
+- **Notificação push no celular** — Configurações → Outros → **Ativar
+  notificações neste aparelho** (+ botão de teste). Menção, DM e
+  chamada chegam **com o FST fechado**, enviadas pelo servidor do FST
+  direto ao serviço de push do aparelho (Web Push/VAPID, payload
+  cifrado ponta a ponta, sem serviço pago; dependências novas no
+  servidor: `p256` e `aes-gcm`, e o POST sai pelo `curl` do sistema).
+  Só avisa quem está **offline** e agrupa para não spammar (no máximo
+  1 a cada 20s por pessoa/tipo). Limites honestos:
+  - **Android/Chrome**: funciona bem com o PWA instalado ou no navegador
+  - **iPhone**: exige o FST **instalado na tela inicial** (iOS 16.4+) e
+    ativar por lá; a Apple pode atrasar/limitar notificações
+  - Tudo depende do **PC do servidor ligado**; a inscrição é por
+    endereço/origem — se o link do túnel mudar, pode precisar ativar
+    de novo no aparelho. Chave privada VAPID e inscrições ficam só no
+    `data.json` do servidor e **não vão no backup** do painel
 
 ---
 

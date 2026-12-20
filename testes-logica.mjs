@@ -23,7 +23,11 @@ const api = new Function(
   " isServerSilenced, peerVolumePlan, clampUserVolume," +
   " formatUptime, adminLogMatches, passwordSourceLabel," +
   " validRoleColor, roleForNameFrom, welcomePreview, afkMinutesLabel," +
-  " formatContent, autocompleteContext, HOUSE_COMMANDS, EMOJI_NAMES };"
+  " formatContent, autocompleteContext, HOUSE_COMMANDS, EMOJI_NAMES," +
+  " PERMISSION_DEFS, hasPerm, isModeratorClient, anyRoleHasPerm," +
+  " timeoutRemainingLabel, quotaPercent, formatGameDuration," +
+  " presenceSubLabel, parseExtraGames, urlBase64ToUint8Array," +
+  " arrayBufferToBase64Url };"
 )();
 
 let passed = 0, failed = 0;
@@ -42,7 +46,11 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   isServerSilenced, peerVolumePlan, clampUserVolume,
   formatUptime, adminLogMatches, passwordSourceLabel,
   validRoleColor, roleForNameFrom, welcomePreview, afkMinutesLabel,
-  formatContent, autocompleteContext, HOUSE_COMMANDS, EMOJI_NAMES } = api;
+  formatContent, autocompleteContext, HOUSE_COMMANDS, EMOJI_NAMES,
+  PERMISSION_DEFS, hasPerm, isModeratorClient, anyRoleHasPerm,
+  timeoutRemainingLabel, quotaPercent, formatGameDuration,
+  presenceSubLabel, parseExtraGames, urlBase64ToUint8Array,
+  arrayBufferToBase64Url } = api;
 
 // --- qualidade da conexão ---
 check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
@@ -413,6 +421,73 @@ check("cliente: protocolos do pacote 2.1.0 presentes no app.js",
    "ownerAction(\"create_category\"", "ownerAction(\"move_channel\"",
    "ownerAction(\"set_rules\"", "ownerAction(\"set_channel_topic\"",
    '"/api/banner"', "applyA11y", "autocompleteKeydown", "formatContent"]
+    .every((n) => app.includes(n)));
+
+// --- permissões / castigo / cota (pacote 2.2.0) ---
+check("permissoes: conjunto enxuto de 7",
+  PERMISSION_DEFS.length === 7 &&
+  PERMISSION_DEFS.map(([id]) => id).join(",") ===
+  "view_private,delete_messages,pin_messages,move_voice,kick,timeout,manage_channels");
+check("permissoes: dono pode tudo, sem cargo nada",
+  hasPerm([], true, "kick") && !hasPerm([], false, "kick") &&
+  hasPerm(["kick"], false, "kick") && !hasPerm(["kick"], false, "timeout") &&
+  !hasPerm(null, false, "kick"));
+check("permissoes: moderador = alguma permissao (ou dono)",
+  isModeratorClient(["timeout"], false) && !isModeratorClient([], false) &&
+  isModeratorClient([], true));
+check("permissoes: regra de transicao detecta cargo com poder",
+  anyRoleHasPerm([{ permissions: [] }, { permissions: ["pin_messages"] }], "pin_messages") &&
+  !anyRoleHasPerm([{ permissions: [] }], "pin_messages") &&
+  !anyRoleHasPerm([], "pin_messages"));
+check("castigo: silencio p/ ouvintes so durante o prazo",
+  isServerSilenced({ timeout_until_ms: 2000 }, 1000) &&
+  !isServerSilenced({ timeout_until_ms: 500 }, 1000) &&
+  !isServerSilenced({ timeout_until_ms: 0 }, 1000));
+check("castigo: rotulo do tempo restante",
+  timeoutRemainingLabel(1000 + 90_000, 1000) === "2 minuto(s)" &&
+  timeoutRemainingLabel(1000 + 3 * 3600_000, 1000) === "3 hora(s)" &&
+  timeoutRemainingLabel(1000 + 2 * 86400_000, 1000) === "2 dia(s)");
+check("cota: percentual limitado a 100",
+  quotaPercent(50, 100) === 50 && quotaPercent(150, 100) === 100 &&
+  quotaPercent(10, 0) === 0);
+check("cliente: protocolos do pacote 2.2.0 presentes no app.js",
+  ['ownerAction("timeout"', 'ownerAction("untimeout"',
+   'ownerAction("set_slowmode"', 'ownerAction("set_channel_privacy"',
+   'ownerAction("disconnect_session"', 'ownerAction("set_automod"',
+   'ownerAction("set_uploads_quota"', 'ownerAction("cleanup_orphans"',
+   "my_permissions", "timeout_until_ms", "renderAdminSessions",
+   "renderAdminAutomodUploads", "permCheckboxesHtml", "promptTimeout",
+   "promptSlowmode", "promptChannelPrivacy"]
+    .every((n) => app.includes(n)));
+
+
+// --- pacote 2.3.0: jogo, chamada DM, push, RNNoise ---
+check("jogo: duracao formatada",
+  formatGameDuration(30_000) === "agora" &&
+  formatGameDuration(5 * 60_000) === "há 5 min" &&
+  formatGameDuration(65 * 60_000) === "há 1h05" &&
+  formatGameDuration(120 * 60_000) === "há 2h");
+check("jogo: rotulo manda sobre atividade e sala",
+  presenceSubLabel({ game: "Rust", game_since_ms: 0, activity: "oi", status: "online" }, "Geral", 65 * 60_000) === "🎮 jogando Rust há 1h05" &&
+  presenceSubLabel({ game: "", activity: "estudando", status: "online" }, "Geral", 0) === "estudando" &&
+  presenceSubLabel({ game: "", activity: "", status: "online" }, "Geral", 0) === "🔊 Geral" &&
+  presenceSubLabel({ game: "CS2", game_since_ms: 1000, status: "online" }, null, 2000) === "🎮 jogando CS2");
+check("jogo: extras digitados",
+  JSON.stringify(parseExtraGames("Valorant=VALORANT-Win64-Shipping.exe\nmeu-jogo")) ===
+    JSON.stringify([{ name: "Valorant", process: "valorant-win64-shipping.exe" },
+                    { name: "meu jogo", process: "meu-jogo.exe" }]) &&
+  parseExtraGames("com|barra").length === 0 &&
+  parseExtraGames("").length === 0);
+check("push: chave vapid base64url ida e volta",
+  arrayBufferToBase64Url(urlBase64ToUint8Array("aGVsbG8_").buffer) === "aGVsbG8_" &&
+  urlBase64ToUint8Array("aGVsbG8").length === 5);
+check("cliente: protocolos do pacote 2.3.0 presentes no app.js",
+  ['"dm_call"', '"dm_call_accept"', '"dm_call_decline"', '"dm_call_cancel"',
+   '"dm_call_end"', "handleDmCallEvent", "startDmCall", '"push_subscribe"',
+   '"push_unsubscribe"', '"push_test"', "enablePush", "refreshPushStatus",
+   '"game_presence"', "set_game_presence", "syncGamePresenceToApp",
+   "createRnnoiseNode", "rnnoise-worklet.js", "rnnoise.wasm",
+   "noiseStrong", "presenceSubLabel"]
     .every((n) => app.includes(n)));
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

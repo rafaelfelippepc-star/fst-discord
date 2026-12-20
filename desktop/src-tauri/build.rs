@@ -7,6 +7,7 @@ fn main() {
                 "connect",
                 "open_config",
                 "set_global_shortcuts",
+                "set_game_presence",
                 "verificar_atualizacao_agora",
                 "avisar_bandeja",
             ]),

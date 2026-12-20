@@ -98,6 +98,32 @@ const MAX_RULES: usize = 4000;
 /// ~90 KB por quadro e um quadro a cada poucos segundos por transmissor.
 const MAX_PREVIEW_BYTES: usize = 90 * 1024;
 const PREVIEW_MIN_INTERVAL_MS: i64 = 2500;
+/// Pacote 2.2.0: permissões por cargo, canais privados, timeout,
+/// modo lento, automod, sessões e limpeza/cota de uploads.
+/// Permissões que um cargo pode ter (dono sempre pode tudo). Sem
+/// nenhuma permissão configurada, o comportamento é o de antes.
+const PERMISSIONS: [&str; 7] = [
+    "view_private",    // ver/entrar em TODOS os canais privados
+    "delete_messages", // apagar mensagens dos outros
+    "pin_messages",    // fixar/desafixar (ver regra de transição)
+    "move_voice",      // mover/desconectar da voz, mutar/ensurdecer forçado
+    "kick",            // expulsar por 30 min
+    "timeout",         // castigo temporário + modo lento
+    "manage_channels", // criar/renomear/apagar canais e categorias
+];
+const MAX_SLOWMODE_SECS: i64 = 3600;
+const MIN_TIMEOUT_MINUTES: i64 = 1;
+const MAX_TIMEOUT_MINUTES: i64 = 7 * 24 * 60; // 7 dias
+const DEFAULT_UPLOADS_QUOTA_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GB
+const MIN_UPLOADS_QUOTA_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_UPLOADS_QUOTA_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+const MAX_AUTOMOD_WORDS: usize = 200;
+/// Pacote 2.3.0: chamada direta DM, presença de jogo e push no celular.
+const CALL_RING_TIMEOUT_MS: i64 = 30_000;
+const MAX_PUSH_SUBS_PER_USER: usize = 5;
+const PUSH_GROUP_COOLDOWN_MS: i64 = 20_000; // agrupa: no máx. 1 push/20s por pessoa+tipo
+const MAX_GAME_NAME: usize = 40;
+const MAX_AUTOMOD_WORD_LEN: usize = 80;
 const MIN_AFK_MINUTES: i64 = 1;
 const MAX_AFK_MINUTES: i64 = 24 * 60;
 
@@ -105,7 +131,7 @@ const MAX_AFK_MINUTES: i64 = 24 * 60;
 // Modelos persistidos (data.json)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Channel {
     pub id: String,
     pub name: String,
@@ -124,7 +150,17 @@ pub struct Channel {
     /// para todos e a ordem atual é preservada na primeira subida)
     #[serde(default)]
     pub position: i64,
+    /// canal privado: só dono, cargos autorizados abaixo e quem tem a
+    /// permissão view_private veem/entram (validado no servidor)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_role_ids: Vec<String>,
+    /// modo lento: segundos entre mensagens por pessoa (0 = desligado)
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub slowmode_secs: i64,
 }
+fn is_zero_i64(v: &i64) -> bool { *v == 0 }
 
 /// Categoria de canais (agrupa texto/voz na barra lateral; só o dono
 /// cria/move/reordena). Data antigo abre sem nenhuma categoria.
@@ -325,8 +361,10 @@ pub struct KnownUser {
     pub last_seen_at: i64,
 }
 
-/// Cargo: nome + cor, só visual/organização (NÃO é permissão).
-/// Uma pessoa tem no máximo um cargo (user_roles: apelido minúsculo -> id).
+/// Cargo: nome + cor + permissões (pacote 2.2.0). Uma pessoa tem no
+/// máximo um cargo (user_roles: apelido minúsculo -> id). Cargo sem
+/// permissões continua só visual, como antes. Permissão vale para o
+/// APELIDO: quem tem cargo com poder deve usar código pessoal.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Role {
     #[serde(default)]
@@ -335,6 +373,59 @@ pub struct Role {
     pub name: String,
     #[serde(default)]
     pub color: String, // #rrggbb validado no servidor
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<String>,
+}
+
+/// Castigo temporário (timeout) por apelido: sem postar, sem DM e sem
+/// ser ouvido na voz até until_ms. Persiste no data.json.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TimeoutRecord {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub until_ms: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(default)]
+    pub by: String,
+}
+
+/// Automod simples, editável no painel (só dono). Padrão: sem palavras,
+/// links liberados, freio anti-flood ligado em nível que não atrapalha
+/// conversa normal (o anti-spam antigo de 12/5s continua existindo).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutomodSettings {
+    #[serde(default)]
+    pub words: Vec<String>,
+    /// "delete" = apaga e avisa; "log" = deixa passar e só registra
+    #[serde(default = "default_automod_action")]
+    pub action: String,
+    #[serde(default)]
+    pub block_links_no_role: bool,
+    #[serde(default = "default_flood_count")]
+    pub flood_count: i64,
+    #[serde(default = "default_flood_window")]
+    pub flood_window_secs: i64,
+    #[serde(default = "default_flood_pause")]
+    pub flood_pause_secs: i64,
+}
+fn default_automod_action() -> String { "delete".to_string() }
+fn default_flood_count() -> i64 { 8 }
+fn default_flood_window() -> i64 { 5 }
+fn default_flood_pause() -> i64 { 30 }
+fn default_uploads_quota() -> u64 { DEFAULT_UPLOADS_QUOTA_BYTES }
+impl Default for AutomodSettings {
+    fn default() -> Self {
+        AutomodSettings {
+            words: Vec::new(),
+            action: default_automod_action(),
+            block_links_no_role: false,
+            flood_count: default_flood_count(),
+            flood_window_secs: default_flood_window(),
+            flood_pause_secs: default_flood_pause(),
+        }
+    }
 }
 
 fn default_server_name() -> String { "FST".to_string() }
@@ -450,6 +541,33 @@ struct PersistedData {
     /// apelido (minúsculas) -> versão das regras que a pessoa aceitou
     #[serde(default)]
     rules_accepted: HashMap<String, i64>,
+    /// castigos temporários: apelido (minúsculas) -> registro
+    #[serde(default)]
+    timeouts: HashMap<String, TimeoutRecord>,
+    /// automod (palavras, links, flood) — data antigo abre no padrão
+    #[serde(default)]
+    automod: AutomodSettings,
+    /// cota total da pasta uploads em bytes (padrão 2 GB)
+    #[serde(default = "default_uploads_quota")]
+    uploads_quota_bytes: u64,
+    /// chave privada VAPID (push no celular), gerada uma vez e guardada
+    /// só aqui — NUNCA sai no backup nem para clientes (só a pública)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vapid_private: Option<String>,
+    /// inscrições de push por apelido (minúsculas): endpoint + chaves do
+    /// aparelho. Também não vão no backup (são credenciais do aparelho).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    push_subs: HashMap<String, Vec<PushSub>>,
+}
+
+/// Inscrição Web Push de um aparelho (PWA no celular/navegador).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PushSub {
+    endpoint: String,
+    p256dh: String, // chave pública do aparelho (base64url, 65 bytes)
+    auth: String,   // segredo de autenticação (base64url, 16 bytes)
+    #[serde(default)]
+    created_at: i64,
 }
 
 // ---------------------------------------------------------------------------
@@ -493,6 +611,20 @@ struct Presence {
     /// primeira entrada conhecida deste apelido (cartão de perfil)
     #[serde(default)]
     member_since: i64,
+    /// permissões do cargo desta pessoa (dono: lista vazia, pode tudo)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    permissions: Vec<String>,
+    /// castigo temporário ativo até este instante (0 = sem castigo):
+    /// ouvintes não ouvem quem está de castigo, igual mute do dono
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    timeout_until_ms: i64,
+    /// jogo detectado pelo app de PC ("jogando X há Y"); vazio = nenhum.
+    /// Efêmero: só existe enquanto a sessão do app reporta. A atividade
+    /// manual (activity) continua valendo quando não há jogo.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    game: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    game_since_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -565,6 +697,10 @@ impl YtState {
 struct ClientHandle {
     tx: mpsc::UnboundedSender<String>,
     presence: Presence,
+    /// sessão (aba Sessões do painel): desde quando, IP e navegador
+    connected_at_ms: i64,
+    ip: String,
+    user_agent: String,
     /// desde quando está mudo continuamente em voz (relógio do AFK);
     /// None = não está contando (desmutado, fora de voz ou já no AFK)
     muted_since_ms: Option<i64>,
@@ -654,6 +790,25 @@ struct AppState {
     tx: broadcast::Sender<String>,
     clients: Mutex<HashMap<String, ClientHandle>>,
     yt: Mutex<YtState>,
+    /// modo lento: "canal\napelido" -> instante da última mensagem aceita
+    slowmode_last: std::sync::Mutex<HashMap<String, i64>>,
+    /// chamadas diretas pela DM (tocando ou ativas), por call_id
+    calls: Mutex<HashMap<String, DmCall>>,
+    /// agrupamento de push: "apelido|tipo" -> último envio (ms)
+    push_last: std::sync::Mutex<HashMap<String, i64>>,
+}
+
+/// Chamada direta 1x1 pela DM. A "sala" é temporária (call:<id>): não
+/// entra na lista de canais, some quando os dois saem e só os dois veem
+/// um ao outro nela (presença esconde de terceiros).
+#[derive(Debug, Clone)]
+struct DmCall {
+    id: String,
+    from: String, // apelido de quem ligou
+    to: String,   // apelido de quem recebe
+    room: String, // "call:<id>"
+    active: bool, // false = tocando, true = aceita
+    created_ms: i64,
 }
 
 type SharedState = Arc<AppState>;
@@ -1479,14 +1634,16 @@ fn welcome_text(template: &str, name: &str) -> String {
 /// Canal de texto das boas-vindas: o configurado, senão #geral, senão o
 /// primeiro canal de texto. None se não houver canal de texto.
 fn welcome_channel_id(data: &PersistedData) -> Option<String> {
+    // boas-vindas só em canal público (privado esconderia de quem chegou)
     if let Some(id) = &data.server.welcome_channel_id {
-        if data.channels.iter().any(|c| &c.id == id && c.kind == "text") {
+        if data.channels.iter().any(|c| &c.id == id && c.kind == "text" && !c.private) {
             return Some(id.clone());
         }
     }
     data.channels.iter()
-        .find(|c| c.kind == "text" && (c.id == "geral" || c.name.eq_ignore_ascii_case("geral")))
-        .or_else(|| data.channels.iter().find(|c| c.kind == "text"))
+        .find(|c| c.kind == "text" && !c.private
+            && (c.id == "geral" || c.name.eq_ignore_ascii_case("geral")))
+        .or_else(|| data.channels.iter().find(|c| c.kind == "text" && !c.private))
         .map(|c| c.id.clone())
 }
 /// Apelido já conhecido? (known_users, perfil ou autor de mensagem antiga —
@@ -1519,7 +1676,7 @@ fn ensure_afk_channel(data: &mut PersistedData) -> (String, bool) {
             data.channels.push(Channel {
                 id: id.clone(), name: "AFK".into(), kind: "voice".into(),
                 topic: String::new(), afk: true,
-                category_id: None, position,
+                category_id: None, position, ..Default::default()
             });
             changed = true;
             id
@@ -1584,6 +1741,233 @@ fn delete_role(data: &mut PersistedData, role_id: &str) -> Option<Role> {
 }
 
 // --- pacote 2.1.0: categorias / regras / perfil / comandos / prévia -------
+
+// ---------------------------------------------------------------------------
+// Pacote 2.2.0: permissões, canais privados, timeout, automod, uploads
+// (funções puras sempre que possível — testadas no fim do arquivo)
+// ---------------------------------------------------------------------------
+
+fn sanitize_permissions(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in raw {
+        let p = p.trim().to_lowercase();
+        if PERMISSIONS.contains(&p.as_str()) && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+fn permissions_from_json(v: &serde_json::Value) -> Vec<String> {
+    let raw: Vec<String> = v.get("permissions")
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    sanitize_permissions(&raw)
+}
+/// Cargo da pessoa (pelo apelido), se tiver um que ainda existe.
+fn role_of<'a>(data: &'a PersistedData, name: &str) -> Option<&'a Role> {
+    let id = data.user_roles.get(&profile_key(name))?;
+    data.roles.iter().find(|r| &r.id == id)
+}
+fn permissions_of(data: &PersistedData, name: &str) -> Vec<String> {
+    role_of(data, name).map(|r| sanitize_permissions(&r.permissions)).unwrap_or_default()
+}
+fn has_permission(data: &PersistedData, name: &str, is_owner: bool, perm: &str) -> bool {
+    is_owner || permissions_of(data, name).iter().any(|p| p == perm)
+}
+fn is_moderator(data: &PersistedData, name: &str, is_owner: bool) -> bool {
+    is_owner || !permissions_of(data, name).is_empty()
+}
+/// Algum cargo do servidor tem esta permissão? (regra de transição:
+/// enquanto ninguém tem, fixar/criar canal segue como antes)
+fn any_role_has_permission(data: &PersistedData, perm: &str) -> bool {
+    data.roles.iter().any(|r| r.permissions.iter().any(|p| p == perm))
+}
+/// Quem pode ver/entrar num canal. Público: todo mundo. Privado: dono,
+/// cargo autorizado na lista do canal, ou permissão view_private.
+fn can_view_channel(data: &PersistedData, channel: &Channel, name: &str, is_owner: bool) -> bool {
+    if !channel.private || is_owner {
+        return true;
+    }
+    if has_permission(data, name, false, "view_private") {
+        return true;
+    }
+    match role_of(data, name) {
+        Some(role) => channel.allowed_role_ids.iter().any(|id| id == &role.id),
+        None => false,
+    }
+}
+fn visible_channels(data: &PersistedData, name: &str, is_owner: bool) -> Vec<Channel> {
+    sorted_channels(data).into_iter()
+        .filter(|c| can_view_channel(data, c, name, is_owner)).collect()
+}
+fn timeout_of(data: &PersistedData, name: &str, now: i64) -> Option<TimeoutRecord> {
+    data.timeouts.get(&profile_key(name))
+        .filter(|r| r.until_ms > now).cloned()
+}
+fn timeout_label(until_ms: i64, now: i64) -> String {
+    let secs = ((until_ms - now).max(0) + 999) / 1000;
+    if secs >= 86400 {
+        format!("{} dia(s)", (secs + 86399) / 86400)
+    } else if secs >= 3600 {
+        format!("{} hora(s)", (secs + 3599) / 3600)
+    } else if secs >= 60 {
+        format!("{} minuto(s)", (secs + 59) / 60)
+    } else {
+        format!("{} segundo(s)", secs.max(1))
+    }
+}
+/// Espera do modo lento em segundos (0 = pode mandar).
+fn slowmode_wait_secs(last_ms: Option<i64>, now: i64, slowmode_secs: i64) -> i64 {
+    if slowmode_secs <= 0 { return 0; }
+    match last_ms {
+        Some(last) => {
+            let ready = last + slowmode_secs * 1000;
+            if ready > now { (ready - now + 999) / 1000 } else { 0 }
+        }
+        None => 0,
+    }
+}
+fn fold_simple(s: &str) -> String {
+    s.to_lowercase().chars().map(|c| match c {
+        'á'|'à'|'â'|'ã'|'ä' => 'a', 'é'|'è'|'ê'|'ë' => 'e',
+        'í'|'ì'|'î'|'ï' => 'i', 'ó'|'ò'|'ô'|'õ'|'ö' => 'o',
+        'ú'|'ù'|'û'|'ü' => 'u', 'ç' => 'c', 'ñ' => 'n',
+        other => other,
+    }).collect()
+}
+fn sanitize_automod_words(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in raw {
+        let w: String = w.trim().chars()
+            .filter(|c| !c.is_control()).take(MAX_AUTOMOD_WORD_LEN).collect();
+        let w = w.trim().to_string();
+        if !w.is_empty() && !out.iter().any(|x: &String| fold_simple(x) == fold_simple(&w)) {
+            out.push(w);
+        }
+        if out.len() >= MAX_AUTOMOD_WORDS { break; }
+    }
+    out
+}
+fn content_has_link(content: &str) -> bool {
+    let low = content.to_lowercase();
+    low.contains("http://") || low.contains("https://") || low.contains("www.")
+}
+/// Devolve o motivo se o automod barra esta mensagem (palavra ou link
+/// de quem não tem cargo). Quem chama decide apagar ou só registrar.
+fn automod_violation(settings: &AutomodSettings, content: &str, has_role: bool) -> Option<String> {
+    let folded = fold_simple(content);
+    for w in &settings.words {
+        let fw = fold_simple(w.trim());
+        if !fw.is_empty() && folded.contains(&fw) {
+            return Some(format!("palavra proibida \"{}\"", w.trim()));
+        }
+    }
+    if settings.block_links_no_role && !has_role && content_has_link(content) {
+        return Some("link de quem não tem cargo".to_string());
+    }
+    None
+}
+/// Permissão exigida por ação do owner_action. None = só dono.
+/// Some("") = dono ou qualquer moderador (snapshot do painel).
+fn permission_for_action(action: &str) -> Option<&'static str> {
+    match action {
+        "admin_snapshot" => Some(""),
+        "server_mute" | "server_unmute" | "server_deafen" | "server_undeafen"
+        | "disconnect_voice" | "move" => Some("move_voice"),
+        "kick" => Some("kick"),
+        "timeout" | "untimeout" | "set_slowmode" => Some("timeout"),
+        "create_channel" | "delete_channel" | "rename_channel"
+        | "create_category" | "rename_category" | "delete_category"
+        | "move_channel" | "reorder_categories" | "set_channel_topic"
+        | "set_channel_privacy" => Some("manage_channels"),
+        _ => None, // ban, senhas, backup, cargos, automod, sessões... só dono
+    }
+}
+fn upload_id_from_url(url: &str) -> Option<String> {
+    url.strip_prefix("/uploads/")
+        .filter(|id| !id.is_empty() && id.len() <= 64)
+        .map(|id| id.to_string())
+}
+/// Ids de uploads referenciados por mensagens, DMs, perfis e ícone.
+/// Arquivo fora daqui é órfão (limpeza nunca apaga referenciado).
+fn referenced_upload_ids(data: &PersistedData) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for list in data.messages.values() {
+        for m in list {
+            if let Some(a) = &m.attachment { out.insert(a.id.clone()); }
+        }
+    }
+    for conv in data.dms.values() {
+        for m in &conv.messages {
+            if let Some(a) = &m.attachment { out.insert(a.id.clone()); }
+        }
+    }
+    for p in data.profiles.values() {
+        if let Some(id) = p.avatar.as_deref().and_then(upload_id_from_url) { out.insert(id); }
+        if let Some(id) = p.banner.as_deref().and_then(upload_id_from_url) { out.insert(id); }
+    }
+    if let Some(id) = data.server.icon.as_deref().and_then(upload_id_from_url) {
+        out.insert(id);
+    }
+    out
+}
+fn orphan_uploads(data: &PersistedData) -> Vec<UploadMeta> {
+    let referenced = referenced_upload_ids(data);
+    data.uploads.values()
+        .filter(|m| !referenced.contains(&m.id)).cloned().collect()
+}
+/// Peso por tipo: anexos de chat/DM, avatares, banners e ícone.
+fn uploads_by_kind(data: &PersistedData) -> serde_json::Value {
+    let (mut att, mut ava, mut ban, mut ico) = ((0u64, 0u64), (0u64, 0u64), (0u64, 0u64), (0u64, 0u64));
+    for m in data.uploads.values() {
+        let slot = match m.kind.as_str() {
+            "avatar" => &mut ava,
+            "banner" => &mut ban,
+            "server_icon" => &mut ico,
+            _ => &mut att,
+        };
+        slot.0 += 1;
+        slot.1 += m.size;
+    }
+    let j = |x: (u64, u64)| serde_json::json!({ "files": x.0, "bytes": x.1 });
+    serde_json::json!({
+        "attachments": j(att), "avatars": j(ava),
+        "banners": j(ban), "server_icon": j(ico),
+    })
+}
+/// IP resumido p/ aba Sessões: identifica a rede sem expor o endereço
+/// inteiro de cada amigo no painel.
+fn mask_ip(ip: &str) -> String {
+    if let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() {
+        let o = v4.octets();
+        if v4.is_loopback() { return "este PC (127.0.0.1)".to_string(); }
+        return format!("{}.{}.x.x", o[0], o[1]);
+    }
+    if ip.contains(':') {
+        let head: Vec<&str> = ip.split(':').take(2).collect();
+        return format!("{}:…", head.join(":"));
+    }
+    "desconhecido".to_string()
+}
+fn summarize_user_agent(ua: &str) -> String {
+    if ua.is_empty() { return "desconhecido".to_string(); }
+    let browser = if ua.contains("Edg/") { "Edge" }
+        else if ua.contains("OPR/") || ua.contains("Opera") { "Opera" }
+        else if ua.contains("Firefox/") { "Firefox" }
+        else if ua.contains("Chrome/") || ua.contains("Chromium/") { "Chrome" }
+        else if ua.contains("Safari/") { "Safari" }
+        else if ua.contains("Tauri") || ua.contains("WebView") { "App FST" }
+        else { "Navegador" };
+    let os = if ua.contains("Windows") { "Windows" }
+        else if ua.contains("Android") { "Android" }
+        else if ua.contains("iPhone") || ua.contains("iPad") { "iPhone/iPad" }
+        else if ua.contains("Mac OS") || ua.contains("Macintosh") { "Mac" }
+        else if ua.contains("Linux") { "Linux" }
+        else { "" };
+    if os.is_empty() { browser.to_string() } else { format!("{} · {}", browser, os) }
+}
+
 fn sanitize_category_name(raw: &str) -> Option<String> {
     let name: String = raw.trim().chars().filter(|c| !c.is_control())
         .take(MAX_CATEGORY_NAME).collect();
@@ -1819,13 +2203,13 @@ fn valid_preview_image(raw: &str) -> bool {
 
 fn default_data() -> PersistedData {
     let channels = vec![
-        Channel { id: "geral".into(), name: "geral".into(), kind: "text".into(), topic: "Conversa geral do FST".into(), afk: false, category_id: None, position: 0 },
-        Channel { id: "clips".into(), name: "clips".into(), kind: "text".into(), topic: "Os melhores (e piores) clips".into(), afk: false, category_id: None, position: 1 },
-        Channel { id: "memes".into(), name: "memes".into(), kind: "text".into(), topic: "Só meme bom".into(), afk: false, category_id: None, position: 2 },
-        Channel { id: "jogos".into(), name: "jogos".into(), kind: "text".into(), topic: "Partidas, lobby e rage".into(), afk: false, category_id: None, position: 3 },
-        Channel { id: "voz-geral".into(), name: "Geral".into(), kind: "voice".into(), topic: String::new(), afk: false, category_id: None, position: 0 },
-        Channel { id: "voz-afk".into(), name: "AFK".into(), kind: "voice".into(), topic: String::new(), afk: true, category_id: None, position: 1 },
-        Channel { id: "voz-jogos".into(), name: "Jogos".into(), kind: "voice".into(), topic: String::new(), afk: false, category_id: None, position: 2 },
+        Channel { id: "geral".into(), name: "geral".into(), kind: "text".into(), topic: "Conversa geral do FST".into(), afk: false, category_id: None, position: 0, ..Default::default() },
+        Channel { id: "clips".into(), name: "clips".into(), kind: "text".into(), topic: "Os melhores (e piores) clips".into(), afk: false, category_id: None, position: 1, ..Default::default() },
+        Channel { id: "memes".into(), name: "memes".into(), kind: "text".into(), topic: "Só meme bom".into(), afk: false, category_id: None, position: 2, ..Default::default() },
+        Channel { id: "jogos".into(), name: "jogos".into(), kind: "text".into(), topic: "Partidas, lobby e rage".into(), afk: false, category_id: None, position: 3, ..Default::default() },
+        Channel { id: "voz-geral".into(), name: "Geral".into(), kind: "voice".into(), topic: String::new(), afk: false, category_id: None, position: 0, ..Default::default() },
+        Channel { id: "voz-afk".into(), name: "AFK".into(), kind: "voice".into(), topic: String::new(), afk: true, category_id: None, position: 1, ..Default::default() },
+        Channel { id: "voz-jogos".into(), name: "Jogos".into(), kind: "voice".into(), topic: String::new(), afk: false, category_id: None, position: 2, ..Default::default() },
     ];
     let mut messages = HashMap::new();
     messages.insert(
@@ -1864,6 +2248,11 @@ fn default_data() -> PersistedData {
         },
         categories: Vec::new(),
         rules_accepted: HashMap::new(),
+        timeouts: HashMap::new(),
+        automod: AutomodSettings::default(),
+        uploads_quota_bytes: DEFAULT_UPLOADS_QUOTA_BYTES,
+        vapid_private: None,
+        push_subs: HashMap::new(),
     }
 }
 
@@ -1893,6 +2282,17 @@ fn save_data(path: &str, data: &PersistedData) {
 /// dos outros (aparece offline), mas continua na sala de voz se estiver
 /// nela — senão o WebRTC dos outros não saberia com quem conectar.
 fn presence_for(users: &[Presence], viewer_id: &str) -> Vec<Presence> {
+    presence_for_data(users, viewer_id, None)
+}
+/// Presença vista por uma pessoa: invisível mascarado e quem está em
+/// sala de voz PRIVADA que o espectador não pode ver aparece sem sala
+/// (não vaza nem que a sala existe, nem quem está nela).
+fn presence_for_data(
+    users: &[Presence],
+    viewer_id: &str,
+    data: Option<&PersistedData>,
+) -> Vec<Presence> {
+    let viewer = users.iter().find(|u| u.id == viewer_id);
     users
         .iter()
         .filter(|u| !u.name.is_empty())
@@ -1904,6 +2304,36 @@ fn presence_for(users: &[Presence], viewer_id: &str) -> Vec<Presence> {
             if u.status == "invisible" && u.id != viewer_id {
                 u.status = "offline".to_string();
                 u.activity = String::new();
+                u.game = String::new();
+                u.game_since_ms = 0;
+            }
+            // sala de chamada DM: só quem está nela vê o outro nela
+            if u.id != viewer_id {
+                if let Some(chan) = &u.voice_channel {
+                    if chan.starts_with("call:") {
+                        let viewer_room = viewer.and_then(|v| v.voice_channel.clone());
+                        if viewer_room.as_deref() != Some(chan.as_str()) {
+                            u.voice_channel = None;
+                            u.camera = false;
+                            u.screen = false;
+                            u.watching.clear();
+                        }
+                    }
+                }
+            }
+            if let (Some(data), Some(viewer), Some(chan_id)) =
+                (data, viewer, u.voice_channel.clone())
+            {
+                if u.id != viewer_id {
+                    if let Some(chan) = data.channels.iter().find(|c| c.id == chan_id) {
+                        if !can_view_channel(data, chan, &viewer.name, viewer.is_owner) {
+                            u.voice_channel = None;
+                            u.camera = false;
+                            u.screen = false;
+                            u.watching.clear();
+                        }
+                    }
+                }
             }
             u
         })
@@ -1911,16 +2341,118 @@ fn presence_for(users: &[Presence], viewer_id: &str) -> Vec<Presence> {
 }
 
 async fn broadcast_presence(state: &SharedState) {
+    // permissões/timeout frescos na presença (cargo pode ter mudado)
+    refresh_presence_permissions(state).await;
+    let data = { state.data.lock().await.clone() };
     let clients = state.clients.lock().await;
     let users: Vec<Presence> = clients.values().map(|c| c.presence.clone()).collect();
     for (id, c) in clients.iter() {
         if c.presence.name.is_empty() {
             continue;
         }
-        let visible = presence_for(&users, id);
+        let visible = presence_for_data(&users, id, Some(&data));
         let _ = c.tx.send(
             serde_json::json!({ "event": "presence", "users": visible }).to_string(),
         );
+    }
+}
+
+/// Atualiza role_id/permissões/timeout de quem está online a partir do
+/// data.json (cargo atribuído/editado, castigo aplicado/removido).
+async fn refresh_presence_permissions(state: &SharedState) {
+    let now = now_ms();
+    let (roles, user_roles, timeouts) = {
+        let data = state.data.lock().await;
+        (data.roles.clone(), data.user_roles.clone(), data.timeouts.clone())
+    };
+    let mut clients = state.clients.lock().await;
+    for c in clients.values_mut() {
+        if c.presence.name.is_empty() { continue; }
+        let key = profile_key(&c.presence.name);
+        c.presence.role_id = user_roles.get(&key).cloned()
+            .filter(|id| roles.iter().any(|r| &r.id == id));
+        c.presence.permissions = c.presence.role_id.as_ref()
+            .and_then(|id| roles.iter().find(|r| &r.id == id))
+            .map(|r| sanitize_permissions(&r.permissions))
+            .unwrap_or_default();
+        c.presence.timeout_until_ms = timeouts.get(&key)
+            .map(|r| r.until_ms).filter(|u| *u > now).unwrap_or(0);
+    }
+}
+
+/// Envia um evento de canal só para quem pode ver o canal (privado não
+/// vaza mensagem/typing/pin para quem está fora). Canal apagado ou
+/// desconhecido: não envia para ninguém aqui (quem chama trata).
+async fn send_to_channel_viewers(state: &SharedState, channel_id: &str, payload: &str) {
+    let data = { state.data.lock().await.clone() };
+    let channel = match data.channels.iter().find(|c| c.id == channel_id) {
+        Some(c) => c.clone(),
+        None => return,
+    };
+    let clients = state.clients.lock().await;
+    for c in clients.values() {
+        if c.presence.name.is_empty() { continue; }
+        if can_view_channel(&data, &channel, &c.presence.name, c.presence.is_owner) {
+            let _ = c.tx.send(payload.to_string());
+        }
+    }
+}
+
+/// Lista de canais filtrada por pessoa (privado some para quem não tem
+/// acesso; quem perdeu acesso recebe a lista nova sem ele).
+async fn broadcast_channels_filtered(state: &SharedState) {
+    let data = { state.data.lock().await.clone() };
+    let categories = sorted_categories(&data);
+    let clients = state.clients.lock().await;
+    for c in clients.values() {
+        if c.presence.name.is_empty() { continue; }
+        let payload = serde_json::json!({
+            "event": "channels_updated",
+            "channels": visible_channels(&data, &c.presence.name, c.presence.is_owner),
+            "categories": categories,
+        }).to_string();
+        let _ = c.tx.send(payload);
+    }
+}
+
+/// Quem perdeu acesso à sala de voz onde está (canal virou privado,
+/// cargo mudou) sai da voz com aviso. Dono nunca sai.
+async fn enforce_voice_access(state: &SharedState) {
+    let data = { state.data.lock().await.clone() };
+    let mut kicked: Vec<String> = Vec::new();
+    {
+        let mut clients = state.clients.lock().await;
+        for (id, c) in clients.iter_mut() {
+            if c.presence.name.is_empty() || c.presence.is_owner { continue; }
+            if let Some(chan_id) = c.presence.voice_channel.clone() {
+                let allowed = data.channels.iter().find(|ch| ch.id == chan_id)
+                    .map(|ch| can_view_channel(&data, ch, &c.presence.name, false))
+                    .unwrap_or(false);
+                if !allowed {
+                    c.presence.voice_channel = None;
+                    c.presence.camera = false;
+                    c.presence.screen = false;
+                    c.presence.watching.clear();
+                    c.muted_since_ms = None;
+                    kicked.push(id.clone());
+                }
+            }
+        }
+        if !kicked.is_empty() {
+            for c in clients.values_mut() {
+                c.presence.watching.retain(|w| !kicked.contains(w));
+            }
+        }
+    }
+    for id in &kicked {
+        send_direct(state, id, serde_json::json!({
+            "event": "owner_notice",
+            "action": "disconnect_voice",
+            "message": "Você saiu da sala de voz: ela virou privada e seu cargo não tem acesso.",
+        }).to_string());
+    }
+    if !kicked.is_empty() {
+        broadcast_presence(state).await;
     }
 }
 
@@ -1966,9 +2498,22 @@ async fn send_to_owners(state: &SharedState, text: &str) {
     }
 }
 
+/// Manda para dono e moderadores (qualquer permissão) — registro e
+/// banidos são informação de moderação, não de amigo comum.
+async fn send_to_moderators(state: &SharedState, text: &str) {
+    let clients = state.clients.lock().await;
+    for c in clients.values() {
+        if !c.presence.name.is_empty()
+            && (c.presence.is_owner || !c.presence.permissions.is_empty())
+        {
+            let _ = c.tx.send(text.to_string());
+        }
+    }
+}
+
 async fn broadcast_bans(state: &SharedState) {
     let bans = { state.data.lock().await.bans.clone() };
-    send_to_owners(
+    send_to_moderators(
         state,
         &serde_json::json!({ "event": "owner_bans", "bans": bans }).to_string(),
     )
@@ -1988,7 +2533,7 @@ async fn broadcast_owner_pins(state: &SharedState) {
 
 async fn broadcast_owner_log(state: &SharedState) {
     let entries = { state.data.lock().await.owner_log.clone() };
-    send_to_owners(
+    send_to_moderators(
         state,
         &serde_json::json!({ "event": "owner_log", "entries": entries }).to_string(),
     )
@@ -2017,34 +2562,34 @@ async fn broadcast_roles(state: &SharedState) {
     let _ = state.tx.send(serde_json::json!({
         "event": "roles_updated", "roles": roles, "user_roles": user_roles,
     }).to_string());
+    // acesso a canal privado pode ter mudado com o cargo
+    broadcast_channels_filtered(state).await;
+    enforce_voice_access(state).await;
     broadcast_presence(state).await;
 }
 
-/// Identidade do servidor para todo mundo (nome/subtítulo/ícone/AFK).
+/// Identidade do servidor para todo mundo (nome/subtítulo/ícone/AFK),
+/// com a lista de canais filtrada por pessoa (privado não vaza).
 async fn broadcast_server(state: &SharedState) {
-    let payload = {
-        let data = state.data.lock().await;
-        serde_json::json!({
+    let data = { state.data.lock().await.clone() };
+    let server = server_public_json(&data);
+    let categories = sorted_categories(&data);
+    let clients = state.clients.lock().await;
+    for c in clients.values() {
+        if c.presence.name.is_empty() { continue; }
+        let payload = serde_json::json!({
             "event": "server_updated",
-            "server": server_public_json(&data),
-            "channels": sorted_channels(&data),
-            "categories": sorted_categories(&data),
-        }).to_string()
-    };
-    let _ = state.tx.send(payload);
+            "server": server,
+            "channels": visible_channels(&data, &c.presence.name, c.presence.is_owner),
+            "categories": categories,
+        }).to_string();
+        let _ = c.tx.send(payload);
+    }
 }
 
-/// Categorias/ordem/tópicos para todo mundo (dono mexeu na lista).
+/// Categorias/ordem/tópicos/privacidade para todo mundo, filtrado.
 async fn broadcast_channels(state: &SharedState) {
-    let payload = {
-        let data = state.data.lock().await;
-        serde_json::json!({
-            "event": "channels_updated",
-            "channels": sorted_channels(&data),
-            "categories": sorted_categories(&data),
-        }).to_string()
-    };
-    let _ = state.tx.send(payload);
+    broadcast_channels_filtered(state).await;
 }
 
 /// Vigia do AFK: a cada 30s, quem está mudo continuamente há tempo
@@ -2221,6 +2766,8 @@ fn sanitized_backup(data: &PersistedData) -> serde_json::Value {
     }
     copy.server_password_hash = None;
     copy.owner_password_hash = None;
+    copy.vapid_private = None; // chave de push nunca vai no backup
+    copy.push_subs.clear(); // inscrições são credenciais dos aparelhos
     let mut value = serde_json::to_value(&copy).unwrap_or_else(|_| serde_json::json!({}));
     if let Some(obj) = value.as_object_mut() {
         obj.insert(
@@ -2230,7 +2777,7 @@ fn sanitized_backup(data: &PersistedData) -> serde_json::Value {
                 "version": env!("CARGO_PKG_VERSION"),
                 "exported_at_ms": now_ms(),
                 "secrets_removed": true,
-                "note": "Hashes de código pessoal e das senhas foram removidos desta cópia. Contém mensagens e DMs: guarde com cuidado.",
+                "note": "Hashes de código pessoal, senhas e chaves/inscrições de push foram removidos desta cópia. Contém mensagens e DMs: guarde com cuidado.",
             }),
         );
     }
@@ -2290,15 +2837,39 @@ fn dir_stats(dir: &std::path::Path) -> (u64, u64) {
 
 /// Monta o snapshot completo do painel. Só deve ser chamado para sessão
 /// de dono já validada — contém banidos, registro e quem tem código.
-async fn build_admin_snapshot(state: &SharedState) -> serde_json::Value {
+async fn build_admin_snapshot(
+    state: &SharedState,
+    requester_name: &str,
+    requester_is_owner: bool,
+) -> serde_json::Value {
     let now = now_ms();
-    let presences: Vec<Presence> = {
+    let (presences, session_rows) = {
         let clients = state.clients.lock().await;
-        clients
+        let presences: Vec<Presence> = clients
             .values()
             .map(|c| c.presence.clone())
             .filter(|u| !u.name.is_empty())
-            .collect()
+            .collect();
+        // aba Sessões: só o dono recebe (filtrado no fim do snapshot)
+        let mut rows: Vec<serde_json::Value> = clients
+            .values()
+            .filter(|c| !c.presence.name.is_empty())
+            .map(|c| serde_json::json!({
+                "client_id": c.presence.id,
+                "name": c.presence.name,
+                "user_id": c.presence.user_id,
+                "connected_at_ms": c.connected_at_ms,
+                "device": summarize_user_agent(&c.user_agent),
+                "ip_masked": mask_ip(&c.ip),
+                "voice_channel": c.presence.voice_channel,
+                "is_owner": c.presence.is_owner,
+                "is_moderator": c.presence.is_owner
+                    || !c.presence.permissions.is_empty(),
+                "permissions": c.presence.permissions,
+            }))
+            .collect();
+        rows.sort_by_key(|r| r["connected_at_ms"].as_i64().unwrap_or(0));
+        (presences, rows)
     };
     let kicked: Vec<KickRecord> = {
         let mut map = lock_std(&state.kicked);
@@ -2429,7 +3000,12 @@ async fn build_admin_snapshot(state: &SharedState) -> serde_json::Value {
     for row in people.values_mut() {
         row.role_id = data.user_roles.get(&profile_key(&row.name)).cloned()
             .filter(|id| data.roles.iter().any(|r| &r.id == id));
+        if !requester_is_owner {
+            row.has_pin = false; // quem tem código é assunto do dono
+        }
     }
+    let timeouts_now = data.timeouts.clone();
+    let roles_now = data.roles.clone();
     let mut people_list: Vec<serde_json::Value> = people
         .into_values()
         .map(|r| {
@@ -2452,6 +3028,15 @@ async fn build_admin_snapshot(state: &SharedState) -> serde_json::Value {
                 "first_seen_at": r.first_seen_at,
                 "last_seen_at": r.last_seen_at,
                 "role_id": r.role_id,
+                "permissions": r.role_id.as_ref()
+                    .and_then(|id| roles_now.iter().find(|x| &x.id == id))
+                    .map(|x| sanitize_permissions(&x.permissions))
+                    .unwrap_or_default(),
+                "timeout_until_ms": timeouts_now.get(&profile_key(&r.name))
+                    .map(|x| x.until_ms).filter(|u| *u > now),
+                "timeout_reason": timeouts_now.get(&profile_key(&r.name))
+                    .filter(|x| x.until_ms > now)
+                    .map(|x| x.reason.clone()).unwrap_or_default(),
             })
         })
         .collect();
@@ -2469,10 +3054,15 @@ async fn build_admin_snapshot(state: &SharedState) -> serde_json::Value {
         })
     });
 
-    // --- canais com contagens
+    // --- canais com contagens (moderador sem gerenciar canais só vê
+    // os canais que ele pode ver; dono e manage_channels veem todos)
+    let see_all_channels = requester_is_owner
+        || has_permission(&data, requester_name, false, "manage_channels");
     let channels: Vec<serde_json::Value> = data
         .channels
         .iter()
+        .filter(|c| see_all_channels
+            || can_view_channel(&data, c, requester_name, requester_is_owner))
         .map(|c| {
             let messages = data.messages.get(&c.id).map(|l| l.len()).unwrap_or(0);
             let occupants: Vec<String> = presences
@@ -2490,6 +3080,9 @@ async fn build_admin_snapshot(state: &SharedState) -> serde_json::Value {
                 "afk": c.afk,
                 "category_id": c.category_id,
                 "position": c.position,
+                "private": c.private,
+                "allowed_role_ids": c.allowed_role_ids,
+                "slowmode_secs": c.slowmode_secs,
             })
         })
         .collect();
@@ -2523,6 +3116,8 @@ async fn build_admin_snapshot(state: &SharedState) -> serde_json::Value {
             "upload_bytes": upload_bytes,
             "banned": data.bans.len(),
             "kicked": kicked.len(),
+            "timeouts": data.timeouts.values().filter(|x| x.until_ms > now).count(),
+            "private_channels": data.channels.iter().filter(|c| c.private).count(),
         },
         "people": people_list,
         "channels": channels,
@@ -2547,10 +3142,38 @@ async fn build_admin_snapshot(state: &SharedState) -> serde_json::Value {
         },
         "bans": data.bans,
         "owner_log": data.owner_log,
-        "passwords": {
-            "server": password_info(&senha, data.server_password_hash.is_some()),
-            "owner": password_info(&dono, data.owner_password_hash.is_some()),
-        },
+        "is_owner": requester_is_owner,
+        "my_permissions": permissions_of(&data, requester_name),
+        // daqui para baixo é só do dono: moderador recebe null/vazio
+        "sessions": if requester_is_owner { serde_json::json!(session_rows) }
+                    else { serde_json::json!([]) },
+        "automod": if requester_is_owner {
+            serde_json::json!({
+                "words": data.automod.words,
+                "action": data.automod.action,
+                "block_links_no_role": data.automod.block_links_no_role,
+                "flood_count": data.automod.flood_count,
+                "flood_window_secs": data.automod.flood_window_secs,
+                "flood_pause_secs": data.automod.flood_pause_secs,
+            })
+        } else { serde_json::Value::Null },
+        "uploads": if requester_is_owner {
+            let orphans = orphan_uploads(&data);
+            serde_json::json!({
+                "files": upload_files,
+                "bytes": upload_bytes,
+                "quota_bytes": data.uploads_quota_bytes,
+                "by_kind": uploads_by_kind(&data),
+                "orphan_files": orphans.len(),
+                "orphan_bytes": orphans.iter().map(|m| m.size).sum::<u64>(),
+            })
+        } else { serde_json::Value::Null },
+        "passwords": if requester_is_owner {
+            serde_json::json!({
+                "server": password_info(&senha, data.server_password_hash.is_some()),
+                "owner": password_info(&dono, data.owner_password_hash.is_some()),
+            })
+        } else { serde_json::Value::Null },
     })
 }
 
@@ -2733,12 +3356,14 @@ async fn health() -> Json<serde_json::Value> {
 
 async fn config(State(state): State<SharedState>) -> Json<serde_json::Value> {
     let server = { server_public_json(&*state.data.lock().await) };
+    let (_priv, vapid_public) = ensure_vapid(&state).await;
     Json(serde_json::json!({
         "senha_required": current_senha(&state).await.is_some(),
         "dono_enabled": current_dono_senha(&state).await.is_some(),
         "ice_servers": state.ice_servers,
         "server_time_ms": now_ms(),
         "server": server,
+        "vapid_public_key": vapid_public,
     }))
 }
 
@@ -2832,6 +3457,26 @@ async fn service_worker(headers: HeaderMap) -> axum::response::Response {
         include_bytes!("../web/sw.js"),
     )
 }
+// RNNoise local (supressão de ruído forte): worklet + WASM embutidos,
+// servidos pelo próprio servidor — nenhum CDN em tempo de execução.
+// Procedência/licenças em web/rnnoise-LICENSE.txt.
+async fn rnnoise_worklet(headers: HeaderMap) -> axum::response::Response {
+    asset_response(
+        &headers,
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/rnnoise-worklet.js"),
+    )
+}
+async fn rnnoise_wasm(headers: HeaderMap) -> axum::response::Response {
+    asset_response(&headers, "application/wasm", include_bytes!("../web/rnnoise.wasm"))
+}
+async fn rnnoise_license(headers: HeaderMap) -> axum::response::Response {
+    asset_response(
+        &headers,
+        "text/plain; charset=utf-8",
+        include_bytes!("../web/rnnoise-LICENSE.txt"),
+    )
+}
 async fn icon_192(headers: HeaderMap) -> axum::response::Response {
     asset_response(&headers, "image/png", include_bytes!("../web/icon-192.png"))
 }
@@ -2851,6 +3496,379 @@ async fn apple_touch_icon(headers: HeaderMap) -> axum::response::Response {
         "image/png",
         include_bytes!("../web/apple-touch-icon.png"),
     )
+}
+
+
+// ---------------------------------------------------------------------------
+// Notificação push no celular (Web Push, pacote 2.3.0)
+//
+// O servidor do Rafael envia direto para o serviço de push do aparelho
+// (Google/Apple/Mozilla), sem serviço pago: VAPID (RFC 8292, JWT ES256)
+// identifica o servidor e o payload vai cifrado ponta a ponta para o
+// aparelho (RFC 8291, aes128gcm) — o serviço de push só repassa bytes
+// que não consegue ler. Dependências novas: p256 (ECDH/ECDSA) e aes-gcm
+// (RustCrypto, puras). O POST HTTPS sai pelo curl do sistema (vem no
+// Windows 10+ e no Linux), para não arrastar uma pilha TLS inteira para
+// dentro do binário; o endpoint é validado contra lista de serviços de
+// push conhecidos (nada de POST para endereço arbitrário).
+// ---------------------------------------------------------------------------
+
+fn b64url_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(n >> 6) as usize & 63] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[n as usize & 63] as char);
+        }
+    }
+    out
+}
+
+fn b64url_decode(text: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = text.bytes().filter(|c| *c != b'=').collect();
+    if clean.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for chunk in clean.chunks(4) {
+        let mut n: u32 = 0;
+        for (i, c) in chunk.iter().enumerate() {
+            n |= val(*c)? << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Bytes aleatórios o bastante para chaves/salt: dois UUID v4 (122 bits
+/// de entropia cada, do gerador do sistema) passados pelo SHA-256.
+fn random_bytes32() -> [u8; 32] {
+    let mut seed = Vec::with_capacity(32);
+    seed.extend_from_slice(Uuid::new_v4().as_bytes());
+    seed.extend_from_slice(Uuid::new_v4().as_bytes());
+    sha256(&seed)
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        k[..32].copy_from_slice(&sha256(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut inner: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
+    inner.extend_from_slice(msg);
+    let inner_hash = sha256(&inner);
+    let mut outer: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
+    outer.extend_from_slice(&inner_hash);
+    sha256(&outer)
+}
+
+/// HKDF-SHA256 (RFC 5869) com saída curta (<= 32 bytes basta aqui).
+fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], len: usize) -> Vec<u8> {
+    let prk = hmac_sha256(salt, ikm);
+    let mut out = Vec::new();
+    let mut t: Vec<u8> = Vec::new();
+    let mut counter = 1u8;
+    while out.len() < len {
+        let mut msg = t.clone();
+        msg.extend_from_slice(info);
+        msg.push(counter);
+        t = hmac_sha256(&prk, &msg).to_vec();
+        out.extend_from_slice(&t);
+        counter += 1;
+    }
+    out.truncate(len);
+    out
+}
+
+/// Gera um escalar P-256 válido a partir de entropia do sistema.
+fn new_p256_secret() -> p256::SecretKey {
+    loop {
+        if let Ok(key) = p256::SecretKey::from_slice(&random_bytes32()) {
+            return key;
+        }
+    }
+}
+
+fn p256_public_bytes(secret: &p256::SecretKey) -> Vec<u8> {
+    p256::Sec1Point::from(secret.public_key()).as_ref().to_vec()
+}
+
+/// Chave pública VAPID (base64url) a partir da privada guardada.
+fn vapid_public_b64(private_b64: &str) -> Option<String> {
+    let raw = b64url_decode(private_b64)?;
+    let secret = p256::SecretKey::from_slice(&raw).ok()?;
+    Some(b64url_encode(&p256_public_bytes(&secret)))
+}
+
+/// Garante a chave VAPID do servidor (gera e persiste na primeira vez)
+/// e devolve (privada_b64, pública_b64). A privada nunca sai daqui.
+async fn ensure_vapid(state: &SharedState) -> (String, String) {
+    let mut data = state.data.lock().await;
+    if let Some(priv_b64) = &data.vapid_private {
+        if let Some(pub_b64) = vapid_public_b64(priv_b64) {
+            return (priv_b64.clone(), pub_b64);
+        }
+    }
+    let secret = new_p256_secret();
+    let priv_b64 = b64url_encode(secret.to_bytes().as_slice());
+    let pub_b64 = b64url_encode(&p256_public_bytes(&secret));
+    data.vapid_private = Some(priv_b64.clone());
+    save_data(&state.data_file, &data);
+    (priv_b64, pub_b64)
+}
+
+/// Origem (scheme://host) de um endpoint de push, para o "aud" do JWT.
+fn endpoint_origin(endpoint: &str) -> Option<String> {
+    let rest = endpoint.strip_prefix("https://")?;
+    let host = rest.split('/').next()?;
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("https://{}", host))
+}
+
+/// Só serviços de push conhecidos recebem POST (anti-SSRF: inscrição
+/// maliciosa não vira requisição para endereço arbitrário da rede).
+fn valid_push_endpoint(endpoint: &str) -> bool {
+    let Some(origin) = endpoint_origin(endpoint) else { return false };
+    let host = origin.trim_start_matches("https://");
+    let host = host.split(':').next().unwrap_or("");
+    host == "fcm.googleapis.com"
+        || host.ends_with(".push.apple.com")
+        || host == "updates.push.services.mozilla.com"
+        || host.ends_with(".notify.windows.com")
+        || host.ends_with(".push.services.mozilla.com")
+}
+
+/// JWT VAPID (ES256) para um endpoint.
+fn vapid_jwt(private_b64: &str, endpoint: &str, now_s: i64) -> Option<String> {
+    use p256::ecdsa::{signature::Signer, SigningKey};
+    let origin = endpoint_origin(endpoint)?;
+    let raw = b64url_decode(private_b64)?;
+    let signing = SigningKey::from_slice(&raw).ok()?;
+    let header = b64url_encode(br#"{"typ":"JWT","alg":"ES256"}"#);
+    let claims = serde_json::json!({
+        "aud": origin,
+        "exp": now_s + 12 * 3600,
+        "sub": "mailto:contato@fst.local",
+    });
+    let payload = b64url_encode(claims.to_string().as_bytes());
+    let signing_input = format!("{}.{}", header, payload);
+    let signature: p256::ecdsa::Signature = signing.sign(signing_input.as_bytes());
+    Some(format!(
+        "{}.{}",
+        signing_input,
+        b64url_encode(signature.to_bytes().as_slice())
+    ))
+}
+
+/// Cifra o payload para o aparelho (RFC 8291, aes128gcm).
+fn push_encrypt(sub: &PushSub, payload: &[u8]) -> Option<Vec<u8>> {
+    use aes_gcm::{aead::Aead, Aes128Gcm, KeyInit, Nonce};
+    let ua_public = b64url_decode(&sub.p256dh)?;
+    if ua_public.len() != 65 || ua_public[0] != 0x04 {
+        return None;
+    }
+    let auth = b64url_decode(&sub.auth)?;
+    if auth.len() < 16 {
+        return None;
+    }
+    let ua_key = p256::PublicKey::from_sec1_bytes(&ua_public).ok()?;
+    let ephemeral = new_p256_secret();
+    let as_public = p256_public_bytes(&ephemeral);
+    let shared = p256::ecdh::diffie_hellman(ephemeral.to_nonzero_scalar(), ua_key.as_affine());
+    // PRK_key = HKDF-Extract(auth, segredo ECDH); IKM com o contexto
+    let mut key_info = Vec::new();
+    key_info.extend_from_slice(b"WebPush: info\0");
+    key_info.extend_from_slice(&ua_public);
+    key_info.extend_from_slice(&as_public);
+    let ikm = hkdf_sha256(&auth, shared.raw_secret_bytes().as_slice(), &key_info, 32);
+    let salt = &random_bytes32()[..16];
+    let cek = hkdf_sha256(salt, &ikm, b"Content-Encoding: aes128gcm\0", 16);
+    let nonce = hkdf_sha256(salt, &ikm, b"Content-Encoding: nonce\0", 12);
+    let cipher = Aes128Gcm::new_from_slice(&cek).ok()?;
+    let mut plaintext = payload.to_vec();
+    plaintext.push(0x02); // delimitador de último registro (RFC 8188)
+    let ciphertext = cipher
+        .encrypt(&Nonce::try_from(nonce.as_slice()).ok()?, plaintext.as_slice())
+        .ok()?;
+    // corpo aes128gcm: salt(16) || rs(4) || idlen(1) || chave efêmera || cifrado
+    let mut body = Vec::with_capacity(16 + 4 + 1 + 65 + ciphertext.len());
+    body.extend_from_slice(salt);
+    body.extend_from_slice(&4096u32.to_be_bytes());
+    body.push(65);
+    body.extend_from_slice(&as_public);
+    body.extend_from_slice(&ciphertext);
+    Some(body)
+}
+
+/// POST do push via curl do sistema. Devolve o status HTTP (0 = falhou
+/// antes de falar com o serviço: sem curl, sem rede etc.).
+fn push_post_curl(endpoint: &str, headers: &[(String, String)], body: &[u8]) -> u32 {
+    use std::io::Write;
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-sS", "-m", "15", "-o", "/dev/null", "-w", "%{http_code}",
+        "-X", "POST", "--data-binary", "@-",
+    ]);
+    for (name, value) in headers {
+        cmd.arg("-H").arg(format!("{}: {}", name, value));
+    }
+    cmd.arg(endpoint);
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::null());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return 0,
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(body);
+    }
+    match child.wait_with_output() {
+        Ok(out) => String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// Envia um push para todos os aparelhos de um apelido. Inscrição morta
+/// (404/410 do serviço) é removida. Devolve quantos aparelhos aceitaram.
+async fn send_push_to_name(
+    state: &SharedState,
+    name: &str,
+    title: &str,
+    body_text: &str,
+    tag: &str,
+    url: &str,
+) -> usize {
+    let key = profile_key(name);
+    let subs: Vec<PushSub> = {
+        let data = state.data.lock().await;
+        data.push_subs.get(&key).cloned().unwrap_or_default()
+    };
+    if subs.is_empty() {
+        return 0;
+    }
+    let (priv_b64, pub_b64) = ensure_vapid(state).await;
+    let payload = serde_json::json!({
+        "title": title, "body": body_text, "tag": tag, "url": url,
+    })
+    .to_string();
+    let now_s = now_ms() / 1000;
+    let mut delivered = 0usize;
+    let mut dead: Vec<String> = Vec::new();
+    for sub in &subs {
+        if !valid_push_endpoint(&sub.endpoint) {
+            dead.push(sub.endpoint.clone());
+            continue;
+        }
+        let (Some(jwt), Some(body)) = (
+            vapid_jwt(&priv_b64, &sub.endpoint, now_s),
+            push_encrypt(sub, payload.as_bytes()),
+        ) else {
+            continue;
+        };
+        let headers = vec![
+            ("Authorization".to_string(), format!("vapid t={}, k={}", jwt, pub_b64)),
+            ("Content-Encoding".to_string(), "aes128gcm".to_string()),
+            ("Content-Type".to_string(), "application/octet-stream".to_string()),
+            ("TTL".to_string(), "86400".to_string()),
+            ("Urgency".to_string(), "high".to_string()),
+            ("Topic".to_string(), tag.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(32).collect()),
+        ];
+        let endpoint = sub.endpoint.clone();
+        let status = tokio::task::spawn_blocking(move || push_post_curl(&endpoint, &headers, &body))
+            .await
+            .unwrap_or(0);
+        match status {
+            200..=299 => delivered += 1,
+            404 | 410 => dead.push(sub.endpoint.clone()),
+            _ => {}
+        }
+    }
+    if !dead.is_empty() {
+        let mut data = state.data.lock().await;
+        if let Some(list) = data.push_subs.get_mut(&key) {
+            list.retain(|s| !dead.contains(&s.endpoint));
+            if list.is_empty() {
+                data.push_subs.remove(&key);
+            }
+            save_data(&state.data_file, &data);
+        }
+    }
+    delivered
+}
+
+/// Push agrupado e só para quem está OFFLINE (sem sessão aberta): quem
+/// está com o FST aberto já vê na tela e ouve o som. O agrupamento evita
+/// spam de menções seguidas (o service worker também substitui pela tag).
+fn maybe_push(state: &SharedState, name: &str, title: String, body_text: String, tag: &str) {
+    let state = state.clone();
+    let name = name.to_string();
+    let tag = tag.to_string();
+    tokio::spawn(async move {
+        {
+            let clients = state.clients.lock().await;
+            let online = clients
+                .values()
+                .any(|c| profile_key(&c.presence.name) == profile_key(&name));
+            if online {
+                return;
+            }
+        }
+        {
+            let now = now_ms();
+            let mut last = lock_std(&state.push_last);
+            let k = format!("{}|{}", profile_key(&name), tag);
+            if let Some(prev) = last.get(&k) {
+                if now - *prev < PUSH_GROUP_COOLDOWN_MS {
+                    return;
+                }
+            }
+            last.insert(k, now);
+        }
+        send_push_to_name(&state, &name, &title, &body_text, &tag, "/").await;
+    });
+}
+
+/// Apelidos mencionados num texto (@apelido), entre os conhecidos que
+/// têm inscrição de push. Comparação sem caixa, como no cliente.
+fn mentioned_push_names(data: &PersistedData, content: &str, author: &str) -> Vec<String> {
+    let lower = content.to_lowercase();
+    data.push_subs
+        .keys()
+        .filter(|key| *key != &profile_key(author))
+        .filter(|key| lower.contains(&format!("@{}", key)))
+        .cloned()
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -2987,6 +4005,24 @@ async fn upload_identity(
     Ok((name, user_id))
 }
 
+
+/// Cota total da pasta uploads: estourou, upload novo é recusado com
+/// mensagem clara (nada é apagado sozinho; o dono limpa órfãos ou
+/// aumenta a cota no painel).
+async fn uploads_quota_block(state: &SharedState, incoming: usize) -> Option<String> {
+    let quota = { state.data.lock().await.uploads_quota_bytes };
+    let (_files, bytes) = dir_stats(&state.uploads_dir);
+    if bytes + incoming as u64 > quota {
+        Some(format!(
+            "A pasta de arquivos do servidor estourou a cota ({} de {} usados). \
+             Peça ao dono para limpar arquivos órfãos ou aumentar a cota no painel do admin.",
+            bytes, quota
+        ))
+    } else {
+        None
+    }
+}
+
 async fn handle_upload(
     state: &SharedState,
     headers: &HeaderMap,
@@ -3025,6 +4061,9 @@ async fn handle_upload_kind(
             );
         }
     }
+    if let Some(msg) = uploads_quota_block(state, body.len()).await {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, &msg);
+    }
     let original = sanitize_original_name(&pct_decode(&header_str(headers, "x-fst-filename")));
     let content_type = header_str(headers, header::CONTENT_TYPE.as_str());
     let (ext, mime, kind) = match validate_upload(&original, &content_type, &body, avatar || banner) {
@@ -3062,8 +4101,8 @@ async fn handle_upload_kind(
     let url = format!("/uploads/{}", id);
     {
         let mut data = state.data.lock().await;
-        // foto nova substitui a antiga no perfil (a antiga fica órfã em
-        // uploads/avatars/; apagar é manual — documentado no README)
+        // foto nova substitui a antiga no perfil (a antiga vira órfã e
+        // sai na limpeza de órfãos do painel — nunca arquivo em uso)
         if avatar {
             let profile = data.profiles.entry(profile_key(&name)).or_default();
             profile.avatar = Some(url.clone());
@@ -3191,6 +4230,9 @@ async fn upload_server_icon(
         return json_error(StatusCode::UNAUTHORIZED, &msg);
     }
     auth_succeeded(&state, &key);
+    if let Some(msg) = uploads_quota_block(&state, body.len()).await {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, &msg);
+    }
     let original = sanitize_original_name(&pct_decode(&header_str(&headers, "x-fst-filename")));
     let content_type = header_str(&headers, header::CONTENT_TYPE.as_str());
     let (ext, mime, _kind) = match validate_upload(&original, &content_type, &body, true) {
@@ -3399,9 +4441,14 @@ async fn ws_handler(
         headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()),
         headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
     );
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars().take(300).collect::<String>();
     ws.max_message_size(MAX_WS_BYTES)
         .max_frame_size(MAX_WS_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, ip))
+        .on_upgrade(move |socket| handle_socket(socket, state, ip, user_agent))
 }
 
 struct Session {
@@ -3421,9 +4468,12 @@ struct Session {
     rules_pending: bool,
     /// última miniatura de prévia enviada (limite de frequência)
     last_preview_ms: i64,
+    /// automod anti-flood: instantes recentes + pausa vigente
+    automod_msgs: Vec<i64>,
+    flood_pause_until_ms: i64,
 }
 
-async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
+async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_agent: String) {
     use futures_util::{SinkExt, StreamExt};
 
     let client_id = Uuid::new_v4().to_string();
@@ -3436,6 +4486,9 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
             client_id.clone(),
             ClientHandle {
                 tx: direct_tx.clone(),
+                connected_at_ms: now_ms(),
+                ip: ip.clone(),
+                user_agent: user_agent.clone(),
                 presence: Presence {
                     id: client_id.clone(),
                     ..Default::default()
@@ -3492,6 +4545,8 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
             recent_announcements: Vec::new(),
             rules_pending: false,
             last_preview_ms: 0,
+            automod_msgs: Vec::new(),
+            flood_pause_until_ms: 0,
         };
         while let Some(Ok(msg)) = receiver.next().await {
             match msg {
@@ -3521,12 +4576,127 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
 
     // Desconexão: limpa presença/voz. O YouTube NÃO depende de quem colocou:
     // o estado é do servidor, então o vídeo continua para os outros.
-    {
+    let gone_name = {
         let mut clients = state.clients.lock().await;
+        let name = clients.get(&client_id).map(|c| c.presence.name.clone());
         clients.remove(&client_id);
-    }
+        // outra sessão do mesmo apelido continua: chamada não cai
+        match name {
+            Some(n) if !n.is_empty()
+                && !clients.values().any(|c| profile_key(&c.presence.name) == profile_key(&n)) =>
+            {
+                Some(n)
+            }
+            _ => None,
+        }
+    };
     lock_std(&state.revoked_clients).remove(&client_id);
+    if let Some(name) = gone_name {
+        let ended: Vec<DmCall> = {
+            let mut calls = state.calls.lock().await;
+            let ids: Vec<String> = calls.values()
+                .filter(|c| profile_key(&c.from) == profile_key(&name)
+                    || profile_key(&c.to) == profile_key(&name))
+                .map(|c| c.id.clone()).collect();
+            ids.iter().filter_map(|id| calls.remove(id)).collect()
+        };
+        for call in ended {
+            let payload = serde_json::json!({
+                "event": "dm_call_ended", "call_id": call.id, "reason": "desconectou",
+            }).to_string();
+            send_to_name(&state, &call.from, &payload).await;
+            send_to_name(&state, &call.to, &payload).await;
+        }
+    }
     broadcast_presence(&state).await;
+}
+
+
+/// Castigo + automod + anti-flood para quem vai postar (canal ou DM).
+/// Dono e moderador (qualquer permissão) são isentos. Err = mensagem
+/// de erro para mostrar à pessoa (nada é postado). Tudo que o automod
+/// barra — ou só registra, no modo "log" — vai para o registro.
+async fn moderation_block(
+    state: &SharedState,
+    s: &mut Session,
+    content: &str,
+) -> Result<(), String> {
+    let now = now_ms();
+    let (timeout, automod, has_role, exempt) = {
+        let data = state.data.lock().await;
+        (
+            timeout_of(&data, &s.name, now),
+            data.automod.clone(),
+            role_of(&data, &s.name).is_some(),
+            is_moderator(&data, &s.name, s.is_owner),
+        )
+    };
+    if exempt {
+        return Ok(());
+    }
+    if let Some(rec) = timeout {
+        let reason = if rec.reason.is_empty() {
+            String::new()
+        } else {
+            format!(" Motivo: {}.", rec.reason)
+        };
+        return Err(format!(
+            "⏳ Você está de castigo e não pode postar por mais {}.{}",
+            timeout_label(rec.until_ms, now), reason
+        ));
+    }
+    if s.flood_pause_until_ms > now {
+        return Err(format!(
+            "🐌 Automod: pausa anti-flood por mais {} segundo(s).",
+            ((s.flood_pause_until_ms - now) + 999) / 1000
+        ));
+    }
+    // anti-flood configurável: X mensagens em Y segundos = pausa curta
+    let window_ms = automod.flood_window_secs.clamp(1, 300) * 1000;
+    s.automod_msgs.retain(|t| now - *t < window_ms);
+    s.automod_msgs.push(now);
+    if automod.flood_count > 0
+        && (s.automod_msgs.len() as i64) > automod.flood_count
+    {
+        let pause = automod.flood_pause_secs.clamp(1, 3600);
+        s.flood_pause_until_ms = now + pause * 1000;
+        s.automod_msgs.clear();
+        record_owner_action(state, OwnerLogEntry {
+            id: Uuid::new_v4().to_string(),
+            timestamp: now,
+            actor: "Automod".to_string(),
+            actor_user_id: String::new(),
+            action: "automod_flood".to_string(),
+            target_name: s.name.clone(),
+            target_user_id: s.user_id.clone(),
+            detail: format!(
+                "flood: mais de {} mensagens em {}s; pausa de {}s",
+                automod.flood_count, automod.flood_window_secs, pause
+            ),
+        }).await;
+        return Err(format!(
+            "🐌 Automod: muitas mensagens seguidas. Pausa de {} segundo(s).", pause
+        ));
+    }
+    if let Some(reason) = automod_violation(&automod, content, has_role) {
+        let excerpt: String = content.chars().take(120).collect();
+        record_owner_action(state, OwnerLogEntry {
+            id: Uuid::new_v4().to_string(),
+            timestamp: now,
+            actor: "Automod".to_string(),
+            actor_user_id: String::new(),
+            action: "automod_block".to_string(),
+            target_name: s.name.clone(),
+            target_user_id: s.user_id.clone(),
+            detail: format!("{}: \"{}\"", reason, excerpt),
+        }).await;
+        if automod.action != "log" {
+            return Err(format!(
+                "🤖 Automod barrou sua mensagem ({}). Ela não foi postada.", reason
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Processa um evento do cliente. Retorna false se a conexão deve fechar.
@@ -3800,7 +4970,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             }
         }
 
-        let (channels, messages, pins, profile, profiles, my_dms, bans, owner_log, has_pin, owner_pins, roles, user_roles, server_public, categories, member_since, rules_pending) = {
+        let (channels, messages, pins, profile, profiles, my_dms, bans, owner_log, has_pin, owner_pins, roles, user_roles, server_public, categories, member_since, rules_pending, my_permissions, my_timeout, welcome_data) = {
             let data = state.data.lock().await;
             let profile = data
                 .profiles
@@ -3835,14 +5005,25 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
             }
             let has_pin = profile.pin_hash.is_some();
+            let my_permissions = permissions_of(&data, &s.name);
+            let my_timeout = timeout_of(&data, &s.name, now);
+            // canais privados sem acesso: nem canal, nem mensagens, nem pins
+            let visible_ids: HashSet<String> = visible_channels(&data, &s.name, s.is_owner)
+                .iter().map(|c| c.id.clone()).collect();
+            let messages: HashMap<String, Vec<ChatMessage>> = data.messages.iter()
+                .filter(|(id, _)| visible_ids.contains(*id))
+                .map(|(k, v)| (k.clone(), v.clone())).collect();
+            let pins: HashMap<String, Vec<String>> = data.pins.iter()
+                .filter(|(id, _)| visible_ids.contains(*id))
+                .map(|(k, v)| (k.clone(), v.clone())).collect();
             let member_since = member_since_map(&data);
             let rules_pending = rules_required(&data, &s.name, s.is_owner);
             // meu perfil também vai sem o hash (has_pin diz o resto)
             let profile = profile_for_others(&profile, true);
             (
-                sorted_channels(&data),
-                data.messages.clone(),
-                data.pins.clone(),
+                visible_channels(&data, &s.name, s.is_owner),
+                messages,
+                pins,
                 profile,
                 profiles,
                 my_dms,
@@ -3856,6 +5037,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 sorted_categories(&data),
                 member_since,
                 rules_pending,
+                my_permissions,
+                my_timeout,
+                data.clone(),
             )
         };
         s.rules_pending = rules_pending;
@@ -3875,18 +5059,22 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     .get(&profile_key(&s.name))
                     .cloned()
                     .filter(|id| roles.iter().any(|r| &r.id == id));
+                c.presence.permissions = my_permissions.clone();
+                c.presence.timeout_until_ms =
+                    my_timeout.as_ref().map(|r| r.until_ms).unwrap_or(0);
             }
         }
         let users: Vec<Presence> = {
             let clients = state.clients.lock().await;
             let all: Vec<Presence> =
                 clients.values().map(|c| c.presence.clone()).collect();
-            presence_for(&all, &s.client_id)
+            presence_for_data(&all, &s.client_id, Some(&welcome_data))
         };
         let yt = {
             let yt = state.yt.lock().await;
             yt.to_json(now_ms())
         };
+        let (_vapid_priv, vapid_public) = ensure_vapid(state).await;
         let mut welcome = serde_json::json!({
             "event": "welcome",
             "client_id": s.client_id,
@@ -3900,6 +5088,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             "profiles": profiles,
             "dms": my_dms,
             "is_owner": s.is_owner,
+            "my_permissions": my_permissions,
+            "my_timeout": my_timeout.as_ref().map(|r| serde_json::json!({
+                "until_ms": r.until_ms, "reason": r.reason, "by": r.by,
+            })),
             "categories": categories,
             "member_since": member_since,
             "rules_pending": rules_pending,
@@ -3908,13 +5100,16 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             "server": server_public,
             "has_pin": has_pin,
             "dono_enabled": dono_cred.is_some(),
+            "vapid_public_key": vapid_public,
             "yt": yt,
             "server_time_ms": now_ms(),
         });
-        // banidos e registro só vão para o dono (campo ausente p/ os demais)
-        if s.is_owner {
+        // banidos/registro: dono e moderadores; códigos: só dono
+        if s.is_owner || !my_permissions.is_empty() {
             welcome["bans"] = serde_json::json!(bans);
             welcome["owner_log"] = serde_json::json!(owner_log);
+        }
+        if s.is_owner {
             welcome["owner_pins"] = serde_json::json!(owner_pins);
         }
         if let Some(until) = dono_blocked_until {
@@ -3925,14 +5120,34 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             // quem já estava dentro recebe a boas-vindas ao vivo
             // (quem chegou já a viu no histórico do welcome)
             let payload = serde_json::json!({ "event": "message", "message": msg }).to_string();
+            let chan_id = msg.channel_id.clone();
+            // quem chegou já viu no welcome; os demais, só quem vê o canal
+            let data = { state.data.lock().await.clone() };
             let clients = state.clients.lock().await;
             for (id, c) in clients.iter() {
-                if id != &s.client_id && !c.presence.name.is_empty() {
+                if id == &s.client_id || c.presence.name.is_empty() { continue; }
+                let can = data.channels.iter().find(|ch| ch.id == chan_id)
+                    .map(|ch| can_view_channel(&data, ch, &c.presence.name, c.presence.is_owner))
+                    .unwrap_or(false);
+                if can {
                     let _ = c.tx.send(payload.clone());
                 }
             }
         }
         broadcast_presence(state).await;
+        {
+            let calls = state.calls.lock().await;
+            for call in calls.values() {
+                if !call.active && profile_key(&call.to) == profile_key(&s.name) {
+                    send_direct(state, &s.client_id, serde_json::json!({
+                        "event": "dm_call_incoming",
+                        "call_id": call.id,
+                        "from": call.from,
+                        "expires_ms": call.created_ms + CALL_RING_TIMEOUT_MS,
+                    }).to_string());
+                }
+            }
+        }
         return true;
     }
 
@@ -3975,6 +5190,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 None if raw_content.trim().is_empty() => String::new(),
                 None => return true, // texto acima do limite, mesmo com anexo
             };
+            if let Err(msg) = moderation_block(state, s, &content).await {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
             // chat da sala de voz: canal de voz aceita mensagem de quem
             // está NA sala; histórico fica guardado e aparece ao entrar
             let my_voice = {
@@ -3983,8 +5202,15 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     .and_then(|c| c.presence.voice_channel.clone())
             };
             let mut data = state.data.lock().await;
-            let chan_kind = data.channels.iter()
-                .find(|c| c.id == channel_id).map(|c| c.kind.clone());
+            let channel = data.channels.iter()
+                .find(|c| c.id == channel_id).cloned();
+            let chan_kind = channel.as_ref().map(|c| c.kind.clone());
+            // canal privado sem acesso: nem posta, nem sabe que existe
+            if let Some(chan) = &channel {
+                if !can_view_channel(&data, chan, &s.name, s.is_owner) {
+                    return true;
+                }
+            }
             let allowed = match chan_kind.as_deref() {
                 Some("text") => true,
                 Some("voice") => my_voice.as_deref() == Some(channel_id),
@@ -3996,6 +5222,23 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         err_json("Entre na sala de voz para usar o chat dela."));
                 }
                 return true;
+            }
+            // modo lento do canal (dono/moderador isentos)
+            if let Some(chan) = &channel {
+                if chan.kind == "text" && chan.slowmode_secs > 0
+                    && !is_moderator(&data, &s.name, s.is_owner)
+                {
+                    let key = format!("{}\n{}", channel_id, profile_key(&s.name));
+                    let last = lock_std(&state.slowmode_last).get(&key).copied();
+                    let wait = slowmode_wait_secs(last, now, chan.slowmode_secs);
+                    if wait > 0 {
+                        send_direct(state, &s.client_id, err_json(&format!(
+                            "🐌 Modo lento neste canal: espere {} segundo(s) para mandar outra mensagem.",
+                            wait
+                        )));
+                        return true;
+                    }
+                }
             }
             // comandos da casa: /dado e /moeda viram mensagem do sistema;
             // /shrug e /me viram mensagem normal transformada
@@ -4070,9 +5313,36 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             save_data(&state.data_file, &data);
             drop(data);
             s.recent_msgs.push(now);
-            let _ = state
-                .tx
-                .send(serde_json::json!({ "event": "message", "message": msg }).to_string());
+            {
+                let key = format!("{}\n{}", channel_id, profile_key(&s.name));
+                lock_std(&state.slowmode_last).insert(key, now);
+            }
+            let payload = serde_json::json!({ "event": "message", "message": msg.clone() }).to_string();
+            send_to_channel_viewers(state, channel_id, &payload).await;
+            // push no celular: mencionado offline recebe (agrupado);
+            // quem está online já viu/ouviu. Canal privado só menciona
+            // quem pode ver o canal.
+            if !msg.system {
+                let (mentioned, channel_name) = {
+                    let data = state.data.lock().await;
+                    let chan = data.channels.iter().find(|c| c.id == channel_id);
+                    let names = mentioned_push_names(&data, &msg.content, &s.name)
+                        .into_iter()
+                        .filter(|key| chan.map(|c| can_view_channel(&data, c, key, false)).unwrap_or(false))
+                        .collect::<Vec<_>>();
+                    (names, chan.map(|c| c.name.clone()).unwrap_or_default())
+                };
+                for key in mentioned {
+                    let preview: String = msg.content.chars().take(120).collect();
+                    maybe_push(
+                        state,
+                        &key,
+                        format!("{} mencionou você no #{}", s.name, channel_name),
+                        preview,
+                        "mention",
+                    );
+                }
+            }
         }
 
         "edit_message" => {
@@ -4082,64 +5352,105 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 Some(c) => c,
                 None => return true,
             };
-            let mut data = state.data.lock().await;
-            if let Some(msg) = data
-                .messages
-                .get_mut(channel_id)
-                .and_then(|l| l.iter_mut().find(|m| m.id == message_id))
-            {
-                if msg.author_id == s.user_id {
-                    msg.content = content;
-                    msg.edited = true;
-                    let updated = msg.clone();
-                    save_data(&state.data_file, &data);
-                    drop(data);
-                    let _ = state.tx.send(
-                        serde_json::json!({ "event": "message_updated", "message": updated }).to_string(),
-                    );
+            if let Err(msg) = moderation_block(state, s, &content).await {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
+            let updated = {
+                let mut data = state.data.lock().await;
+                let can = data.channels.iter().find(|c| c.id == channel_id)
+                    .map(|c| can_view_channel(&data, c, &s.name, s.is_owner))
+                    .unwrap_or(false);
+                if !can { return true; }
+                let mut updated = None;
+                if let Some(msg) = data
+                    .messages
+                    .get_mut(channel_id)
+                    .and_then(|l| l.iter_mut().find(|m| m.id == message_id))
+                {
+                    if msg.author_id == s.user_id && !msg.system {
+                        msg.content = content;
+                        msg.edited = true;
+                        updated = Some(msg.clone());
+                    }
                 }
+                if updated.is_some() {
+                    save_data(&state.data_file, &data);
+                }
+                updated
+            };
+            if let Some(updated) = updated {
+                let payload = serde_json::json!({
+                    "event": "message_updated", "message": updated }).to_string();
+                send_to_channel_viewers(state, channel_id, &payload).await;
             }
         }
 
         "delete_message" => {
             let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
             let message_id = v.get("message_id").and_then(|x| x.as_str()).unwrap_or("");
-            let mut data = state.data.lock().await;
-            let mut removed = false;
-            if let Some(list) = data.messages.get_mut(channel_id) {
-                if let Some(pos) = list.iter().position(|m| {
-                    m.id == message_id && (m.author_id == s.user_id || s.is_owner)
-                }) {
-                    list.remove(pos);
-                    removed = true;
+            let mut removed_msg: Option<ChatMessage> = None;
+            let mut pins_now: Vec<String> = Vec::new();
+            let mut pins_changed = false;
+            let mut attachment_to_delete: Option<UploadMeta> = None;
+            let mut mod_deleted_other: Option<String> = None;
+            {
+                let mut data = state.data.lock().await;
+                let can = data.channels.iter().find(|c| c.id == channel_id)
+                    .map(|c| can_view_channel(&data, c, &s.name, s.is_owner))
+                    .unwrap_or(false);
+                if !can { return true; }
+                let can_delete_others =
+                    has_permission(&data, &s.name, s.is_owner, "delete_messages");
+                if let Some(list) = data.messages.get_mut(channel_id) {
+                    if let Some(pos) = list.iter().position(|m| {
+                        m.id == message_id
+                            && (m.author_id == s.user_id || can_delete_others)
+                    }) {
+                        removed_msg = Some(list.remove(pos));
+                    }
+                }
+                if let Some(msg) = &removed_msg {
+                    if msg.author_id != s.user_id {
+                        mod_deleted_other = Some(msg.author.clone());
+                    }
+                    pins_changed = prune_pins(&mut data, channel_id);
+                    if pins_changed {
+                        pins_now = data.pins.get(channel_id).cloned().unwrap_or_default();
+                    }
+                    // anexo da mensagem apagada: se ninguém mais
+                    // referencia, o arquivo sai do disco junto
+                    if let Some(att) = &msg.attachment {
+                        if !referenced_upload_ids(&data).contains(&att.id) {
+                            attachment_to_delete = data.uploads.remove(&att.id);
+                        }
+                    }
+                    save_data(&state.data_file, &data);
                 }
             }
-            let pins_changed = removed && prune_pins(&mut data, channel_id);
-            let pins_now = if pins_changed {
-                data.pins.get(channel_id).cloned().unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            if removed {
-                save_data(&state.data_file, &data);
-                drop(data);
-                let _ = state.tx.send(
-                    serde_json::json!({
-                        "event": "message_deleted",
-                        "channel_id": channel_id,
-                        "message_id": message_id,
-                    })
-                    .to_string(),
-                );
+            if removed_msg.is_some() {
+                if let Some(meta) = attachment_to_delete {
+                    let _ = std::fs::remove_file(state.uploads_dir.join(&meta.disk_name));
+                }
+                if let Some(author) = mod_deleted_other {
+                    record_owner_action(state, owner_log_entry(
+                        s, "delete_message", &author, "",
+                        &format!("mensagem apagada no canal {}", channel_id),
+                    )).await;
+                }
+                let payload = serde_json::json!({
+                    "event": "message_deleted",
+                    "channel_id": channel_id,
+                    "message_id": message_id,
+                }).to_string();
+                send_to_channel_viewers(state, channel_id, &payload).await;
                 if pins_changed {
-                    let _ = state.tx.send(
-                        serde_json::json!({
-                            "event": "pins_updated",
-                            "channel_id": channel_id,
-                            "pins": pins_now,
-                        })
-                        .to_string(),
-                    );
+                    let payload = serde_json::json!({
+                        "event": "pins_updated",
+                        "channel_id": channel_id,
+                        "pins": pins_now,
+                    }).to_string();
+                    send_to_channel_viewers(state, channel_id, &payload).await;
                 }
             }
         }
@@ -4150,6 +5461,20 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             let emoji = v.get("emoji").and_then(|x| x.as_str()).unwrap_or("").trim();
             if !valid_reaction(emoji) {
                 return true;
+            }
+            {
+                let data = state.data.lock().await;
+                let can = data.channels.iter().find(|c| c.id == channel_id)
+                    .map(|c| can_view_channel(&data, c, &s.name, s.is_owner))
+                    .unwrap_or(false);
+                if !can { return true; }
+                if !is_moderator(&data, &s.name, s.is_owner)
+                    && timeout_of(&data, &s.name, now_ms()).is_some()
+                {
+                    send_direct(state, &s.client_id,
+                        err_json("⏳ Você está de castigo e não pode reagir agora."));
+                    return true;
+                }
             }
             let mut data = state.data.lock().await;
             let mut updated: Option<ChatMessage> = None;
@@ -4182,14 +5507,15 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             if let Some(msg) = updated {
                 save_data(&state.data_file, &data);
                 drop(data);
-                let _ = state.tx.send(
-                    serde_json::json!({ "event": "message_updated", "message": msg }).to_string(),
-                );
+                let payload = serde_json::json!({
+                    "event": "message_updated", "message": msg }).to_string();
+                send_to_channel_viewers(state, channel_id, &payload).await;
             }
         }
 
-        // Fixar/desafixar: qualquer pessoa pode (o dono vem numa leva futura).
-        // Só mensagem existente de canal de texto; broadcast só se mudou.
+        // Fixar/desafixar: dono ou permissão pin_messages. Transição:
+        // enquanto NENHUM cargo tem pin_messages, qualquer pessoa fixa
+        // como antes; ao dar a permissão a um cargo, só quem tem fixa.
         "pin_message" | "unpin_message" => {
             let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
             let message_id = v.get("message_id").and_then(|x| x.as_str()).unwrap_or("");
@@ -4197,15 +5523,25 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 return true;
             }
             let mut data = state.data.lock().await;
+            let channel = data.channels.iter().find(|c| c.id == channel_id).cloned();
+            let can = channel.as_ref()
+                .map(|c| can_view_channel(&data, c, &s.name, s.is_owner))
+                .unwrap_or(false);
+            if !can {
+                return true;
+            }
+            if any_role_has_permission(&data, "pin_messages")
+                && !has_permission(&data, &s.name, s.is_owner, "pin_messages")
+            {
+                send_direct(state, &s.client_id,
+                    err_json("Só quem tem a permissão de fixar mensagens pode fazer isso."));
+                return true;
+            }
             let exists = data
-                .channels
-                .iter()
-                .any(|c| c.id == channel_id)
-                && data
-                    .messages
-                    .get(channel_id)
-                    .map(|l| l.iter().any(|m| m.id == message_id))
-                    .unwrap_or(false);
+                .messages
+                .get(channel_id)
+                .map(|l| l.iter().any(|m| m.id == message_id))
+                .unwrap_or(false);
             if !exists {
                 return true;
             }
@@ -4215,29 +5551,25 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 let pins_now = pins.clone();
                 save_data(&state.data_file, &data);
                 drop(data);
-                let _ = state.tx.send(
-                    serde_json::json!({
-                        "event": "pins_updated",
-                        "channel_id": channel_id,
-                        "pins": pins_now,
-                    })
-                    .to_string(),
-                );
+                let payload = serde_json::json!({
+                    "event": "pins_updated",
+                    "channel_id": channel_id,
+                    "pins": pins_now,
+                }).to_string();
+                send_to_channel_viewers(state, channel_id, &payload).await;
             }
         }
 
         "typing" => {
             let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
             if !channel_id.is_empty() && channel_id.len() <= 64 {
-                let _ = state.tx.send(
-                    serde_json::json!({
-                        "event": "typing",
-                        "channel_id": channel_id,
-                        "client_id": s.client_id,
-                        "name": s.name,
-                    })
-                    .to_string(),
-                );
+                let payload = serde_json::json!({
+                    "event": "typing",
+                    "channel_id": channel_id,
+                    "client_id": s.client_id,
+                    "name": s.name,
+                }).to_string();
+                send_to_channel_viewers(state, channel_id, &payload).await;
             }
         }
 
@@ -4262,6 +5594,15 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
             };
             let mut data = state.data.lock().await;
+            // transição: enquanto nenhum cargo tem manage_channels,
+            // qualquer pessoa cria canal como antes
+            if any_role_has_permission(&data, "manage_channels")
+                && !has_permission(&data, &s.name, s.is_owner, "manage_channels")
+            {
+                send_direct(state, &s.client_id,
+                    err_json("Só quem tem a permissão de gerenciar canais pode criar canal."));
+                return true;
+            }
             if data.channels.len() >= MAX_CHANNELS {
                 send_direct(state, &s.client_id, err_json("Limite de canais atingido."));
                 return true;
@@ -4286,13 +5627,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 afk: false,
                 category_id,
                 position,
+                ..Default::default()
             };
             data.channels.push(channel.clone());
             save_data(&state.data_file, &data);
             drop(data);
-            let _ = state.tx.send(
-                serde_json::json!({ "event": "channel_created", "channel": channel }).to_string(),
-            );
+            let payload = serde_json::json!({
+                "event": "channel_created", "channel": channel }).to_string();
+            send_to_channel_viewers(state, &channel.id, &payload).await;
         }
 
         // --- voz / presença --------------------------------------------------
@@ -4306,10 +5648,30 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             let (is_voice, afk_id) = {
                 let data = state.data.lock().await;
                 (
-                    data.channels.iter().any(|c| c.id == channel_id && c.kind == "voice"),
+                    data.channels.iter().any(|c| {
+                        c.id == channel_id && c.kind == "voice"
+                            && can_view_channel(&data, c, &s.name, s.is_owner)
+                    }),
                     data.server.afk_channel_id.clone(),
                 )
             };
+            // sala temporária de chamada DM: só os dois participantes,
+            // e só depois de aceita
+            let is_voice = if is_voice {
+                true
+            } else if channel_id.starts_with("call:") {
+                let calls = state.calls.lock().await;
+                calls.values().any(|c| c.active && c.room == channel_id
+                    && (profile_key(&c.from) == profile_key(&s.name)
+                        || profile_key(&c.to) == profile_key(&s.name)))
+            } else {
+                false
+            };
+            if !is_voice {
+                send_direct(state, &s.client_id,
+                    err_json("🔒 Essa sala é privada e seu cargo não tem acesso a ela."));
+                return true;
+            }
             if is_voice {
                 let mut clients = state.clients.lock().await;
                 if let Some(c) = clients.get_mut(&s.client_id) {
@@ -4332,6 +5694,25 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "voice_leave" => {
+            let leaving_room = {
+                let clients = state.clients.lock().await;
+                clients.get(&s.client_id)
+                    .and_then(|c| c.presence.voice_channel.clone())
+            };
+            if let Some(room) = leaving_room.filter(|r| r.starts_with("call:")) {
+                let removed = {
+                    let mut calls = state.calls.lock().await;
+                    let id = calls.values().find(|c| c.room == room).map(|c| c.id.clone());
+                    id.and_then(|id| calls.remove(&id))
+                };
+                if let Some(call) = removed {
+                    let payload = serde_json::json!({
+                        "event": "dm_call_ended", "call_id": call.id, "reason": "encerrada",
+                    }).to_string();
+                    send_to_name(state, &call.from, &payload).await;
+                    send_to_name(state, &call.to, &payload).await;
+                }
+            }
             let mut clients = state.clients.lock().await;
             if let Some(c) = clients.get_mut(&s.client_id) {
                 c.presence.voice_channel = None;
@@ -4847,6 +6228,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             })
                             .to_string(),
                         );
+                        broadcast_channels_filtered(state).await;
                         broadcast_presence(state).await;
                     } else {
                         let payload = match auth_failed(state, &key, now) {
@@ -4895,6 +6277,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 None if raw_content.trim().is_empty() => String::new(),
                 None => return true,
             };
+            if let Err(msg) = moderation_block(state, s, &content).await {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
             let content = if attachment_id.is_empty() {
                 transform_house_message(&content, &s.name).unwrap_or(content)
             } else { content };
@@ -4948,9 +6334,22 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             };
             s.recent_msgs.push(now);
             // só os dois lados recebem (todas as sessões de cada apelido)
-            let payload = serde_json::json!({ "event": "dm_message", "message": msg }).to_string();
+            let payload = serde_json::json!({ "event": "dm_message", "message": msg.clone() }).to_string();
             send_to_name(state, &msg.to, &payload).await;
             send_to_name(state, &msg.from, &payload).await;
+            // push no celular do destinatário offline (agrupado por DM)
+            let preview = if msg.content.is_empty() {
+                "Enviou um arquivo para você.".to_string()
+            } else {
+                msg.content.chars().take(120).collect()
+            };
+            maybe_push(
+                state,
+                &msg.to,
+                format!("💬 {}", msg.from),
+                preview,
+                "dm",
+            );
         }
 
         "dm_typing" => {
@@ -4967,6 +6366,255 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             }
         }
 
+        // --- presença de jogo (app de PC detecta o processo) -------------
+        // Só o app de PC manda isto (página dentro dele); no navegador
+        // ninguém manda e fica a atividade manual. Efêmero na presença.
+        "game_presence" => {
+            let game: String = v.get("game").and_then(|x| x.as_str()).unwrap_or("")
+                .trim().chars().filter(|c| !c.is_control())
+                .take(MAX_GAME_NAME).collect();
+            let game = game.trim().to_string();
+            let changed = {
+                let mut clients = state.clients.lock().await;
+                match clients.get_mut(&s.client_id) {
+                    Some(c) if c.presence.game != game => {
+                        c.presence.game_since_ms = if game.is_empty() { 0 } else { now_ms() };
+                        c.presence.game = game;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if changed {
+                broadcast_presence(state).await;
+            }
+        }
+
+        // --- push no celular: inscrição deste aparelho --------------------
+        "push_subscribe" => {
+            let endpoint = v.get("endpoint").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let p256dh = v.get("p256dh").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let auth = v.get("auth").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let keys_ok = b64url_decode(&p256dh).map(|b| b.len() == 65 && b[0] == 0x04).unwrap_or(false)
+                && b64url_decode(&auth).map(|b| b.len() >= 16).unwrap_or(false);
+            if !valid_push_endpoint(&endpoint) || !keys_ok {
+                send_direct(state, &s.client_id, err_json(
+                    "Não consegui ativar as notificações neste aparelho (inscrição inválida do navegador)."));
+                return true;
+            }
+            let count = {
+                let mut data = state.data.lock().await;
+                let list = data.push_subs.entry(profile_key(&s.name)).or_default();
+                list.retain(|sub| sub.endpoint != endpoint);
+                list.push(PushSub { endpoint, p256dh, auth, created_at: now_ms() });
+                while list.len() > MAX_PUSH_SUBS_PER_USER {
+                    list.remove(0); // aparelho mais antigo sai
+                }
+                let count = list.len();
+                save_data(&state.data_file, &data);
+                count
+            };
+            send_direct(state, &s.client_id, serde_json::json!({
+                "event": "push_status", "subscribed": true, "count": count,
+            }).to_string());
+        }
+
+        "push_unsubscribe" => {
+            let endpoint = v.get("endpoint").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let count = {
+                let mut data = state.data.lock().await;
+                let key = profile_key(&s.name);
+                let mut count = 0;
+                if let Some(list) = data.push_subs.get_mut(&key) {
+                    list.retain(|sub| sub.endpoint != endpoint);
+                    count = list.len();
+                    if list.is_empty() {
+                        data.push_subs.remove(&key);
+                    }
+                }
+                save_data(&state.data_file, &data);
+                count
+            };
+            send_direct(state, &s.client_id, serde_json::json!({
+                "event": "push_status", "subscribed": count > 0, "count": count,
+            }).to_string());
+        }
+
+        "push_test" => {
+            // teste explícito: vai mesmo com o FST aberto e sem agrupar
+            let state2 = state.clone();
+            let name = s.name.clone();
+            let cid = s.client_id.clone();
+            tokio::spawn(async move {
+                let delivered = send_push_to_name(
+                    &state2, &name,
+                    "🔔 FST — teste de notificação",
+                    "Funcionou! Menções e DMs chegam aqui com o app fechado.",
+                    "test", "/",
+                ).await;
+                send_direct(&state2, &cid, serde_json::json!({
+                    "event": "push_test_result", "delivered": delivered,
+                }).to_string());
+            });
+        }
+
+        // --- chamada direta pela DM --------------------------------------
+        "dm_call" => {
+            let to = match v.get("to").and_then(|x| x.as_str()).and_then(sanitize_name) {
+                Some(t) if profile_key(&t) != profile_key(&s.name) => t,
+                _ => return true,
+            };
+            if s.rules_pending {
+                send_direct(state, &s.client_id,
+                    err_json("Aceite as regras do servidor para ligar."));
+                return true;
+            }
+            let (my_timeout, to_banned) = {
+                let data = state.data.lock().await;
+                (timeout_of(&data, &s.name, now_ms()).is_some(),
+                 data.bans.iter().any(|b| profile_key(&b.name) == profile_key(&to)))
+            };
+            if my_timeout {
+                send_direct(state, &s.client_id,
+                    err_json("⏱️ Você está de castigo temporário e não pode ligar agora."));
+                return true;
+            }
+            if to_banned {
+                send_direct(state, &s.client_id,
+                    err_json("Essa pessoa foi banida do servidor."));
+                return true;
+            }
+            let call = {
+                let mut calls = state.calls.lock().await;
+                let busy = calls.values().any(|c| {
+                    profile_key(&c.from) == profile_key(&s.name)
+                        || profile_key(&c.to) == profile_key(&s.name)
+                        || profile_key(&c.from) == profile_key(&to)
+                        || profile_key(&c.to) == profile_key(&to)
+                });
+                if busy {
+                    None
+                } else {
+                    let id = Uuid::new_v4().to_string();
+                    let call = DmCall {
+                        room: format!("call:{}", id),
+                        id: id.clone(),
+                        from: s.name.clone(),
+                        to: to.clone(),
+                        active: false,
+                        created_ms: now_ms(),
+                    };
+                    calls.insert(id, call.clone());
+                    Some(call)
+                }
+            };
+            let call = match call {
+                Some(c) => c,
+                None => {
+                    send_direct(state, &s.client_id,
+                        err_json("📞 Linha ocupada: você ou a outra pessoa já está numa chamada."));
+                    return true;
+                }
+            };
+            send_direct(state, &s.client_id, serde_json::json!({
+                "event": "dm_call_ringing",
+                "call_id": call.id, "to": call.to,
+                "expires_ms": call.created_ms + CALL_RING_TIMEOUT_MS,
+            }).to_string());
+            send_to_name(state, &call.to, &serde_json::json!({
+                "event": "dm_call_incoming",
+                "call_id": call.id, "from": call.from,
+                "expires_ms": call.created_ms + CALL_RING_TIMEOUT_MS,
+            }).to_string()).await;
+            // offline: push no celular (se ela abrir o app, o hello
+            // reenvia a chamada tocando enquanto não expirar)
+            maybe_push(state, &call.to,
+                format!("📞 {} está te ligando", call.from),
+                "Abra o FST para atender.".to_string(),
+                "call");
+            // timeout de 30s sem resposta
+            {
+                let state2 = state.clone();
+                let call_id = call.id.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(CALL_RING_TIMEOUT_MS as u64)).await;
+                    let expired = {
+                        let mut calls = state2.calls.lock().await;
+                        match calls.get(&call_id) {
+                            Some(c) if !c.active => calls.remove(&call_id),
+                            _ => None,
+                        }
+                    };
+                    if let Some(call) = expired {
+                        let payload = serde_json::json!({
+                            "event": "dm_call_ended", "call_id": call.id,
+                            "reason": "sem resposta",
+                        }).to_string();
+                        send_to_name(&state2, &call.from, &payload).await;
+                        send_to_name(&state2, &call.to, &payload).await;
+                    }
+                });
+            }
+        }
+
+        "dm_call_accept" => {
+            let call_id = v.get("call_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let accepted = {
+                let mut calls = state.calls.lock().await;
+                match calls.get_mut(&call_id) {
+                    Some(call) if !call.active
+                        && profile_key(&call.to) == profile_key(&s.name)
+                        && now_ms() - call.created_ms <= CALL_RING_TIMEOUT_MS =>
+                    {
+                        call.active = true;
+                        Some(call.clone())
+                    }
+                    _ => None,
+                }
+            };
+            match accepted {
+                Some(call) => {
+                    for (name, peer) in [(&call.from, &call.to), (&call.to, &call.from)] {
+                        send_to_name(state, name, &serde_json::json!({
+                            "event": "dm_call_accepted",
+                            "call_id": call.id, "room": call.room, "peer": peer,
+                        }).to_string()).await;
+                    }
+                }
+                None => {
+                    send_direct(state, &s.client_id,
+                        err_json("📞 Essa chamada já acabou ou expirou."));
+                }
+            }
+        }
+
+        "dm_call_decline" | "dm_call_cancel" | "dm_call_end" => {
+            let call_id = v.get("call_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let reason = match event {
+                "dm_call_decline" => "recusada",
+                "dm_call_cancel" => "cancelada",
+                _ => "encerrada",
+            };
+            let removed = {
+                let mut calls = state.calls.lock().await;
+                match calls.get(&call_id) {
+                    Some(call) if profile_key(&call.from) == profile_key(&s.name)
+                        || profile_key(&call.to) == profile_key(&s.name) =>
+                    {
+                        calls.remove(&call_id)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(call) = removed {
+                let payload = serde_json::json!({
+                    "event": "dm_call_ended", "call_id": call.id, "reason": reason,
+                }).to_string();
+                send_to_name(state, &call.from, &payload).await;
+                send_to_name(state, &call.to, &payload).await;
+            }
+        }
+
         // --- soundboard: toca para toda a sala de voz ----------------------
         "soundboard" => {
             let sound = v.get("sound").and_then(|x| x.as_str()).unwrap_or("");
@@ -4979,7 +6627,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 match clients.get(&s.client_id) {
                     Some(c) => (
                         c.presence.voice_channel.clone(),
-                        c.presence.server_muted || c.presence.server_deafened,
+                        c.presence.server_muted || c.presence.server_deafened
+                            || c.presence.timeout_until_ms > now,
                     ),
                     None => (None, false),
                 }
@@ -5033,23 +6682,57 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
 
         // --- poderes de dono (tudo validado aqui) --------------------------
         "owner_action" => {
-            if !s.is_owner {
-                send_direct(state, &s.client_id, err_json("Só o dono do servidor pode fazer isso."));
-                return true;
-            }
             let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
+            // dono pode tudo; moderador só o que a permissão do cargo
+            // libera (permission_for_action); resto é só dono — senhas,
+            // backup, cargos, automod, sessões e configurações nunca
+            // vão para moderador, validado aqui no servidor.
+            if !s.is_owner {
+                let allowed = {
+                    let data = state.data.lock().await;
+                    match permission_for_action(action) {
+                        Some("") => is_moderator(&data, &s.name, false),
+                        Some(perm) => has_permission(&data, &s.name, false, perm),
+                        None => false,
+                    }
+                };
+                if !allowed {
+                    send_direct(state, &s.client_id, err_json(
+                        "Você não tem permissão para isso. Peça ao dono do servidor."));
+                    return true;
+                }
+            }
             match action {
                 "server_mute" | "server_unmute" | "server_deafen" | "server_undeafen"
                 | "disconnect_voice" | "move" => {
                     let target_id = v.get("target_id").and_then(|x| x.as_str()).unwrap_or("");
                     let dest = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
                     if action == "move" {
-                        let is_voice = {
+                        let (is_voice, target_allowed) = {
                             let data = state.data.lock().await;
-                            data.channels.iter().any(|c| c.id == dest && c.kind == "voice")
+                            let chan = data.channels.iter().find(|c| c.id == dest);
+                            let is_voice = chan.map(|c| c.kind == "voice").unwrap_or(false);
+                            // sala privada: só move quem tem acesso a ela
+                            let allowed = match chan {
+                                Some(ch) if ch.private => {
+                                    let clients = state.clients.lock().await;
+                                    match clients.get(target_id) {
+                                        Some(c) => can_view_channel(
+                                            &data, ch, &c.presence.name, c.presence.is_owner),
+                                        None => false,
+                                    }
+                                }
+                                _ => true,
+                            };
+                            (is_voice, allowed)
                         };
                         if !is_voice {
                             send_direct(state, &s.client_id, err_json("Canal de voz de destino inválido."));
+                            return true;
+                        }
+                        if !target_allowed {
+                            send_direct(state, &s.client_id, err_json(
+                                "Essa sala é privada e a pessoa não tem cargo autorizado para entrar nela."));
                             return true;
                         }
                     }
@@ -5208,18 +6891,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             c.presence.watching.retain(|w| !occupants.contains(w));
                         }
                     }
-                    let _ = state.tx.send(
-                        serde_json::json!({
-                            "event": "channel_deleted",
-                            "channel_id": channel_id,
-                        })
-                        .to_string(),
-                    );
-                    if let Some(chan) = recreated_afk {
-                        let _ = state.tx.send(
-                            serde_json::json!({ "event": "channel_created", "channel": chan })
-                                .to_string(),
-                        );
+                    // lista nova filtrada: quem via o canal perde ele,
+                    // quem não via nem fica sabendo que existia
+                    broadcast_channels_filtered(state).await;
+                    if recreated_afk.is_some() {
                         broadcast_server(state).await;
                     }
                     for id in occupants {
@@ -5292,10 +6967,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         save_data(&state.data_file, &data);
                         updated
                     };
-                    let _ = state.tx.send(
-                        serde_json::json!({ "event": "channel_updated", "channel": updated })
-                            .to_string(),
-                    );
+                    let payload = serde_json::json!({
+                        "event": "channel_updated", "channel": updated }).to_string();
+                    send_to_channel_viewers(state, channel_id, &payload).await;
                     broadcast_owner_log(state).await;
                 }
                 // --- expulsar: desconecta e barra a volta por 30 min ------
@@ -5580,7 +7254,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         return true;
                     }
                     s.recent_admin.push(now);
-                    let snapshot = build_admin_snapshot(state).await;
+                    let snapshot = build_admin_snapshot(state, &s.name, s.is_owner).await;
                     send_direct(state, &s.client_id, snapshot.to_string());
                 }
                 // --- painel: desconectar do servidor (sem expulsar) ------
@@ -5675,6 +7349,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             afk: false,
                             category_id,
                             position,
+                            ..Default::default()
                         };
                         data.channels.push(channel.clone());
                         push_owner_log(
@@ -5690,10 +7365,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         save_data(&state.data_file, &data);
                         channel
                     };
-                    let _ = state.tx.send(
-                        serde_json::json!({ "event": "channel_created", "channel": channel })
-                            .to_string(),
-                    );
+                    let payload = serde_json::json!({
+                        "event": "channel_created", "channel": channel }).to_string();
+                    send_to_channel_viewers(state, &channel.id, &payload).await;
                     broadcast_owner_log(state).await;
                     send_direct(
                         state,
@@ -5946,6 +7620,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         }
                     };
                     let role_id = v.get("role_id").and_then(|x| x.as_str()).unwrap_or("");
+                    let permissions = permissions_from_json(v);
                     let result = {
                         let mut data = state.data.lock().await;
                         if data.roles.iter().any(|r| r.id != role_id
@@ -5955,10 +7630,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             if data.roles.len() >= MAX_ROLES {
                                 Err("Limite de cargos atingido.".to_string())
                             } else {
-                                let role = Role { id: Uuid::new_v4().to_string(), name: name.clone(), color };
+                                let role = Role { id: Uuid::new_v4().to_string(), name: name.clone(), color, permissions: permissions.clone() };
                                 data.roles.push(role);
                                 push_owner_log(&mut data, owner_log_entry(
-                                    s, "create_role", &name, "", "cargo criado (só visual)"));
+                                    s, "create_role", &name, "",
+                                    &format!("cargo criado; permissões: {}",
+                                        if permissions.is_empty() { "nenhuma (só visual)".to_string() }
+                                        else { permissions.join(", ") })));
                                 save_data(&state.data_file, &data);
                                 Ok(format!("Cargo {} criado.", name))
                             }
@@ -5967,8 +7645,12 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 Some(role) => {
                                     role.name = name.clone();
                                     role.color = color;
+                                    role.permissions = permissions.clone();
                                     push_owner_log(&mut data, owner_log_entry(
-                                        s, "update_role", &name, "", "cargo editado"));
+                                        s, "update_role", &name, "",
+                                        &format!("cargo editado; permissões: {}",
+                                            if permissions.is_empty() { "nenhuma (só visual)".to_string() }
+                                            else { permissions.join(", ") })));
                                     save_data(&state.data_file, &data);
                                     Ok(format!("Cargo {} atualizado.", name))
                                 }
@@ -6328,9 +8010,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     };
                     match updated {
                         Some(chan) => {
-                            let _ = state.tx.send(serde_json::json!({
+                            let payload = serde_json::json!({
                                 "event": "channel_updated", "channel": chan,
-                            }).to_string());
+                            }).to_string();
+                            send_to_channel_viewers(state, channel_id, &payload).await;
                             broadcast_channels(state).await;
                             send_direct(state, &s.client_id, serde_json::json!({
                                 "event": "owner_action_ok", "action": action,
@@ -6374,6 +8057,364 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         "message": if enabled {
                             format!("Regras ligadas (versão {}). Quem não aceitou vê a tela ao entrar.", version)
                         } else { "Regras desligadas.".to_string() },
+                    }).to_string());
+                }
+
+                // --- canal privado: quem pode ver/entrar ------------------
+                "set_channel_privacy" => {
+                    let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
+                    let private = v.get("private").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let allowed_raw: Vec<String> = v.get("allowed_role_ids")
+                        .and_then(|x| x.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                        .unwrap_or_default();
+                    let result = {
+                        let mut data = state.data.lock().await;
+                        let allowed: Vec<String> = allowed_raw.into_iter()
+                            .filter(|id| data.roles.iter().any(|r| &r.id == id))
+                            .collect();
+                        match data.channels.iter_mut().find(|c| c.id == channel_id) {
+                            Some(chan) if private && chan.afk => {
+                                Err("A sala AFK não pode ser privada (todo mundo precisa poder cair nela).".to_string())
+                            }
+                            Some(chan) => {
+                                chan.private = private;
+                                chan.allowed_role_ids = if private { allowed } else { Vec::new() };
+                                let name = chan.name.clone();
+                                push_owner_log(&mut data, owner_log_entry(
+                                    s, "set_channel_privacy", &name, "",
+                                    if private { "canal virou privado" } else { "canal virou público" }));
+                                save_data(&state.data_file, &data);
+                                Ok(name)
+                            }
+                            None => Err("Canal não encontrado.".to_string()),
+                        }
+                    };
+                    match result {
+                        Ok(name) => {
+                            broadcast_channels_filtered(state).await;
+                            enforce_voice_access(state).await;
+                            broadcast_owner_log(state).await;
+                            send_direct(state, &s.client_id, serde_json::json!({
+                                "event": "owner_action_ok", "action": action,
+                                "message": if private {
+                                    format!("🔒 Canal {} agora é privado.", name)
+                                } else {
+                                    format!("Canal {} agora é público.", name)
+                                },
+                            }).to_string());
+                        }
+                        Err(msg) => send_direct(state, &s.client_id, err_json(&msg)),
+                    }
+                }
+                // --- modo lento do canal ----------------------------------
+                "set_slowmode" => {
+                    let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
+                    let seconds = v.get("seconds").and_then(|x| x.as_i64())
+                        .unwrap_or(0).clamp(0, MAX_SLOWMODE_SECS);
+                    let result = {
+                        let mut data = state.data.lock().await;
+                        match data.channels.iter_mut()
+                            .find(|c| c.id == channel_id && c.kind == "text")
+                        {
+                            Some(chan) => {
+                                chan.slowmode_secs = seconds;
+                                let name = chan.name.clone();
+                                push_owner_log(&mut data, owner_log_entry(
+                                    s, "set_slowmode", &name, "",
+                                    &format!("modo lento: {}s", seconds)));
+                                save_data(&state.data_file, &data);
+                                Ok(name)
+                            }
+                            None => Err("Canal de texto não encontrado.".to_string()),
+                        }
+                    };
+                    match result {
+                        Ok(name) => {
+                            broadcast_channels_filtered(state).await;
+                            broadcast_owner_log(state).await;
+                            send_direct(state, &s.client_id, serde_json::json!({
+                                "event": "owner_action_ok", "action": action,
+                                "message": if seconds > 0 {
+                                    format!("🐌 Modo lento de {}s ligado em #{}.", seconds, name)
+                                } else {
+                                    format!("Modo lento desligado em #{}.", name)
+                                },
+                            }).to_string());
+                        }
+                        Err(msg) => send_direct(state, &s.client_id, err_json(&msg)),
+                    }
+                }
+                // --- castigo temporário (timeout) -------------------------
+                "timeout" | "untimeout" => {
+                    let (target_name, target_user_id) =
+                        match resolve_owner_target(state, v).await {
+                            Ok(x) => x,
+                            Err(msg) => {
+                                send_direct(state, &s.client_id, err_json(&msg));
+                                return true;
+                            }
+                        };
+                    if let Some(msg) =
+                        owner_target_refusal(state, s, &target_name, &target_user_id).await
+                    {
+                        send_direct(state, &s.client_id, err_json(msg));
+                        return true;
+                    }
+                    if action == "untimeout" {
+                        let removed = {
+                            let mut data = state.data.lock().await;
+                            let removed = data.timeouts
+                                .remove(&profile_key(&target_name)).is_some();
+                            if removed {
+                                push_owner_log(&mut data, owner_log_entry(
+                                    s, "untimeout", &target_name, &target_user_id,
+                                    "castigo removido antes do prazo"));
+                                save_data(&state.data_file, &data);
+                            }
+                            removed
+                        };
+                        if !removed {
+                            send_direct(state, &s.client_id,
+                                err_json("Essa pessoa não está de castigo."));
+                            return true;
+                        }
+                        send_to_name(state, &target_name, &serde_json::json!({
+                            "event": "owner_notice", "action": "untimeout",
+                            "message": format!("{} liberou você do castigo. Já pode conversar.", s.name),
+                        }).to_string()).await;
+                        broadcast_presence(state).await;
+                        broadcast_owner_log(state).await;
+                        send_direct(state, &s.client_id, serde_json::json!({
+                            "event": "owner_action_ok", "action": action,
+                            "message": format!("Castigo de {} removido.", target_name),
+                        }).to_string());
+                        return true;
+                    }
+                    let minutes = v.get("minutes").and_then(|x| x.as_i64())
+                        .unwrap_or(10).clamp(MIN_TIMEOUT_MINUTES, MAX_TIMEOUT_MINUTES);
+                    let reason = sanitize_ban_reason(
+                        v.get("reason").and_then(|x| x.as_str()).unwrap_or(""));
+                    let until = now_ms() + minutes * 60_000;
+                    {
+                        let mut data = state.data.lock().await;
+                        data.timeouts.insert(profile_key(&target_name), TimeoutRecord {
+                            name: target_name.clone(),
+                            until_ms: until,
+                            reason: reason.clone(),
+                            by: s.name.clone(),
+                        });
+                        push_owner_log(&mut data, owner_log_entry(
+                            s, "timeout", &target_name, &target_user_id,
+                            &format!("{} min{}", minutes,
+                                if reason.is_empty() { String::new() }
+                                else { format!(": {}", reason) })));
+                        save_data(&state.data_file, &data);
+                    }
+                    send_to_name(state, &target_name, &serde_json::json!({
+                        "event": "owner_notice", "action": "timeout",
+                        "message": format!(
+                            "⏳ {} colocou você de castigo por {}. Sem postar, sem DM e sem ser ouvido na voz até lá.{}",
+                            s.name, timeout_label(until, now_ms()),
+                            if reason.is_empty() { String::new() }
+                            else { format!(" Motivo: {}.", reason) }),
+                    }).to_string()).await;
+                    broadcast_presence(state).await;
+                    broadcast_owner_log(state).await;
+                    send_direct(state, &s.client_id, serde_json::json!({
+                        "event": "owner_action_ok", "action": action,
+                        "message": format!("{} está de castigo por {}.",
+                            target_name, timeout_label(until, now_ms())),
+                    }).to_string());
+                }
+                // --- sessões: derrubar uma conexão específica -------------
+                "disconnect_session" => {
+                    let target_id = v.get("client_id").and_then(|x| x.as_str()).unwrap_or("");
+                    if target_id.is_empty() || target_id == s.client_id {
+                        send_direct(state, &s.client_id,
+                            err_json("Não dá para derrubar a sua própria sessão atual."));
+                        return true;
+                    }
+                    let target = {
+                        let clients = state.clients.lock().await;
+                        clients.get(target_id)
+                            .filter(|c| !c.presence.name.is_empty())
+                            .map(|c| (c.presence.name.clone(), c.presence.user_id.clone()))
+                    };
+                    let (target_name, target_user_id) = match target {
+                        Some(x) => x,
+                        None => {
+                            send_direct(state, &s.client_id,
+                                err_json("Sessão não encontrada (talvez já tenha caído)."));
+                            return true;
+                        }
+                    };
+                    let notice = serde_json::json!({
+                        "event": "owner_notice", "action": "disconnect",
+                        "message": format!("{} (dono) derrubou esta conexão. Você pode entrar de novo.", s.name),
+                    }).to_string();
+                    // derruba só esta sessão (não o apelido inteiro)
+                    let mut targets = Vec::new();
+                    {
+                        let mut clients = state.clients.lock().await;
+                        if let Some(c) = clients.get_mut(target_id) {
+                            targets.push((c.tx.clone(), c.force_close.clone()));
+                            c.presence.voice_channel = None;
+                            c.presence.camera = false;
+                            c.presence.screen = false;
+                            c.presence.watching.clear();
+                            c.presence.name = String::new();
+                        }
+                        for c in clients.values_mut() {
+                            c.presence.watching.retain(|w| w != target_id);
+                        }
+                    }
+                    lock_std(&state.revoked_clients).insert(target_id.to_string());
+                    for (tx, fc) in targets {
+                        let _ = tx.send(notice.clone());
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            fc.notify_one();
+                        });
+                    }
+                    broadcast_presence(state).await;
+                    record_owner_action(state, owner_log_entry(
+                        s, "disconnect_session", &target_name, &target_user_id,
+                        "uma sessão derrubada pelo painel")).await;
+                    send_direct(state, &s.client_id, serde_json::json!({
+                        "event": "owner_action_ok", "action": action,
+                        "message": format!("Sessão de {} derrubada.", target_name),
+                    }).to_string());
+                }
+                // --- automod (só dono) ------------------------------------
+                "set_automod" => {
+                    let words_raw: Vec<String> = v.get("words")
+                        .and_then(|x| x.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                        .unwrap_or_default();
+                    let settings = AutomodSettings {
+                        words: sanitize_automod_words(&words_raw),
+                        action: if v.get("action_mode").and_then(|x| x.as_str()) == Some("log") {
+                            "log".to_string()
+                        } else { "delete".to_string() },
+                        block_links_no_role: v.get("block_links_no_role")
+                            .and_then(|x| x.as_bool()).unwrap_or(false),
+                        flood_count: v.get("flood_count").and_then(|x| x.as_i64())
+                            .unwrap_or(8).clamp(0, 100),
+                        flood_window_secs: v.get("flood_window_secs").and_then(|x| x.as_i64())
+                            .unwrap_or(5).clamp(1, 300),
+                        flood_pause_secs: v.get("flood_pause_secs").and_then(|x| x.as_i64())
+                            .unwrap_or(30).clamp(1, 3600),
+                    };
+                    {
+                        let mut data = state.data.lock().await;
+                        data.automod = settings.clone();
+                        push_owner_log(&mut data, owner_log_entry(
+                            s, "set_automod", "", "",
+                            &format!("{} palavra(s), ação {}, links sem cargo: {}, flood {}/{}s pausa {}s",
+                                settings.words.len(), settings.action,
+                                if settings.block_links_no_role { "bloqueia" } else { "libera" },
+                                settings.flood_count, settings.flood_window_secs,
+                                settings.flood_pause_secs)));
+                        save_data(&state.data_file, &data);
+                    }
+                    broadcast_owner_log(state).await;
+                    send_direct(state, &s.client_id, serde_json::json!({
+                        "event": "owner_action_ok", "action": action,
+                        "message": "🤖 Automod salvo.",
+                    }).to_string());
+                }
+                // --- cota de uploads (só dono) ----------------------------
+                "set_uploads_quota" => {
+                    let quota = v.get("quota_bytes").and_then(|x| x.as_u64())
+                        .unwrap_or(DEFAULT_UPLOADS_QUOTA_BYTES)
+                        .clamp(MIN_UPLOADS_QUOTA_BYTES, MAX_UPLOADS_QUOTA_BYTES);
+                    {
+                        let mut data = state.data.lock().await;
+                        data.uploads_quota_bytes = quota;
+                        push_owner_log(&mut data, owner_log_entry(
+                            s, "set_uploads_quota", "", "",
+                            &format!("cota de uploads: {} bytes", quota)));
+                        save_data(&state.data_file, &data);
+                    }
+                    broadcast_owner_log(state).await;
+                    send_direct(state, &s.client_id, serde_json::json!({
+                        "event": "owner_action_ok", "action": action,
+                        "message": "Cota de uploads salva.",
+                    }).to_string());
+                }
+                // --- limpar arquivos órfãos (só dono, com confirmação) ----
+                "cleanup_orphans" => {
+                    if v.get("confirm").and_then(|x| x.as_bool()) != Some(true) {
+                        send_direct(state, &s.client_id,
+                            err_json("Confirme a limpeza para apagar os arquivos órfãos."));
+                        return true;
+                    }
+                    let (removed_metas, stray) = {
+                        let mut data = state.data.lock().await;
+                        let orphans = orphan_uploads(&data);
+                        for m in &orphans {
+                            data.uploads.remove(&m.id);
+                        }
+                        save_data(&state.data_file, &data);
+                        // arquivos no disco sem registro nenhum também são órfãos
+                        let known: HashSet<String> = data.uploads.values()
+                            .map(|m| m.disk_name.clone()).collect();
+                        (orphans, known)
+                    };
+                    let mut files = 0u64;
+                    let mut bytes = 0u64;
+                    for m in &removed_metas {
+                        let path = state.uploads_dir.join(&m.disk_name);
+                        if std::fs::remove_file(&path).is_ok() {
+                            files += 1;
+                            bytes += m.size;
+                        }
+                    }
+                    // varre subpastas atrás de arquivo sem registro
+                    fn sweep(
+                        dir: &std::path::Path, base: &std::path::Path,
+                        known: &HashSet<String>, files: &mut u64, bytes: &mut u64,
+                        budget: &mut u32,
+                    ) {
+                        if *budget == 0 { return; }
+                        let entries = match std::fs::read_dir(dir) {
+                            Ok(e) => e, Err(_) => return,
+                        };
+                        for entry in entries.flatten() {
+                            if *budget == 0 { return; }
+                            *budget -= 1;
+                            let path = entry.path();
+                            match entry.file_type() {
+                                Ok(ft) if ft.is_dir() =>
+                                    sweep(&path, base, known, files, bytes, budget),
+                                Ok(ft) if ft.is_file() => {
+                                    let rel = path.strip_prefix(base)
+                                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                                        .unwrap_or_default();
+                                    if !known.contains(&rel) {
+                                        let size = entry.metadata()
+                                            .map(|m| m.len()).unwrap_or(0);
+                                        if std::fs::remove_file(&path).is_ok() {
+                                            *files += 1;
+                                            *bytes += size;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let mut budget = 20_000u32;
+                    sweep(&state.uploads_dir.clone(), &state.uploads_dir.clone(),
+                          &stray, &mut files, &mut bytes, &mut budget);
+                    record_owner_action(state, owner_log_entry(
+                        s, "cleanup_orphans", "", "",
+                        &format!("{} arquivo(s) órfão(s) apagado(s), {} bytes", files, bytes),
+                    )).await;
+                    send_direct(state, &s.client_id, serde_json::json!({
+                        "event": "owner_action_ok", "action": action,
+                        "message": format!("🧹 {} arquivo(s) órfão(s) apagado(s).", files),
                     }).to_string());
                 }
                 "list_pins" => {
@@ -6506,7 +8547,10 @@ async fn main() {
         ice_servers: ice_servers_from_env(),
         tx,
         clients: Mutex::new(HashMap::new()),
+        calls: Mutex::new(HashMap::new()),
+        push_last: std::sync::Mutex::new(HashMap::new()),
         yt: Mutex::new(YtState::default()),
+        slowmode_last: std::sync::Mutex::new(HashMap::new()),
     });
 
     // vigia do AFK (mudo por 1 hora -> sala AFK; ver afk_watch_loop)
@@ -6521,6 +8565,9 @@ async fn main() {
         .route("/favicon.ico", get(logo_png))
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
+        .route("/rnnoise-worklet.js", get(rnnoise_worklet))
+        .route("/rnnoise.wasm", get(rnnoise_wasm))
+        .route("/rnnoise-LICENSE.txt", get(rnnoise_license))
         .route("/icon-192.png", get(icon_192))
         .route("/icon-512.png", get(icon_512))
         .route("/icon-maskable-512.png", get(icon_maskable))
@@ -7241,6 +9288,9 @@ mod tests {
             },
             muted_since_ms: None,
             force_close: Arc::new(Notify::new()),
+            connected_at_ms: 0,
+            ip: String::new(),
+            user_agent: String::new(),
         };
         refresh_muted_since(&mut h, Some("voz-afk"), 1_000);
         assert_eq!(h.muted_since_ms, Some(1_000));
@@ -7301,7 +9351,7 @@ mod tests {
         assert!(valid_role_color("#12345g").is_none());
         assert!(valid_role_color("javascript:alert(1)").is_none());
         let mut data = default_data();
-        data.roles.push(Role { id: "r1".into(), name: "Admin".into(), color: "#ff0000".into() });
+        data.roles.push(Role { id: "r1".into(), name: "Admin".into(), color: "#ff0000".into(), permissions: vec![] });
         data.user_roles.insert("rafa".into(), "r1".into());
         data.user_roles.insert("bia".into(), "r1".into());
         let removed = delete_role(&mut data, "r1").unwrap();
@@ -7429,5 +9479,288 @@ mod tests {
         assert!(!valid_preview_image(""));
         let big = format!("data:image/jpeg;base64,{}", "A".repeat(MAX_PREVIEW_BYTES));
         assert!(!valid_preview_image(&big));
+    }
+
+    #[test]
+    fn permissoes_e_canal_privado() {
+        let mut data = default_data();
+        data.roles.push(Role {
+            id: "mod".into(), name: "Mod".into(), color: "#f0b232".into(),
+            permissions: vec!["kick".into(), "lixo".into()],
+        });
+        data.roles.push(Role {
+            id: "vip".into(), name: "VIP".into(), color: "#57f287".into(),
+            permissions: vec!["view_private".into()],
+        });
+        data.user_roles.insert("bia".into(), "mod".into());
+        data.user_roles.insert("leo".into(), "vip".into());
+        // permissão desconhecida é descartada; dono pode tudo
+        assert_eq!(permissions_of(&data, "Bia"), vec!["kick".to_string()]);
+        assert!(has_permission(&data, "Bia", false, "kick"));
+        assert!(!has_permission(&data, "Bia", false, "timeout"));
+        assert!(has_permission(&data, "Qualquer", true, "timeout"));
+        assert!(is_moderator(&data, "Bia", false));
+        assert!(!is_moderator(&data, "Ana", false));
+        // canal privado só para cargo autorizado / view_private / dono
+        let mut secret = data.channels[0].clone();
+        secret.id = "segredo".into();
+        secret.private = true;
+        secret.allowed_role_ids = vec!["mod".into()];
+        assert!(can_view_channel(&data, &secret, "Bia", false)); // cargo na lista
+        assert!(can_view_channel(&data, &secret, "Leo", false)); // view_private
+        assert!(can_view_channel(&data, &secret, "Ana", true)); // dono
+        assert!(!can_view_channel(&data, &secret, "Ana", false)); // sem cargo
+        secret.private = false;
+        assert!(can_view_channel(&data, &secret, "Ana", false)); // público
+        // gate de ações: moderador limitado, resto só dono
+        assert_eq!(permission_for_action("kick"), Some("kick"));
+        assert_eq!(permission_for_action("timeout"), Some("timeout"));
+        assert_eq!(permission_for_action("admin_snapshot"), Some(""));
+        assert_eq!(permission_for_action("ban"), None);
+        assert_eq!(permission_for_action("set_automod"), None);
+        assert_eq!(permission_for_action("backup_token"), None);
+        assert_eq!(permission_for_action("disconnect_session"), None);
+        assert_eq!(sanitize_permissions(&["KICK".into(), "kick".into(), "x".into()]),
+                   vec!["kick".to_string()]);
+    }
+
+    #[test]
+    fn timeout_modo_lento_e_automod() {
+        let mut data = default_data();
+        data.timeouts.insert("bia".into(), TimeoutRecord {
+            name: "Bia".into(), until_ms: 10_000, reason: "spam".into(), by: "Rafa".into(),
+        });
+        assert!(timeout_of(&data, "BIA", 5_000).is_some());
+        assert!(timeout_of(&data, "Bia", 10_000).is_none()); // venceu
+        assert_eq!(timeout_label(61_000, 0), "2 minuto(s)");
+        assert_eq!(slowmode_wait_secs(None, 0, 30), 0);
+        assert_eq!(slowmode_wait_secs(Some(0), 10_000, 30), 20);
+        assert_eq!(slowmode_wait_secs(Some(0), 30_000, 30), 0);
+        assert_eq!(slowmode_wait_secs(Some(0), 0, 0), 0);
+        let settings = AutomodSettings {
+            words: vec!["palavrão".into()],
+            block_links_no_role: true,
+            ..Default::default()
+        };
+        // palavra com/sem acento e caixa
+        assert!(automod_violation(&settings, "que PALAVRAO feio", true).is_some());
+        assert!(automod_violation(&settings, "conversa normal", false).is_none());
+        // link só barra quem não tem cargo
+        assert!(automod_violation(&settings, "olha https://x.com", false).is_some());
+        assert!(automod_violation(&settings, "olha https://x.com", true).is_none());
+        assert_eq!(sanitize_automod_words(&[" oi ".into(), "OI".into(), "".into()]),
+                   vec!["oi".to_string()]);
+    }
+
+    #[test]
+    fn uploads_orfaos_e_referenciados() {
+        let mut data = default_data();
+        let meta = |id: &str, kind: &str| UploadMeta {
+            id: id.into(), disk_name: format!("{}.png", id),
+            original_name: "x.png".into(), size: 10,
+            mime: "image/png".into(), kind: kind.into(),
+            uploader: "Bia".into(), created_at: 0,
+        };
+        data.uploads.insert("usado".into(), meta("usado", "image"));
+        data.uploads.insert("foto".into(), meta("foto", "avatar"));
+        data.uploads.insert("orfao".into(), meta("orfao", "image"));
+        data.messages.get_mut("geral").unwrap().push(ChatMessage {
+            id: "m1".into(), channel_id: "geral".into(), author: "Bia".into(),
+            author_id: "u1".into(), content: "".into(), timestamp: 0,
+            edited: false, reactions: vec![], reply_to: None,
+            attachment: Some(Attachment {
+                id: "usado".into(), name: "x.png".into(), size: 10,
+                mime: "image/png".into(), kind: "image".into(),
+                url: "/uploads/usado".into(),
+            }),
+            system: false,
+        });
+        data.profiles.insert("bia".into(), Profile {
+            avatar: Some("/uploads/foto".into()), ..Default::default()
+        });
+        let orphans = orphan_uploads(&data);
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0].id, "orfao"); // referenciado nunca é órfão
+        let by_kind = uploads_by_kind(&data);
+        assert_eq!(by_kind["avatars"]["files"], 1);
+        assert_eq!(by_kind["attachments"]["files"], 2);
+    }
+
+    #[test]
+    fn sessoes_mascara_ip_e_navegador() {
+        assert_eq!(mask_ip("189.40.10.20"), "189.40.x.x");
+        assert_eq!(mask_ip("127.0.0.1"), "este PC (127.0.0.1)");
+        assert_eq!(summarize_user_agent(
+            "Mozilla/5.0 (Windows NT 10.0) AppleWebKit Chrome/120 Safari/537"),
+            "Chrome · Windows");
+        assert_eq!(summarize_user_agent(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0) Safari/604"),
+            "Safari · iPhone/iPad");
+        assert_eq!(summarize_user_agent(""), "desconhecido");
+    }
+
+    #[test]
+    fn data_antigo_sem_permissoes_comportamento_igual() {
+        // data.json de antes do pacote 2.2.0: sem os campos novos
+        let json = r##"{
+            "channels": [{"id":"geral","name":"geral","type":"text"}],
+            "roles": [{"id":"r1","name":"Membro","color":"#57f287"}],
+            "user_roles": {"bia":"r1"}
+        }"##;
+        let data: PersistedData = serde_json::from_str(json).unwrap();
+        assert!(!data.channels[0].private);
+        assert_eq!(data.channels[0].slowmode_secs, 0);
+        assert!(data.roles[0].permissions.is_empty());
+        assert!(data.timeouts.is_empty());
+        assert!(data.automod.words.is_empty());
+        assert_eq!(data.uploads_quota_bytes, DEFAULT_UPLOADS_QUOTA_BYTES);
+        assert!(can_view_channel(&data, &data.channels[0], "Ana", false));
+        assert!(!is_moderator(&data, "Bia", false));
+    }
+    #[test]
+    fn push_b64url_e_hkdf_vetor() {
+        assert_eq!(b64url_encode(b"hello?"), "aGVsbG8_");
+        assert_eq!(b64url_decode("aGVsbG8_").unwrap(), b"hello?");
+        assert_eq!(b64url_decode("aGVsbG8").unwrap(), b"hello");
+        assert!(b64url_decode("a").is_none());
+        assert!(b64url_decode("a!bc").is_none());
+        // RFC 5869, caso de teste 1 (SHA-256)
+        let ikm = vec![0x0bu8; 22];
+        let salt: Vec<u8> = (0x00..=0x0c).collect();
+        let info: Vec<u8> = (0xf0..=0xf9).collect();
+        let okm = hkdf_sha256(&salt, &ikm, &info, 42);
+        assert_eq!(
+            hex_encode(&okm),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
+    }
+
+    #[test]
+    fn push_endpoint_so_servicos_conhecidos() {
+        assert!(valid_push_endpoint("https://fcm.googleapis.com/fcm/send/abc"));
+        assert!(valid_push_endpoint("https://web.push.apple.com/abc"));
+        assert!(valid_push_endpoint("https://updates.push.services.mozilla.com/wpush/v2/abc"));
+        assert!(!valid_push_endpoint("https://evil.example.com/push"));
+        assert!(!valid_push_endpoint("http://fcm.googleapis.com/fcm/send/abc"));
+        assert!(!valid_push_endpoint("https://192.168.0.1/push"));
+        assert!(!valid_push_endpoint("https://fcm.googleapis.com.evil.com/x"));
+    }
+
+    #[test]
+    fn push_vapid_jwt_assina_e_confere() {
+        use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
+        let secret = new_p256_secret();
+        let priv_b64 = b64url_encode(secret.to_bytes().as_slice());
+        let pub_b64 = vapid_public_b64(&priv_b64).unwrap();
+        assert_eq!(b64url_decode(&pub_b64).unwrap().len(), 65);
+        let jwt = vapid_jwt(&priv_b64, "https://fcm.googleapis.com/fcm/send/x", 1_700_000_000).unwrap();
+        let parts: Vec<&str> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let claims: serde_json::Value =
+            serde_json::from_slice(&b64url_decode(parts[1]).unwrap()).unwrap();
+        assert_eq!(claims["aud"], "https://fcm.googleapis.com");
+        assert!(claims["exp"].as_i64().unwrap() > 1_700_000_000);
+        let vk = VerifyingKey::from_sec1_bytes(&b64url_decode(&pub_b64).unwrap()).unwrap();
+        let sig = Signature::from_slice(&b64url_decode(parts[2]).unwrap()).unwrap();
+        vk.verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig).unwrap();
+    }
+
+    #[test]
+    fn push_payload_cifra_e_aparelho_decifra() {
+        use aes_gcm::{aead::Aead, Aes128Gcm, KeyInit, Nonce};
+        // aparelho simulado: par de chaves + auth, como o navegador gera
+        let ua_secret = new_p256_secret();
+        let ua_public = p256_public_bytes(&ua_secret);
+        let auth = random_bytes32()[..16].to_vec();
+        let sub = PushSub {
+            endpoint: "https://fcm.googleapis.com/fcm/send/x".into(),
+            p256dh: b64url_encode(&ua_public),
+            auth: b64url_encode(&auth),
+            created_at: 0,
+        };
+        let payload = br#"{"title":"oi","body":"teste"}"#;
+        let body = push_encrypt(&sub, payload).unwrap();
+        // estrutura aes128gcm: salt(16) rs(4) idlen(1) chave(65) cifrado
+        assert_eq!(&body[16..20], &4096u32.to_be_bytes());
+        assert_eq!(body[20], 65);
+        let salt = &body[..16];
+        let as_public = &body[21..86];
+        let ciphertext = &body[86..];
+        // decifra como o aparelho (RFC 8291, lado receptor)
+        let as_key = p256::PublicKey::from_sec1_bytes(as_public).unwrap();
+        let shared = p256::ecdh::diffie_hellman(
+            ua_secret.to_nonzero_scalar(), as_key.as_affine());
+        let mut key_info = Vec::new();
+        key_info.extend_from_slice(b"WebPush: info\0");
+        key_info.extend_from_slice(&ua_public);
+        key_info.extend_from_slice(as_public);
+        let ikm = hkdf_sha256(&auth, shared.raw_secret_bytes().as_slice(), &key_info, 32);
+        let cek = hkdf_sha256(salt, &ikm, b"Content-Encoding: aes128gcm\0", 16);
+        let nonce = hkdf_sha256(salt, &ikm, b"Content-Encoding: nonce\0", 12);
+        let cipher = Aes128Gcm::new_from_slice(&cek).unwrap();
+        let plain = cipher.decrypt(&Nonce::try_from(nonce.as_slice()).unwrap(), ciphertext).unwrap();
+        assert_eq!(&plain[..plain.len() - 1], payload);
+        assert_eq!(plain[plain.len() - 1], 0x02);
+        // chave errada não decifra
+        let mut bad = sub.clone();
+        bad.p256dh = b64url_encode(&p256_public_bytes(&new_p256_secret()));
+        assert!(push_encrypt(&bad, payload).is_some()); // cifra p/ outra chave
+    }
+
+    #[test]
+    fn push_backup_sem_chaves_e_mencoes() {
+        let mut data = default_data();
+        data.vapid_private = Some("segredo-vapid".into());
+        data.push_subs.insert("bia".into(), vec![PushSub {
+            endpoint: "https://fcm.googleapis.com/x".into(),
+            p256dh: "chave".into(), auth: "auth".into(), created_at: 0,
+        }]);
+        data.push_subs.insert("rafa".into(), vec![PushSub {
+            endpoint: "https://fcm.googleapis.com/y".into(),
+            p256dh: "chave".into(), auth: "auth".into(), created_at: 0,
+        }]);
+        let backup = sanitized_backup(&data).to_string();
+        assert!(!backup.contains("segredo-vapid"));
+        assert!(!backup.contains("fcm.googleapis.com"));
+        // menção só p/ quem tem inscrição e não é o autor
+        let mentioned = mentioned_push_names(&data, "oi @Bia e @rafa", "Rafa");
+        assert_eq!(mentioned, vec!["bia".to_string()]);
+        assert!(mentioned_push_names(&data, "sem mencao", "Rafa").is_empty());
+    }
+
+    #[test]
+    fn chamada_sala_escondida_de_terceiros_e_jogo_invisivel() {
+        let mk = |id: &str, name: &str, room: Option<&str>| Presence {
+            id: id.into(), name: name.into(),
+            voice_channel: room.map(|r| r.to_string()),
+            game: "Rust".into(), game_since_ms: 1000,
+            ..Default::default()
+        };
+        let users = vec![
+            mk("1", "Rafa", Some("call:abc")),
+            mk("2", "Bia", Some("call:abc")),
+            mk("3", "Ze", Some("voz-geral")),
+        ];
+        // terceiro não vê a sala da chamada dos outros
+        let seen_by_ze = presence_for_data(&users, "3", None);
+        assert!(seen_by_ze.iter().find(|u| u.id == "1").unwrap().voice_channel.is_none());
+        // participante vê o outro na chamada
+        let seen_by_rafa = presence_for_data(&users, "1", None);
+        assert_eq!(
+            seen_by_rafa.iter().find(|u| u.id == "2").unwrap().voice_channel.as_deref(),
+            Some("call:abc"));
+        // invisível não vaza o jogo
+        let mut inv = mk("4", "Ghost", None);
+        inv.status = "invisible".into();
+        let seen = presence_for_data(&[users[2].clone(), inv], "3", None);
+        assert!(seen.iter().all(|u| u.id != "4" || u.game.is_empty()));
+    }
+
+    #[test]
+    fn data_antigo_sem_push_abre_igual() {
+        let json = r##"{"channels":[{"id":"geral","name":"geral","type":"text"}]}"##;
+        let data: PersistedData = serde_json::from_str(json).unwrap();
+        assert!(data.vapid_private.is_none());
+        assert!(data.push_subs.is_empty());
     }
 }
