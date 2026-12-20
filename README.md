@@ -1,0 +1,506 @@
+# FST — Fracos e sem talento · Discord caseiro v2
+
+Um Discord caseiro completo, em **Rust**, para umas 10 pessoas: chat em tempo
+real, canais de texto e voz, conversa de voz, câmera, transmissão de tela com
+qualidade escolhida, configurações de áudio completas (inclusive apertar para
+falar com atraso ao soltar) e **YouTube juntos** sincronizado para todo mundo.
+
+O servidor é um programa só (Rust/Axum). A interface abre no navegador — seus
+amigos não instalam nada, só abrem o link.
+
+![FST](web/logo.png)
+
+---
+
+## Como rodar (o jeito fácil)
+
+### Windows
+1. Se ainda não tem o Rust, instale uma única vez em <https://rustup.rs>
+   (baixe o `rustup-init.exe`, aperte Enter nas opções padrão).
+2. Clique duas vezes em **`INICIAR.bat`**.
+3. Na primeira vez ele compila (demora alguns minutos). Depois abre o
+   navegador sozinho em <http://localhost:3000>.
+4. **Deixe a janela preta aberta** enquanto estiver usando. Fechar a janela
+   desliga o servidor para todo mundo.
+
+### Linux / macOS
+```bash
+./iniciar.sh
+```
+(ou `cargo run --release` e abra <http://localhost:3000>)
+
+### Como os amigos entram
+- **Na mesma rede (mesmo Wi-Fi/cabo):** descubra seu IP local
+  (Windows: `ipconfig` → "Endereço IPv4", algo como `192.168.0.10`) e passe
+  `http://192.168.0.10:3000`. ⚠️ Veja o aviso de HTTPS abaixo: na rede local
+  pelo IP, o navegador pode bloquear microfone/câmera/tela.
+- **Fora de casa:** clique em **`INICIAR-COM-LINK.bat`** (Windows) ou rode
+  `./iniciar-com-link.sh` (Linux/macOS) — ele sobe o servidor + um túnel
+  HTTPS e mostra o **link + senha** prontos para mandar (passo a passo em
+  "Amigos fora de casa" abaixo). É o jeito recomendado — funciona para todo
+  mundo e libera microfone/câmera/tela.
+
+Cada pessoa escolhe um apelido ao entrar. Pronto.
+
+---
+
+## O que tem
+
+### Chat estilo Discord
+- Canais de texto e de voz (botão **＋** cria canal novo para todo mundo)
+- Mensagens em tempo real, salvas no servidor (`data.json`), com horário
+- Reações (passe o mouse na mensagem), editar e apagar **as próprias**
+  mensagens, menções `@apelido` com destaque e notificação
+- **Responder mensagem** (↩️ ao passar o mouse): a resposta mostra a
+  citação da original em cima; clicar na citação rola até a original e
+  destaca. A citação fica salva junto da resposta, mesmo se a original
+  for editada ou apagada depois
+- **Fixar mensagens** (📌 ao passar o mouse; qualquer um pode fixar e
+  desafixar): o botão 📌 no topo mostra as fixadas do canal, clicar rola
+  até a mensagem. Ficam salvas no servidor; apagar a mensagem tira o pin
+- **Buscar no canal** (campo 🔍 no topo): procura no texto e no autor,
+  sem diferenciar maiúsculas nem acentos, com o trecho destacado;
+  clicar num resultado rola até a mensagem
+- **Enviar imagem/arquivo**: botão **📎**, **Ctrl+V** colando um print ou
+  **arrastando e soltando** no chat (vários de uma vez; o texto digitado vai
+  junto do primeiro). Imagens (png, jpg, gif, webp) aparecem no chat e
+  ampliam com um clique; pdf, zip, txt, mp3 e mp4 viram cartão de download
+  com nome e tamanho. Limite de **10 MB** por arquivo. Os arquivos ficam na
+  pasta **`uploads/`** ao lado do `data.json` (nome gerado pelo servidor —
+  o nome original só aparece na tela) e sobrevivem a reiniciar o servidor.
+  Tipo fora da lista, arquivo disfarçado (extensão que não bate com o
+  conteúdo) ou grande demais é recusado com aviso na tela. Funciona também
+  na mensagem direta
+- **Seletor de emoji** (😀 ao lado do campo de mensagem): grade por
+  categorias (carinhas, gestos, corações, objetos, símbolos) e a seção
+  **FST** no topo, com o **logo do FST** e os símbolos da casa (💀🔥👑).
+  Clicar insere no texto (o logo entra como `:fst:` e aparece como imagem).
+  Nas **reações** também: além dos 6 rápidos e do logo, o botão 😀＋ abre a
+  grade para reagir com qualquer emoji
+- Indicador "está digitando…", contador de não-lidas por canal
+- Lista de membros online e de quem está em cada canal de voz
+- Indicador verde de **quem está falando** (no canal, na lista e no palco)
+
+### Perfil, status e mensagem direta
+- **Foto de perfil** (Configurações → Meu perfil): escolha uma imagem e ela
+  é recortada quadrada e reduzida para 256px no seu navegador antes de
+  enviar (limite de 1 MB no servidor, guardada em `uploads/avatars/`).
+  Aparece nos membros, na sala de voz, no palco e ao lado das suas
+  mensagens — inclusive nas antigas
+- **Status** 🟢 online / 🟡 ausente / 🔴 ocupado / ⚫ **invisível** (aparece
+  offline para os outros, mas você continua usando tudo; se entrar numa sala
+  de voz, aparece na sala como offline) e **atividade** livre de até 60
+  caracteres ("jogando Rust"), mostrada na lista de membros
+- Foto, status e atividade ficam guardados **no servidor, pelo apelido**
+  (sem conta): quem entrar com o mesmo apelido usa o mesmo perfil
+- **Mensagem direta (DM)**: clique numa pessoa (membros ou sala de voz) →
+  **💬 Mensagem direta**. Conversa privada 1x1 no lugar do canal, com
+  histórico salvo no servidor (últimas 500 por conversa), não-lidas com
+  número vermelho, som de menção, "digitando…" e anexos. As conversas
+  aparecem na barra lateral. ⚠️ Identidade é por apelido: quem entrar com o
+  apelido de um dos dois vê a conversa — é privacidade de conveniência
+  entre amigos, não segurança
+
+### Voz, câmera e tela (WebRTC)
+- Entre num canal de voz clicando nele. Malha P2P (cada pessoa conecta direto
+  nas outras), com negociação anti-conflito (perfect negotiation), reconexão
+  automática e ICE restart quando a conexão tropeça
+- Mutar / ensurdecer, câmera liga/desliga
+- **Transmissão de tela com qualidade**: 480p/720p/1080p, 30 ou 60 fps,
+  aplicada de verdade (limite de bitrate + resolução/fps da captura), com
+  **áudio da tela** opcional. Dá para trocar a qualidade no meio da transmissão
+- **Palco no centro, tela toda** (como no Discord): ao entrar na voz ou
+  abrir o YouTube, o palco ocupa a área principal inteira, sem rolagem da
+  página, e os controles (mudo, câmera, tela, sair) ficam fixos embaixo.
+  O chat de texto vira um painel lateral: botão **💬 Chat** no topo
+  mostra/oculta (mensagem nova com o chat oculto aparece como número
+  vermelho no botão); **👥** mostra/oculta os membros. Sem ninguém no
+  palco, o chat ocupa o centro normalmente
+- **Focar**: clique num quadro (tela, câmera ou pessoa) e ele fica grande
+  no centro, com os demais numa faixa embaixo. **▦ Voltar à grade**, clicar
+  de novo no quadro ou apertar **Esc** desfoca. Botão ⛶ = tela cheia
+- **Parar de assistir / reabrir**: no quadro da transmissão de outra pessoa
+  tem **✕ Parar de assistir** — o vídeo (e o áudio da tela) somem só para
+  você, mas o quadro fica no palco com o botão **▶ Assistir transmissão**
+  para reabrir na hora, já focado. Sair de uma "live" nunca impede voltar
+- **Volume individual por pessoa**: o slider no quadro de cada um controla
+  quanto VOCÊ ouve aquela pessoa (só para você, fica salvo)
+- **Selo 🔴 AO VIVO** no quadro de quem transmite a **tela** (câmera não
+  tem selo, igual ao Discord), com **contador de espectadores** 👁 —
+  aparece no quadro e na lista da sala. Conta quem está na sala
+  assistindo; quem aperta "Parar de assistir" sai da contagem e volta
+  ao reabrir. Quem transmite também vê quantos estão assistindo
+- **Qualidade da conexão por pessoa**: bolinha verde/amarela/vermelha ao
+  lado do nome na lista da sala e no quadro do palco, com ping (ms) e
+  perda de pacotes (%) ao passar o mouse. É a qualidade da **sua**
+  conexão com aquela pessoa, medida a cada ~3 segundos; cinza =
+  ainda medindo
+- **Soundboard** 🎛️ (botão nos controles do palco): buzina, palmas, vaia,
+  sininho, erro (buzzer), tambor, apito e risada — sons sintetizados na
+  hora, sem arquivos — que tocam para **toda a sala de voz** (quem disparou
+  também ouve; quem está fora não ouve nem dispara). Mostra quem tocou.
+  Tem cooldown de 2 segundos por pessoa e teto por sala contra spam.
+  Liga/desliga e volume próprios em Configurações → Soundboard.
+  Ensurdecido, você não ouve o soundboard
+- **Sons estilo Discord** (gerados na hora, sem arquivos): entrar/sair da
+  sala de voz (você e os outros), mutar/desmutar, ensurdecer/
+  desensurdecer, menção a você e mensagem em canal que não está em foco.
+  Ensurdecido, você não ouve os sons dos outros. Liga/desliga e volume
+  em Configurações → Sons
+
+### Configurações (⚙️) — aplicadas de verdade e salvas no navegador
+- Seleção de **microfone**, **alto-falante/fone** e **câmera**
+  (a saída de áudio depende do navegador: Chrome/Edge permitem escolher;
+  Firefox não — nesse caso sai pelo dispositivo padrão do sistema)
+- Volume de entrada (seu microfone) e de saída
+- **Cancelamento de eco**, **supressão de ruído** e **ganho automático**,
+  ligáveis/desligáveis sem reconectar. Honestidade: a supressão de ruído é a
+  **do navegador** (a mesma base que o Discord usa no navegador) — não é o
+  Krisp proprietário do Discord instalado, mas funciona bem
+- **Atividade de voz** com sensibilidade ajustável, ou
+  **apertar para falar** com atalho configurável: clique no botão do atalho
+  e aperte uma **tecla do teclado** ou um **botão do mouse** — **Mouse 3**
+  (botão do meio), **Mouse 4** e **Mouse 5** (laterais) e **Mouse 2**
+  (direito) funcionam, igual ao Discord; só o botão esquerdo não pode,
+  porque é o clique normal da tela. Usar os laterais como PTT não faz o
+  navegador voltar/avançar de página. E tem o **atraso ao soltar**
+  configurável de 0 a 2000 ms — depois que você solta a tecla/botão, o
+  microfone continua aberto por esse tempo para não cortar o fim da frase
+- **Atalhos de mutar e de ensurdecer** configuráveis (tecla ou
+  Mouse 2/3/4/5, igual ao apertar para falar), em Configurações →
+  Atalhos. Não pode repetir o atalho do apertar para falar nem o outro
+  atalho (avisa e não salva). Começam sem atalho; durante a captura,
+  **Delete** apaga e **Esc** cancela. Digitando no chat, a tecla não
+  dispara
+- **Sons**: ligar/desligar, volume e botão de testar
+- **Qualidade de voz**: bitrate do seu microfone (32/64/96/128 kbps, padrão
+  64) aplicado sem reconectar, inclusive para quem entrar depois. **Modo
+  música**: áudio da tela em **estéreo** com bitrate alto (128–256 kbps) —
+  o estéreo é pedido ao navegador via SDP (opus `stereo=1`) e o bitrate via
+  `setParameters`; se a fonte for mono ou o navegador não colaborar, sai
+  mono mesmo, sem quebrar a chamada. **Voz em estéreo** opcional
+  (experimental, combine com bitrate 96+). Lembre: na malha P2P cada pessoa
+  recebe uma cópia, então bitrate alto × muita gente pesa no upload
+- Teste de microfone (barrinha) e de câmera
+- Trocar o apelido
+- **Tema** (igual à tela de temas do Discord): em Configurações → Tema,
+  clique numa amostra e o tema **aplica na hora**, sem precisar salvar.
+  Temas padrão: **Claro**, **Cinza**, **Escuro**, **Ônix** (preto de
+  verdade — é o padrão de quem nunca escolheu) e **Mesmo do dispositivo**
+  (segue o claro/escuro do sistema e troca junto com ele). E 16 **temas
+  coloridos** em degradê: Menta, Pôr do sol, Lavanda, Algodão-doce, Limão,
+  Céu, Areia e Rosa pastel (claros) e Crepúsculo, Neon, Floresta, Vinho,
+  Oceano profundo, Ametista, Terra e Azul royal (escuros). O tema é
+  **local**: fica salvo no navegador de cada pessoa e não muda para os
+  outros — cada amigo escolhe o dele
+
+### 👑 Poderes de dono
+- Só existem se o servidor for iniciado com a variável **`FST_DONO_SENHA`**
+  (veja abaixo). **Sem ela, ninguém é dono e nada muda.** Com ela, entre
+  como dono na tela de entrada ("Entrar como dono") ou em Configurações →
+  Dono do servidor. A senha fica só na aba (sessionStorage), nunca salva de
+  forma permanente no navegador; o servidor confere e marca sua presença
+- O dono tem **coroa 👑 e nome dourado** nos membros, na sala, no palco e
+  no chat
+- Clicando numa pessoa, o dono pode: **mutar forçado** e **ensurdecer
+  forçado** (estilo Discord: o alvo vê o aviso e **não desfaz sozinho** —
+  só o dono libera), **mover** para outra sala de voz e **desconectar da
+  voz**. No chat, o dono **apaga qualquer mensagem**. No **⋯** ao lado de
+  um canal, **renomeia** e **apaga** o canal (texto ou voz; quem está na
+  voz apagada sai; o último canal de texto não pode ser apagado)
+- Tudo é validado no servidor: não-dono que tentar é recusado, e um dono
+  não pode agir sobre outro dono
+
+### ▶ YouTube juntos
+- Botão **▶ YouTube juntos** → cole qualquer link (`youtube.com/watch`,
+  `youtu.be`, `shorts`, `live`, com ou sem `?t=1m30s`) → **Tocar agora**
+  toca para **todo mundo**, sincronizado pelo servidor
+- **Pausar, dar play e adiantar/voltar vale para todos**
+- Quem entra depois cai na posição certa; uma correção automática mantém
+  todo mundo junto se alguém atrasar
+- **Fila de vídeos** (botão ＋ Fila), pular (⏭), remover da fila e parar (⏹)
+- O **volume do vídeo é individual**: cada um ajusta o seu, nunca muda o dos
+  outros
+- O YouTube também mora no palco (centro, tela toda). Botão **▦** foca ele
+  grande ou volta à grade; **⛶** é tela cheia; **✕** oculta o vídeo **só
+  para você** (continua tocando para os outros, e o áudio segue no seu
+  volume) — para reabrir, botão **▶ Assistir YouTube** na faixa que fica no
+  palco, ou o botão **▶ YouTube juntos** no topo
+- Observação: alguns vídeos têm a incorporação bloqueada pelo dono (o player
+  avisa) — nesses, não há o que fazer além de escolher outro vídeo
+
+---
+
+## ⚠️ Limites honestos (importante)
+
+1. **Microfone/câmera/tela exigem `localhost` ou HTTPS.** É regra do
+   navegador, não do FST. Para você (`localhost`) funciona sempre. Para os
+   amigos, o link precisa ser **HTTPS** — por isso o túnel abaixo. Pelo IP da
+   rede local (`http://192.168...`) o chat abre, mas o navegador tende a
+   bloquear microfone/câmera/tela.
+2. **Malha P2P com ~10 pessoas:** voz com 10 é tranquilo. Mas cada tela ou
+   câmera transmitida é enviada **uma cópia para cada espectador** — quem
+   transmite gasta upload × número de espectadores. Exemplo: tela 720p30
+   (~2,5 Mbps) para 9 pessoas ≈ 22 Mbps de upload. Recomendação: **1–2 telas
+   por vez**, qualidade conforme o upload de quem transmite (480p/720p30
+   resolve quase tudo; 1080p60 é para upload alto e pouca gente).
+3. **Apertar para falar no navegador não é global.** A tecla/botão do mouse
+   só funciona com a janela/aba do FST em foco e o cursor sobre a página;
+   com o jogo em foco não chega. Para PTT **global** (jogo em foco), use o
+   **aplicativo de PC** da pasta `desktop/` (atalhos globais de teclado —
+   ver `desktop/README.md`; botão do mouse global não é suportado pelo
+   plugin de atalhos). Com o cursor sobre o vídeo do YouTube, o clique vai
+   para o player (iframe) e pode não chegar ao PTT: tire o cursor de cima
+   do vídeo para falar. Dica: deixe o FST num segundo monitor ou use
+   atividade de voz jogando.
+4. **Redes muito restritas** (NAT simétrico, Wi-Fi de empresa/faculdade)
+   podem impedir a conexão direta de voz entre duas pessoas. A solução é um
+   servidor **TURN** (configuração abaixo). Para uso em casa, o STUN público
+   já incluso costuma bastar.
+5. Não é um serviço público: quem tem o link entra (proteja com senha, abaixo).
+   O histórico fica no `data.json` na pasta do programa — faça backup dele se
+   quiser guardar as conversas.
+6. **A busca cobre o histórico guardado do canal** (as últimas 500
+   mensagens por canal, que é o que o servidor guarda e manda ao entrar).
+   Mensagem mais antiga que isso não aparece na busca nem na tela.
+7. **Sons e atalhos valem só com a aba do FST em foco** (igual ao apertar
+   para falar). E os sons só começam depois do primeiro clique/tecla na
+   página — é a regra de autoplay do navegador, não defeito.
+8. A **bolinha de qualidade** é uma estimativa da sua conexão direta com
+   cada pessoa (ping e perda medidos na malha P2P). Vermelho numa pessoa
+   só costuma ser a internet dela ou a rota entre vocês, não o servidor.
+9. **Identidade é o apelido, sem conta** — vale para perfil (foto/status),
+   DM e dono: quem souber o apelido entra como aquela pessoa (e vê as DMs
+   dela); quem souber a senha de dono vira dono. Para um grupo de amigos
+   com link privado + senha do servidor, é o equilíbrio certo; não é um
+   sistema de contas de verdade.
+10. **Anexos ocupam disco** na pasta `uploads/` (ao lado do `data.json`) e
+    não são apagados sozinhos: apagar a mensagem não apaga o arquivo, e
+    trocar a foto deixa a antiga em `uploads/avatars/`. De tempos em tempos,
+    feche o servidor e limpe a pasta na mão se ela crescer. Backup completo
+    = `data.json` + pasta `uploads/` juntos.
+11. **Estéreo (voz e áudio da tela) é pedido, não garantido**: depende do
+    microfone/fonte e do navegador dos dois lados. O bitrate, esse sim, é
+    aplicado de verdade no envio.
+
+---
+
+## Amigos fora de casa: link HTTPS em 1 clique (recomendado)
+
+### O jeito fácil: `INICIAR-COM-LINK.bat` / `./iniciar-com-link.sh`
+
+1. **Windows:** clique duas vezes em **`INICIAR-COM-LINK.bat`**.
+   **Linux/macOS:** rode `./iniciar-com-link.sh`.
+2. Ele compila/sobe o servidor, abre um **túnel HTTPS da Cloudflare**
+   (grátis, sem conta) e mostra na janela:
+
+   ```
+     MANDE PARA OS AMIGOS:
+
+     Link:  https://palavra-palavra-palavra.trycloudflare.com
+     Senha: gato-azul-42
+   ```
+
+3. **Mande o link + a senha** para os amigos (WhatsApp, Discord, onde for).
+   Eles só abrem o link no navegador, escolhem um apelido e digitam a
+   senha — não instalam nada. Como é HTTPS, microfone/câmera/tela
+   funcionam para todo mundo.
+4. Para você, o navegador abre sozinho em `http://localhost:3000`.
+5. **Deixe a janela aberta.** Para encerrar servidor e túnel juntos:
+   **Ctrl+C** ou fechar a janela. Desligou, o link morre para todo mundo.
+
+**Senha neste modo é obrigatória** (quem tem link + senha entra): se você
+não definiu `FST_SENHA`, o script gera uma senha curta legível só para
+aquela ligação e mostra junto do link; se já definiu, usa a sua. A senha
+de **dono** (`FST_DONO_SENHA`, poderes de moderação 👑) é opcional e nunca
+é gerada sozinha — o script oferece definir na hora, ou fixe com um atalho:
+
+```bat
+@echo off
+set FST_SENHA=minhasenha
+set FST_DONO_SENHA=senhadodono
+call INICIAR-COM-LINK.bat
+```
+
+**Avisos honestos do modo link:**
+
+- O **link muda a cada vez** que você ligar neste modo (túnel grátis sem
+  conta). Cada vez, mande o link novo para os amigos.
+- **Quem tem link + senha entra.** Não poste o link em lugar público.
+- O tráfego dos amigos **passa pela Cloudflare** até o seu PC (é assim que
+  o túnel funciona) e o desempenho depende da sua internet — principalmente
+  do seu **upload**, já que o servidor e as vozes/telas saem da sua casa.
+- **Desligou o PC / fechou a janela, acabou** para todo mundo.
+- Porta 3000 ocupada (outro FST aberto): o script avisa e não sobe outro.
+  Feche o outro ou use `FST_PORT=3001`.
+- Sem internet ou download falhou: o script avisa em português, o
+  **servidor local continua no ar** em `http://localhost:3000` e a janela
+  não fecha sozinha.
+
+**Sobre o `cloudflared`:** na primeira vez o script baixa o programa
+oficial da Cloudflare **somente** de `github.com/cloudflare/cloudflared`
+(página de releases) para a pasta `ferramentas/` do projeto e reusa nas
+próximas vezes. Ao baixar, ele imprime a **versão, o tamanho e o SHA-256**
+do arquivo — para conferir, compare com a release em
+<https://github.com/cloudflare/cloudflared/releases> (o SHA-256 do arquivo
+baixado aparece na janela; no Windows também dá para rodar
+`certutil -hashfile ferramentas\cloudflared.exe SHA256`). Para forçar um
+download novo, apague a pasta `ferramentas/`.
+
+### Jeito manual (se preferir controlar na mão)
+
+1. Baixe o `cloudflared` em
+   <https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/>
+   (Windows: arquivo `cloudflared-windows-amd64.exe`).
+2. Com o FST rodando (`INICIAR.bat`), abra outro terminal na pasta do
+   `cloudflared` e rode:
+
+   ```
+   cloudflared tunnel --url http://localhost:3000
+   ```
+
+3. Ele mostra um link tipo `https://algo-aleatorio.trycloudflare.com`.
+   Passe esse link para os amigos (e defina `FST_SENHA` no servidor).
+   Deixe os dois terminais abertos (FST + cloudflared).
+
+### Alternativa: ngrok
+
+1. Crie conta grátis em <https://ngrok.com> e instale o ngrok.
+2. Com o FST rodando: `ngrok http 3000`
+3. Passe o link `https://...ngrok-free.app` que ele mostrar.
+
+---
+
+## Aplicativo de PC (pasta `desktop/`)
+
+Janela própria estilo Discord instalado, com **atalhos globais de teclado**
+(apertar para falar segurado, mutar, ensurdecer — funcionam com o jogo em
+foco), bandeja do sistema e início com o Windows opcional. Precisa compilar
+uma vez no seu PC (Rust + Node + MSVC/WebView2): passo a passo completo em
+[`desktop/README.md`](desktop/README.md). Limite: botão do **mouse** global
+não é suportado pelo plugin oficial de atalhos (só teclado).
+
+---
+
+## Configurações do servidor (variáveis de ambiente)
+
+Nada é obrigatório. Para usar, defina antes de iniciar. No Windows, dá para
+criar um arquivo `INICIAR-COM-SENHA.bat` assim:
+
+```bat
+@echo off
+set FST_SENHA=minhasenha
+set FST_DONO_SENHA=senhadodono
+call INICIAR.bat
+```
+
+| Variável | Para que serve | Padrão |
+|---|---|---|
+| `FST_PORT` | Porta do servidor | `3000` |
+| `FST_SENHA` | Senha exigida para entrar | sem senha |
+| `FST_TURN_URL` | URL do servidor TURN (ex.: `turn:meu-turn.com:3478`) | — |
+| `FST_TURN_USER` | Usuário do TURN | — |
+| `FST_TURN_PASS` | Senha do TURN | — |
+| `FST_DATA_FILE` | Caminho do arquivo de histórico | `data.json` |
+| `FST_DONO_SENHA` | Senha de dono (poderes de moderação 👑) | sem dono |
+| `FST_UPLOADS_DIR` | Pasta dos anexos e fotos | `uploads/` ao lado do `data.json` |
+
+Exemplo completo (Linux/macOS):
+```bash
+FST_SENHA=segredo FST_PORT=3000 ./iniciar.sh
+```
+
+**TURN grátis para testar:** serviços como o Metered (Open Relay) oferecem
+credenciais TURN gratuitas com cadastro. Pegue URL/usuário/senha lá e coloque
+nas variáveis acima — o FST entrega a configuração aos navegadores sozinho,
+sem editar código.
+
+---
+
+## Problemas comuns
+
+- **Antivírus acusou `build_script_build.exe` (ex.: Kaspersky
+  `VHO:Trojan.Win32.Sdum.gen`)** — falso positivo clássico de compilação
+  Rust: o zip não contém nenhum `.exe`; esse arquivo é gerado no seu PC
+  pelo cargo ao compilar as dependências (axum/tokio/serde), é novo, sem
+  assinatura digital e sem reputação, então a heurística estranha. Antes
+  de confiar, confira no relatório do antivírus se o caminho completo está
+  dentro da pasta do projeto (`...\fst-discord-v2\target\release\build\...\out\build_script_build.exe`).
+  Estando lá: não adianta "desinfetar" (apaga o arquivo e a compilação
+  quebra de novo); adicione a pasta do projeto às exclusões do antivírus
+  (Kaspersky: Configurações → Ameaças e exclusões → Exclusões → adicionar
+  a pasta `fst-discord-v2`), apague a pasta `target` se a compilação tiver
+  quebrado e rode o `INICIAR.bat` de novo. Se o caminho for outro, fora da
+  pasta do projeto, não exclua nada e investigue.
+- **"Não consegui abrir a porta 3000"** — já tem um FST (ou outro programa)
+  aberto. Feche o outro ou rode com `FST_PORT=3001`.
+- **Amigo entrou mas não ouve/não fala** — quase sempre é o link sem HTTPS
+  (veja o túnel) ou permissão de microfone negada no navegador (ícone de
+  cadeado/câmera na barra de endereço → permitir).
+- **Minha voz sai robótica/cortando** — diminua a qualidade da tela se estiver
+  transmitindo, ou desligue a supressão de ruído nas configurações para testar.
+- **Eco** — ligue o cancelamento de eco e, se possível, use fone.
+- **O YouTube não toca para alguém** — a pessoa precisa ter clicado em algo na
+  página uma vez (regra de autoplay do navegador); pedir para ela dar play
+  uma vez resolve, e a sincronização puxa para a posição certa.
+- **Quero zerar o histórico** — feche o servidor e apague o `data.json`
+  (e a pasta `uploads/`, se quiser apagar anexos e fotos também).
+  Na próxima abertura ele recria os canais padrão.
+- **Arquivo recusado ao enviar** — confira o tipo (png/jpg/gif/webp, pdf,
+  zip, txt, mp3, mp4) e o tamanho (10 MB; foto de perfil 1 MB depois do
+  recorte). Arquivo renomeado para outra extensão também é recusado: o
+  servidor confere o conteúdo, não só o nome.
+
+---
+
+## Para quem quer mexer no código
+
+- `src/main.rs` — servidor inteiro (Axum + WebSocket): presença, chat com
+  persistência atômica, sinalização WebRTC (só entre quem está no mesmo canal
+  de voz, entregue só ao destinatário), estado autoritativo do YouTube,
+  limites anti-spam/tamanho e testes unitários (`cargo test`)
+- `web/index.html`, `web/style.css`, `web/app.js`, `web/logo.png` — interface
+  (embutida no binário na compilação; depois de editar, recompile)
+- `testes-integracao.mjs` — teste automatizado com clientes WebSocket e
+  HTTP reais (chat, presença, sinalização, YouTube, senha, desconexão,
+  responder, fixar, espectadores, upload válido/inválido/traversal, anexo
+  persistido e servido, avatar/status/invisível, DM entre dois sem vazar
+  para o terceiro, soundboard com cooldown, dono mutando/movendo/
+  desconectando/apagando e não-dono recusado, reinício com tudo
+  persistido e `data.json` antigo):
+  `cargo build --release && node testes-integracao.mjs`
+- `testes-logica.mjs` — harness da lógica pura do cliente (qualidade da
+  conexão, conflito de atalhos, sons, busca, contador de espectadores,
+  validação de upload, chave de DM, emoji/soundboard embutidos e o SDP
+  estéreo), extraída do bloco marcado em `web/app.js`:
+  `node testes-logica.mjs`
+
+Estrutura do protocolo WebSocket: eventos JSON com campo `event`
+(`hello` — com `dono_senha` opcional —, `message` — com `reply_to_id` e
+`attachment_id` opcionais; conteúdo pode ser vazio se houver anexo —,
+`typing`, `reaction` — emoji ou `"fst-logo"` —, `edit_message`,
+`delete_message` — dono apaga qualquer uma —, `pin_message`/
+`unpin_message`, `create_channel`, `voice_join/leave/state`,
+`watch_state` — telas que estou assistindo —, `profile_update`
+(status/atividade/avatar_clear), `dm_message`/`dm_typing`, `soundboard`,
+`owner_login`, `owner_action` — server_mute/unmute, server_deafen/
+undeafen, move, disconnect_voice, delete_channel, rename_channel —,
+`signal`, `yt_play_now`, `yt_enqueue`, `yt_control`, `yt_skip`,
+`yt_remove`, `yt_ended`, `yt_stop`, `ping/pong`). O cliente recebe
+`welcome` (com `pins`, `profile`, `profiles`, `dms`, `is_owner`,
+`dono_enabled`), `presence` (com `watching`, `avatar`, `status`,
+`activity`, `is_owner`, `server_muted`, `server_deafened` por pessoa;
+invisível mascarado para os outros), `message`,
+`message_updated/deleted`, `pins_updated`, `channel_created/updated/
+deleted`, `typing`, `dm_message`, `dm_typing`, `soundboard`,
+`profile_updated`, `owner_ok`, `owner_notice`, `signal`, `yt_state`.
+Upload é HTTP com corpo bruto (sem multipart): `POST /api/upload` (anexo,
+10 MB) e `POST /api/avatar` (foto, 1 MB), metadados nos cabeçalhos
+`X-FST-Name`, `X-FST-User-Id`, `X-FST-Filename`, `X-FST-Senha` (valores
+percent-encoded) e o `Content-Type` do arquivo; a resposta traz o `id`
+para usar como `attachment_id`. `GET /uploads/<id>` entrega o arquivo
+pelo registro (content-type certo, `nosniff`, download com nome
+original). No `data.json`, campos novos opcionais: `profiles`
+(apelido→foto/status/atividade), `dms` (par ordenado→conversa),
+`uploads` (id→metadados) e `attachment` na mensagem. `data.json` antigo
+e configurações antigas do navegador abrem sem migração.

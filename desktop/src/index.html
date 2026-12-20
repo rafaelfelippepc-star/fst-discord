@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FST — Configurações do aplicativo</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <h1>FST <span>aplicativo de PC</span></h1>
+  <p class="sub">Janela própria para o seu servidor FST, com atalhos
+  <strong>globais</strong> de teclado — funcionam com o jogo em foco.</p>
+
+  <section>
+    <h2>Servidor</h2>
+    <label for="server-url">Endereço do servidor FST</label>
+    <input id="server-url" type="text" spellcheck="false"
+      placeholder="http://localhost:3000 ou https://…trycloudflare.com">
+    <p class="hint">Local: <code>http://localhost:3000</code> (servidor neste PC).
+    Remoto: o link HTTPS do <code>INICIAR-COM-LINK</code> de quem hospeda.
+    O endereço fica salvo e o app já conecta direto na próxima abertura.</p>
+    <button id="btn-connect" class="primary">Salvar e conectar</button>
+  </section>
+
+  <section>
+    <h2>Atalhos globais</h2>
+    <div class="row">
+      <span>Apertar para falar <small>(segurar)</small></span>
+      <button class="capture" data-field="ptt_shortcut">…</button>
+    </div>
+    <div class="row">
+      <span>Apertar para falar <small>(mouse, segurar)</small></span>
+      <button class="capture" data-field="ptt_mouse">…</button>
+    </div>
+    <div class="row">
+      <span>Mutar / desmutar</span>
+      <button class="capture" data-field="mute_shortcut">…</button>
+    </div>
+    <div class="row">
+      <span>Ensurdecer / desensurdecer</span>
+      <button class="capture" data-field="deafen_shortcut">…</button>
+    </div>
+    <p class="hint">Clique no botão e aperte a tecla (com Ctrl/Alt/Shift se
+    quiser). <strong>Esc</strong> cancela, <strong>Backspace</strong> apaga o
+    atalho. Para o apertar-para-falar funcionar, ative o modo
+    <em>apertar para falar</em> nas configurações de voz dentro do FST —
+    o atraso ao soltar configurado lá vale aqui também.</p>
+    <p class="hint">O <strong>mouse</strong> também funciona global: clique
+    no botão do mouse acima e aperte o botão lateral (Mouse 4/5), o do meio
+    (Mouse 3) ou o direito (Mouse 2). Ele fala com o jogo em foco, sem
+    bloquear o clique no jogo.</p>
+  </section>
+
+  <section>
+    <h2>Comportamento</h2>
+    <label class="check"><input id="minimize-to-tray" type="checkbox">
+      Fechar a janela esconde na bandeja do sistema (não encerra)</label>
+    <label class="check"><input id="autostart" type="checkbox">
+      Iniciar com o Windows</label>
+    <p class="hint">Na bandeja: clique para abrir; menu com
+    Configurações, Mutar, Ensurdecer e Sair.</p>
+  </section>
+
+  <button id="btn-save" class="primary">Salvar configurações</button>
+  <p id="status" role="status"></p>
+</main>
+<script src="main.js"></script>
+</body>
+</html>

@@ -1,0 +1,226 @@
+// Harness de lógica pura do cliente: extrai o bloco marcado do web/app.js
+// e testa as funções sem navegador (qualidade, atalhos, sons, busca…).
+// Rodar: node testes-logica.mjs
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const dir = path.dirname(fileURLToPath(import.meta.url));
+const app = fs.readFileSync(path.join(dir, "web", "app.js"), "utf8");
+const start = app.indexOf("/* === lógica pura (testável) — início ===");
+const end = app.indexOf("/* === lógica pura (testável) — fim === */");
+if (start < 0 || end < 0) { console.error("bloco de lógica pura não encontrado"); process.exit(1); }
+const block = app.slice(start, end);
+const api = new Function(
+  block + "\nreturn { escapeHtml, classifyQuality, qualityTitle, summarizeStats," +
+  " shortcutConflict, SOUND_PATTERNS, soundGate, foldText, searchMessages," +
+  " highlightSnippet, countWatchers, validateUploadFile, formatBytes, dmKey," +
+  " statusLabel, EMOJI_CATEGORIES, SOUNDBOARD_SOUNDS, mungeOpusStereo," +
+  " parseGlobalShortcut, createGlobalShortcutHandler };"
+)();
+
+let passed = 0, failed = 0;
+function check(name, cond, extra = "") {
+  if (cond) { passed++; console.log("  OK  " + name); }
+  else { failed++; console.log("  FAIL " + name + " " + extra); }
+}
+const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
+  SOUND_PATTERNS, soundGate, searchMessages, highlightSnippet, countWatchers,
+  escapeHtml, validateUploadFile, formatBytes, dmKey, statusLabel,
+  EMOJI_CATEGORIES, SOUNDBOARD_SOUNDS, mungeOpusStereo,
+  parseGlobalShortcut, createGlobalShortcutHandler } = api;
+
+// --- qualidade da conexão ---
+check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
+check("qualidade boa no limite (149ms / 1,9%)", classifyQuality(149, 1.9) === "good");
+check("qualidade regular por ping (150ms)", classifyQuality(150, 0) === "warn");
+check("qualidade regular por perda (2%)", classifyQuality(40, 2) === "warn");
+check("qualidade ruim por ping (300ms)", classifyQuality(300, 0) === "bad");
+check("qualidade ruim por perda (5%)", classifyQuality(40, 5) === "bad");
+check("sem dados = neutro (null)", classifyQuality(null, null) === null);
+check("só ping classifica", classifyQuality(500, null) === "bad" && classifyQuality(50, null) === "good");
+check("só perda classifica", classifyQuality(null, 10) === "bad" && classifyQuality(null, 0) === "good");
+check("tooltip com ping e perda", qualityTitle({ level: "warn", rttMs: 182.4, lossPct: 2.34 }).includes("ping 182 ms") &&
+  qualityTitle({ level: "warn", rttMs: 182.4, lossPct: 2.34 }).includes("perda 2,3%"));
+check("tooltip medindo sem dados", qualityTitle(null).includes("medindo"));
+
+// --- resumo do getStats ---
+const stats1 = summarizeStats([
+  { type: "candidate-pair", nominated: true, state: "succeeded", currentRoundTripTime: 0.08 },
+  { type: "inbound-rtp", kind: "audio", packetsReceived: 1000, packetsLost: 10 },
+  { type: "inbound-rtp", kind: "video", packetsReceived: 500, packetsLost: 0 },
+], null);
+check("stats: RTT do candidate-pair em ms", Math.abs(stats1.rttMs - 80) < 0.01);
+check("stats: perda acumulada inicial", Math.abs(stats1.lossPct - (10 / 1510) * 100) < 0.01);
+const stats2 = summarizeStats([
+  { type: "remote-inbound-rtp", roundTripTime: 0.25 },
+  { type: "inbound-rtp", kind: "audio", packetsReceived: 1100, packetsLost: 30 },
+  { type: "inbound-rtp", kind: "video", packetsReceived: 600, packetsLost: 0 },
+], stats1.totals);
+check("stats: RTT reserva do remote-inbound", Math.abs(stats2.rttMs - 250) < 0.01);
+check("stats: perda é do intervalo (delta), não acumulada",
+  Math.abs(stats2.lossPct - (20 / 220) * 100) < 0.01, String(stats2.lossPct));
+const statsReset = summarizeStats([
+  { type: "inbound-rtp", packetsReceived: 10, packetsLost: 0 },
+], { lost: 999, received: 9999 });
+check("stats: contadores resetados não geram perda negativa", statsReset.lossPct === 0);
+check("stats: relatório vazio = sem dados",
+  summarizeStats([], null).rttMs === null && summarizeStats([], null).lossPct === null);
+
+// --- conflito de atalhos ---
+check("conflito com o PTT detectado",
+  shortcutConflict("KeyV", { "apertar para falar": "KeyV", "ensurdecer": "KeyD" }) === "apertar para falar");
+check("conflito entre mutar e ensurdecer detectado",
+  shortcutConflict("Mouse4", { "apertar para falar": "KeyV", "mutar/desmutar": "Mouse4" }) === "mutar/desmutar");
+check("sem conflito passa", shortcutConflict("KeyM", { "apertar para falar": "KeyV" }) === null);
+check("código vazio nunca conflita", shortcutConflict("", { x: "" }) === null);
+
+// --- sons ---
+check("som só com ligado + volume + interação",
+  soundGate({ soundsEnabled: true, soundsVolume: 70 }, true) === true);
+check("som desligado não toca", soundGate({ soundsEnabled: false, soundsVolume: 70 }, true) === false);
+check("som volume zero não toca", soundGate({ soundsEnabled: true, soundsVolume: 0 }, true) === false);
+check("som antes da 1ª interação não toca (autoplay)",
+  soundGate({ soundsEnabled: true, soundsVolume: 70 }, false) === false);
+check("padrões de som existem p/ todos os eventos",
+  ["join", "leave", "mute", "unmute", "deafen", "undeafen", "mention", "message"]
+    .every((k) => Array.isArray(SOUND_PATTERNS[k]) && SOUND_PATTERNS[k].length >= 1));
+check("entrar sobe e sair desce",
+  SOUND_PATTERNS.join[1] > SOUND_PATTERNS.join[0] && SOUND_PATTERNS.leave[1] < SOUND_PATTERNS.leave[0]);
+
+// --- busca no canal ---
+const msgs = [
+  { id: "1", author: "Rafa", content: "bora jogar LOST ARK hoje?" },
+  { id: "2", author: "Bia", content: "perdi a conexão de novo 😢" },
+  { id: "3", author: "Caio", content: "<script>alert(1)</script> lost ark" },
+  { id: "4", author: "Rafa", content: "conexao voltou, bora" },
+];
+check("busca ignora maiúsculas", searchMessages(msgs, "lost ark").length === 2);
+check("busca ignora acentos", searchMessages(msgs, "conexao").length === 2);
+check("busca acha pelo autor", searchMessages(msgs, "bia").length === 1);
+check("busca curta demais não busca", searchMessages(msgs, "l").length === 0);
+check("busca mais recentes primeiro", searchMessages(msgs, "lost ark")[0].id === "3");
+const snippet = highlightSnippet("bora jogar LOST ARK hoje?", "lost");
+check("trecho destaca o termo", snippet.includes("<mark>LOST</mark>"));
+const xss = highlightSnippet("<script>alert(1)</script> lost", "lost");
+check("trecho escapa HTML (sem XSS)", !xss.includes("<script>") && xss.includes("&lt;script&gt;"));
+check("escapeHtml completo", escapeHtml(`<a href="x">'`) === "&lt;a href=&quot;x&quot;&gt;&#39;");
+
+// --- contador de espectadores ---
+const users = [
+  { id: "a", watching: [] },
+  { id: "b", watching: ["a"] },
+  { id: "c", watching: ["a", "b"] },
+  { id: "d" },
+];
+check("contador de espectadores", countWatchers(users, "a") === 2 && countWatchers(users, "b") === 1);
+check("transmissor não conta a si mesmo",
+  countWatchers([{ id: "a", watching: ["a"] }], "a") === 0);
+check("sem espectadores = 0", countWatchers(users, "zzz") === 0);
+
+// --- leva 2: validação de upload no cliente ---
+check("upload png válido é imagem",
+  validateUploadFile({ name: "print.png", size: 1000 }).ok &&
+  validateUploadFile({ name: "print.png", size: 1000 }).kind === "image");
+check("upload pdf/zip/txt/mp3/mp4 é arquivo",
+  ["a.pdf", "a.zip", "a.txt", "a.mp3", "a.mp4"]
+    .every((n) => validateUploadFile({ name: n, size: 10 }).kind === "file"));
+check("upload exe/html/sem extensão recusado",
+  !validateUploadFile({ name: "virus.exe", size: 10 }).ok &&
+  !validateUploadFile({ name: "x.html", size: 10 }).ok &&
+  !validateUploadFile({ name: "semext", size: 10 }).ok);
+check("upload acima de 10 MB recusado com tamanho na mensagem",
+  !validateUploadFile({ name: "grande.mp4", size: 11 * 1024 * 1024 }).ok &&
+  validateUploadFile({ name: "grande.mp4", size: 11 * 1024 * 1024 }).error.includes("10 MB"));
+check("upload vazio recusado", !validateUploadFile({ name: "a.png", size: 0 }).ok);
+check("avatar: gif e pdf recusados, jpg passa, teto 1 MB",
+  !validateUploadFile({ name: "f.gif", size: 10 }, true).ok &&
+  !validateUploadFile({ name: "f.pdf", size: 10 }, true).ok &&
+  validateUploadFile({ name: "f.jpg", size: 10 }, true).ok &&
+  !validateUploadFile({ name: "f.jpg", size: 2 * 1024 * 1024 }, true).ok);
+check("formatBytes legível",
+  formatBytes(500) === "500 B" && formatBytes(2048) === "2,0 KB" &&
+  formatBytes(5 * 1024 * 1024) === "5,0 MB");
+
+// --- DM / status ---
+check("chave DM é o par ordenado sem caixa",
+  dmKey("Rafa", "Bia") === dmKey("bia", "RAFA") && dmKey("Rafa", "Bia") !== dmKey("Rafa", "Caio"));
+check("rótulos de status",
+  statusLabel("online") === "Online" && statusLabel("busy") === "Ocupado" &&
+  statusLabel("invisible").includes("offline") && statusLabel("zzz") === "Online");
+
+// --- emoji / soundboard embutidos ---
+check("categorias de emoji com FST no topo",
+  EMOJI_CATEGORIES[0].id === "fst" &&
+  ["carinhas", "gestos", "coracoes", "objetos", "simbolos"]
+    .every((id) => EMOJI_CATEGORIES.some((c) => c.id === id && c.emojis.length >= 8)));
+check("seção FST tem os símbolos próprios",
+  ["💀", "🔥", "👑"].every((e) => EMOJI_CATEGORIES[0].emojis.includes(e)));
+check("soundboard tem os 8 sons que o servidor aceita",
+  SOUNDBOARD_SOUNDS.map((x) => x.id).join(",") ===
+  "buzina,palmas,vaia,sininho,erro,tambor,apito,risada");
+
+// --- SDP estéreo ---
+const sdp = [
+  "v=0", "m=audio 9 UDP/TLS/RTP/SAVPF 111 126",
+  "a=rtpmap:111 opus/48000/2", "a=fmtp:111 minptime=10;useinbandfec=1",
+  "a=rtpmap:126 telephone-event/48000", "a=fmtp:126 0-13",
+  "m=video 9 UDP/TLS/RTP/SAVPF 96", "a=rtpmap:96 VP8/90000",
+].join("\r\n");
+const munged = mungeOpusStereo(sdp);
+check("SDP: opus ganha stereo=1 e sprop-stereo=1",
+  munged.includes("a=fmtp:111 minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1"));
+check("SDP: outras linhas intactas",
+  munged.includes("a=fmtp:126 0-13") && munged.includes("a=rtpmap:96 VP8/90000"));
+check("SDP: stereo antigo é substituído, não duplicado",
+  (mungeOpusStereo(munged).match(/stereo=1/g) || []).length === 2);
+check("SDP sem opus volta intacto",
+  mungeOpusStereo("v=0\r\nm=video 9 x") === "v=0\r\nm=video 9 x" &&
+  mungeOpusStereo(null) === null);
+
+
+// --- atalhos globais do app de PC (desktop/) ---
+check("global: ptt apertado vira ptt-press",
+  parseGlobalShortcut("fst-global-ptt", { pressed: true }) === "ptt-press");
+check("global: ptt solto vira ptt-release (pressed e down)",
+  parseGlobalShortcut("fst-global-ptt", { pressed: false }) === "ptt-release" &&
+  parseGlobalShortcut("fst-global-ptt", { down: false }) === "ptt-release");
+check("global: mutar/ensurdecer sem detail",
+  parseGlobalShortcut("fst-global-mute") === "mute-toggle" &&
+  parseGlobalShortcut("fst-global-deafen", null) === "deafen-toggle");
+check("global: forma genérica fst-global-shortcut",
+  parseGlobalShortcut("fst-global-shortcut", { action: "ptt", pressed: true }) === "ptt-press" &&
+  parseGlobalShortcut("fst-global-shortcut", { action: "mute" }) === "mute-toggle" &&
+  parseGlobalShortcut("fst-global-shortcut", { action: "deafen" }) === "deafen-toggle");
+check("global: evento/detail inválido é ignorado",
+  parseGlobalShortcut("fst-global-ptt", {}) === null &&
+  parseGlobalShortcut("fst-global-ptt", "sim") === null &&
+  parseGlobalShortcut("outra-coisa", { pressed: true }) === null);
+{
+  const calls = [];
+  let pttMode = true;
+  const handle = createGlobalShortcutHandler({
+    isPttMode: () => pttMode,
+    pttPress: () => calls.push("press"),
+    pttRelease: () => calls.push("release"),
+    toggleMute: () => calls.push("mute"),
+    toggleDeafen: () => calls.push("deafen"),
+  });
+  handle("fst-global-ptt", { pressed: true });
+  handle("fst-global-ptt", { pressed: false });
+  handle("fst-global-mute");
+  handle("fst-global-deafen");
+  check("global: tratador chama press/release/mute/deafen",
+    calls.join(",") === "press,release,mute,deafen", calls.join(","));
+  pttMode = false; // atividade de voz: PTT global não age, igual à tecla local
+  const r = handle("fst-global-ptt", { pressed: true });
+  handle("fst-global-mute");
+  check("global: fora do modo PTT o apertar é ignorado, mutar continua",
+    r === null && calls.join(",") === "press,release,mute,deafen,mute", calls.join(","));
+}
+check("global: app.js escuta os 4 eventos do desktop",
+  ["fst-global-ptt", "fst-global-mute", "fst-global-deafen", "fst-global-shortcut"]
+    .every((n) => app.includes('"' + n + '"')));
+
+console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
+process.exit(failed ? 1 : 0);

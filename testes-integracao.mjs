@@ -1,0 +1,573 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+const BIN = process.env.FST_BIN || path.join(path.dirname(fileURLToPath(import.meta.url)), "target", "release", process.platform === "win32" ? "fst.exe" : "fst");
+let passed = 0, failed = 0;
+function check(name, cond, extra = "") {
+  if (cond) { passed++; console.log("  OK  " + name); }
+  else { failed++; console.log("  FAIL " + name + " " + extra); }
+}
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+function startServer(port, env = {}) {
+  const dataFile = `/tmp/fst-test-data-${port}.json`;
+  try { fs.unlinkSync(dataFile); } catch {}
+  const proc = spawn(BIN, [], {
+    env: { ...process.env, FST_PORT: String(port), FST_DATA_FILE: dataFile, ...env },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  return { proc, dataFile };
+}
+async function waitHealth(port) {
+  for (let i = 0; i < 50; i++) {
+    try { const r = await fetch(`http://127.0.0.1:${port}/api/health`); if (r.ok) return true; } catch {}
+    await sleep(200);
+  }
+  return false;
+}
+class Client {
+  constructor(port, name, userId) {
+    this.name = name; this.userId = userId; this.msgs = []; this.waiters = [];
+    this.ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    this.ws.onmessage = (ev) => {
+      let m; try { m = JSON.parse(ev.data); } catch { return; }
+      this.msgs.push(m);
+      this.waiters = this.waiters.filter(w => !w(m));
+    };
+  }
+  open() { return new Promise((res, rej) => { this.ws.onopen = res; this.ws.onerror = rej; }); }
+  send(o) { this.ws.send(typeof o === "string" ? o : JSON.stringify(o)); }
+  waitFor(pred, timeout = 4000) {
+    const found = this.msgs.find(pred);
+    if (found) return Promise.resolve(found);
+    return new Promise((resolve) => {
+      const t = setTimeout(() => resolve(null), timeout);
+      this.waiters.push((m) => { if (pred(m)) { clearTimeout(t); resolve(m); return true; } return false; });
+    });
+  }
+  clear() { this.msgs = []; }
+  close() { try { this.ws.close(); } catch {} }
+}
+
+// ---------- servidor principal ----------
+const { proc, dataFile } = startServer(3199);
+check("servidor sobe", await waitHealth(3199));
+const cfg = await (await fetch("http://127.0.0.1:3199/api/config")).json();
+check("config sem senha + STUN", cfg.senha_required === false && cfg.ice_servers.length >= 1);
+const home = await (await fetch("http://127.0.0.1:3199/")).text();
+check("index servido com logo", home.includes("logo.png") && home.includes("Fracos e sem talento"));
+const logoRes = await fetch("http://127.0.0.1:3199/logo.png");
+check("logo.png servida", logoRes.ok && (logoRes.headers.get("content-type") || "").includes("png"));
+
+const A = new Client(3199, "Rafa", "user-a"); await A.open();
+const B = new Client(3199, "Bia", "user-b"); await B.open();
+const C = new Client(3199, "Caio", "user-c"); await C.open();
+A.send({ event: "hello", name: "Rafa", user_id: "user-a" });
+B.send({ event: "hello", name: "Bia", user_id: "user-b" });
+C.send({ event: "hello", name: "Caio", user_id: "user-c" });
+const wA = await A.waitFor(m => m.event === "welcome");
+const wB = await B.waitFor(m => m.event === "welcome");
+const wC = await C.waitFor(m => m.event === "welcome");
+check("welcome com canais e histórico", !!wA && wA.channels.length >= 6 && !!wA.messages.geral);
+const pres = await A.waitFor(m => m.event === "presence" && m.users.filter(u => u.name).length === 3);
+check("presença com 3 usuários", !!pres);
+
+// chat
+A.clear(); B.clear();
+A.send({ event: "message", channel_id: "geral", content: "oi @Bia <script>alert(1)</script>" });
+const chatB = await B.waitFor(m => m.event === "message");
+check("chat chega ao outro", !!chatB && chatB.message.author === "Rafa");
+const msgId = chatB.message.id;
+// editar a própria
+A.send({ event: "edit_message", channel_id: "geral", message_id: msgId, content: "oi @Bia (editado)" });
+const edited = await B.waitFor(m => m.event === "message_updated" && m.message.edited);
+check("editar própria mensagem", !!edited && edited.message.content.includes("editado"));
+// B tenta editar a do A: não pode
+B.clear();
+B.send({ event: "edit_message", channel_id: "geral", message_id: msgId, content: "hackeado" });
+await sleep(500);
+check("não edita mensagem alheia", !B.msgs.some(m => m.event === "message_updated" && m.message.content === "hackeado"));
+// reação alterna
+B.send({ event: "reaction", channel_id: "geral", message_id: msgId, emoji: "🔥" });
+const react = await A.waitFor(m => m.event === "message_updated" && m.message.reactions?.length === 1);
+check("reação registrada", !!react);
+B.send({ event: "reaction", channel_id: "geral", message_id: msgId, emoji: "🔥" });
+const unreact = await A.waitFor(m => m.event === "message_updated" && m.message.reactions?.length === 0, 3000);
+check("reação alterna (tira)", !!unreact);
+// digitando
+A.clear();
+B.send({ event: "typing", channel_id: "geral" });
+check("indicador digitando", !!(await A.waitFor(m => m.event === "typing" && m.name === "Bia")));
+// criar canal
+A.send({ event: "create_channel", name: "Teste Canal", type: "text" });
+const newChan = await B.waitFor(m => m.event === "channel_created");
+check("criar canal de texto (nome sanitizado)", !!newChan && newChan.channel.name === "teste-canal");
+// mensagem gigante é ignorada
+B.clear();
+A.send({ event: "message", channel_id: "geral", content: "x".repeat(5000) });
+await sleep(400);
+check("mensagem acima do limite ignorada", !B.msgs.some(m => m.event === "message"));
+// JSON malformado não derruba
+A.send("{isso nao e json");
+A.send({ event: "ping" });
+check("JSON malformado não quebra (pong vem)", !!(await A.waitFor(m => m.event === "pong")));
+
+// voz + sinalização
+A.send({ event: "voice_join", channel_id: "voz-geral" });
+B.send({ event: "voice_join", channel_id: "voz-geral" });
+await sleep(300);
+B.clear(); C.clear();
+A.send({ event: "signal", to: wB.client_id, type: "description", description: { type: "offer", sdp: "fake" } });
+const sig = await B.waitFor(m => m.event === "signal");
+check("sinal WebRTC chega ao destinatário com remetente carimbado", !!sig && sig.from === wA.client_id);
+await sleep(300);
+check("sinal NÃO vaza para terceiro", !C.msgs.some(m => m.event === "signal"));
+// C fora da voz não sinaliza para A
+A.clear();
+C.send({ event: "signal", to: wA.client_id, type: "description", description: { type: "offer", sdp: "x" } });
+await sleep(400);
+check("quem está fora da voz não sinaliza", !A.msgs.some(m => m.event === "signal"));
+// estado de voz
+A.send({ event: "voice_state", muted: true, camera: true });
+const vs = await B.waitFor(m => m.event === "presence" && m.users.some(u => u.id === wA.client_id && u.muted && u.camera));
+check("voice_state (mudo/câmera) propaga", !!vs);
+
+// --- leva 1: responder / fixar / espectadores (AO VIVO) ---
+A.clear(); B.clear();
+B.send({ event: "message", channel_id: "geral", content: "respondendo!", reply_to_id: msgId });
+const replyMsg = await A.waitFor(m => m.event === "message" && m.message.content === "respondendo!");
+check("resposta traz citação da original", !!replyMsg && replyMsg.message.reply_to?.id === msgId &&
+  replyMsg.message.reply_to.author === "Rafa" && replyMsg.message.reply_to.content.includes("editado"));
+B.send({ event: "message", channel_id: "geral", content: "sem citacao", reply_to_id: "nao-existe" });
+const plainMsg = await A.waitFor(m => m.event === "message" && m.message.content === "sem citacao");
+check("reply_to invalido vira mensagem comum", !!plainMsg && !plainMsg.message.reply_to);
+A.send({ event: "message", channel_id: newChan.channel.id, content: "em outro canal" });
+const otherChanMsg = await B.waitFor(m => m.event === "message" && m.message.channel_id === newChan.channel.id);
+B.send({ event: "message", channel_id: "geral", content: "cruzado", reply_to_id: otherChanMsg.message.id });
+const crossMsg = await A.waitFor(m => m.event === "message" && m.message.content === "cruzado");
+check("reply de outro canal e ignorado", !!crossMsg && !crossMsg.message.reply_to);
+
+// fixar/desafixar (qualquer um pode)
+A.clear(); B.clear(); C.clear();
+C.send({ event: "pin_message", channel_id: "geral", message_id: msgId });
+const pin1 = await A.waitFor(m => m.event === "pins_updated" && m.pins.includes(msgId));
+check("fixar mensagem (qualquer um pode)", !!pin1);
+B.send({ event: "pin_message", channel_id: "geral", message_id: msgId });
+await sleep(400);
+check("fixar de novo nao duplica",
+  A.msgs.filter(m => m.event === "pins_updated").every(m => m.pins.filter(id => id === msgId).length === 1));
+C.clear();
+C.send({ event: "pin_message", channel_id: "geral", message_id: "nao-existe" });
+await sleep(400);
+check("fixar mensagem inexistente e ignorado", !C.msgs.some(m => m.event === "pins_updated"));
+A.send({ event: "message", channel_id: "geral", content: "fixa essa aqui" });
+const pinTarget = await B.waitFor(m => m.event === "message" && m.message.content === "fixa essa aqui");
+const pinTargetId = pinTarget.message.id;
+A.clear();
+B.send({ event: "pin_message", channel_id: "geral", message_id: pinTargetId });
+check("segunda mensagem fixada", !!(await A.waitFor(m => m.event === "pins_updated" && m.pins.length === 2)));
+B.clear();
+A.send({ event: "unpin_message", channel_id: "geral", message_id: msgId });
+const unpin = await B.waitFor(m => m.event === "pins_updated" && m.pins.length === 1 && m.pins[0] === pinTargetId);
+check("desafixar mensagem", !!unpin);
+
+// espectadores: watch_state validado pelo servidor
+A.send({ event: "voice_state", screen: true });
+await B.waitFor(m => m.event === "presence" && m.users.some(u => u.id === wA.client_id && u.screen));
+A.clear();
+B.send({ event: "watch_state", watching: [wA.client_id] });
+const watch1 = await A.waitFor(m => m.event === "presence" &&
+  m.users.some(u => u.id === wB.client_id && (u.watching || []).includes(wA.client_id)));
+check("watch_state registra espectador", !!watch1);
+C.send({ event: "watch_state", watching: [wA.client_id] });
+await sleep(400);
+const presC = [...A.msgs].reverse().find(m => m.event === "presence");
+check("quem esta fora da sala nao vira espectador",
+  !!presC && !(presC.users.find(u => u.id === wC.client_id)?.watching || []).includes(wA.client_id));
+A.clear();
+B.send({ event: "watch_state", watching: [wB.client_id, wC.client_id, "lixo"] });
+const watchBad = await A.waitFor(m => m.event === "presence" &&
+  m.users.some(u => u.id === wB.client_id && (u.watching || []).length === 0));
+check("watch_state valida alvo (si mesmo/fora da sala/lixo)", !!watchBad);
+A.clear();
+B.send({ event: "watch_state", watching: [wA.client_id] });
+await A.waitFor(m => m.event === "presence" &&
+  m.users.some(u => u.id === wB.client_id && (u.watching || []).includes(wA.client_id)));
+A.clear();
+B.send({ event: "watch_state", watching: [] });
+check("parar de assistir sai da contagem", !!(await A.waitFor(m => m.event === "presence" &&
+  m.users.some(u => u.id === wB.client_id && (u.watching || []).length === 0))));
+A.clear();
+B.send({ event: "watch_state", watching: [wA.client_id] });
+await A.waitFor(m => m.event === "presence" &&
+  m.users.some(u => u.id === wB.client_id && (u.watching || []).includes(wA.client_id)));
+A.clear();
+A.send({ event: "voice_state", screen: false });
+check("parar a transmissao poda espectadores", !!(await A.waitFor(m => m.event === "presence" &&
+  m.users.some(u => u.id === wB.client_id && !(u.watching || []).includes(wA.client_id)))));
+A.send({ event: "voice_state", screen: true });
+await sleep(200);
+A.clear();
+B.send({ event: "watch_state", watching: [wA.client_id] });
+await A.waitFor(m => m.event === "presence" &&
+  m.users.some(u => u.id === wB.client_id && (u.watching || []).includes(wA.client_id)));
+A.clear();
+B.send({ event: "voice_leave" });
+check("sair da sala limpa o assistir", !!(await A.waitFor(m => m.event === "presence" &&
+  m.users.some(u => u.id === wB.client_id && !u.voice_channel && (u.watching || []).length === 0))));
+B.send({ event: "voice_join", channel_id: "voz-geral" });
+A.send({ event: "voice_state", screen: false });
+await sleep(300);
+
+// YouTube juntos
+A.clear(); B.clear(); C.clear();
+A.send({ event: "yt_play_now", url: "https://youtu.be/dQw4w9WgXcQ?t=1m30s" });
+const yt1 = await B.waitFor(m => m.event === "yt_state" && m.current);
+check("yt tocar agora (youtu.be + timestamp)", !!yt1 && yt1.current.video_id === "dQw4w9WgXcQ" && yt1.playing && yt1.position_secs >= 89 && yt1.position_secs < 95, JSON.stringify(yt1));
+B.send({ event: "yt_enqueue", url: "https://www.youtube.com/shorts/abcDEF123_-" });
+const yt2 = await A.waitFor(m => m.event === "yt_state" && m.queue.length === 1);
+check("yt fila (shorts)", !!yt2 && yt2.queue[0].video_id === "abcDEF123_-");
+// pause de um vale para todos
+await sleep(1100);
+C.send({ event: "yt_control", action: "pause", position_secs: 95 });
+const ytPause = await A.waitFor(m => m.event === "yt_state" && m.playing === false);
+check("yt pause para todos", !!ytPause && Math.abs(ytPause.position_secs - 95) < 0.5);
+// seek
+B.send({ event: "yt_control", action: "seek", position_secs: 200, playing: true });
+const ytSeek = await C.waitFor(m => m.event === "yt_state" && m.playing && m.position_secs >= 199);
+check("yt seek para todos", !!ytSeek);
+// entrada tardia sincroniza
+await sleep(1200);
+const D = new Client(3199, "Duda", "user-d"); await D.open();
+D.send({ event: "hello", name: "Duda", user_id: "user-d" });
+const wD = await D.waitFor(m => m.event === "welcome");
+check("entrada tardia recebe posição atual do yt", !!wD && wD.yt.current.video_id === "dQw4w9WgXcQ" && wD.yt.position_secs > 200.5 && wD.yt.position_secs < 205, JSON.stringify(wD?.yt));
+check("entrada tardia recebe fixadas", !!wD && (wD.pins?.geral || []).includes(pinTargetId));
+B.clear();
+A.send({ event: "delete_message", channel_id: "geral", message_id: pinTargetId });
+const pinAfterDelete = await B.waitFor(m => m.event === "pins_updated" && !(m.pins || []).includes(pinTargetId));
+check("apagar mensagem fixada tira dos pins", !!pinAfterDelete);
+// link inválido
+D.clear();
+D.send({ event: "yt_play_now", url: "https://example.com/nada" });
+check("yt link inválido gera erro amigável", !!(await D.waitFor(m => m.event === "error")));
+// pular para a fila
+A.send({ event: "yt_skip" });
+const ytSkip = await B.waitFor(m => m.event === "yt_state" && m.current?.video_id === "abcDEF123_-");
+check("yt pular avança a fila", !!ytSkip && ytSkip.queue.length === 0);
+// fim do vídeo (dois avisos: só avança uma vez)
+A.send({ event: "yt_ended", video_id: "abcDEF123_-" });
+B.send({ event: "yt_ended", video_id: "abcDEF123_-" });
+const ytEnd = await C.waitFor(m => m.event === "yt_state" && m.current === null);
+check("yt fim limpa o atual", !!ytEnd);
+
+// desconexão limpa presença/voz
+B.close();
+const presAfter = await A.waitFor(m => m.event === "presence" && !m.users.some(u => u.id === wB.client_id));
+check("desconexão limpa presença", !!presAfter);
+
+// persistência
+await sleep(300);
+const saved = JSON.parse(fs.readFileSync(dataFile, "utf8"));
+check("data.json persistiu chat+canal", saved.messages.geral.some(m => m.id === msgId) && saved.channels.some(c => c.name === "teste-canal"));
+check("sem arquivo .tmp sobrando", !fs.existsSync(dataFile + ".tmp"));
+check("data.json persistiu pins e resposta", saved.pins && Array.isArray(saved.pins.geral) &&
+  saved.messages.geral.some(m => m.reply_to?.id === msgId));
+
+A.close(); C.close(); D.close(); proc.kill();
+await sleep(400);
+
+// ---------- servidor com senha + TURN ----------
+const s2 = startServer(3200, { FST_SENHA: "segredo123", FST_TURN_URL: "turn:exemplo.com:3478", FST_TURN_USER: "u", FST_TURN_PASS: "p" });
+check("servidor 2 sobe", await waitHealth(3200));
+const cfg2 = await (await fetch("http://127.0.0.1:3200/api/config")).json();
+check("config exige senha + TURN servido", cfg2.senha_required === true &&
+  cfg2.ice_servers.some(s => String(s.urls).startsWith("turn:") && s.username === "u"));
+const E = new Client(3200, "Eva", "user-e"); await E.open();
+E.send({ event: "hello", name: "Eva", user_id: "user-e", senha: "errada" });
+check("senha errada é recusada", !!(await E.waitFor(m => m.event === "error")));
+E.close();
+const F = new Client(3200, "Eva", "user-e"); await F.open();
+F.send({ event: "hello", name: "Eva", user_id: "user-e", senha: "segredo123" });
+check("senha certa entra", !!(await F.waitFor(m => m.event === "welcome")));
+F.close(); s2.proc.kill();
+
+// ---------- data.json antigo (sem pins/reply_to) continua abrindo ----------
+const oldFile = "/tmp/fst-test-data-old.json";
+fs.writeFileSync(oldFile, JSON.stringify({
+  channels: [
+    { id: "geral", name: "geral", type: "text", topic: "" },
+    { id: "voz-geral", name: "Geral", type: "voice", topic: "" },
+  ],
+  messages: { geral: [{ id: "m-old", channel_id: "geral", author: "Rafa", author_id: "user-a",
+    content: "mensagem antiga", timestamp: 1, edited: false, reactions: [] }] },
+}));
+const proc3 = spawn(BIN, [], {
+  env: { ...process.env, FST_PORT: "3201", FST_DATA_FILE: oldFile },
+  stdio: ["ignore", "pipe", "pipe"],
+});
+check("servidor com data.json antigo sobe", await waitHealth(3201));
+const G = new Client(3201, "Gabi", "user-g"); await G.open();
+G.send({ event: "hello", name: "Gabi", user_id: "user-g" });
+const wG = await G.waitFor(m => m.event === "welcome");
+check("data.json antigo: historico abre e pins vem vazios",
+  !!wG && wG.messages.geral[0].content === "mensagem antiga" && wG.pins && Object.keys(wG.pins).length === 0);
+const cfg3 = await (await fetch("http://127.0.0.1:3201/api/config")).json();
+check("sem FST_DONO_SENHA: dono desligado no config", cfg3.dono_enabled === false);
+check("sem FST_DONO_SENHA: welcome sem dono", !!wG && wG.is_owner === false && wG.dono_enabled === false);
+G.clear();
+G.send({ event: "owner_login", senha: "qualquer" });
+check("sem FST_DONO_SENHA: owner_login recusado", !!(await G.waitFor(m => m.event === "error")));
+G.close(); proc3.kill();
+
+
+// ---------- leva 2: anexos, perfil, DM, soundboard, dono ----------
+const uploadsDir = "/tmp/fst-test-uploads-3202";
+fs.rmSync(uploadsDir, { recursive: true, force: true });
+const s4 = startServer(3202, { FST_DONO_SENHA: "dono123", FST_UPLOADS_DIR: uploadsDir });
+check("servidor leva2 sobe", await waitHealth(3202));
+const cfg4 = await (await fetch("http://127.0.0.1:3202/api/config")).json();
+check("config anuncia dono ativado", cfg4.dono_enabled === true);
+
+const R = new Client(3202, "Rafa", "user-r"); await R.open();
+const B2 = new Client(3202, "Bia", "user-b2"); await B2.open();
+const C2 = new Client(3202, "Caio", "user-c2"); await C2.open();
+R.send({ event: "hello", name: "Rafa", user_id: "user-r", dono_senha: "errada" });
+B2.send({ event: "hello", name: "Bia", user_id: "user-b2" });
+C2.send({ event: "hello", name: "Caio", user_id: "user-c2" });
+const wR = await R.waitFor(m => m.event === "welcome");
+const wB2 = await B2.waitFor(m => m.event === "welcome");
+const wC2 = await C2.waitFor(m => m.event === "welcome");
+check("senha de dono errada no hello nao vira dono (mas entra)", !!wR && wR.is_owner === false);
+
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+const JPG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+async function doUpload(pathname, { name = "Rafa", userId = "user-r", filename, type, body }) {
+  const r = await fetch(`http://127.0.0.1:3202${pathname}`, {
+    method: "POST",
+    headers: {
+      "X-FST-Name": encodeURIComponent(name),
+      "X-FST-User-Id": userId,
+      "X-FST-Filename": encodeURIComponent(filename),
+      "Content-Type": type,
+    },
+    body,
+  });
+  let data = {}; try { data = await r.json(); } catch {}
+  return { status: r.status, data };
+}
+// upload válido + servido
+const up1 = await doUpload("/api/upload", { filename: "print <b>.png", type: "image/png", body: PNG });
+check("upload png valido aceito", up1.status === 200 && up1.data.kind === "image" && !!up1.data.id, JSON.stringify(up1));
+const served = await fetch(`http://127.0.0.1:3202${up1.data.url}`);
+const servedBytes = Buffer.from(await served.arrayBuffer());
+check("anexo servido com content-type e nosniff",
+  served.ok && (served.headers.get("content-type") || "").includes("image/png") &&
+  served.headers.get("x-content-type-options") === "nosniff" && servedBytes.equals(PNG));
+// inválidos
+check("upload exe recusado", (await doUpload("/api/upload", { filename: "virus.exe", type: "application/octet-stream", body: Buffer.from("MZ....") })).status === 400);
+check("upload png disfarcado recusado (magic)", (await doUpload("/api/upload", { filename: "x.png", type: "image/png", body: Buffer.from("MZ executavel") })).status === 400);
+check("upload content-type trocado recusado", (await doUpload("/api/upload", { filename: "x.png", type: "text/html", body: PNG })).status === 400);
+check("upload html recusado", (await doUpload("/api/upload", { filename: "x.html", type: "text/html", body: Buffer.from("<html>") })).status === 400);
+const bigBody = Buffer.alloc(10 * 1024 * 1024 + 4096); PNG.copy(bigBody);
+check("upload acima de 10 MB recusado", (await doUpload("/api/upload", { filename: "grande.png", type: "image/png", body: bigBody })).status >= 400);
+// traversal: nome com caminho não vira caminho no disco
+const upTrav = await doUpload("/api/upload", { filename: "../../evil.png", type: "image/png", body: PNG });
+check("upload com traversal: nome limpo, arquivo gerado",
+  upTrav.status === 200 && upTrav.data.name === "evil.png" &&
+  fs.readdirSync(uploadsDir).every(f => /^[0-9a-f-]{36}\.png$/.test(f) || f === "avatars"));
+check("GET traversal nao entrega arquivo", (await fetch("http://127.0.0.1:3202/uploads/..%2f..%2fetc%2fpasswd")).status === 404);
+check("GET id desconhecido 404", (await fetch("http://127.0.0.1:3202/uploads/00000000-0000-0000-0000-000000000000")).status === 404);
+// mensagem só com anexo
+B2.clear();
+R.send({ event: "message", channel_id: "geral", content: "", attachment_id: up1.data.id });
+const attMsg = await B2.waitFor(m => m.event === "message" && m.message.attachment);
+check("mensagem com anexo chega (nome original guardado)",
+  !!attMsg && attMsg.message.attachment.id === up1.data.id &&
+  attMsg.message.attachment.name === "print <b>.png" && attMsg.message.content === "");
+R.clear();
+R.send({ event: "message", channel_id: "geral", content: "oi", attachment_id: "nao-existe" });
+check("anexo inexistente gera erro e nao posta", !!(await R.waitFor(m => m.event === "error")));
+// reação com logo do FST
+B2.send({ event: "reaction", channel_id: "geral", message_id: attMsg.message.id, emoji: "fst-logo" });
+check("reacao com logo do FST", !!(await R.waitFor(m => m.event === "message_updated" &&
+  m.message.reactions?.some(r => r.emoji === "fst-logo"))));
+B2.send({ event: "reaction", channel_id: "geral", message_id: attMsg.message.id, emoji: "<script>" });
+await sleep(300);
+check("reacao invalida ignorada",
+  ![...R.msgs].reverse().find(m => m.event === "message_updated")?.message.reactions?.some(r => r.emoji.includes("script")));
+
+// avatar + status + atividade + invisível
+const av = await doUpload("/api/avatar", { filename: "foto.jpg", type: "image/jpeg", body: JPG });
+check("avatar aceito", av.status === 200 && av.data.url.startsWith("/uploads/"), JSON.stringify(av));
+check("avatar gif recusado", (await doUpload("/api/avatar", { filename: "f.gif", type: "image/gif", body: Buffer.from("GIF89a....") })).status === 400);
+const presAvatar = await B2.waitFor(m => m.event === "presence" &&
+  m.users.some(u => u.id === wR.client_id && u.avatar === av.data.url));
+check("avatar aparece na presenca dos outros", !!presAvatar);
+R.send({ event: "profile_update", status: "busy", activity: "jogando Rust" });
+check("status+atividade na presenca", !!(await B2.waitFor(m => m.event === "presence" &&
+  m.users.some(u => u.id === wR.client_id && u.status === "busy" && u.activity === "jogando Rust"))));
+R.send({ event: "profile_update", status: "online", activity: "jogando Rust" });
+await sleep(200);
+C2.send({ event: "profile_update", status: "invisible", activity: "segredo" });
+await sleep(400);
+const presR = [...R.msgs].reverse().find(m => m.event === "presence");
+check("invisivel some da presenca dos outros", !!presR && !presR.users.some(u => u.id === wC2.client_id));
+const presC2 = [...C2.msgs].reverse().find(m => m.event === "presence");
+check("invisivel continua se vendo", !!presC2 && presC2.users.some(u => u.id === wC2.client_id && u.status === "invisible"));
+C2.send({ event: "profile_update", status: "online", activity: "" });
+await sleep(200);
+
+// DM: só os dois, digitando, anexo
+B2.clear(); C2.clear();
+R.send({ event: "dm_message", to: "Bia", content: "oi, segredo" });
+const dm1 = await B2.waitFor(m => m.event === "dm_message");
+check("DM chega ao destinatario", !!dm1 && dm1.message.from === "Rafa" && dm1.message.content === "oi, segredo");
+await sleep(300);
+check("DM nao vaza para terceiro", !C2.msgs.some(m => m.event === "dm_message"));
+R.send({ event: "dm_typing", to: "Bia" });
+check("digitando na DM", !!(await B2.waitFor(m => m.event === "dm_typing" && m.from === "Rafa")));
+await sleep(200);
+check("digitando DM nao vaza", !C2.msgs.some(m => m.event === "dm_typing"));
+const upTxt = await doUpload("/api/upload", { filename: "nota.txt", type: "text/plain", body: Buffer.from("anotacao") });
+B2.clear();
+R.send({ event: "dm_message", to: "Bia", content: "", attachment_id: upTxt.data.id });
+check("DM com anexo", !!(await B2.waitFor(m => m.event === "dm_message" && m.message.attachment?.name === "nota.txt")));
+
+// soundboard: sala recebe, fora não, cooldown
+R.send({ event: "voice_join", channel_id: "voz-geral" });
+B2.send({ event: "voice_join", channel_id: "voz-geral" });
+await sleep(300);
+R.clear(); B2.clear(); C2.clear();
+R.send({ event: "soundboard", sound: "buzina" });
+check("soundboard toca p/ sala (quem disparou ouve)",
+  !!(await B2.waitFor(m => m.event === "soundboard" && m.sound === "buzina" && m.from_name === "Rafa")) &&
+  !!(await R.waitFor(m => m.event === "soundboard")));
+await sleep(250);
+check("soundboard nao vaza p/ fora da sala", !C2.msgs.some(m => m.event === "soundboard"));
+R.send({ event: "soundboard", sound: "palmas" }); // dentro do cooldown de 2s
+await sleep(400);
+check("soundboard cooldown por pessoa", B2.msgs.filter(m => m.event === "soundboard").length === 1);
+C2.clear();
+C2.send({ event: "soundboard", sound: "buzina" });
+check("fora da sala nao dispara soundboard", !!(await C2.waitFor(m => m.event === "error")));
+R.send({ event: "soundboard", sound: "som-inventado" });
+await sleep(300);
+check("soundboard id invalido ignorado", B2.msgs.filter(m => m.event === "soundboard").length === 1);
+
+// dono: não-dono recusado, senha errada, poderes
+B2.clear();
+B2.send({ event: "owner_action", action: "server_mute", target_id: wR.client_id });
+check("nao-dono e recusado pelo servidor", !!(await B2.waitFor(m => m.event === "error")));
+R.clear();
+R.send({ event: "owner_login", senha: "errada" });
+check("owner_login senha errada recusado", !!(await R.waitFor(m => m.event === "error")));
+R.send({ event: "owner_login", senha: "dono123" });
+check("owner_login senha certa vira dono", !!(await R.waitFor(m => m.event === "owner_ok" && m.is_owner)));
+check("dono aparece na presenca com is_owner", !!(await B2.waitFor(m => m.event === "presence" &&
+  m.users.some(u => u.id === wR.client_id && u.is_owner))));
+// mutar forçado: alvo não desmuta sozinho
+B2.clear();
+R.send({ event: "owner_action", action: "server_mute", target_id: wB2.client_id });
+check("dono muta forcado (aviso ao alvo)", !!(await B2.waitFor(m => m.event === "owner_notice" && m.action === "server_mute")));
+check("server_muted na presenca", !!(await R.waitFor(m => m.event === "presence" &&
+  m.users.some(u => u.id === wB2.client_id && u.server_muted && u.muted))));
+B2.send({ event: "voice_state", muted: false });
+await sleep(400);
+const presAfterUnmuteTry = [...R.msgs].reverse().find(m => m.event === "presence");
+check("alvo nao desmuta sozinho", !!presAfterUnmuteTry &&
+  presAfterUnmuteTry.users.find(u => u.id === wB2.client_id)?.muted === true);
+R.send({ event: "owner_action", action: "server_unmute", target_id: wB2.client_id });
+check("dono libera o microfone", !!(await B2.waitFor(m => m.event === "owner_notice" && m.action === "server_unmute")));
+// ensurdecer forçado
+R.send({ event: "owner_action", action: "server_deafen", target_id: wB2.client_id });
+check("dono ensurdece forcado", !!(await B2.waitFor(m => m.event === "owner_notice" && m.action === "server_deafen")));
+B2.send({ event: "voice_state", deafened: false, muted: false });
+await sleep(400);
+const presDeaf = [...R.msgs].reverse().find(m => m.event === "presence");
+check("alvo nao desensurdece sozinho", !!presDeaf &&
+  presDeaf.users.find(u => u.id === wB2.client_id)?.deafened === true);
+R.send({ event: "owner_action", action: "server_undeafen", target_id: wB2.client_id });
+await B2.waitFor(m => m.event === "owner_notice" && m.action === "server_undeafen");
+// mover e desconectar
+B2.clear();
+R.send({ event: "owner_action", action: "move", target_id: wB2.client_id, channel_id: "voz-jogos" });
+const moveNotice = await B2.waitFor(m => m.event === "owner_notice" && m.action === "move");
+check("dono move para outra sala", !!moveNotice && moveNotice.channel_id === "voz-jogos");
+check("movido aparece na sala nova", !!(await R.waitFor(m => m.event === "presence" &&
+  m.users.some(u => u.id === wB2.client_id && u.voice_channel === "voz-jogos"))));
+R.send({ event: "owner_action", action: "disconnect_voice", target_id: wB2.client_id });
+check("dono desconecta da voz", !!(await B2.waitFor(m => m.event === "owner_notice" && m.action === "disconnect_voice")));
+check("desconectado sai da sala na presenca", !!(await R.waitFor(m => m.event === "presence" &&
+  m.users.some(u => u.id === wB2.client_id && !u.voice_channel))));
+// dono apaga mensagem alheia
+B2.send({ event: "message", channel_id: "geral", content: "apaga essa, dono" });
+const delTarget = await R.waitFor(m => m.event === "message" && m.message.content === "apaga essa, dono");
+R.send({ event: "delete_message", channel_id: "geral", message_id: delTarget.message.id });
+check("dono apaga qualquer mensagem", !!(await B2.waitFor(m => m.event === "message_deleted" &&
+  m.message_id === delTarget.message.id)));
+// renomear/apagar canal
+B2.send({ event: "create_channel", name: "temporario", type: "text" });
+const tempChan = await R.waitFor(m => m.event === "channel_created" && m.channel.name === "temporario");
+B2.clear();
+B2.send({ event: "owner_action", action: "rename_channel", channel_id: tempChan.channel.id, name: "hackeado" });
+check("nao-dono nao renomeia canal", !!(await B2.waitFor(m => m.event === "error")));
+R.send({ event: "owner_action", action: "rename_channel", channel_id: tempChan.channel.id, name: "renomeado" });
+check("dono renomeia canal", !!(await B2.waitFor(m => m.event === "channel_updated" &&
+  m.channel.id === tempChan.channel.id && m.channel.name === "renomeado")));
+R.send({ event: "owner_action", action: "delete_channel", channel_id: tempChan.channel.id });
+check("dono apaga canal de texto", !!(await B2.waitFor(m => m.event === "channel_deleted" &&
+  m.channel_id === tempChan.channel.id)));
+// outro dono é intocável
+const D2 = new Client(3202, "Duda", "user-d2"); await D2.open();
+D2.send({ event: "hello", name: "Duda", user_id: "user-d2", dono_senha: "dono123" });
+const wD2 = await D2.waitFor(m => m.event === "welcome");
+check("segundo dono entra como dono", !!wD2 && wD2.is_owner === true);
+R.clear();
+R.send({ event: "owner_action", action: "server_mute", target_id: wD2.client_id });
+check("dono nao age sobre outro dono", !!(await R.waitFor(m => m.event === "error")));
+D2.close();
+
+// reinício: anexo, avatar/perfil e DM persistem
+R.close(); B2.close(); C2.close(); s4.proc.kill();
+await sleep(500);
+const proc5 = spawn(BIN, [], {
+  env: { ...process.env, FST_PORT: "3202", FST_DATA_FILE: s4.dataFile,
+    FST_DONO_SENHA: "dono123", FST_UPLOADS_DIR: uploadsDir },
+  stdio: ["ignore", "pipe", "pipe"],
+});
+check("servidor reinicia", await waitHealth(3202));
+const R2 = new Client(3202, "Rafa", "user-r"); await R2.open();
+R2.send({ event: "hello", name: "Rafa", user_id: "user-r", dono_senha: "dono123" });
+const wR2 = await R2.waitFor(m => m.event === "welcome");
+check("apos reinicio: dono, perfil e atividade persistem",
+  !!wR2 && wR2.is_owner === true && wR2.profile.avatar === av.data.url &&
+  wR2.profile.activity === "jogando Rust");
+check("apos reinicio: anexo na mensagem persiste",
+  !!wR2 && wR2.messages.geral.some(m => m.attachment?.id === up1.data.id));
+check("apos reinicio: historico DM persiste",
+  !!wR2 && (wR2.dms.Bia || []).some(m => m.content === "oi, segredo") &&
+  (wR2.dms.Bia || []).some(m => m.attachment?.name === "nota.txt"));
+check("apos reinicio: arquivo continua servido",
+  (await fetch(`http://127.0.0.1:3202${up1.data.url}`)).ok);
+const B3 = new Client(3202, "Bia", "user-b2"); await B3.open();
+B3.send({ event: "hello", name: "Bia", user_id: "user-b2" });
+const wB3 = await B3.waitFor(m => m.event === "welcome");
+check("apos reinicio: outro lado ve a DM", !!wB3 && (wB3.dms.Rafa || []).length >= 2);
+// proteção: não apagar o último canal de texto
+for (const ch of wR2.channels.filter(c => c.type === "text" && c.id !== "geral"))
+  R2.send({ event: "owner_action", action: "delete_channel", channel_id: ch.id });
+await sleep(600);
+R2.clear();
+R2.send({ event: "owner_action", action: "delete_channel", channel_id: "geral" });
+check("nao apaga o ultimo canal de texto", !!(await R2.waitFor(m => m.event === "error")));
+R2.close(); B3.close(); proc5.kill();
+await sleep(300);
+fs.rmSync(uploadsDir, { recursive: true, force: true });
+try { fs.unlinkSync(s4.dataFile); } catch {}
+check("uploads de teste limpos", !fs.existsSync(uploadsDir));
+
+console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
+process.exit(failed ? 1 : 0);

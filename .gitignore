@@ -1,0 +1,8 @@
+target/
+desktop/src-tauri/target/
+desktop/node_modules/
+data.json
+uploads/
+ferramentas/
+*.key
+*.key.pub

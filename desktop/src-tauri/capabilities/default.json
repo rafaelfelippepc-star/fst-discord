@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Tela de configuração local do FST desktop. Os comandos próprios (get_config/save_config/connect/open_config) rodam no Rust; atalhos globais, bandeja e autostart também são registrados pelo Rust, então nenhuma permissão de plugin é exposta à página. A página remota do servidor FST não invoca nada do Tauri — só recebe os CustomEvents injetados.",
+  "windows": [
+    "main",
+    "config"
+  ],
+  "permissions": [
+    "core:default",
+    "updater:default",
+    "dialog:default"
+  ]
+}

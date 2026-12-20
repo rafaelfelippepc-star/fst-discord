@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FST — Fracos e sem talento</title>
+<link rel="icon" href="logo.png">
+<link rel="stylesheet" href="style.css">
+<script>
+/* aplica o tema salvo antes de desenhar a tela (sem piscar a cor errada) */
+try {
+  var t = (JSON.parse(localStorage.getItem("fst-settings-v2") || "{}").theme) || "onix";
+  if (t === "dispositivo") t = matchMedia("(prefers-color-scheme: light)").matches ? "claro" : "escuro";
+  document.documentElement.dataset.theme = t;
+} catch (e) { document.documentElement.dataset.theme = "onix"; }
+</script>
+</head>
+<body>
+<div id="app">
+  <!-- Barra de servidores -->
+  <nav id="server-bar" aria-label="Servidores">
+    <button class="server-icon active" title="FST — Fracos e sem talento">
+      <img src="logo.png" alt="FST">
+    </button>
+    <div class="server-sep"></div>
+    <button class="server-icon yt-server" id="btn-yt-bar" title="YouTube juntos">▶</button>
+  </nav>
+
+  <!-- Sidebar de canais -->
+  <aside id="sidebar">
+    <div id="server-name">
+      <img src="logo.png" alt="FST">
+      <div><b>FST</b><small>Fracos e sem talento</small></div>
+    </div>
+    <div id="channel-list"></div>
+    <div id="voice-status" class="hidden">
+      <div class="vs-head"><span class="vs-dot"></span><b id="vs-channel">Voz</b></div>
+      <div class="vs-actions">
+        <button class="vc-btn" id="vs-cam" title="Ligar/desligar câmera">📹</button>
+        <button class="vc-btn" id="vs-screen" title="Compartilhar tela">🖥️</button>
+        <button class="vc-btn danger" id="vs-leave" title="Desconectar da voz">📞</button>
+      </div>
+    </div>
+    <div id="user-panel">
+      <div class="avatar" id="my-avatar">?</div>
+      <div class="who"><b id="my-name">Convidado</b><span id="my-status">Online</span></div>
+      <button class="icon-btn" id="btn-mic" title="Mutar microfone">🎙️</button>
+      <button class="icon-btn" id="btn-deafen" title="Ensurdecer">🎧</button>
+      <button class="icon-btn" id="btn-settings" title="Configurações">⚙️</button>
+    </div>
+  </aside>
+
+  <!-- Área principal -->
+  <main id="main">
+    <header id="chat-header">
+      <span class="hash">#</span>
+      <h2 id="channel-title">geral</h2>
+      <span class="topic" id="channel-topic"></span>
+      <span class="spacer"></span>
+      <button class="head-btn" id="btn-yt" title="YouTube juntos">▶ YouTube juntos</button>
+      <button class="head-btn neutral" id="btn-chat" title="Mostrar/ocultar o chat de texto">💬 Chat <span id="chat-badge" class="chat-badge hidden">0</span></button>
+      <button class="head-btn neutral" id="btn-members" title="Mostrar/ocultar membros">👥</button>
+      <button class="head-btn neutral" id="btn-pins" title="Mensagens fixadas deste canal">📌 <span id="pins-count" class="chat-badge hidden">0</span></button>
+      <input id="search-input" type="text" placeholder="🔍 Buscar neste canal" autocomplete="off"
+        title="Busca nas mensagens guardadas deste canal">
+      <span id="conn-status" class="conn-off">● conectando…</span>
+      <div id="pins-panel" class="head-panel hidden"></div>
+      <div id="search-panel" class="head-panel hidden"></div>
+    </header>
+
+    <div id="content">
+      <!-- Palco: ocupa o centro e toda a altura disponível, sem rolagem -->
+      <div id="stage-wrap" class="hidden">
+        <div id="stage-body">
+          <!-- Voz/vídeo/tela -->
+          <section id="voice-stage" class="hidden">
+            <div id="voice-stage-head">
+              <span>🔊 <b id="voice-channel-name">Voz</b></span>
+              <span id="voice-count"></span>
+              <span class="spacer"></span>
+              <button class="vc-btn hidden" id="btn-unfocus" title="Voltar para a grade (Esc)">▦ Voltar à grade</button>
+            </div>
+            <div id="voice-grid"></div>
+          </section>
+
+          <!-- YouTube oculto localmente: placeholder para reabrir -->
+          <div id="yt-placeholder" class="hidden">
+            <span id="yt-placeholder-title">▶ YouTube juntos tocando</span>
+            <span class="spacer"></span>
+            <label class="quality-label" title="Este volume é só seu">Meu volume
+              <input id="yt-volume-mini" type="range" min="0" max="100" value="80"></label>
+            <button class="btn-primary small" id="yt-watch-again">▶ Assistir YouTube</button>
+          </div>
+
+          <!-- YouTube juntos -->
+          <section id="yt-panel" class="hidden">
+            <div id="yt-head">
+              <b>▶ YouTube juntos</b>
+              <span id="yt-now" class="yt-now"></span>
+              <span class="spacer"></span>
+              <label class="quality-label" title="Este volume é só seu, não muda para os outros">
+                Meu volume <input id="yt-volume" type="range" min="0" max="100" value="80">
+              </label>
+              <button class="vc-btn" id="yt-focus" title="Focar o YouTube no centro / voltar à grade">▦</button>
+              <button class="vc-btn" id="yt-fs" title="Tela cheia">⛶</button>
+              <button class="vc-btn" id="yt-skip" title="Pular para o próximo da fila">⏭</button>
+              <button class="vc-btn danger" id="yt-stop" title="Parar e limpar a fila para todos">⏹</button>
+              <button class="vc-btn" id="yt-close" title="Ocultar o vídeo só para você (continua para os outros; dá para reabrir)">✕</button>
+            </div>
+            <div id="yt-body">
+              <div id="yt-player-wrap"><div id="yt-player"></div>
+                <div id="yt-empty">Nenhum vídeo tocando.<br>Cole um link do YouTube ao lado e aperte <b>Tocar agora</b> — toca para todo mundo, sincronizado.<br><small>Pausar, adiantar ou voltar vale para todos. O volume é individual.</small></div>
+              </div>
+              <div id="yt-side">
+                <div id="yt-add">
+                  <input id="yt-url" type="text" placeholder="Cole o link do YouTube aqui…" autocomplete="off">
+                  <div class="yt-add-btns">
+                    <button class="btn-primary small" id="yt-play-now">▶ Tocar agora</button>
+                    <button class="btn-secondary small" id="yt-enqueue">＋ Fila</button>
+                  </div>
+                </div>
+                <h4>Fila</h4>
+                <div id="yt-queue"><p class="muted">Fila vazia.</p></div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <div id="soundboard-panel" class="hidden">
+          <div class="sb-head"><b>🎛️ Soundboard</b><span class="muted">toca para toda a sala de voz</span>
+            <span class="spacer"></span>
+            <button class="vc-btn" id="sb-close" title="Fechar o soundboard">✕</button></div>
+          <div id="soundboard-grid"></div>
+          <div class="sb-foot muted" id="sb-last"></div>
+        </div>
+
+        <!-- Controles sempre visíveis, fixos embaixo do palco -->
+        <div id="stage-controls" class="hidden">
+          <label class="quality-label" title="Qualidade da transmissão de tela">
+            Tela:
+            <select id="screen-quality">
+              <option value="480p30">480p · 30fps</option>
+              <option value="720p30" selected>720p · 30fps</option>
+              <option value="720p60">720p · 60fps</option>
+              <option value="1080p30">1080p · 30fps</option>
+              <option value="1080p60">1080p · 60fps</option>
+            </select>
+          </label>
+          <label class="quality-label" title="Enviar também o áudio da tela/aba">
+            <input type="checkbox" id="screen-audio" checked> áudio da tela
+          </label>
+          <span class="spacer"></span>
+          <button class="vc-btn big" id="vc-mic" title="Mutar microfone">🎙️</button>
+          <button class="vc-btn big" id="vc-deafen" title="Ensurdecer">🎧</button>
+          <button class="vc-btn big" id="vc-cam" title="Ligar câmera">📹</button>
+          <button class="vc-btn big" id="vc-screen" title="Compartilhar tela">🖥️</button>
+          <button class="vc-btn big" id="vc-soundboard" title="Soundboard (sons para toda a sala)">🎛️</button>
+          <button class="vc-btn big" id="vc-settings" title="Configurações de voz e vídeo">⚙️</button>
+          <button class="vc-btn big danger" id="vc-leave" title="Desconectar da voz">📞 Sair</button>
+          <span class="spacer"></span>
+          <span class="stage-hint">clique num quadro p/ focar · Esc volta</span>
+        </div>
+      </div>
+
+      <!-- Chat de texto: painel lateral recolhível (não empurra o palco) -->
+      <section id="chat-panel">
+        <div id="messages-wrap">
+          <div id="messages"></div>
+          <div id="typing-bar"></div>
+          <div id="input-area">
+            <div id="reply-bar" class="hidden">
+              <span id="reply-bar-text"></span>
+              <button id="reply-cancel" title="Cancelar a resposta (Esc)">✕</button>
+            </div>
+            <div id="attach-bar" class="hidden"></div>
+            <div id="input-box">
+              <button id="attach-btn" title="Enviar imagem ou arquivo (ou cole com Ctrl+V, ou arraste para o chat)">📎</button>
+              <input id="msg-input" type="text" placeholder="Conversar em #geral" autocomplete="off" maxlength="2000">
+              <button id="emoji-btn" title="Emojis">😀</button>
+              <button id="send-btn">Enviar</button>
+            </div>
+            <input id="attach-input" type="file" class="hidden" multiple
+              accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.zip,.txt,.mp3,.mp4,image/*">
+            <div id="drop-hint" class="hidden">Solte para enviar 📎</div>
+          </div>
+        </div>
+      </section>
+      <aside id="member-list"></aside>
+    </div>
+  </main>
+</div>
+
+<!-- Modal: entrada -->
+<div class="modal-backdrop" id="nick-modal">
+  <div class="modal">
+    <img class="login-logo" src="logo.png" alt="FST">
+    <h3>FST — Fracos e sem talento</h3>
+    <p>Escolha seu apelido para entrar. Ele fica salvo neste navegador.</p>
+    <input id="nick-input" type="text" placeholder="Seu apelido" maxlength="32" autocomplete="off">
+    <input id="senha-input" type="password" placeholder="Senha do servidor" class="hidden" autocomplete="off">
+    <details id="owner-login-box">
+      <summary>👑 Entrar como dono (opcional)</summary>
+      <input id="dono-input" type="password" placeholder="Senha de dono" autocomplete="off">
+      <small class="set-sub">Só funciona se o servidor foi iniciado com FST_DONO_SENHA. A senha fica só nesta aba (sessionStorage), nunca salva de forma permanente.</small>
+    </details>
+    <p id="login-error" class="login-error hidden"></p>
+    <button class="btn-primary" id="nick-save">Entrar no FST</button>
+  </div>
+</div>
+
+<!-- Modal: criar canal -->
+<div class="modal-backdrop hidden" id="channel-modal">
+  <div class="modal">
+    <h3>Criar canal</h3>
+    <p>Um canal novo aparece para todo mundo conectado.</p>
+    <input id="new-channel-name" type="text" placeholder="nome-do-canal" maxlength="32" autocomplete="off">
+    <select id="new-channel-type">
+      <option value="text">Canal de texto</option>
+      <option value="voice">Canal de voz</option>
+    </select>
+    <button class="btn-primary" id="new-channel-save">Criar canal</button>
+    <button class="btn-secondary" id="new-channel-cancel">Cancelar</button>
+  </div>
+</div>
+
+<!-- Modal: configurações -->
+<div class="modal-backdrop hidden" id="settings-modal">
+  <div class="modal wide">
+    <h3>⚙️ Configurações</h3>
+    <div class="settings-scroll">
+      <h4>Meu perfil</h4>
+      <div class="profile-row">
+        <div class="avatar big-avatar" id="set-avatar-preview">?</div>
+        <div class="profile-actions">
+          <button class="btn-small" id="set-avatar-btn">Trocar foto…</button>
+          <button class="btn-small" id="set-avatar-clear">Tirar foto</button>
+          <small class="set-sub">A foto é recortada quadrada e reduzida para 256px aqui no navegador antes de enviar. Fica guardada no servidor pelo seu apelido (sem conta: quem entrar com o mesmo apelido usa o mesmo perfil).</small>
+        </div>
+      </div>
+      <input id="set-avatar-input" type="file" class="hidden" accept="image/png,image/jpeg,image/webp">
+      <label class="set-label">Status
+        <select id="set-status">
+          <option value="online">🟢 Online</option>
+          <option value="away">🟡 Ausente</option>
+          <option value="busy">🔴 Ocupado (não perturbe)</option>
+          <option value="invisible">⚫ Invisível (aparece offline)</option>
+        </select>
+      </label>
+      <label class="set-label">Atividade (o que você está fazendo)
+        <input id="set-activity" type="text" maxlength="60" placeholder="Ex.: jogando Rust" autocomplete="off">
+      </label>
+
+      <h4>Tema</h4>
+      <p class="set-sub">Clique num tema e ele aplica na hora, sem precisar salvar. O tema é só seu: cada pessoa escolhe o dela neste navegador.</p>
+      <div class="theme-subhead">Temas padrão</div>
+      <div class="theme-grid" id="theme-default-grid"></div>
+      <div class="theme-subhead">Temas coloridos</div>
+      <div class="theme-grid" id="theme-color-grid"></div>
+      <p class="set-sub" id="theme-current"></p>
+
+      <h4>Dispositivos</h4>
+      <label class="set-label">Microfone (entrada)
+        <select id="set-mic-id"></select>
+      </label>
+      <label class="set-label">Saída de áudio (alto-falante / fone)
+        <select id="set-speaker-id"></select>
+      </label>
+      <p class="set-sub hidden" id="speaker-unsupported">⚠️ Este navegador não permite escolher a saída de áudio (o Chrome/Edge permite). O som sai pelo dispositivo padrão do sistema.</p>
+      <label class="set-label">Câmera
+        <select id="set-camera-id"></select>
+      </label>
+      <label class="set-label">Volume de entrada (seu microfone) <span id="set-input-vol-label">100%</span>
+        <input id="set-input-vol" type="range" min="0" max="150" value="100">
+      </label>
+      <label class="set-label">Volume de saída (o que você ouve) <span id="set-output-vol-label">100%</span>
+        <input id="set-output-vol" type="range" min="0" max="100" value="100">
+      </label>
+      <div class="set-test">
+        <button class="btn-small" id="set-test-mic">Testar microfone</button>
+        <div class="mic-meter"><div id="mic-meter-fill"></div></div>
+      </div>
+      <div class="set-test">
+        <button class="btn-small" id="set-test-cam">Testar câmera</button>
+        <video id="cam-preview" autoplay playsinline muted></video>
+      </div>
+
+      <h4>Processamento de voz</h4>
+      <label class="set-check"><input id="set-echo" type="checkbox" checked> Cancelamento de eco</label>
+      <label class="set-check"><input id="set-noise" type="checkbox" checked> Supressão de ruído (do navegador)</label>
+      <label class="set-check"><input id="set-agc" type="checkbox" checked> Ganho automático de volume (AGC)</label>
+
+      <h4>Modo de entrada</h4>
+      <label class="set-check"><input id="set-mode-vad" type="radio" name="set-mode" checked> Atividade de voz (fala e o microfone abre sozinho)</label>
+      <label class="set-label" id="set-vad-row">Sensibilidade da atividade de voz <span id="set-vad-label">50%</span>
+        <input id="set-vad" type="range" min="0" max="100" value="50">
+        <small class="set-sub">Mais sensibilidade = abre com voz mais baixa (mas pode abrir com ruído).</small>
+      </label>
+      <label class="set-check"><input id="set-mode-ptt" type="radio" name="set-mode"> Apertar para falar (push-to-talk)</label>
+      <div id="set-ptt-row" class="hidden">
+        <label class="set-label">Tecla ou botão do mouse de apertar para falar
+          <button class="btn-small" id="set-ptt-key">V — clique e aperte uma tecla ou botão do mouse</button>
+          <small class="set-sub">Aceita teclado e os botões Mouse 3 (meio), Mouse 4 e Mouse 5 (laterais) e Mouse 2 (direito). O botão esquerdo não pode, porque é o clique normal da tela.</small>
+        </label>
+        <label class="set-label">Atraso ao soltar a tecla/botão <span id="set-ptt-delay-label">200 ms</span>
+          <input id="set-ptt-delay" type="range" min="0" max="2000" step="50" value="200">
+          <small class="set-sub">Depois que você solta a tecla/botão, o microfone continua aberto por esse tempo (evita cortar o fim da frase).</small>
+        </label>
+        <p class="set-sub">⚠️ No navegador, a tecla/botão só funciona com a janela/aba do FST em foco e o cursor sobre a página (não é global como no Discord instalado). Com o cursor sobre o vídeo do YouTube o clique vai para o player e pode não chegar ao PTT — tire o cursor de cima do vídeo para falar.</p>
+      </div>
+
+      <h4>Sons</h4>
+      <label class="set-check"><input id="set-sounds" type="checkbox" checked> Sons do FST (entrar/sair da voz, mutar, menção, mensagem nova)</label>
+      <label class="set-label">Volume dos sons <span id="set-sounds-vol-label">70%</span>
+        <input id="set-sounds-vol" type="range" min="0" max="100" value="70">
+      </label>
+      <div class="set-test">
+        <button class="btn-small" id="set-test-sound">Testar som</button>
+        <small class="set-sub">Os sons são gerados na hora (sem arquivos) e só tocam depois que você clica ou aperta uma tecla na página — regra do navegador.</small>
+      </div>
+
+      <h4>Qualidade de voz</h4>
+      <label class="set-label">Bitrate do seu microfone
+        <select id="set-voice-bitrate">
+          <option value="32">32 kbps (internet fraca)</option>
+          <option value="64" selected>64 kbps (padrão)</option>
+          <option value="96">96 kbps (boa)</option>
+          <option value="128">128 kbps (máxima — mais upload por pessoa)</option>
+        </select>
+        <small class="set-sub">Vale para o que você envia, sem reconectar. Na malha P2P, cada pessoa na sala recebe uma cópia: 128 kbps com 9 pessoas ≈ 1,2 Mbps só de voz.</small>
+      </label>
+      <label class="set-check"><input id="set-voice-stereo" type="checkbox"> Voz em estéreo (experimental — depende do microfone/navegador; combine com bitrate 96+)</label>
+      <label class="set-check"><input id="set-screen-stereo" type="checkbox"> Modo música: áudio da tela em estéreo com bitrate alto</label>
+      <label class="set-label">Bitrate do áudio da tela (modo música)
+        <select id="set-screen-audio-bitrate">
+          <option value="128">128 kbps</option>
+          <option value="192" selected>192 kbps</option>
+          <option value="256">256 kbps (máxima)</option>
+        </select>
+        <small class="set-sub">O estéreo é pedido ao navegador via SDP (opus stereo); se a fonte for mono ou o navegador não colaborar, sai mono mesmo — sem quebrar a chamada.</small>
+      </label>
+
+      <h4>Soundboard</h4>
+      <label class="set-check"><input id="set-soundboard" type="checkbox" checked> Ouvir o soundboard da sala de voz</label>
+      <label class="set-label">Volume do soundboard <span id="set-soundboard-vol-label">80%</span>
+        <input id="set-soundboard-vol" type="range" min="0" max="100" value="80">
+      </label>
+
+      <h4>Atalhos</h4>
+      <label class="set-label">Mutar / desmutar microfone
+        <button class="btn-small shortcut-btn" id="set-mute-key">nenhum — clique e aperte uma tecla ou botão do mouse</button>
+      </label>
+      <label class="set-label">Ensurdecer / desensurdecer
+        <button class="btn-small shortcut-btn" id="set-deafen-key">nenhum — clique e aperte uma tecla ou botão do mouse</button>
+        <small class="set-sub">Tecla do teclado ou Mouse 2/3/4/5, igual ao apertar para falar. Não pode repetir o atalho do apertar para falar nem o outro atalho. Durante a captura, <b>Delete</b> apaga o atalho e <b>Esc</b> cancela. Digitando no chat, a tecla não dispara.</small>
+      </label>
+
+      <h4>Tela compartilhada</h4>
+      <label class="set-label">Qualidade padrão da transmissão de tela
+        <select id="set-screen-quality">
+          <option value="480p30">480p · 30fps (internet fraca)</option>
+          <option value="720p30" selected>720p · 30fps (equilibrado)</option>
+          <option value="720p60">720p · 60fps (jogo)</option>
+          <option value="1080p30">1080p · 30fps (nítido)</option>
+          <option value="1080p60">1080p · 60fps (máxima — exige upload alto)</option>
+        </select>
+      </label>
+
+      <h4>👑 Dono do servidor</h4>
+      <p class="set-sub" id="owner-status">Você não está como dono. Se o servidor foi iniciado com a variável FST_DONO_SENHA, digite a senha de dono para liberar: mutar/ensurdecer forçado, mover e desconectar da voz, apagar qualquer mensagem, apagar e renomear canais.</p>
+      <label class="set-label">Senha de dono
+        <input id="set-dono-senha" type="password" placeholder="Senha de dono" autocomplete="off">
+      </label>
+      <div class="set-test">
+        <button class="btn-small" id="set-owner-login">Entrar como dono</button>
+        <small class="set-sub">A senha fica só nesta aba (sessionStorage) e é enviada ao servidor para conferir; nunca é salva de forma permanente neste navegador.</small>
+      </div>
+
+      <h4>Outros</h4>
+      <label class="set-label">Seu apelido
+        <input id="set-nick" type="text" maxlength="32" autocomplete="off">
+      </label>
+      <label class="set-check"><input id="set-notif" type="checkbox" checked> Notificar quando mencionarem meu @apelido</label>
+    </div>
+    <button class="btn-primary" id="settings-save">Salvar e aplicar</button>
+    <button class="btn-secondary" id="settings-close">Fechar sem salvar</button>
+  </div>
+</div>
+
+<div id="emoji-panel" class="hidden"></div>
+<div id="context-menu" class="hidden"></div>
+<div id="lightbox" class="hidden"><img id="lightbox-img" alt="Imagem ampliada"></div>
+<div id="toast" class="hidden"></div>
+<script src="app.js"></script>
+</body>
+</html>

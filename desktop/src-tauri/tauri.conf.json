@@ -1,0 +1,48 @@
+﻿{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "FST",
+  "version": "2.0.0",
+  "identifier": "com.fst.discordcaseiro",
+  "build": {
+    "frontendDist": "../src"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "FST â€” Discord caseiro",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 800,
+        "minHeight": 560
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis",
+      "msi"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDVDNUQzMjI4OUU5NDVEQzAKUldUQVhaU2VLREpkWEhrSjNOMmYzTVFDaWs3NzZ3UitXMlU1M2dWQitxa1FFcWpNSDBsb2k4VnIK",
+      "endpoints": [
+        "https://github.com/rafaelfelippepc-star/fst-discord/releases/latest/download/latest.json"
+      ]
+    }
+  }
+}
+

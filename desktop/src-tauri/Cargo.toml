@@ -1,0 +1,34 @@
+[package]
+name = "fst-desktop"
+version = "2.0.0"
+edition = "2021"
+description = "FST — aplicativo de PC (Tauri): janela própria + atalhos globais de teclado + bandeja"
+license = "MIT"
+
+[[bin]]
+name = "fst-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# Tauri v2 + plugins oficiais v2 (mesma geração, compatíveis entre si).
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-updater = "2"
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+# Hook global de mouse (WH_MOUSE_LL) para PTT com botão do mouse no jogo.
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 2

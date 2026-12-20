@@ -1,0 +1,225 @@
+@echo off
+chcp 65001 >nul
+title FST - Discord caseiro (modo link HTTPS)
+cd /d "%~dp0"
+setlocal EnableDelayedExpansion
+
+rem ============================================================
+rem  FST - MODO LINK: servidor + tunel HTTPS em 1 clique
+rem  Sobe o FST e um tunel HTTPS da Cloudflare (cloudflared,
+rem  quick tunnel, sem conta) e mostra o link https + senha
+rem  prontos para mandar aos amigos. Ctrl+C ou fechar esta
+rem  janela encerra servidor e tunel juntos (mesma janela).
+rem  Senha: neste modo ela e EXIGIDA. Se FST_SENHA nao estiver
+rem  definida, uma senha curta legivel e gerada so para esta
+rem  ligacao e mostrada aqui. FST_DONO_SENHA e opcional e
+rem  nunca e gerada sozinha (o script oferece definir).
+rem  O cloudflared e baixado na primeira vez, SOMENTE da origem
+rem  oficial (github.com/cloudflare/cloudflared, releases), para
+rem  a pasta ferramentas\. Depois o arquivo e reusado. Se o
+rem  download falhar, o servidor local continua no ar.
+rem ============================================================
+
+echo ==================================================
+echo   FST - Discord caseiro v2 - MODO LINK (HTTPS)
+echo ==================================================
+echo.
+
+where cargo >nul 2>nul
+if errorlevel 1 (
+  if exist "%USERPROFILE%\.cargo\bin\cargo.exe" (
+    set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
+  ) else (
+    echo [ERRO] O Rust ^(cargo^) nao foi encontrado neste PC.
+    echo Instale uma unica vez em https://rustup.rs e clique de novo.
+    pause
+    exit /b 1
+  )
+)
+
+if not defined FST_PORT set "FST_PORT=3000"
+set "PORTA=%FST_PORT%"
+
+rem Porta ocupada? (ja tem um FST ou outro programa aberto)
+netstat -ano | findstr /C:":%PORTA% " | findstr /C:"LISTENING" >nul 2>nul
+if not errorlevel 1 (
+  echo [ERRO] A porta %PORTA% ja esta ocupada - provavelmente ja tem um FST
+  echo        ^(ou outro programa^) aberto. Feche o outro e clique de novo,
+  echo        ou defina outra porta antes: set FST_PORT=3001
+  pause
+  exit /b 1
+)
+
+rem Senha do servidor: exigida neste modo; gera uma legivel se nao houver.
+set "SENHA_GERADA=0"
+if not defined FST_SENHA (
+  for /f "delims=" %%S in ('powershell -NoProfile -Command "$n=@('gato','lobo','raposa','coruja','tigre','panda','falcao','urso','cervo','lontra'); $c=@('azul','verde','roxo','dourado','prata','coral','turquesa','violeta'); '{0}-{1}-{2}' -f (Get-Random $n),(Get-Random $c),(Get-Random -Minimum 10 -Maximum 99)"') do set "FST_SENHA=%%S"
+  if not defined FST_SENHA set "FST_SENHA=fst-%RANDOM%%RANDOM%"
+  set "SENHA_GERADA=1"
+)
+
+rem Senha de dono: opcional, nunca gerada sozinha.
+if not defined FST_DONO_SENHA (
+  echo Senha de DONO ^(poderes de moderacao^): nao definida - opcional.
+  set "DONO_TMP="
+  set /p "DONO_TMP=Quer definir uma agora? Digite e Enter (ou so Enter para pular): "
+  if defined DONO_TMP (
+    set "FST_DONO_SENHA=!DONO_TMP!"
+    echo Senha de dono definida para esta ligacao ^(nao mande para os amigos^).
+  ) else (
+    echo Sem dono nesta ligacao. Para fixar, crie um atalho .bat com:
+    echo   set FST_DONO_SENHA=suasenha
+    echo   call INICIAR-COM-LINK.bat
+  )
+  echo.
+)
+
+echo Compilando o servidor ^(na primeira vez demora alguns minutos^)...
+cargo build --release
+if errorlevel 1 (
+  echo [ERRO] A compilacao falhou. Veja as mensagens acima.
+  pause
+  exit /b 1
+)
+
+rem --- cloudflared oficial (baixa so na primeira vez) ---
+if not exist "ferramentas" mkdir "ferramentas"
+set "TUNEL_OK=1"
+if exist "ferramentas\cloudflared.exe" (
+  echo cloudflared: reusando ferramentas\cloudflared.exe
+  "ferramentas\cloudflared.exe" --version
+) else (
+  echo Baixando o cloudflared oficial ^(so na primeira vez^) de
+  echo   github.com/cloudflare/cloudflared ^(releases^)
+  set "CF_BASE=https://github.com/cloudflare/cloudflared"
+  set "CF_URL=!CF_BASE!/releases/latest/download/cloudflared-windows-amd64.exe"
+  powershell -NoProfile -Command "try { Invoke-WebRequest -Uri $env:CF_URL -OutFile 'ferramentas\cloudflared.exe.tmp' -UseBasicParsing } catch { exit 1 }"
+  if errorlevel 1 set "TUNEL_OK=0"
+  if not exist "ferramentas\cloudflared.exe.tmp" set "TUNEL_OK=0"
+  if "!TUNEL_OK!"=="1" (
+    move /y "ferramentas\cloudflared.exe.tmp" "ferramentas\cloudflared.exe" >nul
+    echo cloudflared baixado da origem oficial:
+    "ferramentas\cloudflared.exe" --version
+    for %%F in ("ferramentas\cloudflared.exe") do echo   tamanho: %%~zF bytes
+    echo   SHA-256 ^(para conferir na pagina oficial da release^):
+    certutil -hashfile "ferramentas\cloudflared.exe" SHA256 | findstr /v /c:"hash" /c:"CertUtil"
+  ) else (
+    if exist "ferramentas\cloudflared.exe.tmp" del "ferramentas\cloudflared.exe.tmp"
+    echo [AVISO] Nao consegui baixar o cloudflared ^(sem internet?^).
+    echo         O servidor LOCAL vai subir mesmo assim.
+  )
+)
+
+rem --- sobe o servidor (mesma janela: fechar encerra tudo) ---
+echo Subindo o servidor...
+set "SERVIDOR_PID="
+rem Sobe com o start nativo do cmd (sem PowerShell Start-Process, que
+rem travava nesta maquina) e a saida vai para arquivos de log.
+start "FST servidor" /min /b target\release\fst.exe > ferramentas\servidor.log 2> ferramentas\servidor-erro.log
+timeout /t 1 /nobreak >nul
+for /f "delims=" %%P in ('powershell -NoProfile -Command "(Get-Process fst -ErrorAction SilentlyContinue | Select-Object -First 1).Id"') do set "SERVIDOR_PID=%%P"
+if not defined SERVIDOR_PID (
+  echo [ERRO] Nao consegui iniciar o servidor ^(target\release\fst.exe^).
+  echo Ultimas linhas do erro dele ^(ferramentas\servidor-erro.log^):
+  powershell -NoProfile -Command "Get-Content 'ferramentas\servidor-erro.log' -Tail 15 -ErrorAction SilentlyContinue"
+  pause
+  exit /b 1
+)
+echo Servidor iniciado ^(PID !SERVIDOR_PID!^), aguardando responder...
+
+rem Espera o servidor responder (ate ~60s).
+set "SERVIDOR_OK=0"
+for /L %%i in (1,1,30) do (
+  if "!SERVIDOR_OK!"=="0" (
+    curl -s --max-time 2 -o nul "http://127.0.0.1:%PORTA%/" && set "SERVIDOR_OK=1"
+    if "!SERVIDOR_OK!"=="0" timeout /t 1 /nobreak >nul
+  )
+)
+tasklist /FI "PID eq %SERVIDOR_PID%" 2>nul | findstr /C:"%SERVIDOR_PID%" >nul
+if errorlevel 1 (
+  echo [ERRO] O servidor fechou ao iniciar ^(porta %PORTA% ocupada?^).
+  echo        Feche o outro programa ou use set FST_PORT=3001 antes.
+  pause
+  exit /b 1
+)
+if "!SERVIDOR_OK!"=="0" (
+  echo [ERRO] O servidor nao respondeu em 127.0.0.1:%PORTA%.
+  echo Ultimas linhas do erro dele ^(ferramentas\servidor-erro.log^):
+  powershell -NoProfile -Command "Get-Content 'ferramentas\servidor-erro.log' -Tail 15 -ErrorAction SilentlyContinue"
+  if defined SERVIDOR_PID taskkill /PID !SERVIDOR_PID! /T /F >nul 2>nul
+  pause
+  exit /b 1
+)
+echo Servidor no ar em http://localhost:%PORTA% ^(para voce^).
+
+rem --- sobe o tunel HTTPS ---
+set "LINK="
+set "TUNEL_PID="
+if "!TUNEL_OK!"=="1" (
+  if exist "ferramentas\cloudflared.log" del "ferramentas\cloudflared.log"
+  if exist "ferramentas\cloudflared-erro.log" del "ferramentas\cloudflared-erro.log"
+  start "FST tunel" /min /b ferramentas\cloudflared.exe tunnel --url http://127.0.0.1:%PORTA% --no-autoupdate > ferramentas\cloudflared.log 2> ferramentas\cloudflared-erro.log
+  timeout /t 1 /nobreak >nul
+  for /f "delims=" %%P in ('powershell -NoProfile -Command "(Get-Process cloudflared -ErrorAction SilentlyContinue | Select-Object -First 1).Id"') do set "TUNEL_PID=%%P"
+  echo Abrindo o tunel HTTPS ^(pode levar alguns segundos^)...
+  for /L %%i in (1,1,45) do (
+    if not defined LINK (
+      for /f "delims=" %%U in ('powershell -NoProfile -Command "$m = Select-String -Path 'ferramentas\cloudflared.log','ferramentas\cloudflared-erro.log' -Pattern 'https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($m) { $m.Matches[0].Value }"') do set "LINK=%%U"
+      if not defined LINK timeout /t 1 /nobreak >nul
+    )
+  )
+)
+
+echo.
+echo ==================================================
+if defined LINK (
+  echo   MANDE PARA OS AMIGOS:
+  echo.
+  echo   Link:  !LINK!
+  if "!SENHA_GERADA!"=="1" (
+    echo   Senha: !FST_SENHA!
+  ) else (
+    echo   Senha: a que voce definiu em FST_SENHA
+  )
+  echo.
+  echo   Eles so abrem o link no navegador e digitam a senha.
+  echo   O link MUDA a cada vez que voce ligar neste modo.
+) else (
+  echo   [AVISO] Nao consegui abrir o tunel HTTPS ^(sem internet,
+  echo   download falhou ou a Cloudflare nao respondeu^).
+  echo   O servidor LOCAL continua no ar para voce:
+  echo     http://localhost:%PORTA%
+  if "!SENHA_GERADA!"=="1" echo   Senha gerada para esta ligacao: !FST_SENHA!
+  echo   Confira sua internet e clique de novo para o link.
+  echo   Detalhes do tunel em: ferramentas\cloudflared-erro.log
+)
+echo ==================================================
+echo Deixe esta janela ABERTA. Encerrar tudo: Ctrl+C ou fechar a janela.
+echo.
+
+start "" "http://localhost:%PORTA%"
+
+rem --- supervisiona: servidor morreu = encerra o tunel junto ---
+set "TUNEL_AVISADO=0"
+:supervisiona
+tasklist /FI "PID eq %SERVIDOR_PID%" 2>nul | findstr /C:"%SERVIDOR_PID%" >nul
+if errorlevel 1 goto servidor_caiu
+if defined TUNEL_PID (
+  tasklist /FI "PID eq !TUNEL_PID!" 2>nul | findstr /C:"!TUNEL_PID!" >nul
+  if errorlevel 1 (
+    if "!TUNEL_AVISADO!"=="0" (
+      set "TUNEL_AVISADO=1"
+      echo [AVISO] O tunel caiu - o link parou, mas o servidor local
+      echo         continua em http://localhost:%PORTA%. Ctrl+C encerra.
+    )
+  )
+)
+timeout /t 2 /nobreak >nul
+goto supervisiona
+
+:servidor_caiu
+echo [ERRO] O servidor encerrou. Fechando o tunel tambem.
+if defined TUNEL_PID taskkill /PID !TUNEL_PID! /T /F >nul 2>nul
+echo FST encerrado. O link parou de funcionar.
+pause
+exit /b 1

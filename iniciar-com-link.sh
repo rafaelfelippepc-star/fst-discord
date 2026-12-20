@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# FST — Discord caseiro v2 · MODO LINK (Linux/macOS)
+#
+# Sobe o servidor FST + um túnel HTTPS da Cloudflare (cloudflared, quick
+# tunnel, sem conta) e mostra o link https pronto para mandar aos amigos,
+# junto da senha do servidor. Ctrl+C encerra servidor e túnel juntos.
+#
+# Senha: neste modo ela é EXIGIDA. Se FST_SENHA não estiver definida, uma
+# senha curta legível é gerada só para esta ligação e mostrada no console.
+# FST_DONO_SENHA é opcional e nunca é gerada sozinha (o script oferece
+# definir na hora, se você quiser).
+#
+# O cloudflared é baixado na primeira vez, SOMENTE da origem oficial
+# (github.com/cloudflare/cloudflared releases), para ferramentas/.
+# Nas próximas vezes o arquivo é reusado. Sem internet/download falhou:
+# o servidor local continua no ar em http://localhost:3000.
+set -u
+cd "$(dirname "$0")"
+export PATH="$HOME/.cargo/bin:$PATH"
+
+PORTA="${FST_PORT:-3000}"
+PASTA_FERRAMENTAS="ferramentas"
+LOG_TUNEL="$PASTA_FERRAMENTAS/cloudflared.log"
+
+# --- funções puras (testáveis: source neste arquivo não roda o main) --------
+gerar_senha() {
+  local nomes=(gato lobo raposa coruja tigre panda falcao urso cervo lontra)
+  local cores=(azul verde roxo dourado prata coral turquesa violeta)
+  local n c num
+  n="${nomes[$((RANDOM % ${#nomes[@]}))]}"
+  c="${cores[$((RANDOM % ${#cores[@]}))]}"
+  num=$((10 + RANDOM % 90))
+  printf '%s-%s-%s' "$n" "$c" "$num"
+}
+
+# Extrai a URL do quick tunnel do log do cloudflared (arquivo no $1 ou stdin).
+# Exige palavra-palavra-palavra: ignora o api.trycloudflare.com que aparece
+# nas mensagens de erro do cloudflared (não é o link dos amigos).
+extrair_url_cloudflared() {
+  grep -Eo 'https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com' "${1:--}" 2>/dev/null | head -n 1
+}
+
+# Nome do arquivo oficial do cloudflared para (sistema, arquitetura).
+asset_cloudflared() {
+  case "$1/$2" in
+    Linux/x86_64)            echo "cloudflared-linux-amd64" ;;
+    Linux/aarch64|Linux/arm64) echo "cloudflared-linux-arm64" ;;
+    Darwin/x86_64)           echo "cloudflared-darwin-amd64.tgz" ;;
+    Darwin/arm64)            echo "cloudflared-darwin-arm64.tgz" ;;
+    *)                       echo "" ;;
+  esac
+}
+
+porta_ocupada() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+
+abrir_navegador() {
+  [ "${FST_LINK_SEM_NAVEGADOR:-}" = "1" ] && return 0
+  if command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$1" >/dev/null 2>&1 || true
+  elif command -v open >/dev/null 2>&1; then
+    open "$1" >/dev/null 2>&1 || true
+  fi
+}
+
+sha256_de() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
+  else echo "(sem sha256sum/shasum neste sistema)"; fi
+}
+
+# Baixa o cloudflared oficial para ferramentas/ (se ainda não existir).
+# Devolve 0 se o binário está pronto em $BIN_CLOUDFLARED, 1 se falhou.
+BIN_CLOUDFLARED=""
+preparar_cloudflared() {
+  mkdir -p "$PASTA_FERRAMENTAS"
+  BIN_CLOUDFLARED="$PASTA_FERRAMENTAS/cloudflared"
+  if [ -x "$BIN_CLOUDFLARED" ]; then
+    echo "cloudflared: reusando $BIN_CLOUDFLARED"
+    "$BIN_CLOUDFLARED" --version 2>/dev/null | head -n 1 || true
+    return 0
+  fi
+  local asset url tmp
+  asset="$(asset_cloudflared "$(uname -s)" "$(uname -m)")"
+  if [ -z "$asset" ]; then
+    echo "[AVISO] Sistema/arquitetura sem cloudflared oficial conhecido: $(uname -s)/$(uname -m)"
+    return 1
+  fi
+  url="https://github.com/cloudflare/cloudflared/releases/latest/download/$asset"
+  echo "Baixando o cloudflared oficial (só na primeira vez):"
+  echo "  $url"
+  tmp="$PASTA_FERRAMENTAS/.download-$asset"
+  rm -f "$tmp"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fL --progress-bar -o "$tmp" "$url" || { rm -f "$tmp"; return 1; }
+  elif command -v wget >/dev/null 2>&1; then
+    wget -O "$tmp" "$url" || { rm -f "$tmp"; return 1; }
+  else
+    echo "[AVISO] Nem curl nem wget encontrados para baixar o cloudflared."
+    return 1
+  fi
+  case "$asset" in
+    *.tgz)
+      tar -xzf "$tmp" -C "$PASTA_FERRAMENTAS" cloudflared 2>/dev/null \
+        || tar -xzf "$tmp" -C "$PASTA_FERRAMENTAS" || { rm -f "$tmp"; return 1; }
+      rm -f "$tmp"
+      ;;
+    *)
+      mv "$tmp" "$BIN_CLOUDFLARED"
+      ;;
+  esac
+  chmod +x "$BIN_CLOUDFLARED" 2>/dev/null || true
+  if [ ! -x "$BIN_CLOUDFLARED" ]; then
+    echo "[AVISO] O cloudflared baixado não ficou executável."
+    return 1
+  fi
+  # Conferência: versão, tamanho e SHA-256 impressos para você comparar
+  # com a página oficial da release, se quiser (ver README).
+  echo "cloudflared baixado de github.com/cloudflare/cloudflared:"
+  "$BIN_CLOUDFLARED" --version 2>/dev/null | head -n 1 || true
+  echo "  tamanho: $(wc -c < "$BIN_CLOUDFLARED" | tr -d ' ') bytes"
+  echo "  SHA-256: $(sha256_de "$BIN_CLOUDFLARED")"
+  return 0
+}
+
+main() {
+  echo "=================================================="
+  echo "  FST — Discord caseiro v2 · MODO LINK (HTTPS)"
+  echo "=================================================="
+  echo
+
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "[ERRO] O Rust (cargo) não foi encontrado."
+    echo "Instale uma única vez em https://rustup.rs e rode este script de novo."
+    exit 1
+  fi
+
+  if porta_ocupada "$PORTA"; then
+    echo "[ERRO] A porta $PORTA já está ocupada — provavelmente já tem um FST"
+    echo "       (ou outro programa) aberto. Feche o outro e rode de novo,"
+    echo "       ou use outra porta:  FST_PORT=3001 ./iniciar-com-link.sh"
+    exit 1
+  fi
+
+  # Senha do servidor: exigida neste modo.
+  local senha_gerada=0
+  if [ -z "${FST_SENHA:-}" ]; then
+    FST_SENHA="$(gerar_senha)"
+    senha_gerada=1
+  fi
+  export FST_SENHA FST_PORT="$PORTA"
+
+  # Senha de dono: opcional, nunca gerada sozinha.
+  if [ -z "${FST_DONO_SENHA:-}" ]; then
+    echo "Senha de DONO (poderes de moderação 👑): não definida — opcional."
+    if [ -t 0 ]; then
+      local dono_tmp=""
+      read -r -p "Quer definir uma agora? Digite e Enter (ou só Enter para pular): " dono_tmp || dono_tmp=""
+      if [ -n "$dono_tmp" ]; then
+        FST_DONO_SENHA="$dono_tmp"
+        export FST_DONO_SENHA
+        echo "Senha de dono definida para esta ligação (não mande para os amigos)."
+      else
+        echo "Sem dono nesta ligação. Para fixar: FST_DONO_SENHA=suasenha ./iniciar-com-link.sh"
+      fi
+    else
+      echo "Para ativar: FST_DONO_SENHA=suasenha ./iniciar-com-link.sh"
+    fi
+    echo
+  fi
+
+  echo "Compilando o servidor (na primeira vez demora alguns minutos)..."
+  if ! cargo build --release; then
+    echo "[ERRO] A compilação falhou. Veja as mensagens acima."
+    exit 1
+  fi
+
+  local pid_servidor="" pid_tunel="" link=""
+  encerrar() {
+    trap - INT TERM EXIT
+    echo
+    echo "Encerrando servidor e túnel..."
+    [ -n "$pid_tunel" ] && kill "$pid_tunel" 2>/dev/null
+    [ -n "$pid_servidor" ] && kill "$pid_servidor" 2>/dev/null
+    [ -n "$pid_tunel" ] && wait "$pid_tunel" 2>/dev/null
+    [ -n "$pid_servidor" ] && wait "$pid_servidor" 2>/dev/null
+    echo "FST encerrado. O link parou de funcionar."
+    exit 0
+  }
+  trap encerrar INT TERM
+
+  ./target/release/fst &
+  pid_servidor=$!
+
+  # Espera o servidor responder (ou morrer, ex.: porta tomada na corrida).
+  local i
+  for i in $(seq 1 60); do
+    if ! kill -0 "$pid_servidor" 2>/dev/null; then
+      echo "[ERRO] O servidor fechou ao iniciar (porta $PORTA ocupada?)."
+      echo "       Feche o outro programa ou use FST_PORT=3001."
+      exit 1
+    fi
+    if curl -s -o /dev/null "http://localhost:$PORTA/" 2>/dev/null; then break; fi
+    sleep 1
+  done
+  echo "Servidor no ar em http://localhost:$PORTA (para você)."
+
+  if preparar_cloudflared; then
+    : > "$LOG_TUNEL"
+    "$BIN_CLOUDFLARED" tunnel --url "http://localhost:$PORTA" --no-autoupdate \
+      >>"$LOG_TUNEL" 2>&1 &
+    pid_tunel=$!
+    echo "Abrindo o túnel HTTPS (pode levar alguns segundos)..."
+    for i in $(seq 1 45); do
+      link="$(extrair_url_cloudflared "$LOG_TUNEL")"
+      [ -n "$link" ] && break
+      kill -0 "$pid_tunel" 2>/dev/null || break
+      sleep 1
+    done
+  fi
+
+  echo
+  echo "=================================================="
+  if [ -n "$link" ]; then
+    echo "  MANDE PARA OS AMIGOS:"
+    echo
+    echo "  Link:  $link"
+    if [ "$senha_gerada" = "1" ]; then
+      echo "  Senha: $FST_SENHA"
+    else
+      echo "  Senha: a que você definiu em FST_SENHA"
+    fi
+    echo
+    echo "  Eles só abrem o link no navegador e digitam a senha."
+    echo "  O link MUDA a cada vez que você ligar neste modo."
+  else
+    echo "  [AVISO] Não consegui abrir o túnel HTTPS (sem internet,"
+    echo "  download do cloudflared falhou ou a Cloudflare não respondeu)."
+    echo "  O servidor LOCAL continua no ar para você:"
+    echo "    http://localhost:$PORTA"
+    if [ "$senha_gerada" = "1" ]; then
+      echo "  Senha gerada para esta ligação: $FST_SENHA"
+    fi
+    echo "  Confira sua internet e rode o script de novo para o link."
+    echo "  Detalhes do túnel em: $LOG_TUNEL"
+  fi
+  echo "=================================================="
+  echo "Deixe este terminal ABERTO. Encerrar tudo: Ctrl+C."
+  echo
+
+  abrir_navegador "http://localhost:$PORTA"
+
+  # Supervisiona: se o servidor morrer, encerra o túnel junto; se só o
+  # túnel cair, avisa e mantém o servidor local no ar.
+  local tunel_avisado=0
+  while kill -0 "$pid_servidor" 2>/dev/null; do
+    if [ -n "$pid_tunel" ] && ! kill -0 "$pid_tunel" 2>/dev/null \
+       && [ "$tunel_avisado" = "0" ]; then
+      tunel_avisado=1
+      echo "[AVISO] O túnel caiu — o link parou, mas o servidor local"
+      echo "        continua em http://localhost:$PORTA. Ctrl+C encerra."
+    fi
+    sleep 2
+  done
+  echo "[ERRO] O servidor encerrou. Fechando o túnel também."
+  [ -n "$pid_tunel" ] && kill "$pid_tunel" 2>/dev/null
+  exit 1
+}
+
+if [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+  main "$@"
+fi
