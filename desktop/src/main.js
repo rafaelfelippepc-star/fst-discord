@@ -43,6 +43,29 @@ async function save() {
   renderShortcuts();
 }
 
+// Link automatico: quem hospeda publica o link atual do tunel no
+// repositorio (link-atual.txt, gravado pelo INICIAR-COM-LINK.bat a cada
+// ligacao). Se o endereco salvo for um link de tunel (que muda sempre)
+// ou estiver vazio, o app busca o atual e conecta sozinho. Endereco
+// local (localhost) ou fixo nao e mexido.
+const LINK_ATUAL_URL =
+  "https://raw.githubusercontent.com/rafaelfelippepc-star/fst-discord/main/link-atual.txt";
+
+async function detectarLinkAtual() {
+  try {
+    const r = await fetch(LINK_ATUAL_URL + "?t=" + Date.now(), { cache: "no-store" });
+    if (!r.ok) return null;
+    const texto = (await r.text()).trim();
+    return /^https:\/\/[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$/.test(texto) ? texto : null;
+  } catch {
+    return null;
+  }
+}
+
+function usaLinkDeTunel(url) {
+  return !url || url.includes("trycloudflare.com");
+}
+
 async function init() {
   try {
     config = await invoke("get_config");
@@ -51,6 +74,34 @@ async function init() {
     return;
   }
   $("server-url").value = config.server_url || "";
+  if (usaLinkDeTunel(config.server_url)) {
+    const rotulo = window.__TAURI__.window.getCurrentWindow().label;
+    setStatus("Procurando o link atual do servidor…");
+    const link = await detectarLinkAtual();
+    if (link) {
+      $("server-url").value = link;
+      if (rotulo === "main") {
+        setStatus("Link atual detectado. Conectando…");
+        config.server_url = link;
+        try {
+          await invoke("save_config", { config });
+          await invoke("connect", { url: link });
+          return;
+        } catch (e) {
+          setStatus(String(e), true);
+        }
+      } else {
+        setStatus("Link atual do servidor detectado e preenchido acima.");
+      }
+    } else if (config.server_url && rotulo === "main") {
+      // Sem link novo publicado: tenta o endereco salvo mesmo assim.
+      try { await invoke("connect", { url: config.server_url }); return; }
+      catch (e) { setStatus(String(e), true); }
+    } else {
+      setStatus("Servidor ainda não ligou ou link não publicado. " +
+        "Quando quem hospeda ligar, feche e abra o app.", true);
+    }
+  }
   $("autostart").checked = !!config.autostart;
   $("minimize-to-tray").checked = config.minimize_to_tray !== false;
   renderShortcuts();

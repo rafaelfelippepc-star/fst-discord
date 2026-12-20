@@ -182,7 +182,8 @@ if defined LINK (
     echo   Senha: a que voce definiu em FST_SENHA
   )
   echo.
-  echo   Eles so abrem o link no navegador e digitam a senha.
+  echo   No navegador: abrem o link e digitam a senha.
+  echo   No app: ele detecta o link novo sozinho ao abrir.
   echo   O link MUDA a cada vez que voce ligar neste modo.
 ) else (
   echo   [AVISO] Nao consegui abrir o tunel HTTPS ^(sem internet,
@@ -193,6 +194,25 @@ if defined LINK (
   echo   Confira sua internet e clique de novo para o link.
   echo   Detalhes do tunel em: ferramentas\cloudflared-erro.log
 )
+rem --- publica o link atual no GitHub (app dos amigos detecta sozinho) ---
+if defined LINK (
+  where git >nul 2>nul
+  if not errorlevel 1 (
+    if exist ".git" (
+      > link-atual.txt echo !LINK!
+      git add link-atual.txt >nul 2>nul
+      git commit -m "link atual do servidor" >nul 2>nul
+      git push >nul 2>nul
+      if errorlevel 1 (
+        echo [AVISO] Nao consegui publicar o link no GitHub - os amigos
+        echo         com o app vao precisar colar o link na mao desta vez.
+      ) else (
+        echo Link publicado: quem tem o app conecta sozinho ao abrir.
+      )
+    )
+  )
+)
+
 echo ==================================================
 echo Deixe esta janela ABERTA. Encerrar tudo: Ctrl+C ou fechar a janela.
 echo.

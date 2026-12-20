@@ -437,7 +437,7 @@ if (!myUserId) {
 const state = {
   ws: null, connected: false, authed: false,
   clientId: null, name: settings.nick || "",
-  senha: sessionStorage.getItem("fst-senha") || "",
+  senha: localStorage.getItem("fst-senha") || sessionStorage.getItem("fst-senha") || "",
   senhaRequired: false,
   iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
   serverOffsetMs: 0, // server_time - Date.now()
@@ -2999,7 +2999,7 @@ async function enter() {
   saveSettings();
   if (state.senhaRequired) {
     state.senha = $("senha-input").value;
-    try { sessionStorage.setItem("fst-senha", state.senha); } catch {}
+    try { localStorage.setItem("fst-senha", state.senha); } catch {}
   }
   const dono = $("dono-input").value;
   if (dono) {

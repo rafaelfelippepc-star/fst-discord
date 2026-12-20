@@ -517,8 +517,13 @@ fn main() {
             iniciar_hook_mouse(&handle);
             verificar_atualizacao(handle.clone());
 
-            // Já tem servidor salvo: conecta direto na abertura.
-            if !cfg.server_url.trim().is_empty() {
+            // Já tem servidor salvo: conecta direto na abertura — exceto
+            // link de túnel (trycloudflare), que muda a cada ligação:
+            // nesse caso a página local detecta o link atual publicado
+            // no repositório e conecta sozinha (ver desktop/src/main.js).
+            if !cfg.server_url.trim().is_empty()
+                && !cfg.server_url.contains("trycloudflare.com")
+            {
                 if let (Some(main), Ok(url)) = (
                     handle.get_webview_window("main"),
                     cfg.server_url.trim().parse::<tauri::Url>(),
