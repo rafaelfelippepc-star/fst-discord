@@ -1075,3 +1075,27 @@ button { font-family: inherit; cursor: pointer; }
   }
   .settings-nav-item { white-space: nowrap; }
 }
+
+.watch-btn.stop-live { background: var(--red); color: #fff; font-weight: 700; }
+
+/* ---------- leva 3: CGNAT, bitrate da live, dono (ban/log) ---------- */
+.tile .ice-warn {
+  position: absolute; left: 8px; right: 8px; bottom: 38px; z-index: 3;
+  background: rgba(120, 53, 15, .92); color: #fff; font-size: 12.5px;
+  line-height: 1.35; border-radius: 6px; padding: 8px 10px; text-align: left;
+}
+.tile.not-watching .ice-warn { position: static; margin: 0 10px; }
+.occ-ice-warn { color: #f0b232; font-size: 11px; font-weight: 700; white-space: nowrap; }
+.tile .bitrate-note {
+  position: absolute; top: 34px; left: 8px; z-index: 2;
+  background: rgba(0,0,0,.65); color: #fff; font-size: 11px; font-weight: 600;
+  border-radius: 4px; padding: 2px 7px;
+}
+.tile-avatar-slot { display: contents; }
+#owner-admin { margin-top: 14px; }
+#owner-bans, #owner-log { margin: 6px 0 14px; }
+.owner-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px;
+  margin-bottom: 6px; font-size: 13.5px; color: var(--text);
+}

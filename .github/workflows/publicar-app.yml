@@ -13,6 +13,12 @@ jobs:
         with:
           node-version: 20
       - uses: dtolnay/rust-toolchain@stable
+      # Testes ANTES de compilar/publicar: se algum falhar, o job para
+      # aqui e nenhuma release e publicada.
+      - name: Testes do servidor (cargo test)
+        run: cargo test
+      - name: Testes de logica do cliente
+        run: node testes-logica.mjs
       - name: Instalar dependencias do app
         working-directory: desktop
         run: npm install

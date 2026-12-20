@@ -1,8 +1,8 @@
 [package]
 name = "fst-desktop"
-version = "2.0.3"
+version = "2.0.4"
 edition = "2021"
-description = "FST ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â aplicativo de PC (Tauri): janela prÃƒÆ’Ã‚Â³pria + atalhos globais de teclado + bandeja"
+description = "FST — aplicativo de PC (Tauri): janela própria + atalhos globais de teclado + bandeja"
 license = "MIT"
 
 [[bin]]
@@ -13,17 +13,24 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-# Tauri v2 + plugins oficiais v2 (mesma geraÃƒÆ’Ã‚Â§ÃƒÆ’Ã‚Â£o, compatÃƒÆ’Ã‚Â­veis entre si).
+# Tauri v2 + plugins oficiais v2 (mesma geração, compatíveis entre si).
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-dialog = "2"
+# Instância única: abrir o app de novo traz a janela existente p/ frente
+# (registrado PRIMEIRO no builder — exigência do plugin).
+tauri-plugin-single-instance = "2"
+# Notificação do sistema p/ menção com a janela escondida na bandeja
+# (request_user_attention não aparece sem botão na barra de tarefas).
+# Só o Rust chama; nenhuma permissão notification:* vai p/ a página.
+tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
-# Hook global de mouse (WH_MOUSE_LL) para PTT com botÃƒÆ’Ã‚Â£o do mouse no jogo.
+# Hook global de mouse (WH_MOUSE_LL) para PTT com botão do mouse no jogo.
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_System_LibraryLoader",

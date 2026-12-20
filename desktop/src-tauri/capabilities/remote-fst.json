@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "remote-fst",
-  "description": "Pagina do servidor FST (local, link HTTPS ou dominio proprio) pode SOMENTE sincronizar os atalhos globais escolhidos nas configuracoes de voz.",
+  "description": "Pagina do servidor FST (local, link HTTPS ou dominio proprio) pode SOMENTE sincronizar os atalhos globais escolhidos nas configuracoes de voz e pedir aviso de mencao na bandeja (avisar_bandeja). Nenhuma permissao notification:* e exposta: quem notifica e o Rust.",
   "windows": [
     "main"
   ],
@@ -14,6 +14,7 @@
     ]
   },
   "permissions": [
-    "allow-set-global-shortcuts"
+    "allow-set-global-shortcuts",
+    "allow-avisar-bandeja"
   ]
 }

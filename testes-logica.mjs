@@ -16,7 +16,10 @@ const api = new Function(
   " shortcutConflict, SOUND_PATTERNS, soundGate, foldText, searchMessages," +
   " highlightSnippet, countWatchers, validateUploadFile, formatBytes, dmKey," +
   " statusLabel, EMOJI_CATEGORIES, SOUNDBOARD_SOUNDS, mungeOpusStereo," +
-  " parseGlobalShortcut, createGlobalShortcutHandler };"
+  " parseGlobalShortcut, createGlobalShortcutHandler," +
+  " screenBitrateForWatchers, CAMERA_MAX_BITRATE_BPS, iceRestartDelayMs," +
+  " ICE_RESTART_MAX_ATTEMPTS, normalizeBans, normalizeOwnerLog," +
+  " isZombieConnection, trayShouldNotify };"
 )();
 
 let passed = 0, failed = 0;
@@ -28,7 +31,10 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   SOUND_PATTERNS, soundGate, searchMessages, highlightSnippet, countWatchers,
   escapeHtml, validateUploadFile, formatBytes, dmKey, statusLabel,
   EMOJI_CATEGORIES, SOUNDBOARD_SOUNDS, mungeOpusStereo,
-  parseGlobalShortcut, createGlobalShortcutHandler } = api;
+  parseGlobalShortcut, createGlobalShortcutHandler,
+  screenBitrateForWatchers, CAMERA_MAX_BITRATE_BPS, iceRestartDelayMs,
+  ICE_RESTART_MAX_ATTEMPTS, normalizeBans, normalizeOwnerLog,
+  isZombieConnection, trayShouldNotify } = api;
 
 // --- qualidade da conexão ---
 check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
@@ -221,6 +227,48 @@ check("global: evento/detail inválido é ignorado",
 check("global: app.js escuta os 4 eventos do desktop",
   ["fst-global-ptt", "fst-global-mute", "fst-global-deafen", "fst-global-shortcut"]
     .every((n) => app.includes('"' + n + '"')));
+
+// --- leva 3: bitrate da live / ICE / dono / zumbi / bandeja ---
+check("live: 1 espectador fica no preset (1080p60 = 8 Mbps)",
+  screenBitrateForWatchers(8_000_000, 1) === 8_000_000 &&
+  screenBitrateForWatchers(8_000_000, 0) === 8_000_000);
+check("live: teto total ~12 Mbps dividido pelos espectadores",
+  screenBitrateForWatchers(8_000_000, 2) === 6_000_000 &&
+  screenBitrateForWatchers(8_000_000, 3) === 4_000_000 &&
+  screenBitrateForWatchers(5_000_000, 9) === Math.floor(12_000_000 / 9));
+check("live: piso de 800 kbps e nunca acima do preset",
+  screenBitrateForWatchers(8_000_000, 50) === 800_000 &&
+  screenBitrateForWatchers(1_200_000, 2) === 1_200_000 &&
+  screenBitrateForWatchers(0, 3) === 0);
+check("câmera: teto de 2,5 Mbps", CAMERA_MAX_BITRATE_BPS === 2_500_000);
+check("ICE restart: backoff exponencial com teto e limite",
+  iceRestartDelayMs(0) === 1000 && iceRestartDelayMs(1) === 2000 &&
+  iceRestartDelayMs(3) === 8000 && iceRestartDelayMs(10) === 16000 &&
+  ICE_RESTART_MAX_ATTEMPTS === 5);
+check("banidos: normaliza campos e descarta lixo",
+  JSON.stringify(normalizeBans([{ nick: "A", user_id: "1", at: 5 }, { name: "B", id: "2" }, null, "x"])) ===
+  JSON.stringify([{ nick: "A", user_id: "1", at: 5 }, { nick: "B", user_id: "2", at: null }]) &&
+  normalizeBans("nada").length === 0 && normalizeBans(null).length === 0);
+check("registro do dono: normaliza campos alternativos",
+  JSON.stringify(normalizeOwnerLog([{ at: 1, actor: "Rafa", action: "ban", target: "X" },
+    { time: 2, by: "Rafa", acao: "kick", nick: "Y" }])) ===
+  JSON.stringify([{ at: 1, actor: "Rafa", action: "ban", target: "X" },
+    { at: 2, actor: "Rafa", action: "kick", target: "Y" }]) &&
+  normalizeOwnerLog(undefined).length === 0);
+check("zumbi: ping sem resposta por 2 ciclos fecha",
+  isZombieConnection(100_000, 0, 30_000, 25_000) === true);
+check("zumbi: ping respondido ou recente não fecha",
+  isZombieConnection(100_000, 90_000, 30_000, 25_000) === false &&
+  isZombieConnection(55_000, 0, 30_000, 25_000) === false &&
+  isZombieConnection(100_000, 0, 0, 25_000) === false);
+check("bandeja: só oculta ou sem foco",
+  trayShouldNotify(true, true) === true && trayShouldNotify(false, false) === true &&
+  trayShouldNotify(false, true) === false);
+check("cliente: protocolos novos presentes no app.js",
+  ['ownerAction("kick"', 'ownerAction("ban"', 'action: "unban"',
+   'action: "list_bans"', 'action: "owner_log"', '"bans_list"', '"owner_log"',
+   '"avisar_bandeja"', '"devicechange"', "video.srcObject !== c.stream"]
+    .every((n) => app.includes(n)));
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);

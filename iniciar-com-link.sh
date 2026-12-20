@@ -6,7 +6,9 @@
 # junto da senha do servidor. Ctrl+C encerra servidor e túnel juntos.
 #
 # Senha: neste modo ela é EXIGIDA. Se FST_SENHA não estiver definida, uma
-# senha curta legível é gerada só para esta ligação e mostrada no console.
+# senha forte e legível (4 palavras de uma lista de 128 + número de 4
+# dígitos, sorteados de /dev/urandom) é gerada só para esta ligação e
+# mostrada no console.
 # FST_DONO_SENHA é opcional e nunca é gerada sozinha (o script oferece
 # definir na hora, se você quiser).
 #
@@ -24,13 +26,24 @@ LOG_TUNEL="$PASTA_FERRAMENTAS/cloudflared.log"
 
 # --- funções puras (testáveis: source neste arquivo não roda o main) --------
 gerar_senha() {
-  local nomes=(gato lobo raposa coruja tigre panda falcao urso cervo lontra)
-  local cores=(azul verde roxo dourado prata coral turquesa violeta)
-  local n c num
-  n="${nomes[$((RANDOM % ${#nomes[@]}))]}"
-  c="${cores[$((RANDOM % ${#cores[@]}))]}"
-  num=$((10 + RANDOM % 90))
-  printf '%s-%s-%s' "$n" "$c" "$num"
+  # 4 palavras de uma lista de 128 + número de 4 dígitos:
+  # 128^4 x 9000 ≈ 2,4 trilhões de combinações (~41 bits), legível para
+  # ditar/colar. O sorteio vem de /dev/urandom (não do $RANDOM, que é um
+  # PRNG previsível); 128 é potência de 2, então o módulo não enviesa.
+  local palavras=(gato lobo raposa coruja tigre panda falcao urso cervo lontra zebra girafa macaco coelho tartaruga pinguim baleia golfinho polvo caranguejo borboleta abelha formiga aranha cavalo vaca porco galinha pato cisne aguia corvo rio mar lago cachoeira montanha vale floresta deserto praia ilha vulcao geleira nuvem chuva vento trovao relampago estrela lua sol cometa planeta galaxia aurora pedra cristal diamante rubi esmeralda safira perola ouro prata cobre ferro madeira bambu palha algodao linho cafe cacau canela baunilha limao laranja morango banana manga abacaxi uva pera maca pessego ameixa kiwi mel acucar sal pimenta alho cebola tomate cenoura barco trem aviao bicicleta foguete balao ponte farol castelo cabana torre jardim parque praca rua avenida livro mapa chave sino tambor violao piano flauta danca festa jogo sonho viagem tesouro magia arco)
+  local sorteio=() i
+  # 5 números de 16 bits: 4 para as palavras, 1 para o número final.
+  read -r -a sorteio <<< "$(od -An -tu2 -N10 /dev/urandom 2>/dev/null)"
+  if [ "${#sorteio[@]}" -lt 5 ]; then
+    # Sem /dev/urandom legível (não deveria acontecer): cai para o
+    # $RANDOM só para não travar a ligação, mantendo o formato forte.
+    sorteio=($RANDOM $RANDOM $RANDOM $RANDOM $RANDOM)
+  fi
+  local senha=""
+  for i in 0 1 2 3; do
+    senha="${senha}${senha:+-}${palavras[$((sorteio[i] % ${#palavras[@]}))]}"
+  done
+  printf '%s-%s' "$senha" "$((1000 + sorteio[4] % 9000))"
 }
 
 # Extrai a URL do quick tunnel do log do cloudflared (arquivo no $1 ou stdin).

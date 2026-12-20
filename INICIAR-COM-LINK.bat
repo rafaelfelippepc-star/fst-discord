@@ -11,8 +11,10 @@ rem  quick tunnel, sem conta) e mostra o link https + senha
 rem  prontos para mandar aos amigos. Ctrl+C ou fechar esta
 rem  janela encerra servidor e tunel juntos (mesma janela).
 rem  Senha: neste modo ela e EXIGIDA. Se FST_SENHA nao estiver
-rem  definida, uma senha curta legivel e gerada so para esta
-rem  ligacao e mostrada aqui. FST_DONO_SENHA e opcional e
+rem  definida, uma senha forte e legivel (4 palavras de uma lista
+rem  de 128 + numero de 4 digitos, sorteados com o RNG
+rem  criptografico do .NET) e gerada so para esta ligacao e
+rem  mostrada aqui. FST_DONO_SENHA e opcional e
 rem  nunca e gerada sozinha (o script oferece definir).
 rem  O cloudflared e baixado na primeira vez, SOMENTE da origem
 rem  oficial (github.com/cloudflare/cloudflared, releases), para
@@ -50,11 +52,14 @@ if not errorlevel 1 (
   exit /b 1
 )
 
-rem Senha do servidor: exigida neste modo; gera uma legivel se nao houver.
+rem Senha do servidor: exigida neste modo; gera uma forte e legivel se nao
+rem houver: 4 palavras de uma lista de 128 + numero de 4 digitos
+rem (128^4 x 9000 = 2,4 trilhoes de combinacoes), sorteados com o RNG
+rem criptografico do .NET (RandomNumberGenerator), nao com Get-Random.
 set "SENHA_GERADA=0"
 if not defined FST_SENHA (
-  for /f "delims=" %%S in ('powershell -NoProfile -Command "$n=@('gato','lobo','raposa','coruja','tigre','panda','falcao','urso','cervo','lontra'); $c=@('azul','verde','roxo','dourado','prata','coral','turquesa','violeta'); '{0}-{1}-{2}' -f (Get-Random $n),(Get-Random $c),(Get-Random -Minimum 10 -Maximum 99)"') do set "FST_SENHA=%%S"
-  if not defined FST_SENHA set "FST_SENHA=fst-%RANDOM%%RANDOM%"
+  for /f "delims=" %%S in ('powershell -NoProfile -Command "$p=@('gato','lobo','raposa','coruja','tigre','panda','falcao','urso','cervo','lontra','zebra','girafa','macaco','coelho','tartaruga','pinguim','baleia','golfinho','polvo','caranguejo','borboleta','abelha','formiga','aranha','cavalo','vaca','porco','galinha','pato','cisne','aguia','corvo','rio','mar','lago','cachoeira','montanha','vale','floresta','deserto','praia','ilha','vulcao','geleira','nuvem','chuva','vento','trovao','relampago','estrela','lua','sol','cometa','planeta','galaxia','aurora','pedra','cristal','diamante','rubi','esmeralda','safira','perola','ouro','prata','cobre','ferro','madeira','bambu','palha','algodao','linho','cafe','cacau','canela','baunilha','limao','laranja','morango','banana','manga','abacaxi','uva','pera','maca','pessego','ameixa','kiwi','mel','acucar','sal','pimenta','alho','cebola','tomate','cenoura','barco','trem','aviao','bicicleta','foguete','balao','ponte','farol','castelo','cabana','torre','jardim','parque','praca','rua','avenida','livro','mapa','chave','sino','tambor','violao','piano','flauta','danca','festa','jogo','sonho','viagem','tesouro','magia','arco'); $b=New-Object byte[] 10; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); $w=0..3 | ForEach-Object { $p[[BitConverter]::ToUInt16($b,$_*2) %% $p.Count] }; '{0}-{1}' -f ($w -join '-'),(1000 + ([BitConverter]::ToUInt16($b,8) %% 9000))"') do set "FST_SENHA=%%S"
+  if not defined FST_SENHA set "FST_SENHA=fst-%RANDOM%-%RANDOM%-%RANDOM%-%RANDOM%"
   set "SENHA_GERADA=1"
 )
 

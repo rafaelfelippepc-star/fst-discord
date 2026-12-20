@@ -8,6 +8,7 @@ fn main() {
                 "open_config",
                 "set_global_shortcuts",
                 "verificar_atualizacao_agora",
+                "avisar_bandeja",
             ]),
         ),
     )

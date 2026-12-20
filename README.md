@@ -205,7 +205,10 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
 - Clicando numa pessoa, o dono pode: **mutar forçado** e **ensurdecer
   forçado** (estilo Discord: o alvo vê o aviso e **não desfaz sozinho** —
   só o dono libera), **mover** para outra sala de voz e **desconectar da
-  voz**. No chat, o dono **apaga qualquer mensagem**. No **⋯** ao lado de
+  voz**, **expulsar** (desconecta e barra a volta por 30 minutos) e
+  **banir** (persistido; lista de banidos e desbanir em Configurações →
+  Dono, junto do **registro de ações do dono**). No chat, o dono
+  **apaga qualquer mensagem**. No **⋯** ao lado de
   um canal, **renomeia** e **apaga** o canal (texto ou voz; quem está na
   voz apagada sai; o último canal de texto não pode ser apagado)
 - Tudo é validado no servidor: não-dono que tentar é recusado, e um dono
@@ -310,8 +313,11 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
    **Ctrl+C** ou fechar a janela. Desligou, o link morre para todo mundo.
 
 **Senha neste modo é obrigatória** (quem tem link + senha entra): se você
-não definiu `FST_SENHA`, o script gera uma senha curta legível só para
-aquela ligação e mostra junto do link; se já definiu, usa a sua. A senha
+não definiu `FST_SENHA`, o script gera uma senha forte e legível
+(4 palavras + número de 4 dígitos) só para aquela ligação e mostra
+junto do link; se já definiu, usa a sua. Senha errada repetida gera
+espera progressiva (até 60s) por apelido tentado, sem trancar os
+amigos legítimos atrás do túnel. A senha
 de **dono** (`FST_DONO_SENHA`, poderes de moderação 👑) é opcional e nunca
 é gerada sozinha — o script oferece definir na hora, ou fixe com um atalho:
 
@@ -325,7 +331,8 @@ call INICIAR-COM-LINK.bat
 **Avisos honestos do modo link:**
 
 - O **link muda a cada vez** que você ligar neste modo (túnel grátis sem
-  conta). Cada vez, mande o link novo para os amigos.
+  conta), mas é publicado no GitHub (`link-atual.txt`) e o **app dos
+  amigos detecta sozinho** ao abrir — sem colar link novo.
 - **Quem tem link + senha entra.** Não poste o link em lugar público.
 - O tráfego dos amigos **passa pela Cloudflare** até o seu PC (é assim que
   o túnel funciona) e o desempenho depende da sua internet — principalmente

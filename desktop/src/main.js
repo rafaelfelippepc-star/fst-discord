@@ -38,9 +38,14 @@ function readForm() {
 
 async function save() {
   config = readForm();
-  await invoke("save_config", { config });
+  // save_config devolve "" se tudo valeu, ou um aviso legível se algum
+  // atalho global falhou (tecla ocupada) — nesse caso a configuração FOI
+  // salva e os demais atalhos valem; o aviso é mostrado, sem travar o
+  // "Salvar e conectar". Erro de verdade (não conseguiu salvar) rejeita.
+  const aviso = await invoke("save_config", { config });
   $("server-url").value = config.server_url;
   renderShortcuts();
+  return aviso || "";
 }
 
 // Link automatico: quem hospeda publica o link atual do tunel no
@@ -66,6 +71,131 @@ function usaLinkDeTunel(url) {
   return !url || url.includes("trycloudflare.com");
 }
 
+// Valida se o servidor do link está mesmo no ar ANTES de navegar (senão a
+// janela cai na página de erro do túnel e para de procurar). Sem CORS no
+// servidor, um fetch comum é bloqueado pelo navegador mesmo com o
+// servidor ligado, e um fetch "no-cors" resolve com resposta opaca até
+// para o erro 530 do Cloudflare (túnel morto) — nenhum dos dois sozinho
+// distingue "ligado" de "morto". Por isso, em camadas:
+//   1. fetch em /api/health: se o servidor um dia tiver CORS, a resposta
+//      é legível e r.ok decide (definitivo);
+//   2. rejeitou (CORS ou rede): fetch "no-cors" — se rejeitar também, é
+//      falha de rede de verdade (DNS/conexão), servidor fora do ar;
+//   3. resolveu opaco (algo respondeu HTTP, pode ser o 530): prova final
+//      carregando /logo.png como imagem — só carrega se quem respondeu
+//      for o servidor FST de verdade; a página de erro do túnel é HTML
+//      e dispara onerror.
+async function fetchComTimeout(url, opcoes, ms) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    return await fetch(url, { ...opcoes, signal: ctrl.signal, cache: "no-store" });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function imagemCarrega(url, ms) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    const timer = setTimeout(() => { img.src = ""; resolve(false); }, ms);
+    img.onload = () => { clearTimeout(timer); resolve(true); };
+    img.onerror = () => { clearTimeout(timer); resolve(false); };
+    img.src = url;
+  });
+}
+
+async function servidorResponde(link) {
+  const health = link.replace(/\/+$/, "") + "/api/health";
+  try {
+    const r = await fetchComTimeout(health, {}, 5000);
+    return r.ok; // servidor com CORS: resposta legível decide
+  } catch {
+    // Sem CORS (caso atual) ou rede fora: segue para as provas abaixo.
+  }
+  try {
+    await fetchComTimeout(health, { mode: "no-cors" }, 5000);
+  } catch {
+    return false; // nem o túnel respondeu: ainda não ligou
+  }
+  // Resposta opaca: confirma que é o FST mesmo, não o erro do túnel.
+  return imagemCarrega(
+    link.replace(/\/+$/, "") + "/logo.png?t=" + Date.now(), 5000);
+}
+
+// Busca insistente do link (só na janela main): se o servidor ainda não
+// ligou, repete a cada ~20s até conectar, sem precisar fechar/abrir o
+// app. Para ao conectar ou quando o usuário conecta um endereço manual.
+// Se ele digitar um endereço manual, o campo não é sobrescrito nem a
+// conexão automática atropela: o status avisa que o servidor subiu e ele
+// decide (apagar o campo volta a conectar sozinho na próxima tentativa).
+const BUSCA_LINK_INTERVALO_MS = 20000;
+let buscaLinkGeracao = 0; // incrementa p/ cancelar a busca em andamento
+let buscaLinkTimer = null;
+let enderecoEditadoManual = false;
+
+function pararBuscaLink() {
+  buscaLinkGeracao++;
+  if (buscaLinkTimer) {
+    clearTimeout(buscaLinkTimer);
+    buscaLinkTimer = null;
+  }
+}
+
+async function tentarLinkAutomatico(geracao, tentativa) {
+  if (geracao !== buscaLinkGeracao) return;
+  setStatus("Procurando o servidor… tentativa " + tentativa +
+    ". Pode deixar aberto: conecto sozinho quando ele ligar " +
+    "(ou digite um endereço manual acima).");
+  let link = await detectarLinkAtual();
+  if (geracao !== buscaLinkGeracao) return;
+  if (!link && config.server_url && config.server_url.includes("trycloudflare.com")) {
+    // Sem link novo publicado (GitHub fora?): o salvo pode estar no ar.
+    link = config.server_url;
+  }
+  if (link) {
+    if (!enderecoEditadoManual) $("server-url").value = link;
+    if (await servidorResponde(link)) {
+      if (geracao !== buscaLinkGeracao) return;
+      if (enderecoEditadoManual) {
+        setStatus("O servidor já ligou (" + link + "), mas você digitou " +
+          "um endereço manual. Clique em \"Salvar e conectar\" para usar " +
+          "o seu, ou apague o campo para eu conectar no automático.", true);
+      } else {
+        pararBuscaLink();
+        setStatus("Servidor encontrado. Conectando…");
+        config.server_url = link;
+        try {
+          await invoke("save_config", { config });
+          await invoke("connect", { url: link });
+          return; // navegou: esta tela sai de cena
+        } catch (e) {
+          setStatus("Achei o servidor, mas não consegui conectar: " + e +
+            " Tentando de novo em 20s…", true);
+          // Retoma a busca (a geração mudou no pararBuscaLink acima).
+          const novaGeracao = buscaLinkGeracao;
+          buscaLinkTimer = setTimeout(
+            () => tentarLinkAutomatico(novaGeracao, tentativa + 1),
+            BUSCA_LINK_INTERVALO_MS);
+          return;
+        }
+      }
+    } else if (geracao === buscaLinkGeracao) {
+      setStatus("Procurando o servidor… tentativa " + tentativa +
+        ": link publicado, mas o servidor ainda não respondeu. " +
+        "Nova busca em 20s.");
+    }
+  } else if (geracao === buscaLinkGeracao) {
+    setStatus("Procurando o servidor… tentativa " + tentativa +
+      ": ele ainda não ligou ou o link não foi publicado. " +
+      "Nova busca em 20s — pode deixar aberto.");
+  }
+  if (geracao !== buscaLinkGeracao) return;
+  buscaLinkTimer = setTimeout(
+    () => tentarLinkAutomatico(geracao, tentativa + 1),
+    BUSCA_LINK_INTERVALO_MS);
+}
+
 async function init() {
   try {
     config = await invoke("get_config");
@@ -74,37 +204,36 @@ async function init() {
     return;
   }
   $("server-url").value = config.server_url || "";
-  if (usaLinkDeTunel(config.server_url)) {
-    const rotulo = window.__TAURI__.window.getCurrentWindow().label;
-    setStatus("Procurando o link atual do servidor…");
-    const link = await detectarLinkAtual();
-    if (link) {
-      $("server-url").value = link;
-      if (rotulo === "main") {
-        setStatus("Link atual detectado. Conectando…");
-        config.server_url = link;
-        try {
-          await invoke("save_config", { config });
-          await invoke("connect", { url: link });
-          return;
-        } catch (e) {
-          setStatus(String(e), true);
-        }
-      } else {
-        setStatus("Link atual do servidor detectado e preenchido acima.");
-      }
-    } else if (config.server_url && rotulo === "main") {
-      // Sem link novo publicado: tenta o endereco salvo mesmo assim.
-      try { await invoke("connect", { url: config.server_url }); return; }
-      catch (e) { setStatus(String(e), true); }
-    } else {
-      setStatus("Servidor ainda não ligou ou link não publicado. " +
-        "Quando quem hospeda ligar, feche e abra o app.", true);
-    }
-  }
   $("autostart").checked = !!config.autostart;
   $("minimize-to-tray").checked = config.minimize_to_tray !== false;
   renderShortcuts();
+  // Botões ligados ANTES da busca do link: durante a procura o usuário
+  // já pode digitar um endereço manual e conectar (isso para a busca).
+  ligarBotoes();
+  if (usaLinkDeTunel(config.server_url)) {
+    const rotulo = window.__TAURI__.window.getCurrentWindow().label;
+    if (rotulo === "main") {
+      tentarLinkAutomatico(buscaLinkGeracao, 1);
+    } else {
+      // Janela de configurações: só preenche o link atual, sem conectar
+      // nem ficar procurando (como antes).
+      setStatus("Procurando o link atual do servidor…");
+      const link = await detectarLinkAtual();
+      if (link) {
+        if (!enderecoEditadoManual) $("server-url").value = link;
+        setStatus("Link atual do servidor detectado e preenchido acima.");
+      } else {
+        setStatus("Servidor ainda não ligou ou link não publicado. " +
+          "Digite o endereço manualmente ou abra de novo depois.", true);
+      }
+    }
+  }
+}
+
+function ligarBotoes() {
+  $("server-url").addEventListener("input", (e) => {
+    enderecoEditadoManual = e.target.value.trim() !== "";
+  });
 
   $("btn-update").addEventListener("click", async () => {
     setStatus("Verificando atualização…");
@@ -114,18 +243,22 @@ async function init() {
 
   $("btn-save").addEventListener("click", async () => {
     try {
-      await save();
-      setStatus("Configurações salvas. Atalhos globais já valendo.");
+      const aviso = await save();
+      if (aviso) setStatus("Configurações salvas, mas: " + aviso, true);
+      else setStatus("Configurações salvas. Atalhos globais já valendo.");
     } catch (e) {
       setStatus(String(e), true);
     }
   });
 
   $("btn-connect").addEventListener("click", async () => {
+    // Endereço manual: para a busca automática do link na hora.
+    pararBuscaLink();
     try {
-      await save();
+      const aviso = await save();
       if (!config.server_url) throw "Digite o endereço do servidor.";
-      setStatus("Conectando em " + config.server_url + " …");
+      setStatus((aviso ? aviso + " " : "") +
+        "Conectando em " + config.server_url + " …", !!aviso);
       await invoke("connect", { url: config.server_url });
     } catch (e) {
       setStatus(String(e), true);

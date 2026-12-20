@@ -6,3 +6,9 @@ uploads/
 ferramentas/
 *.key
 *.key.pub
+.env
+# atalhos locais de ligacao (podem conter FST_SENHA/FST_DONO_SENHA)
+LIGAR*.bat
+ligar*.bat
+LIGAR*.cmd
+ligar*.cmd

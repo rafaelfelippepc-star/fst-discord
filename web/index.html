@@ -374,6 +374,12 @@ try {
         <button class="btn-small" id="set-owner-login">Entrar como dono</button>
         <small class="set-sub">A senha fica só nesta aba (sessionStorage) e é enviada ao servidor para conferir; nunca é salva de forma permanente neste navegador.</small>
       </div>
+      <div id="owner-admin" class="hidden">
+        <p class="set-sub"><b>⛔ Banidos</b> — quem foi banido não entra até ser desbanido aqui. Expulsar/Banir fica no clique numa pessoa da lista.</p>
+        <div id="owner-bans"></div>
+        <p class="set-sub"><b>📜 Registro de ações do dono</b> (mais recentes primeiro)</p>
+        <div id="owner-log"></div>
+      </div>
 
       <h4>Outros</h4>
       <label class="set-label">Seu apelido

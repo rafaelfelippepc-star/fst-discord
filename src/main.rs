@@ -20,7 +20,7 @@ use axum::{
     body::Bytes,
     extract::{
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
-        DefaultBodyLimit, Path, State,
+        ConnectInfo, DefaultBodyLimit, Path, State,
     },
     http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse},
@@ -29,12 +29,12 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
-    net::SocketAddr,
+    collections::{HashMap, HashSet},
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex, Notify};
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
@@ -63,6 +63,12 @@ const SOUNDBOARD_ROOM_MAX: usize = 12; // por sala, em 10 segundos
 const SOUNDBOARD_IDS: [&str; 8] = [
     "buzina", "palmas", "vaia", "sininho", "erro", "tambor", "apito", "risada",
 ];
+const MAX_OWNER_LOG: usize = 200; // teto do registro de ações do dono
+const KICK_MINUTES: i64 = 30; // expulsão: tempo sem poder voltar
+const MAX_BAN_REASON: usize = 200;
+/// Janela em que erros de senha acumulam; erro mais velho que isso não
+/// conta mais (quem erra a senha uma vez por semana nunca é bloqueado).
+const AUTH_WINDOW_MS: i64 = 15 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
 // Modelos persistidos (data.json)
@@ -190,6 +196,45 @@ pub struct DmConversation {
     pub messages: Vec<DmMessage>,
 }
 
+/// Banimento persistido: vale para o par apelido (sem caixa) + user_id.
+/// Identidade continua sendo conveniência: trocar de apelido ou limpar
+/// os dados do navegador (novo user_id) contorna — documentado no README.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BanRecord {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub banned_by: String, // apelido do dono que baniu
+    #[serde(default)]
+    pub banned_at: i64, // epoch em milissegundos
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
+/// Uma ação do dono no registro (só o dono recebe; teto MAX_OWNER_LOG).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OwnerLogEntry {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub timestamp: i64, // epoch em milissegundos
+    #[serde(default)]
+    pub actor: String, // apelido do dono
+    #[serde(default)]
+    pub actor_user_id: String,
+    /// kick | ban | unban | server_mute | ... (a action do owner_action)
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub target_name: String,
+    #[serde(default)]
+    pub target_user_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String, // motivo do ban, canal, sessões desconectadas...
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct PersistedData {
     #[serde(default)]
@@ -208,6 +253,12 @@ struct PersistedData {
     /// id do upload -> metadados do arquivo em uploads/
     #[serde(default)]
     uploads: HashMap<String, UploadMeta>,
+    /// banidos pelo dono (campo novo; data.json antigo abre sem ele)
+    #[serde(default)]
+    bans: Vec<BanRecord>,
+    /// registro de ações do dono (campo novo; data.json antigo idem)
+    #[serde(default)]
+    owner_log: Vec<OwnerLogEntry>,
 }
 
 // ---------------------------------------------------------------------------
@@ -313,6 +364,8 @@ impl YtState {
 struct ClientHandle {
     tx: mpsc::UnboundedSender<String>,
     presence: Presence,
+    /// o dono expulsa/bane: a tarefa de envio acorda aqui e fecha o socket
+    force_close: Arc<Notify>,
 }
 
 struct AppState {
@@ -325,6 +378,13 @@ struct AppState {
     upload_log: Mutex<HashMap<String, Vec<i64>>>,
     /// cooldown do soundboard por client_id + teto por sala de voz
     soundboard_log: Mutex<HashMap<String, Vec<i64>>>,
+    /// limite de tentativas de senha: chave escopo|IP|apelido -> erros
+    /// (Mutex comum: seção curtíssima, nunca segurada através de await)
+    auth_attempts: std::sync::Mutex<HashMap<String, AuthAttempts>>,
+    /// expulsões temporárias (30 min, só em memória: reiniciar limpa)
+    kicked: std::sync::Mutex<HashMap<String, KickRecord>>,
+    /// sessões expulsas/banidas: qualquer evento delas fecha a conexão
+    revoked_clients: std::sync::Mutex<HashSet<String>>,
     ice_servers: serde_json::Value,
     tx: broadcast::Sender<String>,
     clients: Mutex<HashMap<String, ClientHandle>>,
@@ -718,6 +778,217 @@ fn owner_can_act(actor_is_owner: bool, target_is_owner: bool, same_person: bool)
     actor_is_owner && !target_is_owner && !same_person
 }
 
+// ---------------------------------------------------------------------------
+// Limite de tentativas de senha (servidor e dono)
+//
+// Escolha de desenho, por causa do túnel Cloudflare: atrás dele o IP
+// remoto pode ser o mesmo para todo mundo (o cloudflared conecta de
+// 127.0.0.1 e o IP real só vem no cabeçalho Cf-Connecting-Ip — ver
+// client_ip). Bloquear só por IP trancaria os amigos legítimos junto
+// com o atacante. Por isso a chave é combinada (escopo + IP + apelido
+// tentado) e o bloqueio é curto e progressivo, nunca permanente:
+//   erros 1-4: sem espera · 5º: 5s · 6º: 15s · 7º em diante: 60s (teto)
+// Tentativa durante o bloqueio é recusada sem conferir a senha e SEM
+// prorrogar a espera (senão o atacante manteria o dono trancado para
+// sempre repetindo o apelido dele). Acertar limpa os erros da chave e
+// erros fora da janela de 15 min não acumulam. Na prática: força bruta
+// cai para no máximo ~1 tentativa/min por apelido, e um amigo que só
+// digitou errado espera no máximo 60s — e só ele, não o grupo todo.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+struct AuthAttempts {
+    failures: u32,
+    blocked_until_ms: i64,
+    last_failure_ms: i64,
+}
+
+fn auth_key(scope: &str, ip: &str, name: &str) -> String {
+    format!("{}|{}|{}", scope, ip, profile_key(name))
+}
+
+/// Espera após o n-ésimo erro seguido (teto de 60s, nunca permanente).
+fn auth_block_delay_secs(failures: u32) -> i64 {
+    match failures {
+        0..=4 => 0,
+        5 => 5,
+        6 => 15,
+        _ => 60,
+    }
+}
+
+/// Segundos que ainda faltam de bloqueio para a chave (None = livre).
+fn auth_retry_after(
+    map: &HashMap<String, AuthAttempts>,
+    key: &str,
+    now: i64,
+) -> Option<i64> {
+    map.get(key).and_then(|a| {
+        if a.blocked_until_ms > now {
+            Some((a.blocked_until_ms - now + 999) / 1000)
+        } else {
+            None
+        }
+    })
+}
+
+/// Registra um erro e devolve a espera que ele disparou, se disparou.
+fn register_auth_failure(
+    map: &mut HashMap<String, AuthAttempts>,
+    key: &str,
+    now: i64,
+) -> Option<i64> {
+    // poda: erro fora da janela (e sem bloqueio vigente) não conta mais;
+    // também mantém o mapa pequeno mesmo com apelidos inventados em série
+    map.retain(|_, a| now - a.last_failure_ms < AUTH_WINDOW_MS || a.blocked_until_ms > now);
+    let entry = map.entry(key.to_string()).or_default();
+    if now - entry.last_failure_ms >= AUTH_WINDOW_MS {
+        entry.failures = 0;
+        entry.blocked_until_ms = 0;
+    }
+    entry.failures += 1;
+    entry.last_failure_ms = now;
+    let delay = auth_block_delay_secs(entry.failures);
+    if delay > 0 {
+        entry.blocked_until_ms = now + delay * 1000;
+        Some(delay)
+    } else {
+        entry.blocked_until_ms = 0;
+        None
+    }
+}
+
+fn clear_auth_failures(map: &mut HashMap<String, AuthAttempts>, key: &str) {
+    map.remove(key);
+}
+
+fn lock_std<'a, T>(m: &'a std::sync::Mutex<T>) -> std::sync::MutexGuard<'a, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn auth_blocked_for(state: &SharedState, key: &str, now: i64) -> Option<i64> {
+    auth_retry_after(&lock_std(&state.auth_attempts), key, now)
+}
+
+fn auth_failed(state: &SharedState, key: &str, now: i64) -> Option<i64> {
+    register_auth_failure(&mut lock_std(&state.auth_attempts), key, now)
+}
+
+fn auth_succeeded(state: &SharedState, key: &str) {
+    clear_auth_failures(&mut lock_std(&state.auth_attempts), key);
+}
+
+/// IP de quem conectou. Atrás do túnel Cloudflare o peer é o cloudflared
+/// local (loopback) e o IP real vem em Cf-Connecting-Ip (ou no primeiro
+/// X-Forwarded-For); só nesse caso os cabeçalhos são confiáveis. Em
+/// conexão direta (rede local/internet) eles são ignorados, porque
+/// qualquer um poderia forjá-los para fugir do limite de tentativas.
+fn client_ip(
+    peer: IpAddr,
+    cf_connecting_ip: Option<&str>,
+    x_forwarded_for: Option<&str>,
+) -> String {
+    if peer.is_loopback() {
+        let forwarded_first = x_forwarded_for.map(|x| x.split(',').next().unwrap_or(""));
+        for candidate in [cf_connecting_ip, forwarded_first] {
+            if let Some(raw) = candidate {
+                if let Ok(ip) = raw.trim().parse::<IpAddr>() {
+                    return ip.to_string();
+                }
+            }
+        }
+    }
+    peer.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Expulsar / banir / registro do dono (funções puras)
+// ---------------------------------------------------------------------------
+
+/// Expulsão temporária em memória (não persiste: reiniciar o servidor
+/// libera; banimento é que persiste no data.json).
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // name/user_id/kicked_by: depuração e futura lista de expulsos
+struct KickRecord {
+    name: String,
+    user_id: String,
+    until_ms: i64,
+    kicked_by: String,
+}
+
+fn kick_key(name: &str, user_id: &str) -> String {
+    format!("{}\n{}", profile_key(name), user_id)
+}
+
+/// Segundos restantes de expulsão para o par apelido+user_id, se houver.
+/// Aproveita e limpa as expulsões vencidas do mapa.
+fn active_kick(
+    map: &mut HashMap<String, KickRecord>,
+    name: &str,
+    user_id: &str,
+    now: i64,
+) -> Option<i64> {
+    map.retain(|_, k| k.until_ms > now);
+    map.get(&kick_key(name, user_id))
+        .map(|k| (k.until_ms - now + 999) / 1000)
+}
+
+/// O par apelido (sem caixa) + user_id casa com o registro?
+fn identity_matches(record_name: &str, record_user_id: &str, name: &str, user_id: &str) -> bool {
+    !record_user_id.is_empty()
+        && record_user_id == user_id
+        && profile_key(record_name) == profile_key(name)
+}
+
+fn find_ban<'a>(data: &'a PersistedData, name: &str, user_id: &str) -> Option<&'a BanRecord> {
+    data.bans
+        .iter()
+        .find(|b| identity_matches(&b.name, &b.user_id, name, user_id))
+}
+
+/// Insere ou atualiza o banimento do par (nunca duplica).
+/// Devolve true se era um banimento novo.
+fn upsert_ban(data: &mut PersistedData, record: BanRecord) -> bool {
+    if let Some(existing) = data
+        .bans
+        .iter_mut()
+        .find(|b| identity_matches(&b.name, &b.user_id, &record.name, &record.user_id))
+    {
+        *existing = record;
+        false
+    } else {
+        data.bans.push(record);
+        true
+    }
+}
+
+fn remove_ban(data: &mut PersistedData, name: &str, user_id: &str) -> Option<BanRecord> {
+    let pos = data
+        .bans
+        .iter()
+        .position(|b| identity_matches(&b.name, &b.user_id, name, user_id))?;
+    Some(data.bans.remove(pos))
+}
+
+/// Acrescenta ao registro do dono, respeitando o teto (sai o mais velho).
+fn push_owner_log(data: &mut PersistedData, entry: OwnerLogEntry) {
+    data.owner_log.push(entry);
+    if data.owner_log.len() > MAX_OWNER_LOG {
+        let excess = data.owner_log.len() - MAX_OWNER_LOG;
+        data.owner_log.drain(0..excess);
+    }
+}
+
+fn sanitize_ban_reason(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_BAN_REASON)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 fn profile_key(name: &str) -> String {
     name.trim().to_lowercase()
 }
@@ -767,6 +1038,8 @@ fn default_data() -> PersistedData {
         profiles: HashMap::new(),
         dms: HashMap::new(),
         uploads: HashMap::new(),
+        bans: Vec::new(),
+        owner_log: Vec::new(),
     }
 }
 
@@ -858,6 +1131,179 @@ fn send_direct(state: &SharedState, client_id: &str, text: String) {
     });
 }
 
+/// Manda só para as sessões de dono online (banidos e registro são
+/// informação do dono; amigo comum nunca recebe).
+async fn send_to_owners(state: &SharedState, text: &str) {
+    let clients = state.clients.lock().await;
+    for c in clients.values() {
+        if c.presence.is_owner && !c.presence.name.is_empty() {
+            let _ = c.tx.send(text.to_string());
+        }
+    }
+}
+
+async fn broadcast_bans(state: &SharedState) {
+    let bans = { state.data.lock().await.bans.clone() };
+    send_to_owners(
+        state,
+        &serde_json::json!({ "event": "owner_bans", "bans": bans }).to_string(),
+    )
+    .await;
+}
+
+async fn broadcast_owner_log(state: &SharedState) {
+    let entries = { state.data.lock().await.owner_log.clone() };
+    send_to_owners(
+        state,
+        &serde_json::json!({ "event": "owner_log", "entries": entries }).to_string(),
+    )
+    .await;
+}
+
+fn owner_log_entry(
+    s: &Session,
+    action: &str,
+    target_name: &str,
+    target_user_id: &str,
+    detail: &str,
+) -> OwnerLogEntry {
+    OwnerLogEntry {
+        id: Uuid::new_v4().to_string(),
+        timestamp: now_ms(),
+        actor: s.name.clone(),
+        actor_user_id: s.user_id.clone(),
+        action: action.to_string(),
+        target_name: target_name.to_string(),
+        target_user_id: target_user_id.to_string(),
+        detail: detail.to_string(),
+    }
+}
+
+/// Grava a ação no registro (persistido) e manda a lista nova aos donos.
+async fn record_owner_action(state: &SharedState, entry: OwnerLogEntry) {
+    {
+        let mut data = state.data.lock().await;
+        push_owner_log(&mut data, entry);
+        save_data(&state.data_file, &data);
+    }
+    broadcast_owner_log(state).await;
+}
+
+/// Desconecta todas as sessões do par apelido+user_id (expulsar/banir):
+/// avisa com o owner_notice, some da presença na hora, marca as sessões
+/// como revogadas (qualquer evento novo delas fecha a conexão) e fecha
+/// o socket ~300ms depois, tempo de o aviso chegar. Devolve quantas
+/// sessões foram desconectadas.
+async fn disconnect_identity(
+    state: &SharedState,
+    name: &str,
+    user_id: &str,
+    notice: String,
+) -> usize {
+    let mut targets: Vec<(String, mpsc::UnboundedSender<String>, Arc<Notify>)> = Vec::new();
+    {
+        let mut clients = state.clients.lock().await;
+        for (id, c) in clients.iter_mut() {
+            if !c.presence.name.is_empty()
+                && identity_matches(&c.presence.name, &c.presence.user_id, name, user_id)
+            {
+                targets.push((id.clone(), c.tx.clone(), c.force_close.clone()));
+                c.presence.voice_channel = None;
+                c.presence.camera = false;
+                c.presence.screen = false;
+                c.presence.watching.clear();
+                c.presence.name = String::new();
+            }
+        }
+        let ids: HashSet<&String> = targets.iter().map(|(id, _, _)| id).collect();
+        for c in clients.values_mut() {
+            c.presence.watching.retain(|w| !ids.contains(w));
+        }
+    }
+    if targets.is_empty() {
+        return 0;
+    }
+    {
+        let mut revoked = lock_std(&state.revoked_clients);
+        for (id, _, _) in &targets {
+            revoked.insert(id.clone());
+        }
+    }
+    for (_, tx, _) in &targets {
+        let _ = tx.send(notice.clone());
+    }
+    let closers: Vec<Arc<Notify>> = targets.iter().map(|(_, _, fc)| fc.clone()).collect();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for fc in closers {
+            fc.notify_one();
+        }
+    });
+    broadcast_presence(state).await;
+    targets.len()
+}
+
+/// Alvo de kick/ban/unban: target_id de uma sessão online (client_id da
+/// presença, como nas outras ações do dono) OU name + user_id direto
+/// (serve para quem está offline, ex.: desbanir). Devolve (apelido, user_id).
+async fn resolve_owner_target(
+    state: &SharedState,
+    v: &serde_json::Value,
+) -> Result<(String, String), String> {
+    let target_id = v.get("target_id").and_then(|x| x.as_str()).unwrap_or("");
+    if !target_id.is_empty() {
+        let clients = state.clients.lock().await;
+        return match clients.get(target_id) {
+            Some(c) if !c.presence.name.is_empty() => {
+                Ok((c.presence.name.clone(), c.presence.user_id.clone()))
+            }
+            _ => Err("Pessoa não encontrada (talvez tenha saído).".to_string()),
+        };
+    }
+    let name = v.get("name").and_then(|x| x.as_str()).and_then(sanitize_name);
+    let user_id = v.get("user_id").and_then(|x| x.as_str()).unwrap_or("");
+    match name {
+        Some(n) if valid_user_id(user_id) => Ok((n, user_id.to_string())),
+        _ => Err(
+            "Informe target_id (pessoa online) ou name + user_id para essa ação.".to_string(),
+        ),
+    }
+}
+
+/// Recusa de kick/ban: nunca contra si mesmo nem contra outro dono
+/// online. (Dono offline não é reconhecível — mas quem prova a senha de
+/// dono no hello não é barrado por ban/expulsão, então ninguém se tranca.)
+async fn owner_target_refusal(
+    state: &SharedState,
+    s: &Session,
+    target_name: &str,
+    target_user_id: &str,
+) -> Option<&'static str> {
+    if identity_matches(target_name, target_user_id, &s.name, &s.user_id) {
+        return Some("Não dá para fazer isso consigo mesmo.");
+    }
+    let clients = state.clients.lock().await;
+    if clients.values().any(|c| {
+        c.presence.is_owner
+            && identity_matches(&c.presence.name, &c.presence.user_id, target_name, target_user_id)
+    }) {
+        return Some("Não dá para fazer isso com outro dono.");
+    }
+    None
+}
+
+/// Envia a recusa direto (sem spawn) e espera um instante para a
+/// mensagem sair antes de a conexão fechar (quem chama retorna false).
+async fn send_and_close(state: &SharedState, client_id: &str, payload: String) {
+    {
+        let clients = state.clients.lock().await;
+        if let Some(c) = clients.get(client_id) {
+            let _ = c.tx.send(payload);
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
 // ---------------------------------------------------------------------------
 // HTTP
 // ---------------------------------------------------------------------------
@@ -944,30 +1390,69 @@ fn json_error(status: StatusCode, msg: &str) -> (StatusCode, Json<serde_json::Va
 
 /// Identidade do upload: apelido válido + senha do servidor (se houver).
 /// (Identidade continua sendo por apelido, como no resto do FST.)
-fn upload_identity(
+/// A senha aqui passa pelo mesmo limite de tentativas do hello — sem
+/// isso, o upload seria o desvio para testar senha sem limite. Banido
+/// ou expulso também não sobe arquivo.
+async fn upload_identity(
     state: &SharedState,
     headers: &HeaderMap,
+    ip: &str,
 ) -> Result<(String, String), (StatusCode, Json<serde_json::Value>)> {
-    if let Some(senha) = &state.senha {
-        let given = pct_decode(&header_str(headers, "x-fst-senha"));
-        if !const_time_eq(&given, senha) {
-            return Err(json_error(StatusCode::UNAUTHORIZED, "Senha do servidor incorreta."));
-        }
-    }
     let name = sanitize_name(&pct_decode(&header_str(headers, "x-fst-name")))
         .ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "Apelido inválido."))?;
     let user_id = header_str(headers, "x-fst-user-id");
     let user_id = if valid_user_id(&user_id) { user_id } else { profile_key(&name) };
+    if let Some(senha) = &state.senha {
+        let key = auth_key("servidor", ip, &name);
+        if let Some(retry) = auth_blocked_for(state, &key, now_ms()) {
+            return Err(json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &format!("Muitas tentativas de senha. Aguarde {}s e tente de novo.", retry),
+            ));
+        }
+        let given = pct_decode(&header_str(headers, "x-fst-senha"));
+        if !const_time_eq(&given, senha) {
+            let msg = match auth_failed(state, &key, now_ms()) {
+                Some(secs) => format!(
+                    "Senha do servidor incorreta. Muitas tentativas: aguarde {}s.",
+                    secs
+                ),
+                None => "Senha do servidor incorreta.".to_string(),
+            };
+            return Err(json_error(StatusCode::UNAUTHORIZED, &msg));
+        }
+        auth_succeeded(state, &key);
+    }
+    {
+        let data = state.data.lock().await;
+        if find_ban(&data, &name, &user_id).is_some() {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                "Você foi banido deste servidor pelo dono.",
+            ));
+        }
+    }
+    let kicked_retry = {
+        let mut kicked = lock_std(&state.kicked);
+        active_kick(&mut kicked, &name, &user_id, now_ms())
+    };
+    if kicked_retry.is_some() {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "Você foi expulso pelo dono e ainda não pode voltar.",
+        ));
+    }
     Ok((name, user_id))
 }
 
 async fn handle_upload(
     state: &SharedState,
     headers: &HeaderMap,
+    ip: &str,
     body: Bytes,
     avatar: bool,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let (name, user_id) = match upload_identity(state, headers) {
+    let (name, user_id) = match upload_identity(state, headers, ip).await {
         Ok(x) => x,
         Err(e) => return e,
     };
@@ -1064,18 +1549,30 @@ async fn handle_upload(
 
 async fn upload_file(
     State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Bytes,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    handle_upload(&state, &headers, body, false).await
+    let ip = client_ip(
+        peer.ip(),
+        headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()),
+        headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
+    );
+    handle_upload(&state, &headers, &ip, body, false).await
 }
 
 async fn upload_avatar(
     State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Bytes,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    handle_upload(&state, &headers, body, true).await
+    let ip = client_ip(
+        peer.ip(),
+        headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()),
+        headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
+    );
+    handle_upload(&state, &headers, &ip, body, true).await
 }
 
 /// Avisa todo mundo de um perfil novo (invisível mascarado p/ os outros).
@@ -1180,26 +1677,39 @@ fn pct_encode(raw: &str) -> String {
 // WebSocket
 // ---------------------------------------------------------------------------
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<SharedState>) -> impl IntoResponse {
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let ip = client_ip(
+        peer.ip(),
+        headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()),
+        headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
+    );
     ws.max_message_size(MAX_WS_BYTES)
         .max_frame_size(MAX_WS_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state))
+        .on_upgrade(move |socket| handle_socket(socket, state, ip))
 }
 
 struct Session {
     client_id: String,
     user_id: String,
     name: String,
+    /// IP de quem conectou (real atrás do túnel; ver client_ip)
+    ip: String,
     authed: bool,
     is_owner: bool,
     /// instantes das últimas mensagens de chat (anti-spam simples)
     recent_msgs: Vec<i64>,
 }
 
-async fn handle_socket(socket: WebSocket, state: SharedState) {
+async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
     use futures_util::{SinkExt, StreamExt};
 
     let client_id = Uuid::new_v4().to_string();
+    let force_close = Arc::new(Notify::new());
     let mut rx = state.tx.subscribe();
     let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<String>();
     {
@@ -1212,6 +1722,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState) {
                     id: client_id.clone(),
                     ..Default::default()
                 },
+                force_close: force_close.clone(),
             },
         );
     }
@@ -1240,6 +1751,8 @@ async fn handle_socket(socket: WebSocket, state: SharedState) {
                 _ = ping.tick() => {
                     if sender.send(WsMessage::Ping(Vec::new().into())).await.is_err() { break; }
                 }
+                // dono expulsou/baniu esta sessão: fecha o socket
+                _ = force_close.notified() => break,
             }
         }
     });
@@ -1252,6 +1765,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState) {
             client_id: cid2.clone(),
             user_id: String::new(),
             name: String::new(),
+            ip,
             authed: false,
             is_owner: false,
             recent_msgs: Vec::new(),
@@ -1288,11 +1802,16 @@ async fn handle_socket(socket: WebSocket, state: SharedState) {
         let mut clients = state.clients.lock().await;
         clients.remove(&client_id);
     }
+    lock_std(&state.revoked_clients).remove(&client_id);
     broadcast_presence(&state).await;
 }
 
 /// Processa um evento do cliente. Retorna false se a conexão deve fechar.
 async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Value) -> bool {
+    // sessão expulsa/banida pelo dono: qualquer evento fecha a conexão
+    if lock_std(&state.revoked_clients).contains(&s.client_id) {
+        return false;
+    }
     let event = match v.get("event").and_then(|x| x.as_str()) {
         Some(e) => e,
         None => return true,
@@ -1308,40 +1827,140 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 return true;
             }
         };
-        if let Some(senha) = &state.senha {
-            let given = v.get("senha").and_then(|x| x.as_str()).unwrap_or("");
-            if given != senha.as_str() {
-                // envia direto (sem spawn) e espera um instante para a
-                // mensagem sair antes de fechar a conexão
-                {
-                    let clients = state.clients.lock().await;
-                    if let Some(c) = clients.get(&s.client_id) {
-                        let _ = c.tx.send(err_json("Senha do servidor incorreta."));
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                return false;
-            }
-        }
         let user_id_raw = v.get("user_id").and_then(|x| x.as_str()).unwrap_or("");
-        s.user_id = if valid_user_id(user_id_raw) {
+        let user_id = if valid_user_id(user_id_raw) {
             user_id_raw.to_string()
         } else {
             Uuid::new_v4().to_string()
         };
-        s.name = name;
-        s.authed = true;
+        let now = now_ms();
+
         // dono: só com FST_DONO_SENHA definida E a senha certa no hello.
-        // Senha errada não derruba a entrada — só não vira dono.
-        s.is_owner = match &state.dono_senha {
+        // Senha errada não derruba a entrada — só não vira dono — mas
+        // conta no limite de tentativas (chave dono|IP|apelido); durante
+        // o bloqueio nem a senha certa vira dono (espera de até 60s, e
+        // o welcome avisa em owner_blocked_until_ms).
+        let mut dono_blocked_until: Option<i64> = None;
+        let is_owner = match &state.dono_senha {
             Some(expected) => {
                 let given = v.get("dono_senha").and_then(|x| x.as_str()).unwrap_or("");
-                !given.is_empty() && const_time_eq(given, expected)
+                if given.is_empty() {
+                    false // campo opcional vazio não é tentativa
+                } else {
+                    let key = auth_key("dono", &s.ip, &name);
+                    if let Some(retry) = auth_blocked_for(state, &key, now) {
+                        dono_blocked_until = Some(now + retry * 1000);
+                        false
+                    } else if const_time_eq(given, expected) {
+                        auth_succeeded(state, &key);
+                        true
+                    } else {
+                        if let Some(secs) = auth_failed(state, &key, now) {
+                            dono_blocked_until = Some(now + secs * 1000);
+                        }
+                        false
+                    }
+                }
             }
             None => false,
         };
 
-        let (channels, messages, pins, profile, profiles, my_dms) = {
+        // senha do servidor: comparação em tempo constante e limite de
+        // tentativas (chave servidor|IP|apelido). Quem provou ser dono
+        // não fica trancado pelo bloqueio (mas a senha do servidor
+        // continua exigida e errar continua contando).
+        if let Some(senha) = &state.senha {
+            let key = auth_key("servidor", &s.ip, &name);
+            if !is_owner {
+                if let Some(retry) = auth_blocked_for(state, &key, now) {
+                    send_and_close(
+                        state,
+                        &s.client_id,
+                        err_json_code(
+                            &format!(
+                                "Muitas tentativas de senha. Aguarde {}s e tente de novo.",
+                                retry
+                            ),
+                            "rate_limited",
+                            Some(retry),
+                        ),
+                    )
+                    .await;
+                    return false;
+                }
+            }
+            let given = v.get("senha").and_then(|x| x.as_str()).unwrap_or("");
+            if !const_time_eq(given, senha) {
+                let payload = match auth_failed(state, &key, now) {
+                    Some(secs) => err_json_code(
+                        &format!(
+                            "Senha do servidor incorreta. Muitas tentativas: aguarde {}s.",
+                            secs
+                        ),
+                        "rate_limited",
+                        Some(secs),
+                    ),
+                    None => err_json_code(
+                        "Senha do servidor incorreta.",
+                        "wrong_password",
+                        None,
+                    ),
+                };
+                send_and_close(state, &s.client_id, payload).await;
+                return false;
+            }
+            auth_succeeded(state, &key);
+        }
+
+        // banido/expulso não entra (mensagem distingue os dois). Quem
+        // provou ser dono não é barrado: o dono nunca se tranca fora.
+        if !is_owner {
+            let ban = {
+                let data = state.data.lock().await;
+                find_ban(&data, &name, &user_id).cloned()
+            };
+            if let Some(ban) = ban {
+                let msg = if ban.reason.is_empty() {
+                    "Você foi banido deste servidor pelo dono. Fale com o dono se achar que foi engano.".to_string()
+                } else {
+                    format!(
+                        "Você foi banido deste servidor pelo dono. Motivo: {}. Fale com o dono se achar que foi engano.",
+                        ban.reason
+                    )
+                };
+                send_and_close(state, &s.client_id, err_json_code(&msg, "banned", None))
+                    .await;
+                return false;
+            }
+            let kicked_retry = {
+                let mut kicked = lock_std(&state.kicked);
+                active_kick(&mut kicked, &name, &user_id, now)
+            };
+            if let Some(retry) = kicked_retry {
+                let mins = (retry + 59) / 60;
+                send_and_close(
+                    state,
+                    &s.client_id,
+                    err_json_code(
+                        &format!(
+                            "Você foi expulso pelo dono e só pode voltar em {} min.",
+                            mins
+                        ),
+                        "kicked",
+                        Some(retry),
+                    ),
+                )
+                .await;
+                return false;
+            }
+        }
+
+        s.user_id = user_id;
+        s.name = name;
+        s.authed = true;
+        s.is_owner = is_owner;
+
+        let (channels, messages, pins, profile, profiles, my_dms, bans, owner_log) = {
             let data = state.data.lock().await;
             let profile = data
                 .profiles
@@ -1382,6 +2001,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 profile,
                 profiles,
                 my_dms,
+                data.bans.clone(),
+                data.owner_log.clone(),
             )
         };
         {
@@ -1405,7 +2026,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             let yt = state.yt.lock().await;
             yt.to_json(now_ms())
         };
-        let welcome = serde_json::json!({
+        let mut welcome = serde_json::json!({
             "event": "welcome",
             "client_id": s.client_id,
             "user_id": s.user_id,
@@ -1422,6 +2043,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             "yt": yt,
             "server_time_ms": now_ms(),
         });
+        // banidos e registro só vão para o dono (campo ausente p/ os demais)
+        if s.is_owner {
+            welcome["bans"] = serde_json::json!(bans);
+            welcome["owner_log"] = serde_json::json!(owner_log);
+        }
+        if let Some(until) = dono_blocked_until {
+            welcome["owner_blocked_until_ms"] = serde_json::json!(until);
+        }
         send_direct(state, &s.client_id, welcome.to_string());
         broadcast_presence(state).await;
         return true;
@@ -2060,36 +2689,81 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         // --- entrar como dono depois do hello (configurações) --------------
+        // Mesmo limite de tentativas do hello (chave dono|IP|apelido):
+        // durante o bloqueio a senha nem é conferida e a espera não é
+        // prorrogada por tentar de novo.
         "owner_login" => {
             let given = v.get("senha").and_then(|x| x.as_str()).unwrap_or("");
-            let ok = match &state.dono_senha {
-                Some(expected) => !given.is_empty() && const_time_eq(given, expected),
-                None => false,
-            };
-            if ok {
-                s.is_owner = true;
-                {
-                    let mut clients = state.clients.lock().await;
-                    if let Some(c) = clients.get_mut(&s.client_id) {
-                        c.presence.is_owner = true;
+            match &state.dono_senha {
+                None => {
+                    send_direct(
+                        state,
+                        &s.client_id,
+                        err_json(
+                            "Este servidor não tem senha de dono configurada (FST_DONO_SENHA).",
+                        ),
+                    );
+                }
+                Some(expected) => {
+                    let key = auth_key("dono", &s.ip, &s.name);
+                    let now = now_ms();
+                    if let Some(retry) = auth_blocked_for(state, &key, now) {
+                        send_direct(
+                            state,
+                            &s.client_id,
+                            err_json_code(
+                                &format!(
+                                    "Muitas tentativas de senha de dono. Aguarde {}s e tente de novo.",
+                                    retry
+                                ),
+                                "rate_limited",
+                                Some(retry),
+                            ),
+                        );
+                    } else if !given.is_empty() && const_time_eq(given, expected) {
+                        auth_succeeded(state, &key);
+                        s.is_owner = true;
+                        {
+                            let mut clients = state.clients.lock().await;
+                            if let Some(c) = clients.get_mut(&s.client_id) {
+                                c.presence.is_owner = true;
+                            }
+                        }
+                        let (bans, owner_log) = {
+                            let data = state.data.lock().await;
+                            (data.bans.clone(), data.owner_log.clone())
+                        };
+                        send_direct(
+                            state,
+                            &s.client_id,
+                            serde_json::json!({
+                                "event": "owner_ok",
+                                "is_owner": true,
+                                "bans": bans,
+                                "owner_log": owner_log,
+                            })
+                            .to_string(),
+                        );
+                        broadcast_presence(state).await;
+                    } else {
+                        let payload = match auth_failed(state, &key, now) {
+                            Some(secs) => err_json_code(
+                                &format!(
+                                    "Senha de dono incorreta. Muitas tentativas: aguarde {}s.",
+                                    secs
+                                ),
+                                "rate_limited",
+                                Some(secs),
+                            ),
+                            None => err_json_code(
+                                "Senha de dono incorreta.",
+                                "wrong_password",
+                                None,
+                            ),
+                        };
+                        send_direct(state, &s.client_id, payload);
                     }
                 }
-                send_direct(
-                    state,
-                    &s.client_id,
-                    serde_json::json!({ "event": "owner_ok", "is_owner": true }).to_string(),
-                );
-                broadcast_presence(state).await;
-            } else {
-                send_direct(
-                    state,
-                    &s.client_id,
-                    err_json(if state.dono_senha.is_some() {
-                        "Senha de dono incorreta."
-                    } else {
-                        "Este servidor não tem senha de dono configurada (FST_DONO_SENHA)."
-                    }),
-                );
             }
         }
 
@@ -2258,18 +2932,20 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     }
                     let mut notice: Option<(String, String)> = None; // (client_id, json)
                     let mut refusal: Option<&str> = None;
+                    let mut log_target: Option<(String, String)> = None; // (apelido, user_id)
                     {
                         let mut clients = state.clients.lock().await;
                         let target = clients.get(target_id).map(|c| {
                             (
                                 c.presence.is_owner,
                                 c.presence.name.clone(),
+                                c.presence.user_id.clone(),
                                 c.presence.voice_channel.clone(),
                             )
                         });
                         match target {
                             None => refusal = Some("Pessoa não encontrada (talvez tenha saído)."),
-                            Some((target_owner, target_name, target_chan)) => {
+                            Some((target_owner, target_name, target_user_id, target_chan)) => {
                                 if !owner_can_act(true, target_owner, target_id == s.client_id) {
                                     refusal = Some("Não dá para fazer isso com outro dono (nem consigo mesmo).");
                                 } else if (action == "move" || action == "disconnect_voice")
@@ -2311,7 +2987,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                             format!("{} (dono) moveu você para outra sala de voz.", s.name)
                                         }
                                     };
-                                    let _ = target_name;
+                                    log_target = Some((target_name, target_user_id));
                                     notice = Some((
                                         target_id.to_string(),
                                         serde_json::json!({
@@ -2338,6 +3014,18 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     if let Some((tid, payload)) = notice {
                         send_direct(state, &tid, payload);
                     }
+                    if let Some((target_name, target_user_id)) = log_target {
+                        let detail = if action == "move" {
+                            format!("para o canal {}", dest)
+                        } else {
+                            String::new()
+                        };
+                        record_owner_action(
+                            state,
+                            owner_log_entry(s, action, &target_name, &target_user_id, &detail),
+                        )
+                        .await;
+                    }
                     broadcast_presence(state).await;
                 }
                 "delete_channel" => {
@@ -2359,6 +3047,16 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         data.channels.retain(|c| c.id != channel_id);
                         data.messages.remove(channel_id);
                         data.pins.remove(channel_id);
+                        push_owner_log(
+                            &mut data,
+                            owner_log_entry(
+                                s,
+                                "delete_channel",
+                                &chan.name,
+                                "",
+                                &format!("canal {} ({})", channel_id, chan.kind),
+                            ),
+                        );
                         save_data(&state.data_file, &data);
                     }
                     {
@@ -2394,6 +3092,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         );
                     }
                     broadcast_presence(state).await;
+                    broadcast_owner_log(state).await;
                 }
                 "rename_channel" => {
                     let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
@@ -2434,13 +3133,235 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             .iter_mut()
                             .find(|c| c.id == channel_id)
                             .unwrap();
+                        let old_name = chan.name.clone();
                         chan.name = name;
                         let updated = chan.clone();
+                        push_owner_log(
+                            &mut data,
+                            owner_log_entry(
+                                s,
+                                "rename_channel",
+                                &updated.name,
+                                "",
+                                &format!("antes: {} (canal {})", old_name, channel_id),
+                            ),
+                        );
                         save_data(&state.data_file, &data);
                         updated
                     };
                     let _ = state.tx.send(
                         serde_json::json!({ "event": "channel_updated", "channel": updated })
+                            .to_string(),
+                    );
+                    broadcast_owner_log(state).await;
+                }
+                // --- expulsar: desconecta e barra a volta por 30 min ------
+                // Alvo: target_id (online) ou name + user_id. O bloqueio é
+                // do par apelido+user_id e fica só em memória.
+                "kick" => {
+                    let (target_name, target_user_id) =
+                        match resolve_owner_target(state, v).await {
+                            Ok(x) => x,
+                            Err(msg) => {
+                                send_direct(state, &s.client_id, err_json(&msg));
+                                return true;
+                            }
+                        };
+                    if let Some(msg) =
+                        owner_target_refusal(state, s, &target_name, &target_user_id).await
+                    {
+                        send_direct(state, &s.client_id, err_json(msg));
+                        return true;
+                    }
+                    let until = now_ms() + KICK_MINUTES * 60 * 1000;
+                    {
+                        let mut kicked = lock_std(&state.kicked);
+                        kicked.insert(
+                            kick_key(&target_name, &target_user_id),
+                            KickRecord {
+                                name: target_name.clone(),
+                                user_id: target_user_id.clone(),
+                                until_ms: until,
+                                kicked_by: s.name.clone(),
+                            },
+                        );
+                    }
+                    let notice = serde_json::json!({
+                        "event": "owner_notice",
+                        "action": "kick",
+                        "message": format!(
+                            "{} (dono) expulsou você. Você pode voltar em {} minutos.",
+                            s.name, KICK_MINUTES
+                        ),
+                    })
+                    .to_string();
+                    let disconnected =
+                        disconnect_identity(state, &target_name, &target_user_id, notice).await;
+                    record_owner_action(
+                        state,
+                        owner_log_entry(
+                            s,
+                            "kick",
+                            &target_name,
+                            &target_user_id,
+                            &format!(
+                                "{} sessão(ões) desconectada(s); volta em {} min",
+                                disconnected, KICK_MINUTES
+                            ),
+                        ),
+                    )
+                    .await;
+                    send_direct(
+                        state,
+                        &s.client_id,
+                        serde_json::json!({
+                            "event": "owner_action_ok",
+                            "action": "kick",
+                            "target_name": target_name,
+                            "target_user_id": target_user_id,
+                            "disconnected_sessions": disconnected,
+                            "kicked_until_ms": until,
+                            "message": format!(
+                                "{} foi expulso por {} minutos.",
+                                target_name, KICK_MINUTES
+                            ),
+                        })
+                        .to_string(),
+                    );
+                }
+                // --- banir: persiste no data.json e desconecta -------------
+                // Alvo: target_id (online) ou name + user_id (online ou
+                // offline). reason opcional. Banir quem já está banido
+                // atualiza o registro (quem/quando/motivo), sem duplicar.
+                "ban" => {
+                    let (target_name, target_user_id) =
+                        match resolve_owner_target(state, v).await {
+                            Ok(x) => x,
+                            Err(msg) => {
+                                send_direct(state, &s.client_id, err_json(&msg));
+                                return true;
+                            }
+                        };
+                    if let Some(msg) =
+                        owner_target_refusal(state, s, &target_name, &target_user_id).await
+                    {
+                        send_direct(state, &s.client_id, err_json(msg));
+                        return true;
+                    }
+                    let reason = sanitize_ban_reason(
+                        v.get("reason").and_then(|x| x.as_str()).unwrap_or(""),
+                    );
+                    {
+                        let mut data = state.data.lock().await;
+                        upsert_ban(
+                            &mut data,
+                            BanRecord {
+                                name: target_name.clone(),
+                                user_id: target_user_id.clone(),
+                                banned_by: s.name.clone(),
+                                banned_at: now_ms(),
+                                reason: reason.clone(),
+                            },
+                        );
+                        push_owner_log(
+                            &mut data,
+                            owner_log_entry(s, "ban", &target_name, &target_user_id, &reason),
+                        );
+                        save_data(&state.data_file, &data);
+                    }
+                    // banimento substitui uma expulsão temporária vigente
+                    lock_std(&state.kicked).remove(&kick_key(&target_name, &target_user_id));
+                    let notice = serde_json::json!({
+                        "event": "owner_notice",
+                        "action": "ban",
+                        "message": if reason.is_empty() {
+                            format!("{} (dono) baniu você deste servidor.", s.name)
+                        } else {
+                            format!("{} (dono) baniu você deste servidor. Motivo: {}", s.name, reason)
+                        },
+                    })
+                    .to_string();
+                    let disconnected =
+                        disconnect_identity(state, &target_name, &target_user_id, notice).await;
+                    broadcast_bans(state).await;
+                    broadcast_owner_log(state).await;
+                    send_direct(
+                        state,
+                        &s.client_id,
+                        serde_json::json!({
+                            "event": "owner_action_ok",
+                            "action": "ban",
+                            "target_name": target_name,
+                            "target_user_id": target_user_id,
+                            "disconnected_sessions": disconnected,
+                            "message": format!("{} foi banido.", target_name),
+                        })
+                        .to_string(),
+                    );
+                }
+                // --- desbanir ----------------------------------------------
+                "unban" => {
+                    let (target_name, target_user_id) =
+                        match resolve_owner_target(state, v).await {
+                            Ok(x) => x,
+                            Err(msg) => {
+                                send_direct(state, &s.client_id, err_json(&msg));
+                                return true;
+                            }
+                        };
+                    let removed = {
+                        let mut data = state.data.lock().await;
+                        let removed = remove_ban(&mut data, &target_name, &target_user_id);
+                        if removed.is_some() {
+                            push_owner_log(
+                                &mut data,
+                                owner_log_entry(s, "unban", &target_name, &target_user_id, ""),
+                            );
+                            save_data(&state.data_file, &data);
+                        }
+                        removed
+                    };
+                    match removed {
+                        None => {
+                            send_direct(
+                                state,
+                                &s.client_id,
+                                err_json("Essa pessoa não está na lista de banidos."),
+                            );
+                        }
+                        Some(rec) => {
+                            broadcast_bans(state).await;
+                            broadcast_owner_log(state).await;
+                            send_direct(
+                                state,
+                                &s.client_id,
+                                serde_json::json!({
+                                    "event": "owner_action_ok",
+                                    "action": "unban",
+                                    "target_name": rec.name,
+                                    "target_user_id": rec.user_id,
+                                    "message": format!("{} foi desbanido.", rec.name),
+                                })
+                                .to_string(),
+                            );
+                        }
+                    }
+                }
+                // --- listas do dono (resposta só para quem pediu) ----------
+                "list_bans" => {
+                    let bans = { state.data.lock().await.bans.clone() };
+                    send_direct(
+                        state,
+                        &s.client_id,
+                        serde_json::json!({ "event": "owner_bans", "bans": bans }).to_string(),
+                    );
+                }
+                "owner_log" => {
+                    let entries = { state.data.lock().await.owner_log.clone() };
+                    send_direct(
+                        state,
+                        &s.client_id,
+                        serde_json::json!({ "event": "owner_log", "entries": entries })
                             .to_string(),
                     );
                 }
@@ -2455,6 +3376,17 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
 
 fn err_json(msg: &str) -> String {
     serde_json::json!({ "event": "error", "message": msg }).to_string()
+}
+
+/// Erro com código estável para a interface distinguir o caso sem ler a
+/// mensagem: wrong_password | rate_limited | banned | kicked.
+/// retry_after_secs só vai quando há espera (rate_limited/kicked).
+fn err_json_code(msg: &str, code: &str, retry_after_secs: Option<i64>) -> String {
+    let mut v = serde_json::json!({ "event": "error", "message": msg, "code": code });
+    if let Some(secs) = retry_after_secs {
+        v["retry_after_secs"] = serde_json::json!(secs);
+    }
+    v.to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -2514,6 +3446,9 @@ async fn main() {
         uploads_dir: uploads_dir.clone(),
         upload_log: Mutex::new(HashMap::new()),
         soundboard_log: Mutex::new(HashMap::new()),
+        auth_attempts: std::sync::Mutex::new(HashMap::new()),
+        kicked: std::sync::Mutex::new(HashMap::new()),
+        revoked_clients: std::sync::Mutex::new(HashSet::new()),
         ice_servers: ice_servers_from_env(),
         tx,
         clients: Mutex::new(HashMap::new()),
@@ -2568,7 +3503,11 @@ async fn main() {
     println!("  Deixe esta janela aberta enquanto estiver usando.");
     println!("  Para encerrar: Ctrl+C");
     println!("==================================================");
-    if let Err(e) = axum::serve(listener, app).await {
+    // with_connect_info: o IP de quem conectou alimenta o limite de
+    // tentativas de senha (atrás do túnel, ver client_ip)
+    if let Err(e) =
+        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await
+    {
         eprintln!("Servidor encerrado com erro: {}", e);
         std::process::exit(1);
     }
@@ -2871,5 +3810,160 @@ mod tests {
         let loaded2 = load_data(&path);
         assert!(!loaded2.channels.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn limite_tentativas_progressivo_e_isolado() {
+        let mut map: HashMap<String, AuthAttempts> = HashMap::new();
+        let key = auth_key("servidor", "203.0.113.7", "Rafa");
+        let t0 = 1_000_000;
+        // 4 erros: sem espera; 5º: espera de 5s
+        for i in 0..4 {
+            assert_eq!(register_auth_failure(&mut map, &key, t0 + i), None);
+        }
+        assert_eq!(register_auth_failure(&mut map, &key, t0 + 4), Some(5));
+        assert_eq!(auth_retry_after(&map, &key, t0 + 4), Some(5));
+        assert_eq!(auth_retry_after(&map, &key, t0 + 4 + 4000), Some(1));
+        // amigo legítimo no mesmo IP (túnel) com outro apelido: livre.
+        // Mesmo apelido em outro IP: livre. Escopo dono: separado.
+        assert_eq!(
+            auth_retry_after(&map, &auth_key("servidor", "203.0.113.7", "Bia"), t0 + 4),
+            None
+        );
+        assert_eq!(
+            auth_retry_after(&map, &auth_key("servidor", "198.51.100.9", "Rafa"), t0 + 4),
+            None
+        );
+        assert_eq!(
+            auth_retry_after(&map, &auth_key("dono", "203.0.113.7", "Rafa"), t0 + 4),
+            None
+        );
+        // apelido sem caixa é a mesma chave
+        assert_eq!(
+            auth_retry_after(&map, &auth_key("servidor", "203.0.113.7", "RAFA"), t0 + 4),
+            Some(5)
+        );
+        // espera passou: errar de novo sobe para 15s, depois 60s (teto)
+        assert_eq!(auth_retry_after(&map, &key, t0 + 4 + 5000), None);
+        assert_eq!(register_auth_failure(&mut map, &key, t0 + 4 + 5000), Some(15));
+        assert_eq!(register_auth_failure(&mut map, &key, t0 + 4 + 20000), Some(60));
+        assert_eq!(register_auth_failure(&mut map, &key, t0 + 4 + 80000), Some(60));
+        // acertar a senha limpa os erros da chave
+        clear_auth_failures(&mut map, &key);
+        assert_eq!(register_auth_failure(&mut map, &key, t0 + 90000), None);
+        // erros fora da janela de 15 min não acumulam
+        let key2 = auth_key("servidor", "203.0.113.7", "Caio");
+        for i in 0..4 {
+            register_auth_failure(&mut map, &key2, t0 + i);
+        }
+        assert_eq!(
+            register_auth_failure(&mut map, &key2, t0 + AUTH_WINDOW_MS + 1000),
+            None
+        );
+    }
+
+    #[test]
+    fn banimento_por_apelido_e_user_id() {
+        let mut data = default_data();
+        assert!(data.bans.is_empty() && data.owner_log.is_empty());
+        let rec = BanRecord {
+            name: "Chato".into(),
+            user_id: "user-1".into(),
+            banned_by: "Rafa".into(),
+            banned_at: 123,
+            reason: "spam".into(),
+        };
+        assert!(upsert_ban(&mut data, rec.clone()));
+        assert!(find_ban(&data, "chato", "user-1").is_some()); // apelido sem caixa
+        assert!(find_ban(&data, "Chato", "outro-id").is_none()); // user_id manda junto
+        // apelido diferente com o mesmo user_id não casa (limite documentado:
+        // identidade é o par apelido+user_id)
+        assert!(find_ban(&data, "Outro", "user-1").is_none());
+        // banir de novo atualiza o registro, sem duplicar
+        let rec2 = BanRecord { reason: "spam de novo".into(), banned_at: 456, ..rec.clone() };
+        assert!(!upsert_ban(&mut data, rec2));
+        assert_eq!(data.bans.len(), 1);
+        assert_eq!(data.bans[0].reason, "spam de novo");
+        // desbanir (apelido sem caixa) e desbanir quem não está banido
+        assert!(remove_ban(&mut data, "CHATO", "user-1").is_some());
+        assert!(remove_ban(&mut data, "Chato", "user-1").is_none());
+        assert!(data.bans.is_empty());
+        // data.json antigo, sem bans/owner_log, abre com listas vazias
+        let old: PersistedData =
+            serde_json::from_str(r#"{"channels":[],"messages":{}}"#).unwrap();
+        assert!(old.bans.is_empty() && old.owner_log.is_empty());
+        // e o formato novo sobrevive ao roundtrip do data.json
+        upsert_ban(&mut data, rec);
+        let text = serde_json::to_string(&data).unwrap();
+        let back: PersistedData = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.bans.len(), 1);
+        assert_eq!(back.bans[0].name, "Chato");
+    }
+
+    #[test]
+    fn expulsao_temporaria_expira() {
+        let mut kicked: HashMap<String, KickRecord> = HashMap::new();
+        let t0 = 2_000_000;
+        kicked.insert(
+            kick_key("Chato", "user-1"),
+            KickRecord {
+                name: "Chato".into(),
+                user_id: "user-1".into(),
+                until_ms: t0 + KICK_MINUTES * 60 * 1000,
+                kicked_by: "Rafa".into(),
+            },
+        );
+        assert_eq!(active_kick(&mut kicked, "chato", "user-1", t0), Some(30 * 60));
+        assert_eq!(active_kick(&mut kicked, "Chato", "outro-id", t0), None);
+        assert_eq!(active_kick(&mut kicked, "Outro", "user-1", t0), None);
+        // vencidos os 30 min, volta a entrar e o registro some do mapa
+        assert_eq!(
+            active_kick(&mut kicked, "Chato", "user-1", t0 + KICK_MINUTES * 60 * 1000),
+            None
+        );
+        assert!(kicked.is_empty());
+    }
+
+    #[test]
+    fn registro_do_dono_com_teto() {
+        let mut data = default_data();
+        for i in 0..(MAX_OWNER_LOG + 5) {
+            push_owner_log(
+                &mut data,
+                OwnerLogEntry {
+                    id: i.to_string(),
+                    timestamp: i as i64,
+                    actor: "Rafa".into(),
+                    actor_user_id: "user-r".into(),
+                    action: "kick".into(),
+                    target_name: "Chato".into(),
+                    target_user_id: "user-1".into(),
+                    detail: String::new(),
+                },
+            );
+        }
+        assert_eq!(data.owner_log.len(), MAX_OWNER_LOG);
+        assert_eq!(data.owner_log[0].id, "5"); // as mais antigas saem
+        let text = serde_json::to_string(&data).unwrap();
+        let back: PersistedData = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.owner_log.len(), MAX_OWNER_LOG);
+    }
+
+    #[test]
+    fn ip_real_atras_do_tunel() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let lan: IpAddr = "192.168.0.10".parse().unwrap();
+        // atrás do cloudflared (peer loopback): vale o Cf-Connecting-Ip
+        assert_eq!(client_ip(loopback, Some("203.0.113.7"), None), "203.0.113.7");
+        assert_eq!(
+            client_ip(loopback, None, Some("203.0.113.7, 10.0.0.1")),
+            "203.0.113.7"
+        );
+        assert_eq!(client_ip(loopback, Some("lixo"), None), "127.0.0.1");
+        // conexão direta: cabeçalho forjado é ignorado
+        assert_eq!(
+            client_ip(lan, Some("203.0.113.7"), Some("203.0.113.7")),
+            "192.168.0.10"
+        );
     }
 }

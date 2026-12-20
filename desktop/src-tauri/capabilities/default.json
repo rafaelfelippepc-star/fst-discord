@@ -15,6 +15,7 @@
     "allow-connect",
     "allow-open-config",
     "allow-set-global-shortcuts",
-    "allow-verificar-atualizacao-agora"
+    "allow-verificar-atualizacao-agora",
+    "allow-avisar-bandeja"
   ]
 }

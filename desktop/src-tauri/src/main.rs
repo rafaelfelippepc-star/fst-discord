@@ -9,10 +9,13 @@
 //
 // Bandeja do sistema: fechar/minimizar esconde na bandeja (configurável),
 // menu com abrir/configurações/mutar/ensurdecer/sair, início com o
-// Windows opcional (plugin oficial de autostart).
+// Windows opcional (plugin oficial de autostart). Instância única:
+// abrir o app de novo traz a janela existente para a frente. Menção com
+// a janela escondida/sem foco: comando avisar_bandeja (notificação do
+// sistema + tooltip da bandeja + piscar na barra de tarefas).
 //
 // Limite honesto: o plugin oficial de atalho global é só de TECLADO —
-// botão do mouse global não é suportado por ele (ver desktop/README.md).
+// o botão do mouse global usa hook próprio do Windows (WH_MOUSE_LL).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::{Deserialize, Serialize};
@@ -22,7 +25,8 @@ use std::sync::Mutex;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Manager, State, UserAttentionType, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
@@ -108,33 +112,105 @@ fn save_config_file(app: &AppHandle, cfg: &Config) -> Result<(), String> {
     std::fs::write(&path, text).map_err(|e| format!("não consegui salvar a configuração: {e}"))
 }
 
-/// Registra os atalhos globais da configuração (desregistra os antigos).
+/// Atalhos que NÓS registramos e estão valendo agora (textos acelerador).
+/// Serve para registrar os novos ANTES de soltar os antigos e para não
+/// tentar registrar de novo uma tecla que já é nossa (o plugin recusa
+/// registro duplicado, o que pareceria "tecla ocupada" sem ser).
+static ATALHOS_REGISTRADOS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Registra os atalhos globais da configuração de forma robusta:
+/// - os novos são registrados ANTES de soltar os antigos que saíram;
+/// - se um falhar (tecla ocupada por outro programa, inválida ou repetida
+///   entre duas funções), os demais continuam valendo — nada de perder
+///   todos por causa de um;
+/// - devolve Err com mensagem legível listando o que falhou (quem chama
+///   decide como avisar; a página recebe a rejeição do invoke e mostra).
+/// Atenção: mesmo com Err, os atalhos que funcionaram JÁ estão valendo.
 fn register_shortcuts(app: &AppHandle, cfg: &Config) -> Result<(), String> {
     let gs = app.global_shortcut();
-    gs.unregister_all()
-        .map_err(|e| format!("não consegui limpar os atalhos antigos: {e}"))?;
-    for (nome, texto) in [
-        ("apertar para falar", &cfg.ptt_shortcut),
-        ("mutar", &cfg.mute_shortcut),
-        ("ensurdecer", &cfg.deafen_shortcut),
-    ] {
-        let texto = texto.trim();
+    let desejados: [(&str, &str); 3] = [
+        ("apertar para falar", cfg.ptt_shortcut.trim()),
+        ("mutar", cfg.mute_shortcut.trim()),
+        ("ensurdecer", cfg.deafen_shortcut.trim()),
+    ];
+    let antigos = ATALHOS_REGISTRADOS.lock().unwrap().clone();
+    let antigos_ids: Vec<u32> = antigos
+        .iter()
+        .filter_map(|t| Shortcut::from_str(t).ok().map(|s| s.id()))
+        .collect();
+
+    let mut falhas: Vec<String> = Vec::new();
+    let mut valendo: Vec<String> = Vec::new();
+    let mut valendo_ids: Vec<u32> = Vec::new();
+    for (nome, texto) in desejados {
         if texto.is_empty() {
             continue;
         }
-        let shortcut = Shortcut::from_str(texto)
-            .map_err(|_| format!("atalho de {nome} inválido: \"{texto}\""))?;
+        let shortcut = match Shortcut::from_str(texto) {
+            Ok(s) => s,
+            Err(_) => {
+                log_diag(app, &format!("FALHA: atalho de {nome} inválido: {texto:?}"));
+                falhas.push(format!("{nome} (\"{texto}\") é um atalho inválido"));
+                continue;
+            }
+        };
+        if valendo_ids.contains(&shortcut.id()) {
+            log_diag(
+                app,
+                &format!("FALHA: {nome} = {texto} repete a tecla de outra função"),
+            );
+            falhas.push(format!(
+                "{nome} (\"{texto}\") usa a mesma tecla de outra função"
+            ));
+            continue;
+        }
+        if antigos_ids.contains(&shortcut.id()) {
+            // Já registrado por nós e continua desejado: mantém como está.
+            valendo.push(texto.to_string());
+            valendo_ids.push(shortcut.id());
+            continue;
+        }
         match gs.register(shortcut) {
-            Ok(()) => log_diag(app, &format!("atalho registrado: {nome} = {texto}")),
+            Ok(()) => {
+                log_diag(app, &format!("atalho registrado: {nome} = {texto}"));
+                valendo.push(texto.to_string());
+                valendo_ids.push(shortcut.id());
+            }
             Err(e) => {
                 log_diag(app, &format!("FALHA ao registrar {nome} = {texto}: {e}"));
-                return Err(format!(
-                    "não consegui registrar o atalho de {nome} (\"{texto}\") — outra tecla/atalho já usa? {e}"
+                falhas.push(format!(
+                    "{nome} (\"{texto}\") — tecla provavelmente ocupada por outro programa"
                 ));
             }
         }
     }
-    Ok(())
+
+    // Só agora solta os antigos que não estão mais na configuração (os
+    // novos já valem; sem janela sem atalho nenhum). Atalho antigo cuja
+    // função mudou de tecla não fica preso: o handler só age nas teclas
+    // da configuração atual, então mantê-lo só bloquearia a tecla.
+    for texto in &antigos {
+        if let Ok(shortcut) = Shortcut::from_str(texto) {
+            if !valendo_ids.contains(&shortcut.id()) {
+                match gs.unregister(shortcut) {
+                    Ok(()) => log_diag(app, &format!("atalho antigo liberado: {texto}")),
+                    Err(e) => {
+                        log_diag(app, &format!("não consegui liberar {texto}: {e}"))
+                    }
+                }
+            }
+        }
+    }
+    *ATALHOS_REGISTRADOS.lock().unwrap() = valendo;
+
+    if falhas.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "atalho(s) não registrado(s): {}. Os demais atalhos foram mantidos.",
+            falhas.join("; ")
+        ))
+    }
 }
 
 /// Injeta um evento na página do FST (janela principal).
@@ -236,12 +312,31 @@ fn iniciar_hook_mouse(app: &AppHandle) {
     });
 }
 
+/// Tooltip normal da bandeja (sem aviso pendente).
+const TOOLTIP_BANDEJA: &str = "FST — Discord caseiro";
+/// Menções aguardando o usuário abrir/focar a janela (p/ o tooltip).
+static AVISOS_PENDENTES: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// Limpa o aviso de menção: tooltip volta ao normal e a barra de tarefas
+/// para de piscar. Chamado ao mostrar/focar a janela principal.
+fn limpar_aviso_bandeja(app: &AppHandle) {
+    AVISOS_PENDENTES.store(0, std::sync::atomic::Ordering::Relaxed);
+    if let Some(tray) = app.tray_by_id("fst-tray") {
+        let _ = tray.set_tooltip(Some(TOOLTIP_BANDEJA));
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.request_user_attention(None);
+    }
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
+    limpar_aviso_bandeja(app);
 }
 
 fn open_config_window(app: &AppHandle) -> Result<(), String> {
@@ -264,15 +359,17 @@ fn get_config(state: State<'_, AppState>) -> Config {
     state.config.lock().unwrap().clone()
 }
 
+/// Salva a configuração. Devolve Ok("") se tudo valeu, ou Ok(aviso) se
+/// algum atalho global falhou (tecla ocupada): nesse caso a configuração
+/// FOI salva e os demais atalhos valem — a tela mostra o aviso sem travar
+/// o "Salvar e conectar". Err só quando não conseguiu salvar mesmo.
 #[tauri::command]
-fn save_config(app: AppHandle, state: State<'_, AppState>, config: Config) -> Result<(), String> {
-    // Atalhos primeiro: se algum for inválido/ocupado, nada é salvo e a
-    // tela mostra o erro (os atalhos antigos voltam a valer).
-    let anterior = state.config.lock().unwrap().clone();
-    if let Err(e) = register_shortcuts(&app, &config) {
-        let _ = register_shortcuts(&app, &anterior);
-        return Err(e);
-    }
+fn save_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: Config,
+) -> Result<String, String> {
+    let aviso_atalhos = register_shortcuts(&app, &config).err().unwrap_or_default();
     // Iniciar com o Windows (plugin oficial; erro aqui não bloqueia salvar).
     let autolaunch = app.autolaunch();
     let resultado_autostart = if config.autostart {
@@ -287,7 +384,7 @@ fn save_config(app: AppHandle, state: State<'_, AppState>, config: Config) -> Re
     aplicar_ptt_mouse(&config.ptt_mouse);
     log_diag(&app, &format!("configuração salva; PTT mouse = {:?}", config.ptt_mouse));
     *state.config.lock().unwrap() = config;
-    Ok(())
+    Ok(aviso_atalhos)
 }
 
 #[tauri::command]
@@ -376,6 +473,8 @@ fn acelerador_de_codigo(code: &str) -> Option<String> {
 /// A pagina do FST manda os atalhos escolhidos nas configuracoes de voz
 /// (tecla ou botao do mouse) e eles passam a valer GLOBALMENTE, com o
 /// jogo em foco. E a unica configuracao: nao ha tecla separada do app.
+/// Se alguma tecla estiver ocupada, as outras valem e o comando rejeita
+/// com mensagem listando o que falhou (p/ a pagina avisar o usuario).
 #[tauri::command]
 fn set_global_shortcuts(
     app: AppHandle,
@@ -394,7 +493,10 @@ fn set_global_shortcuts(
     }
     cfg.mute_shortcut = acelerador_de_codigo(&mute).unwrap_or_default();
     cfg.deafen_shortcut = acelerador_de_codigo(&deafen).unwrap_or_default();
-    register_shortcuts(&app, &cfg)?;
+    // Registra mantendo os que funcionarem; se algum falhar (tecla
+    // ocupada), aplica/salva mesmo assim e só então devolve Err com a
+    // lista do que falhou — o invoke rejeita e a página mostra o aviso.
+    let resultado_atalhos = register_shortcuts(&app, &cfg);
     aplicar_ptt_mouse(&cfg.ptt_mouse);
     save_config_file(&app, &cfg)?;
     log_diag(
@@ -405,12 +507,77 @@ fn set_global_shortcuts(
         ),
     );
     *state.config.lock().unwrap() = cfg;
-    Ok(())
+    resultado_atalhos
 }
 
 #[tauri::command]
 fn open_config(app: AppHandle) -> Result<(), String> {
     open_config_window(&app)
+}
+
+/// Aviso de menção vindo da página do FST: se a janela principal estiver
+/// oculta na bandeja, minimizada ou sem foco, avisa o usuário; com a
+/// janela em foco é no-op (ele já está vendo).
+///
+/// Escolha dos canais (Windows): janela escondida na bandeja não tem
+/// botão na barra de tarefas, então request_user_attention sozinho não
+/// aparece — por isso a notificação do sistema
+/// (tauri-plugin-notification) é o aviso principal nesse caso. Com a
+/// janela minimizada/visível sem foco, soma o piscar da barra de tarefas
+/// (UserAttentionType::Critical = pisca até o usuário voltar à janela,
+/// igual ao Discord; Informational piscaria só algumas vezes). O tooltip
+/// da bandeja marca a menção pendente até abrir/focar a janela
+/// (limpar_aviso_bandeja). Nenhuma permissão notification:* é exposta à
+/// página: ela só chama este comando (capability allow-avisar-bandeja).
+#[tauri::command]
+fn avisar_bandeja(app: AppHandle, titulo: String, texto: String) -> Result<(), String> {
+    use tauri_plugin_notification::NotificationExt;
+    // Título/texto vêm da página remota: limita o tamanho por segurança.
+    let titulo: String = titulo.trim().chars().take(80).collect();
+    let titulo = if titulo.is_empty() { "FST".to_string() } else { titulo };
+    let texto: String = texto.trim().chars().take(200).collect();
+    let texto = if texto.is_empty() {
+        "Você foi mencionado no FST.".to_string()
+    } else {
+        texto
+    };
+
+    let window = app
+        .get_webview_window("main")
+        .ok_or("janela principal não encontrada")?;
+    let visivel = window.is_visible().unwrap_or(false);
+    let minimizada = window.is_minimized().unwrap_or(false);
+    let em_foco = window.is_focused().unwrap_or(false);
+    if visivel && !minimizada && em_foco {
+        return Ok(()); // já está olhando: não avisa nada
+    }
+
+    let pendentes = AVISOS_PENDENTES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if let Some(tray) = app.tray_by_id("fst-tray") {
+        let tooltip = if pendentes > 1 {
+            format!("{TOOLTIP_BANDEJA} — {pendentes} menções novas")
+        } else {
+            format!("{TOOLTIP_BANDEJA} — menção nova")
+        };
+        let _ = tray.set_tooltip(Some(tooltip.as_str()));
+    }
+    // Piscar na barra de tarefas só faz sentido com botão lá (janela
+    // visível ou minimizada); escondida na bandeja, quem avisa é a
+    // notificação abaixo.
+    if visivel || minimizada {
+        let _ = window.request_user_attention(Some(UserAttentionType::Critical));
+    }
+    match app
+        .notification()
+        .builder()
+        .title(titulo.as_str())
+        .body(texto.as_str())
+        .show()
+    {
+        Ok(()) => log_diag(&app, &format!("aviso de menção exibido: {titulo:?}")),
+        Err(e) => log_diag(&app, &format!("FALHA na notificação de menção: {e}")),
+    }
+    Ok(())
 }
 
 /// Atualização automática (GitHub Releases): na abertura, pergunta ao
@@ -478,6 +645,15 @@ fn verificar_atualizacao_agora(app: AppHandle) {
 
 fn main() {
     tauri::Builder::default()
+        // Instância única PRIMEIRO (exigência do plugin no Tauri v2):
+        // abrir o app de novo não abre outra janela — traz a existente
+        // para a frente, inclusive se estiver escondida na bandeja
+        // (show_main mostra, desminimiza, foca e limpa o aviso).
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            log_diag(app, "segunda abertura detectada; trazendo a janela p/ frente");
+            show_main(app);
+        }))
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
@@ -591,7 +767,7 @@ fn main() {
                 ],
             )?;
             let mut tray = TrayIconBuilder::with_id("fst-tray")
-                .tooltip("FST — Discord caseiro")
+                .tooltip(TOOLTIP_BANDEJA)
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
@@ -631,6 +807,11 @@ fn main() {
             // Fechar a janela principal esconde na bandeja (se configurado);
             // sair de verdade é pelo menu da bandeja.
             if window.label() == "main" {
+                // Voltou para a janela: some o aviso de menção (tooltip
+                // da bandeja e piscar da barra de tarefas).
+                if let WindowEvent::Focused(true) = event {
+                    limpar_aviso_bandeja(window.app_handle());
+                }
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     let para_bandeja = window
                         .app_handle()
@@ -652,7 +833,8 @@ fn main() {
             connect,
             open_config,
             set_global_shortcuts,
-            verificar_atualizacao_agora
+            verificar_atualizacao_agora,
+            avisar_bandeja
         ])
         .run(tauri::generate_context!())
         .expect("erro ao rodar o aplicativo FST");

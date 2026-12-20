@@ -53,7 +53,7 @@ if not exist "%CHAVE_DIR%\updater.key" (
 )
 
 rem --- grava chave publica + endereco do GitHub no app ---
-powershell -NoProfile -Command "$url='%REPO_URL%'.TrimEnd('/'); if($url -notmatch 'github\.com[/:]([^/]+)/([^/.]+)'){exit 1}; $pub=(Get-Content '%CHAVE_DIR%\updater.key.pub' -Raw).Trim(); $f='desktop\src-tauri\tauri.conf.json'; $c=Get-Content $f -Raw; $c=$c -replace '__CHAVE_PUBLICA__',$pub; $c=$c -replace '__USUARIO__',$Matches[1]; $c=$c -replace '__REPO__',$Matches[2]; [IO.File]::WriteAllText((Resolve-Path $f), $c, (New-Object Text.UTF8Encoding $false))"
+powershell -NoProfile -Command "$url='%REPO_URL%'.TrimEnd('/'); if($url -notmatch 'github\.com[/:]([^/]+)/([^/.]+)'){exit 1}; $pub=(Get-Content -Encoding utf8 '%CHAVE_DIR%\updater.key.pub' -Raw).Trim(); $f='desktop\src-tauri\tauri.conf.json'; $c=Get-Content -Encoding utf8 $f -Raw; $c=$c -replace '__CHAVE_PUBLICA__',$pub; $c=$c -replace '__USUARIO__',$Matches[1]; $c=$c -replace '__REPO__',$Matches[2]; [IO.File]::WriteAllText((Resolve-Path $f), $c, (New-Object Text.UTF8Encoding $false))"
 if errorlevel 1 (
   echo [ERRO] Nao consegui ler usuario/repo da URL ou gravar a chave.
   pause & exit /b 1
