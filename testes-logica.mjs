@@ -296,6 +296,7 @@ check("código pessoal: 4..64 sem controle",
 check("mute do dono silencia p/ ouvintes (mute e deafen)",
   isServerSilenced({ server_muted: true }) &&
   isServerSilenced({ server_deafened: true }) &&
+  isServerSilenced({ afk_muted: true }) &&
   !isServerSilenced({ muted: true }) && !isServerSilenced(null) &&
   !isServerSilenced({}));
 check("volume 100%: caminho de sempre, sem ganho",

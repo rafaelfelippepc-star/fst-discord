@@ -444,6 +444,8 @@ function validPersonalCode(code) {
 function isServerSilenced(user, now) {
   if (!user) return false;
   if (user.server_muted || user.server_deafened) return true;
+  // sala AFK: totalmente mutado (ninguém ouve voz nem áudio de tela)
+  if (user.afk_muted) return true;
   // castigo temporário: ouvintes também calam essa pessoa
   const until = Number(user.timeout_until_ms) || 0;
   return until > (now ?? Date.now());
@@ -922,6 +924,7 @@ const voice = {
   camStream: null, screenStream: null,
   muted: false, deafened: false,
   serverMuted: false, serverDeafened: false, // forçado pelo dono
+  afkMuted: false, // na sala AFK: totalmente mutado (derivado do servidor)
   vadOpen: false, vadHangoverUntil: 0,
   pttDown: false, pttOpen: false, pttReleaseTimer: null,
   speaking: false, meterTimer: null,
@@ -1340,6 +1343,17 @@ function handleServerEvent(msg) {
           updateMicGate(); updateVoiceButtons();
           for (const peer of voice.peers.values()) applyPeerVolume(peer);
         }
+        if (!!meNow.afk_muted !== voice.afkMuted) {
+          voice.afkMuted = !!meNow.afk_muted;
+          if (voice.afkMuted) {
+            // caiu/entrou no AFK: câmera e tela desligam junto
+            if (voice.camStream) stopCamera(true);
+            if (voice.screenStream) stopScreen(true);
+            voice.speaking = false;
+          }
+          updateMicGate(); updateVoiceButtons(); updateSpeakingUi();
+          for (const peer of voice.peers.values()) applyPeerVolume(peer);
+        }
       }
       updateAdminVisibility();
       applyAllVolumes(); // mute forçado do dono cala p/ todos os ouvintes
@@ -1501,7 +1515,8 @@ function handleServerEvent(msg) {
       break;
     }
     case "soundboard":
-      playSoundboard(msg.sound, msg.from_name, msg.from_id === state.clientId);
+      if (!voice.afkMuted)
+        playSoundboard(msg.sound, msg.from_name, msg.from_id === state.clientId);
       break;
     case "owner_ok":
       state.isOwner = true;
@@ -1735,7 +1750,7 @@ function renderChannels() {
           <span>${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}</span>
           ${voice.channelId === c.id && u.id !== state.clientId ? qualityDotHtml(u.id) : ""}
           ${voice.channelId === c.id && voice.peers.get(u.id)?.iceWarn ? `<span class="occ-ice-warn" title="${escapeHtml(iceWarnText(u.name))}">⚠️ sem conexão direta</span>` : ""}
-          <span class="occ-icons">${u.timeout_until_ms > Date.now() ? `<span title="De castigo (ninguém ouve)">⏳</span>` : ""}${u.muted || u.deafened ? `<span title="${u.server_muted || u.server_deafened ? "Mutado pelo dono (ninguém ouve)" : "Microfone mutado"}">${ICON_MIC_OFF}</span>` : ""}${u.deafened ? `<span title="${u.server_deafened ? "Ensurdecido pelo dono" : "Ensurdecido (headset mutado)"}">${ICON_HEADSET_OFF}</span>` : ""}${u.camera ? "📹" : ""}${u.screen ? `<span class="occ-live" title="Transmitindo a tela">🔴 AO VIVO 👁 ${countWatchers(state.users, u.id)}</span>` : ""}</span>
+          <span class="occ-icons">${u.timeout_until_ms > Date.now() ? `<span title="De castigo (ninguém ouve)">⏳</span>` : ""}${u.muted || u.deafened || u.afk_muted ? `<span title="${u.afk_muted ? "Mutado no AFK (ninguém ouve)" : u.server_muted || u.server_deafened ? "Mutado pelo dono (ninguém ouve)" : "Microfone mutado"}">${ICON_MIC_OFF}</span>` : ""}${u.deafened || u.afk_muted ? `<span title="${u.afk_muted ? "Mutado no AFK (não ouve ninguém)" : u.server_deafened ? "Ensurdecido pelo dono" : "Ensurdecido (headset mutado)"}">${ICON_HEADSET_OFF}</span>` : ""}${u.afk_muted ? `<span title="Mutado no AFK">💤🔇</span>` : ""}${u.camera ? "📹" : ""}${u.screen ? `<span class="occ-live" title="Transmitindo a tela">🔴 AO VIVO 👁 ${countWatchers(state.users, u.id)}</span>` : ""}</span>
         </div>`).join("") + `</div>`;
     }
     return html;
@@ -3884,7 +3899,7 @@ function startMeterLoop() {
 
 function isMicGateOpen() {
   if (!voice.channelId || voice.muted || voice.deafened ||
-      voice.serverMuted || voice.serverDeafened) return false;
+      voice.serverMuted || voice.serverDeafened || voice.afkMuted) return false;
   return settings.mode === "ptt" ? voice.pttOpen : voice.vadOpen;
 }
 function updateMicGate() {
@@ -3908,6 +3923,9 @@ async function joinVoice(channelId) {
     }
   }
   voice.channelId = channelId;
+  // entrou direto no AFK: totalmente mutado já localmente (o servidor
+  // confirma na presença); saiu dele para outra sala: limpa na hora
+  voice.afkMuted = channelId === state.server.afk_channel_id;
   const ch = channelById(channelId);
   layout.chatOpen = false;      // palco ocupa o centro; chat fica no botão 💬
   layout.membersOpen = false;
@@ -3933,6 +3951,7 @@ function leaveVoice(notify = true) {
   const wasInVoice = !!voice.channelId;
   if (voice.channelId && notify) send({ event: "voice_leave" });
   voice.channelId = null;
+  voice.afkMuted = false;
   teardownAllPeers();
   stopCamera(false);
   stopScreen(false);
@@ -4020,6 +4039,10 @@ function reflectOwnVoiceState() {
   renderChannels(); renderVoiceTiles();
 }
 function setMuted(m) {
+  if (!m && voice.afkMuted) {
+    toast("💤 Você está no AFK, totalmente mutado — volte para outra sala para falar.", 5000);
+    return;
+  }
   if (!m && (voice.serverMuted || voice.serverDeafened)) {
     toast("👑 Você foi mutado pelo dono — só ele libera seu microfone.", 5000);
     return;
@@ -4031,6 +4054,10 @@ function setMuted(m) {
   updateMicGate(); sendVoiceState(); updateSpeakingUi(); reflectOwnVoiceState();
 }
 function setDeafened(d) {
+  if (!d && voice.afkMuted) {
+    toast("💤 Você está no AFK, totalmente mutado — volte para outra sala para ouvir.", 5000);
+    return;
+  }
   if (!d && voice.serverDeafened) {
     toast("👑 Você foi ensurdecido pelo dono — só ele libera seu áudio.", 5000);
     return;
@@ -4063,23 +4090,27 @@ function updatePingIndicator() {
 function updateVoiceButtons() {
   for (const id of ["btn-mic", "vc-mic"]) {
     const el = $(id);
-    el.classList.toggle("off", voice.muted || voice.deafened || voice.serverMuted || voice.serverDeafened);
-    el.innerHTML = voice.muted || voice.deafened || voice.serverMuted || voice.serverDeafened ? ICON_MIC_OFF : ICON_MIC;
-    el.title = voice.serverMuted || voice.serverDeafened
+    el.classList.toggle("off", voice.muted || voice.deafened || voice.serverMuted || voice.serverDeafened || voice.afkMuted);
+    el.innerHTML = voice.muted || voice.deafened || voice.serverMuted || voice.serverDeafened || voice.afkMuted ? ICON_MIC_OFF : ICON_MIC;
+    el.title = voice.afkMuted
+      ? "Mutado no AFK (volte para outra sala para falar)"
+      : voice.serverMuted || voice.serverDeafened
       ? "Mutado pelo dono (só ele libera)"
       : voice.muted ? "Desmutar microfone" : "Mutar microfone";
   }
   for (const id of ["btn-deafen", "vc-deafen"]) {
     const el = $(id);
-    el.classList.toggle("off", voice.deafened);
-    el.innerHTML = voice.deafened ? ICON_HEADSET_OFF : ICON_HEADSET;
-    el.title = voice.deafened ? "Desensurdecer" : "Ensurdecer";
+    el.classList.toggle("off", voice.deafened || voice.afkMuted);
+    el.innerHTML = voice.deafened || voice.afkMuted ? ICON_HEADSET_OFF : ICON_HEADSET;
+    el.title = voice.afkMuted
+      ? "Mutado no AFK (volte para outra sala para ouvir)"
+      : voice.deafened ? "Desensurdecer" : "Ensurdecer";
   }
   for (const id of ["vc-cam", "vs-cam"]) $(id).classList.toggle("on", !!voice.camStream);
   for (const id of ["vc-screen", "vs-screen"]) $(id).classList.toggle("on", !!voice.screenStream);
   const prof = state.profile || {};
   $("my-status").textContent = voice.channelId
-    ? "Na voz"
+    ? (voice.afkMuted ? "No AFK · mutado" : "Na voz")
     : (prof.activity || statusLabel(prof.status || "online"));
 }
 
@@ -4490,13 +4521,13 @@ function applyPeerVolume(peer) {
   // (voz e áudio da tela), mesmo se o cliente dela ignorar o mute.
   const silenced = isServerSilenced(userById(peer.id));
   const plan = peerVolumePlan(settings.outputVol, userVolumeFor(peer.id), {
-    deafened: voice.deafened, serverSilenced: silenced,
+    deafened: voice.deafened || voice.afkMuted, serverSilenced: silenced,
   });
   if (peer.audioEl) peer.audioEl.volume = plan.element;
   if (peer.gainNodes.mic) peer.gainNodes.mic.gain.gain.value = plan.gain;
   const screenHidden = [...layout.notWatching].some((k) => k.startsWith(peer.id + ":screen:"));
   const screenPlan = peerVolumePlan(settings.outputVol, userVolumeFor(peer.id), {
-    deafened: voice.deafened, serverSilenced: silenced, screenHidden,
+    deafened: voice.deafened || voice.afkMuted, serverSilenced: silenced, screenHidden,
   });
   if (peer.screenAudioEl) peer.screenAudioEl.volume = screenPlan.element;
   if (peer.gainNodes.screen) peer.gainNodes.screen.gain.gain.value = screenPlan.gain;
@@ -4525,7 +4556,7 @@ setInterval(() => {
     let sum = 0;
     for (const v of data) { const x = (v - 128) / 128; sum += x * x; }
     const rms = Math.sqrt(sum / data.length);
-    const speaking = rms > 0.015 && !voice.deafened &&
+    const speaking = rms > 0.015 && !voice.deafened && !voice.afkMuted &&
       !isServerSilenced(userById(peer.id));
     if (speaking !== peer.speaking) { peer.speaking = speaking; changed = true; }
   }
@@ -4624,6 +4655,7 @@ function updateSpeakingUi() {
 async function toggleCamera() {
   if (!voice.channelId) { toast("Entre num canal de voz primeiro."); return; }
   if (voice.camStream) { stopCamera(true); return; }
+  if (voice.afkMuted) { toast("💤 No AFK a câmera fica desligada — volte para outra sala.", 5000); return; }
   try {
     const video = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
     if (settings.cameraId) video.deviceId = { ideal: settings.cameraId };
@@ -4677,6 +4709,7 @@ function stopCamera(notify) {
 async function toggleScreen() {
   if (!voice.channelId) { toast("Entre num canal de voz primeiro."); return; }
   if (voice.screenStream) { stopScreen(true); return; }
+  if (voice.afkMuted) { toast("💤 No AFK a tela fica desligada — volte para outra sala.", 5000); return; }
   const preset = SCREEN_PRESETS[$("screen-quality").value] || SCREEN_PRESETS["720p30"];
   const wantAudio = $("screen-audio").checked;
   try {
@@ -4767,10 +4800,11 @@ function renderVoiceTiles() {
 
   const tiles = [];
   tiles.push({ peerId: "me", name: state.name + " (você)", rawName: state.name,
-    muted: voice.muted || voice.deafened || voice.serverMuted || voice.serverDeafened,
-    deafened: voice.deafened || voice.serverDeafened,
+    muted: voice.muted || voice.deafened || voice.serverMuted || voice.serverDeafened || voice.afkMuted,
+    deafened: voice.deafened || voice.serverDeafened || voice.afkMuted,
     serverMuted: voice.serverMuted || voice.serverDeafened,
     serverDeafened: voice.serverDeafened,
+    afkMuted: voice.afkMuted,
     avatar: state.profile && state.profile.avatar, isOwner: state.isOwner,
     cam: voice.camStream, screen: voice.screenStream, isMe: true });
   for (const u of occupants) {
@@ -4778,10 +4812,11 @@ function renderVoiceTiles() {
     const peer = voice.peers.get(u.id);
     tiles.push({
       peerId: u.id, name: u.name, rawName: u.name, avatar: u.avatar, isOwner: u.is_owner,
-      muted: u.muted || u.deafened || u.server_muted || u.server_deafened,
-      deafened: u.deafened || u.server_deafened,
+      muted: u.muted || u.deafened || u.server_muted || u.server_deafened || u.afk_muted,
+      deafened: u.deafened || u.server_deafened || u.afk_muted,
       serverMuted: !!(u.server_muted || u.server_deafened),
       serverDeafened: !!u.server_deafened,
+      afkMuted: !!u.afk_muted,
       cam: peer ? peer.remote.camStream : null,
       screen: peer ? peer.remote.screenStream : null,
       unknown: peer && peer.remote.unknownVideo && peer.remote.unknownVideo[0],
@@ -4986,14 +5021,15 @@ function updateTileEl(el, c, shape) {
     const qLevel = peer && peer.quality ? peer.quality.level : "";
     const tileRole = roleForName(c.rawName || c.name);
     const sig = [c.name, c.isOwner ? 1 : 0, c.muted ? 1 : 0, c.deafened ? 1 : 0,
-      c.serverMuted ? 1 : 0, c.serverDeafened ? 1 : 0, qLevel,
+      c.serverMuted ? 1 : 0, c.serverDeafened ? 1 : 0, c.afkMuted ? 1 : 0, qLevel,
       tileRole ? tileRole.id + tileRole.color + tileRole.name : ""].join("|");
     if (tname.dataset.sig !== sig) {
       tname.dataset.sig = sig;
       tname.innerHTML =
         `${c.isMe ? "" : qualityDotHtml(c.peerId) + " "}${nameHtml(c.rawName || c.name, c.isOwner)}${c.isMe ? " (você)" : ""}` +
-        `${c.muted ? ` <span title="${c.serverMuted ? "Mutado pelo dono (ninguém ouve)" : "Microfone mutado"}">${ICON_MIC_OFF}</span>` : ""}` +
-        `${c.deafened ? ` <span title="${c.serverDeafened ? "Ensurdecido pelo dono" : "Ensurdecido (headset mutado)"}">${ICON_HEADSET_OFF}</span>` : ""}` +
+        `${c.muted ? ` <span title="${c.afkMuted ? "Mutado no AFK (ninguém ouve)" : c.serverMuted ? "Mutado pelo dono (ninguém ouve)" : "Microfone mutado"}">${ICON_MIC_OFF}</span>` : ""}` +
+        `${c.deafened ? ` <span title="${c.afkMuted ? "Mutado no AFK (não ouve ninguém)" : c.serverDeafened ? "Ensurdecido pelo dono" : "Ensurdecido (headset mutado)"}">${ICON_HEADSET_OFF}</span>` : ""}` +
+        `${c.afkMuted ? ` <span class="server-muted-tag" title="Mutado no AFK: ninguém ouve e não ouve ninguém">💤🔇</span>` : ""}` +
         `${c.serverMuted ? ` <span class="server-muted-tag" title="Mutado pelo dono: ninguém ouve essa pessoa">👑🔇</span>` : ""}`;
     }
   }

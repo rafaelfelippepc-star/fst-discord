@@ -163,6 +163,7 @@ pub struct Channel {
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub slowmode_secs: i64,
 }
+fn is_false(b: &bool) -> bool { !*b }
 fn is_zero_i64(v: &i64) -> bool { *v == 0 }
 
 /// Categoria de canais (agrupa texto/voz na barra lateral; só o dono
@@ -631,6 +632,11 @@ struct Presence {
     server_muted: bool,
     #[serde(default)]
     server_deafened: bool,
+    /// na sala AFK: totalmente mutado (ninguém ouve, não ouve ninguém,
+    /// sem câmera/tela/soundboard). Derivado pelo servidor a partir da
+    /// sala atual — o cliente não liga/desliga isso; sair do AFK limpa.
+    #[serde(default, skip_serializing_if = "is_false")]
+    afk_muted: bool,
     /// cargo visual da pessoa (id em roles), se tiver
     #[serde(default, skip_serializing_if = "Option::is_none")]
     role_id: Option<String>,
@@ -2397,6 +2403,13 @@ fn save_data(path: &str, data: &PersistedData) {
 /// Presença como um destinatário específico vê: invisível some da lista
 /// dos outros (aparece offline), mas continua na sala de voz se estiver
 /// nela — senão o WebRTC dos outros não saberia com quem conectar.
+/// A sala é a AFK? (marcada afk ou é a configurada nas settings)
+fn is_afk_room(data: &PersistedData, channel_id: &str) -> bool {
+    data.server.afk_channel_id.as_deref() == Some(channel_id)
+        || data.channels.iter().any(|c| c.id == channel_id && c.afk)
+}
+
+#[cfg(test)]
 fn presence_for(users: &[Presence], viewer_id: &str) -> Vec<Presence> {
     presence_for_data(users, viewer_id, None)
 }
@@ -2437,6 +2450,17 @@ fn presence_for_data(
                     }
                 }
             }
+            // AFK totalmente mutado: estado derivado da sala, sempre
+            // recalculado na difusão (manual, movido ou caiu pelo tempo)
+            u.afk_muted = match (data, &u.voice_channel) {
+                (Some(data), Some(chan)) => is_afk_room(data, chan),
+                _ => u.afk_muted && u.voice_channel.is_some(),
+            };
+            if u.afk_muted {
+                u.camera = false;
+                u.screen = false;
+                u.watching.clear();
+            }
             if let (Some(data), Some(viewer), Some(chan_id)) =
                 (data, viewer, u.voice_channel.clone())
             {
@@ -2447,6 +2471,7 @@ fn presence_for_data(
                             u.camera = false;
                             u.screen = false;
                             u.watching.clear();
+                            u.afk_muted = false;
                         }
                     }
                 }
@@ -2477,9 +2502,12 @@ async fn broadcast_presence(state: &SharedState) {
 /// data.json (cargo atribuído/editado, castigo aplicado/removido).
 async fn refresh_presence_permissions(state: &SharedState) {
     let now = now_ms();
-    let (roles, user_roles, timeouts) = {
+    let (roles, user_roles, timeouts, afk_rooms) = {
         let data = state.data.lock().await;
-        (data.roles.clone(), data.user_roles.clone(), data.timeouts.clone())
+        let afk_rooms: std::collections::HashSet<String> = data.channels.iter()
+            .filter(|c| is_afk_room(&data, &c.id))
+            .map(|c| c.id.clone()).collect();
+        (data.roles.clone(), data.user_roles.clone(), data.timeouts.clone(), afk_rooms)
     };
     let mut clients = state.clients.lock().await;
     for c in clients.values_mut() {
@@ -2493,6 +2521,13 @@ async fn refresh_presence_permissions(state: &SharedState) {
             .unwrap_or_default();
         c.presence.timeout_until_ms = timeouts.get(&key)
             .map(|r| r.until_ms).filter(|u| *u > now).unwrap_or(0);
+        c.presence.afk_muted = c.presence.voice_channel.as_ref()
+            .map(|chan| afk_rooms.contains(chan)).unwrap_or(false);
+        if c.presence.afk_muted {
+            c.presence.camera = false;
+            c.presence.screen = false;
+            c.presence.watching.clear();
+        }
     }
 }
 
@@ -2735,6 +2770,8 @@ async fn afk_watch_loop(state: SharedState) {
                 let in_afk = c.presence.voice_channel.as_deref() == Some(afk_id.as_str());
                 if in_voice && !in_afk && afk_due(c.muted_since_ms, now, minutes, enabled) {
                     c.presence.voice_channel = Some(afk_id.clone());
+                    c.presence.camera = false;
+                    c.presence.screen = false;
                     c.presence.watching.clear();
                     c.muted_since_ms = None;
                     moved.push((id.clone(), c.presence.name.clone(), c.presence.user_id.clone()));
@@ -2754,7 +2791,7 @@ async fn afk_watch_loop(state: SharedState) {
                 "action": "afk_move",
                 "channel_id": afk_id,
                 "message": format!(
-                    "Você foi movido para {} por ficar mudo por {}. Desmute para voltar a conversar.",
+                    "Você foi movido para {} por ficar mudo por {}. Lá você fica totalmente mutado; volte para outra sala para conversar.",
                     afk_name, afk_minutes_label(minutes)),
             }).to_string());
             record_owner_action(&state, OwnerLogEntry {
@@ -5146,16 +5183,16 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         // do welcome, então quem chegou já vê, e os outros recebem o
         // evento logo depois)
         let mut welcome_msg: Option<ChatMessage> = None;
-        let mut login_entry: Option<LoginEntry> = None;
+        let login_entry: Option<LoginEntry>;
         {
             let mut data = state.data.lock().await;
-            let mut changed = remember_known_user(&mut data, &s.name, &s.user_id, now);
+            remember_known_user(&mut data, &s.name, &s.user_id, now);
+            let mut changed = true; // record_login sempre registra a entrada
             // registro de entradas + alerta de aparelho novo (S6)
             let entry = record_login(
                 &mut data, &s.name, &s.user_id, &s.user_agent, &s.ip, now, !first_time,
             );
             login_entry = Some(entry);
-            changed = true;
             if first_time && data.server.welcome_enabled {
                 if let Some(channel_id) = welcome_channel_id(&data) {
                     let msg = ChatMessage {
@@ -5997,11 +6034,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         c.presence.muted = true;
                     }
                 }
+                let in_afk = c.presence.voice_channel.as_deref()
+                    .map(|chan| afk_id.as_deref() == Some(chan)).unwrap_or(false);
                 if let Some(x) = v.get("camera").and_then(|x| x.as_bool()) {
-                    c.presence.camera = x;
+                    c.presence.camera = x && !in_afk;
                 }
                 if let Some(x) = v.get("screen").and_then(|x| x.as_bool()) {
-                    c.presence.screen = x;
+                    c.presence.screen = x && !in_afk;
                 }
                 if let Some(x) = v.get("screen_preview").and_then(|x| x.as_bool()) {
                     c.presence.screen_preview = x;
@@ -6876,17 +6915,28 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 return true;
             }
             let now = now_ms();
-            let (room, silenced_by_owner) = {
+            let afk_id = { state.data.lock().await.server.afk_channel_id.clone() };
+            let (room, silenced_by_owner, in_afk) = {
                 let clients = state.clients.lock().await;
                 match clients.get(&s.client_id) {
                     Some(c) => (
                         c.presence.voice_channel.clone(),
                         c.presence.server_muted || c.presence.server_deafened
                             || c.presence.timeout_until_ms > now,
+                        c.presence.voice_channel.is_some()
+                            && c.presence.voice_channel == afk_id,
                     ),
-                    None => (None, false),
+                    None => (None, false, false),
                 }
             };
+            if in_afk {
+                send_direct(
+                    state,
+                    &s.client_id,
+                    err_json("💤 Você está no AFK, totalmente mutado — o soundboard também não toca. Volte para outra sala para usar."),
+                );
+                return true;
+            }
             if silenced_by_owner {
                 send_direct(
                     state,
@@ -9702,6 +9752,37 @@ mod tests {
         h.presence.muted = true;
         refresh_muted_since(&mut h, Some("voz-afk"), 6_000);
         assert_eq!(h.muted_since_ms, None); // fora de voz: não conta
+    }
+
+    #[test]
+    fn afk_totalmente_mutado_na_presenca() {
+        // quem está na sala AFK sai na presença com afk_muted e sem
+        // câmera/tela; quem está em outra sala, não. Sair do AFK limpa.
+        let data = default_data();
+        assert!(is_afk_room(&data, "voz-afk"));
+        assert!(!is_afk_room(&data, "voz-geral"));
+        let mk = |id: &str, voice: Option<&str>| Presence {
+            id: id.into(), name: id.into(), status: "online".into(),
+            voice_channel: voice.map(|v| v.to_string()),
+            camera: true, screen: true,
+            ..Default::default()
+        };
+        let users = vec![
+            mk("a", Some("voz-afk")),
+            mk("b", Some("voz-geral")),
+            mk("c", None),
+        ];
+        let seen = presence_for_data(&users, "b", Some(&data));
+        let a = seen.iter().find(|u| u.id == "a").unwrap();
+        assert!(a.afk_muted && !a.camera && !a.screen && a.watching.is_empty());
+        let b = seen.iter().find(|u| u.id == "b").unwrap();
+        assert!(!b.afk_muted && b.camera && b.screen);
+        let c = seen.iter().find(|u| u.id == "c").unwrap();
+        assert!(!c.afk_muted);
+        // saiu do AFK para outra sala: mute do AFK sai junto
+        let users2 = vec![mk("a", Some("voz-geral")), mk("b", Some("voz-geral"))];
+        let seen2 = presence_for_data(&users2, "b", Some(&data));
+        assert!(!seen2.iter().find(|u| u.id == "a").unwrap().afk_muted);
     }
 
     #[test]

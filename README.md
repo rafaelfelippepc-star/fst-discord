@@ -341,7 +341,13 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   1 hora contínua** em voz (ensurdecido também conta; desmutar zera o
   relógio; tempo configurável de 1 min a 24 h, ou desligar) é movido
   para ela pelo servidor, recebe um aviso e fica no registro. Quem já
-  está no AFK não é movido de novo
+  está no AFK não é movido de novo. **Na sala AFK a pessoa fica
+  totalmente mutada** (💤🔇): ninguém ouve ela (voz e áudio de tela),
+  ela não ouve ninguém, câmera/tela desligam e o soundboard não toca
+  — vale para quem caiu pelo tempo, entrou manualmente ou foi movido
+  para lá, e o estado é do servidor (cliente modificado não se faz
+  ouvir). Ao sair para outra sala, o mute do AFK sai sozinho, sem
+  mexer em mute do dono nem castigo
 - **Senhas pela tela**: guardadas só como **hash com salt** no
   `data.json`, nunca em texto puro, e trocar exige digitar a senha de
   dono atual. **Precedência**: se o `.bat` define `FST_SENHA` /

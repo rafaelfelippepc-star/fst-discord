@@ -1,60 +1,30 @@
-FST 2.4.0 - SEGURANCA E LEVEZA
-==============================
-Pacote SOMENTE com os itens escolhidos: seguranca 3 e 6, leveza
-1, 2, 6 e 7. Delta sobre a 2.3.0 (extrair por cima dela).
+FST 2.4.1 - AFK TOTALMENTE MUTADO
+=================================
+Pedido do Rafael: "canal de afk a pessoa deveria descer totalmente
+mutada".
 
-O QUE MUDA
-----------
-S3. cloudflared de versao fixa e conferida: os scripts de link
-    (INICIAR-COM-LINK.bat e iniciar-com-link.sh) nao baixam mais o
-    "latest". Baixam a versao 2026.12.2 do endereco oficial e
-    conferem o SHA-256 antes de rodar; se nao conferir, apaga,
-    avisa e NAO roda o tunel (o servidor local sobe mesmo assim).
-    Na primeira ligacao, o cloudflared antigo que ja estava na
-    pasta ferramentas\ e rebaixado e conferido (precisa de
-    internet nessa primeira vez). Para atualizar a versao fixada
-    no futuro: troque versao E hash juntos nos scripts, pelos
-    valores da pagina oficial da release nova - instrucoes no
-    topo de cada script.
-S6. Entradas recentes e alerta de aparelho novo: painel do admin
-    -> Sessoes lista as ultimas 200 entradas (apelido, quando,
-    aparelho/navegador, IP mascarado). Apelido conhecido entrando
-    de aparelho nunca visto fica destacado e o dono online recebe
-    aviso na hora. Primeiro aparelho de cada apelido nao alerta.
-L1. Entrada mais rapida: ao conectar vem so o historico do
-    canal/DM aberto; abrir outro canal, chat da sala de voz ou DM
-    carrega o historico na hora ("Carregando historico...").
-    Nao-lidas, busca, fixadas e canal privado continuam valendo.
-L2. Salvamento em lote: grava no data.json no maximo a cada ~2s
-    (rajada vira uma gravacao), sempre atomico. Acao critica
-    (banir, senha, cargo/permissao) grava na hora e Ctrl+C grava
-    o pendente antes de sair. Cair de repente perde no maximo
-    os ultimos ~2s.
-L6. Tela adaptativa por espectador: quem assiste com conexao
-    fraca recebe qualidade menor so ele, sem derrubar os outros;
-    nunca acima do preset escolhido.
-L7. App de PC mais leve parado: presenca de jogo e busca do link
-    espacam as checagens quando nada muda; atualizacao segue a
-    cada 30 min.
+- Quem esta na sala AFK fica TOTALMENTE mutado (selo 💤🔇 no quadro
+  e na lista da sala, status "No AFK · mutado"):
+  * ninguem ouve a pessoa (voz e audio de tela) - os ouvintes calam,
+    igual ao mute do dono, entao cliente modificado nao se faz ouvir;
+  * ela nao ouve ninguem;
+  * camera e tela desligam ao cair/entrar no AFK e nao ligam la;
+  * soundboard nao toca (servidor recusa e avisa).
+- Vale para quem caiu pelo tempo de mudo, entrou manualmente ou foi
+  movido para la pelo dono. O estado e derivado pelo servidor a
+  partir da sala atual e difundido na presenca (afk_muted).
+- Ao sair do AFK para outra sala, o mute do AFK sai sozinho. Mute do
+  dono e castigo sao estados separados e continuam valendo.
+- Desmutar/desensurdecer dentro do AFK avisa para voltar a outra
+  sala. O relogio do AFK e o painel nao mudaram.
 
-INSTALAR
---------
-1. Extrair este zip POR CIMA da pasta com a 2.3.0.
-   Nao apagar target, data.json nem uploads.
-2. Reiniciar o servidor pelo LIGAR-FST.bat (na primeira ligacao
-   ele rebaixa e confere o cloudflared 2026.12.2).
-3. Publicar a 2.4.0 pelo PUBLICAR-ATUALIZACAO.bat e esperar o
-   Actions ficar verde.
-4. Reabrir o app, aceitar a atualizacao e conferir em
-   Configuracoes -> Sobre: v2.4.0 dos dois lados.
+Tambem limpei os 3 warnings de compilacao que apareciam na janela
+(login_entry/changed e a funcao presence_for): a compilacao agora
+sai limpa, sem warning nenhum.
 
-TESTE RAPIDO
-------------
-- Ligar pelo LIGAR-FST.bat e ver "cloudflared 2026.12.2
-  conferido (SHA-256 ok)" na janela.
-- Entrar com um apelido conhecido pelo celular/navegador novo e
-  ver o aviso de aparelho novo + a linha destacada em
-  Admin -> Sessoes -> Entradas recentes.
-- Trocar de canal/DM e ver o historico carregar na hora.
-- Transmitir a tela com alguem de conexao fraca assistindo: so
-  ele recebe qualidade menor.
+Testes: cargo 57/57 (1 novo do AFK mutado na presenca), logica
+132/132, integracao 119/119, compilacao com 0 warnings.
+
+Instalar: extrair por cima da pasta com a 2.4.0 (sem apagar target,
+data.json nem uploads), reiniciar pelo LIGAR-FST.bat e publicar a
+2.4.1 pelo PUBLICAR-ATUALIZACAO.bat.
