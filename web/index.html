@@ -29,8 +29,8 @@ try {
 <div id="app">
   <!-- Barra de servidores -->
   <nav id="server-bar" aria-label="Servidores">
-    <button class="server-icon active" title="FST — Fracos e sem talento">
-      <img src="logo.png" alt="FST">
+    <button class="server-icon active" id="server-bar-icon" title="FST — Fracos e sem talento">
+      <img src="logo.png" alt="FST" id="server-bar-img">
     </button>
     <div class="server-sep"></div>
     <button class="server-icon yt-server" id="btn-yt-bar" title="YouTube juntos">▶</button>
@@ -39,8 +39,8 @@ try {
   <!-- Sidebar de canais -->
   <aside id="sidebar">
     <div id="server-name">
-      <img src="logo.png" alt="FST">
-      <div><b>FST</b><small>Fracos e sem talento</small></div>
+      <img src="logo.png" alt="FST" id="server-name-img">
+      <div><b id="server-name-title">FST</b><small id="server-name-subtitle">Fracos e sem talento</small></div>
     </div>
     <div id="channel-list"></div>
     <div id="voice-status" class="hidden">
@@ -210,8 +210,8 @@ try {
 <!-- Modal: entrada -->
 <div class="modal-backdrop" id="nick-modal">
   <div class="modal">
-    <img class="login-logo" src="logo.png" alt="FST">
-    <h3>FST — Fracos e sem talento</h3>
+    <img class="login-logo" src="logo.png" alt="FST" id="login-logo">
+    <h3 id="login-title">FST — Fracos e sem talento</h3>
     <p>Escolha seu apelido para entrar. Ele fica salvo neste navegador.</p>
     <input id="nick-input" type="text" placeholder="Seu apelido" maxlength="32" autocomplete="off">
     <input id="senha-input" type="password" placeholder="Senha do servidor" class="hidden" autocomplete="off">
@@ -223,7 +223,7 @@ try {
       <small class="set-sub">Só funciona se o servidor foi iniciado com FST_DONO_SENHA. A senha fica só nesta aba (sessionStorage), nunca salva de forma permanente.</small>
     </details>
     <p id="login-error" class="login-error hidden"></p>
-    <button class="btn-primary" id="nick-save">Entrar no FST</button>
+    <button class="btn-primary" id="nick-save">Entrar</button>
   </div>
 </div>
 
@@ -307,9 +307,10 @@ try {
         <input id="set-output-vol" type="range" min="0" max="100" value="100">
       </label>
       <div class="set-test">
-        <button class="btn-small" id="set-test-mic">Testar microfone</button>
+        <button class="btn-small" id="set-test-mic">🎙️ Testar microfone (ouvir minha voz)</button>
         <div class="mic-meter"><div id="mic-meter-fill"></div></div>
       </div>
+      <p class="set-sub" id="mic-test-status">O teste toca sua voz de volta no alto-falante escolhido, com o processamento atual (eco/ruído/AGC) — só para você, sem enviar para ninguém. 🎧 Use fone: sem fone, o microfone ouve a caixa de som e dá eco/apito. Para sozinho ao fechar as configurações ou trocar de dispositivo.</p>
       <div class="set-test">
         <button class="btn-small" id="set-test-cam">Testar câmera</button>
         <video id="cam-preview" autoplay playsinline muted></video>
@@ -447,6 +448,7 @@ try {
       <nav class="admin-nav" aria-label="Seções do painel">
         <button class="admin-nav-item active" data-admin-tab="overview">📊 Visão geral</button>
         <button class="admin-nav-item" data-admin-tab="people">👥 Pessoas</button>
+        <button class="admin-nav-item" data-admin-tab="roles">🏷️ Cargos</button>
         <button class="admin-nav-item" data-admin-tab="channels">💬 Canais</button>
         <button class="admin-nav-item" data-admin-tab="log">📜 Registro</button>
         <button class="admin-nav-item" data-admin-tab="server">🛠️ Servidor</button>
@@ -458,6 +460,15 @@ try {
         <section class="admin-pane hidden" id="admin-pane-people">
           <input id="admin-people-search" type="text" placeholder="🔍 Buscar pessoa pelo apelido" autocomplete="off">
           <div id="admin-people"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
+        </section>
+        <section class="admin-pane hidden" id="admin-pane-roles">
+          <p class="set-sub">Cargo é <b>só visual/organização</b> (nome colorido + etiqueta ao lado do nome) — <b>não dá permissão nenhuma</b>. Uma pessoa tem no máximo um cargo; atribua na aba <b>Pessoas</b>.</p>
+          <div class="admin-row-form">
+            <input id="admin-new-role-name" type="text" maxlength="24" placeholder="Nome do cargo (ex.: Admin, Membro, Convidado)" autocomplete="off">
+            <input id="admin-new-role-color" type="color" value="#f0b232" title="Cor do cargo">
+            <button class="btn-small" id="admin-create-role">＋ Criar cargo</button>
+          </div>
+          <div id="admin-roles"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
         </section>
         <section class="admin-pane hidden" id="admin-pane-channels">
           <div class="admin-create-channel">
@@ -475,6 +486,53 @@ try {
           <div id="admin-log"><p class="set-sub">Pedindo o registro ao servidor…</p></div>
         </section>
         <section class="admin-pane hidden" id="admin-pane-server">
+          <h4>Nome e ícone do servidor</h4>
+          <p class="set-sub">Vale para todo mundo na hora: barra lateral, tela de entrada e título da aba.</p>
+          <div class="profile-row">
+            <div class="avatar big-avatar"><img id="admin-server-icon-preview" src="logo.png" alt="Ícone do servidor"></div>
+            <div class="profile-actions">
+              <button class="btn-small" id="admin-server-icon-btn">Trocar ícone…</button>
+              <button class="btn-small" id="admin-server-icon-clear">Voltar para a logo padrão</button>
+              <small class="set-sub">A imagem é recortada quadrada e reduzida para 256px aqui no navegador antes de enviar (png/jpg/webp até 1 MB, validado no servidor igual à foto de perfil).</small>
+            </div>
+          </div>
+          <input id="admin-server-icon-input" type="file" class="hidden" accept="image/png,image/jpeg,image/webp">
+          <label class="set-label">Nome do servidor
+            <input id="admin-server-name" type="text" maxlength="48" placeholder="FST" autocomplete="off">
+          </label>
+          <label class="set-label">Subtítulo (embaixo do nome)
+            <input id="admin-server-subtitle" type="text" maxlength="80" placeholder="Fracos e sem talento" autocomplete="off">
+          </label>
+          <div class="set-test">
+            <button class="btn-small" id="admin-server-identity-save">Salvar nome e subtítulo</button>
+          </div>
+
+          <h4>Mensagem de boas-vindas</h4>
+          <label class="set-check"><input id="admin-welcome-enabled" type="checkbox" checked> Postar boas-vindas quando um apelido entrar pela primeira vez</label>
+          <label class="set-label">Mensagem (use {nome} para o apelido)
+            <input id="admin-welcome-message" type="text" maxlength="500" autocomplete="off">
+          </label>
+          <label class="set-label">Canal
+            <select id="admin-welcome-channel"></select>
+          </label>
+          <p class="set-sub" id="admin-welcome-preview"></p>
+          <div class="set-test">
+            <button class="btn-small" id="admin-welcome-save">Salvar boas-vindas</button>
+          </div>
+
+          <h4>Sala AFK automática</h4>
+          <label class="set-check"><input id="admin-afk-enabled" type="checkbox" checked> Mover para a sala AFK quem ficar mudo por muito tempo</label>
+          <label class="set-label">Tempo mudo até cair para o AFK (minutos — 60 = 1 hora)
+            <input id="admin-afk-minutes" type="number" min="1" max="1440" step="1" value="60">
+          </label>
+          <label class="set-label">Sala AFK
+            <select id="admin-afk-channel"></select>
+          </label>
+          <p class="set-sub">Conta só o tempo <b>mudo contínuo dentro de voz</b> (ensurdecido também conta). Desmutar zera o relógio; quem já está no AFK não é movido de novo. A pessoa recebe um aviso e fica no registro.</p>
+          <div class="set-test">
+            <button class="btn-small" id="admin-afk-save">Salvar AFK</button>
+          </div>
+
           <h4>Aviso para todo mundo</h4>
           <p class="set-sub">Aparece como faixa na tela de todos os conectados e fica no registro.</p>
           <div class="admin-row-form">

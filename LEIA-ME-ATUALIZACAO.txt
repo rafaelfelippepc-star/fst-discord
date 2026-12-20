@@ -1,10 +1,53 @@
-FST 2.0.8 - PAINEL DO USUARIO
-=============================
-1. Sai o texto "aperte Mouse 5 (lateral) para falar" debaixo do
-   nome: agora mostra so "Na voz".
-2. Icone de ping ao lado dos botoes de microfone/fone: barrinhas
-   verdes/amarelas/vermelhas + o ping em ms com o servidor,
-   atualizado a cada 5 segundos. Passar o mouse mostra o valor.
+FST 2.0.9 - TESTE DE MICROFONE, AFK, CARGOS, BOAS-VINDAS E IDENTIDADE
+=====================================================================
+Este pacote e SOMENTE a 2.0.9 (delta sobre a 2.0.8, que voce ja
+publicou): extrair por cima da pasta com a 2.0.8 e publicar a 2.0.9.
+Nao repete nada da 2.0.8 alem dos arquivos que a propria 2.0.9 alterou
+(o ping da 2.0.8 continua dentro do web/app.js, como estava).
 
-Instalar: extrair por cima da pasta (com a 2.0.7), reiniciar pelo
-LIGAR-FST.bat e publicar a 2.0.8.
+O QUE ENTRA
+9.  Testar microfone com retorno (Configuracoes -> Voz e video):
+    toca sua voz de volta no alto-falante escolhido, com o
+    processamento atual (eco/ruido/AGC) e medidor de nivel. So para
+    voce, sem enviar para ninguem e sem derrubar a chamada. Use FONE:
+    sem fone da eco/apito. Para sozinho ao fechar as configuracoes ou
+    trocar de dispositivo.
+10. Sala AFK automatica: existe uma sala de voz "AFK" (criada sozinha
+    se nao houver). Quem ficar MUDO por 1 HORA continua em voz
+    (ensurdecido tambem conta; desmutar zera o relogio) cai para ela,
+    recebe um aviso e fica no registro do dono. Quem ja esta no AFK
+    nao e movido de novo. No painel -> Servidor da para desligar,
+    mudar o tempo (1 min a 24 h) e escolher outra sala como AFK
+    (tambem da para marcar na aba Canais).
+11. Cargos (painel -> Cargos + atribuir na aba Pessoas): nome + cor,
+    um cargo por pessoa. O nome aparece na cor do cargo com etiqueta
+    na lista de membros, no chat, na sala de voz e nos quadros.
+    ATENCAO: cargo e SO VISUAL/organizacao, NAO da permissao nenhuma.
+    Quem manda continua sendo so o dono (coroa).
+12. Mensagem de boas-vindas (painel -> Servidor): apelido que entra
+    pela PRIMEIRA vez ganha uma mensagem do sistema no canal
+    escolhido (padrao #geral), texto editavel com {nome}. Da para
+    desligar. Quem ja usava o FST nao recebe retroativa.
+13. Nome e icone do servidor (painel -> Servidor): nome, subtitulo e
+    icone editaveis, valendo para todo mundo na hora (barra lateral,
+    tela de entrada e titulo da aba). Icone validado igual a foto de
+    perfil; so o dono troca (precisa estar com a senha de dono).
+
+COMPATIBILIDADE
+data.json antigo abre sem migracao manual: cargos vazios, nome/icone
+padrao, boas-vindas ligadas e AFK ligado em 60 minutos com a sala
+criada na subida. Nada do que ja funcionava muda (painel, codigo
+pessoal, mute do dono, volume 200%, PWA, ping, Onix).
+
+INSTALAR / PUBLICAR A 2.0.9
+1. Extrair este zip POR CIMA da pasta fst-discord-v2 (com a 2.0.8).
+   Nao apagar target, data.json nem uploads.
+2. Fechar o servidor e ligar pelo LIGAR-FST.bat (recompila com a
+   pagina nova; a sala AFK aparece na lista de voz).
+3. Rodar PUBLICAR-ATUALIZACAO.bat com a versao 2.0.9, confirmar e
+   esperar o Actions verde (os testes rodam antes de compilar).
+4. Reabrir o app, aceitar a atualizacao e conferir em
+   Configuracoes -> Sobre: v2.0.9 dos dois lados.
+5. Teste rapido: entrar como dono -> Admin -> Cargos (criar um e
+   atribuir na aba Pessoas); Servidor (nome/icone, boas-vindas, AFK);
+   Configuracoes -> Voz e video -> Testar microfone com fone.

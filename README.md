@@ -197,7 +197,12 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   mono mesmo, sem quebrar a chamada. **Voz em estéreo** opcional
   (experimental, combine com bitrate 96+). Lembre: na malha P2P cada pessoa
   recebe uma cópia, então bitrate alto × muita gente pesa no upload
-- Teste de microfone (barrinha) e de câmera
+- **Testar microfone com retorno** (Configurações → Voz e vídeo): toca
+  sua voz de volta no alto-falante escolhido, com o processamento atual
+  (eco/ruído/AGC) e medidor de nível — só para você, sem enviar para
+  ninguém e sem derrubar a chamada em andamento. Use **fone**: sem fone
+  dá eco/apito. Para sozinho ao fechar as configurações ou trocar de
+  dispositivo. E teste de câmera
 - Trocar o apelido
 - **Tema** (igual à tela de temas do Discord): em Configurações → Tema,
   clique numa amostra e o tema **aplica na hora**, sem precisar salvar.
@@ -260,9 +265,30 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
 - **Canais**: texto/voz com nº de mensagens ou ocupantes; criar,
   renomear e apagar (o último canal de texto não pode ser apagado)
 - **Registro**: ações do dono com busca por texto, atualizado ao abrir
+- **Cargos**: criar/editar/apagar cargos (nome + cor) e atribuir na aba
+  **Pessoas** (um cargo por pessoa). O nome aparece na cor do cargo com
+  uma etiqueta ao lado — na lista de membros, no chat, na sala de voz e
+  nos quadros. ⚠️ Cargo é **só visual/organização: não dá permissão
+  nenhuma** (quem manda continua sendo só o dono, com a coroa 👑)
 - **Servidor**: aviso para todo mundo (faixa na tela de todos +
   registro), troca das senhas de entrada e de dono pela tela e
   backup num clique
+- **Nome e ícone do servidor** (aba Servidor): nome, subtítulo e ícone
+  editáveis, valendo para todo mundo na hora (barra lateral, tela de
+  entrada e título da aba). O ícone é validado igual à foto de perfil
+  (png/jpg/webp até 1 MB) e só o dono troca
+- **Mensagem de boas-vindas** (aba Servidor): quando um apelido entra
+  pela **primeira vez**, o servidor posta uma mensagem do sistema no
+  canal escolhido (padrão `#geral`), com texto editável usando
+  `{nome}` para o apelido. Dá para desligar. Quem já usava o FST não
+  recebe boas-vindas retroativas
+- **Sala AFK automática** (aba Servidor): existe uma sala de voz
+  **💤 AFK** (criada sozinha se não houver; dá para marcar outra sala
+  como AFK na aba Canais ou na aba Servidor). Quem ficar **mudo por
+  1 hora contínua** em voz (ensurdecido também conta; desmutar zera o
+  relógio; tempo configurável de 1 min a 24 h, ou desligar) é movido
+  para ela pelo servidor, recebe um aviso e fica no registro. Quem já
+  está no AFK não é movido de novo
 - **Senhas pela tela**: guardadas só como **hash com salt** no
   `data.json`, nunca em texto puro, e trocar exige digitar a senha de
   dono atual. **Precedência**: se o `.bat` define `FST_SENHA` /

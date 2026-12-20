@@ -79,6 +79,17 @@ const MAX_ANNOUNCEMENT: usize = 500;
 const MIN_PANEL_PASSWORD: usize = 6;
 const MAX_PANEL_PASSWORD: usize = 128;
 const BACKUP_TOKEN_TTL_MS: i64 = 5 * 60 * 1000;
+/// Cargos (só visual/organização, sem permissões) e identidade do servidor.
+const MAX_ROLES: usize = 50;
+const MAX_ROLE_NAME: usize = 24;
+const MAX_SERVER_NAME: usize = 48;
+const MAX_SERVER_SUBTITLE: usize = 80;
+const MAX_WELCOME_MESSAGE: usize = 500;
+const DEFAULT_WELCOME_MESSAGE: &str =
+    "👋 {nome} entrou no FST pela primeira vez. Seja bem-vindo(a)!";
+const DEFAULT_AFK_MINUTES: i64 = 60; // pedido do Rafael: mudo por 1 hora
+const MIN_AFK_MINUTES: i64 = 1;
+const MAX_AFK_MINUTES: i64 = 24 * 60;
 
 // ---------------------------------------------------------------------------
 // Modelos persistidos (data.json)
@@ -93,6 +104,9 @@ pub struct Channel {
     pub kind: String,
     #[serde(default)]
     pub topic: String,
+    /// sala de voz AFK (quem fica mudo tempo demais cai aqui)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub afk: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +146,9 @@ pub struct ChatMessage {
     /// anexo enviado junto (campo novo; data.json antigo abre sem ele)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment: Option<Attachment>,
+    /// mensagem do sistema/servidor (boas-vindas): não é uma pessoa
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub system: bool,
 }
 
 /// Anexo de uma mensagem (snapshot dos metadados; o arquivo em si fica em
@@ -271,6 +288,67 @@ pub struct KnownUser {
     pub last_seen_at: i64,
 }
 
+/// Cargo: nome + cor, só visual/organização (NÃO é permissão).
+/// Uma pessoa tem no máximo um cargo (user_roles: apelido minúsculo -> id).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Role {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub color: String, // #rrggbb validado no servidor
+}
+
+fn default_server_name() -> String { "FST".to_string() }
+fn default_server_subtitle() -> String { "Fracos e sem talento".to_string() }
+fn default_welcome_message() -> String { DEFAULT_WELCOME_MESSAGE.to_string() }
+fn default_true() -> bool { true }
+fn default_afk_minutes() -> i64 { DEFAULT_AFK_MINUTES }
+
+/// Identidade e regras do servidor, editáveis no painel do admin.
+/// Data.json antigo abre com os padrões (nome/ícone de sempre, boas-vindas
+/// ligadas, AFK ligado em 60 minutos).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerSettings {
+    #[serde(default = "default_server_name")]
+    pub name: String,
+    #[serde(default = "default_server_subtitle")]
+    pub subtitle: String,
+    /// /uploads/<id> do ícone enviado pelo dono (None = logo embutida)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default = "default_true")]
+    pub welcome_enabled: bool,
+    #[serde(default = "default_welcome_message")]
+    pub welcome_message: String,
+    /// canal de texto das boas-vindas (None = primeiro/#geral)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub welcome_channel_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub afk_enabled: bool,
+    #[serde(default = "default_afk_minutes")]
+    pub afk_minutes: i64,
+    /// sala de voz AFK (None = servidor cria/marca a sala "AFK")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub afk_channel_id: Option<String>,
+}
+impl Default for ServerSettings {
+    fn default() -> Self {
+        ServerSettings {
+            name: default_server_name(),
+            subtitle: default_server_subtitle(),
+            icon: None,
+            welcome_enabled: true,
+            welcome_message: default_welcome_message(),
+            welcome_channel_id: None,
+            afk_enabled: true,
+            afk_minutes: DEFAULT_AFK_MINUTES,
+            afk_channel_id: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct PersistedData {
     #[serde(default)]
@@ -307,6 +385,15 @@ struct PersistedData {
     /// senha de dono definida no painel: idem, FST_DONO_SENHA manda.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_password_hash: Option<String>,
+    /// cargos criados pelo dono (só visual; data antigo abre sem)
+    #[serde(default)]
+    roles: Vec<Role>,
+    /// apelido (minúsculas) -> id do cargo (um cargo por pessoa)
+    #[serde(default)]
+    user_roles: HashMap<String, String>,
+    /// nome/ícone/boas-vindas/AFK editáveis no painel
+    #[serde(default)]
+    server: ServerSettings,
 }
 
 // ---------------------------------------------------------------------------
@@ -340,6 +427,9 @@ struct Presence {
     server_muted: bool,
     #[serde(default)]
     server_deafened: bool,
+    /// cargo visual da pessoa (id em roles), se tiver
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -412,6 +502,9 @@ impl YtState {
 struct ClientHandle {
     tx: mpsc::UnboundedSender<String>,
     presence: Presence,
+    /// desde quando está mudo continuamente em voz (relógio do AFK);
+    /// None = não está contando (desmutado, fora de voz ou já no AFK)
+    muted_since_ms: Option<i64>,
     /// o dono expulsa/bane: a tarefa de envio acorda aqui e fecha o socket
     force_close: Arc<Notify>,
 }
@@ -1283,18 +1376,158 @@ fn profile_for_others(p: &Profile, is_self: bool) -> Profile {
     p
 }
 
+
+// ---------------------------------------------------------------------------
+// Cargos, identidade do servidor, boas-vindas e AFK (funções puras)
+// ---------------------------------------------------------------------------
+
+/// Nome de cargo válido: texto curto sem controle (sanitize_name corta).
+fn sanitize_role_name(raw: &str) -> Option<String> {
+    let name: String = raw.trim().chars().filter(|c| !c.is_control())
+        .take(MAX_ROLE_NAME).collect();
+    let name = name.trim().to_string();
+    if name.is_empty() { None } else { Some(name) }
+}
+/// Cor de cargo: só #rrggbb (vai para style= no cliente; nada além disso).
+fn valid_role_color(raw: &str) -> Option<String> {
+    let s = raw.trim().to_lowercase();
+    let hex = s.strip_prefix('#')?;
+    if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(format!("#{}", hex))
+    } else { None }
+}
+fn sanitize_server_text(raw: &str, max: usize) -> Option<String> {
+    let s: String = raw.trim().chars().filter(|c| !c.is_control())
+        .take(max).collect();
+    let s = s.trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+fn sanitize_welcome_message(raw: &str) -> Option<String> {
+    let s: String = raw.trim().chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(MAX_WELCOME_MESSAGE).collect();
+    let s = s.trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+/// Monta o texto de boas-vindas trocando {nome} (e {name}) pelo apelido.
+fn welcome_text(template: &str, name: &str) -> String {
+    template.replace("{nome}", name).replace("{name}", name)
+}
+/// Canal de texto das boas-vindas: o configurado, senão #geral, senão o
+/// primeiro canal de texto. None se não houver canal de texto.
+fn welcome_channel_id(data: &PersistedData) -> Option<String> {
+    if let Some(id) = &data.server.welcome_channel_id {
+        if data.channels.iter().any(|c| &c.id == id && c.kind == "text") {
+            return Some(id.clone());
+        }
+    }
+    data.channels.iter()
+        .find(|c| c.kind == "text" && (c.id == "geral" || c.name.eq_ignore_ascii_case("geral")))
+        .or_else(|| data.channels.iter().find(|c| c.kind == "text"))
+        .map(|c| c.id.clone())
+}
+/// Apelido já conhecido? (known_users, perfil ou autor de mensagem antiga —
+/// assim quem já usava o FST antes desta versão não ganha boas-vindas.)
+fn nickname_already_known(data: &PersistedData, name: &str) -> bool {
+    let key = profile_key(name);
+    data.known_users.values().any(|u| profile_key(&u.name) == key)
+        || data.profiles.contains_key(&key)
+        || data.messages.values().flatten()
+            .any(|m| !m.system && profile_key(&m.author) == key)
+}
+/// Garante a sala AFK: usa a configurada/marcada, senão uma voz chamada
+/// "AFK", senão cria. Marca só ela como afk e guarda o id nas settings.
+/// Devolve (id, mudou_algo).
+fn ensure_afk_channel(data: &mut PersistedData) -> (String, bool) {
+    let mut changed = false;
+    let existing = data.server.afk_channel_id.clone()
+        .filter(|id| data.channels.iter().any(|c| &c.id == id && c.kind == "voice"))
+        .or_else(|| data.channels.iter().find(|c| c.kind == "voice" && c.afk).map(|c| c.id.clone()))
+        .or_else(|| data.channels.iter()
+            .find(|c| c.kind == "voice" && c.name.eq_ignore_ascii_case("afk"))
+            .map(|c| c.id.clone()));
+    let id = match existing {
+        Some(id) => id,
+        None => {
+            let id = if data.channels.iter().any(|c| c.id == "voz-afk") {
+                Uuid::new_v4().to_string()
+            } else { "voz-afk".to_string() };
+            data.channels.push(Channel {
+                id: id.clone(), name: "AFK".into(), kind: "voice".into(),
+                topic: String::new(), afk: true,
+            });
+            changed = true;
+            id
+        }
+    };
+    for c in data.channels.iter_mut() {
+        let want = c.id == id;
+        if c.afk != want { c.afk = want; changed = true; }
+    }
+    if data.server.afk_channel_id.as_deref() != Some(id.as_str()) {
+        data.server.afk_channel_id = Some(id.clone());
+        changed = true;
+    }
+    (id, changed)
+}
+/// Relógio do AFK de uma sessão: conta só mudo (ou ensurdecido) contínuo
+/// dentro de voz e fora da sala AFK. Desmutar/sair/entrar no AFK zera.
+fn refresh_muted_since(handle: &mut ClientHandle, afk_channel_id: Option<&str>, now: i64) {
+    let p = &handle.presence;
+    let counting = p.voice_channel.is_some()
+        && p.voice_channel.as_deref() != afk_channel_id
+        && (p.muted || p.deafened || p.server_muted || p.server_deafened);
+    if counting {
+        if handle.muted_since_ms.is_none() {
+            handle.muted_since_ms = Some(now);
+        }
+    } else {
+        handle.muted_since_ms = None;
+    }
+}
+/// Chegou a hora de cair para o AFK? (relógio injetável p/ teste)
+fn afk_due(muted_since_ms: Option<i64>, now: i64, minutes: i64, enabled: bool) -> bool {
+    enabled && minutes > 0 && muted_since_ms
+        .map(|since| now - since >= minutes * 60_000)
+        .unwrap_or(false)
+}
+fn afk_minutes_label(minutes: i64) -> String {
+    if minutes == 60 { "1 hora".to_string() }
+    else if minutes % 60 == 0 { format!("{} horas", minutes / 60) }
+    else { format!("{} minutos", minutes) }
+}
+/// Identidade pública do servidor (welcome/config/broadcast; sem segredo).
+fn server_public_json(data: &PersistedData) -> serde_json::Value {
+    serde_json::json!({
+        "name": data.server.name,
+        "subtitle": data.server.subtitle,
+        "icon": data.server.icon,
+        "afk_enabled": data.server.afk_enabled,
+        "afk_minutes": data.server.afk_minutes,
+        "afk_channel_id": data.server.afk_channel_id,
+    })
+}
+/// Apaga um cargo e limpa quem tinha ele. Devolve o cargo removido.
+fn delete_role(data: &mut PersistedData, role_id: &str) -> Option<Role> {
+    let pos = data.roles.iter().position(|r| r.id == role_id)?;
+    let role = data.roles.remove(pos);
+    data.user_roles.retain(|_, id| id != role_id);
+    Some(role)
+}
+
 // ---------------------------------------------------------------------------
 // Persistência atômica
 // ---------------------------------------------------------------------------
 
 fn default_data() -> PersistedData {
     let channels = vec![
-        Channel { id: "geral".into(), name: "geral".into(), kind: "text".into(), topic: "Conversa geral do FST".into() },
-        Channel { id: "clips".into(), name: "clips".into(), kind: "text".into(), topic: "Os melhores (e piores) clips".into() },
-        Channel { id: "memes".into(), name: "memes".into(), kind: "text".into(), topic: "Só meme bom".into() },
-        Channel { id: "jogos".into(), name: "jogos".into(), kind: "text".into(), topic: "Partidas, lobby e rage".into() },
-        Channel { id: "voz-geral".into(), name: "Geral".into(), kind: "voice".into(), topic: String::new() },
-        Channel { id: "voz-jogos".into(), name: "Jogos".into(), kind: "voice".into(), topic: String::new() },
+        Channel { id: "geral".into(), name: "geral".into(), kind: "text".into(), topic: "Conversa geral do FST".into(), afk: false },
+        Channel { id: "clips".into(), name: "clips".into(), kind: "text".into(), topic: "Os melhores (e piores) clips".into(), afk: false },
+        Channel { id: "memes".into(), name: "memes".into(), kind: "text".into(), topic: "Só meme bom".into(), afk: false },
+        Channel { id: "jogos".into(), name: "jogos".into(), kind: "text".into(), topic: "Partidas, lobby e rage".into(), afk: false },
+        Channel { id: "voz-geral".into(), name: "Geral".into(), kind: "voice".into(), topic: String::new(), afk: false },
+        Channel { id: "voz-afk".into(), name: "AFK".into(), kind: "voice".into(), topic: String::new(), afk: true },
+        Channel { id: "voz-jogos".into(), name: "Jogos".into(), kind: "voice".into(), topic: String::new(), afk: false },
     ];
     let mut messages = HashMap::new();
     messages.insert(
@@ -1310,6 +1543,7 @@ fn default_data() -> PersistedData {
             reactions: vec![],
             reply_to: None,
             attachment: None,
+            system: true,
         }],
     );
     PersistedData {
@@ -1324,6 +1558,12 @@ fn default_data() -> PersistedData {
         known_users: HashMap::new(),
         server_password_hash: None,
         owner_password_hash: None,
+        roles: Vec::new(),
+        user_roles: HashMap::new(),
+        server: ServerSettings {
+            afk_channel_id: Some("voz-afk".to_string()),
+            ..Default::default()
+        },
     }
 }
 
@@ -1453,6 +1693,108 @@ async fn broadcast_owner_log(state: &SharedState) {
         &serde_json::json!({ "event": "owner_log", "entries": entries }).to_string(),
     )
     .await;
+}
+
+
+/// Cargos para todo mundo (nome/cor no chat e na lista) + presença com
+/// o role_id atualizado de quem está online.
+async fn broadcast_roles(state: &SharedState) {
+    let (roles, user_roles) = {
+        let data = state.data.lock().await;
+        (data.roles.clone(), data.user_roles.clone())
+    };
+    {
+        let mut clients = state.clients.lock().await;
+        for c in clients.values_mut() {
+            if !c.presence.name.is_empty() {
+                c.presence.role_id = user_roles
+                    .get(&profile_key(&c.presence.name))
+                    .cloned()
+                    .filter(|id| roles.iter().any(|r| &r.id == id));
+            }
+        }
+    }
+    let _ = state.tx.send(serde_json::json!({
+        "event": "roles_updated", "roles": roles, "user_roles": user_roles,
+    }).to_string());
+    broadcast_presence(state).await;
+}
+
+/// Identidade do servidor para todo mundo (nome/subtítulo/ícone/AFK).
+async fn broadcast_server(state: &SharedState) {
+    let payload = {
+        let data = state.data.lock().await;
+        serde_json::json!({
+            "event": "server_updated",
+            "server": server_public_json(&data),
+            "channels": data.channels,
+        }).to_string()
+    };
+    let _ = state.tx.send(payload);
+}
+
+/// Vigia do AFK: a cada 30s, quem está mudo continuamente há tempo
+/// demais (padrão 1 hora, configurável no painel) cai para a sala AFK.
+/// O servidor move na presença, avisa a pessoa (o cliente refaz a parte
+/// local igual ao "move" do dono) e registra no log do dono.
+async fn afk_watch_loop(state: SharedState) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let now = now_ms();
+        let (enabled, minutes, afk_id, afk_name) = {
+            let mut data = state.data.lock().await;
+            let (id, changed) = ensure_afk_channel(&mut data);
+            if changed { save_data(&state.data_file, &data); }
+            let name = data.channels.iter().find(|c| c.id == id)
+                .map(|c| c.name.clone()).unwrap_or_else(|| "AFK".to_string());
+            (data.server.afk_enabled, data.server.afk_minutes, id, name)
+        };
+        if !enabled { continue; }
+        let mut moved: Vec<(String, String, String)> = Vec::new(); // client, apelido, user_id
+        {
+            let mut clients = state.clients.lock().await;
+            for (id, c) in clients.iter_mut() {
+                if c.presence.name.is_empty() { continue; }
+                refresh_muted_since(c, Some(&afk_id), now);
+                let in_voice = c.presence.voice_channel.is_some();
+                let in_afk = c.presence.voice_channel.as_deref() == Some(afk_id.as_str());
+                if in_voice && !in_afk && afk_due(c.muted_since_ms, now, minutes, enabled) {
+                    c.presence.voice_channel = Some(afk_id.clone());
+                    c.presence.watching.clear();
+                    c.muted_since_ms = None;
+                    moved.push((id.clone(), c.presence.name.clone(), c.presence.user_id.clone()));
+                }
+            }
+            if !moved.is_empty() {
+                let ids: HashSet<&String> = moved.iter().map(|(id, _, _)| id).collect();
+                for c in clients.values_mut() {
+                    c.presence.watching.retain(|w| !ids.contains(w));
+                }
+            }
+        }
+        if moved.is_empty() { continue; }
+        for (client_id, name, user_id) in &moved {
+            send_direct(&state, client_id, serde_json::json!({
+                "event": "owner_notice",
+                "action": "afk_move",
+                "channel_id": afk_id,
+                "message": format!(
+                    "Você foi movido para {} por ficar mudo por {}. Desmute para voltar a conversar.",
+                    afk_name, afk_minutes_label(minutes)),
+            }).to_string());
+            record_owner_action(&state, OwnerLogEntry {
+                id: Uuid::new_v4().to_string(),
+                timestamp: now,
+                actor: "Sistema".to_string(),
+                actor_user_id: String::new(),
+                action: "afk_move".to_string(),
+                target_name: name.clone(),
+                target_user_id: user_id.clone(),
+                detail: format!("mudo por {} -> {}", afk_minutes_label(minutes), afk_name),
+            }).await;
+        }
+        broadcast_presence(&state).await;
+    }
 }
 
 fn owner_log_entry(
@@ -1676,6 +2018,7 @@ async fn build_admin_snapshot(state: &SharedState) -> serde_json::Value {
         kicked_until_ms: Option<i64>,
         first_seen_at: i64,
         last_seen_at: i64,
+        role_id: Option<String>,
     }
     let mut people: HashMap<String, PersonRow> = HashMap::new();
     let row_for = |people: &mut HashMap<String, PersonRow>, name: &str, user_id: &str| {
@@ -1769,6 +2112,10 @@ async fn build_admin_snapshot(state: &SharedState) -> serde_json::Value {
             }
         }
     }
+    for row in people.values_mut() {
+        row.role_id = data.user_roles.get(&profile_key(&row.name)).cloned()
+            .filter(|id| data.roles.iter().any(|r| &r.id == id));
+    }
     let mut people_list: Vec<serde_json::Value> = people
         .into_values()
         .map(|r| {
@@ -1790,6 +2137,7 @@ async fn build_admin_snapshot(state: &SharedState) -> serde_json::Value {
                 "kicked_until_ms": r.kicked_until_ms,
                 "first_seen_at": r.first_seen_at,
                 "last_seen_at": r.last_seen_at,
+                "role_id": r.role_id,
             })
         })
         .collect();
@@ -1825,6 +2173,7 @@ async fn build_admin_snapshot(state: &SharedState) -> serde_json::Value {
                 "topic": c.topic,
                 "messages": messages,
                 "occupants": occupants,
+                "afk": c.afk,
             })
         })
         .collect();
@@ -1861,6 +2210,19 @@ async fn build_admin_snapshot(state: &SharedState) -> serde_json::Value {
         },
         "people": people_list,
         "channels": channels,
+        "roles": data.roles,
+        "user_roles": data.user_roles,
+        "server": {
+            "name": data.server.name,
+            "subtitle": data.server.subtitle,
+            "icon": data.server.icon,
+            "welcome_enabled": data.server.welcome_enabled,
+            "welcome_message": data.server.welcome_message,
+            "welcome_channel_id": data.server.welcome_channel_id,
+            "afk_enabled": data.server.afk_enabled,
+            "afk_minutes": data.server.afk_minutes,
+            "afk_channel_id": data.server.afk_channel_id,
+        },
         "bans": data.bans,
         "owner_log": data.owner_log,
         "passwords": {
@@ -2048,11 +2410,13 @@ async fn health() -> Json<serde_json::Value> {
 }
 
 async fn config(State(state): State<SharedState>) -> Json<serde_json::Value> {
+    let server = { server_public_json(&*state.data.lock().await) };
     Json(serde_json::json!({
         "senha_required": current_senha(&state).await.is_some(),
         "dono_enabled": current_dono_senha(&state).await.is_some(),
         "ice_servers": state.ice_servers,
         "server_time_ms": now_ms(),
+        "server": server,
     }))
 }
 
@@ -2431,6 +2795,99 @@ async fn upload_avatar(
     handle_upload(&state, &headers, &ip, body, true).await
 }
 
+
+/// Ícone do servidor (painel do admin): só dono, imagem validada igual
+/// à foto de perfil (png/jpg/webp até 1 MB, magic bytes). Cabeçalhos de
+/// identidade iguais ao upload + X-FST-Dono-Senha com a senha de dono
+/// (mesmo limite de tentativas do hello).
+async fn upload_server_icon(
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let ip = client_ip(
+        peer.ip(),
+        headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()),
+        headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
+    );
+    let (name, _user_id) = match upload_identity(&state, &headers, &ip).await {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    let dono_cred = match current_dono_senha(&state).await {
+        Some(c) => c,
+        None => return json_error(StatusCode::FORBIDDEN,
+            "Este servidor não tem senha de dono configurada."),
+    };
+    let key = auth_key("dono", &ip, &name);
+    if let Some(retry) = auth_blocked_for(&state, &key, now_ms()) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS,
+            &format!("Muitas tentativas de senha de dono. Aguarde {}s.", retry));
+    }
+    let given = pct_decode(&header_str(&headers, "x-fst-dono-senha"));
+    if given.is_empty() || !dono_cred.verify(&given) {
+        let msg = match auth_failed(&state, &key, now_ms()) {
+            Some(secs) => format!(
+                "Senha de dono incorreta. Muitas tentativas: aguarde {}s.", secs),
+            None => "Senha de dono incorreta.".to_string(),
+        };
+        return json_error(StatusCode::UNAUTHORIZED, &msg);
+    }
+    auth_succeeded(&state, &key);
+    let original = sanitize_original_name(&pct_decode(&header_str(&headers, "x-fst-filename")));
+    let content_type = header_str(&headers, header::CONTENT_TYPE.as_str());
+    let (ext, mime, _kind) = match validate_upload(&original, &content_type, &body, true) {
+        Ok(x) => x,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, &msg),
+    };
+    let id = Uuid::new_v4().to_string();
+    let disk_name = format!("server-icon/{}.{}", id, ext);
+    let path = state.uploads_dir.join(&disk_name);
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR,
+                "Não consegui criar a pasta de uploads no servidor.");
+        }
+    }
+    if std::fs::write(&path, &body).is_err() {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR,
+            "Não consegui guardar o ícone no servidor.");
+    }
+    let url = format!("/uploads/{}", id);
+    {
+        let mut data = state.data.lock().await;
+        data.uploads.insert(id.clone(), UploadMeta {
+            id: id.clone(),
+            disk_name,
+            original_name: original.clone(),
+            size: body.len() as u64,
+            mime: mime.to_string(),
+            kind: "server_icon".to_string(),
+            uploader: name.clone(),
+            created_at: now_ms(),
+        });
+        data.server.icon = Some(url.clone());
+        push_owner_log(&mut data, OwnerLogEntry {
+            id: Uuid::new_v4().to_string(),
+            timestamp: now_ms(),
+            actor: name.clone(),
+            actor_user_id: String::new(),
+            action: "set_server_icon".to_string(),
+            target_name: String::new(),
+            target_user_id: String::new(),
+            detail: "ícone do servidor trocado pelo painel".to_string(),
+        });
+        save_data(&state.data_file, &data);
+    }
+    broadcast_server(&state).await;
+    broadcast_owner_log(&state).await;
+    (StatusCode::OK, Json(serde_json::json!({
+        "id": id, "name": original, "size": body.len(),
+        "mime": mime, "kind": "server_icon", "url": url,
+    })))
+}
+
 /// Avisa todo mundo de um perfil novo (invisível mascarado p/ os outros).
 async fn broadcast_profile(state: &SharedState, name: &str, profile: &Profile) {
     let clients = state.clients.lock().await;
@@ -2490,7 +2947,7 @@ async fn serve_upload(
         Err(_) => return not_found(),
     };
     // imagem/foto mostra inline; o resto baixa com o nome original
-    let disposition = if meta.kind == "image" || meta.kind == "avatar" {
+    let disposition = if meta.kind == "image" || meta.kind == "avatar" || meta.kind == "server_icon" {
         "inline".to_string()
     } else {
         let safe: String = meta
@@ -2623,6 +3080,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
                     id: client_id.clone(),
                     ..Default::default()
                 },
+                muted_since_ms: None,
                 force_close: force_close.clone(),
             },
         );
@@ -2933,15 +3391,53 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         s.name = name;
         s.authed = true;
         s.is_owner = is_owner;
+        // primeira vez deste apelido? (antes de registrar como conhecido;
+        // quem já usava o FST não recebe boas-vindas retroativas)
+        let first_time = {
+            let data = state.data.lock().await;
+            !nickname_already_known(&data, &s.name)
+        };
         // painel do admin: lembra quem já entrou (aba Pessoas)
+        // + boas-vindas automática na primeira entrada (mensagem do
+        // sistema no canal configurado/#geral; entra no histórico antes
+        // do welcome, então quem chegou já vê, e os outros recebem o
+        // evento logo depois)
+        let mut welcome_msg: Option<ChatMessage> = None;
         {
             let mut data = state.data.lock().await;
-            if remember_known_user(&mut data, &s.name, &s.user_id, now) {
+            let mut changed = remember_known_user(&mut data, &s.name, &s.user_id, now);
+            if first_time && data.server.welcome_enabled {
+                if let Some(channel_id) = welcome_channel_id(&data) {
+                    let msg = ChatMessage {
+                        id: Uuid::new_v4().to_string(),
+                        channel_id: channel_id.clone(),
+                        author: "Sistema".to_string(),
+                        author_id: "fst-system".to_string(),
+                        content: welcome_text(&data.server.welcome_message.clone(), &s.name),
+                        timestamp: now,
+                        edited: false,
+                        reactions: vec![],
+                        reply_to: None,
+                        attachment: None,
+                        system: true,
+                    };
+                    let list = data.messages.entry(channel_id.clone()).or_default();
+                    list.push(msg.clone());
+                    if list.len() > MAX_HISTORY_PER_CHANNEL {
+                        let excess = list.len() - MAX_HISTORY_PER_CHANNEL;
+                        list.drain(0..excess);
+                    }
+                    prune_pins(&mut data, &channel_id);
+                    welcome_msg = Some(msg);
+                    changed = true;
+                }
+            }
+            if changed {
                 save_data(&state.data_file, &data);
             }
         }
 
-        let (channels, messages, pins, profile, profiles, my_dms, bans, owner_log, has_pin, owner_pins) = {
+        let (channels, messages, pins, profile, profiles, my_dms, bans, owner_log, has_pin, owner_pins, roles, user_roles, server_public) = {
             let data = state.data.lock().await;
             let profile = data
                 .profiles
@@ -2989,6 +3485,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 data.owner_log.clone(),
                 has_pin,
                 pin_nicknames(&data),
+                data.roles.clone(),
+                data.user_roles.clone(),
+                server_public_json(&data),
             )
         };
         {
@@ -3000,6 +3499,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 c.presence.status = profile.status.clone();
                 c.presence.activity = profile.activity.clone();
                 c.presence.is_owner = s.is_owner;
+                c.presence.role_id = user_roles
+                    .get(&profile_key(&s.name))
+                    .cloned()
+                    .filter(|id| roles.iter().any(|r| &r.id == id));
             }
         }
         let users: Vec<Presence> = {
@@ -3025,6 +3528,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             "profiles": profiles,
             "dms": my_dms,
             "is_owner": s.is_owner,
+            "roles": roles,
+            "user_roles": user_roles,
+            "server": server_public,
             "has_pin": has_pin,
             "dono_enabled": dono_cred.is_some(),
             "yt": yt,
@@ -3040,6 +3546,17 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             welcome["owner_blocked_until_ms"] = serde_json::json!(until);
         }
         send_direct(state, &s.client_id, welcome.to_string());
+        if let Some(msg) = welcome_msg {
+            // quem já estava dentro recebe a boas-vindas ao vivo
+            // (quem chegou já a viu no histórico do welcome)
+            let payload = serde_json::json!({ "event": "message", "message": msg }).to_string();
+            let clients = state.clients.lock().await;
+            for (id, c) in clients.iter() {
+                if id != &s.client_id && !c.presence.name.is_empty() {
+                    let _ = c.tx.send(payload.clone());
+                }
+            }
+        }
         broadcast_presence(state).await;
         return true;
     }
@@ -3128,6 +3645,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 reactions: vec![],
                 reply_to,
                 attachment,
+                system: false,
             };
             let list = data.messages.entry(channel_id.to_string()).or_default();
             list.push(msg.clone());
@@ -3348,6 +3866,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 name,
                 kind: kind.to_string(),
                 topic: String::new(),
+                afk: false,
             };
             data.channels.push(channel.clone());
             save_data(&state.data_file, &data);
@@ -3360,11 +3879,12 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         // --- voz / presença --------------------------------------------------
         "voice_join" => {
             let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
-            let is_voice = {
+            let (is_voice, afk_id) = {
                 let data = state.data.lock().await;
-                data.channels
-                    .iter()
-                    .any(|c| c.id == channel_id && c.kind == "voice")
+                (
+                    data.channels.iter().any(|c| c.id == channel_id && c.kind == "voice"),
+                    data.server.afk_channel_id.clone(),
+                )
             };
             if is_voice {
                 let mut clients = state.clients.lock().await;
@@ -3378,6 +3898,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     c.presence.camera = false;
                     c.presence.screen = false;
                     c.presence.watching.clear();
+                    // relógio do AFK: entrou mudo, começa a contar agora
+                    c.muted_since_ms = None;
+                    refresh_muted_since(c, afk_id.as_deref(), now_ms());
                 }
                 drop(clients);
                 broadcast_presence(state).await;
@@ -3391,6 +3914,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 c.presence.camera = false;
                 c.presence.screen = false;
                 c.presence.watching.clear();
+                c.muted_since_ms = None; // fora de voz não conta p/ o AFK
             }
             // quem assistia a tela dele sai da contagem junto
             for c in clients.values_mut() {
@@ -3401,6 +3925,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "voice_state" => {
+            let afk_id = { state.data.lock().await.server.afk_channel_id.clone() };
             let mut clients = state.clients.lock().await;
             if let Some(c) = clients.get_mut(&s.client_id) {
                 if let Some(x) = v.get("muted").and_then(|x| x.as_bool()) {
@@ -3419,6 +3944,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 if let Some(x) = v.get("screen").and_then(|x| x.as_bool()) {
                     c.presence.screen = x;
                 }
+                refresh_muted_since(c, afk_id.as_deref(), now_ms());
             }
             let screen_off = v.get("screen").and_then(|x| x.as_bool()) == Some(false);
             if screen_off {
@@ -4028,6 +4554,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             return true;
                         }
                     }
+                    let afk_id = { state.data.lock().await.server.afk_channel_id.clone() };
                     let mut notice: Option<(String, String)> = None; // (client_id, json)
                     let mut refusal: Option<&str> = None;
                     let mut log_target: Option<(String, String)> = None; // (apelido, user_id)
@@ -4085,6 +4612,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                             format!("{} (dono) moveu você para outra sala de voz.", s.name)
                                         }
                                     };
+                                    refresh_muted_since(c, afk_id.as_deref(), now_ms());
                                     log_target = Some((target_name, target_user_id));
                                     notice = Some((
                                         target_id.to_string(),
@@ -4129,6 +4657,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 "delete_channel" => {
                     let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
                     let mut occupants: Vec<String> = Vec::new();
+                    let mut recreated_afk: Option<Channel> = None;
                     {
                         let mut data = state.data.lock().await;
                         let chan = data.channels.iter().find(|c| c.id == channel_id).cloned();
@@ -4145,6 +4674,16 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         data.channels.retain(|c| c.id != channel_id);
                         data.messages.remove(channel_id);
                         data.pins.remove(channel_id);
+                        if data.server.welcome_channel_id.as_deref() == Some(channel_id) {
+                            data.server.welcome_channel_id = None;
+                        }
+                        if chan.afk || data.server.afk_channel_id.as_deref() == Some(channel_id) {
+                            // a sala AFK volta sozinha (regra do servidor)
+                            data.server.afk_channel_id = None;
+                            let (new_id, _) = ensure_afk_channel(&mut data);
+                            recreated_afk = data.channels.iter()
+                                .find(|c| c.id == new_id).cloned();
+                        }
                         push_owner_log(
                             &mut data,
                             owner_log_entry(
@@ -4177,6 +4716,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         })
                         .to_string(),
                     );
+                    if let Some(chan) = recreated_afk {
+                        let _ = state.tx.send(
+                            serde_json::json!({ "event": "channel_created", "channel": chan })
+                                .to_string(),
+                        );
+                        broadcast_server(state).await;
+                    }
                     for id in occupants {
                         send_direct(
                             state,
@@ -4623,6 +5169,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             name,
                             kind: kind.to_string(),
                             topic: String::new(),
+                            afk: false,
                         };
                         data.channels.push(channel.clone());
                         push_owner_log(
@@ -4875,6 +5422,273 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         .to_string(),
                     );
                 }
+                // --- cargos (só visual/organização, sem permissões) ------
+                "create_role" | "update_role" => {
+                    let name = match v.get("name").and_then(|x| x.as_str())
+                        .and_then(sanitize_role_name) {
+                        Some(n) => n,
+                        None => {
+                            send_direct(state, &s.client_id, err_json("Dê um nome ao cargo (até 24 caracteres)."));
+                            return true;
+                        }
+                    };
+                    let color = match v.get("color").and_then(|x| x.as_str())
+                        .and_then(valid_role_color) {
+                        Some(c) => c,
+                        None => {
+                            send_direct(state, &s.client_id, err_json("Cor do cargo inválida (use o seletor de cor)."));
+                            return true;
+                        }
+                    };
+                    let role_id = v.get("role_id").and_then(|x| x.as_str()).unwrap_or("");
+                    let result = {
+                        let mut data = state.data.lock().await;
+                        if data.roles.iter().any(|r| r.id != role_id
+                            && r.name.eq_ignore_ascii_case(&name)) {
+                            Err("Já existe um cargo com esse nome.".to_string())
+                        } else if action == "create_role" {
+                            if data.roles.len() >= MAX_ROLES {
+                                Err("Limite de cargos atingido.".to_string())
+                            } else {
+                                let role = Role { id: Uuid::new_v4().to_string(), name: name.clone(), color };
+                                data.roles.push(role);
+                                push_owner_log(&mut data, owner_log_entry(
+                                    s, "create_role", &name, "", "cargo criado (só visual)"));
+                                save_data(&state.data_file, &data);
+                                Ok(format!("Cargo {} criado.", name))
+                            }
+                        } else {
+                            match data.roles.iter_mut().find(|r| r.id == role_id) {
+                                Some(role) => {
+                                    role.name = name.clone();
+                                    role.color = color;
+                                    push_owner_log(&mut data, owner_log_entry(
+                                        s, "update_role", &name, "", "cargo editado"));
+                                    save_data(&state.data_file, &data);
+                                    Ok(format!("Cargo {} atualizado.", name))
+                                }
+                                None => Err("Cargo não encontrado.".to_string()),
+                            }
+                        }
+                    };
+                    match result {
+                        Ok(message) => {
+                            broadcast_roles(state).await;
+                            broadcast_owner_log(state).await;
+                            send_direct(state, &s.client_id, serde_json::json!({
+                                "event": "owner_action_ok", "action": action,
+                                "message": message,
+                            }).to_string());
+                        }
+                        Err(msg) => send_direct(state, &s.client_id, err_json(&msg)),
+                    }
+                }
+                "delete_role" => {
+                    let role_id = v.get("role_id").and_then(|x| x.as_str()).unwrap_or("");
+                    let removed = {
+                        let mut data = state.data.lock().await;
+                        let removed = delete_role(&mut data, role_id);
+                        if let Some(role) = &removed {
+                            push_owner_log(&mut data, owner_log_entry(
+                                s, "delete_role", &role.name, "",
+                                "cargo apagado; quem tinha ficou sem cargo"));
+                            save_data(&state.data_file, &data);
+                        }
+                        removed
+                    };
+                    match removed {
+                        Some(role) => {
+                            broadcast_roles(state).await;
+                            broadcast_owner_log(state).await;
+                            send_direct(state, &s.client_id, serde_json::json!({
+                                "event": "owner_action_ok", "action": action,
+                                "message": format!("Cargo {} apagado.", role.name),
+                            }).to_string());
+                        }
+                        None => send_direct(state, &s.client_id, err_json("Cargo não encontrado.")),
+                    }
+                }
+                "assign_role" => {
+                    // um cargo por pessoa, pelo apelido (vale offline também)
+                    let target_name = match v.get("name").and_then(|x| x.as_str())
+                        .and_then(sanitize_name) {
+                        Some(n) => n,
+                        None => {
+                            send_direct(state, &s.client_id, err_json("Apelido inválido."));
+                            return true;
+                        }
+                    };
+                    let role_id = v.get("role_id").and_then(|x| x.as_str()).unwrap_or("");
+                    let result = {
+                        let mut data = state.data.lock().await;
+                        if role_id.is_empty() {
+                            data.user_roles.remove(&profile_key(&target_name));
+                            push_owner_log(&mut data, owner_log_entry(
+                                s, "assign_role", &target_name, "", "ficou sem cargo"));
+                            save_data(&state.data_file, &data);
+                            Ok(format!("{} ficou sem cargo.", target_name))
+                        } else {
+                            match data.roles.iter().find(|r| r.id == role_id).cloned() {
+                                Some(role) => {
+                                    data.user_roles.insert(
+                                        profile_key(&target_name), role.id.clone());
+                                    push_owner_log(&mut data, owner_log_entry(
+                                        s, "assign_role", &target_name, "",
+                                        &format!("cargo {}", role.name)));
+                                    save_data(&state.data_file, &data);
+                                    Ok(format!("{} agora é {}.", target_name, role.name))
+                                }
+                                None => Err("Cargo não encontrado.".to_string()),
+                            }
+                        }
+                    };
+                    match result {
+                        Ok(message) => {
+                            broadcast_roles(state).await;
+                            broadcast_owner_log(state).await;
+                            send_direct(state, &s.client_id, serde_json::json!({
+                                "event": "owner_action_ok", "action": action,
+                                "message": message,
+                            }).to_string());
+                        }
+                        Err(msg) => send_direct(state, &s.client_id, err_json(&msg)),
+                    }
+                }
+                // --- identidade do servidor (nome/subtítulo; ícone é upload)
+                "set_server_identity" => {
+                    let name = match v.get("name").and_then(|x| x.as_str())
+                        .and_then(|raw| sanitize_server_text(raw, MAX_SERVER_NAME)) {
+                        Some(n) => n,
+                        None => {
+                            send_direct(state, &s.client_id, err_json("Dê um nome ao servidor (até 48 caracteres)."));
+                            return true;
+                        }
+                    };
+                    let subtitle = v.get("subtitle").and_then(|x| x.as_str())
+                        .and_then(|raw| sanitize_server_text(raw, MAX_SERVER_SUBTITLE))
+                        .unwrap_or_default();
+                    {
+                        let mut data = state.data.lock().await;
+                        data.server.name = name.clone();
+                        data.server.subtitle = subtitle;
+                        push_owner_log(&mut data, owner_log_entry(
+                            s, "set_server_identity", &name, "",
+                            "nome/subtítulo do servidor editados no painel"));
+                        save_data(&state.data_file, &data);
+                    }
+                    broadcast_server(state).await;
+                    broadcast_owner_log(state).await;
+                    send_direct(state, &s.client_id, serde_json::json!({
+                        "event": "owner_action_ok", "action": action,
+                        "message": format!("Servidor agora se chama {}.", name),
+                    }).to_string());
+                }
+                "clear_server_icon" => {
+                    {
+                        let mut data = state.data.lock().await;
+                        data.server.icon = None;
+                        push_owner_log(&mut data, owner_log_entry(
+                            s, "clear_server_icon", "", "",
+                            "ícone do servidor voltou para a logo padrão"));
+                        save_data(&state.data_file, &data);
+                    }
+                    broadcast_server(state).await;
+                    broadcast_owner_log(state).await;
+                    send_direct(state, &s.client_id, serde_json::json!({
+                        "event": "owner_action_ok", "action": action,
+                        "message": "Ícone voltou para a logo padrão.",
+                    }).to_string());
+                }
+                // --- boas-vindas automática -------------------------------
+                "set_welcome" => {
+                    let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+                    let message = match v.get("message").and_then(|x| x.as_str())
+                        .and_then(sanitize_welcome_message) {
+                        Some(m) => m,
+                        None => {
+                            send_direct(state, &s.client_id, err_json("Escreva a mensagem de boas-vindas (use {nome} para o apelido)."));
+                            return true;
+                        }
+                    };
+                    let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
+                    let result = {
+                        let mut data = state.data.lock().await;
+                        if !channel_id.is_empty()
+                            && !data.channels.iter().any(|c| c.id == channel_id && c.kind == "text") {
+                            Err("Canal de boas-vindas inválido.".to_string())
+                        } else {
+                            data.server.welcome_enabled = enabled;
+                            data.server.welcome_message = message;
+                            data.server.welcome_channel_id = if channel_id.is_empty() {
+                                None
+                            } else { Some(channel_id.to_string()) };
+                            push_owner_log(&mut data, owner_log_entry(
+                                s, "set_welcome", "", "",
+                                if enabled { "boas-vindas ligadas/editadas" }
+                                else { "boas-vindas desligadas" }));
+                            save_data(&state.data_file, &data);
+                            Ok(())
+                        }
+                    };
+                    match result {
+                        Ok(()) => {
+                            broadcast_owner_log(state).await;
+                            send_direct(state, &s.client_id, serde_json::json!({
+                                "event": "owner_action_ok", "action": action,
+                                "message": if enabled {
+                                    "Boas-vindas salvas e ligadas."
+                                } else { "Boas-vindas desligadas." },
+                            }).to_string());
+                        }
+                        Err(msg) => send_direct(state, &s.client_id, err_json(&msg)),
+                    }
+                }
+                // --- AFK: ligar/desligar, tempo e sala ---------------------
+                "set_afk" => {
+                    let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+                    let minutes = v.get("minutes").and_then(|x| x.as_i64())
+                        .unwrap_or(DEFAULT_AFK_MINUTES);
+                    if !(MIN_AFK_MINUTES..=MAX_AFK_MINUTES).contains(&minutes) {
+                        send_direct(state, &s.client_id, err_json("Tempo do AFK precisa ser de 1 minuto a 24 horas."));
+                        return true;
+                    }
+                    let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
+                    let result = {
+                        let mut data = state.data.lock().await;
+                        if !channel_id.is_empty()
+                            && !data.channels.iter().any(|c| c.id == channel_id && c.kind == "voice") {
+                            Err("Sala AFK inválida (precisa ser canal de voz).".to_string())
+                        } else {
+                            data.server.afk_enabled = enabled;
+                            data.server.afk_minutes = minutes;
+                            if !channel_id.is_empty() {
+                                data.server.afk_channel_id = Some(channel_id.to_string());
+                            }
+                            ensure_afk_channel(&mut data);
+                            push_owner_log(&mut data, owner_log_entry(
+                                s, "set_afk", "", "",
+                                &format!("AFK {} · mudo por {}",
+                                    if enabled { "ligado" } else { "desligado" },
+                                    afk_minutes_label(minutes))));
+                            save_data(&state.data_file, &data);
+                            Ok(())
+                        }
+                    };
+                    match result {
+                        Ok(()) => {
+                            broadcast_server(state).await;
+                            broadcast_owner_log(state).await;
+                            send_direct(state, &s.client_id, serde_json::json!({
+                                "event": "owner_action_ok", "action": action,
+                                "message": if enabled {
+                                    format!("AFK ligado: mudo por {} cai para a sala AFK.",
+                                        afk_minutes_label(minutes))
+                                } else { "AFK desligado.".to_string() },
+                            }).to_string());
+                        }
+                        Err(msg) => send_direct(state, &s.client_id, err_json(&msg)),
+                    }
+                }
                 "list_pins" => {
                     let nicks = { pin_nicknames(&*state.data.lock().await) };
                     send_direct(
@@ -4977,7 +5791,11 @@ async fn main() {
 
     // senhas: o .bat (ambiente) manda na inicialização; sem ele, vale
     // o hash salvo pelo painel do admin no data.json
-    let loaded = load_data(&data_file);
+    let mut loaded = load_data(&data_file);
+    // sala AFK existe desde a subida (data antigo ganha a sala "AFK")
+    if ensure_afk_channel(&mut loaded).1 {
+        save_data(&data_file, &loaded);
+    }
     let senha_cred = resolve_credential(senha.clone(), loaded.server_password_hash.clone());
     let dono_cred = resolve_credential(dono_senha.clone(), loaded.owner_password_hash.clone());
     let senha_source = senha_cred.as_ref().map(|c| c.source());
@@ -5001,6 +5819,9 @@ async fn main() {
         clients: Mutex::new(HashMap::new()),
         yt: Mutex::new(YtState::default()),
     });
+
+    // vigia do AFK (mudo por 1 hora -> sala AFK; ver afk_watch_loop)
+    tokio::spawn(afk_watch_loop(state.clone()));
 
     let app = Router::new()
         .route("/", get(index))
@@ -5026,6 +5847,10 @@ async fn main() {
             post(upload_avatar).layer(DefaultBodyLimit::max(MAX_AVATAR_BYTES + 1024)),
         )
         .route("/api/admin/backup", post(admin_backup))
+        .route(
+            "/api/admin/server-icon",
+            post(upload_server_icon).layer(DefaultBodyLimit::max(MAX_AVATAR_BYTES + 1024)),
+        )
         .route("/uploads/:id", get(serve_upload))
         .route("/ws", get(ws_handler))
         .with_state(state);
@@ -5209,6 +6034,7 @@ mod tests {
             id: "m1".into(), channel_id: "geral".into(), author: "Rafa".into(),
             author_id: "u1".into(), content: "x".repeat(300), timestamp: 0,
             edited: false, reactions: vec![], reply_to: None, attachment: None,
+            system: false,
         };
         let r = make_reply_ref(&msg);
         assert_eq!(r.id, "m1");
@@ -5699,5 +6525,126 @@ mod tests {
         assert_eq!(asset_etag(b"pagina v1"), asset_etag(b"pagina v1"));
         assert_ne!(asset_etag(b"pagina v1"), asset_etag(b"pagina v2"));
         assert!(asset_etag(b"x").starts_with("\"fst-"));
+    }
+
+    #[test]
+    fn afk_relogio_de_mudo_e_prazo() {
+        // prazo: 1 hora contínua (relógio injetável)
+        assert!(!afk_due(None, 10_000_000, 60, true));
+        assert!(!afk_due(Some(0), 59 * 60_000, 60, true));
+        assert!(afk_due(Some(0), 60 * 60_000, 60, true));
+        assert!(!afk_due(Some(0), 120 * 60_000, 60, false)); // desligado
+        assert_eq!(afk_minutes_label(60), "1 hora");
+        assert_eq!(afk_minutes_label(120), "2 horas");
+        assert_eq!(afk_minutes_label(45), "45 minutos");
+        // relógio: mudo em voz conta; desmutar/sair/AFK zera
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut h = ClientHandle {
+            tx,
+            presence: Presence {
+                id: "c1".into(), name: "Rafa".into(),
+                voice_channel: Some("voz-geral".into()), muted: true,
+                ..Default::default()
+            },
+            muted_since_ms: None,
+            force_close: Arc::new(Notify::new()),
+        };
+        refresh_muted_since(&mut h, Some("voz-afk"), 1_000);
+        assert_eq!(h.muted_since_ms, Some(1_000));
+        refresh_muted_since(&mut h, Some("voz-afk"), 2_000);
+        assert_eq!(h.muted_since_ms, Some(1_000)); // contínuo: não reinicia
+        h.presence.muted = false;
+        refresh_muted_since(&mut h, Some("voz-afk"), 3_000);
+        assert_eq!(h.muted_since_ms, None); // desmutou: zerou
+        h.presence.deafened = true; // ensurdecido também conta
+        refresh_muted_since(&mut h, Some("voz-afk"), 4_000);
+        assert_eq!(h.muted_since_ms, Some(4_000));
+        h.presence.voice_channel = Some("voz-afk".into());
+        refresh_muted_since(&mut h, Some("voz-afk"), 5_000);
+        assert_eq!(h.muted_since_ms, None); // já no AFK: não conta
+        h.presence.voice_channel = None;
+        h.presence.muted = true;
+        refresh_muted_since(&mut h, Some("voz-afk"), 6_000);
+        assert_eq!(h.muted_since_ms, None); // fora de voz: não conta
+    }
+
+    #[test]
+    fn afk_sala_criada_marcada_e_reaproveitada() {
+        // data antigo sem sala AFK: cria e marca
+        let mut data: PersistedData = serde_json::from_str(
+            r#"{"channels":[{"id":"geral","name":"geral","type":"text"},
+              {"id":"voz-geral","name":"Geral","type":"voice"}],"messages":{}}"#,
+        ).unwrap();
+        let (id, changed) = ensure_afk_channel(&mut data);
+        assert!(changed);
+        let afk = data.channels.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(afk.name, "AFK");
+        assert!(afk.afk && afk.kind == "voice");
+        assert_eq!(data.server.afk_channel_id.as_deref(), Some(id.as_str()));
+        // de novo: nada muda, mesma sala
+        let (id2, changed2) = ensure_afk_channel(&mut data);
+        assert_eq!(id, id2);
+        assert!(!changed2);
+        // sala de voz chamada AFK é reaproveitada (não duplica)
+        let mut data2: PersistedData = serde_json::from_str(
+            r#"{"channels":[{"id":"minha","name":"afk","type":"voice"}],"messages":{}}"#,
+        ).unwrap();
+        let (id3, _) = ensure_afk_channel(&mut data2);
+        assert_eq!(id3, "minha");
+        assert_eq!(data2.channels.len(), 1);
+        // padrões do servidor em data antigo
+        assert_eq!(data.server.name, "FST");
+        assert!(data.server.welcome_enabled && data.server.afk_enabled);
+        assert_eq!(data.server.afk_minutes, 60);
+    }
+
+    #[test]
+    fn cargos_validacao_e_apagar_limpa_atribuicoes() {
+        assert_eq!(sanitize_role_name("  Admin  ").as_deref(), Some("Admin"));
+        assert!(sanitize_role_name("   ").is_none());
+        assert_eq!(valid_role_color("#F0B232").as_deref(), Some("#f0b232"));
+        assert!(valid_role_color("red").is_none());
+        assert!(valid_role_color("#fff").is_none());
+        assert!(valid_role_color("#12345g").is_none());
+        assert!(valid_role_color("javascript:alert(1)").is_none());
+        let mut data = default_data();
+        data.roles.push(Role { id: "r1".into(), name: "Admin".into(), color: "#ff0000".into() });
+        data.user_roles.insert("rafa".into(), "r1".into());
+        data.user_roles.insert("bia".into(), "r1".into());
+        let removed = delete_role(&mut data, "r1").unwrap();
+        assert_eq!(removed.name, "Admin");
+        assert!(data.roles.is_empty() && data.user_roles.is_empty());
+        assert!(delete_role(&mut data, "r1").is_none());
+    }
+
+    #[test]
+    fn boas_vindas_texto_canal_e_primeira_vez() {
+        assert_eq!(
+            welcome_text("👋 {nome} chegou!", "Rafa"),
+            "👋 Rafa chegou!"
+        );
+        assert_eq!(welcome_text("oi {name}", "Bia"), "oi Bia");
+        let mut data = default_data();
+        assert_eq!(welcome_channel_id(&data).as_deref(), Some("geral"));
+        data.server.welcome_channel_id = Some("memes".into());
+        assert_eq!(welcome_channel_id(&data).as_deref(), Some("memes"));
+        data.server.welcome_channel_id = Some("sumiu".into());
+        assert_eq!(welcome_channel_id(&data).as_deref(), Some("geral"));
+        // quem já é conhecido (perfil/autor/conhecido) não ganha de novo
+        assert!(!nickname_already_known(&data, "Novo"));
+        data.profiles.insert("velho".into(), Profile::default());
+        assert!(nickname_already_known(&data, "Velho"));
+        remember_known_user(&mut data, "Rafa", "u1", 1);
+        assert!(nickname_already_known(&data, "RAFA"));
+        // mensagem do sistema não marca o apelido como conhecido
+        let mut data2 = default_data();
+        data2.messages.get_mut("geral").unwrap().push(ChatMessage {
+            id: "s1".into(), channel_id: "geral".into(), author: "Sistema".into(),
+            author_id: "fst-system".into(),
+            content: "👋 Novo entrou".into(), timestamp: 0,
+            edited: false, reactions: vec![], reply_to: None,
+            attachment: None, system: true,
+        });
+        assert!(!nickname_already_known(&data2, "Novo"));
     }
 }

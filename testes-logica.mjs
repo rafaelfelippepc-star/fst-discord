@@ -21,7 +21,8 @@ const api = new Function(
   " ICE_RESTART_MAX_ATTEMPTS, normalizeBans, normalizeOwnerLog," +
   " isZombieConnection, trayShouldNotify, validPersonalCode," +
   " isServerSilenced, peerVolumePlan, clampUserVolume," +
-  " formatUptime, adminLogMatches, passwordSourceLabel };"
+  " formatUptime, adminLogMatches, passwordSourceLabel," +
+  " validRoleColor, roleForNameFrom, welcomePreview, afkMinutesLabel };"
 )();
 
 let passed = 0, failed = 0;
@@ -38,7 +39,8 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   ICE_RESTART_MAX_ATTEMPTS, normalizeBans, normalizeOwnerLog,
   isZombieConnection, trayShouldNotify, validPersonalCode,
   isServerSilenced, peerVolumePlan, clampUserVolume,
-  formatUptime, adminLogMatches, passwordSourceLabel } = api;
+  formatUptime, adminLogMatches, passwordSourceLabel,
+  validRoleColor, roleForNameFrom, welcomePreview, afkMinutesLabel } = api;
 
 // --- qualidade da conexão ---
 check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
@@ -333,5 +335,25 @@ check("cliente: protocolos do painel presentes no app.js",
    '$("btn-admin")', "adminIsOpen()"]
     .every((n) => app.includes(n)));
 
+// --- cargos, boas-vindas e AFK ---
+check("cor de cargo valida", validRoleColor("#f0b232") && validRoleColor("#FF0000"));
+check("cor de cargo invalida recusada",
+  !validRoleColor("red") && !validRoleColor("#fff") && !validRoleColor("#12345g") &&
+  !validRoleColor("javascript:alert(1)") && !validRoleColor(""));
+{
+  const roles = [{ id: "r1", name: "Admin", color: "#ff0000" }];
+  check("cargo pelo apelido sem caixa",
+    roleForNameFrom(roles, { rafa: "r1" }, "Rafa")?.name === "Admin");
+  check("sem cargo = null", roleForNameFrom(roles, {}, "Bia") === null);
+  check("cargo apagado = null", roleForNameFrom([], { rafa: "r1" }, "Rafa") === null);
+}
+check("boas-vindas troca {nome}",
+  welcomePreview("👋 {nome} chegou!", "Rafa") === "👋 Rafa chegou!");
+check("boas-vindas troca {name}", welcomePreview("oi {name}", "Bia") === "oi Bia");
+check("rotulo AFK 1 hora", afkMinutesLabel(60) === "1 hora");
+check("rotulo AFK horas/minutos",
+  afkMinutesLabel(120) === "2 horas" && afkMinutesLabel(45) === "45 minutos");
+
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);
+
