@@ -1103,3 +1103,89 @@ button { font-family: inherit; cursor: pointer; }
 .tile-foot .vol-label { font-size: 11px; font-weight: 700; color: #fff; min-width: 34px; text-align: right; }
 .tile-foot .server-muted-tag { font-size: 12px; }
 #owner-pins { margin: 6px 0 14px; }
+
+/* ---------- painel do admin (só dono) ---------- */
+#admin-banner {
+  display: flex; align-items: center; gap: 10px;
+  background: var(--accent); color: var(--on-accent);
+  padding: 10px 14px; font-size: 14px; font-weight: 600;
+}
+#admin-banner.hidden { display: none; }
+#admin-banner-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#admin-modal { z-index: 130; }
+.modal.admin-modal {
+  max-width: 1080px; width: 100%; height: min(92vh, 860px);
+  text-align: left; padding: 18px;
+}
+.admin-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.admin-head h3 { margin: 0; }
+.admin-layout { display: flex; gap: 0; flex: 1; min-height: 0; }
+.admin-nav {
+  flex: 0 0 200px; display: flex; flex-direction: column; gap: 2px;
+  padding: 4px 12px 4px 0; border-right: 1px solid var(--border);
+  margin-right: 18px; overflow-y: auto;
+}
+.admin-nav-item {
+  text-align: left; background: none; border: none; color: var(--text-dim);
+  font-size: 15px; padding: 10px; border-radius: 6px; cursor: pointer;
+}
+.admin-nav-item:hover { background: var(--bg-3); color: var(--text); }
+.admin-nav-item.active { background: var(--bg-active); color: var(--text); font-weight: 600; }
+.admin-content { flex: 1; min-width: 0; overflow-y: auto; padding-right: 6px; }
+.admin-pane h4 {
+  font-size: 12px; text-transform: uppercase; color: var(--text-dim);
+  letter-spacing: .04em; margin: 20px 0 10px;
+}
+.admin-pane > h4:first-child { margin-top: 4px; }
+.admin-cards {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px; margin-bottom: 8px;
+}
+.admin-card {
+  background: var(--bg-1); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 14px;
+}
+.admin-card b { display: block; font-size: 22px; color: var(--text-strong); overflow-wrap: anywhere; }
+.admin-card span { font-size: 12.5px; color: var(--text-dim); }
+.admin-row {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 9px 10px; border: 1px solid var(--border); border-radius: 6px;
+  margin-bottom: 7px; font-size: 13.5px; color: var(--text);
+  background: var(--bg-1);
+}
+.admin-row .admin-main { flex: 1; min-width: 190px; }
+.admin-row .admin-main small { display: block; color: var(--text-dim); margin-top: 2px; overflow-wrap: anywhere; }
+.admin-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.admin-actions .btn-small { padding: 6px 10px; font-size: 12.5px; }
+.admin-actions select {
+  width: auto; margin: 0; padding: 6px 8px; font-size: 12.5px;
+  background: var(--bg-0); border: 1px solid var(--border); color: var(--text);
+  border-radius: 4px;
+}
+.btn-small.danger { background: var(--red); color: #fff; }
+.btn-small.danger:hover { background: var(--red-hover); }
+.btn-small:disabled { opacity: .45; cursor: not-allowed; }
+.admin-tag {
+  display: inline-block; padding: 1px 7px; border-radius: 999px;
+  background: var(--bg-active); color: var(--text-dim);
+  font-size: 11px; font-weight: 700; margin-left: 6px; vertical-align: 1px;
+}
+.admin-tag.on { background: var(--green); color: #fff; }
+.admin-tag.bad { background: var(--red); color: #fff; }
+.admin-create-channel, .admin-row-form {
+  display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px;
+}
+.admin-create-channel input, .admin-row-form input { flex: 1; min-width: 180px; margin: 0 !important; }
+.admin-create-channel select { width: auto; margin: 0; }
+#admin-people-search, #admin-log-search { margin-bottom: 12px; }
+@media (max-width: 720px) {
+  #admin-modal { padding: 0; }
+  .modal.admin-modal { height: 100dvh; max-height: 100dvh; border-radius: 0; padding: 14px; }
+  .admin-layout { flex-direction: column; }
+  .admin-nav {
+    flex: none; flex-direction: row; overflow-x: auto; border-right: none;
+    border-bottom: 1px solid var(--border); margin: 0 0 12px; padding: 0 0 8px;
+  }
+  .admin-nav-item { white-space: nowrap; }
+  .admin-row .admin-main { min-width: 140px; }
+}

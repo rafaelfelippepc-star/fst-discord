@@ -20,7 +20,8 @@ const api = new Function(
   " screenBitrateForWatchers, CAMERA_MAX_BITRATE_BPS, iceRestartDelayMs," +
   " ICE_RESTART_MAX_ATTEMPTS, normalizeBans, normalizeOwnerLog," +
   " isZombieConnection, trayShouldNotify, validPersonalCode," +
-  " isServerSilenced, peerVolumePlan, clampUserVolume };"
+  " isServerSilenced, peerVolumePlan, clampUserVolume," +
+  " formatUptime, adminLogMatches, passwordSourceLabel };"
 )();
 
 let passed = 0, failed = 0;
@@ -36,7 +37,8 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   screenBitrateForWatchers, CAMERA_MAX_BITRATE_BPS, iceRestartDelayMs,
   ICE_RESTART_MAX_ATTEMPTS, normalizeBans, normalizeOwnerLog,
   isZombieConnection, trayShouldNotify, validPersonalCode,
-  isServerSilenced, peerVolumePlan, clampUserVolume } = api;
+  isServerSilenced, peerVolumePlan, clampUserVolume,
+  formatUptime, adminLogMatches, passwordSourceLabel } = api;
 
 // --- qualidade da conexão ---
 check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
@@ -305,6 +307,30 @@ check("cliente: protocolos da leva 4 presentes no app.js",
    '"X-FST-Pin"', "isServerSilenced(userById(peer.id))",
    'max="200"', "createMediaStreamSource", 'register("/sw.js")',
    "checkBtn.disabled"]
+    .every((n) => app.includes(n)));
+
+// --- painel do admin ---
+check("uptime formatado (min/h/dia)",
+  formatUptime(30_000) === "menos de 1min" &&
+  formatUptime(5 * 60_000) === "5min" &&
+  formatUptime((2 * 60 + 7) * 60_000) === "2h 7min" &&
+  formatUptime((26 * 60 + 3) * 60_000) === "1d 2h 3min");
+check("busca do registro ignora acento e exige todas as palavras",
+  adminLogMatches({ actor: "Rafa", action: "ban", target_name: "João", detail: "spam no chat" }, "joao spam") &&
+  adminLogMatches({ actor: "Rafa", action: "announce", detail: "reinício" }, "reinicio") &&
+  !adminLogMatches({ actor: "Rafa", action: "ban", target_name: "João" }, "maria") &&
+  adminLogMatches({ actor: "Rafa" }, ""));
+check("rótulo da origem da senha (.bat manda / painel / nenhuma)",
+  passwordSourceLabel({ defined: true, source: "env" }, "FST_SENHA").includes("FST_SENHA") &&
+  passwordSourceLabel({ defined: true, source: "panel" }, "FST_SENHA").includes("hash") &&
+  passwordSourceLabel({ defined: false, source: "none" }, "FST_SENHA").includes("Sem senha"));
+check("cliente: protocolos do painel presentes no app.js",
+  ['action: "admin_snapshot"', '"admin_snapshot"', '"admin_announcement"',
+   '"admin_backup_token"', '"/api/admin/backup"', '"X-FST-Backup-Token"',
+   'ownerAction("announce"', 'ownerAction("disconnect"',
+   'ownerAction("create_channel"', '"set_server_password"',
+   '"set_owner_password"', 'ownerAction("backup_token")',
+   '$("btn-admin")', "adminIsOpen()"]
     .every((n) => app.includes(n)));
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

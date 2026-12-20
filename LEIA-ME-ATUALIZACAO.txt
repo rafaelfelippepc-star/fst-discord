@@ -1,83 +1,69 @@
-FST 2.0.6 - CODIGO PESSOAL, MUTE DO DONO, VOLUME 200%, PAGINA NOVA E CELULAR
-============================================================================
-Itens 3, 4, 7, 9 e 10 da auditoria + correcao do "Verificar atualizacao"
-abrir varias janelas.
+FST 2.0.7 - PAINEL DO ADMIN (delta sobre a 2.0.6)
+==================================================
+Este pacote e SO o delta do painel: foi feito para extrair por cima
+da 2.0.6 ja instalada. Nao repete os arquivos da 2.0.6 e nao mexe no
+aplicativo de PC (nada de tauri.conf.json aqui).
 
-O QUE MUDOU
+O QUE ENTRA
 -----------
-3. CODIGO PESSOAL POR APELIDO (opcional)
-   - Configuracoes -> Meu perfil: definir/trocar/remover um codigo de
-     4 a 64 caracteres. Com codigo, entrar com o apelido pede o codigo
-     (fica lembrado no navegador/app, igual a senha do servidor; vale
-     tambem para enviar foto/anexo).
-   - Quem so tem a senha do servidor nao entra mais como outra pessoa
-     nem le as DMs dela. Apelido sem codigo entra como sempre.
-   - Servidor guarda so hash com salt (20 mil iteracoes de SHA-256);
-     nem o dono ve o codigo. Trocar/remover pede o codigo atual.
-   - Esqueceu? Dono remove em Configuracoes -> Dono do servidor
-     (lista de apelidos protegidos + campo por apelido). Fica no
-     registro do dono; quem estiver dentro com o apelido cai e volta
-     a entrar sem codigo.
-   - Erros de codigo tem a mesma espera progressiva das senhas.
+- Botao "Admin" no topo, visivel so para quem entrou como dono
+  (tambem em Configuracoes > Dono do servidor). Abre tela grande
+  estilo Discord, com abas laterais; Esc fecha; funciona no app de
+  PC, navegador e celular.
+- Visao geral: tempo ligado, versao, online, em voz, transmitindo,
+  pessoas conhecidas, mensagens, canais, tamanho do data.json e da
+  pasta uploads.
+- Pessoas: todo mundo que ja entrou (online e offline), com sala,
+  codigo pessoal, banido/expulso e mutado pelo dono. Acoes: mutar/
+  ensurdecer e liberar, mover de sala, tirar da voz, desconectar do
+  servidor, expulsar 30 min, banir com motivo, desbanir e remover
+  codigo pessoal.
+- Canais: criar, renomear e apagar, com numero de mensagens ou
+  ocupantes. O ultimo canal de texto nao pode ser apagado.
+- Registro: acoes do dono com busca, atualizado ao abrir a aba.
+- Servidor: aviso para todo mundo (faixa na tela de todos), troca das
+  senhas de entrada e de dono pela tela e backup num clique.
 
-4. MUTAR FORCADO DO DONO VALE PARA OS OUVINTES
-   - Quem foi mutado/ensurdecido pelo dono fica mudo para TODO MUNDO:
-     os outros clientes calam voz e audio da tela pelo estado do
-     servidor (vale ao entrar na sala e ao reconectar), selo no quadro
-     e soundboard da pessoa tambem nao toca. Cliente modificado dela
-     nao se faz ouvir.
-   - Limite: ensurdecer e local (o audio ja chegou no aparelho dela);
-     cliente modificado ainda ouviria os outros. O mute vale p/ todos.
-
-7. VOLUME POR PESSOA ATE 200%
-   - Slider no quadro de 0 a 200% (com rotulo), voz + audio da tela,
-     salvo por pessoa como antes. Acima de 100% amplifica via
-     GainNode; em 100% e o caminho normal, sem distorcao.
-
-9. PAGINA SEMPRE NOVA
-   - Pagina e arquivos (app.js, style.css, logo, manifest, sw.js,
-     icones) vao com no-cache + ETag: o navegador/app revalida sempre
-     e pega a versao nova assim que o servidor atualiza (304 se nada
-     mudou). Uploads/fotos mantem o cache deles.
-
-10. CELULAR INSTALAVEL (PWA)
-    - Android Chrome: abrir o link -> menu -> "Instalar aplicativo".
-    - iPhone Safari: abrir o link -> Compartilhar -> "Adicionar a
-      Tela de Inicio". Abre em tela cheia com a logo, tema preto.
-    - Limite: o link do tunel muda a cada ligacao e o icone aponta
-      para o endereco da instalacao. Se o link mudar, a tela "FST
-      fora do ar" procura sozinha o link atual publicado no GitHub
-      (mesmo link-atual.txt do app de PC) e redireciona. Com endereco
-      fixo (DuckDNS/dominio), o icone fica permanente.
-
-CORRECAO: VERIFICAR ATUALIZACAO SO ABRE UMA
+SENHAS PELA TELA - PRECEDENCIA (IMPORTANTE)
 ------------------------------------------
-Bandeja, botao do Sobre, janela de configuracoes, abertura e checagem
-de 30 min compartilham uma trava unica: enquanto uma verificacao ou o
-dialogo estiver aberto, clicar de novo e ignorado (o botao fica
-desabilitado ate terminar). A janela de configuracoes do app tambem
-so traz a existente para a frente (desminimiza e foca).
+- As senhas salvas pelo painel ficam no data.json so como hash com
+  salt, nunca em texto puro. Trocar exige digitar a senha de dono
+  atual.
+- Se o .bat define FST_SENHA / FST_DONO_SENHA, a variavel MANDA
+  enquanto existir. A senha salva no painel fica guardada e passa a
+  valer quando voce tirar a variavel do .bat e reiniciar o servidor.
+  O painel mostra de onde cada senha esta vindo.
+- Sem a variavel, a troca no painel vale na hora para as proximas
+  entradas. Quem ja esta dentro continua dentro.
+- A senha de entrada pode ser removida pelo painel; a de dono, nao
+  (sem ela ninguem entra como dono).
 
-INSTALAR / PUBLICAR 2.0.6
--------------------------
-1. Extraia este zip POR CIMA da pasta fst-discord-v2.
-   NAO apague target, data.json nem uploads. (Este zip NAO tem
-   tauri.conf.json, de proposito.)
-2. Feche o servidor e ligue de novo pelo LIGAR-FST.bat (recompila o
-   servidor com a pagina nova; data.json antigo abre sem migracao).
-3. Rode o PUBLICAR-ATUALIZACAO.bat e digite a versao 2.0.6.
-   O workflow roda os testes antes de compilar/publicar.
-4. Quando o Actions ficar verde, reabra o app: ele oferece a
-   atualizacao. Confira em Configuracoes -> Sobre: v2.0.6 dos dois
-   lados, titulo limpo.
-5. Teste rapido: defina um codigo pessoal no seu apelido, feche e
-   abra de novo (entra direto, lembrado); tente entrar com seu
-   apelido numa aba anonima sem o codigo (tem que barrar). No celular,
-   instale pela tela inicial.
-
-TESTES
+BACKUP
 ------
-cargo test --release: 30/30. Logica do cliente: 82/82.
-Integracao existente: 117/117. Smoke novo (cache/PWA/codigo/resgate):
-49/49. O app de PC (Tauri) nao compila neste ambiente (falta biblioteca
-grafica do Linux); a prova dele e o GitHub Actions no Windows.
+- Baixa uma copia dos dados SEM os hashes de codigo pessoal e das
+  senhas. O download usa um token de uso unico (vence em 5 minutos)
+  que so uma sessao de dono gera.
+- O arquivo contem mensagens e DMs: guarde com cuidado. E uma copia
+  para guardar/recuperar manualmente, nao restaura com um clique.
+
+INSTALAR E PUBLICAR A 2.0.7
+---------------------------
+1. Extrair este zip POR CIMA da pasta fst-discord-v2 (ja com a 2.0.6).
+   Nao apagar target, data.json nem uploads. data.json antigo abre
+   sem migracao manual.
+2. Fechar o servidor e ligar pelo LIGAR-FST.bat (recompila com o
+   painel novo).
+3. Rodar PUBLICAR-ATUALIZACAO.bat com a versao 2.0.7 e esperar o
+   Actions verde (os testes rodam antes de compilar).
+4. Reabrir o app, aceitar a atualizacao e conferir em
+   Configuracoes > Sobre: v2.0.7 dos dois lados.
+5. Entrar como dono e clicar em "Admin" no topo.
+
+TESTE RAPIDO SUGERIDO
+---------------------
+- Com um amigo online: abrir Pessoas, mutar e liberar, mandar um
+  aviso em Servidor e conferir a faixa na tela dele.
+- Baixar o backup e abrir o arquivo: nao pode ter pin_hash nem
+  password_hash.
+- Se o seu .bat tem FST_SENHA/FST_DONO_SENHA, conferir na aba
+  Servidor o aviso de que a variavel manda.

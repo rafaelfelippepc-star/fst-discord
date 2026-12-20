@@ -434,6 +434,33 @@ function clampUserVolume(v) {
   const n = Number(v);
   return Number.isFinite(n) ? Math.min(200, Math.max(0, Math.round(n))) : 100;
 }
+// --- painel do admin: formatações e busca do registro ---
+function formatUptime(ms) {
+  const totalMin = Math.max(0, Math.floor((Number(ms) || 0) / 60000));
+  const days = Math.floor(totalMin / 1440);
+  const hours = Math.floor((totalMin % 1440) / 60);
+  const mins = totalMin % 60;
+  if (days) return `${days}d ${hours}h ${mins}min`;
+  if (hours) return `${hours}h ${mins}min`;
+  if (mins) return `${mins}min`;
+  return "menos de 1min";
+}
+function adminLogMatches(entry, query) {
+  const q = foldText(String(query || "").trim());
+  if (!q) return true;
+  const hay = foldText([
+    entry && entry.actor, entry && entry.action,
+    entry && (entry.target ?? entry.target_name),
+    entry && entry.detail,
+  ].filter(Boolean).join(" "));
+  return q.split(/\s+/).every((word) => hay.includes(word));
+}
+function passwordSourceLabel(info, envName) {
+  if (!info || !info.defined) return "Sem senha definida.";
+  if (info.source === "env")
+    return `Definida no .bat (${envName}) — a variável manda enquanto existir. Você pode salvar uma senha aqui: ela fica guardada (hash) e passa a valer quando tirar a variável do .bat e reiniciar.${info.panel_saved ? " Já existe uma senha salva neste painel." : ""}`;
+  return "Definida neste painel (guardada só como hash). Dá para trocar por aqui.";
+}
 /* === lógica pura (testável) — fim === */
 
 // ---------------------------------------------------------------------------
@@ -544,6 +571,8 @@ const state = {
   entryBlocked: false, // banido/expulso: não reconectar em loop
   bans: null, ownerLog: null, // null = ainda não pedido/sem resposta
   ownerPins: null, // apelidos com código pessoal (só dono recebe)
+  admin: null, // snapshot do painel do admin (só dono recebe)
+  adminTab: "overview",
   effectiveSpeakerId: null, // saída escolhida se existir; "" = padrão
   wantVoiceChannel: null, // canal de voz para (re)entrar após conectar
 };
@@ -835,6 +864,7 @@ function handleServerEvent(msg) {
         const firstText = state.channels.find((c) => c.type === "text");
         if (firstText) state.currentChannel = firstText.id;
       }
+      updateAdminVisibility();
       renderChannels(); renderMessages(); renderMembers(); updatePinsUi();
       if (state.dmCurrent && !state.dms[state.dmCurrent]) state.dmCurrent = null;
       if (state.dmCurrent) selectDm(state.dmCurrent);
@@ -932,6 +962,7 @@ function handleServerEvent(msg) {
           for (const peer of voice.peers.values()) applyPeerVolume(peer);
         }
       }
+      updateAdminVisibility();
       applyAllVolumes(); // mute forçado do dono cala p/ todos os ouvintes
       syncVoicePeers(); // antes de desenhar: bolinha de qualidade já aparece
       renderChannels(); renderMembers();
@@ -943,6 +974,7 @@ function handleServerEvent(msg) {
     case "channel_created":
       if (!state.channels.some((c) => c.id === msg.channel.id)) state.channels.push(msg.channel);
       renderChannels();
+      if (adminIsOpen()) setTimeout(requestAdminSnapshot, 350);
       toast(`Canal ${msg.channel.type === "voice" ? "de voz" : "#" + msg.channel.name} criado.`);
       break;
     case "message": {
@@ -1068,6 +1100,7 @@ function handleServerEvent(msg) {
       if (Array.isArray(msg.owner_log)) state.ownerLog = normalizeOwnerLog(msg.owner_log);
       if (Array.isArray(msg.owner_pins)) state.ownerPins = msg.owner_pins.map(String);
       toast("👑 Você entrou como dono do servidor.");
+      updateAdminVisibility();
       updateOwnerSettingsUi();
       requestOwnerAdmin();
       renderChannels(); renderMembers();
@@ -1075,7 +1108,41 @@ function handleServerEvent(msg) {
       break;
     case "owner_action_ok":
       if (msg.message) toast("👑 " + msg.message);
+      if (msg.action === "set_server_password" && pendingServerPassword !== null) {
+        state.senha = pendingServerPassword;
+        try {
+          if (state.senha) localStorage.setItem("fst-senha", state.senha);
+          else localStorage.removeItem("fst-senha");
+        } catch {}
+        pendingServerPassword = null;
+        clearAdminPasswordFields();
+      }
+      if (msg.action === "set_owner_password" && pendingOwnerPassword !== null) {
+        state.donoSenha = pendingOwnerPassword;
+        try { sessionStorage.setItem("fst-dono-senha", state.donoSenha); } catch {}
+        pendingOwnerPassword = null;
+        clearAdminPasswordFields();
+      }
       requestOwnerAdmin();
+      if (adminIsOpen()) setTimeout(requestAdminSnapshot, 350);
+      break;
+    case "admin_snapshot":
+      state.admin = msg;
+      if (Array.isArray(msg.bans)) state.bans = normalizeBans(msg.bans);
+      if (Array.isArray(msg.owner_log)) state.ownerLog = normalizeOwnerLog(msg.owner_log);
+      renderAdmin();
+      renderOwnerAdmin();
+      break;
+    case "admin_announcement": {
+      const text = `📣 ${msg.from || "Dono"}: ${msg.message || ""}`;
+      $("admin-banner-text").textContent = text;
+      $("admin-banner").classList.remove("hidden");
+      toast(text, 8000);
+      playSound("mention");
+      break;
+    }
+    case "admin_backup_token":
+      downloadAdminBackup(msg.token);
       break;
     case "owner_notice": {
       if (msg.message) toast("👑 " + msg.message, 6000);
@@ -1934,6 +2001,313 @@ function resetPinAsOwner(nick) {
   toast(`Pedido de remoção do código de ${nick} enviado.`);
   setTimeout(requestOwnerAdmin, 700);
 }
+// --- painel do admin (só dono; dados vêm do snapshot do servidor) ---
+let pendingServerPassword = null;
+let pendingOwnerPassword = null;
+function adminIsOpen() {
+  const el = $("admin-modal");
+  return !!el && !el.classList.contains("hidden");
+}
+function updateAdminVisibility() {
+  const btn = $("btn-admin");
+  if (btn) btn.classList.toggle("hidden", !state.isOwner);
+  const row = $("owner-panel-row");
+  if (row) row.classList.toggle("hidden", !state.isOwner);
+  if (!state.isOwner && adminIsOpen()) closeAdmin();
+}
+function openAdmin() {
+  if (!state.isOwner) { toast("O painel do admin é só para quem entrou como dono."); return; }
+  $("settings-modal").classList.add("hidden");
+  $("admin-modal").classList.remove("hidden");
+  renderAdmin();
+  requestAdminSnapshot();
+}
+function closeAdmin() { $("admin-modal").classList.add("hidden"); }
+function requestAdminSnapshot() {
+  if (!state.isOwner) return;
+  if (!send({ event: "owner_action", action: "admin_snapshot" }))
+    toast("Você ainda não entrou. Aguarde a conexão.");
+}
+function setAdminTab(tab) {
+  state.adminTab = tab;
+  document.querySelectorAll("[data-admin-tab]").forEach((btn) =>
+    btn.classList.toggle("active", btn.dataset.adminTab === tab));
+  for (const name of ["overview", "people", "channels", "log", "server"]) {
+    const pane = $("admin-pane-" + name);
+    if (pane) pane.classList.toggle("hidden", name !== tab);
+  }
+  if (tab === "log") requestAdminSnapshot(); // registro fresco ao abrir
+}
+function clearAdminPasswordFields() {
+  for (const id of ["admin-server-password-new", "admin-server-password-confirm",
+                    "admin-owner-password-new", "admin-owner-password-confirm",
+                    "admin-current-owner-password"]) {
+    const el = $(id);
+    if (el) el.value = "";
+  }
+}
+async function downloadAdminBackup(token) {
+  if (!token) { toast("Não recebi o token do backup. Tente de novo."); return; }
+  try {
+    const r = await fetch("/api/admin/backup", {
+      method: "POST",
+      headers: { "X-FST-Backup-Token": token },
+    });
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      throw new Error(j.error || ("HTTP " + r.status));
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "fst-backup-" + new Date().toISOString().slice(0, 10) + ".json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    toast("⬇️ Backup baixado (sem hashes de senhas/códigos).");
+  } catch (e) {
+    toast("Não consegui baixar o backup: " + e.message, 6000);
+  }
+}
+function adminChannelName(id) {
+  const c = (state.admin && state.admin.channels || []).find((x) => x.id === id) ||
+            channelById(id);
+  return c ? c.name : id;
+}
+function renderAdmin() {
+  if (!adminIsOpen()) return;
+  const snap = state.admin;
+  const sub = $("admin-subtitle");
+  if (sub) sub.textContent = snap
+    ? `Servidor v${snap.overview.version} · ligado há ${formatUptime(snap.overview.uptime_ms)} · atualizado agora`
+    : "Pedindo os dados ao servidor…";
+  if (!snap) return;
+  renderAdminOverview(snap);
+  renderAdminPeople(snap);
+  renderAdminChannels(snap);
+  renderAdminLog(snap);
+  renderAdminServer(snap);
+}
+function renderAdminOverview(snap) {
+  const o = snap.overview;
+  const cards = [
+    [formatUptime(o.uptime_ms), "servidor ligado há"],
+    ["v" + o.version, "versão do servidor"],
+    [`${o.online_people} (${o.online_sessions} sessões)`, "online agora"],
+    [o.in_voice, "em canal de voz"],
+    [o.streaming, "transmitindo tela"],
+    [o.known_people, "pessoas conhecidas"],
+    [o.total_messages, "mensagens nos canais"],
+    [o.total_dm_messages, "mensagens diretas"],
+    [`${o.text_channels} texto · ${o.voice_channels} voz`, "canais"],
+    [formatBytes(o.data_file_bytes), "tamanho do data.json"],
+    [`${o.upload_files} arquivos · ${formatBytes(o.upload_bytes)}`, "pasta de uploads"],
+    [`${o.banned} banidos · ${o.kicked} expulsos`, "moderação ativa"],
+  ];
+  $("admin-overview").innerHTML =
+    `<div class="admin-cards">` + cards.map(([v, label]) =>
+      `<div class="admin-card"><b>${escapeHtml(String(v))}</b><span>${escapeHtml(label)}</span></div>`
+    ).join("") + `</div>
+    <p class="set-sub">Os números vêm do servidor no momento em que o painel abre ou você clica em Atualizar. Identidade continua sendo por apelido: banir/expulsar vale para o par apelido + navegador da pessoa.</p>`;
+}
+function renderAdminPeople(snap) {
+  const query = foldText(($("admin-people-search").value || "").trim());
+  const voiceChannels = snap.channels.filter((c) => c.type === "voice");
+  const rows = snap.people
+    .map((person, index) => ({ person, index }))
+    .filter(({ person }) => !query || foldText(person.name).includes(query));
+  if (!rows.length) {
+    $("admin-people").innerHTML = `<p class="set-sub">Ninguém encontrado.</p>`;
+    return;
+  }
+  $("admin-people").innerHTML = rows.map(({ person: p, index }) => {
+    const session = p.sessions && p.sessions[0];
+    const isMe = p.online && p.sessions.includes(state.clientId);
+    const canAct = !p.is_owner && !isMe;
+    const tags = [
+      p.online ? `<span class="admin-tag on">online</span>` : `<span class="admin-tag">offline</span>`,
+      p.is_owner ? `<span class="admin-tag">👑 dono</span>` : "",
+      p.has_pin ? `<span class="admin-tag">🔐 código</span>` : "",
+      p.banned ? `<span class="admin-tag bad">banido</span>` : "",
+      p.kicked_until_ms ? `<span class="admin-tag bad">expulso até ${escapeHtml(fmtOwnerWhen(p.kicked_until_ms))}</span>` : "",
+      p.server_muted ? `<span class="admin-tag bad">👑🔇 mutado</span>` : "",
+      p.server_deafened ? `<span class="admin-tag bad">👑🔕 ensurdecido</span>` : "",
+    ].join("");
+    const where = p.voice_channels && p.voice_channels.length
+      ? " · 🔊 " + p.voice_channels.map((id) => escapeHtml(adminChannelName(id))).join(", ")
+      : "";
+    const seen = p.last_seen_at ? ` · visto em ${escapeHtml(fmtOwnerWhen(p.last_seen_at))}` : "";
+    const banInfo = p.banned && p.ban_reason ? ` · motivo: ${escapeHtml(p.ban_reason)}` : "";
+    const moveOptions = voiceChannels
+      .filter((c) => !(p.voice_channels || []).includes(c.id))
+      .map((c) => `<option value="${escapeHtml(c.id)}">🔊 ${escapeHtml(c.name)}</option>`).join("");
+    const actions = [];
+    if (canAct && session) {
+      actions.push(p.server_muted
+        ? `<button class="btn-small" data-admin-act="server_unmute" data-person="${index}">Liberar mic</button>`
+        : `<button class="btn-small" data-admin-act="server_mute" data-person="${index}">Mutar</button>`);
+      actions.push(p.server_deafened
+        ? `<button class="btn-small" data-admin-act="server_undeafen" data-person="${index}">Liberar áudio</button>`
+        : `<button class="btn-small" data-admin-act="server_deafen" data-person="${index}">Ensurdecer</button>`);
+      if (p.voice_channels && p.voice_channels.length) {
+        if (moveOptions) actions.push(
+          `<select data-admin-move-target="${index}" title="Mover para outra sala">${moveOptions}</select>` +
+          `<button class="btn-small" data-admin-act="move" data-person="${index}">Mover</button>`);
+        actions.push(`<button class="btn-small" data-admin-act="disconnect_voice" data-person="${index}">Sair da voz</button>`);
+      }
+      actions.push(`<button class="btn-small" data-admin-act="disconnect" data-person="${index}">Desconectar</button>`);
+    }
+    if (canAct && p.user_id) {
+      actions.push(`<button class="btn-small" data-admin-act="kick" data-person="${index}">Expulsar 30min</button>`);
+      if (!p.banned)
+        actions.push(`<button class="btn-small danger" data-admin-act="ban" data-person="${index}">Banir</button>`);
+    }
+    if (p.banned && p.user_id)
+      actions.push(`<button class="btn-small" data-admin-act="unban" data-person="${index}">Desbanir</button>`);
+    if (p.has_pin)
+      actions.push(`<button class="btn-small" data-admin-act="reset_pin" data-person="${index}">Remover código</button>`);
+    return `<div class="admin-row">
+      <div class="admin-main"><b>${escapeHtml(p.name)}</b>${isMe ? " (você)" : ""}${tags}
+        <small>${escapeHtml(p.activity || statusLabel(p.status || "offline"))}${where}${seen}${banInfo}</small>
+      </div>
+      <div class="admin-actions">${actions.join("") || `<span class="set-sub">sem ações</span>`}</div>
+    </div>`;
+  }).join("");
+  $("admin-people").querySelectorAll("[data-admin-act]").forEach((btn) =>
+    btn.addEventListener("click", () => adminPersonAction(btn)));
+}
+function adminPersonAction(btn) {
+  const p = state.admin && state.admin.people[Number(btn.dataset.person)];
+  if (!p) return;
+  const action = btn.dataset.adminAct;
+  const session = p.sessions && p.sessions[0];
+  const identity = { name: p.name, user_id: p.user_id };
+  if (action === "move") {
+    const select = document.querySelector(`[data-admin-move-target="${btn.dataset.person}"]`);
+    if (session && select) ownerAction("move", { target_id: session, channel_id: select.value });
+    return;
+  }
+  if (["server_mute", "server_unmute", "server_deafen", "server_undeafen",
+       "disconnect_voice"].includes(action)) {
+    if (session) ownerAction(action, { target_id: session });
+    return;
+  }
+  if (action === "disconnect") {
+    if (confirm(`Desconectar ${p.name} do servidor? A pessoa cai agora, mas pode entrar de novo.`))
+      ownerAction("disconnect", identity);
+    return;
+  }
+  if (action === "kick") {
+    if (confirm(`Expulsar ${p.name} por 30 minutos?`)) ownerAction("kick", identity);
+    return;
+  }
+  if (action === "ban") {
+    const reason = prompt(`Banir ${p.name}? Motivo (opcional, a pessoa vê ao tentar entrar):`, "");
+    if (reason !== null) ownerAction("ban", { ...identity, reason: reason.trim() });
+    return;
+  }
+  if (action === "unban") {
+    if (confirm(`Desbanir ${p.name}? A pessoa volta a poder entrar.`))
+      ownerAction("unban", identity);
+    return;
+  }
+  if (action === "reset_pin") {
+    if (confirm(`Remover o código pessoal de ${p.name}? A pessoa cai se estiver dentro e volta a entrar sem código.`))
+      ownerAction("reset_pin", { name: p.name });
+  }
+}
+function renderAdminChannels(snap) {
+  const textCount = snap.channels.filter((c) => c.type === "text").length;
+  $("admin-channels").innerHTML = snap.channels.map((c, index) => {
+    const info = c.type === "text"
+      ? `${c.messages} mensagem(ns) guardada(s)${c.topic ? " · " + escapeHtml(c.topic) : ""}`
+      : (c.occupants.length ? "na sala: " + c.occupants.map(escapeHtml).join(", ") : "sala vazia");
+    const lastText = c.type === "text" && textCount <= 1;
+    return `<div class="admin-row">
+      <div class="admin-main"><b>${c.type === "voice" ? "🔊" : "#"} ${escapeHtml(c.name)}</b>
+        <span class="admin-tag">${c.type === "voice" ? "voz" : "texto"}</span>
+        <small>${info}</small>
+      </div>
+      <div class="admin-actions">
+        <button class="btn-small" data-admin-chan="rename" data-channel="${index}">✏️ Renomear</button>
+        <button class="btn-small danger" data-admin-chan="delete" data-channel="${index}" ${lastText ? "disabled title=\"Não dá para apagar o último canal de texto\"" : ""}>🗑️ Apagar</button>
+      </div>
+    </div>`;
+  }).join("") || `<p class="set-sub">Nenhum canal.</p>`;
+  $("admin-channels").querySelectorAll("[data-admin-chan]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const c = state.admin.channels[Number(btn.dataset.channel)];
+      if (!c) return;
+      if (btn.dataset.adminChan === "rename") {
+        const name = prompt("Novo nome do canal:", c.name);
+        if (name && name.trim()) ownerAction("rename_channel", { channel_id: c.id, name: name.trim() });
+      } else if (confirm(`Apagar o canal "${c.name}" para todo mundo?${c.type === "text" ? " O histórico dele some junto." : " Quem estiver na voz sai."}`)) {
+        ownerAction("delete_channel", { channel_id: c.id });
+      }
+    }));
+}
+const ADMIN_ACTION_LABELS = {
+  kick: "expulsou", ban: "baniu", unban: "desbaniu", disconnect: "desconectou",
+  server_mute: "mutou", server_unmute: "liberou o mic de",
+  server_deafen: "ensurdeceu", server_undeafen: "liberou o áudio de",
+  disconnect_voice: "tirou da voz", move: "moveu",
+  delete_channel: "apagou o canal", rename_channel: "renomeou o canal",
+  create_channel: "criou o canal", reset_pin: "removeu o código de",
+  announce: "enviou aviso", backup: "baixou backup",
+  set_server_password: "trocou a senha de entrada",
+  set_owner_password: "trocou a senha de dono",
+};
+function renderAdminLog(snap) {
+  const query = $("admin-log-search").value || "";
+  const entries = (snap.owner_log || []).slice().reverse()
+    .filter((e) => adminLogMatches(e, query));
+  $("admin-log").innerHTML = entries.length ? entries.map((e) => `
+    <div class="admin-row"><div class="admin-main">
+      <small>${escapeHtml(fmtOwnerWhen(e.timestamp))}</small>
+      <b>${escapeHtml(e.actor || "?")}</b> ${escapeHtml(ADMIN_ACTION_LABELS[e.action] || e.action || "?")}
+      ${e.target_name ? `<b>${escapeHtml(e.target_name)}</b>` : ""}
+      ${e.detail ? `<small>${escapeHtml(e.detail)}</small>` : ""}
+    </div></div>`).join("")
+    : `<p class="set-sub">${query ? "Nada no registro bate com a busca." : "Nenhuma ação de dono registrada ainda."}</p>`;
+}
+function renderAdminServer(snap) {
+  const pw = snap.passwords || {};
+  $("admin-server-password-status").textContent =
+    passwordSourceLabel(pw.server, "FST_SENHA");
+  $("admin-owner-password-status").textContent =
+    passwordSourceLabel(pw.owner, "FST_DONO_SENHA");
+  // com variável no .bat os campos continuam abertos: a senha salva
+  // aqui vale quando a variável sair (o status acima explica)
+}
+function submitAdminPassword(kind, remove) {
+  const current = $("admin-current-owner-password").value;
+  if (!current) { toast("Digite sua senha de dono atual para confirmar."); return; }
+  let next = "";
+  if (!remove) {
+    next = $(kind === "owner" ? "admin-owner-password-new" : "admin-server-password-new").value;
+    const confirmValue = $(kind === "owner" ? "admin-owner-password-confirm" : "admin-server-password-confirm").value;
+    if (next.length < 6 || next.length > 128) {
+      toast("A nova senha precisa ter de 6 a 128 caracteres."); return;
+    }
+    if (next !== confirmValue) { toast("A confirmação não bate com a nova senha."); return; }
+  }
+  if (remove && !confirm("Remover a senha de entrada? Qualquer pessoa com o link vai poder entrar (o código pessoal de cada apelido continua valendo).")) return;
+  if (kind === "owner") pendingOwnerPassword = next;
+  else pendingServerPassword = next;
+  const sent = send({
+    event: "owner_action",
+    action: kind === "owner" ? "set_owner_password" : "set_server_password",
+    new_password: next,
+    current_owner_password: current,
+  });
+  if (!sent) {
+    pendingOwnerPassword = pendingServerPassword = null;
+    toast("Você ainda não entrou. Aguarde a conexão.");
+  }
+}
+
 // Meu perfil: estado do código pessoal + definir/trocar/remover.
 function updatePinSettingsUi() {
   const status = $("pin-status");
@@ -3938,6 +4312,47 @@ function init() {
   $("set-dono-senha").addEventListener("keydown", (e) => {
     if (e.key === "Enter") $("set-owner-login").click();
   });
+  // painel do admin
+  $("btn-admin").addEventListener("click", openAdmin);
+  $("btn-open-admin").addEventListener("click", openAdmin);
+  $("admin-close").addEventListener("click", closeAdmin);
+  $("admin-refresh").addEventListener("click", requestAdminSnapshot);
+  $("admin-banner-close").addEventListener("click", () =>
+    $("admin-banner").classList.add("hidden"));
+  document.querySelectorAll("[data-admin-tab]").forEach((btn) =>
+    btn.addEventListener("click", () => setAdminTab(btn.dataset.adminTab)));
+  $("admin-people-search").addEventListener("input", () => {
+    if (state.admin) renderAdminPeople(state.admin);
+  });
+  $("admin-log-search").addEventListener("input", () => {
+    if (state.admin) renderAdminLog(state.admin);
+  });
+  $("admin-create-channel").addEventListener("click", () => {
+    const name = $("admin-new-channel-name").value.trim();
+    if (!name) { toast("Dê um nome ao canal."); return; }
+    ownerAction("create_channel", { name, type: $("admin-new-channel-type").value });
+    $("admin-new-channel-name").value = "";
+  });
+  $("admin-new-channel-name").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") $("admin-create-channel").click();
+  });
+  $("admin-announce-send").addEventListener("click", () => {
+    const message = $("admin-announce-text").value.trim();
+    if (!message) { toast("Escreva o aviso primeiro."); return; }
+    ownerAction("announce", { message });
+    $("admin-announce-text").value = "";
+  });
+  $("admin-announce-text").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") $("admin-announce-send").click();
+  });
+  $("admin-server-password-save").addEventListener("click", () =>
+    submitAdminPassword("server", false));
+  $("admin-server-password-remove").addEventListener("click", () =>
+    submitAdminPassword("server", true));
+  $("admin-owner-password-save").addEventListener("click", () =>
+    submitAdminPassword("owner", false));
+  $("admin-backup").addEventListener("click", () =>
+    ownerAction("backup_token"));
   $("set-pin-save").addEventListener("click", () => submitPinUpdate(false));
   $("set-pin-remove").addEventListener("click", () => {
     if (confirm("Remover seu código pessoal? Seu apelido volta a entrar sem código."))
@@ -4099,6 +4514,7 @@ function init() {
   $("btn-unfocus").addEventListener("click", () => setFocused(null));
   window.addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || capturingShortcut) return;
+    if (adminIsOpen()) { closeAdmin(); return; }
     if (!$("settings-modal").classList.contains("hidden")) { closeSettings(); return; }
     if (!$("channel-modal").classList.contains("hidden")) { $("channel-modal").classList.add("hidden"); return; }
     if (!$("soundboard-panel").classList.contains("hidden")) { $("soundboard-panel").classList.add("hidden"); return; }

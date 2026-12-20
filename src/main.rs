@@ -74,6 +74,11 @@ const AUTH_WINDOW_MS: i64 = 15 * 60 * 1000;
 const MIN_PIN_LEN: usize = 4;
 const MAX_PIN_LEN: usize = 64;
 const PIN_HASH_ITERATIONS: u32 = 20_000;
+/// Painel do admin: aviso geral, senhas trocadas pela tela e backup.
+const MAX_ANNOUNCEMENT: usize = 500;
+const MIN_PANEL_PASSWORD: usize = 6;
+const MAX_PANEL_PASSWORD: usize = 128;
+const BACKUP_TOKEN_TTL_MS: i64 = 5 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
 // Modelos persistidos (data.json)
@@ -251,6 +256,21 @@ pub struct OwnerLogEntry {
     pub detail: String, // motivo do ban, canal, sessões desconectadas...
 }
 
+/// Pessoa conhecida pelo servidor (entrou alguma vez). Alimenta a aba
+/// Pessoas do painel do admin, inclusive para quem está offline.
+/// Chave no mapa: apelido em minúsculas + "\n" + user_id.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct KnownUser {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub first_seen_at: i64,
+    #[serde(default)]
+    pub last_seen_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct PersistedData {
     #[serde(default)]
@@ -275,6 +295,18 @@ struct PersistedData {
     /// registro de ações do dono (campo novo; data.json antigo idem)
     #[serde(default)]
     owner_log: Vec<OwnerLogEntry>,
+    /// pessoas que já entraram (painel do admin; data.json antigo abre
+    /// sem ele e a lista é reconstruída de perfis/mensagens/banidos)
+    #[serde(default)]
+    known_users: HashMap<String, KnownUser>,
+    /// senha de entrada definida no painel do admin: só hash com salt
+    /// (mesmo formato do código pessoal). Se FST_SENHA estiver definida
+    /// no .bat, ela manda na inicialização e este campo é ignorado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server_password_hash: Option<String>,
+    /// senha de dono definida no painel: idem, FST_DONO_SENHA manda.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_password_hash: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -384,11 +416,72 @@ struct ClientHandle {
     force_close: Arc<Notify>,
 }
 
+/// Credencial vigente (senha de entrada ou de dono). A origem importa:
+/// "env" = veio do .bat (FST_SENHA/FST_DONO_SENHA) e manda na
+/// inicialização — o painel avisa e não troca por cima; "panel" = foi
+/// definida no painel do admin e fica guardada só como hash no
+/// data.json. Sem credencial nenhuma, o comportamento é o de sempre.
+#[derive(Debug, Clone)]
+struct Credential {
+    /// texto puro (só quando veio do ambiente) ou hash v1$... (painel)
+    value: String,
+    from_env: bool,
+}
+impl Credential {
+    fn from_env(plain: String) -> Self {
+        Credential { value: plain, from_env: true }
+    }
+    fn from_panel_hash(hash: String) -> Self {
+        Credential { value: hash, from_env: false }
+    }
+    fn verify(&self, given: &str) -> bool {
+        if self.from_env {
+            const_time_eq(given, &self.value)
+        } else {
+            verify_pin_hash(&self.value, given)
+        }
+    }
+    fn source(&self) -> &'static str {
+        if self.from_env { "env" } else { "panel" }
+    }
+}
+
+/// Escolhe a credencial vigente: ambiente manda; sem ambiente, vale o
+/// hash salvo pelo painel; sem nenhum dos dois, não há credencial.
+fn resolve_credential(env_plain: Option<String>, saved_hash: Option<String>) -> Option<Credential> {
+    match env_plain.filter(|s| !s.is_empty()) {
+        Some(plain) => Some(Credential::from_env(plain)),
+        None => saved_hash
+            .filter(|h| !h.is_empty())
+            .map(Credential::from_panel_hash),
+    }
+}
+
+fn valid_panel_password(raw: &str) -> bool {
+    let n = raw.chars().count();
+    (MIN_PANEL_PASSWORD..=MAX_PANEL_PASSWORD).contains(&n)
+        && !raw.chars().any(|c| c.is_control())
+}
+
+fn sanitize_announcement(raw: &str) -> Option<String> {
+    let text: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(MAX_ANNOUNCEMENT)
+        .collect();
+    let text = text.trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
 struct AppState {
     data: Mutex<PersistedData>,
     data_file: String,
-    senha: Option<String>,
-    dono_senha: Option<String>,
+    senha: Mutex<Option<Credential>>,
+    dono_senha: Mutex<Option<Credential>>,
+    started_at_ms: i64,
+    /// tokens de backup de uso único (só dono gera; expiram em minutos)
+    backup_tokens: std::sync::Mutex<HashMap<String, i64>>,
     uploads_dir: std::path::PathBuf,
     /// anti-spam de upload: chave (user_id ou apelido) -> instantes
     upload_log: Mutex<HashMap<String, Vec<i64>>>,
@@ -1228,6 +1321,9 @@ fn default_data() -> PersistedData {
         uploads: HashMap::new(),
         bans: Vec::new(),
         owner_log: Vec::new(),
+        known_users: HashMap::new(),
+        server_password_hash: None,
+        owner_password_hash: None,
     }
 }
 
@@ -1388,6 +1484,392 @@ async fn record_owner_action(state: &SharedState, entry: OwnerLogEntry) {
     broadcast_owner_log(state).await;
 }
 
+
+// ---------------------------------------------------------------------------
+// Painel do admin (só dono): snapshot, senhas pela tela, aviso e backup
+//
+// Tudo aqui é montado no servidor e só enviado para sessão de dono
+// validada (owner_action já exige s.is_owner). Quem não é dono não
+// recebe nada disso no welcome nem na presença.
+// ---------------------------------------------------------------------------
+
+async fn current_senha(state: &SharedState) -> Option<Credential> {
+    state.senha.lock().await.clone()
+}
+async fn current_dono_senha(state: &SharedState) -> Option<Credential> {
+    state.dono_senha.lock().await.clone()
+}
+
+fn password_info(cred: &Option<Credential>, panel_saved: bool) -> serde_json::Value {
+    match cred {
+        Some(c) => serde_json::json!({
+            "defined": true,
+            "source": c.source(), // "env" (.bat manda) | "panel"
+            "locked_by_env": c.from_env,
+            // hash salvo pelo painel existe (vale quando o .bat sair)
+            "panel_saved": panel_saved,
+        }),
+        None => serde_json::json!({
+            "defined": false,
+            "source": "none",
+            "locked_by_env": false,
+            "panel_saved": panel_saved,
+        }),
+    }
+}
+
+fn known_user_key(name: &str, user_id: &str) -> String {
+    format!("{}\n{}", profile_key(name), user_id)
+}
+
+/// Registra/atualiza quem entrou (aba Pessoas do painel). Devolve true
+/// se algo mudou e vale salvar o data.json.
+fn remember_known_user(data: &mut PersistedData, name: &str, user_id: &str, now: i64) -> bool {
+    if name.is_empty() || user_id.is_empty() {
+        return false;
+    }
+    let key = known_user_key(name, user_id);
+    match data.known_users.get_mut(&key) {
+        Some(u) => {
+            let changed = u.name != name || now - u.last_seen_at >= 60_000;
+            u.name = name.to_string();
+            u.last_seen_at = now;
+            if u.first_seen_at == 0 {
+                u.first_seen_at = now;
+            }
+            changed
+        }
+        None => {
+            data.known_users.insert(
+                key,
+                KnownUser {
+                    name: name.to_string(),
+                    user_id: user_id.to_string(),
+                    first_seen_at: now,
+                    last_seen_at: now,
+                },
+            );
+            true
+        }
+    }
+}
+
+/// Cópia do data.json para backup baixado pelo painel, SEM segredos:
+/// hashes de código pessoal e das senhas (entrada/dono) são removidos.
+/// O resto (canais, mensagens, DMs, perfis, banidos, registro) vai —
+/// por isso a tela avisa que o arquivo contém conversas.
+fn sanitized_backup(data: &PersistedData) -> serde_json::Value {
+    let mut copy = data.clone();
+    for profile in copy.profiles.values_mut() {
+        profile.pin_hash = None;
+    }
+    copy.server_password_hash = None;
+    copy.owner_password_hash = None;
+    let mut value = serde_json::to_value(&copy).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "_backup".to_string(),
+            serde_json::json!({
+                "app": "FST",
+                "version": env!("CARGO_PKG_VERSION"),
+                "exported_at_ms": now_ms(),
+                "secrets_removed": true,
+                "note": "Hashes de código pessoal e das senhas foram removidos desta cópia. Contém mensagens e DMs: guarde com cuidado.",
+            }),
+        );
+    }
+    value
+}
+
+/// Token de backup: uso único e curto. Gera, guarda e devolve o token;
+/// o download confere e consome (ver consume_backup_token).
+fn issue_backup_token(map: &mut HashMap<String, i64>, now: i64) -> String {
+    map.retain(|_, until| *until > now);
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    map.insert(token.clone(), now + BACKUP_TOKEN_TTL_MS);
+    token
+}
+
+fn consume_backup_token(map: &mut HashMap<String, i64>, token: &str, now: i64) -> bool {
+    map.retain(|_, until| *until > now);
+    match map.remove(token) {
+        Some(until) => until > now,
+        None => false,
+    }
+}
+
+/// Contagem e tamanho de uma pasta (uploads), com teto de arquivos
+/// varridos para o painel nunca travar numa pasta gigante.
+fn dir_stats(dir: &std::path::Path) -> (u64, u64) {
+    fn walk(dir: &std::path::Path, files: &mut u64, bytes: &mut u64, budget: &mut u32) {
+        if *budget == 0 {
+            return;
+        }
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        for entry in entries.flatten() {
+            if *budget == 0 {
+                return;
+            }
+            *budget -= 1;
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(ft) if ft.is_dir() => walk(&path, files, bytes, budget),
+                Ok(ft) if ft.is_file() => {
+                    *files += 1;
+                    if let Ok(meta) = entry.metadata() {
+                        *bytes += meta.len();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let (mut files, mut bytes, mut budget) = (0u64, 0u64, 20_000u32);
+    walk(dir, &mut files, &mut bytes, &mut budget);
+    (files, bytes)
+}
+
+/// Monta o snapshot completo do painel. Só deve ser chamado para sessão
+/// de dono já validada — contém banidos, registro e quem tem código.
+async fn build_admin_snapshot(state: &SharedState) -> serde_json::Value {
+    let now = now_ms();
+    let presences: Vec<Presence> = {
+        let clients = state.clients.lock().await;
+        clients
+            .values()
+            .map(|c| c.presence.clone())
+            .filter(|u| !u.name.is_empty())
+            .collect()
+    };
+    let kicked: Vec<KickRecord> = {
+        let mut map = lock_std(&state.kicked);
+        map.retain(|_, k| k.until_ms > now);
+        map.values().cloned().collect()
+    };
+    let senha = current_senha(state).await;
+    let dono = current_dono_senha(state).await;
+    let data_file_bytes = std::fs::metadata(&state.data_file).map(|m| m.len()).unwrap_or(0);
+    let (upload_files, upload_bytes) = dir_stats(&state.uploads_dir);
+
+    let data = state.data.lock().await;
+
+    // --- pessoas: conhecidos + perfis + banidos + online, sem duplicar
+    #[derive(Default)]
+    struct PersonRow {
+        name: String,
+        user_id: String,
+        online: bool,
+        sessions: Vec<String>,
+        voice_channels: Vec<String>,
+        server_muted: bool,
+        server_deafened: bool,
+        is_owner: bool,
+        status: String,
+        activity: String,
+        avatar: Option<String>,
+        has_pin: bool,
+        banned: bool,
+        ban_reason: String,
+        kicked_until_ms: Option<i64>,
+        first_seen_at: i64,
+        last_seen_at: i64,
+    }
+    let mut people: HashMap<String, PersonRow> = HashMap::new();
+    let row_for = |people: &mut HashMap<String, PersonRow>, name: &str, user_id: &str| {
+        people
+            .entry(known_user_key(name, user_id))
+            .or_insert_with(|| PersonRow {
+                name: name.to_string(),
+                user_id: user_id.to_string(),
+                status: "offline".to_string(),
+                ..Default::default()
+            });
+    };
+    for u in data.known_users.values() {
+        row_for(&mut people, &u.name, &u.user_id);
+        if let Some(row) = people.get_mut(&known_user_key(&u.name, &u.user_id)) {
+            row.first_seen_at = u.first_seen_at;
+            row.last_seen_at = u.last_seen_at;
+        }
+    }
+    for ban in &data.bans {
+        row_for(&mut people, &ban.name, &ban.user_id);
+        if let Some(row) = people.get_mut(&known_user_key(&ban.name, &ban.user_id)) {
+            row.banned = true;
+            row.ban_reason = ban.reason.clone();
+        }
+    }
+    for kick in &kicked {
+        row_for(&mut people, &kick.name, &kick.user_id);
+        if let Some(row) = people.get_mut(&known_user_key(&kick.name, &kick.user_id)) {
+            row.kicked_until_ms = Some(kick.until_ms);
+        }
+    }
+    for u in &presences {
+        row_for(&mut people, &u.name, &u.user_id);
+        if let Some(row) = people.get_mut(&known_user_key(&u.name, &u.user_id)) {
+            row.online = true;
+            row.sessions.push(u.id.clone());
+            if let Some(vc) = &u.voice_channel {
+                if !row.voice_channels.contains(vc) {
+                    row.voice_channels.push(vc.clone());
+                }
+            }
+            row.server_muted |= u.server_muted;
+            row.server_deafened |= u.server_deafened;
+            row.is_owner |= u.is_owner;
+            row.status = u.status.clone();
+            row.activity = u.activity.clone();
+            if row.avatar.is_none() {
+                row.avatar = u.avatar.clone();
+            }
+            row.last_seen_at = now;
+        }
+    }
+    // perfis: código pessoal e foto; apelido só no perfil (data antigo)
+    // vira linha própria se ainda não existe ninguém com esse apelido
+    for (key, profile) in &data.profiles {
+        let has_pin = profile.pin_hash.is_some();
+        let mut matched = false;
+        for row in people.values_mut() {
+            if profile_key(&row.name) == *key {
+                row.has_pin |= has_pin;
+                if row.avatar.is_none() {
+                    row.avatar = profile.avatar.clone();
+                }
+                matched = true;
+            }
+        }
+        if !matched {
+            let mut row = PersonRow {
+                name: key.clone(),
+                status: "offline".to_string(),
+                has_pin,
+                avatar: profile.avatar.clone(),
+                ..Default::default()
+            };
+            row.activity = profile.activity.clone();
+            people.insert(known_user_key(key, ""), row);
+        }
+    }
+    // autores de mensagens antigas que não estão em nenhuma lista acima
+    for list in data.messages.values() {
+        for m in list {
+            if m.author_id.is_empty() || m.author_id == "fst-bot" {
+                continue;
+            }
+            let exists = people
+                .values()
+                .any(|r| profile_key(&r.name) == profile_key(&m.author));
+            if !exists {
+                row_for(&mut people, &m.author, &m.author_id);
+            }
+        }
+    }
+    let mut people_list: Vec<serde_json::Value> = people
+        .into_values()
+        .map(|r| {
+            serde_json::json!({
+                "name": r.name,
+                "user_id": r.user_id,
+                "online": r.online,
+                "sessions": r.sessions,
+                "voice_channels": r.voice_channels,
+                "server_muted": r.server_muted,
+                "server_deafened": r.server_deafened,
+                "is_owner": r.is_owner,
+                "status": r.status,
+                "activity": r.activity,
+                "avatar": r.avatar,
+                "has_pin": r.has_pin,
+                "banned": r.banned,
+                "ban_reason": r.ban_reason,
+                "kicked_until_ms": r.kicked_until_ms,
+                "first_seen_at": r.first_seen_at,
+                "last_seen_at": r.last_seen_at,
+            })
+        })
+        .collect();
+    people_list.sort_by(|a, b| {
+        let (ao, bo) = (
+            a["online"].as_bool().unwrap_or(false),
+            b["online"].as_bool().unwrap_or(false),
+        );
+        bo.cmp(&ao).then_with(|| {
+            a["name"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .cmp(&b["name"].as_str().unwrap_or("").to_lowercase())
+        })
+    });
+
+    // --- canais com contagens
+    let channels: Vec<serde_json::Value> = data
+        .channels
+        .iter()
+        .map(|c| {
+            let messages = data.messages.get(&c.id).map(|l| l.len()).unwrap_or(0);
+            let occupants: Vec<String> = presences
+                .iter()
+                .filter(|u| u.voice_channel.as_deref() == Some(c.id.as_str()))
+                .map(|u| u.name.clone())
+                .collect();
+            serde_json::json!({
+                "id": c.id,
+                "name": c.name,
+                "type": c.kind,
+                "topic": c.topic,
+                "messages": messages,
+                "occupants": occupants,
+            })
+        })
+        .collect();
+
+    let total_messages: usize = data.messages.values().map(|l| l.len()).sum();
+    let total_dm_messages: usize = data.dms.values().map(|c| c.messages.len()).sum();
+    let online_people: HashSet<String> = presences
+        .iter()
+        .map(|u| known_user_key(&u.name, &u.user_id))
+        .collect();
+
+    serde_json::json!({
+        "event": "admin_snapshot",
+        "generated_at_ms": now,
+        "overview": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "started_at_ms": state.started_at_ms,
+            "uptime_ms": (now - state.started_at_ms).max(0),
+            "online_sessions": presences.len(),
+            "online_people": online_people.len(),
+            "in_voice": presences.iter().filter(|u| u.voice_channel.is_some()).count(),
+            "streaming": presences.iter().filter(|u| u.screen).count(),
+            "cameras": presences.iter().filter(|u| u.camera).count(),
+            "known_people": people_list.len(),
+            "total_messages": total_messages,
+            "total_dm_messages": total_dm_messages,
+            "text_channels": data.channels.iter().filter(|c| c.kind == "text").count(),
+            "voice_channels": data.channels.iter().filter(|c| c.kind == "voice").count(),
+            "data_file_bytes": data_file_bytes,
+            "upload_files": upload_files,
+            "upload_bytes": upload_bytes,
+            "banned": data.bans.len(),
+            "kicked": kicked.len(),
+        },
+        "people": people_list,
+        "channels": channels,
+        "bans": data.bans,
+        "owner_log": data.owner_log,
+        "passwords": {
+            "server": password_info(&senha, data.server_password_hash.is_some()),
+            "owner": password_info(&dono, data.owner_password_hash.is_some()),
+        },
+    })
+}
+
 /// Desconecta todas as sessões do par apelido+user_id (expulsar/banir):
 /// avisa com o owner_notice, some da presença na hora, marca as sessões
 /// como revogadas (qualquer evento novo delas fecha a conexão) e fecha
@@ -1509,7 +1991,11 @@ async fn resolve_owner_target(
             _ => Err("Pessoa não encontrada (talvez tenha saído).".to_string()),
         };
     }
-    let name = v.get("name").and_then(|x| x.as_str()).and_then(sanitize_name);
+    let name = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .and_then(sanitize_name)
+        .or_else(|| v.get("nick").and_then(|x| x.as_str()).and_then(sanitize_name));
     let user_id = v.get("user_id").and_then(|x| x.as_str()).unwrap_or("");
     match name {
         Some(n) if valid_user_id(user_id) => Ok((n, user_id.to_string())),
@@ -1563,8 +2049,8 @@ async fn health() -> Json<serde_json::Value> {
 
 async fn config(State(state): State<SharedState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
-        "senha_required": state.senha.is_some(),
-        "dono_enabled": state.dono_senha.is_some(),
+        "senha_required": current_senha(&state).await.is_some(),
+        "dono_enabled": current_dono_senha(&state).await.is_some(),
         "ice_servers": state.ice_servers,
         "server_time_ms": now_ms(),
     }))
@@ -1740,7 +2226,7 @@ async fn upload_identity(
         .ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "Apelido inválido."))?;
     let user_id = header_str(headers, "x-fst-user-id");
     let user_id = if valid_user_id(&user_id) { user_id } else { profile_key(&name) };
-    if let Some(senha) = &state.senha {
+    if let Some(senha) = current_senha(state).await {
         let key = auth_key("servidor", ip, &name);
         if let Some(retry) = auth_blocked_for(state, &key, now_ms()) {
             return Err(json_error(
@@ -1749,7 +2235,7 @@ async fn upload_identity(
             ));
         }
         let given = pct_decode(&header_str(headers, "x-fst-senha"));
-        if !const_time_eq(&given, senha) {
+        if !senha.verify(&given) {
             let msg = match auth_failed(state, &key, now_ms()) {
                 Some(secs) => format!(
                     "Senha do servidor incorreta. Muitas tentativas: aguarde {}s.",
@@ -2043,6 +2529,48 @@ fn pct_encode(raw: &str) -> String {
     out
 }
 
+/// Download do backup do painel: exige o token de uso único que só uma
+/// sessão de dono gera (owner_action backup_token). Sem token válido,
+/// 401 e nada vaza. A cópia vai sem hashes (ver sanitized_backup).
+async fn admin_backup(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let token = header_str(&headers, "x-fst-backup-token");
+    let valid = {
+        let mut map = lock_std(&state.backup_tokens);
+        !token.is_empty() && consume_backup_token(&mut map, &token, now_ms())
+    };
+    if !valid {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+            serde_json::json!({ "error": "Token de backup inválido ou vencido. Gere outro no painel do admin." })
+                .to_string(),
+        )
+            .into_response();
+    }
+    let body = {
+        let data = state.data.lock().await;
+        serde_json::to_string_pretty(&sanitized_backup(&data))
+            .unwrap_or_else(|_| "{}".to_string())
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json; charset=utf-8".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"fst-backup.json\"".to_string(),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 // ---------------------------------------------------------------------------
 // WebSocket
 // ---------------------------------------------------------------------------
@@ -2073,6 +2601,9 @@ struct Session {
     is_owner: bool,
     /// instantes das últimas mensagens de chat (anti-spam simples)
     recent_msgs: Vec<i64>,
+    /// pedidos ao painel do admin / avisos gerais (limite por sessão)
+    recent_admin: Vec<i64>,
+    recent_announcements: Vec<i64>,
 }
 
 async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
@@ -2139,6 +2670,8 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
             authed: false,
             is_owner: false,
             recent_msgs: Vec::new(),
+            recent_admin: Vec::new(),
+            recent_announcements: Vec::new(),
         };
         while let Some(Ok(msg)) = receiver.next().await {
             match msg {
@@ -2211,7 +2744,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         // o bloqueio nem a senha certa vira dono (espera de até 60s, e
         // o welcome avisa em owner_blocked_until_ms).
         let mut dono_blocked_until: Option<i64> = None;
-        let is_owner = match &state.dono_senha {
+        let dono_cred = current_dono_senha(state).await;
+        let is_owner = match &dono_cred {
             Some(expected) => {
                 let given = v.get("dono_senha").and_then(|x| x.as_str()).unwrap_or("");
                 if given.is_empty() {
@@ -2221,7 +2755,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     if let Some(retry) = auth_blocked_for(state, &key, now) {
                         dono_blocked_until = Some(now + retry * 1000);
                         false
-                    } else if const_time_eq(given, expected) {
+                    } else if expected.verify(given) {
                         auth_succeeded(state, &key);
                         true
                     } else {
@@ -2239,7 +2773,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         // tentativas (chave servidor|IP|apelido). Quem provou ser dono
         // não fica trancado pelo bloqueio (mas a senha do servidor
         // continua exigida e errar continua contando).
-        if let Some(senha) = &state.senha {
+        if let Some(senha) = current_senha(state).await {
             let key = auth_key("servidor", &s.ip, &name);
             if !is_owner {
                 if let Some(retry) = auth_blocked_for(state, &key, now) {
@@ -2260,7 +2794,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
             }
             let given = v.get("senha").and_then(|x| x.as_str()).unwrap_or("");
-            if !const_time_eq(given, senha) {
+            if !senha.verify(given) {
                 let payload = match auth_failed(state, &key, now) {
                     Some(secs) => err_json_code(
                         &format!(
@@ -2399,6 +2933,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         s.name = name;
         s.authed = true;
         s.is_owner = is_owner;
+        // painel do admin: lembra quem já entrou (aba Pessoas)
+        {
+            let mut data = state.data.lock().await;
+            if remember_known_user(&mut data, &s.name, &s.user_id, now) {
+                save_data(&state.data_file, &data);
+            }
+        }
 
         let (channels, messages, pins, profile, profiles, my_dms, bans, owner_log, has_pin, owner_pins) = {
             let data = state.data.lock().await;
@@ -2485,7 +3026,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             "dms": my_dms,
             "is_owner": s.is_owner,
             "has_pin": has_pin,
-            "dono_enabled": state.dono_senha.is_some(),
+            "dono_enabled": dono_cred.is_some(),
             "yt": yt,
             "server_time_ms": now_ms(),
         });
@@ -3233,13 +3774,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         // prorrogada por tentar de novo.
         "owner_login" => {
             let given = v.get("senha").and_then(|x| x.as_str()).unwrap_or("");
-            match &state.dono_senha {
+            let dono_cred = current_dono_senha(state).await;
+            match &dono_cred {
                 None => {
                     send_direct(
                         state,
                         &s.client_id,
                         err_json(
-                            "Este servidor não tem senha de dono configurada (FST_DONO_SENHA).",
+                            "Este servidor não tem senha de dono configurada (FST_DONO_SENHA no .bat ou senha salva pelo painel).",
                         ),
                     );
                 }
@@ -3259,7 +3801,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 Some(retry),
                             ),
                         );
-                    } else if !given.is_empty() && const_time_eq(given, expected) {
+                    } else if !given.is_empty() && expected.verify(given) {
                         auth_succeeded(state, &key);
                         s.is_owner = true;
                         {
@@ -3984,6 +4526,355 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         );
                     }
                 }
+                // --- painel do admin: snapshot completo (só dono) --------
+                "admin_snapshot" => {
+                    let now = now_ms();
+                    s.recent_admin.retain(|x| now - *x < 60_000);
+                    if s.recent_admin.len() >= 60 {
+                        send_direct(state, &s.client_id, err_json("Painel atualizado muitas vezes seguidas. Espere um pouco."));
+                        return true;
+                    }
+                    s.recent_admin.push(now);
+                    let snapshot = build_admin_snapshot(state).await;
+                    send_direct(state, &s.client_id, snapshot.to_string());
+                }
+                // --- painel: desconectar do servidor (sem expulsar) ------
+                "disconnect" => {
+                    let (target_name, target_user_id) =
+                        match resolve_owner_target(state, v).await {
+                            Ok(x) => x,
+                            Err(msg) => {
+                                send_direct(state, &s.client_id, err_json(&msg));
+                                return true;
+                            }
+                        };
+                    if let Some(msg) =
+                        owner_target_refusal(state, s, &target_name, &target_user_id).await
+                    {
+                        send_direct(state, &s.client_id, err_json(msg));
+                        return true;
+                    }
+                    let notice = serde_json::json!({
+                        "event": "owner_notice",
+                        "action": "disconnect",
+                        "message": format!("{} (dono) desconectou você do servidor. Você pode entrar de novo.", s.name),
+                    })
+                    .to_string();
+                    let disconnected =
+                        disconnect_identity(state, &target_name, &target_user_id, notice).await;
+                    record_owner_action(
+                        state,
+                        owner_log_entry(
+                            s,
+                            "disconnect",
+                            &target_name,
+                            &target_user_id,
+                            &format!("{} sessão(ões) desconectada(s)", disconnected),
+                        ),
+                    )
+                    .await;
+                    send_direct(
+                        state,
+                        &s.client_id,
+                        serde_json::json!({
+                            "event": "owner_action_ok",
+                            "action": "disconnect",
+                            "target_name": target_name,
+                            "disconnected_sessions": disconnected,
+                            "message": format!("{} foi desconectado.", target_name),
+                        })
+                        .to_string(),
+                    );
+                }
+                // --- painel: criar canal (com registro no log) -----------
+                "create_channel" => {
+                    let raw_name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                    let kind = if v.get("type").and_then(|x| x.as_str()) == Some("voice") {
+                        "voice"
+                    } else {
+                        "text"
+                    };
+                    let name = if kind == "voice" {
+                        sanitize_name(raw_name)
+                    } else {
+                        sanitize_channel_name(raw_name)
+                    };
+                    let name = match name {
+                        Some(n) => n,
+                        None => {
+                            send_direct(state, &s.client_id, err_json("Nome de canal inválido."));
+                            return true;
+                        }
+                    };
+                    let channel = {
+                        let mut data = state.data.lock().await;
+                        if data.channels.len() >= MAX_CHANNELS {
+                            send_direct(state, &s.client_id, err_json("Limite de canais atingido."));
+                            return true;
+                        }
+                        if data.channels.iter().any(|c| {
+                            c.kind == kind && c.name.eq_ignore_ascii_case(&name)
+                        }) {
+                            send_direct(state, &s.client_id, err_json("Já existe um canal com esse nome."));
+                            return true;
+                        }
+                        let channel = Channel {
+                            id: Uuid::new_v4().to_string(),
+                            name,
+                            kind: kind.to_string(),
+                            topic: String::new(),
+                        };
+                        data.channels.push(channel.clone());
+                        push_owner_log(
+                            &mut data,
+                            owner_log_entry(
+                                s,
+                                "create_channel",
+                                &channel.name,
+                                "",
+                                &format!("canal {} ({})", channel.id, channel.kind),
+                            ),
+                        );
+                        save_data(&state.data_file, &data);
+                        channel
+                    };
+                    let _ = state.tx.send(
+                        serde_json::json!({ "event": "channel_created", "channel": channel })
+                            .to_string(),
+                    );
+                    broadcast_owner_log(state).await;
+                    send_direct(
+                        state,
+                        &s.client_id,
+                        serde_json::json!({
+                            "event": "owner_action_ok",
+                            "action": "create_channel",
+                            "message": format!("Canal {} criado.", channel.name),
+                        })
+                        .to_string(),
+                    );
+                }
+                // --- painel: aviso para todo mundo -----------------------
+                "announce" => {
+                    let now = now_ms();
+                    s.recent_announcements.retain(|x| now - *x < 60_000);
+                    if s.recent_announcements.len() >= 5 {
+                        send_direct(state, &s.client_id, err_json("Muitos avisos seguidos. Espere um minuto."));
+                        return true;
+                    }
+                    let text = match v
+                        .get("message")
+                        .and_then(|x| x.as_str())
+                        .and_then(sanitize_announcement)
+                    {
+                        Some(x) => x,
+                        None => {
+                            send_direct(state, &s.client_id, err_json("Escreva o aviso primeiro."));
+                            return true;
+                        }
+                    };
+                    s.recent_announcements.push(now);
+                    let payload = serde_json::json!({
+                        "event": "admin_announcement",
+                        "from": s.name,
+                        "message": text,
+                        "timestamp": now,
+                    })
+                    .to_string();
+                    let mut delivered = 0usize;
+                    {
+                        let clients = state.clients.lock().await;
+                        for c in clients.values() {
+                            if !c.presence.name.is_empty() && c.tx.send(payload.clone()).is_ok() {
+                                delivered += 1;
+                            }
+                        }
+                    }
+                    record_owner_action(
+                        state,
+                        owner_log_entry(s, "announce", "", "", &text),
+                    )
+                    .await;
+                    send_direct(
+                        state,
+                        &s.client_id,
+                        serde_json::json!({
+                            "event": "owner_action_ok",
+                            "action": "announce",
+                            "message": format!("Aviso enviado para {} sessão(ões).", delivered),
+                        })
+                        .to_string(),
+                    );
+                }
+                // --- painel: trocar senhas pela tela ---------------------
+                // Exige a senha de dono atual de novo (sessão aberta
+                // esquecida não troca senha) e respeita o .bat: se a
+                // variável de ambiente define a senha, ela continua
+                // mandando; a senha da tela fica salva (hash) e passa a
+                // valer quando a variável sair e o servidor reiniciar.
+                "set_server_password" | "set_owner_password" => {
+                    let is_owner_password = action == "set_owner_password";
+                    let new_password = v
+                        .get("new_password")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    let current = v
+                        .get("current_owner_password")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    let dono_cred = match current_dono_senha(state).await {
+                        Some(c) => c,
+                        None => {
+                            send_direct(state, &s.client_id, err_json("Este servidor não tem senha de dono configurada."));
+                            return true;
+                        }
+                    };
+                    let key = auth_key("dono", &s.ip, &s.name);
+                    let now = now_ms();
+                    if let Some(retry) = auth_blocked_for(state, &key, now) {
+                        send_direct(
+                            state,
+                            &s.client_id,
+                            err_json_code(
+                                &format!("Muitas tentativas de senha de dono. Aguarde {}s.", retry),
+                                "rate_limited",
+                                Some(retry),
+                            ),
+                        );
+                        return true;
+                    }
+                    if current.is_empty() || !dono_cred.verify(current) {
+                        let payload = match auth_failed(state, &key, now) {
+                            Some(secs) => err_json_code(
+                                &format!("Senha de dono atual incorreta. Muitas tentativas: aguarde {}s.", secs),
+                                "rate_limited",
+                                Some(secs),
+                            ),
+                            None => err_json_code("Senha de dono atual incorreta.", "wrong_password", None),
+                        };
+                        send_direct(state, &s.client_id, payload);
+                        return true;
+                    }
+                    auth_succeeded(state, &key);
+                    let existing = if is_owner_password {
+                        current_dono_senha(state).await
+                    } else {
+                        current_senha(state).await
+                    };
+                    // Com a variável no .bat, ela continua mandando
+                    // enquanto existir; a senha salva aqui fica guardada
+                    // (hash) e passa a valer quando a variável sair do
+                    // .bat e o servidor reiniciar. Sem variável, a troca
+                    // vale na hora para as próximas entradas.
+                    let env_manda = existing.as_ref().is_some_and(|c| c.from_env);
+                    // senha de entrada pode ser removida (vazia); a de
+                    // dono não — sem ela ninguém mais entra como dono
+                    if new_password.is_empty() && is_owner_password {
+                        send_direct(state, &s.client_id, err_json("A senha de dono não pode ficar vazia."));
+                        return true;
+                    }
+                    if !new_password.is_empty() && !valid_panel_password(new_password) {
+                        send_direct(
+                            state,
+                            &s.client_id,
+                            err_json(&format!(
+                                "A nova senha precisa ter de {} a {} caracteres.",
+                                MIN_PANEL_PASSWORD, MAX_PANEL_PASSWORD
+                            )),
+                        );
+                        return true;
+                    }
+                    let hash = if new_password.is_empty() {
+                        None
+                    } else {
+                        Some(make_pin_hash(new_password))
+                    };
+                    {
+                        let mut data = state.data.lock().await;
+                        if is_owner_password {
+                            data.owner_password_hash = hash.clone();
+                        } else {
+                            data.server_password_hash = hash.clone();
+                        }
+                        push_owner_log(
+                            &mut data,
+                            owner_log_entry(
+                                s,
+                                action,
+                                "",
+                                "",
+                                if hash.is_some() {
+                                    "senha definida pelo painel (hash salvo)"
+                                } else {
+                                    "senha removida pelo painel"
+                                },
+                            ),
+                        );
+                        save_data(&state.data_file, &data);
+                    }
+                    if !env_manda {
+                        let new_cred = hash.map(Credential::from_panel_hash);
+                        if is_owner_password {
+                            *state.dono_senha.lock().await = new_cred;
+                        } else {
+                            *state.senha.lock().await = new_cred;
+                        }
+                    }
+                    broadcast_owner_log(state).await;
+                    send_direct(
+                        state,
+                        &s.client_id,
+                        serde_json::json!({
+                            "event": "owner_action_ok",
+                            "action": action,
+                            "message": if env_manda {
+                                if is_owner_password {
+                                    "Senha de dono salva no painel. Atenção: o .bat (FST_DONO_SENHA) continua mandando enquanto a variável existir; a nova vale quando tirar a variável e reiniciar."
+                                } else if new_password.is_empty() {
+                                    "Senha salva do painel removida. Atenção: o .bat (FST_SENHA) continua mandando enquanto a variável existir."
+                                } else {
+                                    "Senha de entrada salva no painel. Atenção: o .bat (FST_SENHA) continua mandando enquanto a variável existir; a nova vale quando tirar a variável e reiniciar."
+                                }
+                            } else if is_owner_password {
+                                "Senha de dono trocada. Use a nova na próxima vez que entrar como dono."
+                            } else if new_password.is_empty() {
+                                "Senha de entrada removida. Quem já está dentro continua; novas entradas não pedem senha."
+                            } else {
+                                "Senha de entrada trocada. Quem já está dentro continua; novas entradas usam a nova."
+                            },
+                        })
+                        .to_string(),
+                    );
+                }
+                // --- painel: backup (token de uso único p/ download) -----
+                "backup_token" => {
+                    let now = now_ms();
+                    s.recent_admin.retain(|x| now - *x < 60_000);
+                    if s.recent_admin.len() >= 60 {
+                        send_direct(state, &s.client_id, err_json("Muitos pedidos seguidos ao painel. Espere um pouco."));
+                        return true;
+                    }
+                    s.recent_admin.push(now);
+                    let token = {
+                        let mut map = lock_std(&state.backup_tokens);
+                        issue_backup_token(&mut map, now)
+                    };
+                    record_owner_action(
+                        state,
+                        owner_log_entry(s, "backup", "", "", "backup baixado pelo painel (sem hashes)"),
+                    )
+                    .await;
+                    send_direct(
+                        state,
+                        &s.client_id,
+                        serde_json::json!({
+                            "event": "admin_backup_token",
+                            "token": token,
+                            "expires_at_ms": now + BACKUP_TOKEN_TTL_MS,
+                        })
+                        .to_string(),
+                    );
+                }
                 "list_pins" => {
                     let nicks = { pin_nicknames(&*state.data.lock().await) };
                     send_direct(
@@ -4084,12 +4975,21 @@ async fn main() {
     };
     let _ = std::fs::create_dir_all(uploads_dir.join("avatars"));
 
+    // senhas: o .bat (ambiente) manda na inicialização; sem ele, vale
+    // o hash salvo pelo painel do admin no data.json
+    let loaded = load_data(&data_file);
+    let senha_cred = resolve_credential(senha.clone(), loaded.server_password_hash.clone());
+    let dono_cred = resolve_credential(dono_senha.clone(), loaded.owner_password_hash.clone());
+    let senha_source = senha_cred.as_ref().map(|c| c.source());
+    let dono_source = dono_cred.as_ref().map(|c| c.source());
     let (tx, _rx) = broadcast::channel::<String>(1024);
     let state = Arc::new(AppState {
-        data: Mutex::new(load_data(&data_file)),
+        data: Mutex::new(loaded),
         data_file,
-        senha: senha.clone(),
-        dono_senha: dono_senha.clone(),
+        senha: Mutex::new(senha_cred),
+        dono_senha: Mutex::new(dono_cred),
+        started_at_ms: now_ms(),
+        backup_tokens: std::sync::Mutex::new(HashMap::new()),
         uploads_dir: uploads_dir.clone(),
         upload_log: Mutex::new(HashMap::new()),
         soundboard_log: Mutex::new(HashMap::new()),
@@ -4125,6 +5025,7 @@ async fn main() {
             "/api/avatar",
             post(upload_avatar).layer(DefaultBodyLimit::max(MAX_AVATAR_BYTES + 1024)),
         )
+        .route("/api/admin/backup", post(admin_backup))
         .route("/uploads/:id", get(serve_upload))
         .route("/ws", get(ws_handler))
         .with_state(state);
@@ -4144,11 +5045,15 @@ async fn main() {
     println!("==================================================");
     println!("  Você:              http://localhost:{}", port);
     println!("  Amigos na rede:    http://<seu-IP-local>:{}", port);
-    if senha.is_some() {
-        println!("  Senha do servidor: ATIVADA (FST_SENHA)");
+    match senha_source {
+        Some("env") => println!("  Senha do servidor: ATIVADA (FST_SENHA no .bat — manda sobre o painel)"),
+        Some(_) => println!("  Senha do servidor: ATIVADA (definida no painel do admin)"),
+        None => {}
     }
-    if dono_senha.is_some() {
-        println!("  Dono do servidor:  ATIVADO (FST_DONO_SENHA) — entre como dono nas configurações");
+    match dono_source {
+        Some("env") => println!("  Dono do servidor:  ATIVADO (FST_DONO_SENHA no .bat — manda sobre o painel)"),
+        Some(_) => println!("  Dono do servidor:  ATIVADO (senha definida no painel do admin)"),
+        None => {}
     }
     println!("  Anexos e fotos:    {}", uploads_dir.display());
     println!("  Para amigos fora de casa, use um túnel HTTPS");
@@ -4692,6 +5597,101 @@ mod tests {
             back.profiles["rafa"].pin_hash.as_ref().unwrap(),
             "segredo1"
         ));
+    }
+
+    #[test]
+    fn painel_senha_ambiente_manda_sobre_hash_salvo() {
+        let hash = make_pin_hash("senha-do-painel");
+        // .bat define: vale o texto do ambiente, hash salvo é ignorado
+        let cred = resolve_credential(Some("senha-do-bat".into()), Some(hash.clone())).unwrap();
+        assert!(cred.from_env);
+        assert_eq!(cred.source(), "env");
+        assert!(cred.verify("senha-do-bat"));
+        assert!(!cred.verify("senha-do-painel"));
+        // sem .bat: vale o hash do painel, sem guardar texto puro
+        let cred = resolve_credential(None, Some(hash)).unwrap();
+        assert!(!cred.from_env);
+        assert_eq!(cred.source(), "panel");
+        assert!(cred.verify("senha-do-painel"));
+        assert!(!cred.verify("senha-do-bat"));
+        assert!(!cred.value.contains("senha-do-painel"));
+        // sem nenhum dos dois (ou vazios): sem credencial
+        assert!(resolve_credential(None, None).is_none());
+        assert!(resolve_credential(Some(String::new()), Some(String::new())).is_none());
+        // info que vai ao painel nunca leva valor/hash
+        let info = password_info(&resolve_credential(None, Some(make_pin_hash("x12345"))), true);
+        assert_eq!(info["source"], "panel");
+        assert!(!info.to_string().contains("v1$"));
+        // tamanho da senha definida pela tela
+        assert!(valid_panel_password("123456"));
+        assert!(!valid_panel_password("12345"));
+        assert!(!valid_panel_password(&"x".repeat(MAX_PANEL_PASSWORD + 1)));
+        assert!(!valid_panel_password("com\ncontrole"));
+    }
+
+    #[test]
+    fn painel_backup_sem_segredos_e_token_uso_unico() {
+        let mut data = default_data();
+        data.profiles.insert(
+            "rafa".into(),
+            Profile {
+                pin_hash: Some(make_pin_hash("codigo-secreto")),
+                ..Default::default()
+            },
+        );
+        data.server_password_hash = Some(make_pin_hash("entrada-secreta"));
+        data.owner_password_hash = Some(make_pin_hash("dono-secreta"));
+        let backup = sanitized_backup(&data);
+        let text = backup.to_string();
+        assert!(!text.contains("pin_hash"));
+        assert!(!text.contains("server_password_hash"));
+        assert!(!text.contains("owner_password_hash"));
+        assert!(!text.contains("v1$"));
+        assert_eq!(backup["_backup"]["secrets_removed"], true);
+        // conteúdo continua lá (canais/mensagens)
+        assert!(backup["channels"].as_array().is_some_and(|c| !c.is_empty()));
+        // token: vale uma vez, depois não; vencido não vale
+        let mut map = HashMap::new();
+        let token = issue_backup_token(&mut map, 1_000);
+        assert!(!consume_backup_token(&mut map, "token-errado", 1_000));
+        assert!(consume_backup_token(&mut map, &token, 2_000));
+        assert!(!consume_backup_token(&mut map, &token, 2_000));
+        let token2 = issue_backup_token(&mut map, 1_000);
+        assert!(!consume_backup_token(
+            &mut map,
+            &token2,
+            1_000 + BACKUP_TOKEN_TTL_MS + 1
+        ));
+    }
+
+    #[test]
+    fn painel_conhecidos_aviso_e_data_antigo() {
+        let mut data = default_data();
+        assert!(remember_known_user(&mut data, "Rafa", "u1", 10_000));
+        // mesma pessoa de novo logo depois: atualiza sem duplicar
+        assert!(!remember_known_user(&mut data, "Rafa", "u1", 20_000));
+        assert_eq!(data.known_users.len(), 1);
+        let u = &data.known_users[&known_user_key("rafa", "u1")];
+        assert_eq!(u.first_seen_at, 10_000);
+        assert_eq!(u.last_seen_at, 20_000);
+        assert!(!remember_known_user(&mut data, "", "u2", 1));
+        // aviso geral: apara, corta e recusa vazio
+        assert_eq!(sanitize_announcement("  oi galera  ").as_deref(), Some("oi galera"));
+        assert!(sanitize_announcement("   ").is_none());
+        assert_eq!(
+            sanitize_announcement(&"x".repeat(MAX_ANNOUNCEMENT + 50))
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_ANNOUNCEMENT
+        );
+        // data.json antigo sem campos do painel abre com padrões
+        let old: PersistedData = serde_json::from_str(
+            r#"{"channels":[],"messages":{}}"#,
+        )
+        .unwrap();
+        assert!(old.known_users.is_empty());
+        assert!(old.server_password_hash.is_none() && old.owner_password_hash.is_none());
     }
 
     #[test]

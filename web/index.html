@@ -67,6 +67,7 @@ try {
       <h2 id="channel-title">geral</h2>
       <span class="topic" id="channel-topic"></span>
       <span class="spacer"></span>
+      <button class="head-btn neutral hidden" id="btn-admin" title="Painel do admin (só dono)">👑 Admin</button>
       <button class="head-btn" id="btn-yt" title="YouTube juntos">▶ YouTube juntos</button>
       <button class="head-btn neutral" id="btn-chat" title="Mostrar/ocultar o chat de texto">💬 Chat <span id="chat-badge" class="chat-badge hidden">0</span></button>
       <button class="head-btn neutral" id="btn-members" title="Mostrar/ocultar membros">👥</button>
@@ -77,6 +78,11 @@ try {
       <div id="pins-panel" class="head-panel hidden"></div>
       <div id="search-panel" class="head-panel hidden"></div>
     </header>
+
+    <div id="admin-banner" class="hidden" role="alert">
+      <span id="admin-banner-text"></span>
+      <button class="vc-btn" id="admin-banner-close" title="Fechar aviso">✕</button>
+    </div>
 
     <div id="content">
       <!-- Palco: ocupa o centro e toda a altura disponível, sem rolagem -->
@@ -398,6 +404,10 @@ try {
         <button class="btn-small" id="set-owner-login">Entrar como dono</button>
         <small class="set-sub">A senha fica só nesta aba (sessionStorage) e é enviada ao servidor para conferir; nunca é salva de forma permanente neste navegador.</small>
       </div>
+      <div class="set-test hidden" id="owner-panel-row">
+        <button class="btn-small" id="btn-open-admin">👑 Abrir painel do admin</button>
+        <small class="set-sub">Visão geral, pessoas, canais, registro e servidor num lugar só.</small>
+      </div>
       <div id="owner-admin" class="hidden">
         <p class="set-sub"><b>⛔ Banidos</b> — quem foi banido não entra até ser desbanido aqui. Expulsar/Banir fica no clique numa pessoa da lista.</p>
         <div id="owner-bans"></div>
@@ -419,6 +429,95 @@ try {
     </div>
     <button class="btn-primary" id="settings-save">Salvar e aplicar</button>
     <button class="btn-secondary" id="settings-close">Fechar sem salvar</button>
+  </div>
+</div>
+
+<!-- Modal: painel do admin (só aparece para quem entrou como dono) -->
+<div class="modal-backdrop hidden" id="admin-modal">
+  <div class="modal admin-modal" role="dialog" aria-label="Painel do admin">
+    <div class="admin-head">
+      <h3>👑 Painel do admin</h3>
+      <span class="set-sub" id="admin-subtitle">Só você, como dono, vê esta tela.</span>
+      <span class="spacer"></span>
+      <button class="btn-small" id="admin-refresh">↻ Atualizar</button>
+      <button class="btn-small" id="admin-close">✕ Fechar</button>
+    </div>
+    <div class="admin-layout">
+      <nav class="admin-nav" aria-label="Seções do painel">
+        <button class="admin-nav-item active" data-admin-tab="overview">📊 Visão geral</button>
+        <button class="admin-nav-item" data-admin-tab="people">👥 Pessoas</button>
+        <button class="admin-nav-item" data-admin-tab="channels">💬 Canais</button>
+        <button class="admin-nav-item" data-admin-tab="log">📜 Registro</button>
+        <button class="admin-nav-item" data-admin-tab="server">🛠️ Servidor</button>
+      </nav>
+      <div class="admin-content">
+        <section class="admin-pane" id="admin-pane-overview">
+          <div id="admin-overview"><p class="set-sub">Pedindo os dados ao servidor…</p></div>
+        </section>
+        <section class="admin-pane hidden" id="admin-pane-people">
+          <input id="admin-people-search" type="text" placeholder="🔍 Buscar pessoa pelo apelido" autocomplete="off">
+          <div id="admin-people"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
+        </section>
+        <section class="admin-pane hidden" id="admin-pane-channels">
+          <div class="admin-create-channel">
+            <input id="admin-new-channel-name" type="text" placeholder="nome-do-canal" maxlength="32" autocomplete="off">
+            <select id="admin-new-channel-type">
+              <option value="text">Canal de texto</option>
+              <option value="voice">Canal de voz</option>
+            </select>
+            <button class="btn-small" id="admin-create-channel">＋ Criar canal</button>
+          </div>
+          <div id="admin-channels"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
+        </section>
+        <section class="admin-pane hidden" id="admin-pane-log">
+          <input id="admin-log-search" type="text" placeholder="🔍 Buscar no registro (ação, pessoa, motivo…)" autocomplete="off">
+          <div id="admin-log"><p class="set-sub">Pedindo o registro ao servidor…</p></div>
+        </section>
+        <section class="admin-pane hidden" id="admin-pane-server">
+          <h4>Aviso para todo mundo</h4>
+          <p class="set-sub">Aparece como faixa na tela de todos os conectados e fica no registro.</p>
+          <div class="admin-row-form">
+            <input id="admin-announce-text" type="text" maxlength="500" placeholder="Ex.: vou reiniciar o servidor em 5 minutos" autocomplete="off">
+            <button class="btn-small" id="admin-announce-send">📣 Enviar aviso</button>
+          </div>
+
+          <h4>Senha de entrada do servidor</h4>
+          <p class="set-sub" id="admin-server-password-status">—</p>
+          <label class="set-label">Nova senha de entrada (6 a 128 caracteres)
+            <input id="admin-server-password-new" type="password" maxlength="128" autocomplete="new-password">
+          </label>
+          <label class="set-label">Confirme a nova senha
+            <input id="admin-server-password-confirm" type="password" maxlength="128" autocomplete="new-password">
+          </label>
+          <div class="set-test">
+            <button class="btn-small" id="admin-server-password-save">Trocar senha de entrada</button>
+            <button class="btn-small" id="admin-server-password-remove">Remover senha de entrada</button>
+          </div>
+
+          <h4>Senha de dono</h4>
+          <p class="set-sub" id="admin-owner-password-status">—</p>
+          <label class="set-label">Nova senha de dono (6 a 128 caracteres)
+            <input id="admin-owner-password-new" type="password" maxlength="128" autocomplete="new-password">
+          </label>
+          <label class="set-label">Confirme a nova senha de dono
+            <input id="admin-owner-password-confirm" type="password" maxlength="128" autocomplete="new-password">
+          </label>
+          <div class="set-test">
+            <button class="btn-small" id="admin-owner-password-save">Trocar senha de dono</button>
+          </div>
+          <label class="set-label">Sua senha de dono atual (exigida para trocar qualquer senha)
+            <input id="admin-current-owner-password" type="password" maxlength="128" autocomplete="current-password">
+          </label>
+          <p class="set-sub">Precedência: se o .bat define FST_SENHA / FST_DONO_SENHA, a variável manda enquanto existir; a senha salva nesta tela fica guardada (só hash, nunca texto puro) e passa a valer quando você tirar a variável do .bat e reiniciar o servidor. Sem a variável, a troca aqui vale na hora para as próximas entradas. Quem já está dentro continua dentro.</p>
+
+          <h4>Backup</h4>
+          <p class="set-sub">Baixa uma cópia dos dados (canais, mensagens, DMs, perfis, banidos e registro) <b>sem os hashes</b> de código pessoal e das senhas. Como contém conversas, guarde o arquivo com cuidado. O link de download é de uso único e vence em 5 minutos.</p>
+          <div class="set-test">
+            <button class="btn-small" id="admin-backup">⬇️ Baixar backup (sem segredos)</button>
+          </div>
+        </section>
+      </div>
+    </div>
   </div>
 </div>
 

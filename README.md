@@ -211,8 +211,9 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   outros — cada amigo escolhe o dele
 
 ### 👑 Poderes de dono
-- Só existem se o servidor for iniciado com a variável **`FST_DONO_SENHA`**
-  (veja abaixo). **Sem ela, ninguém é dono e nada muda.** Com ela, entre
+- Existem se o servidor for iniciado com a variável **`FST_DONO_SENHA`**
+  (veja abaixo) ou se uma senha de dono foi salva no painel do admin.
+  **Sem nenhuma das duas, ninguém é dono e nada muda.** Com ela, entre
   como dono na tela de entrada ("Entrar como dono") ou em Configurações →
   Dono do servidor. A senha fica só na aba (sessionStorage), nunca salva de
   forma permanente no navegador; o servidor confere e marca sua presença
@@ -241,6 +242,40 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   no log)
 - Tudo é validado no servidor: não-dono que tentar é recusado, e um dono
   não pode agir sobre outro dono
+
+### 👑 Painel do admin
+- Quem entrou como dono ganha o botão **👑 Admin** no topo (e em
+  Configurações → Dono do servidor). Abre uma tela grande estilo
+  Discord, com abas laterais — funciona no app de PC, no navegador e
+  no celular; **Esc** fecha. Quem não é dono não vê o botão e o
+  servidor recusa qualquer pedido do painel
+- **Visão geral**: tempo ligado, versão, online agora (pessoas e
+  sessões), em voz, transmitindo, pessoas conhecidas, mensagens
+  (canais e DMs), canais, tamanho do `data.json` e da pasta `uploads`
+- **Pessoas**: todo mundo que já entrou (online e offline), com sala
+  de voz, código pessoal, banido/expulso e mutado pelo dono. Ações:
+  mutar/ensurdecer e liberar, mover de sala, tirar da voz,
+  desconectar do servidor, expulsar por 30 min, banir com motivo,
+  desbanir e remover código pessoal — com confirmação nas destrutivas
+- **Canais**: texto/voz com nº de mensagens ou ocupantes; criar,
+  renomear e apagar (o último canal de texto não pode ser apagado)
+- **Registro**: ações do dono com busca por texto, atualizado ao abrir
+- **Servidor**: aviso para todo mundo (faixa na tela de todos +
+  registro), troca das senhas de entrada e de dono pela tela e
+  backup num clique
+- **Senhas pela tela**: guardadas só como **hash com salt** no
+  `data.json`, nunca em texto puro, e trocar exige digitar a senha de
+  dono atual. **Precedência**: se o `.bat` define `FST_SENHA` /
+  `FST_DONO_SENHA`, a variável **manda enquanto existir**; a senha
+  salva no painel fica guardada e passa a valer quando a variável sair
+  do `.bat` e o servidor reiniciar. Sem a variável, a troca vale na
+  hora para as próximas entradas (quem já está dentro continua). A
+  senha de entrada pode ser removida; a de dono, não
+- **Backup**: baixa uma cópia dos dados **sem os hashes** de código
+  pessoal e das senhas, por um link de uso único que vence em 5
+  minutos e só uma sessão de dono gera. O arquivo contém mensagens e
+  DMs — guarde com cuidado. Não é um backup restaurável com um clique:
+  é a cópia dos dados para guardar/recuperar manualmente
 
 ### ▶ YouTube juntos
 - Botão **▶ YouTube juntos** → cole qualquer link (`youtube.com/watch`,
@@ -538,7 +573,10 @@ Estrutura do protocolo WebSocket: eventos JSON com campo `event`
 `watch_state` — telas que estou assistindo —, `profile_update`
 (status/atividade/avatar_clear), `dm_message`/`dm_typing`, `soundboard`,
 `owner_login`, `owner_action` — server_mute/unmute, server_deafen/
-undeafen, move, disconnect_voice, delete_channel, rename_channel —,
+undeafen, move, disconnect_voice, disconnect, kick, ban, unban,
+reset_pin, delete_channel, rename_channel, create_channel,
+admin_snapshot, announce, set_server_password, set_owner_password,
+backup_token (tudo só para sessão de dono validada no servidor) —,
 `signal`, `yt_play_now`, `yt_enqueue`, `yt_control`, `yt_skip`,
 `yt_remove`, `yt_ended`, `yt_stop`, `ping/pong`). O cliente recebe
 `welcome` (com `pins`, `profile`, `profiles`, `dms`, `is_owner`,
@@ -547,7 +585,12 @@ undeafen, move, disconnect_voice, delete_channel, rename_channel —,
 invisível mascarado para os outros), `message`,
 `message_updated/deleted`, `pins_updated`, `channel_created/updated/
 deleted`, `typing`, `dm_message`, `dm_typing`, `soundboard`,
-`profile_updated`, `owner_ok`, `owner_notice`, `signal`, `yt_state`.
+`profile_updated`, `owner_ok`, `owner_notice`, `owner_bans`,
+`owner_log`, `owner_pins`, `admin_snapshot` (só dono),
+`admin_announcement`, `admin_backup_token` (só dono), `signal`,
+`yt_state`. Backup: `POST /api/admin/backup` com o cabeçalho
+`X-FST-Backup-Token` (uso único, gerado por sessão de dono) baixa a
+cópia sem hashes.
 Upload é HTTP com corpo bruto (sem multipart): `POST /api/upload` (anexo,
 10 MB) e `POST /api/avatar` (foto, 1 MB), metadados nos cabeçalhos
 `X-FST-Name`, `X-FST-User-Id`, `X-FST-Filename`, `X-FST-Senha` (valores
