@@ -236,9 +236,19 @@ function ligarBotoes() {
   });
 
   $("btn-update").addEventListener("click", async () => {
+    const btn = $("btn-update");
+    if (btn.disabled) return; // já verificando: não empilha janela/diálogo
+    btn.disabled = true;
     setStatus("Verificando atualização…");
-    try { await invoke("verificar_atualizacao_agora"); }
-    catch (e) { setStatus(String(e), true); }
+    try {
+      // só resolve quando a verificação/diálogo termina; false = já
+      // havia uma aberta (bandeja/Sobre) e este clique foi ignorado
+      const started = await invoke("verificar_atualizacao_agora");
+      setStatus(started === false
+        ? "Já tem uma verificação aberta — feche o aviso para verificar de novo."
+        : "Verificação concluída.");
+    } catch (e) { setStatus(String(e), true); }
+    finally { btn.disabled = false; }
   });
 
   $("btn-save").addEventListener("click", async () => {

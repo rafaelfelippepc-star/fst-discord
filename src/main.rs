@@ -1,7 +1,8 @@
 //! FST v2 — Discord caseiro (Fracos e sem talento)
 //!
 //! Servidor em Rust (Axum + WebSocket):
-//!   * interface web embutida no binário (web/index.html, app.js, style.css, logo.png)
+//!   * interface web embutida no binário (web/index.html, app.js, style.css,
+//!     logo.png, manifest/ícones/service worker do PWA instalável)
 //!   * chat em tempo real com persistência atômica em data.json
 //!   * presença, canais de texto/voz, sinalização WebRTC (malha P2P)
 //!   * estado autoritativo do "YouTube juntos" (sincronizado para todos)
@@ -23,7 +24,7 @@ use axum::{
         ConnectInfo, DefaultBodyLimit, Path, State,
     },
     http::{header, HeaderMap, StatusCode},
-    response::{Html, IntoResponse},
+    response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
@@ -69,6 +70,10 @@ const MAX_BAN_REASON: usize = 200;
 /// Janela em que erros de senha acumulam; erro mais velho que isso não
 /// conta mais (quem erra a senha uma vez por semana nunca é bloqueado).
 const AUTH_WINDOW_MS: i64 = 15 * 60 * 1000;
+/// Código pessoal por apelido (opcional): tamanho aceito e custo do hash.
+const MIN_PIN_LEN: usize = 4;
+const MAX_PIN_LEN: usize = 64;
+const PIN_HASH_ITERATIONS: u32 = 20_000;
 
 // ---------------------------------------------------------------------------
 // Modelos persistidos (data.json)
@@ -162,10 +167,21 @@ pub struct Profile {
     pub status: String, // online | away | busy | invisible
     #[serde(default)]
     pub activity: String,
+    /// Código pessoal do apelido (opcional): só o hash com salt, no
+    /// formato v1$iterações$salt_hex$hash_hex — nunca o código em texto.
+    /// NUNCA sai do servidor: profile_for_others apaga antes de enviar
+    /// (welcome, profile_updated); quem precisa saber só recebe has_pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_hash: Option<String>,
 }
 impl Default for Profile {
     fn default() -> Self {
-        Profile { avatar: None, status: default_status(), activity: String::new() }
+        Profile {
+            avatar: None,
+            status: default_status(),
+            activity: String::new(),
+            pin_hash: None,
+        }
     }
 }
 fn default_status() -> String {
@@ -773,6 +789,177 @@ fn const_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+// ---------------------------------------------------------------------------
+// Código pessoal por apelido (opcional)
+//
+// Quem define um código em Configurações -> Meu perfil passa a precisar
+// dele para entrar com aquele apelido (hello e upload de foto/anexo).
+// Apelido sem código continua entrando como sempre — ninguém é obrigado.
+// Guardado só como hash com salt aleatório e muitas iterações de SHA-256
+// (implementação própria abaixo: o projeto não tem crate de hash e não
+// vale adicionar dependência só para isso; conferido contra os vetores
+// oficiais do SHA-256 nos testes). Formato: v1$iterações$salt_hex$hash_hex.
+// O dono pode remover o código de um apelido (resgate de quem esqueceu),
+// com registro no log do dono.
+// ---------------------------------------------------------------------------
+
+fn valid_pin_code(code: &str) -> bool {
+    let n = code.chars().count();
+    (MIN_PIN_LEN..=MAX_PIN_LEN).contains(&n) && !code.chars().any(|c| c.is_control())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// SHA-256 (FIPS 180-4), implementação direta e testada por vetores.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, v) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+fn pin_digest(salt: &[u8], code: &str, iterations: u32) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(salt.len() + code.len());
+    buf.extend_from_slice(salt);
+    buf.extend_from_slice(code.as_bytes());
+    let mut digest = sha256(&buf);
+    for _ in 1..iterations.max(1) {
+        let mut next = Vec::with_capacity(salt.len() + digest.len());
+        next.extend_from_slice(salt);
+        next.extend_from_slice(&digest);
+        digest = sha256(&next);
+    }
+    digest
+}
+
+/// Gera o registro guardado (salt novo a cada definição/troca).
+fn make_pin_hash(code: &str) -> String {
+    let salt = Uuid::new_v4().as_bytes().to_vec();
+    let digest = pin_digest(&salt, code, PIN_HASH_ITERATIONS);
+    format!(
+        "v1${}${}${}",
+        PIN_HASH_ITERATIONS,
+        hex_encode(&salt),
+        hex_encode(&digest)
+    )
+}
+
+/// Confere o código contra o registro, em tempo constante no digest.
+fn verify_pin_hash(stored: &str, code: &str) -> bool {
+    let parts: Vec<&str> = stored.split('$').collect();
+    if parts.len() != 4 || parts[0] != "v1" {
+        return false;
+    }
+    let iterations: u32 = match parts[1].parse() {
+        Ok(n) if n >= 1 && n <= 1_000_000 => n,
+        _ => return false,
+    };
+    let (salt, expected) = match (hex_decode(parts[2]), hex_decode(parts[3])) {
+        (Some(s), Some(e)) if !s.is_empty() && e.len() == 32 => (s, e),
+        _ => return false,
+    };
+    let digest = pin_digest(&salt, code, iterations);
+    const_time_eq(&hex_encode(&digest), &hex_encode(&expected))
+}
+
+/// Apelidos que têm código pessoal (só a lista de nomes, p/ o dono
+/// poder resgatar quem esqueceu; hash nunca entra aqui).
+fn pin_nicknames(data: &PersistedData) -> Vec<String> {
+    let mut names: Vec<String> = data
+        .profiles
+        .iter()
+        .filter(|(_, p)| p.pin_hash.is_some())
+        .map(|(k, _)| k.clone())
+        .collect();
+    names.sort();
+    names
+}
+
 /// O dono pode agir sobre o alvo? Nunca sobre outro dono nem sobre si.
 fn owner_can_act(actor_is_owner: bool, target_is_owner: bool, same_person: bool) -> bool {
     actor_is_owner && !target_is_owner && !same_person
@@ -996,6 +1183,7 @@ fn profile_key(name: &str) -> String {
 /// Perfil como os outros veem: invisível vira "offline" para os outros.
 fn profile_for_others(p: &Profile, is_self: bool) -> Profile {
     let mut p = p.clone();
+    p.pin_hash = None; // hash do código pessoal nunca sai do servidor
     if p.status == "invisible" && !is_self {
         p.status = "offline".to_string();
     }
@@ -1151,6 +1339,17 @@ async fn broadcast_bans(state: &SharedState) {
     .await;
 }
 
+/// Apelidos com código pessoal: só donos recebem (resgate de quem
+/// esqueceu o código). Vai só o nome — hash nunca sai do servidor.
+async fn broadcast_owner_pins(state: &SharedState) {
+    let nicks = { pin_nicknames(&*state.data.lock().await) };
+    send_to_owners(
+        state,
+        &serde_json::json!({ "event": "owner_pins", "nicks": nicks }).to_string(),
+    )
+    .await;
+}
+
 async fn broadcast_owner_log(state: &SharedState) {
     let entries = { state.data.lock().await.owner_log.clone() };
     send_to_owners(
@@ -1206,6 +1405,56 @@ async fn disconnect_identity(
         for (id, c) in clients.iter_mut() {
             if !c.presence.name.is_empty()
                 && identity_matches(&c.presence.name, &c.presence.user_id, name, user_id)
+            {
+                targets.push((id.clone(), c.tx.clone(), c.force_close.clone()));
+                c.presence.voice_channel = None;
+                c.presence.camera = false;
+                c.presence.screen = false;
+                c.presence.watching.clear();
+                c.presence.name = String::new();
+            }
+        }
+        let ids: HashSet<&String> = targets.iter().map(|(id, _, _)| id).collect();
+        for c in clients.values_mut() {
+            c.presence.watching.retain(|w| !ids.contains(w));
+        }
+    }
+    if targets.is_empty() {
+        return 0;
+    }
+    {
+        let mut revoked = lock_std(&state.revoked_clients);
+        for (id, _, _) in &targets {
+            revoked.insert(id.clone());
+        }
+    }
+    for (_, tx, _) in &targets {
+        let _ = tx.send(notice.clone());
+    }
+    let closers: Vec<Arc<Notify>> = targets.iter().map(|(_, _, fc)| fc.clone()).collect();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for fc in closers {
+            fc.notify_one();
+        }
+    });
+    broadcast_presence(state).await;
+    targets.len()
+}
+
+/// Desconecta todas as sessões de um apelido (resgate do código pessoal
+/// pelo dono: quem estiver dentro com aquele apelido cai e, para voltar,
+/// já entra sem código — ou define um novo). Sessões de dono com o mesmo
+/// apelido ficam (o dono resgatando o próprio código não se derruba).
+async fn disconnect_name(state: &SharedState, name: &str, notice: String) -> usize {
+    let key = profile_key(name);
+    let mut targets: Vec<(String, mpsc::UnboundedSender<String>, Arc<Notify>)> = Vec::new();
+    {
+        let mut clients = state.clients.lock().await;
+        for (id, c) in clients.iter_mut() {
+            if !c.presence.name.is_empty()
+                && profile_key(&c.presence.name) == key
+                && !c.presence.is_owner
             {
                 targets.push((id.clone(), c.tx.clone(), c.force_close.clone()));
                 c.presence.voice_channel = None;
@@ -1321,25 +1570,114 @@ async fn config(State(state): State<SharedState>) -> Json<serde_json::Value> {
     }))
 }
 
-async fn index() -> Html<&'static str> {
-    Html(include_str!("../web/index.html"))
+// --- página e assets embutidos: página sempre nova -------------------------
+// Depois de atualizar o servidor, ninguém pode ficar com a página velha
+// em cache. A página e os assets vão com Cache-Control: no-cache (o
+// navegador/App pode guardar, mas é OBRIGADO a revalidar antes de usar)
+// + ETag derivado do conteúdo embutido: se nada mudou, o servidor
+// responde 304 sem corpo (rápido); se o binário é novo, o ETag muda e
+// a versão nova desce na hora. Vale atrás do túnel Cloudflare (cabeçalhos
+// passam) e no app de PC (localhost/túnel). Uploads/avatares seguem com
+// cache próprio (private, 1 dia) — arquivo de upload nunca muda.
+fn asset_etag(bytes: &[u8]) -> String {
+    // FNV-1a 64: suficiente para distinguir versões do conteúdo embutido
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("\"fst-{}-{:016x}\"", env!("CARGO_PKG_VERSION"), hash)
 }
-async fn app_js() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("../web/app.js"),
+
+fn asset_response(
+    headers: &HeaderMap,
+    content_type: &'static str,
+    bytes: &'static [u8],
+) -> axum::response::Response {
+    let etag = asset_etag(bytes);
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    // aceita lista e o prefixo fraco W/ que alguns proxies acrescentam
+    let fresh = if_none_match
+        .split(',')
+        .any(|c| c.trim().trim_start_matches("W/") == etag);
+    let base = [
+        (header::CACHE_CONTROL, "no-cache, must-revalidate".to_string()),
+        (header::ETAG, etag),
+    ];
+    if fresh {
+        (StatusCode::NOT_MODIFIED, base).into_response()
+    } else {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, content_type.to_string())],
+            base,
+            bytes,
+        )
+            .into_response()
+    }
+}
+
+async fn index(headers: HeaderMap) -> axum::response::Response {
+    asset_response(
+        &headers,
+        "text/html; charset=utf-8",
+        include_bytes!("../web/index.html"),
     )
 }
-async fn style_css() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        include_str!("../web/style.css"),
+async fn app_js(headers: HeaderMap) -> axum::response::Response {
+    asset_response(
+        &headers,
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/app.js"),
     )
 }
-async fn logo_png() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "image/png")],
-        include_bytes!("../web/logo.png").as_slice(),
+async fn style_css(headers: HeaderMap) -> axum::response::Response {
+    asset_response(
+        &headers,
+        "text/css; charset=utf-8",
+        include_bytes!("../web/style.css"),
+    )
+}
+async fn logo_png(headers: HeaderMap) -> axum::response::Response {
+    asset_response(&headers, "image/png", include_bytes!("../web/logo.png"))
+}
+// PWA instalável no celular: manifest, service worker e ícones gerados
+// da logo. O service worker NÃO cacheia a página (ver web/sw.js).
+async fn manifest(headers: HeaderMap) -> axum::response::Response {
+    asset_response(
+        &headers,
+        "application/manifest+json; charset=utf-8",
+        include_bytes!("../web/manifest.webmanifest"),
+    )
+}
+async fn service_worker(headers: HeaderMap) -> axum::response::Response {
+    asset_response(
+        &headers,
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/sw.js"),
+    )
+}
+async fn icon_192(headers: HeaderMap) -> axum::response::Response {
+    asset_response(&headers, "image/png", include_bytes!("../web/icon-192.png"))
+}
+async fn icon_512(headers: HeaderMap) -> axum::response::Response {
+    asset_response(&headers, "image/png", include_bytes!("../web/icon-512.png"))
+}
+async fn icon_maskable(headers: HeaderMap) -> axum::response::Response {
+    asset_response(
+        &headers,
+        "image/png",
+        include_bytes!("../web/icon-maskable-512.png"),
+    )
+}
+async fn apple_touch_icon(headers: HeaderMap) -> axum::response::Response {
+    asset_response(
+        &headers,
+        "image/png",
+        include_bytes!("../web/apple-touch-icon.png"),
     )
 }
 
@@ -1418,6 +1756,38 @@ async fn upload_identity(
                     secs
                 ),
                 None => "Senha do servidor incorreta.".to_string(),
+            };
+            return Err(json_error(StatusCode::UNAUTHORIZED, &msg));
+        }
+        auth_succeeded(state, &key);
+    }
+    // código pessoal do apelido (se tiver): mesmo limite de tentativas
+    // do hello, chave codigo|IP|apelido
+    let pin_hash = {
+        let data = state.data.lock().await;
+        data.profiles
+            .get(&profile_key(&name))
+            .and_then(|p| p.pin_hash.clone())
+    };
+    if let Some(stored) = pin_hash {
+        let key = auth_key("codigo", ip, &name);
+        if let Some(retry) = auth_blocked_for(state, &key, now_ms()) {
+            return Err(json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &format!(
+                    "Muitas tentativas de código pessoal. Aguarde {}s e tente de novo.",
+                    retry
+                ),
+            ));
+        }
+        let given = pct_decode(&header_str(headers, "x-fst-pin"));
+        if !verify_pin_hash(&stored, &given) {
+            let msg = match auth_failed(state, &key, now_ms()) {
+                Some(secs) => format!(
+                    "Código pessoal incorreto. Muitas tentativas: aguarde {}s.",
+                    secs
+                ),
+                None => "Código pessoal incorreto.".to_string(),
             };
             return Err(json_error(StatusCode::UNAUTHORIZED, &msg));
         }
@@ -1912,6 +2282,76 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             auth_succeeded(state, &key);
         }
 
+        // código pessoal do apelido (opcional): se o apelido tem código,
+        // entrar com ele exige o código — é o que impede quem tem a senha
+        // do servidor de entrar como outra pessoa e ler as DMs dela.
+        // Apelido sem código entra como sempre. Mesmo limite progressivo
+        // (chave codigo|IP|apelido); erro fecha a conexão com código
+        // estável p/ a tela mostrar o campo, sem loop de reconexão.
+        let pin_hash = {
+            let data = state.data.lock().await;
+            data.profiles
+                .get(&profile_key(&name))
+                .and_then(|p| p.pin_hash.clone())
+        };
+        if let Some(stored) = pin_hash {
+            let key = auth_key("codigo", &s.ip, &name);
+            if let Some(retry) = auth_blocked_for(state, &key, now) {
+                send_and_close(
+                    state,
+                    &s.client_id,
+                    err_json_code(
+                        &format!(
+                            "Muitas tentativas de código pessoal. Aguarde {}s e tente de novo.",
+                            retry
+                        ),
+                        "pin_rate_limited",
+                        Some(retry),
+                    ),
+                )
+                .await;
+                return false;
+            }
+            let given = v.get("pin_code").and_then(|x| x.as_str()).unwrap_or("");
+            if given.is_empty() {
+                // sem código digitado não é "tentativa errada": só pede
+                send_and_close(
+                    state,
+                    &s.client_id,
+                    err_json_code(
+                        &format!(
+                            "O apelido {} tem código pessoal. Digite seu código para entrar.",
+                            name
+                        ),
+                        "pin_required",
+                        None,
+                    ),
+                )
+                .await;
+                return false;
+            }
+            if !verify_pin_hash(&stored, given) {
+                let payload = match auth_failed(state, &key, now) {
+                    Some(secs) => err_json_code(
+                        &format!(
+                            "Código pessoal incorreto. Muitas tentativas: aguarde {}s.",
+                            secs
+                        ),
+                        "pin_rate_limited",
+                        Some(secs),
+                    ),
+                    None => err_json_code(
+                        "Código pessoal incorreto. Confira e tente de novo.",
+                        "pin_wrong",
+                        None,
+                    ),
+                };
+                send_and_close(state, &s.client_id, payload).await;
+                return false;
+            }
+            auth_succeeded(state, &key);
+        }
+
         // banido/expulso não entra (mensagem distingue os dois). Quem
         // provou ser dono não é barrado: o dono nunca se tranca fora.
         if !is_owner {
@@ -1960,7 +2400,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         s.authed = true;
         s.is_owner = is_owner;
 
-        let (channels, messages, pins, profile, profiles, my_dms, bans, owner_log) = {
+        let (channels, messages, pins, profile, profiles, my_dms, bans, owner_log, has_pin, owner_pins) = {
             let data = state.data.lock().await;
             let profile = data
                 .profiles
@@ -1994,6 +2434,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     }
                 }
             }
+            let has_pin = profile.pin_hash.is_some();
+            // meu perfil também vai sem o hash (has_pin diz o resto)
+            let profile = profile_for_others(&profile, true);
             (
                 data.channels.clone(),
                 data.messages.clone(),
@@ -2003,6 +2446,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 my_dms,
                 data.bans.clone(),
                 data.owner_log.clone(),
+                has_pin,
+                pin_nicknames(&data),
             )
         };
         {
@@ -2039,6 +2484,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             "profiles": profiles,
             "dms": my_dms,
             "is_owner": s.is_owner,
+            "has_pin": has_pin,
             "dono_enabled": state.dono_senha.is_some(),
             "yt": yt,
             "server_time_ms": now_ms(),
@@ -2047,6 +2493,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         if s.is_owner {
             welcome["bans"] = serde_json::json!(bans);
             welcome["owner_log"] = serde_json::json!(owner_log);
+            welcome["owner_pins"] = serde_json::json!(owner_pins);
         }
         if let Some(until) = dono_blocked_until {
             welcome["owner_blocked_until_ms"] = serde_json::json!(until);
@@ -2688,6 +3135,98 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             broadcast_presence(state).await;
         }
 
+        // --- código pessoal do meu apelido (definir/trocar/remover) -------
+        // new_code vazio = remover. Se já tem código, trocar/remover exige
+        // o código atual (quem entrou provou que sabe; a conferência de
+        // novo protege uma sessão aberta esquecida). Erro de código atual
+        // conta no mesmo limite progressivo do hello.
+        "pin_update" => {
+            let current = v.get("current_code").and_then(|x| x.as_str()).unwrap_or("");
+            let new_code = v.get("new_code").and_then(|x| x.as_str()).unwrap_or("");
+            if !new_code.is_empty() && !valid_pin_code(new_code) {
+                send_direct(
+                    state,
+                    &s.client_id,
+                    err_json(&format!(
+                        "O código pessoal precisa ter de {} a {} caracteres.",
+                        MIN_PIN_LEN, MAX_PIN_LEN
+                    )),
+                );
+                return true;
+            }
+            let stored = {
+                let data = state.data.lock().await;
+                data.profiles
+                    .get(&profile_key(&s.name))
+                    .and_then(|p| p.pin_hash.clone())
+            };
+            if let Some(stored) = stored {
+                let key = auth_key("codigo", &s.ip, &s.name);
+                let now = now_ms();
+                if let Some(retry) = auth_blocked_for(state, &key, now) {
+                    send_direct(
+                        state,
+                        &s.client_id,
+                        err_json_code(
+                            &format!(
+                                "Muitas tentativas de código pessoal. Aguarde {}s e tente de novo.",
+                                retry
+                            ),
+                            "pin_rate_limited",
+                            Some(retry),
+                        ),
+                    );
+                    return true;
+                }
+                if !verify_pin_hash(&stored, current) {
+                    let payload = match auth_failed(state, &key, now) {
+                        Some(secs) => err_json_code(
+                            &format!(
+                                "Código atual incorreto. Muitas tentativas: aguarde {}s.",
+                                secs
+                            ),
+                            "pin_rate_limited",
+                            Some(secs),
+                        ),
+                        None => err_json_code(
+                            "Código atual incorreto.",
+                            "pin_wrong",
+                            None,
+                        ),
+                    };
+                    send_direct(state, &s.client_id, payload);
+                    return true;
+                }
+                auth_succeeded(state, &key);
+            }
+            let has_pin = !new_code.is_empty();
+            {
+                let mut data = state.data.lock().await;
+                let profile = data.profiles.entry(profile_key(&s.name)).or_default();
+                profile.pin_hash = if has_pin {
+                    Some(make_pin_hash(new_code))
+                } else {
+                    None
+                };
+                save_data(&state.data_file, &data);
+            }
+            send_direct(
+                state,
+                &s.client_id,
+                serde_json::json!({
+                    "event": "pin_updated",
+                    "has_pin": has_pin,
+                    "message": if has_pin {
+                        "🔐 Código pessoal definido. A partir de agora, entrar com seu apelido pede o código."
+                    } else {
+                        "🔓 Código pessoal removido. Seu apelido volta a entrar sem código."
+                    },
+                })
+                .to_string(),
+            );
+            broadcast_owner_pins(state).await;
+        }
+
         // --- entrar como dono depois do hello (configurações) --------------
         // Mesmo limite de tentativas do hello (chave dono|IP|apelido):
         // durante o bloqueio a senha nem é conferida e a espera não é
@@ -2729,9 +3268,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 c.presence.is_owner = true;
                             }
                         }
-                        let (bans, owner_log) = {
+                        let (bans, owner_log, owner_pins) = {
                             let data = state.data.lock().await;
-                            (data.bans.clone(), data.owner_log.clone())
+                            (
+                                data.bans.clone(),
+                                data.owner_log.clone(),
+                                pin_nicknames(&data),
+                            )
                         };
                         send_direct(
                             state,
@@ -2741,6 +3284,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 "is_owner": true,
                                 "bans": bans,
                                 "owner_log": owner_log,
+                                "owner_pins": owner_pins,
                             })
                             .to_string(),
                         );
@@ -2863,12 +3407,24 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 return true;
             }
             let now = now_ms();
-            let room = {
+            let (room, silenced_by_owner) = {
                 let clients = state.clients.lock().await;
-                clients
-                    .get(&s.client_id)
-                    .and_then(|c| c.presence.voice_channel.clone())
+                match clients.get(&s.client_id) {
+                    Some(c) => (
+                        c.presence.voice_channel.clone(),
+                        c.presence.server_muted || c.presence.server_deafened,
+                    ),
+                    None => (None, false),
+                }
             };
+            if silenced_by_owner {
+                send_direct(
+                    state,
+                    &s.client_id,
+                    err_json("👑 Você foi mutado pelo dono — o soundboard também fica mudo até ele liberar."),
+                );
+                return true;
+            }
             let room = match room {
                 Some(r) => r,
                 None => {
@@ -3347,6 +3903,96 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         }
                     }
                 }
+                // --- resgate: remover o código pessoal de um apelido ------
+                "reset_pin" => {
+                    let target_name = v
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .and_then(sanitize_name)
+                        .or_else(|| {
+                            v.get("nick").and_then(|x| x.as_str()).and_then(sanitize_name)
+                        });
+                    let target_name = match target_name {
+                        Some(n) => n,
+                        None => {
+                            send_direct(
+                                state,
+                                &s.client_id,
+                                err_json("Informe o apelido para remover o código pessoal."),
+                            );
+                            return true;
+                        }
+                    };
+                    let removed = {
+                        let mut data = state.data.lock().await;
+                        let had = data
+                            .profiles
+                            .get_mut(&profile_key(&target_name))
+                            .map(|p| p.pin_hash.take().is_some())
+                            .unwrap_or(false);
+                        if had {
+                            push_owner_log(
+                                &mut data,
+                                owner_log_entry(
+                                    s,
+                                    "reset_pin",
+                                    &target_name,
+                                    "",
+                                    "código pessoal removido pelo dono (resgate)",
+                                ),
+                            );
+                            save_data(&state.data_file, &data);
+                        }
+                        had
+                    };
+                    if !removed {
+                        send_direct(
+                            state,
+                            &s.client_id,
+                            err_json("Esse apelido não tem código pessoal."),
+                        );
+                    } else {
+                        // quem estiver dentro com o apelido cai: para voltar
+                        // entra sem código e pode definir um novo
+                        let notice = serde_json::json!({
+                            "event": "owner_notice",
+                            "action": "reset_pin",
+                            "message": format!(
+                                "{} (dono) removeu o código pessoal do apelido {}. Entre de novo e defina um código novo se quiser.",
+                                s.name, target_name
+                            ),
+                        })
+                        .to_string();
+                        let disconnected =
+                            disconnect_name(state, &target_name, notice).await;
+                        broadcast_owner_pins(state).await;
+                        broadcast_owner_log(state).await;
+                        send_direct(
+                            state,
+                            &s.client_id,
+                            serde_json::json!({
+                                "event": "owner_action_ok",
+                                "action": "reset_pin",
+                                "target_name": target_name,
+                                "disconnected_sessions": disconnected,
+                                "message": format!(
+                                    "Código pessoal de {} removido. A pessoa já pode entrar sem código.",
+                                    target_name
+                                ),
+                            })
+                            .to_string(),
+                        );
+                    }
+                }
+                "list_pins" => {
+                    let nicks = { pin_nicknames(&*state.data.lock().await) };
+                    send_direct(
+                        state,
+                        &s.client_id,
+                        serde_json::json!({ "event": "owner_pins", "nicks": nicks })
+                            .to_string(),
+                    );
+                }
                 // --- listas do dono (resposta só para quem pediu) ----------
                 "list_bans" => {
                     let bans = { state.data.lock().await.bans.clone() };
@@ -3379,7 +4025,8 @@ fn err_json(msg: &str) -> String {
 }
 
 /// Erro com código estável para a interface distinguir o caso sem ler a
-/// mensagem: wrong_password | rate_limited | banned | kicked.
+/// mensagem: wrong_password | rate_limited | banned | kicked |
+/// pin_required | pin_wrong | pin_rate_limited.
 /// retry_after_secs só vai quando há espera (rate_limited/kicked).
 fn err_json_code(msg: &str, code: &str, retry_after_secs: Option<i64>) -> String {
     let mut v = serde_json::json!({ "event": "error", "message": msg, "code": code });
@@ -3462,6 +4109,12 @@ async fn main() {
         .route("/style.css", get(style_css))
         .route("/logo.png", get(logo_png))
         .route("/favicon.ico", get(logo_png))
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/sw.js", get(service_worker))
+        .route("/icon-192.png", get(icon_192))
+        .route("/icon-512.png", get(icon_512))
+        .route("/icon-maskable-512.png", get(icon_maskable))
+        .route("/apple-touch-icon.png", get(apple_touch_icon))
         .route("/api/health", get(health))
         .route("/api/config", get(config))
         .route(
@@ -3736,7 +4389,7 @@ mod tests {
         assert!(!valid_status("offline") && !valid_status("dormindo"));
         assert_eq!(sanitize_activity("  jogando Rust  "), "jogando Rust");
         assert_eq!(sanitize_activity(&"x".repeat(200)).chars().count(), MAX_ACTIVITY);
-        let p = Profile { avatar: None, status: "invisible".into(), activity: "segredo".into() };
+        let p = Profile { avatar: None, status: "invisible".into(), activity: "segredo".into(), pin_hash: None };
         assert_eq!(profile_for_others(&p, false).status, "offline");
         assert_eq!(profile_for_others(&p, true).status, "invisible");
     }
@@ -3965,5 +4618,86 @@ mod tests {
             client_ip(lan, Some("203.0.113.7"), Some("203.0.113.7")),
             "192.168.0.10"
         );
+    }
+
+    #[test]
+    fn sha256_vetores_oficiais() {
+        // vetores FIPS 180-4 / NIST
+        assert_eq!(
+            hex_encode(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_encode(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex_encode(&sha256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn codigo_pessoal_hash_com_salt() {
+        let stored = make_pin_hash("meu-codigo-123");
+        // formato v1$iterações$salt$hash, sem o código em texto
+        assert!(stored.starts_with(&format!("v1${}$", PIN_HASH_ITERATIONS)));
+        assert!(!stored.contains("meu-codigo-123"));
+        assert!(verify_pin_hash(&stored, "meu-codigo-123"));
+        assert!(!verify_pin_hash(&stored, "meu-codigo-124"));
+        assert!(!verify_pin_hash(&stored, ""));
+        // salt novo a cada definição: mesmo código, registro diferente
+        assert_ne!(stored, make_pin_hash("meu-codigo-123"));
+        // registro adulterado/lixo nunca confere (e não quebra)
+        assert!(!verify_pin_hash("lixo", "meu-codigo-123"));
+        assert!(!verify_pin_hash("v1$0$zz$zz", "meu-codigo-123"));
+        assert!(!verify_pin_hash("v2$1$00$00", "meu-codigo-123"));
+        // tamanho aceito
+        assert!(valid_pin_code("1234"));
+        assert!(!valid_pin_code("123"));
+        assert!(!valid_pin_code(&"x".repeat(MAX_PIN_LEN + 1)));
+        assert!(!valid_pin_code("com\ncontrole"));
+    }
+
+    #[test]
+    fn perfil_nunca_expoe_hash_do_codigo() {
+        let mut data = default_data();
+        data.profiles.insert(
+            "rafa".into(),
+            Profile {
+                pin_hash: Some(make_pin_hash("segredo1")),
+                ..Default::default()
+            },
+        );
+        data.profiles.insert("bia".into(), Profile::default());
+        // lista do dono: só apelidos com código, sem hash
+        assert_eq!(pin_nicknames(&data), vec!["rafa".to_string()]);
+        // perfil enviado a qualquer um (inclusive ao próprio dono do
+        // apelido) vai sem o hash
+        let shown = profile_for_others(&data.profiles["rafa"], true);
+        assert!(shown.pin_hash.is_none());
+        let json = serde_json::to_string(&shown).unwrap();
+        assert!(!json.contains("pin_hash") && !json.contains("segredo1"));
+        // data.json antigo (perfil sem pin_hash) abre sem código
+        let old: Profile =
+            serde_json::from_str(r#"{"avatar":null,"status":"online","activity":""}"#).unwrap();
+        assert!(old.pin_hash.is_none());
+        // e o hash persiste no data.json (roundtrip)
+        let text = serde_json::to_string(&data).unwrap();
+        let back: PersistedData = serde_json::from_str(&text).unwrap();
+        assert!(back.profiles["rafa"].pin_hash.is_some());
+        assert!(verify_pin_hash(
+            back.profiles["rafa"].pin_hash.as_ref().unwrap(),
+            "segredo1"
+        ));
+    }
+
+    #[test]
+    fn etag_de_asset_muda_com_o_conteudo() {
+        assert_eq!(asset_etag(b"pagina v1"), asset_etag(b"pagina v1"));
+        assert_ne!(asset_etag(b"pagina v1"), asset_etag(b"pagina v2"));
+        assert!(asset_etag(b"x").starts_with("\"fst-"));
     }
 }

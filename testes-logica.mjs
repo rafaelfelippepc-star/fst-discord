@@ -19,7 +19,8 @@ const api = new Function(
   " parseGlobalShortcut, createGlobalShortcutHandler," +
   " screenBitrateForWatchers, CAMERA_MAX_BITRATE_BPS, iceRestartDelayMs," +
   " ICE_RESTART_MAX_ATTEMPTS, normalizeBans, normalizeOwnerLog," +
-  " isZombieConnection, trayShouldNotify };"
+  " isZombieConnection, trayShouldNotify, validPersonalCode," +
+  " isServerSilenced, peerVolumePlan, clampUserVolume };"
 )();
 
 let passed = 0, failed = 0;
@@ -34,7 +35,8 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   parseGlobalShortcut, createGlobalShortcutHandler,
   screenBitrateForWatchers, CAMERA_MAX_BITRATE_BPS, iceRestartDelayMs,
   ICE_RESTART_MAX_ATTEMPTS, normalizeBans, normalizeOwnerLog,
-  isZombieConnection, trayShouldNotify } = api;
+  isZombieConnection, trayShouldNotify, validPersonalCode,
+  isServerSilenced, peerVolumePlan, clampUserVolume } = api;
 
 // --- qualidade da conexão ---
 check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
@@ -268,6 +270,41 @@ check("cliente: protocolos novos presentes no app.js",
   ['ownerAction("kick"', 'ownerAction("ban"', 'action: "unban"',
    'action: "list_bans"', 'action: "owner_log"', '"bans_list"', '"owner_log"',
    '"avisar_bandeja"', '"devicechange"', "video.srcObject !== c.stream"]
+    .every((n) => app.includes(n)));
+
+// --- leva 4: código pessoal / mute do dono / volume até 200% ---
+check("código pessoal: 4..64 sem controle",
+  validPersonalCode("1234") && validPersonalCode("uma frase só minha") &&
+  !validPersonalCode("123") && !validPersonalCode("") &&
+  !validPersonalCode("x".repeat(65)) && !validPersonalCode("com\ncontrole"));
+check("mute do dono silencia p/ ouvintes (mute e deafen)",
+  isServerSilenced({ server_muted: true }) &&
+  isServerSilenced({ server_deafened: true }) &&
+  !isServerSilenced({ muted: true }) && !isServerSilenced(null) &&
+  !isServerSilenced({}));
+check("volume 100%: caminho de sempre, sem ganho",
+  JSON.stringify(peerVolumePlan(100, 100)) ===
+  JSON.stringify({ effective: 1, element: 1, gain: 0 }));
+check("volume 50% da pessoa: elemento em 0,5",
+  peerVolumePlan(100, 50).element === 0.5 && peerVolumePlan(100, 50).gain === 0);
+check("volume 200%: elemento mudo + GainNode em 2",
+  JSON.stringify(peerVolumePlan(100, 200)) ===
+  JSON.stringify({ effective: 2, element: 0, gain: 2 }));
+check("saída 50% x pessoa 200% = 100% efetivo (sem amplificar)",
+  peerVolumePlan(50, 200).element === 1 && peerVolumePlan(50, 200).gain === 0);
+check("acima do teto é cortado em 200%",
+  peerVolumePlan(100, 999).gain === 2 && clampUserVolume(999) === 200 &&
+  clampUserVolume(-5) === 0 && clampUserVolume("lixo") === 100);
+check("ensurdecido/mutado pelo dono/tela oculta zeram tudo",
+  peerVolumePlan(100, 200, { deafened: true }).effective === 0 &&
+  peerVolumePlan(100, 200, { serverSilenced: true }).gain === 0 &&
+  peerVolumePlan(100, 200, { screenHidden: true }).element === 0);
+check("cliente: protocolos da leva 4 presentes no app.js",
+  ['pin_code: state.pinCode', '"pin_update"', '"pin_updated"',
+   '"owner_pins"', 'action: "reset_pin"', 'action: "list_pins"',
+   '"X-FST-Pin"', "isServerSilenced(userById(peer.id))",
+   'max="200"', "createMediaStreamSource", 'register("/sw.js")',
+   "checkBtn.disabled"]
     .every((n) => app.includes(n)));
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

@@ -69,7 +69,7 @@ const defaultSettings = {
   pttDelayMs: 200,        // atraso ao soltar o apertar-para-falar
   vadSensitivity: 50,
   screenQuality: "720p30",
-  userVolumes: {},        // user_id -> 0..100 (só para mim)
+  userVolumes: {},        // user_id -> 0..200 (só para mim; >100 amplifica)
   ytVolume: 80,
   notifications: true,
   theme: "onix",          // tema visual (só neste navegador)
@@ -403,6 +403,37 @@ function isZombieConnection(now, lastMsgAt, pingSentAt, pingIntervalMs) {
 function trayShouldNotify(hidden, hasFocus) {
   return !!hidden || !hasFocus;
 }
+// --- leva 4: código pessoal, mute do dono p/ ouvintes, volume até 200% ---
+// Código pessoal válido no cliente (o servidor confere de novo):
+// 4 a 64 caracteres, sem caracteres de controle.
+function validPersonalCode(code) {
+  const s = String(code ?? "");
+  const n = [...s].length;
+  return n >= 4 && n <= 64 && ![...s].some((c) => c.codePointAt(0) < 32);
+}
+// Mutado/ensurdecido pelo dono: os OUTROS clientes calam o áudio dessa
+// pessoa (estado autoritativo do servidor, via presença). Assim, mesmo
+// um cliente modificado da própria pessoa não se faz ouvir.
+function isServerSilenced(user) {
+  return !!(user && (user.server_muted || user.server_deafened));
+}
+// Plano de volume de um peer: volume por pessoa de 0 a 200%.
+// Até 100% efetivo, caminho de sempre (volume do elemento de áudio,
+// sem distorção). Acima de 100% efetivo, o elemento fica mudo (só
+// puxa o stream) e um GainNode amplifica — é o que permite passar de
+// 100%, porque HTMLMediaElement.volume trava em 1.0.
+function peerVolumePlan(outputVol, userVol, opts = {}) {
+  const out = Math.min(100, Math.max(0, Number(outputVol) || 0)) / 100;
+  const user = Math.min(200, Math.max(0, Number(userVol ?? 100))) / 100;
+  let effective = out * user;
+  if (opts.deafened || opts.serverSilenced || opts.screenHidden) effective = 0;
+  if (effective > 1) return { effective, element: 0, gain: effective };
+  return { effective, element: effective, gain: 0 };
+}
+function clampUserVolume(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(200, Math.max(0, Math.round(n))) : 100;
+}
 /* === lógica pura (testável) — fim === */
 
 // ---------------------------------------------------------------------------
@@ -496,6 +527,8 @@ const state = {
   ws: null, connected: false, authed: false,
   clientId: null, name: settings.nick || "",
   senha: localStorage.getItem("fst-senha") || sessionStorage.getItem("fst-senha") || "",
+  pinCode: localStorage.getItem("fst-pin") || "", // código pessoal lembrado
+  hasPin: false, // meu apelido tem código pessoal (welcome/pin_updated)
   senhaRequired: false,
   iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
   serverOffsetMs: 0, // server_time - Date.now()
@@ -510,6 +543,7 @@ const state = {
   lastWsMsgAt: 0, pingSentAt: 0, watchdogTimer: null, // conexão zumbi
   entryBlocked: false, // banido/expulso: não reconectar em loop
   bans: null, ownerLog: null, // null = ainda não pedido/sem resposta
+  ownerPins: null, // apelidos com código pessoal (só dono recebe)
   effectiveSpeakerId: null, // saída escolhida se existir; "" = padrão
   wantVoiceChannel: null, // canal de voz para (re)entrar após conectar
 };
@@ -518,6 +552,7 @@ const voice = {
   peers: new Map(), // clientId -> peer
   micRawStream: null, processedTrack: null, processedStream: null,
   audioCtx: null, micSource: null, inputGain: null, micAnalyser: null,
+  outputCtx: null, // saída amplificada (volume por pessoa acima de 100%)
   camStream: null, screenStream: null,
   muted: false, deafened: false,
   serverMuted: false, serverDeafened: false, // forçado pelo dono
@@ -723,7 +758,7 @@ function connect() {
     state.lastWsMsgAt = Date.now();
     state.pingSentAt = 0;
     if (state.name && !state.entryBlocked) {
-      send({ event: "hello", name: state.name, user_id: myUserId, senha: state.senha, dono_senha: state.donoSenha });
+      send({ event: "hello", name: state.name, user_id: myUserId, senha: state.senha, dono_senha: state.donoSenha, pin_code: state.pinCode });
     }
     clearInterval(state.pingTimer);
     state.pingTimer = setInterval(() => {
@@ -785,6 +820,8 @@ function handleServerEvent(msg) {
       state.profiles = msg.profiles || {};
       if (Array.isArray(msg.bans)) state.bans = normalizeBans(msg.bans);
       if (Array.isArray(msg.owner_log)) state.ownerLog = normalizeOwnerLog(msg.owner_log);
+      if (Array.isArray(msg.owner_pins)) state.ownerPins = msg.owner_pins.map(String);
+      state.hasPin = !!msg.has_pin;
       state.profile = msg.profile || null;
       state.dms = msg.dms || {};
       state.isOwner = !!msg.is_owner;
@@ -817,6 +854,13 @@ function handleServerEvent(msg) {
         /você foi (banido|expulso)|foi banido|foi expulso|banido do servidor|expulso do servidor|entrada recusada/i.test(text);
       if (refused) {
         state.entryBlocked = true;
+        if (msg.code === "pin_required" || msg.code === "pin_wrong" ||
+            msg.code === "pin_rate_limited") {
+          // apelido protegido: mostra o campo do código e foca nele
+          $("pin-input").classList.remove("hidden");
+          $("pin-hint").classList.remove("hidden");
+          setTimeout(() => $("pin-input").focus(), 50);
+        }
         const el = $("login-error");
         el.textContent = text;
         el.classList.remove("hidden");
@@ -836,6 +880,19 @@ function handleServerEvent(msg) {
     case "owner_log":
       state.ownerLog = normalizeOwnerLog(msg.entries ?? msg.log ?? msg.items);
       renderOwnerAdmin();
+      break;
+    case "owner_pins":
+      state.ownerPins = Array.isArray(msg.nicks) ? msg.nicks.map(String) : [];
+      renderOwnerAdmin();
+      break;
+    case "pin_updated":
+      state.hasPin = !!msg.has_pin;
+      if (!state.hasPin) {
+        state.pinCode = "";
+        try { localStorage.removeItem("fst-pin"); } catch {}
+      }
+      updatePinSettingsUi();
+      if (msg.message) toast(msg.message, 6000);
       break;
     case "pong":
       if (msg.server_time_ms) state.serverOffsetMs = msg.server_time_ms - Date.now();
@@ -875,6 +932,7 @@ function handleServerEvent(msg) {
           for (const peer of voice.peers.values()) applyPeerVolume(peer);
         }
       }
+      applyAllVolumes(); // mute forçado do dono cala p/ todos os ouvintes
       syncVoicePeers(); // antes de desenhar: bolinha de qualidade já aparece
       renderChannels(); renderMembers();
       renderVoiceTiles();
@@ -1008,6 +1066,7 @@ function handleServerEvent(msg) {
       state.isOwner = true;
       if (Array.isArray(msg.bans)) state.bans = normalizeBans(msg.bans);
       if (Array.isArray(msg.owner_log)) state.ownerLog = normalizeOwnerLog(msg.owner_log);
+      if (Array.isArray(msg.owner_pins)) state.ownerPins = msg.owner_pins.map(String);
       toast("👑 Você entrou como dono do servidor.");
       updateOwnerSettingsUi();
       requestOwnerAdmin();
@@ -1113,7 +1172,7 @@ function renderChannels() {
           <span>${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}</span>
           ${voice.channelId === c.id && u.id !== state.clientId ? qualityDotHtml(u.id) : ""}
           ${voice.channelId === c.id && voice.peers.get(u.id)?.iceWarn ? `<span class="occ-ice-warn" title="${escapeHtml(iceWarnText(u.name))}">⚠️ sem conexão direta</span>` : ""}
-          <span class="occ-icons">${u.muted || u.deafened ? `<span title="Microfone mutado">${ICON_MIC_OFF}</span>` : ""}${u.deafened ? `<span title="Ensurdecido (headset mutado)">${ICON_HEADSET_OFF}</span>` : ""}${u.camera ? "📹" : ""}${u.screen ? `<span class="occ-live" title="Transmitindo a tela">🔴 AO VIVO 👁 ${countWatchers(state.users, u.id)}</span>` : ""}</span>
+          <span class="occ-icons">${u.muted || u.deafened ? `<span title="${u.server_muted || u.server_deafened ? "Mutado pelo dono (ninguém ouve)" : "Microfone mutado"}">${ICON_MIC_OFF}</span>` : ""}${u.deafened ? `<span title="${u.server_deafened ? "Ensurdecido pelo dono" : "Ensurdecido (headset mutado)"}">${ICON_HEADSET_OFF}</span>` : ""}${u.camera ? "📹" : ""}${u.screen ? `<span class="occ-live" title="Transmitindo a tela">🔴 AO VIVO 👁 ${countWatchers(state.users, u.id)}</span>` : ""}</span>
         </div>`).join("") + `</div>`;
     }
   }
@@ -1498,6 +1557,7 @@ function uploadHeaders(filename) {
     "X-FST-User-Id": myUserId,
     "X-FST-Filename": encodeURIComponent(filename),
     "X-FST-Senha": encodeURIComponent(state.senha || ""),
+    "X-FST-Pin": encodeURIComponent(state.pinCode || ""),
   };
 }
 async function uploadBlob(blob, filename, avatar = false) {
@@ -1799,6 +1859,7 @@ function requestOwnerAdmin() {
   if (!state.isOwner) return;
   const askedBans = send({ event: "owner_action", action: "list_bans" });
   const askedLog = send({ event: "owner_action", action: "owner_log" });
+  send({ event: "owner_action", action: "list_pins" });
   ownerAdminTimers.forEach(clearTimeout);
   ownerAdminTimers = [];
   // sem resposta em 4s: marca como "sem resposta" (servidor antigo)
@@ -1845,12 +1906,63 @@ function renderOwnerAdmin() {
       toast(`Pedido de desbanimento de ${b.nick} enviado.`);
       setTimeout(requestOwnerAdmin, 700);
     }));
+  const pinsEl = $("owner-pins");
+  if (pinsEl) {
+    if (!Array.isArray(state.ownerPins) || !state.ownerPins.length)
+      pinsEl.innerHTML = `<p class="set-sub">Nenhum apelido com código pessoal.</p>`;
+    else pinsEl.innerHTML = state.ownerPins.map((nick, i) => `
+    <div class="owner-row">
+      <span>🔐 <b>${escapeHtml(nick)}</b></span>
+      <button class="btn-small" data-reset-pin="${i}">Remover código</button>
+    </div>`).join("");
+    pinsEl.querySelectorAll("[data-reset-pin]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const nick = state.ownerPins[Number(btn.dataset.resetPin)];
+        if (nick) resetPinAsOwner(nick);
+      }));
+  }
   if (state.ownerLog === null) logEl.innerHTML = `<p class="set-sub">Pedindo o registro ao servidor…</p>`;
   else if (state.ownerLog === "sem-resposta")
     logEl.innerHTML = `<p class="set-sub">O servidor não respondeu ao registro de ações (pode ser uma versão sem esse recurso ainda).</p>`;
   else if (!state.ownerLog.length) logEl.innerHTML = `<p class="set-sub">Nenhuma ação de dono registrada ainda.</p>`;
   else logEl.innerHTML = state.ownerLog.slice(-50).reverse().map((e) => `
     <div class="owner-row"><span>${e.at ? `<small class="set-sub">${escapeHtml(fmtOwnerWhen(e.at))}</small> ` : ""}<b>${escapeHtml(e.actor)}</b> · ${escapeHtml(e.action)}${e.target ? ` · ${escapeHtml(e.target)}` : ""}</span></div>`).join("");
+}
+function resetPinAsOwner(nick) {
+  if (!confirm(`Remover o código pessoal de ${nick}? A pessoa cai se estiver dentro e volta a entrar sem código (pode definir um novo depois).`)) return;
+  send({ event: "owner_action", action: "reset_pin", name: nick });
+  toast(`Pedido de remoção do código de ${nick} enviado.`);
+  setTimeout(requestOwnerAdmin, 700);
+}
+// Meu perfil: estado do código pessoal + definir/trocar/remover.
+function updatePinSettingsUi() {
+  const status = $("pin-status");
+  if (!status) return;
+  status.textContent = state.hasPin
+    ? "🔐 Seu apelido tem código pessoal: entrar com ele pede o código (lembrado neste navegador/app). Para trocar ou remover, digite o código atual."
+    : "🔓 Seu apelido não tem código pessoal: quem tiver a senha do servidor pode entrar com ele e ler suas mensagens diretas.";
+  $("pin-current-row").classList.toggle("hidden", !state.hasPin);
+  $("set-pin-remove").classList.toggle("hidden", !state.hasPin);
+  $("set-pin-save").textContent = state.hasPin ? "Trocar código pessoal" : "Definir código pessoal";
+}
+function submitPinUpdate(remove) {
+  const current = $("set-pin-current").value;
+  const next = remove ? "" : $("set-pin-new").value;
+  if (state.hasPin && !current) { toast("Digite seu código pessoal atual."); return; }
+  if (!remove && !validPersonalCode(next)) {
+    toast("O código pessoal precisa ter de 4 a 64 caracteres."); return;
+  }
+  if (!send({ event: "pin_update", current_code: current, new_code: next })) {
+    toast("Você ainda não entrou. Aguarde a conexão."); return;
+  }
+  // lembra o novo código neste navegador/app (igual à senha do servidor)
+  state.pinCode = next;
+  try {
+    if (next) localStorage.setItem("fst-pin", next);
+    else localStorage.removeItem("fst-pin");
+  } catch {}
+  $("set-pin-current").value = "";
+  $("set-pin-new").value = "";
 }
 function updateOwnerSettingsUi() {
   const el = $("owner-status");
@@ -2222,6 +2334,7 @@ function ensurePeer(peerId) {
     remote: { micStream: null, camStream: null, screenStream: null, screenAudioStream: null },
     streamKinds: {}, // streamId -> "camera" | "screen"
     audioEl: null, screenAudioEl: null,
+    gainNodes: { mic: null, screen: null }, // GainNode p/ volume >100%
     analyser: null, speaking: false, iceRestartTimer: null,
     iceWarn: false, iceRestartAttempts: 0, // CGNAT/sem conexão direta
     quality: null, qualityTotals: null, // {level,rttMs,lossPct} + totais p/ delta
@@ -2297,6 +2410,9 @@ function closePeer(peerId) {
   const peer = voice.peers.get(peerId);
   if (!peer) return;
   clearTimeout(peer.iceRestartTimer);
+  for (const g of Object.values(peer.gainNodes || {})) {
+    if (g) { try { g.source.disconnect(); } catch {} try { g.gain.disconnect(); } catch {} }
+  }
   try { peer.pc.close(); } catch {}
   for (const el of [peer.audioEl, peer.screenAudioEl]) if (el) el.remove();
   voice.peers.delete(peerId);
@@ -2403,8 +2519,38 @@ function attachAudio(peer, which, stream) {
   }
   peer[key].srcObject = stream;
   applySink(peer[key]);
+  setupPeerGain(peer, which, stream);
   applyPeerVolume(peer);
   peer[key].play().catch(() => {});
+}
+// Cadeia de amplificação por peer (voz e tela): fonte do stream remoto
+// -> GainNode -> saída. Só amplifica quando o volume efetivo passa de
+// 100% (ver peerVolumePlan); até lá o ganho fica em 0 e quem toca é o
+// elemento de áudio, como sempre. O elemento continua tocando (mudo)
+// também no modo amplificado: sem ele, alguns navegadores não entregam
+// o áudio do stream remoto para o WebAudio.
+function ensureOutputCtx() {
+  if (!voice.outputCtx) {
+    try { voice.outputCtx = new (window.AudioContext || window.webkitAudioContext)(); }
+    catch { return null; }
+  }
+  if (voice.outputCtx.state === "suspended") voice.outputCtx.resume().catch(() => {});
+  applySinkToContext(voice.outputCtx); // amplificado sai no fone escolhido
+  return voice.outputCtx;
+}
+function setupPeerGain(peer, which, stream) {
+  const ctx = ensureOutputCtx();
+  if (!ctx) return;
+  try {
+    const old = peer.gainNodes[which];
+    if (old) { try { old.source.disconnect(); } catch {} try { old.gain.disconnect(); } catch {} }
+    const source = ctx.createMediaStreamSource(stream);
+    const gain = ctx.createGain();
+    gain.gain.value = 0;
+    source.connect(gain);
+    gain.connect(ctx.destination);
+    peer.gainNodes[which] = { source, gain, streamId: stream.id };
+  } catch { /* sem WebAudio: volume trava em 100%, resto igual */ }
 }
 
 // Saída efetiva: a escolhida se ela ainda existir; senão a padrão ("").
@@ -2429,6 +2575,7 @@ function applySinkToContext(ctx) {
 function applySpeakerEverywhere() {
   for (const peer of voice.peers.values()) { applySink(peer.audioEl); applySink(peer.screenAudioEl); }
   applySinkToContext(soundCtx);
+  applySinkToContext(voice.outputCtx); // volume amplificado idem
   // voice.audioCtx é o pipeline do microfone (destino = stream p/ peers);
   // setSinkId nele não muda o que os outros ouvem, então não mexemos.
 }
@@ -2436,13 +2583,24 @@ function userVolumeFor(peerId) {
   const u = userById(peerId);
   const key = u ? u.user_id : peerId;
   const v = settings.userVolumes[key];
-  return v === undefined ? 100 : v;
+  return v === undefined ? 100 : clampUserVolume(v);
 }
 function applyPeerVolume(peer) {
-  const base = voice.deafened ? 0 : (settings.outputVol / 100) * (userVolumeFor(peer.id) / 100);
-  if (peer.audioEl) peer.audioEl.volume = clamp(base, 0, 1);
+  // Mutado/ensurdecido pelo dono: NENHUM ouvinte ouve essa pessoa
+  // (voz e áudio da tela), mesmo se o cliente dela ignorar o mute.
+  const silenced = isServerSilenced(userById(peer.id));
+  const plan = peerVolumePlan(settings.outputVol, userVolumeFor(peer.id), {
+    deafened: voice.deafened, serverSilenced: silenced,
+  });
+  if (peer.audioEl) peer.audioEl.volume = plan.element;
+  if (peer.gainNodes.mic) peer.gainNodes.mic.gain.gain.value = plan.gain;
   const screenHidden = [...layout.notWatching].some((k) => k.startsWith(peer.id + ":screen:"));
-  if (peer.screenAudioEl) peer.screenAudioEl.volume = screenHidden ? 0 : clamp(base, 0, 1);
+  const screenPlan = peerVolumePlan(settings.outputVol, userVolumeFor(peer.id), {
+    deafened: voice.deafened, serverSilenced: silenced, screenHidden,
+  });
+  if (peer.screenAudioEl) peer.screenAudioEl.volume = screenPlan.element;
+  if (peer.gainNodes.screen) peer.gainNodes.screen.gain.gain.value = screenPlan.gain;
+  if (plan.gain > 0 || screenPlan.gain > 0) ensureOutputCtx();
 }
 function applyAllVolumes() { for (const p of voice.peers.values()) applyPeerVolume(p); }
 
@@ -2467,7 +2625,8 @@ setInterval(() => {
     let sum = 0;
     for (const v of data) { const x = (v - 128) / 128; sum += x * x; }
     const rms = Math.sqrt(sum / data.length);
-    const speaking = rms > 0.015 && !voice.deafened;
+    const speaking = rms > 0.015 && !voice.deafened &&
+      !isServerSilenced(userById(peer.id));
     if (speaking !== peer.speaking) { peer.speaking = speaking; changed = true; }
   }
   if (changed) updateSpeakingUi();
@@ -2685,6 +2844,8 @@ function renderVoiceTiles() {
   tiles.push({ peerId: "me", name: state.name + " (você)", rawName: state.name,
     muted: voice.muted || voice.deafened || voice.serverMuted || voice.serverDeafened,
     deafened: voice.deafened || voice.serverDeafened,
+    serverMuted: voice.serverMuted || voice.serverDeafened,
+    serverDeafened: voice.serverDeafened,
     avatar: state.profile && state.profile.avatar, isOwner: state.isOwner,
     cam: voice.camStream, screen: voice.screenStream, isMe: true });
   for (const u of occupants) {
@@ -2694,6 +2855,8 @@ function renderVoiceTiles() {
       peerId: u.id, name: u.name, rawName: u.name, avatar: u.avatar, isOwner: u.is_owner,
       muted: u.muted || u.deafened || u.server_muted || u.server_deafened,
       deafened: u.deafened || u.server_deafened,
+      serverMuted: !!(u.server_muted || u.server_deafened),
+      serverDeafened: !!u.server_deafened,
       cam: peer ? peer.remote.camStream : null,
       screen: peer ? peer.remote.screenStream : null,
       unknown: peer && peer.remote.unknownVideo && peer.remote.unknownVideo[0],
@@ -2772,7 +2935,7 @@ function createTileEl(c, shape, shapeKey) {
   el.dataset.peer = c.peerId;
   el.dataset.shape = shapeKey;
   const volHtml = !c.isMe
-    ? `<input type="range" min="0" max="100" value="${userVolumeFor(c.peerId)}" data-vol title="Volume (só para você)">`
+    ? `<input type="range" min="0" max="200" step="5" value="${userVolumeFor(c.peerId)}" data-vol title="Volume (só para você, até 200%)"><span class="vol-label" data-vol-label>${userVolumeFor(c.peerId)}%</span>`
     : "";
   const badgeHtml = c.kind === "screen"
     ? `<span class="live-badge" title="Transmissão de tela ao vivo">🔴 AO VIVO <span class="viewers" title="Espectadores"></span></span>
@@ -2828,8 +2991,10 @@ function createTileEl(c, shape, shapeKey) {
   if (vol) vol.addEventListener("input", () => {
     const peerId = el.dataset.peer;
     const u = userById(peerId);
-    settings.userVolumes[u ? u.user_id : peerId] = Number(vol.value);
+    settings.userVolumes[u ? u.user_id : peerId] = clampUserVolume(vol.value);
     saveSettings();
+    const lbl = el.querySelector("[data-vol-label]");
+    if (lbl) lbl.textContent = clampUserVolume(vol.value) + "%";
     const peer = voice.peers.get(peerId);
     if (peer) applyPeerVolume(peer);
   });
@@ -2884,20 +3049,24 @@ function updateTileEl(el, c, shape) {
   if (tname) {
     const peer = voice.peers.get(c.peerId);
     const qLevel = peer && peer.quality ? peer.quality.level : "";
-    const sig = [c.name, c.isOwner ? 1 : 0, c.muted ? 1 : 0, c.deafened ? 1 : 0, qLevel].join("|");
+    const sig = [c.name, c.isOwner ? 1 : 0, c.muted ? 1 : 0, c.deafened ? 1 : 0,
+      c.serverMuted ? 1 : 0, c.serverDeafened ? 1 : 0, qLevel].join("|");
     if (tname.dataset.sig !== sig) {
       tname.dataset.sig = sig;
       tname.innerHTML =
         `${c.isMe ? "" : qualityDotHtml(c.peerId) + " "}${c.isOwner ? "👑 " : ""}${escapeHtml(c.name)}` +
-        `${c.muted ? ` <span title="Microfone mutado">${ICON_MIC_OFF}</span>` : ""}` +
-        `${c.deafened ? ` <span title="Ensurdecido (headset mutado)">${ICON_HEADSET_OFF}</span>` : ""}`;
+        `${c.muted ? ` <span title="${c.serverMuted ? "Mutado pelo dono (ninguém ouve)" : "Microfone mutado"}">${ICON_MIC_OFF}</span>` : ""}` +
+        `${c.deafened ? ` <span title="${c.serverDeafened ? "Ensurdecido pelo dono" : "Ensurdecido (headset mutado)"}">${ICON_HEADSET_OFF}</span>` : ""}` +
+        `${c.serverMuted ? ` <span class="server-muted-tag" title="Mutado pelo dono: ninguém ouve essa pessoa">👑🔇</span>` : ""}`;
     }
   }
   const vol = el.querySelector("[data-vol]");
   if (vol && document.activeElement !== vol) {
     const v = String(userVolumeFor(c.peerId));
     if (vol.value !== v) vol.value = v;
-    vol.title = `Volume de ${c.name} (só para você)`;
+    vol.title = `Volume de ${c.name} (só para você, até 200%)`;
+    const lbl = el.querySelector("[data-vol-label]");
+    if (lbl && lbl.textContent !== v + "%") lbl.textContent = v + "%";
   }
 }
 
@@ -3424,13 +3593,22 @@ function montarNavConfiguracoes() {
         </div>
         <p class="set-sub" id="about-update-status"></p>`;
       painel.appendChild(div);
-      div.querySelector("#about-check-update").addEventListener("click", async () => {
+      const checkBtn = div.querySelector("#about-check-update");
+      checkBtn.addEventListener("click", async () => {
+        if (checkBtn.disabled) return; // já verificando: não empilha janela
         const st = div.querySelector("#about-update-status");
         const inv = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
         if (!inv) { st.textContent = "Você está no navegador: a página já é sempre a mais nova do servidor."; return; }
+        checkBtn.disabled = true;
         st.textContent = "Verificando…";
-        try { await inv("verificar_atualizacao_agora"); st.textContent = ""; }
-        catch (e) { st.textContent = "Não consegui verificar agora: " + e; }
+        try {
+          // o comando só responde quando a verificação/diálogo termina;
+          // false = já havia uma aberta (clique repetido é ignorado)
+          const started = await inv("verificar_atualizacao_agora");
+          st.textContent = started === false
+            ? "Já tem uma verificação aberta — feche o aviso para verificar de novo." : "";
+        } catch (e) { st.textContent = "Não consegui verificar agora: " + e; }
+        finally { checkBtn.disabled = false; }
       });
     }
     conteudo.appendChild(painel);
@@ -3499,6 +3677,9 @@ async function openSettings() {
   $("set-soundboard-vol").value = settings.soundboardVolume;
   $("set-soundboard-vol-label").textContent = settings.soundboardVolume + "%";
   $("set-dono-senha").value = "";
+  $("set-pin-current").value = "";
+  $("set-pin-new").value = "";
+  updatePinSettingsUi();
   updateOwnerSettingsUi();
   if (state.isOwner) requestOwnerAdmin();
   updateSettingsModeRows();
@@ -3651,6 +3832,11 @@ async function enter() {
     state.senha = $("senha-input").value;
     try { localStorage.setItem("fst-senha", state.senha); } catch {}
   }
+  const pinDigitado = $("pin-input").value;
+  if (pinDigitado) {
+    state.pinCode = pinDigitado;
+    try { localStorage.setItem("fst-pin", state.pinCode); } catch {}
+  }
   const dono = $("dono-input").value;
   if (dono) {
     state.donoSenha = dono;
@@ -3662,7 +3848,7 @@ async function enter() {
   }
   if (!state.ws || state.ws.readyState > WebSocket.OPEN) connect();
   else if (state.ws.readyState === WebSocket.OPEN)
-    send({ event: "hello", name: state.name, user_id: myUserId, senha: state.senha, dono_senha: state.donoSenha });
+    send({ event: "hello", name: state.name, user_id: myUserId, senha: state.senha, dono_senha: state.donoSenha, pin_code: state.pinCode });
 }
 
 function init() {
@@ -3671,10 +3857,15 @@ function init() {
   $("yt-volume-mini").value = settings.ytVolume;
   $("nick-input").value = settings.nick || "";
   if (state.senha) $("senha-input").value = state.senha;
+  if (state.pinCode) {
+    $("pin-input").value = state.pinCode;
+    $("pin-input").classList.remove("hidden");
+  }
 
   $("nick-save").addEventListener("click", enter);
   $("nick-input").addEventListener("keydown", (e) => { if (e.key === "Enter") enter(); });
   $("senha-input").addEventListener("keydown", (e) => { if (e.key === "Enter") enter(); });
+  $("pin-input").addEventListener("keydown", (e) => { if (e.key === "Enter") enter(); });
 
   $("send-btn").addEventListener("click", sendChat);
   // anexos: botão, Ctrl+V e arrastar-e-soltar
@@ -3746,6 +3937,17 @@ function init() {
   });
   $("set-dono-senha").addEventListener("keydown", (e) => {
     if (e.key === "Enter") $("set-owner-login").click();
+  });
+  $("set-pin-save").addEventListener("click", () => submitPinUpdate(false));
+  $("set-pin-remove").addEventListener("click", () => {
+    if (confirm("Remover seu código pessoal? Seu apelido volta a entrar sem código."))
+      submitPinUpdate(true);
+  });
+  $("owner-pin-reset").addEventListener("click", () => {
+    const nick = $("owner-pin-nick").value.trim();
+    if (!nick) { toast("Digite o apelido para remover o código."); return; }
+    resetPinAsOwner(nick);
+    $("owner-pin-nick").value = "";
   });
   $("msg-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter") sendChat();
@@ -3964,8 +4166,20 @@ function init() {
       // já tem apelido salvo: entra direto (o modal some no welcome)
       state.name = settings.nick;
       if (state.ws && state.ws.readyState === WebSocket.OPEN)
-        send({ event: "hello", name: state.name, user_id: myUserId, senha: state.senha, dono_senha: state.donoSenha });
+        send({ event: "hello", name: state.name, user_id: myUserId, senha: state.senha, dono_senha: state.donoSenha, pin_code: state.pinCode });
     }
+  });
+}
+
+// PWA instalável: service worker mínimo, sem cache de página (web/sw.js).
+// No aplicativo de PC não registra (ele já é o app); sem contexto seguro
+// (HTTP fora de localhost) o navegador nem permite.
+if ("serviceWorker" in navigator && window.isSecureContext &&
+    !(window.__TAURI__ && window.__TAURI__.core)) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").then((reg) => {
+      reg.update().catch(() => {}); // worker novo entra sem prender o velho
+    }).catch(() => { /* sem PWA: o FST funciona igual no navegador */ });
   });
 }
 

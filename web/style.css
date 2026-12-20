@@ -1099,3 +1099,7 @@ button { font-family: inherit; cursor: pointer; }
   padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px;
   margin-bottom: 6px; font-size: 13.5px; color: var(--text);
 }
+/* volume por pessoa até 200% + selo de mutado pelo dono */
+.tile-foot .vol-label { font-size: 11px; font-weight: 700; color: #fff; min-width: 34px; text-align: right; }
+.tile-foot .server-muted-tag { font-size: 12px; }
+#owner-pins { margin: 6px 0 14px; }

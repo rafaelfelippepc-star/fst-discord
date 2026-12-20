@@ -340,8 +340,11 @@ fn show_main(app: &AppHandle) {
 }
 
 fn open_config_window(app: &AppHandle) -> Result<(), String> {
+    // Instância única: clicar de novo só traz a mesma janela para a
+    // frente (mostra, desminimiza e foca) — nunca abre outra.
     if let Some(window) = app.get_webview_window("config") {
         let _ = window.show();
+        let _ = window.unminimize();
         let _ = window.set_focus();
         return Ok(());
     }
@@ -580,67 +583,110 @@ fn avisar_bandeja(app: AppHandle, titulo: String, texto: String) -> Result<(), S
     Ok(())
 }
 
-/// Atualização automática (GitHub Releases): na abertura, pergunta ao
-/// GitHub se há versão nova assinada; se houver, oferece instalar e
-/// reiniciar. Sem internet/sem release, só registra no log e segue.
-fn verificar_atualizacao(app: AppHandle, manual: bool) {
+/// Trava única da verificação de atualização: bandeja, botão do Sobre,
+/// janela de configurações, abertura e checagem periódica passam todos
+/// por aqui. Enquanto uma verificação (ou o diálogo dela) estiver
+/// aberta, cliques repetidos são ignorados — nunca empilha janelas.
+static VERIFICANDO_ATUALIZACAO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Libera a trava ao sair do escopo, em qualquer caminho (erro, diálogo
+/// fechado, instalação). Se o app reiniciar para atualizar, a trava
+/// morre junto com o processo — sem estado preso.
+struct TravaAtualizacao;
+impl Drop for TravaAtualizacao {
+    fn drop(&mut self) {
+        VERIFICANDO_ATUALIZACAO.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Tenta pegar a trava; None = já tem verificação/diálogo aberto.
+fn tentar_trava_atualizacao() -> Option<TravaAtualizacao> {
+    if VERIFICANDO_ATUALIZACAO.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        None
+    } else {
+        Some(TravaAtualizacao)
+    }
+}
+
+/// Atualização automática (GitHub Releases): pergunta ao GitHub se há
+/// versão nova assinada; se houver, oferece instalar e reiniciar. Sem
+/// internet/sem release, só registra no log e segue. Devolve false sem
+/// fazer nada se já houver uma verificação aberta.
+async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
     use tauri_plugin_updater::UpdaterExt;
-    tauri::async_runtime::spawn(async move {
-        let updater = match app.updater() {
-            Ok(u) => u,
-            Err(e) => {
-                log_diag(&app, &format!("updater indisponível: {e}"));
-                return;
-            }
-        };
-        match updater.check().await {
-            Ok(Some(update)) => {
-                log_diag(&app, &format!("atualização disponível: {}", update.version));
-                let aceitou = app
-                    .dialog()
-                    .message(format!(
-                        "Nova versão do FST disponível: {}.\nAtualizar agora? O app reinicia sozinho.",
-                        update.version
-                    ))
-                    .title("FST — atualização")
-                    .buttons(MessageDialogButtons::OkCancelCustom(
-                        "Atualizar agora".into(),
-                        "Depois".into(),
-                    ))
-                    .blocking_show();
-                if aceitou {
-                    match update.download_and_install(|_, _| {}, || {}).await {
-                        Ok(()) => app.restart(),
-                        Err(e) => log_diag(&app, &format!("falha ao atualizar: {e}")),
-                    }
-                }
-            }
-            Ok(None) => {
-                log_diag(&app, "updater: já está na versão mais nova");
-                if manual {
-                    app.dialog()
-                        .message("Você já está na versão mais nova do FST.")
-                        .title("FST — atualização")
-                        .blocking_show();
-                }
-            }
-            Err(e) => {
-                log_diag(&app, &format!("updater: não consegui checar: {e}"));
-                if manual {
-                    app.dialog()
-                        .message("Não consegui verificar agora (sem internet?). Tente de novo daqui a pouco.")
-                        .title("FST — atualização")
-                        .blocking_show();
+    let _trava = match tentar_trava_atualizacao() {
+        Some(t) => t,
+        None => {
+            log_diag(&app, "updater: verificação já aberta; clique ignorado");
+            return false;
+        }
+    };
+    let updater = match app.updater() {
+        Ok(u) => u,
+        Err(e) => {
+            log_diag(&app, &format!("updater indisponível: {e}"));
+            return true;
+        }
+    };
+    match updater.check().await {
+        Ok(Some(update)) => {
+            log_diag(&app, &format!("atualização disponível: {}", update.version));
+            let aceitou = app
+                .dialog()
+                .message(format!(
+                    "Nova versão do FST disponível: {}.\nAtualizar agora? O app reinicia sozinho.",
+                    update.version
+                ))
+                .title("FST — atualização")
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    "Atualizar agora".into(),
+                    "Depois".into(),
+                ))
+                .blocking_show();
+            if aceitou {
+                match update.download_and_install(|_, _| {}, || {}).await {
+                    Ok(()) => app.restart(),
+                    Err(e) => log_diag(&app, &format!("falha ao atualizar: {e}")),
                 }
             }
         }
+        Ok(None) => {
+            log_diag(&app, "updater: já está na versão mais nova");
+            if manual {
+                app.dialog()
+                    .message("Você já está na versão mais nova do FST.")
+                    .title("FST — atualização")
+                    .blocking_show();
+            }
+        }
+        Err(e) => {
+            log_diag(&app, &format!("updater: não consegui checar: {e}"));
+            if manual {
+                app.dialog()
+                    .message("Não consegui verificar agora (sem internet?). Tente de novo daqui a pouco.")
+                    .title("FST — atualização")
+                    .blocking_show();
+            }
+        }
+    }
+    true
+}
+
+fn verificar_atualizacao(app: AppHandle, manual: bool) {
+    tauri::async_runtime::spawn(async move {
+        executar_verificacao_atualizacao(app, manual).await;
     });
 }
 
+/// Botão "Verificar atualização" (Sobre/configurações): assíncrono de
+/// propósito — a promessa no cliente só resolve quando a verificação e
+/// o diálogo terminam, então o botão fica desabilitado o tempo todo.
+/// false = já havia uma verificação aberta (nada foi empilhado).
 #[tauri::command]
-fn verificar_atualizacao_agora(app: AppHandle) {
-    verificar_atualizacao(app, true);
+async fn verificar_atualizacao_agora(app: AppHandle) -> bool {
+    executar_verificacao_atualizacao(app, true).await
 }
 
 fn main() {

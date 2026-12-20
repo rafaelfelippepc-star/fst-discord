@@ -1,0 +1,113 @@
+/* FST — service worker mínimo (PWA instalável no celular).
+ *
+ * Regra de ouro: NÃO guardar a página nem os assets em cache. Depois de
+ * atualizar o servidor, todo mundo precisa receber a página nova — um
+ * cache aqui prenderia a versão velha (era o item 9 da auditoria).
+ * Por isso este worker só:
+ *   1. deixa o navegador considerar o FST instalável;
+ *   2. apaga caches de versões antigas ao ativar;
+ *   3. busca tudo na rede (API/WebSocket/uploads nunca passam por cache);
+ *   4. se a navegação falhar (servidor desligado ou link do túnel velho),
+ *      mostra uma tela simples que procura o link atual publicado no
+ *      repositório (o mesmo link-atual.txt que o app de PC usa) e, se
+ *      houver um link novo diferente, redireciona para ele.
+ */
+const LINK_ATUAL_URL =
+  "https://raw.githubusercontent.com/rafaelfelippepc-star/fst-discord/main/link-atual.txt";
+
+self.addEventListener("install", () => {
+  self.skipWaiting();
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil((async () => {
+    try {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    } catch { /* sem Cache Storage: segue */ }
+    await self.clients.claim();
+  })());
+});
+
+function offlinePage() {
+  const html = `<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FST — servidor indisponível</title>
+<style>
+  body{background:#000;color:#eee;font-family:system-ui,sans-serif;
+       display:flex;min-height:100vh;margin:0;align-items:center;justify-content:center}
+  main{text-align:center;padding:24px;max-width:340px}
+  img{width:96px;height:96px;border-radius:50%}
+  button{background:#fff;color:#000;border:0;border-radius:8px;
+         padding:12px 20px;font-size:16px;font-weight:700;cursor:pointer}
+  p{color:#bbb;line-height:1.5}
+</style></head><body><main>
+<img src="/logo.png" alt="FST">
+<h1>FST fora do ar</h1>
+<p id="msg">O servidor não respondeu neste endereço. Procurando o link atual…</p>
+<button id="retry" type="button">Tentar de novo</button>
+<script>
+  var LINK_ATUAL_URL = ${JSON.stringify(LINK_ATUAL_URL)};
+  function procurar() {
+    var msg = document.getElementById("msg");
+    msg.textContent = "Procurando o link atual do servidor…";
+    fetch(LINK_ATUAL_URL + "?t=" + Date.now(), { cache: "no-store" })
+      .then(function (r) { return r.ok ? r.text() : ""; })
+      .then(function (texto) {
+        var link = (texto || "").trim();
+        if (/^https:\\/\\/[a-z0-9-]+\\.trycloudflare\\.com\\/?$/i.test(link) &&
+            link.replace(/\\/$/, "") !== location.origin) {
+          msg.textContent = "Achei o link novo. Abrindo…";
+          location.replace(link);
+          return;
+        }
+        msg.textContent = "Não achei um link novo. O servidor pode estar desligado — " +
+          "peça para ligarem o FST e tente de novo.";
+      })
+      .catch(function () {
+        msg.textContent = "Sem internet ou servidor desligado. Tente de novo daqui a pouco.";
+      });
+  }
+  document.getElementById("retry").addEventListener("click", function () {
+    location.reload();
+  });
+  procurar();
+<\/script>
+</main></body></html>`;
+  return new Response(html, {
+    status: 503,
+    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+  });
+}
+
+self.addEventListener("fetch", (event) => {
+  const req = event.request;
+  if (req.method !== "GET") return; // upload etc.: direto, sem worker
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return; // YouTube/GitHub: direto
+  // API, uploads e o próprio worker: rede pura, nunca cache.
+  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/uploads/") ||
+      url.pathname === "/ws" || url.pathname === "/sw.js") {
+    event.respondWith(fetch(req));
+    return;
+  }
+  if (req.mode === "navigate") {
+    event.respondWith((async () => {
+      try {
+        const resp = await fetch(req);
+        // Túnel morto costuma responder erro (ex.: 530 do Cloudflare):
+        // trata como fora do ar em vez de mostrar a página de erro dele.
+        if (!resp.ok) return offlinePage();
+        return resp;
+      } catch {
+        return offlinePage();
+      }
+    })());
+    return;
+  }
+  // Assets (app.js, style.css, logo, ícones, manifest): rede pura.
+  // O servidor manda no-cache + ETag; o navegador revalida e pega a
+  // versão nova assim que o servidor atualiza.
+  event.respondWith(fetch(req));
+});

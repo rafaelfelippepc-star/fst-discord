@@ -4,6 +4,16 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>FST — Fracos e sem talento</title>
+<!-- PWA instalável no celular (tema Ônix/preto). O link do túnel muda a
+     cada ligação: o ícone instalado aponta para o endereço da instalação;
+     se o link mudar, a tela de "fora do ar" procura o link atual sozinha. -->
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#000000">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="FST">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="icon" href="logo.png">
 <link rel="stylesheet" href="style.css">
 <script>
@@ -198,6 +208,8 @@ try {
     <p>Escolha seu apelido para entrar. Ele fica salvo neste navegador.</p>
     <input id="nick-input" type="text" placeholder="Seu apelido" maxlength="32" autocomplete="off">
     <input id="senha-input" type="password" placeholder="Senha do servidor" class="hidden" autocomplete="off">
+    <input id="pin-input" type="password" placeholder="Seu código pessoal (se seu apelido tiver um)" class="hidden" autocomplete="off">
+    <small class="set-sub hidden" id="pin-hint">🔐 Este apelido tem código pessoal. Digite o código que você definiu em Configurações → Meu perfil. Esqueceu? Peça para o dono remover em Configurações → Dono do servidor.</small>
     <details id="owner-login-box">
       <summary>👑 Entrar como dono (opcional)</summary>
       <input id="dono-input" type="password" placeholder="Senha de dono" autocomplete="off">
@@ -249,6 +261,18 @@ try {
       <label class="set-label">Atividade (o que você está fazendo)
         <input id="set-activity" type="text" maxlength="60" placeholder="Ex.: jogando Rust" autocomplete="off">
       </label>
+      <p class="set-sub" id="pin-status">🔓 Seu apelido não tem código pessoal: quem tiver a senha do servidor pode entrar com ele e ler suas mensagens diretas.</p>
+      <label class="set-label hidden" id="pin-current-row">Código pessoal atual
+        <input id="set-pin-current" type="password" maxlength="64" placeholder="Código atual" autocomplete="off">
+      </label>
+      <label class="set-label">Novo código pessoal (4 a 64 caracteres)
+        <input id="set-pin-new" type="password" maxlength="64" placeholder="Ex.: uma frase só sua" autocomplete="off">
+      </label>
+      <div class="set-test">
+        <button class="btn-small" id="set-pin-save">Definir código pessoal</button>
+        <button class="btn-small hidden" id="set-pin-remove">Remover código</button>
+        <small class="set-sub">Opcional. Com código, entrar com seu apelido pede o código (fica lembrado neste navegador/app, igual à senha do servidor). O servidor guarda só um hash com salt — nem o dono vê seu código. Se esquecer, o dono remove em Configurações → Dono do servidor.</small>
+      </div>
 
       <h4>Tema</h4>
       <p class="set-sub">Clique num tema e ele aplica na hora, sem precisar salvar. O tema é só seu: cada pessoa escolhe o dela neste navegador.</p>
@@ -377,6 +401,12 @@ try {
       <div id="owner-admin" class="hidden">
         <p class="set-sub"><b>⛔ Banidos</b> — quem foi banido não entra até ser desbanido aqui. Expulsar/Banir fica no clique numa pessoa da lista.</p>
         <div id="owner-bans"></div>
+        <p class="set-sub"><b>🔐 Códigos pessoais</b> — apelidos protegidos por código. Remover é o resgate de quem esqueceu: a pessoa cai se estiver dentro e volta a entrar sem código (pode definir um novo depois). Você nunca vê o código de ninguém.</p>
+        <div id="owner-pins"></div>
+        <div class="set-test">
+          <input id="owner-pin-nick" type="text" maxlength="32" placeholder="Apelido para remover o código" autocomplete="off">
+          <button class="btn-small" id="owner-pin-reset">Remover código desse apelido</button>
+        </div>
         <p class="set-sub"><b>📜 Registro de ações do dono</b> (mais recentes primeiro)</p>
         <div id="owner-log"></div>
       </div>

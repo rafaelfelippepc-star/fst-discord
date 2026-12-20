@@ -99,7 +99,19 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   número vermelho, som de menção, "digitando…" e anexos. As conversas
   aparecem na barra lateral. ⚠️ Identidade é por apelido: quem entrar com o
   apelido de um dos dois vê a conversa — é privacidade de conveniência
-  entre amigos, não segurança
+  entre amigos, não segurança. Para proteger o seu apelido, defina um
+  **código pessoal** (abaixo)
+- **🔐 Código pessoal por apelido (opcional)**: em Configurações → Meu
+  perfil, defina um código de 4 a 64 caracteres. A partir daí, entrar com
+  o seu apelido pede o código (ele fica lembrado no seu navegador/app,
+  igual à senha do servidor, e vale também para enviar foto/anexo). Quem
+  só tem a senha do servidor **não** entra mais como você nem lê suas
+  DMs. Apelido sem código continua entrando como sempre — ninguém é
+  obrigado. O servidor guarda só um **hash com salt** (nem o dono vê o
+  código); trocar/remover pede o código atual. Esqueceu? O dono remove em
+  Configurações → Dono do servidor (resgate registrado no log; quem
+  estiver dentro com o apelido cai e volta a entrar sem código). Errar o
+  código várias vezes gera espera progressiva, igual às senhas
 
 ### Voz, câmera e tela (WebRTC)
 - Entre num canal de voz clicando nele. Malha P2P (cada pessoa conecta direto
@@ -123,8 +135,12 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   tem **✕ Parar de assistir** — o vídeo (e o áudio da tela) somem só para
   você, mas o quadro fica no palco com o botão **▶ Assistir transmissão**
   para reabrir na hora, já focado. Sair de uma "live" nunca impede voltar
-- **Volume individual por pessoa**: o slider no quadro de cada um controla
-  quanto VOCÊ ouve aquela pessoa (só para você, fica salvo)
+- **Volume individual por pessoa (0 a 200%)**: o slider no quadro de cada
+  um controla quanto VOCÊ ouve aquela pessoa — voz e áudio da tela dela
+  (só para você, fica salvo). Acima de 100% um amplificador (GainNode)
+  aumenta o som de quem fala baixinho; em 100% é o caminho normal, sem
+  distorção. Amplificar demais pode estourar o som (clipping), igual ao
+  Discord
 - **Selo 🔴 AO VIVO** no quadro de quem transmite a **tela** (câmera não
   tem selo, igual ao Discord), com **contador de espectadores** 👁 —
   aparece no quadro e na lista da sala. Conta quem está na sala
@@ -211,6 +227,18 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   **apaga qualquer mensagem**. No **⋯** ao lado de
   um canal, **renomeia** e **apaga** o canal (texto ou voz; quem está na
   voz apagada sai; o último canal de texto não pode ser apagado)
+- **Mutar forçado vale para os ouvintes**: quem foi mutado (ou
+  ensurdecido) pelo dono fica mudo **para todo mundo** — os outros
+  clientes calam a voz e o áudio da tela dessa pessoa pelo estado
+  autoritativo do servidor, reaplicado ao entrar na sala e ao
+  reconectar, com selo 👑🔇 no quadro. Nem um cliente modificado da
+  própria pessoa consegue se fazer ouvir. O soundboard dela também não
+  toca. Limite honesto do **ensurdecer forçado**: ensurdecer é local por
+  natureza (o áudio já chegou no aparelho dela) — um cliente modificado
+  ainda ouviria os outros; o que vale para todos é o **mute**
+- Na aba Dono também fica o **resgate de código pessoal**: lista de
+  apelidos protegidos e remoção do código de quem esqueceu (registrado
+  no log)
 - Tudo é validado no servidor: não-dono que tentar é recusado, e um dono
   não pode agir sobre outro dono
 
@@ -231,6 +259,25 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   palco, ou o botão **▶ YouTube juntos** no topo
 - Observação: alguns vídeos têm a incorporação bloqueada pelo dono (o player
   avisa) — nesses, não há o que fazer além de escolher outro vídeo
+
+### 📱 Celular instalável (PWA) e página sempre nova
+- No celular, o FST vira **aplicativo na tela inicial**, sem loja:
+  **Android (Chrome)**: abra o link do servidor → menu **⋮** →
+  **Instalar aplicativo** (ou "Adicionar à tela inicial").
+  **iPhone (Safari)**: abra o link → botão **Compartilhar** →
+  **Adicionar à Tela de Início**. Abre em tela cheia, com a logo do FST
+  e tema preto (Ônix)
+- ⚠️ Limite honesto do link do túnel: o link `trycloudflare.com` **muda a
+  cada ligação** do servidor, e o ícone instalado aponta para o endereço
+  da instalação. Se o link mudar, ao abrir o ícone aparece a tela
+  "FST fora do ar", que **procura sozinha o link atual** publicado no
+  repositório (o mesmo que o app de PC usa) e redireciona para ele. Com
+  endereço fixo (DuckDNS/domínio próprio), o ícone fica permanente
+- **Página sempre nova**: depois de atualizar o servidor, ninguém fica
+  com a página velha em cache — página e arquivos vão com
+  `no-cache` + ETag (revalida sempre; se nada mudou, responde 304 sem
+  baixar de novo), inclusive atrás do túnel e no app de PC. O service
+  worker do PWA **não** guarda a página em cache, de propósito
 
 ---
 

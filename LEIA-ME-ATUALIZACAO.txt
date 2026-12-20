@@ -1,13 +1,83 @@
-FST 2.0.5 - TITULO DA JANELA + SOBRE NAS CONFIGURACOES
-======================================================
-1. Titulo da janela definido no codigo ("FST - Discord caseiro"),
-   sem embaralhar por codificacao.
-2. Configuracoes ganham a categoria "Sobre": logo, versao do
-   aplicativo, versao do servidor, botao Verificar atualizacao e
-   link para as versoes no GitHub.
-3. O PUBLICAR-ATUALIZACAO.bat agora grava a versao tambem no
-   servidor, para o Sobre mostrar a versao certa dos dois lados.
+FST 2.0.6 - CODIGO PESSOAL, MUTE DO DONO, VOLUME 200%, PAGINA NOVA E CELULAR
+============================================================================
+Itens 3, 4, 7, 9 e 10 da auditoria + correcao do "Verificar atualizacao"
+abrir varias janelas.
 
-Instalar: extrair por cima da pasta fst-discord-v2 e publicar a
-2.0.5 pelo PUBLICAR-ATUALIZACAO.bat. Depois reiniciar o servidor
-pelo LIGAR-FST.bat para a pagina nova entrar.
+O QUE MUDOU
+-----------
+3. CODIGO PESSOAL POR APELIDO (opcional)
+   - Configuracoes -> Meu perfil: definir/trocar/remover um codigo de
+     4 a 64 caracteres. Com codigo, entrar com o apelido pede o codigo
+     (fica lembrado no navegador/app, igual a senha do servidor; vale
+     tambem para enviar foto/anexo).
+   - Quem so tem a senha do servidor nao entra mais como outra pessoa
+     nem le as DMs dela. Apelido sem codigo entra como sempre.
+   - Servidor guarda so hash com salt (20 mil iteracoes de SHA-256);
+     nem o dono ve o codigo. Trocar/remover pede o codigo atual.
+   - Esqueceu? Dono remove em Configuracoes -> Dono do servidor
+     (lista de apelidos protegidos + campo por apelido). Fica no
+     registro do dono; quem estiver dentro com o apelido cai e volta
+     a entrar sem codigo.
+   - Erros de codigo tem a mesma espera progressiva das senhas.
+
+4. MUTAR FORCADO DO DONO VALE PARA OS OUVINTES
+   - Quem foi mutado/ensurdecido pelo dono fica mudo para TODO MUNDO:
+     os outros clientes calam voz e audio da tela pelo estado do
+     servidor (vale ao entrar na sala e ao reconectar), selo no quadro
+     e soundboard da pessoa tambem nao toca. Cliente modificado dela
+     nao se faz ouvir.
+   - Limite: ensurdecer e local (o audio ja chegou no aparelho dela);
+     cliente modificado ainda ouviria os outros. O mute vale p/ todos.
+
+7. VOLUME POR PESSOA ATE 200%
+   - Slider no quadro de 0 a 200% (com rotulo), voz + audio da tela,
+     salvo por pessoa como antes. Acima de 100% amplifica via
+     GainNode; em 100% e o caminho normal, sem distorcao.
+
+9. PAGINA SEMPRE NOVA
+   - Pagina e arquivos (app.js, style.css, logo, manifest, sw.js,
+     icones) vao com no-cache + ETag: o navegador/app revalida sempre
+     e pega a versao nova assim que o servidor atualiza (304 se nada
+     mudou). Uploads/fotos mantem o cache deles.
+
+10. CELULAR INSTALAVEL (PWA)
+    - Android Chrome: abrir o link -> menu -> "Instalar aplicativo".
+    - iPhone Safari: abrir o link -> Compartilhar -> "Adicionar a
+      Tela de Inicio". Abre em tela cheia com a logo, tema preto.
+    - Limite: o link do tunel muda a cada ligacao e o icone aponta
+      para o endereco da instalacao. Se o link mudar, a tela "FST
+      fora do ar" procura sozinha o link atual publicado no GitHub
+      (mesmo link-atual.txt do app de PC) e redireciona. Com endereco
+      fixo (DuckDNS/dominio), o icone fica permanente.
+
+CORRECAO: VERIFICAR ATUALIZACAO SO ABRE UMA
+------------------------------------------
+Bandeja, botao do Sobre, janela de configuracoes, abertura e checagem
+de 30 min compartilham uma trava unica: enquanto uma verificacao ou o
+dialogo estiver aberto, clicar de novo e ignorado (o botao fica
+desabilitado ate terminar). A janela de configuracoes do app tambem
+so traz a existente para a frente (desminimiza e foca).
+
+INSTALAR / PUBLICAR 2.0.6
+-------------------------
+1. Extraia este zip POR CIMA da pasta fst-discord-v2.
+   NAO apague target, data.json nem uploads. (Este zip NAO tem
+   tauri.conf.json, de proposito.)
+2. Feche o servidor e ligue de novo pelo LIGAR-FST.bat (recompila o
+   servidor com a pagina nova; data.json antigo abre sem migracao).
+3. Rode o PUBLICAR-ATUALIZACAO.bat e digite a versao 2.0.6.
+   O workflow roda os testes antes de compilar/publicar.
+4. Quando o Actions ficar verde, reabra o app: ele oferece a
+   atualizacao. Confira em Configuracoes -> Sobre: v2.0.6 dos dois
+   lados, titulo limpo.
+5. Teste rapido: defina um codigo pessoal no seu apelido, feche e
+   abra de novo (entra direto, lembrado); tente entrar com seu
+   apelido numa aba anonima sem o codigo (tem que barrar). No celular,
+   instale pela tela inicial.
+
+TESTES
+------
+cargo test --release: 30/30. Logica do cliente: 82/82.
+Integracao existente: 117/117. Smoke novo (cache/PWA/codigo/resgate):
+49/49. O app de PC (Tauri) nao compila neste ambiente (falta biblioteca
+grafica do Linux); a prova dele e o GitHub Actions no Windows.
