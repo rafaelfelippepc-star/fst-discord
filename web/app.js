@@ -3349,6 +3349,25 @@ async function populateDevices(keepDomSelection = false) {
 // categorias a esquerda, conteudo a direita. Monta uma vez a partir
 // dos <h4> existentes, sem mexer nos campos nem nos ids.
 let settingsNavPronta = false;
+async function preencherSobre() {
+  const appEl = document.getElementById("about-app-version");
+  const srvEl = document.getElementById("about-server-version");
+  if (appEl) {
+    try {
+      const v = window.__TAURI__ && window.__TAURI__.app
+        ? await window.__TAURI__.app.getVersion() : null;
+      appEl.textContent = v ? "v" + v : "navegador (sem aplicativo)";
+    } catch { appEl.textContent = "não consegui ler"; }
+  }
+  if (srvEl) {
+    try {
+      const r = await fetch("/api/health", { cache: "no-store" });
+      const j = await r.json();
+      srvEl.textContent = j.version ? "v" + j.version : "desconhecida";
+    } catch { srvEl.textContent = "não consegui ler"; }
+  }
+}
+
 function montarNavConfiguracoes() {
   if (settingsNavPronta) return;
   settingsNavPronta = true;
@@ -3363,6 +3382,7 @@ function montarNavConfiguracoes() {
     ["⌨️ Atalhos", ["Atalhos"]],
     ["👑 Dono do servidor", ["👑 Dono do servidor"]],
     ["⚙️ Outros", ["Outros"]],
+    ["ℹ️ Sobre", []],
   ];
   const secoes = new Map();
   let atual = null;
@@ -3385,6 +3405,34 @@ function montarNavConfiguracoes() {
     titulo.textContent = rotulo.replace(/^\S+\s/, "");
     painel.appendChild(titulo);
     titulos.forEach((t2) => (secoes.get(t2) || []).forEach((el) => painel.appendChild(el)));
+    if (rotulo.includes("Sobre")) {
+      const div = document.createElement("div");
+      div.innerHTML = `
+        <div style="text-align:center;padding:10px 0 18px">
+          <img src="logo.png" alt="FST" style="width:96px;height:96px;border-radius:50%">
+          <div style="font-size:22px;font-weight:800;margin-top:10px">FST</div>
+          <div class="set-sub">Fracos e sem talento — Discord caseiro</div>
+        </div>
+        <p class="set-label">Versão do aplicativo: <b id="about-app-version">…</b></p>
+        <p class="set-label">Versão do servidor: <b id="about-server-version">…</b></p>
+        <p class="set-sub">O aplicativo se atualiza sozinho ao abrir e a cada
+        30 minutos. As novidades de cada versão ficam nas releases do GitHub.</p>
+        <div class="set-test">
+          <button class="btn-small" id="about-check-update">Verificar atualização</button>
+          <a class="btn-small" style="text-decoration:none" target="_blank" rel="noopener"
+             href="https://github.com/rafaelfelippepc-star/fst-discord/releases">Ver versões no GitHub</a>
+        </div>
+        <p class="set-sub" id="about-update-status"></p>`;
+      painel.appendChild(div);
+      div.querySelector("#about-check-update").addEventListener("click", async () => {
+        const st = div.querySelector("#about-update-status");
+        const inv = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
+        if (!inv) { st.textContent = "Você está no navegador: a página já é sempre a mais nova do servidor."; return; }
+        st.textContent = "Verificando…";
+        try { await inv("verificar_atualizacao_agora"); st.textContent = ""; }
+        catch (e) { st.textContent = "Não consegui verificar agora: " + e; }
+      });
+    }
     conteudo.appendChild(painel);
     paineis.push(painel);
     const btn = document.createElement("button");
@@ -3398,6 +3446,7 @@ function montarNavConfiguracoes() {
       btn.classList.add("active");
       conteudo.scrollTop = 0;
       if (rotulo.includes("Dono")) requestOwnerAdmin(); // banidos/registro frescos
+      if (rotulo.includes("Sobre")) preencherSobre();
     });
     nav.appendChild(btn);
   });

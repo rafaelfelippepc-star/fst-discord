@@ -15,6 +15,7 @@
   },
   "permissions": [
     "allow-set-global-shortcuts",
-    "allow-avisar-bandeja"
+    "allow-avisar-bandeja",
+    "allow-verificar-atualizacao-agora"
   ]
 }

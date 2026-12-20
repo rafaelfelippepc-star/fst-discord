@@ -1,76 +1,13 @@
-FST 2.0.4 - PACOTE COMPLETO
-============================
+FST 2.0.5 - TITULO DA JANELA + SOBRE NAS CONFIGURACOES
+======================================================
+1. Titulo da janela definido no codigo ("FST - Discord caseiro"),
+   sem embaralhar por codificacao.
+2. Configuracoes ganham a categoria "Sobre": logo, versao do
+   aplicativo, versao do servidor, botao Verificar atualizacao e
+   link para as versoes no GitHub.
+3. O PUBLICAR-ATUALIZACAO.bat agora grava a versao tambem no
+   servidor, para o Sobre mostrar a versao certa dos dois lados.
 
-COMO INSTALAR
-1. Extraia este zip POR CIMA da pasta fst-discord-v2, substituindo
-   os arquivos. NAO apague a pasta target (Kaspersky) nem o
-   data.json/uploads (historico e imagens).
-2. Corrija o titulo embaralhado: abra
-   desktop\src-tauri\tauri.conf.json no Bloco de Notas e troque a
-   linha do "title" por:  "title": "FST - Discord caseiro",
-   (Este zip NAO traz o tauri.conf.json de proposito: o seu tem a
-   chave publica e o usuario reais da atualizacao automatica.)
-3. Apague os arquivinhos vazios "New" e "Secrets" da pasta, se
-   ainda estiverem la.
-4. Rode PUBLICAR-ATUALIZACAO.bat e digite a versao 2.0.4. Ele agora
-   valida a versao, mostra o que vai enviar e pede confirmacao
-   antes do push. O GitHub roda os testes (servidor + logica)
-   ANTES de compilar: se algo falhar, nada e publicado.
-5. Quando ficar verde no Actions, reabra o app: ele oferece a
-   atualizacao e reinicia sozinho. Ligue o servidor pelo seu
-   LIGAR-FST.bat (senha fixa) ou INICIAR-COM-LINK.bat.
-
-O QUE MUDOU
-- Senha automatica forte: 4 palavras + numero de 4 digitos
-  (ex.: aranha-corvo-aviao-abelha-3296), sorteada com fonte
-  criptografica. Senha errada repetida gera espera progressiva
-  (5s/15s/ate 60s) por apelido tentado: atras do tunel o IP pode
-  ser o mesmo p/ todos, entao o limite e por apelido+IP p/ nao
-  trancar os amigos legitimos; nunca e bloqueio permanente.
-  O atalho LIGAR*.bat (senha fixa) entrou no .gitignore e nunca
-  vai para o GitHub.
-- Live x upload: o bitrate da tela e dividido pelos espectadores
-  (teto total ~12 Mbps, piso 800 kbps), camera com teto de
-  2,5 Mbps; se a qualidade cair sozinha, aparece selo no seu
-  quadro e um aviso. Quem nao clicou Assistir nao entra na conta.
-- Internet fechada (CGNAT): se a conexao direta com alguem nao
-  fechar, o quadro avisa "sem conexao direta - a internet dele
-  pode estar fechada (CGNAT)" com dica, em vez de silencio.
-- Dono: expulsar (barra a volta por 30 min), banir (fica salvo,
-  com lista e desbanir em Configuracoes > Dono) e registro das
-  acoes do dono. Trocar de apelido ou limpar o navegador contorna
-  (identidade continua sendo apelido, como sempre foi).
-- Link automatico insistente: o app procura o servidor a cada
-  20 segundos ate conectar, conferindo se o link responde; pode
-  deixar aberto antes de voce ligar o servidor.
-- App abre uma vez so: abrir de novo traz a janela existente.
-- Atalho global ocupado nao derruba os outros e avisa na tela.
-- Conexao que morre sem avisar e detectada e reconecta sozinha,
-  pausando mic/camera/tela enquanto estiver fora.
-- Quadros de video nao piscam mais a cada mudo/contador.
-- Publicacao roda testes antes; versao invalida e recusada.
-- Headset plugado no meio da chamada e reconhecido sem sair da
-  sala (mic, saida e camera reaplicados; o YouTube segue a saida
-  padrao do sistema, limitacao do player embutido).
-- Mencao/DM com o app na bandeja: notificacao do Windows +
-  icone piscando, igual ao Discord.
-
-JA VINHA DAS ETAPAS ANTERIORES (neste pacote tambem)
-Link automatico pelo GitHub, senha lembrada, configuracoes com
-menu lateral estilo Discord, botao Verificar atualizacao +
-checagem a cada 30 min, live que nao abre sozinha, botao Parar
-transmissao, atalho unificado (configuracao dentro do FST vale
-fora do app).
-
-LIMITES HONESTOS
-- O app desktop nao foi compilado neste ambiente (sem Windows):
-  os plugins novos (instancia unica e notificacao) seguem o
-  padrao oficial v2, mas a prova e a compilacao no GitHub e o
-  primeiro uso no seu PC. Notificacao do Windows funciona com o
-  app instalado pelo instalador.
-- Voz/tela continuam em malha direta entre voces: com a sala
-  cheia o bitrate por espectador cai (e o preco de nao ter
-  servidor de midia). Quem esta atras de CGNAT rigido pode
-  continuar sem conexao direta - agora pelo menos avisa.
-- Banimento e por apelido+identidade do navegador: e
-  conveniencia entre amigos, nao seguranca forte.
+Instalar: extrair por cima da pasta fst-discord-v2 e publicar a
+2.0.5 pelo PUBLICAR-ATUALIZACAO.bat. Depois reiniciar o servidor
+pelo LIGAR-FST.bat para a pagina nova entrar.

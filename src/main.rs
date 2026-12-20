@@ -1309,7 +1309,7 @@ async fn send_and_close(state: &SharedState, client_id: &str, payload: String) {
 // ---------------------------------------------------------------------------
 
 async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "status": "ok", "app": "FST", "version": "2.0.0" }))
+    Json(serde_json::json!({ "status": "ok", "app": "FST", "version": env!("CARGO_PKG_VERSION") }))
 }
 
 async fn config(State(state): State<SharedState>) -> Json<serde_json::Value> {

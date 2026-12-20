@@ -712,6 +712,11 @@ fn main() {
             aplicar_ptt_mouse(&cfg.ptt_mouse);
             #[cfg(windows)]
             iniciar_hook_mouse(&handle);
+            // Titulo da janela definido em codigo, so com caracteres
+            // simples: nunca embaralha por codificacao de arquivo.
+            if let Some(main) = handle.get_webview_window("main") {
+                let _ = main.set_title("FST - Discord caseiro");
+            }
             verificar_atualizacao(handle.clone(), false);
             // Re-verifica a cada 30 minutos com o app aberto: se sair
             // versao nova, o aviso aparece sozinho, sem fechar o app.
