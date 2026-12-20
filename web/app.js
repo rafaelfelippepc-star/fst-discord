@@ -2808,7 +2808,67 @@ async function populateDevices() {
   $("set-speaker-id").disabled = !sinkSupported;
 }
 
+// Configuracoes organizadas igual ao Discord: menu lateral de
+// categorias a esquerda, conteudo a direita. Monta uma vez a partir
+// dos <h4> existentes, sem mexer nos campos nem nos ids.
+let settingsNavPronta = false;
+function montarNavConfiguracoes() {
+  if (settingsNavPronta) return;
+  settingsNavPronta = true;
+  const scroll = document.querySelector("#settings-modal .settings-scroll");
+  if (!scroll) return;
+  const categorias = [
+    ["👤 Meu perfil", ["Meu perfil"]],
+    ["🎨 Aparência", ["Tema"]],
+    ["🎙️ Voz e vídeo", ["Dispositivos", "Processamento de voz", "Modo de entrada", "Qualidade de voz", "Tela compartilhada"]],
+    ["🔔 Sons", ["Sons"]],
+    ["🎛️ Soundboard", ["Soundboard"]],
+    ["⌨️ Atalhos", ["Atalhos"]],
+    ["👑 Dono do servidor", ["👑 Dono do servidor"]],
+    ["⚙️ Outros", ["Outros"]],
+  ];
+  const secoes = new Map();
+  let atual = null;
+  [...scroll.children].forEach((el) => {
+    if (el.tagName === "H4") { atual = el.textContent.trim(); secoes.set(atual, []); }
+    if (atual) secoes.get(atual).push(el);
+  });
+  const layout = document.createElement("div");
+  layout.className = "settings-layout";
+  const nav = document.createElement("nav");
+  nav.className = "settings-nav";
+  const conteudo = document.createElement("div");
+  conteudo.className = "settings-content";
+  const paineis = [];
+  categorias.forEach(([rotulo, titulos], i) => {
+    const painel = document.createElement("section");
+    painel.className = "settings-pane" + (i === 0 ? "" : " hidden");
+    const titulo = document.createElement("h3");
+    titulo.className = "settings-pane-title";
+    titulo.textContent = rotulo.replace(/^\S+\s/, "");
+    painel.appendChild(titulo);
+    titulos.forEach((t2) => (secoes.get(t2) || []).forEach((el) => painel.appendChild(el)));
+    conteudo.appendChild(painel);
+    paineis.push(painel);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "settings-nav-item" + (i === 0 ? " active" : "");
+    btn.textContent = rotulo;
+    btn.addEventListener("click", () => {
+      paineis.forEach((x) => x.classList.add("hidden"));
+      painel.classList.remove("hidden");
+      nav.querySelectorAll(".settings-nav-item").forEach((x) => x.classList.remove("active"));
+      btn.classList.add("active");
+      conteudo.scrollTop = 0;
+    });
+    nav.appendChild(btn);
+  });
+  layout.append(nav, conteudo);
+  scroll.replaceChildren(layout);
+}
+
 async function openSettings() {
+  montarNavConfiguracoes();
   // pede permissão uma vez para os nomes dos dispositivos aparecerem
   try {
     const tmp = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });

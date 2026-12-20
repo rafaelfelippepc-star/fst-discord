@@ -416,7 +416,7 @@ fn open_config(app: AppHandle) -> Result<(), String> {
 /// Atualização automática (GitHub Releases): na abertura, pergunta ao
 /// GitHub se há versão nova assinada; se houver, oferece instalar e
 /// reiniciar. Sem internet/sem release, só registra no log e segue.
-fn verificar_atualizacao(app: AppHandle) {
+fn verificar_atualizacao(app: AppHandle, manual: bool) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
     use tauri_plugin_updater::UpdaterExt;
     tauri::async_runtime::spawn(async move {
@@ -449,10 +449,31 @@ fn verificar_atualizacao(app: AppHandle) {
                     }
                 }
             }
-            Ok(None) => log_diag(&app, "updater: já está na versão mais nova"),
-            Err(e) => log_diag(&app, &format!("updater: não consegui checar: {e}")),
+            Ok(None) => {
+                log_diag(&app, "updater: já está na versão mais nova");
+                if manual {
+                    app.dialog()
+                        .message("Você já está na versão mais nova do FST.")
+                        .title("FST — atualização")
+                        .blocking_show();
+                }
+            }
+            Err(e) => {
+                log_diag(&app, &format!("updater: não consegui checar: {e}"));
+                if manual {
+                    app.dialog()
+                        .message("Não consegui verificar agora (sem internet?). Tente de novo daqui a pouco.")
+                        .title("FST — atualização")
+                        .blocking_show();
+                }
+            }
         }
     });
+}
+
+#[tauri::command]
+fn verificar_atualizacao_agora(app: AppHandle) {
+    verificar_atualizacao(app, true);
 }
 
 fn main() {
@@ -515,7 +536,16 @@ fn main() {
             aplicar_ptt_mouse(&cfg.ptt_mouse);
             #[cfg(windows)]
             iniciar_hook_mouse(&handle);
-            verificar_atualizacao(handle.clone());
+            verificar_atualizacao(handle.clone(), false);
+            // Re-verifica a cada 30 minutos com o app aberto: se sair
+            // versao nova, o aviso aparece sozinho, sem fechar o app.
+            {
+                let handle_periodico = handle.clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(30 * 60));
+                    verificar_atualizacao(handle_periodico.clone(), false);
+                });
+            }
 
             // Já tem servidor salvo: conecta direto na abertura — exceto
             // link de túnel (trycloudflare), que muda a cada ligação:
@@ -544,6 +574,8 @@ fn main() {
                 true,
                 None::<&str>,
             )?;
+            let atualizar =
+                MenuItem::with_id(app, "atualizar", "Verificar atualização", true, None::<&str>)?;
             let sair = MenuItem::with_id(app, "sair", "Sair", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
@@ -553,6 +585,7 @@ fn main() {
                     &PredefinedMenuItem::separator(app)?,
                     &mutar,
                     &ensurdecer,
+                    &atualizar,
                     &PredefinedMenuItem::separator(app)?,
                     &sair,
                 ],
@@ -574,6 +607,7 @@ fn main() {
                         app,
                         "window.dispatchEvent(new CustomEvent('fst-global-deafen'))",
                     ),
+                    "atualizar" => verificar_atualizacao(app.clone(), true),
                     "sair" => app.exit(0),
                     _ => {}
                 })
@@ -617,7 +651,8 @@ fn main() {
             save_config,
             connect,
             open_config,
-            set_global_shortcuts
+            set_global_shortcuts,
+            verificar_atualizacao_agora
         ])
         .run(tauri::generate_context!())
         .expect("erro ao rodar o aplicativo FST");

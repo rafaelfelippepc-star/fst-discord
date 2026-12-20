@@ -14,6 +14,7 @@
     "allow-save-config",
     "allow-connect",
     "allow-open-config",
-    "allow-set-global-shortcuts"
+    "allow-set-global-shortcuts",
+    "allow-verificar-atualizacao-agora"
   ]
 }

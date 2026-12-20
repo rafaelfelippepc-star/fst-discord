@@ -756,7 +756,7 @@ button { font-family: inherit; cursor: pointer; }
   background: var(--modal-bg); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 28px; width: 100%;
   max-width: 420px; text-align: center; max-height: 92vh; display: flex; flex-direction: column;
 }
-.modal.wide { max-width: 560px; text-align: left; }
+.modal.wide { max-width: 920px; text-align: left; width: 100%; }
 .modal h3 { font-size: 22px; margin-bottom: 8px; }
 .modal p { color: var(--text-dim); font-size: 14px; margin-bottom: 14px; line-height: 1.45; }
 .login-logo { width: 110px; height: 110px; border-radius: 50%; margin: 0 auto 14px; display: block; }
@@ -1050,3 +1050,28 @@ button { font-family: inherit; cursor: pointer; }
 .dm-row .avatar { width: 24px; height: 24px; font-size: 11px; }
 .dm-row .status-dot { width: 8px; height: 8px; border-width: 1px; }
 .msg-actions { flex-wrap: wrap; max-width: 92%; justify-content: flex-end; }
+
+/* ---------- configuracoes estilo Discord (menu lateral) ---------- */
+.settings-layout { display: flex; gap: 0; min-height: 0; }
+.settings-nav {
+  flex: 0 0 210px; display: flex; flex-direction: column; gap: 2px;
+  padding: 4px 12px 4px 0; border-right: 1px solid var(--border);
+  margin-right: 18px; overflow-y: auto;
+}
+.settings-nav-item {
+  text-align: left; background: none; border: none; color: var(--text-dim);
+  font-size: 15px; padding: 9px 10px; border-radius: 6px; cursor: pointer;
+}
+.settings-nav-item:hover { background: var(--bg-3); color: var(--text); }
+.settings-nav-item.active { background: var(--bg-active); color: var(--text); font-weight: 600; }
+.settings-content { flex: 1; min-width: 0; overflow-y: auto; padding-right: 6px; max-height: 68vh; }
+.settings-pane-title { font-size: 20px; margin: 2px 0 14px; }
+.settings-pane > h4:first-of-type { margin-top: 6px; }
+@media (max-width: 720px) {
+  .settings-layout { flex-direction: column; }
+  .settings-nav {
+    flex: none; flex-direction: row; overflow-x: auto; border-right: none;
+    border-bottom: 1px solid var(--border); margin: 0 0 12px; padding: 0 0 8px;
+  }
+  .settings-nav-item { white-space: nowrap; }
+}

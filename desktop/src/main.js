@@ -106,6 +106,12 @@ async function init() {
   $("minimize-to-tray").checked = config.minimize_to_tray !== false;
   renderShortcuts();
 
+  $("btn-update").addEventListener("click", async () => {
+    setStatus("Verificando atualização…");
+    try { await invoke("verificar_atualizacao_agora"); }
+    catch (e) { setStatus(String(e), true); }
+  });
+
   $("btn-save").addEventListener("click", async () => {
     try {
       await save();

@@ -1,33 +1,18 @@
-FST - LINK AUTOMATICO NO APP
-============================
+FST - CONFIGURACOES ESTILO DISCORD + BOTAO DE ATUALIZACAO
+=========================================================
 
-O que muda: quem tem o aplicativo nao precisa mais colar o link novo
-toda vez que voce ligar o servidor.
+1. Configuracoes organizadas igual ao Discord: menu lateral com
+   Meu perfil, Aparencia (temas), Voz e video (dispositivos,
+   processamento, modo de entrada, qualidade, tela), Sons,
+   Soundboard, Atalhos, Dono e Outros. No celular o menu vira
+   uma faixa no topo.
+2. Atualizacao sem fechar o app:
+   - botao "Verificar atualizacao" nas configuracoes do aplicativo;
+   - item "Verificar atualizacao" no menu da bandeja;
+   - verificacao automatica ao abrir e a cada 30 minutos com o
+     app aberto: se sair versao nova, o aviso aparece sozinho e
+     um clique atualiza e reinicia.
 
-Como funciona:
-1. Ao ligar pelo INICIAR-COM-LINK.bat, o link do tunel e publicado
-   automaticamente no seu GitHub (arquivo link-atual.txt).
-2. Ao abrir, o app dos amigos busca esse arquivo e conecta sozinho
-   no link atual. Se o servidor estiver desligado, ele avisa e e so
-   fechar e abrir quando voce ligar.
-3. O seu app (localhost) nao muda nada.
-
-A senha: fixe uma sua e cada amigo digita UMA vez - o app lembra
-dela nas proximas aberturas e entra direto, sem pedir de novo.
-Para fixar, crie um atalho
-.bat ao lado do INICIAR-COM-LINK.bat com:
-  set FST_SENHA=umasenhaquesovoceeseusamigossabem
-  call INICIAR-COM-LINK.bat
-Nunca publique a senha no GitHub - so o link vai para la (quem tem o
-link ainda precisa da senha para entrar).
-
-Como instalar esta atualizacao:
-1. Extraia este zip POR CIMA da pasta fst-discord-v2.
-2. Rode PUBLICAR-ATUALIZACAO.bat e digite a versao 2.0.2.
-   (Isso envia o link automatico para o GitHub e gera a nova versao
-   do app; o seu app e o dos amigos oferecem a atualizacao ao abrir.)
-3. Da proxima vez que ligar o INICIAR-COM-LINK.bat, o link ja sai
-   publicado sozinho.
-
-Aproveite e apague os arquivos vazios "New" e "Secrets" da pasta
-antes de publicar, para eles sairem do repositorio.
+Como instalar: extraia por cima da pasta fst-discord-v2 (depois que
+a 2.0.2 terminar de compilar) e rode PUBLICAR-ATUALIZACAO.bat com
+a versao 2.0.3.
