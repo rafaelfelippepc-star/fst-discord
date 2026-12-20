@@ -1189,3 +1189,12 @@ button { font-family: inherit; cursor: pointer; }
   .admin-nav-item { white-space: nowrap; }
   .admin-row .admin-main { min-width: 140px; }
 }
+
+/* Indicador de ping no painel do usuario */
+.ping-indicator { display: inline-flex; align-items: flex-end; gap: 2px; flex-shrink: 0; cursor: default; }
+.ping-indicator .ping-bar { width: 3px; border-radius: 1px; background: var(--text-dim); opacity: .35; }
+.ping-indicator .ping-bar.on { opacity: 1; }
+.ping-indicator.good .ping-bar.on { background: #23a55a; }
+.ping-indicator.warn .ping-bar.on { background: #f0b232; }
+.ping-indicator.bad .ping-bar.on { background: #f23f43; }
+.ping-indicator .ping-ms { font-size: 11px; color: var(--text-dim); margin-left: 3px; white-space: nowrap; }

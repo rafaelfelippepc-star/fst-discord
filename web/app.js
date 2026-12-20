@@ -736,7 +736,7 @@ async function loadConfig() {
   $("senha-input").classList.toggle("hidden", !state.senhaRequired);
 }
 
-const PING_INTERVAL_MS = 25000;
+const PING_INTERVAL_MS = 5000;
 function pauseLocalTracks() {
   if (voice.connPaused) return;
   voice.connPaused = true;
@@ -926,6 +926,10 @@ function handleServerEvent(msg) {
       break;
     case "pong":
       if (msg.server_time_ms) state.serverOffsetMs = msg.server_time_ms - Date.now();
+      if (state.pingSentAt) {
+        state.pingMs = Math.max(0, Date.now() - state.pingSentAt);
+        updatePingIndicator();
+      }
       break;
     case "presence": {
       const prevUsers = state.users;
@@ -2540,6 +2544,22 @@ function setDeafened(d) {
   updateMicGate(); sendVoiceState(); updateSpeakingUi(); reflectOwnVoiceState();
 }
 
+// Indicador de ping (barrinhas + ms) ao lado dos botoes do painel
+// do usuario, igual ao Discord. Mede o RTT do ping/pong com o servidor.
+function updatePingIndicator() {
+  const el = document.getElementById("ping-indicator");
+  if (!el) return;
+  const ms = state.pingMs;
+  if (ms == null) { el.title = "Ping: medindo…"; return; }
+  const level = ms < 80 ? "good" : ms < 180 ? "warn" : "bad";
+  const bars = level === "good" ? 4 : level === "warn" ? 2 : 1;
+  el.className = "ping-indicator " + level;
+  el.innerHTML = [4, 7, 10, 13].map((h, i) =>
+    `<span class="ping-bar${i < bars ? " on" : ""}" style="height:${h}px"></span>`).join("")
+    + `<span class="ping-ms">${Math.round(ms)} ms</span>`;
+  el.title = `Ping com o servidor: ${Math.round(ms)} ms`;
+}
+
 function updateVoiceButtons() {
   for (const id of ["btn-mic", "vc-mic"]) {
     const el = $(id);
@@ -2559,7 +2579,7 @@ function updateVoiceButtons() {
   for (const id of ["vc-screen", "vs-screen"]) $(id).classList.toggle("on", !!voice.screenStream);
   const prof = state.profile || {};
   $("my-status").textContent = voice.channelId
-    ? (settings.mode === "ptt" ? `Na voz · aperte ${settings.pttLabel} para falar` : "Na voz")
+    ? "Na voz"
     : (prof.activity || statusLabel(prof.status || "online"));
 }
 

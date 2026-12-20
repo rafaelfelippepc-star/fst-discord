@@ -1,6 +1,6 @@
 [package]
 name = "fst-desktop"
-version = "2.0.7"
+version = "2.0.8"
 edition = "2021"
 description = "FST — aplicativo de PC (Tauri): janela própria + atalhos globais de teclado + bandeja"
 license = "MIT"
