@@ -549,15 +549,28 @@ check("apos reinicio: dono, perfil e atividade persistem",
   wR2.profile.activity === "jogando Rust");
 check("apos reinicio: anexo na mensagem persiste",
   !!wR2 && wR2.messages.geral.some(m => m.attachment?.id === up1.data.id));
-check("apos reinicio: historico DM persiste",
-  !!wR2 && (wR2.dms.Bia || []).some(m => m.content === "oi, segredo") &&
-  (wR2.dms.Bia || []).some(m => m.attachment?.name === "nota.txt"));
+// welcome leve (2.4.0): DM fechada não vem no welcome, só no meta;
+// o histórico chega sob demanda ao abrir a conversa
+check("welcome leve: DM fechada fora do welcome, presente no meta",
+  !!wR2 && !wR2.dms.Bia && (wR2.history_meta?.dms?.Bia?.count || 0) >= 2);
+R2.send({ event: "request_dm_history", nick: "Bia" });
+const dmHist = await R2.waitFor(m => m.event === "dm_history" && m.nick === "Bia");
+check("apos reinicio: historico DM persiste (sob demanda)",
+  !!dmHist && dmHist.messages.some(m => m.content === "oi, segredo") &&
+  dmHist.messages.some(m => m.attachment?.name === "nota.txt"));
 check("apos reinicio: arquivo continua servido",
   (await fetch(`http://127.0.0.1:3202${up1.data.url}`)).ok);
 const B3 = new Client(3202, "Bia", "user-b2"); await B3.open();
 B3.send({ event: "hello", name: "Bia", user_id: "user-b2" });
 const wB3 = await B3.waitFor(m => m.event === "welcome");
-check("apos reinicio: outro lado ve a DM", !!wB3 && (wB3.dms.Rafa || []).length >= 2);
+B3.send({ event: "request_dm_history", nick: "Rafa" });
+const dmHistB = await B3.waitFor(m => m.event === "dm_history" && m.nick === "Rafa");
+check("apos reinicio: outro lado ve a DM (sob demanda)",
+  !!dmHistB && dmHistB.messages.length >= 2);
+// historico de canal sob demanda + canal inexistente nao responde
+R2.send({ event: "request_history", channel_id: "geral" });
+const histGeral = await R2.waitFor(m => m.event === "history" && m.channel_id === "geral");
+check("historico de canal sob demanda", !!histGeral && histGeral.messages.length > 0);
 // proteção: não apagar o último canal de texto
 for (const ch of wR2.channels.filter(c => c.type === "text" && c.id !== "geral"))
   R2.send({ event: "owner_action", action: "delete_channel", channel_id: ch.id });

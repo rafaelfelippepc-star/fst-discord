@@ -1,55 +1,60 @@
-FST 2.3.0 - VOZ E CELULAR (pacote 3 de 3, delta sobre a 2.2.0)
-=============================================================
-Só os itens deste pacote: 11, 26, 27 e 28 da auditoria.
-(Inclui também a correção de layout do ping no painel do usuário,
-igual à que já foi na 2.2.0, para não regredir.)
+FST 2.4.0 - SEGURANCA E LEVEZA
+==============================
+Pacote SOMENTE com os itens escolhidos: seguranca 3 e 6, leveza
+1, 2, 6 e 7. Delta sobre a 2.3.0 (extrair por cima dela).
 
-11. SUPRESSÃO DE RUÍDO FORTE (RNNoise, estilo Krisp)
-    Configurações -> Voz e vídeo -> Processamento de voz, desligada
-    por padrão. Roda 100% no aparelho de cada pessoa (AudioWorklet +
-    WebAssembly servidos pelo próprio servidor, sem CDN/nuvem;
-    procedência e licenças em web/rnnoise-LICENSE.txt). Substitui a
-    supressão do navegador enquanto ligada, vale no testar microfone
-    e com apertar-para-falar, e não entra no modo música/estéreo.
-    Custo: fração de um núcleo, bem menos que o jogo aberto.
-
-26. PRESENÇA AUTOMÁTICA DE JOGO
-    Configurações -> Outros, desligada por padrão. Só no aplicativo
-    de PC (Windows): detecta Lost Ark, Rust, Dota 2 e CS2 abertos
-    (mais os extras que você listar como Nome=processo.exe) e mostra
-    "jogando X há Y" para o grupo. Navegador/celular não detectam
-    nada; atividade manual continua valendo sem jogo aberto.
-
-27. CHAMADA DIRETA PELA DM
-    Botão "Ligar" no topo da conversa DM. Toca com som, atender com
-    ou sem câmera, recusar, timeout de 30s, ocupado com aviso. Os
-    dois caem numa sala temporária só deles (fora da lista de canais,
-    terceiros não veem nem entram). Quem está em outra sala recebe
-    o aviso sem ser arrancado dela.
-
-28. NOTIFICAÇÃO PUSH NO CELULAR
-    Configurações -> Outros -> "Ativar notificações neste aparelho"
-    (+ botão de teste). Menção, DM e chamada chegam com o FST
-    fechado, enviadas pelo seu servidor (Web Push/VAPID, payload
-    cifrado, sem serviço pago). Só avisa quem está offline e agrupa
-    para não spammar.
-    Limites honestos: Android/Chrome funciona bem; iPhone exige o
-    FST instalado na tela inicial (iOS 16.4+) e ativar por lá, e a
-    Apple pode atrasar/limitar. Tudo depende do seu PC ligado. A
-    inscrição é por endereço: se o link do túnel mudar, pode
-    precisar ativar de novo no aparelho.
-    Dependências novas do servidor: p256 e aes-gcm (RustCrypto);
-    o envio usa o curl que já vem no Windows. A chave privada e as
-    inscrições ficam só no data.json e não vão no backup do painel.
+O QUE MUDA
+----------
+S3. cloudflared de versao fixa e conferida: os scripts de link
+    (INICIAR-COM-LINK.bat e iniciar-com-link.sh) nao baixam mais o
+    "latest". Baixam a versao 2026.12.2 do endereco oficial e
+    conferem o SHA-256 antes de rodar; se nao conferir, apaga,
+    avisa e NAO roda o tunel (o servidor local sobe mesmo assim).
+    Na primeira ligacao, o cloudflared antigo que ja estava na
+    pasta ferramentas\ e rebaixado e conferido (precisa de
+    internet nessa primeira vez). Para atualizar a versao fixada
+    no futuro: troque versao E hash juntos nos scripts, pelos
+    valores da pagina oficial da release nova - instrucoes no
+    topo de cada script.
+S6. Entradas recentes e alerta de aparelho novo: painel do admin
+    -> Sessoes lista as ultimas 200 entradas (apelido, quando,
+    aparelho/navegador, IP mascarado). Apelido conhecido entrando
+    de aparelho nunca visto fica destacado e o dono online recebe
+    aviso na hora. Primeiro aparelho de cada apelido nao alerta.
+L1. Entrada mais rapida: ao conectar vem so o historico do
+    canal/DM aberto; abrir outro canal, chat da sala de voz ou DM
+    carrega o historico na hora ("Carregando historico...").
+    Nao-lidas, busca, fixadas e canal privado continuam valendo.
+L2. Salvamento em lote: grava no data.json no maximo a cada ~2s
+    (rajada vira uma gravacao), sempre atomico. Acao critica
+    (banir, senha, cargo/permissao) grava na hora e Ctrl+C grava
+    o pendente antes de sair. Cair de repente perde no maximo
+    os ultimos ~2s.
+L6. Tela adaptativa por espectador: quem assiste com conexao
+    fraca recebe qualidade menor so ele, sem derrubar os outros;
+    nunca acima do preset escolhido.
+L7. App de PC mais leve parado: presenca de jogo e busca do link
+    espacam as checagens quando nada muda; atualizacao segue a
+    cada 30 min.
 
 INSTALAR
-1. Extrair por cima da pasta com a 2.2.0 (não apagar target,
-   data.json nem uploads).
-2. Reiniciar pelo LIGAR-FST.bat (primeira compilação baixa as
-   dependências novas de push; pode demorar um pouco mais).
-3. Publicar a 2.3.0 pelo PUBLICAR-ATUALIZACAO.bat e esperar o
-   Actions verde (o app de PC ganha a detecção de jogo).
-4. Reabrir o app, atualizar e conferir Sobre v2.3.0 dos dois lados.
-5. Teste rápido: ligar o RNNoise e testar o microfone com barulho
-   de fundo; ligar a presença de jogo e abrir um jogo; ligar para
-   alguém pela DM; ativar o push no celular e enviar o teste.
+--------
+1. Extrair este zip POR CIMA da pasta com a 2.3.0.
+   Nao apagar target, data.json nem uploads.
+2. Reiniciar o servidor pelo LIGAR-FST.bat (na primeira ligacao
+   ele rebaixa e confere o cloudflared 2026.12.2).
+3. Publicar a 2.4.0 pelo PUBLICAR-ATUALIZACAO.bat e esperar o
+   Actions ficar verde.
+4. Reabrir o app, aceitar a atualizacao e conferir em
+   Configuracoes -> Sobre: v2.4.0 dos dois lados.
+
+TESTE RAPIDO
+------------
+- Ligar pelo LIGAR-FST.bat e ver "cloudflared 2026.12.2
+  conferido (SHA-256 ok)" na janela.
+- Entrar com um apelido conhecido pelo celular/navegador novo e
+  ver o aviso de aparelho novo + a linha destacada em
+  Admin -> Sessoes -> Entradas recentes.
+- Trocar de canal/DM e ver o historico carregar na hora.
+- Transmitir a tela com alguem de conexao fraca assistindo: so
+  ele recebe qualidade menor.

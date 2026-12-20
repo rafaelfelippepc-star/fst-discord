@@ -65,6 +65,9 @@ const SOUNDBOARD_IDS: [&str; 8] = [
     "buzina", "palmas", "vaia", "sininho", "erro", "tambor", "apito", "risada",
 ];
 const MAX_OWNER_LOG: usize = 200; // teto do registro de ações do dono
+const MAX_LOGIN_HISTORY: usize = 200; // teto do registro de entradas (painel)
+const MAX_KNOWN_DEVICES: usize = 10; // aparelhos lembrados por apelido
+const SAVE_DEBOUNCE_MS: i64 = 2000; // lote de salvamento (leveza L2)
 const KICK_MINUTES: i64 = 30; // expulsão: tempo sem poder voltar
 const MAX_BAN_REASON: usize = 200;
 /// Janela em que erros de senha acumulam; erro mais velho que isso não
@@ -361,6 +364,25 @@ pub struct KnownUser {
     pub last_seen_at: i64,
 }
 
+/// Uma entrada no servidor (aba Sessões do painel, só dono): quando,
+/// de qual aparelho/navegador (resumido) e IP mascarado. `new_device`
+/// marca apelido conhecido entrando de aparelho nunca visto — o dono
+/// recebe aviso na hora e a linha fica destacada no painel.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LoginEntry {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub timestamp: i64,
+    #[serde(default)]
+    pub device: String,
+    #[serde(default)]
+    pub ip_masked: String,
+    #[serde(default, skip_serializing_if = "is_zero_bool")]
+    pub new_device: bool,
+}
+fn is_zero_bool(v: &bool) -> bool { !*v }
+
 /// Cargo: nome + cor + permissões (pacote 2.2.0). Uma pessoa tem no
 /// máximo um cargo (user_roles: apelido minúsculo -> id). Cargo sem
 /// permissões continua só visual, como antes. Permissão vale para o
@@ -558,6 +580,14 @@ struct PersistedData {
     /// aparelho. Também não vão no backup (são credenciais do aparelho).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     push_subs: HashMap<String, Vec<PushSub>>,
+    /// registro de entradas (painel, só dono; teto MAX_LOGIN_HISTORY).
+    /// Não vai no backup (aparelho/IP mascarado são da casa).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    login_history: Vec<LoginEntry>,
+    /// apelido (minúsculas) -> impressões dos aparelhos já vistos
+    /// (hash curto de user_id + navegador resumido; sem rastreamento).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    known_devices: HashMap<String, Vec<String>>,
 }
 
 /// Inscrição Web Push de um aparelho (PWA no celular/navegador).
@@ -796,6 +826,28 @@ struct AppState {
     calls: Mutex<HashMap<String, DmCall>>,
     /// agrupamento de push: "apelido|tipo" -> último envio (ms)
     push_last: std::sync::Mutex<HashMap<String, i64>>,
+    /// salvamento em lote (leveza L2): quem muda marca sujo aqui e a
+    /// tarefa save_loop grava no máximo a cada SAVE_DEBOUNCE_MS
+    save_state: std::sync::Mutex<SaveState>,
+    save_notify: Notify,
+}
+
+/// Estado do salvador em lote. `dirty_since_ms` = primeira mudança ainda
+/// não gravada; `flush_now` = ação crítica pediu gravação imediata.
+#[derive(Default)]
+struct SaveState {
+    dirty_since_ms: Option<i64>,
+    flush_now: bool,
+    writes: u64,
+}
+
+/// Decide se já é hora de gravar: pedido crítico grava na hora; mudança
+/// comum espera a janela de lote (rajada vira uma gravação só).
+fn save_due(dirty_since_ms: Option<i64>, flush_now: bool, now: i64) -> bool {
+    match dirty_since_ms {
+        None => false,
+        Some(since) => flush_now || now - since >= SAVE_DEBOUNCE_MS,
+    }
 }
 
 /// Chamada direta 1x1 pela DM. A "sala" é temporária (call:<id>): não
@@ -2253,6 +2305,8 @@ fn default_data() -> PersistedData {
         uploads_quota_bytes: DEFAULT_UPLOADS_QUOTA_BYTES,
         vapid_private: None,
         push_subs: HashMap::new(),
+        login_history: Vec::new(),
+        known_devices: HashMap::new(),
     }
 }
 
@@ -2260,6 +2314,68 @@ fn load_data(path: &str) -> PersistedData {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| default_data()),
         Err(_) => default_data(),
+    }
+}
+
+/// Marca que há mudança para gravar (lote): a tarefa save_loop grava
+/// uma vez só por janela, mesmo com rajada de mensagens. A janela
+/// máxima sem gravar é SAVE_DEBOUNCE_MS — se o processo cair no meio
+/// dela, perde no máximo esses ~2s (documentado no README).
+fn mark_dirty(state: &SharedState) {
+    {
+        let mut s = lock_std(&state.save_state);
+        if s.dirty_since_ms.is_none() {
+            s.dirty_since_ms = Some(now_ms());
+        }
+    }
+    state.save_notify.notify_one();
+}
+
+/// Igual, mas para ação crítica (banir, senha, cargo/permissão,
+/// registro do dono): grava na hora, sem esperar a janela do lote.
+fn mark_dirty_now(state: &SharedState) {
+    {
+        let mut s = lock_std(&state.save_state);
+        if s.dirty_since_ms.is_none() {
+            s.dirty_since_ms = Some(now_ms());
+        }
+        s.flush_now = true;
+    }
+    state.save_notify.notify_one();
+}
+
+/// Grava agora se houver mudança pendente (desligamento gracioso).
+async fn flush_save(state: &SharedState) {
+    {
+        let mut s = lock_std(&state.save_state);
+        if s.dirty_since_ms.is_none() {
+            return;
+        }
+        s.dirty_since_ms = None;
+        s.flush_now = false;
+        s.writes += 1;
+    }
+    let data = { state.data.lock().await.clone() };
+    save_data(&state.data_file, &data);
+}
+
+/// Tarefa que grava o data.json em lote. Acorda a cada mudança e a
+/// cada 500 ms; grava quando a janela fecha ou há pedido crítico.
+/// A clonagem/escrita acontece fora do lock de dados: quem está
+/// conversando não espera o disco.
+async fn save_loop(state: SharedState) {
+    loop {
+        tokio::select! {
+            _ = state.save_notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+        let due = {
+            let s = lock_std(&state.save_state);
+            save_due(s.dirty_since_ms, s.flush_now, now_ms())
+        };
+        if due {
+            flush_save(&state).await;
+        }
     }
 }
 
@@ -2603,7 +2719,7 @@ async fn afk_watch_loop(state: SharedState) {
         let (enabled, minutes, afk_id, afk_name) = {
             let mut data = state.data.lock().await;
             let (id, changed) = ensure_afk_channel(&mut data);
-            if changed { save_data(&state.data_file, &data); }
+            if changed { mark_dirty(&state); }
             let name = data.channels.iter().find(|c| c.id == id)
                 .map(|c| c.name.clone()).unwrap_or_else(|| "AFK".to_string());
             (data.server.afk_enabled, data.server.afk_minutes, id, name)
@@ -2680,7 +2796,7 @@ async fn record_owner_action(state: &SharedState, entry: OwnerLogEntry) {
     {
         let mut data = state.data.lock().await;
         push_owner_log(&mut data, entry);
-        save_data(&state.data_file, &data);
+        mark_dirty_now(state);
     }
     broadcast_owner_log(state).await;
 }
@@ -2755,6 +2871,55 @@ fn remember_known_user(data: &mut PersistedData, name: &str, user_id: &str, now:
     }
 }
 
+/// Impressão simples do aparelho: hash curto do id estável do
+/// navegador + navegador resumido. Não é rastreamento: o id já existe
+/// (user_id guardado no aparelho) e o resumo é genérico ("Chrome ·
+/// Windows"). Serve só para perceber "apelido conhecido, aparelho novo".
+fn device_fingerprint(user_id: &str, user_agent: &str) -> String {
+    let material = format!("{}\n{}", user_id, summarize_user_agent(user_agent));
+    sha256(material.as_bytes()).iter().take(8)
+        .map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Registra uma entrada e diz se é aparelho novo para um apelido já
+/// conhecido. Primeiro aparelho de cada apelido nunca alerta (senão
+/// todo mundo geraria alerta ao estrear o recurso). Retenção: últimas
+/// MAX_LOGIN_HISTORY entradas, MAX_KNOWN_DEVICES aparelhos por apelido.
+fn record_login(
+    data: &mut PersistedData,
+    name: &str,
+    user_id: &str,
+    user_agent: &str,
+    ip: &str,
+    now: i64,
+    known_before: bool,
+) -> LoginEntry {
+    let fingerprint = device_fingerprint(user_id, user_agent);
+    let devices = data.known_devices.entry(profile_key(name)).or_default();
+    let new_device = known_before && !devices.is_empty()
+        && !devices.iter().any(|d| d == &fingerprint);
+    if !devices.iter().any(|d| d == &fingerprint) {
+        devices.push(fingerprint);
+        if devices.len() > MAX_KNOWN_DEVICES {
+            let excess = devices.len() - MAX_KNOWN_DEVICES;
+            devices.drain(0..excess);
+        }
+    }
+    let entry = LoginEntry {
+        name: name.to_string(),
+        timestamp: now,
+        device: summarize_user_agent(user_agent),
+        ip_masked: mask_ip(ip),
+        new_device,
+    };
+    data.login_history.push(entry.clone());
+    if data.login_history.len() > MAX_LOGIN_HISTORY {
+        let excess = data.login_history.len() - MAX_LOGIN_HISTORY;
+        data.login_history.drain(0..excess);
+    }
+    entry
+}
+
 /// Cópia do data.json para backup baixado pelo painel, SEM segredos:
 /// hashes de código pessoal e das senhas (entrada/dono) são removidos.
 /// O resto (canais, mensagens, DMs, perfis, banidos, registro) vai —
@@ -2768,6 +2933,8 @@ fn sanitized_backup(data: &PersistedData) -> serde_json::Value {
     copy.owner_password_hash = None;
     copy.vapid_private = None; // chave de push nunca vai no backup
     copy.push_subs.clear(); // inscrições são credenciais dos aparelhos
+    copy.login_history.clear(); // entradas/aparelhos são da casa, não do backup
+    copy.known_devices.clear();
     let mut value = serde_json::to_value(&copy).unwrap_or_else(|_| serde_json::json!({}));
     if let Some(obj) = value.as_object_mut() {
         obj.insert(
@@ -2833,6 +3000,43 @@ fn dir_stats(dir: &std::path::Path) -> (u64, u64) {
     let (mut files, mut bytes, mut budget) = (0u64, 0u64, 20_000u32);
     walk(dir, &mut files, &mut bytes, &mut budget);
     (files, bytes)
+}
+
+/// Metadados do histórico para o welcome leve (leveza L1): contagem e
+/// última mensagem de cada canal visível e de cada DM minha, SEM as
+/// mensagens. O cliente sabe o que existe (lista de DMs, não-lidas) e
+/// pede o histórico de um canal/DM só ao abrir (request_history).
+fn history_meta(
+    data: &PersistedData,
+    name: &str,
+    visible_ids: &HashSet<String>,
+) -> serde_json::Value {
+    let mut channels = serde_json::Map::new();
+    for (id, list) in &data.messages {
+        if !visible_ids.contains(id) {
+            continue;
+        }
+        channels.insert(id.clone(), serde_json::json!({
+            "count": list.len(),
+            "last_id": list.last().map(|m| m.id.clone()),
+            "last_ts": list.last().map(|m| m.timestamp).unwrap_or(0),
+        }));
+    }
+    let mut dms = serde_json::Map::new();
+    for conv in data.dms.values() {
+        if let Some(other) = conv.participants.iter()
+            .find(|n| profile_key(n) != profile_key(name))
+        {
+            if conv.participants.iter().any(|n| profile_key(n) == profile_key(name)) {
+                dms.insert(other.clone(), serde_json::json!({
+                    "count": conv.messages.len(),
+                    "last_id": conv.messages.last().map(|m| m.id.clone()),
+                    "last_ts": conv.messages.last().map(|m| m.timestamp).unwrap_or(0),
+                }));
+            }
+        }
+    }
+    serde_json::json!({ "channels": channels, "dms": dms })
 }
 
 /// Monta o snapshot completo do painel. Só deve ser chamado para sessão
@@ -3147,6 +3351,9 @@ async fn build_admin_snapshot(
         // daqui para baixo é só do dono: moderador recebe null/vazio
         "sessions": if requester_is_owner { serde_json::json!(session_rows) }
                     else { serde_json::json!([]) },
+        "login_history": if requester_is_owner {
+            serde_json::json!(data.login_history.iter().rev().collect::<Vec<_>>())
+        } else { serde_json::json!([]) },
         "automod": if requester_is_owner {
             serde_json::json!({
                 "words": data.automod.words,
@@ -3638,7 +3845,7 @@ async fn ensure_vapid(state: &SharedState) -> (String, String) {
     let priv_b64 = b64url_encode(secret.to_bytes().as_slice());
     let pub_b64 = b64url_encode(&p256_public_bytes(&secret));
     data.vapid_private = Some(priv_b64.clone());
-    save_data(&state.data_file, &data);
+    mark_dirty(state);
     (priv_b64, pub_b64)
 }
 
@@ -3821,7 +4028,7 @@ async fn send_push_to_name(
             if list.is_empty() {
                 data.push_subs.remove(&key);
             }
-            save_data(&state.data_file, &data);
+            mark_dirty(state);
         }
     }
     delivered
@@ -4112,7 +4319,7 @@ async fn handle_upload_kind(
             profile.banner = Some(url.clone());
         }
         data.uploads.insert(id.clone(), meta);
-        save_data(&state.data_file, &data);
+        mark_dirty(state);
     }
     {
         let mut log = state.upload_log.lock().await;
@@ -4276,7 +4483,7 @@ async fn upload_server_icon(
             target_user_id: String::new(),
             detail: "ícone do servidor trocado pelo painel".to_string(),
         });
-        save_data(&state.data_file, &data);
+        mark_dirty(&state);
     }
     broadcast_server(&state).await;
     broadcast_owner_log(&state).await;
@@ -4457,6 +4664,8 @@ struct Session {
     name: String,
     /// IP de quem conectou (real atrás do túnel; ver client_ip)
     ip: String,
+    /// navegador/aparelho resumido no registro de entradas (S6)
+    user_agent: String,
     authed: bool,
     is_owner: bool,
     /// instantes das últimas mensagens de chat (anti-spam simples)
@@ -4538,6 +4747,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
             user_id: String::new(),
             name: String::new(),
             ip,
+            user_agent,
             authed: false,
             is_owner: false,
             recent_msgs: Vec::new(),
@@ -4936,9 +5146,16 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         // do welcome, então quem chegou já vê, e os outros recebem o
         // evento logo depois)
         let mut welcome_msg: Option<ChatMessage> = None;
+        let mut login_entry: Option<LoginEntry> = None;
         {
             let mut data = state.data.lock().await;
             let mut changed = remember_known_user(&mut data, &s.name, &s.user_id, now);
+            // registro de entradas + alerta de aparelho novo (S6)
+            let entry = record_login(
+                &mut data, &s.name, &s.user_id, &s.user_agent, &s.ip, now, !first_time,
+            );
+            login_entry = Some(entry);
+            changed = true;
             if first_time && data.server.welcome_enabled {
                 if let Some(channel_id) = welcome_channel_id(&data) {
                     let msg = ChatMessage {
@@ -4966,11 +5183,18 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
             }
             if changed {
-                save_data(&state.data_file, &data);
+                mark_dirty(state);
             }
         }
 
-        let (channels, messages, pins, profile, profiles, my_dms, bans, owner_log, has_pin, owner_pins, roles, user_roles, server_public, categories, member_since, rules_pending, my_permissions, my_timeout, welcome_data) = {
+        // welcome leve (L1): só o histórico do canal/DM aberto no
+        // cliente (ou do primeiro canal de texto); o resto vai sob
+        // demanda em request_history, com history_meta no welcome.
+        let open_channel = v.get("open_channel").and_then(|x| x.as_str())
+            .unwrap_or("").to_string();
+        let open_dm = v.get("open_dm").and_then(|x| x.as_str())
+            .unwrap_or("").to_string();
+        let (channels, messages, pins, profile, profiles, my_dms, bans, owner_log, has_pin, owner_pins, roles, user_roles, server_public, categories, member_since, rules_pending, my_permissions, my_timeout, welcome_data, hist_meta) = {
             let data = state.data.lock().await;
             let profile = data
                 .profiles
@@ -4987,20 +5211,21 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     (k.clone(), profile_for_others(p, is_self))
                 })
                 .collect();
-            // minhas conversas DM: outro apelido -> mensagens
+            // DM aberta no cliente (reconexão): só ela vai no welcome;
+            // as outras conversas vão em history_meta e sob demanda
             let mut my_dms: HashMap<String, Vec<DmMessage>> = HashMap::new();
-            for conv in data.dms.values() {
-                if conv
-                    .participants
-                    .iter()
-                    .any(|n| profile_key(n) == profile_key(&s.name))
-                {
-                    if let Some(other) = conv
-                        .participants
-                        .iter()
-                        .find(|n| profile_key(n) != profile_key(&s.name))
-                    {
-                        my_dms.insert(other.clone(), conv.messages.clone());
+            if !open_dm.is_empty() {
+                for conv in data.dms.values() {
+                    let mine = conv.participants.iter()
+                        .any(|n| profile_key(n) == profile_key(&s.name));
+                    let other = conv.participants.iter()
+                        .find(|n| profile_key(n) != profile_key(&s.name));
+                    if mine {
+                        if let Some(other) = other {
+                            if profile_key(other) == profile_key(&open_dm) {
+                                my_dms.insert(other.clone(), conv.messages.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -5010,9 +5235,17 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             // canais privados sem acesso: nem canal, nem mensagens, nem pins
             let visible_ids: HashSet<String> = visible_channels(&data, &s.name, s.is_owner)
                 .iter().map(|c| c.id.clone()).collect();
+            let initial_channel = if visible_ids.contains(&open_channel) {
+                open_channel.clone()
+            } else {
+                visible_channels(&data, &s.name, s.is_owner).iter()
+                    .find(|c| c.kind == "text")
+                    .map(|c| c.id.clone()).unwrap_or_default()
+            };
             let messages: HashMap<String, Vec<ChatMessage>> = data.messages.iter()
-                .filter(|(id, _)| visible_ids.contains(*id))
+                .filter(|(id, _)| **id == initial_channel)
                 .map(|(k, v)| (k.clone(), v.clone())).collect();
+            let hist_meta = history_meta(&data, &s.name, &visible_ids);
             let pins: HashMap<String, Vec<String>> = data.pins.iter()
                 .filter(|(id, _)| visible_ids.contains(*id))
                 .map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -5040,6 +5273,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 my_permissions,
                 my_timeout,
                 data.clone(),
+                hist_meta,
             )
         };
         s.rules_pending = rules_pending;
@@ -5087,6 +5321,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             "profile": profile,
             "profiles": profiles,
             "dms": my_dms,
+            "history_meta": hist_meta,
             "is_owner": s.is_owner,
             "my_permissions": my_permissions,
             "my_timeout": my_timeout.as_ref().map(|r| serde_json::json!({
@@ -5131,6 +5366,25 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     .unwrap_or(false);
                 if can {
                     let _ = c.tx.send(payload.clone());
+                }
+            }
+        }
+        // aparelho novo de apelido conhecido: avisa os donos online
+        // (menos a própria sessão que acabou de entrar)
+        if let Some(entry) = &login_entry {
+            if entry.new_device {
+                let payload = serde_json::json!({
+                    "event": "login_alert",
+                    "name": entry.name,
+                    "device": entry.device,
+                    "ip_masked": entry.ip_masked,
+                    "timestamp": entry.timestamp,
+                }).to_string();
+                let clients = state.clients.lock().await;
+                for (id, c) in clients.iter() {
+                    if id != &s.client_id && c.presence.is_owner {
+                        let _ = c.tx.send(payload.clone());
+                    }
                 }
             }
         }
@@ -5310,7 +5564,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 list.drain(0..excess);
             }
             prune_pins(&mut data, channel_id);
-            save_data(&state.data_file, &data);
+            mark_dirty(state);
             drop(data);
             s.recent_msgs.push(now);
             {
@@ -5375,7 +5629,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     }
                 }
                 if updated.is_some() {
-                    save_data(&state.data_file, &data);
+                    mark_dirty(state);
                 }
                 updated
             };
@@ -5425,7 +5679,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             attachment_to_delete = data.uploads.remove(&att.id);
                         }
                     }
-                    save_data(&state.data_file, &data);
+                    mark_dirty(state);
                 }
             }
             if removed_msg.is_some() {
@@ -5505,7 +5759,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 updated = Some(msg.clone());
             }
             if let Some(msg) = updated {
-                save_data(&state.data_file, &data);
+                mark_dirty(state);
                 drop(data);
                 let payload = serde_json::json!({
                     "event": "message_updated", "message": msg }).to_string();
@@ -5549,7 +5803,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             let changed = toggle_pin(pins, message_id, event == "pin_message");
             if changed {
                 let pins_now = pins.clone();
-                save_data(&state.data_file, &data);
+                mark_dirty(state);
                 drop(data);
                 let payload = serde_json::json!({
                     "event": "pins_updated",
@@ -5630,7 +5884,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 ..Default::default()
             };
             data.channels.push(channel.clone());
-            save_data(&state.data_file, &data);
+            mark_dirty(state);
             drop(data);
             let payload = serde_json::json!({
                 "event": "channel_created", "channel": channel }).to_string();
@@ -5822,7 +6076,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 let mut data = state.data.lock().await;
                 let version = data.server.rules_version;
                 data.rules_accepted.insert(profile_key(&s.name), version);
-                save_data(&state.data_file, &data);
+                mark_dirty(state);
                 version
             };
             s.rules_pending = false;
@@ -6057,7 +6311,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     profile.bio = sanitize_bio(bio);
                 }
                 let profile = profile.clone();
-                save_data(&state.data_file, &data);
+                mark_dirty(state);
                 profile
             };
             {
@@ -6147,7 +6401,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 } else {
                     None
                 };
-                save_data(&state.data_file, &data);
+                mark_dirty(state);
             }
             send_direct(
                 state,
@@ -6329,7 +6583,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     let excess = conv.messages.len() - MAX_DM_PER_CONVERSATION;
                     conv.messages.drain(0..excess);
                 }
-                save_data(&state.data_file, &data);
+                mark_dirty(state);
                 msg
             };
             s.recent_msgs.push(now);
@@ -6411,7 +6665,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     list.remove(0); // aparelho mais antigo sai
                 }
                 let count = list.len();
-                save_data(&state.data_file, &data);
+                mark_dirty(state);
                 count
             };
             send_direct(state, &s.client_id, serde_json::json!({
@@ -6432,7 +6686,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         data.push_subs.remove(&key);
                     }
                 }
-                save_data(&state.data_file, &data);
+                mark_dirty(state);
                 count
             };
             send_direct(state, &s.client_id, serde_json::json!({
@@ -6681,6 +6935,54 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         // --- poderes de dono (tudo validado aqui) --------------------------
+        // histórico sob demanda (leveza L1): o welcome só traz o canal
+        // aberto; abrir outro canal/DM pede o histórico dele aqui.
+        // Canal privado sem acesso: nada volta (nem que ele existe).
+        "request_history" => {
+            let channel_id = v.get("channel_id").and_then(|x| x.as_str())
+                .unwrap_or("").to_string();
+            let reply = {
+                let data = state.data.lock().await;
+                let chan = data.channels.iter().find(|c| c.id == channel_id);
+                match chan {
+                    Some(ch) if can_view_channel(&data, ch, &s.name, s.is_owner) => {
+                        Some(serde_json::json!({
+                            "event": "history",
+                            "channel_id": channel_id,
+                            "messages": data.messages.get(&channel_id)
+                                .cloned().unwrap_or_default(),
+                            "pins": data.pins.get(&channel_id)
+                                .cloned().unwrap_or_default(),
+                        }).to_string())
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(reply) = reply {
+                send_direct(state, &s.client_id, reply);
+            }
+        }
+        "request_dm_history" => {
+            let nick = v.get("nick").and_then(|x| x.as_str()).unwrap_or("");
+            if let Some(other) = sanitize_name(nick) {
+                let reply = {
+                    let data = state.data.lock().await;
+                    let key = dm_key(&s.name, &other);
+                    data.dms.get(&key).map(|conv| serde_json::json!({
+                        "event": "dm_history",
+                        "nick": other,
+                        "messages": conv.messages,
+                    }).to_string())
+                };
+                // sem conversa ainda: responde vazio p/ o cliente
+                // marcar como carregado e sair do "carregando"
+                send_direct(state, &s.client_id, reply.unwrap_or_else(|| {
+                    serde_json::json!({
+                        "event": "dm_history", "nick": other, "messages": [],
+                    }).to_string()
+                }));
+            }
+        }
         "owner_action" => {
             let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
             // dono pode tudo; moderador só o que a permissão do cargo
@@ -6876,7 +7178,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 &format!("canal {} ({})", channel_id, chan.kind),
                             ),
                         );
-                        save_data(&state.data_file, &data);
+                        mark_dirty_now(state);
                     }
                     {
                         let mut clients = state.clients.lock().await;
@@ -6964,7 +7266,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 &format!("antes: {} (canal {})", old_name, channel_id),
                             ),
                         );
-                        save_data(&state.data_file, &data);
+                        mark_dirty_now(state);
                         updated
                     };
                     let payload = serde_json::json!({
@@ -7084,7 +7386,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             &mut data,
                             owner_log_entry(s, "ban", &target_name, &target_user_id, &reason),
                         );
-                        save_data(&state.data_file, &data);
+                        mark_dirty_now(state);
                     }
                     // banimento substitui uma expulsão temporária vigente
                     lock_std(&state.kicked).remove(&kick_key(&target_name, &target_user_id));
@@ -7134,7 +7436,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 &mut data,
                                 owner_log_entry(s, "unban", &target_name, &target_user_id, ""),
                             );
-                            save_data(&state.data_file, &data);
+                            mark_dirty_now(state);
                         }
                         removed
                     };
@@ -7202,7 +7504,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                     "código pessoal removido pelo dono (resgate)",
                                 ),
                             );
-                            save_data(&state.data_file, &data);
+                            mark_dirty_now(state);
                         }
                         had
                     };
@@ -7362,7 +7664,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 &format!("canal {} ({})", channel.id, channel.kind),
                             ),
                         );
-                        save_data(&state.data_file, &data);
+                        mark_dirty_now(state);
                         channel
                     };
                     let payload = serde_json::json!({
@@ -7536,7 +7838,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 },
                             ),
                         );
-                        save_data(&state.data_file, &data);
+                        mark_dirty_now(state);
                     }
                     if !env_manda {
                         let new_cred = hash.map(Credential::from_panel_hash);
@@ -7637,7 +7939,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                     &format!("cargo criado; permissões: {}",
                                         if permissions.is_empty() { "nenhuma (só visual)".to_string() }
                                         else { permissions.join(", ") })));
-                                save_data(&state.data_file, &data);
+                                mark_dirty_now(state);
                                 Ok(format!("Cargo {} criado.", name))
                             }
                         } else {
@@ -7651,7 +7953,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                         &format!("cargo editado; permissões: {}",
                                             if permissions.is_empty() { "nenhuma (só visual)".to_string() }
                                             else { permissions.join(", ") })));
-                                    save_data(&state.data_file, &data);
+                                    mark_dirty_now(state);
                                     Ok(format!("Cargo {} atualizado.", name))
                                 }
                                 None => Err("Cargo não encontrado.".to_string()),
@@ -7679,7 +7981,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             push_owner_log(&mut data, owner_log_entry(
                                 s, "delete_role", &role.name, "",
                                 "cargo apagado; quem tinha ficou sem cargo"));
-                            save_data(&state.data_file, &data);
+                            mark_dirty_now(state);
                         }
                         removed
                     };
@@ -7712,7 +8014,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             data.user_roles.remove(&profile_key(&target_name));
                             push_owner_log(&mut data, owner_log_entry(
                                 s, "assign_role", &target_name, "", "ficou sem cargo"));
-                            save_data(&state.data_file, &data);
+                            mark_dirty_now(state);
                             Ok(format!("{} ficou sem cargo.", target_name))
                         } else {
                             match data.roles.iter().find(|r| r.id == role_id).cloned() {
@@ -7722,7 +8024,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                     push_owner_log(&mut data, owner_log_entry(
                                         s, "assign_role", &target_name, "",
                                         &format!("cargo {}", role.name)));
-                                    save_data(&state.data_file, &data);
+                                    mark_dirty_now(state);
                                     Ok(format!("{} agora é {}.", target_name, role.name))
                                 }
                                 None => Err("Cargo não encontrado.".to_string()),
@@ -7761,7 +8063,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         push_owner_log(&mut data, owner_log_entry(
                             s, "set_server_identity", &name, "",
                             "nome/subtítulo do servidor editados no painel"));
-                        save_data(&state.data_file, &data);
+                        mark_dirty_now(state);
                     }
                     broadcast_server(state).await;
                     broadcast_owner_log(state).await;
@@ -7777,7 +8079,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         push_owner_log(&mut data, owner_log_entry(
                             s, "clear_server_icon", "", "",
                             "ícone do servidor voltou para a logo padrão"));
-                        save_data(&state.data_file, &data);
+                        mark_dirty_now(state);
                     }
                     broadcast_server(state).await;
                     broadcast_owner_log(state).await;
@@ -7813,7 +8115,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 s, "set_welcome", "", "",
                                 if enabled { "boas-vindas ligadas/editadas" }
                                 else { "boas-vindas desligadas" }));
-                            save_data(&state.data_file, &data);
+                            mark_dirty_now(state);
                             Ok(())
                         }
                     };
@@ -7857,7 +8159,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 &format!("AFK {} · mudo por {}",
                                     if enabled { "ligado" } else { "desligado" },
                                     afk_minutes_label(minutes))));
-                            save_data(&state.data_file, &data);
+                            mark_dirty_now(state);
                             Ok(())
                         }
                     };
@@ -7903,7 +8205,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 });
                                 push_owner_log(&mut data, owner_log_entry(
                                     s, action, &name, "", "categoria criada"));
-                                save_data(&state.data_file, &data);
+                                mark_dirty_now(state);
                                 Ok(format!("Categoria \"{}\" criada.", name))
                             }
                         } else if let Some(cat) = data.categories.iter_mut()
@@ -7911,7 +8213,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             cat.name = name.clone();
                             push_owner_log(&mut data, owner_log_entry(
                                 s, action, &name, "", "categoria renomeada"));
-                            save_data(&state.data_file, &data);
+                            mark_dirty_now(state);
                             Ok(format!("Categoria renomeada para \"{}\".", name))
                         } else {
                             Err("Categoria não encontrada.".to_string())
@@ -7938,7 +8240,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             push_owner_log(&mut data, owner_log_entry(
                                 s, action, &cat.name, "",
                                 "categoria apagada (canais voltaram p/ sem categoria)"));
-                            save_data(&state.data_file, &data);
+                            mark_dirty_now(state);
                         }
                         removed
                     };
@@ -7963,7 +8265,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     let ok = {
                         let mut data = state.data.lock().await;
                         let ok = move_channel(&mut data, channel_id, category_id, index);
-                        if ok { save_data(&state.data_file, &data); }
+                        if ok { mark_dirty_now(state); }
                         ok
                     };
                     if ok {
@@ -7986,7 +8288,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     {
                         let mut data = state.data.lock().await;
                         if reorder_categories(&mut data, &ids) {
-                            save_data(&state.data_file, &data);
+                            mark_dirty_now(state);
                         }
                     }
                     broadcast_channels(state).await;
@@ -8005,7 +8307,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             c.topic = topic.clone();
                             found = Some(c.clone());
                         }
-                        if found.is_some() { save_data(&state.data_file, &data); }
+                        if found.is_some() { mark_dirty_now(state); }
                         found
                     };
                     match updated {
@@ -8047,7 +8349,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 if enabled { "ligadas" } else { "desligadas" },
                                 version,
                                 if ask_again { " · pedir aceite de novo" } else { "" })));
-                        save_data(&state.data_file, &data);
+                        mark_dirty_now(state);
                         version
                     };
                     broadcast_server(state).await;
@@ -8084,7 +8386,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 push_owner_log(&mut data, owner_log_entry(
                                     s, "set_channel_privacy", &name, "",
                                     if private { "canal virou privado" } else { "canal virou público" }));
-                                save_data(&state.data_file, &data);
+                                mark_dirty_now(state);
                                 Ok(name)
                             }
                             None => Err("Canal não encontrado.".to_string()),
@@ -8123,7 +8425,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 push_owner_log(&mut data, owner_log_entry(
                                     s, "set_slowmode", &name, "",
                                     &format!("modo lento: {}s", seconds)));
-                                save_data(&state.data_file, &data);
+                                mark_dirty_now(state);
                                 Ok(name)
                             }
                             None => Err("Canal de texto não encontrado.".to_string()),
@@ -8170,7 +8472,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 push_owner_log(&mut data, owner_log_entry(
                                     s, "untimeout", &target_name, &target_user_id,
                                     "castigo removido antes do prazo"));
-                                save_data(&state.data_file, &data);
+                                mark_dirty_now(state);
                             }
                             removed
                         };
@@ -8209,7 +8511,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             &format!("{} min{}", minutes,
                                 if reason.is_empty() { String::new() }
                                 else { format!(": {}", reason) })));
-                        save_data(&state.data_file, &data);
+                        mark_dirty_now(state);
                     }
                     send_to_name(state, &target_name, &serde_json::json!({
                         "event": "owner_notice", "action": "timeout",
@@ -8316,7 +8618,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 if settings.block_links_no_role { "bloqueia" } else { "libera" },
                                 settings.flood_count, settings.flood_window_secs,
                                 settings.flood_pause_secs)));
-                        save_data(&state.data_file, &data);
+                        mark_dirty_now(state);
                     }
                     broadcast_owner_log(state).await;
                     send_direct(state, &s.client_id, serde_json::json!({
@@ -8335,7 +8637,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         push_owner_log(&mut data, owner_log_entry(
                             s, "set_uploads_quota", "", "",
                             &format!("cota de uploads: {} bytes", quota)));
-                        save_data(&state.data_file, &data);
+                        mark_dirty_now(state);
                     }
                     broadcast_owner_log(state).await;
                     send_direct(state, &s.client_id, serde_json::json!({
@@ -8356,7 +8658,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         for m in &orphans {
                             data.uploads.remove(&m.id);
                         }
-                        save_data(&state.data_file, &data);
+                        mark_dirty_now(state);
                         // arquivos no disco sem registro nenhum também são órfãos
                         let known: HashSet<String> = data.uploads.values()
                             .map(|m| m.disk_name.clone()).collect();
@@ -8551,11 +8853,16 @@ async fn main() {
         push_last: std::sync::Mutex::new(HashMap::new()),
         yt: Mutex::new(YtState::default()),
         slowmode_last: std::sync::Mutex::new(HashMap::new()),
+        save_state: std::sync::Mutex::new(SaveState::default()),
+        save_notify: Notify::new(),
     });
 
     // vigia do AFK (mudo por 1 hora -> sala AFK; ver afk_watch_loop)
     tokio::spawn(afk_watch_loop(state.clone()));
+    // salvamento em lote do data.json (leveza L2; ver save_loop)
+    tokio::spawn(save_loop(state.clone()));
 
+    let state_shutdown = state.clone();
     let app = Router::new()
         .route("/", get(index))
         .route("/index.html", get(index))
@@ -8628,12 +8935,19 @@ async fn main() {
     println!("==================================================");
     // with_connect_info: o IP de quem conectou alimenta o limite de
     // tentativas de senha (atrás do túnel, ver client_ip)
-    if let Err(e) =
-        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await
-    {
+    // Ctrl+C encerra com calma: para de aceitar, grava o que estiver
+    // pendente no lote e só então sai (nada confirmado se perde).
+    let serve = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            println!("Encerrando com calma e gravando o histórico...");
+        });
+    if let Err(e) = serve.await {
         eprintln!("Servidor encerrado com erro: {}", e);
+        flush_save(&state_shutdown).await;
         std::process::exit(1);
     }
+    flush_save(&state_shutdown).await;
     let _ = StatusCode::OK; // (mantém o import usado em builds futuros)
 }
 
@@ -8934,6 +9248,85 @@ mod tests {
         let loaded2 = load_data(&path);
         assert!(!loaded2.channels.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn salvamento_em_lote_rajada_vira_uma_gravacao() {
+        // sem mudança: nunca grava
+        assert!(!save_due(None, false, 10_000));
+        assert!(!save_due(None, true, 10_000));
+        // rajada dentro da janela: espera fechar a janela
+        assert!(!save_due(Some(1_000), false, 1_000));
+        assert!(!save_due(Some(1_000), false, 1_000 + SAVE_DEBOUNCE_MS - 1));
+        assert!(save_due(Some(1_000), false, 1_000 + SAVE_DEBOUNCE_MS));
+        // ação crítica: grava na hora
+        assert!(save_due(Some(1_000), true, 1_000));
+    }
+
+    #[test]
+    fn entrada_aparelho_novo_alerta_so_apelido_conhecido() {
+        let mut data = default_data();
+        let ua_pc = "Mozilla/5.0 (Windows NT 10.0) Chrome/140.0";
+        let ua_cel = "Mozilla/5.0 (Linux; Android 15) Chrome/140.0 Mobile";
+        // primeira entrada: sem alerta
+        let e1 = record_login(&mut data, "Rafael", "user-1", ua_pc, "189.10.20.30", 1000, false);
+        assert!(!e1.new_device);
+        assert_eq!(e1.ip_masked, "189.10.x.x"); // IP nunca inteiro
+        // mesmo aparelho de novo: sem alerta
+        let e2 = record_login(&mut data, "Rafael", "user-1", ua_pc, "189.10.20.30", 2000, true);
+        assert!(!e2.new_device);
+        // apelido conhecido, aparelho nunca visto: alerta
+        let e3 = record_login(&mut data, "Rafael", "user-2", ua_cel, "179.5.6.7", 3000, true);
+        assert!(e3.new_device);
+        // esse aparelho passa a ser conhecido: não alerta de novo
+        let e4 = record_login(&mut data, "Rafael", "user-2", ua_cel, "179.5.6.7", 4000, true);
+        assert!(!e4.new_device);
+        // apelido novo estreando: primeiro aparelho não alerta
+        let e5 = record_login(&mut data, "Novo", "user-9", ua_cel, "179.5.6.7", 5000, false);
+        assert!(!e5.new_device);
+        // retenção limitada
+        for i in 0..(MAX_LOGIN_HISTORY + 10) {
+            record_login(&mut data, "Rafael", "user-1", ua_pc, "189.10.20.30", 6000 + i as i64, true);
+        }
+        assert_eq!(data.login_history.len(), MAX_LOGIN_HISTORY);
+        // backup não leva entradas nem aparelhos
+        let backup = sanitized_backup(&data);
+        assert!(backup.get("login_history").is_none()
+            || backup["login_history"].as_array().map(|a| a.is_empty()).unwrap_or(false));
+        assert!(backup.get("known_devices").is_none()
+            || backup["known_devices"].as_object().map(|o| o.is_empty()).unwrap_or(false));
+    }
+
+    #[test]
+    fn history_meta_sem_mensagens_e_sem_canal_privado() {
+        let mut data = default_data();
+        let msg = |id: &str, chan: &str, ts: i64| ChatMessage {
+            id: id.to_string(), channel_id: chan.to_string(),
+            author: "Rafael".to_string(), author_id: "u1".to_string(),
+            content: "oi".to_string(), timestamp: ts, edited: false,
+            reactions: vec![], reply_to: None, attachment: None, system: false,
+        };
+        data.messages.insert("geral".to_string(), vec![msg("m1", "geral", 10), msg("m2", "geral", 20)]);
+        data.messages.insert("secreto".to_string(), vec![msg("m3", "secreto", 30)]);
+        data.dms.insert(dm_key("Rafael", "Bia"), DmConversation {
+            participants: vec!["Rafael".to_string(), "Bia".to_string()],
+            messages: vec![DmMessage {
+                id: "d1".to_string(), from: "Bia".to_string(), from_id: "u2".to_string(),
+                to: "Rafael".to_string(), content: "oi".to_string(), timestamp: 40,
+                attachment: None,
+            }],
+        });
+        let visible: HashSet<String> = ["geral".to_string()].into_iter().collect();
+        let meta = history_meta(&data, "Rafael", &visible);
+        assert_eq!(meta["channels"]["geral"]["count"], 2);
+        assert_eq!(meta["channels"]["geral"]["last_id"], "m2");
+        assert!(meta["channels"].get("secreto").is_none()); // privado sem acesso some
+        assert_eq!(meta["dms"]["Bia"]["count"], 1);
+        // metadado não carrega conteúdo de mensagem
+        assert!(!meta.to_string().contains("\"content\""));
+        // DM de outra pessoa não aparece para mim
+        let meta2 = history_meta(&data, "Carlos", &visible);
+        assert!(meta2["dms"].as_object().unwrap().is_empty());
     }
 
     #[test]

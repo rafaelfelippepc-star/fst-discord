@@ -604,18 +604,24 @@ fn processos_abertos() -> Vec<String> {
     }
 }
 
-/// Thread da presença de jogo: a cada 15s, se ligado nas configurações,
-/// procura os jogos da turma (+ extras) nos processos abertos e avisa a
-/// página quando muda (fst-game-presence). Desligado: não roda tasklist
-/// nenhum e garante um aviso vazio ao desligar.
+/// Thread da presença de jogo (leveza L7): procura os jogos da turma
+/// (+ extras) nos processos abertos e avisa a página quando muda
+/// (fst-game-presence). O intervalo se adapta para o app parado
+/// acordar menos: desligado confere a configuração a cada 60s (sem
+/// rodar tasklist nenhum), ligado sem jogo a cada 30s e com jogo
+/// estável a cada 45s — abrir/fechar jogo aparece em até ~30-45s,
+/// sem custo parado. A checagem de atualização segue a cada 30 min
+/// num único sleep (sem acordar no meio).
 fn iniciar_presenca_jogo(app: AppHandle) {
     std::thread::spawn(move || {
         let mut ultimo = String::new();
         let mut avisou_desligado = true;
+        let mut espera_secs = 15u64;
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(15));
+            std::thread::sleep(std::time::Duration::from_secs(espera_secs));
             let cfg = app.state::<AppState>().config.lock().unwrap().clone();
             if !cfg.game_presence {
+                espera_secs = 60;
                 if !avisou_desligado || !ultimo.is_empty() {
                     ultimo = String::new();
                     avisou_desligado = true;
@@ -647,6 +653,14 @@ fn iniciar_presenca_jogo(app: AppHandle) {
                     }
                 }
             }
+            // nada mudou: espaça; mudou: volta a conferir de perto
+            espera_secs = if achado != ultimo {
+                15
+            } else if achado.is_empty() {
+                30
+            } else {
+                45
+            };
             if achado != ultimo {
                 ultimo = achado.clone();
                 let detail = serde_json::json!({ "game": achado }).to_string();

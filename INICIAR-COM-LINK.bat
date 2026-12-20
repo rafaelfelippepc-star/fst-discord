@@ -16,10 +16,10 @@ rem  de 128 + numero de 4 digitos, sorteados com o RNG
 rem  criptografico do .NET) e gerada so para esta ligacao e
 rem  mostrada aqui. FST_DONO_SENHA e opcional e
 rem  nunca e gerada sozinha (o script oferece definir).
-rem  O cloudflared e baixado na primeira vez, SOMENTE da origem
-rem  oficial (github.com/cloudflare/cloudflared, releases), para
-rem  a pasta ferramentas\. Depois o arquivo e reusado. Se o
-rem  download falhar, o servidor local continua no ar.
+rem  O cloudflared e de VERSAO FIXA, baixado SOMENTE da origem
+rem  oficial (github.com/cloudflare/cloudflared, releases) para
+rem  ferramentas\, com SHA-256 conferido antes de rodar (S3).
+rem  Se nao conferir, nao roda; o servidor local continua no ar.
 rem ============================================================
 
 echo ==================================================
@@ -87,31 +87,56 @@ if errorlevel 1 (
   exit /b 1
 )
 
-rem --- cloudflared oficial (baixa so na primeira vez) ---
+rem --- cloudflared oficial, versao FIXA conferida (seguranca S3) ---
+rem Nao baixa "latest": baixa a versao fixada abaixo, do endereco
+rem oficial, e confere o SHA-256 antes de rodar. Se nao conferir,
+rem apaga, avisa e NAO roda (o servidor local sobe mesmo assim).
+rem Para atualizar no futuro: troque CF_VERSAO e CF_SHA256 pelos
+rem valores da pagina oficial da release nova
+rem (github.com/cloudflare/cloudflared/releases, "SHA256 Checksums",
+rem linha cloudflared-windows-amd64.exe) - os dois juntos, sempre.
+set "CF_VERSAO=2026.12.2"
+set "CF_SHA256=6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264"
 if not exist "ferramentas" mkdir "ferramentas"
 set "TUNEL_OK=1"
+set "CF_HASH_ATUAL="
 if exist "ferramentas\cloudflared.exe" (
-  echo cloudflared: reusando ferramentas\cloudflared.exe
-  "ferramentas\cloudflared.exe" --version
+  for /f "delims=" %%H in ('powershell -NoProfile -Command "(Get-FileHash 'ferramentas\cloudflared.exe' -Algorithm SHA256).Hash.ToLower()"') do set "CF_HASH_ATUAL=%%H"
+)
+if "!CF_HASH_ATUAL!"=="!CF_SHA256!" (
+  echo cloudflared !CF_VERSAO! conferido ^(SHA-256 ok^): reusando ferramentas\cloudflared.exe
 ) else (
-  echo Baixando o cloudflared oficial ^(so na primeira vez^) de
-  echo   github.com/cloudflare/cloudflared ^(releases^)
-  set "CF_BASE=https://github.com/cloudflare/cloudflared"
-  set "CF_URL=!CF_BASE!/releases/latest/download/cloudflared-windows-amd64.exe"
+  if exist "ferramentas\cloudflared.exe" (
+    echo O cloudflared que ja estava aqui nao e a versao fixada !CF_VERSAO!
+    echo ^(ou nao confere^): baixando a versao fixada e conferindo...
+  ) else (
+    echo Baixando o cloudflared oficial !CF_VERSAO! ^(so na primeira vez^) de
+    echo   github.com/cloudflare/cloudflared ^(releases^)
+  )
+  set "CF_URL=https://github.com/cloudflare/cloudflared/releases/download/!CF_VERSAO!/cloudflared-windows-amd64.exe"
+  if exist "ferramentas\cloudflared.exe.tmp" del "ferramentas\cloudflared.exe.tmp"
   powershell -NoProfile -Command "try { Invoke-WebRequest -Uri $env:CF_URL -OutFile 'ferramentas\cloudflared.exe.tmp' -UseBasicParsing } catch { exit 1 }"
   if errorlevel 1 set "TUNEL_OK=0"
   if not exist "ferramentas\cloudflared.exe.tmp" set "TUNEL_OK=0"
+  set "CF_HASH_BAIXADO="
+  if "!TUNEL_OK!"=="1" (
+    for /f "delims=" %%H in ('powershell -NoProfile -Command "(Get-FileHash 'ferramentas\cloudflared.exe.tmp' -Algorithm SHA256).Hash.ToLower()"') do set "CF_HASH_BAIXADO=%%H"
+  )
+  if "!TUNEL_OK!"=="1" if not "!CF_HASH_BAIXADO!"=="!CF_SHA256!" (
+    echo [ERRO] O cloudflared baixado NAO conferiu o SHA-256 esperado.
+    echo        Esperado: !CF_SHA256!
+    echo        Baixado:  !CF_HASH_BAIXADO!
+    echo        Apagando o arquivo e NAO rodando o tunel por seguranca.
+    set "TUNEL_OK=0"
+  )
   if "!TUNEL_OK!"=="1" (
     move /y "ferramentas\cloudflared.exe.tmp" "ferramentas\cloudflared.exe" >nul
-    echo cloudflared baixado da origem oficial:
+    echo cloudflared !CF_VERSAO! baixado e conferido ^(SHA-256 ok^):
     "ferramentas\cloudflared.exe" --version
-    for %%F in ("ferramentas\cloudflared.exe") do echo   tamanho: %%~zF bytes
-    echo   SHA-256 ^(para conferir na pagina oficial da release^):
-    certutil -hashfile "ferramentas\cloudflared.exe" SHA256 | findstr /v /c:"hash" /c:"CertUtil"
   ) else (
     if exist "ferramentas\cloudflared.exe.tmp" del "ferramentas\cloudflared.exe.tmp"
-    echo [AVISO] Nao consegui baixar o cloudflared ^(sem internet?^).
-    echo         O servidor LOCAL vai subir mesmo assim.
+    echo [AVISO] Sem cloudflared conferido ^(sem internet ou hash nao bateu^).
+    echo         O servidor LOCAL vai subir mesmo assim, sem o link.
   )
 )
 

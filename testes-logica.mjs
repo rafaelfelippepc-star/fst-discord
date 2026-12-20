@@ -27,6 +27,7 @@ const api = new Function(
   " PERMISSION_DEFS, hasPerm, isModeratorClient, anyRoleHasPerm," +
   " timeoutRemainingLabel, quotaPercent, formatGameDuration," +
   " presenceSubLabel, parseExtraGames, urlBase64ToUint8Array," +
+  " mergeHistory, nextScreenFactor, screenBitrateForPeer," +
   " arrayBufferToBase64Url };"
 )();
 
@@ -50,6 +51,7 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   PERMISSION_DEFS, hasPerm, isModeratorClient, anyRoleHasPerm,
   timeoutRemainingLabel, quotaPercent, formatGameDuration,
   presenceSubLabel, parseExtraGames, urlBase64ToUint8Array,
+  mergeHistory, nextScreenFactor, screenBitrateForPeer,
   arrayBufferToBase64Url } = api;
 
 // --- qualidade da conexão ---
@@ -488,6 +490,35 @@ check("cliente: protocolos do pacote 2.3.0 presentes no app.js",
    '"game_presence"', "set_game_presence", "syncGamePresenceToApp",
    "createRnnoiseNode", "rnnoise-worklet.js", "rnnoise.wasm",
    "noiseStrong", "presenceSubLabel"]
+    .every((n) => app.includes(n)));
+
+// --- pacote 2.4.0: historico sob demanda, tela adaptativa, entradas ---
+check("historico: merge sem duplicar e em ordem",
+  JSON.stringify(mergeHistory(
+    [{ id: "m3", timestamp: 30 }],
+    [{ id: "m1", timestamp: 10 }, { id: "m2", timestamp: 20 }, { id: "m3", timestamp: 30 }]
+  ).map((m) => m.id)) === JSON.stringify(["m1", "m2", "m3"]) &&
+  mergeHistory([], []).length === 0 &&
+  mergeHistory(null, [{ id: "a", timestamp: 1 }]).length === 1);
+check("tela adaptativa: desce rapido, sobe devagar",
+  nextScreenFactor(1, "bad", 0).factor === 0.7 &&
+  nextScreenFactor(0.7, "bad", 0).factor === 0.45 &&
+  nextScreenFactor(0.28, "bad", 0).factor === 0.28 &&
+  nextScreenFactor(1, "warn", 0).factor === 0.7 &&
+  nextScreenFactor(0.45, "good", 0).factor === 0.45 &&
+  nextScreenFactor(0.45, "good", 1).factor === 0.7 &&
+  nextScreenFactor(1, "good", 5).factor === 1 &&
+  nextScreenFactor(0.7, null, 0).factor === 0.7);
+check("tela adaptativa: bitrate por espectador com piso",
+  screenBitrateForPeer(4_000_000, 1) === 4_000_000 &&
+  screenBitrateForPeer(4_000_000, 0.45) === 1_800_000 &&
+  screenBitrateForPeer(800_000, 0.28) === 250_000 &&
+  screenBitrateForPeer(0, 0.5) === 0);
+check("cliente: protocolos do pacote 2.4.0 presentes no app.js",
+  ['"request_history"', '"request_dm_history"', '"history"', '"dm_history"',
+   '"login_alert"', "history_meta", "loadedChannels", "loadedDms",
+   "mergeHistory", "nextScreenFactor", "screenBitrateForPeer",
+   "admin-logins", "login_history", "open_channel", "open_dm"]
     .every((n) => app.includes(n)));
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

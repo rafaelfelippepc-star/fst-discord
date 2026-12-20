@@ -457,7 +457,8 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   segue com a supressão comum
 - **Presença automática de jogo** — Configurações → Outros,
   **desligada por padrão**. Só no **aplicativo de PC** (Windows): ele
-  procura a cada 15s os jogos da turma abertos (Lost Ark, Rust,
+  procura os jogos da turma abertos (checagem espaçada quando nada
+  muda, ver 2.4.0) (Lost Ark, Rust,
   Dota 2, CS2, mais os extras que você listar como
   `Nome=processo.exe`) e mostra **"🎮 jogando X há Y"** na lista de
   membros/perfil. No navegador/celular nada é detectado, e a atividade
@@ -486,6 +487,53 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
     endereço/origem — se o link do túnel mudar, pode precisar ativar
     de novo no aparelho. Chave privada VAPID e inscrições ficam só no
     `data.json` do servidor e **não vão no backup** do painel
+
+### 🪶 Segurança e leveza (2.4.0)
+
+- **cloudflared de versão fixa e conferida** — os scripts de link não
+  baixam mais o "latest": baixam a versão **2026.12.2** do endereço
+  oficial e conferem o **SHA-256** contra o valor fixado no script
+  antes de rodar. Se não conferir, apaga, avisa e **não roda** o túnel
+  (o servidor local sobe mesmo assim). O cloudflared antigo que já
+  estava na pasta é rebaixado e conferido na primeira ligação. Para
+  atualizar no futuro, troque versão **e** hash juntos nos scripts
+  pelos da página oficial da release nova (instruções no topo de cada
+  script)
+- **Entradas recentes e alerta de aparelho novo** — painel do admin →
+  **Sessões** lista as últimas 200 entradas (apelido, quando,
+  aparelho/navegador resumido, IP mascarado — nunca o IP inteiro).
+  Apelido conhecido entrando de um aparelho nunca visto fica
+  **destacado** e o dono online recebe aviso na hora. O aparelho é o
+  id estável que já fica guardado no navegador/app de cada um +
+  navegador resumido; primeiro aparelho de cada apelido não alerta.
+  Entradas e aparelhos **não vão no backup** do painel
+- **Entrada mais rápida (histórico sob demanda)** — ao conectar, o
+  servidor manda só o histórico do canal/DM aberto (mais contagens do
+  resto); abrir outro canal, o chat da sala de voz ou uma DM carrega o
+  histórico dela na hora, com "Carregando histórico…". Não-lidas,
+  busca, fixadas e canal privado continuam valendo, e reconectar não
+  duplica nem perde mensagem. Num cenário com 3 canais de 500
+  mensagens, o pacote de entrada caiu de ~386 KB de histórico para
+  ~5 KB de welcome (~99% menor; o canal aberto continua vindo inteiro)
+- **Salvamento em lote sem travar** — mudanças gravam no `data.json`
+  no máximo a cada ~2s (rajada de mensagens vira uma gravação só),
+  sempre de forma atômica (temporário + rename: cair no meio não
+  corrompe). Ação crítica (banir, senha, cargo/permissão, registro do
+  dono) grava na hora, e **Ctrl+C grava o que estiver pendente antes
+  de sair**. Limite honesto: se o processo cair de repente (queda de
+  energia, fechar à força), perde no máximo os últimos ~2s
+- **Tela adaptativa por espectador** — além do teto dividido pelo
+  número de espectadores, quem está assistindo com conexão fraca
+  (ping/perda medidos na conexão com ele) recebe a tela em qualidade
+  menor **só ele**, sem derrubar os outros; desce rápido, sobe
+  devagar para não oscilar, nunca acima do preset escolhido. Limite
+  da malha: continua sendo uma cópia por espectador saindo do seu PC
+- **App de PC mais leve parado** — presença de jogo espaça as
+  checagens quando nada muda (desligada 60s sem rodar `tasklist`,
+  ligada sem jogo 30s, com jogo estável 45s; abrir/fechar jogo
+  aparece em até ~30–45s), a busca do link espaça para 60s depois de
+  ~5 min sem achar o servidor, e a checagem de atualização segue a
+  cada 30 min num único sono, sem acordar no meio
 
 ---
 
@@ -599,15 +647,14 @@ call INICIAR-COM-LINK.bat
   **servidor local continua no ar** em `http://localhost:3000` e a janela
   não fecha sozinha.
 
-**Sobre o `cloudflared`:** na primeira vez o script baixa o programa
-oficial da Cloudflare **somente** de `github.com/cloudflare/cloudflared`
-(página de releases) para a pasta `ferramentas/` do projeto e reusa nas
-próximas vezes. Ao baixar, ele imprime a **versão, o tamanho e o SHA-256**
-do arquivo — para conferir, compare com a release em
-<https://github.com/cloudflare/cloudflared/releases> (o SHA-256 do arquivo
-baixado aparece na janela; no Windows também dá para rodar
-`certutil -hashfile ferramentas\cloudflared.exe SHA256`). Para forçar um
-download novo, apague a pasta `ferramentas/`.
+**Sobre o `cloudflared`:** o script usa uma **versão fixa (2026.12.2)**
+baixada **somente** de `github.com/cloudflare/cloudflared` (página de
+releases) para a pasta `ferramentas/`, e **confere o SHA-256** do
+arquivo contra o valor fixado no script antes de rodar — se não
+conferir, apaga e não roda o túnel. Nas próximas vezes reusa o arquivo
+já conferido. Para atualizar a versão fixada, troque versão e hash
+juntos nos scripts (instruções no topo de cada um) pelos valores da
+release oficial em <https://github.com/cloudflare/cloudflared/releases>.
 
 ### Jeito manual (se preferir controlar na mão)
 

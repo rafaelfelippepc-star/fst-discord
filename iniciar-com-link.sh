@@ -12,10 +12,13 @@
 # FST_DONO_SENHA é opcional e nunca é gerada sozinha (o script oferece
 # definir na hora, se você quiser).
 #
-# O cloudflared é baixado na primeira vez, SOMENTE da origem oficial
-# (github.com/cloudflare/cloudflared releases), para ferramentas/.
-# Nas próximas vezes o arquivo é reusado. Sem internet/download falhou:
-# o servidor local continua no ar em http://localhost:3000.
+# O cloudflared é de VERSÃO FIXA, baixado SOMENTE da origem oficial
+# (github.com/cloudflare/cloudflared releases) para ferramentas/, com
+# SHA-256 conferido antes de rodar (segurança S3). Se não conferir,
+# apaga, avisa e não roda; o servidor local continua no ar.
+# Para atualizar no futuro: troque CLOUDFLARED_VERSAO e os hashes em
+# sha256_esperado_cloudflared pelos da página oficial da release nova
+# ("SHA256 Checksums") — versão e hashes juntos, sempre.
 set -u
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -64,6 +67,19 @@ asset_cloudflared() {
   esac
 }
 
+# Versão fixada do cloudflared e SHA-256 oficial de cada arquivo
+# (página da release 2026.12.2 em github.com/cloudflare/cloudflared).
+CLOUDFLARED_VERSAO="2026.12.2"
+sha256_esperado_cloudflared() {
+  case "$1" in
+    cloudflared-linux-amd64)    echo "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2" ;;
+    cloudflared-linux-arm64)    echo "4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947" ;;
+    cloudflared-darwin-amd64.tgz) echo "9baf2bba0c2d8e7cf4e78e7a452cd69a045d4c02d4b46e2267d2bb8e5230bbe7" ;;
+    cloudflared-darwin-arm64.tgz) echo "fc141a98e7ea45a691b9c5b72fde614b1e5f17bf4ae3e499084a8da6d6595082" ;;
+    *) echo "" ;;
+  esac
+}
+
 porta_ocupada() {
   (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
 }
@@ -83,25 +99,37 @@ sha256_de() {
   else echo "(sem sha256sum/shasum neste sistema)"; fi
 }
 
-# Baixa o cloudflared oficial para ferramentas/ (se ainda não existir).
-# Devolve 0 se o binário está pronto em $BIN_CLOUDFLARED, 1 se falhou.
+# Baixa o cloudflared oficial de versão fixa para ferramentas/ e
+# confere o SHA-256 antes de qualquer execução. O marcador
+# ferramentas/.cloudflared-conferido guarda "versão hash" do que foi
+# conferido: binário sem marcador (versão antiga/"latest") é
+# rebaixado e conferido; se o download ou a conferência falhar, nada
+# roda sem conferência e o servidor local sobe mesmo assim.
+# Devolve 0 se o binário conferido está pronto em $BIN_CLOUDFLARED.
 BIN_CLOUDFLARED=""
 preparar_cloudflared() {
   mkdir -p "$PASTA_FERRAMENTAS"
   BIN_CLOUDFLARED="$PASTA_FERRAMENTAS/cloudflared"
-  if [ -x "$BIN_CLOUDFLARED" ]; then
-    echo "cloudflared: reusando $BIN_CLOUDFLARED"
-    "$BIN_CLOUDFLARED" --version 2>/dev/null | head -n 1 || true
-    return 0
-  fi
-  local asset url tmp
+  local asset esperado marcador
   asset="$(asset_cloudflared "$(uname -s)" "$(uname -m)")"
   if [ -z "$asset" ]; then
     echo "[AVISO] Sistema/arquitetura sem cloudflared oficial conhecido: $(uname -s)/$(uname -m)"
     return 1
   fi
-  url="https://github.com/cloudflare/cloudflared/releases/latest/download/$asset"
-  echo "Baixando o cloudflared oficial (só na primeira vez):"
+  esperado="$(sha256_esperado_cloudflared "$asset")"
+  marcador="$PASTA_FERRAMENTAS/.cloudflared-conferido"
+  if [ -x "$BIN_CLOUDFLARED" ] && [ -f "$marcador" ] \
+     && [ "$(cat "$marcador" 2>/dev/null)" = "$CLOUDFLARED_VERSAO $esperado" ]; then
+    echo "cloudflared $CLOUDFLARED_VERSAO conferido (SHA-256 ok): reusando $BIN_CLOUDFLARED"
+    return 0
+  fi
+  if [ -x "$BIN_CLOUDFLARED" ]; then
+    echo "O cloudflared que já estava aqui não é a versão fixada $CLOUDFLARED_VERSAO"
+    echo "(ou não foi conferido): baixando a versão fixada e conferindo..."
+  fi
+  local url tmp baixado
+  url="https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSAO/$asset"
+  echo "Baixando o cloudflared oficial $CLOUDFLARED_VERSAO:"
   echo "  $url"
   tmp="$PASTA_FERRAMENTAS/.download-$asset"
   rm -f "$tmp"
@@ -111,6 +139,15 @@ preparar_cloudflared() {
     wget -O "$tmp" "$url" || { rm -f "$tmp"; return 1; }
   else
     echo "[AVISO] Nem curl nem wget encontrados para baixar o cloudflared."
+    return 1
+  fi
+  baixado="$(sha256_de "$tmp")"
+  if [ -z "$esperado" ] || [ "$baixado" != "$esperado" ]; then
+    echo "[ERRO] O cloudflared baixado NÃO conferiu o SHA-256 esperado."
+    echo "       Esperado: $esperado"
+    echo "       Baixado:  $baixado"
+    echo "       Apagando o arquivo e NÃO rodando o túnel por segurança."
+    rm -f "$tmp"
     return 1
   fi
   case "$asset" in
@@ -128,12 +165,9 @@ preparar_cloudflared() {
     echo "[AVISO] O cloudflared baixado não ficou executável."
     return 1
   fi
-  # Conferência: versão, tamanho e SHA-256 impressos para você comparar
-  # com a página oficial da release, se quiser (ver README).
-  echo "cloudflared baixado de github.com/cloudflare/cloudflared:"
+  printf '%s %s\n' "$CLOUDFLARED_VERSAO" "$esperado" > "$marcador"
+  echo "cloudflared $CLOUDFLARED_VERSAO baixado e conferido (SHA-256 ok):"
   "$BIN_CLOUDFLARED" --version 2>/dev/null | head -n 1 || true
-  echo "  tamanho: $(wc -c < "$BIN_CLOUDFLARED" | tr -d ' ') bytes"
-  echo "  SHA-256: $(sha256_de "$BIN_CLOUDFLARED")"
   return 0
 }
 

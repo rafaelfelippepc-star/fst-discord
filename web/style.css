@@ -1377,3 +1377,7 @@ body.reduce-motion *, body.reduce-motion *::before, body.reduce-motion *::after 
 .call-avatar img { width: 100%; height: 100%; object-fit: cover; }
 .call-actions { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin-top: 14px; }
 #call-hangup { background: #da373c; color: #fff; }
+
+/* Entrada de aparelho novo destacada no painel (S6) */
+.admin-row.login-new-device { border-left: 3px solid #f0b232; padding-left: 8px; }
+.admin-tag.danger-tag { color: #f0b232; border-color: #f0b232; }

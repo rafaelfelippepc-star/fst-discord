@@ -130,6 +130,11 @@ async function servidorResponde(link) {
 // conexão automática atropela: o status avisa que o servidor subiu e ele
 // decide (apagar o campo volta a conectar sozinho na próxima tentativa).
 const BUSCA_LINK_INTERVALO_MS = 20000;
+// Leveza L7: depois de ~5 min procurando sem achar, espaça para 60s
+// (app parado acordando menos; conectar continua automático).
+function buscaLinkIntervalo(tentativa) {
+  return tentativa > 15 ? 60000 : BUSCA_LINK_INTERVALO_MS;
+}
 let buscaLinkGeracao = 0; // incrementa p/ cancelar a busca em andamento
 let buscaLinkTimer = null;
 let enderecoEditadoManual = false;
@@ -171,12 +176,12 @@ async function tentarLinkAutomatico(geracao, tentativa) {
           return; // navegou: esta tela sai de cena
         } catch (e) {
           setStatus("Achei o servidor, mas não consegui conectar: " + e +
-            " Tentando de novo em 20s…", true);
+            " Tentando de novo em breve…", true);
           // Retoma a busca (a geração mudou no pararBuscaLink acima).
           const novaGeracao = buscaLinkGeracao;
           buscaLinkTimer = setTimeout(
             () => tentarLinkAutomatico(novaGeracao, tentativa + 1),
-            BUSCA_LINK_INTERVALO_MS);
+            buscaLinkIntervalo(tentativa));
           return;
         }
       }
@@ -188,12 +193,12 @@ async function tentarLinkAutomatico(geracao, tentativa) {
   } else if (geracao === buscaLinkGeracao) {
     setStatus("Procurando o servidor… tentativa " + tentativa +
       ": ele ainda não ligou ou o link não foi publicado. " +
-      "Nova busca em 20s — pode deixar aberto.");
+      "Nova busca em breve — pode deixar aberto.");
   }
   if (geracao !== buscaLinkGeracao) return;
   buscaLinkTimer = setTimeout(
     () => tentarLinkAutomatico(geracao, tentativa + 1),
-    BUSCA_LINK_INTERVALO_MS);
+    buscaLinkIntervalo(tentativa));
 }
 
 async function init() {

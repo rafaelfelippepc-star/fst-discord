@@ -730,6 +730,51 @@ function arrayBufferToBase64Url(buffer) {
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+// Histórico sob demanda (leveza L1): junta o histórico que chegou do
+// servidor com mensagens ao vivo que já estavam na tela, sem duplicar
+// (por id) e em ordem de tempo. Reconectar não perde nem repete.
+function mergeHistory(existing, incoming) {
+  const byId = new Map();
+  for (const m of [...(incoming || []), ...(existing || [])]) {
+    if (m && m.id) byId.set(m.id, m);
+  }
+  return [...byId.values()].sort((a, b) =>
+    (a.timestamp || 0) - (b.timestamp || 0));
+}
+// Tela adaptativa por espectador (leveza L6): fator sobre o bitrate
+// base conforme a conexão DAQUELA pessoa. Desce rápido quando está
+// ruim, sobe devagar (2 medições boas seguidas por degrau) para não
+// oscilar. Degraus: 1 -> 0,7 -> 0,45 -> 0,28.
+const SCREEN_FACTOR_STEPS = [1, 0.7, 0.45, 0.28];
+function nextScreenFactor(current, level, goodStreak) {
+  const idx = Math.max(0, SCREEN_FACTOR_STEPS.indexOf(
+    SCREEN_FACTOR_STEPS.reduce((best, s) =>
+      Math.abs(s - (Number(current) || 1)) < Math.abs(best - (Number(current) || 1)) ? s : best,
+      SCREEN_FACTOR_STEPS[0])));
+  if (level === "bad") {
+    return { factor: SCREEN_FACTOR_STEPS[Math.min(idx + 1, SCREEN_FACTOR_STEPS.length - 1)], goodStreak: 0 };
+  }
+  if (level === "warn") {
+    return { factor: SCREEN_FACTOR_STEPS[Math.min(Math.max(idx, 1), SCREEN_FACTOR_STEPS.length - 1)], goodStreak: 0 };
+  }
+  if (level === "good") {
+    const streak = (Number(goodStreak) || 0) + 1;
+    if (streak >= 2 && idx > 0) {
+      return { factor: SCREEN_FACTOR_STEPS[idx - 1], goodStreak: 0 };
+    }
+    return { factor: SCREEN_FACTOR_STEPS[idx], goodStreak: streak };
+  }
+  return { factor: SCREEN_FACTOR_STEPS[idx], goodStreak: Number(goodStreak) || 0 };
+}
+// Bitrate da tela para um espectador: base (preset/teto por número de
+// espectadores) vezes o fator dele, com piso para não virar borrão.
+function screenBitrateForPeer(baseBps, factor) {
+  const base = Number(baseBps) || 0;
+  if (!base) return 0;
+  const f = Math.min(1, Math.max(0.1, Number(factor) || 1));
+  return Math.max(Math.min(base, 250_000), Math.floor(base * f));
+}
+
 /* === lógica pura (testável) — fim === */
 
 // ---------------------------------------------------------------------------
@@ -849,6 +894,9 @@ const state = {
   donoSenha: sessionStorage.getItem("fst-dono-senha") || "",
   dmCurrent: null, dms: {}, dmUnread: {}, dmTyping: {}, // DM 1x1 por apelido
   currentChannel: "geral",
+  // histórico sob demanda (L1): o que já foi carregado nesta sessão e
+  // os metadados do resto (contagens) vindos no welcome
+  loadedChannels: new Set(), loadedDms: new Set(), historyMeta: null,
   unread: {}, typing: {}, // channelId -> {clientId: {name, until}}
   reconnectDelay: 1000, reconnectTimer: null, pingTimer: null,
   lastWsMsgAt: 0, pingSentAt: 0, watchdogTimer: null, // conexão zumbi
@@ -1070,6 +1118,12 @@ function startWatchdog(ws) {
   }, 5000);
 }
 
+function sendHello() {
+  send({ event: "hello", name: state.name, user_id: myUserId,
+    senha: state.senha, dono_senha: state.donoSenha, pin_code: state.pinCode,
+    open_channel: state.dmCurrent ? "" : state.currentChannel,
+    open_dm: state.dmCurrent || "" });
+}
 function connect() {
   clearTimeout(state.reconnectTimer);
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -1082,7 +1136,7 @@ function connect() {
     state.lastWsMsgAt = Date.now();
     state.pingSentAt = 0;
     if (state.name && !state.entryBlocked) {
-      send({ event: "hello", name: state.name, user_id: myUserId, senha: state.senha, dono_senha: state.donoSenha, pin_code: state.pinCode });
+      sendHello();
     }
     clearInterval(state.pingTimer);
     state.pingTimer = setInterval(() => {
@@ -1142,6 +1196,8 @@ function handleServerEvent(msg) {
       state.memberSince = msg.member_since || {};
       state.rulesPending = !!msg.rules_pending;
       state.messages = msg.messages || {};
+      state.historyMeta = msg.history_meta || null;
+      state.loadedChannels = new Set(Object.keys(state.messages));
       state.users = msg.users || [];
       state.pins = msg.pins || {};
       state.profiles = msg.profiles || {};
@@ -1151,6 +1207,12 @@ function handleServerEvent(msg) {
       state.hasPin = !!msg.has_pin;
       state.profile = msg.profile || null;
       state.dms = msg.dms || {};
+      state.loadedDms = new Set(Object.keys(state.dms));
+      // conversas que existem mas não vieram no welcome (L1): entram
+      // vazias na lista e carregam ao abrir
+      for (const nick of Object.keys((state.historyMeta || {}).dms || {})) {
+        if (!state.dms[nick]) state.dms[nick] = [];
+      }
       state.isOwner = !!msg.is_owner;
       state.myPermissions = Array.isArray(msg.my_permissions) ? msg.my_permissions : [];
       state.myTimeout = msg.my_timeout || null;
@@ -1286,6 +1348,31 @@ function handleServerEvent(msg) {
       renderVoiceTiles();
       syncWatchState();
       applyScreenBitrateBudget(); // espectadores mudaram: teto de upload idem
+      break;
+    }
+    case "history": {
+      state.messages[msg.channel_id] = mergeHistory(
+        state.messages[msg.channel_id], msg.messages || []);
+      if (Array.isArray(msg.pins)) state.pins[msg.channel_id] = msg.pins;
+      state.loadedChannels.add(msg.channel_id);
+      if (!state.dmCurrent && msg.channel_id === state.currentChannel) {
+        renderMessages(); updatePinsUi();
+      }
+      break;
+    }
+    case "dm_history": {
+      const nick = msg.nick;
+      state.dms[nick] = mergeHistory(state.dms[nick], msg.messages || []);
+      state.loadedDms.add(nick.toLowerCase());
+      if (state.dmCurrent && state.dmCurrent.toLowerCase() === nick.toLowerCase()) {
+        renderMessages();
+      }
+      break;
+    }
+    case "login_alert": {
+      toast(`⚠️ ${msg.name} entrou de um aparelho novo (${msg.device || "?"}, IP ${msg.ip_masked || "?"}). Se não foi ele, confira no painel → Sessões.`, 9000);
+      playSound("mention");
+      if (adminIsOpen()) setTimeout(requestAdminSnapshot, 350);
       break;
     }
     case "channel_created":
@@ -1845,8 +1932,12 @@ function renderMembers() {
   updateSpeakingUi();
 }
 
+function requestChannelHistory(id) {
+  if (!state.loadedChannels.has(id)) send({ event: "request_history", channel_id: id });
+}
 function selectTextChannel(id) {
   state.currentChannel = id;
+  requestChannelHistory(id);
   state.dmCurrent = null;
   $("btn-dm-call").classList.add("hidden");
   state.voiceChatChannel = null;
@@ -1879,6 +1970,7 @@ function selectVoiceChat(id) {
   if (!c) return;
   state.voiceChatChannel = id;
   state.currentChannel = id;
+  requestChannelHistory(id);
   state.dmCurrent = null;
   $("btn-dm-call").classList.add("hidden");
   state.unread[id] = 0;
@@ -1900,6 +1992,8 @@ function selectVoiceChat(id) {
 }
 function selectDm(nick) {
   state.dmCurrent = nick;
+  if (!state.loadedDms.has(nick.toLowerCase()))
+    send({ event: "request_dm_history", nick });
   state.voiceChatChannel = null;
   state.dmUnread[nick] = 0;
   if (!state.dms[nick]) state.dms[nick] = [];
@@ -2072,7 +2166,12 @@ function renderMessages(scroll = true) {
   const list = state.dmCurrent
     ? (state.dms[state.dmCurrent] || [])
     : (state.messages[state.currentChannel] || []);
-  if (state.dmCurrent && !list.length) {
+  const loading = state.dmCurrent
+    ? !state.loadedDms.has(state.dmCurrent.toLowerCase())
+    : !state.loadedChannels.has(state.currentChannel);
+  if (loading && !list.length) {
+    wrap.innerHTML = `<p class="muted" style="padding:16px">Carregando histórico…</p>`;
+  } else if (state.dmCurrent && !list.length) {
     wrap.innerHTML = `<p class="muted" style="padding:16px">Começo da conversa com @${escapeHtml(state.dmCurrent)}. Diga oi! 👋<br><small>Identidade é por apelido: quem entrar com o apelido de um dos dois vê esta conversa.</small></p>`;
   }
   for (const m of list) wrap.appendChild(messageEl(m));
@@ -3410,12 +3509,23 @@ function renderAdminSessions(snap) {
     ].join("");
     return `<div class="admin-row">
       <div class="admin-main"><b>${escapeHtml(s.name)}</b>${tags}
-        <small>desde ${escapeHtml(fmtOwnerWhen(s.connected_at_ms))} · ${escapeHtml(s.device || "?")} · IP ${escapeHtml(s.ip || "?")}${s.voice_channel ? ` · 🔊 ${escapeHtml(adminChannelName(s.voice_channel))}` : ""}</small>
+        <small>desde ${escapeHtml(fmtOwnerWhen(s.connected_at_ms))} · ${escapeHtml(s.device || "?")} · IP ${escapeHtml(s.ip_masked || s.ip || "?")}${s.voice_channel ? ` · 🔊 ${escapeHtml(adminChannelName(s.voice_channel))}` : ""}</small>
       </div>
       <div class="admin-actions">${mine ? "" :
         `<button class="btn-small danger" data-kill-session="${i}">Derrubar sessão</button>`}</div>
     </div>`;
   }).join("") : `<p class="set-sub">Nenhuma conexão aberta.</p>`;
+  const loginsEl = $("admin-logins");
+  if (loginsEl) {
+    const logins = snap.login_history || [];
+    loginsEl.innerHTML = logins.length ? logins.map((e) => `
+      <div class="admin-row${e.new_device ? " login-new-device" : ""}">
+        <div class="admin-main"><b>${escapeHtml(e.name)}</b>${e.new_device ? `<span class="admin-tag danger-tag">⚠️ aparelho novo</span>` : ""}
+          <small>${escapeHtml(fmtOwnerWhen(e.timestamp))} · ${escapeHtml(e.device || "?")} · IP ${escapeHtml(e.ip_masked || "?")}</small>
+        </div>
+      </div>`).join("")
+      : `<p class="set-sub">Nenhuma entrada registrada ainda.</p>`;
+  }
   el.querySelectorAll("[data-kill-session]").forEach((btn) =>
     btn.addEventListener("click", () => {
       const s = (state.admin.sessions || [])[Number(btn.dataset.killSession)];
@@ -4071,7 +4181,7 @@ function applyScreenBitrateBudget() {
     voice.screenBitrateApplied < screenPreset().bitrate;
   voice.screenBitrateApplied = eff;
   for (const peer of voice.peers.values())
-    if (peer.senders.screen) applyScreenQualityToSender(peer.senders.screen);
+    if (peer.senders.screen) applyScreenQualityToSender(peer.senders.screen, peer);
   const reduced = eff < screenPreset().bitrate;
   updateScreenBitrateNote();
   // aviso sem spam: só ao ENTRAR no modo reduzido, no máx. 1x/30s;
@@ -4085,8 +4195,13 @@ function applyScreenBitrateBudget() {
 function screenBitrateNoteText() {
   if (!voice.screenStream) return "";
   const eff = effectiveScreenBitrate();
-  if (eff >= screenPreset().bitrate) return "";
-  return `📺 qualidade reduzida p/ caber no upload: ~${(eff / 1e6).toFixed(1).replace(".", ",")} Mbps/espectador`;
+  const adapted = [...voice.peers.values()].some((p) => p.screenFactor < 1);
+  if (eff >= screenPreset().bitrate && !adapted) return "";
+  const parts = [];
+  if (eff < screenPreset().bitrate)
+    parts.push(`~${(eff / 1e6).toFixed(1).replace(".", ",")} Mbps/espectador p/ caber no upload`);
+  if (adapted) parts.push("quem está com conexão fraca recebe menos, só ele");
+  return `📺 qualidade ajustada: ${parts.join(" · ")}`;
 }
 function updateScreenBitrateNote() {
   document.querySelectorAll(".bitrate-note").forEach((el) => {
@@ -4122,6 +4237,7 @@ function ensurePeer(peerId) {
     analyser: null, speaking: false, iceRestartTimer: null,
     iceWarn: false, iceRestartAttempts: 0, // CGNAT/sem conexão direta
     quality: null, qualityTotals: null, // {level,rttMs,lossPct} + totais p/ delta
+    screenFactor: 1, screenGoodStreak: 0, screenAdjustAt: 0, // tela adaptativa (L6)
   };
   voice.peers.set(peerId, peer);
 
@@ -4162,7 +4278,7 @@ function ensurePeer(peerId) {
     if (pc.connectionState === "connected") {
       applyAudioBitrates(peer);
       applyCameraBitrate(peer.senders.cam);
-      if (peer.senders.screen) applyScreenQualityToSender(peer.senders.screen);
+      if (peer.senders.screen) applyScreenQualityToSender(peer.senders.screen, peer);
     }
   };
   // trilhas locais atuais
@@ -4182,7 +4298,7 @@ function addScreenTracksToPeer(peer) {
   const audio = voice.screenStream.getAudioTracks()[0];
   if (video) {
     peer.senders.screen = peer.pc.addTrack(video, voice.screenStream);
-    applyScreenQualityToSender(peer.senders.screen);
+    applyScreenQualityToSender(peer.senders.screen, peer);
   }
   if (audio) {
     peer.senders.screenAudio = peer.pc.addTrack(audio, voice.screenStream);
@@ -4434,6 +4550,27 @@ setInterval(async () => {
       const { rttMs, lossPct, totals } = summarizeStats(report.values(), peer.qualityTotals);
       if (totals) peer.qualityTotals = totals;
       peer.quality = { level: classifyQuality(rttMs, lossPct), rttMs, lossPct };
+      // tela adaptativa (L6): só para quem está assistindo MINHA tela,
+      // no máximo um ajuste a cada 6s por pessoa (sem oscilar)
+      if (voice.screenStream && peer.senders.screen &&
+          Date.now() - peer.screenAdjustAt >= 6000) {
+        const viewer = userById(peer.id);
+        const watchingMe = viewer && (viewer.watching || []).includes(state.clientId);
+        if (watchingMe) {
+          const next = nextScreenFactor(peer.screenFactor, peer.quality.level, peer.screenGoodStreak);
+          peer.screenGoodStreak = next.goodStreak;
+          if (next.factor !== peer.screenFactor) {
+            peer.screenFactor = next.factor;
+            peer.screenAdjustAt = Date.now();
+            applyScreenQualityToSender(peer.senders.screen, peer);
+            updateScreenBitrateNote();
+          }
+        } else if (peer.screenFactor !== 1) {
+          peer.screenFactor = 1;
+          peer.screenGoodStreak = 0;
+          applyScreenQualityToSender(peer.senders.screen, peer);
+        }
+      }
     } catch { /* peer fechando: tenta de novo no próximo ciclo */ }
   }
   document.querySelectorAll("[data-qid]").forEach((el) => {
@@ -4584,14 +4721,16 @@ function stopScreen(notify) {
   updateVoiceButtons(); renderVoiceTiles();
 }
 
-function applyScreenQualityToSender(sender) {
+function applyScreenQualityToSender(sender, peer) {
   if (!sender) return;
   const preset = screenPreset();
   try {
     const params = sender.getParameters();
     if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-    // nunca acima do preset; com muita gente assistindo, divide o teto
-    params.encodings[0].maxBitrate = effectiveScreenBitrate();
+    // nunca acima do preset; com muita gente assistindo, divide o teto;
+    // e quem está com conexão fraca recebe menos só ele (L6)
+    params.encodings[0].maxBitrate = screenBitrateForPeer(
+      effectiveScreenBitrate(), peer ? peer.screenFactor : 1);
     params.encodings[0].maxFramerate = preset.fps;
     params.degradationPreference = preset.fps >= 60 ? "maintain-framerate" : "maintain-resolution";
     sender.setParameters(params).catch(() => {});
@@ -5772,7 +5911,7 @@ async function enter() {
   }
   if (!state.ws || state.ws.readyState > WebSocket.OPEN) connect();
   else if (state.ws.readyState === WebSocket.OPEN)
-    send({ event: "hello", name: state.name, user_id: myUserId, senha: state.senha, dono_senha: state.donoSenha, pin_code: state.pinCode });
+    sendHello();
 }
 
 // ---------------------------------------------------------------------------
@@ -6469,7 +6608,7 @@ function init() {
       // já tem apelido salvo: entra direto (o modal some no welcome)
       state.name = settings.nick;
       if (state.ws && state.ws.readyState === WebSocket.OPEN)
-        send({ event: "hello", name: state.name, user_id: myUserId, senha: state.senha, dono_senha: state.donoSenha, pin_code: state.pinCode });
+        sendHello();
     }
   });
 }
