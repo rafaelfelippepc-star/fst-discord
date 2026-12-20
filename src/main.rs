@@ -88,6 +88,16 @@ const MAX_WELCOME_MESSAGE: usize = 500;
 const DEFAULT_WELCOME_MESSAGE: &str =
     "👋 {nome} entrou no FST pela primeira vez. Seja bem-vindo(a)!";
 const DEFAULT_AFK_MINUTES: i64 = 60; // pedido do Rafael: mudo por 1 hora
+/// Pacote 2.1.0: categorias, regras, perfil completo e prévia de live.
+const MAX_CATEGORIES: usize = 30;
+const MAX_CATEGORY_NAME: usize = 32;
+const MAX_TOPIC: usize = 200;
+const MAX_BIO: usize = 300;
+const MAX_RULES: usize = 4000;
+/// Prévia da transmissão: miniatura JPEG (data URL) pequena, no máximo
+/// ~90 KB por quadro e um quadro a cada poucos segundos por transmissor.
+const MAX_PREVIEW_BYTES: usize = 90 * 1024;
+const PREVIEW_MIN_INTERVAL_MS: i64 = 2500;
 const MIN_AFK_MINUTES: i64 = 1;
 const MAX_AFK_MINUTES: i64 = 24 * 60;
 
@@ -107,6 +117,25 @@ pub struct Channel {
     /// sala de voz AFK (quem fica mudo tempo demais cai aqui)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub afk: bool,
+    /// categoria onde o canal mora (None = sem categoria, como antes)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_id: Option<String>,
+    /// ordem dentro da lista/categoria (menor primeiro; data antigo = 0
+    /// para todos e a ordem atual é preservada na primeira subida)
+    #[serde(default)]
+    pub position: i64,
+}
+
+/// Categoria de canais (agrupa texto/voz na barra lateral; só o dono
+/// cria/move/reordena). Data antigo abre sem nenhuma categoria.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ChannelCategory {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub position: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,6 +224,12 @@ pub struct Profile {
     /// (welcome, profile_updated); quem precisa saber só recebe has_pin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_hash: Option<String>,
+    /// banner do cartão de perfil (/uploads/<id>; None = fundo padrão)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner: Option<String>,
+    /// bio curta do cartão de perfil
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bio: String,
 }
 impl Default for Profile {
     fn default() -> Self {
@@ -203,6 +238,8 @@ impl Default for Profile {
             status: default_status(),
             activity: String::new(),
             pin_hash: None,
+            banner: None,
+            bio: String::new(),
         }
     }
 }
@@ -305,6 +342,7 @@ fn default_server_subtitle() -> String { "Fracos e sem talento".to_string() }
 fn default_welcome_message() -> String { DEFAULT_WELCOME_MESSAGE.to_string() }
 fn default_true() -> bool { true }
 fn default_afk_minutes() -> i64 { DEFAULT_AFK_MINUTES }
+fn default_rules_version() -> i64 { 1 }
 
 /// Identidade e regras do servidor, editáveis no painel do admin.
 /// Data.json antigo abre com os padrões (nome/ícone de sempre, boas-vindas
@@ -332,6 +370,15 @@ pub struct ServerSettings {
     /// sala de voz AFK (None = servidor cria/marca a sala "AFK")
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub afk_channel_id: Option<String>,
+    /// regras do servidor (tela de aceite na primeira entrada)
+    #[serde(default)]
+    pub rules_enabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rules_text: String,
+    /// versão das regras: editar pedindo novo aceite sobe a versão e
+    /// todo mundo (menos o dono) aceita de novo na próxima entrada
+    #[serde(default = "default_rules_version")]
+    pub rules_version: i64,
 }
 impl Default for ServerSettings {
     fn default() -> Self {
@@ -345,6 +392,9 @@ impl Default for ServerSettings {
             afk_enabled: true,
             afk_minutes: DEFAULT_AFK_MINUTES,
             afk_channel_id: None,
+            rules_enabled: false,
+            rules_text: String::new(),
+            rules_version: default_rules_version(),
         }
     }
 }
@@ -394,6 +444,12 @@ struct PersistedData {
     /// nome/ícone/boas-vindas/AFK editáveis no painel
     #[serde(default)]
     server: ServerSettings,
+    /// categorias de canais (data antigo abre sem; lista plana como antes)
+    #[serde(default)]
+    categories: Vec<ChannelCategory>,
+    /// apelido (minúsculas) -> versão das regras que a pessoa aceitou
+    #[serde(default)]
+    rules_accepted: HashMap<String, i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -430,6 +486,13 @@ struct Presence {
     /// cargo visual da pessoa (id em roles), se tiver
     #[serde(default, skip_serializing_if = "Option::is_none")]
     role_id: Option<String>,
+    /// transmissor permite a miniatura de prévia da tela (padrão: sim;
+    /// ele desliga nas configurações de tela se não quiser)
+    #[serde(default = "default_true")]
+    screen_preview: bool,
+    /// primeira entrada conhecida deste apelido (cartão de perfil)
+    #[serde(default)]
+    member_since: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1452,9 +1515,11 @@ fn ensure_afk_channel(data: &mut PersistedData) -> (String, bool) {
             let id = if data.channels.iter().any(|c| c.id == "voz-afk") {
                 Uuid::new_v4().to_string()
             } else { "voz-afk".to_string() };
+            let position = next_channel_position(data, "voice", None);
             data.channels.push(Channel {
                 id: id.clone(), name: "AFK".into(), kind: "voice".into(),
                 topic: String::new(), afk: true,
+                category_id: None, position,
             });
             changed = true;
             id
@@ -1505,6 +1570,9 @@ fn server_public_json(data: &PersistedData) -> serde_json::Value {
         "afk_enabled": data.server.afk_enabled,
         "afk_minutes": data.server.afk_minutes,
         "afk_channel_id": data.server.afk_channel_id,
+        "rules_enabled": data.server.rules_enabled,
+        "rules_text": data.server.rules_text,
+        "rules_version": data.server.rules_version,
     })
 }
 /// Apaga um cargo e limpa quem tinha ele. Devolve o cargo removido.
@@ -1515,19 +1583,249 @@ fn delete_role(data: &mut PersistedData, role_id: &str) -> Option<Role> {
     Some(role)
 }
 
+// --- pacote 2.1.0: categorias / regras / perfil / comandos / prévia -------
+fn sanitize_category_name(raw: &str) -> Option<String> {
+    let name: String = raw.trim().chars().filter(|c| !c.is_control())
+        .take(MAX_CATEGORY_NAME).collect();
+    let name = name.trim().to_string();
+    if name.is_empty() { None } else { Some(name) }
+}
+fn sanitize_topic(raw: &str) -> String {
+    raw.trim().chars().filter(|c| !c.is_control()).take(MAX_TOPIC)
+        .collect::<String>().trim().to_string()
+}
+fn sanitize_bio(raw: &str) -> String {
+    raw.trim().chars().filter(|c| !c.is_control() || *c == '\n')
+        .take(MAX_BIO).collect::<String>().trim().to_string()
+}
+fn sanitize_rules(raw: &str) -> String {
+    raw.trim().chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .take(MAX_RULES).collect::<String>().trim().to_string()
+}
+/// Próxima posição livre no fim de um grupo (tipo + categoria).
+fn next_channel_position(data: &PersistedData, kind: &str, category_id: Option<&str>) -> i64 {
+    data.channels.iter()
+        .filter(|c| c.kind == kind && c.category_id.as_deref() == category_id)
+        .map(|c| c.position).max().map(|m| m + 1).unwrap_or(0)
+}
+fn next_category_position(data: &PersistedData) -> i64 {
+    data.categories.iter().map(|c| c.position).max().map(|m| m + 1).unwrap_or(0)
+}
+/// Data antigo: todo canal com position 0. Na primeira subida, grava a
+/// ordem atual como posição (por tipo), sem mudar nada na tela.
+/// Categoria apontando para categoria apagada/inexistente vira "sem
+/// categoria". Devolve true se mexeu (para salvar).
+fn normalize_channel_layout(data: &mut PersistedData) -> bool {
+    let mut changed = false;
+    let cat_ids: HashSet<&str> = data.categories.iter().map(|c| c.id.as_str()).collect();
+    for c in data.channels.iter_mut() {
+        if let Some(cat) = &c.category_id {
+            if !cat_ids.contains(cat.as_str()) {
+                c.category_id = None;
+                changed = true;
+            }
+        }
+    }
+    for kind in ["text", "voice"] {
+        let positions: Vec<i64> = data.channels.iter()
+            .filter(|c| c.kind == kind).map(|c| c.position).collect();
+        let all_zero = positions.len() > 1 && positions.iter().all(|p| *p == 0);
+        if all_zero {
+            let mut next = 0i64;
+            for c in data.channels.iter_mut().filter(|c| c.kind == kind) {
+                c.position = next;
+                next += 1;
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+/// Canais na ordem de exibição (categoria, posição, nome) — o cliente
+/// também ordena, mas o welcome já vai certo.
+fn sorted_channels(data: &PersistedData) -> Vec<Channel> {
+    let mut list = data.channels.clone();
+    list.sort_by(|a, b| {
+        a.kind.cmp(&b.kind)
+            .then(a.category_id.cmp(&b.category_id))
+            .then(a.position.cmp(&b.position))
+            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    list
+}
+fn sorted_categories(data: &PersistedData) -> Vec<ChannelCategory> {
+    let mut list = data.categories.clone();
+    list.sort_by(|a, b| a.position.cmp(&b.position)
+        .then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    list
+}
+/// Apaga a categoria: os canais dela voltam para "sem categoria"
+/// (no fim do grupo), nenhum canal some junto.
+fn delete_category(data: &mut PersistedData, category_id: &str) -> Option<ChannelCategory> {
+    let pos = data.categories.iter().position(|c| c.id == category_id)?;
+    let cat = data.categories.remove(pos);
+    for kind in ["text", "voice"] {
+        let mut next = next_channel_position(data, kind, None);
+        // coleta ids primeiro p/ não brigar com o borrow
+        let ids: Vec<String> = data.channels.iter()
+            .filter(|c| c.kind == kind && c.category_id.as_deref() == Some(category_id))
+            .map(|c| c.id.clone()).collect();
+        for id in ids {
+            if let Some(c) = data.channels.iter_mut().find(|c| c.id == id) {
+                c.category_id = None;
+                c.position = next;
+                next += 1;
+            }
+        }
+    }
+    Some(cat)
+}
+/// Move um canal para uma categoria (ou nenhuma) numa posição da lista
+/// daquele grupo, renumerando o grupo de origem e o de destino.
+fn move_channel(data: &mut PersistedData, channel_id: &str,
+                category_id: Option<&str>, index: usize) -> bool {
+    let Some(chan) = data.channels.iter().find(|c| c.id == channel_id).cloned()
+    else { return false };
+    if let Some(cat) = category_id {
+        if !data.categories.iter().any(|c| c.id == cat) { return false; }
+    }
+    // grupo de destino sem o canal, na ordem atual
+    let mut dest: Vec<String> = data.channels.iter()
+        .filter(|c| c.kind == chan.kind && c.id != channel_id
+            && c.category_id.as_deref() == category_id)
+        .map(|c| c.id.clone()).collect();
+    dest.sort_by_key(|id| data.channels.iter().find(|c| &c.id == id)
+        .map(|c| c.position).unwrap_or(0));
+    let at = index.min(dest.len());
+    dest.insert(at, channel_id.to_string());
+    for (i, id) in dest.iter().enumerate() {
+        if let Some(c) = data.channels.iter_mut().find(|c| &c.id == id) {
+            c.category_id = category_id.map(|s| s.to_string());
+            c.position = i as i64;
+        }
+    }
+    // renumera o grupo de origem (se era outro) para não deixar buraco
+    if chan.category_id.as_deref() != category_id {
+        let mut origin: Vec<String> = data.channels.iter()
+            .filter(|c| c.kind == chan.kind
+                && c.category_id.as_deref() == chan.category_id.as_deref())
+            .map(|c| c.id.clone()).collect();
+        origin.sort_by_key(|id| data.channels.iter().find(|c| &c.id == id)
+            .map(|c| c.position).unwrap_or(0));
+        for (i, id) in origin.iter().enumerate() {
+            if let Some(c) = data.channels.iter_mut().find(|c| &c.id == id) {
+                c.position = i as i64;
+            }
+        }
+    }
+    true
+}
+/// Reordena categorias conforme a lista de ids (ids desconhecidos são
+/// ignorados; categoria fora da lista vai para o fim, na ordem atual).
+fn reorder_categories(data: &mut PersistedData, ids: &[String]) -> bool {
+    let mut ordered: Vec<String> = Vec::new();
+    for id in ids {
+        if data.categories.iter().any(|c| &c.id == id) && !ordered.contains(id) {
+            ordered.push(id.clone());
+        }
+    }
+    let mut rest: Vec<String> = data.categories.iter()
+        .filter(|c| !ordered.contains(&c.id)).map(|c| c.id.clone()).collect();
+    rest.sort_by_key(|id| data.categories.iter().find(|c| &c.id == id)
+        .map(|c| c.position).unwrap_or(0));
+    ordered.extend(rest);
+    let mut changed = false;
+    for (i, id) in ordered.iter().enumerate() {
+        if let Some(c) = data.categories.iter_mut().find(|c| &c.id == id) {
+            if c.position != i as i64 { c.position = i as i64; changed = true; }
+        }
+    }
+    changed
+}
+/// A pessoa precisa aceitar as regras atuais? Dono nunca é travado;
+/// regras desligadas ou sem texto não travam ninguém.
+fn rules_required(data: &PersistedData, name: &str, is_owner: bool) -> bool {
+    if is_owner || !data.server.rules_enabled || data.server.rules_text.trim().is_empty() {
+        return false;
+    }
+    data.rules_accepted.get(&profile_key(name)).copied().unwrap_or(0)
+        < data.server.rules_version
+}
+/// Primeira entrada conhecida por apelido (minúsculas -> epoch ms),
+/// para o "no servidor desde" do cartão de perfil.
+fn member_since_map(data: &PersistedData) -> HashMap<String, i64> {
+    let mut out: HashMap<String, i64> = HashMap::new();
+    for u in data.known_users.values() {
+        if u.first_seen_at > 0 {
+            let key = profile_key(&u.name);
+            let slot = out.entry(key).or_insert(u.first_seen_at);
+            if u.first_seen_at < *slot { *slot = u.first_seen_at; }
+        }
+    }
+    out
+}
+/// Comandos da casa que o servidor resolve (resultado como mensagem do
+/// sistema, nunca forjado como se a pessoa tivesse digitado).
+/// Devolve o texto da mensagem do sistema, se for comando conhecido.
+fn house_command(content: &str, name: &str, roll: &dyn Fn(i64) -> i64) -> Option<String> {
+    let text = content.trim();
+    let mut parts = text.splitn(2, char::is_whitespace);
+    let cmd = parts.next().unwrap_or("").to_lowercase();
+    let arg = parts.next().unwrap_or("").trim();
+    match cmd.as_str() {
+        "/dado" => {
+            let sides: i64 = if arg.is_empty() { 6 }
+                else { arg.parse::<i64>().ok().filter(|n| (2..=1000).contains(n))? };
+            let value = roll(sides).clamp(1, sides);
+            Some(format!("🎲 {} rolou um dado de {} lados: **{}**", name, sides, value))
+        }
+        "/moeda" | "/flip" => {
+            let side = if roll(2) <= 1 { "cara" } else { "coroa" };
+            Some(format!("🪙 {} jogou a moeda: **{}**", name, side))
+        }
+        _ => None,
+    }
+}
+/// /shrug e /me viram mensagem normal da própria pessoa (transformada).
+fn transform_house_message(content: &str, name: &str) -> Option<String> {
+    let text = content.trim();
+    let mut parts = text.splitn(2, char::is_whitespace);
+    let cmd = parts.next().unwrap_or("").to_lowercase();
+    let arg = parts.next().unwrap_or("").trim();
+    match cmd.as_str() {
+        "/shrug" => Some(if arg.is_empty() {
+            "¯\\_(ツ)_/¯".to_string()
+        } else {
+            format!("{} ¯\\_(ツ)_/¯", arg)
+        }),
+        "/me" if !arg.is_empty() => Some(format!("_{} {}_", name, arg)),
+        _ => None,
+    }
+}
+/// Miniatura de prévia válida: data URL JPEG/PNG pequena, base64 limpo.
+/// Nada de URL externa nem HTML: só imagem embutida com teto de tamanho.
+fn valid_preview_image(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_PREVIEW_BYTES { return false; }
+    let Some(rest) = raw.strip_prefix("data:image/jpeg;base64,")
+        .or_else(|| raw.strip_prefix("data:image/png;base64,"))
+    else { return false };
+    !rest.is_empty() && rest.len() % 4 == 0
+        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
 // ---------------------------------------------------------------------------
 // Persistência atômica
 // ---------------------------------------------------------------------------
 
 fn default_data() -> PersistedData {
     let channels = vec![
-        Channel { id: "geral".into(), name: "geral".into(), kind: "text".into(), topic: "Conversa geral do FST".into(), afk: false },
-        Channel { id: "clips".into(), name: "clips".into(), kind: "text".into(), topic: "Os melhores (e piores) clips".into(), afk: false },
-        Channel { id: "memes".into(), name: "memes".into(), kind: "text".into(), topic: "Só meme bom".into(), afk: false },
-        Channel { id: "jogos".into(), name: "jogos".into(), kind: "text".into(), topic: "Partidas, lobby e rage".into(), afk: false },
-        Channel { id: "voz-geral".into(), name: "Geral".into(), kind: "voice".into(), topic: String::new(), afk: false },
-        Channel { id: "voz-afk".into(), name: "AFK".into(), kind: "voice".into(), topic: String::new(), afk: true },
-        Channel { id: "voz-jogos".into(), name: "Jogos".into(), kind: "voice".into(), topic: String::new(), afk: false },
+        Channel { id: "geral".into(), name: "geral".into(), kind: "text".into(), topic: "Conversa geral do FST".into(), afk: false, category_id: None, position: 0 },
+        Channel { id: "clips".into(), name: "clips".into(), kind: "text".into(), topic: "Os melhores (e piores) clips".into(), afk: false, category_id: None, position: 1 },
+        Channel { id: "memes".into(), name: "memes".into(), kind: "text".into(), topic: "Só meme bom".into(), afk: false, category_id: None, position: 2 },
+        Channel { id: "jogos".into(), name: "jogos".into(), kind: "text".into(), topic: "Partidas, lobby e rage".into(), afk: false, category_id: None, position: 3 },
+        Channel { id: "voz-geral".into(), name: "Geral".into(), kind: "voice".into(), topic: String::new(), afk: false, category_id: None, position: 0 },
+        Channel { id: "voz-afk".into(), name: "AFK".into(), kind: "voice".into(), topic: String::new(), afk: true, category_id: None, position: 1 },
+        Channel { id: "voz-jogos".into(), name: "Jogos".into(), kind: "voice".into(), topic: String::new(), afk: false, category_id: None, position: 2 },
     ];
     let mut messages = HashMap::new();
     messages.insert(
@@ -1564,6 +1862,8 @@ fn default_data() -> PersistedData {
             afk_channel_id: Some("voz-afk".to_string()),
             ..Default::default()
         },
+        categories: Vec::new(),
+        rules_accepted: HashMap::new(),
     }
 }
 
@@ -1727,7 +2027,21 @@ async fn broadcast_server(state: &SharedState) {
         serde_json::json!({
             "event": "server_updated",
             "server": server_public_json(&data),
-            "channels": data.channels,
+            "channels": sorted_channels(&data),
+            "categories": sorted_categories(&data),
+        }).to_string()
+    };
+    let _ = state.tx.send(payload);
+}
+
+/// Categorias/ordem/tópicos para todo mundo (dono mexeu na lista).
+async fn broadcast_channels(state: &SharedState) {
+    let payload = {
+        let data = state.data.lock().await;
+        serde_json::json!({
+            "event": "channels_updated",
+            "channels": sorted_channels(&data),
+            "categories": sorted_categories(&data),
         }).to_string()
     };
     let _ = state.tx.send(payload);
@@ -2174,6 +2488,8 @@ async fn build_admin_snapshot(state: &SharedState) -> serde_json::Value {
                 "messages": messages,
                 "occupants": occupants,
                 "afk": c.afk,
+                "category_id": c.category_id,
+                "position": c.position,
             })
         })
         .collect();
@@ -2210,6 +2526,7 @@ async fn build_admin_snapshot(state: &SharedState) -> serde_json::Value {
         },
         "people": people_list,
         "channels": channels,
+        "categories": sorted_categories(&data),
         "roles": data.roles,
         "user_roles": data.user_roles,
         "server": {
@@ -2222,6 +2539,11 @@ async fn build_admin_snapshot(state: &SharedState) -> serde_json::Value {
             "afk_enabled": data.server.afk_enabled,
             "afk_minutes": data.server.afk_minutes,
             "afk_channel_id": data.server.afk_channel_id,
+            "rules_enabled": data.server.rules_enabled,
+            "rules_text": data.server.rules_text,
+            "rules_version": data.server.rules_version,
+            "rules_accepted_count": data.rules_accepted.values()
+                .filter(|v| **v >= data.server.rules_version).count(),
         },
         "bans": data.bans,
         "owner_log": data.owner_log,
@@ -2672,6 +2994,20 @@ async fn handle_upload(
     body: Bytes,
     avatar: bool,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    handle_upload_kind(state, headers, ip, body, if avatar { "avatar" } else { "file" }).await
+}
+
+/// avatar = foto de perfil; banner = fundo do cartão de perfil.
+/// Os dois: imagem até 1 MB validada igual, guardada em uploads/<tipo>/.
+async fn handle_upload_kind(
+    state: &SharedState,
+    headers: &HeaderMap,
+    ip: &str,
+    body: Bytes,
+    target: &str,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let avatar = target == "avatar";
+    let banner = target == "banner";
     let (name, user_id) = match upload_identity(state, headers, ip).await {
         Ok(x) => x,
         Err(e) => return e,
@@ -2691,7 +3027,7 @@ async fn handle_upload(
     }
     let original = sanitize_original_name(&pct_decode(&header_str(headers, "x-fst-filename")));
     let content_type = header_str(headers, header::CONTENT_TYPE.as_str());
-    let (ext, mime, kind) = match validate_upload(&original, &content_type, &body, avatar) {
+    let (ext, mime, kind) = match validate_upload(&original, &content_type, &body, avatar || banner) {
         Ok(x) => x,
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, &msg),
     };
@@ -2699,6 +3035,8 @@ async fn handle_upload(
     let id = Uuid::new_v4().to_string();
     let disk_name = if avatar {
         format!("avatars/{}.{}", id, ext)
+    } else if banner {
+        format!("banners/{}.{}", id, ext)
     } else {
         format!("{}.{}", id, ext)
     };
@@ -2717,7 +3055,7 @@ async fn handle_upload(
         original_name: original.clone(),
         size: body.len() as u64,
         mime: mime.to_string(),
-        kind: kind.to_string(),
+        kind: if banner { "banner".to_string() } else { kind.to_string() },
         uploader: name.clone(),
         created_at: now_ms(),
     };
@@ -2730,6 +3068,10 @@ async fn handle_upload(
             let profile = data.profiles.entry(profile_key(&name)).or_default();
             profile.avatar = Some(url.clone());
         }
+        if banner {
+            let profile = data.profiles.entry(profile_key(&name)).or_default();
+            profile.banner = Some(url.clone());
+        }
         data.uploads.insert(id.clone(), meta);
         save_data(&state.data_file, &data);
     }
@@ -2737,8 +3079,8 @@ async fn handle_upload(
         let mut log = state.upload_log.lock().await;
         log.entry(user_id).or_default().push(now_ms());
     }
-    if avatar {
-        // presença + perfis de todo mundo já mostram a foto nova
+    if avatar || banner {
+        // presença + perfis de todo mundo já mostram a foto/banner novo
         let profile = {
             let data = state.data.lock().await;
             data.profiles.get(&profile_key(&name)).cloned().unwrap_or_default()
@@ -2761,7 +3103,7 @@ async fn handle_upload(
             "name": original,
             "size": body.len(),
             "mime": mime,
-            "kind": if avatar { "image" } else { kind },
+            "kind": if avatar || banner { "image" } else { kind },
             "url": url,
         })),
     )
@@ -2779,6 +3121,20 @@ async fn upload_file(
         headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
     );
     handle_upload(&state, &headers, &ip, body, false).await
+}
+
+async fn upload_banner(
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let ip = client_ip(
+        peer.ip(),
+        headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()),
+        headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
+    );
+    handle_upload_kind(&state, &headers, &ip, body, "banner").await
 }
 
 async fn upload_avatar(
@@ -2947,7 +3303,7 @@ async fn serve_upload(
         Err(_) => return not_found(),
     };
     // imagem/foto mostra inline; o resto baixa com o nome original
-    let disposition = if meta.kind == "image" || meta.kind == "avatar" || meta.kind == "server_icon" {
+    let disposition = if meta.kind == "image" || meta.kind == "avatar" || meta.kind == "banner" || meta.kind == "server_icon" {
         "inline".to_string()
     } else {
         let safe: String = meta
@@ -3061,6 +3417,10 @@ struct Session {
     /// pedidos ao painel do admin / avisos gerais (limite por sessão)
     recent_admin: Vec<i64>,
     recent_announcements: Vec<i64>,
+    /// regras pendentes de aceite: não fala/entra em voz até aceitar
+    rules_pending: bool,
+    /// última miniatura de prévia enviada (limite de frequência)
+    last_preview_ms: i64,
 }
 
 async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
@@ -3130,6 +3490,8 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
             recent_msgs: Vec::new(),
             recent_admin: Vec::new(),
             recent_announcements: Vec::new(),
+            rules_pending: false,
+            last_preview_ms: 0,
         };
         while let Some(Ok(msg)) = receiver.next().await {
             match msg {
@@ -3391,6 +3753,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         s.name = name;
         s.authed = true;
         s.is_owner = is_owner;
+        s.rules_pending = false; // recalculado abaixo, já com o apelido
         // primeira vez deste apelido? (antes de registrar como conhecido;
         // quem já usava o FST não recebe boas-vindas retroativas)
         let first_time = {
@@ -3437,7 +3800,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             }
         }
 
-        let (channels, messages, pins, profile, profiles, my_dms, bans, owner_log, has_pin, owner_pins, roles, user_roles, server_public) = {
+        let (channels, messages, pins, profile, profiles, my_dms, bans, owner_log, has_pin, owner_pins, roles, user_roles, server_public, categories, member_since, rules_pending) = {
             let data = state.data.lock().await;
             let profile = data
                 .profiles
@@ -3472,10 +3835,12 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
             }
             let has_pin = profile.pin_hash.is_some();
+            let member_since = member_since_map(&data);
+            let rules_pending = rules_required(&data, &s.name, s.is_owner);
             // meu perfil também vai sem o hash (has_pin diz o resto)
             let profile = profile_for_others(&profile, true);
             (
-                data.channels.clone(),
+                sorted_channels(&data),
                 data.messages.clone(),
                 data.pins.clone(),
                 profile,
@@ -3488,12 +3853,19 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 data.roles.clone(),
                 data.user_roles.clone(),
                 server_public_json(&data),
+                sorted_categories(&data),
+                member_since,
+                rules_pending,
             )
         };
+        s.rules_pending = rules_pending;
         {
             let mut clients = state.clients.lock().await;
             if let Some(c) = clients.get_mut(&s.client_id) {
                 c.presence.user_id = s.user_id.clone();
+                c.presence.screen_preview = true;
+                c.presence.member_since = member_since
+                    .get(&profile_key(&s.name)).copied().unwrap_or(now);
                 c.presence.name = s.name.clone();
                 c.presence.avatar = profile.avatar.clone();
                 c.presence.status = profile.status.clone();
@@ -3528,6 +3900,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             "profiles": profiles,
             "dms": my_dms,
             "is_owner": s.is_owner,
+            "categories": categories,
+            "member_since": member_since,
+            "rules_pending": rules_pending,
             "roles": roles,
             "user_roles": user_roles,
             "server": server_public,
@@ -3589,26 +3964,64 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 .get("attachment_id")
                 .and_then(|x| x.as_str())
                 .unwrap_or("");
+            if s.rules_pending {
+                send_direct(state, &s.client_id,
+                    err_json("Aceite as regras do servidor para conversar."));
+                return true;
+            }
             let content = match valid_message_content(raw_content) {
                 Some(c) => c,
                 None if attachment_id.is_empty() => return true,
                 None if raw_content.trim().is_empty() => String::new(),
                 None => return true, // texto acima do limite, mesmo com anexo
             };
+            // chat da sala de voz: canal de voz aceita mensagem de quem
+            // está NA sala; histórico fica guardado e aparece ao entrar
+            let my_voice = {
+                let clients = state.clients.lock().await;
+                clients.get(&s.client_id)
+                    .and_then(|c| c.presence.voice_channel.clone())
+            };
             let mut data = state.data.lock().await;
-            let is_text = data
-                .channels
-                .iter()
-                .any(|c| c.id == channel_id && c.kind == "text");
-            if !is_text {
+            let chan_kind = data.channels.iter()
+                .find(|c| c.id == channel_id).map(|c| c.kind.clone());
+            let allowed = match chan_kind.as_deref() {
+                Some("text") => true,
+                Some("voice") => my_voice.as_deref() == Some(channel_id),
+                _ => false,
+            };
+            if !allowed {
+                if chan_kind.as_deref() == Some("voice") {
+                    send_direct(state, &s.client_id,
+                        err_json("Entre na sala de voz para usar o chat dela."));
+                }
                 return true;
             }
+            // comandos da casa: /dado e /moeda viram mensagem do sistema;
+            // /shrug e /me viram mensagem normal transformada
+            let mut system = false;
+            let mut author = s.name.clone();
+            let mut author_id = s.user_id.clone();
+            let content = if attachment_id.is_empty() {
+                let roll = |sides: i64| -> i64 {
+                    let seed = Uuid::new_v4().as_u128();
+                    ((seed % (sides.max(1) as u128)) as i64) + 1
+                };
+                if let Some(sys) = house_command(&content, &s.name, &roll) {
+                    system = true;
+                    author = "Sistema".to_string();
+                    author_id = "fst-system".to_string();
+                    sys
+                } else if let Some(transformed) = transform_house_message(&content, &s.name) {
+                    transformed
+                } else { content }
+            } else { content };
             // anexo só vale se existir no registro e não for foto de perfil
             let attachment = if attachment_id.is_empty() {
                 None
             } else {
                 match data.uploads.get(attachment_id) {
-                    Some(m) if m.kind != "avatar" => Some(Attachment {
+                    Some(m) if m.kind != "avatar" && m.kind != "banner" && m.kind != "server_icon" => Some(Attachment {
                         id: m.id.clone(),
                         name: m.original_name.clone(),
                         size: m.size,
@@ -3637,15 +4050,15 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             let msg = ChatMessage {
                 id: Uuid::new_v4().to_string(),
                 channel_id: channel_id.to_string(),
-                author: s.name.clone(),
-                author_id: s.user_id.clone(),
+                author,
+                author_id,
                 content,
                 timestamp: now,
                 edited: false,
                 reactions: vec![],
-                reply_to,
+                reply_to: if system { None } else { reply_to },
                 attachment,
-                system: false,
+                system,
             };
             let list = data.messages.entry(channel_id.to_string()).or_default();
             list.push(msg.clone());
@@ -3787,7 +4200,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             let exists = data
                 .channels
                 .iter()
-                .any(|c| c.id == channel_id && c.kind == "text")
+                .any(|c| c.id == channel_id)
                 && data
                     .messages
                     .get(channel_id)
@@ -3861,12 +4274,18 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 send_direct(state, &s.client_id, err_json("Já existe um canal com esse nome."));
                 return true;
             }
+            let category_id = v.get("category_id").and_then(|x| x.as_str())
+                .filter(|id| data.categories.iter().any(|c| &c.id == id))
+                .map(|id| id.to_string());
+            let position = next_channel_position(&data, kind, category_id.as_deref());
             let channel = Channel {
                 id: Uuid::new_v4().to_string(),
                 name,
                 kind: kind.to_string(),
                 topic: String::new(),
                 afk: false,
+                category_id,
+                position,
             };
             data.channels.push(channel.clone());
             save_data(&state.data_file, &data);
@@ -3878,6 +4297,11 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
 
         // --- voz / presença --------------------------------------------------
         "voice_join" => {
+            if s.rules_pending {
+                send_direct(state, &s.client_id,
+                    err_json("Aceite as regras do servidor para entrar na voz."));
+                return true;
+            }
             let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
             let (is_voice, afk_id) = {
                 let data = state.data.lock().await;
@@ -3944,6 +4368,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 if let Some(x) = v.get("screen").and_then(|x| x.as_bool()) {
                     c.presence.screen = x;
                 }
+                if let Some(x) = v.get("screen_preview").and_then(|x| x.as_bool()) {
+                    c.presence.screen_preview = x;
+                }
                 refresh_muted_since(c, afk_id.as_deref(), now_ms());
             }
             let screen_off = v.get("screen").and_then(|x| x.as_bool()) == Some(false);
@@ -4004,6 +4431,64 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             drop(clients);
             if changed {
                 broadcast_presence(state).await;
+            }
+        }
+
+        // Aceite das regras: registra a versão aceita pelo apelido e
+        // libera a sessão (dono nunca fica pendente).
+        "rules_accept" => {
+            let version = {
+                let mut data = state.data.lock().await;
+                let version = data.server.rules_version;
+                data.rules_accepted.insert(profile_key(&s.name), version);
+                save_data(&state.data_file, &data);
+                version
+            };
+            s.rules_pending = false;
+            send_direct(state, &s.client_id, serde_json::json!({
+                "event": "rules_accepted", "version": version,
+            }).to_string());
+        }
+
+        // Prévia da transmissão: miniatura JPEG pequena do transmissor,
+        // repassada só para quem está na MESMA sala e ainda NÃO clicou
+        // em Assistir (quem assiste já vê o vídeo de verdade). Não
+        // conta como espectador e não fica guardada no servidor.
+        // Custo: ~10–40 KB por quadro a cada ~4s por pessoa vendo a
+        // prévia (o servidor repassa uma cópia para cada uma).
+        "screen_preview" => {
+            let now = now_ms();
+            if now - s.last_preview_ms < PREVIEW_MIN_INTERVAL_MS {
+                return true;
+            }
+            let image = v.get("image").and_then(|x| x.as_str()).unwrap_or("");
+            if !valid_preview_image(image) {
+                return true;
+            }
+            let clients = state.clients.lock().await;
+            let me = clients.get(&s.client_id);
+            let (room, ok) = match me {
+                Some(c) => (c.presence.voice_channel.clone(),
+                            c.presence.screen && c.presence.screen_preview),
+                None => (None, false),
+            };
+            if !ok {
+                return true;
+            }
+            let room = match room { Some(r) => r, None => return true };
+            s.last_preview_ms = now;
+            let payload = serde_json::json!({
+                "event": "screen_preview",
+                "from_id": s.client_id,
+                "from_name": s.name,
+                "image": image,
+                "timestamp": now,
+            }).to_string();
+            for c in clients.values() {
+                if c.presence.id == s.client_id { continue; }
+                if c.presence.voice_channel.as_deref() != Some(room.as_str()) { continue; }
+                if c.presence.watching.contains(&s.client_id) { continue; }
+                let _ = c.tx.send(payload.clone());
             }
         }
 
@@ -4183,6 +4668,12 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
                 if v.get("avatar_clear").and_then(|x| x.as_bool()) == Some(true) {
                     profile.avatar = None;
+                }
+                if v.get("banner_clear").and_then(|x| x.as_bool()) == Some(true) {
+                    profile.banner = None;
+                }
+                if let Some(bio) = v.get("bio").and_then(|x| x.as_str()) {
+                    profile.bio = sanitize_bio(bio);
                 }
                 let profile = profile.clone();
                 save_data(&state.data_file, &data);
@@ -4393,19 +4884,27 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             };
             let raw_content = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
             let attachment_id = v.get("attachment_id").and_then(|x| x.as_str()).unwrap_or("");
+            if s.rules_pending {
+                send_direct(state, &s.client_id,
+                    err_json("Aceite as regras do servidor para conversar."));
+                return true;
+            }
             let content = match valid_message_content(raw_content) {
                 Some(c) => c,
                 None if attachment_id.is_empty() => return true,
                 None if raw_content.trim().is_empty() => String::new(),
                 None => return true,
             };
+            let content = if attachment_id.is_empty() {
+                transform_house_message(&content, &s.name).unwrap_or(content)
+            } else { content };
             let msg = {
                 let mut data = state.data.lock().await;
                 let attachment = if attachment_id.is_empty() {
                     None
                 } else {
                     match data.uploads.get(attachment_id) {
-                        Some(m) if m.kind != "avatar" => Some(Attachment {
+                        Some(m) if m.kind != "avatar" && m.kind != "banner" && m.kind != "server_icon" => Some(Attachment {
                             id: m.id.clone(),
                             name: m.original_name.clone(),
                             size: m.size,
@@ -5164,12 +5663,18 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             send_direct(state, &s.client_id, err_json("Já existe um canal com esse nome."));
                             return true;
                         }
+                        let category_id = v.get("category_id").and_then(|x| x.as_str())
+                            .filter(|id| data.categories.iter().any(|c| &c.id == id))
+                            .map(|id| id.to_string());
+                        let position = next_channel_position(&data, kind, category_id.as_deref());
                         let channel = Channel {
                             id: Uuid::new_v4().to_string(),
                             name,
                             kind: kind.to_string(),
                             topic: String::new(),
                             afk: false,
+                            category_id,
+                            position,
                         };
                         data.channels.push(channel.clone());
                         push_owner_log(
@@ -5689,6 +6194,188 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         Err(msg) => send_direct(state, &s.client_id, err_json(&msg)),
                     }
                 }
+                // --- categorias, ordem, tópico e regras (pacote 2.1.0) ---
+                "create_category" | "rename_category" => {
+                    let name = match v.get("name").and_then(|x| x.as_str())
+                        .and_then(sanitize_category_name) {
+                        Some(n) => n,
+                        None => {
+                            send_direct(state, &s.client_id, err_json("Nome de categoria inválido."));
+                            return true;
+                        }
+                    };
+                    let cat_id = v.get("category_id").and_then(|x| x.as_str()).unwrap_or("");
+                    let result = {
+                        let mut data = state.data.lock().await;
+                        if data.categories.iter().any(|c| c.id != cat_id
+                            && c.name.eq_ignore_ascii_case(&name)) {
+                            Err("Já existe uma categoria com esse nome.".to_string())
+                        } else if action == "create_category" {
+                            if data.categories.len() >= MAX_CATEGORIES {
+                                Err("Limite de categorias atingido.".to_string())
+                            } else {
+                                let position = next_category_position(&data);
+                                data.categories.push(ChannelCategory {
+                                    id: Uuid::new_v4().to_string(),
+                                    name: name.clone(), position,
+                                });
+                                push_owner_log(&mut data, owner_log_entry(
+                                    s, action, &name, "", "categoria criada"));
+                                save_data(&state.data_file, &data);
+                                Ok(format!("Categoria \"{}\" criada.", name))
+                            }
+                        } else if let Some(cat) = data.categories.iter_mut()
+                            .find(|c| c.id == cat_id) {
+                            cat.name = name.clone();
+                            push_owner_log(&mut data, owner_log_entry(
+                                s, action, &name, "", "categoria renomeada"));
+                            save_data(&state.data_file, &data);
+                            Ok(format!("Categoria renomeada para \"{}\".", name))
+                        } else {
+                            Err("Categoria não encontrada.".to_string())
+                        }
+                    };
+                    match result {
+                        Ok(msg) => {
+                            broadcast_channels(state).await;
+                            broadcast_owner_log(state).await;
+                            send_direct(state, &s.client_id, serde_json::json!({
+                                "event": "owner_action_ok", "action": action,
+                                "message": msg,
+                            }).to_string());
+                        }
+                        Err(msg) => send_direct(state, &s.client_id, err_json(&msg)),
+                    }
+                }
+                "delete_category" => {
+                    let cat_id = v.get("category_id").and_then(|x| x.as_str()).unwrap_or("");
+                    let removed = {
+                        let mut data = state.data.lock().await;
+                        let removed = delete_category(&mut data, cat_id);
+                        if let Some(cat) = &removed {
+                            push_owner_log(&mut data, owner_log_entry(
+                                s, action, &cat.name, "",
+                                "categoria apagada (canais voltaram p/ sem categoria)"));
+                            save_data(&state.data_file, &data);
+                        }
+                        removed
+                    };
+                    match removed {
+                        Some(cat) => {
+                            broadcast_channels(state).await;
+                            broadcast_owner_log(state).await;
+                            send_direct(state, &s.client_id, serde_json::json!({
+                                "event": "owner_action_ok", "action": action,
+                                "message": format!("Categoria \"{}\" apagada; os canais continuam, sem categoria.", cat.name),
+                            }).to_string());
+                        }
+                        None => send_direct(state, &s.client_id,
+                            err_json("Categoria não encontrada.")),
+                    }
+                }
+                "move_channel" => {
+                    let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
+                    let category_id = v.get("category_id").and_then(|x| x.as_str())
+                        .filter(|id| !id.is_empty());
+                    let index = v.get("index").and_then(|x| x.as_u64()).unwrap_or(usize::MAX as u64) as usize;
+                    let ok = {
+                        let mut data = state.data.lock().await;
+                        let ok = move_channel(&mut data, channel_id, category_id, index);
+                        if ok { save_data(&state.data_file, &data); }
+                        ok
+                    };
+                    if ok {
+                        broadcast_channels(state).await;
+                        send_direct(state, &s.client_id, serde_json::json!({
+                            "event": "owner_action_ok", "action": action,
+                            "message": "Ordem dos canais atualizada.",
+                        }).to_string());
+                    } else {
+                        send_direct(state, &s.client_id,
+                            err_json("Não consegui mover esse canal (canal ou categoria inválida)."));
+                    }
+                }
+                "reorder_categories" => {
+                    let ids: Vec<String> = v.get("ids").and_then(|x| x.as_array())
+                        .map(|arr| arr.iter().filter_map(|x| x.as_str())
+                            .filter(|id| !id.is_empty() && id.len() <= 64)
+                            .take(MAX_CATEGORIES).map(|id| id.to_string()).collect())
+                        .unwrap_or_default();
+                    {
+                        let mut data = state.data.lock().await;
+                        if reorder_categories(&mut data, &ids) {
+                            save_data(&state.data_file, &data);
+                        }
+                    }
+                    broadcast_channels(state).await;
+                    send_direct(state, &s.client_id, serde_json::json!({
+                        "event": "owner_action_ok", "action": action,
+                        "message": "Ordem das categorias atualizada.",
+                    }).to_string());
+                }
+                "set_channel_topic" => {
+                    let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
+                    let topic = sanitize_topic(v.get("topic").and_then(|x| x.as_str()).unwrap_or(""));
+                    let updated = {
+                        let mut data = state.data.lock().await;
+                        let mut found = None;
+                        if let Some(c) = data.channels.iter_mut().find(|c| c.id == channel_id) {
+                            c.topic = topic.clone();
+                            found = Some(c.clone());
+                        }
+                        if found.is_some() { save_data(&state.data_file, &data); }
+                        found
+                    };
+                    match updated {
+                        Some(chan) => {
+                            let _ = state.tx.send(serde_json::json!({
+                                "event": "channel_updated", "channel": chan,
+                            }).to_string());
+                            broadcast_channels(state).await;
+                            send_direct(state, &s.client_id, serde_json::json!({
+                                "event": "owner_action_ok", "action": action,
+                                "message": "Tópico do canal atualizado.",
+                            }).to_string());
+                        }
+                        None => send_direct(state, &s.client_id,
+                            err_json("Canal não encontrado.")),
+                    }
+                }
+                "set_rules" => {
+                    let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let text = sanitize_rules(v.get("text").and_then(|x| x.as_str()).unwrap_or(""));
+                    let ask_again = v.get("ask_again").and_then(|x| x.as_bool()).unwrap_or(false);
+                    if enabled && text.is_empty() {
+                        send_direct(state, &s.client_id,
+                            err_json("Escreva as regras antes de ligar a tela de aceite."));
+                        return true;
+                    }
+                    let version = {
+                        let mut data = state.data.lock().await;
+                        data.server.rules_enabled = enabled;
+                        data.server.rules_text = text;
+                        if ask_again {
+                            data.server.rules_version += 1;
+                        }
+                        let version = data.server.rules_version;
+                        push_owner_log(&mut data, owner_log_entry(
+                            s, action, "", "",
+                            &format!("regras {} (versão {}){}",
+                                if enabled { "ligadas" } else { "desligadas" },
+                                version,
+                                if ask_again { " · pedir aceite de novo" } else { "" })));
+                        save_data(&state.data_file, &data);
+                        version
+                    };
+                    broadcast_server(state).await;
+                    broadcast_owner_log(state).await;
+                    send_direct(state, &s.client_id, serde_json::json!({
+                        "event": "owner_action_ok", "action": action,
+                        "message": if enabled {
+                            format!("Regras ligadas (versão {}). Quem não aceitou vê a tela ao entrar.", version)
+                        } else { "Regras desligadas.".to_string() },
+                    }).to_string());
+                }
                 "list_pins" => {
                     let nicks = { pin_nicknames(&*state.data.lock().await) };
                     send_direct(
@@ -5793,7 +6480,9 @@ async fn main() {
     // o hash salvo pelo painel do admin no data.json
     let mut loaded = load_data(&data_file);
     // sala AFK existe desde a subida (data antigo ganha a sala "AFK")
-    if ensure_afk_channel(&mut loaded).1 {
+    // + ordem dos canais gravada (data antigo vira lista na ordem atual)
+    let layout_changed = normalize_channel_layout(&mut loaded);
+    if ensure_afk_channel(&mut loaded).1 || layout_changed {
         save_data(&data_file, &loaded);
     }
     let senha_cred = resolve_credential(senha.clone(), loaded.server_password_hash.clone());
@@ -5845,6 +6534,10 @@ async fn main() {
         .route(
             "/api/avatar",
             post(upload_avatar).layer(DefaultBodyLimit::max(MAX_AVATAR_BYTES + 1024)),
+        )
+        .route(
+            "/api/banner",
+            post(upload_banner).layer(DefaultBodyLimit::max(MAX_AVATAR_BYTES + 1024)),
         )
         .route("/api/admin/backup", post(admin_backup))
         .route(
@@ -6120,7 +6813,7 @@ mod tests {
         assert!(!valid_status("offline") && !valid_status("dormindo"));
         assert_eq!(sanitize_activity("  jogando Rust  "), "jogando Rust");
         assert_eq!(sanitize_activity(&"x".repeat(200)).chars().count(), MAX_ACTIVITY);
-        let p = Profile { avatar: None, status: "invisible".into(), activity: "segredo".into(), pin_hash: None };
+        let p = Profile { avatar: None, status: "invisible".into(), activity: "segredo".into(), pin_hash: None, banner: None, bio: String::new() };
         assert_eq!(profile_for_others(&p, false).status, "offline");
         assert_eq!(profile_for_others(&p, true).status, "invisible");
     }
@@ -6646,5 +7339,95 @@ mod tests {
             attachment: None, system: true,
         });
         assert!(!nickname_already_known(&data2, "Novo"));
+    }
+
+    #[test]
+    fn categorias_mover_apagar_e_data_antigo() {
+        // data antigo (sem categorias/positions) abre e ganha ordem atual
+        let old: PersistedData = serde_json::from_str(
+            r#"{"channels":[
+                {"id":"geral","name":"geral","type":"text"},
+                {"id":"memes","name":"memes","type":"text"},
+                {"id":"voz","name":"Geral","type":"voice"}
+            ]}"#).unwrap();
+        let mut data = old;
+        assert!(normalize_channel_layout(&mut data));
+        assert_eq!(data.channels[0].position, 0);
+        assert_eq!(data.channels[1].position, 1);
+        assert!(data.categories.is_empty());
+        assert!(!data.server.rules_enabled);
+        // cria categoria, move canal para dentro e reordena
+        data.categories.push(ChannelCategory {
+            id: "cat1".into(), name: "Jogos".into(), position: 0,
+        });
+        assert!(move_channel(&mut data, "memes", Some("cat1"), 0));
+        let memes = data.channels.iter().find(|c| c.id == "memes").unwrap();
+        assert_eq!(memes.category_id.as_deref(), Some("cat1"));
+        // categoria inexistente não move
+        assert!(!move_channel(&mut data, "geral", Some("nada"), 0));
+        // apagar a categoria devolve o canal p/ sem categoria
+        assert!(delete_category(&mut data, "cat1").is_some());
+        let memes = data.channels.iter().find(|c| c.id == "memes").unwrap();
+        assert_eq!(memes.category_id, None);
+        // categoria órfã no canal é limpa na normalização
+        data.channels[0].category_id = Some("fantasma".into());
+        assert!(normalize_channel_layout(&mut data));
+        assert_eq!(data.channels[0].category_id, None);
+    }
+
+    #[test]
+    fn regras_aceite_por_versao_e_dono_livre() {
+        let mut data = default_data();
+        assert!(!rules_required(&data, "Bia", false)); // desligadas
+        data.server.rules_enabled = true;
+        data.server.rules_text = "Sem spam.".into();
+        data.server.rules_version = 2;
+        assert!(rules_required(&data, "Bia", false));
+        assert!(!rules_required(&data, "Rafa", true)); // dono não trava
+        data.rules_accepted.insert("bia".into(), 1);
+        assert!(rules_required(&data, "Bia", false)); // versão velha
+        data.rules_accepted.insert("bia".into(), 2);
+        assert!(!rules_required(&data, "BIA", false));
+        assert_eq!(sanitize_rules("  oi\n\ttudo bem  "), "oi\n\ttudo bem");
+        assert_eq!(sanitize_topic("  tópico\u{7} legal  "), "tópico legal");
+        assert_eq!(sanitize_bio("  oi  "), "oi");
+    }
+
+    #[test]
+    fn comandos_da_casa() {
+        let roll_max = |sides: i64| sides;
+        assert_eq!(
+            house_command("/dado", "Rafa", &roll_max).unwrap(),
+            "🎲 Rafa rolou um dado de 6 lados: **6**");
+        assert_eq!(
+            house_command("/dado 20", "Rafa", &roll_max).unwrap(),
+            "🎲 Rafa rolou um dado de 20 lados: **20**");
+        assert!(house_command("/dado 1", "Rafa", &roll_max).is_none());
+        assert!(house_command("/dado abc", "Rafa", &roll_max).is_none());
+        assert_eq!(
+            house_command("/moeda", "Bia", &|_| 1).unwrap(),
+            "🪙 Bia jogou a moeda: **cara**");
+        assert_eq!(
+            house_command("/flip", "Bia", &|_| 2).unwrap(),
+            "🪙 Bia jogou a moeda: **coroa**");
+        assert!(house_command("/lembrar amanhã", "Bia", &roll_max).is_none());
+        assert_eq!(transform_house_message("/shrug", "Rafa").unwrap(),
+                   "¯\\_(ツ)_/¯");
+        assert_eq!(transform_house_message("/me chegou", "Rafa").unwrap(),
+                   "_Rafa chegou_");
+        assert!(transform_house_message("/me", "Rafa").is_none());
+        assert!(transform_house_message("oi", "Rafa").is_none());
+    }
+
+    #[test]
+    fn previa_de_transmissao_validada() {
+        assert!(valid_preview_image("data:image/jpeg;base64,/9j/4AAQ"));
+        assert!(valid_preview_image("data:image/png;base64,iVBORw0KGgo="));
+        assert!(!valid_preview_image("https://example.com/x.jpg"));
+        assert!(!valid_preview_image("data:text/html;base64,PHNjcmlwdD4="));
+        assert!(!valid_preview_image("data:image/jpeg;base64,<script>"));
+        assert!(!valid_preview_image(""));
+        let big = format!("data:image/jpeg;base64,{}", "A".repeat(MAX_PREVIEW_BYTES));
+        assert!(!valid_preview_image(&big));
     }
 }

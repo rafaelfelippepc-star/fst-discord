@@ -688,7 +688,7 @@ button { font-family: inherit; cursor: pointer; }
 .msg-head { display: flex; align-items: baseline; gap: 8px; }
 .msg-author { font-weight: 600; font-size: 15px; }
 .msg-time { color: var(--text-faint); font-size: 11px; }
-.msg-content { font-size: 15px; line-height: 1.4; word-wrap: break-word; white-space: pre-wrap; }
+.msg-content { font-size: var(--msg-font-size, 15px); line-height: 1.4; word-wrap: break-word; white-space: pre-wrap; }
 .msg-content .mention {
   background: var(--mention-bg); color: var(--mention-text); border-radius: 3px;
   padding: 0 3px; font-weight: 600;
@@ -1228,3 +1228,122 @@ button { font-family: inherit; cursor: pointer; }
   border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px;
 }
 #admin-server-icon-preview { width: 100%; height: 100%; object-fit: cover; border-radius: 50%; }
+
+/* ===== Pacote 2.1.0: formatação, autocompletar, categorias, perfil,
+   regras, prévia de live e acessibilidade ===== */
+.md-inline-code {
+  background: var(--bg-0); border: 1px solid var(--border); border-radius: 4px;
+  padding: 0 4px; font-family: ui-monospace, Consolas, monospace; font-size: .92em;
+}
+.md-code {
+  background: var(--bg-0); border: 1px solid var(--border); border-radius: 6px;
+  padding: 10px 12px; margin: 6px 0; overflow-x: auto; white-space: pre;
+  font-family: ui-monospace, Consolas, monospace; font-size: .92em; line-height: 1.45;
+}
+.md-quote {
+  border-left: 4px solid var(--bg-active); padding: 2px 0 2px 12px;
+  margin: 4px 0; color: var(--text-dim); white-space: pre-wrap;
+}
+.md-spoiler {
+  background: var(--bg-active); color: transparent; border-radius: 4px;
+  padding: 0 4px; cursor: pointer; user-select: none;
+}
+.md-spoiler.revealed { color: inherit; background: var(--overlay-strong); cursor: text; user-select: text; }
+.clickable-profile { cursor: pointer; }
+.clickable-profile:hover { text-decoration: underline; }
+
+/* autocompletar acima da caixa de mensagem */
+#input-area { position: relative; }
+#autocomplete-box {
+  position: absolute; left: 16px; right: 16px; bottom: calc(100% - 6px);
+  background: var(--modal-bg); border: 1px solid var(--border);
+  border-radius: 8px; padding: 6px; z-index: 60;
+  box-shadow: 0 10px 30px rgba(0,0,0,.45); max-height: 280px; overflow-y: auto;
+}
+.ac-item {
+  display: flex; align-items: baseline; gap: 10px; width: 100%;
+  background: none; border: none; color: var(--text); text-align: left;
+  padding: 8px 10px; border-radius: 6px; font-size: 14px; cursor: pointer;
+}
+.ac-item small { color: var(--text-dim); font-size: 12px; }
+.ac-item.active, .ac-item:hover { background: var(--bg-active); }
+
+/* categorias de canais */
+.chan-cat { cursor: pointer; user-select: none; }
+.chan-cat:hover { color: var(--text); }
+.chan-empty { color: var(--text-faint); font-size: 12px; padding: 2px 10px 6px; }
+.chan-new-cat { font-size: 12px; }
+.channel.drop-target, .chan-group.drop-target {
+  outline: 2px dashed var(--accent); outline-offset: -2px; border-radius: 4px;
+}
+.channel[draggable="true"] { cursor: grab; }
+.voice-chat-btn { position: relative; margin-left: auto; }
+.voice-chat-btn.on { color: var(--accent); }
+.voice-chat-btn .badge {
+  position: absolute; top: -6px; right: -8px; font-size: 10px;
+}
+
+/* prévia da transmissão no quadro "quer assistir?" */
+.tile-preview {
+  width: min(92%, 560px); aspect-ratio: 16 / 9; object-fit: cover;
+  border-radius: 8px; border: 1px solid var(--border); background: #000;
+}
+.tile-preview.hidden { display: none; }
+
+/* cartão de perfil */
+.profile-card-modal { padding: 0; overflow: hidden; text-align: left; max-width: 380px; }
+.pc-banner { height: 110px; background: var(--accent-soft); }
+.pc-banner img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.pc-body { padding: 0 18px 18px; }
+.pc-avatar { position: relative; width: 84px; margin-top: -42px; }
+.pc-avatar-img { width: 84px; height: 84px; font-size: 34px; border: 5px solid var(--modal-bg); }
+.pc-avatar .status-dot { position: absolute; right: 2px; bottom: 6px; width: 18px; height: 18px; }
+.pc-name { font-size: 20px; font-weight: 800; margin-top: 8px; }
+.pc-sub { color: var(--text-dim); font-size: 13px; margin-top: 2px; }
+.pc-bio {
+  margin-top: 12px; font-size: 14px; line-height: 1.45; white-space: pre-wrap;
+  word-wrap: break-word; background: var(--overlay); border-radius: 8px; padding: 10px 12px;
+}
+.pc-since { color: var(--text-dim); font-size: 12.5px; margin-top: 10px; }
+.pc-actions { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+.banner-preview {
+  height: 90px; border-radius: 8px; overflow: hidden; margin: 10px 0;
+  background: var(--accent-soft); border: 1px solid var(--border);
+}
+.banner-preview img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.banner-preview.empty::after {
+  content: "Sem banner — o cartão usa a cor do tema.";
+  display: flex; align-items: center; justify-content: center; height: 100%;
+  color: var(--text-dim); font-size: 12.5px;
+}
+.modal textarea, .set-label textarea {
+  width: 100%; background: var(--bg-0); border: 1px solid var(--border);
+  color: var(--text); border-radius: 4px; padding: 10px 12px;
+  font-size: 14px; font-family: inherit; resize: vertical; margin-top: 6px;
+}
+
+/* regras */
+.rules-modal { text-align: left; max-width: 520px; }
+.rules-text {
+  background: var(--overlay); border: 1px solid var(--border); border-radius: 8px;
+  padding: 14px 16px; margin-bottom: 12px; font-size: 14.5px; line-height: 1.55;
+  white-space: pre-wrap; word-wrap: break-word; max-height: 46vh; overflow-y: auto;
+}
+
+/* acessibilidade: densidade compacta e reduzir animações */
+body.density-compact .msg { padding: 2px 8px; gap: 10px; }
+body.density-compact #messages { padding: 8px 12px; }
+body.density-compact .msg-head { gap: 6px; }
+body.reduce-motion *, body.reduce-motion *::before, body.reduce-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

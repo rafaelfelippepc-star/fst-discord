@@ -77,6 +77,31 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   Clicar insere no texto (o logo entra como `:fst:` e aparece como imagem).
   Nas **reações** também: além dos 6 rápidos e do logo, o botão 😀＋ abre a
   grade para reagir com qualquer emoji
+- **Formatação estilo Discord** (vale em canal, DM, bio e regras):
+  `**negrito**`, `*itálico*` / `_itálico_`, `__sublinhado__`,
+  `~~riscado~~`, `` `código` ``, bloco de código com três crases,
+  `> citação` e `||spoiler||` (clique para revelar). A renderização é
+  segura: o HTML de quem escreve é sempre escapado (ninguém injeta
+  script pela mensagem) e código/spoiler não formatam por dentro.
+  Menções e links continuam funcionando
+- **Autocompletar** ao digitar: `@` sugere pessoas, `#` canais de
+  texto, `:` emojis pelo nome (inclui `:fst:`) e `/` os comandos da
+  casa — setas + Enter/Tab para aceitar, Esc para fechar, clique
+  também funciona. Comandos: `/dado` (ou `/dado 20`), `/moeda` e
+  `/flip` (resultado como **mensagem do sistema**, ninguém forja),
+  `/shrug`, `/me ação` e `/ajuda`
+- **Chat da sala de voz**: cada sala de voz tem conversa de texto
+  própria (botão **💬 Chat da sala** no palco e 💬 na lista de canais,
+  com contador de não-lidas). Só escreve quem está na sala; o
+  histórico fica guardado e aparece ao entrar/abrir. Reações,
+  responder e fixar funcionam igual ao canal de texto
+- **Categorias e ordem dos canais** (dono): crie categorias no painel
+  ou pelo botão na barra lateral, arraste canais para dentro/fora e
+  reordene (no celular, botões ⬆️⬇️ e seletor de categoria no painel
+  admin → Canais). Cada pessoa dobra/abre as categorias do seu jeito
+  (fica salvo localmente). O **tópico do canal** é editável pelo dono
+  (menu do canal ou painel) e aparece no topo. Apagar uma categoria
+  não apaga os canais — eles voltam para a lista sem categoria
 - Indicador "está digitando…", contador de não-lidas por canal
 - Lista de membros online e de quem está em cada canal de voz
 - Indicador verde de **quem está falando** (no canal, na lista e no palco)
@@ -91,7 +116,14 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   offline para os outros, mas você continua usando tudo; se entrar numa sala
   de voz, aparece na sala como offline) e **atividade** livre de até 60
   caracteres ("jogando Rust"), mostrada na lista de membros
-- Foto, status e atividade ficam guardados **no servidor, pelo apelido**
+- **Cartão de perfil**: clique no nome/avatar de alguém para ver foto
+  grande, **banner** (imagem recortada em 800×240 no navegador,
+  guardada em `uploads/banners/`), **bio** de até 300 caracteres,
+  cargo com cor, status/atividade e **desde quando** a pessoa está no
+  servidor, com botões de DM e mencionar. Banner e bio editam em
+  Configurações → Meu perfil
+- Foto, status, atividade, banner e bio ficam guardados **no
+  servidor, pelo apelido**
   (sem conta): quem entrar com o mesmo apelido usa o mesmo perfil
 - **Mensagem direta (DM)**: clique numa pessoa (membros ou sala de voz) →
   **💬 Mensagem direta**. Conversa privada 1x1 no lugar do canal, com
@@ -135,6 +167,16 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   tem **✕ Parar de assistir** — o vídeo (e o áudio da tela) somem só para
   você, mas o quadro fica no palco com o botão **▶ Assistir transmissão**
   para reabrir na hora, já focado. Sair de uma "live" nunca impede voltar
+- **Prévia da transmissão**: antes de clicar em Assistir, o quadro
+  mostra uma **miniatura ao vivo** do que está passando (imagem de
+  320px atualizada a cada ~4 segundos pelo transmissor, só quando há
+  alguém na sala que ainda não assiste). Custo honesto: ~10–40 KB por
+  miniatura para **cada** pessoa vendo a prévia (o servidor repassa uma
+  cópia para cada uma) — bem menos que a live, e **quem só vê a prévia
+  não conta como espectador** nem recebe vídeo/áudio. Quem transmite
+  pode desligar em Configurações → Voz e vídeo → Tela compartilhada
+  ("Mostrar prévia da minha transmissão"); desligada, o quadro volta a
+  mostrar só o avatar
 - **Volume individual por pessoa (0 a 200%)**: o slider no quadro de cada
   um controla quanto VOCÊ ouve aquela pessoa — voz e áudio da tela dela
   (só para você, fica salvo). Acima de 100% um amplificador (GainNode)
@@ -214,6 +256,10 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   Oceano profundo, Ametista, Terra e Azul royal (escuros). O tema é
   **local**: fica salvo no navegador de cada pessoa e não muda para os
   outros — cada amigo escolhe o dele
+- **Acessibilidade** (Configurações → Aparência, salva localmente):
+  tamanho da fonte das mensagens (12–20px), densidade
+  confortável/compacta e reduzir animações (também respeita o
+  `prefers-reduced-motion` do sistema). Funciona em todos os temas
 
 ### 👑 Poderes de dono
 - Existem se o servidor for iniciado com a variável **`FST_DONO_SENHA`**
@@ -282,6 +328,13 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   canal escolhido (padrão `#geral`), com texto editável usando
   `{nome}` para o apelido. Dá para desligar. Quem já usava o FST não
   recebe boas-vindas retroativas
+- **Regras do servidor** (aba Servidor): texto editável (aceita
+  formatação), liga/desliga. Ligadas, quem nunca aceitou a versão
+  atual vê a tela de regras ao entrar e só conversa/entra na voz
+  depois de clicar em **Entendi e aceito** — o aceite fica registrado
+  por apelido. Ao editar, dá para marcar **pedir aceite de novo** para
+  todo mundo. O dono nunca fica travado. Desligadas por padrão:
+  atualizar o FST não trava ninguém
 - **Sala AFK automática** (aba Servidor): existe uma sala de voz
   **💤 AFK** (criada sozinha se não houver; dá para marcar outra sala
   como AFK na aba Canais ou na aba Servidor). Quem ficar **mudo por

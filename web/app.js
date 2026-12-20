@@ -97,11 +97,17 @@ const defaultSettings = {
   voiceStereo: false,                // voz em estéreo (experimental)
   screenAudioStereo: false,          // modo música: áudio da tela estéreo
   screenAudioBitrateKbps: 192,       // 128/192/256
+  screenPreview: true,               // miniatura de prévia da minha tela
+  fontSize: 15,                      // fonte das mensagens (12–20px)
+  density: "confortavel",            // "confortavel" | "compacta"
+  reduceMotion: false,               // reduzir animações
+  collapsedCats: {},                 // categoria dobrada (só para mim)
 };
 let settings = { ...defaultSettings };
 try {
   const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
-  settings = { ...defaultSettings, ...saved, userVolumes: saved.userVolumes || {} };
+  settings = { ...defaultSettings, ...saved, userVolumes: saved.userVolumes || {},
+               collapsedCats: saved.collapsedCats || {} };
 } catch { /* usa padrão */ }
 function saveSettings() {
   try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch {}
@@ -494,6 +500,136 @@ function afkMinutesLabel(minutes) {
   if (m > 0 && m % 60 === 0) return (m / 60) + " horas";
   return m + " minutos";
 }
+
+// --- formatação de texto estilo Discord (SEGURA) ---
+// Escapa TODO HTML do usuário primeiro na prática: o parser só emite
+// tags próprias (<b>, <i>, <u>, <s>, <code>, <pre>, <blockquote>,
+// spoiler, menção, link http/https) e todo texto do usuário passa por
+// escapeHtml. Código e spoiler NÃO formatam por dentro.
+function mdInline(text) {
+  let html = "";
+  let rest = String(text ?? "");
+  const patterns = [
+    // [regex, montar(match)] — ordem importa: link antes de itálico,
+    // ** antes de *, __ antes de _
+    [/^https?:\/\/[^\s<>"']+/, (m) => {
+      const url = m[0].replace(/[)\].,!?;:]+$/, "");
+      const tail = m[0].slice(url.length);
+      return `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>${escapeHtml(tail)}`;
+    }],
+    [/^\*\*([\s\S]+?)\*\*/, (m) => `<b>${mdInline(m[1])}</b>`],
+    [/^__([\s\S]+?)__/, (m) => `<u>${mdInline(m[1])}</u>`],
+    [/^~~([\s\S]+?)~~/, (m) => `<s>${mdInline(m[1])}</s>`],
+    [/^\*([^*\n]+?)\*/, (m) => `<i>${mdInline(m[1])}</i>`],
+    [/^_([^_\n]+?)_(?![\p{L}\p{N}_])/u, (m) => `<i>${mdInline(m[1])}</i>`],
+    [/^@([\p{L}\p{N}_.-]+)/u, (m) => `<span class="mention">@${escapeHtml(m[1])}</span>`],
+    [/^:fst:/, () => `<img class="inline-fst" src="logo.png" alt="FST" title="FST">`],
+  ];
+  while (rest.length) {
+    let matched = false;
+    for (const [re, build] of patterns) {
+      const m = rest.match(re);
+      if (m) {
+        html += build(m);
+        rest = rest.slice(m[0].length);
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      // consome até o próximo caractere que pode abrir formatação
+      const next = rest.slice(1).search(/[*_~@:]|https?:\/\//);
+      const take = next < 0 ? rest.length : next + 1;
+      html += escapeHtml(rest.slice(0, take));
+      rest = rest.slice(take);
+    }
+  }
+  return html;
+}
+function formatContent(content) {
+  const text = String(content ?? "");
+  let html = "";
+  let rest = text;
+  while (rest.length) {
+    // bloco de código ``` ... ``` (linguagem opcional na 1ª linha)
+    let m = rest.match(/^```[^\n`]*\n?([\s\S]*?)(?:```|$)/);
+    if (rest.startsWith("```") && m) {
+      html += `<pre class="md-code"><code>${escapeHtml(m[1].replace(/\n$/, ""))}</code></pre>`;
+      rest = rest.slice(m[0].length);
+      continue;
+    }
+    // citação: linhas seguidas começando com "> "
+    m = rest.match(/^(?:>[ ]?.*(?:\n|$))+/);
+    if (m && rest.startsWith(">")) {
+      const inner = m[0].replace(/\n$/, "").split("\n")
+        .map((l) => l.replace(/^>[ ]?/, "")).join("\n");
+      html += `<blockquote class="md-quote">${formatContent(inner)}</blockquote>`;
+      rest = rest.slice(m[0].length);
+      continue;
+    }
+    // código inline e spoiler: conteúdo literal, sem formatar dentro
+    m = rest.match(/^`([^`\n]+)`/);
+    if (m) {
+      html += `<code class="md-inline-code">${escapeHtml(m[1])}</code>`;
+      rest = rest.slice(m[0].length);
+      continue;
+    }
+    m = rest.match(/^\|\|([\s\S]+?)\|\|/);
+    if (m) {
+      html += `<span class="md-spoiler" title="Spoiler — clique para revelar" data-spoiler>${escapeHtml(m[1])}</span>`;
+      rest = rest.slice(m[0].length);
+      continue;
+    }
+    // texto comum até o próximo bloco especial
+    const next = rest.slice(1).search(/```|`|\|\||\n>/);
+    const take = next < 0 ? rest.length : next + 1;
+    html += mdInline(rest.slice(0, take));
+    rest = rest.slice(take);
+  }
+  return html;
+}
+
+// --- autocompletar (@pessoa, #canal, :emoji, /comando) ---
+const HOUSE_COMMANDS = [
+  { name: "dado", usage: "/dado ou /dado 20", desc: "Rola um dado (resultado do sistema, para todos)" },
+  { name: "moeda", usage: "/moeda", desc: "Cara ou coroa" },
+  { name: "flip", usage: "/flip", desc: "Cara ou coroa (igual ao /moeda)" },
+  { name: "shrug", usage: "/shrug texto", desc: "Encolhe os ombros ¯\\_(ツ)_/¯" },
+  { name: "me", usage: "/me ação", desc: "Mensagem de ação em itálico" },
+  { name: "ajuda", usage: "/ajuda", desc: "Lista os comandos da casa (só para você)" },
+];
+const EMOJI_NAMES = {
+  fst: ":fst:", sorriso: "😀", risada: "😂", gargalhada: "🤣", feliz: "😊",
+  apaixonado: "😍", oculos: "😎", pensando: "🤔", sono: "😴", choro: "😭",
+  raiva: "😡", festa: "🥳", susto: "😱", cabeca: "🤯", implorando: "🥺",
+  piscada: "😏", revirando: "🙄", careta: "😬", enjoo: "🤢", tonto: "🥴",
+  anjo: "😇", cauboi: "🤠", fantasma: "👻", caveira: "💀", robo: "🤖",
+  joia: "👍", negativo: "👎", palmas: "👏", reza: "🙏", musculo: "💪",
+  ok: "👌", paz: "✌️", ligacao: "🤙", soco: "👊", vulcano: "🖖",
+  aperto: "🤝", continencia: "🫡", olhos: "👀", cerebro: "🧠",
+  coracao: "❤️", fogo: "🔥", estrela: "⭐", raio: "⚡", explosao: "💥",
+  confete: "🎉", trofeu: "🏆", jogo: "🎮", dado: "🎲", cerveja: "🍺",
+  pizza: "🍕", cafe: "☕", fone: "🎧", microfone: "🎤", foto: "📸",
+  computador: "💻", celular: "📱", carro: "🚗", bomba: "💣", coroa: "👑",
+  diamante: "💎", check: "✅", erro: "❌", aviso: "⚠️", sono2: "💤",
+};
+// O que o cursor está digitando agora? Devolve {kind, query, start}
+// (start = onde o token começa) ou null.
+function autocompleteContext(value, cursor) {
+  const text = String(value ?? "");
+  const pos = cursor == null ? text.length : Math.max(0, Math.min(cursor, text.length));
+  const before = text.slice(0, pos);
+  let m = before.match(/^\/([\p{L}]*)$/u);
+  if (m) return { kind: "command", query: m[1].toLowerCase(), start: 0 };
+  m = before.match(/(^|\s)([@#:][\p{L}\p{N}_.-]*)$/u);
+  if (!m) return null;
+  const token = m[2];
+  const kind = token[0] === "@" ? "mention" : token[0] === "#" ? "channel" : "emoji";
+  return { kind, query: token.slice(1).toLowerCase(), start: pos - token.length };
+}
+function foldStartsWith(hay, query) {
+  return foldText(hay).startsWith(foldText(query));
+}
 /* === lógica pura (testável) — fim === */
 
 // ---------------------------------------------------------------------------
@@ -541,6 +677,16 @@ function selectTheme(id) {
   applyTheme();
   renderThemePicker();
 }
+// Acessibilidade local: fonte das mensagens, densidade e animações.
+// prefers-reduced-motion do sistema também é respeitado.
+function applyA11y() {
+  const size = clamp(Number(settings.fontSize) || 15, 12, 20);
+  document.documentElement.style.setProperty("--msg-font-size", size + "px");
+  document.body.classList.toggle("density-compact", settings.density === "compacta");
+  const systemReduce = typeof matchMedia === "function" &&
+    matchMedia("(prefers-reduced-motion: reduce)").matches;
+  document.body.classList.toggle("reduce-motion", !!settings.reduceMotion || systemReduce);
+}
 function renderThemePicker() {
   const current = THEMES.find((t) => t.id === settings.theme);
   for (const [gridId, group] of [["theme-default-grid", "padrao"], ["theme-color-grid", "colorido"]]) {
@@ -573,6 +719,7 @@ if (deviceThemeQuery && deviceThemeQuery.addEventListener) {
   });
 }
 applyTheme();
+applyA11y();
 
 let myUserId = localStorage.getItem("fst-user-id") || "";
 if (!myUserId) {
@@ -592,7 +739,10 @@ const state = {
   senhaRequired: false,
   iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
   serverOffsetMs: 0, // server_time - Date.now()
-  channels: [], messages: {}, users: [], pins: {}, // pins: channelId -> [messageId]
+  channels: [], categories: [], messages: {}, users: [], pins: {}, // pins: channelId -> [messageId]
+  memberSince: {}, // apelido(minúsc.) -> primeira entrada (epoch ms)
+  rulesPending: false, // preciso aceitar as regras antes de conversar
+  voiceChatChannel: null, // chat de texto da sala de voz aberto (id)
   profiles: {}, profile: null, // apelido(minúsc.) -> perfil; meu perfil
   isOwner: false, donoEnabled: false,
   donoSenha: sessionStorage.getItem("fst-dono-senha") || "",
@@ -608,7 +758,8 @@ const state = {
   adminTab: "overview",
   roles: [], userRoles: {}, // cargos visuais (um por apelido)
   server: { name: "FST", subtitle: "Fracos e sem talento", icon: null,
-            afk_enabled: true, afk_minutes: 60, afk_channel_id: null },
+            afk_enabled: true, afk_minutes: 60, afk_channel_id: null,
+            rules_enabled: false, rules_text: "", rules_version: 1 },
   effectiveSpeakerId: null, // saída escolhida se existir; "" = padrão
   wantVoiceChannel: null, // canal de voz para (re)entrar após conectar
 };
@@ -638,6 +789,7 @@ const layout = {
   chatOpen: true,
   chatUnread: 0,
   membersOpen: true,
+  previews: {}, // clientId -> {image, at} miniatura da live (prévia)
 };
 function stageIsActive() {
   return !!voice.channelId || layout.ytPanelOpen || !!(yt.server && yt.server.current);
@@ -883,6 +1035,9 @@ function handleServerEvent(msg) {
       if (msg.user_id) myUserId = msg.user_id;
       state.name = msg.name;
       state.channels = msg.channels || [];
+      state.categories = msg.categories || [];
+      state.memberSince = msg.member_since || {};
+      state.rulesPending = !!msg.rules_pending;
       state.messages = msg.messages || {};
       state.users = msg.users || [];
       state.pins = msg.pins || {};
@@ -910,6 +1065,7 @@ function handleServerEvent(msg) {
       }
       updateAdminVisibility();
       renderChannels(); renderMessages(); renderMembers(); updatePinsUi();
+      maybeShowRules();
       if (state.dmCurrent && !state.dms[state.dmCurrent]) state.dmCurrent = null;
       if (state.dmCurrent) selectDm(state.dmCurrent);
       if (msg.yt) applyYtState(msg.yt, true);
@@ -994,9 +1150,12 @@ function handleServerEvent(msg) {
         if (someoneLeft) playSound("leave");
       }
       for (const u of state.users) {
-        state.profiles[u.name.toLowerCase()] = {
+        const key = u.name.toLowerCase();
+        state.profiles[key] = {
+          ...(state.profiles[key] || {}),
           avatar: u.avatar || null, status: u.status || "online", activity: u.activity || "",
         };
+        if (u.member_since) state.memberSince[key] = u.member_since;
       }
       const meNow = state.users.find((u) => u.id === state.clientId);
       if (meNow) {
@@ -1028,7 +1187,8 @@ function handleServerEvent(msg) {
     case "message": {
       const m = msg.message;
       (state.messages[m.channel_id] ||= []).push(m);
-      if (!state.dmCurrent && m.channel_id === state.currentChannel) {
+      const viewing = !state.dmCurrent && m.channel_id === state.currentChannel;
+      if (viewing) {
         appendMessageEl(m);
         if (stageIsActive() && !layout.chatOpen && m.author_id !== myUserId) {
           layout.chatUnread++;
@@ -1084,6 +1244,10 @@ function handleServerEvent(msg) {
       if (voice.channelId === msg.channel.id) {
         $("voice-channel-name").textContent = msg.channel.name;
         $("vs-channel").textContent = msg.channel.name;
+      }
+      if (state.voiceChatChannel === msg.channel.id) {
+        $("channel-title").textContent = msg.channel.name;
+        $("channel-topic").textContent = "Chat de texto da sala de voz — só quem está na sala escreve; o histórico fica guardado.";
       }
       renderChannels();
       break;
@@ -1202,6 +1366,8 @@ function handleServerEvent(msg) {
     case "server_updated":
       if (msg.server && typeof msg.server === "object") state.server = { ...state.server, ...msg.server };
       if (Array.isArray(msg.channels)) state.channels = msg.channels;
+      if (Array.isArray(msg.categories)) state.categories = msg.categories;
+      maybeShowRules();
       applyServerIdentity();
       renderChannels(); renderMembers();
       if (adminIsOpen()) setTimeout(requestAdminSnapshot, 350);
@@ -1224,6 +1390,25 @@ function handleServerEvent(msg) {
       for (const peer of voice.peers.values()) applyPeerVolume(peer);
       break;
     }
+    case "channels_updated":
+      if (Array.isArray(msg.channels)) state.channels = msg.channels;
+      if (Array.isArray(msg.categories)) state.categories = msg.categories;
+      renderChannels();
+      if (adminIsOpen()) setTimeout(requestAdminSnapshot, 350);
+      break;
+    case "rules_accepted":
+      state.rulesPending = false;
+      $("rules-modal").classList.add("hidden");
+      toast("✅ Regras aceitas. Bem-vindo(a) ao " + (state.server.name || "FST") + "!");
+      break;
+    case "screen_preview":
+      // miniatura da live de quem ainda não estou assistindo
+      if (msg.from_id && typeof msg.image === "string" &&
+          msg.image.startsWith("data:image/")) {
+        layout.previews[msg.from_id] = { image: msg.image, at: Date.now() };
+        renderVoiceTiles();
+      }
+      break;
     case "signal":
       handleSignal(msg).catch((e) => console.warn("signal", e));
       break;
@@ -1287,17 +1472,61 @@ function maybeNotifyMention(m) {
 // ---------------------------------------------------------------------------
 // Canais / membros
 // ---------------------------------------------------------------------------
+function sortedChannelsClient(list) {
+  return [...list].sort((a, b) =>
+    (a.position || 0) - (b.position || 0) || a.name.localeCompare(b.name));
+}
 function renderChannels() {
   const wrap = $("channel-list");
-  const textChans = state.channels.filter((c) => c.type === "text");
-  const voiceChans = state.channels.filter((c) => c.type === "voice");
-  let html = `<div class="chan-group"><span>Canais de texto</span><button data-create="text" title="Criar canal de texto">＋</button></div>`;
-  for (const c of textChans) {
+  const cats = [...(state.categories || [])].sort((a, b) =>
+    (a.position || 0) - (b.position || 0) || a.name.localeCompare(b.name));
+  const catIds = new Set(cats.map((c) => c.id));
+  const dragAttrs = (c) => state.isOwner
+    ? ` draggable="true" data-drag-channel="${escapeHtml(c.id)}" title="Arraste para reordenar ou mudar de categoria (dono)"` : "";
+  const textRow = (c) => {
     const unread = state.unread[c.id] || 0;
-    html += `<div class="channel ${!state.dmCurrent && c.id === state.currentChannel ? "active" : ""} ${unread ? "unread" : ""}" data-text-channel="${escapeHtml(c.id)}">
+    return `<div class="channel ${!state.dmCurrent && !state.voiceChatChannel && c.id === state.currentChannel ? "active" : ""} ${unread ? "unread" : ""}" data-text-channel="${escapeHtml(c.id)}"${dragAttrs(c)}>
       <span class="hash">#</span><span>${escapeHtml(c.name)}</span>
       ${unread ? `<span class="badge">${unread}</span>` : ""}
       ${state.isOwner ? `<button class="chan-menu-btn" data-chan-menu="${escapeHtml(c.id)}" title="Opções do canal (dono)">⋯</button>` : ""}</div>`;
+  };
+  const voiceRow = (c) => {
+    const occupants = state.users.filter((u) => u.voice_channel === c.id);
+    const unread = state.unread[c.id] || 0;
+    let html = `<div class="channel ${voice.channelId === c.id ? "active" : ""}" data-voice-channel="${escapeHtml(c.id)}" title="${c.afk ? "Sala AFK: quem fica mudo por " + escapeHtml(afkMinutesLabel(state.server.afk_minutes || 60)) + " cai aqui" : "Clique para entrar na voz"}"${dragAttrs(c)}>
+      <span class="hash">${c.afk ? "💤" : "🔊"}</span><span>${escapeHtml(c.name)}</span>${c.afk ? `<span class="afk-tag" title="Sala AFK automática">AFK</span>` : ""}
+      <button class="chan-menu-btn voice-chat-btn ${state.voiceChatChannel === c.id ? "on" : ""}" data-voice-chat="${escapeHtml(c.id)}" title="Chat de texto desta sala de voz">💬${unread ? `<span class="badge">${unread}</span>` : ""}</button>
+      ${state.isOwner ? `<button class="chan-menu-btn" data-chan-menu="${escapeHtml(c.id)}" title="Opções do canal (dono)">⋯</button>` : ""}</div>`;
+    if (occupants.length) {
+      html += `<div class="voice-occupants">` + occupants.map((u) => `
+        <div class="occupant" data-occupant="${escapeHtml(u.id)}" title="Clique para opções">
+          ${avatarWithStatusHtml(u)}
+          <span>${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}</span>
+          ${voice.channelId === c.id && u.id !== state.clientId ? qualityDotHtml(u.id) : ""}
+          ${voice.channelId === c.id && voice.peers.get(u.id)?.iceWarn ? `<span class="occ-ice-warn" title="${escapeHtml(iceWarnText(u.name))}">⚠️ sem conexão direta</span>` : ""}
+          <span class="occ-icons">${u.muted || u.deafened ? `<span title="${u.server_muted || u.server_deafened ? "Mutado pelo dono (ninguém ouve)" : "Microfone mutado"}">${ICON_MIC_OFF}</span>` : ""}${u.deafened ? `<span title="${u.server_deafened ? "Ensurdecido pelo dono" : "Ensurdecido (headset mutado)"}">${ICON_HEADSET_OFF}</span>` : ""}${u.camera ? "📹" : ""}${u.screen ? `<span class="occ-live" title="Transmitindo a tela">🔴 AO VIVO 👁 ${countWatchers(state.users, u.id)}</span>` : ""}</span>
+        </div>`).join("") + `</div>`;
+    }
+    return html;
+  };
+  const groupHtml = (kind, catId) => {
+    const list = sortedChannelsClient(state.channels.filter((c) =>
+      c.type === kind && (catId ? c.category_id === catId
+        : !c.category_id || !catIds.has(c.category_id))));
+    return list.map(kind === "text" ? textRow : voiceRow).join("");
+  };
+  let html = "";
+  const hasCats = cats.length > 0;
+  // sem categorias: lista plana de sempre; com categorias: agrupado
+  html += `<div class="chan-group" data-drop-cat=""><span>Canais de texto</span><button data-create="text" title="Criar canal de texto">＋</button></div>`;
+  html += groupHtml("text", null);
+  for (const cat of cats) {
+    const collapsed = !!(settings.collapsedCats || {})[cat.id];
+    const inner = groupHtml("text", cat.id) + groupHtml("voice", cat.id);
+    html += `<div class="chan-group chan-cat" data-cat-head="${escapeHtml(cat.id)}" data-drop-cat="${escapeHtml(cat.id)}" title="Clique para ${collapsed ? "abrir" : "dobrar"} a categoria">
+      <span>${collapsed ? "▸" : "▾"} ${escapeHtml(cat.name)}</span>
+      ${state.isOwner ? `<button data-cat-menu="${escapeHtml(cat.id)}" title="Opções da categoria (dono)">⋯</button>` : ""}</div>`;
+    if (!collapsed) html += inner || `<div class="chan-empty">categoria vazia</div>`;
   }
   const dmNames = Object.keys(state.dms).sort((a, b) => a.localeCompare(b));
   if (dmNames.length) {
@@ -1311,30 +1540,25 @@ function renderChannels() {
         ${unread ? `<span class="badge">${unread}</span>` : ""}</div>`;
     }
   }
-  html += `<div class="chan-group"><span>Canais de voz</span><button data-create="voice" title="Criar canal de voz">＋</button></div>`;
-  for (const c of voiceChans) {
-    const occupants = state.users.filter((u) => u.voice_channel === c.id);
-    html += `<div class="channel ${voice.channelId === c.id ? "active" : ""}" data-voice-channel="${escapeHtml(c.id)}" title="${c.afk ? "Sala AFK: quem fica mudo por " + escapeHtml(afkMinutesLabel(state.server.afk_minutes || 60)) + " cai aqui" : "Clique para entrar na voz"}">
-      <span class="hash">${c.afk ? "💤" : "🔊"}</span><span>${escapeHtml(c.name)}</span>${c.afk ? `<span class="afk-tag" title="Sala AFK automática">AFK</span>` : ""}
-      ${state.isOwner ? `<button class="chan-menu-btn" data-chan-menu="${escapeHtml(c.id)}" title="Opções do canal (dono)">⋯</button>` : ""}</div>`;
-    if (occupants.length) {
-      html += `<div class="voice-occupants">` + occupants.map((u) => `
-        <div class="occupant" data-occupant="${escapeHtml(u.id)}" title="Clique para opções">
-          ${avatarWithStatusHtml(u)}
-          <span>${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}</span>
-          ${voice.channelId === c.id && u.id !== state.clientId ? qualityDotHtml(u.id) : ""}
-          ${voice.channelId === c.id && voice.peers.get(u.id)?.iceWarn ? `<span class="occ-ice-warn" title="${escapeHtml(iceWarnText(u.name))}">⚠️ sem conexão direta</span>` : ""}
-          <span class="occ-icons">${u.muted || u.deafened ? `<span title="${u.server_muted || u.server_deafened ? "Mutado pelo dono (ninguém ouve)" : "Microfone mutado"}">${ICON_MIC_OFF}</span>` : ""}${u.deafened ? `<span title="${u.server_deafened ? "Ensurdecido pelo dono" : "Ensurdecido (headset mutado)"}">${ICON_HEADSET_OFF}</span>` : ""}${u.camera ? "📹" : ""}${u.screen ? `<span class="occ-live" title="Transmitindo a tela">🔴 AO VIVO 👁 ${countWatchers(state.users, u.id)}</span>` : ""}</span>
-        </div>`).join("") + `</div>`;
-    }
-  }
+  html += `<div class="chan-group" data-drop-cat=""><span>Canais de voz</span><button data-create="voice" title="Criar canal de voz">＋</button></div>`;
+  html += groupHtml("voice", null);
+  if (hasCats && state.isOwner)
+    html += `<div class="chan-group"><button class="chan-new-cat" data-new-category title="Criar categoria (dono)">＋ Nova categoria</button></div>`;
+  else if (state.isOwner)
+    html += `<div class="chan-group"><button class="chan-new-cat" data-new-category title="Criar categoria para agrupar canais (dono)">＋ Nova categoria</button></div>`;
   wrap.innerHTML = html;
   wrap.querySelectorAll("[data-text-channel]").forEach((el) =>
     el.addEventListener("click", () => selectTextChannel(el.dataset.textChannel)));
   wrap.querySelectorAll("[data-voice-channel]").forEach((el) =>
-    el.addEventListener("click", () => {
+    el.addEventListener("click", (e) => {
+      if (e.target.closest("[data-voice-chat],[data-chan-menu]")) return;
       if (voice.channelId === el.dataset.voiceChannel) return;
-      joinVoice(el.dataset.voiceChannel).catch((e) => toast("Erro ao entrar na voz: " + e.message));
+      joinVoice(el.dataset.voiceChannel).catch((err) => toast("Erro ao entrar na voz: " + err.message));
+    }));
+  wrap.querySelectorAll("[data-voice-chat]").forEach((el) =>
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      selectVoiceChat(el.dataset.voiceChat);
     }));
   wrap.querySelectorAll("[data-create]").forEach((el) =>
     el.addEventListener("click", () => openChannelModal(el.dataset.create)));
@@ -1345,12 +1569,114 @@ function renderChannels() {
       e.stopPropagation();
       openChannelMenu(el.dataset.chanMenu, e.clientX, e.clientY);
     }));
+  wrap.querySelectorAll("[data-cat-head]").forEach((el) =>
+    el.addEventListener("click", (e) => {
+      if (e.target.closest("[data-cat-menu]")) return;
+      const id = el.dataset.catHead;
+      settings.collapsedCats = settings.collapsedCats || {};
+      settings.collapsedCats[id] = !settings.collapsedCats[id];
+      saveSettings();
+      renderChannels();
+    }));
+  wrap.querySelectorAll("[data-cat-menu]").forEach((el) =>
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openCategoryMenu(el.dataset.catMenu, e.clientX, e.clientY);
+    }));
+  wrap.querySelectorAll("[data-new-category]").forEach((el) =>
+    el.addEventListener("click", () => {
+      const name = prompt("Nome da nova categoria:");
+      if (name && name.trim()) ownerAction("create_category", { name: name.trim() });
+    }));
   wrap.querySelectorAll("[data-occupant]").forEach((el) =>
     el.addEventListener("click", (e) => {
       const u = userById(el.dataset.occupant);
       if (u && u.id !== state.clientId) openMemberMenu(u, e.clientX, e.clientY);
     }));
+  if (state.isOwner) wireChannelDrag(wrap);
   updateSpeakingUi();
+}
+// Arrastar canal (só dono): soltar sobre outro canal = antes dele;
+// soltar sobre o cabeçalho de uma categoria/grupo = fim daquela lista.
+let dragChannelId = null;
+function wireChannelDrag(wrap) {
+  wrap.querySelectorAll("[data-drag-channel]").forEach((el) => {
+    el.addEventListener("dragstart", (e) => {
+      dragChannelId = el.dataset.dragChannel;
+      e.dataTransfer.effectAllowed = "move";
+      try { e.dataTransfer.setData("text/plain", dragChannelId); } catch {}
+    });
+    el.addEventListener("dragend", () => { dragChannelId = null; });
+    el.addEventListener("dragover", (e) => {
+      if (!dragChannelId || dragChannelId === el.dataset.dragChannel) return;
+      const drag = channelById(dragChannelId), target = channelById(el.dataset.dragChannel);
+      if (!drag || !target || drag.type !== target.type) return;
+      e.preventDefault();
+      el.classList.add("drop-target");
+    });
+    el.addEventListener("dragleave", () => el.classList.remove("drop-target"));
+    el.addEventListener("drop", (e) => {
+      e.preventDefault();
+      el.classList.remove("drop-target");
+      const drag = channelById(dragChannelId), target = channelById(el.dataset.dragChannel);
+      if (!drag || !target || drag.id === target.id || drag.type !== target.type) return;
+      const group = sortedChannelsClient(state.channels.filter((c) =>
+        c.type === drag.type && c.id !== drag.id &&
+        (c.category_id || null) === (target.category_id || null)));
+      const index = Math.max(0, group.findIndex((c) => c.id === target.id));
+      ownerAction("move_channel", {
+        channel_id: drag.id, category_id: target.category_id || "", index,
+      });
+      dragChannelId = null;
+    });
+  });
+  wrap.querySelectorAll("[data-drop-cat]").forEach((el) => {
+    el.addEventListener("dragover", (e) => {
+      if (dragChannelId) { e.preventDefault(); el.classList.add("drop-target"); }
+    });
+    el.addEventListener("dragleave", () => el.classList.remove("drop-target"));
+    el.addEventListener("drop", (e) => {
+      e.preventDefault();
+      el.classList.remove("drop-target");
+      if (!dragChannelId) return;
+      ownerAction("move_channel", {
+        channel_id: dragChannelId, category_id: el.dataset.dropCat || "",
+        index: 9999,
+      });
+      dragChannelId = null;
+    });
+  });
+}
+function openCategoryMenu(catId, x, y) {
+  const cat = (state.categories || []).find((c) => c.id === catId);
+  if (!cat || !state.isOwner) return;
+  const cats = [...state.categories].sort((a, b) => (a.position || 0) - (b.position || 0));
+  const idx = cats.findIndex((c) => c.id === catId);
+  const moveCat = (dir) => {
+    const ids = cats.map((c) => c.id);
+    const j = idx + dir;
+    if (j < 0 || j >= ids.length) return;
+    [ids[idx], ids[j]] = [ids[j], ids[idx]];
+    ownerAction("reorder_categories", { ids });
+  };
+  openContextMenu(x, y,
+    `<div class="ctx-head">📁 ${escapeHtml(cat.name)}</div>
+     <div class="ctx-sub">Categoria (ações de dono)</div>`,
+    [
+      { label: "✏️ Renomear categoria", fn: () => {
+          const name = prompt("Novo nome da categoria:", cat.name);
+          if (name && name.trim())
+            ownerAction("rename_category", { category_id: cat.id, name: name.trim() });
+        } },
+      { label: "⬆️ Mover categoria para cima", fn: () => moveCat(-1) },
+      { label: "⬇️ Mover categoria para baixo", fn: () => moveCat(1) },
+      { label: "➕ Criar canal de texto aqui", fn: () => openChannelModal("text", cat.id) },
+      { label: "➕ Criar canal de voz aqui", fn: () => openChannelModal("voice", cat.id) },
+      { label: "🗑️ Apagar categoria", danger: true, fn: () => {
+          if (confirm(`Apagar a categoria "${cat.name}"? Os canais continuam, só saem da categoria.`))
+            ownerAction("delete_category", { category_id: cat.id });
+        } },
+    ]);
 }
 
 function renderMembers() {
@@ -1378,6 +1704,7 @@ function renderMembers() {
 function selectTextChannel(id) {
   state.currentChannel = id;
   state.dmCurrent = null;
+  state.voiceChatChannel = null;
   state.unread[id] = 0;
   clearReply();
   closeHeadPanels();
@@ -1396,8 +1723,35 @@ function selectTextChannel(id) {
   $("msg-input").focus();
 }
 
+// Chat de texto da sala de voz: mesma conversa de sempre, ligada à
+// sala. Só quem está na sala escreve (o servidor confere); o histórico
+// fica guardado e aparece ao entrar/abrir.
+function selectVoiceChat(id) {
+  const c = channelById(id);
+  if (!c) return;
+  state.voiceChatChannel = id;
+  state.currentChannel = id;
+  state.dmCurrent = null;
+  state.unread[id] = 0;
+  clearReply();
+  closeHeadPanels();
+  $("search-input").value = "";
+  $("btn-pins").classList.remove("hidden");
+  $("search-input").classList.remove("hidden");
+  document.querySelector("#chat-header .hash").textContent = "🔊";
+  $("channel-title").textContent = c.name;
+  $("channel-topic").textContent =
+    "Chat de texto da sala de voz — só quem está na sala escreve; o histórico fica guardado.";
+  $("msg-input").placeholder = voice.channelId === id
+    ? `Conversar no chat da sala ${c.name}`
+    : `Entre na sala ${c.name} para escrever aqui`;
+  renderChannels(); renderMessages(); renderTyping(); updatePinsUi();
+  if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
+  $("msg-input").focus();
+}
 function selectDm(nick) {
   state.dmCurrent = nick;
+  state.voiceChatChannel = null;
   state.dmUnread[nick] = 0;
   if (!state.dms[nick]) state.dms[nick] = [];
   clearReply();
@@ -1427,14 +1781,9 @@ function formatTime(ts) {
 }
 
 function renderContent(content) {
-  // escapa TUDO primeiro (sem XSS), depois destaca @menções e links
-  let html = escapeHtml(content);
-  html = html.replace(/@([\p{L}\p{N}_.-]+)/gu, '<span class="mention">@$1</span>');
-  html = html.replace(/(https?:\/\/[^\s<]+)/g,
-    '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
-  html = html.replace(/:fst:/g,
-    '<img class="inline-fst" src="logo.png" alt="FST" title="FST">');
-  return html;
+  // formatação estilo Discord com escape total do HTML do usuário
+  // (ver formatContent na lógica pura; testado contra XSS)
+  return formatContent(content);
 }
 
 function attachmentHtml(a) {
@@ -1503,6 +1852,19 @@ function messageEl(m) {
     </div>`}`;
   const img = div.querySelector("[data-lightbox]");
   if (img) img.addEventListener("click", () => openLightbox(img.dataset.lightbox));
+  div.querySelectorAll("[data-spoiler]").forEach((sp) =>
+    sp.addEventListener("click", () => sp.classList.add("revealed")));
+  // clicar no nome/avatar abre o cartão de perfil (não nas mensagens do sistema)
+  if (!m.system) {
+    const head = div.querySelector(".msg-author");
+    const av = div.querySelector(":scope > .avatar");
+    for (const el of [head, av]) {
+      if (!el) continue;
+      el.classList.add("clickable-profile");
+      el.title = "Ver perfil de " + author;
+      el.addEventListener("click", () => openProfileCard(author));
+    }
+  }
   if (!isDm) {
     div.querySelector("[data-reply]").addEventListener("click", () => setReply(m));
     div.querySelector("[data-pin]").addEventListener("click", () =>
@@ -1691,6 +2053,17 @@ function sendChat() {
   const input = $("msg-input");
   const content = input.value.trim();
   if (!content) return;
+  if (/^\/ajuda\b/i.test(content)) {
+    input.value = "";
+    closeAutocomplete();
+    toast("Comandos da casa: " + HOUSE_COMMANDS.map((c) => c.usage).join(" · "), 9000);
+    return;
+  }
+  if (state.rulesPending) { maybeShowRules(); return; }
+  if (state.voiceChatChannel && voice.channelId !== state.voiceChatChannel) {
+    toast("Entre na sala de voz para escrever no chat dela.");
+    return;
+  }
   if (!state.authed) { toast("Você ainda não entrou. Aguarde a conexão."); return; }
   if (state.dmCurrent) {
     send({ event: "dm_message", to: state.dmCurrent, content });
@@ -1803,6 +2176,165 @@ function insertAtCursor(input, text) {
   input.setSelectionRange(pos, pos);
 }
 
+
+// --- autocompletar na caixa de mensagem (@ # : /) ---
+let autocomplete = null; // {ctx, items, index}
+function autocompleteItems(ctx) {
+  const q = ctx.query;
+  if (ctx.kind === "command")
+    return HOUSE_COMMANDS.filter((c) => foldStartsWith(c.name, q))
+      .map((c) => ({ label: "/" + c.name, hint: c.desc, insert: "/" + c.name + " " }));
+  if (ctx.kind === "mention") {
+    const names = new Map();
+    for (const u of state.users) if (u.name) names.set(u.name.toLowerCase(), u.name);
+    for (const key of Object.keys(state.profiles || {}))
+      if (!names.has(key)) names.set(key, key);
+    return [...names.values()]
+      .filter((n) => foldText(n).includes(foldText(q)))
+      .sort((a, b) => a.localeCompare(b)).slice(0, 8)
+      .map((n) => ({ label: "@" + n, hint: "", insert: "@" + n + " " }));
+  }
+  if (ctx.kind === "channel")
+    return state.channels.filter((c) => c.type === "text" &&
+        foldText(c.name).includes(foldText(q)))
+      .slice(0, 8)
+      .map((c) => ({ label: "#" + c.name, hint: c.topic || "", insert: "#" + c.name + " " }));
+  // emoji pelo nome
+  return Object.entries(EMOJI_NAMES)
+    .filter(([name]) => foldStartsWith(name, q) || foldText(name).includes(foldText(q)))
+    .slice(0, 8)
+    .map(([name, emoji]) => ({
+      label: (emoji === ":fst:" ? "FST" : emoji) + " :" + name + ":",
+      hint: "", insert: emoji === ":fst:" ? ":fst: " : emoji + " ",
+    }));
+}
+function closeAutocomplete() {
+  autocomplete = null;
+  const box = $("autocomplete-box");
+  if (box) box.classList.add("hidden");
+}
+function updateAutocomplete() {
+  const input = $("msg-input");
+  const box = $("autocomplete-box");
+  if (!input || !box) return;
+  const ctx = autocompleteContext(input.value, input.selectionStart);
+  if (!ctx) { closeAutocomplete(); return; }
+  const items = autocompleteItems(ctx);
+  if (!items.length) { closeAutocomplete(); return; }
+  const keepIndex = autocomplete && autocomplete.ctx.kind === ctx.kind &&
+    autocomplete.ctx.start === ctx.start
+    ? Math.min(autocomplete.index, items.length - 1) : 0;
+  autocomplete = { ctx, items, index: keepIndex };
+  box.innerHTML = items.map((it, i) =>
+    `<button type="button" class="ac-item ${i === keepIndex ? "active" : ""}" data-ac="${i}">
+       <span>${escapeHtml(it.label)}</span>${it.hint ? `<small>${escapeHtml(it.hint)}</small>` : ""}
+     </button>`).join("");
+  box.classList.remove("hidden");
+  box.querySelectorAll("[data-ac]").forEach((btn) =>
+    btn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      applyAutocomplete(Number(btn.dataset.ac));
+    }));
+}
+function applyAutocomplete(index) {
+  if (!autocomplete) return;
+  const input = $("msg-input");
+  const item = autocomplete.items[index ?? autocomplete.index];
+  if (!item) return;
+  const start = autocomplete.ctx.start;
+  const cursor = input.selectionStart ?? input.value.length;
+  input.value = input.value.slice(0, start) + item.insert + input.value.slice(cursor);
+  const pos = start + item.insert.length;
+  input.focus();
+  input.setSelectionRange(pos, pos);
+  closeAutocomplete();
+  onTypingInput();
+}
+// Teclas do autocompletar: true = consumiu a tecla.
+function autocompleteKeydown(e) {
+  if (!autocomplete) return false;
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    const n = autocomplete.items.length;
+    autocomplete.index = (autocomplete.index + (e.key === "ArrowDown" ? 1 : -1) + n) % n;
+    updateAutocomplete();
+    return true;
+  }
+  if (e.key === "Enter" || e.key === "Tab") {
+    e.preventDefault();
+    applyAutocomplete();
+    return true;
+  }
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    closeAutocomplete();
+    return true;
+  }
+  return false;
+}
+
+// --- cartão de perfil completo ---
+function memberSinceLabel(name) {
+  const ts = state.memberSince[String(name || "").toLowerCase()];
+  if (!ts) return "";
+  return new Date(ts).toLocaleDateString("pt-BR",
+    { day: "2-digit", month: "long", year: "numeric" });
+}
+function openProfileCard(name) {
+  const nick = String(name || "").trim();
+  if (!nick) return;
+  const prof = state.profiles[nick.toLowerCase()] || {};
+  const online = state.users.find((u) => u.name.toLowerCase() === nick.toLowerCase());
+  const status = online ? online.status : (prof.status === "invisible" ? "offline" : prof.status || "offline");
+  const activity = online ? online.activity : prof.activity;
+  const since = memberSinceLabel(nick);
+  const isMe = nick.toLowerCase() === String(state.name || "").toLowerCase();
+  $("profile-card").innerHTML = `
+    <div class="pc-banner">${prof.banner
+      ? `<img src="${escapeHtml(prof.banner)}" alt="">` : ""}</div>
+    <div class="pc-body">
+      <div class="pc-avatar">${avatarHtml(nick, "avatar pc-avatar-img", prof.avatar)}${statusDotHtml(status)}</div>
+      <div class="pc-name">${nameHtml(nick, !!(online && online.is_owner))}</div>
+      <div class="pc-sub">${escapeHtml(statusLabel(status))}${activity ? " · " + escapeHtml(activity) : ""}</div>
+      ${prof.bio ? `<div class="pc-bio">${renderContent(prof.bio)}</div>` : ""}
+      ${since ? `<div class="pc-since">No servidor desde ${escapeHtml(since)}</div>` : ""}
+      <div class="pc-actions">
+        ${isMe
+          ? `<button class="btn-small" data-pc="edit">✏️ Editar meu perfil</button>`
+          : `<button class="btn-small" data-pc="dm">💬 Enviar DM</button>
+             <button class="btn-small" data-pc="mention">@ Mencionar</button>`}
+        <button class="btn-small" data-pc="close">Fechar</button>
+      </div>
+    </div>`;
+  $("profile-modal").classList.remove("hidden");
+  $("profile-card").querySelectorAll("[data-pc]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const act = btn.dataset.pc;
+      $("profile-modal").classList.add("hidden");
+      if (act === "dm") selectDm(nick);
+      else if (act === "edit") openSettings();
+      else if (act === "mention") {
+        const input = $("msg-input");
+        insertAtCursor(input, "@" + nick + " ");
+        if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
+      }
+    }));
+}
+
+// --- regras do servidor (aceite na primeira entrada) ---
+function maybeShowRules() {
+  const modal = $("rules-modal");
+  if (!modal) return;
+  const srv = state.server || {};
+  const show = state.authed && state.rulesPending && !state.isOwner &&
+    srv.rules_enabled && String(srv.rules_text || "").trim();
+  if (!show) { modal.classList.add("hidden"); return; }
+  $("rules-title").textContent = "📜 Regras do " + (srv.name || "servidor");
+  $("rules-text").innerHTML = renderContent(srv.rules_text);
+  modal.classList.remove("hidden");
+}
+
 // --- menu de contexto (membro / canal) ---
 function openContextMenu(x, y, headHtml, items) {
   const menu = $("context-menu");
@@ -1826,6 +2358,7 @@ function ownerAction(action, extra = {}) {
 }
 function openMemberMenu(u, x, y) {
   const items = [
+    { label: `👤 Ver perfil`, fn: () => openProfileCard(u.name) },
     { label: `💬 Mensagem direta`, fn: () => selectDm(u.name) },
   ];
   if (state.isOwner && !u.is_owner) {
@@ -1860,19 +2393,50 @@ function openMemberMenu(u, x, y) {
 function openChannelMenu(channelId, x, y) {
   const c = channelById(channelId);
   if (!c || !state.isOwner) return;
+  const group = sortedChannelsClient(state.channels.filter((x) =>
+    x.type === c.type && (x.category_id || null) === (c.category_id || null)));
+  const idx = group.findIndex((x) => x.id === c.id);
+  const moveInGroup = (dir) => {
+    const j = idx + dir;
+    if (j < 0 || j >= group.length) return;
+    // move_channel insere antes do índice no grupo sem o canal:
+    // subir = índice do vizinho; descer = depois do vizinho
+    ownerAction("move_channel", {
+      channel_id: c.id, category_id: c.category_id || "",
+      index: dir < 0 ? j : j,
+    });
+  };
+  const items = [
+    { label: "✏️ Renomear canal", fn: () => {
+        const name = prompt("Novo nome do canal:", c.name);
+        if (name && name.trim()) ownerAction("rename_channel", { channel_id: c.id, name: name.trim() });
+      } },
+    { label: "📝 Editar tópico", fn: () => {
+        const topic = prompt("Tópico do canal (vazio apaga):", c.topic || "");
+        if (topic !== null)
+          ownerAction("set_channel_topic", { channel_id: c.id, topic: topic.trim() });
+      } },
+    { label: "⬆️ Mover para cima", fn: () => moveInGroup(-1) },
+    { label: "⬇️ Mover para baixo", fn: () => moveInGroup(1) },
+  ];
+  for (const cat of state.categories || []) {
+    if (cat.id !== c.category_id)
+      items.push({ label: `📁 Mover para a categoria ${escapeHtml(cat.name)}`,
+        fn: () => ownerAction("move_channel", {
+          channel_id: c.id, category_id: cat.id, index: 9999 }) });
+  }
+  if (c.category_id)
+    items.push({ label: "📁 Tirar da categoria",
+      fn: () => ownerAction("move_channel", {
+        channel_id: c.id, category_id: "", index: 9999 }) });
+  items.push({ label: "🗑️ Apagar canal", danger: true, fn: () => {
+      if (confirm(`Apagar o canal "${c.name}" para todo mundo?${c.type === "text" ? " O histórico dele some junto." : " Quem estiver na voz sai."}`))
+        ownerAction("delete_channel", { channel_id: c.id });
+    } });
   openContextMenu(x, y,
     `<div class="ctx-head">${c.type === "voice" ? "🔊" : "#"} ${escapeHtml(c.name)}</div>
      <div class="ctx-sub">Ações de dono</div>`,
-    [
-      { label: "✏️ Renomear canal", fn: () => {
-          const name = prompt("Novo nome do canal:", c.name);
-          if (name && name.trim()) ownerAction("rename_channel", { channel_id: c.id, name: name.trim() });
-        } },
-      { label: "🗑️ Apagar canal", danger: true, fn: () => {
-          if (confirm(`Apagar o canal "${c.name}" para todo mundo?${c.type === "text" ? " O histórico dele some junto." : " Quem estiver na voz sai."}`))
-            ownerAction("delete_channel", { channel_id: c.id });
-        } },
-    ]);
+    items);
 }
 
 // --- soundboard: sons sintetizados (WebAudio, sem arquivos) ---
@@ -1995,6 +2559,54 @@ async function uploadAvatarFile(file) {
   } finally {
     URL.revokeObjectURL(url);
   }
+}
+async function uploadBannerFile(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((res, rej) => {
+      const i = new Image();
+      i.onload = () => res(i);
+      i.onerror = rej;
+      i.src = url;
+    });
+    // recorta no formato do banner (800x240) e reduz aqui no navegador
+    const targetRatio = 800 / 240;
+    const ratio = img.naturalWidth / img.naturalHeight;
+    let sw = img.naturalWidth, sh = img.naturalHeight, sx = 0, sy = 0;
+    if (ratio > targetRatio) { sw = img.naturalHeight * targetRatio; sx = (img.naturalWidth - sw) / 2; }
+    else { sh = img.naturalWidth / targetRatio; sy = (img.naturalHeight - sh) / 2; }
+    const canvas = document.createElement("canvas");
+    canvas.width = 800; canvas.height = 240;
+    canvas.getContext("2d").drawImage(img, sx, sy, sw, sh, 0, 0, 800, 240);
+    const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.82));
+    if (!blob) throw new Error("Não consegui preparar o banner neste navegador.");
+    const check = validateUploadFile({ name: "banner.jpg", size: blob.size }, true);
+    if (!check.ok) throw new Error(check.error);
+    const r = await fetch("/api/banner", {
+      method: "POST",
+      headers: { ...uploadHeaders("banner.jpg"), "Content-Type": "image/jpeg" },
+      body: blob,
+    });
+    let data = {};
+    try { data = await r.json(); } catch {}
+    if (!r.ok) throw new Error(data.error || ("O servidor recusou o banner (erro " + r.status + ")."));
+    if (!state.profile) state.profile = { avatar: null, status: "online", activity: "" };
+    state.profile.banner = data.url;
+    state.profiles[state.name.toLowerCase()] = state.profile;
+    refreshBannerPreview();
+    toast("🖼️ Banner do perfil atualizado.");
+  } catch (e) {
+    toast("🖼️ " + (e.message || "Não consegui enviar o banner."), 6000);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+function refreshBannerPreview() {
+  const el = $("set-banner-preview");
+  if (!el) return;
+  const url = state.profile && state.profile.banner;
+  el.innerHTML = url ? `<img src="${escapeHtml(url)}" alt="">` : "";
+  el.classList.toggle("empty", !url);
 }
 function refreshAvatarPreview() {
   const el = $("set-avatar-preview");
@@ -2358,35 +2970,122 @@ function adminPersonAction(btn) {
 }
 function renderAdminChannels(snap) {
   const textCount = snap.channels.filter((c) => c.type === "text").length;
-  $("admin-channels").innerHTML = snap.channels.map((c, index) => {
+  const cats = [...(snap.categories || [])].sort((a, b) =>
+    (a.position || 0) - (b.position || 0) || a.name.localeCompare(b.name));
+  const catName = (id) => {
+    const cat = cats.find((c) => c.id === id);
+    return cat ? cat.name : "";
+  };
+  let html = `<h4>Categorias</h4>
+    <div class="admin-row-form">
+      <input id="admin-new-category-name" type="text" maxlength="32"
+        placeholder="Nome da categoria (ex.: Jogos, Conversa)" autocomplete="off">
+      <button class="btn-small" id="admin-create-category">＋ Criar categoria</button>
+    </div>
+    <p class="set-sub">Arraste os canais na barra lateral para reordenar e mudar de categoria — ou use os botões ↑ ↓ e o seletor aqui (funciona no celular). Clique no nome da categoria na barra lateral para dobrar/abrir (só para você).</p>`;
+  html += cats.map((cat, ci) => `<div class="admin-row">
+      <div class="admin-main"><b>📁 ${escapeHtml(cat.name)}</b>
+        <small>${snap.channels.filter((c) => c.category_id === cat.id).length} canal(is)</small></div>
+      <div class="admin-actions">
+        <button class="btn-small" data-admin-cat="up" data-cat="${ci}" ${ci === 0 ? "disabled" : ""} title="Mover categoria para cima">⬆️</button>
+        <button class="btn-small" data-admin-cat="down" data-cat="${ci}" ${ci === cats.length - 1 ? "disabled" : ""} title="Mover categoria para baixo">⬇️</button>
+        <button class="btn-small" data-admin-cat="rename" data-cat="${ci}">✏️ Renomear</button>
+        <button class="btn-small danger" data-admin-cat="delete" data-cat="${ci}">🗑️ Apagar</button>
+      </div>
+    </div>`).join("");
+  html += `<h4>Canais</h4>`;
+  const ordered = [...snap.channels].sort((a, b) =>
+    a.type.localeCompare(b.type) ||
+    String(a.category_id || "").localeCompare(String(b.category_id || "")) ||
+    (a.position || 0) - (b.position || 0));
+  html += ordered.map((c) => {
+    const index = snap.channels.indexOf(c);
     const info = c.type === "text"
       ? `${c.messages} mensagem(ns) guardada(s)${c.topic ? " · " + escapeHtml(c.topic) : ""}`
       : (c.occupants.length ? "na sala: " + c.occupants.map(escapeHtml).join(", ") : "sala vazia");
     const lastText = c.type === "text" && textCount <= 1;
+    const group = ordered.filter((x) => x.type === c.type &&
+      (x.category_id || null) === (c.category_id || null));
+    const gi = group.findIndex((x) => x.id === c.id);
     return `<div class="admin-row">
       <div class="admin-main"><b>${c.type === "voice" ? (c.afk ? "💤" : "🔊") : "#"} ${escapeHtml(c.name)}</b>
-        <span class="admin-tag">${c.type === "voice" ? "voz" : "texto"}</span>${c.afk ? `<span class="admin-tag on">sala AFK</span>` : ""}
+        <span class="admin-tag">${c.type === "voice" ? "voz" : "texto"}</span>${c.afk ? `<span class="admin-tag on">sala AFK</span>` : ""}${c.category_id ? `<span class="admin-tag">📁 ${escapeHtml(catName(c.category_id))}</span>` : ""}
         <small>${info}</small>
       </div>
       <div class="admin-actions">
+        <button class="btn-small" data-admin-chan="up" data-channel="${index}" ${gi <= 0 ? "disabled" : ""} title="Mover para cima">⬆️</button>
+        <button class="btn-small" data-admin-chan="down" data-channel="${index}" ${gi >= group.length - 1 ? "disabled" : ""} title="Mover para baixo">⬇️</button>
+        <select data-admin-chan-cat="${index}" title="Categoria do canal">
+          <option value="" ${!c.category_id ? "selected" : ""}>Sem categoria</option>
+          ${cats.map((cat) => `<option value="${escapeHtml(cat.id)}" ${c.category_id === cat.id ? "selected" : ""}>📁 ${escapeHtml(cat.name)}</option>`).join("")}
+        </select>
         ${c.type === "voice" && !c.afk ? `<button class="btn-small" data-admin-chan="afk" data-channel="${index}" title="Quem ficar mudo tempo demais cai nesta sala">💤 Marcar como AFK</button>` : ""}
+        <button class="btn-small" data-admin-chan="topic" data-channel="${index}">📝 Tópico</button>
         <button class="btn-small" data-admin-chan="rename" data-channel="${index}">✏️ Renomear</button>
         <button class="btn-small danger" data-admin-chan="delete" data-channel="${index}" ${lastText ? "disabled title=\"Não dá para apagar o último canal de texto\"" : ""}>🗑️ Apagar</button>
       </div>
     </div>`;
   }).join("") || `<p class="set-sub">Nenhum canal.</p>`;
+  $("admin-channels").innerHTML = html;
+  const createCat = () => {
+    const name = $("admin-new-category-name").value.trim();
+    if (!name) { toast("Dê um nome à categoria."); return; }
+    ownerAction("create_category", { name });
+  };
+  $("admin-create-category").addEventListener("click", createCat);
+  $("admin-new-category-name").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") createCat();
+  });
+  $("admin-channels").querySelectorAll("[data-admin-cat]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const cat = cats[Number(btn.dataset.cat)];
+      if (!cat) return;
+      const act = btn.dataset.adminCat;
+      if (act === "up" || act === "down") {
+        const ids = cats.map((c) => c.id);
+        const i = ids.indexOf(cat.id), j = i + (act === "up" ? -1 : 1);
+        if (j < 0 || j >= ids.length) return;
+        [ids[i], ids[j]] = [ids[j], ids[i]];
+        ownerAction("reorder_categories", { ids });
+      } else if (act === "rename") {
+        const name = prompt("Novo nome da categoria:", cat.name);
+        if (name && name.trim())
+          ownerAction("rename_category", { category_id: cat.id, name: name.trim() });
+      } else if (confirm(`Apagar a categoria "${cat.name}"? Os canais continuam, só saem da categoria.`)) {
+        ownerAction("delete_category", { category_id: cat.id });
+      }
+    }));
+  $("admin-channels").querySelectorAll("[data-admin-chan-cat]").forEach((sel) =>
+    sel.addEventListener("change", () => {
+      const c = state.admin.channels[Number(sel.dataset.adminChanCat)];
+      if (c) ownerAction("move_channel", {
+        channel_id: c.id, category_id: sel.value, index: 9999 });
+    }));
   $("admin-channels").querySelectorAll("[data-admin-chan]").forEach((btn) =>
     btn.addEventListener("click", () => {
       const c = state.admin.channels[Number(btn.dataset.channel)];
       if (!c) return;
-      if (btn.dataset.adminChan === "afk") {
+      const act = btn.dataset.adminChan;
+      if (act === "up" || act === "down") {
+        const group = ordered.filter((x) => x.type === c.type &&
+          (x.category_id || null) === (c.category_id || null));
+        const gi = group.findIndex((x) => x.id === c.id);
+        ownerAction("move_channel", {
+          channel_id: c.id, category_id: c.category_id || "",
+          index: gi + (act === "up" ? -1 : 1),
+        });
+      } else if (act === "topic") {
+        const topic = prompt("Tópico do canal (vazio apaga):", c.topic || "");
+        if (topic !== null)
+          ownerAction("set_channel_topic", { channel_id: c.id, topic: topic.trim() });
+      } else if (act === "afk") {
         ownerAction("set_afk", {
           enabled: !!(state.admin.server && state.admin.server.afk_enabled),
           minutes: (state.admin.server && state.admin.server.afk_minutes) || 60,
           channel_id: c.id,
         });
         toast(`💤 "${c.name}" virou a sala AFK.`);
-      } else if (btn.dataset.adminChan === "rename") {
+      } else if (act === "rename") {
         const name = prompt("Novo nome do canal:", c.name);
         if (name && name.trim()) ownerAction("rename_channel", { channel_id: c.id, name: name.trim() });
       } else if (confirm(`Apagar o canal "${c.name}" para todo mundo?${c.type === "text" ? " O histórico dele some junto." : " Quem estiver na voz sai."}`)) {
@@ -2394,6 +3093,7 @@ function renderAdminChannels(snap) {
       }
     }));
 }
+
 const ADMIN_ACTION_LABELS = {
   kick: "expulsou", ban: "baniu", unban: "desbaniu", disconnect: "desconectou",
   server_mute: "mutou", server_unmute: "liberou o mic de",
@@ -2408,6 +3108,8 @@ const ADMIN_ACTION_LABELS = {
   set_server_icon: "trocou o ícone do servidor",
   clear_server_icon: "restaurou o ícone padrão",
   set_welcome: "editou as boas-vindas", set_afk: "configurou o AFK",
+  create_category: "criou a categoria", rename_category: "renomeou a categoria",
+  delete_category: "apagou a categoria", set_rules: "editou as regras",
   afk_move: "moveu para o AFK",
   set_server_password: "trocou a senha de entrada",
   set_owner_password: "trocou a senha de dono",
@@ -2450,6 +3152,12 @@ function renderAdminServer(snap) {
         `<option value="${escapeHtml(c.id)}" ${c.id === current ? "selected" : ""}>#${escapeHtml(c.name)}</option>`).join("");
   }
   updateWelcomePreview();
+  fillCheck("admin-rules-enabled", !!srv.rules_enabled);
+  fill("admin-rules-text", srv.rules_text || "");
+  const rulesStatus = $("admin-rules-status");
+  if (rulesStatus) rulesStatus.textContent = srv.rules_enabled
+    ? `Regras ligadas (versão ${srv.rules_version || 1}) · ${srv.rules_accepted_count || 0} pessoa(s) já aceitaram esta versão.`
+    : "Regras desligadas: ninguém vê tela de aceite.";
   fillCheck("admin-afk-enabled", srv.afk_enabled !== false);
   fill("admin-afk-minutes", srv.afk_minutes || 60);
   const afkSel = $("admin-afk-channel");
@@ -2740,7 +3448,62 @@ function sendVoiceState() {
     event: "voice_state",
     muted: voice.muted, deafened: voice.deafened,
     camera: !!voice.camStream, screen: !!voice.screenStream,
+    screen_preview: settings.screenPreview !== false,
   });
+}
+// Prévia da minha transmissão: miniatura JPEG de 320px a cada ~4s,
+// só se houver alguém na sala que ainda não clicou em Assistir.
+// Custo: ~10–40 KB por quadro para cada pessoa vendo a prévia
+// (o servidor repassa uma cópia para cada uma) — bem menos que a
+// live de verdade, e quem só vê a prévia NÃO conta como espectador.
+// O transmissor desliga em Configurações → Voz e vídeo → Tela.
+let previewTimer = null;
+function previewAudience() {
+  if (!voice.channelId || !voice.screenStream) return 0;
+  return state.users.filter((u) =>
+    u.id !== state.clientId && u.voice_channel === voice.channelId &&
+    !(u.watching || []).includes(state.clientId)).length;
+}
+async function sendScreenPreview() {
+  if (settings.screenPreview === false || !voice.screenStream) return;
+  if (!previewAudience()) return;
+  const track = voice.screenStream.getVideoTracks()[0];
+  if (!track || track.readyState !== "live") return;
+  try {
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.srcObject = new MediaStream([track]);
+    await video.play();
+    // espera um quadro de verdade (no máximo ~600ms)
+    await new Promise((res) => {
+      if (video.readyState >= 2 && video.videoWidth) return res();
+      const done = () => res();
+      video.addEventListener("loadeddata", done, { once: true });
+      setTimeout(done, 600);
+    });
+    if (!video.videoWidth) return;
+    const w = 320;
+    const h = Math.max(1, Math.round(w * video.videoHeight / video.videoWidth));
+    const canvas = document.createElement("canvas");
+    canvas.width = w; canvas.height = h;
+    canvas.getContext("2d").drawImage(video, 0, 0, w, h);
+    video.pause();
+    video.srcObject = null;
+    const image = canvas.toDataURL("image/jpeg", 0.55);
+    if (image.length > 90 * 1024) return; // servidor recusaria
+    send({ event: "screen_preview", image });
+  } catch { /* prévia é enfeite: nunca atrapalha a live */ }
+}
+function startPreviewLoop() {
+  stopPreviewLoop();
+  if (settings.screenPreview === false) return;
+  sendScreenPreview();
+  previewTimer = setInterval(sendScreenPreview, 4000);
+}
+function stopPreviewLoop() {
+  if (previewTimer) clearInterval(previewTimer);
+  previewTimer = null;
 }
 
 function reflectOwnVoiceState() {
@@ -3403,11 +4166,13 @@ async function toggleScreen() {
   for (const peer of voice.peers.values()) addScreenTracksToPeer(peer);
   announceStreamsToAll();
   sendVoiceState(); updateVoiceButtons(); renderVoiceTiles();
+  startPreviewLoop();
   voice.screenBitrateApplied = null;
   applyScreenBitrateBudget();
   toast(`Transmitindo tela em ${$("screen-quality").value.replace("p", "p · ")}fps para ${voice.peers.size} pessoa(s). Cada espectador consome seu upload — veja o README.`, 6000);
 }
 function stopScreen(notify) {
+  stopPreviewLoop();
   if (!voice.screenStream) return;
   for (const peer of voice.peers.values()) {
     for (const key of ["screen", "screenAudio"]) {
@@ -3573,7 +4338,8 @@ function createTileEl(c, shape, shapeKey) {
   }${shape === "video" ? `<button class="fs-btn" data-fs title="Tela cheia">⛶</button>` : ""}</div>`;
   const iceHtml = `<div class="ice-warn hidden"></div>`;
   if (shape === "not") {
-    el.innerHTML = `${badgeHtml}<span class="tile-avatar-slot"></span>
+    el.innerHTML = `${badgeHtml}<img class="tile-preview hidden" alt="Prévia da transmissão">
+      <span class="tile-avatar-slot"></span>
       <div class="not-watching-label"></div>
       <button class="watch-again" data-watch>▶ Assistir ${c.kind === "screen" ? "transmissão" : "câmera"}</button>
       ${iceHtml}${foot}`;
@@ -3647,6 +4413,15 @@ function updateTileEl(el, c, shape) {
   if (label) {
     const text = `${c.name} está transmitindo (${c.label}) — quer assistir? Só abre se você clicar.`;
     if (label.textContent !== text) label.textContent = text;
+  }
+  // prévia ao vivo (miniatura) enquanto não assisto; sem prévia, avatar
+  const previewImg = el.querySelector(".tile-preview");
+  if (previewImg) {
+    const preview = layout.previews[c.peerId];
+    const fresh = preview && Date.now() - preview.at < 12000;
+    if (fresh && previewImg.src !== preview.image) previewImg.src = preview.image;
+    previewImg.classList.toggle("hidden", !fresh);
+    if (slot) slot.classList.toggle("hidden", !!fresh);
   }
   const viewers = el.querySelector(".live-badge .viewers");
   if (viewers) viewers.textContent =
@@ -4295,7 +5070,14 @@ async function openSettings() {
   const prof = state.profile || { status: "online", activity: "" };
   $("set-status").value = prof.status || "online";
   $("set-activity").value = prof.activity || "";
+  $("set-bio").value = prof.bio || "";
   refreshAvatarPreview();
+  refreshBannerPreview();
+  $("set-screen-preview").checked = settings.screenPreview !== false;
+  $("set-font-size").value = clamp(Number(settings.fontSize) || 15, 12, 20);
+  $("set-font-size-label").textContent = $("set-font-size").value + "px";
+  $("set-density").value = settings.density === "compacta" ? "compacta" : "confortavel";
+  $("set-reduce-motion").checked = !!settings.reduceMotion;
   $("set-voice-bitrate").value = String(settings.voiceBitrateKbps);
   $("set-voice-stereo").checked = settings.voiceStereo;
   $("set-screen-stereo").checked = settings.screenAudioStereo;
@@ -4436,19 +5218,32 @@ async function saveAndApplySettings() {
   settings.screenAudioBitrateKbps = Number($("set-screen-audio-bitrate").value) || 192;
   settings.soundboardEnabled = $("set-soundboard").checked;
   settings.soundboardVolume = Number($("set-soundboard-vol").value);
+  settings.screenPreview = $("set-screen-preview").checked;
+  settings.fontSize = clamp(Number($("set-font-size").value) || 15, 12, 20);
+  settings.density = $("set-density").value === "compacta" ? "compacta" : "confortavel";
+  settings.reduceMotion = $("set-reduce-motion").checked;
   // perfil (status/atividade) mora no servidor, pelo apelido
   const newStatus = $("set-status").value;
   const newActivity = $("set-activity").value.trim().slice(0, 60);
   if (!state.profile) state.profile = { avatar: null, status: "online", activity: "" };
-  if (state.profile.status !== newStatus || state.profile.activity !== newActivity) {
+  const newBio = $("set-bio").value.trim().slice(0, 300);
+  if (state.profile.status !== newStatus || state.profile.activity !== newActivity ||
+      (state.profile.bio || "") !== newBio) {
     state.profile.status = newStatus;
     state.profile.activity = newActivity;
+    state.profile.bio = newBio;
     state.profiles[state.name.toLowerCase()] = state.profile;
-    send({ event: "profile_update", status: newStatus, activity: newActivity });
+    send({ event: "profile_update", status: newStatus, activity: newActivity, bio: newBio });
     updateMyPanel();
   }
   $("screen-quality").value = settings.screenQuality;
   saveSettings();
+  applyA11y();
+  if (prev.screenPreview !== settings.screenPreview) {
+    sendVoiceState();
+    if (settings.screenPreview && voice.screenStream) startPreviewLoop();
+    else stopPreviewLoop();
+  }
 
   // aplica de verdade, sem reconectar quando possível
   if (voice.inputGain) voice.inputGain.gain.value = settings.inputVol / 100;
@@ -4517,7 +5312,9 @@ async function reacquireMicAndReplace() {
 // ---------------------------------------------------------------------------
 // Criar canal
 // ---------------------------------------------------------------------------
-function openChannelModal(kind) {
+let newChannelCategoryId = "";
+function openChannelModal(kind, categoryId = "") {
+  newChannelCategoryId = categoryId || "";
   $("new-channel-type").value = kind;
   $("new-channel-name").value = "";
   $("new-channel-name").placeholder = kind === "voice" ? "Nome do canal de voz" : "nome-do-canal";
@@ -4634,6 +5431,40 @@ function init() {
     if (state.profile) state.profile.avatar = null;
     updateMyPanel(); refreshAvatarPreview(); renderMembers(); renderChannels();
   });
+  $("set-banner-btn").addEventListener("click", () => $("set-banner-input").click());
+  $("set-banner-input").addEventListener("change", (e) => {
+    if (e.target.files[0]) uploadBannerFile(e.target.files[0]);
+    e.target.value = "";
+  });
+  $("set-banner-clear").addEventListener("click", () => {
+    send({ event: "profile_update", banner_clear: true });
+    if (state.profile) state.profile.banner = null;
+    if (state.profiles[state.name.toLowerCase()])
+      state.profiles[state.name.toLowerCase()].banner = null;
+    refreshBannerPreview();
+  });
+  $("set-font-size").addEventListener("input", (e) =>
+    $("set-font-size-label").textContent = e.target.value + "px");
+  // regras: aceitar libera a conversa (registrado no servidor)
+  $("rules-accept").addEventListener("click", () => {
+    if (!send({ event: "rules_accept" }))
+      toast("Você ainda não entrou. Aguarde a conexão.");
+  });
+  $("profile-modal").addEventListener("click", (e) => {
+    if (e.target === $("profile-modal")) $("profile-modal").classList.add("hidden");
+  });
+  $("my-avatar").addEventListener("click", () => {
+    if (state.name) openProfileCard(state.name);
+  });
+  $("admin-rules-save").addEventListener("click", () => {
+    const enabled = $("admin-rules-enabled").checked;
+    const text = $("admin-rules-text").value.trim();
+    if (enabled && !text) { toast("Escreva as regras antes de ligar."); return; }
+    ownerAction("set_rules", {
+      enabled, text, ask_again: $("admin-rules-ask-again").checked,
+    });
+    $("admin-rules-ask-again").checked = false;
+  });
   $("set-owner-login").addEventListener("click", () => {
     const senha = $("set-dono-senha").value;
     if (!senha) { toast("Digite a senha de dono."); return; }
@@ -4745,10 +5576,16 @@ function init() {
     $("owner-pin-nick").value = "";
   });
   $("msg-input").addEventListener("keydown", (e) => {
+    if (autocompleteKeydown(e)) return;
     if (e.key === "Enter") sendChat();
     if (e.key === "Escape" && replyingTo) { e.stopPropagation(); clearReply(); }
   });
-  $("msg-input").addEventListener("input", onTypingInput);
+  $("msg-input").addEventListener("input", () => {
+    onTypingInput();
+    updateAutocomplete();
+  });
+  $("msg-input").addEventListener("click", updateAutocomplete);
+  $("msg-input").addEventListener("blur", () => setTimeout(closeAutocomplete, 150));
   $("reply-cancel").addEventListener("click", () => { clearReply(); $("msg-input").focus(); });
   $("btn-pins").addEventListener("click", () => {
     const panel = $("pins-panel");
@@ -4778,6 +5615,9 @@ function init() {
   $("vc-deafen").addEventListener("click", deafenToggle);
   $("vc-cam").addEventListener("click", toggleCamera);
   $("vs-cam").addEventListener("click", toggleCamera);
+  $("btn-voice-chat").addEventListener("click", () => {
+    if (voice.channelId) selectVoiceChat(voice.channelId);
+  });
   $("vc-screen").addEventListener("click", toggleScreen);
   $("vs-screen").addEventListener("click", toggleScreen);
   $("vc-leave").addEventListener("click", () => leaveVoice(true));
@@ -4858,7 +5698,8 @@ function init() {
   $("new-channel-save").addEventListener("click", () => {
     const name = $("new-channel-name").value.trim();
     if (!name) { toast("Dê um nome ao canal."); return; }
-    send({ event: "create_channel", name, type: $("new-channel-type").value });
+    send({ event: "create_channel", name, type: $("new-channel-type").value,
+           category_id: newChannelCategoryId });
     $("channel-modal").classList.add("hidden");
   });
   $("new-channel-cancel").addEventListener("click", () =>
@@ -4873,6 +5714,9 @@ function init() {
   $("btn-unfocus").addEventListener("click", () => setFocused(null));
   window.addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || capturingShortcut) return;
+    if (!$("profile-modal").classList.contains("hidden")) {
+      $("profile-modal").classList.add("hidden"); return;
+    }
     if (adminIsOpen()) { closeAdmin(); return; }
     if (!$("settings-modal").classList.contains("hidden")) { closeSettings(); return; }
     if (!$("channel-modal").classList.contains("hidden")) { $("channel-modal").classList.add("hidden"); return; }

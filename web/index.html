@@ -95,6 +95,7 @@ try {
               <span>🔊 <b id="voice-channel-name">Voz</b></span>
               <span id="voice-count"></span>
               <span class="spacer"></span>
+              <button class="vc-btn" id="btn-voice-chat" title="Chat de texto desta sala de voz">💬 Chat da sala</button>
               <button class="vc-btn hidden" id="btn-unfocus" title="Voltar para a grade (Esc)">▦ Voltar à grade</button>
             </div>
             <div id="voice-grid"></div>
@@ -190,9 +191,10 @@ try {
               <button id="reply-cancel" title="Cancelar a resposta (Esc)">✕</button>
             </div>
             <div id="attach-bar" class="hidden"></div>
+            <div id="autocomplete-box" class="hidden" role="listbox" aria-label="Sugestões"></div>
             <div id="input-box">
               <button id="attach-btn" title="Enviar imagem ou arquivo (ou cole com Ctrl+V, ou arraste para o chat)">📎</button>
-              <input id="msg-input" type="text" placeholder="Conversar em #geral" autocomplete="off" maxlength="2000">
+              <input id="msg-input" type="text" placeholder="Conversar em #geral — @pessoa, #canal, :emoji, /ajuda" autocomplete="off" maxlength="2000">
               <button id="emoji-btn" title="Emojis">😀</button>
               <button id="send-btn">Enviar</button>
             </div>
@@ -257,6 +259,16 @@ try {
         </div>
       </div>
       <input id="set-avatar-input" type="file" class="hidden" accept="image/png,image/jpeg,image/webp">
+      <div class="banner-preview empty" id="set-banner-preview"></div>
+      <div class="set-test">
+        <button class="btn-small" id="set-banner-btn">Trocar banner do perfil…</button>
+        <button class="btn-small" id="set-banner-clear">Tirar banner</button>
+        <small class="set-sub">O banner aparece no seu cartão de perfil (clique num nome para ver). A imagem é recortada em 800×240 e reduzida aqui no navegador antes de enviar.</small>
+      </div>
+      <input id="set-banner-input" type="file" class="hidden" accept="image/png,image/jpeg,image/webp">
+      <label class="set-label">Bio (sobre você, até 300 caracteres)
+        <textarea id="set-bio" maxlength="300" rows="3" placeholder="Ex.: jogo Rust e Lost Ark, só apareço à noite"></textarea>
+      </label>
       <label class="set-label">Status
         <select id="set-status">
           <option value="online">🟢 Online</option>
@@ -288,6 +300,18 @@ try {
       <div class="theme-subhead">Temas coloridos</div>
       <div class="theme-grid" id="theme-color-grid"></div>
       <p class="set-sub" id="theme-current"></p>
+      <label class="set-label">Tamanho da fonte das mensagens <span id="set-font-size-label">15px</span>
+        <input id="set-font-size" type="range" min="12" max="20" step="1" value="15">
+      </label>
+      <label class="set-label">Densidade das mensagens
+        <select id="set-density">
+          <option value="confortavel">Confortável (espaçada, padrão)</option>
+          <option value="compacta">Compacta (mais mensagens na tela)</option>
+        </select>
+      </label>
+      <label class="set-check"><input id="set-reduce-motion" type="checkbox"> Reduzir animações
+        <small class="set-sub">Também respeita o "reduzir movimento" do seu sistema, se estiver ligado lá.</small>
+      </label>
 
       <h4>Dispositivos</h4>
       <label class="set-label">Microfone (entrada)
@@ -387,6 +411,9 @@ try {
       </label>
 
       <h4>Tela compartilhada</h4>
+      <label class="set-check"><input id="set-screen-preview" type="checkbox" checked> Mostrar prévia da minha transmissão
+        <small class="set-sub">Quem ainda não clicou em Assistir vê uma miniatura atualizada a cada ~4 segundos, para saber o que está passando antes de entrar. Custa ~10–40 KB por miniatura para cada pessoa vendo a prévia (bem menos que a live) e quem só vê a prévia não conta como espectador. Desligue se não quiser mostrar nada antes do clique.</small>
+      </label>
       <label class="set-label">Qualidade padrão da transmissão de tela
         <select id="set-screen-quality">
           <option value="480p30">480p · 30fps (internet fraca)</option>
@@ -533,6 +560,18 @@ try {
             <button class="btn-small" id="admin-afk-save">Salvar AFK</button>
           </div>
 
+          <h4>Regras do servidor</h4>
+          <p class="set-sub" id="admin-rules-status">—</p>
+          <label class="set-check"><input id="admin-rules-enabled" type="checkbox"> Mostrar as regras e pedir aceite na primeira entrada</label>
+          <label class="set-label">Texto das regras (aceita **negrito**, listas com - e &gt; citação)
+            <textarea id="admin-rules-text" maxlength="4000" rows="6" placeholder="Ex.:&#10;1. Sem spam.&#10;2. Respeita a galera."></textarea>
+          </label>
+          <label class="set-check"><input id="admin-rules-ask-again" type="checkbox"> Pedir aceite de novo para todo mundo (as regras mudaram)</label>
+          <p class="set-sub">Quem não aceitou a versão atual vê a tela ao entrar e só conversa/entra na voz depois de aceitar. Você, como dono, nunca fica travado. O aceite fica registrado por apelido no servidor.</p>
+          <div class="set-test">
+            <button class="btn-small" id="admin-rules-save">Salvar regras</button>
+          </div>
+
           <h4>Aviso para todo mundo</h4>
           <p class="set-sub">Aparece como faixa na tela de todos os conectados e fica no registro.</p>
           <div class="admin-row-form">
@@ -577,6 +616,21 @@ try {
         </section>
       </div>
     </div>
+  </div>
+</div>
+
+<!-- Modal: cartão de perfil -->
+<div class="modal-backdrop hidden" id="profile-modal">
+  <div class="modal profile-card-modal" id="profile-card" role="dialog" aria-label="Perfil"></div>
+</div>
+
+<!-- Modal: regras do servidor (aceite obrigatório quando ligadas) -->
+<div class="modal-backdrop hidden" id="rules-modal">
+  <div class="modal rules-modal" role="dialog" aria-label="Regras do servidor">
+    <h3 id="rules-title">📜 Regras do servidor</h3>
+    <div id="rules-text" class="rules-text"></div>
+    <p class="set-sub">Para conversar e entrar na voz, aceite as regras. O aceite fica registrado pelo seu apelido.</p>
+    <button class="btn-primary" id="rules-accept">Entendi e aceito</button>
   </div>
 </div>
 

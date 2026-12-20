@@ -22,7 +22,8 @@ const api = new Function(
   " isZombieConnection, trayShouldNotify, validPersonalCode," +
   " isServerSilenced, peerVolumePlan, clampUserVolume," +
   " formatUptime, adminLogMatches, passwordSourceLabel," +
-  " validRoleColor, roleForNameFrom, welcomePreview, afkMinutesLabel };"
+  " validRoleColor, roleForNameFrom, welcomePreview, afkMinutesLabel," +
+  " formatContent, autocompleteContext, HOUSE_COMMANDS, EMOJI_NAMES };"
 )();
 
 let passed = 0, failed = 0;
@@ -40,7 +41,8 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   isZombieConnection, trayShouldNotify, validPersonalCode,
   isServerSilenced, peerVolumePlan, clampUserVolume,
   formatUptime, adminLogMatches, passwordSourceLabel,
-  validRoleColor, roleForNameFrom, welcomePreview, afkMinutesLabel } = api;
+  validRoleColor, roleForNameFrom, welcomePreview, afkMinutesLabel,
+  formatContent, autocompleteContext, HOUSE_COMMANDS, EMOJI_NAMES } = api;
 
 // --- qualidade da conexão ---
 check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
@@ -353,6 +355,65 @@ check("boas-vindas troca {name}", welcomePreview("oi {name}", "Bia") === "oi Bia
 check("rotulo AFK 1 hora", afkMinutesLabel(60) === "1 hora");
 check("rotulo AFK horas/minutos",
   afkMinutesLabel(120) === "2 horas" && afkMinutesLabel(45) === "45 minutos");
+
+
+// --- formatação de texto segura (pacote 2.1.0) ---
+check("formatacao: negrito/italico/sub/riscado",
+  formatContent("**b** *i* _i2_ __u__ ~~s~~") ===
+  "<b>b</b> <i>i</i> <i>i2</i> <u>u</u> <s>s</s>");
+check("formatacao: HTML do usuario nunca vira tag (XSS)",
+  !formatContent("<script>alert(1)</script>").includes("<script>") &&
+  formatContent("<script>alert(1)</script>").includes("&lt;script&gt;") &&
+  !formatContent('<img src=x onerror=alert(1)> **ok**').includes("<img src=x"));
+check("formatacao: codigo inline nao formata dentro",
+  formatContent("`**x** <b>`") ===
+  '<code class="md-inline-code">**x** &lt;b&gt;</code>');
+check("formatacao: bloco de codigo literal",
+  formatContent("```js\nconst a = \"<b>\";\n```")
+    .includes('<pre class="md-code"><code>const a = &quot;&lt;b&gt;&quot;;</code></pre>'));
+check("formatacao: spoiler literal e clicavel",
+  formatContent("||segredo **x**||").includes('data-spoiler>segredo **x**</span>'));
+check("formatacao: citacao formata dentro",
+  formatContent("> oi **forte**").includes(
+    '<blockquote class="md-quote">oi <b>forte</b></blockquote>'));
+check("formatacao: mencao e link continuam funcionando",
+  formatContent("oi @Rafa https://example.com/a_b").includes(
+    '<span class="mention">@Rafa</span>') &&
+  formatContent("oi @Rafa https://example.com/a_b").includes(
+    'href="https://example.com/a_b"'));
+check("formatacao: link javascript nao vira link",
+  !formatContent("[x](javascript:alert(1))").includes("<a "));
+check("formatacao: snake_case nao vira italico",
+  formatContent("a_b_c") === "a_b_c");
+check("formatacao: aninhado simples",
+  formatContent("**b *i* fim**") === "<b>b <i>i</i> fim</b>");
+check("formatacao: :fst: continua logo",
+  formatContent(":fst:").includes('class="inline-fst"'));
+
+// --- autocompletar ---
+check("autocomplete: mencao", (() => {
+  const c = autocompleteContext("oi @Ra", 6);
+  return c && c.kind === "mention" && c.query === "ra" && c.start === 3;
+})());
+check("autocomplete: canal", autocompleteContext("#ger", 4)?.kind === "channel");
+check("autocomplete: emoji", autocompleteContext("oi :fog", 7)?.kind === "emoji");
+check("autocomplete: comando so no inicio",
+  autocompleteContext("/da", 3)?.kind === "command" &&
+  autocompleteContext("oi /da", 6) === null);
+check("autocomplete: hora nao dispara", autocompleteContext("12:30", 5) === null);
+check("autocomplete: texto comum nao dispara",
+  autocompleteContext("ola mundo", 9) === null);
+check("comandos da casa listados",
+  HOUSE_COMMANDS.map((c) => c.name).join(",") === "dado,moeda,flip,shrug,me,ajuda");
+check("emoji pelo nome inclui fst e fogo",
+  EMOJI_NAMES.fst === ":fst:" && EMOJI_NAMES.fogo === "🔥");
+check("cliente: protocolos do pacote 2.1.0 presentes no app.js",
+  ['"channels_updated"', '"rules_accept"', '"rules_accepted"',
+   '"screen_preview"', "selectVoiceChat", "openProfileCard",
+   "ownerAction(\"create_category\"", "ownerAction(\"move_channel\"",
+   "ownerAction(\"set_rules\"", "ownerAction(\"set_channel_topic\"",
+   '"/api/banner"', "applyA11y", "autocompleteKeydown", "formatContent"]
+    .every((n) => app.includes(n)));
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);
