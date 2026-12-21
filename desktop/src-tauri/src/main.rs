@@ -103,16 +103,38 @@ fn load_config(app: &AppHandle) -> Config {
     Config::default()
 }
 
+/// Serializa o log: vários fios escrevem (atalho global, hook do mouse,
+/// presença de jogo) e a rotação abaixo não pode correr com outra escrita.
+static LOG_TRAVA: Mutex<()> = Mutex::new(());
+
+/// Teto do log de diagnóstico: passando disso, o arquivo atual vira
+/// "fst-desktop.log.1" (substituindo o anterior) e um novo começa —
+/// o log nunca cresce para sempre (no máximo ~2x este tamanho).
+const LOG_TETO_BYTES: u64 = 1024 * 1024;
+
 /// Log simples em arquivo (pasta de configuração do app), para diagnosticar
 /// atalho global que não dispara: registro, disparo e injeção na página.
 fn log_diag(app: &AppHandle, msg: &str) {
+    // Trava envenenada não pode derrubar quem chamou (hook do mouse etc.):
+    // segue com o conteúdo mesmo assim, é só um log.
+    let _trava = LOG_TRAVA.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(dir) = app.path().app_config_dir() {
         let _ = std::fs::create_dir_all(&dir);
         use std::io::Write;
+        let caminho = dir.join("fst-desktop.log");
+        if let Ok(meta) = std::fs::metadata(&caminho) {
+            if meta.len() > LOG_TETO_BYTES {
+                let antigo = dir.join("fst-desktop.log.1");
+                // No Windows, renomear por cima de arquivo existente falha:
+                // apaga o .1 anterior antes de girar.
+                let _ = std::fs::remove_file(&antigo);
+                let _ = std::fs::rename(&caminho, &antigo);
+            }
+        }
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(dir.join("fst-desktop.log"))
+            .open(&caminho)
         {
             let _ = writeln!(f, "{msg}");
         }
@@ -239,6 +261,66 @@ fn dispatch_to_page(app: &AppHandle, js: &str) {
         }
         None => log_diag(app, "dispatch: janela principal não encontrada"),
     }
+}
+
+/// Solta o PTT na página preventivamente. Ao trocar a tecla/botão do
+/// apertar-para-falar com ele ainda apertado, o "soltou" da tecla/botão
+/// antigo nunca chega (atalho desregistrado / hook já olhando outro
+/// botão) e a página ficaria falando para sempre. pressed:false com o
+/// PTT já solto é inofensivo (idempotente na página).
+fn soltar_ptt_preventivo(app: &AppHandle) {
+    dispatch_to_page(
+        app,
+        "window.dispatchEvent(new CustomEvent('fst-global-ptt', { detail: { pressed: false } }))",
+    );
+}
+
+/// Estado anti auto-repeat de um atalho de alternância (mutar/ensurdecer).
+struct ToggleGlobal {
+    /// Tecla considerada apertada (Pressed sem Released desde então).
+    apertado: bool,
+    /// Último Pressed visto, aceito ou não.
+    ultimo_pressed: Option<std::time::Instant>,
+}
+
+static TOGGLE_MUTAR: Mutex<ToggleGlobal> = Mutex::new(ToggleGlobal {
+    apertado: false,
+    ultimo_pressed: None,
+});
+static TOGGLE_ENSURDECER: Mutex<ToggleGlobal> = Mutex::new(ToggleGlobal {
+    apertado: false,
+    ultimo_pressed: None,
+});
+
+/// Decide se um evento do atalho global de alternância deve agir.
+/// Se o sistema repetir Pressed com a tecla segurada (auto-repeat),
+/// mutar/ensurdecer alternariam em rajada; aqui só o primeiro Pressed
+/// de cada apertada vale: Pressed com a tecla já apertada é ignorado,
+/// e um Pressed a menos de 200ms do anterior também (debounce curto —
+/// cada repetição renova a janela, então segurar a tecla nunca volta a
+/// alternar). Released só rearmeia. Se um Released se perder (troca de
+/// atalho com a tecla apertada), 1s sem nenhum Pressed significa que a
+/// tecla não está mais segurada — as repetições viriam a cada ~33ms —
+/// e o próximo apertar volta a valer, sem toque morto. O PTT não passa
+/// por aqui: pressed repetido já é idempotente na página.
+fn toggle_global_aceito(estado: &Mutex<ToggleGlobal>, pressed: bool) -> bool {
+    let mut estado = estado.lock().unwrap_or_else(|e| e.into_inner());
+    if !pressed {
+        estado.apertado = false;
+        return false;
+    }
+    let agora = std::time::Instant::now();
+    let silencio_minimo = if estado.apertado { 1000 } else { 200 };
+    let aceito = estado
+        .ultimo_pressed
+        .map(|t| {
+            agora.duration_since(t)
+                >= std::time::Duration::from_millis(silencio_minimo)
+        })
+        .unwrap_or(true);
+    estado.apertado = true;
+    estado.ultimo_pressed = Some(agora);
+    aceito
 }
 
 // --- PTT global por botão do mouse (Windows) ---
@@ -389,6 +471,18 @@ fn save_config(
     state: State<'_, AppState>,
     config: Config,
 ) -> Result<String, String> {
+    // Trocou a tecla/botão do PTT: solta antes de aplicar, para não
+    // ficar preso falando se o antigo estava apertado (ver
+    // soltar_ptt_preventivo). Salvar sem trocar o PTT não mexe em nada.
+    {
+        let antigo = state.config.lock().unwrap();
+        if antigo.ptt_shortcut.trim() != config.ptt_shortcut.trim()
+            || antigo.ptt_mouse.trim() != config.ptt_mouse.trim()
+        {
+            drop(antigo);
+            soltar_ptt_preventivo(&app);
+        }
+    }
     let aviso_atalhos = register_shortcuts(&app, &config).err().unwrap_or_default();
     // Iniciar com o Windows (plugin oficial; erro aqui não bloqueia salvar).
     let autolaunch = app.autolaunch();
@@ -503,7 +597,8 @@ fn set_global_shortcuts(
     mute: String,
     deafen: String,
 ) -> Result<(), String> {
-    let mut cfg = state.config.lock().unwrap().clone();
+    let antigo = state.config.lock().unwrap().clone();
+    let mut cfg = antigo.clone();
     if ptt.starts_with("Mouse") {
         cfg.ptt_mouse = ptt.clone();
         cfg.ptt_shortcut = String::new();
@@ -513,6 +608,13 @@ fn set_global_shortcuts(
     }
     cfg.mute_shortcut = acelerador_de_codigo(&mute).unwrap_or_default();
     cfg.deafen_shortcut = acelerador_de_codigo(&deafen).unwrap_or_default();
+    // Trocou a tecla/botão do PTT (talvez com ele apertado): solta na
+    // página antes de aplicar, para não ficar preso falando.
+    if antigo.ptt_shortcut.trim() != cfg.ptt_shortcut.trim()
+        || antigo.ptt_mouse.trim() != cfg.ptt_mouse.trim()
+    {
+        soltar_ptt_preventivo(&app);
+    }
     // Registra mantendo os que funcionarem; se algum falhar (tecla
     // ocupada), aplica/salva mesmo assim e só então devolve Err com a
     // lista do que falhou — o invoke rejeita e a página mostra o aviso.
@@ -538,8 +640,25 @@ const JOGOS_DA_TURMA: [(&str, &str); 4] = [
     ("CS2", "cs2.exe"),
 ];
 
+/// Pedido de rechecagem imediata da presença de jogo + sinal para
+/// acordar a thread dela. Sem isso, religar a presença logo depois de
+/// desligar caía num buraco: desligar limpa o jogo na página na hora,
+/// mas a thread (dormindo até 60s) ainda guardava o último jogo — ao
+/// acordar com a presença religada e o mesmo jogo aberto, ela via
+/// "nada mudou" e nunca reenviava, e o "jogando X" sumia de vez.
+/// Com o pedido, a thread acorda na hora e reenvia o jogo atual mesmo
+/// se for igual ao último (força o reenvio, como se tivesse mudado).
+static PRESENCA_RECHECAR: Mutex<bool> = Mutex::new(false);
+static PRESENCA_ACORDAR: std::sync::Condvar = std::sync::Condvar::new();
+
+fn pedir_rechecagem_presenca() {
+    *PRESENCA_RECHECAR.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    PRESENCA_ACORDAR.notify_all();
+}
+
 /// A página sincroniza a preferência de presença de jogo (desligada por
-/// padrão nas configurações do FST). Só guarda; quem detecta é a thread.
+/// padrão nas configurações do FST). Guarda e acorda a thread para ela
+/// rechecar/reenviar já, sem esperar o próximo ciclo dela.
 #[tauri::command]
 fn set_game_presence(
     app: AppHandle,
@@ -572,6 +691,11 @@ fn set_game_presence(
             "window.dispatchEvent(new CustomEvent('fst-game-presence', { detail: { game: '' } }))",
         );
     }
+    // Acorda a thread: religar mostra o jogo em seguida (não só no
+    // próximo ciclo, até 60s depois) e o reenvio é forçado mesmo se o
+    // jogo for o mesmo de antes de desligar. Desligar também acorda,
+    // para a thread limpar o último jogo guardado na hora.
+    pedir_rechecagem_presenca();
     Ok(())
 }
 
@@ -610,15 +734,37 @@ fn processos_abertos() -> Vec<String> {
 /// acordar menos: desligado confere a configuração a cada 60s (sem
 /// rodar tasklist nenhum), ligado sem jogo a cada 30s e com jogo
 /// estável a cada 45s — abrir/fechar jogo aparece em até ~30-45s,
-/// sem custo parado. A checagem de atualização segue a cada 30 min
-/// num único sleep (sem acordar no meio).
+/// sem custo parado. Ligar/desligar nas configurações acorda a thread
+/// na hora (pedir_rechecagem_presenca) e força o reenvio do jogo atual,
+/// então religar rápido volta a mostrar sem esperar o ciclo. A
+/// checagem de atualização segue a cada 30 min num único sleep (sem
+/// acordar no meio).
 fn iniciar_presenca_jogo(app: AppHandle) {
     std::thread::spawn(move || {
         let mut ultimo = String::new();
         let mut avisou_desligado = true;
         let mut espera_secs = 15u64;
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(espera_secs));
+            // Dorme até o próximo ciclo OU até pedirem rechecagem.
+            // O pedido é conferido com a trava na mão antes de dormir
+            // (wait_timeout solta a trava atomicamente), então um
+            // pedido que chega bem nessa hora não se perde.
+            let forcar_reenvio = {
+                let mut pedido =
+                    PRESENCA_RECHECAR.lock().unwrap_or_else(|e| e.into_inner());
+                if !*pedido {
+                    let (pedido2, _) = PRESENCA_ACORDAR
+                        .wait_timeout(
+                            pedido,
+                            std::time::Duration::from_secs(espera_secs),
+                        )
+                        .unwrap_or_else(|e| e.into_inner());
+                    pedido = pedido2;
+                }
+                let forcar = *pedido;
+                *pedido = false;
+                forcar
+            };
             let cfg = app.state::<AppState>().config.lock().unwrap().clone();
             if !cfg.game_presence {
                 espera_secs = 60;
@@ -653,15 +799,19 @@ fn iniciar_presenca_jogo(app: AppHandle) {
                     }
                 }
             }
-            // nada mudou: espaça; mudou: volta a conferir de perto
-            espera_secs = if achado != ultimo {
+            // Nada mudou: espaça. Mudou — ou pediram rechecagem (religou
+            // a presença / página recarregou): reenvia mesmo se o jogo
+            // for igual ao último, senão o "jogando X" limpo ao desligar
+            // nunca voltaria.
+            let mudou = forcar_reenvio || achado != ultimo;
+            espera_secs = if mudou {
                 15
             } else if achado.is_empty() {
                 30
             } else {
                 45
             };
-            if achado != ultimo {
+            if mudou {
                 ultimo = achado.clone();
                 let detail = serde_json::json!({ "game": achado }).to_string();
                 dispatch_to_page(
@@ -762,6 +912,12 @@ impl Drop for TravaAtualizacao {
     }
 }
 
+/// Versão que o usuário adiou clicando "Depois" nesta sessão. A
+/// checagem periódica (30 min) não reprompta a mesma versão — só uma
+/// verificação manual volta a oferecer. Versão mais nova que a adiada
+/// prompta normalmente; fechar e abrir o app limpa o adiamento.
+static ATUALIZACAO_ADIADA: Mutex<String> = Mutex::new(String::new());
+
 /// Tenta pegar a trava; None = já tem verificação/diálogo aberto.
 fn tentar_trava_atualizacao() -> Option<TravaAtualizacao> {
     if VERIFICANDO_ATUALIZACAO.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -795,6 +951,18 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
     match updater.check().await {
         Ok(Some(update)) => {
             log_diag(&app, &format!("atualização disponível: {}", update.version));
+            // Já clicou "Depois" nesta versão e a checagem é a
+            // automática: não reprompta. Manual sempre oferece de novo.
+            if !manual
+                && *ATUALIZACAO_ADIADA.lock().unwrap_or_else(|e| e.into_inner())
+                    == update.version
+            {
+                log_diag(
+                    &app,
+                    "updater: versão adiada nesta sessão; sem novo aviso automático",
+                );
+                return true;
+            }
             let aceitou = app
                 .dialog()
                 .message(format!(
@@ -812,6 +980,15 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                     Ok(()) => app.restart(),
                     Err(e) => log_diag(&app, &format!("falha ao atualizar: {e}")),
                 }
+            } else {
+                // "Depois": guarda a versão para a checagem automática
+                // não repromptar a cada 30 min nesta sessão.
+                *ATUALIZACAO_ADIADA.lock().unwrap_or_else(|e| e.into_inner()) =
+                    update.version.clone();
+                log_diag(
+                    &app,
+                    &format!("updater: atualização {} adiada pelo usuário", update.version),
+                );
             }
         }
         Ok(None) => {
@@ -890,19 +1067,29 @@ fn main() {
                                 "window.dispatchEvent(new CustomEvent('fst-global-ptt', {{ detail: {{ pressed: {pressed} }} }}))"
                             ),
                         );
-                    } else if event.state() == ShortcutState::Pressed && mesmo(&cfg.mute_shortcut)
-                    {
-                        dispatch_to_page(
-                            app,
-                            "window.dispatchEvent(new CustomEvent('fst-global-mute'))",
-                        );
-                    } else if event.state() == ShortcutState::Pressed
-                        && mesmo(&cfg.deafen_shortcut)
-                    {
-                        dispatch_to_page(
-                            app,
-                            "window.dispatchEvent(new CustomEvent('fst-global-deafen'))",
-                        );
+                    } else if mesmo(&cfg.mute_shortcut) {
+                        // Alternância com anti auto-repeat: Pressed
+                        // repetido com a tecla segurada não alterna em
+                        // rajada (ver toggle_global_aceito).
+                        if toggle_global_aceito(
+                            &TOGGLE_MUTAR,
+                            event.state() == ShortcutState::Pressed,
+                        ) {
+                            dispatch_to_page(
+                                app,
+                                "window.dispatchEvent(new CustomEvent('fst-global-mute'))",
+                            );
+                        }
+                    } else if mesmo(&cfg.deafen_shortcut) {
+                        if toggle_global_aceito(
+                            &TOGGLE_ENSURDECER,
+                            event.state() == ShortcutState::Pressed,
+                        ) {
+                            dispatch_to_page(
+                                app,
+                                "window.dispatchEvent(new CustomEvent('fst-global-deafen'))",
+                            );
+                        }
                     }
                 })
                 .build(),

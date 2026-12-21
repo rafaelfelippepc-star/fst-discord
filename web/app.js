@@ -546,6 +546,19 @@ function afkMinutesLabel(minutes) {
   return m + " minutos";
 }
 
+// Menção de verdade: "@Rafael" vale; "@Rafael2" (outra pessoa),
+// "email@Rafael.com" (domínio de e-mail) e "oi@Rafael" (colado numa
+// palavra) não. Ponto final de frase ("@Rafael.") continua valendo.
+function mentionsName(content, name) {
+  const nick = String(name || "").trim();
+  if (!nick) return false;
+  const esc = nick.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // sem lookbehind (Safari antigo): o caractere anterior entra no match
+  const re = new RegExp(
+    "(^|[^\\p{L}\\p{N}_.])@" + esc + "(?![\\p{L}\\p{N}_]|\\.[\\p{L}\\p{N}])", "iu");
+  return re.test(String(content ?? ""));
+}
+
 // --- formatação de texto estilo Discord (SEGURA) ---
 // Escapa TODO HTML do usuário primeiro na prática: o parser só emite
 // tags próprias (<b>, <i>, <u>, <s>, <code>, <pre>, <blockquote>,
@@ -554,6 +567,7 @@ function afkMinutesLabel(minutes) {
 function mdInline(text) {
   let html = "";
   let rest = String(text ?? "");
+  let prevChar = ""; // p/ não marcar "@dominio" de e-mail como menção
   const patterns = [
     // [regex, montar(match)] — ordem importa: link antes de itálico,
     // ** antes de *, __ antes de _
@@ -567,7 +581,10 @@ function mdInline(text) {
     [/^~~([\s\S]+?)~~/, (m) => `<s>${mdInline(m[1])}</s>`],
     [/^\*([^*\n]+?)\*/, (m) => `<i>${mdInline(m[1])}</i>`],
     [/^_([^_\n]+?)_(?![\p{L}\p{N}_])/u, (m) => `<i>${mdInline(m[1])}</i>`],
-    [/^@([\p{L}\p{N}_.-]+)/u, (m) => `<span class="mention">@${escapeHtml(m[1])}</span>`],
+    [/^@([\p{L}\p{N}_]+(?:[.-][\p{L}\p{N}_]+)*)/u,
+      (m) => /[\p{L}\p{N}_.]/u.test(prevChar)
+        ? escapeHtml(m[0])
+        : `<span class="mention">@${escapeHtml(m[1])}</span>`],
     [/^:fst:/, () => `<img class="inline-fst" src="logo.png" alt="FST" title="FST">`],
   ];
   while (rest.length) {
@@ -576,6 +593,7 @@ function mdInline(text) {
       const m = rest.match(re);
       if (m) {
         html += build(m);
+        prevChar = m[0].slice(-1);
         rest = rest.slice(m[0].length);
         matched = true;
         break;
@@ -586,6 +604,7 @@ function mdInline(text) {
       const next = rest.slice(1).search(/[*_~@:]|https?:\/\//);
       const take = next < 0 ? rest.length : next + 1;
       html += escapeHtml(rest.slice(0, take));
+      prevChar = rest[take - 1] || prevChar;
       rest = rest.slice(take);
     }
   }
@@ -777,6 +796,41 @@ function screenBitrateForPeer(baseBps, factor) {
   return Math.max(Math.min(base, 250_000), Math.floor(base * f));
 }
 
+// Quadro da transmissão de tela (correção 2.4.2): a presença diz que a
+// pessoa ESTÁ transmitindo mesmo antes de a trilha WebRTC chegar (ex.:
+// quem voltou para a sala). Nesse caso o quadro nasce como "not"
+// (prévia + botão Assistir) ou "pending" (já clicou, conectando) —
+// nunca some virando só avatar, que era o beco sem saída ao voltar.
+function screenCardShape({ isMe, presenceScreen, hasStream, notWatching, pending }) {
+  if (hasStream) return (!isMe && notWatching) ? "not" : "video";
+  if (!isMe && presenceScreen) return pending ? "pending" : "not";
+  return "avatar";
+}
+// YouTube fechado localmente NÃO pode manter player vivo: só carrega/
+// cria o iframe quando a pessoa quer ver e há vídeo no servidor.
+function ytShouldLoadPlayer(watching, hasCurrent) {
+  return !!watching && !!hasCurrent;
+}
+// Evento do player logo apos aplicar o estado do servidor pode ser
+// eco da sincronizacao OU a pessoa clicando rapido de novo. So e eco
+// se o estado do evento for o mesmo que acabamos de aplicar; se for o
+// contrario (pausou e ja soltou, ou soltou e ja pausou), e a pessoa:
+// vale o ultimo clique, mesmo dentro da janela anti-eco.
+// playerState: 1 = tocando, 2 = pausado (YT.PlayerState).
+function ytStateEventIsEcho(playerState, appliedPlaying, applyingUntil, now) {
+  if (now >= applyingUntil) return false;
+  if (appliedPlaying == null) return true;
+  return (playerState === 1) === !!appliedPlaying;
+}
+// yt_ended só vale uma vez por item e fora da janela anti-eco: o
+// evento que chega logo após aplicar estado/destruir o player é
+// resíduo da sincronização, não o fim de verdade.
+function ytEndedShouldReport({ now, applyingUntil, key, lastKey, hasPlayer }) {
+  if (!hasPlayer || !key) return false;
+  if (now < applyingUntil) return false;
+  return key !== lastKey;
+}
+
 /* === lógica pura (testável) — fim === */
 
 // ---------------------------------------------------------------------------
@@ -899,6 +953,8 @@ const state = {
   // histórico sob demanda (L1): o que já foi carregado nesta sessão e
   // os metadados do resto (contagens) vindos no welcome
   loadedChannels: new Set(), loadedDms: new Set(), historyMeta: null,
+  historyRequests: new Set(), // pedidos de histórico em voo (anti-duplicado)
+  helloSent: false, // hello já mandado neste socket (sem duplicar)
   unread: {}, typing: {}, // channelId -> {clientId: {name, until}}
   reconnectDelay: 1000, reconnectTimer: null, pingTimer: null,
   lastWsMsgAt: 0, pingSentAt: 0, watchdogTimer: null, // conexão zumbi
@@ -929,6 +985,9 @@ const voice = {
   pttDown: false, pttOpen: false, pttReleaseTimer: null,
   speaking: false, meterTimer: null,
   connPaused: false, pausedTrackStates: null, // trilhas pausadas sem conexão
+  joinGen: 0, joinPendingGen: null, // geração do joinVoice: último clique vence
+  camOpening: false, screenOpening: false, camReplacing: false,
+  denoiseNode: null, pipelineGen: 0,
   screenBitrateApplied: null, screenReducedNoticedAt: 0,
 };
 
@@ -937,6 +996,7 @@ const layout = {
   focusedKey: null,      // null = grade | "yt" | chave do quadro focado
   notWatching: new Set(),// chaves de transmissão/câmera que não estou assistindo
   seenScreens: new Set(),// transmissões de tela já vistas (live nova não abre sozinha)
+  pendingWatch: new Set(),// peerIds: cliquei Assistir, trilha ainda não chegou
   ytWatching: true,      // false = ocultei o vídeo do YouTube só para mim
   ytPanelOpen: false,    // painel do YouTube aberto no palco
   chatOpen: true,
@@ -944,6 +1004,15 @@ const layout = {
   membersOpen: true,
   previews: {}, // clientId -> {image, at} miniatura da live (prévia)
 };
+// Sair da sala/desconectar apaga a memória da live: ao voltar, a
+// transmissão em andamento é tratada como nova (prévia + Assistir),
+// em vez de herdar estado velho de uma sessão de peer que já morreu.
+function resetLiveWatchState() {
+  layout.seenScreens.clear();
+  layout.notWatching.clear();
+  layout.pendingWatch.clear();
+  layout.previews = {};
+}
 function stageIsActive() {
   return !!voice.channelId || layout.ytPanelOpen || !!(yt.server && yt.server.current);
 }
@@ -963,7 +1032,7 @@ function updateLayout() {
   $("yt-placeholder").classList.toggle("hidden", !(ytCurrent && !layout.ytWatching));
   if (ytCurrent && !layout.ytWatching) {
     $("yt-placeholder-title").textContent =
-      "▶ YouTube juntos tocando (oculto só para você) — colocado por " + yt.server.current.added_by;
+      "▶ YouTube juntos tocando (fechado só para você, sem consumir rede/CPU aqui) — colocado por " + yt.server.current.added_by;
   }
   // foco: YouTube focado só faz sentido com painel visível
   if (layout.focusedKey === "yt" && $("yt-panel").classList.contains("hidden"))
@@ -1011,6 +1080,7 @@ for (const ev of ["pointerdown", "keydown"]) {
   }, { passive: true });
 }
 function playSound(name, opts = {}) {
+  if (voice.afkMuted && (name === "join" || name === "leave")) return;
   const volume = opts.volume !== undefined ? opts.volume : settings.soundsVolume;
   const enabled = opts.test ? true : settings.soundsEnabled;
   if (!soundGate({ soundsEnabled: enabled, soundsVolume: volume }, userInteracted)) return;
@@ -1121,20 +1191,29 @@ function startWatchdog(ws) {
   }, 5000);
 }
 
-function sendHello() {
-  send({ event: "hello", name: state.name, user_id: myUserId,
+function sendHello(force = false) {
+  if (state.helloSent && !force) return false; // um hello por socket
+  const ok = send({ event: "hello", name: state.name, user_id: myUserId,
     senha: state.senha, dono_senha: state.donoSenha, pin_code: state.pinCode,
     open_channel: state.dmCurrent ? "" : state.currentChannel,
     open_dm: state.dmCurrent || "" });
+  if (ok) state.helloSent = true;
+  return ok;
 }
 function connect() {
+  // socket saudável (aberto ou abrindo) não é substituído: trocar
+  // derrubava a sessão boa e duplicava hello/reconexão
+  if (state.ws && (state.ws.readyState === WebSocket.OPEN ||
+      state.ws.readyState === WebSocket.CONNECTING)) return;
   clearTimeout(state.reconnectTimer);
+  state.helloSent = false;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/ws`);
   state.ws = ws;
   setConnStatus(false, "● conectando…");
 
   ws.onopen = () => {
+    if (state.ws !== ws) return; // socket velho substituído
     state.connected = true;
     state.lastWsMsgAt = Date.now();
     state.pingSentAt = 0;
@@ -1148,6 +1227,7 @@ function connect() {
     startWatchdog(ws);
   };
   ws.onmessage = (ev) => {
+    if (state.ws !== ws) return; // socket velho substituído
     state.lastWsMsgAt = Date.now(); // qualquer mensagem prova vida
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
@@ -1156,6 +1236,14 @@ function connect() {
   ws.onclose = () => {
     if (state.ws !== ws) return; // socket velho substituído
     state.connected = false;
+    state.helloSent = false;
+    lastWatchSent = ""; // sessão nova precisa receber o watch_state de novo
+    state.historyRequests.clear(); // pedidos em voo morreram com o socket
+    if (pendingPinUpdate !== null) finishPinUpdate(false); // sem confirmação, não grava
+    // chamada tocando não sobrevive à queda (o servidor encerra);
+    // em chamada ativa, sair sem avisar e não voltar para a sala dela
+    if (dmCall.phase === "active") leaveVoice(false);
+    else if (dmCall.phase) resetDmCall();
     const wasAuthed = state.authed;
     state.authed = false;
     clearInterval(state.pingTimer);
@@ -1165,6 +1253,7 @@ function connect() {
       // guarda para voltar à voz sozinho quando reconectar
       state.wantVoiceChannel = voice.channelId;
       teardownAllPeers();
+      resetLiveWatchState(); // voltar = live nova (prévia + Assistir)
     }
     if ((wasAuthed || state.name) && !state.entryBlocked) {
       setConnStatus(false,
@@ -1188,6 +1277,12 @@ function handleServerEvent(msg) {
   switch (msg.event) {
     case "welcome": {
       state.authed = true;
+      lastWatchSent = ""; // watch_state vai de novo para a sessão nova
+      if (pendingLoginPin !== null) {
+        // código digitado na entrada só grava após o welcome confirmar
+        try { localStorage.setItem("fst-pin", pendingLoginPin); } catch {}
+        pendingLoginPin = null;
+      }
       state.entryBlocked = false;
       state.reconnectDelay = 1000; // backoff zera só com entrada aceita
       resumeLocalTracks();
@@ -1239,12 +1334,24 @@ function handleServerEvent(msg) {
       renderChannels(); renderMessages(); renderMembers(); updatePinsUi();
       maybeShowRules();
       if (state.dmCurrent && !state.dms[state.dmCurrent]) state.dmCurrent = null;
-      if (state.dmCurrent) selectDm(state.dmCurrent);
-      if (msg.yt) applyYtState(msg.yt, true);
+      if (state.voiceChatChannel &&
+          (!channelById(state.voiceChatChannel) ||
+           channelById(state.voiceChatChannel).type !== "voice"))
+        state.voiceChatChannel = null; // sala sumiu enquanto estava fora
+      const restoreVoiceChat = state.dmCurrent ? null : state.voiceChatChannel;
+      if (state.dmCurrent) selectDm(state.dmCurrent); // repede o histórico da DM
+      else if (!restoreVoiceChat) requestChannelHistory(state.currentChannel);
+      if (msg.yt) applyYtState(msg.yt, true, true);
       if (state.wantVoiceChannel) {
         const ch = state.wantVoiceChannel;
         state.wantVoiceChannel = null;
-        joinVoice(ch).catch(() => {});
+        joinVoice(ch).then(() => {
+          // chat de texto da sala volta aberto depois de reentrar nela
+          if (restoreVoiceChat && state.voiceChatChannel === restoreVoiceChat)
+            selectVoiceChat(restoreVoiceChat);
+        }).catch(() => {});
+      } else if (restoreVoiceChat) {
+        selectVoiceChat(restoreVoiceChat); // restaura o chat da sala (e o histórico)
       }
       break;
     }
@@ -1270,6 +1377,7 @@ function handleServerEvent(msg) {
         if (!state.authed) state.name = ""; // senha errada também não entra em loop
         if (state.ws) try { state.ws.close(); } catch {}
       } else {
+        if (pendingPinUpdate !== null) finishPinUpdate(false);
         toast(text);
       }
       break;
@@ -1289,7 +1397,9 @@ function handleServerEvent(msg) {
       break;
     case "pin_updated":
       state.hasPin = !!msg.has_pin;
-      if (!state.hasPin) {
+      if (pendingPinUpdate !== null) {
+        finishPinUpdate(true); // confirmação chegou: agora sim grava
+      } else if (!state.hasPin) {
         state.pinCode = "";
         try { localStorage.removeItem("fst-pin"); } catch {}
       }
@@ -1318,8 +1428,14 @@ function handleServerEvent(msg) {
           if (u.id !== state.clientId && u.voice_channel === voice.channelId &&
               nowChan.get(u.id) !== voice.channelId) someoneLeft = true;
         }
-        if (someoneJoined) playSound("join");
-        if (someoneLeft) playSound("leave");
+        const meInMsg = state.users.find((u) => u.id === state.clientId);
+        const iAmAfk = voice.afkMuted || !!(meInMsg && meInMsg.afk_muted) ||
+          voice.channelId === state.server.afk_channel_id;
+        if (someoneJoined && !iAmAfk) {
+          playSound("join");
+        }
+        if (someoneJoined && voice.screenStream) sendScreenPreview();
+        if (someoneLeft && !iAmAfk) playSound("leave");
       }
       for (const u of state.users) {
         const key = u.name.toLowerCase();
@@ -1333,8 +1449,11 @@ function handleServerEvent(msg) {
       if (meNow) {
         state.isOwner = !!meNow.is_owner;
         if (Array.isArray(meNow.permissions)) state.myPermissions = meNow.permissions;
+        const prevTimeoutUntil = state.myTimeout ? state.myTimeout.until_ms : 0;
         state.myTimeout = meNow.timeout_until_ms > Date.now()
           ? { until_ms: meNow.timeout_until_ms } : null;
+        if ((state.myTimeout ? state.myTimeout.until_ms : 0) !== prevTimeoutUntil)
+          updateMicGate(); // castigo começou/acabou: gate do meu mic acompanha
         if (!!meNow.server_muted !== voice.serverMuted || !!meNow.server_deafened !== voice.serverDeafened) {
           voice.serverMuted = !!meNow.server_muted;
           voice.serverDeafened = !!meNow.server_deafened;
@@ -1365,6 +1484,7 @@ function handleServerEvent(msg) {
       break;
     }
     case "history": {
+      state.historyRequests.delete("chan:" + msg.channel_id);
       state.messages[msg.channel_id] = mergeHistory(
         state.messages[msg.channel_id], msg.messages || []);
       if (Array.isArray(msg.pins)) state.pins[msg.channel_id] = msg.pins;
@@ -1376,6 +1496,7 @@ function handleServerEvent(msg) {
     }
     case "dm_history": {
       const nick = msg.nick;
+      state.historyRequests.delete("dm:" + String(nick).toLowerCase());
       state.dms[nick] = mergeHistory(state.dms[nick], msg.messages || []);
       state.loadedDms.add(nick.toLowerCase());
       if (state.dmCurrent && state.dmCurrent.toLowerCase() === nick.toLowerCase()) {
@@ -1397,7 +1518,9 @@ function handleServerEvent(msg) {
       break;
     case "message": {
       const m = msg.message;
-      (state.messages[m.channel_id] ||= []).push(m);
+      const chanList = (state.messages[m.channel_id] ||= []);
+      if (m.id && chanList.some((x) => x.id === m.id)) break; // duplicada
+      chanList.push(m);
       const viewing = !state.dmCurrent && m.channel_id === state.currentChannel;
       if (viewing) {
         appendMessageEl(m);
@@ -1489,7 +1612,9 @@ function handleServerEvent(msg) {
     case "dm_message": {
       const m = msg.message;
       const other = m.from.toLowerCase() === state.name.toLowerCase() ? m.to : m.from;
-      (state.dms[other] ||= []).push(m);
+      const dmList = (state.dms[other] ||= []);
+      if (m.id && dmList.some((x) => x.id === m.id)) break; // duplicada
+      dmList.push(m);
       const mine = m.from_id === myUserId;
       if (!mine && settings.notifications)
         notifyTray("FST — mensagem direta", `${m.from}: ${(m.content || "[anexo]").slice(0, 120)}`);
@@ -1499,7 +1624,7 @@ function handleServerEvent(msg) {
         if (!mine) playSound("message");
       } else if (!mine) {
         state.dmUnread[other] = (state.dmUnread[other] || 0) + 1;
-        playSound("mention");
+        if (settings.notifications) playSound("mention");
         toast(`💬 ${m.from}: ${(m.content || "[anexo]").slice(0, 90)}`);
         if (settings.notifications && "Notification" in window &&
             Notification.permission === "granted" && document.hidden) {
@@ -1657,7 +1782,7 @@ function handleServerEvent(msg) {
       handleSignal(msg).catch((e) => console.warn("signal", e));
       break;
     case "yt_state":
-      applyYtState(msg, false);
+      applyYtState(msg, false, true);
       break;
   }
 }
@@ -1701,10 +1826,9 @@ function applyServerIdentity() {
 
 function maybeNotifyMention(m) {
   if (m.author_id === myUserId || !state.name) return false;
-  const mentioned = m.content.toLowerCase().includes("@" + state.name.toLowerCase());
-  if (!mentioned) return false;
+  if (!mentionsName(m.content, state.name)) return false;
+  if (!settings.notifications) return true; // sem som/toast/bandeja
   playSound("mention");
-  if (!settings.notifications) return true;
   notifyTray("FST — menção", `${m.author} mencionou você: ${m.content.slice(0, 120)}`);
   toast(`${m.author} mencionou você: ${m.content.slice(0, 90)}`);
   if ("Notification" in window && Notification.permission === "granted" && document.hidden) {
@@ -1948,9 +2072,43 @@ function renderMembers() {
 }
 
 function requestChannelHistory(id) {
-  if (!state.loadedChannels.has(id)) send({ event: "request_history", channel_id: id });
+  if (!id || state.loadedChannels.has(id)) return;
+  const key = "chan:" + id;
+  if (state.historyRequests.has(key)) return; // já pedi, aguardando
+  if (send({ event: "request_history", channel_id: id })) {
+    state.historyRequests.add(key);
+    setTimeout(() => state.historyRequests.delete(key), 15000);
+  }
+}
+function requestDmHistory(nick) {
+  if (!nick || state.loadedDms.has(nick.toLowerCase())) return;
+  const key = "dm:" + nick.toLowerCase();
+  if (state.historyRequests.has(key)) return;
+  if (send({ event: "request_dm_history", nick })) {
+    state.historyRequests.add(key);
+    setTimeout(() => state.historyRequests.delete(key), 15000);
+  }
+}
+// Rascunho por destino: o texto digitado fica guardado no canal/DM/
+// chat da sala onde foi escrito e volta ao selecionar de novo.
+const drafts = new Map();
+let searchTimer = null;
+function draftKey() {
+  if (state.dmCurrent) return "dm:" + state.dmCurrent.toLowerCase();
+  if (state.voiceChatChannel) return "voice:" + state.voiceChatChannel;
+  return "chan:" + state.currentChannel;
+}
+function saveDraft() {
+  const value = $("msg-input").value;
+  if (value) drafts.set(draftKey(), value);
+  else drafts.delete(draftKey());
+}
+function restoreDraft() {
+  $("msg-input").value = drafts.get(draftKey()) || "";
+  closeAutocomplete();
 }
 function selectTextChannel(id) {
+  saveDraft();
   state.currentChannel = id;
   requestChannelHistory(id);
   state.dmCurrent = null;
@@ -1959,6 +2117,7 @@ function selectTextChannel(id) {
   state.unread[id] = 0;
   clearReply();
   closeHeadPanels();
+  clearTimeout(searchTimer);
   $("search-input").value = "";
   $("btn-pins").classList.remove("hidden");
   $("search-input").classList.remove("hidden");
@@ -1972,6 +2131,7 @@ function selectTextChannel(id) {
       (c.topic ? `${c.private || c.slowmode_secs ? " · " : ""}${c.topic}` : "");
     $("msg-input").placeholder = `Conversar em #${c.name}`;
   }
+  restoreDraft();
   renderChannels(); renderMessages(); renderTyping(); updatePinsUi();
   if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
   $("msg-input").focus();
@@ -1983,6 +2143,7 @@ function selectTextChannel(id) {
 function selectVoiceChat(id) {
   const c = channelById(id);
   if (!c) return;
+  saveDraft();
   state.voiceChatChannel = id;
   state.currentChannel = id;
   requestChannelHistory(id);
@@ -1991,6 +2152,7 @@ function selectVoiceChat(id) {
   state.unread[id] = 0;
   clearReply();
   closeHeadPanels();
+  clearTimeout(searchTimer);
   $("search-input").value = "";
   $("btn-pins").classList.remove("hidden");
   $("search-input").classList.remove("hidden");
@@ -2001,19 +2163,22 @@ function selectVoiceChat(id) {
   $("msg-input").placeholder = voice.channelId === id
     ? `Conversar no chat da sala ${c.name}`
     : `Entre na sala ${c.name} para escrever aqui`;
+  restoreDraft();
   renderChannels(); renderMessages(); renderTyping(); updatePinsUi();
   if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
   $("msg-input").focus();
 }
 function selectDm(nick) {
+  saveDraft();
   state.dmCurrent = nick;
-  if (!state.loadedDms.has(nick.toLowerCase()))
-    send({ event: "request_dm_history", nick });
+  requestDmHistory(nick);
   state.voiceChatChannel = null;
   state.dmUnread[nick] = 0;
   if (!state.dms[nick]) state.dms[nick] = [];
   clearReply();
   closeHeadPanels();
+  clearTimeout(searchTimer); // busca pendente não reabre sobre a DM
+  $("search-input").value = "";
   $("btn-pins").classList.add("hidden");
   $("btn-dm-call").classList.remove("hidden");
   $("search-input").classList.add("hidden");
@@ -2021,6 +2186,7 @@ function selectDm(nick) {
   $("channel-title").textContent = nick;
   $("channel-topic").textContent = "Mensagem direta (só vocês dois)";
   $("msg-input").placeholder = `Mensagem para @${nick}`;
+  restoreDraft();
   renderChannels(); renderMessages(); renderTyping();
   if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
   $("msg-input").focus();
@@ -2072,8 +2238,7 @@ function messageEl(m) {
   const author = m.author || m.from || "?";
   const authorId = m.author_id || m.from_id || "";
   const mine = authorId === myUserId;
-  const mentioned = !mine && state.name &&
-    m.content.toLowerCase().includes("@" + state.name.toLowerCase());
+  const mentioned = !mine && mentionsName(m.content, state.name);
   const div = document.createElement("div");
   div.className = "msg" + (mentioned ? " mentioned" : "") + (m.system ? " system-msg" : "");
   div.dataset.messageId = m.id;
@@ -2185,24 +2350,34 @@ function renderMessages(scroll = true) {
     ? !state.loadedDms.has(state.dmCurrent.toLowerCase())
     : !state.loadedChannels.has(state.currentChannel);
   if (loading && !list.length) {
-    wrap.innerHTML = `<p class="muted" style="padding:16px">Carregando histórico…</p>`;
+    wrap.innerHTML = `<p class="muted msg-placeholder" style="padding:16px">Carregando histórico…</p>`;
   } else if (state.dmCurrent && !list.length) {
-    wrap.innerHTML = `<p class="muted" style="padding:16px">Começo da conversa com @${escapeHtml(state.dmCurrent)}. Diga oi! 👋<br><small>Identidade é por apelido: quem entrar com o apelido de um dos dois vê esta conversa.</small></p>`;
+    wrap.innerHTML = `<p class="muted msg-placeholder" style="padding:16px">Começo da conversa com @${escapeHtml(state.dmCurrent)}. Diga oi! 👋<br><small>Identidade é por apelido: quem entrar com o apelido de um dos dois vê esta conversa.</small></p>`;
+  } else if (!list.length) {
+    const chan = channelById(state.currentChannel);
+    wrap.innerHTML = `<p class="muted msg-placeholder" style="padding:16px">Começo de ${state.voiceChatChannel ? "🔊" : "#"}${escapeHtml(chan ? chan.name : "")}. Diga oi! 👋</p>`;
   }
   for (const m of list) wrap.appendChild(messageEl(m));
   if (scroll) scrollMessages();
 }
-function appendMessageEl(m) { $("messages").appendChild(messageEl(m)); }
+function appendMessageEl(m) {
+  const wrap = $("messages");
+  wrap.querySelectorAll(".msg-placeholder").forEach((el) => el.remove());
+  if (m.id && wrap.querySelector(`.msg[data-message-id="${CSS.escape(m.id)}"]`))
+    return; // já está na tela
+  wrap.appendChild(messageEl(m));
+}
 function scrollMessages() {
   const wrap = $("messages");
   wrap.scrollTop = wrap.scrollHeight;
 }
 
-let lastTypingSent = 0;
+const lastTypingSentByDest = new Map();
 function onTypingInput() {
   const now = Date.now();
-  if (now - lastTypingSent > 2500) {
-    lastTypingSent = now;
+  const key = draftKey();
+  if (now - (lastTypingSentByDest.get(key) || 0) > 2500) {
+    lastTypingSentByDest.set(key, now);
     if (state.dmCurrent) send({ event: "dm_typing", to: state.dmCurrent });
     else send({ event: "typing", channel_id: state.currentChannel });
   }
@@ -2331,16 +2506,22 @@ function sendChat() {
     return;
   }
   if (!state.authed) { toast("Você ainda não entrou. Aguarde a conexão."); return; }
+  let sent;
   if (state.dmCurrent) {
-    send({ event: "dm_message", to: state.dmCurrent, content });
+    sent = send({ event: "dm_message", to: state.dmCurrent, content });
   } else {
     const payload = { event: "message", channel_id: state.currentChannel, content };
     if (replyingTo && replyingTo.channel_id === state.currentChannel)
       payload.reply_to_id = replyingTo.id;
-    send(payload);
+    sent = send(payload);
+  }
+  if (!sent) {
+    toast("Sem conexão — sua mensagem ficou no campo, tente de novo ao reconectar.");
+    return;
   }
   clearReply();
   input.value = "";
+  drafts.delete(draftKey());
 }
 
 
@@ -2370,36 +2551,72 @@ async function uploadBlob(blob, filename, avatar = false) {
   return data; // {id,name,size,mime,kind,url}
 }
 // Envia arquivos um a um; o texto digitado vai junto do primeiro.
+// Destino, legenda e resposta são capturados no INÍCIO: trocar de
+// canal/DM durante o upload não desvia o arquivo, e um segundo
+// envio simultâneo espera o primeiro terminar (trava simples).
+let sendingFiles = false;
 async function sendFiles(files) {
   const list = [...files].filter(Boolean);
   if (!list.length) return;
-  if (!state.authed) { toast("Você ainda não entrou. Aguarde a conexão."); return; }
-  const bar = $("attach-bar");
-  let first = true;
-  for (const file of list) {
-    const name = file.name || `print-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.png`;
-    bar.textContent = `⏳ Enviando ${name} (${formatBytes(file.size)})…`;
-    bar.classList.remove("hidden");
-    try {
-      const up = await uploadBlob(file, name);
-      const content = first ? $("msg-input").value.trim() : "";
-      if (state.dmCurrent) {
-        send({ event: "dm_message", to: state.dmCurrent, content, attachment_id: up.id });
-      } else {
-        const payload = { event: "message", channel_id: state.currentChannel, content, attachment_id: up.id };
-        if (first && replyingTo && replyingTo.channel_id === state.currentChannel)
-          payload.reply_to_id = replyingTo.id;
-        send(payload);
-      }
-      if (first) { $("msg-input").value = ""; clearReply(); }
-      first = false;
-    } catch (e) {
-      toast("📎 " + e.message, 6000);
-    }
+  if (sendingFiles) {
+    toast("📎 Já tem um envio em andamento — aguarde ele terminar.");
+    return;
   }
-  bar.classList.add("hidden");
-  bar.textContent = "";
-  $("msg-input").focus();
+  if (!state.authed) { toast("Você ainda não entrou. Aguarde a conexão."); return; }
+  if (state.rulesPending) { maybeShowRules(); return; }
+  if (state.voiceChatChannel && voice.channelId !== state.voiceChatChannel) {
+    toast("Entre na sala de voz para escrever no chat dela.");
+    return;
+  }
+  const destDm = state.dmCurrent;
+  const destChannel = state.currentChannel;
+  const destKey = draftKey();
+  const rawCaption = $("msg-input").value;
+  const caption = rawCaption.trim();
+  const replyId = !destDm && replyingTo && replyingTo.channel_id === destChannel
+    ? replyingTo.id : null;
+  const bar = $("attach-bar");
+  sendingFiles = true;
+  let first = true;
+  try {
+    for (const file of list) {
+      const name = file.name || `print-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.png`;
+      bar.textContent = `⏳ Enviando ${name} (${formatBytes(file.size)})…`;
+      bar.classList.remove("hidden");
+      try {
+        const up = await uploadBlob(file, name);
+        const content = first ? caption : "";
+        let sent;
+        if (destDm) {
+          sent = send({ event: "dm_message", to: destDm, content, attachment_id: up.id });
+        } else {
+          const payload = { event: "message", channel_id: destChannel, content, attachment_id: up.id };
+          if (first && replyId) payload.reply_to_id = replyId;
+          sent = send(payload);
+        }
+        if (!sent) {
+          toast("📎 Sem conexão para entregar o arquivo — a legenda ficou no campo.");
+          break;
+        }
+        if (first) {
+          drafts.delete(destKey);
+          // só limpa o campo se ele ainda mostra a legenda capturada
+          // (texto novo digitado durante o upload não some)
+          if (draftKey() === destKey && $("msg-input").value === rawCaption)
+            $("msg-input").value = "";
+          if (replyingTo && replyingTo.id === replyId) clearReply();
+        }
+        first = false;
+      } catch (e) {
+        toast("📎 " + e.message, 6000);
+      }
+    }
+  } finally {
+    sendingFiles = false;
+    bar.classList.add("hidden");
+    bar.textContent = "";
+    $("msg-input").focus();
+  }
 }
 function openLightbox(url) {
   $("lightbox-img").src = url;
@@ -3050,7 +3267,7 @@ function updateAdminVisibility() {
 }
 function openAdmin() {
   if (!isMod()) { toast("O painel é para o dono e moderadores (cargo com permissão)."); return; }
-  $("settings-modal").classList.add("hidden");
+  closeSettings(); // fecha de verdade: para teste de mic/câmera junto
   $("admin-modal").classList.remove("hidden");
   renderAdmin();
   requestAdminSnapshot();
@@ -3700,6 +3917,30 @@ function submitAdminPassword(kind, remove) {
 }
 
 // Meu perfil: estado do código pessoal + definir/trocar/remover.
+// O código novo só é gravado (localStorage + estado) quando o
+// servidor confirma com pin_updated; erro/queda/timeout não grava
+// nada e destrava os botões. Idem o código digitado na entrada:
+// só grava após o welcome (pendingLoginPin).
+let pendingPinUpdate = null; // código aguardando confirmação ("" = remover)
+let pendingPinTimer = null;
+let pendingLoginPin = null;
+function finishPinUpdate(confirmed) {
+  const next = pendingPinUpdate;
+  pendingPinUpdate = null;
+  clearTimeout(pendingPinTimer);
+  pendingPinTimer = null;
+  if (confirmed && next !== null) {
+    state.pinCode = next;
+    try {
+      if (next) localStorage.setItem("fst-pin", next);
+      else localStorage.removeItem("fst-pin");
+    } catch {}
+    const cur = $("set-pin-current"), novo = $("set-pin-new");
+    if (cur) cur.value = "";
+    if (novo) novo.value = "";
+  }
+  updatePinSettingsUi();
+}
 function updatePinSettingsUi() {
   const status = $("pin-status");
   if (!status) return;
@@ -3708,9 +3949,14 @@ function updatePinSettingsUi() {
     : "🔓 Seu apelido não tem código pessoal: quem tiver a senha do servidor pode entrar com ele e ler suas mensagens diretas.";
   $("pin-current-row").classList.toggle("hidden", !state.hasPin);
   $("set-pin-remove").classList.toggle("hidden", !state.hasPin);
-  $("set-pin-save").textContent = state.hasPin ? "Trocar código pessoal" : "Definir código pessoal";
+  $("set-pin-save").textContent = pendingPinUpdate !== null
+    ? "⏳ Aguardando confirmação do servidor…"
+    : state.hasPin ? "Trocar código pessoal" : "Definir código pessoal";
+  $("set-pin-save").disabled = pendingPinUpdate !== null;
+  $("set-pin-remove").disabled = pendingPinUpdate !== null;
 }
 function submitPinUpdate(remove) {
+  if (pendingPinUpdate !== null) return; // já aguardando confirmação
   const current = $("set-pin-current").value;
   const next = remove ? "" : $("set-pin-new").value;
   if (state.hasPin && !current) { toast("Digite seu código pessoal atual."); return; }
@@ -3720,14 +3966,14 @@ function submitPinUpdate(remove) {
   if (!send({ event: "pin_update", current_code: current, new_code: next })) {
     toast("Você ainda não entrou. Aguarde a conexão."); return;
   }
-  // lembra o novo código neste navegador/app (igual à senha do servidor)
-  state.pinCode = next;
-  try {
-    if (next) localStorage.setItem("fst-pin", next);
-    else localStorage.removeItem("fst-pin");
-  } catch {}
-  $("set-pin-current").value = "";
-  $("set-pin-new").value = "";
+  pendingPinUpdate = next;
+  updatePinSettingsUi();
+  clearTimeout(pendingPinTimer);
+  pendingPinTimer = setTimeout(() => {
+    if (pendingPinUpdate === null) return;
+    finishPinUpdate(false);
+    toast("O servidor não confirmou a troca do código — não gravei nada. Tente de novo.", 6000);
+  }, 8000);
 }
 function updateOwnerSettingsUi() {
   const el = $("owner-status");
@@ -3766,10 +4012,16 @@ function micConstraints() {
   return { audio, video: false };
 }
 
+let micAcquirePromise = null;
 async function acquireMic() {
-  const stream = await navigator.mediaDevices.getUserMedia(micConstraints());
-  setupMicPipeline(stream);
-  return stream;
+  if (micAcquirePromise) return micAcquirePromise;
+  micAcquirePromise = (async () => {
+    const stream = await navigator.mediaDevices.getUserMedia(micConstraints());
+    setupMicPipeline(stream);
+    return stream;
+  })();
+  try { return await micAcquirePromise; }
+  finally { micAcquirePromise = null; }
 }
 
 // RNNoise local (supressão forte estilo Krisp): worklet + WASM servidos
@@ -3883,6 +4135,10 @@ function startMeterLoop() {
     if (fill && !$("settings-modal").classList.contains("hidden"))
       fill.style.width = clamp(rms * 400, 0, 100) + "%";
     if (!voice.channelId) return;
+    if (state.myTimeout && state.myTimeout.until_ms <= Date.now()) {
+      state.myTimeout = null;
+      updateMicGate(); // castigo acabou: mic volta a valer
+    }
     // atividade de voz
     if (settings.mode === "vad") {
       if (rms > vadThreshold()) voice.vadHangoverUntil = Date.now() + 350;
@@ -3900,6 +4156,7 @@ function startMeterLoop() {
 function isMicGateOpen() {
   if (!voice.channelId || voice.muted || voice.deafened ||
       voice.serverMuted || voice.serverDeafened || voice.afkMuted) return false;
+  if (state.myTimeout && state.myTimeout.until_ms > Date.now()) return false;
   return settings.mode === "ptt" ? voice.pttOpen : voice.vadOpen;
 }
 function updateMicGate() {
@@ -3909,18 +4166,41 @@ function updateMicGate() {
 }
 
 async function joinVoice(channelId) {
-  if (!state.authed) { toast("Entre primeiro (apelido) para usar a voz."); return; }
+  const gen = ++voice.joinGen; // último clique vence
+  state.wantVoiceChannel = null; // join explícito substitui a volta automática
+  if (!state.authed) {
+    voice.joinPendingGen = null;
+    toast("Entre primeiro (apelido) para usar a voz."); return;
+  }
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    voice.joinPendingGen = null;
     toast("Este navegador/contexto não permite microfone. Use localhost ou HTTPS (veja o README).", 7000);
     return;
   }
   if (voice.channelId && voice.channelId !== channelId) leaveVoice(false);
+  // leaveVoice acima incrementa a geração; este join continua sendo o atual
+  voice.joinGen = gen;
+  voice.joinPendingGen = gen;
   if (!voice.micRawStream) {
     try {
       await acquireMic();
     } catch (e) {
+      if (gen !== voice.joinGen) return; // saiu/trocou no meio: não ressuscita
       toast("Sem acesso ao microfone (" + e.name + "). Você entrou só para ouvir. Libere o microfone nas permissões do navegador.", 7000);
     }
+  }
+  if (gen !== voice.joinGen) {
+    // saiu no meio (ninguém mais entrando): mic aberto no caminho fecha;
+    // se outro join assumiu, o mic é dele e fica
+    if (voice.joinPendingGen === null && !voice.channelId) teardownMicPipeline();
+    return;
+  }
+  if (voice.joinPendingGen === gen) voice.joinPendingGen = null;
+  if (!state.authed) {
+    // caiu durante a abertura do mic: volta para esta sala ao reconectar
+    // (sair durante a queda limpa o wantVoiceChannel no leaveVoice)
+    state.wantVoiceChannel = channelId;
+    return;
   }
   voice.channelId = channelId;
   // entrou direto no AFK: totalmente mutado já localmente (o servidor
@@ -3935,6 +4215,10 @@ async function joinVoice(channelId) {
   $("voice-channel-name").textContent = roomName;
   $("vs-channel").textContent = roomName;
   send({ event: "voice_join", channel_id: channelId, muted: voice.muted, deafened: voice.deafened });
+  // o servidor zera câmera/tela no voice_join; se eu já estava
+  // transmitindo (reconexão), republico na hora — senão a presença
+  // dizia "sem tela" e quem voltava não via prévia nem contava
+  sendVoiceState();
   playSound("join", { force: true });
   updateMicGate();
   updateLayout();
@@ -3942,7 +4226,28 @@ async function joinVoice(channelId) {
   syncWatchState();
 }
 
+// Desmonta o pipeline do microfone de verdade: RNNoise, source,
+// gain, analisador e as trilhas (bruta e processada) param — nada
+// fica capturando fora da sala. O AudioContext fica p/ reuso.
+function teardownMicPipeline() {
+  voice.pipelineGen = (voice.pipelineGen || 0) + 1; // RNNoise tardio não entra
+  destroyRnnoiseNode(voice.denoiseNode);
+  voice.denoiseNode = null;
+  if (voice.micSource) { try { voice.micSource.disconnect(); } catch {} voice.micSource = null; }
+  if (voice.inputGain) { try { voice.inputGain.disconnect(); } catch {} voice.inputGain = null; }
+  if (voice.micAnalyser) { try { voice.micAnalyser.disconnect(); } catch {} voice.micAnalyser = null; }
+  if (voice.processedTrack) { try { voice.processedTrack.stop(); } catch {} voice.processedTrack = null; }
+  voice.processedStream = null;
+  if (voice.micRawStream) {
+    voice.micRawStream.getTracks().forEach((t) => t.stop());
+    voice.micRawStream = null;
+  }
+}
+
 function leaveVoice(notify = true) {
+  voice.joinGen++; // join pendente não ressuscita depois de sair
+  voice.joinPendingGen = null;
+  state.wantVoiceChannel = null; // sair (mesmo durante a queda) não volta sozinho
   if (dmCall.phase === "active" && voice.channelId === dmCall.room) {
     if (notify && dmCall.id) send({ event: "dm_call_end", call_id: dmCall.id });
     dmCall.id = null; dmCall.phase = null; dmCall.room = null;
@@ -3955,19 +4260,22 @@ function leaveVoice(notify = true) {
   teardownAllPeers();
   stopCamera(false);
   stopScreen(false);
-  if (voice.micRawStream) {
-    voice.micRawStream.getTracks().forEach((t) => t.stop());
-    voice.micRawStream = null; voice.processedTrack = null; voice.processedStream = null;
-  }
+  teardownMicPipeline();
+  clearTimeout(voice.pttReleaseTimer);
+  voice.pttReleaseTimer = null;
+  if (voice.meterTimer) { clearInterval(voice.meterTimer); voice.meterTimer = null; }
+  voice.connPaused = false;
+  voice.pausedTrackStates = null;
   voice.speaking = false; voice.vadOpen = false; voice.pttOpen = false; voice.pttDown = false;
+  voice.vadHangoverUntil = 0;
   layout.focusedKey = null;
-  layout.notWatching.clear();
+  resetLiveWatchState();
   if (!yt.server || !yt.server.current) { layout.chatOpen = true; layout.membersOpen = true; }
   $("voice-status").classList.add("hidden");
   if (notify && wasInVoice) playSound("leave", { force: true });
   syncWatchState(); // fora da sala: limpa o que eu sinalizava assistir
   updateLayout();
-  renderChannels(); updateSpeakingUi();
+  renderChannels(); updateSpeakingUi(); updateVoiceButtons();
 }
 
 function sendVoiceState() {
@@ -4047,11 +4355,26 @@ function setMuted(m) {
     toast("👑 Você foi mutado pelo dono — só ele libera seu microfone.", 5000);
     return;
   }
+  if (!m && state.myTimeout && state.myTimeout.until_ms > Date.now()) {
+    toast("⏳ Você está de castigo — o microfone volta quando o prazo acabar.", 5000);
+    return;
+  }
   const changed = m !== voice.muted;
   voice.muted = m;
   if (m) voice.speaking = false;
   if (changed) playSound(m ? "mute" : "unmute", { force: true });
   updateMicGate(); sendVoiceState(); updateSpeakingUi(); reflectOwnVoiceState();
+}
+// Botão/atalho do mic: ensurdecido, o clique desensurdece (e
+// desmuta) em vez de só inverter o mudo por baixo do headset.
+function toggleMute() {
+  if (voice.deafened && !voice.serverDeafened && !voice.afkMuted) {
+    setDeafened(false);
+    if (voice.muted) setMuted(false);
+    return;
+  }
+  if (voice.deafened) { setDeafened(false); return; } // avisa o motivo
+  setMuted(!voice.muted);
 }
 function setDeafened(d) {
   if (!d && voice.afkMuted) {
@@ -4158,6 +4481,59 @@ function announceStreams(peer) {
 function announceStreamsToAll() {
   for (const peer of voice.peers.values()) announceStreams(peer);
 }
+// Peço ao transmissor para reanunciar as trilhas e renegociar comigo.
+// É o caminho de volta de quem saiu e retornou (ou entrou com a live
+// já rolando) e a trilha não chegou/classificou: sem isso, o quadro
+// ficava sem acesso à tela até o transmissor reiniciar a live.
+function requestStreamsFrom(peerId, force = false) {
+  const peer = voice.peers.get(peerId);
+  if (!peer || !voice.channelId) return;
+  const now = Date.now();
+  if (now - peer.lastStreamRequestAt < (force ? 1000 : 5000)) return;
+  peer.lastStreamRequestAt = now;
+  send({ event: "signal", to: peerId, type: "request_streams" });
+}
+// Lado do transmissor: garante trilhas locais no peer, reanuncia e
+// renegocia (com freio anti-rajada). Quem já assiste não é afetado:
+// é o mesmo peer, só uma oferta nova com as mesmas trilhas.
+async function renegotiateWithPeer(peer) {
+  const now = Date.now();
+  if (now - peer.lastRenegotiateAt < 2500) { announceStreams(peer); return; }
+  peer.lastRenegotiateAt = now;
+  let added = false;
+  const ensureSender = (key, track, stream, apply) => {
+    if (!track || track.readyState !== "live") return;
+    const cur = peer.senders[key];
+    if (cur && cur.track === track) return;
+    if (cur) { try { peer.pc.removeTrack(cur); } catch {} }
+    peer.senders[key] = peer.pc.addTrack(track, stream);
+    if (apply) apply(peer.senders[key]);
+    added = true;
+  };
+  ensureSender("mic", voice.processedTrack, voice.processedStream,
+    () => applyAudioBitrates(peer));
+  if (voice.camStream)
+    ensureSender("cam", voice.camStream.getVideoTracks()[0], voice.camStream,
+      applyCameraBitrate);
+  if (voice.screenStream) {
+    ensureSender("screen", voice.screenStream.getVideoTracks()[0],
+      voice.screenStream, (s) => applyScreenQualityToSender(s, peer));
+    ensureSender("screenAudio", voice.screenStream.getAudioTracks()[0],
+      voice.screenStream, () => applyAudioBitrates(peer));
+  }
+  announceStreams(peer);
+  // addTrack já dispara negotiationneeded; sem trilha nova, oferta
+  // explícita para o outro lado receber ontrack/classificação de novo
+  if (!added && !peer.makingOffer && peer.pc.signalingState === "stable") {
+    try {
+      peer.makingOffer = true;
+      await peer.pc.setLocalDescription();
+      send({ event: "signal", to: peer.id, type: "description",
+        description: outgoingDescription(peer.pc.localDescription) });
+    } catch (e) { console.warn("renegotiate", e); }
+    finally { peer.makingOffer = false; }
+  }
+}
 
 // Sem conexão direta persistente (CGNAT/firewall de um dos lados):
 // mostra aviso no quadro/lista e tenta ICE restart com backoff.
@@ -4173,12 +4549,12 @@ function onIceStuck(peer) {
   if (peer.iceRestartAttempts >= ICE_RESTART_MAX_ATTEMPTS) return; // desiste, aviso fica
   clearTimeout(peer.iceRestartTimer);
   const delay = iceRestartDelayMs(peer.iceRestartAttempts);
-  peer.iceRestartAttempts++;
   peer.iceRestartTimer = setTimeout(() => {
     if (!voice.peers.has(peer.id)) return;
     const st = peer.pc.iceConnectionState;
     if (st === "connected" || st === "completed") return;
-    try { peer.pc.restartIce(); } catch {}
+    if (peer.iceRestartAttempts >= ICE_RESTART_MAX_ATTEMPTS) return;
+    try { peer.pc.restartIce(); peer.iceRestartAttempts++; } catch {}
     // se continuar travado, o próximo failed/disconnected agenda de novo
     peer.iceRestartTimer = setTimeout(() => {
       const st2 = peer.pc.iceConnectionState;
@@ -4253,7 +4629,10 @@ function applyCameraBitrate(sender) {
 }
 
 function ensurePeer(peerId) {
-  if (voice.peers.has(peerId)) return voice.peers.get(peerId);
+  const existing = voice.peers.get(peerId);
+  if (existing && existing.pc.connectionState !== "closed" &&
+      existing.pc.signalingState !== "closed") return existing;
+  if (existing) closePeer(peerId); // peer morto: nasce outro do zero
   const pc = new RTCPeerConnection({ iceServers: state.iceServers });
   const peer = {
     id: peerId,
@@ -4261,8 +4640,12 @@ function ensurePeer(peerId) {
     polite: state.clientId > peerId, // desempate determinístico anti-glare
     makingOffer: false, ignoreOffer: false,
     senders: { mic: null, cam: null, screen: null, screenAudio: null },
-    remote: { micStream: null, camStream: null, screenStream: null, screenAudioStream: null },
+    remote: { micStream: null, camStream: null, screenStream: null,
+      screenAudioStream: null, unknownVideo: [], unknownAudio: [] },
     streamKinds: {}, // streamId -> "camera" | "screen"
+    streamsAnnounced: false, // já recebi o anúncio de streams dele?
+    signalQueue: Promise.resolve(), // sinalização em ordem, sem corrida
+    lastStreamRequestAt: 0, lastRenegotiateAt: 0,
     audioEl: null, screenAudioEl: null,
     gainNodes: { mic: null, screen: null }, // GainNode p/ volume >100%
     analyser: null, speaking: false, iceRestartTimer: null,
@@ -4359,18 +4742,45 @@ function syncVoicePeers() {
   const ids = new Set(inChannel.map((u) => u.id));
   for (const u of inChannel) ensurePeer(u.id);
   for (const id of [...voice.peers.keys()]) if (!ids.has(id)) closePeer(id);
+  // presença diz que transmite mas a trilha não chegou aqui (voltei
+  // para a sala / entrei com a live rolando): peço reanúncio+renegociação
+  for (const u of inChannel) {
+    const peer = voice.peers.get(u.id);
+    if (peer && ((u.screen && !peer.remote.screenStream) ||
+                 (u.camera && !peer.remote.camStream)))
+      requestStreamsFrom(u.id);
+  }
   applyScreenBitrateBudget();
 }
 
-async function handleSignal(msg) {
+function handleSignal(msg) {
   const from = msg.from;
-  if (!from || !voice.channelId) return;
+  if (!from || !voice.channelId || from === state.clientId) return;
+  const sender = userById(from);
+  if (!sender || sender.voice_channel !== voice.channelId) return; // já saiu
   const peer = ensurePeer(from);
+  // fila por peer: descrição/candidato/anúncio processados na ordem
+  // em que chegaram — sem isso, candidato antes da descrição era
+  // descartado e a renegociação ao voltar para a sala podia morrer
+  peer.signalQueue = peer.signalQueue
+    .then(() => handleSignalNow(peer, msg))
+    .catch((e) => console.warn("signal", e));
+}
+async function handleSignalNow(peer, msg) {
+  if (voice.peers.get(peer.id) !== peer) return; // peer fechado na fila
+  const sender = userById(peer.id);
+  if (!voice.channelId || !sender || sender.voice_channel !== voice.channelId) return;
+  const from = peer.id;
   const pc = peer.pc;
+  if (msg.type === "request_streams") {
+    await renegotiateWithPeer(peer);
+    return;
+  }
   if (msg.type === "streams") {
     peer.streamKinds = {};
     if (msg.camera_stream_id) peer.streamKinds[msg.camera_stream_id] = "camera";
     if (msg.screen_stream_id) peer.streamKinds[msg.screen_stream_id] = "screen";
+    peer.streamsAnnounced = true;
     reclassifyRemoteStreams(peer);
     renderVoiceTiles();
     return;
@@ -4395,47 +4805,63 @@ async function handleSignal(msg) {
 
 function handleRemoteTrack(peer, ev) {
   const stream = ev.streams[0] || new MediaStream([ev.track]);
-  const kind = peer.streamKinds[stream.id];
   if (ev.track.kind === "audio") {
-    if (kind === "screen") {
-      peer.remote.screenAudioStream = stream;
-      attachAudio(peer, "screen", stream);
-    } else {
-      peer.remote.micStream = stream;
-      attachAudio(peer, "mic", stream);
-      setupRemoteAnalyser(peer, stream);
-    }
+    const known = [peer.remote.micStream, peer.remote.screenAudioStream,
+      ...(peer.remote.unknownAudio || [])].filter(Boolean);
+    if (!known.some((s) => s.id === stream.id))
+      (peer.remote.unknownAudio ||= []).push(stream);
   } else {
-    if (kind === "screen") peer.remote.screenStream = stream;
-    else if (kind === "camera") peer.remote.camStream = stream;
-    else {
-      // ainda não sabemos o que é: guarda e reclassifica quando chegar "streams"
+    const known = [peer.remote.camStream, peer.remote.screenStream,
+      ...(peer.remote.unknownVideo || [])].filter(Boolean);
+    if (!known.some((s) => s.id === stream.id))
       (peer.remote.unknownVideo ||= []).push(stream);
-    }
   }
   ev.track.onended = () => { reclassifyRemoteStreams(peer); renderVoiceTiles(); };
   ev.track.onmute = () => renderVoiceTiles();
   ev.track.onunmute = () => renderVoiceTiles();
+  reclassifyRemoteStreams(peer);
   renderVoiceTiles();
 }
 
+// Reclassifica TODAS as trilhas remotas pelo anúncio de streams.
+// Áudio da tela que chegava antes do anúncio era tratado como
+// microfone (e depois sobrescrito): ao voltar para a sala, a tela
+// ficava sem áudio ou sem quadro. Agora ele espera em unknownAudio
+// e só vira microfone depois que o anúncio confirma que não é tela.
 function reclassifyRemoteStreams(peer) {
-  const all = [peer.remote.camStream, peer.remote.screenStream,
+  const aliveVideo = (s) => s.getVideoTracks().some((tr) => tr.readyState === "live");
+  const aliveAudio = (s) => s.getAudioTracks().some((tr) => tr.readyState === "live");
+  const videos = [peer.remote.camStream, peer.remote.screenStream,
     ...(peer.remote.unknownVideo || [])].filter(Boolean);
   peer.remote.camStream = null; peer.remote.screenStream = null;
   peer.remote.unknownVideo = [];
-  for (const s of all) {
-    const alive = s.getVideoTracks().some((t) => t.readyState === "live");
-    if (!alive) continue;
+  for (const s of videos) {
+    if (!aliveVideo(s)) continue;
     const kind = peer.streamKinds[s.id];
     if (kind === "screen") peer.remote.screenStream = s;
     else if (kind === "camera") peer.remote.camStream = s;
     else peer.remote.unknownVideo.push(s);
   }
-  // áudio de tela pode ter chegado antes do anúncio
-  if (peer.remote.screenAudioStream &&
-      !peer.remote.screenAudioStream.getAudioTracks().some((t) => t.readyState === "live")) {
-    peer.remote.screenAudioStream = null;
+  if (peer.remote.screenStream) layout.pendingWatch.delete(peer.id);
+  const audios = [peer.remote.micStream, peer.remote.screenAudioStream,
+    ...(peer.remote.unknownAudio || [])].filter(Boolean);
+  peer.remote.micStream = null; peer.remote.screenAudioStream = null;
+  peer.remote.unknownAudio = [];
+  for (const s of audios) {
+    if (!aliveAudio(s)) continue;
+    const kind = peer.streamKinds[s.id];
+    if (kind === "screen") {
+      peer.remote.screenAudioStream = s;
+      attachAudio(peer, "screen", s);
+    } else if (kind === "camera") {
+      // câmera não manda áudio; ignora
+    } else if (peer.streamsAnnounced) {
+      peer.remote.micStream = s;
+      attachAudio(peer, "mic", s);
+      setupRemoteAnalyser(peer, s);
+    } else {
+      peer.remote.unknownAudio.push(s);
+    }
   }
 }
 
@@ -4448,6 +4874,7 @@ function attachAudio(peer, which, stream) {
     document.body.appendChild(el);
     peer[key] = el;
   }
+  if (peer[key].srcObject === stream) { applyPeerVolume(peer); return; }
   peer[key].srcObject = stream;
   applySink(peer[key]);
   setupPeerGain(peer, which, stream);
@@ -4575,6 +5002,11 @@ function qualityDotHtml(peerId) {
 // bolinhas no lugar (sem redesenhar os quadros nem reiniciar vídeos).
 setInterval(async () => {
   if (!voice.channelId || !voice.peers.size) return;
+  // cliquei Assistir e a trilha não veio: repete o pedido (com freio)
+  for (const id of layout.pendingWatch) {
+    const peer = voice.peers.get(id);
+    if (peer && !peer.remote.screenStream) requestStreamsFrom(id);
+  }
   for (const peer of [...voice.peers.values()]) {
     try {
       const report = await peer.pc.getStats();
@@ -4655,15 +5087,28 @@ function updateSpeakingUi() {
 async function toggleCamera() {
   if (!voice.channelId) { toast("Entre num canal de voz primeiro."); return; }
   if (voice.camStream) { stopCamera(true); return; }
+  if (voice.camOpening) return; // clique duplo não abre duas câmeras
   if (voice.afkMuted) { toast("💤 No AFK a câmera fica desligada — volte para outra sala.", 5000); return; }
+  const channelId = voice.channelId;
+  const gen = voice.joinGen;
+  voice.camOpening = true;
+  let stream;
   try {
     const video = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
     if (settings.cameraId) video.deviceId = { ideal: settings.cameraId };
-    voice.camStream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+    stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
   } catch (e) {
     toast("Não consegui abrir a câmera (" + e.name + "). Verifique a permissão do navegador.", 6000);
     return;
+  } finally {
+    voice.camOpening = false;
   }
+  if (voice.channelId !== channelId || voice.joinGen !== gen ||
+      voice.afkMuted || voice.camStream) {
+    stream.getTracks().forEach((t) => t.stop()); // saiu/AFK no meio: não ressuscita
+    return;
+  }
+  voice.camStream = stream;
   for (const peer of voice.peers.values()) {
     peer.senders.cam = peer.pc.addTrack(voice.camStream.getVideoTracks()[0], voice.camStream);
     applyCameraBitrate(peer.senders.cam);
@@ -4672,13 +5117,22 @@ async function toggleCamera() {
   sendVoiceState(); updateVoiceButtons(); renderVoiceTiles();
 }
 async function replaceCameraTrack() {
-  if (!voice.camStream) return false;
-  const video = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
-  if (settings.cameraId) video.deviceId = { ideal: settings.cameraId };
+  if (!voice.camStream || voice.camReplacing) return false;
+  const channelId = voice.channelId;
+  const gen = voice.joinGen;
+  voice.camReplacing = true;
   let stream;
   try {
+    const video = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
+    if (settings.cameraId) video.deviceId = { ideal: settings.cameraId };
     stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
   } catch { return false; }
+  finally { voice.camReplacing = false; }
+  if (!voice.camStream || voice.channelId !== channelId ||
+      voice.joinGen !== gen || voice.afkMuted) {
+    stream.getTracks().forEach((t) => t.stop());
+    return false;
+  }
   const old = voice.camStream;
   voice.camStream = stream;
   const track = stream.getVideoTracks()[0];
@@ -4709,11 +5163,16 @@ function stopCamera(notify) {
 async function toggleScreen() {
   if (!voice.channelId) { toast("Entre num canal de voz primeiro."); return; }
   if (voice.screenStream) { stopScreen(true); return; }
+  if (voice.screenOpening) return; // clique duplo não abre dois seletores
   if (voice.afkMuted) { toast("💤 No AFK a tela fica desligada — volte para outra sala.", 5000); return; }
   const preset = SCREEN_PRESETS[$("screen-quality").value] || SCREEN_PRESETS["720p30"];
   const wantAudio = $("screen-audio").checked;
+  const channelId = voice.channelId;
+  const gen = voice.joinGen;
+  voice.screenOpening = true;
+  let stream;
   try {
-    voice.screenStream = await navigator.mediaDevices.getDisplayMedia({
+    stream = await navigator.mediaDevices.getDisplayMedia({
       video: {
         width: { ideal: preset.width, max: preset.width },
         height: { ideal: preset.height, max: preset.height },
@@ -4727,7 +5186,15 @@ async function toggleScreen() {
   } catch (e) {
     if (e.name !== "NotAllowedError") toast("Não consegui compartilhar a tela (" + e.name + ").", 6000);
     return;
+  } finally {
+    voice.screenOpening = false;
   }
+  if (voice.channelId !== channelId || voice.joinGen !== gen ||
+      voice.afkMuted || voice.screenStream) {
+    stream.getTracks().forEach((t) => t.stop()); // saiu/AFK no meio: não ressuscita
+    return;
+  }
+  voice.screenStream = stream;
   const vtrack = voice.screenStream.getVideoTracks()[0];
   vtrack.contentHint = preset.fps >= 60 ? "motion" : "detail";
   vtrack.onended = () => stopScreen(true); // parou pelo botão do navegador
@@ -4819,6 +5286,7 @@ function renderVoiceTiles() {
       afkMuted: !!u.afk_muted,
       cam: peer ? peer.remote.camStream : null,
       screen: peer ? peer.remote.screenStream : null,
+      presenceScreen: !!u.screen, presenceCamera: !!u.camera,
       unknown: peer && peer.remote.unknownVideo && peer.remote.unknownVideo[0],
       iceWarn: !!(peer && peer.iceWarn),
     });
@@ -4834,6 +5302,16 @@ function renderVoiceTiles() {
       hasVideo = true;
     };
     if (t.screen) addVideo(t.screen, "screen", "🖥️ TELA", "transmissão de tela");
+    else if (!t.isMe && t.presenceScreen) {
+      // transmitindo segundo a presença, trilha ainda não chegou
+      // (voltei para a sala / entrei com a live rolando): quadro com
+      // prévia + Assistir nasce já, sem depender da trilha
+      cards.push({ ...t, stream: null, kind: "screen", badge: "🖥️ TELA",
+        label: "transmissão de tela", key: `${t.peerId}:screen:pending` });
+      hasVideo = true;
+      if (!layout.pendingWatch.has(t.peerId))
+        layout.notWatching.add(`${t.peerId}:screen:pending`);
+    }
     if (t.cam) addVideo(t.cam, "cam", "📹 CÂMERA", "câmera");
     if (!hasVideo && t.unknown) addVideo(t.unknown, "cam", "📹", "câmera");
     if (!hasVideo) cards.push({ ...t, stream: null, kind: "avatar", key: `${t.peerId}:avatar` });
@@ -4842,9 +5320,10 @@ function renderVoiceTiles() {
   // Live nova NÃO abre sozinha: entra como quadro com botão Assistir,
   // e só abre (com áudio) se a pessoa clicar. Câmera continua automática.
   for (const c of cards) {
-    if (c.kind === "screen" && !c.isMe && !layout.seenScreens.has(c.key)) {
+    if (c.kind === "screen" && !c.isMe && c.stream && !layout.seenScreens.has(c.key)) {
       layout.seenScreens.add(c.key);
-      layout.notWatching.add(c.key);
+      if (!layout.pendingWatch.has(c.peerId)) layout.notWatching.add(c.key);
+      else layout.focusedKey = c.key; // cliquei Assistir: abre focado ao chegar
       const peer = voice.peers.get(c.peerId);
       if (peer) applyPeerVolume(peer); // áudio da tela fica mudo até assistir
     }
@@ -4855,6 +5334,9 @@ function renderVoiceTiles() {
   if (layout.focusedKey && layout.focusedKey !== "yt" && !liveKeys.has(layout.focusedKey))
     layout.focusedKey = null;
   for (const k of [...layout.notWatching]) if (!liveKeys.has(k)) layout.notWatching.delete(k);
+  for (const id of [...layout.pendingWatch])
+    if (!cards.some((c) => c.peerId === id && c.kind === "screen"))
+      layout.pendingWatch.delete(id);
 
   // Reconciliação: reaproveita o elemento de cada quadro pela chave —
   // o <video> NÃO é recriado nem tem o srcObject trocado quando o
@@ -4867,8 +5349,12 @@ function renderVoiceTiles() {
   }
   const ordered = [];
   for (const c of cards) {
-    const shape = c.stream && !c.isMe && layout.notWatching.has(c.key)
-      ? "not" : c.stream ? "video" : "avatar";
+    const shape = c.kind === "screen"
+      ? screenCardShape({ isMe: c.isMe, presenceScreen: c.presenceScreen,
+          hasStream: !!c.stream, notWatching: layout.notWatching.has(c.key),
+          pending: layout.pendingWatch.has(c.peerId) })
+      : c.stream && !c.isMe && layout.notWatching.has(c.key)
+        ? "not" : c.stream ? "video" : "avatar";
     const shapeKey = `${shape}:${c.kind}:${c.isMe ? 1 : 0}`;
     let el = existing.get(c.key);
     if (el && el.dataset.shape !== shapeKey) { el.remove(); el = null; }
@@ -4893,6 +5379,7 @@ function createTileEl(c, shape, shapeKey) {
   const el = document.createElement("div");
   el.dataset.key = c.key;
   el.dataset.peer = c.peerId;
+  el.dataset.kind = c.kind;
   el.dataset.shape = shapeKey;
   const volHtml = !c.isMe
     ? `<input type="range" min="0" max="200" step="5" value="${userVolumeFor(c.peerId)}" data-vol title="Volume (só para você, até 200%)"><span class="vol-label" data-vol-label>${userVolumeFor(c.peerId)}%</span>`
@@ -4909,11 +5396,13 @@ function createTileEl(c, shape, shapeKey) {
       ? `<button class="watch-btn stop-live" data-stop-live title="Encerrar sua transmissão de tela para todo mundo">⏹ Parar transmissão</button>` : ""
   }${shape === "video" ? `<button class="fs-btn" data-fs title="Tela cheia">⛶</button>` : ""}</div>`;
   const iceHtml = `<div class="ice-warn hidden"></div>`;
-  if (shape === "not") {
+  if (shape === "not" || shape === "pending") {
     el.innerHTML = `${badgeHtml}<img class="tile-preview hidden" alt="Prévia da transmissão">
       <span class="tile-avatar-slot"></span>
       <div class="not-watching-label"></div>
-      <button class="watch-again" data-watch>▶ Assistir ${c.kind === "screen" ? "transmissão" : "câmera"}</button>
+      ${shape === "pending"
+        ? `<button class="watch-again" data-cancel-watch title="Cancelar: voltar para a prévia sem assistir">⏳ Conectando à transmissão… (clique para cancelar)</button>`
+        : `<button class="watch-again" data-watch>▶ Assistir ${c.kind === "screen" ? "transmissão" : "câmera"}</button>`}
       ${iceHtml}${foot}`;
   } else if (shape === "video") {
     el.innerHTML = `<video autoplay playsinline muted></video>${badgeHtml}${iceHtml}${foot}`;
@@ -4929,11 +5418,39 @@ function createTileEl(c, shape, shapeKey) {
     layout.notWatching.delete(el.dataset.key);
     const peer = voice.peers.get(el.dataset.peer);
     if (peer) applyPeerVolume(peer); // áudio da tela volta junto
+    if (el.dataset.kind === "cam") {
+      // câmera não usa pendingWatch (ele é da tela): sem trilha,
+      // só peço reanúncio e o quadro abre quando ela chegar
+      if (!peer || !peer.remote.camStream)
+        requestStreamsFrom(el.dataset.peer, true);
+      renderVoiceTiles();
+      return;
+    }
+    if (!peer || !peer.remote.screenStream) {
+      // trilha ainda não chegou: fico pendente, conto como
+      // espectador e peço reanúncio/renegociação ao transmissor
+      layout.pendingWatch.add(el.dataset.peer);
+      requestStreamsFrom(el.dataset.peer, true);
+      syncWatchState();
+      renderVoiceTiles();
+      return;
+    }
     syncWatchState();                // volto a contar como espectador
     setFocused(el.dataset.key);      // reabre já focado no centro
   });
+  const cancelWatchBtn = el.querySelector("[data-cancel-watch]");
+  if (cancelWatchBtn) cancelWatchBtn.addEventListener("click", () => {
+    // desfaz o Assistir pendente: volta p/ prévia e sai da contagem
+    layout.pendingWatch.delete(el.dataset.peer);
+    layout.notWatching.add(el.dataset.key);
+    const peer = voice.peers.get(el.dataset.peer);
+    if (peer) applyPeerVolume(peer);
+    syncWatchState();
+    renderVoiceTiles();
+  });
   const unwatchBtn = el.querySelector("[data-unwatch]");
   if (unwatchBtn) unwatchBtn.addEventListener("click", () => {
+    if (el.dataset.kind === "screen") layout.pendingWatch.delete(el.dataset.peer);
     layout.notWatching.add(el.dataset.key);
     if (layout.focusedKey === el.dataset.key) layout.focusedKey = null;
     const peer = voice.peers.get(el.dataset.peer);
@@ -4964,8 +5481,8 @@ function createTileEl(c, shape, shapeKey) {
 
 function updateTileEl(el, c, shape) {
   const spot = layout.focusedKey === c.key;
-  el.className = "tile" + (shape === "not" ? " not-watching" : "") + (spot ? " spot" : "");
-  el.title = shape === "not" ? "" : "Clique para focar no centro";
+  el.className = "tile" + (shape === "not" || shape === "pending" ? " not-watching" : "") + (spot ? " spot" : "");
+  el.title = shape === "not" || shape === "pending" ? "" : "Clique para focar no centro";
   // vídeo: só troca srcObject se o stream mudou de verdade
   const video = el.querySelector("video");
   if (video && c.stream) {
@@ -4983,7 +5500,9 @@ function updateTileEl(el, c, shape) {
   }
   const label = el.querySelector(".not-watching-label");
   if (label) {
-    const text = `${c.name} está transmitindo (${c.label}) — quer assistir? Só abre se você clicar.`;
+    const text = shape === "pending"
+      ? `${c.name} está transmitindo (${c.label}) — conectando…`
+      : `${c.name} está transmitindo (${c.label}) — quer assistir? Só abre se você clicar.`;
     if (label.textContent !== text) label.textContent = text;
   }
   // prévia ao vivo (miniatura) enquanto não assisto; sem prévia, avatar
@@ -5092,7 +5611,7 @@ window.addEventListener("keydown", (e) => {
     Object.prototype.hasOwnProperty.call(PTT_BUTTON_BY_CODE, code);
   if (settings.muteCode && !isMouseCode(settings.muteCode) && e.code === settings.muteCode) {
     e.preventDefault();
-    setMuted(!voice.muted);
+    toggleMute();
   } else if (settings.deafenCode && !isMouseCode(settings.deafenCode) && e.code === settings.deafenCode) {
     e.preventDefault();
     setDeafened(!voice.deafened);
@@ -5112,7 +5631,7 @@ window.addEventListener("mousedown", (e) => {
   if (!code) return; // botão esquerdo e afins: clique normal, nunca atalho
   if (code === settings.muteCode) {
     e.preventDefault();
-    setMuted(!voice.muted);
+    toggleMute();
     return;
   }
   if (code === settings.deafenCode) {
@@ -5169,7 +5688,7 @@ window.addEventListener("mousemove", (e) => {
 const handleGlobalShortcut = createGlobalShortcutHandler({
   isPttMode: () => settings.mode === "ptt" && !capturingShortcut,
   pttPress, pttRelease,
-  toggleMute: () => setMuted(!voice.muted),
+  toggleMute: () => toggleMute(),
   toggleDeafen: () => setDeafened(!voice.deafened),
 });
 syncGlobalShortcuts();
@@ -5188,36 +5707,79 @@ const yt = {
   player: null, ready: false, apiLoading: false,
   server: null,          // último yt_state recebido
   currentVideoId: null,
-  applyingUntil: 0,      // ignora eventos gerados pela própria sincronização
+  applyingUntil: 0,      // janela anti-eco da sincronização
+  appliedPlaying: null,  // tocando/pausado que a sincronização aplicou
   lastPos: null, lastCheckAt: 0,
+  pendingSeek: null,     // seek feito dentro da janela: envia ao vencer
+  appliedSeekTarget: null, appliedSeekVideoId: null, appliedSeekAt: 0,
+  lastEndedKey: null,    // último item já reportado como terminado
+  actionLocked: false, actionLockTimer: null, // skip/remove sem clique duplo
 };
 
+function createYtPlayer() {
+  if (yt.player || !(window.YT && window.YT.Player)) return;
+  const hasCurrent = !!(yt.server && yt.server.current);
+  if (hasCurrent && !ytShouldLoadPlayer(layout.ytWatching, true)) return;
+  if (!hasCurrent && !layout.ytPanelOpen) return;
+  // o destroy() do player apaga o elemento: garante um alvo novo
+  let target = $("yt-player");
+  if (!target) {
+    target = document.createElement("div");
+    target.id = "yt-player";
+    $("yt-player-wrap").prepend(target);
+  }
+  yt.player = new YT.Player("yt-player", {
+    width: "100%", height: "100%",
+    playerVars: { autoplay: 0, rel: 0, modestbranding: 1, playsinline: 1 },
+    events: {
+      onReady: () => {
+        yt.ready = true;
+        yt.player.setVolume(settings.ytVolume);
+        if (yt.server) applyYtState(yt.server, true);
+      },
+      onStateChange: onYtPlayerState,
+      onError: (e) => {
+        // 101/150 = dono do vídeo bloqueou incorporação
+        if (e.data === 101 || e.data === 150)
+          toast("Este vídeo não permite reprodução incorporada (bloqueio do dono do vídeo). Tentem outro.", 7000);
+        else toast("Erro no player do YouTube (código " + e.data + ").", 5000);
+      },
+    },
+  });
+}
 function loadYtApi() {
-  if (yt.apiLoading || (window.YT && window.YT.Player)) return;
+  if (window.YT && window.YT.Player) { createYtPlayer(); return; }
+  if (yt.apiLoading) return;
   yt.apiLoading = true;
   const tag = document.createElement("script");
   tag.src = "https://www.youtube.com/iframe_api";
   document.head.appendChild(tag);
-  window.onYouTubeIframeAPIReady = () => {
-    yt.player = new YT.Player("yt-player", {
-      width: "100%", height: "100%",
-      playerVars: { autoplay: 0, rel: 0, modestbranding: 1, playsinline: 1 },
-      events: {
-        onReady: () => {
-          yt.ready = true;
-          yt.player.setVolume(settings.ytVolume);
-          if (yt.server) applyYtState(yt.server, true);
-        },
-        onStateChange: onYtPlayerState,
-        onError: (e) => {
-          // 101/150 = dono do vídeo bloqueou incorporação
-          if (e.data === 101 || e.data === 150)
-            toast("Este vídeo não permite reprodução incorporada (bloqueio do dono do vídeo). Tentem outro.", 7000);
-          else toast("Erro no player do YouTube (código " + e.data + ").", 5000);
-        },
-      },
-    });
-  };
+  window.onYouTubeIframeAPIReady = () => createYtPlayer();
+}
+// Fecha o YouTube DE VERDADE neste aparelho: destrói o iframe do
+// player (rede/CPU/áudio param aqui), sem mandar nada ao servidor —
+// para os outros continua tocando sincronizado. Reabrir recria o
+// player já no tempo/estado atual (applyYtState no onReady).
+function destroyLocalYtPlayer() {
+  yt.applyingUntil = Date.now() + 1500; // eventos do destroy não são do usuário
+  yt.pendingSeek = null;
+  if (yt.player) {
+    try { yt.player.stopVideo(); } catch {}
+    try { yt.player.destroy(); } catch {}
+  }
+  yt.player = null;
+  yt.ready = false;
+  yt.currentVideoId = null;
+  yt.lastPos = null;
+  // qualquer iframe que tenha sobrado sai do DOM junto
+  const wrap = $("yt-player-wrap");
+  if (wrap) wrap.querySelectorAll("iframe").forEach((f) => f.remove());
+  let target = $("yt-player");
+  if (!target && wrap) {
+    target = document.createElement("div");
+    target.id = "yt-player";
+    wrap.prepend(target);
+  }
 }
 
 function ytExpectedPosition(s) {
@@ -5227,45 +5789,74 @@ function ytExpectedPosition(s) {
   return Math.max(0, s.position_secs + (serverNow - s.server_time_ms) / 1000);
 }
 
-function applyYtState(s, force) {
+function applyYtState(s, force, fromServer = false) {
+  if (fromServer) unlockYtActions(); // estado novo libera skip/remove
   const prevVideoId = yt.currentVideoId;
   yt.server = s;
   renderYtQueue();
   if (!s.current) {
     yt.currentVideoId = null;
+    yt.pendingSeek = null;
+    yt.lastEndedKey = null;
     layout.ytWatching = true; // próximo vídeo aparece de novo
     if (layout.focusedKey === "yt") layout.focusedKey = null;
     $("yt-empty").classList.remove("hidden");
     $("yt-now").textContent = "";
-    if (yt.ready && yt.player.stopVideo) {
-      yt.applyingUntil = Date.now() + 1000;
-      try { yt.player.stopVideo(); } catch {}
-    }
+    if (yt.player) destroyLocalYtPlayer();
     updateLayout();
     return;
   }
   $("yt-empty").classList.add("hidden");
   const isNewVideo = s.current.video_id !== prevVideoId;
+  if (isNewVideo) yt.pendingSeek = null;
+  const itemKey = s.current.id || s.current.video_id;
+  if (itemKey !== yt.lastEndedKey) yt.lastEndedKey = null;
   layout.ytPanelOpen = true;
   if (isNewVideo && layout.ytWatching && !voice.channelId) {
     layout.chatOpen = false; // YouTube ocupa o centro; chat no botão 💬
     layout.membersOpen = false;
   }
   updateLayout();
-  loadYtApi();
   $("yt-now").textContent = `colocado por ${s.current.added_by}${s.playing ? "" : " · pausado"}`;
+  if (!ytShouldLoadPlayer(layout.ytWatching, true)) {
+    // fechado só para mim: nenhum iframe vivo consumindo aqui;
+    // o estado do servidor fica guardado p/ reabrir sincronizado
+    if (yt.player) destroyLocalYtPlayer();
+    return;
+  }
+  loadYtApi();
   if (!yt.ready) { yt.currentVideoId = s.current.video_id; return; }
 
   const expected = ytExpectedPosition(s);
   yt.applyingUntil = Date.now() + 1500; // janela anti-eco
+  yt.appliedPlaying = !!s.playing;
   try {
     if (s.current.video_id !== yt.currentVideoId || force && yt.player.getVideoData?.().video_id !== s.current.video_id) {
       yt.currentVideoId = s.current.video_id;
+      yt.appliedSeekTarget = expected;
+      yt.appliedSeekVideoId = s.current.video_id;
+      yt.appliedSeekAt = Date.now();
       yt.player.loadVideoById({ videoId: s.current.video_id, startSeconds: expected });
-      if (!s.playing) setTimeout(() => { try { yt.player.pauseVideo(); } catch {} }, 600);
+      if (!s.playing) {
+        const videoId = s.current.video_id;
+        setTimeout(() => {
+          // só pausa se ainda é o mesmo vídeo e continua pausado no
+          // servidor (senão pausava o vídeo novo/errado)
+          if (yt.player && yt.currentVideoId === videoId &&
+              yt.server && yt.server.current &&
+              yt.server.current.video_id === videoId && !yt.server.playing) {
+            try { yt.player.pauseVideo(); } catch {}
+          }
+        }, 600);
+      }
     } else {
       const pos = yt.player.getCurrentTime ? yt.player.getCurrentTime() : 0;
-      if (Math.abs(pos - expected) > 1.5) yt.player.seekTo(expected, true);
+      if (Math.abs(pos - expected) > 1.5) {
+        yt.appliedSeekTarget = expected;
+        yt.appliedSeekVideoId = s.current.video_id;
+        yt.appliedSeekAt = Date.now();
+        yt.player.seekTo(expected, true);
+      }
       const ps = yt.player.getPlayerState ? yt.player.getPlayerState() : -1;
       if (s.playing && ps !== YT.PlayerState.PLAYING && ps !== YT.PlayerState.BUFFERING)
         yt.player.playVideo();
@@ -5276,21 +5867,70 @@ function applyYtState(s, force) {
   yt.lastPos = null; // reseta a detecção de seek manual
 }
 
+// Manda o controle e já atualiza o estado local otimisticamente:
+// pause/play rápido antes do eco do servidor não se perde, porque o
+// próximo clique compara com o estado que EU acabei de mandar.
+function sendYtControl(action, positionSecs, playing) {
+  const payload = { event: "yt_control", action, position_secs: positionSecs };
+  if (action === "seek") payload.playing = !!playing;
+  if (!send(payload)) return false;
+  yt.pendingSeek = null; // posição já foi junto
+  if (yt.server) {
+    yt.server.playing = action === "play" ? true
+      : action === "pause" ? false : !!playing;
+    yt.server.position_secs = positionSecs;
+    yt.server.server_time_ms = Date.now() + state.serverOffsetMs;
+  }
+  yt.appliedPlaying = yt.server ? !!yt.server.playing : yt.appliedPlaying;
+  yt.applyingUntil = Date.now() + 1500;
+  return true;
+}
+// Skip/remover: trava até o próximo yt_state (clique duplo não pula
+// dois vídeos nem remove dois itens). Rede de segurança de 6s p/
+// não travar para sempre se o estado não vier.
+function lockYtActions() {
+  if (yt.actionLocked) return false;
+  yt.actionLocked = true;
+  for (const id of ["yt-skip", "yt-stop"]) { const b = $(id); if (b) b.disabled = true; }
+  document.querySelectorAll("[data-yt-remove]").forEach((b) => { b.disabled = true; });
+  clearTimeout(yt.actionLockTimer);
+  yt.actionLockTimer = setTimeout(unlockYtActions, 6000);
+  return true;
+}
+function unlockYtActions() {
+  yt.actionLocked = false;
+  clearTimeout(yt.actionLockTimer);
+  yt.actionLockTimer = null;
+  for (const id of ["yt-skip", "yt-stop"]) { const b = $(id); if (b) b.disabled = false; }
+  document.querySelectorAll("[data-yt-remove]").forEach((b) => { b.disabled = false; });
+}
+
 function onYtPlayerState(e) {
   if (!yt.server || !yt.server.current) return;
   const S = YT.PlayerState;
   if (e.data === S.ENDED) {
-    send({ event: "yt_ended", video_id: yt.currentVideoId });
+    const current = yt.server.current;
+    const key = current.id || current.video_id;
+    if (!ytEndedShouldReport({
+      now: Date.now(), applyingUntil: yt.applyingUntil,
+      key, lastKey: yt.lastEndedKey, hasPlayer: !!(yt.player && yt.ready),
+    })) return;
+    yt.lastEndedKey = key;
+    const payload = { event: "yt_ended", video_id: current.video_id };
+    if (current.id) payload.item_id = current.id;
+    send(payload);
     return;
   }
-  if (Date.now() < yt.applyingUntil) return; // foi a sincronização, não o usuário
+  // eco da sincronização é ignorado; clique rápido no sentido
+  // contrário dentro da janela é a pessoa e vale (último comando)
+  if (ytStateEventIsEcho(e.data, yt.appliedPlaying, yt.applyingUntil, Date.now())) return;
   if (e.data === S.PLAYING) {
     updateYtTitle();
     if (!yt.server.playing)
-      send({ event: "yt_control", action: "play", position_secs: yt.player.getCurrentTime() });
+      sendYtControl("play", yt.player.getCurrentTime());
   } else if (e.data === S.PAUSED) {
     if (yt.server.playing)
-      send({ event: "yt_control", action: "pause", position_secs: yt.player.getCurrentTime() });
+      sendYtControl("pause", yt.player.getCurrentTime());
   }
 }
 function updateYtTitle() {
@@ -5308,26 +5948,59 @@ setInterval(() => {
   let pos;
   try { pos = yt.player.getCurrentTime(); } catch { return; }
   const ps = yt.player.getPlayerState ? yt.player.getPlayerState() : -1;
-  const playingLocally = ps === YT.PlayerState.PLAYING;
+  const playingLocally = ps === YT.PlayerState.PLAYING ||
+    (ps === YT.PlayerState.BUFFERING && yt.server.playing);
+  const inWindow = now < yt.applyingUntil;
 
-  if (yt.lastPos !== null && now >= yt.applyingUntil) {
+  if (yt.lastPos !== null) {
     const dt = (now - yt.lastCheckAt) / 1000;
     const expectedLocal = yt.lastPos + (playingLocally ? dt : 0);
-    if (Math.abs(pos - expectedLocal) > 2.5 && ps !== YT.PlayerState.BUFFERING) {
-      // a pessoa arrastou a barra: vale para todos
-      send({ event: "yt_control", action: "seek", position_secs: pos, playing: playingLocally });
-      yt.applyingUntil = now + 1500;
+    if (Math.abs(pos - expectedLocal) > 2.5) {
+      // salto de posição: ou é o seek que a sincronização aplicou
+      // (pos perto do alvo aplicado) ou a pessoa arrastou a barra
+      const appliedHere = yt.appliedSeekVideoId === yt.server.current.video_id &&
+        yt.appliedSeekTarget !== null && now - yt.appliedSeekAt < 2500 &&
+        Math.abs(pos - (yt.appliedSeekTarget + (playingLocally ? 1.5 : 0))) <= 4;
+      if (!appliedHere) {
+        if (inWindow) {
+          // dentro da janela anti-eco: guarda e envia ao vencer,
+          // em vez de engolir e a deriva desfazer o seek
+          yt.pendingSeek = {
+            position: pos, playing: playingLocally,
+            videoId: yt.server.current.video_id,
+          };
+          yt.lastPos = pos; yt.lastCheckAt = now;
+          return;
+        }
+        sendYtControl("seek", pos, playingLocally);
+        yt.lastPos = pos; yt.lastCheckAt = now;
+        return;
+      }
+    }
+  }
+  yt.lastPos = pos; yt.lastCheckAt = now;
+  if (inWindow) return;
+
+  // janela venceu com seek guardado: vale o arrasto da pessoa
+  if (yt.pendingSeek) {
+    const pending = yt.pendingSeek;
+    yt.pendingSeek = null;
+    if (pending.videoId === yt.server.current.video_id &&
+        Math.abs(pos - ytExpectedPosition(yt.server)) > 2.5) {
+      sendYtControl("seek", pos, playingLocally);
       yt.lastPos = pos; yt.lastCheckAt = now;
       return;
     }
   }
-  yt.lastPos = pos; yt.lastCheckAt = now;
 
   // deriva em relação ao servidor (relógio dele manda)
-  if (yt.server.playing && playingLocally && now >= yt.applyingUntil) {
+  if (yt.server.playing && playingLocally) {
     const expected = ytExpectedPosition(yt.server);
     if (Math.abs(pos - expected) > 2.5) {
       yt.applyingUntil = now + 1500;
+      yt.appliedSeekTarget = expected;
+      yt.appliedSeekVideoId = yt.server.current.video_id;
+      yt.appliedSeekAt = now;
       try { yt.player.seekTo(expected, true); } catch {}
       yt.lastPos = null;
     }
@@ -5343,10 +6016,14 @@ function renderYtQueue() {
       <img src="https://i.ytimg.com/vi/${escapeHtml(item.video_id)}/hqdefault.jpg" alt="">
       <div class="q-info"><b>${i + 1}. ${escapeHtml(item.video_id)}</b>
       <small>por ${escapeHtml(item.added_by)}</small></div>
-      <button data-yt-remove="${escapeHtml(item.id)}" title="Remover da fila">✕</button>
+      <button data-yt-remove="${escapeHtml(item.id)}" title="Remover da fila" ${yt.actionLocked ? "disabled" : ""}>✕</button>
     </div>`).join("");
   wrap.querySelectorAll("[data-yt-remove]").forEach((btn) =>
-    btn.addEventListener("click", () => send({ event: "yt_remove", item_id: btn.dataset.ytRemove })));
+    btn.addEventListener("click", () => {
+      if (!lockYtActions()) return;
+      if (!send({ event: "yt_remove", item_id: btn.dataset.ytRemove }))
+        unlockYtActions();
+    }));
 }
 
 function ytSubmit(kind) {
@@ -5410,6 +6087,8 @@ function assignShortcut(kind, code, label) {
 }
 let testMicStream = null, testCamStream = null, testMeterTimer = null;
 let micTest = null; // teste de microfone com retorno (loopback local)
+let micTestStarting = false, micTestGen = 0;
+let testCamStarting = false, testCamGen = 0;
 
 // Headset no meio da chamada: atualiza as listas e reaplica o
 // dispositivo escolhido sem sair da sala. Se o em uso sumiu, cai
@@ -5684,6 +6363,7 @@ function closeSettings() {
   refreshShortcutButtons();
 }
 function stopMicTest() {
+  micTestGen++; // abertura em andamento é invalidada
   if (!micTest) return;
   const test = micTest;
   micTest = null;
@@ -5693,6 +6373,7 @@ function stopMicTest() {
   try { test.gain.disconnect(); } catch {}
   if (test.audioEl) { test.audioEl.pause(); test.audioEl.srcObject = null; }
   if (test.stream) test.stream.getTracks().forEach((tr) => tr.stop());
+  if (testMicStream === test.stream) testMicStream = null;
   if (test.ownCtx) test.ctx.close().catch(() => {});
   const btn = $("set-test-mic");
   if (btn) btn.textContent = "🎙️ Testar microfone (ouvir minha voz)";
@@ -5708,6 +6389,16 @@ function stopMicTest() {
 // durante a chamada, avisa e não testa.
 async function toggleMicTest() {
   if (micTest) { stopMicTest(); return; }
+  if (micTestStarting) return; // clique duplo não abre dois testes
+  micTestStarting = true;
+  const gen = ++micTestGen;
+  try {
+    await startMicTest(gen);
+  } finally {
+    micTestStarting = false;
+  }
+}
+async function startMicTest(gen) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     toast("Este navegador/contexto não permite microfone. Use localhost ou HTTPS.", 7000);
     return;
@@ -5728,6 +6419,10 @@ async function toggleMicTest() {
     toast(voice.channelId
       ? "Não consegui abrir um segundo acesso ao microfone durante a chamada (" + e.name + ") — teste fora da sala de voz para não atrapalhar a chamada."
       : "Sem acesso ao microfone (" + e.name + "). Libere o microfone nas permissões do navegador.", 7000);
+    return;
+  }
+  if (gen !== micTestGen) { // fechou as configurações no meio
+    stream.getTracks().forEach((t) => t.stop());
     return;
   }
   const ownCtx = !voice.audioCtx;
@@ -5752,11 +6447,17 @@ async function toggleMicTest() {
   const audioEl = new Audio();
   audioEl.srcObject = dest.stream;
   audioEl.volume = clamp(Number($("set-output-vol").value || 100) / 100, 0, 1);
+  micTest = { stream, ctx, ownCtx, source, gain, audioEl, timer: null };
+  testMicStream = stream; // stopTestStreams também enxerga
   const speakerId = $("set-speaker-id").value;
   if (typeof audioEl.setSinkId === "function") {
     try { await audioEl.setSinkId(speakerId || ""); } catch {}
   }
   try { await audioEl.play(); } catch {}
+  if (gen !== micTestGen) { // fechou no meio: stopMicTest já limpou
+    if (micTest && micTest.stream === stream) stopMicTest();
+    return;
+  }
   const timer = setInterval(() => {
     const data = new Uint8Array(analyser.fftSize);
     analyser.getByteTimeDomainData(data);
@@ -5765,13 +6466,13 @@ async function toggleMicTest() {
     const fill = $("mic-meter-fill");
     if (fill) fill.style.width = clamp(Math.sqrt(sum / data.length) * 400, 0, 100) + "%";
   }, 60);
-  micTest = { stream, ctx, ownCtx, source, gain, audioEl, timer };
-  testMicStream = stream; // stopTestStreams também enxerga
+  micTest.timer = timer;
   $("set-test-mic").textContent = "⏹ Parar teste de microfone";
   $("mic-test-status").textContent =
     "🔴 Testando: fale e ouça sua voz de volta (só você ouve; nada é enviado para a sala). 🎧 Use fone para não dar eco/apito. Clique em Parar, feche as configurações ou troque de dispositivo para encerrar.";
 }
 function stopTestStreams() {
+  testCamGen++; // abertura da câmera de teste em andamento é invalidada
   stopMicTest();
   if (testMicStream) { testMicStream.getTracks().forEach((t) => t.stop()); testMicStream = null; }
   if (testCamStream) { testCamStream.getTracks().forEach((t) => t.stop()); testCamStream = null; }
@@ -5881,8 +6582,9 @@ async function saveAndApplySettings() {
   if (newNick && newNick !== state.name) {
     settings.nick = newNick; saveSettings();
     state.name = newNick;
-    state.wantVoiceChannel = voice.channelId;
+    const backToVoice = voice.channelId;
     if (voice.channelId) leaveVoice(false);
+    state.wantVoiceChannel = backToVoice;
     if (state.ws) try { state.ws.close(); } catch {}
     setTimeout(connect, 300);
   }
@@ -5923,6 +6625,7 @@ function openChannelModal(kind, categoryId = "") {
 async function enter() {
   const nick = $("nick-input").value.trim();
   if (!nick) { toast("Escolha um apelido para entrar."); return; }
+  const wasBlocked = state.entryBlocked;
   state.entryBlocked = false; // tentativa manual nova
   state.name = nick;
   settings.nick = nick;
@@ -5934,7 +6637,7 @@ async function enter() {
   const pinDigitado = $("pin-input").value;
   if (pinDigitado) {
     state.pinCode = pinDigitado;
-    try { localStorage.setItem("fst-pin", state.pinCode); } catch {}
+    pendingLoginPin = pinDigitado; // grava só após o welcome confirmar
   }
   const dono = $("dono-input").value;
   if (dono) {
@@ -5947,7 +6650,7 @@ async function enter() {
   }
   if (!state.ws || state.ws.readyState > WebSocket.OPEN) connect();
   else if (state.ws.readyState === WebSocket.OPEN)
-    sendHello();
+    sendHello(wasBlocked); // sem duplicar; após recusa, tenta de novo
 }
 
 // ---------------------------------------------------------------------------
@@ -5987,28 +6690,42 @@ function stopRingSound() {
 function resetDmCall() {
   dmCall.id = null; dmCall.peer = ""; dmCall.phase = null;
   dmCall.room = null; dmCall.wantCamera = false;
+  stopRingSound();
   hideCallModal();
 }
+let dmCallCancelPending = false; // desliguei antes de saber o call_id
 function startDmCall(nick) {
   if (!nick) return;
-  if (dmCall.id) { toast("📞 Você já está numa chamada."); return; }
+  if (dmCall.phase) { toast("📞 Você já está numa chamada."); return; }
   if (!send({ event: "dm_call", to: nick })) {
     toast("Sem conexão com o servidor para ligar.");
     return;
   }
+  dmCallCancelPending = false;
   dmCall.peer = nick;
-  dmCall.phase = "ringing-out";
+  dmCall.phase = "ringing-out"; // fase barra o segundo clique já
   showCallModal(`Ligando para ${nick}…`, "Aguardando atender (30 segundos).", false);
 }
 function acceptDmCall(withCamera) {
   if (!dmCall.id || dmCall.phase !== "ringing-in") return;
   dmCall.wantCamera = !!withCamera;
-  send({ event: "dm_call_accept", call_id: dmCall.id });
+  dmCall.phase = "accepting"; // clique duplo não aceita duas vezes
+  if (!send({ event: "dm_call_accept", call_id: dmCall.id })) {
+    dmCall.phase = "ringing-in";
+    toast("Sem conexão com o servidor para atender.");
+    return;
+  }
   showCallModal(`Conectando com ${dmCall.peer}…`, "Entrando na chamada.", false);
   stopRingSound();
 }
 function hangupDmCall() {
-  if (!dmCall.id) { resetDmCall(); return; }
+  if (!dmCall.phase) { resetDmCall(); return; }
+  if (!dmCall.id) {
+    // ainda sem call_id (ringing não chegou): cancela quando ele vier
+    if (dmCall.phase === "ringing-out") dmCallCancelPending = true;
+    resetDmCall();
+    return;
+  }
   const event = dmCall.phase === "ringing-in" ? "dm_call_decline"
     : dmCall.phase === "ringing-out" ? "dm_call_cancel" : "dm_call_end";
   send({ event, call_id: dmCall.id });
@@ -6018,16 +6735,23 @@ function hangupDmCall() {
 function handleDmCallEvent(msg) {
   switch (msg.event) {
     case "dm_call_ringing":
+      if (dmCallCancelPending) {
+        dmCallCancelPending = false;
+        send({ event: "dm_call_cancel", call_id: msg.call_id });
+        return;
+      }
+      if (dmCall.phase !== "ringing-out") return; // velho/duplicado
+      if (dmCall.id && dmCall.id !== msg.call_id) return;
       dmCall.id = msg.call_id;
-      dmCall.phase = "ringing-out";
       if (msg.to) dmCall.peer = msg.to;
       showCallModal(`Ligando para ${dmCall.peer}…`,
         voice.channelId ? "Você sai da sala atual se a pessoa atender." : "Aguardando atender (30 segundos).",
         false);
       break;
     case "dm_call_incoming": {
-      if (dmCall.id && dmCall.id !== msg.call_id) {
-        send({ event: "dm_call_decline", call_id: msg.call_id });
+      if (dmCall.phase) {
+        if (dmCall.id === msg.call_id) return; // reenvio da mesma chamada
+        send({ event: "dm_call_decline", call_id: msg.call_id }); // ocupado
         return;
       }
       dmCall.id = msg.call_id;
@@ -6043,15 +6767,18 @@ function handleDmCallEvent(msg) {
       break;
     }
     case "dm_call_accepted": {
+      if (dmCall.phase !== "ringing-out" && dmCall.phase !== "accepting") return;
+      if (!dmCall.id || msg.call_id !== dmCall.id) return; // outra chamada
       stopRingSound();
-      dmCall.id = msg.call_id;
       dmCall.room = msg.room;
       dmCall.peer = msg.peer || dmCall.peer;
       dmCall.phase = "active";
       hideCallModal();
       toast(`📞 Em chamada com ${dmCall.peer}. Desligar: botão 📞 na barra da voz ou sair da sala.`, 6000);
       const wantCam = dmCall.wantCamera;
-      joinVoice(msg.room).then(async () => {
+      const room = msg.room;
+      joinVoice(room).then(async () => {
+        if (voice.channelId !== room || dmCall.phase !== "active") return;
         $("vs-channel").textContent = `Chamada com ${dmCall.peer}`;
         $("voice-channel-name").textContent = `Chamada com ${dmCall.peer}`;
         if (wantCam && !voice.camStream) await toggleCamera().catch(() => {});
@@ -6059,22 +6786,21 @@ function handleDmCallEvent(msg) {
       break;
     }
     case "dm_call_ended": {
+      if (!dmCall.id || msg.call_id !== dmCall.id) return; // não é a minha atual
       const wasActive = dmCall.phase === "active";
       const room = dmCall.room;
       const peer = dmCall.peer;
       stopRingSound();
-      if (wasActive && voice.channelId && voice.channelId === room) leaveVoice(false);
-      if (dmCall.id) {
-        playSound("callEnd", { force: true });
-        const labels = {
-          "recusada": `${peer} recusou a chamada.`,
-          "cancelada": "Chamada cancelada.",
-          "sem resposta": `${peer} não atendeu.`,
-          "desconectou": `${peer} desconectou — chamada encerrada.`,
-          "encerrada": "Chamada encerrada.",
-        };
-        toast("📞 " + (labels[msg.reason] || "Chamada encerrada."));
-      }
+      if (wasActive && voice.channelId && voice.channelId === room) leaveVoice(true); // avisa voice_leave
+      playSound("callEnd", { force: true });
+      const labels = {
+        "recusada": `${peer} recusou a chamada.`,
+        "cancelada": "Chamada cancelada.",
+        "sem resposta": `${peer} não atendeu.`,
+        "desconectou": `${peer} desconectou — chamada encerrada.`,
+        "encerrada": "Chamada encerrada.",
+      };
+      toast("📞 " + (labels[msg.reason] || "Chamada encerrada."));
       resetDmCall();
       break;
     }
@@ -6181,7 +6907,6 @@ async function disablePush() {
 function init() {
   $("screen-quality").value = settings.screenQuality;
   $("yt-volume").value = settings.ytVolume;
-  $("yt-volume-mini").value = settings.ytVolume;
   $("nick-input").value = settings.nick || "";
   if (state.senha) $("senha-input").value = state.senha;
   if (state.pinCode) {
@@ -6203,7 +6928,17 @@ function init() {
   });
   document.addEventListener("paste", (e) => {
     const files = [...(e.clipboardData ? e.clipboardData.files : [])];
-    if (files.length && state.authed) { e.preventDefault(); sendFiles(files); }
+    if (!files.length || !state.authed) return;
+    // foco em modal ou outro campo: o colar é dele, não vira anexo
+    const ae = document.activeElement;
+    const modalOpen = [...document.querySelectorAll(".modal-backdrop")]
+      .some((el) => !el.classList.contains("hidden"));
+    if (modalOpen) return;
+    if (ae && ae !== $("msg-input") &&
+        (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" ||
+         ae.tagName === "SELECT" || ae.isContentEditable)) return;
+    e.preventDefault();
+    sendFiles(files);
   });
   const chatPanel = $("chat-panel");
   let dragDepth = 0;
@@ -6442,7 +7177,6 @@ function init() {
     closeHeadPanels();
     if (opening) { renderPinsPanel(); panel.classList.remove("hidden"); }
   });
-  let searchTimer = null;
   $("search-input").addEventListener("input", () => {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(renderSearchPanel, 150);
@@ -6456,7 +7190,7 @@ function init() {
       closeHeadPanels();
   });
 
-  const micToggle = () => setMuted(!voice.muted);
+  const micToggle = () => toggleMute();
   const deafenToggle = () => setDeafened(!voice.deafened);
   $("btn-mic").addEventListener("click", micToggle);
   $("vc-mic").addEventListener("click", micToggle);
@@ -6542,15 +7276,26 @@ function init() {
     $(id).addEventListener("change", () => { if (micTest) stopMicTest(); });
   }
   $("set-test-cam").addEventListener("click", async () => {
+    if (testCamStarting) return; // clique duplo não abre duas câmeras
+    testCamStarting = true;
+    const gen = ++testCamGen;
     try {
       const video = {};
       if ($("set-camera-id").value) video.deviceId = { ideal: $("set-camera-id").value };
-      testCamStream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+      const stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+      if (gen !== testCamGen) { // fechou as configurações no meio
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      if (testCamStream) testCamStream.getTracks().forEach((t) => t.stop());
+      testCamStream = stream;
       const el = $("cam-preview");
       el.srcObject = testCamStream;
       el.style.display = "block";
     } catch (e) {
       toast("Sem acesso à câmera (" + e.name + ").", 6000);
+    } finally {
+      testCamStarting = false;
     }
   });
 
@@ -6594,8 +7339,8 @@ function init() {
     layout.ytWatching = true;
     layout.focusedKey = "yt";
     updateLayout();
-    loadYtApi();
-    if (yt.server) applyYtState(yt.server, false);
+    loadYtApi(); // recria o player se foi destruído ao fechar
+    if (yt.server) applyYtState(yt.server, true); // já sincronizado
   };
   $("btn-yt").addEventListener("click", openYt);
   $("btn-yt-bar").addEventListener("click", openYt);
@@ -6607,10 +7352,14 @@ function init() {
     if (wrap.requestFullscreen) wrap.requestFullscreen().catch(() => {});
   });
   $("yt-close").addEventListener("click", () => {
+    // fechar = encerrar o player NESTE aparelho (iframe destruído:
+    // sem rede/CPU/áudio aqui). Não pausa nem para para os outros —
+    // isso é o ⏹ (parar para todos) e o pause do próprio player.
+    destroyLocalYtPlayer();
     if (yt.server && yt.server.current) {
-      layout.ytWatching = false; // oculta só para mim; placeholder reabre
+      layout.ytWatching = false; // fechado só para mim; placeholder reabre
       if (layout.focusedKey === "yt") layout.focusedKey = null;
-      toast("Vídeo oculto só para você (o áudio continua no seu volume). Use “Assistir YouTube” para reabrir.");
+      toast("YouTube fechado só para você — player encerrado neste aparelho, sem consumir rede/CPU. Para os outros continua tocando. Use “Assistir YouTube” para reabrir sincronizado.", 6000);
     } else {
       layout.ytPanelOpen = false;
       if (layout.focusedKey === "yt") layout.focusedKey = null;
@@ -6621,20 +7370,24 @@ function init() {
   $("yt-play-now").addEventListener("click", () => ytSubmit("now"));
   $("yt-enqueue").addEventListener("click", () => ytSubmit("queue"));
   $("yt-url").addEventListener("keydown", (e) => { if (e.key === "Enter") ytSubmit("now"); });
-  $("yt-skip").addEventListener("click", () => send({ event: "yt_skip" }));
+  $("yt-skip").addEventListener("click", () => {
+    if (!lockYtActions()) return;
+    if (!send({ event: "yt_skip" })) unlockYtActions();
+  });
   $("yt-stop").addEventListener("click", () => {
-    if (confirm("Parar o vídeo e limpar a fila para todo mundo?")) send({ event: "yt_stop" });
+    if (yt.actionLocked) return;
+    if (!confirm("Parar o vídeo e limpar a fila para todo mundo?")) return;
+    if (!lockYtActions()) return;
+    if (!send({ event: "yt_stop" })) unlockYtActions();
   });
   const onYtVolume = (e) => {
     settings.ytVolume = Number(e.target.value);
     saveSettings();
     $("yt-volume").value = settings.ytVolume;
-    $("yt-volume-mini").value = settings.ytVolume;
     if (yt.ready && yt.player.setVolume) yt.player.setVolume(settings.ytVolume);
     // volume do YouTube é SÓ local: nunca é enviado ao servidor
   };
   $("yt-volume").addEventListener("input", onYtVolume);
-  $("yt-volume-mini").addEventListener("input", onYtVolume);
 
   updateVoiceButtons();
   updateLayout();

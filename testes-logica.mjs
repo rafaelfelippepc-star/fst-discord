@@ -28,6 +28,8 @@ const api = new Function(
   " timeoutRemainingLabel, quotaPercent, formatGameDuration," +
   " presenceSubLabel, parseExtraGames, urlBase64ToUint8Array," +
   " mergeHistory, nextScreenFactor, screenBitrateForPeer," +
+  " screenCardShape, ytShouldLoadPlayer, ytStateEventIsEcho," +
+  " mentionsName, ytEndedShouldReport," +
   " arrayBufferToBase64Url };"
 )();
 
@@ -52,6 +54,8 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   timeoutRemainingLabel, quotaPercent, formatGameDuration,
   presenceSubLabel, parseExtraGames, urlBase64ToUint8Array,
   mergeHistory, nextScreenFactor, screenBitrateForPeer,
+  screenCardShape, ytShouldLoadPlayer, ytStateEventIsEcho,
+  mentionsName, ytEndedShouldReport,
   arrayBufferToBase64Url } = api;
 
 // --- qualidade da conexão ---
@@ -522,6 +526,133 @@ check("cliente: protocolos do pacote 2.4.0 presentes no app.js",
    "admin-logins", "login_history", "open_channel", "open_dm"]
     .every((n) => app.includes(n)));
 
+// --- pacote 2.4.2: voltar p/ sala com live + YouTube fechado local ---
+check("tela: presenca transmitindo sem trilha = previa + Assistir",
+  screenCardShape({ isMe: false, presenceScreen: true, hasStream: false,
+    notWatching: true, pending: false }) === "not");
+check("tela: cliquei Assistir sem trilha = conectando (pending)",
+  screenCardShape({ isMe: false, presenceScreen: true, hasStream: false,
+    notWatching: false, pending: true }) === "pending");
+check("tela: trilha chegou e nao assisto = previa + Assistir",
+  screenCardShape({ isMe: false, presenceScreen: true, hasStream: true,
+    notWatching: true, pending: false }) === "not");
+check("tela: trilha chegou assistindo = video",
+  screenCardShape({ isMe: false, presenceScreen: true, hasStream: true,
+    notWatching: false, pending: true }) === "video");
+check("tela: sem transmissao = avatar; minha tela = video",
+  screenCardShape({ isMe: false, presenceScreen: false, hasStream: false,
+    notWatching: false, pending: false }) === "avatar" &&
+  screenCardShape({ isMe: true, presenceScreen: true, hasStream: true,
+    notWatching: true, pending: false }) === "video");
+check("youtube: fechado localmente nao carrega player",
+  ytShouldLoadPlayer(false, true) === false &&
+  ytShouldLoadPlayer(true, true) === true &&
+  ytShouldLoadPlayer(true, false) === false &&
+  ytShouldLoadPlayer(false, false) === false);
+check("cliente: protocolos do pacote 2.4.2 presentes no app.js",
+  ['"request_streams"', "requestStreamsFrom", "renegotiateWithPeer",
+   "resetLiveWatchState", "pendingWatch", "screenCardShape",
+   "destroyLocalYtPlayer", "createYtPlayer", "ytShouldLoadPlayer",
+   "signalQueue", "unknownAudio", "streamsAnnounced"]
+    .every((n) => app.includes(n)));
+check("youtube: fechar destroi o iframe (nao so oculta)",
+  app.includes("yt.player.destroy()") &&
+  !app.includes("o áudio continua no seu volume"));
+
+// pause/play rapido: eco so quando o evento repete o aplicado
+check("yt eco: pausado aplicado, evento pausado na janela = eco",
+  ytStateEventIsEcho(2, false, 2000, 1000) === true);
+check("yt eco: pausado aplicado, pessoa soltou rapido = vale o clique",
+  ytStateEventIsEcho(1, false, 2000, 1000) === false);
+check("yt eco: tocando aplicado, pessoa pausou rapido = vale o clique",
+  ytStateEventIsEcho(2, true, 2000, 1000) === false);
+check("yt eco: fora da janela nunca e eco",
+  ytStateEventIsEcho(2, false, 2000, 3000) === false);
+
+
+
+// --- errinhos confirmados do cliente (voz/YT/chat) ---
+check("mencao: @Rafael vale, @Rafael2 nao",
+  mentionsName("oi @Rafael vem", "Rafael") &&
+  !mentionsName("oi @Rafael2 vem", "Rafael") &&
+  mentionsName("oi @Rafael2 vem", "Rafael2"));
+check("mencao: e-mail e palavra colada nao contam",
+  !mentionsName("manda p/ email@Rafael.com", "Rafael") &&
+  !mentionsName("oi@Rafael", "Rafael") &&
+  mentionsName("@Rafael. vem ca", "Rafael") &&
+  mentionsName("(@rafael)", "Rafael"));
+check("mencao: formatacao nao marca dominio de e-mail",
+  !formatContent("email@Rafael.com").includes('class="mention"') &&
+  formatContent("oi @Rafael.").includes('<span class="mention">@Rafael</span>.'));
+check("yt ended: fora da janela e item novo reporta",
+  ytEndedShouldReport({ now: 2000, applyingUntil: 1000, key: "i1", lastKey: null, hasPlayer: true }));
+check("yt ended: dentro da janela/destroy/duplicado nao reporta",
+  !ytEndedShouldReport({ now: 500, applyingUntil: 1000, key: "i1", lastKey: null, hasPlayer: true }) &&
+  !ytEndedShouldReport({ now: 2000, applyingUntil: 1000, key: "i1", lastKey: null, hasPlayer: false }) &&
+  !ytEndedShouldReport({ now: 2000, applyingUntil: 1000, key: "i1", lastKey: "i1", hasPlayer: true }));
+check("cliente: YT seek pendente + controle otimista + trava skip/remove",
+  ["yt.pendingSeek = {", "function sendYtControl", "yt.server.playing = action",
+   "function lockYtActions", "unlockYtActions(); // estado novo libera",
+   "payload.item_id = current.id", "ytEndedShouldReport({"]
+    .every((n) => app.includes(n)));
+check("cliente: assistir pendente cancelavel e camera sem pendingWatch",
+  ["data-cancel-watch", 'el.dataset.kind === "cam"',
+   'if (el.dataset.kind === "screen") layout.pendingWatch.delete']
+    .every((n) => app.includes(n)));
+check("cliente: join com geracao, camera/tela com trava e conferencia pos-await",
+  ["voice.joinGen", "gen !== voice.joinGen", "voice.camOpening",
+   "voice.screenOpening", "voice.joinGen !== gen"]
+    .every((n) => app.includes(n)));
+check("cliente: reconexao nao ressuscita, socket velho ignorado, hello unico",
+  ["state.wantVoiceChannel = null; // sair (mesmo durante a queda)",
+   "if (state.ws !== ws) return; // socket velho substituído",
+   "if (state.helloSent && !force) return false",
+   'lastWatchSent = ""; // sessão nova']
+    .every((n) => app.includes(n)));
+check("cliente: chamada DM por fase e call_id, reset na queda",
+  ['dmCall.phase = "accepting"', "msg.call_id !== dmCall.id",
+   "dmCallCancelPending", "else if (dmCall.phase) resetDmCall();"]
+    .every((n) => app.includes(n)));
+check("cliente: sinal so de quem esta na sala e ICE conta ao disparar",
+  ["sender.voice_channel !== voice.channelId",
+   "peer.pc.restartIce(); peer.iceRestartAttempts++;"]
+    .every((n) => app.includes(n)));
+check("cliente: AFK sem som entrar/sair, castigo fecha gate, mic desensurdece",
+  ['voice.afkMuted && (name === "join" || name === "leave")',
+   "state.myTimeout.until_ms > Date.now()) return false",
+   "function toggleMute()"]
+    .every((n) => app.includes(n)));
+check("cliente: leaveVoice desmonta pipeline e timers",
+  ["function teardownMicPipeline()", "destroyRnnoiseNode(voice.denoiseNode)",
+   "clearTimeout(voice.pttReleaseTimer)", "clearInterval(voice.meterTimer)"]
+    .every((n) => app.includes(n)));
+check("cliente: chat so limpa se enviou, arquivos capturam destino, paste respeita modal",
+  ["if (!sent) {", "const destDm = state.dmCurrent",
+   "let sendingFiles = false", "const modalOpen ="]
+    .every((n) => app.includes(n)));
+check("cliente: typing por destino, busca limpa na DM, rascunho por destino",
+  ["lastTypingSentByDest", "clearTimeout(searchTimer); // busca pendente",
+   "const drafts = new Map()", "function restoreDraft()"]
+    .every((n) => app.includes(n)));
+check("cliente: historico em voo, placeholder some, dedup por id",
+  ["state.historyRequests.has(key)", "msg-placeholder",
+   "chanList.some((x) => x.id === m.id)", "dmList.some((x) => x.id === m.id)"]
+    .every((n) => app.includes(n)));
+check("cliente: codigo pessoal so grava apos pin_updated/welcome",
+  ["let pendingPinUpdate = null", "function finishPinUpdate(confirmed)",
+   "pendingLoginPin = pinDigitado"]
+    .every((n) => app.includes(n)));
+check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
+  ["micTestStarting", "testCamStarting", "gen !== testCamGen",
+   "closeSettings(); // fecha de verdade"]
+    .every((n) => app.includes(n)));
+{
+  const css = fs.readFileSync(path.join(dir, "web", "style.css"), "utf8");
+  check("css: chamada acima do admin e acoes em foco/toque",
+    css.includes("#call-modal { z-index: 140; }") &&
+    css.includes(".msg:focus-within .msg-actions") &&
+    css.includes("@media (hover: none)"));
+}
+
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);
-

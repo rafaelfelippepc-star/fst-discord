@@ -1,30 +1,106 @@
-FST 2.4.1 - AFK TOTALMENTE MUTADO
-=================================
-Pedido do Rafael: "canal de afk a pessoa deveria descer totalmente
-mutada".
+FST 2.4.2 - VOLTAR PARA A LIVE + FECHAR O YOUTUBE + CACA A ERRINHOS
+=====================================================================
+Delta sobre a 2.4.1. Extrair por cima da pasta fst-discord-v2 sem
+apagar target, data.json nem uploads. Reiniciar pelo LIGAR-FST.bat
+e publicar a 2.4.2 pelo PUBLICAR-ATUALIZACAO.bat. Conferir no
+Sobre: v2.4.2 dos dois lados.
 
-- Quem esta na sala AFK fica TOTALMENTE mutado (selo 💤🔇 no quadro
-  e na lista da sala, status "No AFK · mutado"):
-  * ninguem ouve a pessoa (voz e audio de tela) - os ouvintes calam,
-    igual ao mute do dono, entao cliente modificado nao se faz ouvir;
-  * ela nao ouve ninguem;
-  * camera e tela desligam ao cair/entrar no AFK e nao ligam la;
-  * soundboard nao toca (servidor recusa e avisa).
-- Vale para quem caiu pelo tempo de mudo, entrou manualmente ou foi
-  movido para la pelo dono. O estado e derivado pelo servidor a
-  partir da sala atual e difundido na presenca (afk_muted).
-- Ao sair do AFK para outra sala, o mute do AFK sai sozinho. Mute do
-  dono e castigo sao estados separados e continuam valendo.
-- Desmutar/desensurdecer dentro do AFK avisa para voltar a outra
-  sala. O relogio do AFK e o painel nao mudaram.
+OS DOIS PROBLEMAS ORIGINAIS
+---------------------------
+1. Sair e voltar para a sala com live rolando: o quadro com previa
+   + botao Assistir aparece mesmo antes de o video chegar; clicar
+   pede as trilhas de novo ao transmissor e abre video/audio
+   contando como espectador. Sair apaga a memoria da live,
+   sinalizacao em ordem por peer, audio da tela nao e confundido
+   com microfone. Vale para sair/voltar, desconectar/reconectar e
+   entrar com a live ja em andamento.
+2. Fechar o YouTube (X) destroi o player neste aparelho: sem rede,
+   CPU ou audio aqui, sem pausar para os outros. Reabrir volta
+   sincronizado no tempo atual. Pausar e parar continuam para todos.
+3. Pausar/soltar rapido o YouTube: so contava o primeiro comando
+   (janela anti-eco engolia o segundo). Agora o ultimo clique manda.
 
-Tambem limpei os 3 warnings de compilacao que apareciam na janela
-(login_entry/changed e a funcao presence_for): a compilacao agora
-sai limpa, sem warning nenhum.
+ERRINHOS DA MESMA FAMILIA CORRIGIDOS NESTE PACOTE
+-------------------------------------------------
+YouTube/voz/tela/chamada (cliente):
+- Seek rapido dentro da janela anti-eco nao e mais engolido nem
+  desfeito pela correcao de deriva; pause/play antes do eco do
+  servidor tambem vale; timer de pausa nao pausa o video errado;
+  fim do video nao pula o proximo por aviso duplicado/atrasado;
+  pular/remover da fila com clique duplo nao pula dois.
+- Assistir pendente da para cancelar; assistir camera nao abre a
+  live da tela sozinha depois.
+- Entrar em sala rapido: ultimo clique vence, sair no meio nao
+  ressuscita; camera/tela clique duplo nao vaza stream e sair no
+  meio nao liga sozinho; teste de microfone/camera nao vaza ao
+  fechar no meio.
+- Reconectar nao recoloca na sala quem saiu durante a queda.
+- Chamada DM: clique duplo nao liga duas vezes, evento de chamada
+  antiga nao encerra a nova, queda reseta o toque.
+- Sinal de quem ja saiu nao recria conexao com seu mic/tela;
+  tentativas de ICE so contam quando disparam; socket velho nao
+  processa mensagem; AFK nao ouve sons de entrar/sair; castigo
+  fecha seu microfone; clicar no mic ensurdecido desensurdece;
+  sair da voz desliga o processamento de ruido e o medidor.
 
-Testes: cargo 57/57 (1 novo do AFK mutado na presenca), logica
-132/132, integracao 119/119, compilacao com 0 warnings.
+Chat/painel (cliente):
+- Mensagem nao some da caixa se o envio falhar; anexo vai para a
+  conversa escolhida mesmo trocando de canal durante o upload;
+  colar imagem com painel aberto nao envia para o chat; digitando
+  vale por conversa; busca nao reaparece sobre a DM.
+- Chat da sala de voz volta certo apos reconectar; rascunho e por
+  conversa (nao vaza de DM para canal); historico repedido ao
+  reconectar sem duplicar; contador de espectadores ressincroniza;
+  socket duplicado e mensagem duplicada barrados.
+- Codigo pessoal so e salvo no aparelho depois da confirmacao do
+  servidor (codigo atual errado nao sobrescreve o bom).
+- Chamada entrante aparece acima do painel admin; acoes da
+  mensagem acessiveis no toque e no teclado; mencao so com o nome
+  inteiro (@Rafael2 e e-mail nao notificam o Rafael) e som de
+  mencao respeita as notificacoes desligadas.
 
-Instalar: extrair por cima da pasta com a 2.4.0 (sem apagar target,
-data.json nem uploads), reiniciar pelo LIGAR-FST.bat e publicar a
-2.4.1 pelo PUBLICAR-ATUALIZACAO.bat.
+Servidor:
+- Anti-flood conta so mensagem aceita (tentativa barrada e edicao
+  nao contam; a mensagem que dispara a pausa e postada).
+- Soundboard avisa o cooldown em vez de ignorar em silencio, e
+  barrado pela sala cheia nao gasta seu cooldown.
+- Push que nao entregou nao bloqueia o proximo por 20s.
+- Canal privado nao vaza para moderador sem acesso (quem esta
+  dentro, registro, contadores), nem na presenca de quem assiste,
+  nem para socket sem login (YouTube/cargos so para quem entrou).
+- Push do mesmo aparelho troca de apelido sem continuar recebendo
+  do antigo; invisivel nao mostra atividade no perfil.
+- Fim/pular do YouTube conferem o item da fila; fila nao duplica
+  no clique duplo; hello repetido ignorado.
+- Sessao zumbi (notebook dormiu) expira em ~75s: presenca nao fica
+  presa e push volta a chegar. Mute do dono sobrevive a reconexao.
+  Contador de espectadores nao fica inflado com quem saiu.
+- Salvamento so marca como gravado depois de gravar; data.json
+  corrompido e preservado como data.json.corrompido-<data> em vez
+  de ser sobrescrito.
+- Castigo vale para moderador tambem; palavra proibida casa a
+  palavra inteira ("cuidado" nao cai em bloqueio de "cu").
+- Clique duplo em mutar/mover/castigo ja aplicado nao duplica
+  aviso nem registro.
+
+App de PC:
+- Presenca de jogo volta ao religar (e ao recarregar a pagina),
+  sem esperar o jogo fechar/abrir.
+- PTT nao fica preso ao trocar o atalho com o botao apertado.
+- Clicar "Depois" na atualizacao nao pergunta de novo a cada
+  30 min na mesma sessao; log com teto; Salvar/Conectar sem
+  clique duplo; tecla segurada nao alterna mutar em rajada.
+
+TESTES
+------
+cargo test --release: 68/68. testes-logica.mjs: 163/163.
+testes-integracao.mjs: 119/119. node --check OK.
+O app de PC nao compila neste ambiente: a prova e o GitHub
+Actions no Windows ao publicar, como nas versoes anteriores.
+
+TESTE RAPIDO SUGERIDO
+---------------------
+A transmite, B sai e volta: previa + Assistir funcionando.
+YouTube tocando: X para o audio na hora so para voce; reabrir
+volta no tempo certo; pausar e soltar rapido vale o ultimo.
+Entrar/sair de sala e ligar/desligar camera rapido sem travar.

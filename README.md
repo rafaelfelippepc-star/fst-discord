@@ -422,10 +422,12 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
 - O **volume do vídeo é individual**: cada um ajusta o seu, nunca muda o dos
   outros
 - O YouTube também mora no palco (centro, tela toda). Botão **▦** foca ele
-  grande ou volta à grade; **⛶** é tela cheia; **✕** oculta o vídeo **só
-  para você** (continua tocando para os outros, e o áudio segue no seu
-  volume) — para reabrir, botão **▶ Assistir YouTube** na faixa que fica no
-  palco, ou o botão **▶ YouTube juntos** no topo
+  grande ou volta à grade; **⛶** é tela cheia; **✕** **fecha o YouTube
+  só para você**: o player é destruído neste aparelho (sem rede/CPU/
+  áudio aqui) e continua tocando sincronizado para os outros — para
+  reabrir já no tempo atual, botão **▶ Assistir YouTube** na faixa que
+  fica no palco, ou o botão **▶ YouTube juntos** no topo. Pausar no
+  player e **⏹** continuam valendo **para todos**
 - Observação: alguns vídeos têm a incorporação bloqueada pelo dono (o player
   avisa) — nesses, não há o que fazer além de escolher outro vídeo
 
@@ -540,6 +542,37 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   aparece em até ~30–45s), a busca do link espaça para 60s depois de
   ~5 min sem achar o servidor, e a checagem de atualização segue a
   cada 30 min num único sono, sem acordar no meio
+
+### 🩹 Correções de tela e YouTube (2.4.2)
+
+- **Voltar para a sala com live rolando** — quem sai e volta (ou
+  desconecta/reconecta, ou entra com a transmissão já em andamento)
+  vê o quadro com **prévia + botão Assistir** mesmo antes de a
+  trilha chegar; clicar pede reanúncio/renegociação ao transmissor
+  e abre vídeo/áudio contando como espectador. Sair da sala apaga a
+  memória da live, a sinalização é processada em ordem por peer e
+  o áudio da tela que chega antes do anúncio não é mais confundido
+  com microfone
+- **Fechar o YouTube fecha de verdade (só para você)** — o **✕**
+  destrói o iframe do player neste aparelho: sem rede, CPU ou áudio
+  do YouTube aqui, sem pausar/parar para os outros. Reabrir recria
+  o player já sincronizado no tempo/estado atual do servidor
+- **Pausar/soltar rápido vale o último clique** — a janela anti-eco
+  só ignora o evento que repete o estado aplicado pela
+  sincronização; clique rápido no sentido contrário (e seek rápido)
+  é enviado, sem ser engolido nem desfeito pela correção de deriva
+- **Caça a errinhos da mesma família** — ação rápida engolida,
+  estado velho ao sair/voltar/reconectar e vazamento de recurso
+  foram corrigidos em voz/tela/chamada, chat/painel, servidor e
+  app de PC: entrar/sair de sala e ligar câmera/tela rápido não
+  ressuscita nem vaza stream, chamada DM confere o id, rascunho é
+  por conversa, anexo vai para o destino escolhido, código pessoal
+  só salva após confirmação, canal privado não vaza para moderador
+  sem acesso nem para socket sem login, sessão zumbi expira,
+  mute do dono sobrevive à reconexão, automod conta só mensagem
+  aceita e casa palavra inteira, `data.json` corrompido é
+  preservado, presença de jogo volta ao religar e PTT não fica
+  preso ao trocar o atalho
 
 ---
 

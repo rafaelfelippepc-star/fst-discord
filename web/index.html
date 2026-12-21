@@ -101,12 +101,10 @@ try {
             <div id="voice-grid"></div>
           </section>
 
-          <!-- YouTube oculto localmente: placeholder para reabrir -->
+          <!-- YouTube fechado localmente (player destruído): placeholder para reabrir -->
           <div id="yt-placeholder" class="hidden">
             <span id="yt-placeholder-title">▶ YouTube juntos tocando</span>
             <span class="spacer"></span>
-            <label class="quality-label" title="Este volume é só seu">Meu volume
-              <input id="yt-volume-mini" type="range" min="0" max="100" value="80"></label>
             <button class="btn-primary small" id="yt-watch-again">▶ Assistir YouTube</button>
           </div>
 
@@ -123,7 +121,7 @@ try {
               <button class="vc-btn" id="yt-fs" title="Tela cheia">⛶</button>
               <button class="vc-btn" id="yt-skip" title="Pular para o próximo da fila">⏭</button>
               <button class="vc-btn danger" id="yt-stop" title="Parar e limpar a fila para todos">⏹</button>
-              <button class="vc-btn" id="yt-close" title="Ocultar o vídeo só para você (continua para os outros; dá para reabrir)">✕</button>
+              <button class="vc-btn" id="yt-close" title="Fechar o YouTube só para você (encerra o player neste aparelho, sem consumir rede/CPU; continua para os outros)">✕</button>
             </div>
             <div id="yt-body">
               <div id="yt-player-wrap"><div id="yt-player"></div>

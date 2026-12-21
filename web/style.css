@@ -695,10 +695,18 @@ button { font-family: inherit; cursor: pointer; }
 }
 .msg-edited { color: var(--text-faint); font-size: 11px; }
 .msg-actions {
-  position: absolute; right: 12px; top: -12px; display: none; gap: 2px;
+  position: absolute; right: 12px; top: -12px; display: flex; gap: 2px;
   background: var(--bg-1); border: 1px solid var(--border); border-radius: 6px; padding: 2px;
+  /* invisível mas focável: Tab alcança e o focus-within revela */
+  opacity: 0; pointer-events: none;
 }
-.msg:hover .msg-actions { display: flex; }
+.msg:hover .msg-actions, .msg:focus-within .msg-actions {
+  opacity: 1; pointer-events: auto;
+}
+@media (hover: none) {
+  /* toque não tem hover: ações sempre visíveis */
+  .msg-actions { opacity: 1; pointer-events: auto; }
+}
 .msg-actions button {
   background: none; border: none; font-size: 15px; padding: 3px 6px; border-radius: 4px;
 }
@@ -1365,7 +1373,8 @@ body.reduce-motion *, body.reduce-motion *::before, body.reduce-motion *::after 
 }
 .quota-bar > div { height: 100%; background: var(--accent, #5865f2); }
 
-/* Chamada direta pela DM */
+/* Chamada direta pela DM (acima do admin: ligação não fica escondida) */
+#call-modal { z-index: 140; }
 .call-modal { text-align: center; max-width: 360px; }
 .call-avatar {
   width: 84px; height: 84px; border-radius: 50%; margin: 8px auto 12px;

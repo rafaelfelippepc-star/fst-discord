@@ -256,7 +256,26 @@ function ligarBotoes() {
     finally { btn.disabled = false; }
   });
 
-  $("btn-save").addEventListener("click", async () => {
+  // Trava de clique duplo: Salvar e Conectar compartilham a mesma
+  // trava (os dois salvam) — enquanto um está em andamento, os dois
+  // botões ficam desabilitados e cliques repetidos são ignorados,
+  // para não salvar/conectar duas vezes.
+  let salvando = false;
+  async function comTravaSalvar(acao) {
+    if (salvando) return;
+    salvando = true;
+    $("btn-save").disabled = true;
+    $("btn-connect").disabled = true;
+    try {
+      await acao();
+    } finally {
+      salvando = false;
+      $("btn-save").disabled = false;
+      $("btn-connect").disabled = false;
+    }
+  }
+
+  $("btn-save").addEventListener("click", () => comTravaSalvar(async () => {
     try {
       const aviso = await save();
       if (aviso) setStatus("Configurações salvas, mas: " + aviso, true);
@@ -264,9 +283,9 @@ function ligarBotoes() {
     } catch (e) {
       setStatus(String(e), true);
     }
-  });
+  }));
 
-  $("btn-connect").addEventListener("click", async () => {
+  $("btn-connect").addEventListener("click", () => comTravaSalvar(async () => {
     // Endereço manual: para a busca automática do link na hora.
     pararBuscaLink();
     try {
@@ -278,7 +297,7 @@ function ligarBotoes() {
     } catch (e) {
       setStatus(String(e), true);
     }
-  });
+  }));
 
   document.querySelectorAll(".capture").forEach((btn) => {
     btn.addEventListener("click", () => {
