@@ -1628,7 +1628,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
 
 // --- correção 2.9.1: configurações opacas (prints do Rafael) ---
 {
-  const css291 = fs.readFileSync(path.join(dir, "web", "style.css"), "utf8");
+  const css291 = fs.readFileSync(path.join(dir, "web", "style.css"), "utf8").replace(/\r\n/g, "\n"); // Windows checkout usa CRLF
   const html291 = fs.readFileSync(path.join(dir, "web", "index.html"), "utf8");
   check("2.9.1 css: configurações/admin/popovers opacos (modal-bg)",
     ["#settings-modal { background: var(--modal-bg); }",
