@@ -2295,3 +2295,58 @@ body.reduce-motion .scroll-more-hint .chev { animation: none; }
   .admin-layout .scroll-more-hint { left: 50%; }
   .admin-layout.scroll-host::after { left: 0; }
 }
+
+/* =====================================================================
+   Correção 2.9.3 — soundboard clicável (print do Rafael, 19:30).
+   Causa: na 2.9.0 os controles da voz viraram overlay absoluto no
+   rodapé do palco (z-index 20), mas o painel do soundboard continuou
+   no fluxo, encostado no rodapé — os botões de som ficavam atrás dos
+   controles circulares e da barra "Tela: 1080p / áudio da tela".
+   Correção estilo Discord: o soundboard vira painel flutuante ACIMA
+   da barra de controles (opaco, com sombra), e o corpo do palco
+   reserva a altura real da barra (medida no app.js e guardada em
+   --stage-controls-h) para nada clicável do rodapé ficar atrás dela:
+   quadros da grade (volume, parar transmissão, tela cheia), o
+   placeholder "Assistir YouTube" e a base do player/da fila.
+   Irmãos conferidos: chat da sala e membros são colunas ao lado do
+   palco (fora do overlay); fixadas/busca/menções abrem do cabeçalho
+   com z-index 60; emoji 90, menu de contexto 95, modais 100+ — todos
+   acima dos controles (20) e clicáveis. A faixa do degradê dos
+   controles não bloqueia clique entre os botões (pointer-events só
+   nos filhos).
+   ===================================================================== */
+#stage-wrap { --stage-controls-h: 104px; }
+#stage-wrap:has(> #stage-controls:not(.hidden)) #stage-body {
+  padding-bottom: var(--stage-controls-h);
+}
+#stage-wrap:hover #stage-controls,
+#stage-controls:focus-within,
+#stage-wrap:has(> #soundboard-panel:not(.hidden)) #stage-controls {
+  opacity: 1; transform: none; pointer-events: none;
+}
+#stage-controls > * { pointer-events: auto; }
+@media (hover: none) {
+  #stage-controls { pointer-events: none; }
+}
+#soundboard-panel {
+  position: absolute; left: 50%; transform: translateX(-50%);
+  bottom: calc(var(--stage-controls-h) + 14px);
+  width: min(680px, calc(100% - 28px));
+  max-height: min(52dvh, calc(100% - var(--stage-controls-h) - 40px));
+  overflow-y: auto; z-index: 35; margin: 0;
+  background: var(--modal-bg); border: 1px solid var(--border);
+  border-radius: 14px; padding: 12px 14px;
+  box-shadow: 0 18px 48px rgba(0,0,0,.55);
+}
+#soundboard-grid button { min-height: 48px; }
+#vc-soundboard[aria-expanded="true"] { background: var(--accent); color: var(--on-accent); }
+@media (max-width: 760px) {
+  #soundboard-panel {
+    width: calc(100% - 20px);
+    bottom: calc(var(--stage-controls-h) + 10px);
+    max-height: min(58dvh, calc(100% - var(--stage-controls-h) - 28px));
+    padding: 10px 12px;
+  }
+  #soundboard-grid { grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); }
+  #soundboard-grid button { min-height: 52px; }
+}

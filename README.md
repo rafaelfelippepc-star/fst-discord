@@ -806,6 +806,62 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
 
 ---
 
+### 🩹 Soundboard clicável + segurança (2.9.3)
+
+- **Painel acima dos controles** — ao abrir o soundboard na sala de
+  voz, os botões de som ficavam atrás dos controles circulares e da
+  barra de qualidade da tela, sem dar para clicar. Agora o soundboard
+  é um painel flutuante acima da barra de controles (estilo Discord),
+  opaco e com sombra; clicar fora, no ✕ ou no Esc fecha, e sair da
+  voz também fecha.
+- **Rodapé do palco reservado** — a altura real da barra de controles
+  (que quebra em mais linhas em janela estreita e no celular) é
+  medida e reservada no palco, então volume do quadro, "Parar
+  transmissão", tela cheia, o botão "Assistir YouTube" e a base do
+  player nunca ficam atrás dos controles. Fixadas, busca, menções,
+  emoji e menu de contexto já abriam acima e continuam clicáveis.
+- **Site malicioso não conecta** — o WebSocket (e os uploads) agora
+  conferem Origin/Host: uma página aberta na aba ao lado não entra no
+  seu FST, nem em `localhost`, nem pelo link do túnel. App de PC,
+  link do túnel, localhost e rede local continuam como sempre.
+  Domínio próprio fora da lista: libere com `FST_ALLOWED_HOSTS`
+  (ex.: `fst.meudominio.com,*.exemplo.com`).
+- **Modo link só em loopback** — o servidor escuta só neste PC por
+  padrão e o túnel expõe com HTTPS; a rede local não alcança mais o
+  servidor por HTTP puro contornando o túnel. O `INICIAR.bat` /
+  `./iniciar.sh` (modo casa) abre a rede local explicitamente
+  (`FST_LAN=1`) e avisa na tela. `FST_BIND` força um endereço.
+- **Push sem SSRF** — o endpoint é parseado de verdade e comparado
+  pelo hostname (fragmento/userinfo disfarçado não passa), e o teste
+  de notificação tem limite de 1 a cada 30s por apelido.
+- **Link publicado sem carona** — o modo link faz commit **só** do
+  `link-atual.txt` (arquivo staged alheio não vai junto), o
+  `.gitignore` cobre `data.json.*`/backup/`.tmp` e o
+  `PUBLICAR-ATUALIZACAO.bat` para se algum arquivo perigoso
+  (LIGAR, data.json, chave, .env) estiver no repositório.
+- **Upload autentica antes de ler o arquivo** — quem não tem a senha
+  não ocupa mais memória com 10 MB; o limite de uploads é por
+  apelido+IP (trocar o id não foge do teto).
+- **Dono protegido do castigo** — moderador não dá castigo (nem
+  expulsa/bane/desconecta) no dono pelo caminho só-apelido, nem com
+  o dono offline.
+- **"Digitando" só de quem pode** — só quem vê o canal e pode falar
+  nele (chat da sala: só quem está na sala); DM só para apelido
+  conhecido.
+- **Revogar convite derruba na hora** — as sessões dos aparelhos
+  vinculados caem ao revogar; para voltar, senha do servidor ou
+  convite novo.
+- **Primeiro código pessoal protegido** — em apelido que já existia,
+  só o aparelho mais antigo dele (ou o dono, ou com liberação do
+  dono em Admin → Pessoas → **Liberar código**) define o primeiro
+  código. Apelido novo define normalmente; quem já tem código não
+  muda nada. Remover o código (resgate) já libera definir outro.
+- **Hash forte (Argon2id)** — senha do painel e código pessoal novos
+  usam Argon2id; os hashes antigos continuam valendo e migram
+  sozinhos no próximo login certo, sem ninguém perceber.
+
+---
+
 ## ⚠️ Limites honestos (importante)
 
 1. **Microfone/câmera/tela exigem `localhost` ou HTTPS.** É regra do
@@ -984,6 +1040,9 @@ call INICIAR.bat
 | `FST_DATA_FILE` | Caminho do arquivo de histórico | `data.json` |
 | `FST_DONO_SENHA` | Senha de dono (poderes de moderação 👑) | sem dono |
 | `FST_UPLOADS_DIR` | Pasta dos anexos e fotos | `uploads/` ao lado do `data.json` |
+| `FST_BIND` | Endereço de escuta (ex.: `127.0.0.1`) | `127.0.0.1` (só este PC) |
+| `FST_LAN` | `1` = escuta na rede local toda (HTTP puro; o INICIAR liga e avisa) | desligado |
+| `FST_ALLOWED_HOSTS` | Hosts extras aceitos no Origin/Host (domínio próprio) | — |
 
 Exemplo completo (Linux/macOS):
 ```bash

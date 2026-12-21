@@ -1,0 +1,42 @@
+services:
+  fst:
+    build: .
+    restart: unless-stopped
+    environment:
+      # dentro da rede do compose o Caddy precisa alcançar o FST;
+      # a porta 3000 NÃO é publicada no host (só o Caddy expõe)
+      FST_BIND: 0.0.0.0
+      FST_SENHA: ${FST_SENHA}
+      FST_DONO_SENHA: ${FST_DONO_SENHA:-}
+      FST_TURN_URL: turn:${DOMAIN}:3478
+      FST_TURN_USER: ${TURN_USER}
+      FST_TURN_PASS: ${TURN_PASS}
+    volumes:
+      - dados:/dados
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_dados:/data
+    depends_on:
+      - fst
+  coturn:
+    image: coturn/coturn:latest
+    restart: unless-stopped
+    network_mode: host
+    command: >
+      -n --log-file=stdout
+      --realm=${DOMAIN}
+      --user=${TURN_USER}:${TURN_PASS}
+      --lt-cred-mech
+      --min-port=49152 --max-port=65535
+      --no-multicast-peers
+volumes:
+  dados:
+  caddy_dados:

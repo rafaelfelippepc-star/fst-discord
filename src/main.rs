@@ -8,7 +8,13 @@
 //!   * estado autoritativo do "YouTube juntos" (sincronizado para todos)
 //!
 //! Variáveis de ambiente (nenhuma é obrigatória):
-//!   FST_PORT      porta (padrão 3000), escuta em 0.0.0.0
+//!   FST_PORT      porta (padrão 3000)
+//!   FST_BIND      endereço de escuta (padrão 127.0.0.1 — só este PC;
+//!                 modo link usa loopback e o túnel expõe com HTTPS)
+//!   FST_LAN=1     escuta em 0.0.0.0 (rede local; INICIAR.bat usa, com
+//!                 aviso — HTTP puro na LAN, só em rede de confiança)
+//!   FST_ALLOWED_HOSTS hosts extras aceitos no Origin/Host do
+//!                 WebSocket (ex.: "fst.meudominio.com,*.exemplo.com")
 //!   FST_SENHA     senha do servidor (se definida, é exigida na entrada)
 //!   FST_TURN_URL / FST_TURN_USER / FST_TURN_PASS   servidor TURN opcional
 //!   FST_DATA_FILE caminho do data.json (padrão: data.json na pasta atual)
@@ -18,7 +24,7 @@
 //! Rodar: `cargo run --release`  ->  http://localhost:3000
 
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
         ConnectInfo, DefaultBodyLimit, Path, State,
@@ -77,9 +83,15 @@ const MAX_BAN_REASON: usize = 200;
 /// conta mais (quem erra a senha uma vez por semana nunca é bloqueado).
 const AUTH_WINDOW_MS: i64 = 15 * 60 * 1000;
 /// Código pessoal por apelido (opcional): tamanho aceito e custo do hash.
+/// Hash novo é Argon2id (2.9.3, item 56); PIN_HASH_ITERATIONS só serve
+/// para conferir os hashes antigos v1$ (migrados no login).
 const MIN_PIN_LEN: usize = 4;
 const MAX_PIN_LEN: usize = 64;
 const PIN_HASH_ITERATIONS: u32 = 20_000;
+/// Teto do candidato conferido contra hash: código tem até 64 e senha
+/// do painel até 128 caracteres — candidato gigante nem chega ao
+/// Argon2 (não queima CPU de graça).
+const MAX_HASH_CANDIDATE_BYTES: usize = 1024;
 /// Painel do admin: aviso geral, senhas trocadas pela tela e backup.
 const MAX_ANNOUNCEMENT: usize = 500;
 const MIN_PANEL_PASSWORD: usize = 6;
@@ -356,12 +368,17 @@ pub struct Profile {
     pub status: String, // online | away | busy | invisible
     #[serde(default)]
     pub activity: String,
-    /// Código pessoal do apelido (opcional): só o hash com salt, no
-    /// formato v1$iterações$salt_hex$hash_hex — nunca o código em texto.
+    /// Código pessoal do apelido (opcional): só o hash Argon2id
+    /// (antigos v1$ migram no login) — nunca o código em texto.
     /// NUNCA sai do servidor: profile_for_others apaga antes de enviar
     /// (welcome, profile_updated); quem precisa saber só recebe has_pin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_hash: Option<String>,
+    /// dono liberou definir o PRIMEIRO código pessoal neste apelido
+    /// já existente (2.9.3, item 48); consumido ao definir. Nunca sai
+    /// do servidor (profile_for_others apaga).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pin_first_allowed: bool,
     /// banner do cartão de perfil (/uploads/<id>; None = fundo padrão)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub banner: Option<String>,
@@ -376,6 +393,7 @@ impl Default for Profile {
             status: default_status(),
             activity: String::new(),
             pin_hash: None,
+            pin_first_allowed: false,
             banner: None,
             bio: String::new(),
         }
@@ -789,6 +807,12 @@ struct PersistedData {
     /// Não vai no backup (ver sanitized_backup).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     invites: Vec<Invite>,
+    /// apelidos (profile_key) que já provaram ser dono (2.9.3, item
+    /// 44): moderador não dá castigo/expulsa/bane o dono nem offline
+    /// pelo caminho só-apelido. Data antigo abre sem; registra na
+    /// próxima entrada do dono.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    owner_names: Vec<String>,
 }
 
 /// Inscrição Web Push de um aparelho (PWA no celular/navegador).
@@ -1007,6 +1031,9 @@ impl Credential {
         Credential { value: hash, from_env: false }
     }
     fn verify(&self, given: &str) -> bool {
+        if given.len() > 4096 {
+            return false; // candidato gigante nem confere (item 56)
+        }
         if self.from_env {
             const_time_eq(given, &self.value)
         } else {
@@ -1712,20 +1739,51 @@ fn pin_digest(salt: &[u8], code: &str, iterations: u32) -> [u8; 32] {
     digest
 }
 
-/// Gera o registro guardado (salt novo a cada definição/troca).
+/// Gera o registro guardado: Argon2id (PHC, salt novo a cada
+/// definição/troca), parâmetros OWASP (m=19 MiB, t=2, p=1).
 fn make_pin_hash(code: &str) -> String {
-    let salt = Uuid::new_v4().as_bytes().to_vec();
-    let digest = pin_digest(&salt, code, PIN_HASH_ITERATIONS);
-    format!(
-        "v1${}${}${}",
-        PIN_HASH_ITERATIONS,
-        hex_encode(&salt),
-        hex_encode(&digest)
-    )
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    let salt_bytes = Uuid::new_v4();
+    // base64 do PHC (alfabeto padrão, sem padding) dos 16 bytes
+    let b64 = b64url_encode(salt_bytes.as_bytes())
+        .replace('-', "+").replace('_', "/");
+    let salt = SaltString::from_b64(b64.trim_end_matches('='))
+        .expect("salt de 16 bytes sempre codifica");
+    let params = argon2::Params::new(19_456, 2, 1, Some(32))
+        .expect("parâmetros Argon2 fixos e válidos");
+    let argon = argon2::Argon2::new(
+        argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    argon.hash_password(code.as_bytes(), &salt)
+        .expect("Argon2 com parâmetros fixos não falha")
+        .to_string()
 }
 
-/// Confere o código contra o registro, em tempo constante no digest.
+/// Hash antigo (v1$ SHA-256 iterado) que deve migrar p/ Argon2id no
+/// próximo login certo?
+fn pin_hash_needs_upgrade(stored: &str) -> bool {
+    stored.starts_with("v1$")
+}
+
+/// Confere o código contra o registro. Aceita o formato novo
+/// (Argon2id PHC) e o antigo v1$ (migração transparente: quem chama
+/// regrava com make_pin_hash após o acerto). Candidato acima do teto
+/// nem é conferido; parâmetros absurdos num registro adulterado são
+/// recusados antes de gastar memória/CPU.
 fn verify_pin_hash(stored: &str, code: &str) -> bool {
+    if code.len() > MAX_HASH_CANDIDATE_BYTES {
+        return false;
+    }
+    if stored.starts_with("$argon2") {
+        use argon2::password_hash::{PasswordHash, PasswordVerifier};
+        let Ok(parsed) = PasswordHash::new(stored) else { return false };
+        // tetos anti-DoS sobre os parâmetros gravados
+        let param = |name: &str| parsed.params.get_decimal(name).unwrap_or(0);
+        if param("m") > 65_536 || param("t") > 10 || param("p") > 4 {
+            return false;
+        }
+        return argon2::Argon2::default()
+            .verify_password(code.as_bytes(), &parsed).is_ok();
+    }
     let parts: Vec<&str> = stored.split('$').collect();
     if parts.len() != 4 || parts[0] != "v1" {
         return false;
@@ -2344,6 +2402,7 @@ fn profile_key(name: &str) -> String {
 fn profile_for_others(p: &Profile, is_self: bool) -> Profile {
     let mut p = p.clone();
     p.pin_hash = None; // hash do código pessoal nunca sai do servidor
+    p.pin_first_allowed = false;
     if p.status == "invisible" && !is_self {
         p.status = "offline".to_string();
         p.activity = String::new();
@@ -2453,6 +2512,59 @@ fn nickname_already_known(data: &PersistedData, name: &str) -> bool {
         || data.messages.values().flatten()
             .any(|m| !m.system && profile_key(&m.author) == key)
 }
+/// Registra apelido que provou ser dono (item 44). Teto pequeno:
+/// apelido novo de dono entra, o mais antigo sai.
+fn remember_owner_name(data: &mut PersistedData, name: &str) -> bool {
+    let key = profile_key(name);
+    if key.is_empty() || data.owner_names.contains(&key) {
+        return false;
+    }
+    data.owner_names.push(key);
+    while data.owner_names.len() > 20 {
+        data.owner_names.remove(0);
+    }
+    true
+}
+fn is_known_owner_name(data: &PersistedData, name: &str) -> bool {
+    data.owner_names.contains(&profile_key(name))
+}
+
+/// Pode definir o PRIMEIRO código pessoal deste apelido? (item 48)
+/// Dono pode; apelido novo pode; quem está no aparelho mais antigo
+/// conhecido do apelido (device_verified) pode — é o dono do apelido
+/// desde o começo. Apelido existente em aparelho novo NÃO pode
+/// trancar o apelido de outra pessoa: só com liberação do dono
+/// (pin_first_allowed, painel → Pessoas ou resgate do código).
+fn can_set_first_pin(
+    data: &PersistedData,
+    name: &str,
+    user_id: &str,
+    is_owner: bool,
+    device_verified: bool,
+) -> bool {
+    if is_owner {
+        return true;
+    }
+    let key = profile_key(name);
+    if data.profiles.get(&key).map(|p| p.pin_first_allowed).unwrap_or(false) {
+        return true;
+    }
+    if !nickname_already_known(data, name) {
+        return true;
+    }
+    if !device_verified || user_id.is_empty() {
+        return false;
+    }
+    // aparelho mais antigo conhecido deste apelido
+    let oldest = data.known_users.values()
+        .filter(|u| profile_key(&u.name) == key)
+        .min_by_key(|u| if u.first_seen_at == 0 { i64::MAX } else { u.first_seen_at });
+    match oldest {
+        Some(u) => u.user_id == user_id,
+        None => false,
+    }
+}
+
 /// Garante a sala AFK: usa a configurada/marcada, senão uma voz chamada
 /// "AFK", senão cria. Marca só ela como afk e guarda o id nas settings.
 /// Devolve (id, mudou_algo).
@@ -3282,6 +3394,7 @@ fn default_data() -> PersistedData {
         device_secrets: HashMap::new(),
         notify_prefs: HashMap::new(),
         invites: Vec::new(),
+        owner_names: Vec::new(),
     }
 }
 
@@ -4017,6 +4130,57 @@ async fn current_senha(state: &SharedState) -> Option<Credential> {
 }
 async fn current_dono_senha(state: &SharedState) -> Option<Credential> {
     state.dono_senha.lock().await.clone()
+}
+
+/// Migração transparente do hash (2.9.3, item 56): senha do painel
+/// ainda no formato antigo v1$ e conferida certa vira Argon2id na
+/// hora (memória + data.json), sem a pessoa perceber. Senha do .bat
+/// (ambiente) não tem hash guardado e fica como está.
+async fn upgrade_panel_credential(state: &SharedState, owner: bool, given: &str) {
+    let cred = if owner {
+        current_dono_senha(state).await
+    } else {
+        current_senha(state).await
+    };
+    let Some(cred) = cred else { return };
+    if cred.from_env || !pin_hash_needs_upgrade(&cred.value) {
+        return;
+    }
+    // quem chama já conferiu; confere de novo p/ nunca migrar errado
+    if !verify_pin_hash(&cred.value, given) {
+        return;
+    }
+    let new_hash = make_pin_hash(given);
+    {
+        let mut data = state.data.lock().await;
+        if owner {
+            data.owner_password_hash = Some(new_hash.clone());
+        } else {
+            data.server_password_hash = Some(new_hash.clone());
+        }
+        mark_dirty(state);
+    }
+    let slot = if owner { &state.dono_senha } else { &state.senha };
+    let mut slot = slot.lock().await;
+    if let Some(current) = slot.as_mut() {
+        if !current.from_env && current.value == cred.value {
+            current.value = new_hash;
+        }
+    }
+}
+
+/// Idem para o código pessoal: hash antigo conferido certo no hello/
+/// upload vira Argon2id sem a pessoa perceber.
+async fn upgrade_pin_hash(state: &SharedState, name: &str, given: &str) {
+    let mut data = state.data.lock().await;
+    if let Some(profile) = data.profiles.get_mut(&profile_key(name)) {
+        if let Some(stored) = &profile.pin_hash {
+            if pin_hash_needs_upgrade(stored) && verify_pin_hash(stored, given) {
+                profile.pin_hash = Some(make_pin_hash(given));
+                mark_dirty(state);
+            }
+        }
+    }
 }
 
 fn password_info(cred: &Option<Credential>, panel_saved: bool) -> serde_json::Value {
@@ -6093,15 +6257,28 @@ async fn owner_target_refusal(
     target_name: &str,
     target_user_id: &str,
 ) -> Option<&'static str> {
-    if identity_matches(target_name, target_user_id, &s.name, &s.user_id) {
+    if identity_matches(target_name, target_user_id, &s.name, &s.user_id)
+        || (target_user_id.is_empty()
+            && profile_key(target_name) == profile_key(&s.name))
+    {
         return Some("Não dá para fazer isso consigo mesmo.");
     }
-    let clients = state.clients.lock().await;
-    if clients.values().any(|c| {
-        c.presence.is_owner
-            && identity_matches(&c.presence.name, &c.presence.user_id, target_name, target_user_id)
-    }) {
-        return Some("Não dá para fazer isso com outro dono.");
+    if !s.is_owner {
+        // item 44: caminho só-apelido (castigo pelo painel) não pode
+        // atingir o dono — online (presença) ou offline (apelido já
+        // provou ser dono alguma vez)
+        let clients = state.clients.lock().await;
+        if clients.values().any(|c| {
+            c.presence.is_owner
+                && profile_key(&c.presence.name) == profile_key(target_name)
+        }) {
+            return Some("Não dá para fazer isso com o dono do servidor.");
+        }
+        drop(clients);
+        let data = state.data.lock().await;
+        if is_known_owner_name(&data, target_name) {
+            return Some("Não dá para fazer isso com o dono do servidor.");
+        }
     }
     None
 }
@@ -6416,23 +6593,59 @@ async fn ensure_vapid(state: &SharedState) -> (String, String) {
     (priv_b64, pub_b64)
 }
 
-/// Origem (scheme://host) de um endpoint de push, para o "aud" do JWT.
-fn endpoint_origin(endpoint: &str) -> Option<String> {
-    let rest = endpoint.strip_prefix("https://")?;
-    let host = rest.split('/').next()?;
-    if host.is_empty() {
+/// Parse de verdade de uma URL https: devolve (host minúsculo, origem).
+/// Recusa userinfo (https://evil@host), fragmento (#...), porta
+/// diferente de 443, espaços/controles/barra invertida e host mal
+/// formado. Era o furo do item 32: "https://evil.example#.push.apple.com"
+/// passava na checagem antiga por sufixo e o POST ia p/ o site errado.
+fn parse_https_url(url: &str) -> Option<(String, String)> {
+    if url.len() > 2048
+        || url.chars().any(|c| c.is_control() || c == ' ' || c == '\\' || c == '#')
+    {
         return None;
     }
-    Some(format!("https://{}", host))
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split('/').next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p.parse::<u16>().ok()?)),
+        None => (authority, None),
+    };
+    if port.is_some_and(|p| p != 443) {
+        return None;
+    }
+    let host = host.to_lowercase();
+    let labels_ok = !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+    if !labels_ok {
+        return None;
+    }
+    Some((host.clone(), format!("https://{}", host)))
+}
+
+/// Origem (scheme://host) de um endpoint de push, para o "aud" do JWT.
+fn endpoint_origin(endpoint: &str) -> Option<String> {
+    parse_https_url(endpoint).map(|(_, origin)| origin)
 }
 
 /// Só serviços de push conhecidos recebem POST (anti-SSRF: inscrição
 /// maliciosa não vira requisição para endereço arbitrário da rede).
+/// A comparação é no hostname parseado, nunca em sufixo do texto.
 fn valid_push_endpoint(endpoint: &str) -> bool {
-    let Some(origin) = endpoint_origin(endpoint) else { return false };
-    let host = origin.trim_start_matches("https://");
-    let host = host.split(':').next().unwrap_or("");
+    let Some((host, _)) = parse_https_url(endpoint) else { return false };
     host == "fcm.googleapis.com"
+        || host == "web.push.apple.com"
         || host.ends_with(".push.apple.com")
         || host == "updates.push.services.mozilla.com"
         || host.ends_with(".notify.windows.com")
@@ -6507,8 +6720,11 @@ fn push_post_curl(endpoint: &str, headers: &[(String, String)], body: &[u8]) -> 
     use std::io::Write;
     let mut cmd = std::process::Command::new("curl");
     cmd.args([
-        "-sS", "-m", "15", "-o", "/dev/null", "-w", "%{http_code}",
+        "-sS", "-m", "15", "--max-redirs", "0",
+        "--proto", "=https", "--noproxy", "*",
+        "-o", "/dev/null", "-w", "%{http_code}",
         "-X", "POST", "--data-binary", "@-",
+        "--", // endpoint nunca vira opção do curl
     ]);
     for (name, value) in headers {
         cmd.arg("-H").arg(format!("{}: {}", name, value));
@@ -6938,6 +7154,9 @@ async fn upload_identity(
             return Err(json_error(StatusCode::UNAUTHORIZED, &msg));
         }
         auth_succeeded(state, &key);
+        if senha.verify(&given) {
+            upgrade_panel_credential(state, false, &given).await;
+        }
     }
     // código pessoal do apelido (se tiver): mesmo limite de tentativas
     // do hello, chave codigo|IP|apelido
@@ -6970,6 +7189,7 @@ async fn upload_identity(
             return Err(json_error(StatusCode::UNAUTHORIZED, &msg));
         }
         auth_succeeded(state, &key);
+        upgrade_pin_hash(state, &name, &given).await;
     }
     {
         let data = state.data.lock().await;
@@ -7011,11 +7231,55 @@ async fn uploads_quota_block(state: &SharedState, incoming: usize) -> Option<Str
     }
 }
 
+/// Chave do limite de uploads (2.9.3, item 42): apelido + IP — trocar
+/// o user_id a cada upload não foge mais do teto.
+fn upload_rate_key(name: &str, ip: &str) -> String {
+    format!("{}\n{}", profile_key(name), ip)
+}
+
+/// Lê o corpo SÓ depois de autenticar (2.9.3, item 42): antes o
+/// extrator Bytes lia até 10 MB de quem nem tinha senha. Teto duro
+/// na leitura; Content-Length acima do teto recusa sem ler.
+async fn read_body_after_auth(
+    headers: &HeaderMap,
+    body: Body,
+    max_bytes: usize,
+) -> Result<Bytes, (StatusCode, Json<serde_json::Value>)> {
+    if let Some(len) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        if len > max_bytes {
+            // já autenticado: drena descartando (sem guardar na
+            // memória) p/ o navegador receber o 413 em vez de erro
+            // de rede no meio do envio
+            use futures_util::StreamExt;
+            let mut stream = body.into_data_stream();
+            while let Some(frame) = stream.next().await {
+                if frame.is_err() {
+                    break;
+                }
+            }
+            return Err(json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Arquivo grande demais para este envio.",
+            ));
+        }
+    }
+    axum::body::to_bytes(body, max_bytes).await.map_err(|_| {
+        json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Arquivo grande demais para este envio.",
+        )
+    })
+}
+
 async fn handle_upload(
     state: &SharedState,
     headers: &HeaderMap,
     ip: &str,
-    body: Bytes,
+    body: Body,
     avatar: bool,
 ) -> (StatusCode, Json<serde_json::Value>) {
     handle_upload_kind(state, headers, ip, body, if avatar { "avatar" } else { "file" }).await
@@ -7027,11 +7291,15 @@ async fn handle_upload_kind(
     state: &SharedState,
     headers: &HeaderMap,
     ip: &str,
-    body: Bytes,
+    body: Body,
     target: &str,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let avatar = target == "avatar";
     let banner = target == "banner";
+    if !request_origin_ok(headers) {
+        return json_error(StatusCode::FORBIDDEN, "Origem não permitida.");
+    }
+    // autentica ANTES de ler o corpo (item 42)
     let (name, user_id) = match upload_identity(state, headers, ip).await {
         Ok(x) => x,
         Err(e) => return e,
@@ -7071,19 +7339,34 @@ async fn handle_upload_kind(
             }
         }
     }
-    // anti-spam: teto de uploads aceitos por minuto e por pessoa
+    // anti-spam: teto de uploads por minuto, por apelido+IP (item
+    // 42); a vaga é reservada antes de ler o corpo, p/ rajada
+    // paralela não passar toda de uma vez
     {
         let now = now_ms();
         let mut log = state.upload_log.lock().await;
-        let entries = log.entry(user_id.clone()).or_default();
-        entries.retain(|t| now - *t < 60_000);
+        log.retain(|_, entries| {
+            entries.retain(|t| now - *t < 60_000);
+            !entries.is_empty()
+        });
+        let entries = log.entry(upload_rate_key(&name, ip)).or_default();
         if entries.len() >= MAX_UPLOADS_PER_MINUTE {
             return json_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "Muitos arquivos seguidos. Espere um minuto e tente de novo.",
             );
         }
+        entries.push(now);
     }
+    let max_bytes = if avatar || banner {
+        MAX_AVATAR_BYTES + 1024
+    } else {
+        MAX_UPLOAD_BYTES + 1024
+    };
+    let body = match read_body_after_auth(headers, body, max_bytes).await {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
     if let Some(msg) = uploads_quota_block(state, body.len()).await {
         return json_error(StatusCode::PAYLOAD_TOO_LARGE, &msg);
     }
@@ -7137,10 +7420,6 @@ async fn handle_upload_kind(
         data.uploads.insert(id.clone(), meta);
         mark_dirty(state);
     }
-    {
-        let mut log = state.upload_log.lock().await;
-        log.entry(user_id).or_default().push(now_ms());
-    }
     if avatar || banner {
         // presença + perfis de todo mundo já mostram a foto/banner novo
         let profile = {
@@ -7175,7 +7454,7 @@ async fn upload_file(
     State(state): State<SharedState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let ip = client_ip(
         peer.ip(),
@@ -7189,7 +7468,7 @@ async fn upload_banner(
     State(state): State<SharedState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let ip = client_ip(
         peer.ip(),
@@ -7203,7 +7482,7 @@ async fn upload_avatar(
     State(state): State<SharedState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let ip = client_ip(
         peer.ip(),
@@ -7222,13 +7501,16 @@ async fn upload_server_icon(
     State(state): State<SharedState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let ip = client_ip(
         peer.ip(),
         headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()),
         headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
     );
+    if !request_origin_ok(&headers) {
+        return json_error(StatusCode::FORBIDDEN, "Origem não permitida.");
+    }
     let (name, _user_id) = match upload_identity(&state, &headers, &ip).await {
         Ok(x) => x,
         Err(e) => return e,
@@ -7253,6 +7535,23 @@ async fn upload_server_icon(
         return json_error(StatusCode::UNAUTHORIZED, &msg);
     }
     auth_succeeded(&state, &key);
+    upgrade_panel_credential(&state, true, &given).await;
+    {
+        let now = now_ms();
+        let mut log = state.upload_log.lock().await;
+        let entries = log.entry(upload_rate_key(&name, &ip)).or_default();
+        entries.retain(|t| now - *t < 60_000);
+        if entries.len() >= MAX_UPLOADS_PER_MINUTE {
+            return json_error(StatusCode::TOO_MANY_REQUESTS,
+                "Muitos arquivos seguidos. Espere um minuto e tente de novo.");
+        }
+        entries.push(now);
+    }
+    // corpo só depois de autenticar dono (item 42)
+    let body = match read_body_after_auth(&headers, body, MAX_AVATAR_BYTES + 1024).await {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
     if let Some(msg) = uploads_quota_block(&state, body.len()).await {
         return json_error(StatusCode::PAYLOAD_TOO_LARGE, &msg);
     }
@@ -7414,6 +7713,9 @@ async fn admin_backup(
     State(state): State<SharedState>,
     headers: HeaderMap,
 ) -> axum::response::Response {
+    if !request_origin_ok(&headers) {
+        return (StatusCode::FORBIDDEN, "Origem não permitida.").into_response();
+    }
     let token = header_str(&headers, "x-fst-backup-token");
     let valid = {
         let mut map = lock_std(&state.backup_tokens);
@@ -7453,6 +7755,130 @@ async fn admin_backup(
 // WebSocket
 // ---------------------------------------------------------------------------
 
+/// Divide uma autoridade host[:porta] (aceita IPv6 entre colchetes).
+fn split_authority(authority: &str) -> Option<(String, Option<u16>)> {
+    let authority = authority.trim();
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.chars().any(|c| c.is_control() || c == ' ' || c == '/' || c == '\\')
+    {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = match tail {
+            "" => None,
+            _ => Some(tail.strip_prefix(':')?.parse().ok()?),
+        };
+        return Some((host.to_lowercase(), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => {
+            Some((host.to_lowercase(), Some(port.parse().ok()?)))
+        }
+        _ => Some((authority.to_lowercase(), None)),
+    }
+}
+
+/// Host em que o FST pode ser servido sem virar alvo de site
+/// malicioso/DNS rebinding: localhost, IP literal, nome simples da
+/// rede local, túnel conhecido ou host liberado em FST_ALLOWED_HOSTS
+/// (exato ou "*.sufixo").
+fn host_allowed(host: &str, allowed_hosts: &[String]) -> bool {
+    let host = host.trim_end_matches('.');
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.parse::<IpAddr>().is_ok()
+        || !host.contains('.')
+        || host.ends_with(".trycloudflare.com")
+        || host.ends_with(".duckdns.org")
+    {
+        return true;
+    }
+    allowed_hosts.iter().any(|allowed| {
+        let allowed = allowed.trim().to_lowercase();
+        match allowed.strip_prefix("*.") {
+            Some(suffix) => host.ends_with(&format!(".{}", suffix)),
+            None => host == allowed,
+        }
+    })
+}
+
+fn allowed_hosts_from_env() -> Vec<String> {
+    std::env::var("FST_ALLOWED_HOSTS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .collect()
+}
+
+/// Anti-CSWSH (2.9.3, item 30): navegador sempre manda Origin no
+/// WebSocket — site malicioso aberto na aba ao lado não conecta no
+/// FST (nem em localhost, nem pelo link do túnel) porque a origem
+/// dele não bate com o Host. Sem Origin (cliente não-navegador,
+/// testes) continua valendo a senha do hello. Host fora da lista
+/// (rebinding) também é recusado mesmo com Origin "igual".
+fn origin_allowed(
+    origin: Option<&str>,
+    host_header: Option<&str>,
+    allowed_hosts: &[String],
+) -> bool {
+    let Some(origin) = origin else { return true };
+    let origin = origin.trim();
+    if origin.is_empty() || origin == "null" {
+        return false;
+    }
+    let (scheme, authority) = match origin.split_once("://") {
+        Some((scheme @ ("http" | "https"), rest)) => (scheme, rest),
+        _ => return false,
+    };
+    if authority.contains('/') {
+        return false;
+    }
+    let Some((origin_host, origin_port)) = split_authority(authority) else {
+        return false;
+    };
+    let Some((host, host_port)) = host_header.and_then(split_authority) else {
+        return false;
+    };
+    if !host_allowed(&origin_host, allowed_hosts)
+        || !host_allowed(&host, allowed_hosts)
+        || origin_host.trim_end_matches('.') != host.trim_end_matches('.')
+    {
+        return false;
+    }
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    origin_port.unwrap_or(default_port) == host_port.unwrap_or(default_port)
+}
+
+/// Mesma conferência p/ os POST de upload/backup (defesa em
+/// profundidade; fetch da própria página manda Origin igual).
+fn request_origin_ok(headers: &HeaderMap) -> bool {
+    origin_allowed(
+        headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()),
+        headers.get(header::HOST).and_then(|v| v.to_str().ok()),
+        &allowed_hosts_from_env(),
+    )
+}
+
+/// Endereço de escuta (2.9.3, item 31): padrão loopback — o modo
+/// link expõe pelo túnel HTTPS e a LAN não alcança o servidor por
+/// HTTP puro contornando o túnel. Rede local só com FST_LAN=1
+/// explícito (INICIAR.bat/iniciar.sh ligam e avisam) ou FST_BIND.
+fn bind_ip(bind: Option<&str>, lan: Option<&str>) -> IpAddr {
+    if let Some(ip) = bind.and_then(|b| b.trim().parse::<IpAddr>().ok()) {
+        return ip;
+    }
+    match lan.map(|v| v.trim().to_lowercase()).as_deref() {
+        Some("1" | "true" | "sim" | "yes") => IpAddr::from([0, 0, 0, 0]),
+        _ => IpAddr::from([127, 0, 0, 1]),
+    }
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<SharedState>,
@@ -7464,6 +7890,9 @@ async fn ws_handler(
         headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()),
         headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
     );
+    if !request_origin_ok(&headers) {
+        return (StatusCode::FORBIDDEN, "Origem não permitida.").into_response();
+    }
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -7948,6 +8377,7 @@ async fn handle_invite_revoke(state: &SharedState, s: &Session, v: &serde_json::
             Some(invite) => {
                 let already = invite.revoked;
                 invite.revoked = true;
+                let bound = invite.bound_user_ids.clone();
                 let shown = invite_public_json(invite, now);
                 if !already {
                     push_owner_log(&mut data, owner_log_entry(
@@ -7955,13 +8385,26 @@ async fn handle_invite_revoke(state: &SharedState, s: &Session, v: &serde_json::
                         &format!("convite {} revogado", id)));
                     mark_dirty_now(state);
                 }
-                Some((shown, already))
+                Some((shown, already, bound))
             }
         }
     };
     match result {
         None => send_direct(state, &s.client_id, err_json("Convite não encontrado.")),
-        Some((invite, already)) => {
+        Some((invite, already, bound)) => {
+            // item 47: revogar derruba na hora as sessões dos
+            // aparelhos vinculados (menos dono e a própria sessão);
+            // para voltar, só com senha do servidor ou convite novo
+            if !already && !bound.is_empty() {
+                let notice = serde_json::json!({
+                    "event": "session_revoked",
+                    "code": "invite_revoked",
+                    "message": "O convite deste aparelho foi revogado pelo dono. Entre com a senha do servidor ou peça um convite novo.",
+                }).to_string();
+                disconnect_sessions_where(state, &s.client_id, notice, |p| {
+                    !p.is_owner && bound.iter().any(|id| id == &p.user_id)
+                }).await;
+            }
             send_direct(state, &s.client_id, serde_json::json!({
                 "event": "invite_revoked",
                 "invite": invite,
@@ -8026,6 +8469,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         false
                     } else if expected.verify(given) {
                         auth_succeeded(state, &key);
+                        upgrade_panel_credential(state, true, given).await;
                         true
                     } else {
                         if let Some(secs) = auth_failed(state, &key, now) {
@@ -8071,6 +8515,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             let given = v.get("senha").and_then(|x| x.as_str()).unwrap_or("");
             if senha.verify(given) {
                 auth_succeeded(state, &key);
+                upgrade_panel_credential(state, false, given).await;
             } else if looks_like_invite_code(given) {
                 invite_pending = Some(given.to_string());
             } else {
@@ -8171,6 +8616,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 return false;
             }
             auth_succeeded(state, &key);
+            upgrade_pin_hash(state, &name, given).await;
         }
 
         // banido/expulso não entra (mensagem distingue os dois). Quem
@@ -8336,6 +8782,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         {
             let mut data = state.data.lock().await;
             remember_known_user(&mut data, &s.name, &s.user_id, now);
+            if s.is_owner {
+                remember_owner_name(&mut data, &s.name);
+            }
             let mut changed = true; // record_login sempre registra a entrada
             // registro de entradas + alerta de aparelho novo (S6)
             let entry = record_login(
@@ -9227,11 +9676,22 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
 
         "typing" => {
             let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
+            // item 45: digitando só de quem pode ver o canal e falar
+            // nele; chat da sala de voz só de quem está NA sala
+            let in_room = {
+                let clients = state.clients.lock().await;
+                clients.get(&s.client_id)
+                    .and_then(|c| c.presence.voice_channel.clone())
+            };
             let can_type = {
                 let data = state.data.lock().await;
                 data.channels.iter().find(|c| c.id == channel_id)
-                    .map(|c| c.kind != "text"
-                        || can_speak_channel(&data, c, &s.name, s.is_owner))
+                    .map(|c| {
+                        can_view_channel(&data, c, &s.name, s.is_owner)
+                            && can_speak_channel(&data, c, &s.name, s.is_owner)
+                            && (c.kind == "text"
+                                || in_room.as_deref() == Some(channel_id))
+                    })
                     .unwrap_or(false)
             };
             if can_type && !channel_id.is_empty() && channel_id.len() <= 64 {
@@ -9914,6 +10374,29 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     .get(&profile_key(&s.name))
                     .and_then(|p| p.pin_hash.clone())
             };
+            // item 48: PRIMEIRO código em apelido já existente só no
+            // aparelho mais antigo dele, sendo dono, ou com liberação
+            // do dono — senão quem entra com o apelido de outra
+            // pessoa tranca o apelido e as DMs futuras dela
+            if stored.is_none() && !new_code.is_empty() {
+                let allowed = {
+                    let data = state.data.lock().await;
+                    can_set_first_pin(&data, &s.name, &s.user_id,
+                                      s.is_owner, s.device_verified)
+                };
+                if !allowed {
+                    send_direct(
+                        state,
+                        &s.client_id,
+                        err_json_code(
+                            "Este apelido já existia e este aparelho não é o mais antigo dele, então definir o primeiro código pessoal precisa da liberação do dono (painel do admin → Pessoas → Liberar código). Isso impede alguém de trancar o apelido de outra pessoa.",
+                            "pin_first_needs_owner",
+                            None,
+                        ),
+                    );
+                    return true;
+                }
+            }
             if let Some(stored) = stored {
                 let key = auth_key("codigo", &s.ip, &s.name);
                 let now = now_ms();
@@ -9962,6 +10445,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 } else {
                     None
                 };
+                if has_pin {
+                    profile.pin_first_allowed = false;
+                }
                 mark_dirty(state);
             }
             // trocar/remover o código derruba as outras sessões do
@@ -10030,7 +10516,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         );
                     } else if !given.is_empty() && expected.verify(given) {
                         auth_succeeded(state, &key);
+                        upgrade_panel_credential(state, true, given).await;
                         s.is_owner = true;
+                        {
+                            let mut data = state.data.lock().await;
+                            if remember_owner_name(&mut data, &s.name) {
+                                mark_dirty(state);
+                            }
+                        }
                         {
                             let mut clients = state.clients.lock().await;
                             if let Some(c) = clients.get_mut(&s.client_id) {
@@ -10214,7 +10707,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
 
         "dm_typing" => {
             if let Some(to) = v.get("to").and_then(|x| x.as_str()).and_then(sanitize_name) {
-                if profile_key(&to) != profile_key(&s.name) {
+                // item 45: só p/ apelido conhecido (não injeta
+                // "digitando" em qualquer nome inventado)
+                let known = {
+                    let data = state.data.lock().await;
+                    nickname_already_known(&data, &to)
+                };
+                if known && profile_key(&to) != profile_key(&s.name) {
                     let payload = serde_json::json!({
                         "event": "dm_typing",
                         "from": s.name,
@@ -10593,7 +11092,31 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "push_test" => {
-            // teste explícito: vai mesmo com o FST aberto e sem agrupar
+            // teste explícito: vai mesmo com o FST aberto, mas com
+            // limite (2.9.3, item 32): 1 teste a cada 30s por apelido,
+            // senão vira metralhadora de POST no serviço de push
+            let test_key = format!("{}|push_test", profile_key(&s.name));
+            let wait_secs = {
+                let mut last = lock_std(&state.push_last);
+                let now = now_ms();
+                match last.get(&test_key) {
+                    Some(prev) if now - *prev < 30_000 => {
+                        Some(((30_000 - (now - *prev)) / 1000).max(1))
+                    }
+                    _ => {
+                        last.insert(test_key, now);
+                        None
+                    }
+                }
+            };
+            if let Some(secs) = wait_secs {
+                send_direct(state, &s.client_id, serde_json::json!({
+                    "event": "push_test_result", "delivered": 0,
+                    "message": format!(
+                        "Teste de notificação já enviado há pouco. Aguarde {}s para testar de novo.", secs),
+                }).to_string());
+                return true;
+            }
             let state2 = state.clone();
             let name = s.name.clone();
             let cid = s.client_id.clone();
@@ -11373,7 +11896,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     if !s.is_owner {
                         let refusal = {
                             let data = state.data.lock().await;
-                            hierarchy_refusal(&data, &s.name, false, &target_name, false)
+                            hierarchy_refusal(&data, &s.name, false, &target_name, is_known_owner_name(&data, &target_name))
                         };
                         if let Some(msg) = refusal {
                             send_direct(state, &s.client_id, err_json(&msg));
@@ -11459,7 +11982,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     if !s.is_owner {
                         let refusal = {
                             let data = state.data.lock().await;
-                            hierarchy_refusal(&data, &s.name, false, &target_name, false)
+                            hierarchy_refusal(&data, &s.name, false, &target_name, is_known_owner_name(&data, &target_name))
                         };
                         if let Some(msg) = refusal {
                             send_direct(state, &s.client_id, err_json(&msg));
@@ -11590,7 +12113,15 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         let had = data
                             .profiles
                             .get_mut(&profile_key(&target_name))
-                            .map(|p| p.pin_hash.take().is_some())
+                            .map(|p| {
+                                let had = p.pin_hash.take().is_some();
+                                if had {
+                                    // resgate do dono = confirmação:
+                                    // pode definir um código novo
+                                    p.pin_first_allowed = true;
+                                }
+                                had
+                            })
                             .unwrap_or(false);
                         if had {
                             push_owner_log(
@@ -11644,6 +12175,56 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             })
                             .to_string(),
                         );
+                    }
+                }
+                // --- liberar 1o código pessoal (item 48, só dono) -------
+                "allow_pin" => {
+                    let target_name = v
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .and_then(sanitize_name);
+                    let target_name = match target_name {
+                        Some(n) => n,
+                        None => {
+                            send_direct(state, &s.client_id,
+                                err_json("Informe o apelido para liberar o código pessoal."));
+                            return true;
+                        }
+                    };
+                    let result = {
+                        let mut data = state.data.lock().await;
+                        let profile = data.profiles
+                            .entry(profile_key(&target_name)).or_default();
+                        if profile.pin_hash.is_some() {
+                            Err("Esse apelido já tem código pessoal. Para trocar, a pessoa usa o código atual ou você remove o código (resgate).")
+                        } else {
+                            let already = profile.pin_first_allowed;
+                            profile.pin_first_allowed = true;
+                            if !already {
+                                push_owner_log(&mut data, owner_log_entry(
+                                    s, "allow_pin", &target_name, "",
+                                    "dono liberou definir o primeiro código pessoal"));
+                                mark_dirty_now(state);
+                            }
+                            Ok(already)
+                        }
+                    };
+                    match result {
+                        Err(msg) => send_direct(state, &s.client_id, err_json(msg)),
+                        Ok(already) => {
+                            if !already {
+                                broadcast_owner_log(state).await;
+                            }
+                            send_direct(state, &s.client_id, serde_json::json!({
+                                "event": "owner_action_ok",
+                                "action": "allow_pin",
+                                "target_name": target_name,
+                                "duplicate": already,
+                                "message": format!(
+                                    "Código pessoal liberado para {}. A pessoa já pode definir o código dela em Configurações.",
+                                    target_name),
+                            }).to_string());
+                        }
                     }
                 }
                 // --- resgate: resetar o segredo de um aparelho (2.6.0) --
@@ -11727,7 +12308,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     if !s.is_owner {
                         let refusal = {
                             let data = state.data.lock().await;
-                            hierarchy_refusal(&data, &s.name, false, &target_name, false)
+                            hierarchy_refusal(&data, &s.name, false, &target_name, is_known_owner_name(&data, &target_name))
                         };
                         if let Some(msg) = refusal {
                             send_direct(state, &s.client_id, err_json(&msg));
@@ -12797,7 +13378,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     if !s.is_owner {
                         let refusal = {
                             let data = state.data.lock().await;
-                            hierarchy_refusal(&data, &s.name, false, &target_name, false)
+                            hierarchy_refusal(&data, &s.name, false, &target_name, is_known_owner_name(&data, &target_name))
                         };
                         if let Some(msg) = refusal {
                             send_direct(state, &s.client_id, err_json(&msg));
@@ -13330,7 +13911,11 @@ async fn main() {
         .route("/ws", get(ws_handler))
         .with_state(state);
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let bind = bind_ip(
+        std::env::var("FST_BIND").ok().as_deref(),
+        std::env::var("FST_LAN").ok().as_deref(),
+    );
+    let addr = SocketAddr::new(bind, port);
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
         Err(e) => {
@@ -13344,7 +13929,15 @@ async fn main() {
     println!("  FST — Fracos e sem talento (Discord caseiro v2)");
     println!("==================================================");
     println!("  Você:              http://localhost:{}", port);
-    println!("  Amigos na rede:    http://<seu-IP-local>:{}", port);
+    if bind.is_unspecified() {
+        println!("  Amigos na rede:    http://<seu-IP-local>:{}", port);
+        println!("  [AVISO] Rede local ABERTA (FST_LAN): quem estiver no");
+        println!("          Wi-Fi/cabo acessa por HTTP puro, sem o túnel");
+        println!("          HTTPS. Só use em rede de confiança e com senha.");
+    } else {
+        println!("  Rede local:        fechada (só este PC; amigos pelo");
+        println!("                     link HTTPS ou FST_LAN=1 explícito)");
+    }
     match senha_source {
         Some("env") => println!("  Senha do servidor: ATIVADA (FST_SENHA no .bat — manda sobre o painel)"),
         Some(_) => println!("  Senha do servidor: ATIVADA (definida no painel do admin)"),
@@ -13603,7 +14196,7 @@ mod tests {
         assert!(!valid_status("offline") && !valid_status("dormindo"));
         assert_eq!(sanitize_activity("  jogando Rust  "), "jogando Rust");
         assert_eq!(sanitize_activity(&"x".repeat(200)).chars().count(), MAX_ACTIVITY);
-        let p = Profile { avatar: None, status: "invisible".into(), activity: "segredo".into(), pin_hash: None, banner: None, bio: String::new() };
+        let p = Profile { avatar: None, status: "invisible".into(), activity: "segredo".into(), pin_hash: None, pin_first_allowed: false, banner: None, bio: String::new() };
         assert_eq!(profile_for_others(&p, false).status, "offline");
         assert_eq!(profile_for_others(&p, true).status, "invisible");
     }
@@ -13937,8 +14530,9 @@ mod tests {
     #[test]
     fn codigo_pessoal_hash_com_salt() {
         let stored = make_pin_hash("meu-codigo-123");
-        // formato v1$iterações$salt$hash, sem o código em texto
-        assert!(stored.starts_with(&format!("v1${}$", PIN_HASH_ITERATIONS)));
+        // formato novo Argon2id (item 56), sem o código em texto
+        assert!(stored.starts_with("$argon2id$"));
+        assert!(!pin_hash_needs_upgrade(&stored));
         assert!(!stored.contains("meu-codigo-123"));
         assert!(verify_pin_hash(&stored, "meu-codigo-123"));
         assert!(!verify_pin_hash(&stored, "meu-codigo-124"));
@@ -13954,6 +14548,121 @@ mod tests {
         assert!(!valid_pin_code("123"));
         assert!(!valid_pin_code(&"x".repeat(MAX_PIN_LEN + 1)));
         assert!(!valid_pin_code("com\ncontrole"));
+    }
+
+    #[test]
+    fn hash_antigo_v1_confere_e_migra() {
+        // registro como o das versões anteriores (SHA-256 iterado)
+        let salt = [7u8; 16];
+        let digest = pin_digest(&salt, "codigo-velho", PIN_HASH_ITERATIONS);
+        let old = format!("v1${}${}${}", PIN_HASH_ITERATIONS,
+                          hex_encode(&salt), hex_encode(&digest));
+        assert!(verify_pin_hash(&old, "codigo-velho"));
+        assert!(!verify_pin_hash(&old, "codigo-novo"));
+        assert!(pin_hash_needs_upgrade(&old));
+        // candidato gigante nem confere (não queima CPU)
+        assert!(!verify_pin_hash(&old, &"x".repeat(MAX_HASH_CANDIDATE_BYTES + 1)));
+        assert!(!verify_pin_hash(&make_pin_hash("abc12345"),
+                                 &"x".repeat(MAX_HASH_CANDIDATE_BYTES + 1)));
+        // parâmetros Argon2 absurdos num registro adulterado: recusa
+        let evil = "$argon2id$v=19$m=999999999,t=99,p=99$c2FsdHNhbHRzYWx0$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert!(!verify_pin_hash(evil, "abc12345"));
+    }
+
+    #[test]
+    fn origin_do_websocket_valida_host() {
+        let none: Vec<String> = Vec::new();
+        // página do próprio FST: localhost, túnel, LAN, app desktop
+        assert!(origin_allowed(Some("http://localhost:3000"), Some("localhost:3000"), &none));
+        assert!(origin_allowed(Some("https://abc-def-ghi.trycloudflare.com"),
+                               Some("abc-def-ghi.trycloudflare.com"), &none));
+        assert!(origin_allowed(Some("http://192.168.0.10:3000"), Some("192.168.0.10:3000"), &none));
+        assert!(origin_allowed(Some("https://meu.duckdns.org"), Some("meu.duckdns.org"), &none));
+        // sem Origin (cliente não-navegador/testes): senha do hello manda
+        assert!(origin_allowed(None, Some("localhost:3000"), &none));
+        // site malicioso tentando conectar no FST da vítima
+        assert!(!origin_allowed(Some("https://evil.example"), Some("localhost:3000"), &none));
+        assert!(!origin_allowed(Some("https://evil.example"),
+                                Some("abc-def-ghi.trycloudflare.com"), &none));
+        // DNS rebinding: Origin e Host "iguais", mas domínio estranho
+        assert!(!origin_allowed(Some("http://evil.example:3000"), Some("evil.example:3000"), &none));
+        // porta diferente, null, userinfo disfarçado
+        assert!(!origin_allowed(Some("http://localhost:9999"), Some("localhost:3000"), &none));
+        assert!(!origin_allowed(Some("null"), Some("localhost:3000"), &none));
+        assert!(!origin_allowed(Some("http://localhost@evil.example"), Some("evil.example"), &none));
+        // domínio próprio só com liberação explícita
+        let allowed = vec!["fst.exemplo.com".to_string(), "*.casa.exemplo.com".to_string()];
+        assert!(origin_allowed(Some("https://fst.exemplo.com"), Some("fst.exemplo.com"), &allowed));
+        assert!(origin_allowed(Some("https://pc.casa.exemplo.com"), Some("pc.casa.exemplo.com"), &allowed));
+        assert!(!origin_allowed(Some("https://outro.exemplo.com"), Some("outro.exemplo.com"), &allowed));
+    }
+
+    #[test]
+    fn bind_padrao_loopback_lan_explicita() {
+        assert_eq!(bind_ip(None, None), IpAddr::from([127, 0, 0, 1]));
+        assert_eq!(bind_ip(None, Some("0")), IpAddr::from([127, 0, 0, 1]));
+        assert_eq!(bind_ip(None, Some("1")), IpAddr::from([0, 0, 0, 0]));
+        assert_eq!(bind_ip(Some("192.168.0.5"), Some("1")),
+                   IpAddr::from([192, 168, 0, 5]));
+        assert_eq!(bind_ip(Some("lixo"), None), IpAddr::from([127, 0, 0, 1]));
+    }
+
+    #[test]
+    fn push_endpoint_parseia_hostname_de_verdade() {
+        assert!(valid_push_endpoint("https://fcm.googleapis.com/fcm/send/abc"));
+        assert!(valid_push_endpoint("https://web.push.apple.com/abc"));
+        assert!(valid_push_endpoint("https://updates.push.services.mozilla.com/wpush/v2/abc"));
+        assert!(valid_push_endpoint("https://db5p.notify.windows.com/?token=abc"));
+        // furos antigos: fragmento, userinfo, sufixo disfarçado, porta
+        assert!(!valid_push_endpoint("https://evil.example#.push.apple.com/x"));
+        assert!(!valid_push_endpoint("https://fcm.googleapis.com@evil.example/x"));
+        assert!(!valid_push_endpoint("https://fcm.googleapis.com.evil.example/x"));
+        assert!(!valid_push_endpoint("https://evilfcm.googleapis.com/x"));
+        assert!(!valid_push_endpoint("https://fcm.googleapis.com:8443/x"));
+        assert!(!valid_push_endpoint("http://fcm.googleapis.com/x"));
+        assert!(!valid_push_endpoint("https://127.0.0.1/x"));
+        assert_eq!(endpoint_origin("https://web.push.apple.com/abc").as_deref(),
+                   Some("https://web.push.apple.com"));
+        assert_eq!(endpoint_origin("https://evil.example#.push.apple.com"), None);
+    }
+
+    #[test]
+    fn primeiro_codigo_so_dono_do_apelido_ou_liberacao() {
+        let mut data = default_data();
+        // apelido novo: pode
+        assert!(can_set_first_pin(&data, "Novo", "u1", false, true));
+        // apelido existente com aparelho antigo u1
+        remember_known_user(&mut data, "Bia", "u1", 1_000);
+        remember_known_user(&mut data, "Bia", "u2", 2_000);
+        assert!(can_set_first_pin(&data, "Bia", "u1", false, true));
+        // aparelho novo/invasor não tranca o apelido dela
+        assert!(!can_set_first_pin(&data, "Bia", "u2", false, true));
+        assert!(!can_set_first_pin(&data, "Bia", "u3", false, true));
+        assert!(!can_set_first_pin(&data, "Bia", "u1", false, false));
+        // dono pode; liberação do dono pode
+        assert!(can_set_first_pin(&data, "Bia", "u9", true, true));
+        data.profiles.entry("bia".into()).or_default().pin_first_allowed = true;
+        assert!(can_set_first_pin(&data, "Bia", "u2", false, true));
+        // liberação não vaza no perfil enviado
+        let shown = profile_for_others(&data.profiles["bia"], false);
+        assert!(!shown.pin_first_allowed);
+    }
+
+    #[test]
+    fn apelido_de_dono_registrado_e_limite_upload() {
+        let mut data = default_data();
+        assert!(!is_known_owner_name(&data, "Rafa"));
+        assert!(remember_owner_name(&mut data, "Rafa"));
+        assert!(!remember_owner_name(&mut data, "rafa"));
+        assert!(is_known_owner_name(&data, "RAFA"));
+        // data antigo sem owner_names abre vazio
+        let old: PersistedData =
+            serde_json::from_str(r#"{"channels":[],"messages":{}}"#).unwrap();
+        assert!(old.owner_names.is_empty());
+        // limite de upload é apelido+IP, não user_id
+        assert_eq!(upload_rate_key("Rafa", "1.2.3.4"), "rafa\n1.2.3.4");
+        assert_ne!(upload_rate_key("Rafa", "1.2.3.4"),
+                   upload_rate_key("Rafa", "5.6.7.8"));
     }
 
     #[test]

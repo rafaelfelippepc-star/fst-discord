@@ -1669,5 +1669,75 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     !html291.includes("VALORANT-Win64-Shipping"));
 }
 
+// --- correção 2.9.3: soundboard acima dos controles (print do Rafael) ---
+{
+  const norm = (f) => fs.readFileSync(path.join(dir, f), "utf8").replace(/\r\n/g, "\n"); // Windows checkout usa CRLF
+  const css293 = norm("web/style.css");
+  const app293 = norm("web/app.js");
+  const html293 = norm("web/index.html");
+  check("2.9.3 css: soundboard flutua acima da barra de controles, opaco",
+    css293.includes("bottom: calc(var(--stage-controls-h) + 14px);") &&
+    css293.includes("width: min(680px, calc(100% - 28px));") &&
+    css293.includes("overflow-y: auto; z-index: 35; margin: 0;") &&
+    css293.includes("#soundboard-panel {\n  position: absolute; left: 50%; transform: translateX(-50%);"));
+  check("2.9.3 css: rodapé do palco reservado (quadros/placeholder/player clicáveis)",
+    css293.includes("#stage-wrap:has(> #stage-controls:not(.hidden)) #stage-body {\n  padding-bottom: var(--stage-controls-h);\n}") &&
+    css293.includes("#stage-controls > * { pointer-events: auto; }") &&
+    css293.includes("#stage-wrap:has(> #soundboard-panel:not(.hidden)) #stage-controls"));
+  check("2.9.3 css: irmãos acima dos controles (fixadas/busca/menções, emoji, contexto)",
+    css293.includes(".head-panel {\n  position: absolute; top: calc(100% + 6px); right: 14px; z-index: 60;") &&
+    css293.includes("#emoji-panel {\n  position: fixed; z-index: 90;") &&
+    css293.includes("#context-menu {\n  position: fixed; z-index: 95;"));
+  check("2.9.3 css: celular com painel largo e alvos maiores",
+    css293.includes("#soundboard-grid { grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); }") &&
+    css293.includes("#soundboard-grid button { min-height: 52px; }"));
+  check("2.9.3 cliente: mede a barra, aria-expanded, clique fora e sair da voz fecha",
+    ["function setSoundboardOpen(open)",
+     "new ResizeObserver(syncStageControlsHeight).observe(stageControlsEl)",
+     'setProperty("--stage-controls-h", h + "px")',
+     'if (!e.target.closest("#soundboard-panel, #vc-soundboard"))',
+     '$("vc-soundboard").setAttribute("aria-expanded", "false");']
+      .every((n) => app293.includes(n)) &&
+    html293.includes('id="vc-soundboard" aria-expanded="false" aria-controls="soundboard-panel"'));
+}
+
+// --- pacote 1 seguranca 2.9.3 (itens 30,31,32,35,42,44,45,47,48,56) ---
+{
+  const norm = (f) => fs.readFileSync(path.join(dir, f), "utf8").replace(/\r\n/g, "\n");
+  const main293 = norm("src/main.rs");
+  const app293s = norm("web/app.js");
+  const linkBat = norm("INICIAR-COM-LINK.bat");
+  const iniciarBat = norm("INICIAR.bat");
+  const publicarBat = norm("PUBLICAR-ATUALIZACAO.bat");
+  const gitignore = norm(".gitignore");
+  check("2.9.3 seguranca: origin/host, bind loopback, push hostname",
+    ["fn origin_allowed(", "fn bind_ip(", "fn parse_https_url(",
+     "request_origin_ok(&headers)", "FST_ALLOWED_HOSTS", "FST_LAN"]
+      .every((n) => main293.includes(n)) &&
+    linkBat.includes('set "FST_BIND=127.0.0.1"') &&
+    iniciarBat.includes('set "FST_LAN=1"'));
+  check("2.9.3 seguranca: commit so do link e gitignore de dados",
+    linkBat.includes("git commit --only") &&
+    linkBat.includes("-- link-atual.txt") &&
+    gitignore.includes("data.json.*") &&
+    gitignore.includes("*.corrompido-*") &&
+    gitignore.includes("*.tmp") &&
+    publicarBat.includes("Arquivo perigoso"));
+  check("2.9.3 seguranca: upload autentica antes do corpo, limite apelido+IP",
+    ["read_body_after_auth", "upload_rate_key(&name, ip)",
+     "body: Body"].every((n) => main293.includes(n)) &&
+    !main293.includes("log.entry(user_id.clone())"));
+  check("2.9.3 seguranca: dono protegido, digitando, convite, 1o codigo",
+    ["is_known_owner_name", "can_set_first_pin", "allow_pin",
+     "invite_revoked", "pin_first_needs_owner"]
+      .every((n) => main293.includes(n)) &&
+    app293s.includes('data-admin-act="allow_pin"'));
+  check("2.9.3 seguranca: Argon2id com migracao do hash antigo",
+    main293.includes("Argon2id") &&
+    main293.includes("pin_hash_needs_upgrade") &&
+    main293.includes("upgrade_panel_credential") &&
+    norm("Cargo.toml").includes('argon2 = "0.5"'));
+}
+
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);

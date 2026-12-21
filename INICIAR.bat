@@ -26,6 +26,11 @@ if errorlevel 1 (
   )
 )
 
+rem Rede local explicita (2.9.3): este atalho e o modo casa/LAN.
+rem HTTP puro na rede local - so em rede de confianca e com senha.
+if not defined FST_LAN set "FST_LAN=1"
+if not defined FST_BIND echo [AVISO] Rede local ABERTA neste modo ^(amigos no Wi-Fi/cabo entram pelo IP local, HTTP puro^). Para amigos de fora, use o INICIAR-COM-LINK.bat ^(HTTPS, rede local fechada^).
+echo.
 echo Compilando e iniciando o servidor...
 echo Na primeira vez demora alguns minutos. Nas proximas, abre rapido.
 echo.

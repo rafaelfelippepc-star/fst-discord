@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -1435,6 +1436,144 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   await sleep(300);
   try { fs.unlinkSync(s280.dataFile); } catch {}
   fs.rmSync(uploads280, { recursive: true, force: true });
+}
+
+// ---------- 2.9.3 pacote 1: seguranca ----------
+{
+  const s293 = startServer(3212, {
+    FST_SENHA: "entrada293", FST_DONO_SENHA: "dono293",
+    FST_UPLOADS_DIR: "/tmp/fst-uploads-293",
+  });
+  check("2.9.3 servidor sobe (loopback padrao)", await waitHealth(3212));
+
+  // item 30: upgrade de WebSocket com Origin de site malicioso = 403
+  const wsStatus = (origin) => new Promise((resolve) => {
+    const req = http.request({
+      host: "127.0.0.1", port: 3212, path: "/ws",
+      headers: { Connection: "Upgrade", Upgrade: "websocket",
+        "Sec-WebSocket-Version": "13",
+        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+        ...(origin ? { Origin: origin } : {}) },
+    }, (res) => { resolve(res.statusCode); res.resume(); });
+    req.on("upgrade", (res, socket) => { resolve(101); socket.destroy(); });
+    req.on("error", () => resolve(0));
+    req.end();
+  });
+  check("2.9.3 WS com Origin malicioso recusado",
+    (await wsStatus("https://evil.example")) === 403);
+  check("2.9.3 WS com Origin do proprio FST aceito",
+    (await wsStatus("http://127.0.0.1:3212")) === 101);
+  check("2.9.3 WS sem Origin (nao-navegador) aceito",
+    (await wsStatus(null)) === 101);
+
+  const DONO = new Client(3212, "Rafa", "user-rafa293"); await DONO.open();
+  const MOD = new Client(3212, "Mod", "user-mod293"); await MOD.open();
+  const BIA = new Client(3212, "Bia", "user-bia293"); await BIA.open();
+  DONO.send({ event: "hello", name: "Rafa", user_id: "user-rafa293",
+    senha: "entrada293", dono_senha: "dono293" });
+  MOD.send({ event: "hello", name: "Mod", user_id: "user-mod293", senha: "entrada293" });
+  BIA.send({ event: "hello", name: "Bia", user_id: "user-bia293", senha: "entrada293" });
+  await DONO.waitFor(m => m.event === "welcome");
+  await MOD.waitFor(m => m.event === "welcome");
+  await BIA.waitFor(m => m.event === "welcome");
+
+  // item 44: moderador nao da castigo no dono pelo nome (online e offline)
+  const ownerOk293 = async (action, extra = {}) => {
+    DONO.clear();
+    DONO.send({ event: "owner_action", action, ...extra });
+    return DONO.waitFor(m => m.event === "owner_action_ok" && m.action === action);
+  };
+  await ownerOk293("create_role", { name: "Mod293", color: "#f0b232",
+    position: 10, permissions: ["timeout"] });
+  DONO.clear();
+  DONO.send({ event: "owner_action", action: "admin_snapshot" });
+  const snap293 = await DONO.waitFor(m => m.event === "admin_snapshot");
+  const modRole293 = snap293.roles.find(r => r.name === "Mod293")?.id;
+  await ownerOk293("assign_role", { name: "Mod", role_id: modRole293 });
+  MOD.clear();
+  MOD.send({ event: "owner_action", action: "timeout", name: "Rafa",
+    duration_minutes: 10 });
+  const timeoutErr = await MOD.waitFor(m => m.event === "error");
+  check("2.9.3 moderador nao da castigo no dono (so apelido)",
+    !!timeoutErr && /dono/.test(timeoutErr.message), JSON.stringify(timeoutErr));
+
+  // item 45: digitando em canal inexistente/privado sem acesso nao vaza;
+  // dm_typing p/ apelido inventado nao vaza; legitimo continua
+  BIA.clear();
+  MOD.send({ event: "typing", channel_id: "canal-que-nao-existe" });
+  MOD.send({ event: "dm_typing", to: "Inventado293" });
+  MOD.send({ event: "typing", channel_id: "geral" });
+  const typingOk = await BIA.waitFor(m => m.event === "typing" &&
+    m.channel_id === "geral" && m.name === "Mod");
+  await sleep(300);
+  check("2.9.3 digitando legitimo chega, invalido nao vaza",
+    !!typingOk && !BIA.msgs.some(m => m.event === "typing" &&
+      m.channel_id !== "geral"));
+
+  // item 48: invasor no apelido existente nao define 1o codigo;
+  // dono libera e ai define
+  const INV = new Client(3212, "Bia", "user-invasor293"); await INV.open();
+  INV.send({ event: "hello", name: "Bia", user_id: "user-invasor293",
+    senha: "entrada293" });
+  await INV.waitFor(m => m.event === "welcome");
+  INV.clear();
+  INV.send({ event: "pin_update", current_code: "", new_code: "tranca123" });
+  const pinErr = await INV.waitFor(m => m.event === "error");
+  check("2.9.3 invasor nao tranca apelido existente com 1o codigo",
+    pinErr?.code === "pin_first_needs_owner", JSON.stringify(pinErr));
+  INV.close();
+  await ownerOk293("allow_pin", { name: "Bia" });
+  BIA.clear();
+  BIA.send({ event: "pin_update", current_code: "", new_code: "biacodigo1" });
+  check("2.9.3 apos liberacao do dono, define o codigo",
+    !!(await BIA.waitFor(m => m.event === "pin_updated" && m.has_pin)));
+
+  // item 47: revogar convite derruba sessao vinculada na hora
+  DONO.clear();
+  DONO.send({ event: "invite_create", label: "Teste293", max_uses: 5,
+    request_id: "req-293-1" });
+  const convite293 = await DONO.waitFor(m => m.event === "invite_created");
+  const CONV = new Client(3212, "Convidado", "user-conv293"); await CONV.open();
+  CONV.send({ event: "hello", name: "Convidado", user_id: "user-conv293",
+    senha: convite293.code });
+  await CONV.waitFor(m => m.event === "welcome");
+  CONV.clear();
+  DONO.clear();
+  DONO.send({ event: "invite_revoke", id: convite293.invite.id });
+  await DONO.waitFor(m => m.event === "invite_revoked");
+  const derrubado = await CONV.waitFor(m => m.event === "session_revoked");
+  check("2.9.3 revogar convite derruba sessao vinculada",
+    derrubado?.code === "invite_revoked", JSON.stringify(derrubado));
+  CONV.close();
+
+  // item 42/30: upload sem senha = 401; com Origin malicioso = 403
+  const upHeaders = { "X-FST-Name": "Rafa", "X-FST-User-Id": "user-rafa293",
+    "X-FST-Filename": "x.txt", "Content-Type": "text/plain" };
+  const upSemSenha = await fetch("http://127.0.0.1:3212/api/upload", {
+    method: "POST", headers: upHeaders, body: "oi" });
+  check("2.9.3 upload sem senha recusado", upSemSenha.status === 401);
+  const upOrigin = await fetch("http://127.0.0.1:3212/api/upload", {
+    method: "POST",
+    headers: { ...upHeaders, Origin: "https://evil.example",
+      "X-FST-Senha": "entrada293" },
+    body: "oi" });
+  check("2.9.3 upload com Origin malicioso recusado", upOrigin.status === 403);
+
+  // item 32: push_test com limite (2o seguido nao envia)
+  DONO.clear();
+  DONO.send({ event: "push_test" });
+  await DONO.waitFor(m => m.event === "push_test_result");
+  DONO.clear();
+  DONO.send({ event: "push_test" });
+  const push2 = await DONO.waitFor(m => m.event === "push_test_result");
+  check("2.9.3 push_test tem limite de frequencia",
+    !!push2 && /Aguarde/.test(push2.message || ""), JSON.stringify(push2));
+
+  DONO.close(); MOD.close(); BIA.close();
+  s293.proc.kill();
+  await sleep(300);
+  try { fs.unlinkSync(s293.dataFile); } catch {}
+  fs.rmSync("/tmp/fst-uploads-293", { recursive: true, force: true });
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

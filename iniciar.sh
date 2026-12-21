@@ -10,6 +10,9 @@ if ! command -v cargo >/dev/null 2>&1; then
   exit 1
 fi
 
+# Rede local explícita (2.9.3): modo casa/LAN, HTTP puro na rede.
+export FST_LAN="${FST_LAN:-1}"
+echo "[AVISO] Rede local ABERTA neste modo (HTTP puro). Para amigos de fora, use ./iniciar-com-link.sh (HTTPS, rede local fechada)."
 echo "=================================================="
 echo "  FST — Discord caseiro v2"
 echo "  Você:           http://localhost:${FST_PORT:-3000}"

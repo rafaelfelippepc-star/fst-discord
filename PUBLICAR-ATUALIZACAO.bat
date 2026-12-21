@@ -41,16 +41,6 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-rem Trava de seguranca: atalho local com senhas nunca pode estar no repo.
-rem Se estiver rastreado, o .gitignore nao protege - para aqui.
-git ls-files -- "LIGAR*.bat" "LIGAR*.cmd" "ligar*.bat" "ligar*.cmd" "data.json" "data.json.corrompido-*" "*.key" | findstr . >nul
-if not errorlevel 1 (
-  echo [ERRO] Arquivo local com senha/dados esta no repositorio:
-  git ls-files -- "LIGAR*.bat" "LIGAR*.cmd" "ligar*.bat" "ligar*.cmd" "data.json" "data.json.corrompido-*" "*.key"
-  echo Rode o LIMPAR-LIGAR-DO-GITHUB.bat antes de publicar.
-  pause
-  exit /b 1
-)
 echo ^(alem disso, a versao %VERSAO% sera gravada nos arquivos do app^)
 echo.
 set "CONFIRMA="
@@ -68,16 +58,13 @@ echo.
 powershell -NoProfile -Command "$v='%VERSAO%'; $f='desktop\src-tauri\tauri.conf.json'; $c=Get-Content -Encoding utf8 $f -Raw; $c=$c -replace '\"version\": \"[0-9.]+\"',('\"version\": \"'+$v+'\"'); [IO.File]::WriteAllText((Resolve-Path $f), $c, (New-Object Text.UTF8Encoding $false)); $f='desktop\package.json'; $c=Get-Content -Encoding utf8 $f -Raw; $c=$c -replace '\"version\": \"[0-9.]+\"',('\"version\": \"'+$v+'\"'); [IO.File]::WriteAllText((Resolve-Path $f), $c, (New-Object Text.UTF8Encoding $false)); $f='Cargo.toml'; $c=Get-Content -Encoding utf8 $f -Raw; $c=$c -replace '(?m)^version = \"[0-9.]+\"',('version = \"'+$v+'\"'); [IO.File]::WriteAllText((Resolve-Path $f), $c, (New-Object Text.UTF8Encoding $false)); $f='desktop\src-tauri\Cargo.toml'; $c=Get-Content -Encoding utf8 $f -Raw; $c=$c -replace '(?m)^version = \"[0-9.]+\"',('version = \"'+$v+'\"'); [IO.File]::WriteAllText((Resolve-Path $f), $c, (New-Object Text.UTF8Encoding $false))"
 if errorlevel 1 ( echo [ERRO] Nao consegui gravar a versao. & pause & exit /b 1 )
 
+rem Trava (item 35): arquivo perigoso rastreado/staged para a
+rem publicacao - LIGAR (senhas), data.json, backup, chave, .env
+powershell -NoProfile -Command "$bad = git ls-files --cached | Where-Object { $_ -match '(?i)(^|/)(ligar[^/]*\.(bat|cmd)|data\.json.*|.*\.corrompido-.*|fst-backup.*\.json|.*\.key(\.pub)?|\.env.*|.*\.tmp)$' }; if ($bad) { Write-Host '[ERRO] Arquivo perigoso no repositorio/staged:'; $bad | ForEach-Object { Write-Host ('  ' + $_) }; Write-Host 'Tire do git (git rm --cached <arquivo>) e publique de novo.'; exit 1 }"
+if errorlevel 1 ( pause & exit /b 1 )
 git add -A
-rem Segunda trava: nada de senha/dados pode entrar no commit.
-git diff --cached --name-only | findstr /I /R "^LIGAR.*\.bat$ ^LIGAR.*\.cmd$ ^data\.json ^.*\.key$" >nul
-if not errorlevel 1 (
-  echo [ERRO] Arquivo com senha/dados entrou na lista do commit. Cancelando:
-  git diff --cached --name-only | findstr /I /R "^LIGAR.*\.bat$ ^LIGAR.*\.cmd$ ^data\.json ^.*\.key$"
-  git reset >nul
-  pause
-  exit /b 1
-)
+powershell -NoProfile -Command "$bad = git diff --cached --name-only | Where-Object { $_ -match '(?i)(^|/)(ligar[^/]*\.(bat|cmd)|data\.json.*|.*\.corrompido-.*|fst-backup.*\.json|.*\.key(\.pub)?|\.env.*|.*\.tmp)$' }; if ($bad) { Write-Host '[ERRO] Arquivo perigoso entrou no commit:'; $bad | ForEach-Object { Write-Host ('  ' + $_) }; git reset -q; Write-Host 'Commit desfeito (arquivos intactos no PC).'; exit 1 }"
+if errorlevel 1 ( pause & exit /b 1 )
 git commit -m "FST app v%VERSAO%"
 git tag v%VERSAO%
 git push origin main

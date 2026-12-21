@@ -1,13 +1,42 @@
-FST 2.9.2 - correcao da publicacao (delta sobre a 2.9.1)
+FST 2.9.3 - soundboard clicavel + pacote 1 de seguranca (delta sobre a 2.9.2)
 
-A 2.9.1 falhou no GitHub no passo "Testes de logica do cliente":
-dois testes novos liam o CSS esperando quebra de linha do Linux,
-mas o Windows do GitHub entrega o arquivo com CRLF. O app estava
-certo; era o teste. Este pacote corrige so o teste.
+SOUNDBOARD (print do Rafael): painel flutuante ACIMA dos controles,
+clicavel; rodape do palco reservado; celular com botoes maiores.
+Clicar fora, no X ou no Esc fecha; sair da voz tambem fecha.
+
+SEGURANCA (itens 30,31,32,35,42,44,45,47,48,56 da auditoria):
+- Site malicioso nao conecta no seu FST: WebSocket e uploads
+  conferem Origin/Host. App, link do tunel, localhost e rede local
+  continuam iguais. Dominio proprio fora da lista: FST_ALLOWED_HOSTS.
+- Modo link so em loopback: a rede local nao alcanca mais o servidor
+  por HTTP puro contornando o tunel HTTPS. O INICIAR.bat (modo casa)
+  continua abrindo a rede local, agora explicitamente e com aviso
+  na tela. Seu LIGAR-FST.bat nao muda: ele chama o modo link.
+- Push: endpoint conferido pelo hostname de verdade (sem furo de
+  fragmento/userinfo) e teste de notificacao limitado a 1/30s.
+- Publicar link: commit SO do link-atual.txt (arquivo staged alheio
+  nao vai junto). .gitignore cobre data.json.*/backup/.tmp e o
+  PUBLICAR-ATUALIZACAO.bat novo PARA se LIGAR/data.json/chave/.env
+  estiver no repositorio (substitui o seu, com a mesma trava).
+- Upload autentica ANTES de ler o arquivo; limite por apelido+IP.
+- Moderador nao da castigo no dono pelo nome, nem dono offline.
+- "Digitando" so de quem ve/pode falar no canal (sala: quem esta
+  nela); DM so para apelido conhecido.
+- Revogar convite DERRUBA na hora quem entrou com ele.
+- Primeiro codigo pessoal em apelido que ja existia: so o aparelho
+  mais antigo dele, o dono, ou com liberacao do dono (Admin ->
+  Pessoas -> Liberar codigo). Apelido novo e quem ja tem codigo:
+  nada muda. Remover codigo (resgate) ja libera definir outro.
+- Senha do painel/codigo pessoal: hash Argon2id novo; os antigos
+  continuam valendo e migram sozinhos no proximo login certo.
+
+ATENCAO: primeira compilacao baixa uma dependencia nova (argon2) e
+pode demorar um pouco mais. Nao apague target/data.json/uploads.
 
 Como instalar:
-1. Extraia este zip por cima da pasta do FST (so troca o
-   testes-logica.mjs). Nao apague target, data.json nem uploads.
-2. Nao precisa reiniciar o servidor (nada do app mudou).
-3. Rode o PUBLICAR-ATUALIZACAO.bat e publique a versao 2.9.2
-   (a tag 2.9.1 ja existe, por isso o numero novo).
+1. Extraia este zip por cima da pasta do FST (2.9.2).
+2. Reinicie pelo LIGAR-FST.bat.
+3. Rode o PUBLICAR-ATUALIZACAO.bat e publique a versao 2.9.3.
+4. Reabra o app e confira: soundboard clicavel na sala de voz e
+   Sobre v2.9.3 dos dois lados. A turma entra como sempre
+   (link/senha/convite).

@@ -40,6 +40,10 @@ if errorlevel 1 (
 )
 
 if not defined FST_PORT set "FST_PORT=3000"
+rem Modo link: servidor SO em loopback (2.9.3, item 31) - a LAN nao
+rem alcanca por HTTP puro contornando o tunel HTTPS.
+set "FST_BIND=127.0.0.1"
+set "FST_LAN="
 set "PORTA=%FST_PORT%"
 
 rem Porta ocupada? (ja tem um FST ou outro programa aberto)
@@ -230,9 +234,11 @@ if defined LINK (
   if not errorlevel 1 (
     if exist ".git" (
       > link-atual.txt echo !LINK!
-      git add link-atual.txt >nul 2>nul
-      git commit -m "link atual do servidor" >nul 2>nul
-      git push >nul 2>nul
+      rem Commit SO do link (item 35): arquivo staged alheio nao
+      rem entra neste commit nem vai pro repo publico junto.
+      git add -- link-atual.txt >nul 2>nul
+      git commit --only -m "link atual do servidor" -- link-atual.txt >nul 2>nul
+      git push origin HEAD >nul 2>nul
       if errorlevel 1 (
         echo [AVISO] Nao consegui publicar o link no GitHub - os amigos
         echo         com o app vao precisar colar o link na mao desta vez.

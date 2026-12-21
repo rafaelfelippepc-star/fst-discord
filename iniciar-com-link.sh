@@ -197,6 +197,9 @@ main() {
     senha_gerada=1
   fi
   export FST_SENHA FST_PORT="$PORTA"
+  # Modo link: só loopback (item 31); LAN não contorna o túnel.
+  export FST_BIND="127.0.0.1"
+  unset FST_LAN
 
   # Senha de dono: opcional, nunca gerada sozinha.
   if [ -z "${FST_DONO_SENHA:-}" ]; then

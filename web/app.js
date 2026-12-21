@@ -2441,6 +2441,11 @@ function updateLayout() {
   $("stage-wrap").classList.toggle("hidden", !active);
   $("voice-stage").classList.toggle("hidden", !voice.channelId);
   $("stage-controls").classList.toggle("hidden", !voice.channelId);
+  // 2.9.3: fora da voz o soundboard não fica flutuando sobre o chat
+  if (!voice.channelId) {
+    $("soundboard-panel").classList.add("hidden");
+    $("vc-soundboard").setAttribute("aria-expanded", "false");
+  }
   const ytCurrent = !!(yt.server && yt.server.current);
   $("yt-panel").classList.toggle("hidden", !(layout.ytPanelOpen && (layout.ytWatching || !ytCurrent)));
   $("yt-placeholder").classList.toggle("hidden", !(ytCurrent && !layout.ytWatching));
@@ -3548,9 +3553,9 @@ function handleServerEvent(msg) {
       refreshPushStatus();
       break;
     case "push_test_result":
-      toast(msg.delivered > 0
+      toast(msg.message || (msg.delivered > 0
         ? "🔔 Teste enviado — confira a notificação neste aparelho."
-        : "O teste não chegou a nenhum aparelho. Ative as notificações neste aparelho primeiro.", 6000);
+        : "O teste não chegou a nenhum aparelho. Ative as notificações neste aparelho primeiro."), 6000);
       break;
     case "signal":
       handleSignal(msg).catch((e) => console.warn("signal", e));
@@ -6619,6 +6624,8 @@ function renderAdminPeople(snap) {
       actions.push(`<button class="btn-small" data-admin-act="unban" data-person="${index}">Desbanir</button>`);
     if (p.has_pin && state.isOwner)
       actions.push(`<button class="btn-small" data-admin-act="reset_pin" data-person="${index}">Remover código</button>`);
+    if (!p.has_pin && state.isOwner)
+      actions.push(`<button class="btn-small" data-admin-act="allow_pin" data-person="${index}" title="Libera a pessoa a definir o primeiro código pessoal neste apelido já existente">Liberar código</button>`);
     if (p.has_device_secret && p.user_id && state.isOwner)
       actions.push(`<button class="btn-small" data-admin-act="reset_device" data-person="${index}" title="Apaga o segredo deste aparelho; na próxima entrada ele recebe um novo">Resetar segredo do aparelho</button>`);
     const roleOptions = `<option value="">sem cargo</option>` +
@@ -6759,6 +6766,11 @@ function adminPersonAction(btn) {
   if (action === "unban") {
     if (confirm(`Desbanir ${p.name}? A pessoa volta a poder entrar.`))
       ownerAction("unban", identity);
+    return;
+  }
+  if (action === "allow_pin") {
+    if (confirm(`Liberar ${p.name} a definir o primeiro código pessoal? Só libere se você tem certeza de que é a pessoa dona do apelido.`))
+      ownerAction("allow_pin", { name: p.name });
     return;
   }
   if (action === "reset_pin") {
@@ -10880,13 +10892,34 @@ function init() {
     if (!e.target.closest("#emoji-panel, #emoji-btn, [data-react-more]")) closeEmojiPanel();
     if (!e.target.closest("#context-menu, [data-member], [data-occupant], [data-chan-menu]"))
       closeContextMenu();
+    // soundboard é painel flutuante: clicar fora dele (e fora do botão
+    // que abre) fecha, igual ao Discord
+    if (!e.target.closest("#soundboard-panel, #vc-soundboard"))
+      setSoundboardOpen(false);
   });
   // soundboard
   renderSoundboard();
+  // 2.9.3: a altura real da barra de controles (ela quebra em 2-3
+  // linhas em janela estreita/celular) vira --stage-controls-h; o CSS
+  // usa esse valor para reservar o rodapé do palco e para o painel do
+  // soundboard flutuar acima da barra, sem cobrir nem ser coberto.
+  const stageControlsEl = $("stage-controls");
+  const syncStageControlsHeight = () => {
+    const h = stageControlsEl.offsetHeight;
+    if (h > 0)
+      $("stage-wrap").style.setProperty("--stage-controls-h", h + "px");
+  };
+  if (window.ResizeObserver) new ResizeObserver(syncStageControlsHeight).observe(stageControlsEl);
+  window.addEventListener("resize", syncStageControlsHeight);
+  syncStageControlsHeight();
+  function setSoundboardOpen(open) {
+    $("soundboard-panel").classList.toggle("hidden", !open);
+    $("vc-soundboard").setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) syncStageControlsHeight();
+  }
   $("vc-soundboard").addEventListener("click", () =>
-    $("soundboard-panel").classList.toggle("hidden"));
-  $("sb-close").addEventListener("click", () =>
-    $("soundboard-panel").classList.add("hidden"));
+    setSoundboardOpen($("soundboard-panel").classList.contains("hidden")));
+  $("sb-close").addEventListener("click", () => setSoundboardOpen(false));
   $("set-soundboard-vol").addEventListener("input", (e) =>
     $("set-soundboard-vol-label").textContent = e.target.value + "%");
   // perfil / dono nas configurações
@@ -11324,7 +11357,7 @@ function init() {
     if (adminIsOpen()) { closeAdmin(); return; }
     if (!$("settings-modal").classList.contains("hidden")) { closeSettings(); return; }
     if (!$("channel-modal").classList.contains("hidden")) { $("channel-modal").classList.add("hidden"); return; }
-    if (!$("soundboard-panel").classList.contains("hidden")) { $("soundboard-panel").classList.add("hidden"); return; }
+    if (!$("soundboard-panel").classList.contains("hidden")) { setSoundboardOpen(false); return; }
     if (!$("lightbox").classList.contains("hidden")) { $("lightbox").classList.add("hidden"); return; }
     if (!$("emoji-panel").classList.contains("hidden")) { closeEmojiPanel(); return; }
     if (!$("context-menu").classList.contains("hidden")) { closeContextMenu(); return; }

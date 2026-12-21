@@ -12,3 +12,12 @@ LIGAR*.bat
 ligar*.bat
 LIGAR*.cmd
 ligar*.cmd
+# dados/backup nunca vao pro repo publico (item 35)
+data.json.*
+*.corrompido-*
+fst-backup*.json
+backup*.json
+*.tmp
+*.bak
+.env.*
+uploads-*/
