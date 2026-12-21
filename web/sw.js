@@ -15,6 +15,24 @@
 const LINK_ATUAL_URL =
   "https://raw.githubusercontent.com/rafaelfelippepc-star/fst-discord/main/link-atual.txt";
 
+// Item 37 (irmão): fetch do worker também tem prazo — túnel que
+// congela não deixa a navegação em branco para sempre.
+function fetchComPrazo(req, ms) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    try { controller.abort(); } catch {}
+  }, ms);
+  // monta de url+cabeçalhos (fetch(req,{signal}) com mode navigate
+  // pode lançar em alguns navegadores); Range de /uploads/ vai junto
+  return fetch(req.url, {
+    method: req.method,
+    headers: req.headers,
+    credentials: "same-origin",
+    cache: req.cache,
+    signal: controller.signal,
+  }).finally(() => clearTimeout(timer));
+}
+
 self.addEventListener("install", () => {
   self.skipWaiting();
 });
@@ -52,7 +70,10 @@ function offlinePage() {
   function procurar() {
     var msg = document.getElementById("msg");
     msg.textContent = "Procurando o link atual do servidor…";
-    fetch(LINK_ATUAL_URL + "?t=" + Date.now(), { cache: "no-store" })
+    var ctrl = ("AbortController" in window) ? new AbortController() : null;
+    if (ctrl) setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 10000);
+    fetch(LINK_ATUAL_URL + "?t=" + Date.now(),
+      { cache: "no-store", signal: ctrl ? ctrl.signal : undefined })
       .then(function (r) { return r.ok ? r.text() : ""; })
       .then(function (texto) {
         var link = (texto || "").trim();
@@ -89,13 +110,13 @@ self.addEventListener("fetch", (event) => {
   // API, uploads e o próprio worker: rede pura, nunca cache.
   if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/uploads/") ||
       url.pathname === "/ws" || url.pathname === "/sw.js") {
-    event.respondWith(fetch(req));
+    event.respondWith(fetchComPrazo(req, 30000));
     return;
   }
   if (req.mode === "navigate") {
     event.respondWith((async () => {
       try {
-        const resp = await fetch(req);
+        const resp = await fetchComPrazo(req, 15000);
         // Túnel morto costuma responder erro (ex.: 530 do Cloudflare):
         // trata como fora do ar em vez de mostrar a página de erro dele.
         if (!resp.ok) return offlinePage();
@@ -109,7 +130,7 @@ self.addEventListener("fetch", (event) => {
   // Assets (app.js, style.css, logo, ícones, manifest): rede pura.
   // O servidor manda no-cache + ETag; o navegador revalida e pega a
   // versão nova assim que o servidor atualiza.
-  event.respondWith(fetch(req));
+  event.respondWith(fetchComPrazo(req, 30000));
 });
 
 // Notificação push (menção/DM/chamada com o app fechado): o servidor
@@ -137,9 +158,41 @@ self.addEventListener("notificationclick", (event) => {
     for (const client of windows) {
       if ("focus" in client) {
         await client.focus();
+        // item 70: aberto só focava — agora navega para a conversa
+        try {
+          client.postMessage({ type: "fst-open-dest", url });
+        } catch { /* janela antiga sem listener: só o foco */ }
         return;
       }
     }
+    // fechado: abre já no destino (?canal=/?dm= na URL)
     if (self.clients.openWindow) await self.clients.openWindow(url);
+  })());
+});
+
+// Item 41: o navegador pode trocar a inscrição de push sozinho
+// (rotação). Reinscreve com as mesmas opções e avisa as janelas
+// abertas p/ reenviarem ao servidor; com o app fechado, a próxima
+// abertura sincroniza (syncPushSubscription no cliente).
+self.addEventListener("pushsubscriptionchange", (event) => {
+  event.waitUntil((async () => {
+    try {
+      const options = event.oldSubscription && event.oldSubscription.options;
+      const sub = event.newSubscription ||
+        (options
+          ? await self.registration.pushManager.subscribe(options)
+          : null);
+      const windows = await self.clients.matchAll({
+        type: "window", includeUncontrolled: true,
+      });
+      for (const client of windows) {
+        try {
+          client.postMessage({
+            type: "fst-push-rotated",
+            endpoint: sub ? sub.endpoint : "",
+          });
+        } catch { /* janela fechando */ }
+      }
+    } catch { /* sem reinscrição agora: cliente sincroniza ao abrir */ }
   })());
 });

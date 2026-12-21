@@ -1,48 +1,66 @@
-FST 2.10.0 - pacote 2 (celular), delta sobre a 2.9.3
-Previa aprovada: fst-previa-visual-pacote2-celular.html (itens 1, 2, 3, 4, 8, 11)
+FST 2.11.0 - pacote 3 (travamentos), delta sobre a 2.10.0
+Auditoria de estados presos: itens 36-41 e 57-74 (24 itens).
 
-O QUE MUDA (so no celular / tela pequena; no PC nada muda):
-1. Gaveta de canais nao cobre mais modais e menus: Configuracoes
-   pela engrenagem dentro da gaveta, menu de canal/DM/membro,
-   perfil, admin, emoji e imagem ampliada abrem POR CIMA,
-   clicaveis, e a gaveta fecha sozinha ao abrir.
-2. Palco e chat como telas alternadas: com voz/live/YouTube ativo
-   aparece a alternancia Palco | Chat no topo. Cada um ocupa a
-   tela toda, sem controles vazando sobre as mensagens. Mensagem
-   nova acende o selo no Chat; abrir o Chat limpa o selo.
-   Alternar NAO sai da voz nem para o YouTube/live.
-3. YouTube em tela de ate 900px: campo de colar o link, Tocar
-   agora, + Fila e a fila ficam abaixo do player, sempre
-   visiveis. O texto de "nenhum video" aponta para o lugar certo.
-4. Cabecalho sem cortar em 360px: titulo com reticencias, busca
-   vira lupa (toca e o campo abre ocupando o cabecalho, com
-   voltar), bolinha de conexao sempre visivel, mencoes/fixadas/
-   membros alcancaveis. Membros abrem como painel sobreposto.
-8. Acoes da mensagem no toque: um botao de tres pontinhos por
-   mensagem (ou segurar a mensagem) abre a folha de acoes de
-   baixo para cima - reagir, responder, fixar/desafixar, copiar
-   texto, editar, apagar - com alvos grandes. No PC, passar o
-   mouse continua como sempre.
-11. Configuracoes estilo Discord no celular: lista em tela cheia
-   (seu perfil no topo) -> pagina da opcao com voltar. Aplicar
-   na hora, interruptores e fundo opaco nos temas degrade
-   continuam. Abas do admin em fileira rolavel no celular.
+O QUE MUDA:
+- Voz/midia: banido/expulso/desconectado sai da voz e nao reentra
+  sozinho; castigo para camera/tela/previa; presenca reconcilia
+  sala velha (36). Arquivo arrastado fora do chat nao navega a
+  pagina (38). Configuracoes nao pede camera/microfone ao abrir,
+  so a aba Voz e video, e a escolha salva nao some (39). Troca de
+  mic/camera e previa assincronas revalidadas, captura orfa para
+  (40, 60). Peer morto recria com teto sem sair/reentrar (59).
+  Microfone/camera que some desliga e avisa, sem abrir outro
+  sozinho (74).
+- Rede/chat/push: todo fetch tem prazo e upload tem Cancelar (37).
+  Editor destrava em recusa/queda/prazo (57). Historico pede de
+  novo com espera crescente, aviso e botao (58). Apelido/senha/
+  codigo so gravam apos o welcome confirmar (63). Rascunhos e
+  leitura separados por apelido (64). Apagar nao-lida desconta do
+  contador/mencoes (65). Fixada antiga visivel e desafixavel (66).
+  Busca na DM/mencoes com prazo e retry limitado (67). Envio e
+  recusa correlacionados por client_msg_id (68). Contador e limite
+  de 2000 sem corte silencioso (69). Push so "ativado" com
+  confirmacao do servidor; rotacao reenvia (41). Toque na
+  notificacao abre o canal/DM (70).
+- YouTube: autoplay bloqueado ao recarregar/reconectar tenta
+  retomar sincronizado e mostra "Clique para tocar" (some ao
+  tocar, nao pausa para todos) (61). API do player com prazo,
+  retry limitado e "Tentar de novo"; player morto recria. Link sem
+  conexao nao se perde (campo so limpa apos enviar; recusado
+  volta); clique duplo nao duplica; pular/remover idempotentes
+  (62).
+- App de PC: recarregar durante a call nao adia a atualizacao
+  para sempre (pagina avisa estado ao carregar/welcome/sair; app
+  zera a cada navegacao) (71). Conectar manual que falha retoma a
+  busca automatica do link; endereco HTTPS morto nem navega (72).
+  Atalho so-modificador (Ctrl), combo (Ctrl+V) ou mouse em
+  mutar/ensurdecer e recusado na captura com explicacao - atalho
+  e uma tecla so (ou mouse no PTT); antigo invalido e avisado
+  (73).
 
 COMO INSTALAR:
-1. Extraia este zip por cima da pasta do FST (2.9.3), substituindo
-   os arquivos. Sao so 5 arquivos + este LEIA-ME; servidor nao muda.
-2. Reinicie o FST do jeito de sempre e publique a versao 2.10.0
+1. Extraia este zip por cima da pasta do FST (2.10.0), substituindo
+   os arquivos. Sao 9 arquivos + este LEIA-ME. Nao vem tauri.conf,
+   LIGAR nem data.json - nada disso e tocado.
+2. Reinicie o FST do jeito de sempre e publique a versao 2.11.0
    pelo PUBLICAR-ATUALIZACAO.bat (o de sempre, nao vem neste zip).
-3. No celular, feche e reabra a pagina/app para pegar a versao nova.
+   O app de PC atualiza sozinho pelo GitHub Actions/release.
+3. Amigos: fechar e reabrir a pagina/app para pegar a versao nova.
 
-CONFERIR NO CELULAR (prova real e ai, nao houve navegador aqui):
-- Gaveta aberta -> engrenagem: Configuracoes inteiras e clicaveis.
-- Na voz: alternar Palco/Chat sem cair da voz; selo de mensagem.
-- YouTube: colar link pelo celular e entrar na fila.
-- Cabecalho em 360px: lupa abre a busca; mencoes/fixadas visiveis.
-- Segurar uma mensagem / tocar nos tres pontinhos: folha de acoes.
-- Configuracoes: lista -> pagina -> voltar, em todas as abas.
+CONFERIR (prova real e no seu PC/celular - sem navegador aqui, e o
+desktop nao compila neste ambiente; a prova dele e o Actions):
+- YouTube tocando: recarregar a pagina - retoma ou mostra
+  "Clique para tocar"; clicar retoma sincronizado.
+- Colar link com o servidor fora do ar: o link fica no campo.
+- Clique duplo em + Fila/Tocar agora: entra uma vez so.
+- Em voz no app, recarregar a pagina: aviso de atualizacao nao
+  fica preso. Conectar endereco manual errado: busca retoma.
+- Capturar Ctrl sozinho, Ctrl+V e mouse em mutar: recusa
+  explicando, sem salvar. Tecla so e mouse no PTT valem fora.
 
-TESTES RODADOS: cargo test 105/105; node testes-logica.mjs 353/353
-(inclui simulacao de checkout CRLF do Windows); integracao 236/236.
+TESTES RODADOS: cargo test 108/108; node testes-logica.mjs
+424/424 (inclui simulacao de checkout CRLF do Windows, 424/424);
+integracao 236/236 contra o binario release; node --check nos JS.
+Desktop: sem webkit/gtk aqui - sintaxe conferida, compilacao e
+prova do GitHub Actions ao publicar.
 Nao apague data.json, uploads nem a pasta target.

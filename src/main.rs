@@ -4517,6 +4517,18 @@ fn dm_pins_map(data: &PersistedData, my_name: &str) -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
+/// Conteúdo das fixadas de todas as minhas DMs (item 66):
+/// {apelido do outro: [mensagem]}, na ordem dos pins.
+fn dm_pin_messages_map(data: &PersistedData, my_name: &str) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for conv in data.dms.values() {
+        if let Some((_mine, other)) = dm_participants(conv, my_name) {
+            map.insert(other, serde_json::json!(pinned_dm_messages(conv)));
+        }
+    }
+    serde_json::Value::Object(map)
+}
+
 /// Busca numa conversa DM (2.7.0): sem acento nem caixa (fold_simple),
 /// no texto e no nome do anexo. Devolve as MAX_DM_SEARCH_RESULTS
 /// mais recentes que casam, em ordem cronológica. Consulta vazia
@@ -6911,8 +6923,14 @@ fn maybe_push(
                 return;
             }
         }
+        // item 70: toque abre a conversa — canal da menção ou DM de
+        // quem mandou/ligou
+        let url = match &channel_id {
+            Some(id) => push_dest_url_channel(id),
+            None => push_dest_url_dm(&author),
+        };
         let delivered =
-            send_push_to_name(&state, &name, &title, &body_text, &tag, "/").await;
+            send_push_to_name(&state, &name, &title, &body_text, &tag, &url).await;
         // agrupamento só fica gravado se entregou para alguém
         let mut last = lock_std(&state.push_last);
         push_group_finish(&mut last, &key, reserved_at, delivered);
@@ -8848,7 +8866,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 .filter(|s| s.len() <= 64).take(200)
                 .map(|s| s.to_string()).collect())
             .unwrap_or_default();
-        let (channels, messages, pins, profile, profiles, my_dms, bans, owner_log, has_pin, owner_pins, roles, user_roles, server_public, categories, member_since, rules_pending, my_permissions, my_timeout, welcome_data, hist_meta, unread_json) = {
+        let (channels, messages, pins, pin_messages, profile, profiles, my_dms, bans, owner_log, has_pin, owner_pins, roles, user_roles, server_public, categories, member_since, rules_pending, my_permissions, my_timeout, welcome_data, hist_meta, unread_json) = {
             let data = state.data.lock().await;
             let profile = data
                 .profiles
@@ -8951,6 +8969,11 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             let pins: HashMap<String, Vec<String>> = data.pins.iter()
                 .filter(|(id, _)| visible_ids.contains(*id))
                 .map(|(k, v)| (k.clone(), v.clone())).collect();
+            // item 66: conteúdo das fixadas junto (só canal visível)
+            let pin_messages: HashMap<String, Vec<ChatMessage>> = pins
+                .keys()
+                .map(|id| (id.clone(), pinned_channel_messages(&data, id)))
+                .collect();
             let member_since = member_since_map(&data);
             let rules_pending = rules_required(&data, &s.name, s.is_owner);
             // meu perfil também vai sem o hash (has_pin diz o resto)
@@ -8959,6 +8982,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 visible_channels(&data, &s.name, s.is_owner),
                 messages,
                 pins,
+                pin_messages,
                 profile,
                 profiles,
                 my_dms,
@@ -9031,6 +9055,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             "channels": channels,
             "messages": messages,
             "pins": pins,
+            "pin_messages": pin_messages,
             "users": users,
             "profile": profile,
             "profiles": profiles,
@@ -9066,6 +9091,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 .unwrap_or_default()
         );
         welcome["dm_pins"] = dm_pins_map(&welcome_data, &s.name);
+        welcome["dm_pin_messages"] =
+            dm_pin_messages_map(&welcome_data, &s.name);
         welcome["known_members"] =
             serde_json::json!(known_members(&welcome_data, &s.name));
         welcome["dm_summaries"] =
@@ -9173,10 +9200,16 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 .get("reply_to_id")
                 .and_then(|x| x.as_str())
                 .unwrap_or("");
+            // correlação envio<->recusa/eco (item 68)
+            let client_msg_id = valid_client_msg_id(
+                v.get("client_msg_id").and_then(|x| x.as_str()).unwrap_or(""),
+            )
+            .to_string();
             // texto não some (2.7.0): toda recusa com erro daqui p/
             // baixo devolve o original no restore
             let restore = || restore_channel(
-                channel_id, raw_content, reply_to_id, attachment_id);
+                channel_id, raw_content, reply_to_id, attachment_id,
+                &client_msg_id);
             // anti-spam: no máximo 12 mensagens em 5 segundos
             s.recent_msgs.retain(|t| now - *t < 5000);
             if s.recent_msgs.len() >= 12 {
@@ -9368,6 +9401,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             }
             let payload = serde_json::json!({ "event": "message", "message": msg.clone() }).to_string();
             send_to_channel_viewers(state, channel_id, &payload).await;
+            if !client_msg_id.is_empty() {
+                // item 68: confirma p/ quem mandou que ESTE envio postou
+                send_direct(state, &s.client_id, serde_json::json!({
+                    "event": "message_ack",
+                    "client_msg_id": client_msg_id,
+                    "message_id": msg.id,
+                }).to_string());
+            }
             // push no celular: mencionado offline recebe (agrupado);
             // quem está online já viu/ouviu. Canal privado só avisa
             // quem pode ver o canal. Responder avisa o autor da
@@ -9424,7 +9465,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 None => return true,
             };
             if let Err(msg) = moderation_block(state, s, &content).await {
-                send_direct(state, &s.client_id, err_json(&msg));
+                send_direct(state, &s.client_id,
+                    err_json_edit(&msg, channel_id, message_id));
                 return true;
             }
             // Ok(Some(msg)) editou; Ok(None) nada a fazer (não é dele/
@@ -9441,8 +9483,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     && !can_speak_channel(&data, c, &s.name, s.is_owner)).unwrap_or(false)
                 {
                     // perdeu a permissão de falar: nem editar (2.8.0)
-                    Err(err_json(
-                        "🔇 Você não tem permissão para enviar mensagens neste canal."))
+                    Err(err_json_edit(
+                        "🔇 Você não tem permissão para enviar mensagens neste canal.",
+                        channel_id, message_id))
                 } else {
                     // menções recalculadas no texto novo (2.8.0); massa
                     // NOVA pede a mesma confirmação de postar
@@ -9509,6 +9552,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             let message_id = v.get("message_id").and_then(|x| x.as_str()).unwrap_or("");
             let mut removed_msg: Option<ChatMessage> = None;
             let mut pins_now: Vec<String> = Vec::new();
+            let mut pin_messages_now: Vec<ChatMessage> = Vec::new();
             let mut pins_changed = false;
             let mut attachment_to_delete: Option<UploadMeta> = None;
             let mut mod_deleted_other: Option<String> = None;
@@ -9536,6 +9580,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     pins_changed = prune_pins(&mut data, channel_id);
                     if pins_changed {
                         pins_now = data.pins.get(channel_id).cloned().unwrap_or_default();
+                        pin_messages_now =
+                            pinned_channel_messages(&data, channel_id);
                     }
                     // anexo da mensagem apagada: se ninguém mais
                     // referencia, o arquivo sai do disco junto
@@ -9547,7 +9593,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     mark_dirty(state);
                 }
             }
-            if removed_msg.is_some() {
+            if let Some(gone) = &removed_msg {
                 if let Some(meta) = attachment_to_delete {
                     let _ = std::fs::remove_file(state.uploads_dir.join(&meta.disk_name));
                 }
@@ -9557,10 +9603,20 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         &format!("mensagem apagada no canal {}", channel_id),
                     )).await;
                 }
+                // item 65: autor/hora/menção vão junto p/ o cliente
+                // descontar não-lida/menção mesmo sem a mensagem
+                // carregada (badge fantasma). Cliente antigo ignora.
                 let payload = serde_json::json!({
                     "event": "message_deleted",
                     "channel_id": channel_id,
                     "message_id": message_id,
+                    "author": gone.author,
+                    "author_id": gone.author_id,
+                    "timestamp": gone.timestamp,
+                    "system": gone.system,
+                    "mention_everyone": gone.mention_everyone,
+                    "mention_role_ids": gone.mention_role_ids,
+                    "reply_to": gone.reply_to,
                 }).to_string();
                 send_to_channel_viewers(state, channel_id, &payload).await;
                 if pins_changed {
@@ -9568,6 +9624,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         "event": "pins_updated",
                         "channel_id": channel_id,
                         "pins": pins_now,
+                        "pin_messages": pin_messages_now,
                     }).to_string();
                     send_to_channel_viewers(state, channel_id, &payload).await;
                 }
@@ -9644,19 +9701,24 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 .get(channel_id)
                 .map(|l| l.iter().any(|m| m.id == message_id))
                 .unwrap_or(false);
-            if !exists {
+            // item 66: fixar exige a mensagem; desafixar NÃO — pin
+            // cuja mensagem saiu do histórico tem que poder sair
+            if !exists && event == "pin_message" {
                 return true;
             }
             let pins = data.pins.entry(channel_id.to_string()).or_default();
             let changed = toggle_pin(pins, message_id, event == "pin_message");
             if changed {
                 let pins_now = pins.clone();
+                let pin_messages_now =
+                    pinned_channel_messages(&data, channel_id);
                 mark_dirty(state);
                 drop(data);
                 let payload = serde_json::json!({
                     "event": "pins_updated",
                     "channel_id": channel_id,
                     "pins": pins_now,
+                    "pin_messages": pin_messages_now,
                 }).to_string();
                 send_to_channel_viewers(state, channel_id, &payload).await;
             }
@@ -10581,9 +10643,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             let raw_content = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
             let attachment_id = v.get("attachment_id").and_then(|x| x.as_str()).unwrap_or("");
             let reply_to_id = v.get("reply_to_id").and_then(|x| x.as_str()).unwrap_or("");
+            let client_msg_id = valid_client_msg_id(
+                v.get("client_msg_id").and_then(|x| x.as_str()).unwrap_or(""),
+            )
+            .to_string();
             // texto não some (2.7.0), igual ao canal
             let restore = || restore_dm(
-                raw_to, raw_content, reply_to_id, attachment_id);
+                raw_to, raw_content, reply_to_id, attachment_id,
+                &client_msg_id);
             s.recent_msgs.retain(|t| now - *t < 5000);
             if s.recent_msgs.len() >= 12 {
                 send_direct(state, &s.client_id, err_json_restore(
@@ -10685,6 +10752,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             let payload = serde_json::json!({ "event": "dm_message", "message": msg.clone() }).to_string();
             send_to_name(state, &msg.to, &payload).await;
             send_to_name(state, &msg.from, &payload).await;
+            if !client_msg_id.is_empty() {
+                send_direct(state, &s.client_id, serde_json::json!({
+                    "event": "message_ack",
+                    "client_msg_id": client_msg_id,
+                    "message_id": msg.id,
+                }).to_string());
+            }
             spawn_link_preview(state, None, Some(dm_key(&msg.from, &msg.to)),
                 msg.id.clone(), msg.content.clone());
             // push no celular do destinatário offline (agrupado por DM)
@@ -10809,7 +10883,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             }
             // castigo + automod + flood, igual à edição de canal
             if let Err(msg) = moderation_block(state, s, &content).await {
-                send_direct(state, &s.client_id, err_json(&msg));
+                send_direct(state, &s.client_id,
+                    err_json_dm_edit(&msg, message_id));
                 return true;
             }
             let updated = {
@@ -10857,6 +10932,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             }
             let mut removed: Option<(String, String, DmMessage)> = None;
             let mut pins_now: Vec<String> = Vec::new();
+            let mut pin_messages_now: Vec<DmMessage> = Vec::new();
             let mut pins_changed = false;
             let mut attachment_to_delete: Option<UploadMeta> = None;
             {
@@ -10878,6 +10954,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     pins_changed = prune_dm_pins(conv);
                     if pins_changed {
                         pins_now = conv.pins.clone();
+                        pin_messages_now = pinned_dm_messages(conv);
                     }
                     removed = Some((mine, other, msg));
                 }
@@ -10897,21 +10974,24 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
                 // nick/other = o outro lado p/ quem recebe; from/to da
                 // mensagem apagada p/ o cliente achar a conversa
+                // item 65: from_id/hora p/ descontar o badge da DM
                 let deleted = |nick: &str| serde_json::json!({
                     "event": "dm_message_deleted",
                     "nick": nick,
                     "other": nick,
                     "message_id": msg.id,
                     "from": msg.from,
+                    "from_id": msg.from_id,
                     "to": msg.to,
+                    "timestamp": msg.timestamp,
                 }).to_string();
                 send_to_name(state, &mine, &deleted(&other)).await;
                 send_to_name(state, &other, &deleted(&mine)).await;
                 if pins_changed {
                     send_to_name(state, &mine,
-                        &dm_pins_updated_json(&other, &pins_now)).await;
+                        &dm_pins_updated_json(&other, &pins_now, &pin_messages_now)).await;
                     send_to_name(state, &other,
-                        &dm_pins_updated_json(&mine, &pins_now)).await;
+                        &dm_pins_updated_json(&mine, &pins_now, &pin_messages_now)).await;
                 }
             }
         }
@@ -10933,24 +11013,29 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 let Some((mine, other)) = dm_participants(conv, &s.name) else {
                     return true;
                 };
-                if profile_key(&other) != profile_key(&to)
-                    || !conv.messages.iter().any(|m| m.id == message_id)
+                if profile_key(&other) != profile_key(&to) {
+                    return true;
+                }
+                // item 66: desafixar não exige a mensagem existir
+                if event == "dm_pin_message"
+                    && !conv.messages.iter().any(|m| m.id == message_id)
                 {
                     return true;
                 }
                 if toggle_pin(&mut conv.pins, message_id, event == "dm_pin_message") {
                     let pins_now = conv.pins.clone();
+                    let pin_messages_now = pinned_dm_messages(conv);
                     mark_dirty(state);
-                    Some((mine, other, pins_now))
+                    Some((mine, other, pins_now, pin_messages_now))
                 } else {
                     None
                 }
             };
-            if let Some((mine, other, pins_now)) = changed {
+            if let Some((mine, other, pins_now, pin_messages_now)) = changed {
                 send_to_name(state, &mine,
-                    &dm_pins_updated_json(&other, &pins_now)).await;
+                    &dm_pins_updated_json(&other, &pins_now, &pin_messages_now)).await;
                 send_to_name(state, &other,
-                    &dm_pins_updated_json(&mine, &pins_now)).await;
+                    &dm_pins_updated_json(&mine, &pins_now, &pin_messages_now)).await;
             }
         }
 
@@ -11057,6 +11142,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     "Não consegui ativar as notificações neste aparelho (inscrição inválida do navegador)."));
                 return true;
             }
+            let endpoint_now = endpoint.clone();
             let count = {
                 let mut data = state.data.lock().await;
                 let count = upsert_push_sub(&mut data, &s.name, PushSub {
@@ -11067,6 +11153,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             };
             send_direct(state, &s.client_id, serde_json::json!({
                 "event": "push_status", "subscribed": true, "count": count,
+                "endpoint": endpoint_now,
             }).to_string());
         }
 
@@ -11088,6 +11175,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             };
             send_direct(state, &s.client_id, serde_json::json!({
                 "event": "push_status", "subscribed": count > 0, "count": count,
+                "endpoint": endpoint,
             }).to_string());
         }
 
@@ -11414,6 +11502,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 .cloned().unwrap_or_default(),
                             "pins": data.pins.get(&channel_id)
                                 .cloned().unwrap_or_default(),
+                            "pin_messages":
+                                pinned_channel_messages(&data, &channel_id),
                         }).to_string())
                     }
                     _ => None,
@@ -11439,6 +11529,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             "nick": other,
                             "messages": conv.messages,
                             "pins": conv.pins,
+                            "pin_messages": pinned_dm_messages(conv),
                         }).to_string())
                 };
                 // sem conversa ainda: responde vazio p/ o cliente
@@ -13705,11 +13796,24 @@ fn err_json(msg: &str) -> String {
 /// texto. reply_to_id/attachment_id vão null quando não havia.
 /// Mensagem que postou NUNCA leva restore (o aviso de pausa do
 /// flood depois de postar continua erro comum).
+/// Id de correlação do cliente (item 68): opaco, curto e seguro p/
+/// devolver no restore/ack. Qualquer outra coisa vira vazio (cliente
+/// antigo não manda; o restore sai sem o campo e vale a heurística).
+fn valid_client_msg_id(raw: &str) -> &str {
+    if raw.len() >= 8 && raw.len() <= 64
+        && raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        raw
+    } else {
+        ""
+    }
+}
 fn restore_channel(
     channel_id: &str,
     content: &str,
     reply_to_id: &str,
     attachment_id: &str,
+    client_msg_id: &str,
 ) -> serde_json::Value {
     serde_json::json!({
         "kind": "channel",
@@ -13719,6 +13823,8 @@ fn restore_channel(
             else { serde_json::json!(reply_to_id) },
         "attachment_id": if attachment_id.is_empty() { serde_json::Value::Null }
             else { serde_json::json!(attachment_id) },
+        "client_msg_id": if client_msg_id.is_empty() { serde_json::Value::Null }
+            else { serde_json::json!(client_msg_id) },
     })
 }
 fn restore_dm(
@@ -13726,6 +13832,7 @@ fn restore_dm(
     content: &str,
     reply_to_id: &str,
     attachment_id: &str,
+    client_msg_id: &str,
 ) -> serde_json::Value {
     serde_json::json!({
         "kind": "dm",
@@ -13735,7 +13842,65 @@ fn restore_dm(
             else { serde_json::json!(reply_to_id) },
         "attachment_id": if attachment_id.is_empty() { serde_json::Value::Null }
             else { serde_json::json!(attachment_id) },
+        "client_msg_id": if client_msg_id.is_empty() { serde_json::Value::Null }
+            else { serde_json::json!(client_msg_id) },
     })
+}
+/// Recusa de edição com o id da mensagem (item 57): o cliente destrava
+/// exatamente aquele editor, mantendo o texto digitado.
+fn err_json_edit(msg: &str, channel_id: &str, message_id: &str) -> String {
+    serde_json::json!({
+        "event": "error", "message": msg,
+        "channel_id": channel_id, "message_id": message_id,
+    })
+    .to_string()
+}
+fn err_json_dm_edit(msg: &str, message_id: &str) -> String {
+    serde_json::json!({
+        "event": "error", "message": msg, "message_id": message_id,
+    })
+    .to_string()
+}
+/// Conteúdo das fixadas de um canal, na ordem dos pins (item 66):
+/// pin antigo fora do histórico carregado no cliente ainda mostra e
+/// desafixa. Id cuja mensagem sumiu do servidor não entra (o cliente
+/// mostra a linha sem conteúdo, desafixável).
+fn pinned_channel_messages(
+    data: &PersistedData,
+    channel_id: &str,
+) -> Vec<ChatMessage> {
+    let pins = data.pins.get(channel_id).cloned().unwrap_or_default();
+    let list = data.messages.get(channel_id);
+    pins.iter()
+        .filter_map(|id| list.and_then(|l| l.iter().find(|m| &m.id == id)))
+        .cloned()
+        .collect()
+}
+fn pinned_dm_messages(conv: &DmConversation) -> Vec<DmMessage> {
+    conv.pins
+        .iter()
+        .filter_map(|id| conv.messages.iter().find(|m| &m.id == id))
+        .cloned()
+        .collect()
+}
+/// Destino do toque na notificação push (item 70).
+fn push_dest_url_channel(channel_id: &str) -> String {
+    format!("/?canal={}", percent_encode_component(channel_id))
+}
+fn push_dest_url_dm(nick: &str) -> String {
+    format!("/?dm={}", percent_encode_component(nick))
+}
+fn percent_encode_component(raw: &str) -> String {
+    let mut out = String::new();
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
 }
 fn err_json_restore(msg: &str, restore: serde_json::Value) -> String {
     serde_json::json!({
@@ -13760,9 +13925,15 @@ fn dm_message_updated_json(nick: &str, msg: &DmMessage) -> String {
 }
 
 /// Pins da DM mudaram: nick/other é o outro lado p/ quem recebe.
-fn dm_pins_updated_json(nick: &str, pins: &[String]) -> String {
+/// pin_messages leva o conteúdo (item 66); cliente antigo ignora.
+fn dm_pins_updated_json(
+    nick: &str,
+    pins: &[String],
+    pin_messages: &[DmMessage],
+) -> String {
     serde_json::json!({
-        "event": "dm_pins_updated", "nick": nick, "other": nick, "pins": pins,
+        "event": "dm_pins_updated", "nick": nick, "other": nick,
+        "pins": pins, "pin_messages": pin_messages,
     }).to_string()
 }
 
@@ -16310,7 +16481,7 @@ mod tests {
     fn restore_devolve_texto_original() {
         let v: serde_json::Value = serde_json::from_str(&err_json_restore(
             "🤖 Automod barrou sua mensagem.",
-            restore_channel("geral", "  oi @Bia  ", "m1", ""),
+            restore_channel("geral", "  oi @Bia  ", "m1", "", "abc-1234"),
         )).unwrap();
         assert_eq!(v["event"], "error");
         assert_eq!(v["message"], "🤖 Automod barrou sua mensagem.");
@@ -16320,16 +16491,86 @@ mod tests {
         assert_eq!(v["restore"]["content"], "  oi @Bia  ");
         assert_eq!(v["restore"]["reply_to_id"], "m1");
         assert!(v["restore"]["attachment_id"].is_null());
+        // item 68: correlação devolvida p/ não confundir "ok" repetido
+        assert_eq!(v["restore"]["client_msg_id"], "abc-1234");
 
         let v: serde_json::Value = serde_json::from_str(&err_json_restore(
             "⏳ Você está de castigo.",
-            restore_dm("Bia", "/shrug oi", "", "a1"),
+            restore_dm("Bia", "/shrug oi", "", "a1", ""),
         )).unwrap();
         assert_eq!(v["restore"]["kind"], "dm");
         assert_eq!(v["restore"]["to"], "Bia");
         assert_eq!(v["restore"]["content"], "/shrug oi");
         assert!(v["restore"]["reply_to_id"].is_null());
         assert_eq!(v["restore"]["attachment_id"], "a1");
+        // cliente antigo sem id: campo null, heurística de sempre
+        assert!(v["restore"]["client_msg_id"].is_null());
+    }
+
+    #[test]
+    fn frente_b_client_msg_id_e_destino_push() {
+        // 68: id opaco curto passa; lixo/curto/longo vira vazio
+        assert_eq!(valid_client_msg_id("550e8400-e29b-41d4-a716"), "550e8400-e29b-41d4-a716");
+        assert_eq!(valid_client_msg_id("curto"), "");
+        assert_eq!(valid_client_msg_id("com espaco aqui!!"), "");
+        assert_eq!(valid_client_msg_id(&"a".repeat(65)), "");
+        assert_eq!(valid_client_msg_id(""), "");
+        // 70: destino do toque, com apelido escapado
+        assert_eq!(push_dest_url_channel("geral"), "/?canal=geral");
+        assert_eq!(push_dest_url_dm("Bia Maria"), "/?dm=Bia%20Maria");
+        assert_eq!(push_dest_url_dm("José"), "/?dm=Jos%C3%A9");
+        assert_eq!(push_dest_url_channel("a/b?c"), "/?canal=a%2Fb%3Fc");
+    }
+
+    #[test]
+    fn frente_b_fixadas_com_conteudo_e_desafixar_sem_mensagem() {
+        let mut data = default_data();
+        data.messages.insert("geral".into(), vec![
+            msg250("m1", "Bia", "u2", "fixada antiga", 10),
+            msg250("m2", "Caio", "u3", "comum", 20),
+        ]);
+        // pin de mensagem que já saiu do histórico guardado
+        data.pins.insert("geral".into(),
+            vec!["sumiu".into(), "m1".into()]);
+        let conteudo = pinned_channel_messages(&data, "geral");
+        assert_eq!(conteudo.len(), 1); // só a que existe, na ordem
+        assert_eq!(conteudo[0].id, "m1");
+        assert_eq!(conteudo[0].content, "fixada antiga");
+        // desafixar id sem mensagem funciona (toggle puro)
+        let mut pins = data.pins.get("geral").unwrap().clone();
+        assert!(toggle_pin(&mut pins, "sumiu", false));
+        assert_eq!(pins, vec!["m1".to_string()]);
+        // DM idem
+        let conv = DmConversation {
+            participants: vec!["Rafael".into(), "Bia".into()],
+            messages: vec![DmMessage {
+                id: "d1".into(), from: "Bia".into(), from_id: "u2".into(),
+                to: "Rafael".into(), content: "oi".into(), timestamp: 1,
+                attachment: None, link_preview: None, edited: false,
+                reactions: vec![], reply_to: None,
+            }],
+            pins: vec!["sumiu".into(), "d1".into()],
+        };
+        let conteudo_dm = pinned_dm_messages(&conv);
+        assert_eq!(conteudo_dm.len(), 1);
+        assert_eq!(conteudo_dm[0].id, "d1");
+        data.dms.insert(dm_key("Rafael", "Bia"), conv);
+        let mapa = dm_pin_messages_map(&data, "Rafael");
+        assert_eq!(mapa["Bia"][0]["content"], "oi");
+        assert!(dm_pin_messages_map(&data, "Carlos")
+            .as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn frente_b_erro_de_edicao_leva_id() {
+        let v: serde_json::Value =
+            serde_json::from_str(&err_json_edit("castigo", "geral", "m9"))
+                .unwrap();
+        assert_eq!(v["message_id"], "m9");
+        assert_eq!(v["channel_id"], "geral");
+        let v: serde_json::Value =
+            serde_json::from_str(&err_json_dm_edit("castigo", "d9")).unwrap();
+        assert_eq!(v["message_id"], "d9");
     }
 
     // --- pacote 2.8.0 (servidor) ---------------------------------------

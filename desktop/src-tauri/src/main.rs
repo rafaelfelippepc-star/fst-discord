@@ -42,6 +42,7 @@ use tauri::{
     AppHandle, Manager, RunEvent, State, UserAttentionType, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
+use tauri::webview::PageLoadEvent;
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
@@ -951,6 +952,7 @@ fn connect(
     let main = app
         .get_webview_window("main")
         .ok_or("janela principal não encontrada")?;
+    zerar_estado_voz("conectar em outro endereço");
     main.navigate(parsed)
         .map_err(|e| format!("não consegui abrir o endereço: {e}"))?;
     // Conexão automática na abertura minimizada (autostart na bandeja)
@@ -1038,15 +1040,35 @@ fn set_global_shortcuts(
     let _escrita = travar_escrita_config();
     let antigo = config_atual(&state);
     let mut cfg = antigo.clone();
+    // Item 73: código que não vira atalho global (modificador
+    // sozinho, tecla exótica, mouse em mutar/ensurdecer) NÃO some em
+    // silêncio: entra na lista de falhas devolvida p/ a página avisar.
+    // Os demais atalhos valem normalmente.
+    let mut invalidos: Vec<String> = Vec::new();
+    let mut converter = |nome: &str, code: &str| -> String {
+        let code = code.trim();
+        if code.is_empty() {
+            return String::new();
+        }
+        match acelerador_de_codigo(code) {
+            Some(a) => a,
+            None => {
+                invalidos.push(format!(
+                    "{nome} (\"{code}\") não funciona fora do aplicativo — escolha uma tecla só"
+                ));
+                String::new()
+            }
+        }
+    };
     if ptt.starts_with("Mouse") {
         cfg.ptt_mouse = ptt.clone();
         cfg.ptt_shortcut = String::new();
     } else {
         cfg.ptt_mouse = String::new();
-        cfg.ptt_shortcut = acelerador_de_codigo(&ptt).unwrap_or_default();
+        cfg.ptt_shortcut = converter("apertar para falar", &ptt);
     }
-    cfg.mute_shortcut = acelerador_de_codigo(&mute).unwrap_or_default();
-    cfg.deafen_shortcut = acelerador_de_codigo(&deafen).unwrap_or_default();
+    cfg.mute_shortcut = converter("mutar", &mute);
+    cfg.deafen_shortcut = converter("ensurdecer", &deafen);
     // Trocou a tecla/botão do PTT (talvez com ele apertado): solta na
     // página antes de aplicar, para não ficar preso falando.
     if antigo.ptt_shortcut.trim() != cfg.ptt_shortcut.trim()
@@ -1069,7 +1091,14 @@ fn set_global_shortcuts(
             cfg.ptt_shortcut, cfg.ptt_mouse, cfg.mute_shortcut, cfg.deafen_shortcut
         ),
     );
-    resultado_atalhos
+    match (invalidos.is_empty(), resultado_atalhos) {
+        (true, r) => r,
+        (false, Ok(())) => Err(format!(
+            "atalho(s) não registrado(s): {}. Os demais atalhos foram mantidos.",
+            invalidos.join("; ")
+        )),
+        (false, Err(e)) => Err(format!("{}; {}", invalidos.join("; "), e)),
+    }
 }
 
 /// Jogos da turma detectados pelo nome do processo (Windows).
@@ -1392,6 +1421,23 @@ fn em_voz() -> Option<bool> {
     *EM_VOZ.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Item 71: página principal navegou/recarregou — o estado "em voz"
+/// da página antiga não vale mais. Volta p/ None (desconhecido) até a
+/// página nova avisar; sem isto, recarregar durante a call adiava a
+/// atualização para sempre. Não dispara nada aqui: quem decide é o
+/// próximo set_voice_state da página nova (ou a regra da janela).
+fn zerar_estado_voz(motivo: &str) {
+    let anterior = {
+        let mut estado = EM_VOZ.lock().unwrap_or_else(|e| e.into_inner());
+        let anterior = *estado;
+        *estado = None;
+        anterior
+    };
+    if anterior.is_some() {
+        eprintln!("FST desktop: estado de voz zerado ({motivo})");
+    }
+}
+
 /// Alguma janela do app visível (principal ou configurações)? Janela
 /// minimizada conta como não visível p/ o aviso de atualização: o
 /// diálogo não deve pipocar por cima do jogo/call sem ser chamado.
@@ -1428,7 +1474,8 @@ fn disparar_atualizacao_pendente(app: &AppHandle) {
 /// Ao sair da voz: solta o PTT preventivamente (apertado na saída não
 /// fica preso), reinicia se havia reinício adiado e mostra o aviso de
 /// atualização adiada, se houver. Chamadas repetidas com o mesmo valor
-/// são no-op (só a transição p/ fora de voz age).
+/// são no-op (só a transição p/ fora de voz age, inclusive vindo do
+/// estado zerado por navegação/recarregamento — item 71).
 #[tauri::command]
 fn set_voice_state(app: AppHandle, in_voice: bool) {
     let anterior = {
@@ -1437,10 +1484,14 @@ fn set_voice_state(app: AppHandle, in_voice: bool) {
         *estado = Some(in_voice);
         anterior
     };
-    if in_voice || anterior != Some(true) {
+    // Age na transição p/ fora de voz vindo de "em voz" OU de
+    // desconhecido (página recarregou/navegou e avisou fora de voz —
+    // item 71: pendência/reinício adiado não ficam presos). Repetido
+    // com o mesmo "fora" é no-op.
+    if in_voice || anterior == Some(false) {
         return;
     }
-    log_diag(&app, "página avisou: saiu da voz");
+    log_diag(&app, "página avisou: fora de voz");
     soltar_ptt_preventivo(&app, "saiu da voz");
     if REINICIAR_APOS_VOZ.swap(false, std::sync::atomic::Ordering::SeqCst) {
         log_diag(&app, "updater: reiniciando agora que saiu da voz");
@@ -1637,6 +1688,17 @@ fn main() {
         ABERTURA_MINIMIZADA.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     tauri::Builder::default()
+        // Item 71: qualquer navegação/recarregamento da janela
+        // principal zera o "em voz" da página antiga (a nova avisa o
+        // estado real ao carregar/no welcome). Janela de
+        // configurações não mexe no estado de voz.
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main"
+                && payload.event() == PageLoadEvent::Started
+            {
+                zerar_estado_voz("página principal navegou/recarregou");
+            }
+        })
         // Instância única PRIMEIRO (exigência do plugin no Tauri v2):
         // abrir o app de novo não abre outra janela — traz a existente
         // para a frente, inclusive se estiver escondida na bandeja
@@ -1862,6 +1924,11 @@ fn main() {
                 // da bandeja e piscar da barra de tarefas).
                 if let WindowEvent::Focused(true) = event {
                     limpar_aviso_bandeja(window.app_handle());
+                    // Voltou p/ a janela (inclusive restaurar da barra
+                    // de tarefas, sem passar pelo show_main): aviso de
+                    // atualização adiado pode aparecer agora — se
+                    // ainda estiver em voz, adia de novo sozinho (71).
+                    disparar_atualizacao_pendente(window.app_handle());
                 }
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     let para_bandeja = window
@@ -2011,6 +2078,11 @@ mod testes {
         assert_eq!(acelerador_de_codigo("Numpad1").as_deref(), Some("Num1"));
         assert_eq!(acelerador_de_codigo("ControlLeft"), None);
         assert_eq!(acelerador_de_codigo(""), None);
+        // item 73: mouse em mutar/ensurdecer e tecla exótica também
+        // não viram global (set_global_shortcuts avisa, não silencia)
+        assert_eq!(acelerador_de_codigo("Mouse4"), None);
+        assert_eq!(acelerador_de_codigo("Delete"), None);
+        assert_eq!(acelerador_de_codigo("ShiftLeft"), None);
     }
 
     #[test]

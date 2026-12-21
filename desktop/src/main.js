@@ -83,7 +83,9 @@ const LINK_ATUAL_URL =
 
 async function detectarLinkAtual() {
   try {
-    const r = await fetch(LINK_ATUAL_URL + "?t=" + Date.now(), { cache: "no-store" });
+    // com prazo (72): fetch pendurado não trava a busca para sempre
+    const r = await fetchComTimeout(
+      LINK_ATUAL_URL + "?t=" + Date.now(), {}, 10000);
     if (!r.ok) return null;
     const texto = (await r.text()).trim();
     return /^https:\/\/[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$/.test(texto) ? texto : null;
@@ -162,9 +164,11 @@ function buscaLinkIntervalo(tentativa) {
 }
 let buscaLinkGeracao = 0; // incrementa p/ cancelar a busca em andamento
 let buscaLinkTimer = null;
+let buscaLinkAtiva = false; // busca automática rodando nesta janela (72)
 let enderecoEditadoManual = false;
 
 function pararBuscaLink() {
+  buscaLinkAtiva = false;
   buscaLinkGeracao++;
   if (buscaLinkTimer) {
     clearTimeout(buscaLinkTimer);
@@ -172,8 +176,24 @@ function pararBuscaLink() {
   }
 }
 
+// Item 72: conectar manual que falha NÃO mata a busca automática.
+// Retoma no ritmo normal da busca (20s, depois 60s) — sem loop
+// agressivo e sem atropelar o endereço manual digitado (a busca
+// avisa que o servidor ligou e só conecta sozinha se o campo for
+// apagado, como já era).
+function retomarBuscaLink(motivo) {
+  const geracao = buscaLinkGeracao;
+  buscaLinkAtiva = true;
+  setStatus(motivo + " Retomei a busca automática do link: conecto " +
+    "sozinho quando o servidor ligar (apague o campo para isso) ou " +
+    "corrija o endereço e clique em Salvar e conectar.", true);
+  buscaLinkTimer = setTimeout(
+    () => tentarLinkAutomatico(geracao, 1), buscaLinkIntervalo(1));
+}
+
 async function tentarLinkAutomatico(geracao, tentativa) {
   if (geracao !== buscaLinkGeracao) return;
+  buscaLinkAtiva = true;
   setStatus("Procurando o servidor… tentativa " + tentativa +
     ". Pode deixar aberto: conecto sozinho quando ele ligar " +
     "(ou digite um endereço manual acima).");
@@ -205,6 +225,7 @@ async function tentarLinkAutomatico(geracao, tentativa) {
           setStatus("Achei o servidor, mas não consegui conectar: " + e +
             " Tentando de novo em breve…", true);
           // Retoma a busca (a geração mudou no pararBuscaLink acima).
+          buscaLinkAtiva = true;
           const novaGeracao = buscaLinkGeracao;
           buscaLinkTimer = setTimeout(
             () => tentarLinkAutomatico(novaGeracao, tentativa + 1),
@@ -232,7 +253,11 @@ async function init() {
   try {
     config = await invoke("get_config");
   } catch (e) {
-    setStatus("Não consegui ler a configuração: " + e, true);
+    // sem configuração não há busca nem botões: tenta de novo em 20s
+    // em vez de ficar morto nesta tela (72, irmão)
+    setStatus("Não consegui ler a configuração: " + e +
+      " Tentando de novo em 20s…", true);
+    setTimeout(init, BUSCA_LINK_INTERVALO_MS);
     return;
   }
   $("server-url").value = config.server_url || "";
@@ -331,16 +356,32 @@ function ligarBotoes() {
   }));
 
   $("btn-connect").addEventListener("click", () => comTravaSalvar(async () => {
-    // Endereço manual: para a busca automática do link na hora.
+    // Endereço manual: pausa a busca automática enquanto tenta — mas
+    // se falhar, a busca RETOMA (72); antes ela morria aqui e o app
+    // nunca mais conectava sozinho.
+    const buscaEstavaAtiva = buscaLinkAtiva;
     pararBuscaLink();
     try {
       const aviso = await save();
       if (!config.server_url) throw "Digite o endereço do servidor.";
       setStatus((aviso ? aviso + " " : "") +
+        "Conferindo se o servidor responde em " + config.server_url + " …",
+        !!aviso);
+      // Endereço morto não navega: cair na página de erro do túnel
+      // matava esta tela (e a busca junto). Só navega p/ FST no ar.
+      // Só https é conferido: http (localhost/rede local) a partir
+      // desta tela seria bloqueado como conteúdo misto e daria falso
+      // negativo — esse segue navegando como sempre.
+      if (config.server_url.startsWith("https://") &&
+          !(await servidorResponde(config.server_url)))
+        throw "O servidor não respondeu nesse endereço. Confira se " +
+          "ele está ligado e se o endereço está certo.";
+      setStatus((aviso ? aviso + " " : "") +
         "Conectando em " + config.server_url + " …", !!aviso);
       await invoke("connect", { url: config.server_url });
     } catch (e) {
-      setStatus(String(e), true);
+      if (buscaEstavaAtiva) retomarBuscaLink(String(e));
+      else setStatus(String(e), true);
     }
   }));
 

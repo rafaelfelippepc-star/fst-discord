@@ -135,6 +135,8 @@ try {
             </div>
             <div id="yt-body">
               <div id="yt-player-wrap"><div id="yt-player"></div>
+                <button id="yt-tap-play" class="hidden" type="button">▶ Clique para tocar<small>O navegador bloqueou o início automático — retoma sincronizado com todo mundo.</small></button>
+                <div id="yt-api-error" class="hidden"><span id="yt-api-error-text">Não consegui carregar o player do YouTube.</span><button id="yt-api-retry" class="btn-primary small" type="button">Tentar de novo</button></div>
                 <div id="yt-empty">Nenhum vídeo tocando.<br><span id="yt-empty-hint">Cole um link do YouTube abaixo e aperte Tocar agora — toca para todo mundo, sincronizado.</span><br><small>Pausar, adiantar ou voltar vale para todos. O volume é individual.</small></div>
               </div>
               <div id="yt-side">
@@ -205,7 +207,8 @@ try {
             <div id="autocomplete-box" class="hidden" role="listbox" aria-label="Sugestões"></div>
             <div id="input-box">
               <button id="attach-btn" title="Enviar imagem ou arquivo (ou cole com Ctrl+V, ou arraste para o chat)" data-tip="Enviar imagem ou arquivo" aria-label="Enviar imagem ou arquivo"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 12.5-8.5 8.5a5.5 5.5 0 0 1-7.8-7.8L13 5a3.7 3.7 0 0 1 5.2 5.2l-8.2 8.2a1.85 1.85 0 0 1-2.6-2.6L14 9.2"/></svg></button>
-              <textarea id="msg-input" rows="1" placeholder="Conversar em #geral — @pessoa, #canal, :emoji, /ajuda" autocomplete="off" maxlength="2000" aria-label="Mensagem (Enter envia, Shift+Enter quebra linha)" title="Enter envia · Shift+Enter quebra linha"></textarea>
+              <textarea id="msg-input" rows="1" placeholder="Conversar em #geral — @pessoa, #canal, :emoji, /ajuda" autocomplete="off" aria-label="Mensagem (Enter envia, Shift+Enter quebra linha)" title="Enter envia · Shift+Enter quebra linha"></textarea>
+              <span id="char-counter" class="hidden" aria-live="polite"></span>
               <button id="emoji-btn" title="Emojis" data-tip="Emojis" aria-label="Emojis"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0"/><line x1="9" y1="9.5" x2="9.01" y2="9.5" stroke-width="2.6"/><line x1="15" y1="9.5" x2="15.01" y2="9.5" stroke-width="2.6"/></svg></button>
               <button id="send-btn" title="Enviar (Enter)" data-tip="Enviar (Enter)" aria-label="Enviar"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 3 10.5 13.5"/><path d="M21 3 14 21l-3.5-7.5L3 10z"/></svg></button>
             </div>

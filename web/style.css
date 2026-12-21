@@ -642,6 +642,23 @@ button { font-family: inherit; cursor: pointer; }
   align-items: center; justify-content: center; text-align: center;
   color: var(--text-dim); padding: 20px; font-size: 15px; line-height: 1.5;
 }
+/* 2.11.0 (61/62): autoplay bloqueado e falha do player têm aviso
+   clicável por cima do vídeo — nunca pausado/morto sem caminho */
+#yt-tap-play {
+  position: absolute; inset: 0; z-index: 3; width: 100%; height: 100%;
+  display: flex; flex-direction: column; gap: 8px; align-items: center;
+  justify-content: center; text-align: center; cursor: pointer;
+  background: rgba(0,0,0,.62); color: #fff; border: 0;
+  font-size: 20px; font-weight: 700; padding: 20px;
+}
+#yt-tap-play small { font-size: 13.5px; font-weight: 400; color: #ddd; max-width: 420px; }
+#yt-tap-play.hidden, #yt-api-error.hidden { display: none; }
+#yt-api-error {
+  position: absolute; inset: 0; z-index: 4;
+  display: flex; flex-direction: column; gap: 12px; align-items: center;
+  justify-content: center; text-align: center; padding: 20px;
+  background: rgba(0,0,0,.78); color: #fff; font-size: 15px; line-height: 1.5;
+}
 #yt-side { width: 280px; flex-shrink: 0; overflow-y: auto; min-height: 0; }
 #yt-side h4 { font-size: 12px; text-transform: uppercase; color: var(--text-dim); margin: 12px 0 6px; }
 #yt-url {
@@ -2635,3 +2652,19 @@ body.reduce-motion #msg-sheet { animation: none; }
   #mobile-stage-chat-seg button { min-height: 38px; padding: 6px; }
   #stage-controls .vc-btn.big { width: 44px; height: 44px; }
 }
+
+/* ---------- travamentos pacote 3 frente B ---------- */
+/* item 69: contador de caracteres perto/acima do limite */
+#char-counter {
+  flex-shrink: 0; align-self: flex-end; padding-bottom: 10px;
+  font-size: 11.5px; color: var(--text-faint); white-space: nowrap;
+}
+#char-counter.over { color: var(--red); font-weight: 700; }
+.msg-edit-counter { font-size: 11.5px; color: var(--text-faint); align-self: center; }
+.msg-edit-counter.over { color: var(--red); font-weight: 700; }
+/* item 37: barra de envio com botão Cancelar */
+#attach-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+#attach-bar.hidden { display: none; }
+.attach-cancel { flex-shrink: 0; }
+/* item 66: fixada sem conteúdo carregado (ainda desafixa) */
+.panel-item.pin-missing .p-text { color: var(--text-faint); font-style: italic; }

@@ -891,6 +891,68 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   nada muda. As abas do admin também ficam em fileira rolável com
   alvos de toque no celular.
 
+
+### 🧯 Pacote dos travamentos (2.11.0)
+
+Auditoria de estados presos (itens 36–41 e 57–74): nada fica
+travado em silêncio — ou destrava sozinho, ou avisa com caminho de
+volta.
+
+- **Voz e mídia** — banido/expulso/desconectado pelo dono sai da voz
+  na hora e não reentra sozinho no próximo login; castigo para
+  câmera/tela/prévia sem tirar da sala, e a presença do servidor
+  reconcilia sala velha (36). Arrastar arquivo para fora do chat não
+  navega a página nem derruba a call (38). Abrir Configurações não
+  pede câmera/microfone — só a aba Voz e vídeo pede, e a escolha
+  salva não some sem permissão (39). Troca de mic/câmera e prévia de
+  tela assíncronas são revalidadas (geração/sala/stream): captura
+  órfã para em vez de ressuscitar (40, 60). Conexão com uma pessoa
+  que morre tenta ICE restart e recria o peer com teto, sem precisar
+  sair e reentrar (59). Microfone/câmera que some desliga e avisa —
+  nenhum outro aparelho abre sozinho; desmutar/ligar tenta de novo
+  (74).
+- **Rede, chat e push** — todo fetch tem prazo e upload tem botão
+  Cancelar: túnel congelado não trava envio, foto, backup nem a tela
+  inicial (37). Editor destrava em recusa, queda e prazo, com o
+  texto no lugar (57). Histórico que não responde é pedido de novo
+  com espera crescente, aviso e botão (58). Apelido/senha/código só
+  gravam depois do welcome confirmar a entrada (e senha de dono só
+  se entrou como dono) (63). Rascunhos e leitura são separados por
+  apelido, com migração do formato antigo (64). Apagar mensagem
+  não-lida desconta do contador e sai das menções (65). Fixada
+  antiga aparece com conteúdo e dá para desafixar mesmo fora do
+  histórico carregado (66). Busca na DM e caixa de menções têm prazo
+  e novas tentativas limitadas, com aviso e botão (67). Envio e
+  recusa se correlacionam por `client_msg_id`: "ok" repetido
+  recusado volta para a caixa, confirmado não volta (68). Contador
+  perto do limite de 2000 caracteres e bloqueio claro acima dele —
+  colar texto longo não corta em silêncio (69). Push só é "ativado"
+  com confirmação do servidor para aquele apelido+inscrição, e a
+  rotação da inscrição reenvia sozinha (41). Tocar na notificação
+  abre o canal/DM da menção (70).
+- **YouTube juntos** — autoplay bloqueado ao recarregar/reconectar
+  não fica pausado para sempre nem pausa para todo mundo: tenta
+  retomar sincronizado e mostra **▶ Clique para tocar**, que retoma
+  na posição do servidor e some ao tocar (61). API do player
+  bloqueada tem prazo, novas tentativas limitadas e aviso com
+  **Tentar de novo**; player que morre recria do zero. Enviar link
+  sem conexão não perde o link (o campo só limpa após enviar, e
+  link recusado volta para o campo); clique duplo em adicionar/
+  tocar agora não duplica, e pular/remover são idempotentes
+  (item_id) (62).
+- **Aplicativo de PC** — recarregar a página durante a call não
+  adia a atualização para sempre: a página avisa o estado de voz ao
+  carregar, no welcome e ao sair, e o app zera o estado a cada
+  navegação/recarregamento; voltar para a janela também oferece o
+  aviso adiado (71). Conectar um endereço manual que falha retoma a
+  busca automática do link no ritmo normal, e endereço HTTPS morto
+  nem navega (não cai na página de erro do túnel) (72). Atalho só de
+  modificador (Ctrl), combinação (Ctrl+V) ou botão do mouse em
+  mutar/ensurdecer é recusado na captura com explicação — o atalho é
+  uma tecla só (ou mouse no apertar-para-falar), para funcionar
+  igual dentro e fora do app; atalho antigo inválido é avisado em
+  vez de morrer em silêncio (73).
+
 ---
 
 ## ⚠️ Limites honestos (importante)

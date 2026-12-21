@@ -57,7 +57,27 @@ const api = new Function(
   " inviteStatus, inviteUsesLabel, summarizePeerDiag, diagReason," +
   " readableNameColor, shouldGroupMessage, sameMessageDay, isJumboEmoji," +
   " mobileStageChatView, settingsMobileView, drawerClosesForOverlay," +
-  " messageSheetActions, ytEmptyHint, headerIconButtonsFit };"
+  " messageSheetActions, ytEmptyHint, headerIconButtonsFit," +
+  " voiceEvictionPlan, entryRefusalPlan, presenceVoiceReconcile," +
+  " fileDropPlan, deviceOptionsPlan, settingsTabNeedsDevices," +
+  " deviceLabelsPlan, asyncCaptureStillValid, peerRecoveryPlan," +
+  " peerRecreateDelayMs, PEER_RECREATE_MAX, deviceGonePlan," +
+  " FETCH_TIMEOUTS_MS, fetchTimeoutFor, fetchErrorText," +
+  " normalizePushConfirmed, pushConfirmedMatches, pushStatusPlan," +
+  " historyRetryDelayMs, HISTORY_RESPONSE_TIMEOUT_MS," +
+  " loginPersistPlan, ownerKeyOf, normalizeDraftsByOwner," +
+  " draftsForOwner, withOwnerDrafts, normalizeReadStateByOwner," +
+  " readStateForOwner, withOwnerReadState, deleteUnreadPlan," +
+  " DM_SEARCH_TIMEOUT_MS, DM_SEARCH_MAX_ATTEMPTS, dmSearchRetryPlan," +
+  " restorePostedPlan, validClientMsgId, MESSAGE_MAX_CHARS," +
+  " messageCharCount, composerCharState, parsePushDest," +
+  " pinnedPanelItems," +
+  " ytAutoplayPlan, YT_AUTOPLAY_GRACE_MS, ytPausedEventPlan," +
+  " YT_API_TIMEOUT_MS, YT_API_MAX_ATTEMPTS, ytApiRetryDelayMs," +
+  " ytApiLoadPlan, YT_SUBMIT_DEDUP_MS, ytSubmitPlan," +
+  " appVoiceNotifyPlan, SHORTCUT_MODIFIER_CODES," +
+  " globalShortcutSupportedCode, shortcutCapturePlan," +
+  " shortcutMouseCapturePlan, savedShortcutProblem };"
 )();
 
 let passed = 0, failed = 0;
@@ -111,7 +131,23 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   inviteStatus, inviteUsesLabel, summarizePeerDiag, diagReason,
   readableNameColor, shouldGroupMessage, sameMessageDay, isJumboEmoji,
   mobileStageChatView, settingsMobileView, drawerClosesForOverlay,
-  messageSheetActions, ytEmptyHint, headerIconButtonsFit } = api;
+  messageSheetActions, ytEmptyHint, headerIconButtonsFit,
+  voiceEvictionPlan, entryRefusalPlan, presenceVoiceReconcile,
+  fileDropPlan, deviceOptionsPlan, settingsTabNeedsDevices,
+  fetchTimeoutFor, fetchErrorText, normalizePushConfirmed,
+  pushConfirmedMatches, pushStatusPlan, historyRetryDelayMs,
+  loginPersistPlan, normalizeDraftsByOwner, draftsForOwner,
+  withOwnerDrafts, normalizeReadStateByOwner, readStateForOwner,
+  withOwnerReadState, deleteUnreadPlan, dmSearchRetryPlan,
+  restorePostedPlan, validClientMsgId, messageCharCount,
+  composerCharState, parsePushDest, pinnedPanelItems,
+  deviceLabelsPlan, asyncCaptureStillValid, peerRecoveryPlan,
+  peerRecreateDelayMs, PEER_RECREATE_MAX, deviceGonePlan,
+  ytAutoplayPlan, YT_AUTOPLAY_GRACE_MS, ytPausedEventPlan,
+  YT_API_TIMEOUT_MS, YT_API_MAX_ATTEMPTS, ytApiRetryDelayMs,
+  ytApiLoadPlan, YT_SUBMIT_DEDUP_MS, ytSubmitPlan, appVoiceNotifyPlan,
+  globalShortcutSupportedCode, shortcutCapturePlan,
+  shortcutMouseCapturePlan, savedShortcutProblem } = api;
 
 // --- qualidade da conexão ---
 check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
@@ -1870,6 +1906,605 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     css210.includes("@media (max-width: 760px) and (max-height: 500px)") &&
     css210.includes("body.members-mobile-open #member-list {") &&
     app210.includes("layout.membersMobileOpen = !layout.membersMobileOpen;"));
+}
+
+
+// --- travamentos pacote 3 frente A (36/38/39/40/59/60/74) ---
+{
+  const norm = (f) => fs.readFileSync(path.join(dir, f), "utf8").replace(/\r\n/g, "\n"); // Windows checkout usa CRLF
+  const appA = norm("web/app.js");
+
+  // item 36: banido/revogado/expulso/castigado
+  check("36 eviction: ban/kick/disconnect sai da voz e limpa quero-voltar",
+    ["ban", "kick", "disconnect", "disconnect_voice"].every((a) => {
+      const p = voiceEvictionPlan(a);
+      return p.leaveVoice && p.clearWant && p.stopCapture;
+    }));
+  check("36 eviction: castigo para captura mas fica ouvindo na sala",
+    (() => { const p = voiceEvictionPlan("timeout");
+      return !p.leaveVoice && !p.clearWant && p.stopCapture; })() &&
+    !voiceEvictionPlan("server_mute").stopCapture &&
+    !voiceEvictionPlan("move").leaveVoice &&
+    !voiceEvictionPlan("").leaveVoice);
+  check("36 recusa: banido/expulso e erro pre-login limpam desejo de voz",
+    entryRefusalPlan({ authed: true, message: "Você foi banido do servidor" }).clearWant &&
+    entryRefusalPlan({ authed: true, message: "você foi expulso" }).leaveVoice &&
+    entryRefusalPlan({ authed: false, message: "Senha errada" }).refused &&
+    !entryRefusalPlan({ authed: true, message: "Sala cheia" }).refused);
+  check("36 presenca: servidor sem minha sala = sair; outra sala = adotar; join pendente nao reconcilia",
+    presenceVoiceReconcile({ authed: true, localChannel: "voz1", serverChannel: null }) === "leave" &&
+    presenceVoiceReconcile({ authed: true, localChannel: "voz1", serverChannel: "voz2" }) === "adopt" &&
+    presenceVoiceReconcile({ authed: true, localChannel: "voz1", serverChannel: "voz1" }) === "none" &&
+    presenceVoiceReconcile({ authed: true, localChannel: "voz1", serverChannel: null, pendingChannel: "voz1" }) === "none" &&
+    presenceVoiceReconcile({ authed: true, localChannel: "voz1", serverChannel: null, joining: true }) === "none" &&
+    presenceVoiceReconcile({ authed: false, localChannel: "voz1", serverChannel: null }) === "none" &&
+    presenceVoiceReconcile({ authed: true, localChannel: null, serverChannel: "voz1" }) === "none");
+  check("36 cliente: revogado/recusado sai antes de fechar socket, onclose nao grava voltar bloqueado",
+    appA.includes("state.wantVoiceChannel = null;\n      if (voice.channelId || voice.joinPendingGen !== null) leaveVoice(false);") &&
+    appA.includes("if (voice.channelId && !state.entryBlocked)") &&
+    appA.includes("const eviction = voiceEvictionPlan(msg.action);") &&
+    appA.includes("presenceVoiceReconcile({") &&
+    appA.includes("stopPreviewLoop(); // sem conexão não captura prévia (36/60)"));
+  check("36 cliente: castigo para camera/tela/previa e barra religar",
+    appA.includes("// castigo começou (36): câmera/tela/prévia param na hora") &&
+    appA.includes("a câmera volta quando o prazo acabar") &&
+    appA.includes("a tela volta quando o prazo acabar"));
+
+  // item 38: drop fora do chat
+  check("38 drop: arquivo fora do chat bloqueia, dentro envia, texto/canal ignora",
+    fileDropPlan(["Files"], false) === "block" &&
+    fileDropPlan(["Files", "text/plain"], true) === "allow-chat" &&
+    fileDropPlan(["text/plain"], false) === "ignore" &&
+    fileDropPlan([], false) === "ignore" &&
+    fileDropPlan(null, false) === "ignore");
+  check("38 cliente: documento bloqueia dragover/drop de arquivo, chat mantem envio",
+    appA.includes('document.addEventListener("dragover"') &&
+    appA.includes('document.addEventListener("drop"') &&
+    appA.includes('if (plan === "block") e.preventDefault();') &&
+    appA.includes("if (e.dataTransfer) sendFiles(e.dataTransfer.files);") &&
+    appA.includes('e.dataTransfer.dropEffect = plan === "allow-chat" ? "copy" : "none";'));
+
+  // item 39: configuracoes sem pedir camera/mic ao abrir
+  check("39 opcoes: sem permissao rotulo generico e escolha salva preservada",
+    (() => {
+      const opts = deviceOptionsPlan(
+        [{ kind: "audioinput", deviceId: "a1", label: "" },
+         { kind: "videoinput", deviceId: "v1", label: "Cam" }],
+        "audioinput", "sumido", "Microfone padrão");
+      return opts.length === 3 && opts[0].value === "" &&
+        opts[1].label === "Microfone padrão 1" &&
+        opts[2].value === "sumido" && opts[2].preserved === true;
+    })() &&
+    deviceOptionsPlan([{ kind: "audioinput", deviceId: "a1", label: "Mic" }],
+      "audioinput", "a1", "Microfone padrão").length === 2 &&
+    deviceOptionsPlan(null, "audioinput", "", "Microfone padrão").length === 1);
+  check("39 permissao: so aba Voz e video; rotulo conhecido nao pede; negado nao insiste",
+    settingsTabNeedsDevices("Voz e vídeo") &&
+    !settingsTabNeedsDevices("Aparência") &&
+    !settingsTabNeedsDevices("Meu perfil") &&
+    deviceLabelsPlan({ labelsKnown: true }) === "enumerate" &&
+    deviceLabelsPlan({ labelsKnown: false, denied: true }) === "skip" &&
+    deviceLabelsPlan({ labelsKnown: false }) === "request");
+  check("39 cliente: abrir mostra primeiro sem getUserMedia; aba/teste pedem",
+    (() => {
+      const open = appA.slice(appA.indexOf("async function openSettings()"),
+        appA.indexOf("function updateSettingsModeRows()"));
+      return !open.includes("getUserMedia") &&
+        open.indexOf('$("settings-modal").classList.remove("hidden")') <
+          open.indexOf("populateDevices().catch") &&
+        appA.includes("if (settingsTabNeedsDevices(rotulo))") &&
+        appA.includes("async function ensureDeviceLabels()");
+    })());
+
+  // itens 40/60: captura assincrona revalidada
+  check("40/60 captura: geracao/sala/stream diferentes invalidam; iguais valem",
+    asyncCaptureStillValid({ gen: 2, channelId: "v1", streamId: "s1" },
+      { gen: 2, channelId: "v1", streamId: "s1", authed: true, enabled: true, trackLive: true }) &&
+    !asyncCaptureStillValid({ gen: 2, channelId: "v1" },
+      { gen: 3, channelId: "v1" }) &&
+    !asyncCaptureStillValid({ gen: 2, channelId: "v1" },
+      { gen: 2, channelId: null }) &&
+    !asyncCaptureStillValid({ streamId: "s1" }, { streamId: null }) &&
+    !asyncCaptureStillValid({ gen: 1 }, { gen: 1, authed: false }) &&
+    !asyncCaptureStillValid({ gen: 1 }, { gen: 1, enabled: false }) &&
+    !asyncCaptureStillValid({ gen: 1 }, { gen: 1, trackLive: false }) &&
+    !asyncCaptureStillValid(null, { gen: 1 }));
+  check("40 cliente: troca de mic com trava, orfa para, erro por peer isolado",
+    appA.includes("const captured = { gen: ++voice.micSwitchGen, channelId: voice.channelId };") &&
+    appA.includes("stream.getTracks().forEach((t) => t.stop()); // órfã: ninguém usa") &&
+    appA.includes("voice.micSwitchGen++; // troca de mic em voo não ressuscita captura (40)") &&
+    appA.includes("for (let sweep = 0; sweep < 2; sweep++)") &&
+    appA.includes("peer.senders.mic = null; failures++;"));
+  check("60 cliente: previa revalida geracao/estado antes de enviar e nao empilha",
+    appA.includes("let previewInFlight = false;") &&
+    appA.includes("if (!stillValid() || !previewAudience()) return;") &&
+    appA.includes("voice.previewGen++; // captura de prévia em voo não envia mais (60)") &&
+    appA.includes("stopPreviewLoop(); // prévia em voo é invalidada (60), mesmo sem tela"));
+
+  // item 59: peer morto recriado com teto
+  check("59 recuperacao: impolite reinicia, esgotado recria, polite espera e recria, teto desiste",
+    peerRecoveryPlan({ polite: false, attempts: 0, recreations: 0, state: "failed" }).action === "restart" &&
+    peerRecoveryPlan({ polite: false, attempts: ICE_RESTART_MAX_ATTEMPTS, recreations: 0, state: "failed" }).action === "recreate" &&
+    peerRecoveryPlan({ polite: true, attempts: 0, recreations: 0, state: "disconnected" }).delayMs === 20000 &&
+    peerRecoveryPlan({ polite: true, attempts: 0, recreations: PEER_RECREATE_MAX, state: "failed" }).action === "giveup" &&
+    peerRecoveryPlan({ polite: false, attempts: 0, recreations: 0, state: "connected" }).action === "none" &&
+    peerRecreateDelayMs(0) === 5000 && peerRecreateDelayMs(1) === 15000 &&
+    peerRecreateDelayMs(2) === 45000 && peerRecreateDelayMs(9) === 45000);
+  check("59 cliente: recria preservando assistir, conectado renova orcamento",
+    appA.includes("function recreatePeer(peer)") &&
+    appA.includes("const fresh = ensurePeer(peer.id, carry);") &&
+    appA.includes("syncOutgoingVideo(fresh); // assistir/tela/câmera como estavam") &&
+    appA.includes("peer.recreations = 0; // conectou: orçamento de recriação renova (59)") &&
+    appA.includes('pc.connectionState === "failed"'));
+
+  // item 74: dispositivo que some desliga
+  check("74 sumiu: em uso fora da lista desliga; escolhido voltou troca; sem ids nao mexe",
+    deviceGonePlan({ currentId: "a1", chosenId: "", deviceIds: ["a2"] }) === "turn-off" &&
+    deviceGonePlan({ currentId: "a1", chosenId: "a2", deviceIds: ["a2"] }) === "turn-off" &&
+    deviceGonePlan({ currentId: "a1", chosenId: "a2", deviceIds: ["a1", "a2"] }) === "switch-chosen" &&
+    deviceGonePlan({ currentId: "a1", chosenId: "a1", deviceIds: ["a1"] }) === "none" &&
+    deviceGonePlan({ currentId: "a1", chosenId: "", deviceIds: ["", ""] }) === "none" &&
+    deviceGonePlan({ currentId: "", chosenId: "a2", deviceIds: ["a2"] }) === "none");
+  check("74 cliente: mic/camera somem desligam com aviso, sem abrir padrao; desmutar religa",
+    appA.includes("function handleMicLost()") &&
+    appA.includes("function handleCameraLost()") &&
+    appA.includes('if (plan === "turn-off") handleMicLost();') &&
+    appA.includes('if (plan === "turn-off") handleCameraLost();') &&
+    !appA.includes("passei para o padrão sem sair da sala") &&
+    !appA.includes("passei para a padrão sem sair da sala") &&
+    appA.includes("desmutar é o pedido da pessoa — só agora captura de novo") &&
+    appA.includes("rawTrack.onended = () => {") &&
+    appA.includes("watchCameraTrackEnded(stream); // sumiu: desliga e avisa (74)"));
+  check("74 cliente: devicechange repetido serializa e avisa volta uma vez",
+    appA.includes("if (deviceChangeRunning) { deviceChangeQueued = true; return; }") &&
+    appA.includes("voice.micLostNotified = true;"));
+  check("irmaos: parar camera/tela invalida abertura/troca em voo",
+    appA.includes("voice.camGen++; // abertura/troca em voo não ressuscita a câmera") &&
+    appA.includes("voice.screenGen++; // abertura em voo não ressuscita a tela") &&
+    appA.includes("voice.camStream !== replacingStream"));
+}
+
+// --- travamentos pacote 3 frente B (37/41/57/58/63/64/65/66/67/68/69/70) ---
+{
+  const norm = (f) => fs.readFileSync(path.join(dir, f), "utf8").replace(/\r\n/g, "\n"); // Windows checkout usa CRLF
+  const appB = norm("web/app.js");
+  const swB = norm("web/sw.js");
+  const htmlB = norm("web/index.html");
+  const rsB = norm("src/main.rs");
+
+  // item 37: timeout em todo fetch + cancelar upload
+  check("37 prazos: config/health curtos, upload/backup longos mas finitos",
+    fetchTimeoutFor("config") === 10000 && fetchTimeoutFor("health") === 10000 &&
+    fetchTimeoutFor("upload") === 120000 && fetchTimeoutFor("backup") === 120000 &&
+    fetchTimeoutFor("avatar") === 60000 && fetchTimeoutFor("outro") === 30000);
+  check("37 erro em portugues simples: cancelado, prazo, rede",
+    fetchErrorText("upload", "AbortError", true, false).includes("cancelado por você") &&
+    fetchErrorText("upload", "AbortError", false, true).includes("demorou demais") &&
+    fetchErrorText("banner", "TypeError", false, false).includes("Sem conexão"));
+  check("37 cliente: nenhum fetch fora do wrapper com AbortController",
+    (appB.match(/await fetch\(/g) || []).length === 1 &&
+    appB.includes("async function fetchComPrazo(") &&
+    appB.includes("new AbortController()") &&
+    appB.includes('fetchJsonComPrazo("/api/config"') &&
+    appB.includes('fetchJsonComPrazo("/api/banner"') &&
+    appB.includes('fetchJsonComPrazo("/api/admin/server-icon"') &&
+    appB.includes('fetchComPrazo("/api/admin/backup"') &&
+    appB.includes('fetchComPrazo("rnnoise.wasm"') &&
+    appB.includes('"/api/health"'));
+  check("37 upload: botao cancelar, fila libera em prazo/cancelamento/rede",
+    appB.includes('cancelBtn.textContent = "Cancelar envio"') &&
+    appB.includes("uploadAbort.abort()") &&
+    appB.includes('e.code === "timeout" || e.code === "cancelled"') &&
+    appB.includes("rnnoiseWasmPromise = null; // falha não fica guardada"));
+  check("37 sw: navegacao/assets/api com prazo, pagina offline idem",
+    swB.includes("function fetchComPrazo(req, ms)") &&
+    swB.includes("fetchComPrazo(req, 15000)") &&
+    swB.includes("fetchComPrazo(req, 30000)") &&
+    !swB.includes("event.respondWith(fetch(req))"));
+
+  // item 41: push so confirma com OK do servidor; rotacao reenvia
+  check("41 estado: inscricao sem confirmacao nunca e ativado",
+    pushStatusPlan({ supported: true, hasSubscription: true, confirmed: false }) === "unconfirmed" &&
+    pushStatusPlan({ supported: true, hasSubscription: true, confirmed: true }) === "on" &&
+    pushStatusPlan({ supported: true, hasSubscription: false }) === "off" &&
+    pushStatusPlan({ supported: true, hasSubscription: true, confirmed: true, pending: true }) === "pending" &&
+    pushStatusPlan({ supported: false }) === "unsupported" &&
+    // desativar: sem inscricao local ja e desativado, sem aguardar
+    pushStatusPlan({ supported: true, hasSubscription: false, pending: true }) === "off");
+  check("41 confirmacao vale p/ apelido+endpoint exatos",
+    pushConfirmedMatches({ nick: "Rafael", endpoint: "https://x/1" }, "rafael", "https://x/1") &&
+    !pushConfirmedMatches({ nick: "Rafael", endpoint: "https://x/1" }, "Bia", "https://x/1") &&
+    !pushConfirmedMatches({ nick: "Rafael", endpoint: "https://x/1" }, "Rafael", "https://x/2") &&
+    normalizePushConfirmed({ nick: "", endpoint: "x" }) === null &&
+    normalizePushConfirmed(null) === null);
+  check("41 cliente: sucesso so no push_status; sem conexao avisa e nao ativa",
+    appB.includes("confirmado pelo servidor") &&
+    appB.includes("as notificações NÃO foram ativadas") &&
+    appB.includes("async function syncPushSubscription()") &&
+    appB.includes('data.type === "fst-push-rotated"') &&
+    rsB.includes('"endpoint": endpoint_now'));
+  check("41 sw: pushsubscriptionchange reinscreve e avisa as janelas",
+    swB.includes('addEventListener("pushsubscriptionchange"') &&
+    swB.includes("fst-push-rotated"));
+
+  // item 57: editor destrava
+  check("57 cliente: salvar destrava em recusa, queda e prazo; texto fica",
+    appB.includes("function unlockOpenEditor(") &&
+    appB.includes("unlockOpenEditor(msg.message_id || null)") &&
+    appB.includes("A conexão caiu — sua edição ficou aberta") &&
+    appB.includes("O servidor não respondeu à edição") &&
+    appB.includes('saveBtn.textContent = on ? "Salvando…" : "Salvar"') &&
+    rsB.includes("fn err_json_edit(") && rsB.includes("fn err_json_dm_edit("));
+
+  // item 58: historico pede de novo
+  check("58 espera crescente com teto de 30s",
+    historyRetryDelayMs(0) === 2000 && historyRetryDelayMs(1) === 4000 &&
+    historyRetryDelayMs(2) === 8000 && historyRetryDelayMs(3) === 16000 &&
+    historyRetryDelayMs(4) === 30000 && historyRetryDelayMs(99) === 30000);
+  check("58 cliente: retry sem duplicar, so destino na tela, aviso+botao",
+    appB.includes("function scheduleHistoryRetry(") &&
+    appB.includes("historyDestIsCurrent(key)") &&
+    appB.includes("data-history-retry") &&
+    appB.includes("Continuo tentando sozinho"));
+
+  // item 63: credencial so apos welcome
+  check("63 plano: recusado nao grava nada; aceito grava digitado; dono so se dono",
+    loginPersistPlan({ nick: "Bia", senha: "errada" }, null) === null &&
+    loginPersistPlan(null, { name: "Bia" }) === null &&
+    (() => { const p = loginPersistPlan(
+      { nick: "Bia", senha: "certa", pin: "1234", donoSenha: "dono" },
+      { name: "Bia", isOwner: false });
+      return p.nick === "Bia" && p.senha === "certa" && p.pin === "1234" &&
+        p.donoSenha === undefined; })() &&
+    loginPersistPlan({ nick: "Rafael", donoSenha: "dono" },
+      { name: "Rafael", isOwner: true }).donoSenha === "dono" &&
+    loginPersistPlan({ nick: "Bia" }, { name: "Bia" }).senha === undefined);
+  check("63 cliente: enter/config nao gravam apelido/senha antes do welcome",
+    appB.includes("let pendingLogin = null") &&
+    appB.includes("pendingLogin = { nick: newNick }") &&
+    !appB.includes('settings.nick = nick;\n  saveSettings();') &&
+    appB.includes("const plan = loginPersistPlan(pendingLogin,") &&
+    // irmao: senha de dono nas configuracoes so grava apos owner_ok
+    appB.includes("pendingOwnerLogin = senha;") &&
+    appB.includes('sessionStorage.setItem("fst-dono-senha", pendingOwnerLogin)'));
+
+  // item 64: rascunho/leitura por apelido + migracao
+  check("64 rascunho: separado por apelido, antigo migra p/ salvo",
+    (() => {
+      const legacy = { v: 1, drafts: { "chan:geral": { text: "oi", at: 5 } } };
+      const byOwner = normalizeDraftsByOwner(null, legacy, "Rafael");
+      return draftsForOwner(byOwner, "rafael")["chan:geral"].text === "oi" &&
+        Object.keys(draftsForOwner(byOwner, "Bia")).length === 0 &&
+        // sem apelido salvo, o antigo e descartado (nao vaza p/ quem logar)
+        Object.keys(normalizeDraftsByOwner(null, legacy, "")).length === 0;
+    })());
+  check("64 rascunho: gravar um apelido nao apaga o do outro; teto de donos",
+    (() => {
+      let byOwner = withOwnerDrafts({}, "Rafael",
+        { "chan:geral": { text: "do rafael", at: 1 } }, 1);
+      byOwner = withOwnerDrafts(byOwner, "Bia",
+        { "dm:rafael": { text: "da bia", at: 2 } }, 2);
+      if (draftsForOwner(byOwner, "Rafael")["chan:geral"].text !== "do rafael")
+        return false;
+      if (draftsForOwner(byOwner, "Bia")["dm:rafael"].text !== "da bia")
+        return false;
+      for (let i = 0; i < 15; i++)
+        byOwner = withOwnerDrafts(byOwner, "pessoa" + i,
+          { "chan:geral": { text: "x" + i, at: i } }, 100 + i);
+      return Object.keys(byOwner).length === 10;
+    })());
+  check("64 leitura: separada por apelido, migracao igual",
+    (() => {
+      const legacy = { channels: { geral: { id: "m1", ts: 10 } },
+                       dms: {}, mentions_ts: 5, mentions_read_ids: ["m0"] };
+      const byOwner = normalizeReadStateByOwner(null, legacy, "Rafael");
+      const mine = readStateForOwner(byOwner, "RAFAEL");
+      const other = readStateForOwner(byOwner, "Bia");
+      return mine.channels.geral.id === "m1" && mine.mentions_ts === 5 &&
+        Object.keys(other.channels).length === 0 &&
+        Object.keys(normalizeReadStateByOwner(null, legacy, "")).length === 0;
+    })() &&
+    (() => {
+      let byOwner = withOwnerReadState({}, "Rafael",
+        { channels: { geral: { id: "m1", ts: 1 } } }, 1);
+      byOwner = withOwnerReadState(byOwner, "Bia",
+        { channels: { geral: { id: "m9", ts: 9 } } }, 2);
+      return readStateForOwner(byOwner, "Rafael").channels.geral.id === "m1" &&
+        readStateForOwner(byOwner, "Bia").channels.geral.id === "m9";
+    })());
+  check("64 cliente: chaves v2 por dono, antiga removida, troca no hello/welcome",
+    appB.includes('"fst-drafts-v2"') && appB.includes('"fst-read-state-v2"') &&
+    appB.includes('localStorage.removeItem("fst-drafts-v1")') &&
+    appB.includes('localStorage.removeItem("fst-read-state-v1")') &&
+    appB.includes("function ensureOwnerState(nick)") &&
+    appB.includes("ensureOwnerState(state.name); // read_state do hello"));
+
+  // item 65: badge fantasma ao apagar
+  check("65 plano: nao-lida de outro depois do marcador desconta; minha/lida nao",
+    (() => {
+      const base = { myUserId: "u1", myName: "Rafael", marker: { id: "m1", ts: 100 } };
+      const other = { id: "m2", author: "Bia", author_id: "u2",
+                      content: "oi", timestamp: 200 };
+      const mention = { ...other, id: "m3", content: "oi @Rafael" };
+      const mine = { ...other, id: "m4", author: "Rafael", author_id: "u1" };
+      const read = { ...other, id: "m0", timestamp: 50 };
+      const system = { ...other, id: "m5", author: "Sistema",
+                       author_id: "fst-system", system: true };
+      return deleteUnreadPlan({ ...base, message: other }).unread &&
+        !deleteUnreadPlan({ ...base, message: other }).mention &&
+        deleteUnreadPlan({ ...base, message: mention }).mention &&
+        !deleteUnreadPlan({ ...base, message: mine }).unread &&
+        !deleteUnreadPlan({ ...base, message: read }).unread &&
+        !deleteUnreadPlan({ ...base, message: system }).unread &&
+        deleteUnreadPlan({ ...base, message: other, isDm: true }).unread &&
+        !deleteUnreadPlan({ ...base, message: null }).unread;
+    })());
+  check("65 cliente+servidor: apagar desconta contador/mencoes/DM",
+    appB.includes("const plan = deleteUnreadPlan({") &&
+    appB.includes("state.mentionsItems = state.mentionsItems") &&
+    rsB.includes('"mention_everyone": gone.mention_everyone') &&
+    rsB.includes('"from_id": msg.from_id'));
+
+  // item 66: fixada antiga visivel e desafixavel
+  check("66 itens: conteudo carregado, do servidor e sem conteudo aparecem",
+    (() => {
+      const items = pinnedPanelItems(["a", "b", "c"],
+        [{ id: "a", content: "carregada" }],
+        [{ id: "b", content: "do servidor" }, { id: "a", content: "velha" }]);
+      return items.length === 3 &&
+        items[0].message.content === "carregada" &&
+        items[1].message.content === "do servidor" &&
+        items[2].id === "c" && items[2].message === null;
+    })());
+  check("66 cliente+servidor: pin_messages e desafixar sem mensagem",
+    appB.includes("state.pinMessages") && appB.includes("pin-missing") &&
+    appB.includes("Dá para desafixar pelo ✕") &&
+    rsB.includes("fn pinned_channel_messages(") &&
+    rsB.includes('"pin_messages": pin_messages') &&
+    rsB.includes("desafixar NÃO") &&
+    rsB.includes("desafixar não exige a mensagem existir"));
+
+  // item 67: busca DM com prazo
+  check("67 retry: 3 tentativas e para",
+    dmSearchRetryPlan(1).retry && dmSearchRetryPlan(1).nextAttempt === 2 &&
+    dmSearchRetryPlan(2).retry && !dmSearchRetryPlan(3).retry &&
+    !dmSearchRetryPlan(9).retry);
+  check("67 cliente: prazo, tentativa mostrada, aviso+botao, mencoes idem",
+    appB.includes("function startDmSearch(") &&
+    appB.includes("A busca não respondeu") &&
+    appB.includes("data-search-retry") &&
+    appB.includes("function requestMentionsWithRetry()"));
+
+  // item 68: correlacao por client_msg_id
+  check("68 plano: ok repetido recusado volta; confirmado nao volta",
+    restorePostedPlan({ clientMsgId: "id-2", pendingIds: ["id-1", "id-2"],
+      ackedIds: [], foundByText: true, identicalRecentSends: 2 }) === false &&
+    restorePostedPlan({ clientMsgId: "id-1", pendingIds: [],
+      ackedIds: ["id-1"], foundByText: true }) === true &&
+    restorePostedPlan({ clientMsgId: "", pendingIds: [], ackedIds: [],
+      foundByText: true, identicalRecentSends: 2 }) === false &&
+    restorePostedPlan({ clientMsgId: "", pendingIds: [], ackedIds: [],
+      foundByText: true, identicalRecentSends: 1 }) === true &&
+    restorePostedPlan({ clientMsgId: "", pendingIds: [], ackedIds: [],
+      foundByText: false, identicalRecentSends: 0 }) === false);
+  check("68 id valido e fiação cliente+servidor (ack/restore)",
+    validClientMsgId("550e8400-e29b-41d4-a716") &&
+    !validClientMsgId("curto") && !validClientMsgId("com espaco!!") &&
+    appB.includes("client_msg_id: clientMsgId") &&
+    appB.includes('case "message_ack":') &&
+    rsB.includes('"event": "message_ack"') &&
+    rsB.includes("fn valid_client_msg_id("));
+
+  // item 69: contador e limite sem corte silencioso
+  check("69 contador: aparece perto, bloqueia acima, conta como servidor",
+    composerCharState("oi").show === false &&
+    composerCharState("x".repeat(1800)).show === true &&
+    composerCharState("x".repeat(2000)).over === false &&
+    composerCharState("x".repeat(2001)).over === true &&
+    composerCharState("x".repeat(2001)).label.includes("passou do limite") &&
+    messageCharCount("  oi  ") === 2 &&
+    messageCharCount("😀😀") === 2);
+  check("69 cliente: sem maxlength cortando, contador e aviso ao colar",
+    !htmlB.includes('id="msg-input" rows="1" placeholder="Conversar em #geral — @pessoa, #canal, :emoji, /ajuda" autocomplete="off" maxlength') &&
+    htmlB.includes('id="char-counter"') &&
+    appB.includes("function updateCharCounter()") &&
+    appB.includes("Nada foi cortado: envie em partes") &&
+    !appB.includes('<textarea maxlength="2000"'));
+
+  // item 70: toque na notificacao navega
+  check("70 destino: canal/DM validos, lixo/externo nao navega",
+    parsePushDest("/?canal=geral").channelId === "geral" &&
+    parsePushDest("/?dm=Bia%20Maria").nick === "Bia Maria" &&
+    parsePushDest("/") === null && parsePushDest("") === null &&
+    parsePushDest("https://evil.example/?canal=geral") === null &&
+    parsePushDest("//evil.example/?dm=Bia") === null &&
+    parsePushDest("/?canal=com%20espaco") === null);
+  check("70 cliente+sw+servidor: postMessage, abertura no destino, url no push",
+    appB.includes('data.type === "fst-open-dest"') &&
+    appB.includes("function applyPushDest(dest)") &&
+    swB.includes('client.postMessage({ type: "fst-open-dest", url })') &&
+    swB.includes("self.clients.openWindow(url)") &&
+    rsB.includes("push_dest_url_channel(id)") &&
+    rsB.includes("push_dest_url_dm(&author)"));
+}
+
+
+
+// --- travamentos pacote 3 frente C (61/62/71/72/73) ---
+{
+  const norm = (f) => fs.readFileSync(path.join(dir, f), "utf8").replace(/\r\n/g, "\n"); // Windows checkout usa CRLF
+  const appC = norm("web/app.js");
+  const htmlC = norm("web/index.html");
+  const cssC = norm("web/style.css");
+  const deskJs = norm("desktop/src/main.js");
+  const deskRs = norm("desktop/src-tauri/src/main.rs");
+
+  // item 61: autoplay bloqueado tenta de novo e mostra clique p/ tocar
+  check("61 autoplay: graca tenta sem aviso, depois aviso clicavel",
+    ytAutoplayPlan({ hasCurrent: true, watching: true, serverPlaying: true,
+      playerState: 2, msSinceApply: 500 }).action === "retry-play" &&
+    ytAutoplayPlan({ hasCurrent: true, watching: true, serverPlaying: true,
+      playerState: 2, msSinceApply: 500 }).showNotice === false &&
+    ytAutoplayPlan({ hasCurrent: true, watching: true, serverPlaying: true,
+      playerState: 5, msSinceApply: YT_AUTOPLAY_GRACE_MS + 1 }).showNotice === true &&
+    ytAutoplayPlan({ hasCurrent: true, watching: true, serverPlaying: true,
+      playerState: -1, msSinceApply: 99999 }).showNotice === true);
+  check("61 autoplay: tocando/buffering/pausado p/ todos/fechado sem aviso",
+    [1, 3, 0].every((ps) => !ytAutoplayPlan({ hasCurrent: true,
+      watching: true, serverPlaying: true, playerState: ps,
+      msSinceApply: 99999 }).showNotice) &&
+    ytAutoplayPlan({ hasCurrent: true, watching: true,
+      serverPlaying: false, playerState: 2, msSinceApply: 99999 }).action === "none" &&
+    ytAutoplayPlan({ hasCurrent: false, watching: true,
+      serverPlaying: true, playerState: 2, msSinceApply: 99999 }).action === "none" &&
+    ytAutoplayPlan({ hasCurrent: true, watching: false,
+      serverPlaying: true, playerState: 2, msSinceApply: 99999 }).action === "none");
+  check("61 pausa: bloqueado nao pausa p/ todos, pausa da pessoa sincroniza",
+    ytPausedEventPlan({ serverPlaying: true, playedCurrent: false,
+      msSinceApply: 1000 }) === "autoplay-blocked" &&
+    ytPausedEventPlan({ serverPlaying: true, playedCurrent: true,
+      msSinceApply: 1000 }) === "user-pause" &&
+    ytPausedEventPlan({ serverPlaying: true, playedCurrent: false,
+      msSinceApply: 60000 }) === "user-pause" &&
+    ytPausedEventPlan({ serverPlaying: false, playedCurrent: false,
+      msSinceApply: 1000 }) === "none");
+  check("61 cliente: aviso clicavel retoma sincronizado e some ao tocar",
+    htmlC.includes('id="yt-tap-play"') &&
+    htmlC.includes("Clique para tocar") &&
+    cssC.includes("#yt-tap-play {") &&
+    appC.includes('$("yt-tap-play").addEventListener("click"') &&
+    appC.includes("function resumeYtSynced()") &&
+    appC.includes("yt.player.seekTo(expected, true)") &&
+    appC.includes("hideYtTapPlay(); // tocou: aviso some (61)") &&
+    appC.includes('plan === "autoplay-blocked"') &&
+    appC.includes("const plan = ytAutoplayPlan({"));
+  check("61 irmao: ended duplicado continua barrado, embed pulando sem aviso",
+    ytEndedShouldReport({ now: 10000, applyingUntil: 0, key: "a",
+      lastKey: "a", hasPlayer: true }) === false &&
+    appC.includes("if (!yt.embedSkipTimer) {"));
+
+  // item 62: API com prazo/retry, link nao se perde, debounce
+  check("62 api: prazo finito, retry limitado com espera crescente",
+    YT_API_TIMEOUT_MS === 12000 && YT_API_MAX_ATTEMPTS === 3 &&
+    ytApiRetryDelayMs(1) === 2000 && ytApiRetryDelayMs(2) === 4000 &&
+    ytApiRetryDelayMs(3) === 8000 && ytApiRetryDelayMs(99) === 10000 &&
+    ytApiLoadPlan({ loaded: true }) === "create" &&
+    ytApiLoadPlan({ loading: true, attempts: 1 }) === "wait" &&
+    ytApiLoadPlan({ attempts: 0 }) === "load" &&
+    ytApiLoadPlan({ attempts: YT_API_MAX_ATTEMPTS }) === "giveup" &&
+    ytApiLoadPlan({ attempts: 99, manual: true }) === "load");
+  check("62 submit: so limpa se enviou; offline/sem entrar mantem link",
+    ytSubmitPlan({ url: "https://youtu.be/x", authed: true,
+      connected: true, now: 1000 }).ok === true &&
+    ytSubmitPlan({ url: "https://youtu.be/x", authed: true,
+      connected: false, now: 1000 }).reason === "offline" &&
+    ytSubmitPlan({ url: "https://youtu.be/x", authed: true,
+      connected: false, now: 1000 }).clearField === false &&
+    ytSubmitPlan({ url: "https://youtu.be/x", authed: false,
+      connected: true, now: 1000 }).clearField === false &&
+    ytSubmitPlan({ url: " ", authed: true, connected: true }).reason === "empty");
+  check("62 submit: clique duplo mesmo link nao duplica, depois vale",
+    ytSubmitPlan({ url: "https://youtu.be/x", authed: true, connected: true,
+      now: 2000, lastUrl: "https://youtu.be/x", lastAt: 1000 }).reason === "duplicate" &&
+    ytSubmitPlan({ url: "https://youtu.be/x", authed: true, connected: true,
+      now: 1000 + YT_SUBMIT_DEDUP_MS, lastUrl: "https://youtu.be/x",
+      lastAt: 1000 }).ok === true &&
+    ytSubmitPlan({ url: "https://youtu.be/y", authed: true, connected: true,
+      now: 2000, lastUrl: "https://youtu.be/x", lastAt: 1000 }).ok === true);
+  check("62 cliente: api onerror/timeout/retry manual, player morto recria",
+    appC.includes("tag.onerror = fail;") &&
+    appC.includes("yt.apiTimer = setTimeout(fail, YT_API_TIMEOUT_MS);") &&
+    appC.includes('$("yt-api-retry").addEventListener("click"') &&
+    appC.includes("if (yt.player) destroyLocalYtPlayer(); // player morto recria do zero") &&
+    htmlC.includes('id="yt-api-error"') &&
+    appC.includes("O player do YouTube não respondeu"));
+  check("62 cliente: campo so limpa apos send, recusado volta, skip idempotente",
+    appC.includes('if (!send({ event: kind === "now" ? "yt_play_now" : "yt_enqueue", url }))') &&
+    appC.indexOf('if (!send({ event: kind === "now"') <
+      appC.indexOf('$("yt-url").value = ""; // só agora: enviou de verdade (62)') &&
+    appC.includes('if (!$("yt-url").value) $("yt-url").value = yt.pendingSubmit.url;') &&
+    appC.includes("if (cur && cur.id) payload.item_id = cur.id;") &&
+    appC.includes("yt.pendingSubmit = null; // servidor refletiu o envio (62)"));
+
+  // item 71: estado em voz velho nao adia atualizacao
+  check("71 plano: fora de voz avisa, em voz avisa, volta pendente espera join",
+    appVoiceNotifyPlan({ inVoice: false, wantVoice: false }) === false &&
+    appVoiceNotifyPlan({ inVoice: true, wantVoice: false }) === true &&
+    appVoiceNotifyPlan({ inVoice: false, wantVoice: true }) === null);
+  check("71 cliente: avisa ao carregar, no welcome, ao sair e no pagehide",
+    appC.includes("notifyAppVoiceState(false);\n  window.addEventListener(\"pagehide\"") &&
+    appC.includes("const plan = appVoiceNotifyPlan({ inVoice: !!voice.channelId,") &&
+    appC.includes("notifyAppVoiceState(!!voice.channelId);") &&
+    appC.includes("notifyAppVoiceState(true);") &&
+    appC.includes("notifyAppVoiceState(false);\n  releaseVoiceWakeLock();"));
+  check("71 desktop: navegacao zera, primeiro fora-de-voz age, foco dispara",
+    deskRs.includes("fn zerar_estado_voz(motivo: &str)") &&
+    deskRs.includes(".on_page_load(|webview, payload|") &&
+    deskRs.includes("payload.event() == PageLoadEvent::Started") &&
+    deskRs.includes('zerar_estado_voz("conectar em outro endereço");') &&
+    deskRs.includes("if in_voice || anterior == Some(false)") &&
+    deskRs.includes("disparar_atualizacao_pendente(window.app_handle());") &&
+    // capability nao mudou: nenhum comando novo p/ pagina
+    !deskRs.includes("allow-zerar"));
+
+  // item 72: conectar manual que falha retoma a busca
+  check("72 desktop: falha manual retoma busca no ritmo normal",
+    deskJs.includes("function retomarBuscaLink(motivo)") &&
+    deskJs.includes("const buscaEstavaAtiva = buscaLinkAtiva;") &&
+    deskJs.includes("if (buscaEstavaAtiva) retomarBuscaLink(String(e));") &&
+    deskJs.includes("buscaLinkIntervalo(1)") &&
+    deskJs.includes("let buscaLinkAtiva = false;"));
+  check("72 desktop: endereco https morto nao navega, busca com prazo",
+    deskJs.includes('config.server_url.startsWith("https://")') &&
+    deskJs.includes("await servidorResponde(config.server_url)") &&
+    deskJs.includes("LINK_ATUAL_URL + \"?t=\" + Date.now(), {}, 10000") &&
+    deskJs.includes("setTimeout(init, BUSCA_LINK_INTERVALO_MS);"));
+
+  // item 73: modificador/combo/mouse-mute recusados com explicacao
+  check("73 captura: modificador sozinho recusa e continua esperando",
+    ["ControlLeft", "ShiftRight", "AltLeft", "MetaLeft"].every((code) => {
+      const plan = shortcutCapturePlan({ kind: "ptt", code, key: "Control" });
+      return !plan.ok && plan.keepCapturing && plan.reason === "modifier" &&
+        plan.message.includes("não funciona");
+    }));
+  check("73 captura: combo Ctrl+V/Shift+V recusa explicando tecla so",
+    shortcutCapturePlan({ kind: "ptt", code: "KeyV", key: "v",
+      ctrlKey: true }).reason === "combo" &&
+    shortcutCapturePlan({ kind: "mute", code: "KeyV", key: "V",
+      shiftKey: true }).reason === "combo" &&
+    shortcutCapturePlan({ kind: "deafen", code: "F9", key: "F9",
+      altKey: true }).message.includes("uma tecla só"));
+  check("73 captura: tecla valida vale p/ ptt/mutar/ensurdecer",
+    ["ptt", "mute", "deafen"].every((kind) =>
+      shortcutCapturePlan({ kind, code: "KeyV", key: "v" }).ok &&
+      shortcutCapturePlan({ kind, code: "F9", key: "F9" }).ok) &&
+    shortcutCapturePlan({ kind: "ptt", code: "KeyV", key: "v" }).label === "V" &&
+    globalShortcutSupportedCode("Numpad1") &&
+    globalShortcutSupportedCode("Space") &&
+    !globalShortcutSupportedCode("ControlLeft") &&
+    !globalShortcutSupportedCode("Delete") &&
+    !globalShortcutSupportedCode("Mouse4"));
+  check("73 captura: exotica e Delete no PTT recusam sem salvar",
+    shortcutCapturePlan({ kind: "ptt", code: "Delete", key: "Delete" }).reason === "delete-ptt" &&
+    shortcutCapturePlan({ kind: "mute", code: "PrintScreen",
+      key: "PrintScreen" }).reason === "unsupported" &&
+    shortcutCapturePlan({ kind: "mute", code: "IntlBackslash",
+      key: "\\" }).keepCapturing === true);
+  check("73 mouse: so PTT; mutar/ensurdecer recusa explicando",
+    shortcutMouseCapturePlan("ptt").ok === true &&
+    shortcutMouseCapturePlan("mute").ok === false &&
+    shortcutMouseCapturePlan("deafen").message.includes("apertar-para-falar") &&
+    savedShortcutProblem("ptt", "Mouse4") === "" &&
+    savedShortcutProblem("mute", "Mouse4") !== "" &&
+    savedShortcutProblem("ptt", "ControlLeft") !== "" &&
+    savedShortcutProblem("ptt", "KeyV") === "" &&
+    savedShortcutProblem("mute", "") === "");
+  check("73 cliente+desktop: captura nao salva invalido, app avisa legado",
+    appC.includes("const plan = shortcutCapturePlan({ kind, code: e.code, key: e.key,") &&
+    appC.includes("const mousePlan = shortcutMouseCapturePlan(capturingShortcut);") &&
+    appC.includes("const problem = savedShortcutProblem(kind, settings[meta.codeKey]);") &&
+    deskRs.includes("não funciona fora do aplicativo — escolha uma tecla só") &&
+    !deskRs.includes("acelerador_de_codigo(&mute).unwrap_or_default()"));
 }
 
 

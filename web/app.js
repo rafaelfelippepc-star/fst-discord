@@ -1248,7 +1248,7 @@ function messageAuthorName(m) { return m ? (m.author || m.from || "?") : "?"; }
 // que não existe mais. Formato guardado: {v:1, drafts:{chave:{text,at}}}
 // (aceita também o mapa direto e texto puro, p/ robustez).
 const DRAFTS_MAX_ENTRIES = 50;
-const DRAFT_MAX_CHARS = 4000; // caixa é 2000; restore juntado pode passar
+const DRAFT_MAX_CHARS = 20000; // caixa é 2000; colar/restore juntado pode passar e não pode cortar em silêncio (69)
 const DRAFTS_MAX_TOTAL_CHARS = 80000;
 function normalizeDrafts(raw, validKeys) {
   const src = raw && typeof raw === "object"
@@ -1860,7 +1860,7 @@ function diagReason(d = {}) {
     return "Ainda não há conexão de voz com ele(a) neste aparelho (vocês precisam estar na mesma sala).";
   if (d.iceState === "failed" || d.iceState === "disconnected" ||
       d.connectionState === "failed" || d.connectionState === "disconnected")
-    return "A conexão direta com ele(a) caiu ou não fechou (internet fechada/CGNAT de um dos lados). Sair e entrar de novo na voz costuma resolver.";
+    return "A conexão direta com ele(a) caiu ou não fechou (internet fechada/CGNAT de um dos lados). O FST tenta reconectar e recriar a conexão sozinho algumas vezes; se continuar, sair e entrar de novo na voz costuma resolver.";
   if (d.relay && d.lossPct != null && d.lossPct >= 5)
     return "A conexão com ele(a) está via relay (servidor intermediário) com perda alta — a voz corta ou some.";
   if (d.lossPct != null && d.lossPct >= 5)
@@ -1972,6 +1972,547 @@ function ytEmptyHint(width) {
 function headerIconButtonsFit(width, btnPx) {
   const reserved = 16 + 24 + 9 + 12; // hash + título mínimo (reticências) + bolinha + respiros
   return Math.max(0, Math.floor((width - reserved) / (btnPx + 2)));
+}
+
+// --- travamentos pacote 3 frente A (36/38/39/40/59/60/74) ---
+// Item 36: aviso do dono que me derruba da voz (banir/expulsar/
+// desconectar) NÃO pode guardar "quero voltar": sai da voz local na
+// hora (captura/prévia param junto no leaveVoice) e o próximo login
+// não reentra sozinho. Castigo não tira da sala (continuo ouvindo),
+// mas fecha a captura: câmera/tela/prévia param — transmitir seria
+// furar o castigo, e a prévia capturando era o vazamento do item.
+function voiceEvictionPlan(action) {
+  const a = String(action || "");
+  if (["ban", "kick", "disconnect", "disconnect_voice"].includes(a))
+    return { leaveVoice: true, clearWant: true, stopCapture: true };
+  if (a === "timeout")
+    return { leaveVoice: false, clearWant: false, stopCapture: true };
+  return { leaveVoice: false, clearWant: false, stopCapture: false };
+}
+// Item 36: entrada recusada (banido/expulso ou qualquer erro antes de
+// autenticar, inclusive sessão revogada tratada à parte) limpa o
+// desejo de voz e sai localmente — senão o fechamento do socket
+// gravava wantVoiceChannel e o login seguinte reentrava sozinho.
+function entryRefusalPlan(opts = {}) {
+  const text = String(opts.message || "");
+  const refused = !opts.authed ||
+    /você foi (banido|expulso)|foi banido|foi expulso|banido do servidor|expulso do servidor|entrada recusada/i
+      .test(text);
+  return { refused, leaveVoice: refused, clearWant: refused };
+}
+// Item 36 (palco coerente): a presença é a verdade do servidor sobre
+// a minha sala. Se ela diz que não estou em voz (desconectado por
+// moderação/acesso sem o aviso chegar) e localmente acho que estou,
+// saio local; se diz outra sala (movido), adoto a dela. Entrada em
+// andamento (pending/join pendente) não reconcilia: a presença pode
+// ser anterior ao meu voice_join.
+function presenceVoiceReconcile(opts = {}) {
+  if (!opts.authed || !opts.localChannel) return "none";
+  if (opts.pendingChannel || opts.joining) return "none";
+  if (!opts.serverChannel) return "leave";
+  if (opts.serverChannel !== opts.localChannel) return "adopt";
+  return "none";
+}
+// Item 38: arrastar arquivo para fora do chat não pode navegar a
+// página (derrubava a call). Só arquivo é bloqueado no documento:
+// arrastar texto p/ dentro de um campo continua funcionando e o
+// arrastar de canais do dono (text/plain) não é afetado.
+function fileDropPlan(types, insideChat) {
+  const list = Array.isArray(types) ? types : [];
+  if (!list.includes("Files")) return "ignore";
+  return insideChat ? "allow-chat" : "block";
+}
+// Item 39: opções dos seletores de dispositivo SEM pedir permissão.
+// Sem permissão os rótulos vêm vazios (nome genérico numerado) e o
+// aparelho escolhido antes pode nem aparecer na enumeração: ele
+// entra como opção preservada, senão abrir as configurações e mexer
+// em qualquer coisa apagava a escolha salva (valor vazio).
+function deviceOptionsPlan(devices, kind, current, fallbackLabel) {
+  const list = (Array.isArray(devices) ? devices : [])
+    .filter((d) => d && d.kind === kind && d.deviceId);
+  const options = [{ value: "", label: fallbackLabel }];
+  list.forEach((d, i) => options.push({
+    value: String(d.deviceId),
+    label: d.label || `${fallbackLabel} ${i + 1}`,
+  }));
+  const cur = String(current || "");
+  if (cur && !options.some((o) => o.value === cur))
+    options.push({ value: cur,
+      label: `${fallbackLabel} escolhido (nome aparece ao permitir)`,
+      preserved: true });
+  return options;
+}
+// Item 39: permissão de câmera/microfone só ao entrar na aba Voz e
+// vídeo (ou testar). Abrir Configurações/trocar tema nunca pede.
+// Com rótulos já visíveis não pede de novo (não acende LED à toa);
+// negada uma vez, não insiste a cada entrada na aba.
+function settingsTabNeedsDevices(tabLabel) {
+  return String(tabLabel || "").includes("Voz e vídeo");
+}
+function deviceLabelsPlan(opts = {}) {
+  if (opts.labelsKnown) return "enumerate";
+  if (opts.denied) return "skip";
+  return "request";
+}
+// Itens 40/60 (irmãos): captura assíncrona (troca de mic/câmera,
+// prévia de tela) só vale se geração, sala e stream capturados no
+// início continuam sendo os atuais ao terminar. Campo ausente no
+// capturado não é conferido; presente, tem de bater.
+function asyncCaptureStillValid(captured, current) {
+  if (!captured || !current) return false;
+  if (captured.gen !== undefined && captured.gen !== current.gen) return false;
+  if (captured.channelId !== undefined &&
+      captured.channelId !== current.channelId) return false;
+  if (captured.streamId !== undefined &&
+      captured.streamId !== current.streamId) return false;
+  if (current.authed === false) return false;
+  if (current.enabled === false) return false;
+  if (current.trackLive === false) return false;
+  return true;
+}
+// Item 59: peer morto não fica morto até sair/reentrar. O lado
+// impolite tenta ICE restart com backoff (como antes); esgotado — ou
+// o lado polite, que nunca reinicia e só esperava — fecha e recria o
+// peer, com teto de recriações e espera crescente p/ não loopar.
+const PEER_RECREATE_MAX = 3;
+function peerRecreateDelayMs(recreations) {
+  const n = Math.max(0, Math.floor(Number(recreations) || 0));
+  return Math.min(5000 * 3 ** n, 45000); // 5s, 15s, 45s
+}
+function peerRecoveryPlan(opts = {}) {
+  const state = String(opts.state || "");
+  if (state === "connected" || state === "completed" || state === "closed")
+    return { action: "none", delayMs: 0 };
+  const attempts = Math.max(0, Math.floor(Number(opts.attempts) || 0));
+  const maxAttempts = Math.max(0, Math.floor(
+    Number(opts.maxAttempts ?? ICE_RESTART_MAX_ATTEMPTS) || 0));
+  if (!opts.polite && attempts < maxAttempts)
+    return { action: "restart", delayMs: iceRestartDelayMs(attempts) };
+  const recreations = Math.max(0, Math.floor(Number(opts.recreations) || 0));
+  if (recreations >= PEER_RECREATE_MAX)
+    return { action: "giveup", delayMs: 0 };
+  // polite espera o restart do outro lado antes de recriar (20s);
+  // impolite esgotado recria com o backoff das recriações.
+  return { action: "recreate",
+    delayMs: opts.polite && attempts === 0
+      ? 20000 : peerRecreateDelayMs(recreations) };
+}
+// Item 74: dispositivo em uso que some DESLIGA (não abre o padrão
+// sozinho — captura nova só quando a pessoa pede). O escolhido que
+// volta enquanto outro está em uso troca para ele (foi escolha dela
+// nas configurações, ex.: headset plugado no meio da chamada).
+// Enumeração sem ids (sem permissão) não prova sumiço: não mexe.
+function deviceGonePlan(opts = {}) {
+  const ids = (Array.isArray(opts.deviceIds) ? opts.deviceIds : [])
+    .filter(Boolean).map(String);
+  const currentId = String(opts.currentId || "");
+  const chosenId = String(opts.chosenId || "");
+  if (!currentId || !ids.length) return "none";
+  if (!ids.includes(currentId)) return "turn-off";
+  if (chosenId && chosenId !== currentId && ids.includes(chosenId))
+    return "switch-chosen";
+  return "none";
+}
+
+
+// --- travamentos pacote 3 frente B (37/41/57/58/63/64/65/66/67/68/69/70) ---
+// Item 37: prazo de cada fetch. Upload grande pelo túnel pode demorar,
+// mas nunca para sempre: estourou, libera a fila e avisa. Config/health
+// são leves e curtos (a tela inicial não pode ficar esperando o túnel).
+const FETCH_TIMEOUTS_MS = {
+  config: 10000, health: 10000, upload: 120000, avatar: 60000,
+  banner: 60000, serverIcon: 60000, backup: 120000, wasm: 30000,
+};
+function fetchTimeoutFor(kind) {
+  return FETCH_TIMEOUTS_MS[kind] || 30000;
+}
+// Erro de fetch em português simples: cancelado pela pessoa, prazo
+// estourado (túnel/servidor não respondeu) ou rede caída.
+function fetchErrorText(kind, errName, userCancelled, timedOut) {
+  const what = {
+    upload: "o envio do arquivo", avatar: "o envio da foto",
+    banner: "o envio do banner", serverIcon: "o envio do ícone",
+    backup: "o download do backup", config: "a configuração inicial",
+    health: "a leitura da versão", wasm: "o carregamento da supressão de ruído",
+  }[kind] || "a requisição";
+  if (userCancelled) return `Envio cancelado por você (${what} parou).`;
+  if (timedOut)
+    return `O servidor demorou demais e ${what} foi interrompido. ` +
+      "Confira a conexão e tente de novo — nada ficou travado.";
+  if (errName === "AbortError")
+    return `O servidor demorou demais e ${what} foi interrompido. Tente de novo.`;
+  return `Sem conexão com o servidor durante ${what}. Tente de novo daqui a pouco.`;
+}
+// Item 41: push só é "ativado" com confirmação do servidor para ESTE
+// apelido+endpoint. Inscrição no navegador sem confirmação (ativou sem
+// conexão, rotação, troca de apelido) é estado próprio, nunca ✅.
+function normalizePushConfirmed(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const nick = String(raw.nick || "").trim().slice(0, 64);
+  const endpoint = String(raw.endpoint || "").trim().slice(0, 1024);
+  if (!nick || !endpoint) return null;
+  return { nick, endpoint };
+}
+function pushConfirmedMatches(marker, nick, endpoint) {
+  const m = normalizePushConfirmed(marker);
+  return !!m && !!endpoint &&
+    m.nick.toLowerCase() === String(nick || "").trim().toLowerCase() &&
+    m.endpoint === String(endpoint);
+}
+function pushStatusPlan(opts = {}) {
+  if (!opts.supported) return "unsupported";
+  if (!opts.hasSubscription) return "off";
+  if (opts.pending) return "pending";
+  return opts.confirmed ? "on" : "unconfirmed";
+}
+// Item 58: espera crescente entre pedidos de histórico, com teto —
+// canal/DM que não responde é pedido de novo enquanto estiver aberto,
+// sem martelar o servidor nem duplicar pedido.
+function historyRetryDelayMs(attempt) {
+  const n = Math.max(0, Math.floor(Number(attempt) || 0));
+  return Math.min(2000 * 2 ** n, 30000); // 2s, 4s, 8s, 16s, 30s (teto)
+}
+const HISTORY_RESPONSE_TIMEOUT_MS = 8000;
+const HISTORY_WARN_AFTER_ATTEMPTS = 4;
+// Item 63: credencial digitada só grava depois do welcome. O plano diz
+// o que persistir dado o resultado: recusado = nada (o salvo continua);
+// aceito = apelido/senha/código digitados; dono só se entrou como dono
+// (senha de dono errada entra como pessoa comum e não pode gravar).
+function loginPersistPlan(pending, welcome) {
+  if (!pending || !welcome) return null;
+  return {
+    nick: String(welcome.name || pending.nick || ""),
+    senha: pending.senha !== undefined ? pending.senha : undefined,
+    pin: pending.pin !== undefined ? pending.pin : undefined,
+    donoSenha: pending.donoSenha && welcome.isOwner
+      ? pending.donoSenha : undefined,
+  };
+}
+// Item 64: rascunhos e leitura separados por apelido (como as
+// conversas fechadas já eram). Formato novo: {v:2, owners:{apelido:
+// {drafts:{...}, at}}}. O formato antigo (sem dono) migra para o
+// apelido salvo neste aparelho; sem apelido salvo, o antigo é
+// descartado de propósito — atribuir a quem logar primeiro vazaria o
+// rascunho de outra pessoa, que é exatamente o defeito.
+const OWNER_STATE_MAX_OWNERS = 10;
+function ownerKeyOf(nick) {
+  return String(nick || "").trim().toLowerCase().slice(0, 64);
+}
+function pruneOwnerMap(map) {
+  const entries = Object.entries(map)
+    .sort((a, b) => (b[1].at || 0) - (a[1].at || 0));
+  const out = {};
+  for (const [owner, val] of entries.slice(0, OWNER_STATE_MAX_OWNERS))
+    out[owner] = val;
+  return out;
+}
+function normalizeDraftsByOwner(raw, legacyRaw, legacyOwner) {
+  const out = {};
+  const src = raw && typeof raw === "object" && raw.owners &&
+    typeof raw.owners === "object" ? raw.owners : {};
+  for (const [owner, val] of Object.entries(src)) {
+    const key = ownerKeyOf(owner);
+    if (!key || !val || typeof val !== "object") continue;
+    const drafts = normalizeDrafts(val);
+    if (Object.keys(drafts).length)
+      out[key] = { drafts, at: Number(val.at) || 0 };
+  }
+  const legacyKey = ownerKeyOf(legacyOwner);
+  if (legacyRaw && legacyKey && !out[legacyKey]) {
+    const drafts = normalizeDrafts(legacyRaw);
+    if (Object.keys(drafts).length)
+      out[legacyKey] = { drafts, at: 0 }; // migrado: o mais antigo
+  }
+  return pruneOwnerMap(out);
+}
+function draftsForOwner(byOwner, nick) {
+  const entry = (byOwner || {})[ownerKeyOf(nick)];
+  return entry ? normalizeDrafts(entry) : {};
+}
+function withOwnerDrafts(byOwner, nick, drafts, at) {
+  const out = normalizeDraftsByOwner({ owners: byOwner || {} });
+  const key = ownerKeyOf(nick);
+  if (!key) return out;
+  const clean = normalizeDrafts({ drafts: drafts || {} });
+  if (Object.keys(clean).length)
+    out[key] = { drafts: clean, at: Number(at) || 0 };
+  else delete out[key];
+  return pruneOwnerMap(out);
+}
+// Leitura (não-lidas/menções) por apelido: mesmo desenho/migração.
+function normalizeReadStateByOwner(raw, legacyRaw, legacyOwner) {
+  const out = {};
+  const src = raw && typeof raw === "object" && raw.owners &&
+    typeof raw.owners === "object" ? raw.owners : {};
+  for (const [owner, val] of Object.entries(src)) {
+    const key = ownerKeyOf(owner);
+    if (!key || !val || typeof val !== "object") continue;
+    out[key] = { state: normalizeReadState(val.state || val),
+                 at: Number(val.at) || 0 };
+  }
+  const legacyKey = ownerKeyOf(legacyOwner);
+  if (legacyRaw && legacyKey && !out[legacyKey])
+    out[legacyKey] = { state: normalizeReadState(legacyRaw), at: 0 };
+  return pruneOwnerMap(out);
+}
+function readStateForOwner(byOwner, nick) {
+  const entry = (byOwner || {})[ownerKeyOf(nick)];
+  return entry ? normalizeReadState(entry.state) : normalizeReadState(null);
+}
+function withOwnerReadState(byOwner, nick, readState, at) {
+  const out = normalizeReadStateByOwner({ owners: byOwner || {} });
+  const key = ownerKeyOf(nick);
+  if (!key) return out;
+  out[key] = { state: normalizeReadState(readState), at: Number(at) || 0 };
+  return pruneOwnerMap(out);
+}
+// Item 65: apagar mensagem não-lida desconta do contador e sai da
+// caixa de menções. Contou como não-lida quem: não é minha, não é do
+// sistema sem me chamar, e chegou depois do meu marcador de leitura
+// daquele destino. Sem marcador, mensagem conhecida conta (o welcome
+// inicializa marcador de quem nunca teve; apagar antes disso é raro
+// e o contador é limitado a >= 0 por quem aplica).
+function deleteUnreadPlan(opts = {}) {
+  const m = opts.message;
+  if (!m) return { unread: false, mention: false };
+  const authorId = String(m.author_id || m.from_id || "");
+  const mine = (authorId && opts.myUserId &&
+      authorId === String(opts.myUserId)) ||
+    (!authorId && String(m.author || m.from || "").trim().toLowerCase() ===
+      String(opts.myName || "").trim().toLowerCase() &&
+      String(opts.myName || "").trim() !== "");
+  if (mine) return { unread: false, mention: false };
+  const marker = opts.marker || null;
+  const afterMarker = !marker ||
+    (Number(m.timestamp) || 0) > (Number(marker.ts) || 0) ||
+    ((Number(m.timestamp) || 0) === (Number(marker.ts) || 0) &&
+      marker.id && m.id !== marker.id);
+  if (!afterMarker) return { unread: false, mention: false };
+  const callKind = opts.isDm ? null
+    : messageCallKind(m, opts.myName, opts.myUserId, opts.myRoleId);
+  if (m.system && !callKind) return { unread: false, mention: false };
+  return { unread: true, mention: !!callKind };
+}
+// Item 67: busca na DM com prazo e novas tentativas limitadas; depois
+// disso, aviso claro com botão — nunca "Buscando…" para sempre.
+const DM_SEARCH_TIMEOUT_MS = 8000;
+const DM_SEARCH_MAX_ATTEMPTS = 3;
+function dmSearchRetryPlan(attempt) {
+  const n = Math.max(1, Math.floor(Number(attempt) || 1));
+  return n < DM_SEARCH_MAX_ATTEMPTS
+    ? { retry: true, nextAttempt: n + 1 }
+    : { retry: false, nextAttempt: n };
+}
+// Item 68: correlação envio<->recusa/eco por client_msg_id. Recusa com
+// id que ainda está pendente NUNCA é "já postou" (o "ok" repetido
+// legítimo volta à caixa); id já confirmado (ack) não volta de novo.
+// Sem id (servidor antigo), vale a heurística de texto só quando não
+// há outro envio igual recente que explique a cópia na tela.
+function restorePostedPlan(opts = {}) {
+  const id = String(opts.clientMsgId || "");
+  if (id) {
+    if ((opts.pendingIds || []).includes(id)) return false;
+    if ((opts.ackedIds || []).includes(id)) return true;
+    return !!opts.foundById;
+  }
+  if ((opts.identicalRecentSends || 0) >= 2) return false;
+  return !!opts.foundByText;
+}
+function validClientMsgId(id) {
+  return typeof id === "string" && id.length >= 8 && id.length <= 64 &&
+    /^[A-Za-z0-9-]+$/.test(id);
+}
+// Item 69: contador perto do limite e bloqueio claro acima dele —
+// colar texto longo não corta mais em silêncio. Conta como o servidor:
+// caracteres (code points) do texto sem espaços das pontas.
+const MESSAGE_MAX_CHARS = 2000;
+const MESSAGE_COUNTER_FROM = 1800;
+function messageCharCount(text) {
+  return [...String(text ?? "").trim()].length;
+}
+function composerCharState(text) {
+  const count = messageCharCount(text);
+  const over = count > MESSAGE_MAX_CHARS;
+  return {
+    count, over, show: count >= MESSAGE_COUNTER_FROM,
+    label: over
+      ? `${count}/${MESSAGE_MAX_CHARS} — passou do limite: envie em partes`
+      : `${count}/${MESSAGE_MAX_CHARS}`,
+  };
+}
+// Item 70: destino da notificação push ("/?canal=id" / "/?dm=apelido").
+// Qualquer outra coisa (URL externa, lixo) não navega para lugar nenhum.
+function parsePushDest(url) {
+  const raw = String(url || "");
+  const q = raw.indexOf("?");
+  if (q < 0) return null;
+  if (!raw.startsWith("/") || raw.startsWith("//")) return null;
+  const params = new URLSearchParams(raw.slice(q + 1));
+  const canal = (params.get("canal") || "").trim();
+  if (canal && canal.length <= 64 && !/[\s\u0000-\u001f\u007f]/.test(canal))
+    return { kind: "channel", channelId: canal };
+  const dm = (params.get("dm") || "").trim();
+  if (dm && dm.length <= 64 && !/[\u0000-\u001f\u007f]/.test(dm))
+    return { kind: "dm", nick: dm };
+  return null;
+}
+// Item 66: fixadas para mostrar — conteúdo carregado + conteúdo que o
+// servidor mandou junto (pin_messages) + id sem conteúdo (servidor
+// antigo/mensagem fora do histórico) ainda aparece, com desafixar.
+function pinnedPanelItems(pinIds, loadedMessages, pinMessages) {
+  const byId = new Map();
+  for (const m of pinMessages || []) if (m && m.id) byId.set(m.id, m);
+  for (const m of loadedMessages || []) if (m && m.id) byId.set(m.id, m);
+  return (pinIds || []).map((id) => ({
+    id: String(id), message: byId.get(id) || null,
+  }));
+}
+
+
+// --- travamentos pacote 3 frente C (61/62/71/72/73) ---
+// Item 61: servidor tocando mas player local pausado/cued/sem começar
+// = autoplay bloqueado (recarregar/reconectar sem gesto), não pausa da
+// pessoa. Dentro da graça tenta tocar de novo; depois mostra o aviso
+// clicável "clique para tocar" (o clique é o gesto que o navegador
+// exige) e retoma na posição do servidor. Tocando/buffering esconde.
+const YT_AUTOPLAY_GRACE_MS = 2500;
+function ytAutoplayPlan(opts = {}) {
+  if (!opts.hasCurrent || !opts.watching || !opts.serverPlaying)
+    return { action: "none", showNotice: false };
+  const ps = Number(opts.playerState);
+  if (ps === 1 || ps === 3) return { action: "none", showNotice: false };
+  if (ps === 0) return { action: "none", showNotice: false }; // ended: outro caminho
+  // -1 não iniciado, 2 pausado, 5 cued, ou estado desconhecido
+  const elapsed = Math.max(0, Number(opts.msSinceApply) || 0);
+  if (elapsed < YT_AUTOPLAY_GRACE_MS)
+    return { action: "retry-play", showNotice: false };
+  return { action: "retry-play", showNotice: true };
+}
+// Item 61 (irmão): evento PAUSED logo após aplicar "tocando", sem o
+// vídeo ter tocado ainda neste item, é o autoplay bloqueado — NÃO é a
+// pessoa pausando e não pode pausar para todo mundo. Depois que tocou
+// (ou muito depois de aplicar), PAUSED é da pessoa e sincroniza.
+function ytPausedEventPlan(opts = {}) {
+  if (!opts.serverPlaying) return "none";
+  if (!opts.playedCurrent &&
+      (Number(opts.msSinceApply) || 0) < 15000) return "autoplay-blocked";
+  return "user-pause";
+}
+// Item 62: carregamento da API do player com prazo e tentativas
+// limitadas com espera crescente; esgotou, aviso com "tentar de novo"
+// manual (nunca trava em silêncio nem martela a rede).
+const YT_API_TIMEOUT_MS = 12000;
+const YT_API_MAX_ATTEMPTS = 3;
+function ytApiRetryDelayMs(attempt) {
+  const n = Math.max(1, Math.floor(Number(attempt) || 1));
+  return Math.min(2000 * 2 ** (n - 1), 10000); // 2s, 4s, 8s (teto 10s)
+}
+function ytApiLoadPlan(opts = {}) {
+  if (opts.loaded) return "create";
+  if (opts.loading) return "wait";
+  if (opts.manual) return "load";
+  return (Number(opts.attempts) || 0) < YT_API_MAX_ATTEMPTS
+    ? "load" : "giveup";
+}
+// Item 62: enviar link — só limpa o campo se enviou de verdade (socket
+// aberto); sem conexão/sem entrar o link FICA no campo. Clique duplo
+// (mesmo link em <3s, qualquer botão) é o mesmo pedido: não duplica
+// na fila nem reinicia o "tocar agora".
+const YT_SUBMIT_DEDUP_MS = 3000;
+function ytSubmitPlan(opts = {}) {
+  const url = String(opts.url || "").trim();
+  if (!url) return { ok: false, reason: "empty", clearField: false };
+  if (!opts.authed) return { ok: false, reason: "not-authed", clearField: false };
+  if (!opts.connected)
+    return { ok: false, reason: "offline", clearField: false };
+  const now = Number(opts.now) || 0;
+  if (opts.lastUrl && String(opts.lastUrl).trim() === url &&
+      now - (Number(opts.lastAt) || 0) < YT_SUBMIT_DEDUP_MS)
+    return { ok: false, reason: "duplicate", clearField: false };
+  return { ok: true, reason: "", clearField: true };
+}
+// Item 71: o que avisar ao app de PC sobre voz. Ao carregar a página e
+// no welcome fora de voz (e sem volta automática pendente) avisa
+// "fora de voz" — estado velho de uma página recarregada durante a
+// call não adia a atualização para sempre. Com volta pendente, quem
+// avisa é o join (true) ou o fim dele (estado real).
+function appVoiceNotifyPlan(opts = {}) {
+  if (opts.inVoice) return true;
+  if (opts.wantVoice) return null; // join em andamento decide
+  return false;
+}
+// Item 73: atalho que funciona FORA do app (global) é uma tecla só da
+// lista que o app sabe registrar, ou botão do mouse só no PTT (o hook
+// global de mouse é do apertar-para-falar). Modificador sozinho
+// (Ctrl), combo (Ctrl+V, Shift+V…) e tecla exótica funcionavam na
+// página e morriam no global sem aviso: a captura recusa explicando e
+// continua esperando outra tecla (Esc cancela).
+const SHORTCUT_MODIFIER_CODES = [
+  "ControlLeft", "ControlRight", "ShiftLeft", "ShiftRight",
+  "AltLeft", "AltRight", "MetaLeft", "MetaRight",
+];
+function globalShortcutSupportedCode(code) {
+  const c = String(code || "");
+  if (/^Key[A-Z]$/.test(c) || /^Digit[0-9]$/.test(c) ||
+      /^Numpad[0-9]$/.test(c)) return true;
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(c)) return true;
+  return [
+    "Space", "Enter", "Tab", "CapsLock", "Home", "End", "PageUp",
+    "PageDown", "Insert", "Pause", "ScrollLock", "ArrowUp",
+    "ArrowDown", "ArrowLeft", "ArrowRight", "Minus", "Equal",
+    "BracketLeft", "BracketRight", "Semicolon", "Quote", "Comma",
+    "Period", "Slash", "Backslash", "Backquote",
+  ].includes(c);
+}
+function shortcutCapturePlan(opts = {}) {
+  const code = String(opts.code || "");
+  const kind = String(opts.kind || "ptt");
+  if (SHORTCUT_MODIFIER_CODES.includes(code))
+    return { ok: false, keepCapturing: true, reason: "modifier",
+      message: "Modificador sozinho (Ctrl/Alt/Shift/Win) não funciona " +
+        "fora do aplicativo. Aperte uma tecla só, sem segurar " +
+        "modificador junto — ou Esc para cancelar." };
+  if (opts.ctrlKey || opts.altKey || opts.shiftKey || opts.metaKey)
+    return { ok: false, keepCapturing: true, reason: "combo",
+      message: "Combinação com Ctrl/Alt/Shift/Win não vale: o atalho " +
+        "é uma tecla só (ou botão do mouse), para funcionar igual " +
+        "dentro e fora do aplicativo. Solte o modificador e aperte " +
+        "só a tecla — ou Esc para cancelar." };
+  if ((code === "Delete" || code === "Backspace") && kind === "ptt")
+    return { ok: false, keepCapturing: true, reason: "delete-ptt",
+      message: "O apertar-para-falar precisa de uma tecla: Delete/" +
+        "Backspace só apaga o atalho de mutar/ensurdecer. Aperte " +
+        "outra tecla — ou Esc para cancelar." };
+  if (!globalShortcutSupportedCode(code))
+    return { ok: false, keepCapturing: true, reason: "unsupported",
+      message: "Essa tecla não funciona como atalho fora do " +
+        "aplicativo. Escolha uma letra, número, F1–F24 ou botão do " +
+        "mouse — ou Esc para cancelar." };
+  const key = String(opts.key || "");
+  return { ok: true, keepCapturing: false, reason: "", code,
+    label: key.length === 1 ? key.toUpperCase() : (key || code) };
+}
+// Item 73 (mouse): botão do mouse global só existe p/ o PTT; mutar/
+// ensurdecer no mouse funcionaria só na página. Recusa explicando.
+function shortcutMouseCapturePlan(kind) {
+  if (kind === "ptt") return { ok: true, message: "" };
+  return { ok: false,
+    message: "Botão do mouse fora do aplicativo só funciona no " +
+      "apertar-para-falar. Para mutar/ensurdecer, aperte uma tecla " +
+      "— ou Esc para cancelar." };
+}
+// Item 73 (legado): atalho salvo por versão antiga que não vale fora
+// do app (modificador/combo virou código solto, tecla exótica, mouse
+// em mutar/ensurdecer) é avisado, não morre em silêncio.
+function savedShortcutProblem(kind, code) {
+  const c = String(code || "");
+  if (!c) return "";
+  if (/^Mouse[2-5]$/.test(c))
+    return kind === "ptt" ? ""
+      : "botão do mouse só vale fora do app no apertar-para-falar";
+  if (!globalShortcutSupportedCode(c))
+    return "essa tecla não funciona fora do aplicativo";
+  return "";
 }
 
 /* === lógica pura (testável) — fim === */
@@ -2120,6 +2661,8 @@ const state = {
   donoSenha: sessionStorage.getItem("fst-dono-senha") || "",
   dmCurrent: null, dms: {}, dmUnread: {}, dmTyping: {}, // DM 1x1 por apelido
   dmPins: {}, // apelido do outro -> [messageId] fixados na DM (2.7.0)
+  pinMessages: {}, // channelId -> [mensagem] conteúdo das fixadas (66)
+  dmPinMessages: {}, // apelido do outro -> [mensagem] idem na DM (66)
   // social 2.7.0: silêncio sincronizado, membros conhecidos (offline),
   // resumo das DMs e conversas fechadas neste aparelho
   notifyPrefs: normalizeNotifyPrefs(null),
@@ -2131,7 +2674,8 @@ const state = {
   // histórico sob demanda (L1): o que já foi carregado nesta sessão e
   // os metadados do resto (contagens) vindos no welcome
   loadedChannels: new Set(), loadedDms: new Set(), historyMeta: null,
-  historyRequests: new Set(), // pedidos de histórico em voo (anti-duplicado)
+  historyRequests: new Map(), // chave -> {attempt, timer} pedido em voo/retry (58)
+  historyWarned: new Set(), // chaves já avisadas na tela (demorando)
   helloSent: false, // hello já mandado neste socket (sem duplicar)
   unread: {}, typing: {}, // channelId -> {clientId: {name, until}}
   unreadMentions: {}, // channelId -> menções não-lidas (destaque)
@@ -2170,6 +2714,10 @@ const voice = {
   connPaused: false, pausedTrackStates: null, // trilhas pausadas sem conexão
   joinGen: 0, joinPendingGen: null, // geração do joinVoice: último clique vence
   camOpening: false, screenOpening: false, camReplacing: false,
+  micLost: false, // mic sumiu/ended: desligado, só volta se a pessoa pedir (74)
+  micSwitchGen: 0, // troca de mic: só a última vale (40)
+  previewGen: 0, // prévia de tela: parar/sair invalida captura em voo (60)
+  camGen: 0, screenGen: 0, // parar câmera/tela invalida abertura/troca em voo
   denoiseNode: null, pipelineGen: 0,
   screenBitrateApplied: null, screenReducedNoticedAt: 0,
 };
@@ -2245,10 +2793,29 @@ function setMobileSearchOpen(open) {
 // canal/DM guardada NESTE aparelho (localStorage), mandada no hello;
 // o servidor conta o que chegou com o app fechado/aba escondida.
 // ---------------------------------------------------------------------------
-let readState = normalizeReadState(null);
-try { readState = normalizeReadState(JSON.parse(localStorage.getItem("fst-read-state-v1") || "null")); } catch {}
+// Item 64: leitura separada por apelido neste aparelho (trocar de
+// apelido não herda não-lidas/menções do outro). O formato antigo sem
+// dono migra para o apelido salvo; sem apelido salvo, é descartado
+// (documentado em normalizeReadStateByOwner) e a chave antiga some.
+const READ_STATE_STORAGE_KEY = "fst-read-state-v2";
+let readStateOwner = ownerKeyOf(settings.nick);
+let readStatesByOwner = {};
+try {
+  readStatesByOwner = normalizeReadStateByOwner(
+    JSON.parse(localStorage.getItem(READ_STATE_STORAGE_KEY) || "null"),
+    JSON.parse(localStorage.getItem("fst-read-state-v1") || "null"),
+    settings.nick);
+  localStorage.removeItem("fst-read-state-v1");
+} catch { readStatesByOwner = {}; }
+let readState = readStateForOwner(readStatesByOwner, readStateOwner);
 function saveReadState() {
-  try { localStorage.setItem("fst-read-state-v1", JSON.stringify(readState)); } catch {}
+  if (!readStateOwner) return;
+  readStatesByOwner = withOwnerReadState(
+    readStatesByOwner, readStateOwner, readState, Date.now());
+  try {
+    localStorage.setItem(READ_STATE_STORAGE_KEY,
+      JSON.stringify({ v: 2, owners: readStatesByOwner }));
+  } catch {}
 }
 // Conversas de DM fechadas NESTE aparelho (item 29): somem da lista
 // aqui, voltam com mensagem nova ou ao abrir a DM de novo.
@@ -2685,10 +3252,58 @@ function channelById(id) { return state.channels.find((c) => c.id === id); }
 // ---------------------------------------------------------------------------
 // Conexão WebSocket (com reconexão automática)
 // ---------------------------------------------------------------------------
+// Item 37: TODO fetch passa por aqui, com prazo (AbortController) que
+// cobre também a leitura do corpo (ler(r)) — túnel que congela no meio
+// não trava upload/avatar/banner/backup/config para sempre. Sinal
+// externo = botão Cancelar do upload. Erro sai em português simples
+// com .code "timeout" | "cancelled" | "network".
+async function fetchComPrazo(url, opts, kind, ler, sinalExterno) {
+  const controller = new AbortController();
+  let timedOut = false;
+  let userCancelled = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try { controller.abort(); } catch {}
+  }, fetchTimeoutFor(kind));
+  const onExternalAbort = () => {
+    userCancelled = true;
+    try { controller.abort(); } catch {}
+  };
+  if (sinalExterno) {
+    if (sinalExterno.aborted) onExternalAbort();
+    else sinalExterno.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  try {
+    const r = await fetch(url, { ...(opts || {}), signal: controller.signal });
+    return ler ? await ler(r) : r;
+  } catch (e) {
+    if (timedOut || userCancelled || (e && e.name === "AbortError")) {
+      const err = new Error(fetchErrorText(kind, e && e.name, userCancelled, timedOut));
+      err.code = userCancelled ? "cancelled" : "timeout";
+      throw err;
+    }
+    if (e && e.code) throw e; // erro já tratado por quem leu a resposta
+    const err = new Error(fetchErrorText(kind, e && e.name, false, false));
+    err.code = "network";
+    err.cause = e;
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (sinalExterno)
+      sinalExterno.removeEventListener("abort", onExternalAbort);
+  }
+}
+async function fetchJsonComPrazo(url, opts, kind, sinalExterno) {
+  return fetchComPrazo(url, opts, kind, async (r) => {
+    let data = {};
+    try { data = await r.json(); } catch {}
+    return { ok: r.ok, status: r.status, data };
+  }, sinalExterno);
+}
+
 async function loadConfig() {
   try {
-    const r = await fetch("/api/config");
-    const cfg = await r.json();
+    const { data: cfg } = await fetchJsonComPrazo("/api/config", {}, "config");
     if (cfg.vapid_public_key) state.vapidPublicKey = cfg.vapid_public_key;
     state.senhaRequired = !!cfg.senha_required;
     state.donoEnabled = !!cfg.dono_enabled;
@@ -2746,6 +3361,7 @@ function startWatchdog(ws) {
 
 function sendHello(force = false) {
   if (state.helloSent && !force) return false; // um hello por socket
+  ensureOwnerState(state.name); // read_state do hello é deste apelido (64)
   const ok = send({ event: "hello", name: state.name, user_id: myUserId,
     device_secret: myDeviceSecret,
     senha: state.senha, dono_senha: state.donoSenha, pin_code: state.pinCode,
@@ -2792,8 +3408,10 @@ function connect() {
     if (state.ws !== ws) return; // socket velho substituído
     state.connected = false;
     state.helloSent = false;
+    unlockOpenEditor(null,
+      "A conexão caiu — sua edição ficou aberta com o texto, tente salvar ao reconectar.");
     lastWatchSent = ""; // sessão nova precisa receber o watch_state de novo
-    state.historyRequests.clear(); // pedidos em voo morreram com o socket
+    clearHistoryRequests(); // pedidos em voo morreram com o socket (58)
     if (pendingPinUpdate !== null) finishPinUpdate(false); // sem confirmação, não grava
     // chamada tocando não sobrevive à queda (o servidor encerra);
     // em chamada ativa, sair sem avisar e não voltar para a sala dela
@@ -2804,8 +3422,10 @@ function connect() {
     clearInterval(state.pingTimer);
     clearInterval(state.watchdogTimer);
     pauseLocalTracks(); // mic/câmera/tela pausados até reconectar
-    if (voice.channelId) {
-      // guarda para voltar à voz sozinho quando reconectar
+    stopPreviewLoop(); // sem conexão não captura prévia (36/60); volta no welcome
+    if (voice.channelId && !state.entryBlocked) {
+      // guarda para voltar à voz sozinho quando reconectar — mas
+      // banido/revogado/recusado (entryBlocked) NÃO volta (36)
       state.wantVoiceChannel = voice.channelId;
       teardownAllPeers();
       resetLiveWatchState(); // voltar = live nova (prévia + Assistir)
@@ -2836,8 +3456,30 @@ function handleServerEvent(msg) {
     case "welcome": {
       state.authed = true;
       lastWatchSent = ""; // watch_state vai de novo para a sessão nova
-      if (pendingLoginPin !== null) {
-        // código digitado na entrada só grava após o welcome confirmar
+      ensureOwnerState(msg.name); // rascunho/leitura deste apelido (64)
+      if (pendingLogin) {
+        // item 63: entrada confirmada — agora sim grava apelido,
+        // senha e código digitados; dono só se entrou como dono
+        const plan = loginPersistPlan(pendingLogin,
+          { name: msg.name, isOwner: !!msg.is_owner });
+        if (plan) {
+          if (plan.nick) { settings.nick = plan.nick; saveSettings(); }
+          if (plan.senha !== undefined) {
+            try {
+              if (plan.senha) localStorage.setItem("fst-senha", plan.senha);
+              else localStorage.removeItem("fst-senha");
+            } catch {}
+          }
+          if (plan.pin !== undefined) {
+            try { localStorage.setItem("fst-pin", plan.pin); } catch {}
+          }
+          if (plan.donoSenha !== undefined) {
+            try { sessionStorage.setItem("fst-dono-senha", plan.donoSenha); } catch {}
+          }
+        }
+        pendingLogin = null;
+        pendingLoginPin = null;
+      } else if (pendingLoginPin !== null) {
         try { localStorage.setItem("fst-pin", pendingLoginPin); } catch {}
         pendingLoginPin = null;
       }
@@ -2865,6 +3507,8 @@ function handleServerEvent(msg) {
       state.loadedChannels = new Set(Object.keys(state.messages));
       state.users = msg.users || [];
       state.pins = msg.pins || {};
+      state.pinMessages = (msg.pin_messages && typeof msg.pin_messages === "object")
+        ? msg.pin_messages : {};
       state.profiles = msg.profiles || {};
       if (Array.isArray(msg.bans)) state.bans = normalizeBans(msg.bans);
       if (Array.isArray(msg.owner_log)) state.ownerLog = normalizeOwnerLog(msg.owner_log);
@@ -2872,6 +3516,9 @@ function handleServerEvent(msg) {
       state.hasPin = !!msg.has_pin;
       state.profile = msg.profile || null;
       state.dms = msg.dms || {};
+      state.dmPinMessages =
+        (msg.dm_pin_messages && typeof msg.dm_pin_messages === "object")
+          ? msg.dm_pin_messages : {};
       state.dmPins = (msg.dm_pins && typeof msg.dm_pins === "object")
         ? Object.fromEntries(Object.entries(msg.dm_pins)
             .map(([nick, ids]) => [nick, Array.isArray(ids) ? ids.map(String) : []]))
@@ -2912,6 +3559,12 @@ function handleServerEvent(msg) {
       state.isOwner = !!msg.is_owner;
       state.myPermissions = Array.isArray(msg.my_permissions) ? msg.my_permissions : [];
       state.myTimeout = msg.my_timeout || null;
+      // castigo vigente ao (re)entrar: câmera/tela/prévia não voltam (36)
+      if (state.myTimeout && state.myTimeout.until_ms > Date.now()) {
+        if (voice.camStream) stopCamera(false);
+        if (voice.screenStream) stopScreen(false);
+        stopPreviewLoop();
+      }
       state.donoEnabled = !!msg.dono_enabled;
       if (msg.vapid_public_key) state.vapidPublicKey = msg.vapid_public_key;
       syncGamePresenceToApp();
@@ -2930,7 +3583,9 @@ function handleServerEvent(msg) {
       }
       applyWelcomeUnread(msg);
       pruneDraftsToKnown(); // rascunho de canal/DM que sumiu não fica p/ sempre
-      send({ event: "request_mentions" });
+      state.mentionsItems = null; // caixa é deste apelido/sessão (64)
+      mentionsLoadAttempts = 0;
+      requestMentionsWithRetry();
       updateAdminVisibility();
       // DM fechada neste aparelho não reabre sozinha no reconectar;
       // conversa que só existe no resumo (dm_summaries) continua válida
@@ -2954,16 +3609,29 @@ function handleServerEvent(msg) {
       if (state.dmCurrent) selectDm(state.dmCurrent, { keepReply: true });
       else if (!restoreVoiceChat) requestChannelHistory(state.currentChannel);
       if (msg.yt) applyYtState(msg.yt, true, true);
+      syncPushSubscription(); // item 41: confirma inscrição pendente
+      if (pendingPushDest) applyPushDest(pendingPushDest); // item 70
       if (state.wantVoiceChannel) {
         const ch = state.wantVoiceChannel;
         state.wantVoiceChannel = null;
         joinVoice(ch).then(() => {
+          // item 71: join terminou (entrou ou recusou) — app recebe
+          // o estado real, nunca fica com "em voz" velho
+          notifyAppVoiceState(!!voice.channelId);
+          // transmissão que sobreviveu à queda: prévia volta junto
+          if (voice.screenStream) startPreviewLoop();
           // chat de texto da sala volta aberto depois de reentrar nela
           if (restoreVoiceChat && state.voiceChatChannel === restoreVoiceChat)
             selectVoiceChat(restoreVoiceChat, { keepReply: true });
-        }).catch(() => {});
-      } else if (restoreVoiceChat) {
-        selectVoiceChat(restoreVoiceChat, { keepReply: true }); // restaura o chat da sala (e o histórico)
+        }).catch(() => notifyAppVoiceState(!!voice.channelId));
+      } else {
+        // item 71: welcome fora de voz avisa o app (página recarregada
+        // durante a call não adia a atualização para sempre)
+        const plan = appVoiceNotifyPlan({ inVoice: !!voice.channelId,
+          wantVoice: !!state.wantVoiceChannel });
+        if (plan !== null) notifyAppVoiceState(plan);
+        if (restoreVoiceChat)
+          selectVoiceChat(restoreVoiceChat, { keepReply: true }); // restaura o chat da sala (e o histórico)
       }
       break;
     }
@@ -3000,6 +3668,11 @@ function handleServerEvent(msg) {
       }
       state.entryBlocked = true;
       state.authed = false;
+      pendingLogin = null;
+      // revogado em voz (36): sai local já — captura/prévia param, o
+      // palco fecha e nenhum "quero voltar" sobra p/ o próximo login
+      state.wantVoiceChannel = null;
+      if (voice.channelId || voice.joinPendingGen !== null) leaveVoice(false);
       const el = $("login-error");
       el.textContent = msg.message || "Sua sessão foi encerrada. Entre de novo.";
       el.classList.remove("hidden");
@@ -3043,15 +3716,47 @@ function handleServerEvent(msg) {
         }
         break;
       }
+      // item 57: recusa destrava o editor (texto continua lá)
+      if (state.authed) unlockOpenEditor(msg.message_id || null);
+      // item 63 (irmão): dono recusado não grava nem troca a salva
+      if (pendingOwnerLogin !== null &&
+          (msg.code === "wrong_password" || msg.code === "rate_limited")) {
+        pendingOwnerLogin = null;
+        try {
+          state.donoSenha = sessionStorage.getItem("fst-dono-senha") || "";
+        } catch { state.donoSenha = ""; }
+      }
+      // item 62: link do YouTube recusado (não reconhecido/fila
+      // cheia) volta p/ o campo em vez de se perder
+      if (yt.pendingSubmit &&
+          /youtube|fila do youtube/i.test(msg.message || "")) {
+        if (!$("yt-url").value) $("yt-url").value = yt.pendingSubmit.url;
+        yt.pendingSubmit = null;
+        yt.lastSubmitUrl = ""; yt.lastSubmitAt = 0; // pode corrigir e reenviar já
+      }
+      // item 41: recusa da inscrição de push encerra a espera já
+      if (pendingPush && pendingPush.action === "subscribe" &&
+          /notifica/i.test(msg.message || "")) {
+        clearTimeout(pendingPush.timer);
+        pendingPush = null;
+        refreshPushStatus();
+      }
       // texto recusado volta p/ a caixa/rascunho (2.7.0) antes do aviso
       const restoreNote = msg.restore ? applyRestore(msg.restore) : "";
       const text = (msg.message || "Erro ao entrar.") + restoreNote;
       // entrada recusada por banimento/expulsão (ou qualquer erro antes
       // de autenticar): mostra o texto recebido e não reconecta em loop
-      const refused = !state.authed ||
-        /você foi (banido|expulso)|foi banido|foi expulso|banido do servidor|expulso do servidor|entrada recusada/i.test(text);
+      const refusal = entryRefusalPlan(
+        { authed: state.authed, code: msg.code, message: text });
+      const refused = refusal.refused;
       if (refused) {
         state.entryBlocked = true;
+        // banido/expulso/recusado em voz (36): limpa o desejo de
+        // voltar e para captura/prévia antes de fechar o socket
+        if (refusal.clearWant) state.wantVoiceChannel = null;
+        if (refusal.leaveVoice &&
+            (voice.channelId || voice.joinPendingGen !== null))
+          leaveVoice(false);
         if (msg.code === "pin_required" || msg.code === "pin_wrong" ||
             msg.code === "pin_rate_limited") {
           // apelido protegido: mostra o campo do código e foca nele
@@ -3064,7 +3769,17 @@ function handleServerEvent(msg) {
         el.textContent = text;
         el.classList.remove("hidden");
         closeDrawerForOverlay("modal"); $("nick-modal").classList.remove("hidden");
-        if (!state.authed) state.name = ""; // senha errada também não entra em loop
+        if (!state.authed) {
+          state.name = ""; // senha errada também não entra em loop
+          // item 63/64: tentativa recusada não gravou nada; o estado
+          // local (rascunho/leitura) volta ao apelido salvo
+          pendingLogin = null;
+          pendingLoginPin = null;
+          if (settings.nick) {
+            ensureOwnerState(settings.nick);
+            restoreDraft();
+          }
+        }
         if (state.ws) try { state.ws.close(); } catch {}
       } else {
         if (pendingPinUpdate !== null) finishPinUpdate(false);
@@ -3165,8 +3880,18 @@ function handleServerEvent(msg) {
         const prevTimeoutUntil = state.myTimeout ? state.myTimeout.until_ms : 0;
         state.myTimeout = meNow.timeout_until_ms > Date.now()
           ? { until_ms: meNow.timeout_until_ms } : null;
-        if ((state.myTimeout ? state.myTimeout.until_ms : 0) !== prevTimeoutUntil)
+        if ((state.myTimeout ? state.myTimeout.until_ms : 0) !== prevTimeoutUntil) {
           updateMicGate(); // castigo começou/acabou: gate do meu mic acompanha
+          if (state.myTimeout && state.myTimeout.until_ms > Date.now()) {
+            // castigo começou (36): câmera/tela/prévia param na hora
+            // (continuo na sala ouvindo; transmitir furaria o castigo)
+            if (voice.camStream) stopCamera(true);
+            if (voice.screenStream) stopScreen(true);
+            stopPreviewLoop();
+            voice.speaking = false;
+            updateVoiceButtons(); updateSpeakingUi();
+          }
+        }
         if (!!meNow.server_muted !== voice.serverMuted || !!meNow.server_deafened !== voice.serverDeafened) {
           voice.serverMuted = !!meNow.server_muted;
           voice.serverDeafened = !!meNow.server_deafened;
@@ -3192,6 +3917,24 @@ function handleServerEvent(msg) {
           for (const peer of voice.peers.values()) applyPeerVolume(peer);
         }
       }
+      // palco coerente (36): presença diz que saí/fui movido sem o
+      // aviso chegar (moderação/acesso) — local acompanha o servidor,
+      // captura/prévia param no leaveVoice e nada de voltar sozinho
+      {
+        const reconcile = presenceVoiceReconcile({
+          authed: state.authed,
+          localChannel: voice.channelId,
+          serverChannel: meNow ? (meNow.voice_channel || null) : null,
+          pendingChannel: pendingVoiceJoin && pendingVoiceJoin.channelId,
+          joining: voice.joinPendingGen !== null,
+        });
+        if (reconcile === "leave") {
+          leaveVoice(false);
+          toast("🔊 Você saiu da sala de voz.", 5000);
+        } else if (reconcile === "adopt" && meNow) {
+          joinVoice(meNow.voice_channel).catch(() => {});
+        }
+      }
       updateAdminVisibility();
       applyAllVolumes(); // mute forçado do dono cala p/ todos os ouvintes
       syncVoicePeers(); // antes de desenhar: bolinha de qualidade já aparece
@@ -3202,10 +3945,12 @@ function handleServerEvent(msg) {
       break;
     }
     case "history": {
-      state.historyRequests.delete("chan:" + msg.channel_id);
+      finishHistoryRequest("chan:" + msg.channel_id);
       state.messages[msg.channel_id] = mergeHistory(
         state.messages[msg.channel_id], msg.messages || []);
       if (Array.isArray(msg.pins)) state.pins[msg.channel_id] = msg.pins;
+      if (Array.isArray(msg.pin_messages))
+        state.pinMessages[msg.channel_id] = msg.pin_messages;
       state.loadedChannels.add(msg.channel_id);
       if (!state.dmCurrent && msg.channel_id === state.currentChannel) {
         renderMessages(); updatePinsUi();
@@ -3221,10 +3966,12 @@ function handleServerEvent(msg) {
     }
     case "dm_history": {
       const nick = msg.nick;
-      state.historyRequests.delete("dm:" + String(nick).toLowerCase());
+      finishHistoryRequest("dm:" + String(nick).toLowerCase());
       const key = dmListKey(nick);
       state.dms[key] = mergeHistory(state.dms[key], msg.messages || []);
       if (Array.isArray(msg.pins)) setDmPins(nick, msg.pins);
+      if (Array.isArray(msg.pin_messages))
+        setDmPinMessages(nick, msg.pin_messages);
       state.loadedDms.add(nick.toLowerCase());
       // prévia da lista acompanha o histórico, sem voltar no tempo
       // se o resumo do servidor já tiver mensagem mais nova
@@ -3264,11 +4011,21 @@ function handleServerEvent(msg) {
       if (adminIsOpen()) setTimeout(requestAdminSnapshot, 350);
       toast(`Canal ${msg.channel.type === "voice" ? "de voz" : "#" + msg.channel.name} criado.`);
       break;
+    case "message_ack":
+      // item 68: servidor confirmou que ESTE envio postou
+      ackPendingSend(msg.client_msg_id);
+      break;
     case "message": {
       const m = msg.message;
       const chanList = (state.messages[m.channel_id] ||= []);
       if (m.id && chanList.some((x) => x.id === m.id)) break; // duplicada
       chanList.push(m);
+      if (m.author_id === myUserId) {
+        const chan = channelById(m.channel_id);
+        ackPendingSendByEcho(
+          (chan && chan.type === "voice" ? "voice:" : "chan:") + m.channel_id,
+          m.content);
+      }
       const viewing = !state.dmCurrent && m.channel_id === state.currentChannel;
       // @apelido OU resposta a mensagem minha (item 26), uma vez só
       const callKind = messageCallKind(m, state.name, myUserId, myRoleId());
@@ -3311,6 +4068,9 @@ function handleServerEvent(msg) {
       const list = state.messages[m.channel_id] || [];
       const i = list.findIndex((x) => x.id === m.id);
       if (i >= 0) list[i] = m;
+      const pinnedList = state.pinMessages[m.channel_id] || [];
+      const pi = pinnedList.findIndex((x) => x.id === m.id);
+      if (pi >= 0) pinnedList[pi] = m;
       clearPendingReactions(m.id); // servidor refletiu: trava solta
       if (!state.dmCurrent && m.channel_id === state.currentChannel)
         refreshMessageEl(m);
@@ -3322,6 +4082,8 @@ function handleServerEvent(msg) {
       applyNotifyPrefsFromServer(msg.notify_prefs);
       break;
     case "mentions": {
+      clearTimeout(mentionsLoadTimer);
+      mentionsLoadAttempts = 0;
       state.mentionsItems = Array.isArray(msg.items) ? msg.items : [];
       updateMentionsBadge();
       if (!$("mentions-panel").classList.contains("hidden")) renderMentionsPanel();
@@ -3330,14 +4092,65 @@ function handleServerEvent(msg) {
     case "message_deleted": {
       if (replyingTo && replyingTo.id === msg.message_id) clearReply();
       const list = state.messages[msg.channel_id] || [];
+      // item 65: badge fantasma — desconta não-lida/menção e sai da
+      // caixa. A mensagem pode não estar carregada aqui; o servidor
+      // manda autor/hora/menção no evento p/ decidir igual.
+      const gone = list.find((x) => x.id === msg.message_id) ||
+        (msg.timestamp ? {
+          id: msg.message_id, channel_id: msg.channel_id,
+          author: msg.author || "", author_id: msg.author_id || "",
+          content: "", timestamp: msg.timestamp, system: !!msg.system,
+          mention_everyone: !!msg.mention_everyone,
+          mention_role_ids: msg.mention_role_ids || [],
+          reply_to: msg.reply_to || null,
+        } : null);
+      if (gone) {
+        const plan = deleteUnreadPlan({
+          message: gone, myUserId, myName: state.name,
+          myRoleId: myRoleId(),
+          marker: readState.channels[msg.channel_id], isDm: false,
+        });
+        if (plan.unread) {
+          state.unread[msg.channel_id] =
+            Math.max(0, (state.unread[msg.channel_id] || 0) - 1);
+          if (layout.chatUnread > 0) layout.chatUnread--;
+        }
+        if (plan.mention) {
+          state.unreadMentions[msg.channel_id] =
+            Math.max(0, (state.unreadMentions[msg.channel_id] || 0) - 1);
+          if (!state.unreadMentions[msg.channel_id])
+            delete state.unreadMentions[msg.channel_id];
+        }
+        if (state.mentionsItems) {
+          const before = state.mentionsItems.length;
+          state.mentionsItems = state.mentionsItems
+            .filter((i) => i.message_id !== msg.message_id);
+          if (state.mentionsItems.length !== before &&
+              !$("mentions-panel").classList.contains("hidden"))
+            renderMentionsPanel();
+        } else if (plan.mention) {
+          state.mentionsUnread = Math.max(0, state.mentionsUnread - 1);
+        }
+        updateMentionsBadge();
+        renderChannels();
+        updateLayout();
+      }
       state.messages[msg.channel_id] = list.filter((x) => x.id !== msg.message_id);
       if (state.pins[msg.channel_id])
         state.pins[msg.channel_id] = state.pins[msg.channel_id].filter((id) => id !== msg.message_id);
+      if (state.pinMessages[msg.channel_id])
+        state.pinMessages[msg.channel_id] = state.pinMessages[msg.channel_id]
+          .filter((x) => x.id !== msg.message_id);
       if (!state.dmCurrent && msg.channel_id === state.currentChannel) { renderMessages(false); updatePinsUi(); }
+      if (!$("search-panel").classList.contains("hidden") &&
+          !state.dmCurrent && msg.channel_id === state.currentChannel)
+        renderSearchPanel();
       break;
     }
     case "pins_updated":
       state.pins[msg.channel_id] = msg.pins || [];
+      if (Array.isArray(msg.pin_messages))
+        state.pinMessages[msg.channel_id] = msg.pin_messages;
       if (!state.dmCurrent && msg.channel_id === state.currentChannel) { renderMessages(false); updatePinsUi(); }
       break;
     case "typing": {
@@ -3399,6 +4212,7 @@ function handleServerEvent(msg) {
       if (m.id && dmList.some((x) => x.id === m.id)) break; // duplicada
       dmList.push(m);
       const mine = m.from_id === myUserId;
+      if (mine) ackPendingSendByEcho("dm:" + other.toLowerCase(), m.content);
       // mensagem nova reabre conversa fechada neste aparelho e
       // atualiza prévia/ordem da lista de DMs (item 29)
       if (isDmClosed(other)) setDmClosed(other, false);
@@ -3470,10 +4284,42 @@ function handleServerEvent(msg) {
           ? msg.to : msg.from);
       if (other) {
         const key = dmListKey(other);
+        // item 65 (DM): apagar não-lida desconta o badge da conversa
+        const goneDm = (state.dms[key] || [])
+          .find((x) => x.id === msg.message_id) ||
+          (msg.timestamp ? {
+            id: msg.message_id, from: msg.from || "",
+            from_id: msg.from_id || "", to: msg.to || "",
+            content: "", timestamp: msg.timestamp,
+          } : null);
+        if (goneDm) {
+          const plan = deleteUnreadPlan({
+            message: goneDm, myUserId, myName: state.name,
+            marker: readState.dms[String(other).toLowerCase()],
+            isDm: true,
+          });
+          if (plan.unread) {
+            for (const k of Object.keys(state.dmUnread))
+              if (k.toLowerCase() === String(other).toLowerCase())
+                state.dmUnread[k] = Math.max(0, state.dmUnread[k] - 1);
+            if (layout.chatUnread > 0) layout.chatUnread--;
+            updateLayout();
+          }
+        }
         state.dms[key] = (state.dms[key] || [])
           .filter((x) => x.id !== msg.message_id);
         const pins = dmPinsFor(other).filter((id) => id !== msg.message_id);
         setDmPins(other, pins);
+        setDmPinMessages(other, dmPinMessagesFor(other)
+          .filter((x) => x.id !== msg.message_id));
+        if (state.dmSearch &&
+            state.dmSearch.nick.toLowerCase() ===
+              String(other).toLowerCase()) {
+          state.dmSearch.messages = state.dmSearch.messages
+            .filter((x) => x.id !== msg.message_id);
+          if (!$("search-panel").classList.contains("hidden"))
+            renderSearchPanel();
+        }
         // prévia/ordem da lista não ficam mostrando mensagem apagada
         refreshDmSummaryFromList(other);
         renderChannels();
@@ -3489,6 +4335,8 @@ function handleServerEvent(msg) {
       const other = msg.nick || msg.other;
       if (other) {
         setDmPins(other, Array.isArray(msg.pins) ? msg.pins : []);
+        if (Array.isArray(msg.pin_messages))
+          setDmPinMessages(other, msg.pin_messages);
         if (state.dmCurrent &&
             state.dmCurrent.toLowerCase() === String(other).toLowerCase()) {
           renderMessages(false); updatePinsUi();
@@ -3500,7 +4348,10 @@ function handleServerEvent(msg) {
       const nick = msg.nick || "";
       const query = String(msg.query || "");
       const messages = Array.isArray(msg.messages) ? msg.messages : [];
-      state.dmSearch = { nick, query, messages, pending: false };
+      if (state.dmSearch && state.dmSearch.timer)
+        clearTimeout(state.dmSearch.timer);
+      state.dmSearch = { nick, query, messages, pending: false,
+                         attempt: 1, failed: false, timer: null };
       // resultados entram na lista local (dedup por id no merge):
       // clicar num resultado rola até ele mesmo sem histórico aberto
       if (nick && messages.length) {
@@ -3525,6 +4376,13 @@ function handleServerEvent(msg) {
         playSoundboard(msg.sound, msg.from_name, msg.from_id === state.clientId);
       break;
     case "owner_ok":
+      if (pendingOwnerLogin !== null) {
+        state.donoSenha = pendingOwnerLogin;
+        try { sessionStorage.setItem("fst-dono-senha", pendingOwnerLogin); } catch {}
+        pendingOwnerLogin = null;
+        const donoField = $("set-dono-senha");
+        if (donoField) donoField.value = "";
+      }
       state.isOwner = true;
       state.myPermissions = PERMISSION_DEFS.map(([id]) => id);
       if (Array.isArray(msg.bans)) state.bans = normalizeBans(msg.bans);
@@ -3638,8 +4496,25 @@ function handleServerEvent(msg) {
       break;
     case "owner_notice": {
       if (msg.message) toast("👑 " + msg.message, 6000);
-      if (msg.action === "disconnect_voice" && voice.channelId) leaveVoice(false);
-      if ((msg.action === "move" || msg.action === "afk_move") && msg.channel_id) {
+      // banido/expulso/desconectado em voz (36): sai local já (o
+      // socket cai em seguida e NÃO pode gravar "quero voltar");
+      // castigo para câmera/tela/prévia e fico ouvindo na sala
+      {
+        const eviction = voiceEvictionPlan(msg.action);
+        if (eviction.clearWant) state.wantVoiceChannel = null;
+        if (eviction.leaveVoice &&
+            (voice.channelId || voice.joinPendingGen !== null))
+          leaveVoice(false);
+        else if (eviction.stopCapture) {
+          if (voice.camStream) stopCamera(true);
+          if (voice.screenStream) stopScreen(true);
+          stopPreviewLoop();
+          voice.speaking = false;
+          updateVoiceButtons(); updateSpeakingUi();
+        }
+      }
+      if ((msg.action === "move" || msg.action === "afk_move") && msg.channel_id &&
+          voice.channelId !== msg.channel_id) {
         // o servidor já me moveu na presença; aqui refaço a parte local
         // (peers da sala nova) entrando na sala de destino
         voice.channelId = null;
@@ -3685,12 +4560,34 @@ function handleServerEvent(msg) {
     case "dm_call_ended":
       handleDmCallEvent(msg);
       break;
-    case "push_status":
-      toast(msg.subscribed
-        ? "🔔 Notificações ativadas neste aparelho."
-        : "🔕 Notificações desativadas neste aparelho.");
+    case "push_status": {
+      // item 41: só aqui o "ativado" é verdade
+      const pending = pendingPush;
+      if (pending) {
+        clearTimeout(pending.timer);
+        pendingPush = null;
+      }
+      const endpoint = msg.endpoint || (pending && pending.endpoint) || "";
+      if (pending && pending.action === "unsubscribe") {
+        toast("🔕 Notificações desativadas neste aparelho.");
+        if (endpoint &&
+            pushConfirmedMatches(pushConfirmedMarker(), state.name, endpoint))
+          setPushConfirmedMarker(null, null);
+      } else if (msg.subscribed) {
+        if (endpoint) setPushConfirmedMarker(state.name, endpoint);
+        toast("🔔 Notificações ativadas neste aparelho (confirmado pelo servidor).");
+      } else {
+        if (pending && pending.action === "subscribe")
+          toast("🔔 O servidor não aceitou a inscrição deste aparelho — notificações NÃO ativadas. Tente de novo.", 8000);
+        else
+          toast("🔕 Notificações desativadas neste aparelho.");
+        if (endpoint &&
+            pushConfirmedMatches(pushConfirmedMarker(), state.name, endpoint))
+          setPushConfirmedMarker(null, null);
+      }
       refreshPushStatus();
       break;
+    }
     case "push_test_result":
       toast(msg.message || (msg.delivered > 0
         ? "🔔 Teste enviado — confira a notificação neste aparelho."
@@ -4105,35 +5002,128 @@ function renderMembers() {
   updateSpeakingUi();
 }
 
+// Item 58: histórico que não responde é pedido de novo com espera
+// crescente (teto 30s) enquanto o destino estiver aberto (ou for o
+// destino de um salto pendente). Trocar de canal/DM não duplica: a
+// chave única no mapa segura um pedido por destino, e destino que
+// saiu da tela para de tentar (pede de novo ao reabrir).
+function historyDestIsCurrent(key) {
+  if (key.startsWith("chan:")) {
+    const id = key.slice(5);
+    return (!state.dmCurrent && state.currentChannel === id) ||
+      (pendingJump && pendingJump.channel_id === id);
+  }
+  const nick = key.slice(3);
+  return (!!state.dmCurrent &&
+      state.dmCurrent.toLowerCase() === nick) ||
+    (pendingJumpDm &&
+      String(pendingJumpDm.nick).toLowerCase() === nick);
+}
+function historyIsLoaded(key) {
+  return key.startsWith("chan:")
+    ? state.loadedChannels.has(key.slice(5))
+    : state.loadedDms.has(key.slice(3));
+}
+function clearHistoryRequests() {
+  for (const entry of state.historyRequests.values())
+    clearTimeout(entry.timer);
+  state.historyRequests.clear();
+}
+function finishHistoryRequest(key) {
+  const entry = state.historyRequests.get(key);
+  if (entry) clearTimeout(entry.timer);
+  state.historyRequests.delete(key);
+  state.historyWarned.delete(key);
+}
+function scheduleHistoryRetry(key, sendFn) {
+  const entry = state.historyRequests.get(key) || { attempt: 0, timer: null };
+  state.historyRequests.set(key, entry);
+  const sent = sendFn();
+  // resposta tem prazo; sem resposta (ou sem conexão p/ pedir), espera
+  // crescente e tenta de novo — só se o destino continua na tela
+  const wait = sent ? HISTORY_RESPONSE_TIMEOUT_MS
+    : historyRetryDelayMs(entry.attempt);
+  clearTimeout(entry.timer);
+  entry.timer = setTimeout(() => {
+    if (historyIsLoaded(key) || !historyDestIsCurrent(key)) {
+      finishHistoryRequest(key);
+      if (historyDestIsCurrent(key)) renderMessages(false);
+      return;
+    }
+    entry.attempt++;
+    if (entry.attempt >= HISTORY_WARN_AFTER_ATTEMPTS &&
+        !state.historyWarned.has(key)) {
+      state.historyWarned.add(key);
+      renderMessages(false); // placeholder vira aviso + tentar agora
+    }
+    scheduleHistoryRetry(key, sendFn);
+  }, wait);
+}
 function requestChannelHistory(id) {
   if (!id || state.loadedChannels.has(id)) return;
   const key = "chan:" + id;
-  if (state.historyRequests.has(key)) return; // já pedi, aguardando
-  if (send({ event: "request_history", channel_id: id })) {
-    state.historyRequests.add(key);
-    setTimeout(() => state.historyRequests.delete(key), 15000);
-  }
+  if (state.historyRequests.has(key)) return; // já pedi, aguardando/retry
+  scheduleHistoryRetry(key,
+    () => send({ event: "request_history", channel_id: id }));
 }
 function requestDmHistory(nick) {
   if (!nick || state.loadedDms.has(nick.toLowerCase())) return;
   const key = "dm:" + nick.toLowerCase();
   if (state.historyRequests.has(key)) return;
-  if (send({ event: "request_dm_history", nick })) {
-    state.historyRequests.add(key);
-    setTimeout(() => state.historyRequests.delete(key), 15000);
+  scheduleHistoryRetry(key,
+    () => send({ event: "request_dm_history", nick }));
+}
+// Botão do placeholder demorado: zera a espera e pede já.
+function retryHistoryNow() {
+  if (state.dmCurrent) {
+    const key = "dm:" + state.dmCurrent.toLowerCase();
+    finishHistoryRequest(key);
+    requestDmHistory(state.dmCurrent);
+  } else {
+    const key = "chan:" + state.currentChannel;
+    finishHistoryRequest(key);
+    requestChannelHistory(state.currentChannel);
   }
+  renderMessages(false);
 }
 // Rascunho por destino (2.7.0: persistido neste aparelho): o texto
 // digitado fica guardado no canal/DM/chat da sala onde foi escrito,
 // sobrevive fechar/abrir e volta ao selecionar de novo. Chave
 // versionada própria, com tetos e poda de destino inexistente.
-const DRAFTS_STORAGE_KEY = "fst-drafts-v1";
-const drafts = new Map(); // draftKey -> {text, at}
+// Item 64: rascunhos separados por apelido (idem leitura acima).
+const DRAFTS_STORAGE_KEY = "fst-drafts-v2";
+let draftsOwner = ownerKeyOf(settings.nick);
+let draftsByOwner = {};
 try {
-  const saved = normalizeDrafts(
-    JSON.parse(localStorage.getItem(DRAFTS_STORAGE_KEY) || "null"));
-  for (const [k, v] of Object.entries(saved)) drafts.set(k, v);
-} catch { /* rascunho ilegível: começa vazio, sem quebrar o chat */ }
+  draftsByOwner = normalizeDraftsByOwner(
+    JSON.parse(localStorage.getItem(DRAFTS_STORAGE_KEY) || "null"),
+    JSON.parse(localStorage.getItem("fst-drafts-v1") || "null"),
+    settings.nick);
+  localStorage.removeItem("fst-drafts-v1");
+} catch { draftsByOwner = {}; }
+const drafts = new Map(); // draftKey -> {text, at} (do apelido atual)
+for (const [k, v] of Object.entries(draftsForOwner(draftsByOwner, draftsOwner)))
+  drafts.set(k, v);
+// Troca o dono do estado local (rascunho + leitura) quando o apelido
+// muda: o do apelido anterior fica guardado no nome dele, o novo
+// começa com o dele. Chamado antes do hello e no welcome.
+function ensureOwnerState(nick) {
+  const key = ownerKeyOf(nick);
+  if (!key) return;
+  if (key !== readStateOwner) {
+    saveReadState(); // grava o do dono anterior antes de trocar
+    readStateOwner = key;
+    readState = readStateForOwner(readStatesByOwner, key);
+  }
+  if (key !== draftsOwner) {
+    persistDrafts(); // idem rascunhos do anterior
+    draftsOwner = key;
+    drafts.clear();
+    for (const [k, v] of Object.entries(draftsForOwner(draftsByOwner, key)))
+      drafts.set(k, v);
+    updateDraftIndicators();
+  }
+}
 let searchTimer = null;
 function draftKey() {
   if (state.dmCurrent) return "dm:" + state.dmCurrent.toLowerCase();
@@ -4149,9 +5139,12 @@ function persistDrafts() {
   const clean = normalizeDrafts({ drafts: Object.fromEntries(drafts) });
   drafts.clear();
   for (const [k, v] of Object.entries(clean)) drafts.set(k, v);
+  if (!draftsOwner) return;
+  draftsByOwner = withOwnerDrafts(
+    draftsByOwner, draftsOwner, clean, Date.now());
   try {
     localStorage.setItem(DRAFTS_STORAGE_KEY,
-      JSON.stringify({ v: 1, drafts: clean }));
+      JSON.stringify({ v: 2, owners: draftsByOwner }));
   } catch { /* aparelho sem espaço: o rascunho vive só nesta sessão */ }
 }
 function draftIndicatorHtml(key) {
@@ -4234,9 +5227,19 @@ function pruneDraftsToKnown() {
 }
 // Caixa multilinha: cresce com o texto até o teto e rola por dentro;
 // vazia, volta a 1 linha.
+function updateCharCounter() {
+  const el = $("char-counter");
+  const input = $("msg-input");
+  if (!el || !input) return;
+  const st = composerCharState(input.value);
+  el.textContent = st.show ? st.label : "";
+  el.classList.toggle("hidden", !st.show);
+  el.classList.toggle("over", st.over);
+}
 function resizeComposer() {
   const input = $("msg-input");
   if (!input) return;
+  updateCharCounter();
   if (!input.value) {
     // vazia volta a 1 linha (placeholder longo não estica a caixa)
     const cs = getComputedStyle(input);
@@ -4261,6 +5264,18 @@ function dmPinsFor(nick) {
   const key = Object.keys(state.dmPins)
     .find((k) => k.toLowerCase() === String(nick || "").toLowerCase());
   return key ? state.dmPins[key] : [];
+}
+function setDmPinMessages(nick, messages) {
+  for (const k of Object.keys(state.dmPinMessages))
+    if (k.toLowerCase() === String(nick).toLowerCase())
+      delete state.dmPinMessages[k];
+  state.dmPinMessages[String(nick)] =
+    (messages || []).filter((m) => m && m.id);
+}
+function dmPinMessagesFor(nick) {
+  const key = Object.keys(state.dmPinMessages)
+    .find((k) => k.toLowerCase() === String(nick || "").toLowerCase());
+  return key ? state.dmPinMessages[key] : [];
 }
 function setDmPins(nick, pins) {
   for (const k of Object.keys(state.dmPins))
@@ -4823,6 +5838,7 @@ function captureOpenEditor() {
   return {
     messageId: msgEl.dataset.messageId,
     value: ta.value,
+    saving: msgEl.dataset.editSaving === "1",
     original: msgEl.dataset.editOriginal ?? null,
     selectionStart: ta.selectionStart,
     selectionEnd: ta.selectionEnd,
@@ -4846,6 +5862,15 @@ function currentMessageVersion(m) {
     : (state.messages[m.channel_id] || []);
   return list.find((x) => x.id === m.id) || m;
 }
+// Item 57: editor aberto atual, p/ destravar em recusa/desconexão.
+// Salvar trava só até o servidor refletir, recusar, a conexão cair ou
+// o prazo vencer — nunca para sempre com o texto preso.
+let openEditor = null; // {messageId, unlock}
+function unlockOpenEditor(messageId, note) {
+  if (!openEditor) return;
+  if (messageId && openEditor.messageId !== messageId) return;
+  openEditor.unlock(note);
+}
 function startEditMessage(div, m, restore = null) {
   const body = div.querySelector(".msg-body");
   if (!body) return;
@@ -4853,17 +5878,24 @@ function startEditMessage(div, m, restore = null) {
   const lines = String(initial).split("\n").length;
   div.dataset.editOriginal = m.content || "";
   body.innerHTML = `<div class="msg-edit-box">
-      <textarea maxlength="2000" rows="${Math.min(8, Math.max(2, lines))}"></textarea>
+      <textarea rows="${Math.min(8, Math.max(2, lines))}"></textarea>
       <div class="msg-edit-actions">
         <button class="btn-small" data-save>Salvar</button>
         <button class="btn-small" data-cancel>Cancelar</button>
       </div>
+      <span class="msg-edit-counter hidden"></span>
       <small class="msg-edit-hint">Enter salva · Shift+Enter quebra linha · Esc cancela</small></div>`;
   const input = body.querySelector("textarea");
+  const saveBtn = body.querySelector("[data-save]");
+  const counter = body.querySelector(".msg-edit-counter");
   input.value = initial; // quebras de linha preservadas, sem achatar
   const resizeEdit = () => {
     input.style.height = "auto";
     input.style.height = Math.min(240, Math.max(44, input.scrollHeight)) + "px";
+    const st = composerCharState(input.value);
+    counter.textContent = st.show ? st.label : "";
+    counter.classList.toggle("hidden", !st.show);
+    counter.classList.toggle("over", st.over);
   };
   resizeEdit();
   input.addEventListener("input", resizeEdit);
@@ -4877,10 +5909,41 @@ function startEditMessage(div, m, restore = null) {
       : input.value.length;
     try { input.setSelectionRange(start, endPos); } catch {}
   }
-  let saving = false;
+  let saving = !!(restore && restore.saving);
+  let saveTimer = null;
+  const setSaving = (on) => {
+    saving = on;
+    div.dataset.editSaving = on ? "1" : "";
+    saveBtn.disabled = on;
+    saveBtn.textContent = on ? "Salvando…" : "Salvar";
+    clearTimeout(saveTimer);
+    if (on) {
+      // sem eco nem recusa em 15s (servidor mudo/recusa silenciosa):
+      // destrava mantendo o texto, p/ tentar de novo ou cancelar
+      saveTimer = setTimeout(() => {
+        if (!saving) return;
+        setSaving(false);
+        toast("O servidor não respondeu à edição — o texto ficou no editor, tente salvar de novo.", 6000);
+      }, 15000);
+    }
+  };
+  openEditor = {
+    messageId: m.id,
+    unlock: (note) => {
+      if (!saving) return;
+      setSaving(false);
+      if (note) toast(note, 6000);
+      input.focus();
+    },
+  };
+  if (saving) setSaving(true);
   const save = () => {
     if (saving) return; // clique duplo/Enter repetido não salva 2x
     const content = input.value.trim();
+    if (composerCharState(content).over) {
+      toast(`Edição com ${messageCharCount(content)} caracteres — o limite é ${MESSAGE_MAX_CHARS}. Nada foi cortado.`, 7000);
+      return;
+    }
     if (content && content !== m.content) {
       const payload = isDmMessage(m)
         ? { event: "dm_edit_message", to: dmOtherNick(m, state.name),
@@ -4891,21 +5954,26 @@ function startEditMessage(div, m, restore = null) {
       // recusar mantém o editor aberto com o texto
       if (!isDmMessage(m) &&
           !confirmMassMentionIfNeeded(content, payload, m)) return;
-      saving = true;
+      setSaving(true);
       const sent = send(payload);
       if (!sent) {
-        saving = false;
+        setSaving(false);
         toast("Sem conexão — a edição ficou aberta, tente de novo ao reconectar.");
       }
       // com envio, o editor fecha quando o servidor refletir
-      // (message_updated/dm_message_updated); recusa mantém aberto
+      // (message_updated/dm_message_updated); recusa destrava (57)
     } else {
+      clearTimeout(saveTimer);
+      if (openEditor && openEditor.messageId === m.id) openEditor = null;
       refreshMessageEl(currentMessageVersion(m), { preserveEditor: false });
     }
   };
-  const cancel = () =>
+  const cancel = () => {
+    clearTimeout(saveTimer);
+    if (openEditor && openEditor.messageId === m.id) openEditor = null;
     refreshMessageEl(currentMessageVersion(m), { preserveEditor: false });
-  body.querySelector("[data-save]").addEventListener("click", save);
+  };
+  saveBtn.addEventListener("click", save);
   body.querySelector("[data-cancel]").addEventListener("click", cancel);
   input.addEventListener("keydown", (e) => {
     if (e.isComposing) return; // IME: Enter confirma a composição
@@ -5038,7 +6106,14 @@ function renderMessages(scroll = true) {
     ? !state.loadedDms.has(state.dmCurrent.toLowerCase())
     : !state.loadedChannels.has(state.currentChannel);
   if (loading && !list.length) {
-    wrap.innerHTML = `<p class="muted msg-placeholder" style="padding:16px">Carregando histórico…</p>`;
+    const key = state.dmCurrent
+      ? "dm:" + state.dmCurrent.toLowerCase()
+      : "chan:" + state.currentChannel;
+    wrap.innerHTML = state.historyWarned.has(key)
+      ? `<p class="muted msg-placeholder" style="padding:16px">O histórico está demorando para chegar (conexão?). Continuo tentando sozinho. <button class="btn-small" data-history-retry>Tentar agora</button></p>`
+      : `<p class="muted msg-placeholder" style="padding:16px">Carregando histórico…</p>`;
+    wrap.querySelector("[data-history-retry]")
+      ?.addEventListener("click", retryHistoryNow);
   } else if (state.dmCurrent && !list.length) {
     wrap.innerHTML = `<p class="muted msg-placeholder" style="padding:16px">Começo da conversa com @${escapeHtml(state.dmCurrent)}. Diga oi! 👋<br><small>Identidade é por apelido: quem entrar com o apelido de um dos dois vê esta conversa.</small></p>`;
   } else if (!list.length) {
@@ -5131,6 +6206,38 @@ function renderTyping() {
 setInterval(renderTyping, 1200);
 
 let replyingTo = null; // mensagem que estou respondendo (canal ou DM)
+// Item 68: cada envio leva um client_msg_id; o servidor devolve o
+// mesmo id no restore (recusa) e num ack (postou). Assim "ok" repetido
+// legítimo não some: a recusa do segundo não se confunde com o eco do
+// primeiro. Pendente velho (>2min, servidor antigo sem ack) expira.
+const pendingSends = new Map(); // client_msg_id -> {destKey, content, at}
+const ackedSends = new Set(); // ids confirmados (teto, FIFO)
+function newClientMsgId() {
+  return crypto.randomUUID ? crypto.randomUUID()
+    : "c" + Date.now().toString(36) + Math.random().toString(16).slice(2, 14);
+}
+function registerPendingSend(id, destKey, content) {
+  const now = Date.now();
+  for (const [k, v] of pendingSends)
+    if (now - v.at > 120000) pendingSends.delete(k);
+  pendingSends.set(id, { destKey, content: String(content || ""), at: now });
+}
+function ackPendingSend(id) {
+  if (!id) return;
+  pendingSends.delete(id);
+  ackedSends.add(id);
+  while (ackedSends.size > 200) ackedSends.delete(ackedSends.values().next().value);
+}
+// Servidor antigo (sem ack): eco da minha mensagem limpa o pendente
+// mais antigo igual daquele destino — só higiene do registro.
+function ackPendingSendByEcho(destKey, content) {
+  for (const [id, v] of pendingSends) {
+    if (v.destKey === destKey && v.content.trim() === String(content || "").trim()) {
+      ackPendingSend(id);
+      return;
+    }
+  }
+}
 function setReply(m) {
   replyingTo = m;
   const text = String(m.content || "").trim() ||
@@ -5232,11 +6339,35 @@ function closeHeadPanels() {
 }
 // Caixa de menções (2.5.0): últimas menções a mim no histórico do
 // servidor; clicar vai até a mensagem e marca como lida neste aparelho.
+let mentionsLoadTimer = null;
+let mentionsLoadAttempts = 0;
+function requestMentionsWithRetry() {
+  clearTimeout(mentionsLoadTimer);
+  if (state.mentionsItems) return;
+  send({ event: "request_mentions" });
+  mentionsLoadTimer = setTimeout(() => {
+    if (state.mentionsItems) return;
+    mentionsLoadAttempts++;
+    if (mentionsLoadAttempts < 3) {
+      requestMentionsWithRetry();
+    } else if (!$("mentions-panel").classList.contains("hidden")) {
+      renderMentionsPanel(); // vira aviso + botão, não "Carregando…" eterno
+    }
+  }, 8000);
+}
 function renderMentionsPanel() {
   const panel = $("mentions-panel");
   const items = state.mentionsItems;
   if (!items) {
-    panel.innerHTML = `<h4>@ Menções</h4><p class="panel-empty">Carregando…</p>`;
+    panel.innerHTML = mentionsLoadAttempts >= 3
+      ? `<h4>@ Menções</h4><p class="panel-empty">O servidor não respondeu à caixa de menções (conexão?). <button class="btn-small" data-mentions-retry>Tentar de novo</button></p>`
+      : `<h4>@ Menções</h4><p class="panel-empty">Carregando…</p>`;
+    panel.querySelector("[data-mentions-retry]")
+      ?.addEventListener("click", () => {
+        mentionsLoadAttempts = 0;
+        renderMentionsPanel();
+        requestMentionsWithRetry();
+      });
     return;
   }
   const unread = countUnreadMentions(items, readState);
@@ -5299,8 +6430,12 @@ function renderPinsPanel() {
     : (state.messages[state.currentChannel] || []);
   const pinIds = isDm ? dmPinsFor(state.dmCurrent)
     : (state.pins[state.currentChannel] || []);
-  const byId = new Map(list.map((m) => [m.id, m]));
-  const pinned = pinIds.map((id) => byId.get(id)).filter(Boolean);
+  // item 66: conteúdo vem do histórico carregado OU do pin_messages
+  // que o servidor manda junto; id sem conteúdo (servidor antigo)
+  // ainda aparece na lista e pode ser desafixado.
+  const pinMessages = isDm ? dmPinMessagesFor(state.dmCurrent)
+    : (state.pinMessages[state.currentChannel] || []);
+  const items = pinnedPanelItems(pinIds, list, pinMessages);
   const title = isDm
     ? `📌 Fixadas na conversa com @${escapeHtml(state.dmCurrent)} (${pinIds.length})`
     : `📌 Fixadas em #${escapeHtml(chan ? chan.name : "")} (${pinIds.length})`;
@@ -5308,7 +6443,7 @@ function renderPinsPanel() {
     ? "Nenhuma mensagem fixada nesta conversa. Passe o mouse numa mensagem e aperte 📌 para fixar."
     : "Nenhuma mensagem fixada neste canal. Passe o mouse numa mensagem e aperte 📌 para fixar.";
   panel.innerHTML = `<h4>${title}</h4>` +
-    (pinned.length ? pinned.map((m) => `
+    (items.length ? items.map(({ id, message: m }) => m ? `
       <div class="panel-item" data-jump="${escapeHtml(m.id)}" title="Ir até a mensagem">
         ${avatarHtml(messageAuthorName(m))}
         <div class="p-body">
@@ -5316,26 +6451,88 @@ function renderPinsPanel() {
           <div class="p-text">${escapeHtml(m.content || (m.attachment ? "[anexo: " + m.attachment.name + "]" : ""))}</div>
         </div>
         <button class="p-unpin" data-unpin="${escapeHtml(m.id)}" title="Desafixar">✕</button>
+      </div>` : `
+      <div class="panel-item pin-missing">
+        <div class="p-body">
+          <div class="p-head"><b>Mensagem fixada antiga</b></div>
+          <div class="p-text">O conteúdo não está no histórico carregado aqui (servidor antigo ou mensagem fora do histórico guardado). Dá para desafixar pelo ✕.</div>
+        </div>
+        <button class="p-unpin" data-unpin="${escapeHtml(id)}" title="Desafixar">✕</button>
       </div>`).join("")
-      : `<p class="panel-empty">${pinIds.length
-          ? "As fixadas ainda não estão no histórico carregado aqui."
-          : empty}</p>`);
+      : `<p class="panel-empty">${empty}</p>`);
   panel.querySelectorAll("[data-jump]").forEach((el) =>
     el.addEventListener("click", (e) => {
       if (e.target.closest("[data-unpin]")) return;
       closeHeadPanels();
+      // fixada fora do histórico carregado: entra na lista local
+      // (ordem de tempo) p/ o salto achar a mensagem
+      const m = pinMessages.find((x) => x.id === el.dataset.jump);
+      if (m) {
+        if (isDm) {
+          const key = dmListKey(state.dmCurrent);
+          state.dms[key] = mergeHistory(state.dms[key], [m]);
+        } else {
+          state.messages[state.currentChannel] = mergeHistory(
+            state.messages[state.currentChannel], [m]);
+        }
+      }
       if (isDm) jumpToDmMessage(state.dmCurrent, el.dataset.jump);
       else jumpToMessage(state.currentChannel, el.dataset.jump);
     }));
   panel.querySelectorAll("[data-unpin]").forEach((btn) =>
     btn.addEventListener("click", () => {
-      if (isDm)
-        send({ event: "dm_unpin_message", to: state.dmCurrent,
+      const sent = isDm
+        ? send({ event: "dm_unpin_message", to: state.dmCurrent,
+               message_id: btn.dataset.unpin })
+        : send({ event: "unpin_message", channel_id: state.currentChannel,
                message_id: btn.dataset.unpin });
-      else
-        send({ event: "unpin_message", channel_id: state.currentChannel,
-               message_id: btn.dataset.unpin });
+      if (!sent) toast("Sem conexão — não deu para desafixar agora.");
     }));
+}
+// Item 67: busca na DM nunca fica "Buscando…" para sempre — prazo de
+// 8s por tentativa, até 3 tentativas, depois aviso com botão. Trocar
+// de conversa/consulta ou fechar o painel cancela o retry.
+function startDmSearch(nick, query, attempt = 1) {
+  const panel = $("search-panel");
+  if (state.dmSearch && state.dmSearch.timer)
+    clearTimeout(state.dmSearch.timer);
+  const entry = { nick, query, messages: [], pending: true,
+                  attempt, failed: false, timer: null };
+  state.dmSearch = entry;
+  if (!send({ event: "search_dm", to: nick, query })) {
+    entry.pending = false;
+    entry.failed = true;
+    panel.innerHTML = `<h4>🔍 Sem conexão para buscar agora.</h4>
+      <p class="panel-empty">Confira a conexão e tente de novo.
+      <button class="btn-small" data-search-retry>Tentar de novo</button></p>`;
+    panel.classList.remove("hidden");
+    panel.querySelector("[data-search-retry]")
+      ?.addEventListener("click", () => startDmSearch(nick, query, 1));
+    return;
+  }
+  panel.innerHTML = `<h4>🔍 Buscando na conversa com @${escapeHtml(nick)}…${attempt > 1 ? ` (tentativa ${attempt} de ${DM_SEARCH_MAX_ATTEMPTS})` : ""}</h4>`;
+  panel.classList.remove("hidden");
+  entry.timer = setTimeout(() => {
+    if (state.dmSearch !== entry || !entry.pending) return;
+    const stillHere = state.dmCurrent &&
+      state.dmCurrent.toLowerCase() === nick.toLowerCase() &&
+      $("search-input").value.trim() === query &&
+      !$("search-panel").classList.contains("hidden");
+    if (!stillHere) { entry.pending = false; return; }
+    const plan = dmSearchRetryPlan(attempt);
+    if (plan.retry) {
+      startDmSearch(nick, query, plan.nextAttempt);
+      return;
+    }
+    entry.pending = false;
+    entry.failed = true;
+    panel.innerHTML = `<h4>🔍 A busca não respondeu.</h4>
+      <p class="panel-empty">O servidor não devolveu os resultados desta conversa (conexão?). Nada foi perdido.
+      <button class="btn-small" data-search-retry>Tentar de novo</button></p>`;
+    panel.classList.remove("hidden");
+    panel.querySelector("[data-search-retry]")
+      ?.addEventListener("click", () => startDmSearch(nick, query, 1));
+  }, DM_SEARCH_TIMEOUT_MS);
 }
 function renderSearchPanel(forceRefresh = false) {
   const panel = $("search-panel");
@@ -5348,21 +6545,22 @@ function renderSearchPanel(forceRefresh = false) {
       state.dmSearch.query === query
       ? state.dmSearch : null;
     if (!cached) {
-      state.dmSearch = { nick: state.dmCurrent, query, messages: [],
-                         pending: true };
-      if (!send({ event: "search_dm", to: state.dmCurrent, query })) {
-        state.dmSearch = null;
-        panel.innerHTML = `<h4>🔍 Sem conexão para buscar agora.</h4>`;
-        panel.classList.remove("hidden");
-        return;
-      }
-      panel.innerHTML = `<h4>🔍 Buscando na conversa com @${escapeHtml(state.dmCurrent)}…</h4>`;
-      panel.classList.remove("hidden");
+      startDmSearch(state.dmCurrent, query, 1);
       return;
     }
     if (cached.pending) {
-      panel.innerHTML = `<h4>🔍 Buscando na conversa com @${escapeHtml(state.dmCurrent)}…</h4>`;
+      panel.innerHTML = `<h4>🔍 Buscando na conversa com @${escapeHtml(state.dmCurrent)}…${cached.attempt > 1 ? ` (tentativa ${cached.attempt} de ${DM_SEARCH_MAX_ATTEMPTS})` : ""}</h4>`;
       panel.classList.remove("hidden");
+      return;
+    }
+    if (cached.failed) {
+      panel.innerHTML = `<h4>🔍 A busca não respondeu.</h4>
+        <p class="panel-empty">O servidor não devolveu os resultados desta conversa (conexão?). Nada foi perdido.
+        <button class="btn-small" data-search-retry>Tentar de novo</button></p>`;
+      panel.classList.remove("hidden");
+      panel.querySelector("[data-search-retry]")
+        ?.addEventListener("click", () =>
+          startDmSearch(state.dmCurrent, query, 1));
       return;
     }
     const results = cached.messages;
@@ -5420,11 +6618,16 @@ function handleMassMentionRefusal(msg) {
       const text = massMentionConfirmText(det) ||
         "📣 Esta mensagem menciona muita gente (@todos ou um cargo inteiro). Enviar assim mesmo?";
       if (confirm(text)) {
+        const clientMsgId = newClientMsgId();
         const payload = { event: "message", channel_id: r.channel_id,
-          content: r.content || "", confirm_mass_mention: true };
+          content: r.content || "", confirm_mass_mention: true,
+          client_msg_id: clientMsgId };
         if (r.reply_to_id) payload.reply_to_id = r.reply_to_id;
         if (r.attachment_id) payload.attachment_id = r.attachment_id;
         if (send(payload)) {
+          registerPendingSend(clientMsgId,
+            (channelById(r.channel_id)?.type === "voice" ? "voice:" : "chan:") + r.channel_id,
+            r.content || "");
           // o texto confirmado sai da caixa/rascunho daquele destino
           const chan = channelById(r.channel_id);
           const key = (chan && chan.type === "voice" ? "voice:" : "chan:") + r.channel_id;
@@ -5491,6 +6694,12 @@ function sendChat() {
   const input = $("msg-input");
   const content = input.value.trim();
   if (!content) return;
+  if (composerCharState(content).over) {
+    // item 69: acima do limite não envia nem corta — avisa e mantém
+    toast(`Mensagem com ${messageCharCount(content)} caracteres — o limite é ${MESSAGE_MAX_CHARS}. Envie em partes; nada foi cortado.`, 7000);
+    updateCharCounter();
+    return;
+  }
   if (/^\/ajuda\b/i.test(content)) {
     input.value = "";
     deleteDraft(draftKey());
@@ -5510,16 +6719,19 @@ function sendChat() {
     toast("🔇 Você não tem permissão para enviar mensagens neste canal.", 6000);
     return;
   }
+  const clientMsgId = newClientMsgId();
   let sent;
   if (state.dmCurrent) {
-    const payload = { event: "dm_message", to: state.dmCurrent, content };
+    const payload = { event: "dm_message", to: state.dmCurrent, content,
+      client_msg_id: clientMsgId };
     if (replyingTo && isDmMessage(replyingTo) &&
         dmOtherNick(replyingTo, state.name).toLowerCase() ===
           state.dmCurrent.toLowerCase())
       payload.reply_to_id = replyingTo.id;
     sent = send(payload);
   } else {
-    const payload = { event: "message", channel_id: state.currentChannel, content };
+    const payload = { event: "message", channel_id: state.currentChannel, content,
+      client_msg_id: clientMsgId };
     if (replyingTo && replyingTo.channel_id === state.currentChannel)
       payload.reply_to_id = replyingTo.id;
     if (!confirmMassMentionIfNeeded(content, payload)) return; // texto fica na caixa
@@ -5529,6 +6741,7 @@ function sendChat() {
     toast("Sem conexão — sua mensagem ficou no campo, tente de novo ao reconectar.");
     return;
   }
+  registerPendingSend(clientMsgId, draftKey(), content);
   clearReply(true);
   input.value = "";
   deleteDraft(draftKey());
@@ -5554,7 +6767,7 @@ function applyRestore(restore) {
   }
   if (!restoreKey) return "";
   const nowServer = Date.now() + state.serverOffsetMs;
-  const alreadyPosted = list.some((m) =>
+  const foundByText = list.some((m) =>
     messageAuthorId(m) === myUserId &&
     Math.abs(nowServer - (m.timestamp || 0)) < 60000 &&
     ((content.trim() && String(m.content || "").trim() === content.trim()) ||
@@ -5562,6 +6775,22 @@ function applyRestore(restore) {
       m.attachment.id === restore.attachment_id)) &&
     (!restore.reply_to_id ||
      (m.reply_to && m.reply_to.id === restore.reply_to_id)));
+  // item 68: com client_msg_id a decisão é exata; sem ele (servidor
+  // antigo), dois envios iguais recentes não deixam a heurística de
+  // texto engolir o segundo.
+  const identicalRecentSends = [...pendingSends.values()].filter((v) =>
+    v.destKey === restoreKey &&
+    v.content.trim() === content.trim() &&
+    Date.now() - v.at < 60000).length;
+  const alreadyPosted = restorePostedPlan({
+    clientMsgId: restore.client_msg_id || "",
+    pendingIds: [...pendingSends.keys()],
+    ackedIds: [...ackedSends],
+    foundById: false, // ack é a prova de postou; sem ack, não postou
+    foundByText,
+    identicalRecentSends,
+  });
+  if (restore.client_msg_id) pendingSends.delete(restore.client_msg_id);
   const input = $("msg-input");
   const currentKey = draftKey();
   const decision = restoreDecision({
@@ -5620,21 +6849,18 @@ function uploadHeaders(filename) {
     "X-FST-Pin": encodeURIComponent(state.pinCode || ""),
   };
 }
-async function uploadBlob(blob, filename, avatar = false, channelId = "") {
+async function uploadBlob(blob, filename, avatar = false, channelId = "", sinal) {
   const check = validateUploadFile({ name: filename, size: blob.size }, avatar);
   if (!check.ok) throw new Error(check.error);
   const headers = { ...uploadHeaders(filename),
     "Content-Type": blob.type || check.mime };
   // anexo de canal: servidor confere a permissão já no upload (56)
   if (channelId && !avatar) headers["X-FST-Channel-Id"] = channelId;
-  const r = await fetch(avatar ? "/api/avatar" : "/api/upload", {
-    method: "POST",
-    headers,
-    body: blob,
-  });
-  let data = {};
-  try { data = await r.json(); } catch {}
-  if (!r.ok) throw new Error(data.error || `O servidor recusou o arquivo (erro ${r.status}).`);
+  const { ok, status, data } = await fetchJsonComPrazo(
+    avatar ? "/api/avatar" : "/api/upload",
+    { method: "POST", headers, body: blob },
+    avatar ? "avatar" : "upload", sinal);
+  if (!ok) throw new Error(data.error || `O servidor recusou o arquivo (erro ${status}).`);
   return data; // {id,name,size,mime,kind,url}
 }
 // Envia arquivos um a um; o texto digitado vai junto do primeiro.
@@ -5642,6 +6868,7 @@ async function uploadBlob(blob, filename, avatar = false, channelId = "") {
 // canal/DM durante o upload não desvia o arquivo, e um segundo
 // envio simultâneo espera o primeiro terminar (trava simples).
 let sendingFiles = false;
+let uploadAbort = null; // AbortController do upload em andamento (37)
 async function sendFiles(files) {
   const list = [...files].filter(Boolean);
   if (!list.length) return;
@@ -5670,28 +6897,47 @@ async function sendFiles(files) {
       dmOtherNick(replyingTo, state.name).toLowerCase() === destDm.toLowerCase()
     : replyingTo.channel_id === destChannel)
     ? replyingTo.id : null;
+  if (composerCharState(caption).over) {
+    toast(`Legenda com ${messageCharCount(caption)} caracteres — o limite é ${MESSAGE_MAX_CHARS}. Encurte ou envie o texto em partes; o arquivo não foi enviado.`, 7000);
+    return;
+  }
   const confirmPayload = {};
   if (!destDm && caption &&
       !confirmMassMentionIfNeeded(caption, confirmPayload)) return;
   const bar = $("attach-bar");
   sendingFiles = true;
+  uploadAbort = new AbortController();
   let first = true;
+  let entregues = 0;
   try {
     for (const file of list) {
       const name = file.name || `print-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.png`;
-      bar.textContent = `⏳ Enviando ${name} (${formatBytes(file.size)})…`;
+      // item 37: barra com botão Cancelar — upload travado não prende
+      // os próximos anexos até recarregar a página
+      bar.innerHTML = "";
+      const label = document.createElement("span");
+      label.textContent = `⏳ Enviando ${name} (${formatBytes(file.size)})…`;
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn-small attach-cancel";
+      cancelBtn.textContent = "Cancelar envio";
+      cancelBtn.addEventListener("click", () => {
+        if (uploadAbort) uploadAbort.abort();
+      });
+      bar.append(label, cancelBtn);
       bar.classList.remove("hidden");
       try {
         const up = await uploadBlob(file, name, false,
-          destDm ? "" : destChannel);
+          destDm ? "" : destChannel, uploadAbort.signal);
         const content = first ? caption : "";
+        const clientMsgId = newClientMsgId();
         let sent;
         if (destDm) {
-          const payload = { event: "dm_message", to: destDm, content, attachment_id: up.id };
+          const payload = { event: "dm_message", to: destDm, content, attachment_id: up.id, client_msg_id: clientMsgId };
           if (first && replyId) payload.reply_to_id = replyId;
           sent = send(payload);
         } else {
-          const payload = { event: "message", channel_id: destChannel, content, attachment_id: up.id };
+          const payload = { event: "message", channel_id: destChannel, content, attachment_id: up.id, client_msg_id: clientMsgId };
           if (first && replyId) payload.reply_to_id = replyId;
           if (first && confirmPayload.confirm_mass_mention)
             payload.confirm_mass_mention = true;
@@ -5701,6 +6947,8 @@ async function sendFiles(files) {
           toast("📎 Sem conexão para entregar o arquivo — a legenda ficou no campo.");
           break;
         }
+        registerPendingSend(clientMsgId, destKey, content);
+        entregues++;
         if (first) {
           deleteDraft(destKey);
           // só limpa o campo se ele ainda mostra a legenda capturada
@@ -5713,11 +6961,21 @@ async function sendFiles(files) {
         }
         first = false;
       } catch (e) {
-        toast("📎 " + e.message, 6000);
+        toast("📎 " + e.message, 7000);
+        // prazo/cancelamento/rede: para a fila aqui (os próximos
+        // travariam igual) e libera o envio — legenda fica no campo
+        if (e.code === "timeout" || e.code === "cancelled" ||
+            e.code === "network") {
+          const restantes = list.length - entregues;
+          if (restantes > 1)
+            toast(`📎 ${restantes} arquivo(s) não foram enviados. Tente de novo quando a conexão voltar.`, 7000);
+          break;
+        }
       }
     }
   } finally {
     sendingFiles = false;
+    uploadAbort = null;
     bar.classList.add("hidden");
     bar.textContent = "";
     $("msg-input").focus();
@@ -6458,14 +7716,12 @@ async function uploadBannerFile(file) {
     if (!blob) throw new Error("Não consegui preparar o banner neste navegador.");
     const check = validateUploadFile({ name: "banner.jpg", size: blob.size }, true);
     if (!check.ok) throw new Error(check.error);
-    const r = await fetch("/api/banner", {
+    const { ok, status, data } = await fetchJsonComPrazo("/api/banner", {
       method: "POST",
       headers: { ...uploadHeaders("banner.jpg"), "Content-Type": "image/jpeg" },
       body: blob,
-    });
-    let data = {};
-    try { data = await r.json(); } catch {}
-    if (!r.ok) throw new Error(data.error || ("O servidor recusou o banner (erro " + r.status + ")."));
+    }, "banner");
+    if (!ok) throw new Error(data.error || ("O servidor recusou o banner (erro " + status + ")."));
     if (!state.profile) state.profile = { avatar: null, status: "online", activity: "" };
     state.profile.banner = data.url;
     state.profiles[state.name.toLowerCase()] = state.profile;
@@ -6644,15 +7900,18 @@ function clearAdminPasswordFields() {
 async function downloadAdminBackup(token) {
   if (!token) { toast("Não recebi o token do backup. Tente de novo."); return; }
   try {
-    const r = await fetch("/api/admin/backup", {
+    const blob = await fetchComPrazo("/api/admin/backup", {
       method: "POST",
       headers: { "X-FST-Backup-Token": token },
+    }, "backup", async (r) => {
+      if (!r.ok) {
+        const j = await r.json().catch(() => ({}));
+        const err = new Error(j.error || ("HTTP " + r.status));
+        err.code = "http"; // wrapper nao troca pela mensagem de rede
+        throw err;
+      }
+      return r.blob();
     });
-    if (!r.ok) {
-      const j = await r.json().catch(() => ({}));
-      throw new Error(j.error || ("HTTP " + r.status));
-    }
-    const blob = await r.blob();
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -7542,7 +8801,7 @@ async function uploadServerIconFile(file) {
       0, 0, 256, 256);
     const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.85));
     if (!blob) throw new Error("Não consegui preparar a imagem neste navegador.");
-    const r = await fetch("/api/admin/server-icon", {
+    const { ok, status, data } = await fetchJsonComPrazo("/api/admin/server-icon", {
       method: "POST",
       headers: {
         ...uploadHeaders("icone.jpg"),
@@ -7550,10 +8809,8 @@ async function uploadServerIconFile(file) {
         "Content-Type": "image/jpeg",
       },
       body: blob,
-    });
-    let data = {};
-    try { data = await r.json(); } catch {}
-    if (!r.ok) throw new Error(data.error || ("O servidor recusou o ícone (erro " + r.status + ")."));
+    }, "serverIcon");
+    if (!ok) throw new Error(data.error || ("O servidor recusou o ícone (erro " + status + ")."));
     toast("🖼️ Ícone do servidor atualizado para todo mundo.");
     if (adminIsOpen()) setTimeout(requestAdminSnapshot, 350);
   } catch (e) {
@@ -7708,10 +8965,14 @@ async function createRnnoiseNode(ctx) {
   if (ctx.sampleRate !== 48000) throw new Error("sampleRate " + ctx.sampleRate);
   if (!rnnoiseWasmPromise) {
     rnnoiseWasmPromise = (async () => {
-      const resp = await fetch("rnnoise.wasm");
-      if (!resp.ok) throw new Error("rnnoise.wasm " + resp.status);
-      return resp.arrayBuffer();
-    })();
+      return fetchComPrazo("rnnoise.wasm", {}, "wasm", async (resp) => {
+        if (!resp.ok) throw new Error("rnnoise.wasm " + resp.status);
+        return resp.arrayBuffer();
+      });
+    })().catch((e) => {
+      rnnoiseWasmPromise = null; // falha não fica guardada p/ sempre: tenta de novo
+      throw e;
+    });
   }
   const wasmBinary = await rnnoiseWasmPromise;
   if (!ctx._fstRnnoiseModule) {
@@ -7751,6 +9012,14 @@ function insertRnnoise(ctx, source, gain, isCurrent) {
 function setupMicPipeline(rawStream) {
   if (voice.micRawStream) voice.micRawStream.getTracks().forEach((t) => t.stop());
   voice.micRawStream = rawStream;
+  // item 74: mic que some (desplugado/ended) desliga e avisa — não
+  // abre o padrão sozinho. stop() nosso não dispara ended; a guarda
+  // de stream atual ignora trilha velha de troca anterior.
+  const rawTrack = rawStream.getAudioTracks()[0];
+  if (rawTrack) rawTrack.onended = () => {
+    if (voice.micRawStream === rawStream && voice.channelId)
+      handleMicLost();
+  };
   if (!voice.audioCtx) {
     // 48 kHz: exigência do RNNoise e padrão de voz no WebRTC
     try { voice.audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 }); }
@@ -7827,7 +9096,7 @@ function startMeterLoop() {
 }
 
 function isMicGateOpen() {
-  if (!voice.channelId || voice.muted || voice.deafened ||
+  if (!voice.channelId || voice.muted || voice.deafened || voice.micLost ||
       voice.serverMuted || voice.serverDeafened || voice.afkMuted ||
       voice.speakBlocked) return false;
   if (state.myTimeout && state.myTimeout.until_ms > Date.now()) return false;
@@ -7942,7 +9211,7 @@ async function joinVoice(channelId) {
   const prevChannelId = voice.channelId;
   const gen = ++voice.joinGen; // último clique vence
   state.wantVoiceChannel = null; // join explícito substitui a volta automática
-  if (!state.authed) {
+  if (!state.authed || state.entryBlocked) {
     voice.joinPendingGen = null;
     toast("Entre primeiro (apelido) para usar a voz."); return;
   }
@@ -7958,8 +9227,10 @@ async function joinVoice(channelId) {
   if (!voice.micRawStream) {
     try {
       await acquireMic();
+      voice.micLost = false;
     } catch (e) {
       if (gen !== voice.joinGen) return; // saiu/trocou no meio: não ressuscita
+      voice.micLost = true; // desmutar tenta de novo (74)
       toast("Sem acesso ao microfone (" + e.name + "). Você entrou só para ouvir. Libere o microfone nas permissões do navegador.", 7000);
     }
   }
@@ -7975,6 +9246,12 @@ async function joinVoice(channelId) {
     // (sair durante a queda limpa o wantVoiceChannel no leaveVoice)
     state.wantVoiceChannel = channelId;
     return;
+  }
+  // castigo vigente não republica câmera/tela ao (re)entrar (36)
+  if (state.myTimeout && state.myTimeout.until_ms > Date.now()) {
+    if (voice.camStream) stopCamera(false);
+    if (voice.screenStream) stopScreen(false);
+    stopPreviewLoop();
   }
   voice.channelId = channelId;
   pendingVoiceJoin = { channelId, prevChannelId, at: Date.now() };
@@ -8033,9 +9310,46 @@ function teardownMicPipeline() {
   }
 }
 
+// Item 74: microfone sumiu (devicechange/ended). Desliga de verdade
+// (pipeline e senders), marca mutado/perdido e avisa — nenhum outro
+// dispositivo abre sem a pessoa pedir (desmutar tenta de novo).
+function handleMicLost() {
+  if (!voice.channelId || voice.micLost) return;
+  voice.micLost = true;
+  voice.micLostNotified = false;
+  voice.muted = true;
+  voice.speaking = false; voice.vadOpen = false; voice.pttOpen = false;
+  for (const peer of voice.peers.values()) {
+    if (peer.senders.mic) {
+      try { peer.pc.removeTrack(peer.senders.mic); } catch {}
+      peer.senders.mic = null;
+    }
+  }
+  teardownMicPipeline();
+  sendVoiceState();
+  updateMicGate(); updateVoiceButtons(); updateSpeakingUi();
+  renderChannels(); renderVoiceTiles();
+  toast("🎙️ O microfone em uso sumiu — desliguei ele (não abri outro sozinho). Clique no microfone para tentar de novo ou escolha outro em Configurações → Voz e vídeo.", 8000);
+}
+// Item 74: câmera sumiu — desliga, presença/botões acompanham e o
+// quadro congelado some; a padrão só abre se a pessoa ligar de novo.
+function handleCameraLost() {
+  if (!voice.camStream) return;
+  stopCamera(true);
+  toast("📹 A câmera em uso sumiu — desliguei ela (não abri outra sozinho). Clique na câmera para tentar de novo ou escolha outra em Configurações → Voz e vídeo.", 8000);
+}
+function watchCameraTrackEnded(stream) {
+  const track = stream && stream.getVideoTracks()[0];
+  if (track) track.onended = () => {
+    if (voice.camStream === stream) handleCameraLost();
+  };
+}
+
 function leaveVoice(notify = true) {
   voice.joinGen++; // join pendente não ressuscita depois de sair
   voice.joinPendingGen = null;
+  voice.micSwitchGen++; // troca de mic em voo não ressuscita captura (40)
+  stopPreviewLoop(); // prévia em voo é invalidada (60), mesmo sem tela
   state.wantVoiceChannel = null; // sair (mesmo durante a queda) não volta sozinho
   if (dmCall.phase === "active" && voice.channelId === dmCall.room) {
     if (notify && dmCall.id) send({ event: "dm_call_end", call_id: dmCall.id });
@@ -8057,6 +9371,7 @@ function leaveVoice(notify = true) {
   stopCamera(false);
   stopScreen(false);
   teardownMicPipeline();
+  voice.micLost = false; // próxima entrada tenta o mic de novo
   clearTimeout(voice.pttReleaseTimer);
   voice.pttReleaseTimer = null;
   if (voice.meterTimer) { clearInterval(voice.meterTimer); voice.meterTimer = null; }
@@ -8098,17 +9413,36 @@ function previewAudience() {
     u.id !== state.clientId && u.voice_channel === voice.channelId &&
     !(u.watching || []).includes(state.clientId)).length;
 }
+let previewInFlight = false;
 async function sendScreenPreview() {
+  if (previewInFlight) return; // captura anterior ainda em voo: não empilha
   if (settings.screenPreview === false || !voice.screenStream) return;
+  if (!state.authed || state.entryBlocked) return;
+  if (state.myTimeout && state.myTimeout.until_ms > Date.now()) return;
   if (!previewAudience()) return;
   const track = voice.screenStream.getVideoTracks()[0];
   if (!track || track.readyState !== "live") return;
+  // item 60: captura é assíncrona — parar a transmissão/sair/castigo
+  // no meio invalida o quadro; revalida após cada espera e antes de
+  // enviar, senão o último quadro saía depois de parar
+  const captured = { gen: voice.previewGen, channelId: voice.channelId,
+    streamId: voice.screenStream.id };
+  const stillValid = () => asyncCaptureStillValid(captured, {
+    gen: voice.previewGen, channelId: voice.channelId,
+    streamId: voice.screenStream ? voice.screenStream.id : null,
+    authed: state.authed && !state.entryBlocked,
+    enabled: settings.screenPreview !== false &&
+      !(state.myTimeout && state.myTimeout.until_ms > Date.now()),
+    trackLive: track.readyState === "live",
+  });
+  previewInFlight = true;
+  const video = document.createElement("video");
   try {
-    const video = document.createElement("video");
     video.muted = true;
     video.playsInline = true;
     video.srcObject = new MediaStream([track]);
     await video.play();
+    if (!stillValid()) return;
     // espera um quadro de verdade (no máximo ~600ms)
     await new Promise((res) => {
       if (video.readyState >= 2 && video.videoWidth) return res();
@@ -8116,18 +9450,22 @@ async function sendScreenPreview() {
       video.addEventListener("loadeddata", done, { once: true });
       setTimeout(done, 600);
     });
-    if (!video.videoWidth) return;
+    if (!stillValid() || !video.videoWidth) return;
     const w = 320;
     const h = Math.max(1, Math.round(w * video.videoHeight / video.videoWidth));
     const canvas = document.createElement("canvas");
     canvas.width = w; canvas.height = h;
     canvas.getContext("2d").drawImage(video, 0, 0, w, h);
-    video.pause();
-    video.srcObject = null;
     const image = canvas.toDataURL("image/jpeg", 0.55);
     if (image.length > 90 * 1024) return; // servidor recusaria
+    if (!stillValid() || !previewAudience()) return;
     send({ event: "screen_preview", image });
   } catch { /* prévia é enfeite: nunca atrapalha a live */ }
+  finally {
+    previewInFlight = false;
+    try { video.pause(); } catch {}
+    video.srcObject = null;
+  }
 }
 function startPreviewLoop() {
   stopPreviewLoop();
@@ -8138,6 +9476,7 @@ function startPreviewLoop() {
 function stopPreviewLoop() {
   if (previewTimer) clearInterval(previewTimer);
   previewTimer = null;
+  voice.previewGen++; // captura de prévia em voo não envia mais (60)
 }
 
 function reflectOwnVoiceState() {
@@ -8160,6 +9499,17 @@ function setMuted(m) {
   }
   if (!m && state.myTimeout && state.myTimeout.until_ms > Date.now()) {
     toast("⏳ Você está de castigo — o microfone volta quando o prazo acabar.", 5000);
+    return;
+  }
+  if (!m && voice.micLost && voice.channelId) {
+    // item 74: desmutar é o pedido da pessoa — só agora captura de novo
+    reacquireMicAndReplace().then((ok) => {
+      if (!ok || !voice.channelId) return;
+      voice.muted = false;
+      playSound("unmute", { force: true });
+      updateMicGate(); sendVoiceState(); updateSpeakingUi();
+      reflectOwnVoiceState(); updateMediaSession();
+    }).catch(() => {});
     return;
   }
   const changed = m !== voice.muted;
@@ -8217,10 +9567,12 @@ function updatePingIndicator() {
 function updateVoiceButtons() {
   for (const id of ["btn-mic", "vc-mic"]) {
     const el = $(id);
-    el.classList.toggle("off", voice.muted || voice.deafened || voice.serverMuted || voice.serverDeafened || voice.afkMuted || voice.speakBlocked);
-    el.innerHTML = voice.muted || voice.deafened || voice.serverMuted || voice.serverDeafened || voice.afkMuted || voice.speakBlocked ? ICON_MIC_OFF : ICON_MIC;
+    el.classList.toggle("off", voice.muted || voice.deafened || voice.serverMuted || voice.serverDeafened || voice.afkMuted || voice.speakBlocked || voice.micLost);
+    el.innerHTML = voice.muted || voice.deafened || voice.serverMuted || voice.serverDeafened || voice.afkMuted || voice.speakBlocked || voice.micLost ? ICON_MIC_OFF : ICON_MIC;
     el.title = voice.afkMuted
       ? "Mutado no AFK (volte para outra sala para falar)"
+      : voice.micLost
+      ? "Microfone desligado (o aparelho sumiu) — clique para tentar de novo"
       : voice.speakBlocked
       ? "Sem permissão de falar nesta sala"
       : voice.serverMuted || voice.serverDeafened
@@ -8249,6 +9601,7 @@ function updateVoiceButtons() {
   const prof = state.profile || {};
   $("my-status").textContent = voice.channelId
     ? (voice.afkMuted ? "No AFK · mutado"
+      : voice.micLost ? "Na voz · mic desligado"
       : voice.speakBlocked ? "Na voz · sem falar" : "Na voz")
     : (prof.activity || statusLabel(prof.status || "online"));
 }
@@ -8375,32 +9728,66 @@ async function renegotiateWithPeer(peer) {
 // mostra aviso no quadro/lista e tenta ICE restart com backoff.
 // Só o lado impolite reinicia — o polite espera a oferta nova dele,
 // senão os dois reiniciam ao mesmo tempo e colidem (glare).
+// Item 59: esgotados os restarts (ou polite esperando demais), o
+// peer morto é FECHADO E RECRIADO sozinho — antes só sair/reentrar
+// resolvia. Recriação tem teto/backoff (peerRecoveryPlan) p/ não
+// loopar; trilhas locais e estado de assistir sobrevivem porque o
+// peer novo nasce pelo ensurePeer de sempre (mic + syncOutgoingVideo
+// pela presença/watching, live continua só p/ quem clicou Assistir).
 function onIceStuck(peer) {
-  if (!voice.peers.has(peer.id)) return;
+  if (voice.peers.get(peer.id) !== peer) return;
   if (!peer.iceWarn) {
     peer.iceWarn = true;
     renderChannels(); renderVoiceTiles();
   }
-  if (peer.polite) return; // quem reinicia é o outro lado
-  if (peer.iceRestartAttempts >= ICE_RESTART_MAX_ATTEMPTS) return; // desiste, aviso fica
+  if (!peer.stuckSince) peer.stuckSince = Date.now();
+  const plan = peerRecoveryPlan({
+    polite: peer.polite, attempts: peer.iceRestartAttempts,
+    recreations: peer.recreations, state: peer.pc.iceConnectionState,
+  });
+  if (plan.action === "recreate" && peer.polite && peer.iceRestartAttempts === 0)
+    plan.delayMs = Math.max(0, plan.delayMs - (Date.now() - peer.stuckSince));
+  if (plan.action === "none" || plan.action === "giveup") return;
   clearTimeout(peer.iceRestartTimer);
-  const delay = iceRestartDelayMs(peer.iceRestartAttempts);
   peer.iceRestartTimer = setTimeout(() => {
-    if (!voice.peers.has(peer.id)) return;
+    if (voice.peers.get(peer.id) !== peer) return;
     const st = peer.pc.iceConnectionState;
     if (st === "connected" || st === "completed") return;
-    if (peer.iceRestartAttempts >= ICE_RESTART_MAX_ATTEMPTS) return;
+    if (plan.action === "recreate") { recreatePeer(peer); return; }
     try { peer.pc.restartIce(); peer.iceRestartAttempts++; } catch {}
-    // se continuar travado, o próximo failed/disconnected agenda de novo
+    // se continuar travado, o próximo ciclo agenda de novo — e ao
+    // esgotar os restarts o plano vira recriar, não desistir
     peer.iceRestartTimer = setTimeout(() => {
+      if (voice.peers.get(peer.id) !== peer) return;
       const st2 = peer.pc.iceConnectionState;
       if (st2 === "failed" || st2 === "disconnected") onIceStuck(peer);
     }, 8000);
-  }, delay);
+  }, plan.delayMs);
+}
+function recreatePeer(peer) {
+  if (voice.peers.get(peer.id) !== peer) return;
+  if (!voice.channelId || !state.authed || state.entryBlocked) return;
+  const other = userById(peer.id);
+  if (!other || other.voice_channel !== voice.channelId) return;
+  const st = peer.pc.iceConnectionState;
+  if (st === "connected" || st === "completed") return;
+  const carry = {
+    recreations: (peer.recreations || 0) + 1,
+    lastRecreateAt: Date.now(),
+    iceWarn: true, // aviso fica até conectar de verdade
+  };
+  closePeer(peer.id);
+  const fresh = ensurePeer(peer.id, carry);
+  announceStreams(fresh);
+  syncOutgoingVideo(fresh); // assistir/tela/câmera como estavam
+  // sem trilha local p/ ofertar (só ouvindo), quem renegocia é o
+  // outro lado ao receber o pedido de reanúncio
+  requestStreamsFrom(peer.id, true);
+  renderChannels(); renderVoiceTiles();
 }
 function iceWarnText(name) {
   return `⚠️ Sem conexão direta com ${name} — a internet dele pode estar fechada (CGNAT). ` +
-    `Dica: tentem sair e entrar de novo na voz; se continuar, quem está no CGNAT ` +
+    `O FST tenta reconectar sozinho algumas vezes; se continuar, quem está no CGNAT ` +
     `precisa liberar no provedor/roteador (ou usar o app de PC na mesma rede de quem hospeda).`;
 }
 
@@ -8472,7 +9859,7 @@ function applyCameraBitrate(sender) {
   } catch {}
 }
 
-function ensurePeer(peerId) {
+function ensurePeer(peerId, carry = null) {
   const existing = voice.peers.get(peerId);
   if (existing && existing.pc.connectionState !== "closed" &&
       existing.pc.signalingState !== "closed") return existing;
@@ -8493,7 +9880,9 @@ function ensurePeer(peerId) {
     audioEl: null, screenAudioEl: null,
     gainNodes: { mic: null, screen: null }, // GainNode p/ volume >100%
     analyser: null, speaking: false, iceRestartTimer: null,
-    iceWarn: false, iceRestartAttempts: 0, // CGNAT/sem conexão direta
+    iceWarn: !!(carry && carry.iceWarn), iceRestartAttempts: 0, // CGNAT/sem conexão direta
+    recreations: (carry && carry.recreations) || 0, // item 59: teto de recriações
+    lastRecreateAt: (carry && carry.lastRecreateAt) || 0,
     quality: null, qualityTotals: null, // {level,rttMs,lossPct} + totais p/ delta
     screenFactor: 1, screenGoodStreak: 0, screenAdjustAt: 0, // tela adaptativa (L6)
     screenStatsTotals: null, // totais remote-inbound da MINHA tela p/ delta
@@ -8517,6 +9906,8 @@ function ensurePeer(peerId) {
     if (st === "connected" || st === "completed") {
       clearTimeout(peer.iceRestartTimer);
       peer.iceRestartAttempts = 0;
+      peer.stuckSince = 0;
+      peer.recreations = 0; // conectou: orçamento de recriação renova (59)
       if (peer.iceWarn) { // conectou: limpa o aviso CGNAT
         peer.iceWarn = false;
         renderChannels(); renderVoiceTiles();
@@ -8538,6 +9929,8 @@ function ensurePeer(peerId) {
       applyAudioBitrates(peer);
       applyCameraBitrate(peer.senders.cam);
       if (peer.senders.screen) applyScreenQualityToSender(peer.senders.screen, peer);
+    } else if (pc.connectionState === "failed") {
+      onIceStuck(peer); // DTLS/transporte morto também entra na recuperação (59)
     }
   };
   // trilhas locais atuais: microfone p/ a sala; tela/câmera só p/
@@ -9070,8 +10463,12 @@ async function toggleCamera() {
   if (voice.camStream) { stopCamera(true); return; }
   if (voice.camOpening) return; // clique duplo não abre duas câmeras
   if (voice.afkMuted) { toast("💤 No AFK a câmera fica desligada — volte para outra sala.", 5000); return; }
+  if (state.myTimeout && state.myTimeout.until_ms > Date.now()) {
+    toast("⏳ Você está de castigo — a câmera volta quando o prazo acabar.", 5000); return;
+  }
   const channelId = voice.channelId;
   const gen = voice.joinGen;
+  const camGen = voice.camGen;
   voice.camOpening = true;
   let stream;
   try {
@@ -9085,11 +10482,14 @@ async function toggleCamera() {
     voice.camOpening = false;
   }
   if (voice.channelId !== channelId || voice.joinGen !== gen ||
-      voice.afkMuted || voice.camStream) {
-    stream.getTracks().forEach((t) => t.stop()); // saiu/AFK no meio: não ressuscita
+      voice.camGen !== camGen ||
+      voice.afkMuted || voice.camStream ||
+      (state.myTimeout && state.myTimeout.until_ms > Date.now())) {
+    stream.getTracks().forEach((t) => t.stop()); // saiu/AFK/castigo no meio: não ressuscita
     return;
   }
   voice.camStream = stream;
+  watchCameraTrackEnded(stream); // sumiu: desliga e avisa (74)
   // só recebe quem está vendo o quadro na sala: a presença nova faz
   // cada um sinalizar watching_cameras e o envio entra na hora
   syncOutgoingVideoAll();
@@ -9100,6 +10500,8 @@ async function replaceCameraTrack() {
   if (!voice.camStream || voice.camReplacing) return false;
   const channelId = voice.channelId;
   const gen = voice.joinGen;
+  const camGen = voice.camGen;
+  const replacingStream = voice.camStream;
   voice.camReplacing = true;
   let stream;
   try {
@@ -9108,19 +10510,34 @@ async function replaceCameraTrack() {
     stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
   } catch { return false; }
   finally { voice.camReplacing = false; }
-  if (!voice.camStream || voice.channelId !== channelId ||
-      voice.joinGen !== gen || voice.afkMuted) {
+  if (voice.camStream !== replacingStream || voice.channelId !== channelId ||
+      voice.joinGen !== gen || voice.camGen !== camGen || voice.afkMuted ||
+      (state.myTimeout && state.myTimeout.until_ms > Date.now())) {
     stream.getTracks().forEach((t) => t.stop());
     return false;
   }
   const old = voice.camStream;
   voice.camStream = stream;
+  watchCameraTrackEnded(stream);
   const track = stream.getVideoTracks()[0];
   for (const peer of voice.peers.values()) {
     if (peer.senders.cam) {
-      try { await peer.senders.cam.replaceTrack(track); } catch {}
+      // erro num peer não deixa os outros com a trilha velha (40)
+      try { await peer.senders.cam.replaceTrack(track); }
+      catch {
+        try {
+          peer.pc.removeTrack(peer.senders.cam);
+          peer.senders.cam = peer.pc.addTrack(track, stream);
+        } catch { peer.senders.cam = null; }
+      }
       applyCameraBitrate(peer.senders.cam);
     }
+  }
+  if (voice.camStream !== stream || voice.channelId !== channelId) {
+    // saiu/castigo no meio da troca: quem desligou já parou as
+    // trilhas; não anuncia nem ressuscita nada
+    if (old) old.getTracks().forEach((t) => t.stop());
+    return false;
   }
   syncOutgoingVideoAll(); // quem assiste e ainda não tinha sender entra
   if (old) old.getTracks().forEach((t) => t.stop());
@@ -9129,6 +10546,7 @@ async function replaceCameraTrack() {
   return true;
 }
 function stopCamera(notify) {
+  voice.camGen++; // abertura/troca em voo não ressuscita a câmera
   if (!voice.camStream) return;
   for (const peer of voice.peers.values()) {
     if (peer.senders.cam) { try { peer.pc.removeTrack(peer.senders.cam); } catch {} peer.senders.cam = null; }
@@ -9144,6 +10562,9 @@ async function toggleScreen() {
   if (voice.screenStream) { stopScreen(true); return; }
   if (voice.screenOpening) return; // clique duplo não abre dois seletores
   if (voice.afkMuted) { toast("💤 No AFK a tela fica desligada — volte para outra sala.", 5000); return; }
+  if (state.myTimeout && state.myTimeout.until_ms > Date.now()) {
+    toast("⏳ Você está de castigo — a tela volta quando o prazo acabar.", 5000); return;
+  }
   if (!voice.channelId.startsWith("call:") &&
       !iCanInChannel(channelById(voice.channelId), "screen")) {
     toast("🖥️ Você não tem permissão de compartilhar tela nesta sala.", 6000);
@@ -9157,6 +10578,7 @@ async function toggleScreen() {
   const wantAudio = $("screen-audio").checked;
   const channelId = voice.channelId;
   const gen = voice.joinGen;
+  const screenGen = voice.screenGen;
   voice.screenOpening = true;
   let stream;
   try {
@@ -9178,8 +10600,10 @@ async function toggleScreen() {
     voice.screenOpening = false;
   }
   if (voice.channelId !== channelId || voice.joinGen !== gen ||
-      voice.afkMuted || voice.screenStream) {
-    stream.getTracks().forEach((t) => t.stop()); // saiu/AFK no meio: não ressuscita
+      voice.screenGen !== screenGen ||
+      voice.afkMuted || voice.screenStream ||
+      (state.myTimeout && state.myTimeout.until_ms > Date.now())) {
+    stream.getTracks().forEach((t) => t.stop()); // saiu/AFK/castigo no meio: não ressuscita
     return;
   }
   voice.screenStream = stream;
@@ -9200,6 +10624,7 @@ async function toggleScreen() {
   if (echoWarning) setTimeout(() => toast(echoWarning, 9000), 6500);
 }
 function stopScreen(notify) {
+  voice.screenGen++; // abertura em voo não ressuscita a tela
   stopPreviewLoop();
   if (!voice.screenStream) return;
   for (const peer of voice.peers.values()) {
@@ -9243,6 +10668,8 @@ async function onScreenQualityChange() {
       frameRate: { ideal: preset.fps, max: preset.fps },
     });
   } catch {}
+  if (!voice.screenStream ||
+      voice.screenStream.getVideoTracks()[0] !== track) return; // parou no meio
   voice.screenBitrateApplied = null; // preset novo: recalcula o teto
   applyScreenBitrateBudget();
   renderVoiceTiles(); // selo de qualidade reduzida acompanha o preset
@@ -9769,6 +11196,12 @@ const yt = {
   lastEndedKey: null,    // último item já reportado como terminado
   embedSkipTimer: null, embedSkipKey: null, // pulo automático (embed bloqueado)
   actionLocked: false, actionLockTimer: null, // skip/remove sem clique duplo
+  // frente C (61/62): autoplay bloqueado, API com prazo/retry, submit
+  appliedAt: 0,          // quando apliquei o estado "tocando" atual
+  playedKey: null,       // item que já tocou de verdade neste aparelho
+  apiAttempts: 0, apiTimer: null, apiRetryTimer: null, apiFailed: false,
+  playerReadyTimer: null,
+  lastSubmitUrl: "", lastSubmitAt: 0, pendingSubmit: null,
 };
 
 function createYtPlayer() {
@@ -9783,12 +11216,24 @@ function createYtPlayer() {
     target.id = "yt-player";
     $("yt-player-wrap").prepend(target);
   }
+  clearTimeout(yt.playerReadyTimer);
+  yt.playerReadyTimer = setTimeout(() => {
+    // API carregou mas o player nunca ficou pronto (iframe bloqueado):
+    // aviso com tentar de novo em vez de quadro morto (62)
+    if (yt.player && !yt.ready) {
+      destroyLocalYtPlayer();
+      showYtApiError("O player do YouTube não respondeu (pode ser " +
+        "bloqueio do navegador/extensão). A fila continua para os outros.");
+    }
+  }, YT_API_TIMEOUT_MS);
   yt.player = new YT.Player("yt-player", {
     width: "100%", height: "100%",
     playerVars: { autoplay: 0, rel: 0, modestbranding: 1, playsinline: 1 },
     events: {
       onReady: () => {
+        clearTimeout(yt.playerReadyTimer);
         yt.ready = true;
+        hideYtApiError();
         yt.player.setVolume(effectiveYtVolume());
         if (yt.server) applyYtState(yt.server, true);
       },
@@ -9802,7 +11247,13 @@ function createYtPlayer() {
             ? "⚠️ Este vídeo do YouTube não está disponível (removido ou privado) — pulando para o próximo…"
             : "⚠️ Este vídeo não permite reprodução incorporada (bloqueio do dono do vídeo) — pulando para o próximo…", 6000);
           scheduleYtEmbedSkip();
-        } else toast("Erro no player do YouTube (código " + e.data + ").", 5000);
+        } else {
+          // erro que não pula sozinho (62): caminho de volta na tela,
+          // não só um toast que some e deixa o player morto
+          toast("Erro no player do YouTube (código " + e.data + ").", 5000);
+          showYtApiError("O player do YouTube deu erro (código " +
+            e.data + ") neste aparelho. Para os outros continua.");
+        }
       },
     },
   });
@@ -9839,14 +11290,105 @@ function scheduleYtEmbedSkip() {
   };
   yt.embedSkipTimer = setTimeout(attempt, 2500);
 }
-function loadYtApi() {
-  if (window.YT && window.YT.Player) { createYtPlayer(); return; }
-  if (yt.apiLoading) return;
+// Item 62: aviso de falha do player/API com tentar de novo. Só
+// aparece para quem está assistindo (fechado só p/ mim não pipoca).
+function showYtApiError(text) {
+  yt.apiFailed = true;
+  hideYtTapPlay();
+  const box = $("yt-api-error");
+  if (!box) return;
+  if (text) $("yt-api-error-text").textContent = text;
+  const show = layout.ytWatching &&
+    !!(yt.server && yt.server.current || layout.ytPanelOpen);
+  box.classList.toggle("hidden", !show);
+}
+function hideYtApiError() {
+  yt.apiFailed = false;
+  const box = $("yt-api-error");
+  if (box) box.classList.add("hidden");
+}
+function showYtTapPlay() {
+  const btn = $("yt-tap-play");
+  if (btn && layout.ytWatching && yt.server && yt.server.current &&
+      yt.server.playing && !yt.apiFailed)
+    btn.classList.remove("hidden");
+}
+function hideYtTapPlay() {
+  const btn = $("yt-tap-play");
+  if (btn) btn.classList.add("hidden");
+}
+// Item 61: retoma sincronizado (posição do servidor) e tenta tocar.
+// Com gesto (clique no aviso) o navegador libera; sem gesto, a
+// tentativa pode falhar de novo e o aviso continua — nunca finge.
+function resumeYtSynced() {
+  if (!yt.ready || !yt.player || !yt.server || !yt.server.current) return;
+  const expected = ytExpectedPosition(yt.server);
+  yt.applyingUntil = Date.now() + 1500;
+  yt.appliedPlaying = !!yt.server.playing;
+  yt.appliedAt = Date.now();
+  try {
+    const pos = yt.player.getCurrentTime ? yt.player.getCurrentTime() : 0;
+    if (Math.abs(pos - expected) > 1.5) {
+      yt.appliedSeekTarget = expected;
+      yt.appliedSeekVideoId = yt.server.current.video_id;
+      yt.appliedSeekAt = Date.now();
+      yt.player.seekTo(expected, true);
+    }
+    if (yt.server.playing) yt.player.playVideo();
+  } catch {}
+}
+// Item 62: API do player com prazo, erro e retry limitado. Script
+// bloqueado (extensão/rede) não trava em silêncio: tenta de novo com
+// espera crescente e, esgotado, mostra o aviso com botão manual.
+// manual=true (clique em tentar de novo/abrir/enviar) zera as
+// tentativas; yt_state repetido NÃO reinicia a contagem (sem loop).
+function loadYtApi(manual = false) {
+  if (window.YT && window.YT.Player) {
+    clearTimeout(yt.apiTimer); clearTimeout(yt.apiRetryTimer);
+    yt.apiLoading = false; yt.apiAttempts = 0; hideYtApiError();
+    createYtPlayer();
+    return;
+  }
+  const plan = ytApiLoadPlan({ loaded: false, loading: yt.apiLoading,
+    attempts: yt.apiAttempts, manual });
+  if (plan === "wait") return;
+  if (plan === "giveup") {
+    showYtApiError("Não consegui carregar o player do YouTube " +
+      "(rede ou bloqueio do navegador/extensão). A fila continua " +
+      "para os outros — tente de novo quando a conexão voltar.");
+    return;
+  }
+  if (manual) { yt.apiAttempts = 0; hideYtApiError(); }
+  clearTimeout(yt.apiRetryTimer);
   yt.apiLoading = true;
+  yt.apiAttempts++;
+  const attempt = yt.apiAttempts;
+  const fail = () => {
+    if (!yt.apiLoading || attempt !== yt.apiAttempts) return;
+    yt.apiLoading = false;
+    clearTimeout(yt.apiTimer);
+    if (attempt < YT_API_MAX_ATTEMPTS) {
+      yt.apiRetryTimer = setTimeout(() => loadYtApi(),
+        ytApiRetryDelayMs(attempt));
+    } else {
+      showYtApiError("Não consegui carregar o player do YouTube " +
+        "(rede ou bloqueio do navegador/extensão). A fila continua " +
+        "para os outros — tente de novo quando a conexão voltar.");
+    }
+  };
+  clearTimeout(yt.apiTimer);
+  yt.apiTimer = setTimeout(fail, YT_API_TIMEOUT_MS);
   const tag = document.createElement("script");
   tag.src = "https://www.youtube.com/iframe_api";
+  tag.onerror = fail;
   document.head.appendChild(tag);
-  window.onYouTubeIframeAPIReady = () => createYtPlayer();
+  window.onYouTubeIframeAPIReady = () => {
+    clearTimeout(yt.apiTimer);
+    yt.apiLoading = false;
+    yt.apiAttempts = 0;
+    hideYtApiError();
+    createYtPlayer();
+  };
 }
 // Fecha o YouTube DE VERDADE neste aparelho: destrói o iframe do
 // player (rede/CPU/áudio param aqui), sem mandar nada ao servidor —
@@ -9855,6 +11397,10 @@ function loadYtApi() {
 function destroyLocalYtPlayer() {
   yt.applyingUntil = Date.now() + 1500; // eventos do destroy não são do usuário
   yt.pendingSeek = null;
+  clearTimeout(yt.playerReadyTimer);
+  hideYtTapPlay();
+  const apiBox = $("yt-api-error");
+  if (apiBox) apiBox.classList.add("hidden");
   if (yt.player) {
     try { yt.player.stopVideo(); } catch {}
     try { yt.player.destroy(); } catch {}
@@ -9882,7 +11428,10 @@ function ytExpectedPosition(s) {
 }
 
 function applyYtState(s, force, fromServer = false) {
-  if (fromServer) unlockYtActions(); // estado novo libera skip/remove
+  if (fromServer) {
+    unlockYtActions(); // estado novo libera skip/remove
+    yt.pendingSubmit = null; // servidor refletiu o envio (62)
+  }
   const prevVideoId = yt.currentVideoId;
   yt.server = s;
   document.body.classList.toggle("yt-playing", !!(s.current && s.playing));
@@ -9893,6 +11442,8 @@ function applyYtState(s, force, fromServer = false) {
     yt.currentVideoId = null;
     yt.pendingSeek = null;
     yt.lastEndedKey = null;
+    yt.playedKey = null;
+    hideYtTapPlay(); hideYtApiError();
     layout.ytWatching = true; // próximo vídeo aparece de novo
     if (layout.focusedKey === "yt") layout.focusedKey = null;
     $("yt-empty").classList.remove("hidden");
@@ -9903,7 +11454,8 @@ function applyYtState(s, force, fromServer = false) {
   }
   $("yt-empty").classList.add("hidden");
   const isNewVideo = s.current.video_id !== prevVideoId;
-  if (isNewVideo) yt.pendingSeek = null;
+  if (isNewVideo) { yt.pendingSeek = null; yt.playedKey = null; }
+  if (!s.playing) hideYtTapPlay(); // pausado p/ todos: sem aviso (61)
   const itemKey = s.current.id || s.current.video_id;
   if (itemKey !== yt.lastEndedKey) yt.lastEndedKey = null;
   layout.ytPanelOpen = true;
@@ -9927,6 +11479,7 @@ function applyYtState(s, force, fromServer = false) {
   const expected = ytExpectedPosition(s);
   yt.applyingUntil = Date.now() + 1500; // janela anti-eco
   yt.appliedPlaying = !!s.playing;
+  if (s.playing) yt.appliedAt = Date.now(); // graça do autoplay (61)
   try {
     if (s.current.video_id !== yt.currentVideoId || force && yt.player.getVideoData?.().video_id !== s.current.video_id) {
       yt.currentVideoId = s.current.video_id;
@@ -10022,12 +11575,26 @@ function onYtPlayerState(e) {
   // contrário dentro da janela é a pessoa e vale (último comando)
   if (ytStateEventIsEcho(e.data, yt.appliedPlaying, yt.applyingUntil, Date.now())) return;
   if (e.data === S.PLAYING) {
+    yt.playedKey = yt.server.current.id || yt.server.current.video_id;
+    hideYtTapPlay(); // tocou: aviso some (61)
     updateYtTitle();
     if (!yt.server.playing)
       sendYtControl("play", yt.player.getCurrentTime());
   } else if (e.data === S.PAUSED) {
-    if (yt.server.playing)
-      sendYtControl("pause", yt.player.getCurrentTime());
+    if (yt.server.playing) {
+      const key = yt.server.current.id || yt.server.current.video_id;
+      const plan = ytPausedEventPlan({ serverPlaying: true,
+        playedCurrent: yt.playedKey === key,
+        msSinceApply: Date.now() - yt.appliedAt });
+      if (plan === "autoplay-blocked") {
+        // autoplay bloqueado (61): não pausa p/ todos; tenta de novo
+        // sincronizado e mostra o clique-para-tocar
+        resumeYtSynced();
+        showYtTapPlay();
+      } else {
+        sendYtControl("pause", yt.player.getCurrentTime());
+      }
+    }
   }
 }
 function updateYtTitle() {
@@ -10048,6 +11615,23 @@ setInterval(() => {
   const playingLocally = ps === YT.PlayerState.PLAYING ||
     (ps === YT.PlayerState.BUFFERING && yt.server.playing);
   const inWindow = now < yt.applyingUntil;
+
+  // Item 61: servidor tocando e player local parado (autoplay
+  // bloqueado após recarregar/reconectar) não fica pausado para
+  // sempre atrasando a posição: tenta retomar sincronizado e, passada
+  // a graça, mostra o aviso clicável. Embed bloqueado pulando
+  // sozinho (37) não ganha aviso por cima.
+  if (!yt.embedSkipTimer) {
+    const plan = ytAutoplayPlan({ hasCurrent: true,
+      watching: layout.ytWatching, serverPlaying: !!yt.server.playing,
+      playerState: ps, msSinceApply: now - yt.appliedAt });
+    if (plan.action === "retry-play") {
+      if (plan.showNotice) showYtTapPlay();
+      if (!inWindow) resumeYtSynced();
+    } else if (!yt.server.playing || ps === YT.PlayerState.PLAYING) {
+      hideYtTapPlay();
+    }
+  }
 
   if (yt.lastPos !== null) {
     const dt = (now - yt.lastCheckAt) / 1000;
@@ -10125,15 +11709,35 @@ function renderYtQueue() {
 
 function ytSubmit(kind) {
   const url = $("yt-url").value.trim();
-  if (!url) { toast("Cole um link do YouTube primeiro."); return; }
-  if (!state.authed) { toast("Você ainda não entrou."); return; }
-  send({ event: kind === "now" ? "yt_play_now" : "yt_enqueue", url });
-  $("yt-url").value = "";
+  const plan = ytSubmitPlan({ url, authed: state.authed,
+    connected: !!(state.ws && state.ws.readyState === WebSocket.OPEN),
+    now: Date.now(), lastUrl: yt.lastSubmitUrl, lastAt: yt.lastSubmitAt });
+  if (!plan.ok) {
+    // item 62: link NÃO se perde — campo só limpa após enviar
+    if (plan.reason === "empty") toast("Cole um link do YouTube primeiro.");
+    else if (plan.reason === "not-authed")
+      toast("Você ainda não entrou — o link ficou no campo.");
+    else if (plan.reason === "offline")
+      toast("Sem conexão com o servidor — o link ficou no campo. " +
+        "Envie de novo quando reconectar.", 6000);
+    else if (plan.reason === "duplicate")
+      toast("Esse link já foi enviado agora há pouco — clique duplo ignorado.");
+    return;
+  }
+  if (!send({ event: kind === "now" ? "yt_play_now" : "yt_enqueue", url })) {
+    toast("Sem conexão com o servidor — o link ficou no campo. " +
+      "Envie de novo quando reconectar.", 6000);
+    return;
+  }
+  yt.lastSubmitUrl = url;
+  yt.lastSubmitAt = Date.now();
+  yt.pendingSubmit = { url, at: yt.lastSubmitAt };
+  $("yt-url").value = ""; // só agora: enviou de verdade (62)
   layout.ytPanelOpen = true;
   layout.ytWatching = true;
   layout.focusedKey = "yt";
   updateLayout();
-  loadYtApi();
+  loadYtApi(true); // gesto da pessoa: API pode tentar de novo (62)
 }
 
 // ---------------------------------------------------------------------------
@@ -10191,41 +11795,86 @@ let testCamStarting = false, testCamGen = 0;
 // dispositivo escolhido sem sair da sala. Se o em uso sumiu, cai
 // para o padrão; se o escolhido voltou, volta para ele.
 let deviceChangeTimer = null;
-async function onDeviceChange() {
-  let devices = [];
-  try { devices = await navigator.mediaDevices.enumerateDevices(); } catch { return; }
-  const has = (kind, id) => !!id && devices.some((d) => d.kind === kind && d.deviceId === id);
-  const settingsOpen = !$("settings-modal").classList.contains("hidden");
-  await populateDevices(settingsOpen); // mantém seleção não salva da tela
-  // saída de áudio: escolhida voltou/sumiu => reaplica em tudo
-  applySpeakerEverywhere();
-  if (!voice.channelId) return;
-  // microfone
-  if (voice.micRawStream) {
-    const track = voice.micRawStream.getAudioTracks()[0];
-    const currentId = track && track.getSettings ? track.getSettings().deviceId : "";
-    const chosenBack = !!currentId && has("audioinput", settings.micId) && currentId !== settings.micId;
-    const currentGone = !!currentId && devices.some((d) => d.kind === "audioinput") &&
-      !has("audioinput", currentId);
-    if (chosenBack || currentGone) {
-      await reacquireMicAndReplace();
-      toast(chosenBack
-        ? "🎧 Seu microfone escolhido voltou — troquei para ele sem sair da sala."
-        : "🎧 O microfone em uso sumiu — passei para o padrão sem sair da sala.", 5000);
+let deviceChangeRunning = false, deviceChangeQueued = false;
+let deviceLabelsKnown = false; // algum rótulo já visível (permissão dada)
+let deviceLabelsDenied = false; // negou: não insiste a cada aba (39)
+let deviceLabelsRequesting = null;
+// Item 39: nomes dos dispositivos só com permissão — pedida apenas
+// ao entrar na aba Voz e vídeo ou ao testar mic/câmera. Abrir as
+// configurações/trocar tema enumera sem permissão (sem LED/prompt).
+async function ensureDeviceLabels() {
+  if (deviceLabelsRequesting) return deviceLabelsRequesting;
+  deviceLabelsRequesting = (async () => {
+    await populateDevices(true);
+    const plan = deviceLabelsPlan(
+      { labelsKnown: deviceLabelsKnown, denied: deviceLabelsDenied });
+    if (plan !== "request") return;
+    if ($("settings-modal").classList.contains("hidden")) return; // fechou no meio
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+    try {
+      const tmp = await navigator.mediaDevices
+        .getUserMedia({ audio: true, video: true });
+      tmp.getTracks().forEach((t) => t.stop());
+    } catch {
+      try {
+        const tmp = await navigator.mediaDevices.getUserMedia({ audio: true });
+        tmp.getTracks().forEach((t) => t.stop());
+      } catch { deviceLabelsDenied = true; return; }
     }
-  }
-  // câmera
-  if (voice.camStream) {
-    const track = voice.camStream.getVideoTracks()[0];
-    const currentId = track && track.getSettings ? track.getSettings().deviceId : "";
-    const chosenBack = !!currentId && has("videoinput", settings.cameraId) && currentId !== settings.cameraId;
-    const currentGone = !!currentId && devices.some((d) => d.kind === "videoinput") &&
-      !has("videoinput", currentId);
-    if (chosenBack || currentGone) {
-      if (await replaceCameraTrack())
-        toast(chosenBack
-          ? "📹 Sua câmera escolhida voltou — troquei para ela sem sair da sala."
-          : "📹 A câmera em uso sumiu — passei para a padrão sem sair da sala.", 5000);
+    await populateDevices(true); // agora com nomes
+  })();
+  try { return await deviceLabelsRequesting; }
+  finally { deviceLabelsRequesting = null; }
+}
+async function onDeviceChange() {
+  // devicechange repetido/rajada: serializa e roda no máx. +1 vez
+  if (deviceChangeRunning) { deviceChangeQueued = true; return; }
+  deviceChangeRunning = true;
+  try {
+    let devices = [];
+    try { devices = await navigator.mediaDevices.enumerateDevices(); }
+    catch { return; }
+    const idsOf = (kind) => devices
+      .filter((d) => d.kind === kind).map((d) => d.deviceId);
+    const settingsOpen = !$("settings-modal").classList.contains("hidden");
+    await populateDevices(settingsOpen); // mantém seleção não salva da tela
+    // saída de áudio: escolhida voltou/sumiu => reaplica em tudo
+    // (saída não captura nada; cair p/ padrão aqui é o comportamento)
+    applySpeakerEverywhere();
+    if (!voice.channelId) return;
+    // microfone (74): sumiu = desliga e avisa, NÃO abre o padrão;
+    // escolhido voltou com outro em uso = troca p/ o escolhido
+    if (voice.micRawStream) {
+      const track = voice.micRawStream.getAudioTracks()[0];
+      const currentId = track && track.getSettings
+        ? track.getSettings().deviceId : "";
+      const plan = deviceGonePlan({ currentId, chosenId: settings.micId,
+        deviceIds: idsOf("audioinput") });
+      if (plan === "turn-off") handleMicLost();
+      else if (plan === "switch-chosen" && await reacquireMicAndReplace())
+        toast("🎧 Seu microfone escolhido voltou — troquei para ele sem sair da sala.", 5000);
+    } else if (voice.micLost && !voice.micLostNotified && settings.micId &&
+        idsOf("audioinput").includes(settings.micId)) {
+      // voltou, mas quem religa é a pessoa (74): só avisa, uma vez
+      voice.micLostNotified = true;
+      toast("🎧 Seu microfone escolhido voltou — clique no microfone para religar.", 6000);
+    }
+    // câmera (74): mesma regra
+    if (voice.camStream) {
+      const track = voice.camStream.getVideoTracks()[0];
+      const currentId = track && track.getSettings
+        ? track.getSettings().deviceId : "";
+      const plan = deviceGonePlan({ currentId, chosenId: settings.cameraId,
+        deviceIds: idsOf("videoinput") });
+      if (plan === "turn-off") handleCameraLost();
+      else if (plan === "switch-chosen" && await replaceCameraTrack())
+        toast("📹 Sua câmera escolhida voltou — troquei para ela sem sair da sala.", 5000);
+    }
+  } finally {
+    deviceChangeRunning = false;
+    if (deviceChangeQueued) {
+      deviceChangeQueued = false;
+      onDeviceChange().catch(() => {});
     }
   }
 }
@@ -10236,18 +11885,23 @@ if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
   });
 }
 
+// Enumera SEM pedir permissão (39): rótulos podem vir vazios e o
+// aparelho escolhido pode não aparecer — deviceOptionsPlan preserva
+// a escolha como opção, p/ salvar outra coisa não apagá-la.
 async function populateDevices(keepDomSelection = false) {
   let devices = [];
   try { devices = await navigator.mediaDevices.enumerateDevices(); } catch {}
+  if (devices.some((d) => d.label)) deviceLabelsKnown = true;
   const fill = (selectId, kind, current, fallbackLabel) => {
     const sel = $(selectId);
     const wanted = keepDomSelection && sel.value ? sel.value : (current || "");
-    const list = devices.filter((d) => d.kind === kind);
-    sel.innerHTML = `<option value="">${fallbackLabel}</option>` + list.map((d, i) =>
-      `<option value="${escapeHtml(d.deviceId)}">${escapeHtml(d.label || (fallbackLabel + " " + (i + 1)))}</option>`).join("");
+    const options = deviceOptionsPlan(devices, kind, wanted, fallbackLabel);
+    sel.innerHTML = options.map((o) =>
+      `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`
+    ).join("");
     sel.value = wanted;
     if (sel.value !== wanted) sel.value = "";
-    return list;
+    return devices.filter((d) => d.kind === kind && d.deviceId);
   };
   fill("set-mic-id", "audioinput", settings.micId, "Microfone padrão");
   const outputs = fill("set-speaker-id", "audiooutput", settings.speakerId, "Saída padrão");
@@ -10280,8 +11934,8 @@ async function preencherSobre() {
   }
   if (srvEl) {
     try {
-      const r = await fetch("/api/health", { cache: "no-store" });
-      const j = await r.json();
+      const { data: j } = await fetchJsonComPrazo(
+        "/api/health", { cache: "no-store" }, "health");
       srvEl.textContent = j.version ? "v" + j.version : "desconhecida";
     } catch { srvEl.textContent = "não consegui ler"; }
   }
@@ -10489,6 +12143,9 @@ function montarNavConfiguracoes() {
       requestAnimationFrame(() => updateSettingsScrollHint());
       if (rotulo.includes("Dono")) requestOwnerAdmin(); // banidos/registro frescos
       if (rotulo.includes("Sobre")) preencherSobre();
+      // item 39: permissão/nomes de dispositivo só nesta aba
+      if (settingsTabNeedsDevices(rotulo))
+        ensureDeviceLabels().catch(() => {});
     });
     nav.appendChild(btn);
   });
@@ -10501,17 +12158,9 @@ async function openSettings() {
   closeDrawerForOverlay("modal"); // engrenagem dentro da gaveta (item 1)
   montarNavConfiguracoes();
   resetSettingsMobilePage(); // celular: abre na lista (item 11)
-  // pede permissão uma vez para os nomes dos dispositivos aparecerem
-  try {
-    const tmp = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
-    tmp.getTracks().forEach((t) => t.stop());
-  } catch {
-    try {
-      const tmp = await navigator.mediaDevices.getUserMedia({ audio: true });
-      tmp.getTracks().forEach((t) => t.stop());
-    } catch {}
-  }
-  await populateDevices();
+  // item 39: abrir NÃO pede câmera/microfone (nem espera permissão
+  // p/ mostrar a tela); nomes de dispositivo só na aba Voz e vídeo
+  // ou ao testar. A enumeração sem permissão roda depois de abrir.
   $("set-input-vol").value = settings.inputVol;
   $("set-input-vol-label").textContent = settings.inputVol + "%";
   $("set-output-vol").value = settings.outputVol;
@@ -10567,7 +12216,8 @@ async function openSettings() {
   renderThemePicker();
   refreshSettingsMobileProfile();
   syncSettingsMobile();
-  $("settings-modal").classList.remove("hidden");
+  $("settings-modal").classList.remove("hidden"); // abre primeiro (39)
+  populateDevices().catch(() => {}); // sem permissão: não acende nada
 }
 function updateSettingsModeRows() {
   const ptt = $("set-mode-ptt").checked;
@@ -10667,6 +12317,14 @@ async function startMicTest(gen) {
   audioEl.volume = clamp(Number($("set-output-vol").value || 100) / 100, 0, 1);
   micTest = { stream, ctx, ownCtx, source, gain, audioEl, timer: null };
   testMicStream = stream; // stopTestStreams também enxerga
+  const testTrack = stream.getAudioTracks()[0];
+  if (testTrack) testTrack.onended = () => { // mic de teste sumiu (74)
+    if (micTest && micTest.stream === stream) {
+      stopMicTest();
+      toast("🎙️ O microfone de teste sumiu — teste encerrado.", 6000);
+    }
+  };
+  populateDevices(true).catch(() => {}); // permissão dada: nomes aparecem (39)
   const speakerId = $("set-speaker-id").value;
   if (typeof audioEl.setSinkId === "function") {
     try { await audioEl.setSinkId(speakerId || ""); } catch {}
@@ -10726,9 +12384,15 @@ async function saveAndApplySettings(opts = {}) {
     $("set-nick").value = state.name;
   }
   const prev = { ...settings };
-  settings.micId = $("set-mic-id").value;
-  settings.speakerId = $("set-speaker-id").value;
-  settings.cameraId = $("set-camera-id").value;
+  // seletor ainda sem opções (enumeração em voo, item 39) não apaga
+  // a escolha salva: sem opção nenhuma, mantém o valor anterior
+  const selectOrPrev = (id, prevValue) => {
+    const sel = $(id);
+    return sel && sel.options.length ? sel.value : prevValue;
+  };
+  settings.micId = selectOrPrev("set-mic-id", prev.micId);
+  settings.speakerId = selectOrPrev("set-speaker-id", prev.speakerId);
+  settings.cameraId = selectOrPrev("set-camera-id", prev.cameraId);
   settings.inputVol = Number($("set-input-vol").value);
   settings.outputVol = Number($("set-output-vol").value);
   settings.echo = $("set-echo").checked;
@@ -10788,6 +12452,9 @@ async function saveAndApplySettings(opts = {}) {
   applyAllAudioBitrates(); // bitrate novo sem reconectar
   state.effectiveSpeakerId = settings.speakerId || "";
   applySpeakerEverywhere(); // peers + sons do FST + soundboard
+  // saída escolhida que não existe mais cai p/ padrão sem apagar a
+  // escolha (enumeração sem permissão, item 39/74)
+  populateDevices(true).then(() => applySpeakerEverywhere()).catch(() => {});
 
   const micChanged = prev.micId !== settings.micId ||
     prev.echo !== settings.echo || prev.noise !== settings.noise || prev.agc !== settings.agc ||
@@ -10815,10 +12482,11 @@ async function saveAndApplySettings(opts = {}) {
       await reacquireMicAndReplace();
     }
   }
-  if (prev.cameraId !== settings.cameraId && voice.camStream) {
-    const wasOn = true;
+  if (prev.cameraId !== settings.cameraId && voice.camStream &&
+      voice.channelId) {
+    // troca pedida pela pessoa; sair no meio é barrado no toggleCamera
     stopCamera(false);
-    if (wasOn) await toggleCamera();
+    await toggleCamera();
   }
   if (settings.mode === "vad") { voice.pttOpen = false; voice.pttDown = false; }
   updateMicGate();
@@ -10833,8 +12501,11 @@ async function saveAndApplySettings(opts = {}) {
     ? "Configurações salvas e aplicadas."
     : `Configurações salvas. Apelido mantido: ${state.name}.`);
   if (newNick && newNick !== state.name) {
-    settings.nick = newNick; saveSettings();
+    // item 63: apelido novo só grava após o welcome dele confirmar
+    // (se ele tiver código/banimento, o salvo continua o antigo)
+    pendingLogin = { nick: newNick };
     state.name = newNick;
+    ensureOwnerState(newNick);
     // silêncio pendente era do apelido velho; o novo começa limpo
     // até o welcome trazer os silêncios dele
     state.pendingNotifyPrefs = null;
@@ -10848,19 +12519,66 @@ async function saveAndApplySettings(opts = {}) {
 }
 
 async function reacquireMicAndReplace() {
+  // item 40: trava de geração/canal — sair da sala (ou outra troca
+  // assumir) durante o getUserMedia não ressuscita captura fora da
+  // voz (LED aceso); a trilha órfã para na hora.
+  const captured = { gen: ++voice.micSwitchGen, channelId: voice.channelId };
+  const joinGen = voice.joinGen;
+  const stillValid = () => asyncCaptureStillValid(captured, {
+    gen: voice.micSwitchGen, channelId: voice.channelId,
+    authed: !state.entryBlocked, // queda/reconexão mantém a sala local
+  }) && voice.joinGen === joinGen && !!voice.channelId;
+  let stream;
   try {
-    const stream = await navigator.mediaDevices.getUserMedia(micConstraints());
-    const oldTrack = voice.processedTrack;
-    setupMicPipeline(stream);
-    for (const peer of voice.peers.values()) {
-      if (peer.senders.mic) await peer.senders.mic.replaceTrack(voice.processedTrack);
-      else if (voice.processedTrack) peer.senders.mic = peer.pc.addTrack(voice.processedTrack, voice.processedStream);
+    stream = await navigator.mediaDevices.getUserMedia(micConstraints());
+  } catch (e) {
+    if (stillValid())
+      toast("Não consegui trocar o microfone (" + e.name + ").", 6000);
+    return false;
+  }
+  if (!stillValid()) {
+    stream.getTracks().forEach((t) => t.stop()); // órfã: ninguém usa
+    return false;
+  }
+  const oldTrack = voice.processedTrack;
+  setupMicPipeline(stream);
+  voice.micLost = false;
+  const newTrack = voice.processedTrack;
+  // erro num peer não deixa os outros com a trilha velha: trata por
+  // peer (replaceTrack -> remove+add -> sender nulo) e varre de novo
+  // quem nasceu/recriou durante a troca (59)
+  let failures = 0;
+  for (let sweep = 0; sweep < 2; sweep++) {
+    for (const peer of [...voice.peers.values()]) {
+      if (voice.peers.get(peer.id) !== peer) continue;
+      if (peer.senders.mic && peer.senders.mic.track === newTrack) continue;
+      try {
+        if (peer.senders.mic) await peer.senders.mic.replaceTrack(newTrack);
+        else if (newTrack)
+          peer.senders.mic = peer.pc.addTrack(newTrack, voice.processedStream);
+      } catch {
+        try {
+          if (peer.senders.mic) peer.pc.removeTrack(peer.senders.mic);
+          peer.senders.mic = newTrack
+            ? peer.pc.addTrack(newTrack, voice.processedStream) : null;
+        } catch { peer.senders.mic = null; failures++; }
+      }
       applyAudioBitrates(peer);
     }
-    if (oldTrack) oldTrack.stop();
-  } catch (e) {
-    toast("Não consegui trocar o microfone (" + e.name + ").", 6000);
+    if (!stillValid()) break;
   }
+  if (oldTrack && oldTrack !== newTrack) oldTrack.stop();
+  if (!stillValid()) {
+    // saiu no meio da troca já com pipeline novo: leaveVoice já
+    // desmontou; se sobrou captura fora da voz, para aqui
+    if (!voice.channelId && voice.micRawStream === stream)
+      teardownMicPipeline();
+    return false;
+  }
+  if (failures)
+    toast("Microfone trocado, mas " + failures + " conexão(ões) não aceitaram a trilha nova — sair e entrar na voz resolve.", 7000);
+  updateMicGate(); updateVoiceButtons();
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -10880,6 +12598,11 @@ function openChannelModal(kind, categoryId = "") {
 // ---------------------------------------------------------------------------
 // Entrada / inicialização
 // ---------------------------------------------------------------------------
+// Item 63: o que foi digitado na entrada (apelido/senha/código/dono)
+// só grava neste aparelho depois do welcome confirmar. Errar a senha
+// ou o apelido não sobrescreve o que estava salvo e funcionando.
+let pendingLogin = null; // {nick, senha?, pin?, donoSenha?}
+let pendingOwnerLogin = null; // senha de dono aguardando owner_ok (63)
 async function enter() {
   const nick = $("nick-input").value.trim();
   if (!nick) { toast("Escolha um apelido para entrar."); return; }
@@ -10896,21 +12619,22 @@ async function enter() {
   const wasBlocked = state.entryBlocked;
   state.entryBlocked = false; // tentativa manual nova
   state.name = nick;
-  settings.nick = nick;
-  saveSettings();
+  ensureOwnerState(nick); // rascunho/leitura são deste apelido (64)
+  pendingLogin = { nick };
   if (state.senhaRequired) {
     state.senha = $("senha-input").value;
-    try { localStorage.setItem("fst-senha", state.senha); } catch {}
+    pendingLogin.senha = state.senha; // grava só após o welcome (63)
   }
   const pinDigitado = $("pin-input").value;
   if (pinDigitado) {
     state.pinCode = pinDigitado;
     pendingLoginPin = pinDigitado; // grava só após o welcome confirmar
+    pendingLogin.pin = pinDigitado;
   }
   const dono = $("dono-input").value;
   if (dono) {
     state.donoSenha = dono;
-    try { sessionStorage.setItem("fst-dono-senha", dono); } catch {}
+    pendingLogin.donoSenha = dono; // grava só se entrar como dono (63)
   }
   $("login-error").classList.add("hidden");
   if (settings.notifications && "Notification" in window && Notification.permission === "default") {
@@ -11106,6 +12830,29 @@ window.addEventListener("fst-game-presence", (e) => {
 // ---------------------------------------------------------------------------
 // Push no celular (Web Push): inscrição deste aparelho
 // ---------------------------------------------------------------------------
+// Item 41: "ativado" só depois que o servidor confirma (push_status)
+// para este apelido+endpoint — inscrição no navegador sozinha pode
+// ser falso positivo (ativou sem conexão, inscrição rodou, trocou de
+// apelido). Sem confirmação, o estado mostra isso e a inscrição é
+// reenviada ao entrar (welcome) e quando o service worker avisa que
+// ela rodou (pushsubscriptionchange).
+const PUSH_CONFIRMED_KEY = "fst-push-confirmed-v1";
+let pendingPush = null; // {action, endpoint, timer}
+let pushSyncAttemptedFor = ""; // endpoint já reenviado nesta sessão
+function pushConfirmedMarker() {
+  try {
+    return normalizePushConfirmed(
+      JSON.parse(localStorage.getItem(PUSH_CONFIRMED_KEY) || "null"));
+  } catch { return null; }
+}
+function setPushConfirmedMarker(nick, endpoint) {
+  try {
+    if (nick && endpoint)
+      localStorage.setItem(PUSH_CONFIRMED_KEY,
+        JSON.stringify({ nick, endpoint }));
+    else localStorage.removeItem(PUSH_CONFIRMED_KEY);
+  } catch {}
+}
 function pushSupported() {
   return "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
 }
@@ -11113,6 +12860,31 @@ async function currentPushSubscription() {
   if (!pushSupported()) return null;
   const reg = await navigator.serviceWorker.ready;
   return reg.pushManager.getSubscription();
+}
+function pushSubscriptionPayload(sub) {
+  const json = sub.toJSON();
+  return {
+    event: "push_subscribe",
+    endpoint: sub.endpoint,
+    p256dh: (json.keys && json.keys.p256dh) || arrayBufferToBase64Url(sub.getKey("p256dh")),
+    auth: (json.keys && json.keys.auth) || arrayBufferToBase64Url(sub.getKey("auth")),
+  };
+}
+// Manda a inscrição e espera a confirmação; devolve false se nem saiu
+// (sem conexão). O toast de sucesso é do push_status, não daqui.
+function sendPushSubscribe(sub, announce) {
+  if (!send(pushSubscriptionPayload(sub))) return false;
+  clearTimeout(pendingPush && pendingPush.timer);
+  pendingPush = { action: "subscribe", endpoint: sub.endpoint, timer: null };
+  pendingPush.timer = setTimeout(() => {
+    if (!pendingPush || pendingPush.endpoint !== sub.endpoint) return;
+    pendingPush = null;
+    toast("🔔 O servidor não confirmou as notificações — elas NÃO estão ativadas ainda. Confira a conexão e toque em Ativar de novo.", 8000);
+    refreshPushStatus();
+  }, 10000);
+  if (announce) toast("🔔 Ativando notificações neste aparelho…");
+  refreshPushStatus();
+  return true;
 }
 async function refreshPushStatus() {
   const el = $("push-status");
@@ -11123,16 +12895,47 @@ async function refreshPushStatus() {
   }
   try {
     const sub = await currentPushSubscription();
-    el.textContent = sub
-      ? "✅ Notificações ativadas neste aparelho. Menção, DM e chamada chegam com o FST fechado (com o servidor ligado)."
-      : "Notificações ainda não ativadas neste aparelho.";
+    const plan = pushStatusPlan({
+      supported: true,
+      hasSubscription: !!sub,
+      confirmed: !!sub && pushConfirmedMatches(
+        pushConfirmedMarker(), state.name, sub.endpoint),
+      pending: !!pendingPush,
+    });
+    el.textContent = {
+      on: "✅ Notificações ativadas neste aparelho (confirmado pelo servidor). Menção, DM e chamada chegam com o FST fechado (com o servidor ligado).",
+      pending: "⏳ Aguardando o servidor confirmar as notificações deste aparelho…",
+      unconfirmed: "⚠️ Este aparelho tem uma inscrição, mas o servidor ainda não confirmou — as notificações podem NÃO chegar. Toque em Ativar (com o FST conectado) para confirmar.",
+      off: "Notificações ainda não ativadas neste aparelho.",
+    }[plan] || "Não consegui verificar as notificações deste aparelho.";
   } catch {
     el.textContent = "Não consegui verificar as notificações deste aparelho.";
   }
 }
+// Ao entrar (welcome): inscrição existente sem confirmação para este
+// apelido é reenviada uma vez — cura ativação sem conexão, rotação
+// com o app fechado e troca de apelido no mesmo aparelho.
+async function syncPushSubscription() {
+  if (!pushSupported() || !state.authed || pendingPush) return;
+  try {
+    const sub = await currentPushSubscription();
+    if (!sub) return;
+    if (pushConfirmedMatches(pushConfirmedMarker(), state.name, sub.endpoint))
+      return;
+    if (pushSyncAttemptedFor === state.name.toLowerCase() + "\n" + sub.endpoint)
+      return;
+    pushSyncAttemptedFor = state.name.toLowerCase() + "\n" + sub.endpoint;
+    sendPushSubscribe(sub, false);
+  } catch { /* sem push neste aparelho: segue */ }
+}
 async function enablePush() {
   if (!pushSupported()) {
     toast("Este aparelho/navegador não suporta push. No iPhone: instale na tela inicial primeiro.", 7000);
+    return;
+  }
+  if (!state.authed) {
+    toast("Entre no FST primeiro — sem conexão o servidor não confirma e a notificação não ativa de verdade.", 7000);
+    refreshPushStatus();
     return;
   }
   if (!state.vapidPublicKey) {
@@ -11143,6 +12946,7 @@ async function enablePush() {
     const permission = await Notification.requestPermission();
     if (permission !== "granted") {
       toast("Permissão de notificação negada pelo aparelho.", 6000);
+      refreshPushStatus();
       return;
     }
     const reg = await navigator.serviceWorker.ready;
@@ -11153,33 +12957,80 @@ async function enablePush() {
         applicationServerKey: urlBase64ToUint8Array(state.vapidPublicKey),
       });
     }
-    const json = sub.toJSON();
-    send({
-      event: "push_subscribe",
-      endpoint: sub.endpoint,
-      p256dh: (json.keys && json.keys.p256dh) || arrayBufferToBase64Url(sub.getKey("p256dh")),
-      auth: (json.keys && json.keys.auth) || arrayBufferToBase64Url(sub.getKey("auth")),
-    });
-    toast("🔔 Ativando notificações neste aparelho…");
+    if (!sendPushSubscribe(sub, true)) {
+      toast("🔔 Sem conexão com o servidor — as notificações NÃO foram ativadas. Reconecte e toque em Ativar de novo.", 8000);
+      refreshPushStatus();
+    }
   } catch (e) {
     toast("Não consegui ativar o push (" + e.name + "). No iPhone, precisa estar instalado na tela inicial.", 7000);
+    refreshPushStatus();
   }
 }
 async function disablePush() {
   try {
     const sub = await currentPushSubscription();
+    let serverOk = true;
     if (sub) {
-      send({ event: "push_unsubscribe", endpoint: sub.endpoint });
+      serverOk = send({ event: "push_unsubscribe", endpoint: sub.endpoint });
+      if (serverOk) {
+        clearTimeout(pendingPush && pendingPush.timer);
+        pendingPush = { action: "unsubscribe", endpoint: sub.endpoint,
+                        timer: null };
+        pendingPush.timer = setTimeout(() => {
+          if (pendingPush && pendingPush.action === "unsubscribe")
+            pendingPush = null;
+          refreshPushStatus();
+        }, 10000);
+      }
       await sub.unsubscribe();
     }
-    toast("🔕 Notificações desativadas neste aparelho.");
+    setPushConfirmedMarker(null, null);
+    toast(serverOk
+      ? "🔕 Desativando notificações neste aparelho…"
+      : "🔕 Desativado neste aparelho. O servidor não foi avisado (sem conexão); a inscrição velha é removida quando um push falhar nela.", 7000);
   } catch {
     toast("Não consegui desativar neste aparelho.", 5000);
   }
   refreshPushStatus();
 }
-
+// Item 70: tocar na notificação abre a conversa. Com o FST aberto, o
+// service worker manda postMessage; fechado, ele abre já com
+// ?canal=/?dm= na URL e o destino é aplicado depois do welcome.
+let pendingPushDest = null;
+function applyPushDest(dest) {
+  if (!dest) return;
+  if (!state.authed) { pendingPushDest = dest; return; }
+  pendingPushDest = null;
+  if (dest.kind === "dm") {
+    if (dest.nick.toLowerCase() !== state.name.toLowerCase())
+      selectDm(dest.nick);
+    return;
+  }
+  const chan = channelById(dest.channelId);
+  if (!chan) return; // canal sumiu/sem acesso: fica onde está
+  if (chan.type === "voice") selectVoiceChat(chan.id);
+  else selectTextChannel(chan.id);
+}
 function init() {
+  // Item 71: página (re)carregou fora de voz — avisa o app de PC já,
+  // para um "em voz" velho não adiar a atualização para sempre.
+  notifyAppVoiceState(false);
+  window.addEventListener("pagehide", () => notifyAppVoiceState(false));
+  window.addEventListener("pageshow", () =>
+    notifyAppVoiceState(!!voice.channelId));
+  // Item 73 (legado): atalho salvo que não vale fora do app é avisado
+  // uma vez, com o caminho de correção — não morre em silêncio.
+  {
+    const problems = [];
+    for (const [kind, meta] of Object.entries(SHORTCUTS)) {
+      const problem = savedShortcutProblem(kind, settings[meta.codeKey]);
+      if (problem) problems.push(`${meta.name}: ${problem}`);
+    }
+    if (problems.length)
+      setTimeout(() => toast("⚠️ Atalho(s) que não funcionam fora do " +
+        "aplicativo — " + problems.join("; ") +
+        ". Troque em Configurações → Voz e vídeo.", 9000), 800);
+  }
   $("screen-quality").value = settings.screenQuality;
   $("yt-volume").value = settings.ytVolume;
   $("nick-input").value = settings.nick || "";
@@ -11233,6 +13084,33 @@ function init() {
     dragDepth = 0;
     $("drop-hint").classList.add("hidden");
     if (e.dataTransfer) sendFiles(e.dataTransfer.files);
+  });
+  // item 38: soltar arquivo fora do chat (sidebar/palco/modal) não
+  // pode navegar a página e derrubar a call. Bloqueio no documento
+  // inteiro só p/ arquivo: texto arrastado p/ campo e arrastar de
+  // canais do dono seguem como sempre; no chat vale o drop acima.
+  const dropInsideChat = (e) =>
+    !!(e.target && e.target.closest && e.target.closest("#chat-panel"));
+  document.addEventListener("dragover", (e) => {
+    const plan = fileDropPlan(
+      e.dataTransfer ? [...e.dataTransfer.types] : [], dropInsideChat(e));
+    if (plan === "ignore") return;
+    e.preventDefault(); // sem isto o navegador abre o arquivo
+    if (e.dataTransfer)
+      e.dataTransfer.dropEffect = plan === "allow-chat" ? "copy" : "none";
+  });
+  document.addEventListener("drop", (e) => {
+    const plan = fileDropPlan(
+      e.dataTransfer ? [...e.dataTransfer.types] : [], dropInsideChat(e));
+    dragDepth = 0;
+    $("drop-hint").classList.add("hidden");
+    if (plan === "block") e.preventDefault(); // fora do chat: nada acontece
+  });
+  document.addEventListener("dragleave", (e) => {
+    if (!e.relatedTarget) { // saiu da janela: dica não fica presa
+      dragDepth = 0;
+      $("drop-hint").classList.add("hidden");
+    }
   });
   // emoji: inserir no campo
   $("emoji-btn").addEventListener("click", (e) => {
@@ -11328,10 +13206,13 @@ function init() {
   $("set-owner-login").addEventListener("click", () => {
     const senha = $("set-dono-senha").value;
     if (!senha) { toast("Digite a senha de dono."); return; }
-    state.donoSenha = senha;
-    try { sessionStorage.setItem("fst-dono-senha", senha); } catch {}
-    if (!send({ event: "owner_login", senha }))
+    // item 63 (irmão): só grava após o owner_ok confirmar — senha
+    // errada aqui não sobrescreve a que estava salva na aba
+    if (!send({ event: "owner_login", senha })) {
       toast("Você ainda não entrou. Aguarde a conexão.");
+      return;
+    }
+    pendingOwnerLogin = senha;
   });
   $("set-dono-senha").addEventListener("keydown", (e) => {
     if (e.key === "Enter") $("set-owner-login").click();
@@ -11503,6 +13384,17 @@ function init() {
     onTypingInput();
     updateAutocomplete();
   });
+  $("msg-input").addEventListener("paste", (e) => {
+    const text = e.clipboardData ? e.clipboardData.getData("text") : "";
+    if (!text) return;
+    // item 69: colar acima do limite avisa na hora; o texto entra
+    // inteiro (sem maxlength cortando em silêncio) e o contador mostra
+    setTimeout(() => {
+      const st = composerCharState($("msg-input").value);
+      if (st.over)
+        toast(`Texto colado com ${st.count} caracteres — o limite por mensagem é ${MESSAGE_MAX_CHARS}. Nada foi cortado: envie em partes.`, 7000);
+    }, 0);
+  });
   $("msg-input").addEventListener("click", updateAutocomplete);
   $("msg-input").addEventListener("blur", () => setTimeout(closeAutocomplete, 150));
   $("reply-cancel").addEventListener("click", () => { clearReply(true); $("msg-input").focus(); });
@@ -11527,7 +13419,8 @@ function init() {
       closeDrawerForOverlay("head-panel");
       renderMentionsPanel();
       panel.classList.remove("hidden");
-      send({ event: "request_mentions" });
+      if (!state.mentionsItems) requestMentionsWithRetry();
+      else send({ event: "request_mentions" });
     }
   });
   $("btn-pins").addEventListener("click", () => {
@@ -11619,8 +13512,10 @@ function init() {
     e.preventDefault();
     e.stopPropagation();
     const kind = capturingShortcut;
-    if (e.code === "Escape") { finishShortcutCapture(); return; }
-    if ((e.code === "Delete" || e.code === "Backspace") && kind !== "ptt") {
+    if (e.code === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey &&
+        !e.metaKey) { finishShortcutCapture(); return; }
+    if ((e.code === "Delete" || e.code === "Backspace") && kind !== "ptt" &&
+        !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
       settings[SHORTCUTS[kind].codeKey] = "";
       settings[SHORTCUTS[kind].labelKey] = "";
       saveSettings();
@@ -11628,7 +13523,21 @@ function init() {
       finishShortcutCapture();
       return;
     }
-    assignShortcut(kind, e.code, e.key.length === 1 ? e.key.toUpperCase() : e.key);
+    // Item 73: modificador sozinho/combo/tecla que não vale fora do
+    // app é recusado explicando, e a captura CONTINUA esperando uma
+    // tecla válida — nada é salvo que morra no global em silêncio.
+    const plan = shortcutCapturePlan({ kind, code: e.code, key: e.key,
+      ctrlKey: e.ctrlKey, altKey: e.altKey, shiftKey: e.shiftKey,
+      metaKey: e.metaKey });
+    if (!plan.ok) {
+      toast("⚠️ " + plan.message, 7000);
+      const btn = $(SHORTCUTS[kind].btnId);
+      btn.textContent = "Não vale fora do app — aperte uma tecla só " +
+        "ou botão do mouse (Esc cancela)…";
+      btn.classList.add("capturing");
+      return;
+    }
+    assignShortcut(kind, plan.code, plan.label);
     finishShortcutCapture();
   }, true);
   // captura de botão do mouse: meio (Mouse 3) e laterais (Mouse 4/5), e o
@@ -11640,6 +13549,18 @@ function init() {
     if (!code) return;
     e.preventDefault();
     e.stopPropagation();
+    // Item 73: mouse global só no PTT; mutar/ensurdecer no mouse
+    // morreria fora do app — recusa explicando e segue capturando.
+    const mousePlan = shortcutMouseCapturePlan(capturingShortcut);
+    if (!mousePlan.ok) {
+      toast("⚠️ " + mousePlan.message, 7000);
+      const btn = $(SHORTCUTS[capturingShortcut].btnId);
+      btn.textContent = "Mouse só no apertar-para-falar — aperte " +
+        "uma tecla (Esc cancela)…";
+      btn.classList.add("capturing");
+      pttSuppressNavUntil = Date.now() + 1000;
+      return;
+    }
     assignShortcut(capturingShortcut, code, PTT_MOUSE_LABEL[code]);
     pttSuppressNavUntil = Date.now() + 1000;
     finishShortcutCapture();
@@ -11671,6 +13592,14 @@ function init() {
       }
       if (testCamStream) testCamStream.getTracks().forEach((t) => t.stop());
       testCamStream = stream;
+      const testTrack = stream.getVideoTracks()[0];
+      if (testTrack) testTrack.onended = () => { // câmera de teste sumiu (74)
+        if (testCamStream === stream) {
+          stopTestStreams();
+          toast("📹 A câmera de teste sumiu — teste encerrado.", 6000);
+        }
+      };
+      populateDevices(true).catch(() => {}); // nomes com permissão (39)
       const el = $("cam-preview");
       el.srcObject = testCamStream;
       el.style.display = "block";
@@ -11790,7 +13719,7 @@ function init() {
     if (isMobileWidth()) layout.chatOpen = false; // aba Palco
     closeDrawer();
     updateLayout();
-    loadYtApi(); // recria o player se foi destruído ao fechar
+    loadYtApi(true); // gesto: recria o player/API se falhou (62)
     if (yt.server) applyYtState(yt.server, true); // já sincronizado
   };
   $("btn-yt").addEventListener("click", openYt);
@@ -11823,7 +13752,30 @@ function init() {
   $("yt-url").addEventListener("keydown", (e) => { if (e.key === "Enter") ytSubmit("now"); });
   $("yt-skip").addEventListener("click", () => {
     if (!lockYtActions()) return;
-    if (!send({ event: "yt_skip" })) unlockYtActions();
+    // item_id: clique duplo/atrasado não pula o próximo (62)
+    const cur = yt.server && yt.server.current;
+    const payload = { event: "yt_skip" };
+    if (cur && cur.id) payload.item_id = cur.id;
+    if (!send(payload)) unlockYtActions();
+  });
+  // item 61: clique é o gesto que libera o autoplay; retoma na
+  // posição do servidor e o aviso some quando tocar (PLAYING)
+  $("yt-tap-play").addEventListener("click", () => {
+    resumeYtSynced();
+    setTimeout(() => {
+      try {
+        if (yt.player && yt.player.getPlayerState &&
+            yt.player.getPlayerState() === YT.PlayerState.PLAYING)
+          hideYtTapPlay();
+      } catch {}
+    }, 600);
+  });
+  // item 62: tentar de novo carrega API/player do zero, sincronizado
+  $("yt-api-retry").addEventListener("click", () => {
+    hideYtApiError();
+    if (yt.player) destroyLocalYtPlayer(); // player morto recria do zero
+    loadYtApi(true);
+    if (yt.server) applyYtState(yt.server, true);
   });
   $("yt-stop").addEventListener("click", () => {
     if (yt.actionLocked) return;
@@ -11860,6 +13812,26 @@ function init() {
 // PWA instalável: service worker mínimo, sem cache de página (web/sw.js).
 // No aplicativo de PC não registra (ele já é o app); sem contexto seguro
 // (HTTP fora de localhost) o navegador nem permite.
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("message", (e) => {
+    const data = e.data || {};
+    if (data.type === "fst-open-dest") {
+      applyPushDest(parsePushDest(data.url));
+    } else if (data.type === "fst-push-rotated") {
+      // item 41: inscrição rodou — reenvia a nova p/ o servidor
+      pushSyncAttemptedFor = "";
+      syncPushSubscription();
+    }
+  });
+  // item 70: abriu pelo toque na notificação (?canal=/?dm=)
+  try {
+    const dest = parsePushDest(location.pathname + location.search);
+    if (dest) {
+      pendingPushDest = dest;
+      history.replaceState(null, "", location.pathname);
+    }
+  } catch { /* URL estranha: segue sem destino */ }
+}
 if ("serviceWorker" in navigator && window.isSecureContext &&
     !(window.__TAURI__ && window.__TAURI__.core)) {
   window.addEventListener("load", () => {
