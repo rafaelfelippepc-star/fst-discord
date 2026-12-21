@@ -1,42 +1,48 @@
-FST 2.9.3 - soundboard clicavel + pacote 1 de seguranca (delta sobre a 2.9.2)
+FST 2.10.0 - pacote 2 (celular), delta sobre a 2.9.3
+Previa aprovada: fst-previa-visual-pacote2-celular.html (itens 1, 2, 3, 4, 8, 11)
 
-SOUNDBOARD (print do Rafael): painel flutuante ACIMA dos controles,
-clicavel; rodape do palco reservado; celular com botoes maiores.
-Clicar fora, no X ou no Esc fecha; sair da voz tambem fecha.
+O QUE MUDA (so no celular / tela pequena; no PC nada muda):
+1. Gaveta de canais nao cobre mais modais e menus: Configuracoes
+   pela engrenagem dentro da gaveta, menu de canal/DM/membro,
+   perfil, admin, emoji e imagem ampliada abrem POR CIMA,
+   clicaveis, e a gaveta fecha sozinha ao abrir.
+2. Palco e chat como telas alternadas: com voz/live/YouTube ativo
+   aparece a alternancia Palco | Chat no topo. Cada um ocupa a
+   tela toda, sem controles vazando sobre as mensagens. Mensagem
+   nova acende o selo no Chat; abrir o Chat limpa o selo.
+   Alternar NAO sai da voz nem para o YouTube/live.
+3. YouTube em tela de ate 900px: campo de colar o link, Tocar
+   agora, + Fila e a fila ficam abaixo do player, sempre
+   visiveis. O texto de "nenhum video" aponta para o lugar certo.
+4. Cabecalho sem cortar em 360px: titulo com reticencias, busca
+   vira lupa (toca e o campo abre ocupando o cabecalho, com
+   voltar), bolinha de conexao sempre visivel, mencoes/fixadas/
+   membros alcancaveis. Membros abrem como painel sobreposto.
+8. Acoes da mensagem no toque: um botao de tres pontinhos por
+   mensagem (ou segurar a mensagem) abre a folha de acoes de
+   baixo para cima - reagir, responder, fixar/desafixar, copiar
+   texto, editar, apagar - com alvos grandes. No PC, passar o
+   mouse continua como sempre.
+11. Configuracoes estilo Discord no celular: lista em tela cheia
+   (seu perfil no topo) -> pagina da opcao com voltar. Aplicar
+   na hora, interruptores e fundo opaco nos temas degrade
+   continuam. Abas do admin em fileira rolavel no celular.
 
-SEGURANCA (itens 30,31,32,35,42,44,45,47,48,56 da auditoria):
-- Site malicioso nao conecta no seu FST: WebSocket e uploads
-  conferem Origin/Host. App, link do tunel, localhost e rede local
-  continuam iguais. Dominio proprio fora da lista: FST_ALLOWED_HOSTS.
-- Modo link so em loopback: a rede local nao alcanca mais o servidor
-  por HTTP puro contornando o tunel HTTPS. O INICIAR.bat (modo casa)
-  continua abrindo a rede local, agora explicitamente e com aviso
-  na tela. Seu LIGAR-FST.bat nao muda: ele chama o modo link.
-- Push: endpoint conferido pelo hostname de verdade (sem furo de
-  fragmento/userinfo) e teste de notificacao limitado a 1/30s.
-- Publicar link: commit SO do link-atual.txt (arquivo staged alheio
-  nao vai junto). .gitignore cobre data.json.*/backup/.tmp e o
-  PUBLICAR-ATUALIZACAO.bat novo PARA se LIGAR/data.json/chave/.env
-  estiver no repositorio (substitui o seu, com a mesma trava).
-- Upload autentica ANTES de ler o arquivo; limite por apelido+IP.
-- Moderador nao da castigo no dono pelo nome, nem dono offline.
-- "Digitando" so de quem ve/pode falar no canal (sala: quem esta
-  nela); DM so para apelido conhecido.
-- Revogar convite DERRUBA na hora quem entrou com ele.
-- Primeiro codigo pessoal em apelido que ja existia: so o aparelho
-  mais antigo dele, o dono, ou com liberacao do dono (Admin ->
-  Pessoas -> Liberar codigo). Apelido novo e quem ja tem codigo:
-  nada muda. Remover codigo (resgate) ja libera definir outro.
-- Senha do painel/codigo pessoal: hash Argon2id novo; os antigos
-  continuam valendo e migram sozinhos no proximo login certo.
+COMO INSTALAR:
+1. Extraia este zip por cima da pasta do FST (2.9.3), substituindo
+   os arquivos. Sao so 5 arquivos + este LEIA-ME; servidor nao muda.
+2. Reinicie o FST do jeito de sempre e publique a versao 2.10.0
+   pelo PUBLICAR-ATUALIZACAO.bat (o de sempre, nao vem neste zip).
+3. No celular, feche e reabra a pagina/app para pegar a versao nova.
 
-ATENCAO: primeira compilacao baixa uma dependencia nova (argon2) e
-pode demorar um pouco mais. Nao apague target/data.json/uploads.
+CONFERIR NO CELULAR (prova real e ai, nao houve navegador aqui):
+- Gaveta aberta -> engrenagem: Configuracoes inteiras e clicaveis.
+- Na voz: alternar Palco/Chat sem cair da voz; selo de mensagem.
+- YouTube: colar link pelo celular e entrar na fila.
+- Cabecalho em 360px: lupa abre a busca; mencoes/fixadas visiveis.
+- Segurar uma mensagem / tocar nos tres pontinhos: folha de acoes.
+- Configuracoes: lista -> pagina -> voltar, em todas as abas.
 
-Como instalar:
-1. Extraia este zip por cima da pasta do FST (2.9.2).
-2. Reinicie pelo LIGAR-FST.bat.
-3. Rode o PUBLICAR-ATUALIZACAO.bat e publique a versao 2.9.3.
-4. Reabra o app e confira: soundboard clicavel na sala de voz e
-   Sobre v2.9.3 dos dois lados. A turma entra como sempre
-   (link/senha/convite).
+TESTES RODADOS: cargo test 105/105; node testes-logica.mjs 353/353
+(inclui simulacao de checkout CRLF do Windows); integracao 236/236.
+Nao apague data.json, uploads nem a pasta target.

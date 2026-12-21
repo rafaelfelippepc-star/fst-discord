@@ -116,6 +116,14 @@ const ICON_PATHS = {
   stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
   mic: '<rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><line x1="12" y1="17.5" x2="12" y2="21"/>',
   head: '<path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="2.5" y="14" width="4.5" height="7" rx="1.8"/><rect x="17" y="14" width="4.5" height="7" rx="1.8"/>',
+  dots: '<circle cx="5" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.7" fill="currentColor" stroke="none"/>',
+  chevL: '<path d="m14.5 5.5-6.5 6.5 6.5 6.5"/>',
+  chevR: '<path d="m9.5 5.5 6.5 6.5-6.5 6.5"/>',
+  user: '<circle cx="12" cy="8" r="4"/><path d="M4 21c.9-4 4.2-6 8-6s7.1 2 8 6"/>',
+  palette: '<circle cx="12" cy="12" r="9"/><circle cx="8" cy="9" r="1.1" fill="currentColor" stroke="none"/><circle cx="12" cy="7" r="1.1" fill="currentColor" stroke="none"/><circle cx="16" cy="9.5" r="1.1" fill="currentColor" stroke="none"/><path d="M12 21a2.5 2.5 0 0 1 0-5h2.5A5.5 5.5 0 0 0 21 10.5"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><circle cx="12" cy="7.5" r=".8" fill="currentColor" stroke="none"/>',
+  keyboard: '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h10"/>',
+  shield: '<path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6z"/>',
 };
 function icon(name, cls = "") {
   const inner = ICON_PATHS[name] || "";
@@ -1922,6 +1930,50 @@ function isJumboEmoji(content) {
     /\p{Extended_Pictographic}/u.test(part));
 }
 
+// --- celular 2.10.0 (pacote 2): decisões puras de layout/toque ---
+// Palco e chat: no desktop convivem lado a lado; no celular (<=760px)
+// são telas alternadas — chatOpen escolhe qual ocupa a tela, sem
+// desmontar palco/voz/YouTube (só esconde). Sem palco, chat sempre.
+function mobileStageChatView(width, stageActive, chatOpen) {
+  if (!stageActive) return "chat";
+  if (width > 760) return "both";
+  return chatOpen ? "chat" : "stage";
+}
+// Configurações: desktop = menu+conteúdo; celular = lista OU página.
+function settingsMobileView(width, pageOpen) {
+  if (width > 760) return "desktop";
+  return pageOpen ? "page" : "list";
+}
+// Qualquer modal/menu/painel que abre por cima fecha a gaveta antes
+// (2.10.0 item 1): nada nasce atrás dela, inclicável.
+function drawerClosesForOverlay(kind) {
+  return ["modal", "menu", "emoji", "lightbox", "head-panel", "sheet",
+    "call", "rules"].includes(kind);
+}
+// Ações da folha do toque, na ordem da prévia aprovada: responder,
+// fixar/desafixar, copiar texto, editar (só a minha), apagar.
+function messageSheetActions(opts = {}) {
+  const out = ["reply"];
+  if (opts.canPin) out.push(opts.isPinned ? "unpin" : "pin");
+  if (opts.hasContent) out.push("copy");
+  if (opts.mine) out.push("edit");
+  if (opts.canDelete) out.push("delete");
+  return out;
+}
+// Texto do YouTube vazio: em tela estreita o campo fica ABAIXO do
+// player (não "ao lado"); em tela larga, ao lado como sempre.
+function ytEmptyHint(width) {
+  return width <= 900
+    ? "Cole um link do YouTube abaixo e aperte Tocar agora"
+    : "Cole um link do YouTube ao lado e aperte Tocar agora";
+}
+// Cabeçalho do celular: quantos botões de ícone cabem sem cortar,
+// reservando título com reticências + bolinha de conexão.
+function headerIconButtonsFit(width, btnPx) {
+  const reserved = 16 + 24 + 9 + 12; // hash + título mínimo (reticências) + bolinha + respiros
+  return Math.max(0, Math.floor((width - reserved) / (btnPx + 2)));
+}
+
 /* === lógica pura (testável) — fim === */
 
 // ---------------------------------------------------------------------------
@@ -2134,6 +2186,7 @@ const layout = {
   chatOpen: true,
   chatUnread: 0,
   membersOpen: true,
+  membersMobileOpen: false, // 2.10.0: membros como painel sobreposto no celular
   previews: {}, // clientId -> {image, at} miniatura da live (prévia)
 };
 // Sair da sala/desconectar apaga a memória da live: ao voltar, a
@@ -2145,6 +2198,46 @@ function resetLiveWatchState() {
   layout.pendingWatch.clear();
   layout.pendingCameraWatch.clear();
   layout.previews = {};
+}
+
+// --- celular 2.10.0: gaveta, telas alternadas, busca do cabeçalho ---
+const MOBILE_MQ = "(max-width: 760px)";
+function isMobileWidth() {
+  return typeof window !== "undefined" && window.matchMedia &&
+    window.matchMedia(MOBILE_MQ).matches;
+}
+// Item 1: modal/menu/painel sempre por cima — e a gaveta fecha ao
+// abrir qualquer um deles (nada nasce atrás dela, inclicável). O
+// z-index no CSS é a segunda trava (gaveta 120 < modais/menus).
+function closeDrawer() {
+  document.body.classList.remove("drawer-open");
+}
+function closeDrawerForOverlay(kind) {
+  if (drawerClosesForOverlay(kind)) closeDrawer();
+}
+function openDrawer() {
+  // painéis do cabeçalho/menus abertos não ficam flutuando sobre a gaveta
+  closeHeadPanels();
+  closeContextMenu();
+  closeEmojiPanel();
+  closeMsgSheet();
+  document.body.classList.add("drawer-open");
+}
+// Busca do cabeçalho no celular (item 4): lupa abre o campo ocupando
+// o cabeçalho inteiro, com voltar; no desktop o campo é o de sempre.
+let mobileSearchOpen = false;
+function setMobileSearchOpen(open) {
+  mobileSearchOpen = !!open && isMobileWidth();
+  document.body.classList.toggle("mobile-search-open", mobileSearchOpen);
+  const btn = $("btn-search-mobile");
+  if (btn) btn.setAttribute("aria-expanded", mobileSearchOpen ? "true" : "false");
+  if (mobileSearchOpen) {
+    closeDrawer();
+    $("search-input").focus();
+    renderSearchPanel(true);
+  } else {
+    closeHeadPanels();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2274,7 +2367,7 @@ function isViewingChannel(id) {
 function isViewingDm(nick) {
   return !!state.dmCurrent &&
     state.dmCurrent.toLowerCase() === String(nick).toLowerCase() &&
-    !document.hidden;
+    chatVisibleNow();
 }
 function latestKnownChannelMsg(id) {
   const list = state.messages[id] || [];
@@ -2416,7 +2509,7 @@ function applyWelcomeUnread(msg) {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden || !state.authed) return;
   // voltou para a aba: o que está aberto foi visto agora
-  if (state.dmCurrent) markDmRead(state.dmCurrent);
+  if (state.dmCurrent) { if (chatVisibleNow()) markDmRead(state.dmCurrent); }
   else if (chatVisibleNow()) markChannelRead(state.currentChannel);
   renderChannels();
 });
@@ -2427,17 +2520,31 @@ function stageIsActive() {
 function setChatOpen(open) {
   layout.chatOpen = open;
   if (open) {
-    layout.chatUnread = 0;
-    if (!state.dmCurrent && !document.hidden) {
-      markChannelRead(state.currentChannel);
+    layout.chatUnread = 0; // selo da aba Chat limpa ao abrir (prévia item 2)
+    if (!document.hidden) {
+      if (state.dmCurrent) markDmRead(state.dmCurrent);
+      else markChannelRead(state.currentChannel);
       renderChannels();
     }
   }
   updateLayout();
   if (open) scrollMessages();
 }
+// Alternância Palco | Chat do celular: só troca qual tela aparece;
+// voz, live assistida e YouTube continuam (nada é desmontado).
+function setMobileStageChat(view) {
+  setChatOpen(view === "chat");
+}
 function updateLayout() {
   const active = stageIsActive();
+  const mobile = isMobileWidth();
+  const view = mobileStageChatView(mobile ? 760 : 761, active, layout.chatOpen);
+  // celular: palco OU chat em tela cheia (item 2); desktop: lado a lado
+  document.body.classList.toggle("mobile-stage-view", view === "stage");
+  document.body.classList.toggle("mobile-chat-view", mobile && view === "chat" && active);
+  // palco fora da tela no celular NÃO usa display:none: o iframe do
+  // YouTube e os vídeos da voz continuam vivos atrás do chat
+  // (visibility:hidden no CSS), sem vazar controle sobre as mensagens
   $("stage-wrap").classList.toggle("hidden", !active);
   $("voice-stage").classList.toggle("hidden", !voice.channelId);
   $("stage-controls").classList.toggle("hidden", !voice.channelId);
@@ -2463,13 +2570,35 @@ function updateLayout() {
   body.classList.toggle("focus-tile", !!layout.focusedKey && layout.focusedKey !== "yt");
   $("btn-unfocus").classList.toggle("hidden", !layout.focusedKey);
   // chat: sem palco, sempre visível; com palco, painel recolhível
+  // (no celular, a tela alternada escolhida na aba Palco | Chat)
   $("chat-panel").classList.toggle("hidden", active && !layout.chatOpen);
   $("btn-chat").classList.toggle("on", !active || layout.chatOpen);
   const badge = $("chat-badge");
   badge.textContent = layout.chatUnread;
   badge.classList.toggle("hidden", !layout.chatUnread);
-  $("member-list").classList.toggle("hidden", !layout.membersOpen);
-  $("btn-members").classList.toggle("on", layout.membersOpen);
+  // aba Palco | Chat (só celular, só com palco): selo = não-lidas do chat
+  const seg = $("mobile-stage-chat-seg");
+  if (seg) {
+    seg.classList.toggle("hidden", !(mobile && active));
+    const segChat = $("seg-chat"), segPalco = $("seg-palco");
+    segPalco.classList.toggle("on", view === "stage");
+    segChat.classList.toggle("on", view === "chat");
+    segPalco.setAttribute("aria-selected", view === "stage" ? "true" : "false");
+    segChat.setAttribute("aria-selected", view === "chat" ? "true" : "false");
+    const segBadge = $("seg-chat-badge");
+    segBadge.textContent = unreadBadgeLabel(layout.chatUnread);
+    segBadge.classList.toggle("hidden", !layout.chatUnread || view === "chat");
+  }
+  $("member-list").classList.toggle("hidden",
+    !(layout.membersOpen || layout.membersMobileOpen));
+  document.body.classList.toggle("members-mobile-open",
+    mobile && layout.membersMobileOpen);
+  $("btn-members").classList.toggle("on",
+    mobile ? layout.membersMobileOpen : layout.membersOpen);
+  // texto do YouTube vazio acompanha a posição real do campo (item 3)
+  const ytHint = $("yt-empty-hint");
+  if (ytHint) ytHint.textContent = ytEmptyHint(window.innerWidth || 1024) +
+    " — toca para todo mundo, sincronizado.";
 }
 function setFocused(key) {
   layout.focusedKey = key;
@@ -2695,8 +2824,11 @@ function connect() {
 
 function setConnStatus(on, text) {
   const el = $("conn-status");
-  el.textContent = String(text || "").replace(/^●\s*/, "");
+  const label = String(text || "").replace(/^●\s*/, "");
+  el.textContent = label;
   el.className = on ? "conn-on" : "conn-off";
+  el.title = "Conexão: " + label; // no celular vira só a bolinha (item 4)
+  el.setAttribute("aria-label", "Conexão: " + label);
 }
 
 function handleServerEvent(msg) {
@@ -2872,7 +3004,7 @@ function handleServerEvent(msg) {
       el.textContent = msg.message || "Sua sessão foi encerrada. Entre de novo.";
       el.classList.remove("hidden");
       $("nick-input").value = state.name || settings.nick || "";
-      $("nick-modal").classList.remove("hidden");
+      closeDrawerForOverlay("modal"); $("nick-modal").classList.remove("hidden");
       closeAdmin();
       if (state.ws) try { state.ws.close(); } catch {}
       setTimeout(() => { const f = $(plan.focusId); if (f) f.focus(); }, 50);
@@ -2931,7 +3063,7 @@ function handleServerEvent(msg) {
         const el = $("login-error");
         el.textContent = text;
         el.classList.remove("hidden");
-        $("nick-modal").classList.remove("hidden");
+        closeDrawerForOverlay("modal"); $("nick-modal").classList.remove("hidden");
         if (!state.authed) state.name = ""; // senha errada também não entra em loop
         if (state.ws) try { state.ws.close(); } catch {}
       } else {
@@ -3108,7 +3240,7 @@ function handleServerEvent(msg) {
       if (state.dmCurrent && state.dmCurrent.toLowerCase() === nick.toLowerCase()) {
         renderMessages();
         updatePinsUi();
-        if (!document.hidden) { markDmRead(nick); renderChannels(); }
+        if (chatVisibleNow()) { markDmRead(nick); renderChannels(); }
       }
       if (pendingJumpDm &&
           pendingJumpDm.nick.toLowerCase() === String(nick).toLowerCase()) {
@@ -3280,8 +3412,15 @@ function handleServerEvent(msg) {
       if (state.dmCurrent && state.dmCurrent.toLowerCase() === other.toLowerCase()) {
         appendMessageEl(m); // rolagem decidida lá (perto do fim/minha)
         if (alert) playSound("message");
-        if (!document.hidden) markDmRead(other, m);
-        else if (!mine) addDmUnread(other);
+        if (chatVisibleNow()) markDmRead(other, m);
+        else if (!mine) {
+          addDmUnread(other);
+          // palco na frente (celular/desktop): selo na aba Chat
+          if (stageIsActive() && !layout.chatOpen) {
+            layout.chatUnread++;
+            updateLayout();
+          }
+        }
       } else if (!mine) {
         addDmUnread(other);
         if (alert && settings.notifications) playSound("mention");
@@ -4183,7 +4322,8 @@ function selectTextChannel(id, opts = {}) {
   renderChannels(); renderMessages(); renderTyping(); updatePinsUi();
   tryRestorePendingReply();
   if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
-  $("msg-input").focus();
+  closeDrawer();
+  if (!isMobileWidth()) $("msg-input").focus();
 }
 
 // Chat de texto da sala de voz: mesma conversa de sempre, ligada à
@@ -4217,7 +4357,8 @@ function selectVoiceChat(id, opts = {}) {
   renderChannels(); renderMessages(); renderTyping(); updatePinsUi();
   tryRestorePendingReply();
   if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
-  $("msg-input").focus();
+  closeDrawer();
+  if (!isMobileWidth()) $("msg-input").focus();
 }
 function selectDm(nick, opts = {}) {
   if (!nick) return;
@@ -4252,7 +4393,8 @@ function selectDm(nick, opts = {}) {
   renderChannels(); renderMessages(); renderTyping(); updatePinsUi();
   tryRestorePendingReply();
   if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
-  $("msg-input").focus();
+  closeDrawer();
+  if (!isMobileWidth()) $("msg-input").focus();
 }
 // Fechar conversa da lista (item 29): some só neste aparelho; volta
 // com mensagem nova ou ao abrir a DM. Fechar a aberta volta ao canal
@@ -4358,6 +4500,98 @@ function reactionEmojiName(emoji) {
   return emoji === "fst-logo" ? "o logo do FST" : emoji;
 }
 
+// --- folha de ações da mensagem no toque (2.10.0 item 8) ---
+// No celular/toque: um ⋯ discreto (ou segurar a mensagem) abre esta
+// folha de baixo para cima, com alvos grandes — nada de 11 botõezinhos
+// flutuando sobre o texto. No desktop o hover continua como sempre.
+let msgSheetReturnFocus = null;
+function closeMsgSheet() {
+  const wrap = $("msg-sheet-wrap");
+  if (!wrap || wrap.classList.contains("hidden")) return;
+  wrap.classList.add("hidden");
+  if (msgSheetReturnFocus && document.contains(msgSheetReturnFocus))
+    msgSheetReturnFocus.focus();
+  msgSheetReturnFocus = null;
+}
+async function copyMessageText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("Texto copiado.");
+    return;
+  } catch {}
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed"; ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    if (document.execCommand("copy")) toast("Texto copiado.");
+    else toast("Não consegui copiar neste aparelho.");
+  } catch { toast("Não consegui copiar neste aparelho."); }
+  ta.remove();
+}
+function openMsgSheet(m, ctx) {
+  closeDrawerForOverlay("sheet");
+  const wrap = $("msg-sheet-wrap");
+  if (!wrap) return;
+  msgSheetReturnFocus = ctx.returnFocus || null;
+  const author = messageAuthorName(m);
+  const preview = String(m.content || (m.attachment ? "[anexo]" : ""))
+    .replace(/\s+/g, " ").slice(0, 90);
+  $("msg-sheet-head").innerHTML =
+    `<b>${escapeHtml(author)}</b>${preview ? " · " + escapeHtml(preview) : ""}`;
+  const reactRow = $("msg-sheet-reactions");
+  reactRow.innerHTML = REACTION_EMOJIS.map((e) =>
+    `<button type="button" data-sheet-react="${e}" aria-label="Reagir com ${e}">${e}</button>`).join("") +
+    `<button type="button" data-sheet-react="fst-logo" aria-label="Reagir com o logo do FST"><img src="logo.png" alt="FST"></button>` +
+    `<button type="button" data-sheet-react-more aria-label="Reagir com outro emoji">${icon("smile")}</button>`;
+  reactRow.querySelectorAll("[data-sheet-react]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      closeMsgSheet();
+      sendReaction(currentMessageVersion(m), btn.dataset.sheetReact);
+    }));
+  reactRow.querySelector("[data-sheet-react-more]").addEventListener("click", (e) => {
+    closeMsgSheet();
+    openEmojiPanel(e.clientX, e.clientY, Object.assign(
+      (emoji) => sendReaction(currentMessageVersion(m), emoji),
+      { reaction: true }));
+  });
+  const labels = {
+    reply: [icon("reply"), "Responder"],
+    pin: [icon("pin"), "Fixar mensagem"],
+    unpin: [icon("pin"), "Desafixar mensagem"],
+    copy: [icon("copy"), "Copiar texto"],
+    edit: [icon("edit"), "Editar mensagem"],
+    delete: [icon("trash"), ctx.mine ? "Apagar mensagem" : "Apagar mensagem (moderação)"],
+  };
+  const actions = messageSheetActions({
+    mine: ctx.mine, canDelete: ctx.canDelete, canPin: ctx.canPin,
+    isPinned: ctx.isPinned, hasContent: !!String(m.content || "").trim(),
+  });
+  const box = $("msg-sheet-actions");
+  box.innerHTML = actions.map((a) =>
+    `<button type="button" class="msg-sheet-action${a === "delete" ? " danger" : ""}" data-sheet-action="${a}">${labels[a][0]}<span>${labels[a][1]}</span></button>`).join("");
+  box.querySelectorAll("[data-sheet-action]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const act = btn.dataset.sheetAction;
+      const cur = currentMessageVersion(m);
+      closeMsgSheet();
+      if (act === "reply") setReply(cur);
+      else if (act === "pin" || act === "unpin") ctx.togglePin();
+      else if (act === "copy") copyMessageText(cur.content || "");
+      else if (act === "edit") {
+        const el = $("messages").querySelector(
+          `.msg[data-message-id="${CSS.escape(cur.id)}"]`);
+        const openBox = el && el.querySelector(".msg-edit-box textarea");
+        if (openBox) openBox.focus(); // já editando: não perde o rascunho
+        else if (el) startEditMessage(el, cur);
+      } else if (act === "delete") ctx.deleteMessage();
+    }));
+  wrap.classList.remove("hidden");
+  const first = wrap.querySelector(".msg-sheet-action, [data-sheet-react]");
+  if (first) first.focus();
+}
+
 function messageEl(m, opts = {}) {
   const isDm = isDmMessage(m); // DM tem from/to, sem channel_id
   const otherNick = isDm ? dmOtherNick(m, state.name) : null;
@@ -4418,6 +4652,7 @@ function messageEl(m, opts = {}) {
       ${attachmentHtml(m.attachment)}
       ${reactions ? `<div class="reactions">${reactions}</div>` : ""}
     </div>
+    <button type="button" class="msg-dots" data-msg-dots aria-label="Ações da mensagem" aria-haspopup="dialog">${icon("dots")}</button>
     <div class="msg-actions">
       <button data-reply title="Responder">${icon("reply")}</button>
       ${canPin ? `<button data-pin class="${isPinned ? "pinned" : ""}" title="${isPinned ? "Desafixar" : "Fixar"} mensagem">${icon("pin")}</button>` : ""}
@@ -4475,14 +4710,18 @@ function messageEl(m, opts = {}) {
     }
   }
   div.querySelector("[data-reply]").addEventListener("click", () => setReply(m));
-  div.querySelector("[data-pin]")?.addEventListener("click", () => {
+  const togglePin = () => {
+    const pinnedNow = isDm
+      ? dmPinsFor(otherNick).includes(m.id)
+      : (state.pins[m.channel_id] || []).includes(m.id);
     const sent = isDm
-      ? send({ event: isPinned ? "dm_unpin_message" : "dm_pin_message",
+      ? send({ event: pinnedNow ? "dm_unpin_message" : "dm_pin_message",
                to: otherNick, message_id: m.id })
-      : send({ event: isPinned ? "unpin_message" : "pin_message",
+      : send({ event: pinnedNow ? "unpin_message" : "pin_message",
                channel_id: m.channel_id, message_id: m.id });
     if (!sent) toast("Sem conexão — não deu para fixar/desafixar agora.");
-  });
+  };
+  div.querySelector("[data-pin]")?.addEventListener("click", togglePin);
   const quoteEl = div.querySelector("[data-reply-target]");
   if (quoteEl) quoteEl.addEventListener("click", () => {
     if (isDm) jumpToDmMessage(otherNick, m.reply_to.id);
@@ -4527,14 +4766,49 @@ function messageEl(m, opts = {}) {
       { reaction: true })));
   const editBtn = div.querySelector("[data-edit]");
   if (editBtn) editBtn.addEventListener("click", () => startEditMessage(div, m));
-  const delBtn = div.querySelector("[data-delete]");
-  if (delBtn) delBtn.addEventListener("click", () => {
+  const deleteMessage = () => {
     if (!confirm("Apagar esta mensagem para todo mundo?")) return;
     const sent = isDm
       ? send({ event: "dm_delete_message", to: otherNick, message_id: m.id })
       : send({ event: "delete_message", channel_id: m.channel_id, message_id: m.id });
     if (!sent) toast("Sem conexão — a mensagem não foi apagada.");
+  };
+  const delBtn = div.querySelector("[data-delete]");
+  if (delBtn) delBtn.addEventListener("click", deleteMessage);
+  // toque: ⋯ único + segurar a mensagem abrem a folha de ações
+  const sheetCtx = { mine, canDelete, canPin, isPinned, togglePin, deleteMessage };
+  const dotsBtn = div.querySelector("[data-msg-dots]");
+  dotsBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    openMsgSheet(m, { ...sheetCtx, returnFocus: dotsBtn });
   });
+  let pressTimer = null, pressStart = null, longPressed = false;
+  div.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "mouse") return; // desktop: hover de sempre
+    if (e.target.closest("button, a, input, textarea, select, [data-spoiler], .reply-quote, [data-lightbox]")) return;
+    longPressed = false;
+    pressStart = { x: e.clientX, y: e.clientY };
+    clearTimeout(pressTimer);
+    pressTimer = setTimeout(() => {
+      longPressed = true;
+      openMsgSheet(m, { ...sheetCtx, returnFocus: dotsBtn });
+    }, 500);
+  });
+  div.addEventListener("pointermove", (e) => {
+    if (pressStart && Math.hypot(e.clientX - pressStart.x, e.clientY - pressStart.y) > 10)
+      clearTimeout(pressTimer); // rolou a conversa: não é segurar
+  });
+  for (const ev of ["pointerup", "pointercancel", "pointerleave"])
+    div.addEventListener(ev, () => clearTimeout(pressTimer));
+  div.addEventListener("contextmenu", (e) => {
+    if (window.matchMedia("(hover: none)").matches) e.preventDefault();
+  });
+  div.addEventListener("click", (e) => {
+    if (!longPressed) return;
+    longPressed = false;
+    e.preventDefault();
+    e.stopPropagation();
+  }, true);
   return div;
 }
 
@@ -5450,6 +5724,7 @@ async function sendFiles(files) {
   }
 }
 function openLightbox(url) {
+  closeDrawerForOverlay("lightbox");
   $("lightbox-img").src = url;
   $("lightbox").classList.remove("hidden");
 }
@@ -5457,6 +5732,7 @@ function openLightbox(url) {
 // --- seletor de emoji (inserir no texto ou reagir) ---
 let emojiPickCallback = null;
 function openEmojiPanel(x, y, onPick) {
+  closeDrawerForOverlay("emoji");
   emojiPickCallback = onPick;
   const panel = $("emoji-panel");
   let html = "";
@@ -5470,8 +5746,8 @@ function openEmojiPanel(x, y, onPick) {
   }
   panel.innerHTML = html;
   panel.classList.remove("hidden");
-  const w = 340, h = Math.min(380, panel.scrollHeight || 380);
-  panel.style.left = clamp(x - w + 40, 8, innerWidth - w - 8) + "px";
+  const w = Math.min(340, innerWidth - 16), h = Math.min(380, panel.scrollHeight || 380);
+  panel.style.left = clamp(x - w + 40, 8, Math.max(8, innerWidth - w - 8)) + "px";
   panel.style.top = clamp(y - h - 8, 8, innerHeight - h - 8) + "px";
   panel.querySelectorAll("[data-emoji]").forEach((btn) =>
     btn.addEventListener("click", () => {
@@ -5649,6 +5925,7 @@ function openProfileCard(name) {
         <button class="btn-small" data-pc="close">Fechar</button>
       </div>
     </div>`;
+  closeDrawerForOverlay("modal");
   $("profile-modal").classList.remove("hidden");
   $("profile-card").querySelectorAll("[data-pc]").forEach((btn) =>
     btn.addEventListener("click", () => {
@@ -5678,6 +5955,7 @@ function maybeShowRules() {
   const show = state.authed && state.rulesPending && !state.isOwner &&
     srv.rules_enabled && String(srv.rules_text || "").trim();
   if (!show) { modal.classList.add("hidden"); return; }
+  closeDrawerForOverlay("rules");
   $("rules-title").textContent = "📜 Regras do " + (srv.name || "servidor");
   $("rules-text").innerHTML = renderContent(srv.rules_text);
   modal.classList.remove("hidden");
@@ -5685,6 +5963,7 @@ function maybeShowRules() {
 
 // --- menu de contexto (membro / canal) ---
 function openContextMenu(x, y, headHtml, items) {
+  closeDrawerForOverlay("menu"); // menu de canal/DM/membro por cima (item 1)
   const menu = $("context-menu");
   menu.innerHTML = headHtml + items.map((it, i) =>
     it.sep ? `<div class="ctx-sep"></div>`
@@ -5701,8 +5980,8 @@ function openContextMenu(x, y, headHtml, items) {
         it.slider.onInput(clampUserVolume(input.value));
     }));
   menu.classList.remove("hidden");
-  menu.style.left = clamp(x, 8, innerWidth - 290) + "px";
-  menu.style.top = clamp(y, 8, innerHeight - menu.offsetHeight - 8) + "px";
+  menu.style.left = clamp(x, 8, Math.max(8, innerWidth - menu.offsetWidth - 8)) + "px";
+  menu.style.top = clamp(y, 8, Math.max(8, innerHeight - menu.offsetHeight - 8)) + "px";
   menu.querySelectorAll("[data-ctx]").forEach((btn) =>
     btn.addEventListener("click", () => {
       closeContextMenu();
@@ -5867,6 +6146,7 @@ let diagUserId = null;
 let diagGen = 0;
 function openVoiceDiag(u) {
   if (!u) return;
+  closeDrawerForOverlay("modal");
   diagUserId = u.id;
   $("diag-modal").classList.remove("hidden");
   renderVoiceDiag();
@@ -6310,7 +6590,9 @@ function updateAdminVisibility() {
   const btn = $("btn-admin");
   if (btn) {
     btn.classList.toggle("hidden", !isMod());
-    btn.textContent = state.isOwner ? "👑 Admin" : "🛡️ Admin";
+    btn.innerHTML = icon(state.isOwner ? "crown" : "shield");
+    btn.title = state.isOwner ? "Painel do admin (dono)" : "Painel do admin (moderador)";
+    btn.setAttribute("aria-label", btn.title);
   }
   const row = $("owner-panel-row");
   if (row) row.classList.toggle("hidden", !isMod());
@@ -6324,6 +6606,7 @@ function updateAdminVisibility() {
 }
 function openAdmin(tab) {
   if (!isMod()) { toast("O painel é para o dono e moderadores (cargo com permissão)."); return; }
+  closeDrawerForOverlay("modal");
   closeSettings(); // fecha de verdade: para teste de mic/câmera junto
   $("admin-modal").classList.remove("hidden");
   updateAdminScrollHint = attachScrollHint(
@@ -7708,8 +7991,10 @@ async function joinVoice(channelId) {
     !!(ch && ch.afk);
   // sem permissão de falar já vale localmente; presença confirma
   voice.speakBlocked = !!ch && !iCanInChannel(ch, "speak");
-  layout.chatOpen = false;      // palco ocupa o centro; chat fica no botão 💬
+  layout.chatOpen = false;      // palco ocupa o centro; no celular, aba Palco
   layout.membersOpen = false;
+  layout.membersMobileOpen = false;
+  closeDrawer();
   $("voice-status").classList.remove("hidden");
   const roomName = ch ? ch.name
     : channelId.startsWith("call:") ? `Chamada com ${dmCall.peer || "…"}` : "Voz";
@@ -7781,7 +8066,10 @@ function leaveVoice(notify = true) {
   voice.vadHangoverUntil = 0;
   layout.focusedKey = null;
   resetLiveWatchState();
-  if (!yt.server || !yt.server.current) { layout.chatOpen = true; layout.membersOpen = true; }
+  if (!yt.server || !yt.server.current) {
+    layout.chatOpen = true; layout.membersOpen = true;
+    layout.membersMobileOpen = false;
+  }
   $("voice-status").classList.add("hidden");
   if (notify && wasInVoice) playSound("leave", { force: true });
   syncWatchState(); // fora da sala: limpa o que eu sinalizava assistir
@@ -10047,21 +10335,68 @@ function attachScrollHint(scroller, host) {
 let updateSettingsScrollHint = () => {};
 let updateAdminScrollHint = () => {};
 
+// Configurações no celular (2.10.0 item 11): lista em tela cheia ->
+// página da opção com voltar, igual Discord. No desktop nada muda:
+// menu lateral + conteúdo, aplicar-na-hora e interruptores intactos.
+// A página aberta é só estado de exibição — os campos são os mesmos,
+// então voltar não perde nada digitado nem desfaz o que aplicou.
+let settingsMobilePage = null; // rótulo da página aberta no celular
+function syncSettingsMobile() {
+  const modal = $("settings-modal");
+  if (!modal) return;
+  const view = settingsMobileView(isMobileWidth() ? 760 : 761,
+    !!settingsMobilePage);
+  modal.classList.toggle("settings-mobile-list", view === "list");
+  modal.classList.toggle("settings-mobile-page", view === "page");
+  const back = $("settings-back");
+  if (back) back.classList.toggle("hidden", view !== "page");
+  const title = $("settings-title");
+  if (title) title.textContent = view === "page" && settingsMobilePage
+    ? settingsMobilePage : "Configurações";
+  requestAnimationFrame(() => updateSettingsScrollHint());
+}
+function resetSettingsMobilePage() {
+  settingsMobilePage = null;
+  syncSettingsMobile();
+  refreshSettingsMobileProfile();
+}
+function settingsMobileBack() {
+  settingsMobilePage = null;
+  syncSettingsMobile();
+  const active = document.querySelector(".settings-nav-item.active");
+  if (active && isMobileWidth()) active.focus();
+}
+// Cabeçalho da lista no celular: avatar + apelido + estado (prévia).
+function refreshSettingsMobileProfile() {
+  const box = $("settings-mobile-profile");
+  if (!box) return;
+  const prof = state.profile || {};
+  const name = state.name || settings.nick || "Convidado";
+  const status = voice.channelId
+    ? "● Na voz" + ($("vs-channel").textContent ? " — " + $("vs-channel").textContent : "")
+    : "● " + statusLabel(prof.status || "online");
+  box.innerHTML =
+    `<span class="settings-mobile-avatar">${prof.avatar
+      ? `<img src="${escapeHtml(prof.avatar)}" alt="">`
+      : escapeHtml(name.charAt(0).toUpperCase())}</span>
+     <span class="settings-mobile-who"><b>${escapeHtml(name)}</b><small>${escapeHtml(status)}</small></span>`;
+}
+
 function montarNavConfiguracoes() {
   if (settingsNavPronta) return;
   settingsNavPronta = true;
   const scroll = document.querySelector("#settings-modal .settings-scroll");
   if (!scroll) return;
   const categorias = [
-    ["Meu perfil", ["Meu perfil"]],
-    ["Aparência", ["Tema"]],
-    ["Voz e vídeo", ["Dispositivos", "Processamento de voz", "Modo de entrada", "Qualidade de voz", "Tela compartilhada"]],
-    ["Sons", ["Sons"]],
-    ["Soundboard", ["Soundboard"]],
-    ["Atalhos", ["Atalhos"]],
-    ["Dono do servidor", ["👑 Dono do servidor"]],
-    ["Outros", ["Outros"]],
-    ["Sobre", []],
+    ["Meu perfil", ["Meu perfil"], "user", "apelido, foto, bio, atividade"],
+    ["Aparência", ["Tema"], "palette", "tema, fonte e densidade"],
+    ["Voz e vídeo", ["Dispositivos", "Processamento de voz", "Modo de entrada", "Qualidade de voz", "Tela compartilhada"], "vol", "microfone, câmera, atalho"],
+    ["Sons", ["Sons"], "bell", "sons do app e ducking"],
+    ["Soundboard", ["Soundboard"], "sliders", "ouvir e volume dos sons"],
+    ["Atalhos", ["Atalhos"], "keyboard", "mutar e ensurdecer"],
+    ["Dono do servidor", ["👑 Dono do servidor"], "crown", "senha de dono e banidos"],
+    ["Outros", ["Outros"], "gear", "notificações e presença"],
+    ["Sobre", [], "info", "versão do FST"],
   ];
   const secoes = new Map();
   let atual = null;
@@ -10076,7 +10411,11 @@ function montarNavConfiguracoes() {
   const conteudo = document.createElement("div");
   conteudo.className = "settings-content";
   const paineis = [];
-  categorias.forEach(([rotulo, titulos], i) => {
+  const perfilMobile = document.createElement("div");
+  perfilMobile.id = "settings-mobile-profile";
+  perfilMobile.className = "settings-mobile-profile";
+  nav.appendChild(perfilMobile);
+  categorias.forEach(([rotulo, titulos, icone, resumo], i) => {
     const painel = document.createElement("section");
     painel.className = "settings-pane" + (i === 0 ? "" : " hidden");
     const titulo = document.createElement("h3");
@@ -10132,13 +10471,21 @@ function montarNavConfiguracoes() {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "settings-nav-item" + (i === 0 ? " active" : "");
-    btn.textContent = rotulo;
+    btn.dataset.settingsTab = rotulo;
+    // desktop mostra só o rótulo; a lista do celular mostra ícone,
+    // resumo e setinha (prévia item 11) — CSS decide
+    btn.innerHTML = `<span class="settings-nav-icon">${icon(icone || "gear")}</span>` +
+      `<span class="settings-nav-label">${escapeHtml(rotulo)}` +
+      `<small class="settings-nav-sub">${escapeHtml(resumo || "")}</small></span>` +
+      `<span class="settings-nav-chev">${icon("chevR", "ic-inline")}</span>`;
     btn.addEventListener("click", () => {
       paineis.forEach((x) => x.classList.add("hidden"));
       painel.classList.remove("hidden");
       nav.querySelectorAll(".settings-nav-item").forEach((x) => x.classList.remove("active"));
       btn.classList.add("active");
       conteudo.scrollTop = 0;
+      settingsMobilePage = rotulo; // celular: lista -> página
+      syncSettingsMobile();
       requestAnimationFrame(() => updateSettingsScrollHint());
       if (rotulo.includes("Dono")) requestOwnerAdmin(); // banidos/registro frescos
       if (rotulo.includes("Sobre")) preencherSobre();
@@ -10151,7 +10498,9 @@ function montarNavConfiguracoes() {
 }
 
 async function openSettings() {
+  closeDrawerForOverlay("modal"); // engrenagem dentro da gaveta (item 1)
   montarNavConfiguracoes();
+  resetSettingsMobilePage(); // celular: abre na lista (item 11)
   // pede permissão uma vez para os nomes dos dispositivos aparecerem
   try {
     const tmp = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
@@ -10216,6 +10565,8 @@ async function openSettings() {
   if (state.isOwner) requestOwnerAdmin();
   updateSettingsModeRows();
   renderThemePicker();
+  refreshSettingsMobileProfile();
+  syncSettingsMobile();
   $("settings-modal").classList.remove("hidden");
 }
 function updateSettingsModeRows() {
@@ -10517,6 +10868,7 @@ async function reacquireMicAndReplace() {
 // ---------------------------------------------------------------------------
 let newChannelCategoryId = "";
 function openChannelModal(kind, categoryId = "") {
+  closeDrawerForOverlay("modal");
   newChannelCategoryId = categoryId || "";
   $("new-channel-type").value = kind;
   $("new-channel-name").value = "";
@@ -10583,6 +10935,7 @@ function callAvatarHtml(nick) {
     : escapeHtml(nick.charAt(0).toUpperCase());
 }
 function showCallModal(title, subtitle, incoming) {
+  closeDrawerForOverlay("call");
   $("call-avatar").innerHTML = callAvatarHtml(dmCall.peer || "?");
   $("call-title").textContent = title;
   $("call-subtitle").textContent = subtitle;
@@ -10896,6 +11249,11 @@ function init() {
     // que abre) fecha, igual ao Discord
     if (!e.target.closest("#soundboard-panel, #vc-soundboard"))
       setSoundboardOpen(false);
+    if (layout.membersMobileOpen &&
+        !e.target.closest("#member-list, #btn-members, #context-menu, #profile-modal")) {
+      layout.membersMobileOpen = false;
+      updateLayout();
+    }
   });
   // soundboard
   renderSoundboard();
@@ -11166,6 +11524,7 @@ function init() {
     const opening = panel.classList.contains("hidden");
     closeHeadPanels();
     if (opening) {
+      closeDrawerForOverlay("head-panel");
       renderMentionsPanel();
       panel.classList.remove("hidden");
       send({ event: "request_mentions" });
@@ -11175,7 +11534,10 @@ function init() {
     const panel = $("pins-panel");
     const opening = panel.classList.contains("hidden");
     closeHeadPanels();
-    if (opening) { renderPinsPanel(); panel.classList.remove("hidden"); }
+    if (opening) {
+      closeDrawerForOverlay("head-panel");
+      renderPinsPanel(); panel.classList.remove("hidden");
+    }
   });
   $("search-input").addEventListener("input", () => {
     clearTimeout(searchTimer);
@@ -11183,12 +11545,21 @@ function init() {
   });
   $("search-input").addEventListener("focus", () => renderSearchPanel(true));
   $("search-input").addEventListener("keydown", (e) => {
-    if (e.key === "Escape") { closeHeadPanels(); e.target.blur(); }
+    if (e.key === "Escape") {
+      if (mobileSearchOpen) setMobileSearchOpen(false);
+      else closeHeadPanels();
+      e.target.blur();
+    }
   });
   document.addEventListener("click", (e) => {
-    if (!e.target.closest("#pins-panel, #btn-pins, #search-panel, #search-input, #mentions-panel, #btn-mentions"))
+    if (!e.target.closest("#pins-panel, #btn-pins, #search-panel, #search-input, #mentions-panel, #btn-mentions, #btn-search-mobile, #btn-search-back"))
       closeHeadPanels();
   });
+  // busca do celular (item 4): lupa expande, voltar recolhe
+  $("btn-search-mobile")?.addEventListener("click", () =>
+    setMobileSearchOpen(!mobileSearchOpen));
+  $("btn-search-back")?.addEventListener("click", () =>
+    setMobileSearchOpen(false));
 
   const micToggle = () => toggleMute();
   const deafenToggle = () => setDeafened(!voice.deafened);
@@ -11328,17 +11699,49 @@ function init() {
     if (el && e.target === el) { e.preventDefault(); el.click(); }
   });
   $("btn-drawer")?.addEventListener("click", () => {
-    document.body.classList.toggle("drawer-open");
+    if (document.body.classList.contains("drawer-open")) closeDrawer();
+    else openDrawer();
   });
-  $("drawer-veil")?.addEventListener("click", () =>
-    document.body.classList.remove("drawer-open"));
+  $("drawer-veil")?.addEventListener("click", closeDrawer);
   $("channel-list").addEventListener("click", (e) => {
     if (e.target.closest("[data-text-channel],[data-voice-channel],[data-dm]"))
-      document.body.classList.remove("drawer-open");
+      closeDrawer();
   });
   $("btn-members").addEventListener("click", () => {
-    layout.membersOpen = !layout.membersOpen;
+    if (isMobileWidth()) {
+      // celular: membros como painel sobreposto (não esmaga o chat)
+      layout.membersMobileOpen = !layout.membersMobileOpen;
+      if (layout.membersMobileOpen) closeDrawer();
+    } else {
+      layout.membersOpen = !layout.membersOpen;
+    }
     updateLayout();
+  });
+  // abas Palco | Chat do celular (item 2)
+  $("seg-palco")?.addEventListener("click", () => setMobileStageChat("stage"));
+  $("seg-chat")?.addEventListener("click", () => setMobileStageChat("chat"));
+  // folha de ações da mensagem (item 8): tocar fora fecha
+  $("msg-sheet-scrim")?.addEventListener("click", closeMsgSheet);
+  $("msg-sheet-wrap")?.addEventListener("keydown", (e) => {
+    if (e.key !== "Tab") return;
+    const focusables = [...$("msg-sheet").querySelectorAll("button")];
+    if (!focusables.length) return;
+    const first = focusables[0], last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault(); last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault(); first.focus();
+    }
+  });
+  // configurações no celular: voltar da página para a lista (item 11)
+  $("settings-back")?.addEventListener("click", settingsMobileBack);
+  // girar/redimensionar: palco/chat, busca e configurações acompanham
+  // a largura sem perder voz/YouTube/estado (só exibição muda)
+  window.addEventListener("resize", () => {
+    if (!isMobileWidth() && mobileSearchOpen) setMobileSearchOpen(false);
+    if (!isMobileWidth()) layout.membersMobileOpen = false;
+    updateLayout();
+    syncSettingsMobile();
   });
   $("btn-unfocus").addEventListener("click", () => setFocused(null));
   $("diag-close").addEventListener("click", closeVoiceDiag);
@@ -11348,6 +11751,10 @@ function init() {
   });
   window.addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || capturingShortcut) return;
+    if (!$("msg-sheet-wrap").classList.contains("hidden")) {
+      closeMsgSheet(); return;
+    }
+    if (mobileSearchOpen) { setMobileSearchOpen(false); return; }
     if (!$("diag-modal").classList.contains("hidden")) {
       closeVoiceDiag(); return;
     }
@@ -11355,14 +11762,23 @@ function init() {
       $("profile-modal").classList.add("hidden"); return;
     }
     if (adminIsOpen()) { closeAdmin(); return; }
-    if (!$("settings-modal").classList.contains("hidden")) { closeSettings(); return; }
+    if (!$("settings-modal").classList.contains("hidden")) {
+      // celular: Esc na página volta para a lista antes de fechar
+      if (isMobileWidth() && settingsMobilePage) { settingsMobileBack(); return; }
+      closeSettings(); return;
+    }
     if (!$("channel-modal").classList.contains("hidden")) { $("channel-modal").classList.add("hidden"); return; }
     if (!$("soundboard-panel").classList.contains("hidden")) { setSoundboardOpen(false); return; }
     if (!$("lightbox").classList.contains("hidden")) { $("lightbox").classList.add("hidden"); return; }
     if (!$("emoji-panel").classList.contains("hidden")) { closeEmojiPanel(); return; }
     if (!$("context-menu").classList.contains("hidden")) { closeContextMenu(); return; }
     if (!$("pins-panel").classList.contains("hidden") ||
-        !$("search-panel").classList.contains("hidden")) { closeHeadPanels(); return; }
+        !$("search-panel").classList.contains("hidden") ||
+        !$("mentions-panel").classList.contains("hidden")) { closeHeadPanels(); return; }
+    if (document.body.classList.contains("drawer-open")) { closeDrawer(); return; }
+    if (layout.membersMobileOpen) {
+      layout.membersMobileOpen = false; updateLayout(); return;
+    }
     if (layout.focusedKey) setFocused(null);
   });
 
@@ -11371,6 +11787,8 @@ function init() {
     layout.ytPanelOpen = true;
     layout.ytWatching = true;
     layout.focusedKey = "yt";
+    if (isMobileWidth()) layout.chatOpen = false; // aba Palco
+    closeDrawer();
     updateLayout();
     loadYtApi(); // recria o player se foi destruído ao fechar
     if (yt.server) applyYtState(yt.server, true); // já sincronizado

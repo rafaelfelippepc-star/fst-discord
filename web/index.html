@@ -64,6 +64,7 @@ try {
   <main id="main">
     <header id="chat-header">
       <button class="head-btn neutral only-mobile" id="btn-drawer" title="Canais" data-tip="Canais" aria-label="Abrir lista de canais"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg></button>
+      <button class="head-btn neutral" id="btn-search-back" title="Voltar" aria-label="Voltar da busca"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></svg></button>
       <span class="hash"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="9" y1="4" x2="7" y2="20"/><line x1="17" y1="4" x2="15" y2="20"/><line x1="4" y1="9" x2="20" y2="9"/><line x1="3" y1="15" x2="19" y2="15"/></svg></span>
       <h2 id="channel-title">geral</h2>
       <span class="topic" id="channel-topic"></span>
@@ -75,13 +76,19 @@ try {
       <button class="head-btn neutral" id="btn-members" title="Mostrar/ocultar membros" data-tip="Membros" aria-label="Membros"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.3 2.7-5.5 6-5.5s6 2.2 6 5.5"/><path d="M16 5.2a3.5 3.5 0 0 1 0 6.1"/><path d="M17.5 14.8c2.1.7 3.5 2.6 3.5 5.2"/></svg></button>
       <button class="head-btn neutral" id="btn-mentions" title="Caixa de menções: quem chamou você" data-tip="Menções" aria-label="Menções"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M16 12v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1"/></svg><span id="mentions-count" class="chat-badge hidden">0</span></button>
       <button class="head-btn neutral" id="btn-pins" title="Mensagens fixadas deste canal" data-tip="Mensagens fixadas" aria-label="Mensagens fixadas"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 3h6l-1 7 3 3H7l3-3z"/></svg><span id="pins-count" class="chat-badge hidden">0</span></button>
+      <button class="head-btn neutral" id="btn-search-mobile" title="Buscar neste canal" data-tip="Buscar" aria-label="Buscar neste canal" aria-expanded="false"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg></button>
       <input id="search-input" type="text" placeholder="Buscar neste canal" autocomplete="off"
         title="Busca nas mensagens guardadas deste canal">
-      <span id="conn-status" class="conn-off" title="Estado da conexão">conectando…</span>
+      <span id="conn-status" class="conn-off" title="Conexão: conectando…" aria-label="Conexão: conectando…">conectando…</span>
       <div id="mentions-panel" class="head-panel hidden"></div>
       <div id="pins-panel" class="head-panel hidden"></div>
       <div id="search-panel" class="head-panel hidden"></div>
     </header>
+
+    <div id="mobile-stage-chat-seg" class="hidden" role="tablist" aria-label="Palco ou chat">
+      <button type="button" id="seg-palco" role="tab" aria-selected="true">Palco</button>
+      <button type="button" id="seg-chat" role="tab" aria-selected="false">Chat<span id="seg-chat-badge" class="chat-badge hidden">0</span></button>
+    </div>
 
     <div id="admin-banner" class="hidden" role="alert">
       <span id="admin-banner-text"></span>
@@ -128,11 +135,11 @@ try {
             </div>
             <div id="yt-body">
               <div id="yt-player-wrap"><div id="yt-player"></div>
-                <div id="yt-empty">Nenhum vídeo tocando.<br>Cole um link do YouTube ao lado e aperte <b>Tocar agora</b> — toca para todo mundo, sincronizado.<br><small>Pausar, adiantar ou voltar vale para todos. O volume é individual.</small></div>
+                <div id="yt-empty">Nenhum vídeo tocando.<br><span id="yt-empty-hint">Cole um link do YouTube abaixo e aperte Tocar agora — toca para todo mundo, sincronizado.</span><br><small>Pausar, adiantar ou voltar vale para todos. O volume é individual.</small></div>
               </div>
               <div id="yt-side">
                 <div id="yt-add">
-                  <input id="yt-url" type="text" placeholder="Cole o link do YouTube aqui…" autocomplete="off">
+                  <input id="yt-url" type="text" inputmode="url" placeholder="Cole o link do YouTube aqui…" autocomplete="off" aria-label="Link do YouTube">
                   <div class="yt-add-btns">
                     <button class="btn-primary small" id="yt-play-now">Tocar agora</button>
                     <button class="btn-secondary small" id="yt-enqueue">+ Fila</button>
@@ -257,7 +264,7 @@ try {
 <!-- Modal: configurações -->
 <div class="modal-backdrop hidden" id="settings-modal">
   <div class="modal wide">
-    <div class="settings-head"><h3>Configurações</h3><span class="set-sub">Mudou, valeu — sem botão de salvar.</span><span class="spacer"></span><span id="settings-applied" class="settings-applied hidden">Aplicado ✓</span><button class="settings-close-x" id="settings-close-x" title="Fechar (Esc)" aria-label="Fechar configurações"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/></svg></button></div>
+    <div class="settings-head"><button class="settings-back hidden" id="settings-back" title="Voltar para a lista" aria-label="Voltar para a lista de configurações"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></svg></button><h3 id="settings-title">Configurações</h3><span class="set-sub">Mudou, valeu — sem botão de salvar.</span><span class="spacer"></span><span id="settings-applied" class="settings-applied hidden">Aplicado ✓</span><button class="settings-close-x" id="settings-close-x" title="Fechar (Esc)" aria-label="Fechar configurações"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/></svg></button></div>
     <div class="settings-scroll">
       <h4>Meu perfil</h4>
       <div class="profile-row">
@@ -776,6 +783,15 @@ try {
   </div>
 </div>
 
+<div id="msg-sheet-wrap" class="hidden">
+  <button type="button" id="msg-sheet-scrim" aria-label="Fechar ações da mensagem"></button>
+  <div id="msg-sheet" role="dialog" aria-modal="true" aria-label="Ações da mensagem">
+    <div class="msg-sheet-grab" aria-hidden="true"></div>
+    <p id="msg-sheet-head"></p>
+    <div id="msg-sheet-reactions" aria-label="Reagir"></div>
+    <div id="msg-sheet-actions"></div>
+  </div>
+</div>
 <div id="emoji-panel" class="hidden"></div>
 <div id="context-menu" class="hidden"></div>
 <div id="lightbox" class="hidden"><img id="lightbox-img" alt="Imagem ampliada"></div>

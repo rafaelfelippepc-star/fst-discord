@@ -55,7 +55,9 @@ const api = new Function(
   " roleListAllowsClient, channelPermAllows, voiceOccupancyLabel," +
   " voiceRoomIsFull, channelBitrateCapBps, cappedBitrateBps," +
   " inviteStatus, inviteUsesLabel, summarizePeerDiag, diagReason," +
-  " readableNameColor, shouldGroupMessage, sameMessageDay, isJumboEmoji };"
+  " readableNameColor, shouldGroupMessage, sameMessageDay, isJumboEmoji," +
+  " mobileStageChatView, settingsMobileView, drawerClosesForOverlay," +
+  " messageSheetActions, ytEmptyHint, headerIconButtonsFit };"
 )();
 
 let passed = 0, failed = 0;
@@ -107,7 +109,9 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   roleListAllowsClient, channelPermAllows, voiceOccupancyLabel,
   voiceRoomIsFull, channelBitrateCapBps, cappedBitrateBps,
   inviteStatus, inviteUsesLabel, summarizePeerDiag, diagReason,
-  readableNameColor, shouldGroupMessage, sameMessageDay, isJumboEmoji } = api;
+  readableNameColor, shouldGroupMessage, sameMessageDay, isJumboEmoji,
+  mobileStageChatView, settingsMobileView, drawerClosesForOverlay,
+  messageSheetActions, ytEmptyHint, headerIconButtonsFit } = api;
 
 // --- qualidade da conexão ---
 check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
@@ -1738,6 +1742,136 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     main293.includes("upgrade_panel_credential") &&
     norm("Cargo.toml").includes('argon2 = "0.5"'));
 }
+
+// --- pacote 2 celular 2.10.0 (itens 1,2,3,4,8,11 da previa aprovada) ---
+{
+  const norm = (f) => fs.readFileSync(path.join(dir, f), "utf8").replace(/\r\n/g, "\n"); // Windows checkout usa CRLF
+  const css210 = norm("web/style.css");
+  const app210 = norm("web/app.js");
+  const html210 = norm("web/index.html");
+
+  // item 2: palco/chat alternados no celular, lado a lado no desktop
+  check("2.10.0 palco/chat: celular alterna, desktop convive, sem palco e chat",
+    mobileStageChatView(360, true, false) === "stage" &&
+    mobileStageChatView(360, true, true) === "chat" &&
+    mobileStageChatView(760, true, false) === "stage" &&
+    mobileStageChatView(761, true, false) === "both" &&
+    mobileStageChatView(1440, true, true) === "both" &&
+    mobileStageChatView(360, false, false) === "chat");
+  check("2.10.0 palco/chat: abas com selo que limpa ao abrir, sem desmontar palco",
+    html210.includes('id="mobile-stage-chat-seg"') &&
+    html210.includes('id="seg-palco"') && html210.includes('id="seg-chat-badge"') &&
+    app210.includes('function setMobileStageChat(view)') &&
+    app210.includes("layout.chatUnread = 0; // selo da aba Chat limpa ao abrir") &&
+    css210.includes("body.mobile-chat-view #stage-wrap {\n    position: absolute; inset: 0; visibility: hidden;") &&
+    css210.includes("#mobile-stage-chat-seg button.on { background: var(--accent);"));
+  check("2.10.0 palco/chat: DM no palco acende selo, abrir chat marca lida",
+    app210.includes("// palco na frente (celular/desktop): selo na aba Chat") &&
+    app210.includes("if (state.dmCurrent) markDmRead(state.dmCurrent);"));
+
+  // item 1: gaveta nao cobre modais/menus
+  check("2.10.0 gaveta: toda sobreposicao fecha a gaveta",
+    ["modal", "menu", "emoji", "lightbox", "head-panel", "sheet", "call", "rules"]
+      .every((k) => drawerClosesForOverlay(k)) &&
+    !drawerClosesForOverlay("drawer") && !drawerClosesForOverlay(""));
+  check("2.10.0 gaveta: z-index modal/menu acima da gaveta (120)",
+    css210.includes(".modal-backdrop { z-index: 140; }") &&
+    css210.includes("#admin-modal { z-index: 150; }") &&
+    css210.includes("#context-menu { z-index: 160; }") &&
+    css210.includes("#emoji-panel { z-index: 165; }") &&
+    css210.includes("#call-modal { z-index: 170; }") &&
+    css210.includes(".head-panel { z-index: 125; }"));
+  check("2.10.0 gaveta: engrenagem, menus de canal/DM, perfil, admin fecham",
+    app210.includes('closeDrawerForOverlay("modal"); // engrenagem dentro da gaveta') &&
+    app210.includes('closeDrawerForOverlay("menu"); // menu de canal/DM/membro por cima') &&
+    (app210.match(/closeDrawerForOverlay\(/g) || []).length >= 12 &&
+    app210.includes("function openDrawer() {"));
+
+  // item 3: YouTube com campo/fila em tela pequena
+  check("2.10.0 youtube: texto vazio acompanha a posicao do campo",
+    ytEmptyHint(360).includes("abaixo") && ytEmptyHint(900).includes("abaixo") &&
+    ytEmptyHint(901).includes("ao lado") && ytEmptyHint(1440).includes("ao lado") &&
+    html210.includes('id="yt-empty-hint"') &&
+    !html210.includes("Cole um link do YouTube ao lado e aperte"));
+  check("2.10.0 youtube: <=900px campo/botoes/fila visiveis, mesmo focado",
+    css210.includes("@media (max-width: 900px) {\n  #yt-body { flex-direction: column;") &&
+    css210.includes("#stage-body.focus-yt #yt-side,\n  #stage-body.focus-tile #yt-side { display: block; }") &&
+    css210.includes("#yt-add {\n    position: sticky;") &&
+    css210.includes(".yt-add-btns button { min-height: 44px; }") &&
+    html210.includes('id="yt-play-now">Tocar agora') &&
+    html210.includes('id="yt-enqueue">+ Fila') &&
+    html210.includes('inputmode="url"'));
+
+  // item 4: cabecalho 360px
+  check("2.10.0 cabecalho: botoes cabem em 320/360/390 sem cortar",
+    headerIconButtonsFit(360, 34) >= 8 &&
+    headerIconButtonsFit(390, 36) >= 8 &&
+    headerIconButtonsFit(320, 32) >= 7 &&
+    css210.includes("#channel-title {\n  min-width: 0;") &&
+    css210.includes("text-overflow: ellipsis;") &&
+    css210.includes("@media (max-width: 380px) {\n  .head-btn { width: 34px;") &&
+    css210.includes("@media (max-width: 340px) {\n  .head-btn { width: 32px;"));
+  check("2.10.0 cabecalho: busca vira lupa e expande, bolinha de conexao fica",
+    html210.includes('id="btn-search-mobile"') &&
+    html210.includes('id="btn-search-back"') &&
+    app210.includes("function setMobileSearchOpen(open)") &&
+    css210.includes("body.mobile-search-open #search-input {") &&
+    css210.includes("#conn-status { display: inline-flex; font-size: 0;") &&
+    app210.includes('el.setAttribute("aria-label", "Conexão: " + label);') &&
+    html210.includes('id="btn-mentions"') && html210.includes('id="btn-pins"'));
+
+  // item 8: acoes no toque
+  check("2.10.0 folha: ordem da previa e permissoes (minha/moderacao/sem texto)",
+    messageSheetActions({ mine: true, canDelete: true, canPin: true, isPinned: false, hasContent: true })
+      .join(",") === "reply,pin,copy,edit,delete" &&
+    messageSheetActions({ mine: false, canDelete: false, canPin: true, isPinned: true, hasContent: false })
+      .join(",") === "reply,unpin" &&
+    messageSheetActions({ mine: false, canDelete: true, canPin: false, hasContent: true })
+      .join(",") === "reply,copy,delete");
+  check("2.10.0 folha: dots unico, segurar, alvos >=40px, hover desktop intacto",
+    html210.includes('id="msg-sheet-wrap"') &&
+    app210.includes("function openMsgSheet(m, ctx)") &&
+    app210.includes('data-msg-dots aria-label="Ações da mensagem"') &&
+    app210.includes('if (e.pointerType === "mouse") return; // desktop: hover de sempre') &&
+    css210.includes(".msg-actions { display: none !important; }") &&
+    css210.includes(".msg-dots { display: inline-flex; opacity: .75; }") &&
+    css210.includes("width: 40px; height: 40px;") &&
+    css210.includes("min-height: 52px;") &&
+    css210.includes(".msg:hover .msg-actions, .msg:focus-within .msg-actions") &&
+    app210.includes("async function copyMessageText(text)"));
+
+  // item 11: configuracoes lista -> pagina
+  check("2.10.0 configuracoes: lista/pagina no celular, desktop como sempre",
+    settingsMobileView(360, false) === "list" &&
+    settingsMobileView(360, true) === "page" &&
+    settingsMobileView(761, true) === "desktop" &&
+    settingsMobileView(1440, false) === "desktop");
+  check("2.10.0 configuracoes: lista tela cheia, voltar, perfil no topo, opaco",
+    html210.includes('id="settings-back"') &&
+    html210.includes('id="settings-title"') &&
+    app210.includes("function settingsMobileBack()") &&
+    app210.includes("resetSettingsMobilePage(); // celular: abre na lista") &&
+    app210.includes('perfilMobile.id = "settings-mobile-profile";') &&
+    css210.includes("#settings-modal.settings-mobile-list .settings-content { display: none; }") &&
+    css210.includes("#settings-modal.settings-mobile-page .settings-nav { display: none; }") &&
+    css210.includes("min-height: 56px; padding: 10px 16px;") &&
+    css210.includes("#settings-modal { background: var(--modal-bg); }") &&
+    css210.includes(".settings-pane { max-width: 760px; margin-inline: auto; }"));
+  check("2.10.0 configuracoes: todas as abas na lista com icone e resumo",
+    ["Meu perfil", "Aparência", "Voz e vídeo", "Sons", "Soundboard",
+     "Atalhos", "Dono do servidor", "Outros", "Sobre"]
+      .every((n) => app210.includes('"' + n + '"')) &&
+    app210.includes("settings-nav-sub") &&
+    app210.includes("saveAndApplySettings({ instant: true })"));
+  check("2.10.0 admin celular: abas rolaveis com alvo de 44px",
+    css210.includes(".admin-nav-item { white-space: nowrap; min-height: 44px; }") &&
+    html210.includes('data-admin-tab="overview"'));
+  check("2.10.0 paisagem e membros sobrepostos sem esmagar",
+    css210.includes("@media (max-width: 760px) and (max-height: 500px)") &&
+    css210.includes("body.members-mobile-open #member-list {") &&
+    app210.includes("layout.membersMobileOpen = !layout.membersMobileOpen;"));
+}
+
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);

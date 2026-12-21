@@ -860,6 +860,37 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   usam Argon2id; os hashes antigos continuam valendo e migram
   sozinhos no próximo login certo, sem ninguém perceber.
 
+### 📱 Pacote do celular (2.10.0)
+
+- **Gaveta não cobre mais nada** — abrir Configurações pela
+  engrenagem dentro da gaveta, menu ⋯ de canal/DM/membro, perfil,
+  admin, emoji ou imagem ampliada fecha a gaveta e abre por cima,
+  clicável. Vale para todos os modais e menus.
+- **Palco e chat como telas alternadas** — no celular, com palco
+  ativo (voz, live ou YouTube), aparece a alternância **Palco |
+  Chat** no topo, igual à prévia aprovada. Cada um ocupa a tela
+  toda, sem controles vazando sobre as mensagens; mensagem nova
+  acende o selo no Chat e ele limpa ao abrir. Alternar não sai da
+  voz nem para o YouTube/live: o palco só sai da frente.
+- **YouTube no celular** — em tela de até 900px o campo de colar o
+  link, **Tocar agora**, **+ Fila** e a fila ficam abaixo do player,
+  sempre visíveis (antes sumiam). O texto de "nenhum vídeo" aponta
+  para o lugar certo do campo.
+- **Cabeçalho sem cortar em 360px** — título com reticências, busca
+  vira lupa (toca e o campo abre ocupando o cabeçalho, com voltar),
+  bolinha de conexão sempre visível e menções/fixadas/membros
+  alcançáveis. Membros no celular abrem como painel sobreposto.
+- **Ações da mensagem no toque** — um **⋯** discreto por mensagem
+  (ou segurar a mensagem) abre a folha de ações de baixo para cima:
+  reagir, responder, fixar/desafixar, copiar texto, editar e apagar,
+  com alvos grandes. No PC o passar-o-mouse continua como sempre.
+- **Configurações estilo Discord no celular** — lista em tela cheia
+  (com seu perfil no topo) → página da opção com **‹ voltar**, sem
+  espremer menu e conteúdo lado a lado. Aplicar-na-hora,
+  interruptores e fundo opaco nos temas degradê continuam; no PC
+  nada muda. As abas do admin também ficam em fileira rolável com
+  alvos de toque no celular.
+
 ---
 
 ## ⚠️ Limites honestos (importante)

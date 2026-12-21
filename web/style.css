@@ -2350,3 +2350,288 @@ body.reduce-motion .scroll-more-hint .chev { animation: none; }
   #soundboard-grid { grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); }
   #soundboard-grid button { min-height: 52px; }
 }
+
+/* =====================================================================
+   Pacote 2 (celular) 2.10.0 — prévia aprovada em
+   fst-previa-visual-pacote2-celular.html (itens 1, 2, 3, 4, 8, 11).
+   Desktop não muda: tudo aqui é z-index de sobreposição ou regra
+   dentro de max-width/hover:none.
+   ===================================================================== */
+
+/* --- item 1: gaveta (120) nunca cobre modal/menu/painel --- */
+.head-panel { z-index: 125; }
+.modal-backdrop { z-index: 140; }
+#admin-modal { z-index: 150; }
+#lightbox { z-index: 155; }
+#context-menu { z-index: 160; }
+#emoji-panel { z-index: 165; }
+#call-modal { z-index: 170; }
+
+/* --- item 4: título com reticências em qualquer largura --- */
+#channel-title {
+  min-width: 0; flex: 0 1 auto;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#chat-header .hash, #chat-header .head-btn, #conn-status { flex: none; }
+#chat-header .topic { min-width: 0; }
+#btn-search-mobile, #btn-search-back { display: none; }
+
+/* --- item 2: abas Palco | Chat (só celular, via JS + media) --- */
+#mobile-stage-chat-seg {
+  display: none; flex: none; gap: 4px;
+  background: var(--bg-3); border-radius: 999px;
+  padding: 4px; margin: 10px 14px 2px;
+}
+#mobile-stage-chat-seg button {
+  flex: 1; border: 0; background: transparent; color: var(--text-dim);
+  font: inherit; font-weight: 700; font-size: 14px;
+  padding: 10px; border-radius: 999px; cursor: pointer;
+  min-height: 44px; position: relative;
+}
+#mobile-stage-chat-seg button.on { background: var(--accent); color: var(--on-accent); }
+#seg-chat-badge {
+  position: absolute; top: 5px; right: 16px; margin: 0;
+}
+
+/* --- item 8: ⋯ único no toque + folha de ações --- */
+.msg-dots {
+  display: none; flex: none; align-self: flex-start;
+  width: 40px; height: 40px; padding: 0; margin: -4px -6px 0 0;
+  border: 0; border-radius: 8px; background: transparent;
+  color: var(--text-dim); align-items: center; justify-content: center;
+}
+.msg-dots:hover { background: var(--bg-hover); color: var(--text); }
+#msg-sheet-wrap { position: fixed; inset: 0; z-index: 145; }
+#msg-sheet-scrim {
+  position: absolute; inset: 0; width: 100%; border: 0; cursor: pointer;
+  background: rgba(0, 0, 0, .6);
+}
+#msg-sheet {
+  position: absolute; left: 0; right: 0; bottom: 0;
+  background: var(--modal-bg); color: var(--text);
+  border-top: 1px solid var(--border);
+  border-radius: 20px 20px 0 0;
+  padding: 10px 10px calc(16px + env(safe-area-inset-bottom, 0px));
+  box-shadow: 0 -12px 40px rgba(0, 0, 0, .6);
+  max-height: 86dvh; overflow-y: auto;
+  animation: msg-sheet-up .18s ease;
+}
+@keyframes msg-sheet-up {
+  from { transform: translateY(24px); opacity: .4; }
+  to { transform: none; opacity: 1; }
+}
+.msg-sheet-grab {
+  width: 42px; height: 5px; border-radius: 999px;
+  background: var(--bg-active); margin: 2px auto 10px;
+}
+#msg-sheet-head {
+  color: var(--text-dim); font-size: 13px; padding: 2px 10px 10px;
+  border-bottom: 1px solid var(--border); margin-bottom: 6px;
+  overflow-wrap: anywhere;
+}
+#msg-sheet-head b { color: var(--text-strong); }
+#msg-sheet-reactions { display: flex; gap: 6px; padding: 4px 6px 10px; }
+#msg-sheet-reactions button {
+  flex: 1; font-size: 21px; background: var(--bg-3); color: var(--text);
+  border: 0; border-radius: 10px; padding: 9px 0; cursor: pointer;
+  min-height: 48px; display: inline-flex; align-items: center; justify-content: center;
+}
+#msg-sheet-reactions button img { width: 24px; height: 24px; object-fit: cover; border-radius: 5px; }
+.msg-sheet-action {
+  display: flex; align-items: center; gap: 13px; width: 100%;
+  padding: 12px 10px; border: 0; background: none; color: var(--text);
+  font: inherit; font-size: 15px; text-align: left;
+  border-radius: 9px; cursor: pointer; min-height: 52px;
+}
+.msg-sheet-action:hover { background: var(--bg-hover); }
+.msg-sheet-action svg.ic { color: var(--text-dim); width: 20px; height: 20px; }
+.msg-sheet-action.danger { color: var(--red); }
+.msg-sheet-action.danger svg.ic { color: var(--red); }
+@media (hover: none) {
+  /* toque: nada de fileira flutuando sobre a mensagem (item 8);
+     o ⋯ único e segurar a mensagem abrem a folha */
+  .msg-actions { display: none !important; }
+  .msg-dots { display: inline-flex; opacity: .75; }
+  .msg { -webkit-touch-callout: none; }
+  #context-menu button.ctx-item { min-height: 44px; }
+  .emoji-grid button { min-height: 44px; }
+  .reaction { min-height: 36px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #msg-sheet { animation: none; }
+}
+body.reduce-motion #msg-sheet { animation: none; }
+
+/* --- item 11: lista do celular (desktop esconde ícone/resumo/seta) --- */
+.settings-mobile-profile { display: none; }
+.settings-nav-icon, .settings-nav-sub, .settings-nav-chev { display: none; }
+.settings-nav-label { display: block; min-width: 0; }
+.settings-back {
+  width: 40px; height: 40px; flex: none; border: 0; border-radius: 8px;
+  background: transparent; color: var(--text-dim);
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.settings-back:hover { background: var(--bg-hover); color: var(--text); }
+.settings-back.hidden { display: none; }
+
+/* --- item 3: YouTube em tela <=900px: campo + fila abaixo do player --- */
+@media (max-width: 900px) {
+  #yt-body { flex-direction: column; gap: 10px; }
+  #yt-player-wrap { flex: 1 1 auto; min-height: 150px; }
+  #yt-side {
+    display: block; width: auto; flex: 0 1 auto;
+    max-height: 48%; overflow-y: auto; min-height: 0;
+    border-top: 1px solid var(--border); padding-top: 10px;
+  }
+  /* focado ou não, o campo de link continua visível no celular */
+  #stage-body.focus-yt #yt-side,
+  #stage-body.focus-tile #yt-side { display: block; }
+  #stage-body.focus-yt #voice-stage { flex: 0 0 128px; }
+  #stage-body.focus-tile #yt-panel { flex: 1 1 auto; min-height: 0; }
+  #yt-add {
+    position: sticky; top: 0; z-index: 2;
+    background: var(--modal-bg); padding-bottom: 8px;
+  }
+  #yt-url { min-height: 46px; font-size: 16px; }
+  .yt-add-btns button { min-height: 44px; }
+  .queue-item { min-height: 44px; }
+  .queue-item button { width: 40px; height: 40px; flex: none; }
+  #yt-head .quality-label input[type="range"] { width: 72px; }
+}
+@media (max-width: 900px) and (max-height: 500px) {
+  /* paisagem: player menor, campo/fila continuam alcançáveis */
+  #yt-player-wrap { min-height: 96px; }
+  #yt-side { max-height: 54%; }
+  #stage-body.focus-yt #voice-stage { flex-basis: 96px; }
+}
+
+/* --- celular <=760px: cabeçalho, telas alternadas, configurações --- */
+@media (max-width: 760px) {
+  #mobile-stage-chat-seg:not(.hidden) { display: flex; }
+  #content { position: relative; }
+  body.mobile-chat-view #stage-wrap {
+    position: absolute; inset: 0; visibility: hidden;
+    pointer-events: none;
+  }
+  /* a aba Palco|Chat substitui o botão de chat do cabeçalho */
+  #btn-chat { display: none; }
+  /* cabeçalho sem cortar (item 4): botões menores em degraus,
+     título encolhe com reticências, bolinha de conexão fica */
+  #chat-header { padding: 0 6px; gap: 2px; }
+  .head-btn { width: 38px; height: 38px; }
+  #btn-search-mobile { display: inline-flex; }
+  #search-input { display: none; }
+  #conn-status { display: inline-flex; font-size: 0; margin-left: 2px; }
+  #conn-status::before { width: 9px; height: 9px; }
+  body.mobile-search-open #chat-header > *:not(#btn-search-back):not(#search-input):not(.head-panel) {
+    display: none;
+  }
+  body.mobile-search-open #btn-search-back {
+    display: inline-flex; width: 40px; height: 40px;
+  }
+  body.mobile-search-open #search-input {
+    display: block; flex: 1; min-width: 0; width: auto;
+    height: 40px; font-size: 16px; padding: 0 12px;
+  }
+  .head-panel { left: 8px; right: 8px; width: auto; }
+  .panel-item { min-height: 44px; }
+  /* membros como painel sobreposto, sem esmagar chat/palco */
+  body.members-mobile-open #member-list {
+    display: block; position: fixed; top: 0; right: 0; bottom: 0;
+    width: min(300px, 86vw); z-index: 118;
+    background: var(--modal-bg); color: var(--text);
+    box-shadow: -18px 0 44px rgba(0, 0, 0, .6);
+    padding: 64px 10px calc(16px + env(safe-area-inset-bottom, 0px));
+    overflow-y: auto;
+  }
+  .member { min-height: 44px; }
+  .channel .chan-menu-btn, .dm-row-btn {
+    min-width: 40px; min-height: 40px; opacity: .85;
+  }
+  .chan-group button { min-width: 40px; min-height: 40px; }
+  #user-panel .icon-btn { width: 44px; height: 44px; }
+  #input-area { padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px)); }
+  .modal-backdrop { padding: 10px; }
+  .modal { max-height: 94dvh; }
+  #context-menu { min-width: min(240px, calc(100vw - 16px)); max-width: calc(100vw - 16px); }
+  #stage-controls .vc-btn.big { width: 48px; height: 48px; }
+  #stage-controls .leave-pill { width: auto; padding: 0 18px; }
+
+  /* item 11: lista em tela cheia -> página com voltar */
+  #settings-modal .settings-layout { display: block; height: 100%; }
+  #settings-modal.settings-mobile-list .settings-content { display: none; }
+  #settings-modal.settings-mobile-page .settings-nav { display: none; }
+  #settings-modal .settings-nav {
+    width: 100%; height: 100%; overflow-y: auto;
+    padding: 6px 0 calc(16px + env(safe-area-inset-bottom, 0px));
+    border-right: 0; margin-right: 0;
+  }
+  .settings-mobile-profile {
+    display: flex; align-items: center; gap: 13px;
+    padding: 16px; border-bottom: 1px solid var(--border);
+  }
+  .settings-mobile-avatar {
+    width: 56px; height: 56px; flex: none; border-radius: 50%;
+    background: var(--accent); color: var(--on-accent);
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 20px; font-weight: 800; overflow: hidden;
+  }
+  .settings-mobile-avatar img { width: 100%; height: 100%; object-fit: cover; }
+  .settings-mobile-who { min-width: 0; display: flex; flex-direction: column; }
+  .settings-mobile-who b {
+    color: var(--text-strong); font-size: 18px; line-height: 1.2;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .settings-mobile-who small { color: var(--green); font-size: 13px; }
+  #settings-modal .settings-nav-item {
+    display: flex; align-items: center; gap: 12px; width: 100%;
+    min-height: 56px; padding: 10px 16px; border-radius: 0;
+    border-bottom: 1px solid var(--border);
+    color: var(--text); font-size: 15px; text-align: left;
+  }
+  #settings-modal .settings-nav-item.active { background: transparent; }
+  .settings-nav-icon { display: inline-flex; color: var(--text-faint); flex: none; }
+  .settings-nav-icon svg.ic { width: 20px; height: 20px; }
+  .settings-nav-label { flex: 1; }
+  .settings-nav-sub {
+    display: block; color: var(--text-faint); font-size: 12px; font-weight: 400;
+  }
+  .settings-nav-chev { display: inline-flex; color: var(--text-faint); flex: none; }
+  #settings-modal .settings-content {
+    height: 100%; padding: 18px 16px 76px;
+  }
+  .settings-layout .scroll-more-hint { left: 50%; }
+  .settings-layout.scroll-host::after { left: 0; }
+  #settings-modal.settings-mobile-list .scroll-more-hint { display: none; }
+  .settings-head { padding: 12px 14px 10px; }
+  .settings-close-x { width: 40px; height: 40px; }
+  /* admin no celular: abas em fileira rolável, conteúdo inteiro */
+  .admin-layout { flex-direction: column; }
+  .admin-nav {
+    flex: none; flex-direction: row; overflow-x: auto;
+    border-right: 0; border-bottom: 1px solid var(--border);
+    margin: 0 0 12px; padding: 0 0 8px;
+  }
+  .admin-nav-item { white-space: nowrap; min-height: 44px; }
+  .admin-layout .scroll-more-hint { left: 50%; }
+  .admin-layout.scroll-host::after { left: 0; }
+  .admin-head .btn-small { min-height: 44px; }
+}
+@media (max-width: 430px) {
+  .head-btn { width: 36px; height: 36px; }
+}
+@media (max-width: 380px) {
+  .head-btn { width: 34px; height: 34px; }
+  #chat-header .hash svg.ic { width: 18px; height: 18px; }
+}
+@media (max-width: 340px) {
+  .head-btn { width: 32px; height: 32px; }
+  #mobile-stage-chat-seg { margin-inline: 8px; }
+}
+@media (max-width: 760px) and (max-height: 500px) {
+  /* paisagem: cabeçalho e abas compactos, palco/chat com altura útil */
+  #chat-header { height: 46px; min-height: 46px; }
+  #mobile-stage-chat-seg { margin-top: 6px; }
+  #mobile-stage-chat-seg button { min-height: 38px; padding: 6px; }
+  #stage-controls .vc-btn.big { width: 44px; height: 44px; }
+}
