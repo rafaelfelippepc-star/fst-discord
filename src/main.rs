@@ -160,6 +160,23 @@ const MAX_NOTIFY_CHANNELS: usize = 100; // por lista (silenciados/só-menções)
 const MAX_NOTIFY_MUTED_USERS: usize = 200;
 const MAX_KNOWN_MEMBERS: usize = 500; // welcome: mais recentes primeiro
 const MAX_DM_SUMMARY_CHARS: usize = 120; // trecho da última mensagem da DM
+/// Pacote 2.8.0 (servidor): limite/bitrate de sala de voz, permissões
+/// por canal (falar/anexar/transmitir tela), hierarquia de cargos,
+/// @todos/@cargo com confirmação, convites e título do YouTube.
+const MAX_USER_LIMIT: i64 = 99; // sala de voz: 0 = sem limite
+const MIN_BITRATE_KBPS: i64 = 8;
+const MAX_BITRATE_KBPS: i64 = 20_000; // 0 = padrão do cliente
+const MIN_ROLE_POSITION: i64 = -1000;
+const MAX_ROLE_POSITION: i64 = 1000;
+const MAX_INVITES_ACTIVE: usize = 50;
+const MAX_INVITES_STORED: usize = 200; // histórico podado (inativos velhos saem)
+const MAX_INVITE_BOUND: usize = 100; // user_ids vinculados por convite
+const MAX_INVITE_LABEL: usize = 48;
+const MAX_INVITE_EXPIRES_HOURS: i64 = 24 * 365;
+const MAX_INVITE_USES: i64 = 10_000; // 0 = ilimitado
+const MAX_YT_TITLE_CHARS: usize = 200;
+const YT_TITLE_TIMEOUT_SECS: u64 = 5;
+const YT_TITLE_RETRY_MS: i64 = 10 * 60 * 1000; // falha não vira martelo no oEmbed
 
 // ---------------------------------------------------------------------------
 // Modelos persistidos (data.json)
@@ -193,6 +210,23 @@ pub struct Channel {
     /// modo lento: segundos entre mensagens por pessoa (0 = desligado)
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub slowmode_secs: i64,
+    /// limite de pessoas na sala de voz (2.8.0; 0 = sem limite, só voz)
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub user_limit: i64,
+    /// bitrate de áudio da sala em kbps (2.8.0; 0 = padrão; o servidor
+    /// só guarda/entrega, quem aplica é o cliente WebRTC)
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub bitrate_kbps: i64,
+    /// quem pode falar (2.8.0): texto = enviar mensagem, voz = ser
+    /// ouvido. Vazio = todo mundo; dono sempre pode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speak_role_ids: Vec<String>,
+    /// quem pode anexar arquivo neste canal (vazio = todo mundo)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attach_role_ids: Vec<String>,
+    /// quem pode transmitir a tela nesta sala de voz (vazio = todos)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screen_role_ids: Vec<String>,
 }
 fn is_false(b: &bool) -> bool { !*b }
 fn is_zero_i64(v: &i64) -> bool { *v == 0 }
@@ -276,6 +310,12 @@ pub struct ChatMessage {
     /// prévia do primeiro link da mensagem (2.5.0; data antigo sem ela)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_preview: Option<LinkPreview>,
+    /// menção em massa @todos/@everyone/@here (2.8.0; data antigo sem)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mention_everyone: bool,
+    /// cargos mencionados com @Cargo (2.8.0; ids, sem duplicar)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mention_role_ids: Vec<String>,
 }
 
 /// Anexo de uma mensagem (snapshot dos metadados; o arquivo em si fica em
@@ -508,6 +548,39 @@ pub struct Role {
     pub color: String, // #rrggbb validado no servidor
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<String>,
+    /// hierarquia (2.8.0): maior = mais alto; moderador não age sobre
+    /// quem tem cargo com position >= a dele. Data antigo = 0.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub position: i64,
+}
+
+/// Convite de entrada (2.8.0): código forte gerado no servidor e
+/// mostrado UMA vez ao dono; aqui fica só o SHA-256 dele (mesmo hash
+/// do segredo de aparelho). Quem entra com o código vincula o
+/// user_id e consome um uso (reentrar vinculado não consome).
+/// Não substitui código pessoal nem senha de dono e NÃO vai no backup.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Invite {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub code_hash: String,
+    #[serde(default)]
+    pub created_by: String,
+    #[serde(default)]
+    pub created_at: i64, // epoch em milissegundos
+    #[serde(default)]
+    pub expires_at: i64, // epoch em ms; 0 = nunca expira
+    #[serde(default)]
+    pub max_uses: i64, // 0 = ilimitado
+    #[serde(default)]
+    pub uses: i64,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_user_ids: Vec<String>,
 }
 
 /// Castigo temporário (timeout) por apelido: sem postar, sem DM e sem
@@ -712,6 +785,10 @@ struct PersistedData {
     /// data antigo abre sem o campo e ninguém está silenciado)
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     notify_prefs: HashMap<String, NotifyPrefs>,
+    /// convites de entrada (2.8.0; data antigo abre sem nenhum).
+    /// Não vai no backup (ver sanitized_backup).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    invites: Vec<Invite>,
 }
 
 /// Inscrição Web Push de um aparelho (PWA no celular/navegador).
@@ -789,9 +866,15 @@ struct Presence {
     game: String,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     game_since_ms: i64,
+    /// sem permissão de falar NESTA sala de voz (2.8.0): derivado pelo
+    /// servidor do speak_role_ids do canal — ouvintes tratam igual a
+    /// mute do dono/castigo (não ouvem esta pessoa). Não é o muted
+    /// voluntário dela e não conta para o relógio do AFK.
+    #[serde(default, skip_serializing_if = "is_false")]
+    speak_blocked: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct YtItem {
     id: String, // id do item na fila
     video_id: String,
@@ -799,6 +882,10 @@ struct YtItem {
     /// quando entrou (dedup de clique duplo no yt_enqueue)
     #[serde(default)]
     added_at_ms: i64,
+    /// título do vídeo via oEmbed (2.8.0; "" enquanto não buscou ou
+    /// se a busca falhou — falha nunca vira erro para o usuário)
+    #[serde(default)]
+    title: String,
 }
 
 /// Estado autoritativo do YouTube juntos.
@@ -894,6 +981,9 @@ struct ClientHandle {
     /// desde quando está mudo continuamente em voz (relógio do AFK);
     /// None = não está contando (desmutado, fora de voz ou já no AFK)
     muted_since_ms: Option<i64>,
+    /// sala em que já avisamos "sem permissão para falar" (2.8.0):
+    /// avisa uma vez por sala, não a cada presença difundida
+    speak_blocked_room: Option<String>,
     /// o dono expulsa/bane: a tarefa de envio acorda aqui e fecha o socket
     force_close: Arc<Notify>,
 }
@@ -996,6 +1086,12 @@ struct AppState {
     /// cache de prévia de link: url -> (quando, prévia ou falha).
     /// Só em memória: reiniciar limpa e a próxima mensagem refaz.
     link_preview_cache: std::sync::Mutex<HashMap<String, (i64, Option<LinkPreview>)>>,
+    /// clique duplo em criar convite (2.8.0): "dono\nrequest_id" ->
+    /// (invite_id, quando). Só em memória; o código não é regerado
+    /// nem remostrado no segundo clique.
+    invite_create_requests: std::sync::Mutex<HashMap<String, (String, i64)>>,
+    /// última tentativa de buscar título do YouTube por item (2.8.0)
+    yt_title_attempts: std::sync::Mutex<HashMap<String, i64>>,
 }
 
 /// Estado do salvador em lote. `dirty_since_ms` = primeira mudança ainda
@@ -1732,6 +1828,223 @@ fn store_device_secret(data: &mut PersistedData, user_id: &str, token: &str, now
     );
 }
 
+// ---------------------------------------------------------------------------
+// Convites de entrada (2.8.0)
+// ---------------------------------------------------------------------------
+
+/// Código de convite: prefixo FST- + 128 bits aleatórios em hex
+/// maiúsculo agrupado (legível p/ colar/digitar). O prefixo é o que
+/// distingue "tentou convite" de "errou a senha do servidor" no hello.
+fn generate_invite_code() -> String {
+    let bytes = random_bytes32();
+    let hex = hex_encode(&bytes[..16]).to_uppercase();
+    let groups: Vec<&str> = (0..8).map(|i| &hex[i * 4..i * 4 + 4]).collect();
+    format!("FST-{}", groups.join("-"))
+}
+/// Forma canônica p/ hash/conferência: sem espaços nas pontas e em
+/// maiúsculas (colar em minúsculas continua valendo).
+fn normalize_invite_code(raw: &str) -> String {
+    raw.trim().to_uppercase()
+}
+fn looks_like_invite_code(raw: &str) -> bool {
+    normalize_invite_code(raw).starts_with("FST-")
+}
+/// Só o hash fica guardado (SHA-256, mesmo do segredo de aparelho).
+fn invite_code_hash(code: &str) -> String {
+    device_secret_hash(&normalize_invite_code(code))
+}
+/// Convite ativo agora? (não revogado, não expirado, não esgotado)
+fn invite_is_active(invite: &Invite, now: i64) -> bool {
+    !invite.revoked
+        && (invite.expires_at == 0 || invite.expires_at > now)
+        && (invite.max_uses == 0 || invite.uses < invite.max_uses)
+}
+/// Convite como o dono vê no painel: sem código e sem hash.
+fn invite_public_json(invite: &Invite, now: i64) -> serde_json::Value {
+    serde_json::json!({
+        "id": invite.id,
+        "label": invite.label,
+        "created_by": invite.created_by,
+        "created_at": invite.created_at,
+        "expires_at": invite.expires_at,
+        "max_uses": invite.max_uses,
+        "uses": invite.uses,
+        "revoked": invite.revoked,
+        "bound_user_ids": invite.bound_user_ids,
+        "bound_count": invite.bound_user_ids.len(),
+        "active": invite_is_active(invite, now),
+    })
+}
+fn invites_public_json(data: &PersistedData, now: i64) -> Vec<serde_json::Value> {
+    data.invites.iter().map(|i| invite_public_json(i, now)).collect()
+}
+
+/// Cria o convite já validado (quem chama gerou o código e mostra o
+/// texto uma vez). Limite de ativos e poda do histórico inativo.
+fn create_invite(
+    data: &mut PersistedData,
+    label: &str,
+    created_by: &str,
+    code: &str,
+    expires_in_hours: i64,
+    max_uses: i64,
+    now: i64,
+) -> Result<Invite, String> {
+    let label: String = label.trim().chars()
+        .filter(|c| !c.is_control()).collect();
+    let label = label.trim().to_string();
+    if label.chars().count() > MAX_INVITE_LABEL {
+        return Err(format!(
+            "Nome do convite longo demais (máximo {} caracteres).", MAX_INVITE_LABEL));
+    }
+    if !(0..=MAX_INVITE_EXPIRES_HOURS).contains(&expires_in_hours) {
+        return Err("Validade do convite inválida: use 0 (nunca expira) ou até 8760 horas (1 ano).".to_string());
+    }
+    if !(0..=MAX_INVITE_USES).contains(&max_uses) {
+        return Err("Limite de usos do convite inválido: use 0 (ilimitado) ou um número positivo.".to_string());
+    }
+    let active = data.invites.iter().filter(|i| invite_is_active(i, now)).count();
+    if active >= MAX_INVITES_ACTIVE {
+        return Err(format!(
+            "Limite de {} convites ativos atingido. Revogue um convite antigo antes de criar outro.",
+            MAX_INVITES_ACTIVE));
+    }
+    // histórico não cresce sem fim: inativos mais velhos saem primeiro
+    while data.invites.len() >= MAX_INVITES_STORED {
+        match data.invites.iter().position(|i| !invite_is_active(i, now)) {
+            Some(pos) => { data.invites.remove(pos); }
+            None => break,
+        }
+    }
+    let invite = Invite {
+        id: Uuid::new_v4().to_string(),
+        label,
+        code_hash: invite_code_hash(code),
+        created_by: created_by.to_string(),
+        created_at: now,
+        expires_at: if expires_in_hours == 0 {
+            0
+        } else {
+            now + expires_in_hours * 3_600_000
+        },
+        max_uses,
+        uses: 0,
+        revoked: false,
+        bound_user_ids: Vec::new(),
+    };
+    data.invites.push(invite.clone());
+    Ok(invite)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InviteRedeem {
+    /// user_id já vinculado: entra sem consumir uso
+    Bound,
+    /// vinculou agora e consumiu 1 uso
+    Consumed,
+}
+/// Resgata o código para este user_id. Quem chama segura o lock do
+/// data.json durante a chamada inteira — dois hellos disputando o
+/// último uso são serializados aqui, só um consome. Err = (código
+/// estável p/ a tela, mensagem clara).
+fn redeem_invite(
+    data: &mut PersistedData,
+    code: &str,
+    user_id: &str,
+    now: i64,
+) -> Result<InviteRedeem, (&'static str, String)> {
+    redeem_invite_inner(data, code, user_id, now, true)
+}
+/// Confere o convite SEM consumir/vincular (hello confere antes de
+/// reivindicar segredo de aparelho: código inválido não squatta
+/// user_id de ninguém; o resgate de verdade é depois, já com o
+/// user_id final da sessão).
+fn check_invite(
+    data: &PersistedData,
+    code: &str,
+    user_id: &str,
+    now: i64,
+) -> Result<InviteRedeem, (&'static str, String)> {
+    // mesmas recusas do resgate, sem clonar o data.json inteiro
+    let hash = invite_code_hash(code);
+    let invite = data.invites.iter()
+        .find(|i| const_time_eq(&i.code_hash, &hash))
+        .ok_or(("invite_invalid",
+            "Código de convite não reconhecido. Confira o código e tente de novo.".to_string()))?;
+    if invite.revoked {
+        return Err(("invite_revoked",
+            "Este convite foi revogado pelo dono. Peça um convite novo.".to_string()));
+    }
+    if invite.expires_at != 0 && invite.expires_at <= now {
+        return Err(("invite_expired",
+            "Este convite expirou. Peça um convite novo ao dono.".to_string()));
+    }
+    if invite.bound_user_ids.iter().any(|id| id == user_id) {
+        return Ok(InviteRedeem::Bound);
+    }
+    if invite.max_uses != 0 && invite.uses >= invite.max_uses {
+        return Err(("invite_exhausted",
+            "Este convite já atingiu o limite de usos. Peça um convite novo ao dono.".to_string()));
+    }
+    if invite.bound_user_ids.len() >= MAX_INVITE_BOUND {
+        return Err(("invite_full",
+            "Este convite já vinculou aparelhos demais. Peça um convite novo ao dono.".to_string()));
+    }
+    Ok(InviteRedeem::Consumed)
+}
+fn redeem_invite_inner(
+    data: &mut PersistedData,
+    code: &str,
+    user_id: &str,
+    now: i64,
+    consume: bool,
+) -> Result<InviteRedeem, (&'static str, String)> {
+    let hash = invite_code_hash(code);
+    let invite = data.invites.iter_mut()
+        .find(|i| const_time_eq(&i.code_hash, &hash))
+        .ok_or(("invite_invalid",
+            "Código de convite não reconhecido. Confira o código e tente de novo.".to_string()))?;
+    if invite.revoked {
+        return Err(("invite_revoked",
+            "Este convite foi revogado pelo dono. Peça um convite novo.".to_string()));
+    }
+    if invite.expires_at != 0 && invite.expires_at <= now {
+        return Err(("invite_expired",
+            "Este convite expirou. Peça um convite novo ao dono.".to_string()));
+    }
+    if invite.bound_user_ids.iter().any(|id| id == user_id) {
+        return Ok(InviteRedeem::Bound);
+    }
+    if invite.max_uses != 0 && invite.uses >= invite.max_uses {
+        return Err(("invite_exhausted",
+            "Este convite já atingiu o limite de usos. Peça um convite novo ao dono.".to_string()));
+    }
+    if invite.bound_user_ids.len() >= MAX_INVITE_BOUND {
+        return Err(("invite_full",
+            "Este convite já vinculou aparelhos demais. Peça um convite novo ao dono.".to_string()));
+    }
+    if consume {
+        invite.uses += 1;
+        invite.bound_user_ids.push(user_id.to_string());
+    }
+    Ok(InviteRedeem::Consumed)
+}
+/// Este código é um convite válido JÁ vinculado a este user_id?
+/// (upload de quem entrou por convite: a senha que o aparelho guarda
+/// é o código; sem consumir uso de novo nem aceitar código alheio)
+fn invite_bound_ok(data: &PersistedData, code: &str, user_id: &str, now: i64) -> bool {
+    if !looks_like_invite_code(code) {
+        return false;
+    }
+    let hash = invite_code_hash(code);
+    data.invites.iter().any(|i| {
+        const_time_eq(&i.code_hash, &hash)
+            && !i.revoked
+            && (i.expires_at == 0 || i.expires_at > now)
+            && i.bound_user_ids.iter().any(|id| id == user_id)
+    })
+}
+
 /// Editar/apagar a própria mensagem exige ser o autor E ter provado o
 /// aparelho (user_id público sozinho não autoriza — 2.6.0).
 fn is_own_message(author_id: &str, session_user_id: &str, device_verified: bool) -> bool {
@@ -2294,6 +2607,182 @@ fn visible_channels(data: &PersistedData, name: &str, is_owner: bool) -> Vec<Cha
     sorted_channels(data).into_iter()
         .filter(|c| can_view_channel(data, c, name, is_owner)).collect()
 }
+
+/// Permissão por canal (2.8.0): lista vazia = todo mundo; lista com
+/// cargos = só quem tem um deles; dono sempre pode. Moderador NÃO é
+/// isento por ser moderador — o cargo dele precisa estar na lista.
+fn role_list_allows(
+    data: &PersistedData,
+    name: &str,
+    is_owner: bool,
+    role_ids: &[String],
+) -> bool {
+    role_list_allows_parts(&data.roles, &data.user_roles, name, is_owner, role_ids)
+}
+/// Mesma regra só com cargos/atribuições (presença/voice_state não
+/// precisam clonar o data.json inteiro p/ conferir permissão).
+fn role_list_allows_parts(
+    roles: &[Role],
+    user_roles: &HashMap<String, String>,
+    name: &str,
+    is_owner: bool,
+    role_ids: &[String],
+) -> bool {
+    if is_owner || role_ids.is_empty() {
+        return true;
+    }
+    match user_roles.get(&profile_key(name)) {
+        Some(id) => roles.iter().any(|r| &r.id == id)
+            && role_ids.iter().any(|x| x == id),
+        None => false,
+    }
+}
+fn can_speak_channel(data: &PersistedData, chan: &Channel, name: &str, is_owner: bool) -> bool {
+    role_list_allows(data, name, is_owner, &chan.speak_role_ids)
+}
+fn can_attach_channel(data: &PersistedData, chan: &Channel, name: &str, is_owner: bool) -> bool {
+    role_list_allows(data, name, is_owner, &chan.attach_role_ids)
+}
+
+/// Hierarquia de cargos (2.8.0): moderador (não-dono) não age sobre
+/// o dono nem sobre quem TEM cargo com position >= a do cargo dele.
+/// Alvo sem cargo pode ser moderado; dono sempre pode. Devolve a
+/// mensagem de recusa, ou None se pode agir.
+fn hierarchy_refusal(
+    data: &PersistedData,
+    actor_name: &str,
+    actor_is_owner: bool,
+    target_name: &str,
+    target_is_owner: bool,
+) -> Option<String> {
+    if actor_is_owner {
+        return None;
+    }
+    if target_is_owner {
+        return Some("Não dá para fazer isso com o dono do servidor.".to_string());
+    }
+    let actor_pos = role_of(data, actor_name).map(|r| r.position).unwrap_or(0);
+    if let Some(target_role) = role_of(data, target_name) {
+        if target_role.position >= actor_pos {
+            return Some(format!(
+                "Hierarquia de cargos: {} tem o cargo {} (posição {}), que não está abaixo do seu (posição {}). Só o dono pode agir sobre essa pessoa.",
+                target_name, target_role.name, target_role.position, actor_pos
+            ));
+        }
+    }
+    None
+}
+
+/// Campos novos do canal vindos de um evento de criar/editar (2.8.0).
+/// Campo ausente = não mexer (editar); presente = validar e trocar.
+/// Valor fora do limite ou cargo inexistente é ERRO claro, nunca
+/// clamp silencioso (o painel precisa saber que não salvou).
+#[derive(Debug, Default, PartialEq)]
+struct ChannelFieldPatch {
+    user_limit: Option<i64>,
+    bitrate_kbps: Option<i64>,
+    speak_role_ids: Option<Vec<String>>,
+    attach_role_ids: Option<Vec<String>>,
+    screen_role_ids: Option<Vec<String>>,
+}
+impl ChannelFieldPatch {
+    fn is_empty(&self) -> bool {
+        self.user_limit.is_none() && self.bitrate_kbps.is_none()
+            && self.speak_role_ids.is_none() && self.attach_role_ids.is_none()
+            && self.screen_role_ids.is_none()
+    }
+    fn apply(&self, chan: &mut Channel) {
+        if let Some(v) = self.user_limit { chan.user_limit = v; }
+        if let Some(v) = self.bitrate_kbps { chan.bitrate_kbps = v; }
+        if let Some(v) = &self.speak_role_ids { chan.speak_role_ids = v.clone(); }
+        if let Some(v) = &self.attach_role_ids { chan.attach_role_ids = v.clone(); }
+        if let Some(v) = &self.screen_role_ids { chan.screen_role_ids = v.clone(); }
+    }
+}
+fn parse_channel_field_patch(
+    v: &serde_json::Value,
+    data: &PersistedData,
+    kind: &str,
+) -> Result<ChannelFieldPatch, String> {
+    let mut patch = ChannelFieldPatch::default();
+    if let Some(raw) = v.get("user_limit") {
+        let n = raw.as_i64().ok_or(
+            "Limite da sala inválido: use um número de 0 (sem limite) a 99.")?;
+        if !(0..=MAX_USER_LIMIT).contains(&n) {
+            return Err("Limite da sala inválido: use de 0 (sem limite) a 99 pessoas.".to_string());
+        }
+        if n != 0 && kind != "voice" {
+            return Err("Limite de pessoas só vale para sala de voz.".to_string());
+        }
+        patch.user_limit = Some(n);
+    }
+    if let Some(raw) = v.get("bitrate_kbps") {
+        let n = raw.as_i64().ok_or(
+            "Bitrate inválido: use 0 (padrão) ou de 8 a 20000 kbps.")?;
+        if n != 0 && !(MIN_BITRATE_KBPS..=MAX_BITRATE_KBPS).contains(&n) {
+            return Err("Bitrate inválido: use 0 (padrão) ou de 8 a 20000 kbps.".to_string());
+        }
+        if n != 0 && kind != "voice" {
+            return Err("Bitrate só vale para sala de voz.".to_string());
+        }
+        patch.bitrate_kbps = Some(n);
+    }
+    let parse_roles = |key: &str, label: &str| -> Result<Option<Vec<String>>, String> {
+        let Some(raw) = v.get(key) else { return Ok(None) };
+        let arr = raw.as_array().ok_or_else(|| format!(
+            "{}: envie a lista de cargos (vazia = todo mundo).", label))?;
+        if arr.len() > MAX_ROLES {
+            return Err(format!("{}: cargos demais na lista.", label));
+        }
+        let mut out: Vec<String> = Vec::new();
+        for item in arr {
+            let id = item.as_str().ok_or_else(|| format!(
+                "{}: cargo inválido na lista.", label))?;
+            if !data.roles.iter().any(|r| r.id == id) {
+                return Err(format!(
+                    "{}: um cargo da lista não existe mais. Atualize o painel e tente de novo.",
+                    label));
+            }
+            if !out.iter().any(|x| x == id) {
+                out.push(id.to_string());
+            }
+        }
+        Ok(Some(out))
+    };
+    patch.speak_role_ids = parse_roles("speak_role_ids", "Quem pode falar")?;
+    patch.attach_role_ids = parse_roles("attach_role_ids", "Quem pode anexar")?;
+    patch.screen_role_ids = parse_roles("screen_role_ids", "Quem pode transmitir a tela")?;
+    if kind != "voice"
+        && patch.screen_role_ids.as_ref().map(|l| !l.is_empty()).unwrap_or(false)
+    {
+        return Err("Permissão de transmitir tela só vale para sala de voz.".to_string());
+    }
+    Ok(patch)
+}
+
+/// Sala de voz cheia? (2.8.0) Conta PESSOAS (user_id distintos) já
+/// na sala, sem contar a própria pessoa (reentrar/trocar de aba não
+/// se tranca fora). Devolve Some(ocupantes) se não cabe mais ninguém.
+/// Quem chama isenta AFK, chamada DM (call:) e o dono entrando.
+fn voice_room_occupants<'a>(
+    occupants: impl Iterator<Item = (&'a str, Option<&'a str>)>, // (user_id, sala)
+    room: &str,
+    self_user_id: &str,
+) -> usize {
+    let mut seen: Vec<&str> = Vec::new();
+    for (user_id, chan) in occupants {
+        if chan != Some(room) || user_id == self_user_id || user_id.is_empty() {
+            continue;
+        }
+        if !seen.contains(&user_id) {
+            seen.push(user_id);
+        }
+    }
+    seen.len()
+}
+fn voice_room_full(limit: i64, occupants: usize) -> bool {
+    limit > 0 && occupants as i64 >= limit
+}
 fn timeout_of(data: &PersistedData, name: &str, now: i64) -> Option<TimeoutRecord> {
     data.timeouts.get(&profile_key(name))
         .filter(|r| r.until_ms > now).cloned()
@@ -2412,7 +2901,7 @@ fn permission_for_action(action: &str) -> Option<&'static str> {
         "create_channel" | "delete_channel" | "rename_channel"
         | "create_category" | "rename_category" | "delete_category"
         | "move_channel" | "reorder_categories" | "set_channel_topic"
-        | "set_channel_privacy" => Some("manage_channels"),
+        | "set_channel_privacy" | "set_channel_permissions" => Some("manage_channels"),
         _ => None, // ban, senhas, backup, cargos, automod, sessões... só dono
     }
 }
@@ -2759,6 +3248,8 @@ fn default_data() -> PersistedData {
             attachment: None,
             system: true,
             link_preview: None,
+            mention_everyone: false,
+            mention_role_ids: vec![],
         }],
     );
     PersistedData {
@@ -2790,6 +3281,7 @@ fn default_data() -> PersistedData {
         known_devices: HashMap::new(),
         device_secrets: HashMap::new(),
         notify_prefs: HashMap::new(),
+        invites: Vec::new(),
     }
 }
 
@@ -3046,6 +3538,16 @@ fn presence_for_data(
                 u.watching.clear();
                 u.watching_cameras.clear();
             }
+            // sem permissão de falar nesta sala (2.8.0): derivado do
+            // canal, igual ao afk_muted; chamada DM nunca bloqueia
+            if let (Some(data), Some(chan_id)) = (data, u.voice_channel.clone()) {
+                u.speak_blocked = data.channels.iter()
+                    .find(|c| c.id == chan_id)
+                    .map(|c| !can_speak_channel(data, c, &u.name, u.is_owner))
+                    .unwrap_or(false);
+            } else if u.voice_channel.is_none() {
+                u.speak_blocked = false;
+            }
             if let (Some(data), Some(viewer), Some(chan_id)) =
                 (data, viewer, u.voice_channel.clone())
             {
@@ -3102,39 +3604,84 @@ async fn broadcast_presence(state: &SharedState) {
 /// data.json (cargo atribuído/editado, castigo aplicado/removido).
 async fn refresh_presence_permissions(state: &SharedState) {
     let now = now_ms();
-    let (roles, user_roles, timeouts, afk_rooms) = {
+    let (roles, user_roles, timeouts, afk_rooms, channels) = {
         let data = state.data.lock().await;
         let afk_rooms: std::collections::HashSet<String> = data.channels.iter()
             .filter(|c| is_afk_room(&data, &c.id))
             .map(|c| c.id.clone()).collect();
-        (data.roles.clone(), data.user_roles.clone(), data.timeouts.clone(), afk_rooms)
+        (data.roles.clone(), data.user_roles.clone(), data.timeouts.clone(),
+         afk_rooms, data.channels.clone())
     };
-    let mut clients = state.clients.lock().await;
-    for c in clients.values_mut() {
-        if c.presence.name.is_empty() { continue; }
-        let key = profile_key(&c.presence.name);
-        c.presence.role_id = user_roles.get(&key).cloned()
-            .filter(|id| roles.iter().any(|r| &r.id == id));
-        c.presence.permissions = c.presence.role_id.as_ref()
-            .and_then(|id| roles.iter().find(|r| &r.id == id))
-            .map(|r| sanitize_permissions(&r.permissions))
-            .unwrap_or_default();
-        c.presence.timeout_until_ms = timeouts.get(&key)
-            .map(|r| r.until_ms).filter(|u| *u > now).unwrap_or(0);
-        c.presence.afk_muted = c.presence.voice_channel.as_ref()
-            .map(|chan| afk_rooms.contains(chan)).unwrap_or(false);
-        if c.presence.afk_muted {
-            c.presence.camera = false;
-            c.presence.screen = false;
-            c.presence.watching.clear();
-            c.presence.watching_cameras.clear();
+    let mut notices: Vec<(String, String)> = Vec::new(); // (client_id, json)
+    let mut purge_ids: Vec<String> = Vec::new();
+    {
+        let mut clients = state.clients.lock().await;
+        for c in clients.values_mut() {
+            if c.presence.name.is_empty() { continue; }
+            let key = profile_key(&c.presence.name);
+            c.presence.role_id = user_roles.get(&key).cloned()
+                .filter(|id| roles.iter().any(|r| &r.id == id));
+            c.presence.permissions = c.presence.role_id.as_ref()
+                .and_then(|id| roles.iter().find(|r| &r.id == id))
+                .map(|r| sanitize_permissions(&r.permissions))
+                .unwrap_or_default();
+            c.presence.timeout_until_ms = timeouts.get(&key)
+                .map(|r| r.until_ms).filter(|u| *u > now).unwrap_or(0);
+            c.presence.afk_muted = c.presence.voice_channel.as_ref()
+                .map(|chan| afk_rooms.contains(chan)).unwrap_or(false);
+            if c.presence.afk_muted {
+                c.presence.camera = false;
+                c.presence.screen = false;
+                c.presence.watching.clear();
+                c.presence.watching_cameras.clear();
+            }
+            // permissões por canal (2.8.0): falar/tela derivados da
+            // sala atual a cada difusão — cargo/permissão mudou, vale
+            // na hora, inclusive para quem já está dentro.
+            let chan = c.presence.voice_channel.as_ref()
+                .and_then(|id| channels.iter().find(|ch| &ch.id == id));
+            c.presence.speak_blocked = chan
+                .map(|ch| !role_list_allows_parts(
+                    &roles, &user_roles, &c.presence.name,
+                    c.presence.is_owner, &ch.speak_role_ids))
+                .unwrap_or(false);
+            if c.presence.speak_blocked {
+                let room = c.presence.voice_channel.clone().unwrap_or_default();
+                if c.speak_blocked_room.as_deref() != Some(room.as_str()) {
+                    c.speak_blocked_room = Some(room);
+                    notices.push((c.presence.id.clone(), err_json(
+                        "🔇 Você não tem permissão para falar nesta sala: os outros não ouvem seu microfone aqui.")));
+                }
+            } else {
+                c.speak_blocked_room = None;
+            }
+            // tela sem permissão (entrou transmitindo e a regra mudou,
+            // ou foi movido p/ sala restrita): para de transmitir
+            if c.presence.screen {
+                let screen_ok = chan
+                    .map(|ch| role_list_allows_parts(
+                        &roles, &user_roles, &c.presence.name,
+                        c.presence.is_owner, &ch.screen_role_ids))
+                    .unwrap_or(true); // chamada DM não tem canal: libera
+                if !screen_ok {
+                    c.presence.screen = false;
+                    purge_ids.push(c.presence.id.clone());
+                    notices.push((c.presence.id.clone(), err_json(
+                        "🖥️ Você não tem permissão para transmitir a tela nesta sala: a transmissão foi encerrada.")));
+                }
+            }
         }
+        // quem caiu no AFK / perdeu a tela parou de transmitir: sai
+        // do "assistindo" alheio
+        let mut gone: Vec<String> = clients.values()
+            .filter(|c| c.presence.afk_muted)
+            .map(|c| c.presence.id.clone()).collect();
+        gone.extend(purge_ids);
+        purge_watching(&mut clients, &gone);
     }
-    // quem caiu no AFK parou de transmitir: sai do "assistindo" alheio
-    let afk_ids: Vec<String> = clients.values()
-        .filter(|c| c.presence.afk_muted)
-        .map(|c| c.presence.id.clone()).collect();
-    purge_watching(&mut clients, &afk_ids);
+    for (client_id, payload) in notices {
+        send_direct(state, &client_id, payload);
+    }
 }
 
 /// Envia um evento de canal só para quem pode ver o canal (privado não
@@ -3182,6 +3729,7 @@ async fn enforce_voice_access(state: &SharedState) {
         for (id, c) in clients.iter_mut() {
             if c.presence.name.is_empty() || c.presence.is_owner { continue; }
             if let Some(chan_id) = c.presence.voice_channel.clone() {
+                if chan_id.starts_with("call:") { continue; } // chamada DM não é canal
                 let allowed = data.channels.iter().find(|ch| ch.id == chan_id)
                     .map(|ch| can_view_channel(&data, ch, &c.presence.name, false))
                     .unwrap_or(false);
@@ -3271,6 +3819,19 @@ async fn broadcast_bans(state: &SharedState) {
 
 /// Apelidos com código pessoal: só donos recebem (resgate de quem
 /// esqueceu o código). Vai só o nome — hash nunca sai do servidor.
+/// Lista de convites (sem código/hash) só para sessões de dono.
+async fn broadcast_invites(state: &SharedState) {
+    let invites = {
+        let data = state.data.lock().await;
+        invites_public_json(&data, now_ms())
+    };
+    send_to_owners(
+        state,
+        &serde_json::json!({ "event": "invites_updated", "invites": invites }).to_string(),
+    )
+    .await;
+}
+
 async fn broadcast_owner_pins(state: &SharedState) {
     let nicks = { pin_nicknames(&*state.data.lock().await) };
     send_to_owners(
@@ -3578,6 +4139,7 @@ fn sanitized_backup(data: &PersistedData) -> serde_json::Value {
     copy.known_devices.clear();
     copy.device_secrets.clear(); // hash de segredo de aparelho não vai no backup
     copy.notify_prefs.clear(); // quem silenciou quem é assunto de cada um (2.7.0)
+    copy.invites.clear(); // convites (hash/código) nunca vão no backup (2.8.0)
     let mut value = serde_json::to_value(&copy).unwrap_or_else(|_| serde_json::json!({}));
     if let Some(obj) = value.as_object_mut() {
         obj.insert(
@@ -3587,7 +4149,7 @@ fn sanitized_backup(data: &PersistedData) -> serde_json::Value {
                 "version": env!("CARGO_PKG_VERSION"),
                 "exported_at_ms": now_ms(),
                 "secrets_removed": true,
-                "note": "Hashes de código pessoal, senhas e chaves/inscrições de push foram removidos desta cópia. Contém mensagens e DMs: guarde com cuidado.",
+                "note": "Hashes de código pessoal, senhas, chaves/inscrições de push e convites foram removidos desta cópia. Contém mensagens e DMs: guarde com cuidado.",
             }),
         );
     }
@@ -3904,15 +4466,100 @@ fn reply_targets_person(reply: &ReplyRef, name: &str, user_id: &str) -> bool {
         || profile_key(&reply.author) == profile_key(name)
 }
 
-/// Esta mensagem chama a pessoa? @apelido no texto OU resposta a
-/// uma mensagem dela (2.7.0) — uma vez só, mesmo com os dois.
-/// Quem chama já exclui a própria mensagem (responder a si mesmo
-/// não avisa) e canal privado sem acesso nem entra na varredura.
-fn message_calls_person(msg: &ChatMessage, name: &str, user_id: &str) -> bool {
-    content_mentions_name(&msg.content, name)
-        || msg.reply_to.as_ref()
-            .map(|r| reply_targets_person(r, name, user_id))
-            .unwrap_or(false)
+/// Menção em massa no texto (2.8.0): @todos/@everyone/@here e
+/// @Cargo. Token único após o @ (letras/números/_), com a mesma
+/// fronteira da menção de apelido (e-mail e palavra colada não
+/// contam), comparação sem caixa e sem acento. Cargo com espaço no
+/// nome casa pelo nome SEM espaços: cargo "Mod Chefe" = @ModChefe
+/// (decisão documentada; @Mod sozinho não chama esse cargo).
+/// Devolve (mencionou todos, ids dos cargos mencionados).
+fn detect_mass_mentions(content: &str, roles: &[Role]) -> (bool, Vec<String>) {
+    let chars: Vec<char> = content.chars().collect();
+    let mut everyone = false;
+    let mut role_ids: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] != '@' {
+            i += 1;
+            continue;
+        }
+        // antes do @: começo ou caractere que não cola palavra/e-mail
+        if i > 0 {
+            let prev = chars[i - 1];
+            if prev.is_alphanumeric() || prev == '_' || prev == '.' {
+                i += 1;
+                continue;
+            }
+        }
+        let start = i + 1;
+        let mut end = start;
+        while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
+            end += 1;
+        }
+        if end == start {
+            i += 1;
+            continue;
+        }
+        let token: String = chars[start..end].iter().collect();
+        let folded = fold_simple(&token);
+        if matches!(folded.as_str(), "todos" | "everyone" | "here") {
+            everyone = true;
+        }
+        for role in roles {
+            let key = fold_simple(&role.name.chars()
+                .filter(|c| !c.is_whitespace()).collect::<String>());
+            if !key.is_empty() && key == folded && !role_ids.contains(&role.id) {
+                role_ids.push(role.id.clone());
+            }
+        }
+        i = end;
+    }
+    (everyone, role_ids)
+}
+/// A edição adiciona menção em massa NOVA em relação à original?
+/// (2.8.0) Manter o @todos/@cargo que já estava não pede confirmação
+/// de novo; trocar/adicionar cargo ou ganhar @todos pede.
+fn mass_mention_is_new(
+    old_everyone: bool,
+    old_role_ids: &[String],
+    new_everyone: bool,
+    new_role_ids: &[String],
+) -> bool {
+    (new_everyone && !old_everyone)
+        || new_role_ids.iter().any(|id| !old_role_ids.contains(id))
+}
+
+/// Esta mensagem chama a pessoa? @apelido, resposta a mensagem dela
+/// (2.7.0), @todos ou @cargo de quem tem o cargo (2.8.0) — uma vez
+/// só. Devolve o tipo p/ a caixa de menções/push, com prioridade
+/// reply > mention > everyone > role. Quem chama já exclui a própria
+/// mensagem e canal privado sem acesso nem entra na varredura.
+fn message_mention_kind(
+    data: &PersistedData,
+    msg: &ChatMessage,
+    name: &str,
+    user_id: &str,
+) -> Option<&'static str> {
+    let is_reply = msg.reply_to.as_ref()
+        .map(|r| reply_targets_person(r, name, user_id))
+        .unwrap_or(false);
+    if is_reply {
+        return Some("reply");
+    }
+    if content_mentions_name(&msg.content, name) {
+        return Some("mention");
+    }
+    if msg.mention_everyone {
+        return Some("everyone");
+    }
+    if !msg.mention_role_ids.is_empty() {
+        if let Some(role) = role_of(data, name) {
+            if msg.mention_role_ids.iter().any(|id| id == &role.id) {
+                return Some("role");
+            }
+        }
+    }
+    None
 }
 
 /// Quantas mensagens depois do marcador contam como não-lidas e
@@ -3920,6 +4567,7 @@ fn message_calls_person(msg: &ChatMessage, name: &str, user_id: &str) -> bool {
 /// mensagem do sistema (boas-vindas) só conta se mencionar a pessoa.
 /// Resposta a mensagem da pessoa conta como menção (2.7.0).
 fn unread_counts(
+    data: &PersistedData,
     list: &[ChatMessage],
     marker: Option<&ReadMarker>,
     my_name: &str,
@@ -3938,7 +4586,7 @@ fn unread_counts(
         if m.author_id == my_user_id || profile_key(&m.author) == profile_key(my_name) {
             continue;
         }
-        let mentioned = message_calls_person(m, my_name, my_user_id);
+        let mentioned = message_mention_kind(data, m, my_name, my_user_id).is_some();
         if m.system && !mentioned {
             continue;
         }
@@ -3981,12 +4629,10 @@ fn mentions_for(
             if m.author_id == user_id || profile_key(&m.author) == profile_key(name) {
                 continue;
             }
-            if !message_calls_person(m, name, user_id) {
+            let Some(kind) = message_mention_kind(data, m, name, user_id) else {
                 continue;
-            }
-            let is_reply = m.reply_to.as_ref()
-                .map(|r| reply_targets_person(r, name, user_id))
-                .unwrap_or(false);
+            };
+            let is_reply = kind == "reply";
             out.push(serde_json::json!({
                 "message_id": m.id,
                 "channel_id": chan.id,
@@ -3997,7 +4643,9 @@ fn mentions_for(
                 "timestamp": m.timestamp,
                 "system": m.system,
                 "is_reply": is_reply,
-                "kind": if is_reply { "reply" } else { "mention" },
+                "kind": kind,
+                "mention_everyone": m.mention_everyone,
+                "mention_role_ids": m.mention_role_ids,
                 "reply_to": m.reply_to,
             }));
         }
@@ -4673,6 +5321,143 @@ fn spawn_link_preview(state: &SharedState, channel_id: Option<String>, dm_key: O
 
 /// Monta o snapshot completo do painel. Só deve ser chamado para sessão
 /// de dono já validada — contém banidos, registro e quem tem código.
+// --- título do YouTube via oEmbed (2.8.0) --------------------------------
+// Host FIXO www.youtube.com, sem credenciais, sem seguir redirect,
+// timeout curto, curl do sistema como a prévia/push. Falha em
+// qualquer ponto = título vazio, sem erro para o usuário.
+
+fn yt_oembed_url(video_id: &str) -> String {
+    // video_id já validado (11 chars [A-Za-z0-9_-]); a URL do vídeo
+    // vai percent-encoded dentro do parâmetro url do oEmbed
+    format!(
+        "https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D{}&format=json",
+        video_id
+    )
+}
+fn parse_yt_oembed_title(body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let raw = value.get("title")?.as_str()?;
+    let title: String = raw.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_YT_TITLE_CHARS)
+        .collect();
+    let title = title.trim().to_string();
+    if title.is_empty() { None } else { Some(title) }
+}
+fn fetch_yt_title_blocking(video_id: &str) -> Option<String> {
+    use std::io::Read;
+    if !valid_video_id(video_id) {
+        return None;
+    }
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-sS",
+        "--max-time", &YT_TITLE_TIMEOUT_SECS.to_string(),
+        "--connect-timeout", "3",
+        "--noproxy", "*",
+        "--proto", "=https",
+        "--max-redirs", "0",
+        "-A", "FST-YouTubeTitle/2.8 (Discord caseiro; busca titulo p/ fila)",
+        "-H", "Accept: application/json",
+        "-D", "-", // cabeçalhos na frente do corpo
+    ]);
+    cmd.arg(yt_oembed_url(video_id));
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let mut out = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut buf = [0u8; 8192];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    if out.len() > 64 * 1024 {
+                        let _ = child.kill();
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    let _ = child.wait();
+    let text = String::from_utf8_lossy(&out).to_string();
+    let split = text.find("\r\n\r\n").map(|p| (p, 4))
+        .or_else(|| text.find("\n\n").map(|p| (p, 2)))?;
+    let (pos, sep) = split;
+    let status: u32 = text[..pos].lines().next().unwrap_or("")
+        .split_whitespace().nth(1)
+        .and_then(|c| c.parse().ok()).unwrap_or(0);
+    if status != 200 {
+        return None;
+    }
+    parse_yt_oembed_title(text[pos + sep..].as_bytes())
+}
+/// Grava o título no item (atual ou fila) se ele ainda existe e
+/// ainda está sem título. Devolve se mudou algo.
+fn yt_apply_title(yt: &mut YtState, item_id: &str, title: &str) -> bool {
+    if title.is_empty() {
+        return false;
+    }
+    if let Some(cur) = yt.current.as_mut() {
+        if cur.id == item_id && cur.title.is_empty() {
+            cur.title = title.to_string();
+            return true;
+        }
+    }
+    for item in yt.queue.iter_mut() {
+        if item.id == item_id && item.title.is_empty() {
+            item.title = title.to_string();
+            return true;
+        }
+    }
+    false
+}
+/// Busca o título em segundo plano e difunde yt_state atualizado.
+/// Uma tentativa por item a cada YT_TITLE_RETRY_MS (enfileirar e
+/// tocar chamam; vídeo privado/apagado não vira martelo).
+fn spawn_yt_title(state: &SharedState, item_id: String, video_id: String) {
+    {
+        let now = now_ms();
+        let mut attempts = lock_std(&state.yt_title_attempts);
+        attempts.retain(|_, t| now - *t < YT_TITLE_RETRY_MS);
+        if attempts.contains_key(&item_id) {
+            return;
+        }
+        attempts.insert(item_id.clone(), now);
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let fetched = tokio::task::spawn_blocking(move || {
+            fetch_yt_title_blocking(&video_id)
+        }).await.ok().flatten();
+        if let Some(title) = fetched {
+            let changed = {
+                let mut yt = state.yt.lock().await;
+                yt_apply_title(&mut yt, &item_id, &title)
+            };
+            if changed {
+                broadcast_yt(&state).await;
+            }
+        }
+    });
+}
+/// Se o item atual está sem título, tenta buscar (tocar/pular/fim).
+async fn spawn_yt_title_for_current(state: &SharedState) {
+    let current = {
+        let yt = state.yt.lock().await;
+        yt.current.as_ref()
+            .filter(|i| i.title.is_empty())
+            .map(|i| (i.id.clone(), i.video_id.clone()))
+    };
+    if let Some((item_id, video_id)) = current {
+        spawn_yt_title(state, item_id, video_id);
+    }
+}
+
 async fn build_admin_snapshot(
     state: &SharedState,
     requester_name: &str,
@@ -4976,6 +5761,17 @@ async fn build_admin_snapshot(
                     c.allowed_role_ids.clone()
                 } else { Vec::new() },
                 "slowmode_secs": c.slowmode_secs,
+                "user_limit": c.user_limit,
+                "bitrate_kbps": c.bitrate_kbps,
+                "speak_role_ids": if req_can("manage_channels") {
+                    c.speak_role_ids.clone()
+                } else { Vec::new() },
+                "attach_role_ids": if req_can("manage_channels") {
+                    c.attach_role_ids.clone()
+                } else { Vec::new() },
+                "screen_role_ids": if req_can("manage_channels") {
+                    c.screen_role_ids.clone()
+                } else { Vec::new() },
             })
         })
         .collect();
@@ -5098,6 +5894,10 @@ async fn build_admin_snapshot(
                 "orphan_bytes": orphans.iter().map(|m| m.size).sum::<u64>(),
             })
         } else { serde_json::Value::Null },
+        // convites são só do dono (sem código/hash); moderador: []
+        "invites": if requester_is_owner {
+            serde_json::json!(invites_public_json(&data, now))
+        } else { serde_json::json!([]) },
         "passwords": if requester_is_owner {
             serde_json::json!({
                 "server": password_info(&senha, data.server_password_hash.is_some()),
@@ -5979,17 +6779,19 @@ fn push_allowed(
     true
 }
 
-/// Quem recebe push por esta mensagem de canal: @apelido no texto
-/// OU autor da mensagem respondida (2.7.0), entre quem tem inscrição
-/// de push, sem duplicar e sem o próprio autor. O bool diz se é
-/// resposta (p/ o título do push). Canal privado é filtrado por
-/// quem chama (can_view_channel).
+/// Quem recebe push por esta mensagem de canal: @apelido, autor da
+/// mensagem respondida (2.7.0), @todos ou @cargo de quem tem o
+/// cargo (2.8.0), entre quem tem inscrição de push, sem duplicar e
+/// sem o próprio autor. O tipo diz o título do push. Canal privado
+/// é filtrado por quem chama (can_view_channel).
 fn push_mention_targets(
     data: &PersistedData,
     content: &str,
     author: &str,
     reply_to: Option<&ReplyRef>,
-) -> Vec<(String, bool)> {
+    mention_everyone: bool,
+    mention_role_ids: &[String],
+) -> Vec<(String, &'static str)> {
     data.push_subs
         .keys()
         .filter(|key| *key != &profile_key(author))
@@ -5998,8 +6800,18 @@ fn push_mention_targets(
                 .map(|r| reply_targets_person(r, key, ""))
                 .unwrap_or(false);
             // fronteira de palavra (2.5.0): "@Rafael2" não acorda o Rafael
-            if is_reply || content_mentions_name(content, key) {
-                Some((key.clone(), is_reply))
+            if is_reply {
+                Some((key.clone(), "reply"))
+            } else if content_mentions_name(content, key) {
+                Some((key.clone(), "mention"))
+            } else if mention_everyone {
+                Some((key.clone(), "everyone"))
+            } else if !mention_role_ids.is_empty()
+                && data.user_roles.get(key)
+                    .map(|rid| mention_role_ids.iter().any(|id| id == rid))
+                    .unwrap_or(false)
+            {
+                Some((key.clone(), "role"))
             } else {
                 None
             }
@@ -6012,7 +6824,7 @@ fn push_mention_targets(
 /// (O handler usa push_mention_targets, que inclui resposta.)
 #[cfg(test)]
 fn mentioned_push_names(data: &PersistedData, content: &str, author: &str) -> Vec<String> {
-    push_mention_targets(data, content, author, None)
+    push_mention_targets(data, content, author, None, false, &[])
         .into_iter()
         .map(|(key, _is_reply)| key)
         .collect()
@@ -6106,7 +6918,16 @@ async fn upload_identity(
             ));
         }
         let given = pct_decode(&header_str(headers, "x-fst-senha"));
-        if !senha.verify(&given) {
+        // quem entrou por convite guarda o CÓDIGO como senha no
+        // aparelho (2.8.0): upload aceita o código já vinculado a
+        // este user_id, sem consumir uso de novo
+        let invite_ok = if senha.verify(&given) {
+            false
+        } else {
+            let data = state.data.lock().await;
+            invite_bound_ok(&data, &given, &user_id, now_ms())
+        };
+        if !senha.verify(&given) && !invite_ok {
             let msg = match auth_failed(state, &key, now_ms()) {
                 Some(secs) => format!(
                     "Senha do servidor incorreta. Muitas tentativas: aguarde {}s.",
@@ -6215,6 +7036,41 @@ async fn handle_upload_kind(
         Ok(x) => x,
         Err(e) => return e,
     };
+    // permissão de anexar por canal (2.8.0): anexo de canal manda o
+    // canal em X-FST-Channel-Id e o upload já é recusado aqui (a
+    // mensagem com anexo confere de novo, p/ cliente antigo sem o
+    // cabeçalho). DM/avatar/banner não mandam o cabeçalho.
+    if target == "file" {
+        let channel_id = header_str(headers, "x-fst-channel-id");
+        if !channel_id.is_empty() {
+            // dono online com este apelido/user_id pode sempre
+            let is_owner = {
+                let clients = state.clients.lock().await;
+                clients.values().any(|c| c.presence.is_owner
+                    && profile_key(&c.presence.name) == profile_key(&name)
+                    && c.presence.user_id == user_id)
+            };
+            let refusal = {
+                let data = state.data.lock().await;
+                match data.channels.iter().find(|c| c.id == channel_id) {
+                    None => Some((StatusCode::BAD_REQUEST,
+                        "Canal do anexo não encontrado.".to_string())),
+                    Some(chan) if !can_view_channel(&data, chan, &name, is_owner) => {
+                        Some((StatusCode::FORBIDDEN,
+                            "Você não tem acesso a este canal.".to_string()))
+                    }
+                    Some(chan) if !can_attach_channel(&data, chan, &name, is_owner) => {
+                        Some((StatusCode::FORBIDDEN,
+                            "Você não tem permissão para anexar arquivos neste canal.".to_string()))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((status, msg)) = refusal {
+                return json_error(status, &msg);
+            }
+        }
+    }
     // anti-spam: teto de uploads aceitos por minuto e por pessoa
     {
         let now = now_ms();
@@ -6672,6 +7528,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
                     ..Default::default()
                 },
                 muted_since_ms: None,
+                speak_blocked_room: None,
                 force_close: force_close.clone(),
             },
         );
@@ -6953,6 +7810,171 @@ fn soundboard_block(
     None
 }
 
+/// invite_create (2.8.0, só dono): gera o código, guarda só o hash
+/// e responde invite_created com o código UMA vez. Clique duplo com
+/// o mesmo request_id não cria outro convite nem remostra o código
+/// (responde duplicate:true, code:null — o código só existiu na
+/// primeira resposta).
+async fn handle_invite_create(state: &SharedState, s: &Session, v: &serde_json::Value) {
+    if !s.is_owner {
+        send_direct(state, &s.client_id, err_json(
+            "Só o dono do servidor pode criar convites."));
+        return;
+    }
+    let label = v.get("label").and_then(|x| x.as_str()).unwrap_or("");
+    let expires_in_hours = match v.get("expires_in_hours") {
+        None => 0,
+        Some(x) => match x.as_i64() {
+            Some(n) => n,
+            None => {
+                send_direct(state, &s.client_id, err_json(
+                    "Validade do convite inválida: use 0 (nunca expira) ou horas até expirar."));
+                return;
+            }
+        },
+    };
+    let max_uses = match v.get("max_uses") {
+        None => 0,
+        Some(x) => match x.as_i64() {
+            Some(n) => n,
+            None => {
+                send_direct(state, &s.client_id, err_json(
+                    "Limite de usos do convite inválido: use 0 (ilimitado) ou um número positivo."));
+                return;
+            }
+        },
+    };
+    let request_id = v.get("request_id").and_then(|x| x.as_str())
+        .filter(|id| !id.is_empty() && id.len() <= 64)
+        .map(|id| id.to_string());
+    let now = now_ms();
+    if let Some(request_id) = &request_id {
+        let key = format!("{}\n{}", profile_key(&s.name), request_id);
+        // reserva atômica: dois cliques simultâneos com o mesmo
+        // request_id, só o primeiro cria; o segundo é duplicado
+        // (invite null se o primeiro ainda está criando)
+        let existing_id = {
+            let mut map = lock_std(&state.invite_create_requests);
+            map.retain(|_, (_, t)| now - *t < 10 * 60 * 1000);
+            match map.get(&key) {
+                Some((id, _)) => Some(id.clone()),
+                None => {
+                    map.insert(key.clone(), (String::new(), now));
+                    None
+                }
+            }
+        };
+        if let Some(existing_id) = existing_id {
+            let existing = if existing_id.is_empty() {
+                None
+            } else {
+                let data = state.data.lock().await;
+                data.invites.iter().find(|i| i.id == existing_id)
+                    .map(|i| invite_public_json(i, now))
+            };
+            send_direct(state, &s.client_id, serde_json::json!({
+                "event": "invite_created",
+                "invite": existing,
+                "code": serde_json::Value::Null,
+                "duplicate": true,
+            }).to_string());
+            return;
+        }
+    }
+    let code = generate_invite_code();
+    let result = {
+        let mut data = state.data.lock().await;
+        match create_invite(&mut data, label, &s.name, &code,
+                            expires_in_hours, max_uses, now) {
+            Ok(invite) => {
+                // sem o rótulo no registro: o log vai no backup e
+                // convite não vai (nem o nome dele)
+                push_owner_log(&mut data, owner_log_entry(
+                    s, "invite_create", "", "",
+                    &format!("convite {} criado (usos: {}, validade: {})",
+                        invite.id,
+                        if invite.max_uses == 0 { "ilimitado".to_string() }
+                        else { invite.max_uses.to_string() },
+                        if invite.expires_at == 0 { "nunca expira".to_string() }
+                        else { format!("{}h", expires_in_hours) })));
+                mark_dirty_now(state);
+                Ok(invite)
+            }
+            Err(msg) => Err(msg),
+        }
+    };
+    match result {
+        Ok(invite) => {
+            if let Some(request_id) = &request_id {
+                let key = format!("{}\n{}", profile_key(&s.name), request_id);
+                lock_std(&state.invite_create_requests)
+                    .insert(key, (invite.id.clone(), now));
+            }
+            send_direct(state, &s.client_id, serde_json::json!({
+                "event": "invite_created",
+                "invite": invite_public_json(&invite, now),
+                "code": code,
+            }).to_string());
+            broadcast_invites(state).await;
+            broadcast_owner_log(state).await;
+        }
+        Err(msg) => {
+            // criação recusada não queima o request_id: pode tentar de novo
+            if let Some(request_id) = &request_id {
+                let key = format!("{}\n{}", profile_key(&s.name), request_id);
+                lock_std(&state.invite_create_requests).remove(&key);
+            }
+            send_direct(state, &s.client_id, err_json(&msg));
+        }
+    }
+}
+
+/// invite_revoke (2.8.0, só dono): revogar de novo é idempotente
+/// (clique duplo responde o mesmo estado, sem registro duplicado).
+async fn handle_invite_revoke(state: &SharedState, s: &Session, v: &serde_json::Value) {
+    if !s.is_owner {
+        send_direct(state, &s.client_id, err_json(
+            "Só o dono do servidor pode revogar convites."));
+        return;
+    }
+    let id = v.get("id").and_then(|x| x.as_str())
+        .or_else(|| v.get("invite_id").and_then(|x| x.as_str()))
+        .unwrap_or("");
+    let now = now_ms();
+    let result = {
+        let mut data = state.data.lock().await;
+        match data.invites.iter_mut().find(|i| i.id == id) {
+            None => None,
+            Some(invite) => {
+                let already = invite.revoked;
+                invite.revoked = true;
+                let shown = invite_public_json(invite, now);
+                if !already {
+                    push_owner_log(&mut data, owner_log_entry(
+                        s, "invite_revoke", "", "",
+                        &format!("convite {} revogado", id)));
+                    mark_dirty_now(state);
+                }
+                Some((shown, already))
+            }
+        }
+    };
+    match result {
+        None => send_direct(state, &s.client_id, err_json("Convite não encontrado.")),
+        Some((invite, already)) => {
+            send_direct(state, &s.client_id, serde_json::json!({
+                "event": "invite_revoked",
+                "invite": invite,
+                "duplicate": already,
+            }).to_string());
+            broadcast_invites(state).await;
+            if !already {
+                broadcast_owner_log(state).await;
+            }
+        }
+    }
+}
+
 /// Processa um evento do cliente. Retorna false se a conexão deve fechar.
 async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Value) -> bool {
     // sessão expulsa/banida pelo dono: qualquer evento fecha a conexão
@@ -7020,6 +8042,12 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         // tentativas (chave servidor|IP|apelido). Quem provou ser dono
         // não fica trancado pelo bloqueio (mas a senha do servidor
         // continua exigida e errar continua contando).
+        // Convite (2.8.0): o campo de senha também aceita código de
+        // convite (prefixo FST-). Aqui só marca a intenção: conferir/
+        // resgatar é depois do código pessoal, banimento e segredo
+        // de aparelho — convite não pula nenhum dos três, e uso só
+        // consome de quem realmente entra, com o user_id final.
+        let mut invite_pending: Option<String> = None;
         if let Some(senha) = current_senha(state).await {
             let key = auth_key("servidor", &s.ip, &name);
             if !is_owner {
@@ -7041,7 +8069,11 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
             }
             let given = v.get("senha").and_then(|x| x.as_str()).unwrap_or("");
-            if !senha.verify(given) {
+            if senha.verify(given) {
+                auth_succeeded(state, &key);
+            } else if looks_like_invite_code(given) {
+                invite_pending = Some(given.to_string());
+            } else {
                 let payload = match auth_failed(state, &key, now) {
                     Some(secs) => err_json_code(
                         &format!(
@@ -7060,7 +8092,15 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 send_and_close(state, &s.client_id, payload).await;
                 return false;
             }
-            auth_succeeded(state, &key);
+        } else {
+            // sem senha do servidor, qualquer um entra — mas quem
+            // digitou um código de convite quis usá-lo: resgata igual
+            // (vincula/consome). Outro texto no campo segue ignorado,
+            // como antes.
+            let given = v.get("senha").and_then(|x| x.as_str()).unwrap_or("");
+            if looks_like_invite_code(given) {
+                invite_pending = Some(given.to_string());
+            }
         }
 
         // código pessoal do apelido (opcional): se o apelido tem código,
@@ -7176,6 +8216,29 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             }
         }
 
+        // convite: confere sem consumir antes do segredo de aparelho
+        // (código inválido/expirado/revogado/esgotado recusa aqui, com
+        // erro claro e contando no limite de tentativas)
+        if let Some(code) = &invite_pending {
+            let checked = {
+                let data = state.data.lock().await;
+                check_invite(&data, code, &user_id, now)
+            };
+            if let Err((err_code, msg)) = checked {
+                let key = auth_key("servidor", &s.ip, &name);
+                let payload = match auth_failed(state, &key, now) {
+                    Some(secs) => err_json_code(
+                        &format!("{} Muitas tentativas: aguarde {}s.", msg, secs),
+                        err_code,
+                        Some(secs),
+                    ),
+                    None => err_json_code(&msg, err_code, None),
+                };
+                send_and_close(state, &s.client_id, payload).await;
+                return false;
+            }
+        }
+
         // segredo de aparelho (2.6.0): o user_id é público, então ele
         // sozinho não assume identidade. Com segredo certo, assume;
         // sem segredo registrado ainda (aparelho antigo), reivindica
@@ -7219,6 +8282,38 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
             }
         };
+        // convite: resgate de verdade, já com o user_id final da
+        // sessão (se o segredo trocou a identidade, vincula a nova).
+        // O lock do data.json serializa a corrida pelo último uso.
+        if let Some(code) = &invite_pending {
+            let redeemed = {
+                let mut data = state.data.lock().await;
+                let result = redeem_invite(&mut data, code, &user_id, now);
+                if result.is_ok() {
+                    mark_dirty_now(state);
+                }
+                result
+            };
+            match redeemed {
+                Ok(_) => {
+                    let key = auth_key("servidor", &s.ip, &name);
+                    auth_succeeded(state, &key);
+                }
+                Err((err_code, msg)) => {
+                    let key = auth_key("servidor", &s.ip, &name);
+                    let payload = match auth_failed(state, &key, now) {
+                        Some(secs) => err_json_code(
+                            &format!("{} Muitas tentativas: aguarde {}s.", msg, secs),
+                            err_code,
+                            Some(secs),
+                        ),
+                        None => err_json_code(&msg, err_code, None),
+                    };
+                    send_and_close(state, &s.client_id, payload).await;
+                    return false;
+                }
+            }
+        }
         s.user_id = user_id;
         s.name = name;
         s.authed = true;
@@ -7262,6 +8357,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         attachment: None,
                         system: true,
                         link_preview: None,
+                        mention_everyone: false,
+                        mention_role_ids: vec![],
                     };
                     let list = data.messages.entry(channel_id.clone()).or_default();
                     list.push(msg.clone());
@@ -7363,7 +8460,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         continue;
                     }
                     let (unread, mentions) = unread_counts(
-                        list, read_channels.get(id), &s.name, &s.user_id);
+                        &data, list, read_channels.get(id), &s.name, &s.user_id);
                     if unread > 0 || mentions > 0 {
                         chans.insert(id.clone(), serde_json::json!({
                             "unread": unread, "mentions": mentions,
@@ -7683,6 +8780,25 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
                 return true;
             }
+            // permissões por canal (2.8.0): falar em texto = enviar;
+            // anexar vale em texto e no chat da sala de voz. Recusa
+            // devolve o texto no restore, como as outras.
+            if let Some(chan) = &channel {
+                if chan.kind == "text" && !can_speak_channel(&data, chan, &s.name, s.is_owner) {
+                    send_direct(state, &s.client_id, err_json_restore(
+                        "🔇 Você não tem permissão para enviar mensagens neste canal.",
+                        restore()));
+                    return true;
+                }
+                if !attachment_id.is_empty()
+                    && !can_attach_channel(&data, chan, &s.name, s.is_owner)
+                {
+                    send_direct(state, &s.client_id, err_json_restore(
+                        "📎 Você não tem permissão para anexar arquivos neste canal.",
+                        restore()));
+                    return true;
+                }
+            }
             // modo lento do canal (dono/moderador isentos)
             if let Some(chan) = &channel {
                 if chan.kind == "text" && chan.slowmode_secs > 0
@@ -7719,6 +8835,25 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     transformed
                 } else { content }
             } else { content };
+            // menção em massa (2.8.0): @todos/@cargo detectados no
+            // servidor. Quem não é dono nem moderador precisa
+            // confirmar (confirm_mass_mention:true) — sem isso a
+            // mensagem volta no restore com code p/ a tela perguntar
+            // e reenviar. Comando da casa (sistema) não menciona.
+            let (mention_everyone, mention_role_ids) = if system {
+                (false, Vec::new())
+            } else {
+                detect_mass_mentions(&content, &data.roles)
+            };
+            if (mention_everyone || !mention_role_ids.is_empty())
+                && !is_moderator(&data, &s.name, s.is_owner)
+                && v.get("confirm_mass_mention").and_then(|x| x.as_bool()) != Some(true)
+            {
+                send_direct(state, &s.client_id, err_json_restore_code(
+                    "📣 Esta mensagem menciona muita gente (@todos ou um cargo inteiro). Confirme para enviar assim mesmo.",
+                    restore(), "mass_mention_confirm"));
+                return true;
+            }
             // anexo só vale se existir no registro e não for foto de perfil
             let attachment = if attachment_id.is_empty() {
                 None
@@ -7765,6 +8900,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 attachment,
                 system,
                 link_preview: None,
+                mention_everyone,
+                mention_role_ids,
             };
             let list = data.messages.entry(channel_id.to_string()).or_default();
             list.push(msg.clone());
@@ -7792,15 +8929,16 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     let data = state.data.lock().await;
                     let chan = data.channels.iter().find(|c| c.id == channel_id);
                     let names = push_mention_targets(
-                        &data, &msg.content, &s.name, msg.reply_to.as_ref())
+                        &data, &msg.content, &s.name, msg.reply_to.as_ref(),
+                        msg.mention_everyone, &msg.mention_role_ids)
                         .into_iter()
-                        .filter(|(key, _is_reply)| chan
+                        .filter(|(key, _kind)| chan
                             .map(|c| can_view_channel(&data, c, key, false))
                             .unwrap_or(false))
                         .collect::<Vec<_>>();
                     (names, chan.map(|c| c.name.clone()).unwrap_or_default())
                 };
-                for (key, is_reply) in mentioned {
+                for (key, kind) in mentioned {
                     let preview: String = if msg.content.is_empty() {
                         "Enviou um anexo.".to_string()
                     } else {
@@ -7809,10 +8947,11 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     maybe_push(
                         state,
                         &key,
-                        if is_reply {
-                            format!("{} respondeu você no #{}", s.name, channel_name)
-                        } else {
-                            format!("{} mencionou você no #{}", s.name, channel_name)
+                        match kind {
+                            "reply" => format!("{} respondeu você no #{}", s.name, channel_name),
+                            "everyone" => format!("{} mencionou @todos no #{}", s.name, channel_name),
+                            "role" => format!("{} mencionou seu cargo no #{}", s.name, channel_name),
+                            _ => format!("{} mencionou você no #{}", s.name, channel_name),
                         },
                         preview,
                         "mention",
@@ -7839,37 +8978,80 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 send_direct(state, &s.client_id, err_json(&msg));
                 return true;
             }
-            let updated = {
+            // Ok(Some(msg)) editou; Ok(None) nada a fazer (não é dele/
+            // não existe); Err(json) recusa com erro p/ mostrar
+            let result: Result<Option<ChatMessage>, String> = {
                 let mut data = state.data.lock().await;
-                let can = data.channels.iter().find(|c| c.id == channel_id)
+                let chan = data.channels.iter().find(|c| c.id == channel_id).cloned();
+                let can = chan.as_ref()
                     .map(|c| can_view_channel(&data, c, &s.name, s.is_owner))
                     .unwrap_or(false);
-                if !can { return true; }
-                let mut updated = None;
-                if let Some(msg) = data
-                    .messages
-                    .get_mut(channel_id)
-                    .and_then(|l| l.iter_mut().find(|m| m.id == message_id))
+                if !can {
+                    Ok(None)
+                } else if chan.as_ref().map(|c| c.kind == "text"
+                    && !can_speak_channel(&data, c, &s.name, s.is_owner)).unwrap_or(false)
                 {
-                    if is_own_message(&msg.author_id, &s.user_id, s.device_verified)
-                        && !msg.system {
-                        msg.content = content;
-                        msg.edited = true;
-                        msg.link_preview = None; // cartão era do texto velho
-                        updated = Some(msg.clone());
+                    // perdeu a permissão de falar: nem editar (2.8.0)
+                    Err(err_json(
+                        "🔇 Você não tem permissão para enviar mensagens neste canal."))
+                } else {
+                    // menções recalculadas no texto novo (2.8.0); massa
+                    // NOVA pede a mesma confirmação de postar
+                    let (new_everyone, new_role_ids) =
+                        detect_mass_mentions(&content, &data.roles);
+                    let privileged = is_moderator(&data, &s.name, s.is_owner);
+                    let confirmed = v.get("confirm_mass_mention")
+                        .and_then(|x| x.as_bool()) == Some(true);
+                    let mut updated = None;
+                    let mut refusal: Option<String> = None;
+                    if let Some(msg) = data
+                        .messages
+                        .get_mut(channel_id)
+                        .and_then(|l| l.iter_mut().find(|m| m.id == message_id))
+                    {
+                        if is_own_message(&msg.author_id, &s.user_id, s.device_verified)
+                            && !msg.system {
+                            if mass_mention_is_new(
+                                msg.mention_everyone, &msg.mention_role_ids,
+                                new_everyone, &new_role_ids)
+                                && !privileged && !confirmed
+                            {
+                                refusal = Some(serde_json::json!({
+                                    "event": "error",
+                                    "code": "mass_mention_confirm",
+                                    "channel_id": channel_id,
+                                    "message_id": message_id,
+                                    "message": "📣 Esta edição passa a mencionar muita gente (@todos ou um cargo inteiro). Confirme para salvar assim mesmo.",
+                                }).to_string());
+                            } else {
+                                msg.content = content;
+                                msg.edited = true;
+                                msg.link_preview = None; // cartão era do texto velho
+                                msg.mention_everyone = new_everyone;
+                                msg.mention_role_ids = new_role_ids;
+                                updated = Some(msg.clone());
+                            }
+                        }
+                    }
+                    if updated.is_some() {
+                        mark_dirty(state);
+                    }
+                    match refusal {
+                        Some(json) => Err(json),
+                        None => Ok(updated),
                     }
                 }
-                if updated.is_some() {
-                    mark_dirty(state);
-                }
-                updated
             };
-            if let Some(updated) = updated {
-                let payload = serde_json::json!({
-                    "event": "message_updated", "message": updated.clone() }).to_string();
-                send_to_channel_viewers(state, channel_id, &payload).await;
-                spawn_link_preview(state, Some(channel_id.to_string()), None,
-                    updated.id.clone(), updated.content.clone());
+            match result {
+                Err(json) => send_direct(state, &s.client_id, json),
+                Ok(Some(updated)) => {
+                    let payload = serde_json::json!({
+                        "event": "message_updated", "message": updated.clone() }).to_string();
+                    send_to_channel_viewers(state, channel_id, &payload).await;
+                    spawn_link_preview(state, Some(channel_id.to_string()), None,
+                        updated.id.clone(), updated.content.clone());
+                }
+                Ok(None) => {}
             }
         }
 
@@ -8045,7 +9227,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
 
         "typing" => {
             let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
-            if !channel_id.is_empty() && channel_id.len() <= 64 {
+            let can_type = {
+                let data = state.data.lock().await;
+                data.channels.iter().find(|c| c.id == channel_id)
+                    .map(|c| c.kind != "text"
+                        || can_speak_channel(&data, c, &s.name, s.is_owner))
+                    .unwrap_or(false)
+            };
+            if can_type && !channel_id.is_empty() && channel_id.len() <= 64 {
                 let payload = serde_json::json!({
                     "event": "typing",
                     "channel_id": channel_id,
@@ -8098,11 +9287,18 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 send_direct(state, &s.client_id, err_json("Já existe um canal com esse nome."));
                 return true;
             }
+            let patch = match parse_channel_field_patch(v, &data, kind) {
+                Ok(p) => p,
+                Err(msg) => {
+                    send_direct(state, &s.client_id, err_json(&msg));
+                    return true;
+                }
+            };
             let category_id = v.get("category_id").and_then(|x| x.as_str())
                 .filter(|id| data.categories.iter().any(|c| &c.id == id))
                 .map(|id| id.to_string());
             let position = next_channel_position(&data, kind, category_id.as_deref());
-            let channel = Channel {
+            let mut channel = Channel {
                 id: Uuid::new_v4().to_string(),
                 name,
                 kind: kind.to_string(),
@@ -8112,6 +9308,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 position,
                 ..Default::default()
             };
+            patch.apply(&mut channel);
             data.channels.push(channel.clone());
             mark_dirty(state);
             drop(data);
@@ -8128,14 +9325,17 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 return true;
             }
             let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
-            let (is_voice, afk_id) = {
+            let (is_voice, afk_id, user_limit, room_is_afk) = {
                 let data = state.data.lock().await;
+                let chan = data.channels.iter().find(|c| {
+                    c.id == channel_id && c.kind == "voice"
+                        && can_view_channel(&data, c, &s.name, s.is_owner)
+                });
                 (
-                    data.channels.iter().any(|c| {
-                        c.id == channel_id && c.kind == "voice"
-                            && can_view_channel(&data, c, &s.name, s.is_owner)
-                    }),
+                    chan.is_some(),
                     data.server.afk_channel_id.clone(),
+                    chan.map(|c| c.user_limit).unwrap_or(0),
+                    is_afk_room(&data, channel_id),
                 )
             };
             // sala temporária de chamada DM: só os dois participantes,
@@ -8157,6 +9357,27 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             }
             if is_voice {
                 let mut clients = state.clients.lock().await;
+                // limite da sala (2.8.0): conferido e aplicado sob o
+                // mesmo lock — dois joins disputando a última vaga,
+                // só um entra. AFK e chamada DM são isentos; dono
+                // entra para moderar mesmo com a sala cheia. Recusado
+                // continua onde estava (não sai da sala anterior).
+                let occupants = voice_room_occupants(
+                    clients.values().map(|c| (
+                        c.presence.user_id.as_str(),
+                        c.presence.voice_channel.as_deref(),
+                    )),
+                    channel_id,
+                    &s.user_id,
+                );
+                if !room_is_afk && !channel_id.starts_with("call:") && !s.is_owner
+                    && voice_room_full(user_limit, occupants)
+                {
+                    drop(clients);
+                    send_direct(state, &s.client_id, err_json(&format!(
+                        "Sala cheia: {}/{} pessoas.", occupants, user_limit)));
+                    return true;
+                }
                 if let Some(c) = clients.get_mut(&s.client_id) {
                     c.presence.voice_channel = Some(channel_id.to_string());
                     c.presence.muted = v.get("muted").and_then(|x| x.as_bool()).unwrap_or(false)
@@ -8211,13 +9432,15 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "voice_state" => {
-            let (afk_id, afk_rooms) = {
+            let (afk_id, afk_rooms, roles, user_roles, channels) = {
                 let data = state.data.lock().await;
                 let rooms: HashSet<String> = data.channels.iter()
                     .filter(|c| is_afk_room(&data, &c.id))
                     .map(|c| c.id.clone()).collect();
-                (data.server.afk_channel_id.clone(), rooms)
+                (data.server.afk_channel_id.clone(), rooms,
+                 data.roles.clone(), data.user_roles.clone(), data.channels.clone())
             };
+            let mut screen_refused = false;
             let mut clients = state.clients.lock().await;
             if let Some(c) = clients.get_mut(&s.client_id) {
                 if let Some(x) = v.get("muted").and_then(|x| x.as_bool()) {
@@ -8240,7 +9463,18 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     c.presence.camera = x && !in_afk;
                 }
                 if let Some(x) = v.get("screen").and_then(|x| x.as_bool()) {
-                    c.presence.screen = x && !in_afk;
+                    // tela por canal (2.8.0): sem o cargo na lista, o
+                    // servidor recusa e avisa (chamada DM libera)
+                    let screen_ok = c.presence.voice_channel.as_ref()
+                        .and_then(|id| channels.iter().find(|ch| &ch.id == id))
+                        .map(|ch| role_list_allows_parts(
+                            &roles, &user_roles, &c.presence.name,
+                            c.presence.is_owner, &ch.screen_role_ids))
+                        .unwrap_or(true);
+                    if x && !in_afk && !screen_ok {
+                        screen_refused = true;
+                    }
+                    c.presence.screen = x && !in_afk && screen_ok;
                 }
                 if let Some(x) = v.get("screen_preview").and_then(|x| x.as_bool()) {
                     c.presence.screen_preview = x;
@@ -8262,6 +9496,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
             }
             drop(clients);
+            if screen_refused {
+                send_direct(state, &s.client_id, err_json(
+                    "🖥️ Você não tem permissão para transmitir a tela nesta sala."));
+            }
             broadcast_presence(state).await;
         }
 
@@ -8469,7 +9707,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 video_id,
                 added_by: s.name.clone(),
                 added_at_ms: now,
+                title: String::new(),
             };
+            let (item_id, item_video_id) = (item.id.clone(), item.video_id.clone());
             {
                 let mut yt = state.yt.lock().await;
                 // clique duplo em "colocar na fila": mesmo vídeo+autor
@@ -8492,6 +9732,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
             }
             broadcast_yt(state).await;
+            // título em segundo plano; quando chegar, yt_state novo
+            spawn_yt_title(state, item_id, item_video_id);
         }
 
         "yt_control" => {
@@ -8538,6 +9780,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
             }
             broadcast_yt(state).await;
+            spawn_yt_title_for_current(state).await;
         }
 
         "yt_skip" => {
@@ -8557,6 +9800,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
             }
             broadcast_yt(state).await;
+            spawn_yt_title_for_current(state).await;
         }
 
         "yt_remove" => {
@@ -8587,6 +9831,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             };
             if advanced {
                 broadcast_yt(state).await;
+                spawn_yt_title_for_current(state).await;
             }
         }
 
@@ -9536,7 +10781,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     .map(|c| c.id.clone())
                     .collect::<HashSet<String>>()
             };
-            let (room, silenced_by_owner, in_afk) = {
+            let (room, silenced_by_owner, in_afk, speak_blocked) = {
                 let clients = state.clients.lock().await;
                 match clients.get(&s.client_id) {
                     Some(c) => (
@@ -9546,10 +10791,19 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         c.presence.voice_channel.as_deref()
                             .map(|chan| afk_rooms.contains(chan))
                             .unwrap_or(false),
+                        c.presence.speak_blocked,
                     ),
-                    None => (None, false, false),
+                    None => (None, false, false, false),
                 }
             };
+            if speak_blocked {
+                send_direct(
+                    state,
+                    &s.client_id,
+                    err_json("🔇 Você não tem permissão para falar nesta sala — o soundboard também fica mudo aqui."),
+                );
+                return true;
+            }
             if in_afk {
                 send_direct(
                     state,
@@ -9674,6 +10928,15 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }));
             }
         }
+        // convites (2.8.0, só dono; também aceitos como action do
+        // owner_action, ver lá)
+        "invite_create" => {
+            handle_invite_create(state, s, v).await;
+        }
+        "invite_revoke" => {
+            handle_invite_revoke(state, s, v).await;
+        }
+
         "owner_action" => {
             let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
             // dono pode tudo; moderador só o que a permissão do cargo
@@ -9700,10 +10963,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 | "disconnect_voice" | "move" => {
                     let target_id = v.get("target_id").and_then(|x| x.as_str()).unwrap_or("");
                     let dest = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
+                    let mut dest_user_limit: i64 = 0;
+                    let mut dest_is_afk = false;
                     if action == "move" {
                         let (is_voice, target_allowed) = {
                             let data = state.data.lock().await;
                             let chan = data.channels.iter().find(|c| c.id == dest);
+                            dest_user_limit = chan.map(|c| c.user_limit).unwrap_or(0);
+                            dest_is_afk = is_afk_room(&data, dest);
                             let is_voice = chan.map(|c| c.kind == "voice").unwrap_or(false);
                             // sala privada: só move quem tem acesso a ela
                             let allowed = match chan {
@@ -9729,9 +10996,30 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             return true;
                         }
                     }
+                    // hierarquia (2.8.0): moderador não move/desconecta/
+                    // muta quem tem cargo >= o dele (dono sempre pode)
+                    if !s.is_owner {
+                        let target_info = {
+                            let clients = state.clients.lock().await;
+                            clients.get(target_id)
+                                .filter(|c| !c.presence.name.is_empty())
+                                .map(|c| (c.presence.name.clone(), c.presence.is_owner))
+                        };
+                        if let Some((target_name, target_owner)) = target_info {
+                            let refusal = {
+                                let data = state.data.lock().await;
+                                hierarchy_refusal(&data, &s.name, false,
+                                                  &target_name, target_owner)
+                            };
+                            if let Some(msg) = refusal {
+                                send_direct(state, &s.client_id, err_json(&msg));
+                                return true;
+                            }
+                        }
+                    }
                     let afk_id = { state.data.lock().await.server.afk_channel_id.clone() };
                     let mut notice: Option<(String, String)> = None; // (client_id, json)
-                    let mut refusal: Option<&str> = None;
+                    let mut refusal: Option<String> = None;
                     let mut already = false; // clique duplo: já está no estado pedido
                     let mut log_target: Option<(String, String)> = None; // (apelido, user_id)
                     {
@@ -9747,7 +11035,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             )
                         });
                         match target {
-                            None => refusal = Some("Pessoa não encontrada (talvez tenha saído)."),
+                            None => refusal = Some(
+                                "Pessoa não encontrada (talvez tenha saído).".to_string()),
                             Some((target_owner, target_name, target_user_id, target_chan,
                                   target_muted, target_deafened)) => {
                                 // já no estado pedido: retorno cedo, sem
@@ -9761,12 +11050,32 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                     "move" => target_chan.as_deref() == Some(dest),
                                     _ => false,
                                 };
+                                // sala cheia ao mover (2.8.0): conta
+                                // sob o mesmo lock, sem a própria
+                                // pessoa; AFK isenta. Vale também p/
+                                // o dono movendo (quem entra é o alvo).
+                                let move_occupants = if action == "move" {
+                                    voice_room_occupants(
+                                        clients.values().map(|c| (
+                                            c.presence.user_id.as_str(),
+                                            c.presence.voice_channel.as_deref(),
+                                        )),
+                                        dest,
+                                        &target_user_id,
+                                    )
+                                } else { 0 };
                                 if !owner_can_act(true, target_owner, target_id == s.client_id) {
-                                    refusal = Some("Não dá para fazer isso com outro dono (nem consigo mesmo).");
+                                    refusal = Some("Não dá para fazer isso com outro dono (nem consigo mesmo).".to_string());
                                 } else if already {
                                     // nada a fazer
                                 } else if action == "move" && target_chan.is_none() {
-                                    refusal = Some("Essa pessoa não está num canal de voz.");
+                                    refusal = Some("Essa pessoa não está num canal de voz.".to_string());
+                                } else if action == "move" && !dest_is_afk
+                                    && voice_room_full(dest_user_limit, move_occupants)
+                                {
+                                    refusal = Some(format!(
+                                        "Sala cheia: {}/{} pessoas.",
+                                        move_occupants, dest_user_limit));
                                 } else if let Some(c) = clients.get_mut(target_id) {
                                     let msg = match action {
                                         "server_mute" => {
@@ -9862,7 +11171,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         return true;
                     }
                     if let Some(msg) = refusal {
-                        send_direct(state, &s.client_id, err_json(msg));
+                        send_direct(state, &s.client_id, err_json(&msg));
                         return true;
                     }
                     if let Some((tid, payload)) = notice {
@@ -10006,6 +11315,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             send_direct(state, &s.client_id, err_json("Já existe um canal com esse nome."));
                             return true;
                         }
+                        let patch = match parse_channel_field_patch(v, &data, &kind) {
+                            Ok(p) => p,
+                            Err(msg) => {
+                                send_direct(state, &s.client_id, err_json(&msg));
+                                return true;
+                            }
+                        };
                         let chan = data
                             .channels
                             .iter_mut()
@@ -10013,6 +11329,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             .unwrap();
                         let old_name = chan.name.clone();
                         chan.name = name;
+                        patch.apply(chan);
                         let updated = chan.clone();
                         push_owner_log(
                             &mut data,
@@ -10030,6 +11347,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     let payload = serde_json::json!({
                         "event": "channel_updated", "channel": updated }).to_string();
                     send_to_channel_viewers(state, channel_id, &payload).await;
+                    broadcast_channels_filtered(state).await;
+                    broadcast_presence(state).await;
                     broadcast_owner_log(state).await;
                 }
                 // --- expulsar: desconecta e barra a volta por 30 min ------
@@ -10049,6 +11368,17 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     {
                         send_direct(state, &s.client_id, err_json(msg));
                         return true;
+                    }
+                    // hierarquia de cargos (2.8.0)
+                    if !s.is_owner {
+                        let refusal = {
+                            let data = state.data.lock().await;
+                            hierarchy_refusal(&data, &s.name, false, &target_name, false)
+                        };
+                        if let Some(msg) = refusal {
+                            send_direct(state, &s.client_id, err_json(&msg));
+                            return true;
+                        }
                     }
                     let until = now_ms() + KICK_MINUTES * 60 * 1000;
                     {
@@ -10124,6 +11454,17 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     {
                         send_direct(state, &s.client_id, err_json(msg));
                         return true;
+                    }
+                    // hierarquia de cargos (2.8.0)
+                    if !s.is_owner {
+                        let refusal = {
+                            let data = state.data.lock().await;
+                            hierarchy_refusal(&data, &s.name, false, &target_name, false)
+                        };
+                        if let Some(msg) = refusal {
+                            send_direct(state, &s.client_id, err_json(&msg));
+                            return true;
+                        }
                     }
                     let reason = sanitize_ban_reason(
                         v.get("reason").and_then(|x| x.as_str()).unwrap_or(""),
@@ -10382,6 +11723,17 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         send_direct(state, &s.client_id, err_json(msg));
                         return true;
                     }
+                    // hierarquia de cargos (2.8.0)
+                    if !s.is_owner {
+                        let refusal = {
+                            let data = state.data.lock().await;
+                            hierarchy_refusal(&data, &s.name, false, &target_name, false)
+                        };
+                        if let Some(msg) = refusal {
+                            send_direct(state, &s.client_id, err_json(&msg));
+                            return true;
+                        }
+                    }
                     let notice = serde_json::json!({
                         "event": "owner_notice",
                         "action": "disconnect",
@@ -10446,11 +11798,18 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             send_direct(state, &s.client_id, err_json("Já existe um canal com esse nome."));
                             return true;
                         }
+                        let patch = match parse_channel_field_patch(v, &data, kind) {
+                            Ok(p) => p,
+                            Err(msg) => {
+                                send_direct(state, &s.client_id, err_json(&msg));
+                                return true;
+                            }
+                        };
                         let category_id = v.get("category_id").and_then(|x| x.as_str())
                             .filter(|id| data.categories.iter().any(|c| &c.id == id))
                             .map(|id| id.to_string());
                         let position = next_channel_position(&data, kind, category_id.as_deref());
-                        let channel = Channel {
+                        let mut channel = Channel {
                             id: Uuid::new_v4().to_string(),
                             name,
                             kind: kind.to_string(),
@@ -10460,6 +11819,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             position,
                             ..Default::default()
                         };
+                        patch.apply(&mut channel);
                         data.channels.push(channel.clone());
                         push_owner_log(
                             &mut data,
@@ -10760,6 +12120,21 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     };
                     let role_id = v.get("role_id").and_then(|x| x.as_str()).unwrap_or("");
                     let permissions = permissions_from_json(v);
+                    // hierarquia (2.8.0): ausente = mantém (editar com
+                    // cliente antigo não zera a posição); presente valida
+                    let position = match v.get("position") {
+                        None => None,
+                        Some(x) => match x.as_i64()
+                            .filter(|n| (MIN_ROLE_POSITION..=MAX_ROLE_POSITION).contains(n))
+                        {
+                            Some(n) => Some(n),
+                            None => {
+                                send_direct(state, &s.client_id, err_json(
+                                    "Posição do cargo inválida: use um número de -1000 a 1000 (maior = mais alto)."));
+                                return true;
+                            }
+                        },
+                    };
                     let result = {
                         let mut data = state.data.lock().await;
                         if data.roles.iter().any(|r| r.id != role_id
@@ -10769,7 +12144,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             if data.roles.len() >= MAX_ROLES {
                                 Err("Limite de cargos atingido.".to_string())
                             } else {
-                                let role = Role { id: Uuid::new_v4().to_string(), name: name.clone(), color, permissions: permissions.clone() };
+                                let role = Role { id: Uuid::new_v4().to_string(), name: name.clone(), color, permissions: permissions.clone(), position: position.unwrap_or(0) };
                                 data.roles.push(role);
                                 push_owner_log(&mut data, owner_log_entry(
                                     s, "create_role", &name, "",
@@ -10785,6 +12160,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                     role.name = name.clone();
                                     role.color = color;
                                     role.permissions = permissions.clone();
+                                    if let Some(position) = position {
+                                        role.position = position;
+                                    }
                                     push_owner_log(&mut data, owner_log_entry(
                                         s, "update_role", &name, "",
                                         &format!("cargo editado; permissões: {}",
@@ -11162,9 +12540,22 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     let topic = sanitize_topic(v.get("topic").and_then(|x| x.as_str()).unwrap_or(""));
                     let updated = {
                         let mut data = state.data.lock().await;
+                        let kind = data.channels.iter()
+                            .find(|c| c.id == channel_id).map(|c| c.kind.clone());
+                        let patch = match kind.as_deref()
+                            .map(|k| parse_channel_field_patch(v, &data, k))
+                        {
+                            Some(Ok(p)) => p,
+                            Some(Err(msg)) => {
+                                send_direct(state, &s.client_id, err_json(&msg));
+                                return true;
+                            }
+                            None => ChannelFieldPatch::default(),
+                        };
                         let mut found = None;
                         if let Some(c) = data.channels.iter_mut().find(|c| c.id == channel_id) {
                             c.topic = topic.clone();
+                            patch.apply(c);
                             found = Some(c.clone());
                         }
                         if found.is_some() { mark_dirty_now(state); }
@@ -11177,6 +12568,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             }).to_string();
                             send_to_channel_viewers(state, channel_id, &payload).await;
                             broadcast_channels(state).await;
+                            broadcast_presence(state).await;
                             send_direct(state, &s.client_id, serde_json::json!({
                                 "event": "owner_action_ok", "action": action,
                                 "message": "Tópico do canal atualizado.",
@@ -11235,13 +12627,24 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         let allowed: Vec<String> = allowed_raw.into_iter()
                             .filter(|id| data.roles.iter().any(|r| &r.id == id))
                             .collect();
-                        match data.channels.iter_mut().find(|c| c.id == channel_id) {
-                            Some(chan) if private && chan.afk => {
+                        let kind = data.channels.iter()
+                            .find(|c| c.id == channel_id).map(|c| c.kind.clone());
+                        let patch = match kind.as_deref()
+                            .map(|k| parse_channel_field_patch(v, &data, k))
+                        {
+                            Some(Ok(p)) => Ok(p),
+                            Some(Err(msg)) => Err(msg),
+                            None => Ok(ChannelFieldPatch::default()),
+                        };
+                        match (patch, data.channels.iter_mut().find(|c| c.id == channel_id)) {
+                            (Err(msg), _) => Err(msg),
+                            (Ok(_), Some(chan)) if private && chan.afk => {
                                 Err("A sala AFK não pode ser privada (todo mundo precisa poder cair nela).".to_string())
                             }
-                            Some(chan) => {
+                            (Ok(patch), Some(chan)) => {
                                 chan.private = private;
                                 chan.allowed_role_ids = if private { allowed } else { Vec::new() };
+                                patch.apply(chan);
                                 let name = chan.name.clone();
                                 push_owner_log(&mut data, owner_log_entry(
                                     s, "set_channel_privacy", &name, "",
@@ -11249,13 +12652,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 mark_dirty_now(state);
                                 Ok(name)
                             }
-                            None => Err("Canal não encontrado.".to_string()),
+                            (Ok(_), None) => Err("Canal não encontrado.".to_string()),
                         }
                     };
                     match result {
                         Ok(name) => {
                             broadcast_channels_filtered(state).await;
                             enforce_voice_access(state).await;
+                            broadcast_presence(state).await;
                             broadcast_owner_log(state).await;
                             send_direct(state, &s.client_id, serde_json::json!({
                                 "event": "owner_action_ok", "action": action,
@@ -11276,11 +12680,19 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         .unwrap_or(0).clamp(0, MAX_SLOWMODE_SECS);
                     let result = {
                         let mut data = state.data.lock().await;
+                        let patch = match parse_channel_field_patch(v, &data, "text") {
+                            Ok(p) => p,
+                            Err(msg) => {
+                                send_direct(state, &s.client_id, err_json(&msg));
+                                return true;
+                            }
+                        };
                         match data.channels.iter_mut()
                             .find(|c| c.id == channel_id && c.kind == "text")
                         {
                             Some(chan) => {
                                 chan.slowmode_secs = seconds;
+                                patch.apply(chan);
                                 let name = chan.name.clone();
                                 push_owner_log(&mut data, owner_log_entry(
                                     s, "set_slowmode", &name, "",
@@ -11294,6 +12706,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     match result {
                         Ok(name) => {
                             broadcast_channels_filtered(state).await;
+                            broadcast_presence(state).await;
                             broadcast_owner_log(state).await;
                             send_direct(state, &s.client_id, serde_json::json!({
                                 "event": "owner_action_ok", "action": action,
@@ -11302,6 +12715,54 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 } else {
                                     format!("Modo lento desligado em #{}.", name)
                                 },
+                            }).to_string());
+                        }
+                        Err(msg) => send_direct(state, &s.client_id, err_json(&msg)),
+                    }
+                }
+                // --- permissões/limite/bitrate do canal (2.8.0) ---------
+                // Edição parcial: campo ausente mantém, presente troca
+                // (lista vazia = todo mundo). manage_channels ou dono.
+                "set_channel_permissions" => {
+                    let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
+                    let result = {
+                        let mut data = state.data.lock().await;
+                        let kind = data.channels.iter()
+                            .find(|c| c.id == channel_id).map(|c| c.kind.clone());
+                        match kind {
+                            None => Err("Canal não encontrado.".to_string()),
+                            Some(kind) => match parse_channel_field_patch(v, &data, &kind) {
+                                Err(msg) => Err(msg),
+                                Ok(patch) if patch.is_empty() => Err(
+                                    "Nada para mudar: envie user_limit, bitrate_kbps, speak_role_ids, attach_role_ids ou screen_role_ids.".to_string()),
+                                Ok(patch) => {
+                                    let chan = data.channels.iter_mut()
+                                        .find(|c| c.id == channel_id).unwrap();
+                                    patch.apply(chan);
+                                    let name = chan.name.clone();
+                                    let detail = format!(
+                                        "canal {}: limite {}, bitrate {} kbps, falar {:?}, anexar {:?}, tela {:?}",
+                                        channel_id, chan.user_limit, chan.bitrate_kbps,
+                                        chan.speak_role_ids, chan.attach_role_ids,
+                                        chan.screen_role_ids);
+                                    push_owner_log(&mut data, owner_log_entry(
+                                        s, "set_channel_permissions", &name, "", &detail));
+                                    mark_dirty_now(state);
+                                    Ok(name)
+                                }
+                            },
+                        }
+                    };
+                    match result {
+                        Ok(name) => {
+                            broadcast_channels_filtered(state).await;
+                            // quem perdeu falar/tela é avisado e a tela
+                            // sem permissão para na difusão da presença
+                            broadcast_presence(state).await;
+                            broadcast_owner_log(state).await;
+                            send_direct(state, &s.client_id, serde_json::json!({
+                                "event": "owner_action_ok", "action": action,
+                                "message": format!("Permissões do canal {} atualizadas.", name),
                             }).to_string());
                         }
                         Err(msg) => send_direct(state, &s.client_id, err_json(&msg)),
@@ -11331,6 +12792,17 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     {
                         send_direct(state, &s.client_id, err_json(msg));
                         return true;
+                    }
+                    // hierarquia de cargos (2.8.0)
+                    if !s.is_owner {
+                        let refusal = {
+                            let data = state.data.lock().await;
+                            hierarchy_refusal(&data, &s.name, false, &target_name, false)
+                        };
+                        if let Some(msg) = refusal {
+                            send_direct(state, &s.client_id, err_json(&msg));
+                            return true;
+                        }
                     }
                     if action == "untimeout" {
                         let removed = {
@@ -11623,6 +13095,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             .to_string(),
                     );
                 }
+                // convites também pelo owner_action (só dono: a
+                // permission_for_action não libera p/ moderador)
+                "invite_create" => {
+                    handle_invite_create(state, s, v).await;
+                }
+                "invite_revoke" => {
+                    handle_invite_revoke(state, s, v).await;
+                }
                 _ => {}
             }
         }
@@ -11679,6 +13159,14 @@ fn restore_dm(
 fn err_json_restore(msg: &str, restore: serde_json::Value) -> String {
     serde_json::json!({
         "event": "error", "message": msg, "restore": restore,
+    }).to_string()
+}
+/// Recusa com restore E código estável (2.8.0: mass_mention_confirm
+/// faz a tela perguntar e reenviar com confirm_mass_mention:true,
+/// sem perder o texto digitado).
+fn err_json_restore_code(msg: &str, restore: serde_json::Value, code: &str) -> String {
+    serde_json::json!({
+        "event": "error", "message": msg, "restore": restore, "code": code,
     }).to_string()
 }
 
@@ -11793,6 +13281,8 @@ async fn main() {
         save_state: std::sync::Mutex::new(SaveState::default()),
         save_notify: Notify::new(),
         link_preview_cache: std::sync::Mutex::new(HashMap::new()),
+        invite_create_requests: std::sync::Mutex::new(HashMap::new()),
+        yt_title_attempts: std::sync::Mutex::new(HashMap::new()),
     });
 
     // vigia do AFK (mudo por 1 hora -> sala AFK; ver afk_watch_loop)
@@ -11956,7 +13446,7 @@ mod tests {
     fn yt_posicao_avanca_quando_tocando() {
         let mut yt = YtState::default();
         yt.set_current(
-            YtItem { id: "1".into(), video_id: "dQw4w9WgXcQ".into(), added_by: "Rafa".into(), added_at_ms: 0 },
+            YtItem { id: "1".into(), video_id: "dQw4w9WgXcQ".into(), added_by: "Rafa".into(), added_at_ms: 0, title: String::new() },
             10.0,
             1_000_000,
         );
@@ -11973,11 +13463,11 @@ mod tests {
     fn yt_fila_avanca_e_para() {
         let mut yt = YtState::default();
         yt.set_current(
-            YtItem { id: "1".into(), video_id: "aaaaaaaaaaa".into(), added_by: "A".into(), added_at_ms: 0 },
+            YtItem { id: "1".into(), video_id: "aaaaaaaaaaa".into(), added_by: "A".into(), added_at_ms: 0, title: String::new() },
             0.0,
             0,
         );
-        yt.queue.push(YtItem { id: "2".into(), video_id: "bbbbbbbbbbb".into(), added_by: "B".into(), added_at_ms: 0 });
+        yt.queue.push(YtItem { id: "2".into(), video_id: "bbbbbbbbbbb".into(), added_by: "B".into(), added_at_ms: 0, title: String::new() });
         yt.advance(1000);
         assert_eq!(yt.current.as_ref().unwrap().video_id, "bbbbbbbbbbb");
         assert!(yt.playing);
@@ -12027,6 +13517,7 @@ mod tests {
             author_id: "u1".into(), content: "x".repeat(300), timestamp: 0,
             edited: false, reactions: vec![], reply_to: None, attachment: None,
             system: false, link_preview: None,
+            mention_everyone: false, mention_role_ids: vec![],
         };
         let r = make_reply_ref(&msg);
         assert_eq!(r.id, "m1");
@@ -12243,7 +13734,7 @@ mod tests {
             author: "Rafael".to_string(), author_id: "u1".to_string(),
             content: "oi".to_string(), timestamp: ts, edited: false,
             reactions: vec![], reply_to: None, attachment: None, system: false,
-            link_preview: None,
+            link_preview: None, mention_everyone: false, mention_role_ids: vec![],
         };
         data.messages.insert("geral".to_string(), vec![msg("m1", "geral", 10), msg("m2", "geral", 20)]);
         data.messages.insert("secreto".to_string(), vec![msg("m3", "secreto", 30)]);
@@ -12620,6 +14111,7 @@ mod tests {
                 ..Default::default()
             },
             muted_since_ms: None,
+            speak_blocked_room: None,
             force_close: Arc::new(Notify::new()),
             connected_at_ms: 0,
             ip: String::new(),
@@ -12715,7 +14207,7 @@ mod tests {
         assert!(valid_role_color("#12345g").is_none());
         assert!(valid_role_color("javascript:alert(1)").is_none());
         let mut data = default_data();
-        data.roles.push(Role { id: "r1".into(), name: "Admin".into(), color: "#ff0000".into(), permissions: vec![] });
+        data.roles.push(Role { id: "r1".into(), name: "Admin".into(), color: "#ff0000".into(), permissions: vec![], position: 0 });
         data.user_roles.insert("rafa".into(), "r1".into());
         data.user_roles.insert("bia".into(), "r1".into());
         let removed = delete_role(&mut data, "r1").unwrap();
@@ -12751,6 +14243,7 @@ mod tests {
             content: "👋 Novo entrou".into(), timestamp: 0,
             edited: false, reactions: vec![], reply_to: None,
             attachment: None, system: true, link_preview: None,
+            mention_everyone: false, mention_role_ids: vec![],
         });
         assert!(!nickname_already_known(&data2, "Novo"));
     }
@@ -12850,11 +14343,11 @@ mod tests {
         let mut data = default_data();
         data.roles.push(Role {
             id: "mod".into(), name: "Mod".into(), color: "#f0b232".into(),
-            permissions: vec!["kick".into(), "lixo".into()],
+            permissions: vec!["kick".into(), "lixo".into()], position: 0,
         });
         data.roles.push(Role {
             id: "vip".into(), name: "VIP".into(), color: "#57f287".into(),
-            permissions: vec!["view_private".into()],
+            permissions: vec!["view_private".into()], position: 0,
         });
         data.user_roles.insert("bia".into(), "mod".into());
         data.user_roles.insert("leo".into(), "vip".into());
@@ -12938,7 +14431,7 @@ mod tests {
                 mime: "image/png".into(), kind: "image".into(),
                 url: "/uploads/usado".into(),
             }),
-            system: false,
+            system: false, mention_everyone: false, mention_role_ids: vec![],
         });
         data.profiles.insert("bia".into(), Profile {
             avatar: Some("/uploads/foto".into()), ..Default::default()
@@ -13143,6 +14636,7 @@ mod tests {
             ip: String::new(),
             user_agent: String::new(),
             muted_since_ms: None,
+            speak_blocked_room: None,
             force_close: Arc::new(Notify::new()),
         }
     }
@@ -13171,6 +14665,8 @@ mod tests {
             save_state: std::sync::Mutex::new(SaveState::default()),
             save_notify: Notify::new(),
             link_preview_cache: std::sync::Mutex::new(HashMap::new()),
+            invite_create_requests: std::sync::Mutex::new(HashMap::new()),
+            yt_title_attempts: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -13291,7 +14787,7 @@ mod tests {
         let mut yt = YtState::default();
         yt.set_current(YtItem {
             id: "item-1".into(), video_id: "aaaaaaaaaaa".into(),
-            added_by: "Rafa".into(), added_at_ms: 10_000,
+            added_by: "Rafa".into(), added_at_ms: 10_000, title: String::new(),
         }, 0.0, 10_000);
         // item_id certo casa mesmo com video_id de outro (repetido na fila)
         assert!(yt.current_matches(Some("item-1"), "bbbbbbbbbbb"));
@@ -13377,7 +14873,7 @@ mod tests {
         let mut data = default_data();
         data.roles.push(Role {
             id: "mod".into(), name: "Mod".into(), color: "#f0b232".into(),
-            permissions: vec!["kick".into()],
+            permissions: vec!["kick".into()], position: 0,
         });
         data.user_roles.insert("bia".into(), "mod".into());
         let mut secret = data.channels[4].clone();
@@ -13443,6 +14939,7 @@ mod tests {
             author_id: author_id.into(), content: content.into(), timestamp: ts,
             edited: false, reactions: vec![], reply_to: None, attachment: None,
             system: false, link_preview: None,
+            mention_everyone: false, mention_role_ids: vec![],
         }
     }
 
@@ -13473,14 +14970,14 @@ mod tests {
             msg250("m4", "Caio", "u3", "depois", 60),
         ];
         // sem marcador (aparelho novo): nada inunda
-        assert_eq!(unread_counts(&list, None, "Rafael", "u1"), (0, 0));
+        assert_eq!(unread_counts(&default_data(), &list, None, "Rafael", "u1"), (0, 0));
         // marcador em m1: m2 (menção) + sistema que menciona + m4;
         // a minha e o sistema comum não contam
         let marker = ReadMarker { id: "m1".into(), ts: 10 };
-        assert_eq!(unread_counts(&list, Some(&marker), "Rafael", "u1"), (3, 2));
+        assert_eq!(unread_counts(&default_data(), &list, Some(&marker), "Rafael", "u1"), (3, 2));
         // marcador que já saiu do histórico: vale o relógio
         let velho = ReadMarker { id: "sumiu".into(), ts: 55 };
-        assert_eq!(unread_counts(&list, Some(&velho), "Rafael", "u1"), (1, 0));
+        assert_eq!(unread_counts(&default_data(), &list, Some(&velho), "Rafael", "u1"), (1, 0));
         // DM: só do outro lado
         let dms = vec![
             DmMessage { id: "d1".into(), from: "Bia".into(), from_id: "u2".into(),
@@ -13679,7 +15176,7 @@ mod tests {
         let mut data = default_data();
         data.roles.push(Role {
             id: "mod".into(), name: "Mod".into(), color: "#f0b232".into(),
-            permissions: vec!["kick".into(), "timeout".into()],
+            permissions: vec!["kick".into(), "timeout".into()], position: 0,
         });
         data.user_roles.insert("bia".into(), "mod".into());
         data.known_users.insert("ze\nze-uid-secreto".into(), KnownUser {
@@ -13866,14 +15363,14 @@ mod tests {
         let list = data.messages["geral"].clone();
         let marker = ReadMarker { id: "antes".into(), ts: 0 };
         // não-lidas: m1+m2+m4 (a minha fora); menções: m1+m2, sem duplicar
-        assert_eq!(unread_counts(&list, Some(&marker), "Rafael", "u1"), (3, 2));
+        assert_eq!(unread_counts(&default_data(), &list, Some(&marker), "Rafael", "u1"), (3, 2));
 
         // push: resposta avisa o autor, @ junto não duplica
         let targets = push_mention_targets(
-            &data, "@Rafael olha isso", "Bia", Some(&reply_rafael));
-        assert_eq!(targets, vec![("rafael".to_string(), true)]);
+            &data, "@Rafael olha isso", "Bia", Some(&reply_rafael), false, &[]);
+        assert_eq!(targets, vec![("rafael".to_string(), "reply")]);
         // responder a si mesmo e ao sistema não empurra
-        assert!(push_mention_targets(&data, "oi", "Rafael", Some(&reply_rafael))
+        assert!(push_mention_targets(&data, "oi", "Rafael", Some(&reply_rafael), false, &[])
             .is_empty());
         assert!(!reply_targets_person(
             &ReplyRef { id: "s".into(), author: "Sistema".into(),
@@ -14124,5 +15621,388 @@ mod tests {
         assert_eq!(v["restore"]["content"], "/shrug oi");
         assert!(v["restore"]["reply_to_id"].is_null());
         assert_eq!(v["restore"]["attachment_id"], "a1");
+    }
+
+    // --- pacote 2.8.0 (servidor) ---------------------------------------
+
+    fn role280(id: &str, name: &str, position: i64, permissions: &[&str]) -> Role {
+        Role {
+            id: id.into(), name: name.into(), color: "#57f287".into(),
+            permissions: permissions.iter().map(|p| p.to_string()).collect(),
+            position,
+        }
+    }
+
+    #[test]
+    fn canal_campos_validacao_e_permissoes_280() {
+        let mut data = default_data();
+        data.roles.push(role280("mod", "Mod", 10, &["kick"]));
+        data.roles.push(role280("vip", "VIP", 1, &[]));
+        data.user_roles.insert("bia".into(), "vip".into());
+        // patch válido de voz aplica tudo
+        let v = serde_json::json!({
+            "user_limit": 5, "bitrate_kbps": 128,
+            "speak_role_ids": ["vip", "vip"], "attach_role_ids": [],
+            "screen_role_ids": ["mod"],
+        });
+        let patch = parse_channel_field_patch(&v, &data, "voice").unwrap();
+        let mut chan = data.channels.iter().find(|c| c.id == "voz-geral").unwrap().clone();
+        patch.apply(&mut chan);
+        assert_eq!(chan.user_limit, 5);
+        assert_eq!(chan.bitrate_kbps, 128);
+        assert_eq!(chan.speak_role_ids, vec!["vip".to_string()]); // sem duplicar
+        // permissões: lista vazia = todos; dono sempre; cargo certo sim
+        assert!(can_attach_channel(&data, &chan, "Ze", false));
+        assert!(can_speak_channel(&data, &chan, "Bia", false));
+        assert!(!can_speak_channel(&data, &chan, "Ze", false));
+        assert!(can_speak_channel(&data, &chan, "Ze", true)); // dono
+        assert!(!role_list_allows(&data, "Bia", false, &chan.screen_role_ids));
+        // limites sãos recusam com erro (nada de clamp silencioso)
+        for (bad, kind) in [
+            (serde_json::json!({"user_limit": 100}), "voice"),
+            (serde_json::json!({"user_limit": -1}), "voice"),
+            (serde_json::json!({"user_limit": 2}), "text"),
+            (serde_json::json!({"bitrate_kbps": 7}), "voice"),
+            (serde_json::json!({"bitrate_kbps": 20001}), "voice"),
+            (serde_json::json!({"bitrate_kbps": 64}), "text"),
+            (serde_json::json!({"screen_role_ids": ["vip"]}), "text"),
+            (serde_json::json!({"speak_role_ids": ["sumiu"]}), "text"),
+            (serde_json::json!({"speak_role_ids": "vip"}), "text"),
+            (serde_json::json!({"user_limit": 2.5}), "voice"),
+        ] {
+            assert!(parse_channel_field_patch(&bad, &data, kind).is_err(),
+                "deveria recusar {}", bad);
+        }
+        // bitrate 0 = padrão e limite 0 = sem limite são válidos
+        assert!(parse_channel_field_patch(
+            &serde_json::json!({"user_limit": 0, "bitrate_kbps": 0}), &data, "voice").is_ok());
+        assert!(parse_channel_field_patch(
+            &serde_json::json!({"bitrate_kbps": 8}), &data, "voice").is_ok());
+        // campo ausente = não mexer (edição parcial/cliente antigo)
+        assert!(parse_channel_field_patch(&serde_json::json!({}), &data, "voice")
+            .unwrap().is_empty());
+    }
+
+    #[test]
+    fn sala_cheia_conta_pessoas_sem_a_propria_280() {
+        let occupants = [
+            ("u1", Some("voz")), ("u1", Some("voz")), // duas abas, uma pessoa
+            ("u2", Some("voz")), ("u3", Some("outra")), ("u4", None),
+        ];
+        assert_eq!(voice_room_occupants(occupants.iter().copied(), "voz", "u9"), 2);
+        // a própria pessoa não se conta (reentrar na sala cheia pode)
+        assert_eq!(voice_room_occupants(occupants.iter().copied(), "voz", "u1"), 1);
+        assert!(voice_room_full(2, 2));
+        assert!(voice_room_full(2, 3)); // limite baixado depois: continua cheia
+        assert!(!voice_room_full(2, 1));
+        assert!(!voice_room_full(0, 99)); // sem limite
+    }
+
+    #[test]
+    fn hierarquia_de_cargos_280() {
+        let mut data = default_data();
+        data.roles.push(role280("chefe", "Chefe", 10, &["kick", "timeout", "move_voice"]));
+        data.roles.push(role280("mod", "Mod", 5, &["kick"]));
+        data.roles.push(role280("ajudante", "Ajudante", 5, &[]));
+        data.user_roles.insert("bia".into(), "mod".into());
+        data.user_roles.insert("leo".into(), "chefe".into());
+        data.user_roles.insert("ana".into(), "ajudante".into());
+        // moderador não age sobre cargo maior nem igual
+        assert!(hierarchy_refusal(&data, "Bia", false, "Leo", false).is_some());
+        assert!(hierarchy_refusal(&data, "Bia", false, "Ana", false).is_some());
+        // sem cargo pode; dono pode tudo; alvo dono nunca
+        assert!(hierarchy_refusal(&data, "Bia", false, "Ze", false).is_none());
+        assert!(hierarchy_refusal(&data, "Rafa", true, "Leo", false).is_none());
+        assert!(hierarchy_refusal(&data, "Bia", false, "Rafa", true).is_some());
+        // chefe age sobre mod (posição maior)
+        assert!(hierarchy_refusal(&data, "Leo", false, "Bia", false).is_none());
+    }
+
+    #[test]
+    fn mencao_em_massa_deteccao_280() {
+        let roles = vec![
+            role280("r1", "Mod Chefe", 10, &[]),
+            role280("r2", "Veteranos", 1, &[]),
+        ];
+        assert_eq!(detect_mass_mentions("oi @todos!", &roles), (true, vec![]));
+        assert_eq!(detect_mass_mentions("@everyone @here", &roles), (true, vec![]));
+        // cargo com espaço casa sem espaços, sem caixa/acento
+        assert_eq!(detect_mass_mentions("oi @modchefe", &roles),
+                   (false, vec!["r1".to_string()]));
+        assert_eq!(detect_mass_mentions("@VETERANOS bora", &roles),
+                   (false, vec!["r2".to_string()]));
+        // @Mod sozinho NÃO chama "Mod Chefe"; e-mail/colado não conta
+        assert_eq!(detect_mass_mentions("@Mod oi", &roles), (false, vec![]));
+        assert_eq!(detect_mass_mentions("email@todos.com", &roles), (false, vec![]));
+        assert_eq!(detect_mass_mentions("oi@todos", &roles), (false, vec![]));
+        assert_eq!(detect_mass_mentions("@todos2", &roles), (false, vec![]));
+        // repetido não duplica o cargo
+        assert_eq!(detect_mass_mentions("@Veteranos @veteranos", &roles).1.len(), 1);
+        // edição: manter não é novo; adicionar é
+        assert!(!mass_mention_is_new(true, &[], true, &[]));
+        assert!(!mass_mention_is_new(false, &["r2".into()], false, &["r2".into()]));
+        assert!(mass_mention_is_new(false, &[], true, &[]));
+        assert!(mass_mention_is_new(true, &[], false, &["r2".into()]));
+        assert!(!mass_mention_is_new(true, &["r2".into()], false, &[]));
+    }
+
+    #[test]
+    fn mencao_em_massa_caixa_nao_lidas_e_push_280() {
+        let mut data = default_data();
+        data.roles.push(role280("vet", "Veteranos", 1, &[]));
+        data.roles.push(role280("outro", "Outro", 1, &[]));
+        data.user_roles.insert("rafael".into(), "vet".into());
+        data.user_roles.insert("bia".into(), "outro".into());
+        let mut m_todos = msg250("m1", "Bia", "u2", "@todos bora", 20);
+        m_todos.mention_everyone = true;
+        let mut m_cargo = msg250("m2", "Bia", "u2", "@Veteranos bora", 30);
+        m_cargo.mention_role_ids = vec!["vet".into()];
+        let mut m_minha = msg250("m3", "Rafael", "u1", "@todos eu", 40);
+        m_minha.mention_everyone = true;
+        // @todos em canal privado sem acesso não avisa quem não vê
+        let mut secret = data.channels[0].clone();
+        secret.id = "secreto".into();
+        secret.private = true;
+        secret.allowed_role_ids = vec!["outro".into()];
+        data.channels.push(secret);
+        let mut m_priv = msg250("m4", "Bia", "u2", "@todos segredo", 50);
+        m_priv.channel_id = "secreto".into();
+        m_priv.mention_everyone = true;
+        data.messages.insert("geral".into(),
+            vec![msg250("m0", "Bia", "u2", "antes", 10), m_todos, m_cargo, m_minha]);
+        data.messages.insert("secreto".into(), vec![m_priv]);
+
+        let items = mentions_for(&data, "Rafael", "u1", false);
+        let kinds: Vec<&str> = items.iter()
+            .map(|i| i["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, vec!["role", "everyone"]); // recente primeiro, sem a minha/privada
+        // não-lidas depois do marcador contam as duas menções em massa
+        let marker = ReadMarker { id: "m0".into(), ts: 0 };
+        let list = data.messages["geral"].clone();
+        assert_eq!(unread_counts(&data, &list, Some(&marker), "Rafael", "u1"), (2, 2));
+
+        // push: @todos vai p/ quem tem inscrição (menos autor);
+        // @cargo só p/ quem tem o cargo
+        data.push_subs.insert("rafael".into(), vec![]);
+        data.push_subs.insert("caio".into(), vec![]);
+        data.push_subs.insert("bia".into(), vec![]);
+        let targets = push_mention_targets(&data, "@todos", "Bia", None, true, &[]);
+        assert_eq!(targets.len(), 2);
+        assert!(targets.iter().all(|(_, k)| *k == "everyone"));
+        let targets = push_mention_targets(
+            &data, "@Veteranos", "Bia", None, false, &["vet".into()]);
+        assert_eq!(targets, vec![("rafael".to_string(), "role")]);
+        // silêncio continua valendo p/ menção em massa (direct=true)
+        let prefs = NotifyPrefs {
+            muted_channels: vec!["geral".into()],
+            mentions_only_channels: vec![], muted_users: vec![],
+        };
+        assert!(!push_allowed(Some(&prefs), Some("geral"), "Bia", true));
+    }
+
+    #[test]
+    fn convite_criar_resgatar_expirar_revogar_280() {
+        let mut data = default_data();
+        let now = 1_000_000;
+        let code = generate_invite_code();
+        assert!(code.starts_with("FST-") && code.len() == 43);
+        assert!(looks_like_invite_code(&code.to_lowercase()));
+        assert!(!looks_like_invite_code("senha123"));
+        let invite = create_invite(&mut data, "Amigos", "Rafa", &code, 24, 1, now).unwrap();
+        // só hash guardado; lista pública sem código/hash
+        assert_ne!(invite.code_hash, code);
+        assert_eq!(invite.expires_at, now + 24 * 3_600_000);
+        let public = invite_public_json(&invite, now).to_string();
+        assert!(!public.contains(&code) && !public.contains("code_hash"));
+        // código errado não resgata; certo consome 1 e vincula
+        assert_eq!(redeem_invite(&mut data, "FST-0000", "u1", now).unwrap_err().0,
+                   "invite_invalid");
+        assert_eq!(redeem_invite(&mut data, &code.to_lowercase(), "u1", now).unwrap(),
+                   InviteRedeem::Consumed);
+        // vinculado reentra sem consumir, mesmo esgotado
+        assert_eq!(redeem_invite(&mut data, &code, "u1", now).unwrap(),
+                   InviteRedeem::Bound);
+        assert_eq!(data.invites[0].uses, 1);
+        // outro aparelho: esgotado
+        assert_eq!(redeem_invite(&mut data, &code, "u2", now).unwrap_err().0,
+                   "invite_exhausted");
+        // upload de quem entrou por convite: vinculado sim, alheio não
+        assert!(invite_bound_ok(&data, &code, "u1", now));
+        assert!(!invite_bound_ok(&data, &code, "u2", now));
+        // expirado e revogado recusam até vinculado
+        assert_eq!(redeem_invite(&mut data, &code, "u1", now + 25 * 3_600_000)
+            .unwrap_err().0, "invite_expired");
+        data.invites[0].revoked = true;
+        assert_eq!(redeem_invite(&mut data, &code, "u1", now).unwrap_err().0,
+                   "invite_revoked");
+        assert!(!invite_bound_ok(&data, &code, "u1", now));
+        // backup não leva convite (nem hash, nem rótulo)
+        let backup = sanitized_backup(&data).to_string();
+        assert!(!backup.contains("Amigos") && !backup.contains(&invite.code_hash));
+        // validações e limite de ativos
+        assert!(create_invite(&mut data, "x", "Rafa", &generate_invite_code(), -1, 0, now).is_err());
+        assert!(create_invite(&mut data, "x", "Rafa", &generate_invite_code(), 0, -1, now).is_err());
+        assert!(create_invite(&mut data, &"x".repeat(49), "Rafa",
+                              &generate_invite_code(), 0, 0, now).is_err());
+        let mut many = default_data();
+        for i in 0..MAX_INVITES_ACTIVE {
+            create_invite(&mut many, &format!("c{}", i), "Rafa",
+                          &generate_invite_code(), 0, 0, now).unwrap();
+        }
+        assert!(create_invite(&mut many, "extra", "Rafa",
+                              &generate_invite_code(), 0, 0, now).is_err());
+        // teto de vinculados
+        let mut full = default_data();
+        let code2 = generate_invite_code();
+        create_invite(&mut full, "cheio", "Rafa", &code2, 0, 0, now).unwrap();
+        full.invites[0].bound_user_ids =
+            (0..MAX_INVITE_BOUND).map(|i| format!("u{}", i)).collect();
+        assert_eq!(redeem_invite(&mut full, &code2, "novo", now).unwrap_err().0,
+                   "invite_full");
+    }
+
+    #[test]
+    fn youtube_titulo_oembed_280() {
+        let url = yt_oembed_url("dQw4w9WgXcQ");
+        assert!(url.starts_with("https://www.youtube.com/oembed?"), "{}", url);
+        assert!(url.contains("dQw4w9WgXcQ"));
+        assert_eq!(parse_yt_oembed_title(
+            br#"{"title":"  Meu Video  ","author_name":"x"}"#).as_deref(),
+            Some("Meu Video"));
+        assert!(parse_yt_oembed_title(br#"{"title":""}"#).is_none());
+        assert!(parse_yt_oembed_title(b"nao e json").is_none());
+        assert!(parse_yt_oembed_title(br#"{"sem":"titulo"}"#).is_none());
+        let long = format!("{{\"title\":\"{}\"}}", "a".repeat(300));
+        assert_eq!(parse_yt_oembed_title(long.as_bytes()).unwrap().chars().count(),
+                   MAX_YT_TITLE_CHARS);
+        // aplica no atual e na fila; item sumido/título vazio não muda
+        let mut yt = YtState::default();
+        yt.set_current(YtItem {
+            id: "i1".into(), video_id: "aaaaaaaaaaa".into(),
+            added_by: "Rafa".into(), added_at_ms: 0, title: String::new(),
+        }, 0.0, 0);
+        yt.queue.push(YtItem {
+            id: "i2".into(), video_id: "bbbbbbbbbbb".into(),
+            added_by: "Bia".into(), added_at_ms: 0, title: String::new(),
+        });
+        assert!(yt_apply_title(&mut yt, "i2", "Da fila"));
+        assert!(yt_apply_title(&mut yt, "i1", "Atual"));
+        assert!(!yt_apply_title(&mut yt, "i1", "Outro")); // já tem
+        assert!(!yt_apply_title(&mut yt, "sumiu", "X"));
+        assert!(!yt_apply_title(&mut yt, "i2", ""));
+        // yt_state sempre leva title (vazio enquanto não buscou)
+        let json = yt.to_json(0);
+        assert_eq!(json["current"]["title"], "Atual");
+        assert_eq!(json["queue"][0]["title"], "Da fila");
+    }
+
+    #[test]
+    fn data_antigo_280_abre_sem_campos_novos() {
+        let old = r##"{"channels":[{"id":"geral","name":"geral","type":"text"},
+          {"id":"voz","name":"Voz","type":"voice"}],
+          "roles":[{"id":"r1","name":"Mod","color":"#ff0000"}],
+          "messages":{"geral":[{"id":"m1","channel_id":"geral","author":"Rafa",
+            "content":"oi @todos","timestamp":1}]}}"##;
+        let data: PersistedData = serde_json::from_str(old).unwrap();
+        assert_eq!(data.channels[1].user_limit, 0);
+        assert_eq!(data.channels[1].bitrate_kbps, 0);
+        assert!(data.channels[0].speak_role_ids.is_empty());
+        assert_eq!(data.roles[0].position, 0);
+        assert!(!data.messages["geral"][0].mention_everyone);
+        assert!(data.invites.is_empty());
+        // vazio/zero não polui o data.json (skip_serializing)
+        let out = serde_json::to_string(&data).unwrap();
+        for absent in ["user_limit", "bitrate_kbps", "speak_role_ids",
+                       "mention_everyone", "mention_role_ids", "invites"] {
+            assert!(!out.contains(absent), "{} vazou: {}", absent, out);
+        }
+        // position do cargo zerada também não sai
+        let roles_out = serde_json::to_string(&data.roles).unwrap();
+        assert!(!roles_out.contains("position"), "{}", roles_out);
+        // com valor, serializa p/ o cliente (welcome/canais/cargos)
+        let mut data = data;
+        data.channels[1].user_limit = 4;
+        data.channels[1].bitrate_kbps = 96;
+        data.roles[0].position = 7;
+        let out = serde_json::to_string(&data).unwrap();
+        assert!(out.contains("\"user_limit\":4"));
+        assert!(out.contains("\"bitrate_kbps\":96"));
+        assert!(out.contains("\"position\":7"));
+    }
+
+    #[test]
+    fn presenca_speak_blocked_derivada_280() {
+        let mut data = default_data();
+        data.roles.push(role280("vip", "VIP", 1, &[]));
+        data.user_roles.insert("bia".into(), "vip".into());
+        let chan = data.channels.iter_mut().find(|c| c.id == "voz-geral").unwrap();
+        chan.speak_role_ids = vec!["vip".into()];
+        let ze = Presence {
+            id: "c1".into(), name: "Ze".into(),
+            voice_channel: Some("voz-geral".into()), ..Default::default()
+        };
+        let bia = Presence {
+            id: "c2".into(), name: "Bia".into(),
+            voice_channel: Some("voz-geral".into()), ..Default::default()
+        };
+        let dono = Presence {
+            id: "c3".into(), name: "Rafa".into(), is_owner: true,
+            voice_channel: Some("voz-geral".into()), ..Default::default()
+        };
+        let users = vec![ze, bia, dono];
+        let seen = presence_for_data(&users, "c1", Some(&data));
+        assert!(seen.iter().find(|u| u.id == "c1").unwrap().speak_blocked);
+        assert!(!seen.iter().find(|u| u.id == "c2").unwrap().speak_blocked);
+        assert!(!seen.iter().find(|u| u.id == "c3").unwrap().speak_blocked);
+    }
+
+    #[tokio::test]
+    async fn refresh_limpa_tela_sem_permissao_280() {
+        let mut data = default_data();
+        data.roles.push(role280("vip", "VIP", 1, &[]));
+        let chan = data.channels.iter_mut().find(|c| c.id == "voz-geral").unwrap();
+        chan.speak_role_ids = vec!["vip".into()];
+        chan.screen_role_ids = vec!["vip".into()];
+        let state = test_state(data, "/tmp/fst-test-280.json".into());
+        let mut client = test_client("c1", "Ze", Some("voz-geral"));
+        client.presence.screen = true;
+        state.clients.lock().await.insert("c1".into(), client);
+        refresh_presence_permissions(&state).await;
+        let clients = state.clients.lock().await;
+        let c = clients.get("c1").unwrap();
+        assert!(c.presence.speak_blocked);
+        assert!(!c.presence.screen); // tela sem permissão parou
+    }
+
+    #[tokio::test]
+    async fn snapshot_280_convites_e_campos_do_canal() {
+        let mut data = default_data();
+        data.roles.push(role280("mod", "Mod", 5, &["kick"]));
+        data.user_roles.insert("bia".into(), "mod".into());
+        let code = generate_invite_code();
+        let invite = create_invite(&mut data, "Amigos", "Rafa", &code, 0, 3, 1000).unwrap();
+        let chan = data.channels.iter_mut().find(|c| c.id == "voz-geral").unwrap();
+        chan.user_limit = 4;
+        chan.bitrate_kbps = 96;
+        chan.speak_role_ids = vec!["mod".into()];
+        let state = test_state(data, "/tmp/fst-test-280b.json".into());
+        // dono vê convites (sem hash/código) e campos do canal
+        let snap = build_admin_snapshot(&state, "Rafa", true).await;
+        assert_eq!(snap["invites"].as_array().unwrap().len(), 1);
+        assert_eq!(snap["invites"][0]["label"], "Amigos");
+        let text = snap.to_string();
+        assert!(!text.contains(&code) && !text.contains(&invite.code_hash));
+        let voz = snap["channels"].as_array().unwrap().iter()
+            .find(|c| c["id"] == "voz-geral").unwrap();
+        assert_eq!(voz["user_limit"], 4);
+        assert_eq!(voz["bitrate_kbps"], 96);
+        assert_eq!(voz["speak_role_ids"], serde_json::json!(["mod"]));
+        // moderador não vê convites nem listas de permissão do canal
+        let snap = build_admin_snapshot(&state, "Bia", false).await;
+        assert_eq!(snap["invites"].as_array().unwrap().len(), 0);
+        let voz = snap["channels"].as_array().unwrap().iter()
+            .find(|c| c["id"] == "voz-geral").unwrap();
+        assert_eq!(voz["speak_role_ids"], serde_json::json!([]));
+        assert_eq!(voz["user_limit"], 4);
     }
 }

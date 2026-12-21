@@ -49,6 +49,17 @@ function nameHtml(name, isOwner) {
   return escapeHtml(name) + badge;
 }
 function can(perm) { return hasPerm(state.myPermissions, state.isOwner, perm); }
+function myRoleId() {
+  return (state.userRoles || {})[String(state.name || "").trim().toLowerCase()] || null;
+}
+// Permissão por canal p/ mim (item 56): a lista vem no canal
+// (welcome/channels_updated); servidor continua mandando de verdade.
+function iCanInChannel(channel, kind) {
+  return channelPermAllows(channel, kind, myRoleId(), state.isOwner);
+}
+function currentTextChannel() {
+  return state.dmCurrent ? null : channelById(state.currentChannel);
+}
 function isMod() { return isModeratorClient(state.myPermissions, state.isOwner); }
 function isOwnerName(name) {
   const u = state.users.find((x) => x.name.toLowerCase() === String(name || "").toLowerCase());
@@ -85,7 +96,10 @@ const defaultSettings = {
   pttDelayMs: 200,        // atraso ao soltar o apertar-para-falar
   vadSensitivity: 50,
   screenQuality: "720p30",
-  userVolumes: {},        // user_id -> 0..200 (só para mim; >100 amplifica)
+  userVolumes: {},        // user_id -> 0..200 (voz; só para mim; >100 amplifica)
+  screenVolumes: {},      // user_id -> 0..200 (áudio da transmissão, separado da voz)
+  duckingEnabled: true,   // abaixar tela/YouTube quando alguém fala (padrão ligado)
+  duckingIntensity: 50,   // 0..90 (% que abaixa; 50 = metade do volume)
   ytVolume: 80,
   notifications: true,
   theme: "onix",          // tema visual (só neste navegador)
@@ -112,6 +126,7 @@ let settings = { ...defaultSettings };
 try {
   const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
   settings = { ...defaultSettings, ...saved, userVolumes: saved.userVolumes || {},
+               screenVolumes: saved.screenVolumes || {},
                collapsedCats: saved.collapsedCats || {} };
 } catch { /* usa padrão */ }
 function saveSettings() {
@@ -454,6 +469,9 @@ function validPersonalCode(code) {
 function isServerSilenced(user, now) {
   if (!user) return false;
   if (user.server_muted || user.server_deafened) return true;
+  // sem permissão de falar nesta sala (2.8.0): ouvintes calam igual
+  // ao mute do dono/castigo — o servidor já deriva speak_blocked
+  if (user.speak_blocked) return true;
   // sala AFK: totalmente mutado (ninguém ouve voz nem áudio de tela)
   if (user.afk_muted) return true;
   // castigo temporário: ouvintes também calam essa pessoa
@@ -501,6 +519,11 @@ function peerVolumePlan(outputVol, userVol, opts = {}) {
   const out = Math.min(100, Math.max(0, Number(outputVol) || 0)) / 100;
   const user = Math.min(200, Math.max(0, Number(userVol ?? 100))) / 100;
   let effective = out * user;
+  // ducking (2.8.0): fator 0..1 sobre o volume manual da transmissão;
+  // o volume guardado não muda, então mexer no slider durante o
+  // ducking não briga com ele (vale base × fator)
+  if (opts.duckFactor != null)
+    effective *= Math.min(1, Math.max(0, Number(opts.duckFactor) || 0));
   if (opts.deafened || opts.serverSilenced || opts.screenHidden) effective = 0;
   if (effective > 1) return { effective, element: 0, gain: effective };
   return { effective, element: effective, gain: 0 };
@@ -1229,10 +1252,12 @@ function replyTargetsMe(replyTo, myName, myUserId) {
   return !!me && author === me;
 }
 // Como esta mensagem de canal me chama: "reply" (responderam uma
-// mensagem minha), "mention" (@apelido) ou null. Com os dois, é
-// "reply" uma vez só — contador/caixa/toast não duplicam. Mensagem
-// minha (inclusive responder a mim mesmo) nunca me chama.
-function messageCallKind(m, myName, myUserId) {
+// mensagem minha), "mention" (@apelido), "everyone" (@todos) ou
+// "role" (@meu-cargo) — ou null. Prioridade igual à do servidor
+// (reply > mention > everyone > role), uma vez só: contador/caixa/
+// toast não duplicam. @cargo só chama quem TEM o cargo (myRoleId).
+// Mensagem minha (inclusive @todos meu) nunca me chama.
+function messageCallKind(m, myName, myUserId, myRoleId) {
   if (!m) return null;
   const authorId = String(m.author_id || m.from_id || "");
   if (authorId && myUserId && authorId === String(myUserId)) return null;
@@ -1243,6 +1268,9 @@ function messageCallKind(m, myName, myUserId) {
   }
   if (replyTargetsMe(m.reply_to, myName, myUserId)) return "reply";
   if (mentionsName(m.content, myName)) return "mention";
+  if (m.mention_everyone) return "everyone";
+  if (myRoleId && Array.isArray(m.mention_role_ids) &&
+      m.mention_role_ids.includes(myRoleId)) return "role";
   return null;
 }
 // Silêncio (item 28): preferências sincronizadas com o servidor
@@ -1535,6 +1563,255 @@ function nickChangeWarning(oldNick, newNick) {
     `o que ficou nele (se ninguém mais usar esse apelido).`;
 }
 
+// --- pacote 2.8.0 (servidor/funções): YouTube, @todos/@cargo,
+// volume de transmissão + ducking, limite/bitrate/permissões de
+// canal, convites e diagnóstico de voz ---
+// Parar o YouTube (⏹) só pede confirmação quando há fila ou o vídeo
+// foi colocado por outra pessoa (item 37): parar o próprio vídeo sem
+// fila é gesto comum e confirmar sempre só irrita; com fila ou vídeo
+// alheio, parar apaga o que os outros iam ver — aí confirma.
+function ytStopNeedsConfirm(current, queue, myName) {
+  if (Array.isArray(queue) && queue.length) return true;
+  if (!current) return false;
+  const mine = String(myName || "").trim().toLowerCase();
+  return String(current.added_by || "").trim().toLowerCase() !== mine;
+}
+// Rótulo de um item do YouTube: título do servidor quando houver,
+// senão o video_id (item 37).
+function ytItemLabel(item) {
+  if (!item) return "";
+  return String(item.title || "").trim() || String(item.video_id || "");
+}
+// Erro do player que pula sozinho (item 37): 101/150 = dono bloqueou
+// a incorporação; 100 = vídeo removido/privado. Outros erros (ex.: 2
+// parâmetro inválido, 5 HTML5) não pulam: podem ser passageiros.
+function ytErrorShouldSkip(code) {
+  return code === 100 || code === 101 || code === 150;
+}
+// Menção em massa no texto (item 48), espelho do servidor: token
+// único após o @ (letras/números/_), fronteira que não cola palavra
+// nem e-mail, sem caixa/acento. Cargo com espaço casa sem espaços
+// ("Mod Chefe" = @ModChefe). Devolve ids E nomes (p/ confirmação).
+function roleMentionToken(name) {
+  return String(name || "").replace(/\s+/g, "");
+}
+function detectMassMentionsClient(content, roles) {
+  const text = String(content ?? "");
+  const byToken = new Map();
+  for (const role of roles || []) {
+    if (!role || !role.id) continue;
+    const key = foldText(roleMentionToken(role.name));
+    if (key && !byToken.has(key)) byToken.set(key, role);
+  }
+  let everyone = false;
+  const roleIds = [], roleNames = [];
+  const re = /@([\p{L}\p{N}_]+)/gu;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const prev = m.index > 0 ? text[m.index - 1] : "";
+    if (/[\p{L}\p{N}_.]/u.test(prev)) continue; // e-mail/palavra colada
+    const token = foldText(m[1]);
+    if (token === "todos" || token === "everyone" || token === "here")
+      everyone = true;
+    const role = byToken.get(token);
+    if (role && !roleIds.includes(role.id)) {
+      roleIds.push(role.id);
+      roleNames.push(role.name);
+    }
+  }
+  return { everyone, roleIds, roleNames };
+}
+function massMentionConfirmText(det) {
+  const parts = [];
+  if (det && det.everyone) parts.push("todo mundo (@todos)");
+  for (const name of (det && det.roleNames) || [])
+    parts.push(`o cargo ${name}`);
+  if (!parts.length) return "";
+  return `📣 Isso vai avisar ${parts.join(" e ")}. Enviar assim mesmo?`;
+}
+// Edição: só pede confirmação se a massa é NOVA (igual ao servidor).
+function massMentionIsNewClient(oldEveryone, oldRoleIds, det) {
+  if (!det) return false;
+  if (det.everyone && !oldEveryone) return true;
+  const old = Array.isArray(oldRoleIds) ? oldRoleIds : [];
+  return (det.roleIds || []).some((id) => !old.includes(id));
+}
+// Ducking (item 49): abaixa tela/YouTube enquanto alguém fala.
+// Padrão LIGADO suave (intensidade 50% = metade do volume): quem
+// está na sala de voz quer ouvir a conversa por cima do vídeo; dá
+// para desligar/ajustar nas configurações. Volta ao normal só
+// ~0,5s depois do silêncio (não bombeia entre palavras). A voz de
+// ninguém é abaixada — só transmissão e YouTube.
+const DUCKING_HOLD_MS = 500;
+function duckingTargetFactor({ enabled, intensityPct, someoneSpeaking,
+                               lastSpokeAt, now } = {}) {
+  if (!enabled) return 1;
+  const intensity = Math.min(90, Math.max(0, Number(intensityPct) || 0));
+  if (!intensity) return 1;
+  const speaking = !!someoneSpeaking ||
+    (lastSpokeAt && (Number(now) || 0) - lastSpokeAt < DUCKING_HOLD_MS);
+  return speaking ? 1 - intensity / 100 : 1;
+}
+// Passo da transição suave do ducking: aproxima o fator atual do
+// alvo sem salto (chamado a cada ~50ms por quem anima).
+function duckingStepFactor(current, target) {
+  const cur = Math.min(1, Math.max(0, Number(current ?? 1)));
+  const tgt = Math.min(1, Math.max(0, Number(target ?? 1)));
+  if (Math.abs(cur - tgt) < 0.02) return tgt;
+  return cur + (tgt - cur) * 0.35;
+}
+// Permissão por canal (item 56): lista vazia/ausente = todo mundo;
+// com cargos, só quem tem um deles; dono sempre pode (moderador não
+// é isento — o cargo dele precisa estar na lista, igual ao servidor).
+function roleListAllowsClient(roleIds, myRoleId, isOwner) {
+  if (isOwner) return true;
+  if (!Array.isArray(roleIds) || !roleIds.length) return true;
+  return !!myRoleId && roleIds.includes(myRoleId);
+}
+function channelPermAllows(channel, kind, myRoleId, isOwner) {
+  if (!channel) return true;
+  const key = kind === "attach" ? "attach_role_ids"
+    : kind === "screen" ? "screen_role_ids" : "speak_role_ids";
+  return roleListAllowsClient(channel[key], myRoleId, isOwner);
+}
+// Ocupação da sala de voz (item 54): "3/5" com limite; sem limite,
+// só a contagem quando há gente ("" = nada a mostrar).
+function voiceOccupancyLabel(count, limit) {
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  const lim = Math.floor(Number(limit) || 0);
+  if (lim > 0) return `${n}/${lim}`;
+  return n ? String(n) : "";
+}
+function voiceRoomIsFull(count, limit) {
+  const lim = Math.floor(Number(limit) || 0);
+  return lim > 0 && Math.max(0, Math.floor(Number(count) || 0)) >= lim;
+}
+// Bitrate do canal (item 54): teto por envio em bps; 0/ausente = sem
+// teto do canal. Vale o MENOR entre o teto existente (preset/por
+// espectador/configuração) e o do canal.
+function channelBitrateCapBps(channel) {
+  const kbps = Math.floor(Number(channel && channel.bitrate_kbps) || 0);
+  return kbps > 0 ? kbps * 1000 : 0;
+}
+function cappedBitrateBps(baseBps, capBps) {
+  const base = Math.max(0, Math.floor(Number(baseBps) || 0));
+  const cap = Math.max(0, Math.floor(Number(capBps) || 0));
+  if (!cap) return base;
+  return base ? Math.min(base, cap) : cap;
+}
+// Convites (item 55): estado p/ a lista do painel. A ordem importa:
+// revogado/expirado/esgotado vencem o "active" que veio do servidor
+// (ele pode estar velho se a lista ficou aberta).
+function inviteStatus(invite, nowMs) {
+  const inv = invite || {};
+  const now = Number(nowMs) || 0;
+  if (inv.revoked) return { key: "revoked", label: "revogado" };
+  if (inv.expires_at && inv.expires_at <= now)
+    return { key: "expired", label: "expirado" };
+  if (inv.max_uses && (inv.uses || 0) >= inv.max_uses)
+    return { key: "exhausted", label: "esgotado" };
+  return { key: "active", label: "ativo" };
+}
+function inviteUsesLabel(invite) {
+  const inv = invite || {};
+  const uses = Math.max(0, Math.floor(Number(inv.uses) || 0));
+  const max = Math.floor(Number(inv.max_uses) || 0);
+  return max > 0 ? `${uses}/${max} uso(s)` : `${uses} uso(s) · ilimitado`;
+}
+// Diagnóstico (item 86): resume o RTCStatsReport de um peer — par de
+// candidatos escolhido (direto x relay), codecs, perda/jitter/RTT de
+// entrada. Defensivo: relatório parcial vira nulls, nunca quebra.
+function summarizePeerDiag(reports) {
+  const byId = new Map();
+  for (const r of reports || []) if (r && r.id) byId.set(r.id, r);
+  const out = {
+    candidatePair: null, localCandidateType: null,
+    remoteCandidateType: null, protocol: null, relay: false,
+    rttMs: null, jitterMs: null, lossPct: null,
+    audioCodec: null, videoCodec: null,
+    audioPackets: null, videoPackets: null,
+  };
+  let lost = 0, received = 0, hasLoss = false;
+  for (const r of reports || []) {
+    if (!r) continue;
+    if (r.type === "candidate-pair" &&
+        (r.nominated || r.state === "succeeded")) {
+      const local = byId.get(r.localCandidateId);
+      const remote = byId.get(r.remoteCandidateId);
+      out.candidatePair = r.state || "succeeded";
+      out.localCandidateType = (local && local.candidateType) || null;
+      out.remoteCandidateType = (remote && remote.candidateType) || null;
+      out.protocol = (local && local.protocol) ||
+        (remote && remote.protocol) || null;
+      out.relay = out.localCandidateType === "relay" ||
+        out.remoteCandidateType === "relay";
+      if (typeof r.currentRoundTripTime === "number")
+        out.rttMs = r.currentRoundTripTime * 1000;
+    } else if (r.type === "inbound-rtp") {
+      const codec = byId.get(r.codecId);
+      const mime = codec && codec.mimeType ? String(codec.mimeType) : null;
+      if (typeof r.jitter === "number")
+        out.jitterMs = Math.max(out.jitterMs || 0, r.jitter * 1000);
+      if (typeof r.packetsReceived === "number") {
+        hasLoss = true;
+        received += r.packetsReceived;
+        lost += r.packetsLost || 0;
+      }
+      if (r.kind === "audio" || r.mediaType === "audio") {
+        if (mime) out.audioCodec = mime;
+        if (typeof r.packetsReceived === "number")
+          out.audioPackets = r.packetsReceived;
+      } else if (r.kind === "video" || r.mediaType === "video") {
+        if (mime) out.videoCodec = mime;
+        if (typeof r.packetsReceived === "number")
+          out.videoPackets = r.packetsReceived;
+      }
+    } else if (r.type === "remote-inbound-rtp" &&
+        typeof r.roundTripTime === "number" && out.rttMs === null) {
+      out.rttMs = r.roundTripTime * 1000;
+    }
+  }
+  if (hasLoss && lost + received > 0)
+    out.lossPct = (lost / (lost + received)) * 100;
+  return out;
+}
+// Motivo provável de não ouvir a pessoa, em português simples
+// (item 86). A ordem é do mais certo/óbvio para o mais vago.
+function diagReason(d = {}) {
+  if (d.speakBlocked)
+    return "Ele(a) está sem permissão de falar nesta sala — ninguém ouve a voz dele(a) aqui.";
+  if (d.serverMuted)
+    return "Ele(a) foi mutado(a) pelo dono — ninguém ouve até o dono liberar.";
+  if (d.timeout)
+    return "Ele(a) está de castigo — ninguém ouve até o prazo acabar.";
+  if (d.afkMuted)
+    return "Ele(a) está na sala AFK, totalmente mutado(a).";
+  if (d.muted)
+    return "Ele(a) está com o microfone mutado.";
+  if (d.myDeafened)
+    return "Você está ensurdecido(a) — não ouve ninguém da sala.";
+  if (d.myAfkMuted)
+    return "Você está no AFK, totalmente mutado(a) — volte para outra sala para ouvir.";
+  if (Number(d.myVolumePct) === 0)
+    return "Seu volume dele(a) está em 0% neste aparelho — suba o slider no quadro dele(a).";
+  if (!d.hasPeer)
+    return "Ainda não há conexão de voz com ele(a) neste aparelho (vocês precisam estar na mesma sala).";
+  if (d.iceState === "failed" || d.iceState === "disconnected" ||
+      d.connectionState === "failed" || d.connectionState === "disconnected")
+    return "A conexão direta com ele(a) caiu ou não fechou (internet fechada/CGNAT de um dos lados). Sair e entrar de novo na voz costuma resolver.";
+  if (d.relay && d.lossPct != null && d.lossPct >= 5)
+    return "A conexão com ele(a) está via relay (servidor intermediário) com perda alta — a voz corta ou some.";
+  if (d.lossPct != null && d.lossPct >= 5)
+    return "Perda de pacotes alta na conexão com ele(a) — a voz corta ou some.";
+  if (d.rttMs != null && d.rttMs >= 300)
+    return "Ping muito alto com ele(a) — a voz chega atrasada e picotada.";
+  if (d.micTrackState === "missing")
+    return "A trilha de microfone dele(a) ainda não chegou aqui — espere alguns segundos ou peça para ele(a) sair e entrar na voz.";
+  if (d.micTrackState === "muted")
+    return "A trilha de microfone dele(a) está muda no momento (ele(a) pode estar sem falar, ou o microfone dele(a) parou de enviar).";
+  return "Parece tudo certo por aqui — se ele(a) falar e você não ouvir, confira o volume dele(a) e a saída de áudio nas configurações.";
+}
+
 /* === lógica pura (testável) — fim === */
 
 // ---------------------------------------------------------------------------
@@ -1691,6 +1968,7 @@ const state = {
   bans: null, ownerLog: null, // null = ainda não pedido/sem resposta
   ownerPins: null, // apelidos com código pessoal (só dono recebe)
   admin: null, // snapshot do painel (dono completo; moderador limitado)
+  invites: [], // convites (só dono; snapshot/invites_updated, sem código)
   adminTab: "overview",
   roles: [], userRoles: {}, // cargos (um por apelido, com permissões)
   server: { name: "FST", subtitle: "Fracos e sem talento", icon: null,
@@ -1710,6 +1988,7 @@ const voice = {
   camStream: null, screenStream: null,
   muted: false, deafened: false,
   serverMuted: false, serverDeafened: false, // forçado pelo dono
+  speakBlocked: false, // sem permissão de falar nesta sala (2.8.0)
   afkMuted: false, // na sala AFK: totalmente mutado (derivado do servidor)
   vadOpen: false, vadHangoverUntil: 0,
   pttDown: false, pttOpen: false, pttReleaseTimer: null,
@@ -1960,6 +2239,8 @@ function noteMentionArrival(m, kind = "mention") {
       timestamp: m.timestamp, system: !!m.system,
       // resposta direta entra na caixa igual menção (item 26)
       is_reply: kind === "reply", kind,
+      mention_everyone: !!m.mention_everyone,
+      mention_role_ids: m.mention_role_ids || [],
       reply_to: m.reply_to || null,
     });
     state.mentionsItems = state.mentionsItems.slice(0, 100);
@@ -2035,7 +2316,9 @@ function updateLayout() {
   $("yt-placeholder").classList.toggle("hidden", !(ytCurrent && !layout.ytWatching));
   if (ytCurrent && !layout.ytWatching) {
     $("yt-placeholder-title").textContent =
-      "▶ YouTube juntos tocando (fechado só para você, sem consumir rede/CPU aqui) — colocado por " + yt.server.current.added_by;
+      "▶ YouTube juntos tocando (fechado só para você, sem consumir rede/CPU aqui) — " +
+      (ytItemLabel(yt.server.current) ? ytItemLabel(yt.server.current) + " · " : "") +
+      "colocado por " + yt.server.current.added_by;
   }
   // foco: YouTube focado só faz sentido com painel visível
   if (layout.focusedKey === "yt" && $("yt-panel").classList.contains("hidden"))
@@ -2153,6 +2436,8 @@ async function loadConfig() {
     }
   } catch { /* servidor local: segue com STUN padrão */ }
   $("senha-input").classList.toggle("hidden", !state.senhaRequired);
+  const senhaHint = $("senha-hint");
+  if (senhaHint) senhaHint.classList.toggle("hidden", !state.senhaRequired);
 }
 
 const PING_INTERVAL_MS = 5000;
@@ -2393,6 +2678,7 @@ function handleServerEvent(msg) {
            channelById(state.voiceChatChannel).type !== "voice"))
         state.voiceChatChannel = null; // sala sumiu enquanto estava fora
       restoreDraft(); // rascunho persistido do destino atual volta à caixa
+      updateAttachPermission();
       renderChannels(); renderMessages(); renderMembers(); updatePinsUi();
       maybeShowRules();
       const restoreVoiceChat = state.dmCurrent ? null : state.voiceChatChannel;
@@ -2426,6 +2712,7 @@ function handleServerEvent(msg) {
         } catch {}
         $("senha-input").value = "";
         $("senha-input").classList.remove("hidden");
+        if ($("senha-hint")) $("senha-hint").classList.remove("hidden");
         state.senhaRequired = true;
       }
       if (plan.clearDonoSenha) {
@@ -2455,6 +2742,37 @@ function handleServerEvent(msg) {
       break;
     }
     case "error": {
+      // menção em massa sem confirmação (item 48): o servidor recusou
+      // (ex.: cargo criado agora / perdi a moderação no meio). Pergunta
+      // aqui e reenvia confirmado uma vez; recusar mantém o texto.
+      if (msg.code === "mass_mention_confirm" && state.authed) {
+        handleMassMentionRefusal(msg);
+        break;
+      }
+      // convite inválido/revogado/expirado/esgotado: não guardar o
+      // código lembrado p/ não falhar sozinho a cada abertura (55)
+      if (typeof msg.code === "string" && msg.code.startsWith("invite_")) {
+        try {
+          if (/^FST-/i.test(localStorage.getItem("fst-senha") || ""))
+            localStorage.removeItem("fst-senha");
+        } catch {}
+        if (/^FST-/i.test(state.senha || "")) state.senha = "";
+      }
+      // sala cheia / sala privada recusou o voice_join (item 54):
+      // desfaz a entrada otimista e volta p/ onde eu estava
+      if (state.authed && pendingVoiceJoin &&
+          /sala cheia|essa sala é privada/i.test(msg.message || "")) {
+        const pending = pendingVoiceJoin;
+        pendingVoiceJoin = null;
+        toast("🔊 " + (msg.message || "Não deu para entrar nessa sala."), 7000);
+        if (voice.channelId === pending.channelId) {
+          leaveVoice(false);
+          if (pending.prevChannelId &&
+              pending.prevChannelId !== pending.channelId)
+            joinVoice(pending.prevChannelId).catch(() => {});
+        }
+        break;
+      }
       // texto recusado volta p/ a caixa/rascunho (2.7.0) antes do aviso
       const restoreNote = msg.restore ? applyRestore(msg.restore) : "";
       const text = (msg.message || "Erro ao entrar.") + restoreNote;
@@ -2567,6 +2885,9 @@ function handleServerEvent(msg) {
         if (u.member_since) state.memberSince[key] = u.member_since;
       }
       const meNow = state.users.find((u) => u.id === state.clientId);
+      if (meNow && pendingVoiceJoin &&
+          meNow.voice_channel === pendingVoiceJoin.channelId)
+        pendingVoiceJoin = null; // servidor confirmou a entrada
       if (meNow) {
         state.isOwner = !!meNow.is_owner;
         if (Array.isArray(meNow.permissions)) state.myPermissions = meNow.permissions;
@@ -2582,6 +2903,11 @@ function handleServerEvent(msg) {
           if (voice.serverDeafened) { voice.deafened = true; voice.muted = true; }
           updateMicGate(); updateVoiceButtons();
           for (const peer of voice.peers.values()) applyPeerVolume(peer);
+        }
+        if (!!meNow.speak_blocked !== voice.speakBlocked) {
+          voice.speakBlocked = !!meNow.speak_blocked;
+          if (voice.speakBlocked) voice.speaking = false;
+          updateMicGate(); updateVoiceButtons();
         }
         if (!!meNow.afk_muted !== voice.afkMuted) {
           voice.afkMuted = !!meNow.afk_muted;
@@ -2674,7 +3000,7 @@ function handleServerEvent(msg) {
       chanList.push(m);
       const viewing = !state.dmCurrent && m.channel_id === state.currentChannel;
       // @apelido OU resposta a mensagem minha (item 26), uma vez só
-      const callKind = messageCallKind(m, state.name, myUserId);
+      const callKind = messageCallKind(m, state.name, myUserId, myRoleId());
       const mentionedMe = !!callKind;
       if (viewing) {
         // appendMessageEl decide a rolagem: perto do fim ou minha
@@ -2765,6 +3091,7 @@ function handleServerEvent(msg) {
         $("channel-topic").textContent = "Chat de texto da sala de voz — só quem está na sala escreve; o histórico fica guardado.";
       }
       renderChannels();
+      applyChannelLimitsUi(); // limite/bitrate/permissões novos valem já
       break;
     }
     case "channel_deleted": {
@@ -2952,11 +3279,43 @@ function handleServerEvent(msg) {
       requestOwnerAdmin();
       if (adminIsOpen()) setTimeout(requestAdminSnapshot, 350);
       break;
+    case "invite_created": {
+      finishInvitePending();
+      if (msg.invite && !state.invites.some((x) => x.id === msg.invite.id))
+        state.invites = [msg.invite, ...state.invites];
+      if (msg.code) {
+        // código aparece UMA vez, só nesta tela — nunca é guardado
+        $("admin-invite-code").value = msg.code;
+        $("admin-invite-created").classList.remove("hidden");
+        $("admin-invite-label").value = "";
+        toast("🎟️ Convite criado! Copie o código agora — ele não aparece de novo.", 8000);
+      } else if (msg.duplicate) {
+        toast("🎟️ Esse convite já tinha sido criado (pedido repetido) — o código só aparece na primeira vez. Se perdeu, revogue e crie outro.", 8000);
+      }
+      if (state.admin) { state.admin.invites = state.invites; renderAdmin(); }
+      break;
+    }
+    case "invite_revoked": {
+      if (msg.invite) {
+        state.invites = state.invites.map((x) =>
+          x.id === msg.invite.id ? msg.invite : x);
+        toast(msg.duplicate
+          ? "🎟️ Esse convite já estava revogado."
+          : "🎟️ Convite revogado. Quem já entrou continua dentro.");
+      }
+      if (state.admin) { state.admin.invites = state.invites; renderAdmin(); }
+      break;
+    }
+    case "invites_updated":
+      if (Array.isArray(msg.invites)) state.invites = msg.invites;
+      if (state.admin) { state.admin.invites = state.invites; renderAdmin(); }
+      break;
     case "admin_snapshot":
       // captura a edição em andamento ANTES de trocar o snapshot
       // (as chaves usam os ids do snapshot velho) — item 15
       pendingAdminEdits = captureAdminEdits();
       state.admin = msg;
+      if (Array.isArray(msg.invites)) state.invites = msg.invites;
       if (Array.isArray(msg.bans)) state.bans = normalizeBans(msg.bans);
       if (Array.isArray(msg.owner_log)) state.ownerLog = normalizeOwnerLog(msg.owner_log);
       renderAdmin();
@@ -2983,6 +3342,7 @@ function handleServerEvent(msg) {
       updateAdminVisibility();
       renderChannels(); renderMembers(); renderVoiceTiles();
       renderMessages(false); // preserva rolagem/edição/spoiler (2.7.0)
+      applyChannelLimitsUi();
       if (adminIsOpen()) setTimeout(requestAdminSnapshot, 350);
       break;
     case "server_updated":
@@ -3025,6 +3385,7 @@ function handleServerEvent(msg) {
       }
       if (voice.channelId && !voice.channelId.startsWith("call:") && !channelById(voice.channelId)) leaveVoice(false);
       renderChannels(); renderMembers();
+      applyChannelLimitsUi();
       if (adminIsOpen()) setTimeout(requestAdminSnapshot, 350);
       break;
     case "rules_accepted":
@@ -3108,14 +3469,18 @@ function applyServerIdentity() {
 // ou pessoa silenciada não faz som/toast/notificação nem de menção;
 // só-menções avisa o direto normal.
 function maybeNotifyMention(m, kind) {
-  const callKind = kind || messageCallKind(m, state.name, myUserId);
+  const callKind = kind || messageCallKind(m, state.name, myUserId, myRoleId());
   if (!callKind || !state.name) return false;
   if (!notifyDecision({ prefs: state.notifyPrefs,
       channelId: m.channel_id, author: m.author, direct: true }).alert)
     return false;
   if (!settings.notifications) return true; // sem som/toast/bandeja
-  const verb = callKind === "reply" ? "respondeu você" : "mencionou você";
-  const title = callKind === "reply" ? "FST — resposta" : "FST — menção";
+  const verb = callKind === "reply" ? "respondeu você"
+    : callKind === "everyone" ? "mencionou @todos"
+    : callKind === "role" ? "mencionou seu cargo" : "mencionou você";
+  const title = callKind === "reply" ? "FST — resposta"
+    : callKind === "everyone" ? "FST — @todos"
+    : callKind === "role" ? "FST — seu cargo" : "FST — menção";
   const preview = String(m.content || "[anexo]");
   playSound("mention");
   notifyTray(title, `${m.author} ${verb}: ${preview.slice(0, 120)}`);
@@ -3169,10 +3534,18 @@ function renderChannels() {
   };
   const voiceRow = (c) => {
     const occupants = state.users.filter((u) => u.voice_channel === c.id);
+    // ocupação conta pessoas (user_id distintos), igual ao servidor
+    const occupantCount = new Set(occupants.map((u) => u.user_id || u.id)).size;
+    const occLabel = voiceOccupancyLabel(occupantCount, c.user_limit);
+    const roomFull = voiceRoomIsFull(occupantCount, c.user_limit) &&
+      voice.channelId !== c.id;
+    const limitTag = (c.user_limit || c.bitrate_kbps)
+      ? `<span class="voice-limit-tag${roomFull ? " full" : ""}" title="${c.user_limit ? `Limite da sala: ${c.user_limit} pessoa(s)${roomFull ? " — sala cheia" : ""}` : ""}${c.user_limit && c.bitrate_kbps ? " · " : ""}${c.bitrate_kbps ? `Bitrate máximo de envio nesta sala: ${c.bitrate_kbps} kbps` : ""}">${c.user_limit ? `👥 ${occLabel}` : ""}${c.user_limit && c.bitrate_kbps ? " · " : ""}${c.bitrate_kbps ? `🎚️ ${c.bitrate_kbps} kbps` : ""}</span>`
+      : "";
     const unread = state.unread[c.id] || 0;
     const muted = channelNotifyMode(state.notifyPrefs, c.id) === "muted";
     let html = `<div class="channel ${voice.channelId === c.id ? "active" : ""}${notifyClass(c)}" data-voice-channel="${escapeHtml(c.id)}" data-draft-key="voice:${escapeHtml(c.id)}" title="${c.afk ? "Sala AFK: quem fica mudo por " + escapeHtml(afkMinutesLabel(state.server.afk_minutes || 60)) + " cai aqui" : "Clique para entrar na voz"}"${dragAttrs(c)}>
-      <span class="hash">${c.afk ? "💤" : c.private ? "🔒" : "🔊"}</span><span class="chan-name">${escapeHtml(c.name)}</span>${c.afk ? `<span class="afk-tag" title="Sala AFK automática">AFK</span>` : ""}${notifyIndicator(c)}${draftIndicatorHtml("voice:" + c.id)}
+      <span class="hash">${c.afk ? "💤" : c.private ? "🔒" : "🔊"}</span><span class="chan-name">${escapeHtml(c.name)}</span>${c.afk ? `<span class="afk-tag" title="Sala AFK automática">AFK</span>` : ""}${limitTag}${notifyIndicator(c)}${draftIndicatorHtml("voice:" + c.id)}
       <button class="chan-menu-btn voice-chat-btn ${state.voiceChatChannel === c.id ? "on" : ""}" data-voice-chat="${escapeHtml(c.id)}" title="Chat de texto desta sala de voz">💬${state.unreadMentions[c.id] ? `<span class="badge mention-badge${muted ? " badge-muted" : ""}">@</span>` : ""}${unread ? `<span class="badge${muted ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}</button>
       <button class="chan-menu-btn" data-chan-menu="${escapeHtml(c.id)}" title="Opções do canal (silenciar, só menções…)">⋯</button></div>`;
     if (occupants.length) {
@@ -3182,7 +3555,7 @@ function renderChannels() {
           <span>${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}</span>
           ${voice.channelId === c.id && u.id !== state.clientId ? qualityDotHtml(u.id) : ""}
           ${voice.channelId === c.id && voice.peers.get(u.id)?.iceWarn ? `<span class="occ-ice-warn" title="${escapeHtml(iceWarnText(u.name))}">⚠️ sem conexão direta</span>` : ""}
-          <span class="occ-icons">${u.id !== state.clientId && isUserMuted(state.notifyPrefs, u.name) ? `<span title="Silenciado(a) para você (sem som/toast/notificação)">🔕</span>` : ""}${u.timeout_until_ms > Date.now() ? `<span title="De castigo (ninguém ouve)">⏳</span>` : ""}${u.muted || u.deafened || u.afk_muted ? `<span title="${u.afk_muted ? "Mutado no AFK (ninguém ouve)" : u.server_muted || u.server_deafened ? "Mutado pelo dono (ninguém ouve)" : "Microfone mutado"}">${ICON_MIC_OFF}</span>` : ""}${u.deafened || u.afk_muted ? `<span title="${u.afk_muted ? "Mutado no AFK (não ouve ninguém)" : u.server_deafened ? "Ensurdecido pelo dono" : "Ensurdecido (headset mutado)"}">${ICON_HEADSET_OFF}</span>` : ""}${u.afk_muted ? `<span title="Mutado no AFK">💤🔇</span>` : ""}${u.camera ? "📹" : ""}${u.screen ? `<span class="occ-live" title="Transmitindo a tela">🔴 AO VIVO 👁 ${countWatchers(state.users, u.id)}</span>` : ""}</span>
+          <span class="occ-icons">${u.id !== state.clientId && isUserMuted(state.notifyPrefs, u.name) ? `<span title="Silenciado(a) para você (sem som/toast/notificação)">🔕</span>` : ""}${u.timeout_until_ms > Date.now() ? `<span title="De castigo (ninguém ouve)">⏳</span>` : ""}${u.speak_blocked ? `<span title="Sem permissão de falar nesta sala (ninguém ouve)">🔇</span>` : ""}${u.muted || u.deafened || u.afk_muted || u.speak_blocked ? `<span title="${u.afk_muted ? "Mutado no AFK (ninguém ouve)" : u.speak_blocked ? "Sem permissão de falar nesta sala (ninguém ouve)" : u.server_muted || u.server_deafened ? "Mutado pelo dono (ninguém ouve)" : "Microfone mutado"}">${ICON_MIC_OFF}</span>` : ""}${u.deafened || u.afk_muted ? `<span title="${u.afk_muted ? "Mutado no AFK (não ouve ninguém)" : u.server_deafened ? "Ensurdecido pelo dono" : "Ensurdecido (headset mutado)"}">${ICON_HEADSET_OFF}</span>` : ""}${u.afk_muted ? `<span title="Mutado no AFK">💤🔇</span>` : ""}${u.camera ? "📹" : ""}${u.screen ? `<span class="occ-live" title="Transmitindo a tela">🔴 AO VIVO 👁 ${countWatchers(state.users, u.id)}</span>` : ""}</span>
         </div>`).join("") + `</div>`;
     }
     return html;
@@ -3627,6 +4000,18 @@ function updateHeadToolsForDest() {
     $("search-input").title = "Busca nas mensagens guardadas deste canal";
   }
 }
+// Botão de anexar acompanha a permissão do canal atual (item 56);
+// DM sempre pode. O servidor confere de novo no upload/mensagem.
+function updateAttachPermission() {
+  const btn = $("attach-btn");
+  if (!btn) return;
+  const chan = currentTextChannel();
+  const allowed = !chan || iCanInChannel(chan, "attach");
+  btn.disabled = !allowed;
+  btn.title = allowed
+    ? "Enviar imagem ou arquivo (ou cole com Ctrl+V, ou arraste para o chat)"
+    : "Sem permissão para anexar arquivos neste canal";
+}
 function selectTextChannel(id, opts = {}) {
   saveDraft();
   if (!opts.keepReply) stashReplyForCurrentDest();
@@ -3652,6 +4037,7 @@ function selectTextChannel(id, opts = {}) {
     $("msg-input").placeholder = `Conversar em #${c.name}`;
   }
   restoreDraft();
+  updateAttachPermission();
   renderChannels(); renderMessages(); renderTyping(); updatePinsUi();
   tryRestorePendingReply();
   if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
@@ -3685,6 +4071,7 @@ function selectVoiceChat(id, opts = {}) {
     ? `Conversar no chat da sala ${c.name}`
     : `Entre na sala ${c.name} para escrever aqui`;
   restoreDraft();
+  updateAttachPermission();
   renderChannels(); renderMessages(); renderTyping(); updatePinsUi();
   tryRestorePendingReply();
   if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
@@ -3719,6 +4106,7 @@ function selectDm(nick, opts = {}) {
   $("channel-topic").textContent = "Mensagem direta (só vocês dois)";
   $("msg-input").placeholder = `Mensagem para @${nick}`;
   restoreDraft();
+  updateAttachPermission();
   renderChannels(); renderMessages(); renderTyping(); updatePinsUi();
   tryRestorePendingReply();
   if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
@@ -3820,8 +4208,8 @@ function messageEl(m) {
   const author = messageAuthorName(m);
   const authorId = messageAuthorId(m);
   const mine = authorId === myUserId;
-  // @apelido ou resposta a mensagem minha destacam igual (item 26)
-  const callKind = messageCallKind(m, state.name, myUserId);
+  // @apelido, resposta, @todos ou @meu-cargo destacam igual (26/48)
+  const callKind = messageCallKind(m, state.name, myUserId, myRoleId());
   const mentioned = !!callKind;
   const div = document.createElement("div");
   div.className = "msg" + (mentioned ? " mentioned" : "") +
@@ -4060,12 +4448,17 @@ function startEditMessage(div, m, restore = null) {
     if (saving) return; // clique duplo/Enter repetido não salva 2x
     const content = input.value.trim();
     if (content && content !== m.content) {
+      const payload = isDmMessage(m)
+        ? { event: "dm_edit_message", to: dmOtherNick(m, state.name),
+            message_id: m.id, content }
+        : { event: "edit_message", channel_id: m.channel_id,
+            message_id: m.id, content };
+      // @todos/@cargo novo na edição confirma igual ao envio (48);
+      // recusar mantém o editor aberto com o texto
+      if (!isDmMessage(m) &&
+          !confirmMassMentionIfNeeded(content, payload, m)) return;
       saving = true;
-      const sent = isDmMessage(m)
-        ? send({ event: "dm_edit_message", to: dmOtherNick(m, state.name),
-                 message_id: m.id, content })
-        : send({ event: "edit_message", channel_id: m.channel_id,
-                 message_id: m.id, content });
+      const sent = send(payload);
       if (!sent) {
         saving = false;
         toast("Sem conexão — a edição ficou aberta, tente de novo ao reconectar.");
@@ -4393,12 +4786,12 @@ function renderMentionsPanel() {
       <div class="panel-item ${mentionIsUnread(item, readState) ? "mention-unread-item" : ""}${mutedChan ? " mention-muted-item" : ""}" data-mention-jump="${escapeHtml(item.message_id)}" title="Ir até a mensagem">
         ${avatarHtml(item.author)}
         <div class="p-body">
-          <div class="p-head"><b>${escapeHtml(item.author)}</b> ${isReply ? "respondeu você" : "mencionou você"} em ${item.channel_kind === "voice" ? "🔊" : "#"}${escapeHtml(item.channel_name)} · ${formatTime(item.timestamp)}${isReply ? ' <span class="mention-kind">↩ resposta</span>' : ""}${mutedChan ? ' <span class="mention-kind" title="Canal silenciado para você">🔕</span>' : ""}${mentionIsUnread(item, readState) ? ' <span class="mention-new">nova</span>' : ""}</div>
+          <div class="p-head"><b>${escapeHtml(item.author)}</b> ${isReply ? "respondeu você" : item.kind === "everyone" ? "mencionou @todos" : item.kind === "role" ? "mencionou seu cargo" : "mencionou você"} em ${item.channel_kind === "voice" ? "🔊" : "#"}${escapeHtml(item.channel_name)} · ${formatTime(item.timestamp)}${isReply ? ' <span class="mention-kind">↩ resposta</span>' : ""}${mutedChan ? ' <span class="mention-kind" title="Canal silenciado para você">🔕</span>' : ""}${mentionIsUnread(item, readState) ? ' <span class="mention-new">nova</span>' : ""}</div>
           <div class="p-text">${escapeHtml(item.content || "[anexo]")}</div>
         </div>
       </div>`;
         }).join("")
-      : `<p class="panel-empty">Ninguém mencionou você ainda. Quando chamarem com @${escapeHtml(state.name || "seu-apelido")} ou responderem uma mensagem sua, aparece aqui.</p>`);
+      : `<p class="panel-empty">Ninguém mencionou você ainda. Quando chamarem com @${escapeHtml(state.name || "seu-apelido")}, @todos, @seu-cargo ou responderem uma mensagem sua, aparece aqui.</p>`);
   panel.querySelector("[data-mentions-read-all]")?.addEventListener("click", () => {
     readState.mentions_ts = items.length
       ? Math.max(...items.map((i) => Number(i.timestamp) || 0))
@@ -4549,6 +4942,87 @@ function renderSearchPanel(forceRefresh = false) {
     }));
 }
 
+// Recusa do servidor pedindo confirmação de massa (item 48): usa o
+// restore p/ não perder texto/resposta/anexo e reenvia confirmado
+// só se a pessoa aceitar; na edição, reabre o editor se recusar.
+let massRefusalInFlight = false;
+function handleMassMentionRefusal(msg) {
+  if (massRefusalInFlight) return; // confirmação já aberta: não duplica
+  massRefusalInFlight = true;
+  try {
+    if (msg.restore && msg.restore.kind === "channel") {
+      const r = msg.restore;
+      const det = detectMassMentionsClient(r.content || "", state.roles);
+      const text = massMentionConfirmText(det) ||
+        "📣 Esta mensagem menciona muita gente (@todos ou um cargo inteiro). Enviar assim mesmo?";
+      if (confirm(text)) {
+        const payload = { event: "message", channel_id: r.channel_id,
+          content: r.content || "", confirm_mass_mention: true };
+        if (r.reply_to_id) payload.reply_to_id = r.reply_to_id;
+        if (r.attachment_id) payload.attachment_id = r.attachment_id;
+        if (send(payload)) {
+          // o texto confirmado sai da caixa/rascunho daquele destino
+          const chan = channelById(r.channel_id);
+          const key = (chan && chan.type === "voice" ? "voice:" : "chan:") + r.channel_id;
+          if (draftKey() === key && $("msg-input").value.trim() ===
+              String(r.content || "").trim()) {
+            $("msg-input").value = "";
+            resizeComposer();
+          }
+          deleteDraft(key);
+          clearReply(true);
+          return;
+        }
+        toast("Sem conexão — sua mensagem ficou guardada, tente de novo ao reconectar.");
+      }
+      applyRestore(r); // recusou: texto volta p/ a caixa/rascunho
+      toast("Envio cancelado — seu texto ficou guardado na caixa.");
+      return;
+    }
+    if (msg.message_id && msg.channel_id) {
+      // edição recusada: o texto novo está no editor aberto
+      const el = document.querySelector(
+        `.msg[data-message-id="${CSS.escape(msg.message_id)}"]`);
+      const ta = el && el.querySelector(".msg-edit-box textarea");
+      const content = ta ? ta.value.trim() : "";
+      const list = state.messages[msg.channel_id] || [];
+      const original = list.find((x) => x.id === msg.message_id);
+      if (!content || !original) {
+        toast(msg.message || "Confirme a menção em massa para salvar.");
+        return;
+      }
+      const det = detectMassMentionsClient(content, state.roles);
+      if (confirm(massMentionConfirmText(det) ||
+          "📣 Esta edição menciona muita gente. Salvar assim mesmo?")) {
+        send({ event: "edit_message", channel_id: msg.channel_id,
+               message_id: msg.message_id, content,
+               confirm_mass_mention: true });
+      } else if (el) {
+        // reabre o editor destravado com o texto digitado
+        startEditMessage(el, original, { value: content, focused: true });
+        toast("Edição mantida aberta — nada foi salvo.");
+      }
+      return;
+    }
+    toast(msg.message || "Confirme a menção em massa para enviar.");
+  } finally {
+    massRefusalInFlight = false;
+  }
+}
+// Confirmação de menção em massa (item 48): quem não é dono nem
+// moderador confirma antes de enviar @todos/@cargo; recusar mantém
+// o texto na caixa (quem chama não limpa nada). Devolve true se pode
+// enviar (e marca payload.confirm_mass_mention quando confirmou).
+function confirmMassMentionIfNeeded(content, payload, old) {
+  if (isMod()) return true; // dono/moderador não confirma (servidor idem)
+  const det = detectMassMentionsClient(content, state.roles);
+  if (!det.everyone && !det.roleIds.length) return true;
+  if (old && !massMentionIsNewClient(
+      old.mention_everyone, old.mention_role_ids, det)) return true;
+  if (!confirm(massMentionConfirmText(det))) return false;
+  if (payload) payload.confirm_mass_mention = true;
+  return true;
+}
 function sendChat() {
   const input = $("msg-input");
   const content = input.value.trim();
@@ -4567,6 +5041,11 @@ function sendChat() {
     return;
   }
   if (!state.authed) { toast("Você ainda não entrou. Aguarde a conexão."); return; }
+  if (!state.dmCurrent &&
+      !iCanInChannel(channelById(state.currentChannel), "speak")) {
+    toast("🔇 Você não tem permissão para enviar mensagens neste canal.", 6000);
+    return;
+  }
   let sent;
   if (state.dmCurrent) {
     const payload = { event: "dm_message", to: state.dmCurrent, content };
@@ -4579,6 +5058,7 @@ function sendChat() {
     const payload = { event: "message", channel_id: state.currentChannel, content };
     if (replyingTo && replyingTo.channel_id === state.currentChannel)
       payload.reply_to_id = replyingTo.id;
+    if (!confirmMassMentionIfNeeded(content, payload)) return; // texto fica na caixa
     sent = send(payload);
   }
   if (!sent) {
@@ -4676,12 +5156,16 @@ function uploadHeaders(filename) {
     "X-FST-Pin": encodeURIComponent(state.pinCode || ""),
   };
 }
-async function uploadBlob(blob, filename, avatar = false) {
+async function uploadBlob(blob, filename, avatar = false, channelId = "") {
   const check = validateUploadFile({ name: filename, size: blob.size }, avatar);
   if (!check.ok) throw new Error(check.error);
+  const headers = { ...uploadHeaders(filename),
+    "Content-Type": blob.type || check.mime };
+  // anexo de canal: servidor confere a permissão já no upload (56)
+  if (channelId && !avatar) headers["X-FST-Channel-Id"] = channelId;
   const r = await fetch(avatar ? "/api/avatar" : "/api/upload", {
     method: "POST",
-    headers: { ...uploadHeaders(filename), "Content-Type": blob.type || check.mime },
+    headers,
     body: blob,
   });
   let data = {};
@@ -4707,6 +5191,11 @@ async function sendFiles(files) {
     toast("Entre na sala de voz para escrever no chat dela.");
     return;
   }
+  if (!state.dmCurrent &&
+      !iCanInChannel(channelById(state.currentChannel), "attach")) {
+    toast("📎 Você não tem permissão para anexar arquivos neste canal.", 6000);
+    return;
+  }
   const destDm = state.dmCurrent;
   const destChannel = state.currentChannel;
   const destKey = draftKey();
@@ -4717,6 +5206,9 @@ async function sendFiles(files) {
       dmOtherNick(replyingTo, state.name).toLowerCase() === destDm.toLowerCase()
     : replyingTo.channel_id === destChannel)
     ? replyingTo.id : null;
+  const confirmPayload = {};
+  if (!destDm && caption &&
+      !confirmMassMentionIfNeeded(caption, confirmPayload)) return;
   const bar = $("attach-bar");
   sendingFiles = true;
   let first = true;
@@ -4726,7 +5218,8 @@ async function sendFiles(files) {
       bar.textContent = `⏳ Enviando ${name} (${formatBytes(file.size)})…`;
       bar.classList.remove("hidden");
       try {
-        const up = await uploadBlob(file, name);
+        const up = await uploadBlob(file, name, false,
+          destDm ? "" : destChannel);
         const content = first ? caption : "";
         let sent;
         if (destDm) {
@@ -4736,6 +5229,8 @@ async function sendFiles(files) {
         } else {
           const payload = { event: "message", channel_id: destChannel, content, attachment_id: up.id };
           if (first && replyId) payload.reply_to_id = replyId;
+          if (first && confirmPayload.confirm_mass_mention)
+            payload.confirm_mass_mention = true;
           sent = send(payload);
         }
         if (!sent) {
@@ -4815,14 +5310,28 @@ function autocompleteItems(ctx) {
     return HOUSE_COMMANDS.filter((c) => foldStartsWith(c.name, q))
       .map((c) => ({ label: "/" + c.name, hint: c.desc, insert: "/" + c.name + " " }));
   if (ctx.kind === "mention") {
+    const mass = [];
+    if (!state.dmCurrent) {
+      if (foldStartsWith("todos", q) || foldText("todos").includes(foldText(q)))
+        mass.push({ label: "@todos", hint: "avisa todo mundo", insert: "@todos " });
+      for (const role of state.roles || []) {
+        const token = roleMentionToken(role.name);
+        if (token && foldText(token).includes(foldText(q)) &&
+            !mass.some((x) => x.label.toLowerCase() === ("@" + token).toLowerCase()))
+          mass.push({ label: "@" + token, hint: "cargo " + role.name,
+                      insert: "@" + token + " " });
+      }
+    }
     const names = new Map();
     for (const u of state.users) if (u.name) names.set(u.name.toLowerCase(), u.name);
     for (const key of Object.keys(state.profiles || {}))
       if (!names.has(key)) names.set(key, key);
-    return [...names.values()]
-      .filter((n) => foldText(n).includes(foldText(q)))
-      .sort((a, b) => a.localeCompare(b)).slice(0, 8)
+    const people = [...names.values()]
+      .filter((n) => foldText(n).includes(foldText(q)) &&
+        !mass.some((x) => x.label.toLowerCase() === ("@" + n).toLowerCase()))
+      .sort((a, b) => a.localeCompare(b))
       .map((n) => ({ label: "@" + n, hint: "", insert: "@" + n + " " }));
+    return [...mass, ...people].slice(0, 8);
   }
   if (ctx.kind === "channel")
     return state.channels.filter((c) => c.type === "text" &&
@@ -4989,8 +5498,18 @@ function openContextMenu(x, y, headHtml, items) {
   const menu = $("context-menu");
   menu.innerHTML = headHtml + items.map((it, i) =>
     it.sep ? `<div class="ctx-sep"></div>`
+      : it.slider ? `<label class="ctx-slider"><span>${it.slider.label}</span><input type="range" min="0" max="200" step="5" value="${it.slider.value}" data-ctx-slider="${i}"><b data-ctx-slider-label="${i}">${it.slider.value}%</b></label>`
       : `<button class="ctx-item ${it.danger ? "danger" : ""}" data-ctx="${i}">${it.label}</button>`
   ).join("");
+  menu.querySelectorAll("[data-ctx-slider]").forEach((input) =>
+    input.addEventListener("input", () => {
+      const it = items[Number(input.dataset.ctxSlider)];
+      const lbl = menu.querySelector(
+        `[data-ctx-slider-label="${input.dataset.ctxSlider}"]`);
+      if (lbl) lbl.textContent = clampUserVolume(input.value) + "%";
+      if (it && it.slider && it.slider.onInput)
+        it.slider.onInput(clampUserVolume(input.value));
+    }));
   menu.classList.remove("hidden");
   menu.style.left = clamp(x, 8, innerWidth - 290) + "px";
   menu.style.top = clamp(y, 8, innerHeight - menu.offsetHeight - 8) + "px";
@@ -5067,6 +5586,25 @@ function openMemberMenu(u, x, y) {
     { label: `💬 Mensagem direta`, fn: () => selectDm(u.name) },
     mutePersonMenuItem(u.name),
   ];
+  if (voice.channelId && u.voice_channel === voice.channelId) {
+    items.push({ sep: true });
+    items.push({ slider: {
+      label: "🎙️ Volume da voz", value: userVolumeFor(u.id),
+      onInput: (v) => {
+        settings.userVolumes[u.user_id || u.id] = v;
+        saveSettings();
+        const peer = voice.peers.get(u.id);
+        if (peer) applyPeerVolume(peer);
+        renderVoiceTiles();
+      },
+    } });
+    items.push({ slider: {
+      label: "🖥️ Volume da transmissão", value: screenVolumeFor(u.id),
+      onInput: (v) => { setScreenVolume(u.id, v); renderVoiceTiles(); },
+    } });
+    items.push({ label: "🩺 Por que não ouço essa pessoa?",
+                 fn: () => openVoiceDiag(u) });
+  }
   if (!u.is_owner && isMod()) {
     items.push({ sep: true });
     if (can("move_voice")) {
@@ -5102,7 +5640,7 @@ function openMemberMenu(u, x, y) {
   const vc = u.voice_channel ? channelById(u.voice_channel) : null;
   openContextMenu(x, y,
     `<div class="ctx-head">${nameHtml(u.name, u.is_owner)}</div>
-     <div class="ctx-sub">${escapeHtml(presenceSubLabel(u, null, Date.now() + state.serverOffsetMs))}${vc ? " · 🔊 " + escapeHtml(vc.name) : ""}${u.server_muted ? " · mutado pelo dono" : ""}${u.server_deafened ? " · ensurdecido pelo dono" : ""}</div>`,
+     <div class="ctx-sub">${escapeHtml(presenceSubLabel(u, null, Date.now() + state.serverOffsetMs))}${vc ? " · 🔊 " + escapeHtml(vc.name) : ""}${u.speak_blocked ? " · 🔇 sem permissão de falar" : ""}${u.server_muted ? " · mutado pelo dono" : ""}${u.server_deafened ? " · ensurdecido pelo dono" : ""}</div>`,
     items);
 }
 function promptSlowmode(c) {
@@ -5133,6 +5671,104 @@ function promptChannelPrivacy(c) {
     .filter(Boolean).map((r) => r.id);
   if (!ids.length) { toast("Nenhum cargo válido escolhido."); return; }
   ownerAction("set_channel_privacy", { channel_id: c.id, private: true, allowed_role_ids: ids });
+}
+// ---------- diagnóstico "por que não ouço fulano?" (item 86) ----------
+let diagUserId = null;
+let diagGen = 0;
+function openVoiceDiag(u) {
+  if (!u) return;
+  diagUserId = u.id;
+  $("diag-modal").classList.remove("hidden");
+  renderVoiceDiag();
+}
+function closeVoiceDiag() {
+  diagUserId = null;
+  diagGen++;
+  $("diag-modal").classList.add("hidden");
+}
+function diagTrackState(stream, kind) {
+  if (!stream) return "não recebida";
+  const tracks = kind === "audio" ? stream.getAudioTracks() : stream.getVideoTracks();
+  if (!tracks.length) return "não recebida";
+  const t = tracks[0];
+  if (t.readyState === "ended") return "encerrada";
+  return t.muted ? "recebida, mas pausada/muda no momento" : "recebida e ativa";
+}
+async function renderVoiceDiag() {
+  const gen = ++diagGen;
+  const u = userById(diagUserId);
+  const body = $("diag-body");
+  if (!u) { body.innerHTML = `<p class="hint">Essa pessoa saiu da sala.</p>`; return; }
+  $("diag-title").textContent = `🩺 Por que não ouço ${u.name}?`;
+  body.innerHTML = `<p class="hint">Medindo a conexão…</p>`;
+  const peer = voice.peers.get(u.id) || null;
+  let summary = summarizePeerDiag([]);
+  if (peer && peer.pc) {
+    try {
+      const reports = [];
+      (await peer.pc.getStats()).forEach((r) => reports.push(r));
+      summary = summarizePeerDiag(reports);
+    } catch { /* sem stats: segue só com presença/volumes */ }
+  }
+  if (gen !== diagGen || diagUserId !== u.id) return; // fechou/trocou
+  const now = Date.now();
+  const d = {
+    name: u.name,
+    muted: !!u.muted,
+    deafened: !!u.deafened,
+    afkMuted: !!u.afk_muted,
+    timeout: !!(u.timeout_until_ms > now),
+    serverMuted: !!(u.server_muted || u.server_deafened),
+    speakBlocked: !!u.speak_blocked,
+    myDeafened: voice.deafened || voice.serverDeafened,
+    myAfkMuted: voice.afkMuted,
+    myVolumePct: userVolumeFor(u.id),
+    hasPeer: !!peer,
+    iceState: peer && peer.pc ? peer.pc.iceConnectionState : "",
+    relay: summary.relay,
+    lossPct: summary.lossPct,
+    rttMs: summary.rttMs,
+    micTrack: peer ? diagTrackState(peer.remote.micStream, "audio") : "não recebida",
+    micTrackState: !peer || !peer.remote.micStream ||
+        !peer.remote.micStream.getAudioTracks().length ? "missing"
+      : peer.remote.micStream.getAudioTracks()[0].muted ? "muted" : "ok",
+    connectionState: peer && peer.pc ? peer.pc.connectionState : "",
+  };
+  const yn = (b) => b ? "sim" : "não";
+  const connLabel = !peer
+    ? "sem conexão direta aberta (não estou na sala com essa pessoa ou ela não entrou na voz)"
+    : summary.candidatePair
+      ? `${summary.relay ? "via relay (TURN — caminho indireto)" : "direta (peer-to-peer)"}` +
+        ` · ${summary.localCandidateType || "?"} ↔ ${summary.remoteCandidateType || "?"}` +
+        `${summary.protocol ? " · " + summary.protocol.toUpperCase() : ""}`
+      : "conectando… (ainda sem caminho escolhido)";
+  const num = (v, suffix) => v === null || v === undefined ? "—" : v + suffix;
+  const row = (k, v) => `<div class="diag-row"><span>${k}</span><b>${escapeHtml(String(v))}</b></div>`;
+  body.innerHTML =
+    `<div class="diag-reason">${escapeHtml(diagReason(d))}</div>` +
+    row("Conexão", connLabel) +
+    (peer ? row("Estado da conexão", `${peer.pc.connectionState} / ICE ${peer.pc.iceConnectionState}`) : "") +
+    row("Codec de áudio", summary.audioCodec || "—") +
+    row("Codec de vídeo", summary.videoCodec || "—") +
+    row("Perda de pacotes (áudio)", num(summary.lossPct, "%")) +
+    row("Jitter", num(summary.jitterMs, " ms")) +
+    row("Latência (RTT)", num(summary.rttMs, " ms")) +
+    row("Trilha do microfone", d.micTrack) +
+    row("Trilha da tela", peer ? diagTrackState(peer.remote.screenStream, "video") : "não recebida") +
+    row("Áudio da tela", peer ? diagTrackState(peer.remote.screenStream, "audio") : "não recebida") +
+    row("Trilha da câmera", peer ? diagTrackState(peer.remote.camStream, "video") : "não recebida") +
+    row("Mutado(a)", yn(d.muted)) +
+    row("Ensurdecido(a)", yn(d.deafened)) +
+    row("Mutado no AFK", yn(d.afkMuted)) +
+    row("De castigo", yn(d.timeout)) +
+    row("Mutado pelo dono", yn(d.serverMuted)) +
+    row("Sem permissão de falar na sala", yn(d.speakBlocked)) +
+    row("Você ensurdecido", yn(d.myDeafened)) +
+    row("Seu volume da voz dele(a)", d.myVolumePct + "%") +
+    row("Seu volume da transmissão dele(a)", screenVolumeFor(u.id) + "%") +
+    (settings.duckingEnabled
+      ? `<p class="hint">Ducking ligado (${settings.duckingIntensity}%): a tela/YouTube abaixam enquanto alguém fala — a voz nunca abaixa.</p>`
+      : "");
 }
 function openChannelMenu(channelId, x, y) {
   const c = channelById(channelId);
@@ -5172,6 +5808,7 @@ function openChannelMenu(channelId, x, y) {
           ownerAction("set_channel_topic", { channel_id: c.id, topic: topic.trim() });
       } },
     { label: c.private ? "🔓 Tornar público" : "🔒 Tornar privado…", fn: () => promptChannelPrivacy(c) },
+    { label: "⚙️ Permissões e limites…", fn: () => openAdmin("channels") },
     { label: "⬆️ Mover para cima", fn: () => moveInGroup(-1) },
     { label: "⬇️ Mover para baixo", fn: () => moveInGroup(1) },
   );
@@ -5491,12 +6128,15 @@ function updateAdminVisibility() {
   if (sessionsTab) sessionsTab.classList.toggle("hidden", !state.isOwner);
   const serverTab = document.querySelector('[data-admin-tab="server"]');
   if (serverTab) serverTab.classList.toggle("hidden", !state.isOwner);
+  const invitesTab = $("admin-tab-invites");
+  if (invitesTab) invitesTab.classList.toggle("hidden", !state.isOwner);
   if (!isMod() && adminIsOpen()) closeAdmin();
 }
-function openAdmin() {
+function openAdmin(tab) {
   if (!isMod()) { toast("O painel é para o dono e moderadores (cargo com permissão)."); return; }
   closeSettings(); // fecha de verdade: para teste de mic/câmera junto
   $("admin-modal").classList.remove("hidden");
+  if (tab) setAdminTab(tab);
   renderAdmin();
   requestAdminSnapshot();
 }
@@ -5510,11 +6150,11 @@ function setAdminTab(tab) {
   state.adminTab = tab;
   document.querySelectorAll("[data-admin-tab]").forEach((btn) =>
     btn.classList.toggle("active", btn.dataset.adminTab === tab));
-  for (const name of ["overview", "people", "roles", "channels", "log", "sessions", "server"]) {
+  for (const name of ["overview", "people", "roles", "channels", "invites", "log", "sessions", "server"]) {
     const pane = $("admin-pane-" + name);
     if (pane) pane.classList.toggle("hidden", name !== tab);
   }
-  if (tab === "log" || tab === "sessions") requestAdminSnapshot(); // fresco ao abrir
+  if (tab === "log" || tab === "sessions" || tab === "invites") requestAdminSnapshot(); // fresco ao abrir
 }
 function clearAdminPasswordFields() {
   for (const id of ["admin-server-password-new", "admin-server-password-confirm",
@@ -5577,6 +6217,10 @@ function adminFieldDesc(el) {
     const r = roleAt(el.dataset.roleColor);
     return r ? { roleId: r.id, field: "color" } : null;
   }
+  if (el.dataset.rolePosition !== undefined) {
+    const r = roleAt(el.dataset.rolePosition);
+    return r ? { roleId: r.id, field: "position" } : null;
+  }
   if (el.dataset.rolePerm !== undefined) {
     const r = roleAt(el.dataset.rolePerm);
     return r ? { roleId: r.id, perm: el.value } : null;
@@ -5594,6 +6238,18 @@ function adminFieldDesc(el) {
   if (el.dataset.adminChanCat !== undefined) {
     const c = channelAt(el.dataset.adminChanCat);
     return c ? { channelId: c.id, field: "category" } : null;
+  }
+  if (el.dataset.chanLimit !== undefined) {
+    const c = channelAt(el.dataset.chanLimit);
+    return c ? { channelId: c.id, field: "user_limit" } : null;
+  }
+  if (el.dataset.chanBitrate !== undefined) {
+    const c = channelAt(el.dataset.chanBitrate);
+    return c ? { channelId: c.id, field: "bitrate_kbps" } : null;
+  }
+  if (el.dataset.chanPerm !== undefined) {
+    const c = channelAt(el.dataset.chanIndex);
+    return c ? { channelId: c.id, field: el.dataset.chanPerm + ":" + el.value } : null;
   }
   return null;
 }
@@ -5680,7 +6336,7 @@ function renderAdmin() {
   renderAdminRoles(snap);
   renderAdminChannels(snap);
   renderAdminLog(snap);
-  if (state.isOwner) { renderAdminSessions(snap); renderAdminServer(snap); }
+  if (state.isOwner) { renderAdminInvites(snap); renderAdminSessions(snap); renderAdminServer(snap); }
   restoreAdminEdits(edits);
   updateWelcomePreview();
 }
@@ -5818,7 +6474,10 @@ function renderAdminRoles(snap) {
   const createForm = document.querySelector("#admin-pane-roles .admin-row-form");
   if (createForm) createForm.classList.toggle("hidden", !state.isOwner);
   if (newPerms) newPerms.classList.toggle("hidden", !state.isOwner);
-  $("admin-roles").innerHTML = roles.length ? roles.map((r, index) => {
+  const orderedRoles = roles.map((r, index) => ({ r, index }))
+    .sort((a, b) => (b.r.position || 0) - (a.r.position || 0) ||
+      a.r.name.localeCompare(b.r.name));
+  $("admin-roles").innerHTML = roles.length ? orderedRoles.map(({ r, index }) => {
     const perms = r.permissions || [];
     const permText = perms.length
       ? "🛡️ " + PERMISSION_DEFS.filter(([id]) => perms.includes(id))
@@ -5828,12 +6487,14 @@ function renderAdminRoles(snap) {
       <div class="admin-main">
         <b style="color:${escapeHtml(r.color)}">${escapeHtml(r.name)}</b>
         <span class="admin-tag">${counts[r.id] || 0} pessoa(s)</span>
+        <span class="admin-tag" title="Posição na hierarquia: maior = mais alto; moderador só age em quem está abaixo">🪜 posição ${r.position || 0}</span>
         <small>${escapeHtml(permText)}</small>
         ${permCheckboxesHtml("role", index, perms, !state.isOwner)}
       </div>
       ${state.isOwner ? `<div class="admin-actions">
         <input type="text" maxlength="24" value="${escapeHtml(r.name)}" data-role-name="${index}" title="Nome do cargo">
         <input type="color" value="${escapeHtml(r.color)}" data-role-color="${index}" title="Cor do cargo">
+        <input type="number" min="-1000" max="1000" step="1" value="${r.position || 0}" data-role-position="${index}" title="Posição na hierarquia (maior = mais alto)" style="width:6.5em">
         <button class="btn-small" data-role-save="${index}">Salvar</button>
         <button class="btn-small danger" data-role-delete="${index}">🗑️ Apagar</button>
       </div>` : ""}
@@ -5846,9 +6507,15 @@ function renderAdminRoles(snap) {
       const role = state.admin.roles[i];
       const name = document.querySelector(`[data-role-name="${i}"]`).value.trim();
       const color = document.querySelector(`[data-role-color="${i}"]`).value;
+      const position = Math.floor(Number(
+        document.querySelector(`[data-role-position="${i}"]`).value));
       if (!name) { toast("Dê um nome ao cargo."); return; }
+      if (!Number.isFinite(position) || position < -1000 || position > 1000) {
+        toast("🪜 A posição do cargo vai de −1000 a 1000 (maior = mais alto).");
+        return;
+      }
       ownerAction("update_role", {
-        role_id: role.id, name, color,
+        role_id: role.id, name, color, position,
         permissions: collectPerms(`[data-role-perm="${i}"]`),
       });
     }));
@@ -5910,6 +6577,130 @@ function adminPersonAction(btn) {
       ownerAction("reset_pin", { name: p.name });
   }
 }
+// ---------- convites (item 55, só dono) ----------
+// request_id evita convite duplicado em clique duplo/retry: o mesmo
+// formulário reenviado usa o MESMO id e o servidor devolve o convite
+// já criado (sem mostrar o código de novo).
+let invitePending = null; // {requestId, signature, timer}
+function inviteFormSignature() {
+  return [$("admin-invite-label").value.trim(),
+          $("admin-invite-expires").value,
+          $("admin-invite-uses").value].join("|");
+}
+function createInviteFromForm() {
+  if (!state.isOwner) return;
+  const signature = inviteFormSignature();
+  if (invitePending && invitePending.signature === signature) {
+    toast("🎟️ Criando o convite… aguarde a resposta (clique duplo não cria outro).");
+    return;
+  }
+  const requestId = (crypto && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : "inv-" + Date.now() + "-" + Math.random().toString(36).slice(2);
+  const btn = $("admin-invite-create");
+  btn.disabled = true;
+  const timer = setTimeout(() => {
+    // sem resposta: libera o botão, mas guarda o request_id — se a
+    // pessoa clicar de novo com o mesmo formulário, é o mesmo pedido
+    btn.disabled = false;
+    if (invitePending && invitePending.requestId === requestId)
+      invitePending.timer = null;
+  }, 8000);
+  invitePending = { requestId, signature, timer };
+  const sent = send({
+    event: "invite_create",
+    label: $("admin-invite-label").value.trim(),
+    expires_in_hours: Number($("admin-invite-expires").value) || 0,
+    max_uses: Number($("admin-invite-uses").value) || 0,
+    request_id: requestId,
+  });
+  if (!sent) {
+    clearTimeout(timer);
+    invitePending = null;
+    btn.disabled = false;
+    toast("Sem conexão — o convite não foi criado. Tente de novo ao reconectar.");
+  }
+}
+function finishInvitePending() {
+  if (invitePending && invitePending.timer) clearTimeout(invitePending.timer);
+  invitePending = null;
+  const btn = $("admin-invite-create");
+  if (btn) btn.disabled = false;
+}
+function renderAdminInvites(snap) {
+  const box = $("admin-invites");
+  if (!box) return;
+  const warn = $("admin-invite-password-warn");
+  const serverPasswordDefined = !!(snap && snap.passwords &&
+    snap.passwords.server && snap.passwords.server.defined);
+  if (warn) warn.classList.toggle("hidden", serverPasswordDefined);
+  const invites = (snap && Array.isArray(snap.invites)) ? snap.invites : state.invites;
+  if (!invites.length) {
+    box.innerHTML = `<p class="set-sub">Nenhum convite criado ainda. Crie um acima e mande o código para a pessoa — ela cola no campo de senha da tela de entrada.</p>`;
+    return;
+  }
+  const now = Date.now();
+  box.innerHTML = invites.map((inv) => {
+    const st = inviteStatus(inv, now);
+    const tagCls = st.key === "active" ? "admin-tag on"
+      : st.key === "revoked" ? "admin-tag bad" : "admin-tag";
+    const validity = inv.expires_at
+      ? `vale até ${fmtOwnerWhen(inv.expires_at)}` : "nunca expira";
+    return `<div class="admin-row">
+      <div class="admin-main"><b>🎟️ ${escapeHtml(inv.label || "(sem rótulo)")}</b>
+        <span class="${tagCls}">${st.label}</span>
+        <small>${inviteUsesLabel(inv)} · ${validity} · ${inv.bound_count || 0} aparelho(s) vinculado(s) · criado por ${escapeHtml(inv.created_by || "?")} em ${fmtOwnerWhen(inv.created_at)}</small>
+      </div>
+      <div class="admin-actions">${st.key === "active"
+        ? `<button class="btn-small danger" data-invite-revoke="${escapeHtml(inv.id)}">Revogar</button>` : ""}
+      </div>
+    </div>`;
+  }).join("");
+  box.querySelectorAll("[data-invite-revoke]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const inv = state.invites.find((x) => x.id === btn.dataset.inviteRevoke);
+      if (!inv || btn.disabled) return;
+      if (!confirm(`Revogar o convite "${inv.label || "(sem rótulo)"}"? Quem já entrou com ele continua dentro, mas ninguém novo usa esse código.`)) return;
+      btn.disabled = true; // clique duplo não manda duas vezes
+      if (!send({ event: "invite_revoke", id: inv.id })) {
+        btn.disabled = false;
+        toast("Sem conexão — o convite não foi revogado.");
+      }
+    }));
+}
+// Quem pode fazer X no canal (item 56): nenhum cargo marcado = todos.
+function chanPermCheckboxesHtml(snap, index, kind, selected) {
+  const sel = new Set(selected || []);
+  const roles = snap.roles || [];
+  if (!roles.length)
+    return `<small class="set-sub">Nenhum cargo criado ainda — crie na aba Cargos para restringir.</small>`;
+  return `<div class="perm-grid">` + roles.map((r) =>
+    `<label class="set-check"><input type="checkbox" data-chan-perm="${kind}" data-chan-index="${index}" value="${escapeHtml(r.id)}" ${sel.has(r.id) ? "checked" : ""}> <span style="color:${escapeHtml(r.color)}">${escapeHtml(r.name)}</span></label>`
+  ).join("") + `</div>`;
+}
+function channelPermEditorHtml(snap, c, index) {
+  const voice = c.type === "voice";
+  return `<details class="chan-perm-editor">
+    <summary>⚙️ Permissões e limites${c.user_limit ? ` · 👥 até ${c.user_limit}` : ""}${c.bitrate_kbps ? ` · 🎚️ ${c.bitrate_kbps} kbps` : ""}</summary>
+    ${voice ? `<div class="chan-perm-row">
+      <label class="set-label">Limite de pessoas na sala (0 = sem limite, máx. 99)
+        <input type="number" min="0" max="99" step="1" value="${c.user_limit || 0}" data-chan-limit="${index}">
+      </label>
+      <label class="set-label">Bitrate máximo de envio (kbps; 0 = sem teto do canal)
+        <input type="number" min="0" max="20000" step="1" value="${c.bitrate_kbps || 0}" data-chan-bitrate="${index}">
+      </label>
+      <small class="set-sub">O bitrate limita tela, câmera e áudio de quem está na sala (vale o menor entre o teto da sala e o ajuste de cada pessoa). Ex.: 64 = sala econômica, 8000 = tela em alta qualidade.</small>
+    </div>` : ""}
+    <p class="set-sub">Marque os cargos que podem — <b>nenhum marcado = todo mundo pode</b>. O dono sempre pode; moderador só pode se o cargo dele estiver marcado.</p>
+    <b>${voice ? "🔇 Quem pode falar na sala" : "💬 Quem pode enviar mensagens"}</b>
+    ${chanPermCheckboxesHtml(snap, index, "speak", c.speak_role_ids)}
+    <b>📎 Quem pode anexar arquivos</b>
+    ${chanPermCheckboxesHtml(snap, index, "attach", c.attach_role_ids)}
+    ${voice ? `<b>🖥️ Quem pode compartilhar tela</b>
+    ${chanPermCheckboxesHtml(snap, index, "screen", c.screen_role_ids)}` : ""}
+    <button class="btn-small" data-chan-perm-save="${index}">💾 Salvar permissões e limites</button>
+  </details>`;
+}
 function renderAdminChannels(snap) {
   const textCount = snap.channels.filter((c) => c.type === "text").length;
   const cats = [...(snap.categories || [])].sort((a, b) =>
@@ -5954,8 +6745,9 @@ function renderAdminChannels(snap) {
     const gi = group.findIndex((x) => x.id === c.id);
     return `<div class="admin-row">
       <div class="admin-main"><b>${c.private ? "🔒" : c.type === "voice" ? (c.afk ? "💤" : "🔊") : "#"} ${escapeHtml(c.name)}</b>
-        <span class="admin-tag">${c.type === "voice" ? "voz" : "texto"}</span>${c.private ? `<span class="admin-tag">🔒 privado</span>` : ""}${c.slowmode_secs ? `<span class="admin-tag">🐌 ${c.slowmode_secs}s</span>` : ""}${c.afk ? `<span class="admin-tag on">sala AFK</span>` : ""}${c.category_id ? `<span class="admin-tag">📁 ${escapeHtml(catName(c.category_id))}</span>` : ""}
+        <span class="admin-tag">${c.type === "voice" ? "voz" : "texto"}</span>${c.private ? `<span class="admin-tag">🔒 privado</span>` : ""}${c.slowmode_secs ? `<span class="admin-tag">🐌 ${c.slowmode_secs}s</span>` : ""}${c.afk ? `<span class="admin-tag on">sala AFK</span>` : ""}${c.category_id ? `<span class="admin-tag">📁 ${escapeHtml(catName(c.category_id))}</span>` : ""}${c.user_limit ? `<span class="admin-tag">👥 até ${c.user_limit}</span>` : ""}${c.bitrate_kbps ? `<span class="admin-tag">🎚️ ${c.bitrate_kbps} kbps</span>` : ""}${(c.speak_role_ids || []).length ? `<span class="admin-tag">🔇 falar restrito</span>` : ""}${(c.attach_role_ids || []).length ? `<span class="admin-tag">📎 anexo restrito</span>` : ""}${(c.screen_role_ids || []).length ? `<span class="admin-tag">🖥️ tela restrita</span>` : ""}
         <small>${info}</small>
+        ${manage ? channelPermEditorHtml(snap, c, index) : ""}
       </div>
       <div class="admin-actions">${manage ? `
         <button class="btn-small" data-admin-chan="up" data-channel="${index}" ${gi <= 0 ? "disabled" : ""} title="Mover para cima">⬆️</button>
@@ -5980,6 +6772,42 @@ function renderAdminChannels(snap) {
     ownerAction("create_category", { name });
   };
   $("admin-create-category")?.addEventListener("click", createCat);
+  $("admin-channels").querySelectorAll("[data-chan-perm-save]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const index = Number(btn.dataset.chanPermSave);
+      const c = state.admin.channels[index];
+      if (!c || btn.disabled) return;
+      const picked = (kind) => [...document.querySelectorAll(
+        `[data-chan-perm="${kind}"][data-chan-index="${index}"]:checked`)]
+        .map((el) => el.value);
+      const payload = {
+        channel_id: c.id,
+        speak_role_ids: picked("speak"),
+        attach_role_ids: picked("attach"),
+      };
+      if (c.type === "voice") {
+        const limit = Math.floor(Number(document.querySelector(
+          `[data-chan-limit="${index}"]`).value));
+        const bitrate = Math.floor(Number(document.querySelector(
+          `[data-chan-bitrate="${index}"]`).value));
+        if (!Number.isFinite(limit) || limit < 0 || limit > 99) {
+          toast("👥 O limite de pessoas vai de 0 (sem limite) a 99.");
+          return;
+        }
+        if (!Number.isFinite(bitrate) || bitrate < 0 || bitrate > 20000 ||
+            (bitrate > 0 && bitrate < 8)) {
+          toast("🎚️ O bitrate é 0 (sem teto) ou de 8 a 20000 kbps.");
+          return;
+        }
+        payload.user_limit = limit;
+        payload.bitrate_kbps = bitrate;
+        payload.screen_role_ids = picked("screen");
+      }
+      btn.disabled = true; // clique duplo não salva duas vezes
+      setTimeout(() => { btn.disabled = false; }, 1500);
+      ownerAction("set_channel_permissions", payload);
+      toast(`⚙️ Permissões de ${c.name} salvas — valem na hora.`);
+    }));
   $("admin-new-category-name")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") createCat();
   });
@@ -6516,7 +7344,8 @@ function startMeterLoop() {
 
 function isMicGateOpen() {
   if (!voice.channelId || voice.muted || voice.deafened ||
-      voice.serverMuted || voice.serverDeafened || voice.afkMuted) return false;
+      voice.serverMuted || voice.serverDeafened || voice.afkMuted ||
+      voice.speakBlocked) return false;
   if (state.myTimeout && state.myTimeout.until_ms > Date.now()) return false;
   return settings.mode === "ptt" ? voice.pttOpen : voice.vadOpen;
 }
@@ -6609,7 +7438,24 @@ document.addEventListener("visibilitychange", () => {
   updateMediaSession();
 });
 
+let pendingVoiceJoin = null; // {channelId, prevChannelId, at} p/ rollback
 async function joinVoice(channelId) {
+  // sala cheia (item 54): avisa claro ANTES de sair da sala atual;
+  // dono entra p/ moderar e AFK/chamada DM são isentos (servidor idem)
+  {
+    const target = channelById(channelId);
+    if (target && target.type === "voice" && !target.afk && !state.isOwner &&
+        voice.channelId !== channelId) {
+      const occupants = new Set(state.users
+        .filter((u) => u.voice_channel === channelId && u.id !== state.clientId)
+        .map((u) => u.user_id || u.id)).size;
+      if (voiceRoomIsFull(occupants, target.user_limit)) {
+        toast(`🔊 Sala cheia: ${occupants}/${target.user_limit} pessoas em ${target.name}. Espere alguém sair ou peça ao dono para aumentar o limite.`, 7000);
+        return;
+      }
+    }
+  }
+  const prevChannelId = voice.channelId;
   const gen = ++voice.joinGen; // último clique vence
   state.wantVoiceChannel = null; // join explícito substitui a volta automática
   if (!state.authed) {
@@ -6647,6 +7493,11 @@ async function joinVoice(channelId) {
     return;
   }
   voice.channelId = channelId;
+  pendingVoiceJoin = { channelId, prevChannelId, at: Date.now() };
+  setTimeout(() => {
+    if (pendingVoiceJoin && pendingVoiceJoin.channelId === channelId)
+      pendingVoiceJoin = null;
+  }, 6000);
   notifyAppVoiceState(true);
   // entrou direto no AFK: totalmente mutado já localmente (o servidor
   // confirma na presença); saiu dele para outra sala: limpa na hora.
@@ -6654,6 +7505,8 @@ async function joinVoice(channelId) {
   const ch = channelById(channelId);
   voice.afkMuted = channelId === state.server.afk_channel_id ||
     !!(ch && ch.afk);
+  // sem permissão de falar já vale localmente; presença confirma
+  voice.speakBlocked = !!ch && !iCanInChannel(ch, "speak");
   layout.chatOpen = false;      // palco ocupa o centro; chat fica no botão 💬
   layout.membersOpen = false;
   $("voice-status").classList.remove("hidden");
@@ -6706,6 +7559,10 @@ function leaveVoice(notify = true) {
   const wasInVoice = !!voice.channelId;
   if (voice.channelId && notify) send({ event: "voice_leave" });
   voice.channelId = null;
+  voice.speakBlocked = false;
+  pendingVoiceJoin = null;
+  duckLastSpokeAt = 0;
+  updateDucking();
   notifyAppVoiceState(false);
   releaseVoiceWakeLock();
   updateMediaSession();
@@ -6808,6 +7665,10 @@ function setMuted(m) {
     toast("👑 Você foi mutado pelo dono — só ele libera seu microfone.", 5000);
     return;
   }
+  if (!m && voice.speakBlocked) {
+    toast("🔇 Você não tem permissão de falar nesta sala — ninguém ouviria seu microfone aqui.", 5000);
+    return;
+  }
   if (!m && state.myTimeout && state.myTimeout.until_ms > Date.now()) {
     toast("⏳ Você está de castigo — o microfone volta quando o prazo acabar.", 5000);
     return;
@@ -6867,10 +7728,12 @@ function updatePingIndicator() {
 function updateVoiceButtons() {
   for (const id of ["btn-mic", "vc-mic"]) {
     const el = $(id);
-    el.classList.toggle("off", voice.muted || voice.deafened || voice.serverMuted || voice.serverDeafened || voice.afkMuted);
-    el.innerHTML = voice.muted || voice.deafened || voice.serverMuted || voice.serverDeafened || voice.afkMuted ? ICON_MIC_OFF : ICON_MIC;
+    el.classList.toggle("off", voice.muted || voice.deafened || voice.serverMuted || voice.serverDeafened || voice.afkMuted || voice.speakBlocked);
+    el.innerHTML = voice.muted || voice.deafened || voice.serverMuted || voice.serverDeafened || voice.afkMuted || voice.speakBlocked ? ICON_MIC_OFF : ICON_MIC;
     el.title = voice.afkMuted
       ? "Mutado no AFK (volte para outra sala para falar)"
+      : voice.speakBlocked
+      ? "Sem permissão de falar nesta sala"
       : voice.serverMuted || voice.serverDeafened
       ? "Mutado pelo dono (só ele libera)"
       : voice.muted ? "Desmutar microfone" : "Mutar microfone";
@@ -6884,28 +7747,65 @@ function updateVoiceButtons() {
       : voice.deafened ? "Desensurdecer" : "Ensurdecer";
   }
   for (const id of ["vc-cam", "vs-cam"]) $(id).classList.toggle("on", !!voice.camStream);
-  for (const id of ["vc-screen", "vs-screen"]) $(id).classList.toggle("on", !!voice.screenStream);
+  const canScreen = !voice.channelId || voice.channelId.startsWith("call:") ||
+    iCanInChannel(channelById(voice.channelId), "screen");
+  for (const id of ["vc-screen", "vs-screen"]) {
+    const el = $(id);
+    el.classList.toggle("on", !!voice.screenStream);
+    el.disabled = !canScreen && !voice.screenStream;
+    el.title = canScreen || voice.screenStream
+      ? "Compartilhar tela"
+      : "Sem permissão de compartilhar tela nesta sala";
+  }
   const prof = state.profile || {};
   $("my-status").textContent = voice.channelId
-    ? (voice.afkMuted ? "No AFK · mutado" : "Na voz")
+    ? (voice.afkMuted ? "No AFK · mutado"
+      : voice.speakBlocked ? "Na voz · sem falar" : "Na voz")
     : (prof.activity || statusLabel(prof.status || "online"));
 }
 
 // Bitrate do microfone e do áudio da tela via setParameters (sem
 // reconectar). Chamado ao criar o peer, ao conectar e ao salvar config.
+// Teto de bitrate da sala atual (item 54): 0 = sem teto do canal.
+function currentRoomBitrateCapBps() {
+  if (!voice.channelId || voice.channelId.startsWith("call:")) return 0;
+  return channelBitrateCapBps(channelById(voice.channelId));
+}
 function applyAudioBitrates(peer) {
+  const cap = currentRoomBitrateCapBps();
   const set = (sender, kbps) => {
     if (!sender) return;
     try {
       const params = sender.getParameters();
       if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-      params.encodings[0].maxBitrate = kbps * 1000;
+      params.encodings[0].maxBitrate = cappedBitrateBps(kbps * 1000, cap);
       sender.setParameters(params).catch(() => {});
     } catch {}
   };
   set(peer.senders.mic, [32, 64, 96, 128].includes(settings.voiceBitrateKbps) ? settings.voiceBitrateKbps : 64);
   set(peer.senders.screenAudio,
     settings.screenAudioStereo ? settings.screenAudioBitrateKbps : 128);
+}
+// Canal mudou (limite/bitrate/permissões): reaplica os tetos de
+// envio e os botões de anexar/compartilhar sem reconectar.
+function applyChannelLimitsUi() {
+  applyAllAudioBitrates();
+  for (const peer of voice.peers.values()) {
+    applyCameraBitrate(peer.senders.cam);
+    if (peer.senders.screen) applyScreenQualityToSender(peer.senders.screen, peer);
+  }
+  voice.screenBitrateApplied = null;
+  applyScreenBitrateBudget();
+  updateAttachPermission();
+  updateVoiceButtons();
+  // perdi a permissão de tela transmitindo: paro aqui também
+  // (o servidor já recusa o voice_state; não fico "transmitindo" só local)
+  if (voice.screenStream && voice.channelId &&
+      !voice.channelId.startsWith("call:") &&
+      !iCanInChannel(channelById(voice.channelId), "screen")) {
+    stopScreen(true);
+    toast("🖥️ Sua transmissão parou: você não tem permissão de compartilhar tela nesta sala.", 6000);
+  }
 }
 function applyAllAudioBitrates() {
   for (const peer of voice.peers.values()) applyAudioBitrates(peer);
@@ -7025,7 +7925,10 @@ function screenPreset() {
 }
 function effectiveScreenBitrate() {
   const watchers = countWatchers(state.users, state.clientId);
-  return screenBitrateForWatchers(screenPreset().bitrate, watchers);
+  // teto por espectador E teto do canal: vale o menor (item 54)
+  return cappedBitrateBps(
+    screenBitrateForWatchers(screenPreset().bitrate, watchers),
+    currentRoomBitrateCapBps());
 }
 function applyScreenBitrateBudget() {
   if (!voice.screenStream) { voice.screenBitrateApplied = null; return; }
@@ -7055,7 +7958,9 @@ function screenBitrateNoteText() {
   if (eff >= screenPreset().bitrate && !adapted) return "";
   const parts = [];
   if (eff < screenPreset().bitrate)
-    parts.push(`~${(eff / 1e6).toFixed(1).replace(".", ",")} Mbps/espectador p/ caber no upload`);
+    parts.push(currentRoomBitrateCapBps() && eff <= currentRoomBitrateCapBps()
+      ? `teto da sala: ${Math.round(currentRoomBitrateCapBps() / 1000)} kbps`
+      : `~${(eff / 1e6).toFixed(1).replace(".", ",")} Mbps/espectador p/ caber no upload`);
   if (adapted) parts.push("quem está com conexão fraca recebe menos, só ele");
   return `📺 qualidade ajustada: ${parts.join(" · ")}`;
 }
@@ -7072,7 +7977,8 @@ function applyCameraBitrate(sender) {
   try {
     const params = sender.getParameters();
     if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-    params.encodings[0].maxBitrate = CAMERA_MAX_BITRATE_BPS;
+    params.encodings[0].maxBitrate = cappedBitrateBps(
+      CAMERA_MAX_BITRATE_BPS, currentRoomBitrateCapBps());
     sender.setParameters(params).catch(() => {});
   } catch {}
 }
@@ -7454,6 +8360,70 @@ function userVolumeFor(peerId) {
   const v = settings.userVolumes[key];
   return v === undefined ? 100 : clampUserVolume(v);
 }
+// Volume do áudio da TRANSMISSÃO da pessoa (item 49): separado do
+// volume da voz, persistido neste aparelho pelo user_id estável.
+function screenVolumeFor(peerId) {
+  const u = userById(peerId);
+  const key = u ? u.user_id : peerId;
+  const v = (settings.screenVolumes || {})[key];
+  return v === undefined ? 100 : clampUserVolume(v);
+}
+function setScreenVolume(peerId, value) {
+  const u = userById(peerId);
+  settings.screenVolumes = settings.screenVolumes || {};
+  settings.screenVolumes[u ? u.user_id : peerId] = clampUserVolume(value);
+  saveSettings();
+  const peer = voice.peers.get(peerId);
+  if (peer) applyPeerVolume(peer);
+}
+// Ducking (item 49): fator atual (animado) sobre tela + YouTube.
+// Quem fala = outra pessoa da sala (analisador do peer); minha voz
+// não abaixa o vídeo para mim. Transição suave a cada 50ms; volume
+// manual é a base e nunca é reescrito pelo ducking.
+let duckFactor = 1;
+let duckLastSpokeAt = 0;
+let duckTimer = null;
+function duckSomeoneSpeaking() {
+  for (const peer of voice.peers.values()) if (peer.speaking) return true;
+  return false;
+}
+function effectiveYtVolume() {
+  return Math.round(clamp(Number(settings.ytVolume) || 0, 0, 100) * duckFactor);
+}
+function applyDuckingToOutputs() {
+  for (const peer of voice.peers.values()) applyPeerVolume(peer);
+  if (yt.ready && yt.player && yt.player.setVolume) {
+    try { yt.player.setVolume(effectiveYtVolume()); } catch {}
+  }
+}
+function updateDucking() {
+  const speaking = duckSomeoneSpeaking();
+  if (speaking) duckLastSpokeAt = Date.now();
+  const target = duckingTargetFactor({
+    enabled: settings.duckingEnabled !== false,
+    intensityPct: settings.duckingIntensity,
+    someoneSpeaking: speaking,
+    lastSpokeAt: duckLastSpokeAt, now: Date.now(),
+  });
+  if (target === duckFactor && !duckTimer) return;
+  if (duckTimer) return; // animação em andamento já persegue o alvo
+  duckTimer = setInterval(() => {
+    const nowSpeaking = duckSomeoneSpeaking();
+    if (nowSpeaking) duckLastSpokeAt = Date.now();
+    const tgt = duckingTargetFactor({
+      enabled: settings.duckingEnabled !== false,
+      intensityPct: settings.duckingIntensity,
+      someoneSpeaking: nowSpeaking,
+      lastSpokeAt: duckLastSpokeAt, now: Date.now(),
+    });
+    duckFactor = duckingStepFactor(duckFactor, tgt);
+    applyDuckingToOutputs();
+    if (duckFactor === tgt) {
+      clearInterval(duckTimer);
+      duckTimer = null;
+    }
+  }, 50);
+}
 function applyPeerVolume(peer) {
   // Mutado/ensurdecido pelo dono: NENHUM ouvinte ouve essa pessoa
   // (voz e áudio da tela), mesmo se o cliente dela ignorar o mute.
@@ -7464,8 +8434,10 @@ function applyPeerVolume(peer) {
   if (peer.audioEl) peer.audioEl.volume = plan.element;
   if (peer.gainNodes.mic) peer.gainNodes.mic.gain.gain.value = plan.gain;
   const screenHidden = [...layout.notWatching].some((k) => k.startsWith(peer.id + ":screen:"));
-  const screenPlan = peerVolumePlan(settings.outputVol, userVolumeFor(peer.id), {
+  // transmissão: volume próprio da pessoa (separado da voz) × ducking
+  const screenPlan = peerVolumePlan(settings.outputVol, screenVolumeFor(peer.id), {
     deafened: voice.deafened || voice.afkMuted, serverSilenced: silenced, screenHidden,
+    duckFactor,
   });
   if (peer.screenAudioEl) peer.screenAudioEl.volume = screenPlan.element;
   if (peer.gainNodes.screen) peer.gainNodes.screen.gain.gain.value = screenPlan.gain;
@@ -7499,6 +8471,7 @@ setInterval(() => {
     if (speaking !== peer.speaking) { peer.speaking = speaking; changed = true; }
   }
   if (changed) updateSpeakingUi();
+  updateDucking(); // alguém falando abaixa tela/YouTube (item 49)
 }, 90);
 
 // Bolinha de qualidade da conexão com aquela pessoa (verde/amarelo/vermelho;
@@ -7682,6 +8655,11 @@ async function toggleScreen() {
   if (voice.screenStream) { stopScreen(true); return; }
   if (voice.screenOpening) return; // clique duplo não abre dois seletores
   if (voice.afkMuted) { toast("💤 No AFK a tela fica desligada — volte para outra sala.", 5000); return; }
+  if (!voice.channelId.startsWith("call:") &&
+      !iCanInChannel(channelById(voice.channelId), "screen")) {
+    toast("🖥️ Você não tem permissão de compartilhar tela nesta sala.", 6000);
+    return;
+  }
   if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
     toast("📱 Neste aparelho/navegador não dá para compartilhar a tela (o Safari do iPhone não oferece isso). Você ainda pode assistir à tela dos outros e usar câmera/voz.", 8000);
     return;
@@ -7755,8 +8733,9 @@ function applyScreenQualityToSender(sender, peer) {
     if (!params.encodings || !params.encodings.length) params.encodings = [{}];
     // nunca acima do preset; com muita gente assistindo, divide o teto;
     // e quem está com conexão fraca recebe menos só ele (L6)
-    params.encodings[0].maxBitrate = screenBitrateForPeer(
-      effectiveScreenBitrate(), peer ? peer.screenFactor : 1);
+    params.encodings[0].maxBitrate = cappedBitrateBps(screenBitrateForPeer(
+      effectiveScreenBitrate(), peer ? peer.screenFactor : 1),
+      currentRoomBitrateCapBps());
     params.encodings[0].maxFramerate = preset.fps;
     params.degradationPreference = preset.fps >= 60 ? "maintain-framerate" : "maintain-resolution";
     sender.setParameters(params).catch(() => {});
@@ -7789,14 +8768,23 @@ function renderVoiceTiles() {
   const grid = $("voice-grid");
   if (!voice.channelId) { grid.replaceChildren(); return; }
   const occupants = state.users.filter((u) => u.voice_channel === voice.channelId);
-  $("voice-count").textContent = occupants.length ? `${occupants.length} na voz` : "";
+  {
+    const room = channelById(voice.channelId);
+    const count = new Set(occupants.map((u) => u.user_id || u.id)).size;
+    const parts = [];
+    if (count || (room && room.user_limit))
+      parts.push(`${voiceOccupancyLabel(count, room && room.user_limit)} na voz`);
+    if (room && room.bitrate_kbps) parts.push(`🎚️ até ${room.bitrate_kbps} kbps`);
+    $("voice-count").textContent = parts.join(" · ");
+  }
 
   const tiles = [];
   tiles.push({ peerId: "me", name: state.name + " (você)", rawName: state.name,
-    muted: voice.muted || voice.deafened || voice.serverMuted || voice.serverDeafened || voice.afkMuted,
+    muted: voice.muted || voice.deafened || voice.serverMuted || voice.serverDeafened || voice.afkMuted || voice.speakBlocked,
     deafened: voice.deafened || voice.serverDeafened || voice.afkMuted,
     serverMuted: voice.serverMuted || voice.serverDeafened,
     serverDeafened: voice.serverDeafened,
+    speakBlocked: voice.speakBlocked,
     afkMuted: voice.afkMuted,
     avatar: state.profile && state.profile.avatar, isOwner: state.isOwner,
     cam: voice.camStream, screen: voice.screenStream, isMe: true });
@@ -7805,10 +8793,11 @@ function renderVoiceTiles() {
     const peer = voice.peers.get(u.id);
     tiles.push({
       peerId: u.id, name: u.name, rawName: u.name, avatar: u.avatar, isOwner: u.is_owner,
-      muted: u.muted || u.deafened || u.server_muted || u.server_deafened || u.afk_muted,
+      muted: u.muted || u.deafened || u.server_muted || u.server_deafened || u.afk_muted || u.speak_blocked,
       deafened: u.deafened || u.server_deafened || u.afk_muted,
       serverMuted: !!(u.server_muted || u.server_deafened),
       serverDeafened: !!u.server_deafened,
+      speakBlocked: !!u.speak_blocked,
       afkMuted: !!u.afk_muted,
       cam: peer ? peer.remote.camStream : null,
       screen: peer ? peer.remote.screenStream : null,
@@ -7927,7 +8916,12 @@ function createTileEl(c, shape, shapeKey) {
   el.dataset.kind = c.kind;
   el.dataset.shape = shapeKey;
   const volHtml = !c.isMe
-    ? `<input type="range" min="0" max="200" step="5" value="${userVolumeFor(c.peerId)}" data-vol title="Volume (só para você, até 200%)"><span class="vol-label" data-vol-label>${userVolumeFor(c.peerId)}%</span>`
+    ? `<span class="vol-group" title="Volume da voz de ${escapeHtml(c.name)} (só para você, até 200%)">🎙️<input type="range" min="0" max="200" step="5" value="${userVolumeFor(c.peerId)}" data-vol><span class="vol-label" data-vol-label>${userVolumeFor(c.peerId)}%</span></span>` +
+      // volume da transmissão separado da voz (item 49), no quadro da tela
+      (c.kind === "screen"
+        ? `<span class="vol-group" title="Volume da transmissão de ${escapeHtml(c.name)} (só para você, até 200%; separado da voz)">🖥️<input type="range" min="0" max="200" step="5" value="${screenVolumeFor(c.peerId)}" data-screen-vol><span class="vol-label" data-screen-vol-label>${screenVolumeFor(c.peerId)}%</span></span>`
+        : "") +
+      `<button class="watch-btn diag-btn" data-diag title="Por que não ouço ${escapeHtml(c.name)}? (diagnóstico da conexão)">🩺</button>`
     : "";
   const badgeHtml = c.kind === "screen"
     ? `<span class="live-badge" title="Transmissão de tela ao vivo">🔴 AO VIVO <span class="viewers" title="Espectadores"></span></span>
@@ -8028,6 +9022,17 @@ function createTileEl(c, shape, shapeKey) {
     const peer = voice.peers.get(peerId);
     if (peer) applyPeerVolume(peer);
   });
+  const screenVol = el.querySelector("[data-screen-vol]");
+  if (screenVol) screenVol.addEventListener("input", () => {
+    setScreenVolume(el.dataset.peer, screenVol.value);
+    const lbl = el.querySelector("[data-screen-vol-label]");
+    if (lbl) lbl.textContent = clampUserVolume(screenVol.value) + "%";
+  });
+  const diagBtn = el.querySelector("[data-diag]");
+  if (diagBtn) diagBtn.addEventListener("click", () => {
+    const u = userById(el.dataset.peer);
+    if (u) openVoiceDiag(u);
+  });
   return el;
 }
 
@@ -8092,13 +9097,15 @@ function updateTileEl(el, c, shape) {
     const qLevel = peer && peer.quality ? peer.quality.level : "";
     const tileRole = roleForName(c.rawName || c.name);
     const sig = [c.name, c.isOwner ? 1 : 0, c.muted ? 1 : 0, c.deafened ? 1 : 0,
-      c.serverMuted ? 1 : 0, c.serverDeafened ? 1 : 0, c.afkMuted ? 1 : 0, qLevel,
+      c.serverMuted ? 1 : 0, c.serverDeafened ? 1 : 0, c.afkMuted ? 1 : 0,
+      c.speakBlocked ? 1 : 0, qLevel,
       tileRole ? tileRole.id + tileRole.color + tileRole.name : ""].join("|");
     if (tname.dataset.sig !== sig) {
       tname.dataset.sig = sig;
       tname.innerHTML =
         `${c.isMe ? "" : qualityDotHtml(c.peerId) + " "}${nameHtml(c.rawName || c.name, c.isOwner)}${c.isMe ? " (você)" : ""}` +
-        `${c.muted ? ` <span title="${c.afkMuted ? "Mutado no AFK (ninguém ouve)" : c.serverMuted ? "Mutado pelo dono (ninguém ouve)" : "Microfone mutado"}">${ICON_MIC_OFF}</span>` : ""}` +
+        `${c.muted ? ` <span title="${c.afkMuted ? "Mutado no AFK (ninguém ouve)" : c.speakBlocked ? "Sem permissão de falar nesta sala (ninguém ouve)" : c.serverMuted ? "Mutado pelo dono (ninguém ouve)" : "Microfone mutado"}">${ICON_MIC_OFF}</span>` : ""}` +
+        `${c.speakBlocked ? ` <span class="server-muted-tag" title="Sem permissão de falar nesta sala: ninguém ouve essa pessoa aqui">🔇 sem falar</span>` : ""}` +
         `${c.deafened ? ` <span title="${c.afkMuted ? "Mutado no AFK (não ouve ninguém)" : c.serverDeafened ? "Ensurdecido pelo dono" : "Ensurdecido (headset mutado)"}">${ICON_HEADSET_OFF}</span>` : ""}` +
         `${c.afkMuted ? ` <span class="server-muted-tag" title="Mutado no AFK: ninguém ouve e não ouve ninguém">💤🔇</span>` : ""}` +
         `${c.serverMuted ? ` <span class="server-muted-tag" title="Mutado pelo dono: ninguém ouve essa pessoa">👑🔇</span>` : ""}`;
@@ -8108,8 +9115,14 @@ function updateTileEl(el, c, shape) {
   if (vol && document.activeElement !== vol) {
     const v = String(userVolumeFor(c.peerId));
     if (vol.value !== v) vol.value = v;
-    vol.title = `Volume de ${c.name} (só para você, até 200%)`;
     const lbl = el.querySelector("[data-vol-label]");
+    if (lbl && lbl.textContent !== v + "%") lbl.textContent = v + "%";
+  }
+  const screenVol = el.querySelector("[data-screen-vol]");
+  if (screenVol && document.activeElement !== screenVol) {
+    const v = String(screenVolumeFor(c.peerId));
+    if (screenVol.value !== v) screenVol.value = v;
+    const lbl = el.querySelector("[data-screen-vol-label]");
     if (lbl && lbl.textContent !== v + "%") lbl.textContent = v + "%";
   }
 }
@@ -8265,6 +9278,7 @@ const yt = {
   pendingSeek: null,     // seek feito dentro da janela: envia ao vencer
   appliedSeekTarget: null, appliedSeekVideoId: null, appliedSeekAt: 0,
   lastEndedKey: null,    // último item já reportado como terminado
+  embedSkipTimer: null, embedSkipKey: null, // pulo automático (embed bloqueado)
   actionLocked: false, actionLockTimer: null, // skip/remove sem clique duplo
 };
 
@@ -8286,18 +9300,55 @@ function createYtPlayer() {
     events: {
       onReady: () => {
         yt.ready = true;
-        yt.player.setVolume(settings.ytVolume);
+        yt.player.setVolume(effectiveYtVolume());
         if (yt.server) applyYtState(yt.server, true);
       },
       onStateChange: onYtPlayerState,
       onError: (e) => {
-        // 101/150 = dono do vídeo bloqueou incorporação
-        if (e.data === 101 || e.data === 150)
-          toast("Este vídeo não permite reprodução incorporada (bloqueio do dono do vídeo). Tentem outro.", 7000);
-        else toast("Erro no player do YouTube (código " + e.data + ").", 5000);
+        // 101/150 = dono bloqueou incorporação; 100 = removido/
+        // privado (item 37): avisa e pula sozinho em ~2,5s, só se
+        // ainda for o item atual (dedup/anti-eco em scheduleYtEmbedSkip)
+        if (ytErrorShouldSkip(e.data)) {
+          toast(e.data === 100
+            ? "⚠️ Este vídeo do YouTube não está disponível (removido ou privado) — pulando para o próximo…"
+            : "⚠️ Este vídeo não permite reprodução incorporada (bloqueio do dono do vídeo) — pulando para o próximo…", 6000);
+          scheduleYtEmbedSkip();
+        } else toast("Erro no player do YouTube (código " + e.data + ").", 5000);
       },
     },
   });
+}
+// Pulo automático do vídeo com embed bloqueado (item 37): espera
+// ~2,5s (tempo de ler o aviso), confere se ainda é o MESMO item,
+// respeita a janela anti-eco e o dedup do yt_ended normal — se
+// outra pessoa já pulou ou o item trocou, não manda nada.
+function scheduleYtEmbedSkip() {
+  const current = yt.server && yt.server.current;
+  if (!current) return;
+  const key = current.id || current.video_id;
+  if (yt.embedSkipKey === key && yt.embedSkipTimer) return; // já agendado
+  clearTimeout(yt.embedSkipTimer);
+  yt.embedSkipKey = key;
+  const attempt = () => {
+    yt.embedSkipTimer = null;
+    const cur = yt.server && yt.server.current;
+    if (!cur || (cur.id || cur.video_id) !== key) return; // já trocou
+    if (Date.now() < yt.applyingUntil) {
+      // ainda na janela anti-eco da sincronização: tenta ao vencer
+      yt.embedSkipTimer = setTimeout(attempt,
+        Math.max(100, yt.applyingUntil - Date.now() + 100));
+      return;
+    }
+    if (!ytEndedShouldReport({
+      now: Date.now(), applyingUntil: yt.applyingUntil,
+      key, lastKey: yt.lastEndedKey, hasPlayer: !!(yt.player && yt.ready),
+    })) return;
+    yt.lastEndedKey = key;
+    const payload = { event: "yt_ended", video_id: cur.video_id };
+    if (cur.id) payload.item_id = cur.id;
+    send(payload);
+  };
+  yt.embedSkipTimer = setTimeout(attempt, 2500);
 }
 function loadYtApi() {
   if (window.YT && window.YT.Player) { createYtPlayer(); return; }
@@ -8347,6 +9398,8 @@ function applyYtState(s, force, fromServer = false) {
   yt.server = s;
   renderYtQueue();
   if (!s.current) {
+    clearTimeout(yt.embedSkipTimer);
+    yt.embedSkipTimer = null; yt.embedSkipKey = null;
     yt.currentVideoId = null;
     yt.pendingSeek = null;
     yt.lastEndedKey = null;
@@ -8369,7 +9422,9 @@ function applyYtState(s, force, fromServer = false) {
     layout.membersOpen = false;
   }
   updateLayout();
-  $("yt-now").textContent = `colocado por ${s.current.added_by}${s.playing ? "" : " · pausado"}`;
+  $("yt-now").textContent =
+    `${ytItemLabel(s.current) ? ytItemLabel(s.current) + " · " : ""}colocado por ${s.current.added_by}${s.playing ? "" : " · pausado"}`;
+  $("yt-now").title = s.current.video_id;
   if (!ytShouldLoadPlayer(layout.ytWatching, true)) {
     // fechado só para mim: nenhum iframe vivo consumindo aqui;
     // o estado do servidor fica guardado p/ reabrir sincronizado
@@ -8414,7 +9469,7 @@ function applyYtState(s, force, fromServer = false) {
         yt.player.playVideo();
       if (!s.playing && ps === YT.PlayerState.PLAYING) yt.player.pauseVideo();
     }
-    yt.player.setVolume(settings.ytVolume);
+    yt.player.setVolume(effectiveYtVolume());
   } catch (e) { console.warn("yt apply", e); }
   yt.lastPos = null; // reseta a detecção de seek manual
 }
@@ -8566,7 +9621,7 @@ function renderYtQueue() {
   wrap.innerHTML = queue.map((item, i) => `
     <div class="queue-item">
       <img src="https://i.ytimg.com/vi/${escapeHtml(item.video_id)}/hqdefault.jpg" alt="">
-      <div class="q-info"><b>${i + 1}. ${escapeHtml(item.video_id)}</b>
+      <div class="q-info"><b title="${escapeHtml(item.video_id)}">${i + 1}. ${escapeHtml(ytItemLabel(item))}</b>
       <small>por ${escapeHtml(item.added_by)}</small></div>
       <button data-yt-remove="${escapeHtml(item.id)}" title="Remover da fila" ${yt.actionLocked ? "disabled" : ""}>✕</button>
     </div>`).join("");
@@ -8868,6 +9923,9 @@ async function openSettings() {
   $("set-vad-label").textContent = settings.vadSensitivity + "%";
   refreshShortcutButtons();
   $("set-sounds").checked = settings.soundsEnabled;
+  $("set-ducking").checked = settings.duckingEnabled;
+  $("set-ducking-intensity").value = settings.duckingIntensity;
+  $("set-ducking-intensity-label").textContent = settings.duckingIntensity + "%";
   $("set-sounds-vol").value = settings.soundsVolume;
   $("set-sounds-vol-label").textContent = settings.soundsVolume + "%";
   $("set-ptt-delay").value = settings.pttDelayMs;
@@ -9064,7 +10122,12 @@ async function saveAndApplySettings() {
   settings.screenQuality = $("set-screen-quality").value;
   settings.notifications = $("set-notif").checked;
   settings.soundsEnabled = $("set-sounds").checked;
+  settings.duckingEnabled = $("set-ducking").checked;
+  settings.duckingIntensity =
+    Math.min(90, Math.max(0, Number($("set-ducking-intensity").value) || 0));
   settings.soundsVolume = Number($("set-sounds-vol").value);
+  duckLastSpokeAt = 0;
+  updateDucking(); // ligar/desligar/intensidade valem na hora
   settings.voiceBitrateKbps = Number($("set-voice-bitrate").value) || 64;
   settings.voiceStereo = $("set-voice-stereo").checked;
   settings.screenAudioStereo = $("set-screen-stereo").checked;
@@ -9660,14 +10723,33 @@ function init() {
     submitAdminPassword("owner", false));
   $("admin-backup").addEventListener("click", () =>
     ownerAction("backup_token"));
+  $("admin-invite-create").addEventListener("click", createInviteFromForm);
+  $("admin-invite-copy").addEventListener("click", async () => {
+    const input = $("admin-invite-code");
+    if (!input.value) return;
+    try {
+      await navigator.clipboard.writeText(input.value);
+      toast("📋 Código copiado! Mande para a pessoa colar no campo de senha da entrada.");
+    } catch {
+      input.select();
+      try { document.execCommand("copy"); toast("📋 Código copiado!"); }
+      catch { toast("Selecione o código e copie com Ctrl+C."); }
+    }
+  });
   $("admin-create-role").addEventListener("click", () => {
     const name = $("admin-new-role-name").value.trim();
     if (!name) { toast("Dê um nome ao cargo."); return; }
+    const position = Math.floor(Number($("admin-new-role-position").value));
+    if (!Number.isFinite(position) || position < -1000 || position > 1000) {
+      toast("🪜 A posição do cargo vai de −1000 a 1000 (maior = mais alto).");
+      return;
+    }
     ownerAction("create_role", {
-      name, color: $("admin-new-role-color").value,
+      name, color: $("admin-new-role-color").value, position,
       permissions: collectPerms('[data-new-role-perm="0"]'),
     });
     $("admin-new-role-name").value = "";
+    $("admin-new-role-position").value = "0";
   });
   $("admin-new-role-name").addEventListener("keydown", (e) => {
     if (e.key === "Enter") $("admin-create-role").click();
@@ -9888,6 +10970,8 @@ function init() {
   }, true);
   $("set-sounds-vol").addEventListener("input", (e) =>
     $("set-sounds-vol-label").textContent = e.target.value + "%");
+  $("set-ducking-intensity").addEventListener("input", (e) =>
+    $("set-ducking-intensity-label").textContent = e.target.value + "%");
   $("set-test-sound").addEventListener("click", () =>
     playSound("join", { force: true, test: true, volume: Number($("set-sounds-vol").value) }));
 
@@ -9938,8 +11022,16 @@ function init() {
     updateLayout();
   });
   $("btn-unfocus").addEventListener("click", () => setFocused(null));
+  $("diag-close").addEventListener("click", closeVoiceDiag);
+  $("diag-refresh").addEventListener("click", renderVoiceDiag);
+  $("diag-modal").addEventListener("click", (e) => {
+    if (e.target === $("diag-modal")) closeVoiceDiag();
+  });
   window.addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || capturingShortcut) return;
+    if (!$("diag-modal").classList.contains("hidden")) {
+      closeVoiceDiag(); return;
+    }
     if (!$("profile-modal").classList.contains("hidden")) {
       $("profile-modal").classList.add("hidden"); return;
     }
@@ -9998,7 +11090,11 @@ function init() {
   });
   $("yt-stop").addEventListener("click", () => {
     if (yt.actionLocked) return;
-    if (!confirm("Parar o vídeo e limpar a fila para todo mundo?")) return;
+    // confirmação só com fila ou vídeo de outra pessoa (item 37 —
+    // ver ytStopNeedsConfirm): parar o próprio vídeo sem fila vai direto
+    if (ytStopNeedsConfirm(yt.server && yt.server.current,
+        yt.server && yt.server.queue, state.name) &&
+        !confirm("Parar o vídeo e limpar a fila para todo mundo?")) return;
     if (!lockYtActions()) return;
     if (!send({ event: "yt_stop" })) unlockYtActions();
   });
@@ -10006,7 +11102,7 @@ function init() {
     settings.ytVolume = Number(e.target.value);
     saveSettings();
     $("yt-volume").value = settings.ytVolume;
-    if (yt.ready && yt.player.setVolume) yt.player.setVolume(settings.ytVolume);
+    if (yt.ready && yt.player.setVolume) yt.player.setVolume(effectiveYtVolume());
     // volume do YouTube é SÓ local: nunca é enviado ao servidor
   };
   $("yt-volume").addEventListener("input", onYtVolume);

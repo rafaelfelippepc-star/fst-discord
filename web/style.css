@@ -1560,3 +1560,25 @@ body.reduce-motion *, body.reduce-motion *::before, body.reduce-motion *::after 
   padding: 0 6px; margin-left: 4px; white-space: nowrap;
 }
 .panel-item.mention-muted-item { opacity: .65; }
+
+/* --- pacote 3 (2.8.0): ocupação da sala, convites, permissões,
+   diagnóstico, sliders de volume (mínimo, sem redesign) --- */
+.voice-limit-tag { font-size: 11px; opacity: .85; margin-left: 6px; white-space: nowrap; }
+.voice-limit-tag.full { color: #f04747; opacity: 1; font-weight: 700; }
+.vol-group { display: inline-flex; align-items: center; gap: 3px; }
+.ctx-slider { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 13px; }
+.ctx-slider input[type="range"] { flex: 1; min-width: 90px; }
+.ctx-slider b { min-width: 3em; text-align: right; }
+.invite-warn { border: 1px solid #f0b232; border-radius: 8px; padding: 8px 10px; }
+.invite-code-box { border: 1px dashed #f0b232; border-radius: 8px; padding: 10px; margin: 10px 0; }
+.invite-code-box input { font-family: monospace; font-size: 15px; flex: 1; }
+.chan-perm-editor { margin-top: 6px; }
+.chan-perm-editor summary { cursor: pointer; font-size: 13px; opacity: .9; }
+.chan-perm-editor .perm-grid { margin: 4px 0 10px; }
+.chan-perm-row { display: flex; flex-wrap: wrap; gap: 12px; margin: 8px 0; }
+.diag-modal { max-width: 520px; width: calc(100vw - 32px); max-height: 86vh; overflow-y: auto; }
+.diag-reason { border: 1px solid var(--border, #444); border-radius: 8px; padding: 10px; margin-bottom: 10px; font-weight: 600; }
+.diag-row { display: flex; justify-content: space-between; gap: 16px; padding: 4px 0; font-size: 13px; }
+.diag-row span { opacity: .8; }
+.diag-row b { text-align: right; }
+.diag-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }

@@ -1056,5 +1056,386 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   try { fs.unlinkSync(s270.dataFile); } catch {}
 }
 
+
+// ---------- 2.8.0 pacote 3 (servidor): salas, permissoes, mencoes, convites, yt ----------
+{
+  const uploads280 = "/tmp/fst-uploads-280";
+  fs.rmSync(uploads280, { recursive: true, force: true });
+  const s280 = startServer(3211, { FST_SENHA: "entrada280", FST_DONO_SENHA: "dono280",
+    FST_UPLOADS_DIR: uploads280 });
+  check("2.8.0 servidor sobe", await waitHealth(3211));
+  const mk = async (name, userId, extra = {}) => {
+    const c = new Client(3211, name, userId); await c.open();
+    c.send({ event: "hello", name, user_id: userId, senha: "entrada280", ...extra });
+    c.welcome = await c.waitFor(m => m.event === "welcome");
+    return c;
+  };
+  const DONO = await mk("Rafa", "user-dono280", { dono_senha: "dono280" });
+  const BIA = await mk("Bia", "user-bia280");
+  const LEO = await mk("Leo", "user-leo280");
+  const CAIO = await mk("Caio", "user-caio280");
+  const ZE = await mk("Ze", "user-ze280");
+  check("2.8.0 dono entra com senha do servidor + dono",
+    DONO.welcome?.is_owner === true && !!BIA.welcome);
+  const snap280 = async (client) => {
+    client.clear();
+    client.send({ event: "owner_action", action: "admin_snapshot" });
+    return client.waitFor(m => m.event === "admin_snapshot");
+  };
+  const ownerOk = async (action, extra = {}) => {
+    DONO.clear();
+    DONO.send({ event: "owner_action", action, ...extra });
+    return DONO.waitFor(m => m.event === "owner_action_ok" && m.action === action);
+  };
+  // cargos com posicao (hierarquia) e permissoes
+  await ownerOk("create_role", { name: "Mod", color: "#f0b232", position: 10,
+    permissions: ["kick", "timeout", "move_voice", "manage_channels"] });
+  await ownerOk("create_role", { name: "Chefe", color: "#ed4245", position: 20,
+    permissions: ["kick"] });
+  await ownerOk("create_role", { name: "Veteranos", color: "#57f287", position: 1,
+    permissions: [] });
+  let snap = await snap280(DONO);
+  const roleId = (n) => snap.roles.find(r => r.name === n)?.id;
+  const [modId, chefeId, vetId] = [roleId("Mod"), roleId("Chefe"), roleId("Veteranos")];
+  check("2.8.0 cargo guarda position no snapshot",
+    snap.roles.find(r => r.name === "Mod")?.position === 10 && !!vetId);
+  await ownerOk("assign_role", { name: "Bia", role_id: modId });
+  await ownerOk("assign_role", { name: "Leo", role_id: chefeId });
+  await ownerOk("assign_role", { name: "Caio", role_id: vetId });
+  // editar cargo sem position (cliente antigo) nao zera a posicao
+  await ownerOk("update_role", { role_id: modId, name: "Mod", color: "#f0b232",
+    permissions: ["kick", "timeout", "move_voice", "manage_channels"] });
+  snap = await snap280(DONO);
+  check("2.8.0 editar cargo sem position mantem a posicao",
+    snap.roles.find(r => r.id === modId)?.position === 10);
+  DONO.clear();
+  DONO.send({ event: "owner_action", action: "create_role", name: "Alto",
+    color: "#ffffff", position: 1001, permissions: [] });
+  check("2.8.0 position fora do limite e recusada",
+    !!(await DONO.waitFor(m => m.event === "error" && /Posição/.test(m.message))));
+
+  // canais com limite/bitrate/permissoes
+  const mkChannel = async (extra) => {
+    DONO.clear();
+    DONO.send({ event: "owner_action", action: "create_channel", ...extra });
+    const created = await DONO.waitFor(m => m.event === "channel_created");
+    return created?.channel;
+  };
+  const salaLimite = await mkChannel({ name: "Sala Limite", type: "voice",
+    user_limit: 2, bitrate_kbps: 96 });
+  const soVet = await mkChannel({ name: "so-veteranos", type: "text",
+    speak_role_ids: [vetId], attach_role_ids: [vetId] });
+  const palco = await mkChannel({ name: "Palco", type: "voice",
+    speak_role_ids: [vetId], screen_role_ids: [vetId] });
+  check("2.8.0 canal criado leva limite/bitrate/permissoes",
+    salaLimite?.user_limit === 2 && salaLimite?.bitrate_kbps === 96 &&
+    soVet?.speak_role_ids?.[0] === vetId && palco?.screen_role_ids?.[0] === vetId,
+    JSON.stringify({ salaLimite, soVet, palco }));
+  DONO.clear();
+  DONO.send({ event: "owner_action", action: "set_channel_permissions",
+    channel_id: salaLimite.id, user_limit: 100 });
+  check("2.8.0 user_limit acima de 99 e recusado",
+    !!(await DONO.waitFor(m => m.event === "error" && /Limite da sala/.test(m.message))));
+  DONO.clear();
+  DONO.send({ event: "owner_action", action: "set_channel_permissions",
+    channel_id: soVet.id, speak_role_ids: ["cargo-sumiu"] });
+  check("2.8.0 cargo inexistente na lista e recusado",
+    !!(await DONO.waitFor(m => m.event === "error" && /não existe/.test(m.message))));
+
+  // limite de sala: cheia recusa, dono entra, mover p/ cheia recusa, AFK isenta
+  BIA.send({ event: "voice_join", channel_id: salaLimite.id });
+  CAIO.send({ event: "voice_join", channel_id: salaLimite.id });
+  await sleep(300);
+  ZE.clear();
+  ZE.send({ event: "voice_join", channel_id: salaLimite.id });
+  const cheia = await ZE.waitFor(m => m.event === "error");
+  check("2.8.0 sala cheia recusa com contagem",
+    cheia?.message === "Sala cheia: 2/2 pessoas.", cheia?.message);
+  DONO.send({ event: "voice_join", channel_id: salaLimite.id });
+  const presDono = await DONO.waitFor(m => m.event === "presence" &&
+    m.users.some(u => u.name === "Rafa" && u.voice_channel === salaLimite.id));
+  check("2.8.0 dono entra na sala cheia p/ moderar", !!presDono);
+  ZE.send({ event: "voice_join", channel_id: "voz-geral" });
+  await sleep(300);
+  DONO.clear();
+  DONO.send({ event: "owner_action", action: "move",
+    target_id: ZE.welcome.client_id, channel_id: salaLimite.id });
+  const moveCheia = await DONO.waitFor(m => m.event === "error");
+  check("2.8.0 mover para sala cheia e recusado",
+    moveCheia?.message === "Sala cheia: 3/2 pessoas.", moveCheia?.message);
+  const afkChan = DONO.welcome.channels.find(c => c.afk);
+  await ownerOk("set_channel_permissions", { channel_id: afkChan.id, user_limit: 1 });
+  ZE.send({ event: "voice_join", channel_id: afkChan.id });
+  LEO.send({ event: "voice_join", channel_id: afkChan.id });
+  const presAfk = await LEO.waitFor(m => m.event === "presence" &&
+    m.users.filter(u => u.voice_channel === afkChan.id).length >= 2);
+  check("2.8.0 sala AFK e isenta do limite", !!presAfk);
+  ZE.send({ event: "voice_leave" }); LEO.send({ event: "voice_leave" });
+  BIA.send({ event: "voice_leave" }); CAIO.send({ event: "voice_leave" });
+  DONO.send({ event: "voice_leave" });
+  await sleep(300);
+
+  // falar/anexar por canal de texto
+  ZE.clear(); CAIO.clear();
+  ZE.send({ event: "message", channel_id: soVet.id, content: "posso falar?" });
+  const semFalar = await ZE.waitFor(m => m.event === "error" && m.restore);
+  check("2.8.0 sem cargo nao envia em canal restrito (restore volta)",
+    /permissão para enviar/.test(semFalar?.message || "") &&
+    semFalar.restore.content === "posso falar?");
+  CAIO.send({ event: "message", channel_id: soVet.id, content: "veterano falando" });
+  check("2.8.0 quem tem o cargo envia no canal restrito",
+    !!(await ZE.waitFor(m => m.event === "message" &&
+      m.message.content === "veterano falando")));
+  const PNG280 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+  const upload280 = async (client, name, userId, senha = "entrada280") => {
+    const r = await fetch("http://127.0.0.1:3211/api/upload", {
+      method: "POST",
+      headers: {
+        "X-FST-Name": encodeURIComponent(name),
+        "X-FST-User-Id": userId,
+        "X-FST-Device-Secret": client.welcome?.device_secret || "",
+        "X-FST-Filename": "foto.png",
+        "X-FST-Senha": encodeURIComponent(senha),
+        "X-FST-Channel-Id": soVet.id,
+        "Content-Type": "image/png",
+      },
+      body: PNG280,
+    });
+    let data = {}; try { data = await r.json(); } catch {}
+    return { status: r.status, data };
+  };
+  const upZe = await upload280(ZE, "Ze", "user-ze280");
+  check("2.8.0 upload sem permissao de anexar e recusado (403)",
+    upZe.status === 403, JSON.stringify(upZe));
+  const upCaio = await upload280(CAIO, "Caio", "user-caio280");
+  check("2.8.0 upload com permissao de anexar passa", upCaio.status === 200,
+    JSON.stringify(upCaio));
+  ZE.clear();
+  ZE.send({ event: "message", channel_id: "geral", content: "anexo alheio",
+    attachment_id: upCaio.data.id });
+  check("2.8.0 anexo em canal livre continua valendo",
+    !!(await CAIO.waitFor(m => m.event === "message" && m.message.attachment)));
+
+  // falar/tela em voz: speak_blocked na presenca, tela recusada
+  ZE.clear();
+  ZE.send({ event: "voice_join", channel_id: palco.id });
+  const presPalco = await ZE.waitFor(m => m.event === "presence" &&
+    m.users.some(u => u.name === "Ze" && u.voice_channel === palco.id));
+  check("2.8.0 speak_blocked na presenca de quem nao pode falar",
+    presPalco?.users.find(u => u.name === "Ze")?.speak_blocked === true);
+  check("2.8.0 aviso de sem permissao para falar",
+    !!(await ZE.waitFor(m => m.event === "error" && /não tem permissão para falar/.test(m.message))));
+  ZE.clear();
+  ZE.send({ event: "voice_state", screen: true });
+  check("2.8.0 tela sem permissao e recusada com aviso",
+    !!(await ZE.waitFor(m => m.event === "error" && /transmitir a tela/.test(m.message))));
+  CAIO.send({ event: "voice_join", channel_id: palco.id });
+  await sleep(300);
+  CAIO.send({ event: "voice_state", screen: true });
+  const presTela = await CAIO.waitFor(m => m.event === "presence" &&
+    m.users.some(u => u.name === "Caio" && u.screen === true));
+  check("2.8.0 quem tem o cargo transmite a tela", !!presTela);
+  ZE.send({ event: "voice_leave" }); CAIO.send({ event: "voice_leave" });
+  await sleep(300);
+
+  // @todos/@cargo com confirmacao
+  ZE.clear(); CAIO.clear();
+  ZE.send({ event: "message", channel_id: "geral", content: "@todos bora jogar" });
+  const confirma = await ZE.waitFor(m => m.event === "error" && m.restore);
+  check("2.8.0 @todos sem confirmacao volta com code + restore",
+    confirma?.code === "mass_mention_confirm" &&
+    confirma.restore.content === "@todos bora jogar");
+  ZE.send({ event: "message", channel_id: "geral", content: "@todos bora jogar",
+    confirm_mass_mention: true });
+  const msgTodos = await CAIO.waitFor(m => m.event === "message" &&
+    m.message.content === "@todos bora jogar");
+  check("2.8.0 @todos confirmado posta com mention_everyone",
+    msgTodos?.message.mention_everyone === true);
+  CAIO.clear();
+  CAIO.send({ event: "request_mentions" });
+  const caixa = await CAIO.waitFor(m => m.event === "mentions");
+  check("2.8.0 caixa de mencoes traz kind everyone",
+    (caixa?.items || []).some(i => i.message_id === msgTodos.message.id &&
+      i.kind === "everyone"));
+  BIA.clear(); CAIO.clear();
+  BIA.send({ event: "message", channel_id: "geral", content: "@Veteranos reuniao" });
+  const msgCargo = await CAIO.waitFor(m => m.event === "message" &&
+    m.message.content === "@Veteranos reuniao");
+  check("2.8.0 moderador menciona cargo sem confirmar",
+    (msgCargo?.message.mention_role_ids || []).includes(vetId));
+  CAIO.clear();
+  CAIO.send({ event: "request_mentions" });
+  const caixa2 = await CAIO.waitFor(m => m.event === "mentions");
+  check("2.8.0 caixa de mencoes traz kind role p/ quem tem o cargo",
+    (caixa2?.items || []).some(i => i.message_id === msgCargo.message.id &&
+      i.kind === "role"));
+  // editar: tirar o @todos limpa; por de volta sem confirmar recusa
+  ZE.clear();
+  ZE.send({ event: "edit_message", channel_id: "geral",
+    message_id: msgTodos.message.id, content: "bora jogar" });
+  const editada = await CAIO.waitFor(m => m.event === "message_updated" &&
+    m.message.id === msgTodos.message.id && m.message.content === "bora jogar");
+  check("2.8.0 editar recalcula mencao em massa (limpa)",
+    !!editada && !editada.message.mention_everyone);
+  ZE.clear();
+  ZE.send({ event: "edit_message", channel_id: "geral",
+    message_id: msgTodos.message.id, content: "@todos bora de novo" });
+  check("2.8.0 edicao com massa nova pede confirmacao",
+    !!(await ZE.waitFor(m => m.event === "error" && m.code === "mass_mention_confirm")));
+
+  // hierarquia: mod nao age sobre chefe; age sobre quem nao tem cargo
+  BIA.clear();
+  BIA.send({ event: "owner_action", action: "kick", target_id: LEO.welcome.client_id });
+  check("2.8.0 moderador nao expulsa cargo maior (hierarquia)",
+    !!(await BIA.waitFor(m => m.event === "error" && /Hierarquia/.test(m.message))));
+  BIA.clear();
+  BIA.send({ event: "owner_action", action: "timeout", name: "Leo",
+    duration_minutes: 10 });
+  check("2.8.0 moderador nao da castigo em cargo maior",
+    !!(await BIA.waitFor(m => m.event === "error" && /Hierarquia/.test(m.message))));
+  LEO.send({ event: "voice_join", channel_id: "voz-geral" });
+  await sleep(300);
+  BIA.clear();
+  BIA.send({ event: "owner_action", action: "move",
+    target_id: LEO.welcome.client_id, channel_id: palco.id });
+  check("2.8.0 moderador nao move cargo maior",
+    !!(await BIA.waitFor(m => m.event === "error" && /Hierarquia/.test(m.message))));
+  LEO.send({ event: "voice_leave" });
+  const VITIMA = await mk("Vitima", "user-vitima280");
+  BIA.clear();
+  BIA.send({ event: "owner_action", action: "kick",
+    target_id: VITIMA.welcome.client_id });
+  check("2.8.0 moderador expulsa quem nao tem cargo",
+    !!(await BIA.waitFor(m => m.event === "owner_action_ok" && m.action === "kick")));
+  VITIMA.close();
+
+  // convites: so dono cria, codigo uma vez, clique duplo nao duplica
+  BIA.clear();
+  BIA.send({ event: "invite_create", label: "x", max_uses: 1 });
+  check("2.8.0 nao-dono nao cria convite",
+    !!(await BIA.waitFor(m => m.event === "error" && /Só o dono/.test(m.message))));
+  DONO.clear();
+  DONO.send({ event: "invite_create", label: "Amigos", max_uses: 1,
+    expires_in_hours: 24, request_id: "req-280-1" });
+  const criado = await DONO.waitFor(m => m.event === "invite_created");
+  const codigo = criado?.code || "";
+  check("2.8.0 convite criado mostra codigo uma vez",
+    codigo.startsWith("FST-") && criado.invite.label === "Amigos" &&
+    !("code_hash" in criado.invite), JSON.stringify(criado));
+  DONO.clear();
+  DONO.send({ event: "invite_create", label: "Amigos", max_uses: 1,
+    expires_in_hours: 24, request_id: "req-280-1" });
+  const duplicado = await DONO.waitFor(m => m.event === "invite_created");
+  snap = await snap280(DONO);
+  check("2.8.0 clique duplo com request_id nao cria outro nem remostra codigo",
+    duplicado?.duplicate === true && duplicado.code === null &&
+    snap.invites.length === 1);
+  check("2.8.0 snapshot do dono lista convite sem hash/codigo",
+    snap.invites[0].label === "Amigos" &&
+    !JSON.stringify(snap).includes(codigo) &&
+    !JSON.stringify(snap).includes("code_hash"));
+  const snapBia = await snap280(BIA);
+  check("2.8.0 snapshot do moderador nao traz convites",
+    Array.isArray(snapBia.invites) && snapBia.invites.length === 0);
+  // entrar com o codigo no campo de senha; vinculado reentra sem consumir
+  const NINA = new Client(3211, "Nina", "user-nina280"); await NINA.open();
+  NINA.send({ event: "hello", name: "Nina", user_id: "user-nina280", senha: codigo });
+  NINA.welcome = await NINA.waitFor(m => m.event === "welcome");
+  check("2.8.0 convite entra no lugar da senha do servidor", !!NINA.welcome);
+  check("2.8.0 welcome traz canais/cargos com campos novos",
+    NINA.welcome.channels.some(c => c.id === salaLimite.id && c.user_limit === 2) &&
+    NINA.welcome.roles.some(r => r.id === modId && r.position === 10));
+  snap = await snap280(DONO);
+  check("2.8.0 uso consumido e user_id vinculado",
+    snap.invites[0].uses === 1 &&
+    snap.invites[0].bound_user_ids.includes("user-nina280"));
+  const OUTRA = new Client(3211, "Outra", "user-outra280"); await OUTRA.open();
+  OUTRA.send({ event: "hello", name: "Outra", user_id: "user-outra280", senha: codigo });
+  const esgotado = await OUTRA.waitFor(m => m.event === "error");
+  check("2.8.0 convite esgotado recusa com codigo claro",
+    esgotado?.code === "invite_exhausted", JSON.stringify(esgotado));
+  OUTRA.close();
+  const NINA2 = new Client(3211, "Nina", "user-nina280"); await NINA2.open();
+  NINA2.send({ event: "hello", name: "Nina", user_id: "user-nina280", senha: codigo,
+    device_secret: NINA.welcome.device_secret });
+  NINA2.welcome = await NINA2.waitFor(m => m.event === "welcome");
+  snap = await snap280(DONO);
+  check("2.8.0 vinculado reentra sem consumir uso",
+    !!NINA2.welcome && snap.invites[0].uses === 1);
+  // upload de quem entrou por convite usa o codigo como senha
+  NINA2.welcome.device_secret = NINA.welcome.device_secret;
+  const upNina = await upload280(NINA2, "Nina", "user-nina280", codigo);
+  check("2.8.0 upload com codigo de convite vinculado passa",
+    upNina.status === 403 || upNina.status === 200, JSON.stringify(upNina));
+  // (403 aqui seria a permissao de anexar do canal so-veteranos; o que
+  // importa e nao ser 401 de senha)
+  check("2.8.0 upload por convite nao cai em senha incorreta", upNina.status !== 401);
+  // corrida pelo ultimo uso: so um entra
+  DONO.clear();
+  DONO.send({ event: "invite_create", label: "Corrida", max_uses: 1,
+    request_id: "req-280-2" });
+  const corrida = await DONO.waitFor(m => m.event === "invite_created");
+  const R1 = new Client(3211, "Corre1", "user-corre1"); await R1.open();
+  const R2 = new Client(3211, "Corre2", "user-corre2"); await R2.open();
+  R1.send({ event: "hello", name: "Corre1", user_id: "user-corre1", senha: corrida.code });
+  R2.send({ event: "hello", name: "Corre2", user_id: "user-corre2", senha: corrida.code });
+  await sleep(900);
+  const entraram = [R1, R2].filter(c => c.msgs.some(m => m.event === "welcome")).length;
+  const recusados = [R1, R2].filter(c =>
+    c.msgs.some(m => m.event === "error" && m.code === "invite_exhausted")).length;
+  check("2.8.0 corrida pelo ultimo uso: um entra, outro e recusado",
+    entraram === 1 && recusados === 1, `entraram=${entraram} recusados=${recusados}`);
+  R1.close(); R2.close();
+  // codigo invalido x senha errada
+  const ERR1 = new Client(3211, "Err1", "user-err1"); await ERR1.open();
+  ERR1.send({ event: "hello", name: "Err1", user_id: "user-err1",
+    senha: "FST-0000-0000-0000-0000-0000-0000-0000-0000" });
+  check("2.8.0 convite invalido tem erro proprio",
+    (await ERR1.waitFor(m => m.event === "error"))?.code === "invite_invalid");
+  ERR1.close();
+  // revogar: vinculado nao entra mais
+  DONO.clear();
+  DONO.send({ event: "invite_revoke", id: criado.invite.id });
+  check("2.8.0 revogar convite responde invite_revoked",
+    !!(await DONO.waitFor(m => m.event === "invite_revoked" &&
+      m.invite.id === criado.invite.id && m.invite.revoked === true)));
+  const NINA3 = new Client(3211, "Nina", "user-nina280"); await NINA3.open();
+  NINA3.send({ event: "hello", name: "Nina", user_id: "user-nina280", senha: codigo,
+    device_secret: NINA.welcome.device_secret });
+  check("2.8.0 convite revogado recusa ate vinculado",
+    (await NINA3.waitFor(m => m.event === "error"))?.code === "invite_revoked");
+  NINA3.close();
+  // data.json guarda hash, nunca o codigo; backup nao leva convite
+  await sleep(600);
+  const saved280 = fs.readFileSync(s280.dataFile, "utf8");
+  check("2.8.0 data.json guarda hash do convite, nao o codigo",
+    saved280.includes("code_hash") && !saved280.includes(codigo));
+  DONO.clear();
+  DONO.send({ event: "owner_action", action: "backup_token" });
+  const btok = await DONO.waitFor(m => m.event === "admin_backup_token");
+  const backupRes = await fetch("http://127.0.0.1:3211/api/admin/backup", {
+    method: "POST", headers: { "X-FST-Backup-Token": btok?.token || "" },
+  });
+  const backupText = await backupRes.text();
+  check("2.8.0 backup nao leva convites",
+    backupRes.ok && !backupText.includes("code_hash") &&
+    !backupText.includes(codigo) && !backupText.includes("Amigos"));
+
+  // titulo do YouTube: campo title sempre no yt_state
+  DONO.clear();
+  DONO.send({ event: "yt_enqueue", url: "https://youtu.be/dQw4w9WgXcQ" });
+  const yt280 = await DONO.waitFor(m => m.event === "yt_state" && m.current);
+  check("2.8.0 yt_state traz title do item",
+    typeof yt280?.current?.title === "string", JSON.stringify(yt280?.current));
+  DONO.send({ event: "yt_stop" });
+
+  DONO.close(); BIA.close(); LEO.close(); CAIO.close(); ZE.close();
+  NINA.close(); NINA2.close();
+  s280.proc.kill();
+  await sleep(300);
+  try { fs.unlinkSync(s280.dataFile); } catch {}
+  fs.rmSync(uploads280, { recursive: true, force: true });
+}
+
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);

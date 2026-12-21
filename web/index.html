@@ -220,7 +220,8 @@ try {
     <p>Escolha seu apelido para entrar. Ele fica salvo neste navegador.</p>
     <input id="nick-input" type="text" placeholder="Seu apelido" maxlength="32" autocomplete="off">
     <small class="set-sub">A identidade é o apelido: entrar com outro apelido começa como pessoa nova — perfil/foto, cargo, DMs, código pessoal e silêncios ficam no apelido antigo.</small>
-    <input id="senha-input" type="password" placeholder="Senha do servidor" class="hidden" autocomplete="off">
+    <input id="senha-input" type="password" placeholder="Senha do servidor ou código de convite" class="hidden" autocomplete="off">
+    <small class="set-sub hidden" id="senha-hint">🎟️ Recebeu um código de convite (começa com FST-)? Cole ele aqui, no lugar da senha. Ele fica lembrado neste aparelho.</small>
     <input id="pin-input" type="password" placeholder="Seu código pessoal (se seu apelido tiver um)" class="hidden" autocomplete="off">
     <small class="set-sub hidden" id="pin-hint">🔐 Este apelido tem código pessoal. Digite o código que você definiu em Configurações → Meu perfil. Esqueceu? Peça para o dono remover em Configurações → Dono do servidor.</small>
     <details id="owner-login-box">
@@ -376,6 +377,11 @@ try {
       <label class="set-label">Volume dos sons <span id="set-sounds-vol-label">70%</span>
         <input id="set-sounds-vol" type="range" min="0" max="100" value="70">
       </label>
+      <label class="set-check"><input id="set-ducking" type="checkbox" checked> Abaixar transmissão e YouTube quando alguém falar (ducking)</label>
+      <label class="set-label">Intensidade do ducking <span id="set-ducking-intensity-label">50%</span>
+        <input id="set-ducking-intensity" type="range" min="0" max="90" step="5" value="50">
+      </label>
+      <small class="set-sub">Com o ducking ligado, o som da tela compartilhada e do YouTube abaixa suave enquanto alguém fala na sala e volta ~0,5s depois do silêncio. A voz de ninguém abaixa. O volume de cada transmissão é separado do volume da voz (slider 🖥️ no quadro/menu da pessoa).</small>
       <div class="set-test">
         <button class="btn-small" id="set-test-sound">Testar som</button>
         <small class="set-sub">Os sons são gerados na hora (sem arquivos) e só tocam depois que você clica ou aperta uma tecla na página — regra do navegador.</small>
@@ -512,6 +518,7 @@ try {
         <button class="admin-nav-item" data-admin-tab="people">👥 Pessoas</button>
         <button class="admin-nav-item" data-admin-tab="roles">🏷️ Cargos</button>
         <button class="admin-nav-item" data-admin-tab="channels">💬 Canais</button>
+        <button class="admin-nav-item hidden" data-admin-tab="invites" id="admin-tab-invites">🎟️ Convites</button>
         <button class="admin-nav-item" data-admin-tab="log">📜 Registro</button>
         <button class="admin-nav-item hidden" data-admin-tab="sessions" id="admin-tab-sessions">🖥️ Sessões</button>
         <button class="admin-nav-item" data-admin-tab="server">🛠️ Servidor</button>
@@ -526,9 +533,11 @@ try {
         </section>
         <section class="admin-pane hidden" id="admin-pane-roles">
           <p class="set-sub">Cargo tem nome/cor <b>e permissões</b> (marque abaixo). Sem permissão marcada, é só visual. Uma pessoa tem no máximo um cargo; atribua na aba <b>Pessoas</b>. ⚠️ A permissão vale para o <b>apelido</b>: quem tiver cargo com poder deve criar um <b>código pessoal</b> (Configurações → Conta), senão qualquer um pode entrar com o apelido dele e usar o poder. Senhas, backup e configurações do servidor continuam <b>só do dono</b>.</p>
+          <p class="set-sub">🪜 <b>Posição (hierarquia):</b> número maior = cargo mais alto. Moderador só consegue agir (castigo, expulsar, mutar…) em quem tem posição <b>menor</b> que a dele — nunca no dono nem em quem está no mesmo nível ou acima. Ex.: Moderador 10, Membro 0, Convidado −10.</p>
           <div class="admin-row-form">
             <input id="admin-new-role-name" type="text" maxlength="24" placeholder="Nome do cargo (ex.: Admin, Membro, Convidado)" autocomplete="off">
             <input id="admin-new-role-color" type="color" value="#f0b232" title="Cor do cargo">
+            <input id="admin-new-role-position" type="number" min="-1000" max="1000" step="1" value="0" title="Posição na hierarquia (maior = mais alto)" style="width:6.5em">
             <button class="btn-small" id="admin-create-role">＋ Criar cargo</button>
           </div>
           <div class="perm-grid" id="admin-new-role-perms"></div>
@@ -544,6 +553,36 @@ try {
             <button class="btn-small" id="admin-create-channel">＋ Criar canal</button>
           </div>
           <div id="admin-channels"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
+        </section>
+        <section class="admin-pane hidden" id="admin-pane-invites">
+          <p class="set-sub">🎟️ <b>Convites</b> deixam uma pessoa nova entrar colando o código no campo de senha da tela de entrada (o código fica lembrado no aparelho dela). ⚠️ <b>Convite só barra quem não tem se houver senha do servidor definida</b> — sem senha do servidor, qualquer um entra com ou sem convite.</p>
+          <p class="set-sub invite-warn hidden" id="admin-invite-password-warn">🚨 Este servidor está <b>sem senha</b>: do jeito que está, o convite não barra ninguém. Defina uma senha do servidor na aba <b>Servidor</b> para o convite valer como porta de entrada.</p>
+          <div class="admin-row-form">
+            <input id="admin-invite-label" type="text" maxlength="48" placeholder="Rótulo (ex.: primo do Zé, turma do jogo)" autocomplete="off">
+            <select id="admin-invite-expires" title="Validade do convite">
+              <option value="1">Vale 1 hora</option>
+              <option value="24" selected>Vale 1 dia</option>
+              <option value="168">Vale 7 dias</option>
+              <option value="720">Vale 30 dias</option>
+              <option value="0">Nunca expira</option>
+            </select>
+            <select id="admin-invite-uses" title="Quantas pessoas podem usar">
+              <option value="1" selected>1 uso</option>
+              <option value="5">5 usos</option>
+              <option value="10">10 usos</option>
+              <option value="0">Usos ilimitados</option>
+            </select>
+            <button class="btn-small" id="admin-invite-create">＋ Criar convite</button>
+          </div>
+          <div class="invite-code-box hidden" id="admin-invite-created">
+            <b>🎟️ Código criado — copie agora:</b>
+            <div class="admin-row-form">
+              <input id="admin-invite-code" type="text" readonly autocomplete="off">
+              <button class="btn-small" id="admin-invite-copy">📋 Copiar código</button>
+            </div>
+            <small class="set-sub">⚠️ Este código <b>não aparece de novo</b> (o servidor guarda só a impressão digital dele). Se perder, revogue e crie outro.</small>
+          </div>
+          <div id="admin-invites"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
         </section>
         <section class="admin-pane hidden" id="admin-pane-log">
           <input id="admin-log-search" type="text" placeholder="🔍 Buscar no registro (ação, pessoa, motivo…)" autocomplete="off">
@@ -712,6 +751,17 @@ try {
 </div>
 
 <!-- Modal: regras do servidor (aceite obrigatório quando ligadas) -->
+<div class="modal-backdrop hidden" id="diag-modal">
+  <div class="modal diag-modal" role="dialog" aria-label="Diagnóstico de voz">
+    <h3 id="diag-title">🩺 Por que não ouço essa pessoa?</h3>
+    <div id="diag-body"><p class="hint">Medindo a conexão…</p></div>
+    <div class="diag-actions">
+      <button class="btn-small" id="diag-refresh">↻ Atualizar</button>
+      <button class="btn-small" id="diag-close">✕ Fechar</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal-backdrop hidden" id="rules-modal">
   <div class="modal rules-modal" role="dialog" aria-label="Regras do servidor">
     <h3 id="rules-title">📜 Regras do servidor</h3>

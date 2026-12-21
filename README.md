@@ -724,6 +724,36 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
 
 ---
 
+### 🛠️ Servidor e funções (2.8.0)
+
+- **YouTube com freio** — parar (⏹) pede confirmação só quando há
+  fila ou o vídeo é de outra pessoa; vídeo com incorporação
+  bloqueada avisa e pula sozinho; a fila mostra o título do vídeo.
+- **@todos e @cargo avisam de verdade** — som, push, caixa de
+  menções e não-lidas; quem não é dono/moderador confirma antes de
+  avisar todo mundo. Cargo com espaço chama sem espaço
+  (`Mod Chefe` = `@ModChefe`).
+- **Volume da transmissão separado** do volume da voz, por pessoa,
+  e **ducking**: tela/YouTube abaixam sozinhos quando alguém fala
+  (configurável em Configurações → Sons; a voz nunca abaixa).
+- **Limite e bitrate por sala de voz** — no painel, por canal;
+  sala cheia avisa claro e o bitrate limita o envio de quem está
+  nela.
+- **Convites individuais** — Painel → Convites (só dono): código com
+  validade e número de usos, revogável, mostrado uma vez só; entra
+  no campo de senha da tela de entrada e não vira senha permanente.
+  Só barra quem não tem convite se houver senha do servidor
+  definida.
+- **Permissões por canal** — quem pode falar, anexar e compartilhar
+  tela em cada canal (nenhum cargo marcado = todos; dono sempre
+  pode), e **hierarquia de cargos**: moderador não age em quem tem
+  cargo igual ou maior, nem no dono.
+- **Diagnóstico de voz** — botão 🩺 no quadro da pessoa: conexão
+  direta ou via relay, codec, perda, estado das trilhas e o motivo
+  provável de não ouvir, em português simples.
+
+---
+
 ## ⚠️ Limites honestos (importante)
 
 1. **Microfone/câmera/tela exigem `localhost` ou HTTPS.** É regra do

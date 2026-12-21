@@ -49,7 +49,12 @@ const api = new Function(
   " offlineMembers, relativeTimeLabel, lastSeenLabel," +
   " normalizeDmSummaries, dmSummaryFromMessages, mergeDmSummaries," +
   " dmPreviewLabel, normalizeClosedDms, closedDmsFor, withClosedDm," +
-  " nickChangeWarning };"
+  " nickChangeWarning, ytStopNeedsConfirm, ytItemLabel, ytErrorShouldSkip," +
+  " roleMentionToken, detectMassMentionsClient, massMentionConfirmText," +
+  " massMentionIsNewClient, duckingTargetFactor, duckingStepFactor," +
+  " roleListAllowsClient, channelPermAllows, voiceOccupancyLabel," +
+  " voiceRoomIsFull, channelBitrateCapBps, cappedBitrateBps," +
+  " inviteStatus, inviteUsesLabel, summarizePeerDiag, diagReason };"
 )();
 
 let passed = 0, failed = 0;
@@ -95,7 +100,12 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   offlineMembers, relativeTimeLabel, lastSeenLabel,
   normalizeDmSummaries, dmSummaryFromMessages, mergeDmSummaries,
   dmPreviewLabel, normalizeClosedDms, closedDmsFor, withClosedDm,
-  nickChangeWarning } = api;
+  nickChangeWarning, ytStopNeedsConfirm, ytItemLabel, ytErrorShouldSkip,
+  roleMentionToken, detectMassMentionsClient, massMentionConfirmText,
+  massMentionIsNewClient, duckingTargetFactor, duckingStepFactor,
+  roleListAllowsClient, channelPermAllows, voiceOccupancyLabel,
+  voiceRoomIsFull, channelBitrateCapBps, cappedBitrateBps,
+  inviteStatus, inviteUsesLabel, summarizePeerDiag, diagReason } = api;
 
 // --- qualidade da conexão ---
 check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
@@ -1361,6 +1371,212 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     [".badge-muted", ".dm-preview", ".dm-row-btn", ".member.offline",
      ".notify-indicator", ".msg.replied-to-me", ".mention-kind"]
       .every((n) => css270.includes(n)));
+}
+
+
+// ---------- 2.8.0 pacote 3: YouTube, @todos/@cargo, ducking,
+// sala cheia/bitrate, convites, permissões, diagnóstico ----------
+{
+  const app280 = app;
+  const html280 = fs.readFileSync(path.join(dir, "web", "index.html"), "utf8");
+  const css280 = fs.readFileSync(path.join(dir, "web", "style.css"), "utf8");
+
+  // 37 YouTube
+  check("2.8.0 yt parar: fila ou video alheio confirma; proprio sem fila nao",
+    ytStopNeedsConfirm({ added_by: "Rafael" }, [], "Rafael") === false &&
+    ytStopNeedsConfirm({ added_by: "Rafael" }, [{ video_id: "x" }], "Rafael") === true &&
+    ytStopNeedsConfirm({ added_by: "Zé" }, [], "Rafael") === true &&
+    ytStopNeedsConfirm(null, [], "Rafael") === false);
+  check("2.8.0 yt rotulo: titulo quando ha, video_id quando nao",
+    ytItemLabel({ title: "Lo-fi beats", video_id: "abc" }) === "Lo-fi beats" &&
+    ytItemLabel({ title: "", video_id: "abc" }) === "abc" &&
+    ytItemLabel({ title: "  ", video_id: "abc" }) === "abc" &&
+    ytItemLabel(null) === "");
+  check("2.8.0 yt erro: 100/101/150 pula, resto nao",
+    ytErrorShouldSkip(100) && ytErrorShouldSkip(101) && ytErrorShouldSkip(150) &&
+    !ytErrorShouldSkip(2) && !ytErrorShouldSkip(5) && !ytErrorShouldSkip(0));
+
+  // 48 @todos/@cargo
+  const roles280 = [
+    { id: "r1", name: "Mod Chefe" },
+    { id: "r2", name: "Membro" },
+    { id: "r3", name: "Ação" },
+  ];
+  check("2.8.0 massa: @todos/@everyone/@here detecta, texto comum nao",
+    detectMassMentionsClient("oi @todos", roles280).everyone === true &&
+    detectMassMentionsClient("@everyone vem", roles280).everyone === true &&
+    detectMassMentionsClient("@here vem", roles280).everyone === true &&
+    detectMassMentionsClient("oi pessoal", roles280).everyone === false);
+  check("2.8.0 massa: cargo com espaco casa sem espacos, prefixo nao",
+    JSON.stringify(detectMassMentionsClient("@ModChefe ajuda", roles280).roleIds) === '["r1"]' &&
+    detectMassMentionsClient("@Mod ajuda", roles280).roleIds.length === 0 &&
+    roleMentionToken("Mod Chefe") === "ModChefe");
+  check("2.8.0 massa: sem caixa/acento e e-mail colado nao chama",
+    detectMassMentionsClient("@MEMBRO oi", roles280).roleIds.includes("r2") &&
+    detectMassMentionsClient("@acao oi", roles280).roleIds.includes("r3") &&
+    detectMassMentionsClient("manda p/ ze@todos.com", roles280).everyone === false &&
+    detectMassMentionsClient("x@Membro", roles280).roleIds.length === 0);
+  check("2.8.0 massa: texto de confirmacao claro",
+    massMentionConfirmText({ everyone: true, roleNames: [] }).includes("todo mundo") &&
+    massMentionConfirmText({ everyone: false, roleNames: ["Membro"] }).includes("o cargo Membro") &&
+    massMentionConfirmText({ everyone: false, roleNames: [] }) === "");
+  check("2.8.0 massa edicao: so confirma se massa e nova",
+    massMentionIsNewClient(true, ["r2"], { everyone: true, roleIds: ["r2"] }) === false &&
+    massMentionIsNewClient(false, [], { everyone: true, roleIds: [] }) === true &&
+    massMentionIsNewClient(true, [], { everyone: true, roleIds: ["r2"] }) === true &&
+    massMentionIsNewClient(false, [], { everyone: false, roleIds: [] }) === false);
+  check("2.8.0 chamada: everyone/role, autor nao se chama, cargo so quem tem",
+    messageCallKind({ author: "Zé", content: "@todos", mention_everyone: true },
+      "Rafael", "u1", "r2") === "everyone" &&
+    messageCallKind({ author: "Zé", content: "@Membro", mention_role_ids: ["r2"] },
+      "Rafael", "u1", "r2") === "role" &&
+    messageCallKind({ author: "Zé", content: "@Membro", mention_role_ids: ["r2"] },
+      "Rafael", "u1", "r1") === null &&
+    messageCallKind({ author: "Rafael", content: "@todos", mention_everyone: true },
+      "Rafael", "u1", "r2") === null &&
+    messageCallKind({ author: "Zé", content: "@todos @Rafael", mention_everyone: true },
+      "Rafael", "u1", "r2") === "mention");
+
+  // 49 ducking + volume da transmissao
+  check("2.8.0 ducking: falando abaixa, silencio volta apos 0,5s",
+    duckingTargetFactor({ enabled: true, intensityPct: 50, someoneSpeaking: true, lastSpokeAt: 0, now: 10000 }) === 0.5 &&
+    duckingTargetFactor({ enabled: true, intensityPct: 50, someoneSpeaking: false, lastSpokeAt: 9800, now: 10000 }) === 0.5 &&
+    duckingTargetFactor({ enabled: true, intensityPct: 50, someoneSpeaking: false, lastSpokeAt: 9000, now: 10000 }) === 1);
+  check("2.8.0 ducking: desligado/intensidade 0 nao abaixa, teto 90",
+    duckingTargetFactor({ enabled: false, intensityPct: 50, someoneSpeaking: true, now: 0 }) === 1 &&
+    duckingTargetFactor({ enabled: true, intensityPct: 0, someoneSpeaking: true, now: 0 }) === 1 &&
+    Math.abs(duckingTargetFactor({ enabled: true, intensityPct: 200, someoneSpeaking: true, now: 0 }) - 0.1) < 1e-9);
+  check("2.8.0 ducking: transicao suave sem salto e com snap",
+    duckingStepFactor(1, 0.5) < 1 && duckingStepFactor(1, 0.5) > 0.5 &&
+    duckingStepFactor(0.51, 0.5) === 0.5 &&
+    duckingStepFactor(0.5, 1) > 0.5 && duckingStepFactor(0.5, 1) < 1);
+  check("2.8.0 volume: ducking multiplica o manual sem mudar a base",
+    Math.abs(peerVolumePlan(100, 200, { duckFactor: 0.5 }).effective - 1) < 1e-9 &&
+    Math.abs(peerVolumePlan(100, 100, { duckFactor: 0.5 }).effective - 0.5) < 1e-9 &&
+    peerVolumePlan(100, 100, {}).effective === 1);
+
+  // 54 sala cheia/bitrate
+  check("2.8.0 sala: ocupacao com/sem limite e cheia",
+    voiceOccupancyLabel(3, 5) === "3/5" &&
+    voiceOccupancyLabel(3, 0) === "3" &&
+    voiceOccupancyLabel(0, 0) === "" &&
+    voiceRoomIsFull(5, 5) === true && voiceRoomIsFull(4, 5) === false &&
+    voiceRoomIsFull(9, 0) === false);
+  check("2.8.0 bitrate: teto do canal, vale o menor",
+    channelBitrateCapBps({ bitrate_kbps: 64 }) === 64000 &&
+    channelBitrateCapBps({}) === 0 &&
+    cappedBitrateBps(2500000, 64000) === 64000 &&
+    cappedBitrateBps(32000, 64000) === 32000 &&
+    cappedBitrateBps(2500000, 0) === 2500000);
+
+  // 55 convites
+  const now280 = 1000000;
+  check("2.8.0 convite: estado ativo/expirado/revogado/esgotado",
+    inviteStatus({ expires_at: 0, max_uses: 0, uses: 3 }, now280).key === "active" &&
+    inviteStatus({ expires_at: now280 - 1 }, now280).key === "expired" &&
+    inviteStatus({ revoked: true, expires_at: now280 - 1 }, now280).key === "revoked" &&
+    inviteStatus({ max_uses: 1, uses: 1 }, now280).key === "exhausted");
+  check("2.8.0 convite: rotulo de usos",
+    inviteUsesLabel({ uses: 1, max_uses: 5 }) === "1/5 uso(s)" &&
+    inviteUsesLabel({ uses: 2, max_uses: 0 }).includes("ilimitado"));
+
+  // 56 permissoes por canal
+  check("2.8.0 permissao: lista vazia todos, com cargos so quem tem, dono sempre",
+    roleListAllowsClient([], null, false) === true &&
+    roleListAllowsClient(["r2"], "r2", false) === true &&
+    roleListAllowsClient(["r2"], "r1", false) === false &&
+    roleListAllowsClient(["r2"], null, false) === false &&
+    roleListAllowsClient(["r2"], null, true) === true);
+  check("2.8.0 permissao: canal speak/attach/screen separados",
+    channelPermAllows({ speak_role_ids: ["r2"] }, "speak", "r1", false) === false &&
+    channelPermAllows({ speak_role_ids: ["r2"] }, "attach", "r1", false) === true &&
+    channelPermAllows({ screen_role_ids: ["r2"] }, "screen", "r2", false) === true &&
+    channelPermAllows(null, "speak", null, false) === true);
+  check("2.8.0 speak_blocked cala igual mute do dono",
+    isServerSilenced({ speak_blocked: true }) === true &&
+    isServerSilenced({}) === false);
+
+  // 86 diagnostico
+  const diagReports = [
+    { id: "cp", type: "candidate-pair", nominated: true, state: "succeeded",
+      localCandidateId: "lc", remoteCandidateId: "rc", currentRoundTripTime: 0.08 },
+    { id: "lc", type: "local-candidate", candidateType: "relay", protocol: "udp" },
+    { id: "rc", type: "remote-candidate", candidateType: "srflx", protocol: "udp" },
+    { id: "ca", type: "codec", mimeType: "audio/opus" },
+    { id: "cv", type: "codec", mimeType: "video/VP8" },
+    { id: "ia", type: "inbound-rtp", kind: "audio", codecId: "ca",
+      packetsReceived: 900, packetsLost: 100, jitter: 0.012 },
+    { id: "iv", type: "inbound-rtp", kind: "video", codecId: "cv",
+      packetsReceived: 500, packetsLost: 0, jitter: 0.004 },
+  ];
+  const diagSum = summarizePeerDiag(diagReports);
+  check("2.8.0 diagnostico: relay, codecs, perda, jitter, RTT",
+    diagSum.relay === true &&
+    diagSum.localCandidateType === "relay" &&
+    diagSum.audioCodec === "audio/opus" &&
+    diagSum.videoCodec === "video/VP8" &&
+    Math.abs(diagSum.lossPct - 100 / 15) < 0.01 &&
+    Math.abs(diagSum.jitterMs - 12) < 0.01 &&
+    Math.abs(diagSum.rttMs - 80) < 0.01);
+  check("2.8.0 diagnostico: sem peer/relatorio vazio nao quebra",
+    summarizePeerDiag([]).candidatePair === null &&
+    summarizePeerDiag(null).lossPct === null &&
+    summarizePeerDiag([null, {}]).relay === false);
+  check("2.8.0 diagnostico: motivo provavel em portugues",
+    diagReason({ speakBlocked: true }).includes("sem permissão de falar") &&
+    diagReason({ muted: true }).includes("mutado") &&
+    diagReason({ myVolumePct: 0, hasPeer: true }).includes("0%") &&
+    diagReason({ hasPeer: false }).includes("mesma sala") &&
+    diagReason({ hasPeer: true, relay: true, lossPct: 9 }).includes("relay") &&
+    diagReason({ hasPeer: true, lossPct: 0, rttMs: 40 }).includes("tudo certo"));
+
+  // fiação no cliente (strings)
+  check("cliente 2.8.0 yt: confirma parar, pula embed, titulo na fila",
+    ["ytStopNeedsConfirm(yt.server && yt.server.current,",
+     "scheduleYtEmbedSkip()", "ytErrorShouldSkip(e.data)",
+     "ytItemLabel(item)", "item_id"]
+      .every((n) => app280.includes(n)));
+  check("cliente 2.8.0 massa: confirma antes, recusa do servidor, autocomplete",
+    ["confirmMassMentionIfNeeded(", "confirm_mass_mention: true",
+     'msg.code === "mass_mention_confirm"', "handleMassMentionRefusal(msg)",
+     '"@todos"', "detectMassMentionsClient("]
+      .every((n) => app280.includes(n)));
+  check("cliente 2.8.0 ducking/volume tela: slider, config, padrao ligado suave",
+    ["data-screen-vol", "screenVolumes", "duckingEnabled: true",
+     "duckingIntensity: 50", "setScreenVolume(", "updateDucking()"]
+      .every((n) => app280.includes(n)) &&
+    html280.includes('id="set-ducking"') &&
+    html280.includes('id="set-ducking-intensity"'));
+  check("cliente 2.8.0 sala: ocupacao, cheia com rollback, teto bitrate",
+    ["voiceOccupancyLabel(occupantCount, c.user_limit)",
+     "pendingVoiceJoin", "Sala cheia:",
+     "cappedBitrateBps(", "currentRoomBitrateCapBps()"]
+      .every((n) => app280.includes(n)));
+  check("cliente 2.8.0 convites: request_id, codigo uma vez, revogar, login",
+    ['event: "invite_create"', "request_id: requestId",
+     'case "invite_created":', 'case "invites_updated":',
+     "data-invite-revoke", "inviteStatus(inv, now)"]
+      .every((n) => app280.includes(n)) &&
+    html280.includes('data-admin-tab="invites"') &&
+    html280.includes("não aparece de novo") &&
+    html280.includes("Senha do servidor ou código de convite") &&
+    html280.includes("Convite só barra quem não tem se houver senha do servidor definida"));
+  check("cliente 2.8.0 permissoes: editor canal, posicao cargo, botoes",
+    ['ownerAction("set_channel_permissions", payload)',
+     "data-chan-perm", "data-role-position", "admin-new-role-position",
+     "updateAttachPermission()", "X-FST-Channel-Id", "voice.speakBlocked"]
+      .every((n) => app280.includes(n)) &&
+    html280.includes("Posição (hierarquia)"));
+  check("cliente 2.8.0 diagnostico: modal, botao, atualizar, Esc",
+    ["openVoiceDiag(u)", "renderVoiceDiag", "summarizePeerDiag(reports)",
+     "diagReason(d)", "data-diag", "closeVoiceDiag"]
+      .every((n) => app280.includes(n)) &&
+    html280.includes('id="diag-modal"') &&
+    html280.includes('id="diag-refresh"'));
+  check("css 2.8.0: sala cheia, convite, permissoes, diagnostico",
+    [".voice-limit-tag.full", ".invite-code-box", ".chan-perm-editor",
+     ".diag-reason", ".ctx-slider"]
+      .every((n) => css280.includes(n)));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

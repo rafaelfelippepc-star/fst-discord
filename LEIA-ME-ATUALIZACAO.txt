@@ -1,41 +1,39 @@
-FST 2.7.0 - PACOTE 2 DE 4: CHAT DO DIA A DIA
-Delta sobre a 2.6.0 (so os itens novos; nao repete o pacote 1).
+FST 2.8.0 — pacote 3 de 4 (servidor e funções), delta sobre a 2.7.0
+====================================================================
 
 COMO INSTALAR
-1. Extraia este zip POR CIMA da pasta atual do FST (a que ja tem a
-   2.6.0), substituindo os arquivos. NAO apague target, data.json
-   nem uploads.
-2. Reinicie pelo LIGAR-FST.bat (compila so o que mudou).
-3. Publique a versao 2.7.0 pelo PUBLICAR-ATUALIZACAO.bat, espere o
-   Actions ficar verde e reabra o app.
-4. Confira em Configuracoes -> Sobre: aplicativo e servidor em
-   v2.7.0. Os amigos recebem a atualizacao automatica ao abrir.
+1. Extraia este zip POR CIMA da pasta atual do FST (a que já tem a
+   2.7.0), substituindo os arquivos. NÃO apague target, data.json,
+   uploads nem %USERPROFILE%\.fst.
+2. Reinicie pelo LIGAR-FST.bat.
+3. Publique a versão 2.8.0 pelo PUBLICAR-ATUALIZACAO.bat e espere o
+   GitHub Actions ficar verde.
+4. Reabra o app e confira em Configurações -> Sobre: v2.8.0 dos
+   dois lados (aplicativo e servidor).
 
-O QUE ENTRA (itens 17-21, 25-29 da analise)
-17. Caixa de mensagem multilinha: Enter envia, Shift+Enter quebra
-    linha, colar preserva, cresce ate ~6 linhas.
-18. Re-render nao perde rolagem, edicao aberta nem spoiler revelado.
-19. Mensagem nova nao arrasta quem le historico (botao "novas
-    mensagens"), imagem reserva espaco p/ tela nao pular.
-20. DM completa: reagir, responder, editar, apagar a propria,
-    fixar e buscar na DM, igual ao canal.
-21. Texto recusado (automod/modo lento/castigo) volta p/ a caixa
-    com o motivo, sem sumir.
-25. Reacao mostra quem reagiu (mouse por cima ou segurar o chip).
-26. Responder avisa o autor: mencao, som, push e caixa de mencoes.
-27. Rascunho guardado por canal/DM/sala neste aparelho, com
-    indicador na lista; sobrevive fechar e abrir.
-28. Silenciar canal/pessoa e canal "so mencoes" (menu ...);
-    som/toast/push respeitam, contadores continuam.
-29. Membros offline visiveis (perfil/DM, visto por ultimo), lista
-    de DMs com previa/horario/fechar, aviso ao trocar de apelido.
+O QUE ENTRA (itens 37, 48, 49, 54, 55, 56, 86 da análise)
+- 37 YouTube com freio: parar pede confirmação só com fila ou vídeo
+  de outra pessoa; vídeo bloqueado para incorporação avisa e pula
+  sozinho; fila mostra o título.
+- 48 @todos e @cargo avisam de verdade (som/push/menções/não-lidas),
+  com confirmação para quem não é dono/moderador. Cargo com espaço
+  chama sem espaço (Mod Chefe = @ModChefe).
+- 49 Volume da transmissão separado do da voz, por pessoa, e
+  ducking (tela/YouTube abaixam quando alguém fala; Configurações
+  -> Sons; a voz nunca abaixa).
+- 54 Limite de pessoas e bitrate por sala de voz (painel, por
+  canal); sala cheia avisa claro.
+- 55 Convites individuais: Painel -> Convites (só dono), validade e
+  usos, revogável, código mostrado uma vez só. Entra no campo de
+  senha. Só barra quem não tem convite se houver senha do servidor
+  definida.
+- 56 Permissões por canal (falar/anexar/compartilhar tela por cargo;
+  nenhum marcado = todos) e hierarquia: moderador não age em cargo
+  igual/maior nem no dono.
+- 86 Diagnóstico "por que não ouço fulano?" no botão do quadro da
+  pessoa na sala.
 
-COMPATIBILIDADE
-data.json e configuracoes antigas abrem sem migracao manual.
-Cliente antigo aberto continua funcionando; as novidades aparecem
-ao atualizar a pagina/app.
-
-TESTES
-cargo 88/88, logica 274/274, integracao 173/173.
-Sem browser neste ambiente: rolagem/caixa/botao flutuante vale
-conferir no PC e no celular apos publicar.
+TESTES: servidor 99/99, lógica 305/305, integração 224/224.
+Data/configurações antigos abrem sem migração manual.
+Limite honesto: WebRTC real, sliders e clipboard só provam no seu
+PC com a turma; o app de PC prova no GitHub Actions (Windows).
