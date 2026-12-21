@@ -754,6 +754,32 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
 
 ---
 
+### 🎨 Visual novo (2.9.0)
+
+- **Cara de Discord, tema Ônix de sempre** — mensagens agrupadas da
+  mesma pessoa, divisor de data e de mensagens novas (selo NOVO),
+  emoji sozinho gigante, hora curta e cor do nome sempre legível
+  no tema (clareia no escuro, escurece no claro).
+- **Ícones de verdade** — um conjunto só, monocromático, no lugar
+  dos emojis coloridos dos controles; cabeçalho só com ícones e
+  dica rápida ao passar o mouse; YouTube vermelho só quando está
+  tocando; badges padronizados.
+- **Palco** — avatar que cresce com o quadro, nome em pílula sobre
+  o vídeo, controles redondos que aparecem ao passar o mouse (ou
+  tocar, no celular) e botão Sair em pílula vermelha.
+- **Configurações em tela cheia** — interruptores no lugar das
+  caixinhas e **mudou, valeu**: aplica na hora, sem botão de
+  salvar (apelido e perfil continuam no botão, para não trocar no
+  meio da digitação). Amostra de tema virou miniatura da interface.
+- **Celular** — chat em tela cheia e lista de canais em gaveta
+  (botão ☰), alvos de toque de 44px e sem zoom automático ao
+  digitar no iPhone.
+- **Acessibilidade** — foco visível ao navegar por Tab, canais e
+  membros ativáveis com Enter/Espaço, barra de rolagem fina no
+  tema e login/modais com rótulos e contraste.
+
+---
+
 ## ⚠️ Limites honestos (importante)
 
 1. **Microfone/câmera/tela exigem `localhost` ou HTTPS.** É regra do

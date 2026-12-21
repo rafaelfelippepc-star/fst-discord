@@ -35,17 +35,17 @@ function roleForName(name) {
 function roleBadgeHtml(name) {
   const role = roleForName(name);
   if (!role || !validRoleColor(role.color)) return "";
-  return ` <span class="role-badge" style="color:${role.color};border-color:${role.color}" title="Cargo: ${escapeHtml(role.name)}${role.permissions && role.permissions.length ? " (moderador)" : ""}">${escapeHtml(role.name)}</span>`;
+  return ` <span class="role-badge" style="color:${readableNameColor(role.color, themeIsLight())};border-color:${readableNameColor(role.color, themeIsLight())}" title="Cargo: ${escapeHtml(role.name)}${role.permissions && role.permissions.length ? " (moderador)" : ""}">${escapeHtml(role.name)}</span>`;
 }
 // Nome com coroa/dourado quando é o dono; senão, na cor do cargo (se
 // tiver), sempre com a etiqueta do cargo ao lado.
 function nameHtml(name, isOwner) {
   const badge = roleBadgeHtml(name);
   if (isOwner)
-    return `<span class="owner-name" title="Dono do servidor">👑 ${escapeHtml(name)}</span>${badge}`;
+    return `<span class="owner-name" title="Dono do servidor">${icon("crown","ic-inline")} ${escapeHtml(name)}</span>${badge}`;
   const role = roleForName(name);
   if (role && validRoleColor(role.color))
-    return `<span class="role-name" style="color:${role.color}">${escapeHtml(name)}</span>${badge}`;
+    return `<span class="role-name" style="color:${readableNameColor(role.color, themeIsLight())}">${escapeHtml(name)}</span>${badge}`;
   return escapeHtml(name) + badge;
 }
 function can(perm) { return hasPerm(state.myPermissions, state.isOwner, perm); }
@@ -73,6 +73,60 @@ const ICON_MIC = _svg(`<rect x="9" y="2" width="6" height="12" rx="3"/><path d="
 const ICON_MIC_OFF = _svg(`<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="19" x2="12" y2="22"/>${_slash}`);
 const ICON_HEADSET = _svg(`<path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="2.5" y="14" width="4.5" height="7" rx="1.8"/><rect x="17" y="14" width="4.5" height="7" rx="1.8"/>`);
 const ICON_HEADSET_OFF = _svg(`<path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="2.5" y="14" width="4.5" height="7" rx="1.8"/><rect x="17" y="14" width="4.5" height="7" rx="1.8"/>${_slash}`);
+
+
+// Ícones da interface (2.9.0, item 63): um conjunto só, SVG de traço
+// uniforme, cor herdada — nada de emoji colorido nos controles.
+const ICON_PATHS = {
+  hash: '<line x1="9" y1="4" x2="7" y2="20"/><line x1="17" y1="4" x2="15" y2="20"/><line x1="4" y1="9" x2="20" y2="9"/><line x1="3" y1="15" x2="19" y2="15"/>',
+  vol: '<path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/>',
+  gear: '<circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.51 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.24.6.86 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/>',
+  pin: '<path d="M12 17v5"/><path d="M9 3h6l-1 7 3 3H7l3-3z"/>',
+  users: '<circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.3 2.7-5.5 6-5.5s6 2.2 6 5.5"/><path d="M16 5.2a3.5 3.5 0 0 1 0 6.1"/><path d="M17.5 14.8c2.1.7 3.5 2.6 3.5 5.2"/>',
+  at: '<circle cx="12" cy="12" r="4"/><path d="M16 12v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1"/>',
+  search: '<circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/>',
+  play: '<path d="M7 4.5v15l13-7.5z"/>',
+  smile: '<circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0"/><line x1="9" y1="9.5" x2="9.01" y2="9.5" stroke-width="2.6"/><line x1="15" y1="9.5" x2="15.01" y2="9.5" stroke-width="2.6"/>',
+  clip: '<path d="m21 12.5-8.5 8.5a5.5 5.5 0 0 1-7.8-7.8L13 5a3.7 3.7 0 0 1 5.2 5.2l-8.2 8.2a1.85 1.85 0 0 1-2.6-2.6L14 9.2"/>',
+  bell: '<path d="M18 9a6 6 0 1 0-12 0c0 6-2.5 7-2.5 7h17S18 15 18 9"/><path d="M10 20a2.2 2.2 0 0 0 4 0"/>',
+  bellOff: '<path d="M8.7 4.6A6 6 0 0 1 18 9c0 6 2.5 7 2.5 7H12"/><path d="M6.3 6.3C6.1 7.1 6 8 6 9c0 6-2.5 7-2.5 7h6"/><path d="M10 20a2.2 2.2 0 0 0 4 0"/><line x1="3" y1="3" x2="21" y2="21"/>',
+  video: '<rect x="2.5" y="6" width="13" height="12" rx="2.5"/><path d="m15.5 10.5 6-3.5v10l-6-3.5"/>',
+  monitor: '<rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M9 20.5h6M12 16.5v4"/>',
+  phone: '<path d="M5 4h4l1.5 4.5L8 10a12 12 0 0 0 6 6l1.5-2.5L20 15v4a2 2 0 0 1-2.2 2A17.5 17.5 0 0 1 3 6.2 2 2 0 0 1 5 4z"/>',
+  x: '<line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/>',
+  menu: '<line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/>',
+  plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+  check: '<path d="m4.5 12.5 5 5 10-11"/>',
+  copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  eye: '<path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7-9.5-7-9.5-7z"/><circle cx="12" cy="12" r="3"/>',
+  msg: '<path d="M21 12a8 8 0 0 1-8 8H4l2.3-2.9A8 8 0 1 1 21 12z"/>',
+  send: '<path d="M21 3 10.5 13.5"/><path d="M21 3 14 21l-3.5-7.5L3 10z"/>',
+  crown: '<path d="m3 8 4.5 4L12 5l4.5 7L21 8l-1.8 10H4.8z"/>',
+  sliders: '<line x1="5" y1="7" x2="19" y2="7"/><circle cx="9" cy="7" r="2.2"/><line x1="5" y1="12" x2="19" y2="12"/><circle cx="15" cy="12" r="2.2"/><line x1="5" y1="17" x2="19" y2="17"/><circle cx="7" cy="17" r="2.2"/>',
+  chev: '<path d="m6 9 6 6 6-6"/>',
+  lock: '<rect x="5" y="11" width="14" height="9.5" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+  reply: '<path d="M9 17 4 12l5-5"/><path d="M4 12h9a7 7 0 0 1 7 7v1"/>',
+  edit: '<path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4z"/>',
+  trash: '<path d="M4 7h16M9 7V4h6v3M6.5 7l1 13h9l1-13"/><path d="M10 11v6M14 11v6"/>',
+  file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
+  download: '<path d="M12 4v11M7 11l5 5 5-5"/><path d="M4 20h16"/>',
+  grid: '<rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/>',
+  expand: '<path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/>',
+  skip: '<path d="M6 5.5v13l8-6.5z"/><line x1="17" y1="5" x2="17" y2="19"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+  mic: '<rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><line x1="12" y1="17.5" x2="12" y2="21"/>',
+  head: '<path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="2.5" y="14" width="4.5" height="7" rx="1.8"/><rect x="17" y="14" width="4.5" height="7" rx="1.8"/>',
+};
+function icon(name, cls = "") {
+  const inner = ICON_PATHS[name] || "";
+  const fill = name === "play" ? ' fill="currentColor" stroke="none"' :
+    ' fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"';
+  return `<svg class="ic ${cls}" viewBox="0 0 24 24"${fill} aria-hidden="true">${inner}</svg>`;
+}
+function themeIsLight() {
+  const meta = THEMES.find((x) => x.id === resolveTheme(settings.theme));
+  return !!(meta && meta.light);
+}
 
 let toastTimer = null;
 function toast(msg, ms = 4200) {
@@ -1812,6 +1866,62 @@ function diagReason(d = {}) {
   return "Parece tudo certo por aqui — se ele(a) falar e você não ouvir, confira o volume dele(a) e a saída de áudio nas configurações.";
 }
 
+
+// --- visual 2.9.0: cor de nome legível, agrupamento, emoji jumbo ---
+// Ajusta a luminosidade da cor do cargo até legível no tema: tema
+// escuro clareia (alvo L>=62%), tema claro escurece (alvo L<=38%),
+// preservando o matiz. Aceita #rgb/#rrggbb; inválida volta como veio.
+function readableNameColor(color, lightTheme) {
+  const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(color || "").trim());
+  if (!m) return color;
+  let hex = m[1];
+  if (hex.length === 3) hex = hex.split("").map((c) => c + c).join("");
+  const r = parseInt(hex.slice(0, 2), 16) / 255;
+  const g = parseInt(hex.slice(2, 4), 16) / 255;
+  const b = parseInt(hex.slice(4, 6), 16) / 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b);
+  let h = 0, s = 0;
+  const l0 = (max + min) / 2;
+  if (max !== min) {
+    const d = max - min;
+    s = l0 > 0.5 ? d / (2 - max - min) : d / (max + min);
+    if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
+    else if (max === g) h = ((b - r) / d + 2) * 60;
+    else h = ((r - g) / d + 4) * 60;
+  }
+  const target = lightTheme ? 0.38 : 0.68;
+  const l = lightTheme ? Math.min(l0, target) : Math.max(l0, target);
+  const sat = Math.max(s, 0.45);
+  return `hsl(${Math.round(h)} ${Math.round(sat * 100)}% ${Math.round(l * 100)}%)`;
+}
+// Agrupar com a anterior: mesmo autor, sem sistema/resposta, mesmo
+// dia e até 7 minutos depois (padrão Discord).
+function shouldGroupMessage(prev, cur) {
+  if (!prev || !cur || prev.system || cur.system) return false;
+  if (cur.reply_to) return false;
+  const pa = prev.author_id || prev.from || prev.author;
+  const ca = cur.author_id || cur.from || cur.author;
+  if (!pa || pa !== ca) return false;
+  const dt = (cur.timestamp || 0) - (prev.timestamp || 0);
+  if (dt < 0 || dt > 7 * 60 * 1000) return false;
+  return new Date(prev.timestamp).toDateString() ===
+    new Date(cur.timestamp).toDateString();
+}
+function sameMessageDay(a, b) {
+  return new Date(a || 0).toDateString() === new Date(b || 0).toDateString();
+}
+// Mensagem só de emojis (até 27, sem texto) vira jumbo.
+function isJumboEmoji(content) {
+  const s = String(content || "").trim();
+  if (!s || s.length > 200) return false;
+  if (/[\p{L}\p{N}]/u.test(s)) return false;
+  const parts = s.split(/\s+/).filter(Boolean);
+  if (!parts.length || parts.length > 27) return false;
+  return parts.every((part) =>
+    /^(\p{Extended_Pictographic}|\p{Emoji_Presentation}|️|‍|🏻|🏼|🏽|🏾|🏿)+$/u.test(part) &&
+    /\p{Extended_Pictographic}/u.test(part));
+}
+
 /* === lógica pura (testável) — fim === */
 
 // ---------------------------------------------------------------------------
@@ -1878,11 +1988,23 @@ function renderThemePicker() {
       <div class="theme-option${t.id === settings.theme ? " selected" : ""}">
         <button type="button" class="theme-swatch${t.id === settings.theme ? " selected" : ""}"
           data-theme-id="${t.id}" title="${escapeHtml(t.name)}" aria-label="Tema ${escapeHtml(t.name)}"
-          aria-pressed="${t.id === settings.theme}" style="background:${t.swatch}">
-          ${t.symbol ? `<span aria-hidden="true">${t.symbol}</span>` : ""}
-          <span class="theme-check" aria-hidden="true">✓</span>
+          aria-pressed="${t.id === settings.theme}">
+          <span class="theme-mini" data-theme="${t.id === "dispositivo" ? resolveTheme("dispositivo") : t.id}" style="background:${t.swatch}" aria-hidden="true">
+            <span class="tm-side"><i style="width:80%"></i><i style="width:100%"></i><i style="width:65%"></i><i style="width:75%"></i></span>
+            <span class="tm-chat">
+              <span class="tm-msg"><i class="tm-av"></i><i class="tm-name" style="width:34%"></i></span>
+              <i class="tm-text" style="width:82%"></i>
+              <span class="tm-msg"><i class="tm-av alt"></i><i class="tm-name alt" style="width:28%"></i></span>
+              <i class="tm-text" style="width:64%"></i>
+              <i class="tm-input"></i>
+            </span>
+          </span>
+          <span class="theme-card-foot">
+            <span class="theme-name">${escapeHtml(t.name)}</span>
+            ${t.id === "onix" ? '<span class="theme-default-badge">padrão</span>' : ""}
+            <span class="theme-check" aria-hidden="true">${icon("check")}</span>
+          </span>
         </button>
-        <span class="theme-name">${escapeHtml(t.name)}</span>
       </div>`).join("");
     grid.querySelectorAll("[data-theme-id]").forEach((btn) => {
       btn.addEventListener("click", () => selectTheme(btn.dataset.themeId));
@@ -2195,8 +2317,14 @@ function markMentionItemsRead(pred) {
 }
 // Abrir/ver o canal zera as não-lidas dele e avança o marcador deste
 // aparelho (menções daquele canal contam como vistas).
+let unreadDividerMark = null; // {key, afterId, ts} p/ divisor NOVO
+function noteUnreadDivider(key, unreadCount, marker) {
+  if (unreadCount > 0 && marker && (marker.id || marker.ts))
+    unreadDividerMark = { key, afterId: marker.id || null, ts: marker.ts || 0 };
+}
 function markChannelRead(id, message) {
   if (!id) return;
+  noteUnreadDivider("chan:" + id, state.unread[id] || 0, readState.channels[id]);
   state.unread[id] = 0;
   delete state.unreadMentions[id];
   const latest = message || latestKnownChannelMsg(id);
@@ -2218,6 +2346,8 @@ function addDmUnread(nick) {
 }
 function markDmRead(nick, message) {
   if (!nick) return;
+  noteUnreadDivider("dm:" + nick.toLowerCase(), dmUnreadFor(nick),
+    readState.dms[nick.toLowerCase()]);
   for (const k of Object.keys(state.dmUnread))
     if (k.toLowerCase() === String(nick).toLowerCase())
       state.dmUnread[k] = 0;
@@ -2436,6 +2566,7 @@ async function loadConfig() {
     }
   } catch { /* servidor local: segue com STUN padrão */ }
   $("senha-input").classList.toggle("hidden", !state.senhaRequired);
+    $("senha-label")?.classList.toggle("hidden", !state.senhaRequired);
   const senhaHint = $("senha-hint");
   if (senhaHint) senhaHint.classList.toggle("hidden", !state.senhaRequired);
 }
@@ -2559,7 +2690,7 @@ function connect() {
 
 function setConnStatus(on, text) {
   const el = $("conn-status");
-  el.textContent = text;
+  el.textContent = String(text || "").replace(/^●\s*/, "");
   el.className = on ? "conn-on" : "conn-off";
 }
 
@@ -2712,6 +2843,7 @@ function handleServerEvent(msg) {
         } catch {}
         $("senha-input").value = "";
         $("senha-input").classList.remove("hidden");
+        $("senha-label")?.classList.remove("hidden");
         if ($("senha-hint")) $("senha-hint").classList.remove("hidden");
         state.senhaRequired = true;
       }
@@ -2726,6 +2858,7 @@ function handleServerEvent(msg) {
         try { localStorage.removeItem("fst-pin"); } catch {}
         $("pin-input").value = "";
         $("pin-input").classList.remove("hidden");
+        $("pin-label")?.classList.remove("hidden");
         $("pin-hint").classList.remove("hidden");
       }
       state.entryBlocked = true;
@@ -2786,6 +2919,7 @@ function handleServerEvent(msg) {
             msg.code === "pin_rate_limited") {
           // apelido protegido: mostra o campo do código e foca nele
           $("pin-input").classList.remove("hidden");
+        $("pin-label")?.classList.remove("hidden");
           $("pin-hint").classList.remove("hidden");
           setTimeout(() => $("pin-input").focus(), 50);
         }
@@ -3438,6 +3572,9 @@ function updateMyPanel() {
     av.style.background = colorFor(state.name);
   }
   $("my-name").innerHTML = nameHtml(state.name || "Convidado", state.isOwner);
+  const dot = $("my-status-dot");
+  if (dot) dot.className = "status-dot " +
+    (["online","away","busy","invisible","offline"].includes(prof.status) ? prof.status : "online");
   updateVoiceButtons();
 }
 
@@ -3526,8 +3663,8 @@ function renderChannels() {
     const unread = state.unread[c.id] || 0;
     const mentionUnread = state.unreadMentions[c.id] || 0;
     const muted = channelNotifyMode(state.notifyPrefs, c.id) === "muted";
-    return `<div class="channel ${!state.dmCurrent && !state.voiceChatChannel && c.id === state.currentChannel ? "active" : ""} ${unread ? "unread" : ""} ${mentionUnread && !muted ? "mention-unread" : ""}${notifyClass(c)}" data-text-channel="${escapeHtml(c.id)}" data-draft-key="chan:${escapeHtml(c.id)}"${dragAttrs(c)}>
-      <span class="hash">${c.private ? "🔒" : "#"}</span><span class="chan-name">${escapeHtml(c.name)}</span>${c.slowmode_secs ? `<span class="slow-tag" title="Modo lento: uma mensagem a cada ${c.slowmode_secs}s por pessoa">🐌 ${c.slowmode_secs}s</span>` : ""}${notifyIndicator(c)}${draftIndicatorHtml("chan:" + c.id)}
+    return `<div class="channel ${!state.dmCurrent && !state.voiceChatChannel && c.id === state.currentChannel ? "active" : ""} ${unread ? "unread" : ""} ${mentionUnread && !muted ? "mention-unread" : ""}${notifyClass(c)}" tabindex="0" role="button" data-text-channel="${escapeHtml(c.id)}" data-draft-key="chan:${escapeHtml(c.id)}"${dragAttrs(c)}>
+      <span class="hash">${c.private ? icon("lock","ic-chan") : icon("hash","ic-chan")}</span><span class="chan-name">${escapeHtml(c.name)}</span>${c.slowmode_secs ? `<span class="slow-tag" title="Modo lento: uma mensagem a cada ${c.slowmode_secs}s por pessoa">🐌 ${c.slowmode_secs}s</span>` : ""}${notifyIndicator(c)}${draftIndicatorHtml("chan:" + c.id)}
       ${mentionUnread ? `<span class="badge mention-badge${muted ? " badge-muted" : ""}" title="${mentionUnread} menção(ões)/resposta(s) não-lida(s)${muted ? " (canal silenciado)" : ""}">@${unreadBadgeLabel(mentionUnread)}</span>` : ""}
       ${unread ? `<span class="badge${muted ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}
       <button class="chan-menu-btn" data-chan-menu="${escapeHtml(c.id)}" title="Opções do canal (silenciar, só menções…)">⋯</button></div>`;
@@ -3544,8 +3681,8 @@ function renderChannels() {
       : "";
     const unread = state.unread[c.id] || 0;
     const muted = channelNotifyMode(state.notifyPrefs, c.id) === "muted";
-    let html = `<div class="channel ${voice.channelId === c.id ? "active" : ""}${notifyClass(c)}" data-voice-channel="${escapeHtml(c.id)}" data-draft-key="voice:${escapeHtml(c.id)}" title="${c.afk ? "Sala AFK: quem fica mudo por " + escapeHtml(afkMinutesLabel(state.server.afk_minutes || 60)) + " cai aqui" : "Clique para entrar na voz"}"${dragAttrs(c)}>
-      <span class="hash">${c.afk ? "💤" : c.private ? "🔒" : "🔊"}</span><span class="chan-name">${escapeHtml(c.name)}</span>${c.afk ? `<span class="afk-tag" title="Sala AFK automática">AFK</span>` : ""}${limitTag}${notifyIndicator(c)}${draftIndicatorHtml("voice:" + c.id)}
+    let html = `<div class="channel ${voice.channelId === c.id ? "active" : ""}${notifyClass(c)}" tabindex="0" role="button" data-voice-channel="${escapeHtml(c.id)}" data-draft-key="voice:${escapeHtml(c.id)}" title="${c.afk ? "Sala AFK: quem fica mudo por " + escapeHtml(afkMinutesLabel(state.server.afk_minutes || 60)) + " cai aqui" : "Clique para entrar na voz"}"${dragAttrs(c)}>
+      <span class="hash">${c.private ? icon("lock","ic-chan") : icon("vol","ic-chan")}</span><span class="chan-name">${escapeHtml(c.name)}</span>${c.afk ? `<span class="afk-tag" title="Sala AFK automática">AFK</span>` : ""}${limitTag}${notifyIndicator(c)}${draftIndicatorHtml("voice:" + c.id)}
       <button class="chan-menu-btn voice-chat-btn ${state.voiceChatChannel === c.id ? "on" : ""}" data-voice-chat="${escapeHtml(c.id)}" title="Chat de texto desta sala de voz">💬${state.unreadMentions[c.id] ? `<span class="badge mention-badge${muted ? " badge-muted" : ""}">@</span>` : ""}${unread ? `<span class="badge${muted ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}</button>
       <button class="chan-menu-btn" data-chan-menu="${escapeHtml(c.id)}" title="Opções do canal (silenciar, só menções…)">⋯</button></div>`;
     if (occupants.length) {
@@ -3597,7 +3734,7 @@ function renderChannels() {
       const mutedPerson = isUserMuted(state.notifyPrefs, nick);
       const preview = dmPreviewLabel(row, state.name);
       const when = relativeTimeLabel(row.last_timestamp, nowMs);
-      html += `<div class="channel dm-row ${state.dmCurrent && state.dmCurrent.toLowerCase() === nick.toLowerCase() ? "active" : ""} ${unread ? "unread" : ""}${mutedPerson ? " notify-muted" : ""}" data-dm="${escapeHtml(nick)}" data-draft-key="dm:${escapeHtml(nick.toLowerCase())}" title="${escapeHtml(nick)}${preview ? " — " + escapeHtml(preview) : ""}">
+      html += `<div class="channel dm-row ${state.dmCurrent && state.dmCurrent.toLowerCase() === nick.toLowerCase() ? "active" : ""} ${unread ? "unread" : ""}${mutedPerson ? " notify-muted" : ""}" tabindex="0" role="button" data-dm="${escapeHtml(nick)}" data-draft-key="dm:${escapeHtml(nick.toLowerCase())}" title="${escapeHtml(nick)}${preview ? " — " + escapeHtml(preview) : ""}">
         ${online ? avatarWithStatusHtml(online) : `<span class="avatar-wrap">${avatarHtml(nick)}${statusDotHtml("offline")}</span>`}
         <span class="dm-info"><span class="dm-name">${nameHtml(nick, !!(online && online.is_owner) || state.knownOwnerNames.has(nick.toLowerCase()))}${mutedPerson ? `<span class="notify-indicator" title="Pessoa silenciada para você: sem som/toast/notificação">🔕</span>` : ""}${draftIndicatorHtml("dm:" + nick.toLowerCase())}</span><span class="dm-preview">${escapeHtml(preview)}</span></span>
         ${when ? `<span class="dm-time">${escapeHtml(when)}</span>` : ""}
@@ -3796,7 +3933,7 @@ function renderMembers() {
     const sub = presenceSubLabel(u, vc ? vc.name : null, nowMs);
     const timeoutTag = u.timeout_until_ms > Date.now()
       ? ` <span class="timeout-tag" title="De castigo por mais ${escapeHtml(timeoutRemainingLabel(u.timeout_until_ms))}">⏳ castigo</span>` : "";
-    return `<div class="member" data-member="${escapeHtml(u.id)}" title="Clique para mensagem direta${isMod() ? " e ações de moderação" : ""}">
+    return `<div class="member" tabindex="0" role="button" data-member="${escapeHtml(u.id)}" title="Clique para mensagem direta${isMod() ? " e ações de moderação" : ""}">
       ${avatarWithStatusHtml(u)}
       <div class="m-info"><b>${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}${mutedTag(u.name, u.id === state.clientId)}${timeoutTag}</b>
       <span class="m-activity">${escapeHtml(sub)}</span></div>
@@ -3806,7 +3943,7 @@ function renderMembers() {
     ? `<h4 class="member-section">Offline — ${offline.length}</h4>` +
       offline.map((m) => {
         const seen = lastSeenLabel(m.last_seen_at, nowMs);
-        return `<div class="member offline" data-offline-member="${escapeHtml(m.name)}" title="Clique para perfil/mensagem direta">
+        return `<div class="member offline" tabindex="0" role="button" data-offline-member="${escapeHtml(m.name)}" title="Clique para perfil/mensagem direta">
       <span class="avatar-wrap">${avatarHtml(m.name)}${statusDotHtml("offline")}</span>
       <div class="m-info"><b>${nameHtml(m.name, state.knownOwnerNames.has(m.name.toLowerCase()))}${mutedTag(m.name, false)}</b>
       <span class="m-activity">${escapeHtml(seen || "Offline")}</span></div>
@@ -4028,7 +4165,7 @@ function selectTextChannel(id, opts = {}) {
   updateHeadToolsForDest();
   const c = channelById(id);
   if (c) {
-    document.querySelector("#chat-header .hash").textContent = "#";
+    document.querySelector("#chat-header .hash").innerHTML = icon("hash");
     $("channel-title").textContent = c.name;
     $("channel-topic").textContent =
       (c.private ? "🔒 canal privado" : "") +
@@ -4063,7 +4200,7 @@ function selectVoiceChat(id, opts = {}) {
   clearTimeout(searchTimer);
   $("search-input").value = "";
   updateHeadToolsForDest();
-  document.querySelector("#chat-header .hash").textContent = "🔊";
+  document.querySelector("#chat-header .hash").innerHTML = icon("vol");
   $("channel-title").textContent = c.name;
   $("channel-topic").textContent =
     "Chat de texto da sala de voz — só quem está na sala escreve; o histórico fica guardado.";
@@ -4101,7 +4238,7 @@ function selectDm(nick, opts = {}) {
   state.dmSearch = null;
   updateHeadToolsForDest(); // 📌 e busca também na DM (2.7.0)
   $("btn-dm-call").classList.remove("hidden");
-  document.querySelector("#chat-header .hash").textContent = "@";
+  document.querySelector("#chat-header .hash").innerHTML = icon("at");
   $("channel-title").textContent = nick;
   $("channel-topic").textContent = "Mensagem direta (só vocês dois)";
   $("msg-input").placeholder = `Mensagem para @${nick}`;
@@ -4139,10 +4276,24 @@ const REACTION_EMOJIS = ["👍", "❤️", "😂", "😮", "😢", "🔥"];
 
 function formatTime(ts) {
   const d = new Date(ts);
-  const today = new Date();
-  const sameDay = d.toDateString() === today.toDateString();
   const hm = d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
-  return sameDay ? `hoje às ${hm}` : `${d.toLocaleDateString("pt-BR")} às ${hm}`;
+  return hm; // 2.9.0: hora curta; a data vai no divisor
+}
+function formatTimeFull(ts) {
+  const d = new Date(ts);
+  return `${d.toLocaleDateString("pt-BR")} às ${formatTime(ts)}`;
+}
+function dateDividerHtml(ts) {
+  const d = new Date(ts);
+  const today = new Date();
+  const yesterday = new Date(today.getTime() - 86400000);
+  const label = d.toDateString() === today.toDateString() ? "Hoje"
+    : d.toDateString() === yesterday.toDateString() ? "Ontem"
+    : d.toLocaleDateString("pt-BR", { day: "numeric", month: "long", year: "numeric" });
+  return `<div class="date-divider" role="separator" aria-label="${escapeHtml(label)}"><span>${escapeHtml(label)}</span></div>`;
+}
+function unreadDividerHtml() {
+  return `<div class="date-divider unread-divider" role="separator" aria-label="Mensagens novas"><span class="novo-badge">NOVO</span><span>Mensagens novas</span></div>`;
 }
 
 function renderContent(content) {
@@ -4202,7 +4353,7 @@ function reactionEmojiName(emoji) {
   return emoji === "fst-logo" ? "o logo do FST" : emoji;
 }
 
-function messageEl(m) {
+function messageEl(m, opts = {}) {
   const isDm = isDmMessage(m); // DM tem from/to, sem channel_id
   const otherNick = isDm ? dmOtherNick(m, state.name) : null;
   const author = messageAuthorName(m);
@@ -4212,9 +4363,10 @@ function messageEl(m) {
   const callKind = messageCallKind(m, state.name, myUserId, myRoleId());
   const mentioned = !!callKind;
   const div = document.createElement("div");
+  const grouped = !!opts.grouped && !m.system;
   div.className = "msg" + (mentioned ? " mentioned" : "") +
     (callKind === "reply" ? " replied-to-me" : "") +
-    (m.system ? " system-msg" : "");
+    (m.system ? " system-msg" : "") + (grouped ? " grouped" : "");
   div.dataset.messageId = m.id;
   let shownReactions = m.reactions || [];
   for (const [key, pending] of pendingReactions) {
@@ -4244,28 +4396,31 @@ function messageEl(m) {
     !anyRoleHasPerm(state.roles, "pin_messages");
   const authorRole = m.system ? null : roleForName(author);
   const authorColor = authorRole && validRoleColor(authorRole.color)
-    ? authorRole.color : colorFor(author);
+    ? readableNameColor(authorRole.color, themeIsLight()) : colorFor(author);
+  const jumbo = !m.attachment && isJumboEmoji(m.content);
   div.innerHTML = `
-    ${m.system
+    ${grouped
+      ? `<span class="msg-grouped-time" title="${formatTimeFull(m.timestamp)}">${formatTime(m.timestamp)}</span>`
+      : m.system
       ? `<div class="avatar"><img src="${escapeHtml(state.server.icon || "logo.png")}" alt=""></div>`
       : avatarHtml(author)}
     <div class="msg-body">
       ${quote}
-      <div class="msg-head"><span class="msg-author" style="color:${authorColor}">${m.system ? escapeHtml(author) : nameHtml(author, isOwnerName(author))}</span>${m.system ? ' <span class="role-badge system-badge" title="Mensagem automática do servidor">sistema</span>' : ""}
-      <span class="msg-time">${formatTime(m.timestamp)}</span>${isPinned ? ' <span class="msg-pin-mark" title="Mensagem fixada">📌</span>' : ""}</div>
-      ${m.content ? `<div class="msg-content">${renderContent(m.content)}${m.edited ? ' <span class="msg-edited">(editado)</span>' : ""}</div>` : ""}
+      ${grouped ? "" : `<div class="msg-head"><span class="msg-author" style="color:${authorColor}">${m.system ? escapeHtml(author) : nameHtml(author, isOwnerName(author))}</span>${m.system ? ' <span class="role-badge system-badge" title="Mensagem automática do servidor">sistema</span>' : ""}
+      <span class="msg-time" title="${formatTimeFull(m.timestamp)}">${formatTime(m.timestamp)}</span>${isPinned ? `<span class="msg-pin-mark" title="Mensagem fixada">${icon("pin","ic-inline")}</span>` : ""}</div>`}
+      ${m.content ? `<div class="msg-content${jumbo ? " jumbo" : ""}">${renderContent(m.content)}${m.edited ? ' <span class="msg-edited">(editado)</span>' : ""}</div>` : ""}
       ${linkPreviewCardHtml(m.link_preview)}
       ${attachmentHtml(m.attachment)}
       ${reactions ? `<div class="reactions">${reactions}</div>` : ""}
     </div>
     <div class="msg-actions">
-      <button data-reply title="Responder">↩️</button>
-      ${canPin ? `<button data-pin class="${isPinned ? "pinned" : ""}" title="${isPinned ? "Desafixar" : "Fixar"} mensagem">📌</button>` : ""}
+      <button data-reply title="Responder">${icon("reply")}</button>
+      ${canPin ? `<button data-pin class="${isPinned ? "pinned" : ""}" title="${isPinned ? "Desafixar" : "Fixar"} mensagem">${icon("pin")}</button>` : ""}
       ${REACTION_EMOJIS.map((e) => `<button data-react="${e}" title="Reagir com ${e}">${e}</button>`).join("")}
       <button data-react-logo title="Reagir com o logo do FST"><img src="logo.png" alt="FST"></button>
-      <button data-react-more title="Reagir com outro emoji">😀＋</button>
-      ${mine ? `<button data-edit title="Editar">✏️</button>` : ""}
-      ${canDelete ? `<button data-delete title="${mine ? "Apagar" : "Apagar (moderação)"}">🗑️</button>` : ""}
+      <button data-react-more title="Reagir com outro emoji">${icon("smile")}</button>
+      ${mine ? `<button data-edit title="Editar">${icon("edit")}</button>` : ""}
+      ${canDelete ? `<button data-delete title="${mine ? "Apagar" : "Apagar (moderação)"}">${icon("trash")}</button>` : ""}
     </div>`;
   const img = div.querySelector("[data-lightbox]");
   if (img) {
@@ -4525,7 +4680,7 @@ function refreshMessageEl(m, opts = {}) {
   if (!el) return false;
   const capEditor = opts.preserveEditor === false ? null : captureOpenEditor();
   const capScroll = captureScrollState();
-  el.replaceWith(messageEl(m));
+  el.replaceWith(messageEl(m, { grouped: el.classList.contains("grouped") }));
   if (capEditor && capEditor.messageId === m.id)
     restoreOpenEditor(capEditor, [m]);
   restoreScrollState(capScroll);
@@ -4611,7 +4766,28 @@ function renderMessages(scroll = true) {
     const chan = channelById(state.currentChannel);
     wrap.innerHTML = `<p class="muted msg-placeholder" style="padding:16px">Começo de ${state.voiceChatChannel ? "🔊" : "#"}${escapeHtml(chan ? chan.name : "")}. Diga oi! 👋</p>`;
   }
-  for (const m of list) wrap.appendChild(messageEl(m));
+  {
+    let prev = null;
+    let dividerPlaced = false;
+    const mark = unreadDividerMark && unreadDividerMark.key === destKey
+      ? unreadDividerMark : null;
+    for (const m of list) {
+      if (!prev || !sameMessageDay(prev.timestamp, m.timestamp)) {
+        wrap.insertAdjacentHTML("beforeend", dateDividerHtml(m.timestamp));
+        prev = null; // dia novo quebra o agrupamento
+      }
+      if (mark && !dividerPlaced && prev &&
+          ((mark.afterId && prev.id === mark.afterId) ||
+           (mark.ts && (prev.timestamp || 0) <= mark.ts &&
+            (m.timestamp || 0) > mark.ts))) {
+        wrap.insertAdjacentHTML("beforeend", unreadDividerHtml());
+        dividerPlaced = true;
+        prev = null;
+      }
+      wrap.appendChild(messageEl(m, { grouped: shouldGroupMessage(prev, m) }));
+      prev = m;
+    }
+  }
   lastRenderedDestKey = destKey;
   if (destChanged) clearNewMessages();
   // edição aberta continua se a mensagem segue na lista (mesmo destino)
@@ -4631,7 +4807,16 @@ function appendMessageEl(m) {
   const nearBottom = isNearBottom(wrap);
   const mine = messageAuthorId(m) === myUserId;
   wrap.querySelectorAll(".msg-placeholder").forEach((el) => el.remove());
-  wrap.appendChild(messageEl(m));
+  const destList = state.dmCurrent
+    ? (state.dms[dmListKey(state.dmCurrent)] || [])
+    : (state.messages[state.currentChannel] || []);
+  const prevMsg = destList.filter((x) => x.id !== m.id).pop() || null;
+  if (prevMsg && !sameMessageDay(prevMsg.timestamp, m.timestamp))
+    wrap.insertAdjacentHTML("beforeend", dateDividerHtml(m.timestamp));
+  wrap.appendChild(messageEl(m, {
+    grouped: prevMsg && sameMessageDay(prevMsg.timestamp, m.timestamp) &&
+      shouldGroupMessage(prevMsg, m),
+  }));
   if (shouldAutoScroll({ nearBottom, mine })) {
     scrollMessages();
   } else {
@@ -8924,7 +9109,7 @@ function createTileEl(c, shape, shapeKey) {
       `<button class="watch-btn diag-btn" data-diag title="Por que não ouço ${escapeHtml(c.name)}? (diagnóstico da conexão)">🩺</button>`
     : "";
   const badgeHtml = c.kind === "screen"
-    ? `<span class="live-badge" title="Transmissão de tela ao vivo">🔴 AO VIVO <span class="viewers" title="Espectadores"></span></span>
+    ? `<span class="live-badge" title="Transmissão de tela ao vivo">AO VIVO <span class="viewers" title="Espectadores"></span></span>
        <span class="bitrate-note hidden"></span>`
     : shape === "video" ? `<span class="tile-badge">${escapeHtml(c.badge)}</span>` : "";
   const foot = `<div class="tile-foot"><span class="tname"></span>${volHtml}${
@@ -9396,6 +9581,7 @@ function applyYtState(s, force, fromServer = false) {
   if (fromServer) unlockYtActions(); // estado novo libera skip/remove
   const prevVideoId = yt.currentVideoId;
   yt.server = s;
+  document.body.classList.toggle("yt-playing", !!(s.current && s.playing));
   renderYtQueue();
   if (!s.current) {
     clearTimeout(yt.embedSkipTimer);
@@ -9803,15 +9989,15 @@ function montarNavConfiguracoes() {
   const scroll = document.querySelector("#settings-modal .settings-scroll");
   if (!scroll) return;
   const categorias = [
-    ["👤 Meu perfil", ["Meu perfil"]],
-    ["🎨 Aparência", ["Tema"]],
-    ["🎙️ Voz e vídeo", ["Dispositivos", "Processamento de voz", "Modo de entrada", "Qualidade de voz", "Tela compartilhada"]],
-    ["🔔 Sons", ["Sons"]],
-    ["🎛️ Soundboard", ["Soundboard"]],
-    ["⌨️ Atalhos", ["Atalhos"]],
-    ["👑 Dono do servidor", ["👑 Dono do servidor"]],
-    ["⚙️ Outros", ["Outros"]],
-    ["ℹ️ Sobre", []],
+    ["Meu perfil", ["Meu perfil"]],
+    ["Aparência", ["Tema"]],
+    ["Voz e vídeo", ["Dispositivos", "Processamento de voz", "Modo de entrada", "Qualidade de voz", "Tela compartilhada"]],
+    ["Sons", ["Sons"]],
+    ["Soundboard", ["Soundboard"]],
+    ["Atalhos", ["Atalhos"]],
+    ["Dono do servidor", ["👑 Dono do servidor"]],
+    ["Outros", ["Outros"]],
+    ["Sobre", []],
   ];
   const secoes = new Map();
   let atual = null;
@@ -9831,7 +10017,7 @@ function montarNavConfiguracoes() {
     painel.className = "settings-pane" + (i === 0 ? "" : " hidden");
     const titulo = document.createElement("h3");
     titulo.className = "settings-pane-title";
-    titulo.textContent = rotulo.replace(/^\S+\s/, "");
+    titulo.textContent = rotulo;
     painel.appendChild(titulo);
     titulos.forEach((t2) => (secoes.get(t2) || []).forEach((el) => painel.appendChild(el)));
     if (rotulo.includes("Sobre")) {
@@ -10092,13 +10278,26 @@ function stopTestStreams() {
   $("mic-meter-fill").style.width = "0%";
 }
 
-async function saveAndApplySettings() {
+let settingsAppliedTimer = null;
+function showSettingsApplied() {
+  let pill = $("settings-applied");
+  if (!pill) return;
+  pill.classList.remove("hidden");
+  pill.classList.add("show");
+  clearTimeout(settingsAppliedTimer);
+  settingsAppliedTimer = setTimeout(() => {
+    pill.classList.remove("show");
+    setTimeout(() => pill.classList.add("hidden"), 220);
+  }, 1600);
+}
+async function saveAndApplySettings(opts = {}) {
   // Troca de apelido (item 29): avisa o que fica no apelido velho
   // ANTES de salvar qualquer coisa; cancelar mantém o apelido (o
   // resto das configurações ainda salva) e restaura o campo.
-  const nickTyped = $("set-nick").value.trim();
+  const instant = opts.instant === true; // mudou, valeu (sem fechar)
+  const nickTyped = instant ? state.name : $("set-nick").value.trim();
   let nickChangeOk = true;
-  const nickWarning = state.name
+  const nickWarning = !instant && state.name
     ? nickChangeWarning(state.name, nickTyped) : "";
   if (nickWarning && !confirm(nickWarning + "\n\nTrocar mesmo assim?")) {
     nickChangeOk = false;
@@ -10203,6 +10402,10 @@ async function saveAndApplySettings() {
   updateMicGate();
 
   const newNick = nickChangeOk ? nickTyped : state.name;
+  if (instant) {
+    showSettingsApplied();
+    return;
+  }
   closeSettings();
   toast(nickChangeOk
     ? "Configurações salvas e aplicadas."
@@ -10560,6 +10763,7 @@ function init() {
   if (state.pinCode) {
     $("pin-input").value = state.pinCode;
     $("pin-input").classList.remove("hidden");
+        $("pin-label")?.classList.remove("hidden");
   }
 
   $("nick-save").addEventListener("click", enter);
@@ -10924,7 +11128,16 @@ function init() {
   });
   $("vc-settings").addEventListener("click", openSettings);
   $("settings-close").addEventListener("click", closeSettings);
-  $("settings-save").addEventListener("click", saveAndApplySettings);
+  $("settings-save").addEventListener("click", () => saveAndApplySettings());
+  $("settings-close-x")?.addEventListener("click", closeSettings);
+  // 2.9.0: configurações aplicam na hora (sem botão salvar); apelido
+  // e campos de texto livre só no botão, p/ não trocar no meio.
+  $("settings-modal").addEventListener("change", (e) => {
+    const id = e.target && e.target.id;
+    if (!id || !id.startsWith("set-")) return;
+    if (["set-nick", "set-activity", "set-bio", "set-game-extra"].includes(id)) return;
+    saveAndApplySettings({ instant: true });
+  });
   $("set-mode-vad").addEventListener("change", updateSettingsModeRows);
   $("set-mode-ptt").addEventListener("change", updateSettingsModeRows);
   $("set-input-vol").addEventListener("input", (e) =>
@@ -11017,6 +11230,20 @@ function init() {
 
   // palco / chat / membros
   $("btn-chat").addEventListener("click", () => setChatOpen(!layout.chatOpen));
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const el = e.target.closest?.(".channel[tabindex],.member[tabindex]");
+    if (el && e.target === el) { e.preventDefault(); el.click(); }
+  });
+  $("btn-drawer")?.addEventListener("click", () => {
+    document.body.classList.toggle("drawer-open");
+  });
+  $("drawer-veil")?.addEventListener("click", () =>
+    document.body.classList.remove("drawer-open"));
+  $("channel-list").addEventListener("click", (e) => {
+    if (e.target.closest("[data-text-channel],[data-voice-channel],[data-dm]"))
+      document.body.classList.remove("drawer-open");
+  });
   $("btn-members").addEventListener("click", () => {
     layout.membersOpen = !layout.membersOpen;
     updateLayout();

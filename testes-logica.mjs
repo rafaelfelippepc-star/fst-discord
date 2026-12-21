@@ -54,7 +54,8 @@ const api = new Function(
   " massMentionIsNewClient, duckingTargetFactor, duckingStepFactor," +
   " roleListAllowsClient, channelPermAllows, voiceOccupancyLabel," +
   " voiceRoomIsFull, channelBitrateCapBps, cappedBitrateBps," +
-  " inviteStatus, inviteUsesLabel, summarizePeerDiag, diagReason };"
+  " inviteStatus, inviteUsesLabel, summarizePeerDiag, diagReason," +
+  " readableNameColor, shouldGroupMessage, sameMessageDay, isJumboEmoji };"
 )();
 
 let passed = 0, failed = 0;
@@ -105,7 +106,8 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   massMentionIsNewClient, duckingTargetFactor, duckingStepFactor,
   roleListAllowsClient, channelPermAllows, voiceOccupancyLabel,
   voiceRoomIsFull, channelBitrateCapBps, cappedBitrateBps,
-  inviteStatus, inviteUsesLabel, summarizePeerDiag, diagReason } = api;
+  inviteStatus, inviteUsesLabel, summarizePeerDiag, diagReason,
+  readableNameColor, shouldGroupMessage, sameMessageDay, isJumboEmoji } = api;
 
 // --- qualidade da conexão ---
 check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
@@ -1577,6 +1579,50 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     [".voice-limit-tag.full", ".invite-code-box", ".chan-perm-editor",
      ".diag-reason", ".ctx-slider"]
       .every((n) => css280.includes(n)));
+}
+
+// --- visual 2.9.0 (pacote 4) ---
+{
+  const darkBlue = readableNameColor("#1d3fae", false);
+  check("2.9.0 cor nome: azul escuro clareia no tema escuro",
+    /hsl\(\d+ \d+% (6[8-9]|[7-9]\d|100)%\)/.test(darkBlue), darkBlue);
+  const lightYellow = readableNameColor("#f5c86b", true);
+  check("2.9.0 cor nome: amarelo claro escurece no tema claro",
+    /hsl\(\d+ \d+% ([0-2]\d|3[0-8])%\)/.test(lightYellow), lightYellow);
+  check("2.9.0 cor nome: inválida volta como veio",
+    readableNameColor("banana", false) === "banana");
+  const base = { author_id: "u1", author: "Rafael", timestamp: 1700000000000 };
+  check("2.9.0 agrupar: mesmo autor em 1 min agrupa",
+    shouldGroupMessage(base, { ...base, timestamp: base.timestamp + 60000 }));
+  check("2.9.0 agrupar: outro autor não agrupa",
+    !shouldGroupMessage(base, { ...base, author_id: "u2", timestamp: base.timestamp + 60000 }));
+  check("2.9.0 agrupar: resposta não agrupa",
+    !shouldGroupMessage(base, { ...base, reply_to: { id: "x" }, timestamp: base.timestamp + 60000 }));
+  check("2.9.0 agrupar: 10 min depois não agrupa",
+    !shouldGroupMessage(base, { ...base, timestamp: base.timestamp + 600000 }));
+  check("2.9.0 agrupar: sistema não agrupa",
+    !shouldGroupMessage({ ...base, system: true }, { ...base, timestamp: base.timestamp + 1000 }));
+  check("2.9.0 jumbo: só emoji é jumbo", isJumboEmoji("😂😂"));
+  check("2.9.0 jumbo: emoji com texto não é", !isJumboEmoji("😂 kkk"));
+  check("2.9.0 jumbo: texto comum não é", !isJumboEmoji("boa noite"));
+  const fs290 = fs.readFileSync(path.join(dir, "web", "style.css"), "utf8");
+  const html290 = fs.readFileSync(path.join(dir, "web", "index.html"), "utf8");
+  const app290 = fs.readFileSync(path.join(dir, "web", "app.js"), "utf8");
+  check("2.9.0 css: reset, foco, scrollbar, gaveta, interruptor, miniatura",
+    ["box-sizing: border-box", ":focus-visible", "scrollbar-width: thin",
+     "body.drawer-open #sidebar", 'input[type="checkbox"]:checked',
+     ".theme-mini", ".date-divider", ".msg.grouped", ".msg-content.jumbo",
+     "#stage-controls .vc-btn.big", "[data-tip]::after"]
+      .every((n) => fs290.includes(n)));
+  check("2.9.0 html: gaveta, rótulos login, fechar configurações, ícones",
+    ['id="btn-drawer"', 'id="drawer-veil"', 'for="nick-input"',
+     'id="settings-close-x"', 'id="settings-applied"', 'data-tip="Menções"',
+     'id="my-status-dot"'].every((n) => html290.includes(n)) &&
+    !html290.includes("👑 Admin") && !html290.includes("▶ YouTube juntos"));
+  check("2.9.0 cliente: agrupamento, divisores, aplica na hora, yt vermelho",
+    ["shouldGroupMessage(prev, m)", "dateDividerHtml", "unreadDividerHtml",
+     "saveAndApplySettings({ instant: true })", "yt-playing",
+     "theme-mini", 'icon("crown"'].every((n) => app290.includes(n)));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
