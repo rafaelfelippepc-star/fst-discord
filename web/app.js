@@ -849,16 +849,22 @@ function ytEndedShouldReport({ now, applyingUntil, key, lastKey, hasPlayer }) {
 function reactionPendingKey(messageId, emoji) {
   return String(messageId) + "\n" + String(emoji);
 }
-function optimisticReactions(reactions, emoji, myId, wantMine) {
+function optimisticReactions(reactions, emoji, myId, wantMine, myName = "") {
   const list = (reactions || []).map((r) => ({
     emoji: r.emoji, users: [...(r.users || [])],
+    // names é paralelo a users (2.7.0); legado sem nome vira ""
+    names: (r.users || []).map((_, i) => String((r.names || [])[i] || "")),
   }));
   let entry = list.find((r) => r.emoji === emoji);
   if (wantMine) {
-    if (!entry) { entry = { emoji, users: [] }; list.push(entry); }
-    if (!entry.users.includes(myId)) entry.users.push(myId);
+    if (!entry) { entry = { emoji, users: [], names: [] }; list.push(entry); }
+    if (!entry.users.includes(myId)) {
+      entry.users.push(myId);
+      entry.names.push(String(myName || ""));
+    }
   } else if (entry) {
-    entry.users = entry.users.filter((u) => u !== myId);
+    const i = entry.users.indexOf(myId);
+    if (i >= 0) { entry.users.splice(i, 1); entry.names.splice(i, 1); }
   }
   return list.filter((r) => r.users.length > 0);
 }
@@ -927,7 +933,7 @@ function linkPreviewCardHtml(preview) {
   const description = String(preview.description || "").trim();
   const image = String(preview.image || "");
   const imgHtml = /^https?:\/\/[^\s"'<>]+$/i.test(image)
-    ? `<img class="link-preview-img" src="${escapeHtml(image)}" alt="" loading="lazy" referrerpolicy="no-referrer">`
+    ? `<img class="link-preview-img" src="${escapeHtml(image)}" alt="" width="96" height="72" loading="lazy" referrerpolicy="no-referrer">`
     : "";
   return `<a class="link-preview" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">
     <span class="link-preview-body">
@@ -1081,6 +1087,454 @@ function mediaSessionPlan(inVoice, muted, roomName, serverName) {
   };
 }
 
+// --- pacote 2.7.0 (chat): caixa multilinha, rolagem, DM, restore,
+// quem reagiu e rascunho persistido ---
+// Caixa de mensagem: Enter envia, Shift+Enter quebra linha, Esc fecha
+// resposta/autocomplete. Durante composição IME (acentos CJK etc.) o
+// Enter confirma a composição — nunca envia.
+function composerKeyAction(key, shiftKey, isComposing) {
+  if (isComposing) return null;
+  if (key === "Enter") return shiftKey ? "newline" : "send";
+  if (key === "Escape") return "escape";
+  return null;
+}
+const COMPOSER_MAX_HEIGHT = 160; // ~6 linhas; acima, rola por dentro
+function composerHeight(scrollHeight, maxHeight = COMPOSER_MAX_HEIGHT) {
+  const v = Number(scrollHeight) || 0;
+  return Math.max(0, Math.min(maxHeight, v));
+}
+// Perto do fim da lista? Limiar de ~120px: mensagem nova só arrasta a
+// rolagem de quem já está (quase) no fim — ou de quem mandou.
+function isNearBottom(metrics, threshold = 120) {
+  if (!metrics) return true;
+  const dist = (Number(metrics.scrollHeight) || 0) -
+    (Number(metrics.scrollTop) || 0) - (Number(metrics.clientHeight) || 0);
+  return dist <= threshold;
+}
+function shouldAutoScroll({ nearBottom, mine } = {}) {
+  return !!(nearBottom || mine);
+}
+function newMessagesLabel(n) {
+  const v = Math.max(0, Math.floor(Number(n) || 0));
+  return v === 1 ? "1 nova mensagem ↓" : `${v} novas mensagens ↓`;
+}
+// Âncora de rolagem: mantém a mensagem visível no mesmo lugar da tela
+// depois de um re-render (delta = topo dela menos topo da área).
+function anchoredScrollTop(scrollTop, deltaBefore, deltaAfter) {
+  return (Number(scrollTop) || 0) +
+    ((Number(deltaAfter) || 0) - (Number(deltaBefore) || 0));
+}
+// Quem reagiu: apelidos conhecidos + legado sem nome como contagem.
+function reactionWhoLabel(reaction) {
+  const users = (reaction && reaction.users) || [];
+  const names = (reaction && reaction.names) || [];
+  if (!users.length) return "ninguém";
+  const known = [];
+  let legacy = 0;
+  users.forEach((_, i) => {
+    const name = String(names[i] || "").trim();
+    if (name) known.push(name); else legacy++;
+  });
+  const parts = [...known];
+  if (legacy) parts.push(`${legacy} pessoa(s)`);
+  return parts.join(", ");
+}
+// Spoiler revelado sobrevive ao re-render: chave por mensagem +
+// posição + conteúdo (se o texto do spoiler mudar, volta a esconder).
+function spoilerKey(messageId, index, content) {
+  const s = String(content ?? "");
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+  return `${messageId}\n${index}\n${h.toString(36)}:${s.length}`;
+}
+// DM x canal: DM tem from/to e não tem channel_id.
+function isDmMessage(m) {
+  return !!(m && !m.channel_id && (m.from || m.to));
+}
+function dmOtherNick(m, myName) {
+  if (!m) return "";
+  const me = String(myName || "").toLowerCase();
+  return String(m.from || "").toLowerCase() === me
+    ? String(m.to || "") : String(m.from || "");
+}
+function messageAuthorId(m) { return m ? (m.author_id || m.from_id || "") : ""; }
+function messageAuthorName(m) { return m ? (m.author || m.from || "?") : "?"; }
+// Rascunhos persistidos: teto de entradas/caracteres e poda de destino
+// que não existe mais. Formato guardado: {v:1, drafts:{chave:{text,at}}}
+// (aceita também o mapa direto e texto puro, p/ robustez).
+const DRAFTS_MAX_ENTRIES = 50;
+const DRAFT_MAX_CHARS = 4000; // caixa é 2000; restore juntado pode passar
+const DRAFTS_MAX_TOTAL_CHARS = 80000;
+function normalizeDrafts(raw, validKeys) {
+  const src = raw && typeof raw === "object"
+    ? (raw.drafts && typeof raw.drafts === "object" ? raw.drafts : raw)
+    : {};
+  const valid = validKeys == null ? null
+    : new Set([...validKeys].map((k) => String(k)));
+  const entries = [];
+  for (const [key, val] of Object.entries(src)) {
+    const k = String(key).slice(0, 120);
+    if (!k || (valid && !valid.has(k))) continue;
+    const text = typeof val === "string" ? val
+      : (val && typeof val.text === "string" ? val.text : "");
+    if (!text.trim()) continue; // rascunho vazio não guarda
+    const at = val && Number.isFinite(val.at) ? val.at : 0;
+    entries.push([k, { text: text.slice(0, DRAFT_MAX_CHARS), at }]);
+  }
+  entries.sort((a, b) => b[1].at - a[1].at); // mais recentes ficam
+  const out = {};
+  let total = 0;
+  for (const [k, v] of entries) {
+    if (Object.keys(out).length >= DRAFTS_MAX_ENTRIES) break;
+    if (total + v.text.length > DRAFTS_MAX_TOTAL_CHARS) continue;
+    out[k] = v;
+    total += v.text.length;
+  }
+  return out;
+}
+// Erro com restore (texto recusado pelo servidor): o que fazer sem
+// perder nada — devolve à caixa, junta ao que já foi digitado, guarda
+// como rascunho do destino ou ignora se já postou/está guardado.
+function restoreDecision({ content, currentKey, restoreKey, currentValue,
+                           existingDraft, alreadyPosted } = {}) {
+  const text = String(content ?? "");
+  if (!text.trim()) return { action: "ignore-empty", text: "" };
+  if (alreadyPosted) return { action: "ignore-posted", text };
+  const join = (base) => String(base).replace(/\n+$/, "") + "\n" + text;
+  if (currentKey === restoreKey) {
+    const cur = String(currentValue ?? "");
+    if (!cur.trim() || cur === text) return { action: "fill-current", text };
+    if (cur.includes(text)) return { action: "already-current", text: cur };
+    return { action: "merge-current", text: join(cur) };
+  }
+  const draft = String(existingDraft ?? "");
+  if (!draft.trim()) return { action: "save-draft", text };
+  if (draft.includes(text)) return { action: "already-draft", text: draft };
+  return { action: "merge-draft", text: join(draft) };
+}
+
+// --- pacote 2.7.0 (social): resposta avisa, silêncio, offline/DMs ---
+// Responder avisa o autor (item 26): citação com author_id igual ao
+// meu user_id; citação antiga sem author_id vale pelo apelido.
+// Citação de mensagem do sistema nunca avisa ninguém.
+function replyTargetsMe(replyTo, myName, myUserId) {
+  if (!replyTo || typeof replyTo !== "object") return false;
+  const authorId = String(replyTo.author_id || "");
+  const author = String(replyTo.author || "").trim().toLowerCase();
+  if (authorId === "fst-system" || authorId === "fst-bot") return false;
+  if (!authorId && (author === "sistema" || author === "fst bot"))
+    return false;
+  if (authorId) return !!myUserId && authorId === String(myUserId);
+  const me = String(myName || "").trim().toLowerCase();
+  return !!me && author === me;
+}
+// Como esta mensagem de canal me chama: "reply" (responderam uma
+// mensagem minha), "mention" (@apelido) ou null. Com os dois, é
+// "reply" uma vez só — contador/caixa/toast não duplicam. Mensagem
+// minha (inclusive responder a mim mesmo) nunca me chama.
+function messageCallKind(m, myName, myUserId) {
+  if (!m) return null;
+  const authorId = String(m.author_id || m.from_id || "");
+  if (authorId && myUserId && authorId === String(myUserId)) return null;
+  if (!authorId) {
+    const author = String(m.author || m.from || "").trim().toLowerCase();
+    const me = String(myName || "").trim().toLowerCase();
+    if (me && author === me) return null; // legado sem id, apelido meu
+  }
+  if (replyTargetsMe(m.reply_to, myName, myUserId)) return "reply";
+  if (mentionsName(m.content, myName)) return "mention";
+  return null;
+}
+// Silêncio (item 28): preferências sincronizadas com o servidor
+// (welcome/notify_prefs são a fonte; mudança local manda o estado
+// completo em set_notify_prefs). Normaliza igual ao servidor:
+// ids curtos sem espaço/controle, apelidos sem caixa duplicada,
+// tetos 100/100/200, silenciado vence só-menções e ninguém silencia
+// a si mesmo. Listas ordenadas p/ comparar estados sem loop.
+const NOTIFY_MAX_CHANNELS = 100;
+const NOTIFY_MAX_USERS = 200;
+function normalizeNotifyPrefs(raw, myName) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const cleanChannels = (list) => {
+    const out = [];
+    for (const item of Array.isArray(list) ? list : []) {
+      const id = String(item ?? "").trim();
+      if (!id || id.length > 64 || /[\s\u0000-\u001f\u007f]/.test(id))
+        continue;
+      if (!out.includes(id)) out.push(id);
+      if (out.length >= NOTIFY_MAX_CHANNELS) break;
+    }
+    return out.sort();
+  };
+  const me = String(myName || "").trim().toLowerCase();
+  const users = [];
+  for (const item of Array.isArray(src.muted_users) ? src.muted_users : []) {
+    const name = [...String(item ?? "").replace(/[\u0000-\u001f\u007f]/g, "")]
+      .slice(0, 32).join("").trim();
+    if (!name || name.toLowerCase() === me) continue; // eu, nunca
+    if (!users.some((u) => u.toLowerCase() === name.toLowerCase()))
+      users.push(name);
+    if (users.length >= NOTIFY_MAX_USERS) break;
+  }
+  users.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+  const muted = cleanChannels(src.muted_channels);
+  const mentionsOnly = cleanChannels(src.mentions_only_channels)
+    .filter((id) => !muted.includes(id)); // silenciado vence
+  return { muted_channels: muted, mentions_only_channels: mentionsOnly,
+           muted_users: users };
+}
+function notifyPrefsEqual(a, b) {
+  const canon = (prefs) => {
+    const p = normalizeNotifyPrefs(prefs);
+    p.muted_users = p.muted_users.map((u) => u.toLowerCase());
+    return JSON.stringify(p);
+  };
+  return canon(a) === canon(b);
+}
+function channelNotifyMode(prefs, channelId) {
+  const p = normalizeNotifyPrefs(prefs);
+  if (p.muted_channels.includes(channelId)) return "muted";
+  if (p.mentions_only_channels.includes(channelId)) return "mentions";
+  return "all";
+}
+function isUserMuted(prefs, name) {
+  const key = String(name || "").trim().toLowerCase();
+  if (!key) return false;
+  return normalizeNotifyPrefs(prefs).muted_users
+    .some((u) => u.toLowerCase() === key);
+}
+// Novo estado com o modo do canal (imutável): "muted" | "mentions" |
+// "all" — sair de uma lista tira da outra.
+function withChannelNotifyMode(prefs, channelId, mode) {
+  const original = normalizeNotifyPrefs(prefs);
+  const p = normalizeNotifyPrefs(prefs);
+  const id = String(channelId || "").trim();
+  if (!id) return p;
+  p.muted_channels = p.muted_channels.filter((c) => c !== id);
+  p.mentions_only_channels =
+    p.mentions_only_channels.filter((c) => c !== id);
+  // no teto, recusa em vez de expulsar outro canal da lista
+  if (mode === "muted" && p.muted_channels.length >= NOTIFY_MAX_CHANNELS)
+    return original;
+  if (mode === "mentions" &&
+      p.mentions_only_channels.length >= NOTIFY_MAX_CHANNELS)
+    return original;
+  if (mode === "muted") p.muted_channels.push(id);
+  else if (mode === "mentions") p.mentions_only_channels.push(id);
+  return normalizeNotifyPrefs(p);
+}
+// Silenciar/dessilenciar pessoa (imutável). A si mesmo, nada muda.
+function withToggledMutedUser(prefs, name, myName) {
+  const p = normalizeNotifyPrefs(prefs, myName);
+  const nick = String(name || "").trim();
+  if (!nick || nick.toLowerCase() ===
+      String(myName || "").trim().toLowerCase()) return p;
+  if (isUserMuted(p, nick))
+    p.muted_users = p.muted_users
+      .filter((u) => u.toLowerCase() !== nick.toLowerCase());
+  else if (p.muted_users.length >= NOTIFY_MAX_USERS)
+    return p; // no teto, recusa em vez de expulsar outra pessoa
+  else
+    p.muted_users.push(nick);
+  return normalizeNotifyPrefs(p, myName);
+}
+// Pode avisar (som/toast/notificação)? Pessoa silenciada nunca
+// (canal, DM, menção dela idem); canal silenciado nunca, nem
+// menção/resposta; só-menções só avisa o direto (menção/resposta).
+// channelId null = DM. Contadores não passam por aqui: continuam.
+function notifyDecision({ prefs, channelId, author, direct } = {}) {
+  const p = normalizeNotifyPrefs(prefs);
+  if (isUserMuted(p, author)) return { alert: false, reason: "user-muted" };
+  if (channelId) {
+    const mode = channelNotifyMode(p, channelId);
+    if (mode === "muted") return { alert: false, reason: "channel-muted" };
+    if (mode === "mentions" && !direct)
+      return { alert: false, reason: "mentions-only" };
+  }
+  return { alert: true, reason: "ok" };
+}
+// Membros conhecidos/offline (item 29): sem duplicar por apelido
+// (vale o last_seen_at maior), recentes primeiro.
+function normalizeKnownMembers(raw) {
+  const byKey = new Map();
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (!item || typeof item !== "object") continue;
+    const name = String(item.name || "").trim().slice(0, 64);
+    if (!name) continue;
+    const ts = Math.max(0, Math.floor(Number(item.last_seen_at) || 0));
+    const key = name.toLowerCase();
+    const prev = byKey.get(key);
+    if (!prev || ts >= prev.last_seen_at)
+      byKey.set(key, { name, last_seen_at: ts });
+  }
+  return [...byKey.values()]
+    .sort((a, b) => b.last_seen_at - a.last_seen_at ||
+      a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+    .slice(0, 500);
+}
+// Seção Offline: conhecidos que não estão online, sem eu mesmo.
+function offlineMembers(known, onlineNames, myName) {
+  const online = new Set((onlineNames || [])
+    .map((n) => String(n || "").trim().toLowerCase()));
+  const me = String(myName || "").trim().toLowerCase();
+  return normalizeKnownMembers(known)
+    .filter((m) => !online.has(m.name.toLowerCase()) &&
+      m.name.toLowerCase() !== me);
+}
+// Horário relativo curto p/ lista de DMs e "visto por último".
+function relativeTimeLabel(ts, nowMs) {
+  const t = Number(ts) || 0;
+  if (!t) return "";
+  const diff = Math.max(0, (Number(nowMs) || 0) - t);
+  const min = Math.floor(diff / 60000);
+  if (min < 1) return "agora";
+  if (min < 60) return `há ${min} min`;
+  const hours = Math.floor(min / 60);
+  if (hours < 24) return `há ${hours}h`;
+  const days = Math.floor(hours / 24);
+  if (days === 1) return "ontem";
+  if (days < 7) return `há ${days} dias`;
+  const d = new Date(t);
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const now = new Date(Number(nowMs) || Date.now());
+  return d.getFullYear() === now.getFullYear()
+    ? `${dd}/${mm}` : `${dd}/${mm}/${d.getFullYear()}`;
+}
+function lastSeenLabel(ts, nowMs) {
+  const rel = relativeTimeLabel(ts, nowMs);
+  if (!rel) return "";
+  if (rel === "agora") return "visto por último agora";
+  if (rel.startsWith("há") || rel === "ontem")
+    return "visto por último " + rel;
+  return "visto por último em " + rel;
+}
+// Lista de DMs (item 29): resumo do servidor (dm_summaries) fundido
+// com as conversas já carregadas neste aparelho — vale a última
+// mensagem mais recente de cada conversa, recentes primeiro.
+function normalizeDmSummaries(raw) {
+  const byKey = new Map();
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (!item || typeof item !== "object") continue;
+    const nick = String(item.nick || "").trim().slice(0, 64);
+    if (!nick) continue;
+    const entry = {
+      nick,
+      last_content: String(item.last_content || "").slice(0, 300),
+      last_timestamp: Math.max(0, Math.floor(Number(item.last_timestamp) || 0)),
+      last_from: String(item.last_from || "").trim().slice(0, 64),
+    };
+    const key = nick.toLowerCase();
+    const prev = byKey.get(key);
+    if (!prev || entry.last_timestamp >= prev.last_timestamp)
+      byKey.set(key, entry);
+  }
+  return [...byKey.values()]
+    .sort((a, b) => b.last_timestamp - a.last_timestamp ||
+      a.nick.toLowerCase().localeCompare(b.nick.toLowerCase()))
+    .slice(0, 500);
+}
+function dmSummaryFromMessages(nick, messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  const last = list[list.length - 1];
+  if (!last) return { nick, last_content: "", last_timestamp: 0, last_from: "" };
+  const content = String(last.content || "") ||
+    (last.attachment ? `[anexo: ${last.attachment.name || "arquivo"}]` : "");
+  return {
+    nick,
+    last_content: content.slice(0, 300),
+    last_timestamp: Math.max(0, Math.floor(Number(last.timestamp) || 0)),
+    last_from: String(last.from || "").trim(),
+  };
+}
+function mergeDmSummaries(summaries, loadedDms, myName) {
+  const me = String(myName || "").trim().toLowerCase();
+  const byKey = new Map();
+  for (const s of normalizeDmSummaries(summaries))
+    byKey.set(s.nick.toLowerCase(), s);
+  for (const [nick, messages] of Object.entries(loadedDms || {})) {
+    const name = String(nick || "").trim();
+    if (!name) continue;
+    const candidate = dmSummaryFromMessages(name, messages);
+    const key = name.toLowerCase();
+    const prev = byKey.get(key);
+    // carregada vence no empate (edição/apagada já refletida aqui)
+    if (!prev || candidate.last_timestamp >= prev.last_timestamp)
+      byKey.set(key, candidate);
+  }
+  return [...byKey.values()]
+    .filter((s) => s.nick.toLowerCase() !== me)
+    .sort((a, b) => b.last_timestamp - a.last_timestamp ||
+      a.nick.toLowerCase().localeCompare(b.nick.toLowerCase()));
+}
+function dmPreviewLabel(summary, myName) {
+  const text = String((summary && summary.last_content) || "")
+    .replace(/\s+/g, " ").trim();
+  if (!text) return "Sem mensagens ainda";
+  const short = text.length > 90 ? text.slice(0, 89).trimEnd() + "…" : text;
+  const from = String((summary && summary.last_from) || "").trim().toLowerCase();
+  const me = String(myName || "").trim().toLowerCase();
+  return from && me && from === me ? "Você: " + short : short;
+}
+// Conversas fechadas neste aparelho (item 29): por apelido meu (trocar
+// de apelido não esconde as conversas do outro), lista de apelidos
+// em minúsculas, teto por dono e de donos guardados.
+const CLOSED_DMS_MAX_PER_OWNER = 200;
+const CLOSED_DMS_MAX_OWNERS = 10;
+function normalizeClosedDms(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [owner, list] of Object.entries(raw)) {
+    const ownerKey = String(owner || "").trim().toLowerCase().slice(0, 64);
+    if (!ownerKey || !Array.isArray(list)) continue;
+    const nicks = [];
+    for (const item of list) {
+      const nick = String(item ?? "").trim().toLowerCase().slice(0, 64);
+      if (nick && nick !== ownerKey && !nicks.includes(nick))
+        nicks.push(nick);
+    }
+    if (nicks.length)
+      out[ownerKey] = nicks.slice(-CLOSED_DMS_MAX_PER_OWNER);
+  }
+  const owners = Object.keys(out);
+  for (const owner of owners.slice(0,
+      Math.max(0, owners.length - CLOSED_DMS_MAX_OWNERS)))
+    delete out[owner]; // donos mais antigos saem primeiro
+  return out;
+}
+function closedDmsFor(closedMap, myName) {
+  const map = normalizeClosedDms(closedMap);
+  return map[String(myName || "").trim().toLowerCase()] || [];
+}
+function withClosedDm(closedMap, myName, nick, closed) {
+  const map = normalizeClosedDms(closedMap);
+  const owner = String(myName || "").trim().toLowerCase();
+  const key = String(nick || "").trim().toLowerCase();
+  if (!owner || !key || key === owner) return map;
+  const list = (map[owner] || []).filter((n) => n !== key);
+  if (closed) list.push(key);
+  if (list.length) map[owner] = list; else delete map[owner];
+  return normalizeClosedDms(map);
+}
+// Aviso de troca de apelido (item 29): identidade é o apelido, então
+// trocar começa como pessoa nova. "" = sem troca (vazio ou só caixa).
+function nickChangeWarning(oldNick, newNick) {
+  const oldName = String(oldNick || "").trim();
+  const newName = String(newNick || "").trim();
+  if (!oldName || !newName ||
+      oldName.toLowerCase() === newName.toLowerCase()) return "";
+  return `Trocar de apelido de "${oldName}" para "${newName}"?\n\n` +
+    `No FST a identidade é o apelido: "${newName}" começa como pessoa nova. ` +
+    `Fica tudo no apelido antigo "${oldName}":\n` +
+    `• perfil (foto, banner, bio e status)\n` +
+    `• cargo e permissões\n` +
+    `• conversas diretas (DMs) e mensagens fixadas nelas\n` +
+    `• código pessoal\n` +
+    `• silêncios de canais e pessoas\n\n` +
+    `Nada disso é apagado: voltar para "${oldName}" depois recupera ` +
+    `o que ficou nele (se ninguém mais usar esse apelido).`;
+}
+
 /* === lógica pura (testável) — fim === */
 
 // ---------------------------------------------------------------------------
@@ -1214,6 +1668,14 @@ const state = {
   myPermissions: [], myTimeout: null, // permissões do meu cargo / castigo
   donoSenha: sessionStorage.getItem("fst-dono-senha") || "",
   dmCurrent: null, dms: {}, dmUnread: {}, dmTyping: {}, // DM 1x1 por apelido
+  dmPins: {}, // apelido do outro -> [messageId] fixados na DM (2.7.0)
+  // social 2.7.0: silêncio sincronizado, membros conhecidos (offline),
+  // resumo das DMs e conversas fechadas neste aparelho
+  notifyPrefs: normalizeNotifyPrefs(null),
+  pendingNotifyPrefs: null, // {nick, prefs} mudança feita sem conexão
+  knownMembers: [], dmSummaries: [], closedDms: {},
+  knownOwnerNames: new Set(), // donos já vistos nesta sessão (offline 👑)
+  dmSearch: null, // {nick, query, messages, pending} busca na DM (2.7.0)
   currentChannel: "geral",
   // histórico sob demanda (L1): o que já foi carregado nesta sessão e
   // os metadados do resto (contagens) vindos no welcome
@@ -1294,8 +1756,114 @@ try { readState = normalizeReadState(JSON.parse(localStorage.getItem("fst-read-s
 function saveReadState() {
   try { localStorage.setItem("fst-read-state-v1", JSON.stringify(readState)); } catch {}
 }
+// Conversas de DM fechadas NESTE aparelho (item 29): somem da lista
+// aqui, voltam com mensagem nova ou ao abrir a DM de novo.
+const CLOSED_DMS_STORAGE_KEY = "fst-closed-dms-v1";
+try {
+  state.closedDms = normalizeClosedDms(
+    JSON.parse(localStorage.getItem(CLOSED_DMS_STORAGE_KEY) || "null"));
+} catch { state.closedDms = {}; }
+function persistClosedDms() {
+  try {
+    localStorage.setItem(CLOSED_DMS_STORAGE_KEY,
+      JSON.stringify(state.closedDms));
+  } catch { /* sem espaço: vale só nesta sessão */ }
+}
+function isDmClosed(nick) {
+  return closedDmsFor(state.closedDms, state.name)
+    .includes(String(nick || "").trim().toLowerCase());
+}
+function setDmClosed(nick, closed) {
+  const next = withClosedDm(state.closedDms, state.name, nick, closed);
+  if (JSON.stringify(next) === JSON.stringify(state.closedDms)) return;
+  state.closedDms = next;
+  persistClosedDms();
+}
+// Silêncio (item 28): aplicar estado vindo do servidor NUNCA manda
+// de volta (sem loop); mudança local aplica na hora e manda o
+// estado completo — a confirmação notify_prefs só sincroniza.
+function applyNotifyPrefsFromServer(raw) {
+  state.notifyPrefs = normalizeNotifyPrefs(raw, state.name);
+  if (state.pendingNotifyPrefs &&
+      state.pendingNotifyPrefs.nick.toLowerCase() ===
+        String(state.name || "").toLowerCase() &&
+      notifyPrefsEqual(state.pendingNotifyPrefs.prefs, state.notifyPrefs))
+    state.pendingNotifyPrefs = null;
+  renderChannels();
+  renderMembers();
+}
+function changeNotifyPrefs(next, feedback) {
+  const prefs = normalizeNotifyPrefs(next, state.name);
+  if (notifyPrefsEqual(prefs, state.notifyPrefs)) return false;
+  state.notifyPrefs = prefs;
+  renderChannels();
+  renderMembers();
+  const sent = send({ event: "set_notify_prefs",
+    muted_channels: prefs.muted_channels,
+    mentions_only_channels: prefs.mentions_only_channels,
+    muted_users: prefs.muted_users });
+  if (sent) {
+    state.pendingNotifyPrefs = null;
+    if (feedback) toast(feedback);
+  } else {
+    // sem conexão: guarda a intenção e sincroniza no próximo welcome
+    // (se o apelido for o mesmo; welcome continua sendo a fonte)
+    state.pendingNotifyPrefs = { nick: state.name, prefs };
+    if (feedback)
+      toast(feedback + " (sem conexão agora — sincroniza ao reconectar)");
+  }
+  return true;
+}
+function setChannelNotifyMode(channelId, mode) {
+  const chan = channelById(channelId);
+  const name = chan ? chan.name : channelId;
+  const next = withChannelNotifyMode(state.notifyPrefs, channelId, mode);
+  if (channelNotifyMode(next, channelId) !== mode) {
+    toast(`Limite de canais com silêncio/só-menções atingido (${NOTIFY_MAX_CHANNELS}). Tire algum antes.`, 6000);
+    return;
+  }
+  const feedback = mode === "muted"
+    ? `🔕 Canal ${chan && chan.type === "voice" ? "🔊" : "#"}${name} silenciado: sem som/toast/notificação, nem de menção. As não-lidas continuam contando (esmaecidas).`
+    : mode === "mentions"
+      ? `🔔 #${name} em só-menções: mensagem comum não avisa; menção e resposta direta avisam normal.`
+      : `🔔 #${name} avisando tudo de novo.`;
+  changeNotifyPrefs(next, feedback);
+}
+function togglePersonMuted(nick) {
+  const name = String(nick || "").trim();
+  if (!name) return;
+  if (name.toLowerCase() === String(state.name || "").toLowerCase()) {
+    toast("Você não pode silenciar a si mesmo. 🙂");
+    return;
+  }
+  const wasMuted = isUserMuted(state.notifyPrefs, name);
+  const next = withToggledMutedUser(state.notifyPrefs, name, state.name);
+  if (isUserMuted(next, name) === wasMuted) {
+    toast(`Limite de pessoas silenciadas atingido (${NOTIFY_MAX_USERS}). Dessilencie alguém antes.`, 6000);
+    return;
+  }
+  changeNotifyPrefs(next, wasMuted
+    ? `🔔 ${name} dessilenciado(a): volta a avisar normalmente.`
+    : `🔕 ${name} silenciado(a) para você: sem som/toast/notificação dele(a) em canal e DM (mensagens e contadores continuam).`);
+}
+// Resumo da lista de DMs atualizado ao vivo (item 29).
+function upsertDmSummary(entry) {
+  if (!entry || !entry.nick) return;
+  const key = entry.nick.toLowerCase();
+  state.dmSummaries = normalizeDmSummaries([
+    ...state.dmSummaries.filter((s) => s.nick.toLowerCase() !== key),
+    entry,
+  ]);
+}
+function refreshDmSummaryFromList(nick) {
+  const list = state.dms[dmListKey(nick)] || [];
+  upsertDmSummary(dmSummaryFromMessages(nick, list));
+}
 const pendingReactions = new Map(); // chave -> {wantMine, timer}
 let pendingJump = null; // {channel_id, message_id} aguardando histórico
+let pendingJumpDm = null; // {nick, message_id} aguardando histórico da DM
+const revealedSpoilers = new Set(); // spoilerKey() já revelados (2.7.0)
+const pendingReplyByDest = new Map(); // draftKey -> message_id (restore)
 function chatVisibleNow() {
   return !document.hidden && !(stageIsActive() && !layout.chatOpen);
 }
@@ -1314,7 +1882,7 @@ function latestKnownChannelMsg(id) {
   return meta && meta.last_id ? { id: meta.last_id, timestamp: meta.last_ts || 0 } : null;
 }
 function latestKnownDmMsg(nick) {
-  const list = state.dms[nick] || [];
+  const list = state.dms[dmListKey(nick)] || [];
   if (list.length) return list[list.length - 1];
   const meta = ((state.historyMeta || {}).dms || {})[nick];
   return meta && meta.last_id ? { id: meta.last_id, timestamp: meta.last_ts || 0 } : null;
@@ -1357,14 +1925,29 @@ function markChannelRead(id, message) {
   saveReadState();
   markMentionItemsRead((item) => item.channel_id === id);
 }
+// Não-lidas de DM sem depender da caixa do apelido (resumo, welcome
+// e mensagem ao vivo podem trazer "Bia"/"bia" para a mesma pessoa).
+function dmUnreadFor(nick) {
+  const key = Object.keys(state.dmUnread)
+    .find((k) => k.toLowerCase() === String(nick || "").toLowerCase());
+  return key ? state.dmUnread[key] || 0 : 0;
+}
+function addDmUnread(nick) {
+  const key = Object.keys(state.dmUnread)
+    .find((k) => k.toLowerCase() === String(nick || "").toLowerCase());
+  state.dmUnread[key || nick] = (state.dmUnread[key || nick] || 0) + 1;
+}
 function markDmRead(nick, message) {
   if (!nick) return;
+  for (const k of Object.keys(state.dmUnread))
+    if (k.toLowerCase() === String(nick).toLowerCase())
+      state.dmUnread[k] = 0;
   state.dmUnread[nick] = 0;
   const latest = message || latestKnownDmMsg(nick);
   if (latest) advanceReadMarker(readState.dms, nick.toLowerCase(), latest);
   saveReadState();
 }
-function noteMentionArrival(m) {
+function noteMentionArrival(m, kind = "mention") {
   state.unreadMentions[m.channel_id] = (state.unreadMentions[m.channel_id] || 0) + 1;
   if (state.mentionsItems &&
       !state.mentionsItems.some((i) => i.message_id === m.id)) {
@@ -1375,6 +1958,9 @@ function noteMentionArrival(m) {
       channel_kind: chan ? chan.type : "text",
       author: m.author, content: String(m.content || "").slice(0, 300),
       timestamp: m.timestamp, system: !!m.system,
+      // resposta direta entra na caixa igual menção (item 26)
+      is_reply: kind === "reply", kind,
+      reply_to: m.reply_to || null,
     });
     state.mentionsItems = state.mentionsItems.slice(0, 100);
   }
@@ -1733,6 +2319,37 @@ function handleServerEvent(msg) {
       state.hasPin = !!msg.has_pin;
       state.profile = msg.profile || null;
       state.dms = msg.dms || {};
+      state.dmPins = (msg.dm_pins && typeof msg.dm_pins === "object")
+        ? Object.fromEntries(Object.entries(msg.dm_pins)
+            .map(([nick, ids]) => [nick, Array.isArray(ids) ? ids.map(String) : []]))
+        : {};
+      state.dmSearch = null;
+      // social 2.7.0: silêncio (fonte = servidor), offline e DMs.
+      // Mudança de silêncio feita sem conexão neste aparelho vale
+      // por cima do welcome só se for do mesmo apelido.
+      state.notifyPrefs = normalizeNotifyPrefs(msg.notify_prefs, state.name);
+      if (state.pendingNotifyPrefs) {
+        const pending = state.pendingNotifyPrefs;
+        state.pendingNotifyPrefs = null;
+        if (pending.nick.toLowerCase() === state.name.toLowerCase() &&
+            !notifyPrefsEqual(pending.prefs, state.notifyPrefs)) {
+          state.notifyPrefs = pending.prefs;
+          if (!send({ event: "set_notify_prefs",
+              muted_channels: pending.prefs.muted_channels,
+              mentions_only_channels: pending.prefs.mentions_only_channels,
+              muted_users: pending.prefs.muted_users }))
+            state.pendingNotifyPrefs = pending; // tenta no próximo welcome
+        }
+      }
+      state.knownMembers = normalizeKnownMembers(msg.known_members);
+      state.dmSummaries = normalizeDmSummaries(msg.dm_summaries);
+      for (const u of state.users)
+        if (u.is_owner && u.name)
+          state.knownOwnerNames.add(u.name.toLowerCase());
+      // reconectar: reação pendente antiga não vale mais (o welcome
+      // já traz o estado do servidor)
+      for (const pending of pendingReactions.values()) clearTimeout(pending.timer);
+      pendingReactions.clear();
       state.loadedDms = new Set(Object.keys(state.dms));
       // conversas que existem mas não vieram no welcome (L1): entram
       // vazias na lista e carregam ao abrir
@@ -1759,17 +2376,28 @@ function handleServerEvent(msg) {
         if (firstText) state.currentChannel = firstText.id;
       }
       applyWelcomeUnread(msg);
+      pruneDraftsToKnown(); // rascunho de canal/DM que sumiu não fica p/ sempre
       send({ event: "request_mentions" });
       updateAdminVisibility();
-      renderChannels(); renderMessages(); renderMembers(); updatePinsUi();
-      maybeShowRules();
-      if (state.dmCurrent && !state.dms[state.dmCurrent]) state.dmCurrent = null;
+      // DM fechada neste aparelho não reabre sozinha no reconectar;
+      // conversa que só existe no resumo (dm_summaries) continua válida
+      if (state.dmCurrent && (isDmClosed(state.dmCurrent) ||
+          state.dmCurrent.toLowerCase() === state.name.toLowerCase()))
+        state.dmCurrent = null;
+      if (state.dmCurrent && !state.dms[dmListKey(state.dmCurrent)] &&
+          !state.dmSummaries.some((s) =>
+            s.nick.toLowerCase() === state.dmCurrent.toLowerCase()))
+        state.dmCurrent = null;
       if (state.voiceChatChannel &&
           (!channelById(state.voiceChatChannel) ||
            channelById(state.voiceChatChannel).type !== "voice"))
         state.voiceChatChannel = null; // sala sumiu enquanto estava fora
+      restoreDraft(); // rascunho persistido do destino atual volta à caixa
+      renderChannels(); renderMessages(); renderMembers(); updatePinsUi();
+      maybeShowRules();
       const restoreVoiceChat = state.dmCurrent ? null : state.voiceChatChannel;
-      if (state.dmCurrent) selectDm(state.dmCurrent); // repede o histórico da DM
+      // reconectar no mesmo destino: resposta em andamento não some
+      if (state.dmCurrent) selectDm(state.dmCurrent, { keepReply: true });
       else if (!restoreVoiceChat) requestChannelHistory(state.currentChannel);
       if (msg.yt) applyYtState(msg.yt, true, true);
       if (state.wantVoiceChannel) {
@@ -1778,10 +2406,10 @@ function handleServerEvent(msg) {
         joinVoice(ch).then(() => {
           // chat de texto da sala volta aberto depois de reentrar nela
           if (restoreVoiceChat && state.voiceChatChannel === restoreVoiceChat)
-            selectVoiceChat(restoreVoiceChat);
+            selectVoiceChat(restoreVoiceChat, { keepReply: true });
         }).catch(() => {});
       } else if (restoreVoiceChat) {
-        selectVoiceChat(restoreVoiceChat); // restaura o chat da sala (e o histórico)
+        selectVoiceChat(restoreVoiceChat, { keepReply: true }); // restaura o chat da sala (e o histórico)
       }
       break;
     }
@@ -1827,7 +2455,9 @@ function handleServerEvent(msg) {
       break;
     }
     case "error": {
-      const text = msg.message || "Erro ao entrar.";
+      // texto recusado volta p/ a caixa/rascunho (2.7.0) antes do aviso
+      const restoreNote = msg.restore ? applyRestore(msg.restore) : "";
+      const text = (msg.message || "Erro ao entrar.") + restoreNote;
       // entrada recusada por banimento/expulsão (ou qualquer erro antes
       // de autenticar): mostra o texto recebido e não reconecta em loop
       const refused = !state.authed ||
@@ -1887,6 +2517,26 @@ function handleServerEvent(msg) {
     case "presence": {
       const prevUsers = state.users;
       state.users = msg.users || [];
+      // quem saiu vira offline conhecido na hora (item 29), sem
+      // esperar o próximo welcome; quem entrou some da seção Offline
+      // pelo filtro de online no renderMembers (sem duplicar)
+      {
+        const nowNames = new Set(state.users
+          .map((u) => String(u.name || "").toLowerCase()));
+        const departed = prevUsers.filter((u) => u.name &&
+          u.id !== state.clientId &&
+          !nowNames.has(u.name.toLowerCase()));
+        if (departed.length) {
+          const seenAt = Date.now() + state.serverOffsetMs;
+          state.knownMembers = normalizeKnownMembers([
+            ...state.knownMembers,
+            ...departed.map((u) => ({ name: u.name, last_seen_at: seenAt })),
+          ]);
+        }
+        for (const u of state.users)
+          if (u.is_owner && u.name)
+            state.knownOwnerNames.add(u.name.toLowerCase());
+      }
       if (voice.channelId) {
         const prevChan = new Map(prevUsers.map((u) => [u.id, u.voice_channel]));
         const nowChan = new Map(state.users.map((u) => [u.id, u.voice_channel]));
@@ -1966,19 +2616,43 @@ function handleServerEvent(msg) {
       }
       if (pendingJump && pendingJump.channel_id === msg.channel_id) {
         const jump = pendingJump; pendingJump = null;
-        jumpToMessage(jump.channel_id, jump.message_id);
+        if (!state.dmCurrent && state.currentChannel === jump.channel_id)
+          jumpToMessage(jump.channel_id, jump.message_id);
       }
+      tryRestorePendingReply();
       break;
     }
     case "dm_history": {
       const nick = msg.nick;
       state.historyRequests.delete("dm:" + String(nick).toLowerCase());
-      state.dms[nick] = mergeHistory(state.dms[nick], msg.messages || []);
+      const key = dmListKey(nick);
+      state.dms[key] = mergeHistory(state.dms[key], msg.messages || []);
+      if (Array.isArray(msg.pins)) setDmPins(nick, msg.pins);
       state.loadedDms.add(nick.toLowerCase());
+      // prévia da lista acompanha o histórico, sem voltar no tempo
+      // se o resumo do servidor já tiver mensagem mais nova
+      {
+        const fromList = dmSummaryFromMessages(nick, state.dms[key]);
+        const current = state.dmSummaries.find((s) =>
+          s.nick.toLowerCase() === String(nick).toLowerCase());
+        if (!current || fromList.last_timestamp >= current.last_timestamp) {
+          upsertDmSummary(fromList);
+          renderChannels();
+        }
+      }
       if (state.dmCurrent && state.dmCurrent.toLowerCase() === nick.toLowerCase()) {
         renderMessages();
+        updatePinsUi();
         if (!document.hidden) { markDmRead(nick); renderChannels(); }
       }
+      if (pendingJumpDm &&
+          pendingJumpDm.nick.toLowerCase() === String(nick).toLowerCase()) {
+        const jump = pendingJumpDm; pendingJumpDm = null;
+        if (state.dmCurrent &&
+            state.dmCurrent.toLowerCase() === jump.nick.toLowerCase())
+          jumpToDmMessage(jump.nick, jump.message_id);
+      }
+      tryRestorePendingReply();
       break;
     }
     case "login_alert": {
@@ -1999,14 +2673,16 @@ function handleServerEvent(msg) {
       if (m.id && chanList.some((x) => x.id === m.id)) break; // duplicada
       chanList.push(m);
       const viewing = !state.dmCurrent && m.channel_id === state.currentChannel;
-      const mentionedMe = m.author_id !== myUserId && mentionsName(m.content, state.name);
+      // @apelido OU resposta a mensagem minha (item 26), uma vez só
+      const callKind = messageCallKind(m, state.name, myUserId);
+      const mentionedMe = !!callKind;
       if (viewing) {
+        // appendMessageEl decide a rolagem: perto do fim ou minha
+        // rola; lendo histórico, mostra o botão de novas mensagens
         appendMessageEl(m);
         if (stageIsActive() && !layout.chatOpen && m.author_id !== myUserId) {
           layout.chatUnread++;
           updateLayout();
-        } else {
-          scrollMessages();
         }
       }
       if (m.author_id !== myUserId && !(m.system && !mentionedMe)) {
@@ -2014,17 +2690,22 @@ function handleServerEvent(msg) {
           markChannelRead(m.channel_id, m);
         } else {
           state.unread[m.channel_id] = (state.unread[m.channel_id] || 0) + 1;
-          if (mentionedMe) noteMentionArrival(m);
+          if (mentionedMe) noteMentionArrival(m, callKind);
           renderChannels();
         }
       } else if (m.author_id === myUserId && isViewingChannel(m.channel_id)) {
         markChannelRead(m.channel_id, m);
       }
-      maybeNotifyMention(m);
+      maybeNotifyMention(m, callKind);
       if (!mentionedMe && m.author_id !== myUserId) {
         const visible = m.channel_id === state.currentChannel &&
           !(stageIsActive() && !layout.chatOpen) && !document.hidden;
-        if (!visible) playSound("message");
+        // mensagem comum: canal silenciado/só-menções ou pessoa
+        // silenciada não faz som (item 28); contador já contou acima
+        if (!visible && notifyDecision({ prefs: state.notifyPrefs,
+            channelId: m.channel_id, author: m.author,
+            direct: false }).alert)
+          playSound("message");
       }
       break;
     }
@@ -2038,6 +2719,11 @@ function handleServerEvent(msg) {
         refreshMessageEl(m);
       break;
     }
+    case "notify_prefs":
+      // confirmação/sincronização do silêncio (item 28): aplica o
+      // estado guardado sem mandar de volta — sem loop entre sessões
+      applyNotifyPrefsFromServer(msg.notify_prefs);
+      break;
     case "mentions": {
       state.mentionsItems = Array.isArray(msg.items) ? msg.items : [];
       updateMentionsBadge();
@@ -2045,6 +2731,7 @@ function handleServerEvent(msg) {
       break;
     }
     case "message_deleted": {
+      if (replyingTo && replyingTo.id === msg.message_id) clearReply();
       const list = state.messages[msg.channel_id] || [];
       state.messages[msg.channel_id] = list.filter((x) => x.id !== msg.message_id);
       if (state.pins[msg.channel_id])
@@ -2084,6 +2771,10 @@ function handleServerEvent(msg) {
       state.channels = state.channels.filter((c) => c.id !== msg.channel_id);
       delete state.messages[msg.channel_id];
       delete state.pins[msg.channel_id];
+      deleteDraft("chan:" + msg.channel_id);
+      deleteDraft("voice:" + msg.channel_id);
+      pendingReplyByDest.delete("chan:" + msg.channel_id);
+      pendingReplyByDest.delete("voice:" + msg.channel_id);
       if (voice.channelId === msg.channel_id) leaveVoice(false);
       if (!state.dmCurrent && state.currentChannel === msg.channel_id) {
         const firstText = state.channels.find((c) => c.type === "text");
@@ -2100,31 +2791,39 @@ function handleServerEvent(msg) {
         updateMyPanel();
       }
       renderChannels(); renderMembers(); renderVoiceTiles();
-      if (!state.dmCurrent) renderMessages(false);
+      renderMessages(false); // preserva rolagem/edição/spoiler (2.7.0)
       break;
     }
     case "dm_message": {
       const m = msg.message;
-      const other = m.from.toLowerCase() === state.name.toLowerCase() ? m.to : m.from;
-      const dmList = (state.dms[other] ||= []);
+      const other = dmOtherNick(m, state.name);
+      const dmList = (state.dms[dmListKey(other)] ||= []);
       if (m.id && dmList.some((x) => x.id === m.id)) break; // duplicada
       dmList.push(m);
       const mine = m.from_id === myUserId;
-      if (!mine && settings.notifications)
+      // mensagem nova reabre conversa fechada neste aparelho e
+      // atualiza prévia/ordem da lista de DMs (item 29)
+      if (isDmClosed(other)) setDmClosed(other, false);
+      refreshDmSummaryFromList(other);
+      // pessoa silenciada: sem som/toast/bandeja/notificação (item
+      // 28); mensagem e contador de não-lidas continuam normais
+      const alert = !mine && notifyDecision({ prefs: state.notifyPrefs,
+        channelId: null, author: m.from, direct: true }).alert;
+      if (alert && settings.notifications)
         notifyTray("FST — mensagem direta", `${m.from}: ${(m.content || "[anexo]").slice(0, 120)}`);
       if (state.dmCurrent && state.dmCurrent.toLowerCase() === other.toLowerCase()) {
-        appendMessageEl(m);
-        scrollMessages();
-        if (!mine) playSound("message");
+        appendMessageEl(m); // rolagem decidida lá (perto do fim/minha)
+        if (alert) playSound("message");
         if (!document.hidden) markDmRead(other, m);
-        else if (!mine) state.dmUnread[other] = (state.dmUnread[other] || 0) + 1;
+        else if (!mine) addDmUnread(other);
       } else if (!mine) {
-        state.dmUnread[other] = (state.dmUnread[other] || 0) + 1;
-        if (settings.notifications) playSound("mention");
-        toast(`💬 ${m.from}: ${(m.content || "[anexo]").slice(0, 90)}`);
-        if (settings.notifications && "Notification" in window &&
+        addDmUnread(other);
+        if (alert && settings.notifications) playSound("mention");
+        if (alert)
+          toast(`💬 ${m.from}: ${(m.content || "[anexo]").slice(0, 90)}`);
+        if (alert && settings.notifications && "Notification" in window &&
             Notification.permission === "granted" && document.hidden) {
-          try { new Notification("FST — mensagem direta", { body: `${m.from}: ${m.content.slice(0, 120)}`, icon: "logo.png" }); } catch {}
+          try { new Notification("FST — mensagem direta", { body: `${m.from}: ${(m.content || "[anexo]").slice(0, 120)}`, icon: "logo.png" }); } catch {}
         }
       }
       renderChannels();
@@ -2132,12 +2831,83 @@ function handleServerEvent(msg) {
     }
     case "dm_message_updated": {
       const m = msg.message;
-      const other = m.from.toLowerCase() === state.name.toLowerCase() ? m.to : m.from;
-      const list = state.dms[other] || [];
+      const other = msg.nick || dmOtherNick(m, state.name);
+      const key = dmListKey(other);
+      const list = (state.dms[key] ||= []);
       const i = list.findIndex((x) => x.id === m.id);
       if (i >= 0) list[i] = m;
-      if (state.dmCurrent && state.dmCurrent.toLowerCase() === other.toLowerCase())
-        refreshMessageEl(m);
+      else state.dms[key] = mergeHistory(list, [m]); // chegou sem histórico
+      clearPendingReactions(m.id); // servidor refletiu: trava solta
+      // edição da última mensagem atualiza a prévia da lista de DMs
+      {
+        const loaded = state.dms[key] || [];
+        const summary = state.dmSummaries.find((s) =>
+          s.nick.toLowerCase() === String(other).toLowerCase());
+        if (loaded.length && loaded[loaded.length - 1].id === m.id) {
+          refreshDmSummaryFromList(other);
+          renderChannels();
+        } else if (summary && summary.last_timestamp === m.timestamp &&
+            summary.last_from.toLowerCase() ===
+              String(m.from || "").toLowerCase()) {
+          upsertDmSummary({ ...summary,
+            last_content: String(m.content || summary.last_content) });
+          renderChannels();
+        }
+      }
+      if (state.dmCurrent && state.dmCurrent.toLowerCase() === other.toLowerCase()) {
+        if (!refreshMessageEl(m)) renderMessages(false);
+      }
+      break;
+    }
+    case "dm_message_deleted": {
+      const other = msg.nick || msg.other ||
+        (String(msg.from || "").toLowerCase() === state.name.toLowerCase()
+          ? msg.to : msg.from);
+      if (other) {
+        const key = dmListKey(other);
+        state.dms[key] = (state.dms[key] || [])
+          .filter((x) => x.id !== msg.message_id);
+        const pins = dmPinsFor(other).filter((id) => id !== msg.message_id);
+        setDmPins(other, pins);
+        // prévia/ordem da lista não ficam mostrando mensagem apagada
+        refreshDmSummaryFromList(other);
+        renderChannels();
+        if (replyingTo && replyingTo.id === msg.message_id) clearReply();
+        if (state.dmCurrent &&
+            state.dmCurrent.toLowerCase() === String(other).toLowerCase()) {
+          renderMessages(false); updatePinsUi();
+        }
+      }
+      break;
+    }
+    case "dm_pins_updated": {
+      const other = msg.nick || msg.other;
+      if (other) {
+        setDmPins(other, Array.isArray(msg.pins) ? msg.pins : []);
+        if (state.dmCurrent &&
+            state.dmCurrent.toLowerCase() === String(other).toLowerCase()) {
+          renderMessages(false); updatePinsUi();
+        }
+      }
+      break;
+    }
+    case "dm_search_results": {
+      const nick = msg.nick || "";
+      const query = String(msg.query || "");
+      const messages = Array.isArray(msg.messages) ? msg.messages : [];
+      state.dmSearch = { nick, query, messages, pending: false };
+      // resultados entram na lista local (dedup por id no merge):
+      // clicar num resultado rola até ele mesmo sem histórico aberto
+      if (nick && messages.length) {
+        const key = dmListKey(nick);
+        state.dms[key] = mergeHistory(state.dms[key], messages);
+      }
+      // resposta velha (troquei de destino/consulta) não reabre painel
+      if (state.dmCurrent &&
+          state.dmCurrent.toLowerCase() === String(nick).toLowerCase() &&
+          $("search-input").value.trim() === query &&
+          !$("search-panel").classList.contains("hidden"))
+        renderSearchPanel();
       break;
     }
     case "dm_typing": {
@@ -2160,7 +2930,7 @@ function handleServerEvent(msg) {
       updateOwnerSettingsUi();
       requestOwnerAdmin();
       renderChannels(); renderMembers();
-      if (!state.dmCurrent) renderMessages(false);
+      renderMessages(false); // preserva rolagem/edição/spoiler (2.7.0)
       break;
     case "owner_action_ok":
       if (msg.message) toast("👑 " + msg.message);
@@ -2212,7 +2982,7 @@ function handleServerEvent(msg) {
       }
       updateAdminVisibility();
       renderChannels(); renderMembers(); renderVoiceTiles();
-      if (!state.dmCurrent) renderMessages(false);
+      renderMessages(false); // preserva rolagem/edição/spoiler (2.7.0)
       if (adminIsOpen()) setTimeout(requestAdminSnapshot, 350);
       break;
     case "server_updated":
@@ -2333,15 +3103,25 @@ function applyServerIdentity() {
   });
 }
 
-function maybeNotifyMention(m) {
-  if (m.author_id === myUserId || !state.name) return false;
-  if (!mentionsName(m.content, state.name)) return false;
+// Menção/resposta direta avisa igual (item 26), respeitando
+// settings.notifications e o silêncio (item 28): canal silenciado
+// ou pessoa silenciada não faz som/toast/notificação nem de menção;
+// só-menções avisa o direto normal.
+function maybeNotifyMention(m, kind) {
+  const callKind = kind || messageCallKind(m, state.name, myUserId);
+  if (!callKind || !state.name) return false;
+  if (!notifyDecision({ prefs: state.notifyPrefs,
+      channelId: m.channel_id, author: m.author, direct: true }).alert)
+    return false;
   if (!settings.notifications) return true; // sem som/toast/bandeja
+  const verb = callKind === "reply" ? "respondeu você" : "mencionou você";
+  const title = callKind === "reply" ? "FST — resposta" : "FST — menção";
+  const preview = String(m.content || "[anexo]");
   playSound("mention");
-  notifyTray("FST — menção", `${m.author} mencionou você: ${m.content.slice(0, 120)}`);
-  toast(`${m.author} mencionou você: ${m.content.slice(0, 90)}`);
+  notifyTray(title, `${m.author} ${verb}: ${preview.slice(0, 120)}`);
+  toast(`${m.author} ${verb}: ${preview.slice(0, 90)}`);
   if ("Notification" in window && Notification.permission === "granted" && document.hidden) {
-    try { new Notification("FST — menção", { body: `${m.author}: ${m.content.slice(0, 120)}`, icon: "logo.png" }); } catch {}
+    try { new Notification(title, { body: `${m.author}: ${preview.slice(0, 120)}`, icon: "logo.png" }); } catch {}
   }
   return true;
 }
@@ -2362,22 +3142,39 @@ function renderChannels() {
   const canCreate = canManage || !anyRoleHasPerm(state.roles, "manage_channels");
   const dragAttrs = (c) => canManage
     ? ` draggable="true" data-drag-channel="${escapeHtml(c.id)}" title="Arraste para reordenar ou mudar de categoria"` : "";
+  // silêncio do canal (item 28): 🔕 silenciado / @ só-menções;
+  // contador continua, só esmaecido no canal silenciado
+  const notifyIndicator = (c) => {
+    const mode = channelNotifyMode(state.notifyPrefs, c.id);
+    if (mode === "muted")
+      return `<span class="notify-indicator" title="Canal silenciado para você: sem som/toast/notificação, nem de menção">🔕</span>`;
+    if (mode === "mentions")
+      return `<span class="notify-indicator mentions-only" title="Só menções neste canal: mensagem comum não avisa">@</span>`;
+    return "";
+  };
+  const notifyClass = (c) => {
+    const mode = channelNotifyMode(state.notifyPrefs, c.id);
+    return mode === "muted" ? " notify-muted"
+      : mode === "mentions" ? " notify-mentions" : "";
+  };
   const textRow = (c) => {
     const unread = state.unread[c.id] || 0;
     const mentionUnread = state.unreadMentions[c.id] || 0;
-    return `<div class="channel ${!state.dmCurrent && !state.voiceChatChannel && c.id === state.currentChannel ? "active" : ""} ${unread ? "unread" : ""} ${mentionUnread ? "mention-unread" : ""}" data-text-channel="${escapeHtml(c.id)}"${dragAttrs(c)}>
-      <span class="hash">${c.private ? "🔒" : "#"}</span><span>${escapeHtml(c.name)}</span>${c.slowmode_secs ? `<span class="slow-tag" title="Modo lento: uma mensagem a cada ${c.slowmode_secs}s por pessoa">🐌 ${c.slowmode_secs}s</span>` : ""}
-      ${mentionUnread ? `<span class="badge mention-badge" title="${mentionUnread} menção(ões) não-lida(s)">@${unreadBadgeLabel(mentionUnread)}</span>` : ""}
-      ${unread ? `<span class="badge">${unreadBadgeLabel(unread)}</span>` : ""}
-      ${canManage || can("timeout") ? `<button class="chan-menu-btn" data-chan-menu="${escapeHtml(c.id)}" title="Opções do canal">⋯</button>` : ""}</div>`;
+    const muted = channelNotifyMode(state.notifyPrefs, c.id) === "muted";
+    return `<div class="channel ${!state.dmCurrent && !state.voiceChatChannel && c.id === state.currentChannel ? "active" : ""} ${unread ? "unread" : ""} ${mentionUnread && !muted ? "mention-unread" : ""}${notifyClass(c)}" data-text-channel="${escapeHtml(c.id)}" data-draft-key="chan:${escapeHtml(c.id)}"${dragAttrs(c)}>
+      <span class="hash">${c.private ? "🔒" : "#"}</span><span class="chan-name">${escapeHtml(c.name)}</span>${c.slowmode_secs ? `<span class="slow-tag" title="Modo lento: uma mensagem a cada ${c.slowmode_secs}s por pessoa">🐌 ${c.slowmode_secs}s</span>` : ""}${notifyIndicator(c)}${draftIndicatorHtml("chan:" + c.id)}
+      ${mentionUnread ? `<span class="badge mention-badge${muted ? " badge-muted" : ""}" title="${mentionUnread} menção(ões)/resposta(s) não-lida(s)${muted ? " (canal silenciado)" : ""}">@${unreadBadgeLabel(mentionUnread)}</span>` : ""}
+      ${unread ? `<span class="badge${muted ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}
+      <button class="chan-menu-btn" data-chan-menu="${escapeHtml(c.id)}" title="Opções do canal (silenciar, só menções…)">⋯</button></div>`;
   };
   const voiceRow = (c) => {
     const occupants = state.users.filter((u) => u.voice_channel === c.id);
     const unread = state.unread[c.id] || 0;
-    let html = `<div class="channel ${voice.channelId === c.id ? "active" : ""}" data-voice-channel="${escapeHtml(c.id)}" title="${c.afk ? "Sala AFK: quem fica mudo por " + escapeHtml(afkMinutesLabel(state.server.afk_minutes || 60)) + " cai aqui" : "Clique para entrar na voz"}"${dragAttrs(c)}>
-      <span class="hash">${c.afk ? "💤" : c.private ? "🔒" : "🔊"}</span><span>${escapeHtml(c.name)}</span>${c.afk ? `<span class="afk-tag" title="Sala AFK automática">AFK</span>` : ""}
-      <button class="chan-menu-btn voice-chat-btn ${state.voiceChatChannel === c.id ? "on" : ""}" data-voice-chat="${escapeHtml(c.id)}" title="Chat de texto desta sala de voz">💬${state.unreadMentions[c.id] ? `<span class="badge mention-badge">@</span>` : ""}${unread ? `<span class="badge">${unreadBadgeLabel(unread)}</span>` : ""}</button>
-      ${canManage ? `<button class="chan-menu-btn" data-chan-menu="${escapeHtml(c.id)}" title="Opções do canal">⋯</button>` : ""}</div>`;
+    const muted = channelNotifyMode(state.notifyPrefs, c.id) === "muted";
+    let html = `<div class="channel ${voice.channelId === c.id ? "active" : ""}${notifyClass(c)}" data-voice-channel="${escapeHtml(c.id)}" data-draft-key="voice:${escapeHtml(c.id)}" title="${c.afk ? "Sala AFK: quem fica mudo por " + escapeHtml(afkMinutesLabel(state.server.afk_minutes || 60)) + " cai aqui" : "Clique para entrar na voz"}"${dragAttrs(c)}>
+      <span class="hash">${c.afk ? "💤" : c.private ? "🔒" : "🔊"}</span><span class="chan-name">${escapeHtml(c.name)}</span>${c.afk ? `<span class="afk-tag" title="Sala AFK automática">AFK</span>` : ""}${notifyIndicator(c)}${draftIndicatorHtml("voice:" + c.id)}
+      <button class="chan-menu-btn voice-chat-btn ${state.voiceChatChannel === c.id ? "on" : ""}" data-voice-chat="${escapeHtml(c.id)}" title="Chat de texto desta sala de voz">💬${state.unreadMentions[c.id] ? `<span class="badge mention-badge${muted ? " badge-muted" : ""}">@</span>` : ""}${unread ? `<span class="badge${muted ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}</button>
+      <button class="chan-menu-btn" data-chan-menu="${escapeHtml(c.id)}" title="Opções do canal (silenciar, só menções…)">⋯</button></div>`;
     if (occupants.length) {
       html += `<div class="voice-occupants">` + occupants.map((u) => `
         <div class="occupant" data-occupant="${escapeHtml(u.id)}" title="Clique para opções">
@@ -2385,7 +3182,7 @@ function renderChannels() {
           <span>${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}</span>
           ${voice.channelId === c.id && u.id !== state.clientId ? qualityDotHtml(u.id) : ""}
           ${voice.channelId === c.id && voice.peers.get(u.id)?.iceWarn ? `<span class="occ-ice-warn" title="${escapeHtml(iceWarnText(u.name))}">⚠️ sem conexão direta</span>` : ""}
-          <span class="occ-icons">${u.timeout_until_ms > Date.now() ? `<span title="De castigo (ninguém ouve)">⏳</span>` : ""}${u.muted || u.deafened || u.afk_muted ? `<span title="${u.afk_muted ? "Mutado no AFK (ninguém ouve)" : u.server_muted || u.server_deafened ? "Mutado pelo dono (ninguém ouve)" : "Microfone mutado"}">${ICON_MIC_OFF}</span>` : ""}${u.deafened || u.afk_muted ? `<span title="${u.afk_muted ? "Mutado no AFK (não ouve ninguém)" : u.server_deafened ? "Ensurdecido pelo dono" : "Ensurdecido (headset mutado)"}">${ICON_HEADSET_OFF}</span>` : ""}${u.afk_muted ? `<span title="Mutado no AFK">💤🔇</span>` : ""}${u.camera ? "📹" : ""}${u.screen ? `<span class="occ-live" title="Transmitindo a tela">🔴 AO VIVO 👁 ${countWatchers(state.users, u.id)}</span>` : ""}</span>
+          <span class="occ-icons">${u.id !== state.clientId && isUserMuted(state.notifyPrefs, u.name) ? `<span title="Silenciado(a) para você (sem som/toast/notificação)">🔕</span>` : ""}${u.timeout_until_ms > Date.now() ? `<span title="De castigo (ninguém ouve)">⏳</span>` : ""}${u.muted || u.deafened || u.afk_muted ? `<span title="${u.afk_muted ? "Mutado no AFK (ninguém ouve)" : u.server_muted || u.server_deafened ? "Mutado pelo dono (ninguém ouve)" : "Microfone mutado"}">${ICON_MIC_OFF}</span>` : ""}${u.deafened || u.afk_muted ? `<span title="${u.afk_muted ? "Mutado no AFK (não ouve ninguém)" : u.server_deafened ? "Ensurdecido pelo dono" : "Ensurdecido (headset mutado)"}">${ICON_HEADSET_OFF}</span>` : ""}${u.afk_muted ? `<span title="Mutado no AFK">💤🔇</span>` : ""}${u.camera ? "📹" : ""}${u.screen ? `<span class="occ-live" title="Transmitindo a tela">🔴 AO VIVO 👁 ${countWatchers(state.users, u.id)}</span>` : ""}</span>
         </div>`).join("") + `</div>`;
     }
     return html;
@@ -2409,16 +3206,31 @@ function renderChannels() {
       ${canManage ? `<button data-cat-menu="${escapeHtml(cat.id)}" title="Opções da categoria">⋯</button>` : ""}</div>`;
     if (!collapsed) html += inner || `<div class="chan-empty">categoria vazia</div>`;
   }
-  const dmNames = Object.keys(state.dms).sort((a, b) => a.localeCompare(b));
-  if (dmNames.length) {
+  // Lista de DMs (item 29): resumo do servidor + conversas
+  // carregadas, última mensagem primeiro, prévia e horário
+  // relativo; fechada neste aparelho some (a aberta, nunca some).
+  const dmRows = mergeDmSummaries(state.dmSummaries, state.dms, state.name)
+    .filter((row) => !isDmClosed(row.nick) ||
+      (state.dmCurrent &&
+       state.dmCurrent.toLowerCase() === row.nick.toLowerCase()));
+  if (dmRows.length) {
+    const nowMs = Date.now() + state.serverOffsetMs;
     html += `<div class="chan-group"><span>Mensagens diretas</span></div>`;
-    for (const nick of dmNames) {
-      const unread = state.dmUnread[nick] || 0;
-      const online = state.users.find((u) => u.name.toLowerCase() === nick.toLowerCase());
-      html += `<div class="channel dm-row ${state.dmCurrent && state.dmCurrent.toLowerCase() === nick.toLowerCase() ? "active" : ""} ${unread ? "unread" : ""}" data-dm="${escapeHtml(nick)}">
-        ${online ? avatarWithStatusHtml(online) : avatarHtml(nick)}
-        <span>${nameHtml(nick, !!(online && online.is_owner))}</span>
-        ${unread ? `<span class="badge">${unreadBadgeLabel(unread)}</span>` : ""}</div>`;
+    for (const row of dmRows) {
+      const nick = row.nick;
+      const unread = dmUnreadFor(nick);
+      const online = state.users.find((u) => u.name.toLowerCase() === nick.toLowerCase() &&
+        (u.id === state.clientId || (u.status !== "invisible" && u.status !== "offline")));
+      const mutedPerson = isUserMuted(state.notifyPrefs, nick);
+      const preview = dmPreviewLabel(row, state.name);
+      const when = relativeTimeLabel(row.last_timestamp, nowMs);
+      html += `<div class="channel dm-row ${state.dmCurrent && state.dmCurrent.toLowerCase() === nick.toLowerCase() ? "active" : ""} ${unread ? "unread" : ""}${mutedPerson ? " notify-muted" : ""}" data-dm="${escapeHtml(nick)}" data-draft-key="dm:${escapeHtml(nick.toLowerCase())}" title="${escapeHtml(nick)}${preview ? " — " + escapeHtml(preview) : ""}">
+        ${online ? avatarWithStatusHtml(online) : `<span class="avatar-wrap">${avatarHtml(nick)}${statusDotHtml("offline")}</span>`}
+        <span class="dm-info"><span class="dm-name">${nameHtml(nick, !!(online && online.is_owner) || state.knownOwnerNames.has(nick.toLowerCase()))}${mutedPerson ? `<span class="notify-indicator" title="Pessoa silenciada para você: sem som/toast/notificação">🔕</span>` : ""}${draftIndicatorHtml("dm:" + nick.toLowerCase())}</span><span class="dm-preview">${escapeHtml(preview)}</span></span>
+        ${when ? `<span class="dm-time">${escapeHtml(when)}</span>` : ""}
+        ${unread ? `<span class="badge${mutedPerson ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}
+        <button class="dm-row-btn" data-dm-menu="${escapeHtml(nick)}" title="Opções da conversa (silenciar pessoa, fechar…)">⋯</button>
+        <button class="dm-row-btn dm-close-btn" data-dm-close="${escapeHtml(nick)}" title="Fechar conversa neste aparelho (volta com mensagem nova ou ao abrir a DM)">✕</button></div>`;
     }
   }
   html += `<div class="chan-group" data-drop-cat=""><span>Canais de voz</span>${canCreate ? `<button data-create="voice" title="Criar canal de voz">＋</button>` : ""}</div>`;
@@ -2426,14 +3238,25 @@ function renderChannels() {
   if (canManage)
     html += `<div class="chan-group"><button class="chan-new-cat" data-new-category title="Criar categoria para agrupar canais">＋ Nova categoria</button></div>`;
   wrap.innerHTML = html;
-  wrap.querySelectorAll("[data-text-channel]").forEach((el) =>
-    el.addEventListener("click", () => selectTextChannel(el.dataset.textChannel)));
-  wrap.querySelectorAll("[data-voice-channel]").forEach((el) =>
+  wrap.querySelectorAll("[data-text-channel]").forEach((el) => {
+    el.addEventListener("click", () => selectTextChannel(el.dataset.textChannel));
+    el.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      openChannelMenu(el.dataset.textChannel, e.clientX, e.clientY);
+    });
+  });
+  wrap.querySelectorAll("[data-voice-channel]").forEach((el) => {
     el.addEventListener("click", (e) => {
       if (e.target.closest("[data-voice-chat],[data-chan-menu]")) return;
       if (voice.channelId === el.dataset.voiceChannel) return;
       joinVoice(el.dataset.voiceChannel).catch((err) => toast("Erro ao entrar na voz: " + err.message));
-    }));
+    });
+    el.addEventListener("contextmenu", (e) => {
+      if (e.target.closest("[data-occupant]")) return;
+      e.preventDefault();
+      openChannelMenu(el.dataset.voiceChannel, e.clientX, e.clientY);
+    });
+  });
   wrap.querySelectorAll("[data-voice-chat]").forEach((el) =>
     el.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -2441,8 +3264,26 @@ function renderChannels() {
     }));
   wrap.querySelectorAll("[data-create]").forEach((el) =>
     el.addEventListener("click", () => openChannelModal(el.dataset.create)));
-  wrap.querySelectorAll("[data-dm]").forEach((el) =>
-    el.addEventListener("click", () => selectDm(el.dataset.dm)));
+  wrap.querySelectorAll("[data-dm]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      if (e.target.closest("[data-dm-menu],[data-dm-close]")) return;
+      selectDm(el.dataset.dm);
+    });
+    el.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      openDmMenu(el.dataset.dm, e.clientX, e.clientY);
+    });
+  });
+  wrap.querySelectorAll("[data-dm-menu]").forEach((el) =>
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openDmMenu(el.dataset.dmMenu, e.clientX, e.clientY);
+    }));
+  wrap.querySelectorAll("[data-dm-close]").forEach((el) =>
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeDmConversation(el.dataset.dmClose);
+    }));
   wrap.querySelectorAll("[data-chan-menu]").forEach((el) =>
     el.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -2563,22 +3404,50 @@ function renderMembers() {
   // invisível aparece offline: some da lista dos outros (eu me vejo)
   const online = state.users.filter((u) => u.name &&
     (u.id === state.clientId || (u.status !== "invisible" && u.status !== "offline")));
+  const nowMs = Date.now() + state.serverOffsetMs;
+  // Offline (item 29): conhecidos do welcome que não estão online,
+  // mais quem está invisível agora (aparece offline, como no
+  // Discord) — sem duplicar online nem eu mesmo.
+  const extraKnown = state.users
+    .filter((u) => u.name && u.id !== state.clientId &&
+      !online.some((o) => o.name.toLowerCase() === u.name.toLowerCase()))
+    .map((u) => ({ name: u.name, last_seen_at: 0 }));
+  const offline = offlineMembers(
+    [...state.knownMembers, ...extraKnown],
+    online.map((u) => u.name), state.name);
+  const mutedTag = (name, isMe) => !isMe &&
+      isUserMuted(state.notifyPrefs, name)
+    ? ` <span class="notify-indicator" title="Silenciado(a) para você (sem som/toast/notificação)">🔕</span>` : "";
   wrap.innerHTML = `<h4>Online — ${online.length}</h4>` + online.map((u) => {
     const vc = u.voice_channel ? channelById(u.voice_channel) : null;
-    const sub = presenceSubLabel(u, vc ? vc.name : null, Date.now() + state.serverOffsetMs);
+    const sub = presenceSubLabel(u, vc ? vc.name : null, nowMs);
     const timeoutTag = u.timeout_until_ms > Date.now()
       ? ` <span class="timeout-tag" title="De castigo por mais ${escapeHtml(timeoutRemainingLabel(u.timeout_until_ms))}">⏳ castigo</span>` : "";
     return `<div class="member" data-member="${escapeHtml(u.id)}" title="Clique para mensagem direta${isMod() ? " e ações de moderação" : ""}">
       ${avatarWithStatusHtml(u)}
-      <div class="m-info"><b>${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}${timeoutTag}</b>
+      <div class="m-info"><b>${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}${mutedTag(u.name, u.id === state.clientId)}${timeoutTag}</b>
       <span class="m-activity">${escapeHtml(sub)}</span></div>
     </div>`;
-  }).join("");
+  }).join("") +
+  (offline.length
+    ? `<h4 class="member-section">Offline — ${offline.length}</h4>` +
+      offline.map((m) => {
+        const seen = lastSeenLabel(m.last_seen_at, nowMs);
+        return `<div class="member offline" data-offline-member="${escapeHtml(m.name)}" title="Clique para perfil/mensagem direta">
+      <span class="avatar-wrap">${avatarHtml(m.name)}${statusDotHtml("offline")}</span>
+      <div class="m-info"><b>${nameHtml(m.name, state.knownOwnerNames.has(m.name.toLowerCase()))}${mutedTag(m.name, false)}</b>
+      <span class="m-activity">${escapeHtml(seen || "Offline")}</span></div>
+    </div>`;
+      }).join("")
+    : "");
   wrap.querySelectorAll("[data-member]").forEach((el) =>
     el.addEventListener("click", (e) => {
       const u = userById(el.dataset.member);
       if (u && u.id !== state.clientId) openMemberMenu(u, e.clientX, e.clientY);
     }));
+  wrap.querySelectorAll("[data-offline-member]").forEach((el) =>
+    el.addEventListener("click", (e) =>
+      openOfflineMemberMenu(el.dataset.offlineMember, e.clientX, e.clientY)));
   updateSpeakingUi();
 }
 
@@ -2600,38 +3469,178 @@ function requestDmHistory(nick) {
     setTimeout(() => state.historyRequests.delete(key), 15000);
   }
 }
-// Rascunho por destino: o texto digitado fica guardado no canal/DM/
-// chat da sala onde foi escrito e volta ao selecionar de novo.
-const drafts = new Map();
+// Rascunho por destino (2.7.0: persistido neste aparelho): o texto
+// digitado fica guardado no canal/DM/chat da sala onde foi escrito,
+// sobrevive fechar/abrir e volta ao selecionar de novo. Chave
+// versionada própria, com tetos e poda de destino inexistente.
+const DRAFTS_STORAGE_KEY = "fst-drafts-v1";
+const drafts = new Map(); // draftKey -> {text, at}
+try {
+  const saved = normalizeDrafts(
+    JSON.parse(localStorage.getItem(DRAFTS_STORAGE_KEY) || "null"));
+  for (const [k, v] of Object.entries(saved)) drafts.set(k, v);
+} catch { /* rascunho ilegível: começa vazio, sem quebrar o chat */ }
 let searchTimer = null;
 function draftKey() {
   if (state.dmCurrent) return "dm:" + state.dmCurrent.toLowerCase();
   if (state.voiceChatChannel) return "voice:" + state.voiceChatChannel;
   return "chan:" + state.currentChannel;
 }
+function draftText(key) {
+  const d = drafts.get(key);
+  return d ? d.text : "";
+}
+function persistDrafts() {
+  // tetos aplicados a cada gravação (normalizeDrafts é a regra pura)
+  const clean = normalizeDrafts({ drafts: Object.fromEntries(drafts) });
+  drafts.clear();
+  for (const [k, v] of Object.entries(clean)) drafts.set(k, v);
+  try {
+    localStorage.setItem(DRAFTS_STORAGE_KEY,
+      JSON.stringify({ v: 1, drafts: clean }));
+  } catch { /* aparelho sem espaço: o rascunho vive só nesta sessão */ }
+}
+function draftIndicatorHtml(key) {
+  return draftText(key).trim()
+    ? `<span class="draft-indicator" title="Rascunho não enviado neste destino">✏️</span>`
+    : "";
+}
+// Atualiza só os ✏️ da lista (digitar não redesenha a barra inteira).
+function updateDraftIndicators() {
+  document.querySelectorAll("[data-draft-key]").forEach((row) => {
+    const has = !!draftText(row.dataset.draftKey).trim();
+    // na DM o ✏️ mora dentro do nome; no canal, filho direto da linha
+    const span = row.querySelector(".draft-indicator");
+    if (has && !span) {
+      const el = document.createElement("span");
+      el.className = "draft-indicator";
+      el.title = "Rascunho não enviado neste destino";
+      el.textContent = "✏️";
+      const dmName = row.querySelector(":scope > .dm-info > .dm-name");
+      if (dmName) dmName.appendChild(el);
+      else {
+        const before = row.querySelector(
+          ":scope > .badge, :scope > .chan-menu-btn, :scope > .voice-chat-btn");
+        if (before) row.insertBefore(el, before); else row.appendChild(el);
+      }
+    } else if (!has && span) {
+      span.remove();
+    }
+  });
+}
+function setDraft(key, text) {
+  if (!key) return;
+  if (String(text ?? "").trim())
+    drafts.set(key, { text: String(text).slice(0, DRAFT_MAX_CHARS), at: Date.now() });
+  else
+    drafts.delete(key);
+  persistDrafts();
+  updateDraftIndicators();
+}
+function deleteDraft(key) {
+  if (drafts.delete(key)) persistDrafts();
+  updateDraftIndicators();
+}
 function saveDraft() {
-  const value = $("msg-input").value;
-  if (value) drafts.set(draftKey(), value);
-  else drafts.delete(draftKey());
+  const input = $("msg-input");
+  if (!input) return;
+  setDraft(draftKey(), input.value);
 }
 function restoreDraft() {
-  $("msg-input").value = drafts.get(draftKey()) || "";
+  const input = $("msg-input");
+  if (!input) return;
+  const text = draftText(draftKey());
+  if (input.value !== text) input.value = text;
   closeAutocomplete();
+  resizeComposer();
+  updateDraftIndicators();
 }
-function selectTextChannel(id) {
+// Poda: canal apagado / pessoa que não existe mais não guarda rascunho
+// para sempre. Só roda com o welcome na mão (destinos conhecidos).
+function pruneDraftsToKnown() {
+  if (!drafts.size) return;
+  const valid = new Set([draftKey()]);
+  for (const c of state.channels) {
+    valid.add((c.type === "voice" ? "voice:" : "chan:") + c.id);
+    valid.add("chan:" + c.id);
+  }
+  for (const nick of Object.keys(state.dms)) valid.add("dm:" + nick.toLowerCase());
+  for (const nick of Object.keys(state.profiles || {}))
+    valid.add("dm:" + nick.toLowerCase());
+  for (const u of state.users) if (u.name) valid.add("dm:" + u.name.toLowerCase());
+  // offline conhecido / conversa só no resumo também guarda rascunho
+  for (const m of state.knownMembers) valid.add("dm:" + m.name.toLowerCase());
+  for (const s of state.dmSummaries) valid.add("dm:" + s.nick.toLowerCase());
+  const clean = normalizeDrafts({ drafts: Object.fromEntries(drafts) }, valid);
+  if (Object.keys(clean).length !== drafts.size) {
+    drafts.clear();
+    for (const [k, v] of Object.entries(clean)) drafts.set(k, v);
+    persistDrafts();
+  }
+}
+// Caixa multilinha: cresce com o texto até o teto e rola por dentro;
+// vazia, volta a 1 linha.
+function resizeComposer() {
+  const input = $("msg-input");
+  if (!input) return;
+  if (!input.value) {
+    // vazia volta a 1 linha (placeholder longo não estica a caixa)
+    const cs = getComputedStyle(input);
+    const oneLine = (parseFloat(cs.lineHeight) || 21) +
+      (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+    input.style.height = Math.ceil(oneLine) + "px";
+    input.style.overflowY = "hidden";
+    return;
+  }
+  input.style.height = "auto";
+  const full = input.scrollHeight;
+  input.style.height = composerHeight(full) + "px";
+  input.style.overflowY = full > COMPOSER_MAX_HEIGHT ? "auto" : "hidden";
+}
+// Pins da DM por apelido (chave pode vir com outra caixa do servidor).
+function dmListKey(nick) {
+  const found = Object.keys(state.dms)
+    .find((k) => k.toLowerCase() === String(nick || "").toLowerCase());
+  return found || String(nick || "");
+}
+function dmPinsFor(nick) {
+  const key = Object.keys(state.dmPins)
+    .find((k) => k.toLowerCase() === String(nick || "").toLowerCase());
+  return key ? state.dmPins[key] : [];
+}
+function setDmPins(nick, pins) {
+  for (const k of Object.keys(state.dmPins))
+    if (k.toLowerCase() === String(nick).toLowerCase()) delete state.dmPins[k];
+  state.dmPins[String(nick)] = (pins || []).map(String);
+}
+// Cabeçalho de pins/busca conforme o destino (DM também tem os dois).
+function updateHeadToolsForDest() {
+  $("btn-pins").classList.remove("hidden");
+  $("search-input").classList.remove("hidden");
+  if (state.dmCurrent) {
+    $("btn-pins").title = "Mensagens fixadas desta conversa";
+    $("search-input").placeholder = "🔍 Buscar nesta conversa";
+    $("search-input").title = "Busca nas mensagens desta conversa direta";
+  } else {
+    $("btn-pins").title = "Mensagens fixadas deste canal";
+    $("search-input").placeholder = "🔍 Buscar neste canal";
+    $("search-input").title = "Busca nas mensagens guardadas deste canal";
+  }
+}
+function selectTextChannel(id, opts = {}) {
   saveDraft();
+  if (!opts.keepReply) stashReplyForCurrentDest();
   state.currentChannel = id;
   requestChannelHistory(id);
   state.dmCurrent = null;
   $("btn-dm-call").classList.add("hidden");
   state.voiceChatChannel = null;
   markChannelRead(id);
-  clearReply();
+  if (!opts.keepReply) clearReply();
   closeHeadPanels();
   clearTimeout(searchTimer);
   $("search-input").value = "";
-  $("btn-pins").classList.remove("hidden");
-  $("search-input").classList.remove("hidden");
+  updateHeadToolsForDest();
   const c = channelById(id);
   if (c) {
     document.querySelector("#chat-header .hash").textContent = "#";
@@ -2644,6 +3653,7 @@ function selectTextChannel(id) {
   }
   restoreDraft();
   renderChannels(); renderMessages(); renderTyping(); updatePinsUi();
+  tryRestorePendingReply();
   if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
   $("msg-input").focus();
 }
@@ -2651,22 +3661,22 @@ function selectTextChannel(id) {
 // Chat de texto da sala de voz: mesma conversa de sempre, ligada à
 // sala. Só quem está na sala escreve (o servidor confere); o histórico
 // fica guardado e aparece ao entrar/abrir.
-function selectVoiceChat(id) {
+function selectVoiceChat(id, opts = {}) {
   const c = channelById(id);
   if (!c) return;
   saveDraft();
+  if (!opts.keepReply) stashReplyForCurrentDest();
   state.voiceChatChannel = id;
   state.currentChannel = id;
   requestChannelHistory(id);
   state.dmCurrent = null;
   $("btn-dm-call").classList.add("hidden");
   markChannelRead(id);
-  clearReply();
+  if (!opts.keepReply) clearReply();
   closeHeadPanels();
   clearTimeout(searchTimer);
   $("search-input").value = "";
-  $("btn-pins").classList.remove("hidden");
-  $("search-input").classList.remove("hidden");
+  updateHeadToolsForDest();
   document.querySelector("#chat-header .hash").textContent = "🔊";
   $("channel-title").textContent = c.name;
   $("channel-topic").textContent =
@@ -2676,31 +3686,62 @@ function selectVoiceChat(id) {
     : `Entre na sala ${c.name} para escrever aqui`;
   restoreDraft();
   renderChannels(); renderMessages(); renderTyping(); updatePinsUi();
+  tryRestorePendingReply();
   if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
   $("msg-input").focus();
 }
-function selectDm(nick) {
+function selectDm(nick, opts = {}) {
+  if (!nick) return;
+  if (String(nick).toLowerCase() ===
+      String(state.name || "").toLowerCase()) {
+    if (!opts.keepReply) toast("Essa conversa seria com você mesmo. 🙂");
+    return;
+  }
   saveDraft();
+  if (!opts.keepReply) stashReplyForCurrentDest();
+  // abrir a DM reabre conversa fechada neste aparelho (item 29)
+  if (isDmClosed(nick)) setDmClosed(nick, false);
   state.dmCurrent = nick;
   requestDmHistory(nick);
   state.voiceChatChannel = null;
   markDmRead(nick);
-  if (!state.dms[nick]) state.dms[nick] = [];
-  clearReply();
+  const key = dmListKey(nick);
+  if (!state.dms[key]) state.dms[key] = [];
+  if (!opts.keepReply) clearReply();
   closeHeadPanels();
   clearTimeout(searchTimer); // busca pendente não reabre sobre a DM
   $("search-input").value = "";
-  $("btn-pins").classList.add("hidden");
+  state.dmSearch = null;
+  updateHeadToolsForDest(); // 📌 e busca também na DM (2.7.0)
   $("btn-dm-call").classList.remove("hidden");
-  $("search-input").classList.add("hidden");
   document.querySelector("#chat-header .hash").textContent = "@";
   $("channel-title").textContent = nick;
   $("channel-topic").textContent = "Mensagem direta (só vocês dois)";
   $("msg-input").placeholder = `Mensagem para @${nick}`;
   restoreDraft();
-  renderChannels(); renderMessages(); renderTyping();
+  renderChannels(); renderMessages(); renderTyping(); updatePinsUi();
+  tryRestorePendingReply();
   if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
   $("msg-input").focus();
+}
+// Fechar conversa da lista (item 29): some só neste aparelho; volta
+// com mensagem nova ou ao abrir a DM. Fechar a aberta volta ao canal
+// de texto atual (rascunho da DM fica guardado pelo selectTextChannel).
+function closeDmConversation(nick) {
+  if (!nick || String(nick).toLowerCase() ===
+      String(state.name || "").toLowerCase()) return;
+  setDmClosed(nick, true);
+  if (state.dmCurrent &&
+      state.dmCurrent.toLowerCase() === String(nick).toLowerCase()) {
+    const current = channelById(state.currentChannel);
+    const target = current && current.type === "text"
+      ? current : state.channels.find((c) => c.type === "text");
+    if (target) selectTextChannel(target.id);
+    else { state.dmCurrent = null; renderChannels(); renderMessages(); }
+  } else {
+    renderChannels();
+  }
+  toast(`Conversa com ${nick} fechada neste aparelho. Ela volta se chegar mensagem nova ou você abrir a DM de novo.`);
 }
 
 // ---------------------------------------------------------------------------
@@ -2722,12 +3763,38 @@ function renderContent(content) {
   return formatContent(content);
 }
 
+// Dimensões de imagem já vistas neste aparelho: re-render reserva o
+// espaço exato (aspect-ratio) e a rolagem não pula. Sem dimensão
+// conhecida, o CSS reserva uma caixa 4/3 com teto — ao carregar, a
+// dimensão fica guardada p/ as próximas vezes (sem redimensionar a
+// caixa atual, que é o que faria a leitura pular).
+const attachmentDims = new Map();
+try {
+  const saved = JSON.parse(localStorage.getItem("fst-att-dims-v1") || "{}");
+  for (const [k, v] of Object.entries(saved))
+    if (Array.isArray(v) && v[0] > 0 && v[1] > 0) attachmentDims.set(k, v);
+} catch { /* sem cache: caixa reservada padrão do CSS */ }
+function rememberAttachmentDims(key, w, h) {
+  if (!key || !(w > 0) || !(h > 0)) return;
+  if (attachmentDims.get(key)?.join("x") === `${w}x${h}`) return;
+  attachmentDims.set(key, [w, h]);
+  while (attachmentDims.size > 200)
+    attachmentDims.delete(attachmentDims.keys().next().value);
+  try {
+    localStorage.setItem("fst-att-dims-v1",
+      JSON.stringify(Object.fromEntries(attachmentDims)));
+  } catch { /* cache é só conforto de rolagem */ }
+}
 function attachmentHtml(a) {
   if (!a) return "";
   const url = escapeHtml(a.url);
   const name = escapeHtml(a.name);
   if (a.kind === "image") {
-    return `<div class="msg-attachment"><img class="att-img" src="${url}" alt="${name}" title="${name} (${formatBytes(a.size)}) — clique para ampliar" data-lightbox="${url}"></div>`;
+    const dims = attachmentDims.get(a.id || a.url);
+    const sizeAttrs = dims
+      ? ` width="${dims[0]}" height="${dims[1]}" style="aspect-ratio:${dims[0]} / ${dims[1]};width:min(420px,100%,${dims[0]}px)"`
+      : "";
+    return `<div class="msg-attachment"><img class="att-img" src="${url}" alt="${name}" title="${name} (${formatBytes(a.size)}) — clique para ampliar" data-lightbox="${url}" data-att-key="${escapeHtml(a.id || a.url)}" loading="lazy"${sizeAttrs}></div>`;
   }
   const icon = a.mime === "application/pdf" ? "📕"
     : a.mime === "application/zip" ? "🗜️"
@@ -2743,33 +3810,50 @@ function reactionLabel(emoji) {
     ? `<img src="logo.png" alt="FST" title="FST">`
     : escapeHtml(emoji);
 }
+function reactionEmojiName(emoji) {
+  return emoji === "fst-logo" ? "o logo do FST" : emoji;
+}
 
 function messageEl(m) {
-  const isDm = !m.channel_id; // DM não tem channel_id (tem from/to)
-  const author = m.author || m.from || "?";
-  const authorId = m.author_id || m.from_id || "";
+  const isDm = isDmMessage(m); // DM tem from/to, sem channel_id
+  const otherNick = isDm ? dmOtherNick(m, state.name) : null;
+  const author = messageAuthorName(m);
+  const authorId = messageAuthorId(m);
   const mine = authorId === myUserId;
-  const mentioned = !mine && mentionsName(m.content, state.name);
+  // @apelido ou resposta a mensagem minha destacam igual (item 26)
+  const callKind = messageCallKind(m, state.name, myUserId);
+  const mentioned = !!callKind;
   const div = document.createElement("div");
-  div.className = "msg" + (mentioned ? " mentioned" : "") + (m.system ? " system-msg" : "");
+  div.className = "msg" + (mentioned ? " mentioned" : "") +
+    (callKind === "reply" ? " replied-to-me" : "") +
+    (m.system ? " system-msg" : "");
   div.dataset.messageId = m.id;
   let shownReactions = m.reactions || [];
   for (const [key, pending] of pendingReactions) {
     const [mid, emoji] = key.split("\n");
     if (mid === m.id)
-      shownReactions = optimisticReactions(shownReactions, emoji, myUserId, pending.wantMine);
+      shownReactions = optimisticReactions(
+        shownReactions, emoji, myUserId, pending.wantMine, state.name);
   }
   const reactions = shownReactions.map((r) => {
     const pending = pendingReactions.has(reactionPendingKey(m.id, r.emoji));
-    return `<button class="reaction ${r.users.includes(myUserId) ? "mine" : ""} ${pending ? "pending" : ""}" data-reaction="${escapeHtml(r.emoji)}" title="${r.users.length} reação(ões)${pending ? " (enviando…)" : ""}">${reactionLabel(r.emoji)} ${r.users.length}</button>`;
+    const who = reactionWhoLabel(r);
+    const label = `Reagir com ${reactionEmojiName(r.emoji)}: ` +
+      `${r.users.length} reação(ões). Quem reagiu: ${who}` +
+      (pending ? " (enviando…)" : "");
+    return `<button class="reaction ${r.users.includes(myUserId) ? "mine" : ""} ${pending ? "pending" : ""}" data-reaction="${escapeHtml(r.emoji)}" data-who="${escapeHtml(who)}" title="${escapeHtml(label)}" aria-label="${escapeHtml(label)}">${reactionLabel(r.emoji)} ${r.users.length}</button>`;
   }).join("");
-  const isPinned = !isDm && (state.pins[m.channel_id] || []).includes(m.id);
+  const isPinned = isDm
+    ? dmPinsFor(otherNick).includes(m.id)
+    : (state.pins[m.channel_id] || []).includes(m.id);
   const quote = m.reply_to
     ? `<div class="reply-quote" data-reply-target="${escapeHtml(m.reply_to.id)}" title="Ir até a mensagem original">↩ <b>@${escapeHtml(m.reply_to.author)}</b> ${escapeHtml(m.reply_to.content)}</div>`
     : "";
-  const canDelete = !isDm && (mine || can("delete_messages"));
-  const canPin = !isDm && (can("pin_messages") ||
-    !anyRoleHasPerm(state.roles, "pin_messages"));
+  // DM completa (2.7.0): mesmas ações do canal; apagar/editar só a
+  // própria, fixar qualquer um dos dois (o servidor confere tudo).
+  const canDelete = mine || (!isDm && can("delete_messages"));
+  const canPin = isDm || can("pin_messages") ||
+    !anyRoleHasPerm(state.roles, "pin_messages");
   const authorRole = m.system ? null : roleForName(author);
   const authorColor = authorRole && validRoleColor(authorRole.color)
     ? authorRole.color : colorFor(author);
@@ -2786,7 +3870,7 @@ function messageEl(m) {
       ${attachmentHtml(m.attachment)}
       ${reactions ? `<div class="reactions">${reactions}</div>` : ""}
     </div>
-    ${isDm ? "" : `<div class="msg-actions">
+    <div class="msg-actions">
       <button data-reply title="Responder">↩️</button>
       ${canPin ? `<button data-pin class="${isPinned ? "pinned" : ""}" title="${isPinned ? "Desafixar" : "Fixar"} mensagem">📌</button>` : ""}
       ${REACTION_EMOJIS.map((e) => `<button data-react="${e}" title="Reagir com ${e}">${e}</button>`).join("")}
@@ -2794,13 +3878,43 @@ function messageEl(m) {
       <button data-react-more title="Reagir com outro emoji">😀＋</button>
       ${mine ? `<button data-edit title="Editar">✏️</button>` : ""}
       ${canDelete ? `<button data-delete title="${mine ? "Apagar" : "Apagar (moderação)"}">🗑️</button>` : ""}
-    </div>`}`;
+    </div>`;
   const img = div.querySelector("[data-lightbox]");
-  if (img) img.addEventListener("click", () => openLightbox(img.dataset.lightbox));
+  if (img) {
+    img.addEventListener("click", () => openLightbox(img.dataset.lightbox));
+    const onImgLoad = () => {
+      rememberAttachmentDims(img.dataset.attKey, img.naturalWidth, img.naturalHeight);
+      // carregou estando no fim: continua no fim
+      const wrap = $("messages");
+      if (wrap && wrap.contains(img) && isNearBottom(wrap)) scrollMessages();
+    };
+    if (img.complete && img.naturalWidth)
+      rememberAttachmentDims(img.dataset.attKey, img.naturalWidth, img.naturalHeight);
+    else
+      img.addEventListener("load", onImgLoad);
+  }
   const previewImg = div.querySelector(".link-preview-img");
-  if (previewImg) previewImg.addEventListener("error", () => previewImg.remove());
-  div.querySelectorAll("[data-spoiler]").forEach((sp) =>
-    sp.addEventListener("click", () => sp.classList.add("revealed")));
+  if (previewImg) {
+    previewImg.addEventListener("load", () => {
+      const wrap = $("messages");
+      if (wrap && wrap.contains(previewImg) && isNearBottom(wrap)) scrollMessages();
+    });
+    // imagem quebrada mantém a caixa reservada (não pula a rolagem)
+    previewImg.addEventListener("error", () => {
+      previewImg.style.visibility = "hidden";
+      previewImg.setAttribute("aria-hidden", "true");
+    });
+  }
+  div.querySelectorAll("[data-spoiler]").forEach((sp, index) => {
+    const key = spoilerKey(m.id, index, sp.textContent);
+    if (revealedSpoilers.has(key)) sp.classList.add("revealed");
+    sp.addEventListener("click", () => {
+      sp.classList.add("revealed");
+      revealedSpoilers.add(key);
+      while (revealedSpoilers.size > 500)
+        revealedSpoilers.delete(revealedSpoilers.values().next().value);
+    });
+  });
   // clicar no nome/avatar abre o cartão de perfil (não nas mensagens do sistema)
   if (!m.system) {
     const head = div.querySelector(".msg-author");
@@ -2812,35 +3926,110 @@ function messageEl(m) {
       el.addEventListener("click", () => openProfileCard(author));
     }
   }
-  if (!isDm) {
-    div.querySelector("[data-reply]").addEventListener("click", () => setReply(m));
-    div.querySelector("[data-pin]")?.addEventListener("click", () =>
-      send({ event: isPinned ? "unpin_message" : "pin_message", channel_id: m.channel_id, message_id: m.id }));
-    const quoteEl = div.querySelector("[data-reply-target]");
-    if (quoteEl) quoteEl.addEventListener("click", () => jumpToMessage(m.channel_id, m.reply_to.id));
-    div.querySelectorAll("[data-react],[data-reaction]").forEach((btn) =>
-      btn.addEventListener("click", () =>
-        sendReaction(m, btn.dataset.react || btn.dataset.reaction)));
-    div.querySelector("[data-react-logo]").addEventListener("click", () =>
-      sendReaction(m, "fst-logo"));
-    div.querySelector("[data-react-more]").addEventListener("click", (e) =>
-      openEmojiPanel(e.clientX, e.clientY, Object.assign(
-        (emoji) => sendReaction(m, emoji),
-        { reaction: true })));
-    const editBtn = div.querySelector("[data-edit]");
-    if (editBtn) editBtn.addEventListener("click", () => startEditMessage(div, m));
-    const delBtn = div.querySelector("[data-delete]");
-    if (delBtn) delBtn.addEventListener("click", () => {
-      if (confirm("Apagar esta mensagem para todo mundo?"))
-        send({ event: "delete_message", channel_id: m.channel_id, message_id: m.id });
+  div.querySelector("[data-reply]").addEventListener("click", () => setReply(m));
+  div.querySelector("[data-pin]")?.addEventListener("click", () => {
+    const sent = isDm
+      ? send({ event: isPinned ? "dm_unpin_message" : "dm_pin_message",
+               to: otherNick, message_id: m.id })
+      : send({ event: isPinned ? "unpin_message" : "pin_message",
+               channel_id: m.channel_id, message_id: m.id });
+    if (!sent) toast("Sem conexão — não deu para fixar/desafixar agora.");
+  });
+  const quoteEl = div.querySelector("[data-reply-target]");
+  if (quoteEl) quoteEl.addEventListener("click", () => {
+    if (isDm) jumpToDmMessage(otherNick, m.reply_to.id);
+    else jumpToMessage(m.channel_id, m.reply_to.id);
+  });
+  div.querySelectorAll("[data-react]").forEach((btn) =>
+    btn.addEventListener("click", () => sendReaction(m, btn.dataset.react)));
+  // chip: clique/toque alterna; segurar 500ms (ou botão direito) só
+  // mostra quem reagiu, sem alternar — title/aria-label também levam
+  div.querySelectorAll("[data-reaction]").forEach((btn) => {
+    let pressTimer = null;
+    let longPressed = false;
+    const showWho = () => toast(
+      `Quem reagiu com ${reactionEmojiName(btn.dataset.reaction)}: ${btn.dataset.who}`, 6000);
+    btn.addEventListener("pointerdown", () => {
+      longPressed = false;
+      clearTimeout(pressTimer);
+      pressTimer = setTimeout(() => { longPressed = true; showWho(); }, 500);
     });
-  }
+    for (const ev of ["pointerup", "pointerleave", "pointercancel"])
+      btn.addEventListener(ev, () => clearTimeout(pressTimer));
+    btn.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      clearTimeout(pressTimer);
+      showWho();
+    });
+    btn.addEventListener("click", (e) => {
+      if (longPressed) { // foi segurar p/ ver quem reagiu, não alternar
+        e.preventDefault();
+        e.stopPropagation();
+        longPressed = false;
+        return;
+      }
+      sendReaction(m, btn.dataset.reaction);
+    });
+  });
+  div.querySelector("[data-react-logo]").addEventListener("click", () =>
+    sendReaction(m, "fst-logo"));
+  div.querySelector("[data-react-more]").addEventListener("click", (e) =>
+    openEmojiPanel(e.clientX, e.clientY, Object.assign(
+      (emoji) => sendReaction(m, emoji),
+      { reaction: true })));
+  const editBtn = div.querySelector("[data-edit]");
+  if (editBtn) editBtn.addEventListener("click", () => startEditMessage(div, m));
+  const delBtn = div.querySelector("[data-delete]");
+  if (delBtn) delBtn.addEventListener("click", () => {
+    if (!confirm("Apagar esta mensagem para todo mundo?")) return;
+    const sent = isDm
+      ? send({ event: "dm_delete_message", to: otherNick, message_id: m.id })
+      : send({ event: "delete_message", channel_id: m.channel_id, message_id: m.id });
+    if (!sent) toast("Sem conexão — a mensagem não foi apagada.");
+  });
   return div;
 }
 
-function startEditMessage(div, m) {
+// Editor aberto sobrevive a re-render (2.7.0): captura texto, seleção
+// e foco; restaura se a mensagem continua na lista. Eco do meu
+// próprio salvar (conteúdo novo == o que eu digitei) fecha o editor.
+function captureOpenEditor() {
+  const ta = document.querySelector("#messages .msg-edit-box textarea");
+  if (!ta) return null;
+  const msgEl = ta.closest(".msg");
+  if (!msgEl) return null;
+  return {
+    messageId: msgEl.dataset.messageId,
+    value: ta.value,
+    original: msgEl.dataset.editOriginal ?? null,
+    selectionStart: ta.selectionStart,
+    selectionEnd: ta.selectionEnd,
+    focused: document.activeElement === ta,
+  };
+}
+function restoreOpenEditor(cap, list) {
+  if (!cap) return;
+  const m = (list || []).find((x) => x.id === cap.messageId);
+  if (!m) return; // mensagem sumiu da lista: editor fecha com ela
+  if (cap.original !== null && m.content !== cap.original &&
+      cap.value.trim() === m.content)
+    return; // o servidor refletiu o meu salvar: editor cumpriu o papel
+  const el = $("messages")
+    .querySelector(`.msg[data-message-id="${CSS.escape(m.id)}"]`);
+  if (el) startEditMessage(el, m, cap);
+}
+function currentMessageVersion(m) {
+  const list = isDmMessage(m)
+    ? (state.dms[dmListKey(dmOtherNick(m, state.name))] || [])
+    : (state.messages[m.channel_id] || []);
+  return list.find((x) => x.id === m.id) || m;
+}
+function startEditMessage(div, m, restore = null) {
   const body = div.querySelector(".msg-body");
-  const lines = String(m.content || "").split("\n").length;
+  if (!body) return;
+  const initial = restore ? restore.value : (m.content || "");
+  const lines = String(initial).split("\n").length;
+  div.dataset.editOriginal = m.content || "";
   body.innerHTML = `<div class="msg-edit-box">
       <textarea maxlength="2000" rows="${Math.min(8, Math.max(2, lines))}"></textarea>
       <div class="msg-edit-actions">
@@ -2849,33 +4038,110 @@ function startEditMessage(div, m) {
       </div>
       <small class="msg-edit-hint">Enter salva · Shift+Enter quebra linha · Esc cancela</small></div>`;
   const input = body.querySelector("textarea");
-  input.value = m.content; // quebras de linha preservadas, sem achatar
-  input.focus(); input.setSelectionRange(input.value.length, input.value.length);
-  const save = () => {
-    const content = input.value.trim();
-    if (content && content !== m.content)
-      send({ event: "edit_message", channel_id: m.channel_id, message_id: m.id, content });
-    else refreshMessageEl(m);
+  input.value = initial; // quebras de linha preservadas, sem achatar
+  const resizeEdit = () => {
+    input.style.height = "auto";
+    input.style.height = Math.min(240, Math.max(44, input.scrollHeight)) + "px";
   };
+  resizeEdit();
+  input.addEventListener("input", resizeEdit);
+  if (!restore || restore.focused) {
+    input.focus();
+    const start = restore && restore.selectionStart != null
+      ? Math.min(restore.selectionStart, input.value.length)
+      : input.value.length;
+    const endPos = restore && restore.selectionEnd != null
+      ? Math.min(restore.selectionEnd, input.value.length)
+      : input.value.length;
+    try { input.setSelectionRange(start, endPos); } catch {}
+  }
+  let saving = false;
+  const save = () => {
+    if (saving) return; // clique duplo/Enter repetido não salva 2x
+    const content = input.value.trim();
+    if (content && content !== m.content) {
+      saving = true;
+      const sent = isDmMessage(m)
+        ? send({ event: "dm_edit_message", to: dmOtherNick(m, state.name),
+                 message_id: m.id, content })
+        : send({ event: "edit_message", channel_id: m.channel_id,
+                 message_id: m.id, content });
+      if (!sent) {
+        saving = false;
+        toast("Sem conexão — a edição ficou aberta, tente de novo ao reconectar.");
+      }
+      // com envio, o editor fecha quando o servidor refletir
+      // (message_updated/dm_message_updated); recusa mantém aberto
+    } else {
+      refreshMessageEl(currentMessageVersion(m), { preserveEditor: false });
+    }
+  };
+  const cancel = () =>
+    refreshMessageEl(currentMessageVersion(m), { preserveEditor: false });
   body.querySelector("[data-save]").addEventListener("click", save);
-  body.querySelector("[data-cancel]").addEventListener("click", () => refreshMessageEl(m));
+  body.querySelector("[data-cancel]").addEventListener("click", cancel);
   input.addEventListener("keydown", (e) => {
+    if (e.isComposing) return; // IME: Enter confirma a composição
     const action = editKeyAction(e.key, e.shiftKey);
     if (action === "save") { e.preventDefault(); save(); }
-    if (action === "cancel") { e.preventDefault(); refreshMessageEl(m); }
+    if (action === "cancel") { e.preventDefault(); cancel(); }
     // "newline" (Shift+Enter): comportamento padrão do textarea
   });
 }
+// Rolagem preservada (2.7.0): captura fim/âncora antes de mexer no
+// DOM e restaura depois — quem lê histórico não é arrastado.
+function captureScrollState() {
+  const wrap = $("messages");
+  if (!wrap) return null;
+  const nearBottom = isNearBottom(wrap);
+  let anchor = null;
+  if (!nearBottom) {
+    const wrapTop = wrap.getBoundingClientRect().top;
+    for (const el of wrap.querySelectorAll(".msg")) {
+      const rect = el.getBoundingClientRect();
+      if (rect.bottom > wrapTop) {
+        anchor = { id: el.dataset.messageId, delta: rect.top - wrapTop };
+        break;
+      }
+    }
+  }
+  return { nearBottom, scrollTop: wrap.scrollTop, anchor };
+}
+function restoreScrollState(cap) {
+  const wrap = $("messages");
+  if (!wrap) return;
+  if (!cap || cap.nearBottom) { scrollMessages(); return; }
+  if (cap.anchor) {
+    const el = wrap.querySelector(
+      `.msg[data-message-id="${CSS.escape(cap.anchor.id)}"]`);
+    if (el) {
+      const delta = el.getBoundingClientRect().top -
+        wrap.getBoundingClientRect().top;
+      wrap.scrollTop = anchoredScrollTop(wrap.scrollTop, cap.anchor.delta, delta);
+      return;
+    }
+  }
+  wrap.scrollTop = cap.scrollTop;
+}
 // Troca só o quadro da mensagem (reação/prévia/edição) sem redesenhar
-// a conversa inteira nem perder a rolagem.
-function refreshMessageEl(m) {
+// a conversa inteira, sem perder rolagem, edição aberta (desta ou de
+// outra mensagem) nem spoiler já revelado.
+function refreshMessageEl(m, opts = {}) {
   const wrap = $("messages");
   const el = wrap.querySelector(`.msg[data-message-id="${CSS.escape(m.id)}"]`);
-  if (el) el.replaceWith(messageEl(m));
+  if (!el) return false;
+  const capEditor = opts.preserveEditor === false ? null : captureOpenEditor();
+  const capScroll = captureScrollState();
+  el.replaceWith(messageEl(m));
+  if (capEditor && capEditor.messageId === m.id)
+    restoreOpenEditor(capEditor, [m]);
+  restoreScrollState(capScroll);
+  return true;
 }
 // Reação: feedback imediato do estado pretendido + trava curta por
 // mensagem+emoji — clique duplo não alterna duas vezes. A trava solta
-// quando o servidor reflete (message_updated) ou em 4s sem resposta.
+// quando o servidor reflete (message_updated/dm_message_updated) ou
+// em 4s sem resposta. Vale p/ canal e DM.
 function sendReaction(m, emoji) {
   if (!emoji) return;
   const key = reactionPendingKey(m.id, emoji);
@@ -2884,11 +4150,15 @@ function sendReaction(m, emoji) {
   const wantMine = !(entry && entry.users.includes(myUserId));
   const timer = setTimeout(() => {
     pendingReactions.delete(key);
-    refreshMessageEl(m); // sem confirmação: volta ao estado do servidor
+    refreshMessageEl(currentMessageVersion(m)); // volta ao estado do servidor
   }, 4000);
   pendingReactions.set(key, { wantMine, timer });
   refreshMessageEl(m);
-  const sent = send({ event: "reaction", channel_id: m.channel_id, message_id: m.id, emoji });
+  const sent = isDmMessage(m)
+    ? send({ event: "dm_reaction", to: dmOtherNick(m, state.name),
+             message_id: m.id, emoji })
+    : send({ event: "reaction", channel_id: m.channel_id,
+             message_id: m.id, emoji });
   if (!sent) {
     clearTimeout(timer);
     pendingReactions.delete(key);
@@ -2905,11 +4175,37 @@ function clearPendingReactions(messageId) {
   }
 }
 
+// Mensagem nova não arrasta quem lê histórico (2.7.0): botão flutuante
+// com contador; trocar de destino ou chegar ao fim zera.
+let newMessagesCount = 0;
+let lastRenderedDestKey = null;
+function updateNewMessagesButton() {
+  const btn = $("new-messages-btn");
+  if (!btn) return;
+  btn.textContent = newMessagesLabel(newMessagesCount);
+  btn.classList.toggle("hidden", !newMessagesCount);
+}
+function clearNewMessages() {
+  if (!newMessagesCount) return;
+  newMessagesCount = 0;
+  updateNewMessagesButton();
+}
+function scrollMessages() {
+  const wrap = $("messages");
+  if (wrap) wrap.scrollTop = wrap.scrollHeight;
+  clearNewMessages();
+}
 function renderMessages(scroll = true) {
   const wrap = $("messages");
+  const destKey = draftKey();
+  const destChanged = lastRenderedDestKey !== null &&
+    lastRenderedDestKey !== destKey;
+  const capEditor = captureOpenEditor();
+  const capScroll = destChanged || lastRenderedDestKey === null
+    ? null : captureScrollState();
   wrap.innerHTML = "";
   const list = state.dmCurrent
-    ? (state.dms[state.dmCurrent] || [])
+    ? (state.dms[dmListKey(state.dmCurrent)] || [])
     : (state.messages[state.currentChannel] || []);
   const loading = state.dmCurrent
     ? !state.loadedDms.has(state.dmCurrent.toLowerCase())
@@ -2923,18 +4219,33 @@ function renderMessages(scroll = true) {
     wrap.innerHTML = `<p class="muted msg-placeholder" style="padding:16px">Começo de ${state.voiceChatChannel ? "🔊" : "#"}${escapeHtml(chan ? chan.name : "")}. Diga oi! 👋</p>`;
   }
   for (const m of list) wrap.appendChild(messageEl(m));
-  if (scroll) scrollMessages();
+  lastRenderedDestKey = destKey;
+  if (destChanged) clearNewMessages();
+  // edição aberta continua se a mensagem segue na lista (mesmo destino)
+  if (!destChanged) restoreOpenEditor(capEditor, list);
+  if (destChanged || !capScroll)
+    scrollMessages();
+  else
+    restoreScrollState(capScroll);
+  // `scroll` mantido p/ compatibilidade dos chamadores: destino novo
+  // abre no fim; mesmo destino preserva a posição de leitura.
+  void scroll;
 }
 function appendMessageEl(m) {
   const wrap = $("messages");
-  wrap.querySelectorAll(".msg-placeholder").forEach((el) => el.remove());
   if (m.id && wrap.querySelector(`.msg[data-message-id="${CSS.escape(m.id)}"]`))
-    return; // já está na tela
+    return false; // já está na tela (duplicada)
+  const nearBottom = isNearBottom(wrap);
+  const mine = messageAuthorId(m) === myUserId;
+  wrap.querySelectorAll(".msg-placeholder").forEach((el) => el.remove());
   wrap.appendChild(messageEl(m));
-}
-function scrollMessages() {
-  const wrap = $("messages");
-  wrap.scrollTop = wrap.scrollHeight;
+  if (shouldAutoScroll({ nearBottom, mine })) {
+    scrollMessages();
+  } else {
+    newMessagesCount++;
+    updateNewMessagesButton();
+  }
+  return true;
 }
 
 const lastTypingSentByDest = new Map();
@@ -2962,34 +4273,98 @@ function renderTyping() {
 }
 setInterval(renderTyping, 1200);
 
-let replyingTo = null; // mensagem que estou respondendo (deste canal)
+let replyingTo = null; // mensagem que estou respondendo (canal ou DM)
 function setReply(m) {
   replyingTo = m;
+  const text = String(m.content || "").trim() ||
+    (m.attachment ? `[anexo: ${m.attachment.name}]` : "");
   $("reply-bar-text").textContent =
-    `Respondendo a @${m.author}: ${m.content.slice(0, 90)}`;
+    `Respondendo a @${messageAuthorName(m)}: ${text.slice(0, 90)}`;
   $("reply-bar").classList.remove("hidden");
   if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
   $("msg-input").focus();
 }
-function clearReply() {
+function clearReply(forgetPending = false) {
   replyingTo = null;
+  if (forgetPending) pendingReplyByDest.delete(draftKey());
   const bar = $("reply-bar");
   if (bar) bar.classList.add("hidden");
 }
-// Rola até a mensagem e destaca; false se ela não está no histórico carregado.
-function jumpToMessage(channelId, messageId) {
-  if (channelId !== state.currentChannel) selectTextChannel(channelId);
-  if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
-  const el = document.querySelector(`.msg[data-message-id="${CSS.escape(messageId)}"]`);
-  if (!el) {
-    toast("Essa mensagem não está mais no histórico guardado deste canal.");
-    return false;
-  }
+// Trocar de destino no meio de uma resposta: guarda p/ quando voltar
+// (igual ao rascunho), em vez de perder a citação.
+function stashReplyForCurrentDest() {
+  if (replyingTo) pendingReplyByDest.set(draftKey(), replyingTo.id);
+}
+// Resposta guardada pelo restore p/ outro destino: volta ao abrir
+// aquele destino (se a original já estiver no histórico carregado).
+function tryRestorePendingReply() {
+  if (replyingTo) return;
+  const key = draftKey();
+  const messageId = pendingReplyByDest.get(key);
+  if (!messageId) return;
+  const list = state.dmCurrent
+    ? (state.dms[dmListKey(state.dmCurrent)] || [])
+    : (state.messages[state.currentChannel] || []);
+  const original = list.find((m) => m.id === messageId);
+  if (!original) return; // histórico ainda não chegou; tenta de novo nele
+  pendingReplyByDest.delete(key);
+  setReply(original);
+}
+function highlightMessageEl(el) {
   el.scrollIntoView({ behavior: "smooth", block: "center" });
   el.classList.remove("highlight");
   void el.offsetWidth; // reinicia a animação
   el.classList.add("highlight");
   setTimeout(() => el.classList.remove("highlight"), 1900);
+}
+// Rola até a mensagem e destaca; false se ela não está no histórico carregado.
+function jumpToMessage(channelId, messageId) {
+  if (state.dmCurrent || channelId !== state.currentChannel) {
+    const chan = channelById(channelId);
+    if (chan && chan.type === "voice") selectVoiceChat(channelId);
+    else selectTextChannel(channelId);
+  }
+  if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
+  let el = document.querySelector(`.msg[data-message-id="${CSS.escape(messageId)}"]`);
+  if (!el && (state.messages[channelId] || []).some((m) => m.id === messageId)) {
+    renderMessages(false);
+    el = document.querySelector(`.msg[data-message-id="${CSS.escape(messageId)}"]`);
+  }
+  if (!el) {
+    if (!state.loadedChannels.has(channelId)) {
+      pendingJump = { channel_id: channelId, message_id: messageId };
+      requestChannelHistory(channelId);
+      toast("Carregando o histórico para ir até a mensagem…");
+    } else {
+      toast("Essa mensagem não está mais no histórico guardado deste canal.");
+    }
+    return false;
+  }
+  highlightMessageEl(el);
+  return true;
+}
+function jumpToDmMessage(nick, messageId) {
+  if (!state.dmCurrent ||
+      state.dmCurrent.toLowerCase() !== String(nick).toLowerCase())
+    selectDm(nick);
+  if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
+  let el = document.querySelector(`.msg[data-message-id="${CSS.escape(messageId)}"]`);
+  const list = state.dms[dmListKey(nick)] || [];
+  if (!el && list.some((m) => m.id === messageId)) {
+    renderMessages(false);
+    el = document.querySelector(`.msg[data-message-id="${CSS.escape(messageId)}"]`);
+  }
+  if (!el) {
+    if (!state.loadedDms.has(String(nick).toLowerCase())) {
+      pendingJumpDm = { nick, message_id: messageId };
+      requestDmHistory(nick);
+      toast("Carregando o histórico para ir até a mensagem…");
+    } else {
+      toast("Essa mensagem não está mais no histórico guardado desta conversa.");
+    }
+    return false;
+  }
+  highlightMessageEl(el);
   return true;
 }
 
@@ -3011,15 +4386,19 @@ function renderMentionsPanel() {
   panel.innerHTML = `<h4>@ Menções (${items.length})${unread ? ` · ${unread} não-lida(s)` : ""}</h4>` +
     (items.length
       ? `<div class="mentions-actions"><button class="btn-small" data-mentions-read-all>Marcar todas como lidas</button></div>` +
-        items.map((item) => `
-      <div class="panel-item ${mentionIsUnread(item, readState) ? "mention-unread-item" : ""}" data-mention-jump="${escapeHtml(item.message_id)}" title="Ir até a mensagem">
+        items.map((item) => {
+          const isReply = item.is_reply || item.kind === "reply";
+          const mutedChan = channelNotifyMode(state.notifyPrefs, item.channel_id) === "muted";
+          return `
+      <div class="panel-item ${mentionIsUnread(item, readState) ? "mention-unread-item" : ""}${mutedChan ? " mention-muted-item" : ""}" data-mention-jump="${escapeHtml(item.message_id)}" title="Ir até a mensagem">
         ${avatarHtml(item.author)}
         <div class="p-body">
-          <div class="p-head"><b>${escapeHtml(item.author)}</b> em ${item.channel_kind === "voice" ? "🔊" : "#"}${escapeHtml(item.channel_name)} · ${formatTime(item.timestamp)}${mentionIsUnread(item, readState) ? ' <span class="mention-new">nova</span>' : ""}</div>
-          <div class="p-text">${escapeHtml(item.content)}</div>
+          <div class="p-head"><b>${escapeHtml(item.author)}</b> ${isReply ? "respondeu você" : "mencionou você"} em ${item.channel_kind === "voice" ? "🔊" : "#"}${escapeHtml(item.channel_name)} · ${formatTime(item.timestamp)}${isReply ? ' <span class="mention-kind">↩ resposta</span>' : ""}${mutedChan ? ' <span class="mention-kind" title="Canal silenciado para você">🔕</span>' : ""}${mentionIsUnread(item, readState) ? ' <span class="mention-new">nova</span>' : ""}</div>
+          <div class="p-text">${escapeHtml(item.content || "[anexo]")}</div>
         </div>
-      </div>`).join("")
-      : `<p class="panel-empty">Ninguém mencionou você ainda. Quando chamarem com @${escapeHtml(state.name || "seu-apelido")}, aparece aqui.</p>`);
+      </div>`;
+        }).join("")
+      : `<p class="panel-empty">Ninguém mencionou você ainda. Quando chamarem com @${escapeHtml(state.name || "seu-apelido")} ou responderem uma mensagem sua, aparece aqui.</p>`);
   panel.querySelector("[data-mentions-read-all]")?.addEventListener("click", () => {
     readState.mentions_ts = items.length
       ? Math.max(...items.map((i) => Number(i.timestamp) || 0))
@@ -3046,8 +4425,9 @@ function renderMentionsPanel() {
     }));
 }
 function updatePinsUi() {
-  if (state.dmCurrent) return;
-  const n = (state.pins[state.currentChannel] || []).length;
+  const n = state.dmCurrent
+    ? dmPinsFor(state.dmCurrent).length
+    : (state.pins[state.currentChannel] || []).length;
   const badge = $("pins-count");
   badge.textContent = n;
   badge.classList.toggle("hidden", !n);
@@ -3055,34 +4435,100 @@ function updatePinsUi() {
 }
 function renderPinsPanel() {
   const panel = $("pins-panel");
+  const isDm = !!state.dmCurrent;
   const chan = channelById(state.currentChannel);
-  const byId = new Map((state.messages[state.currentChannel] || []).map((m) => [m.id, m]));
-  const pinned = (state.pins[state.currentChannel] || []).map((id) => byId.get(id)).filter(Boolean);
-  panel.innerHTML = `<h4>📌 Fixadas em #${escapeHtml(chan ? chan.name : "")} (${pinned.length})</h4>` +
+  const list = isDm
+    ? (state.dms[dmListKey(state.dmCurrent)] || [])
+    : (state.messages[state.currentChannel] || []);
+  const pinIds = isDm ? dmPinsFor(state.dmCurrent)
+    : (state.pins[state.currentChannel] || []);
+  const byId = new Map(list.map((m) => [m.id, m]));
+  const pinned = pinIds.map((id) => byId.get(id)).filter(Boolean);
+  const title = isDm
+    ? `📌 Fixadas na conversa com @${escapeHtml(state.dmCurrent)} (${pinIds.length})`
+    : `📌 Fixadas em #${escapeHtml(chan ? chan.name : "")} (${pinIds.length})`;
+  const empty = isDm
+    ? "Nenhuma mensagem fixada nesta conversa. Passe o mouse numa mensagem e aperte 📌 para fixar."
+    : "Nenhuma mensagem fixada neste canal. Passe o mouse numa mensagem e aperte 📌 para fixar.";
+  panel.innerHTML = `<h4>${title}</h4>` +
     (pinned.length ? pinned.map((m) => `
       <div class="panel-item" data-jump="${escapeHtml(m.id)}" title="Ir até a mensagem">
-        ${avatarHtml(m.author)}
+        ${avatarHtml(messageAuthorName(m))}
         <div class="p-body">
-          <div class="p-head"><b>${escapeHtml(m.author)}</b> · ${formatTime(m.timestamp)}</div>
-          <div class="p-text">${escapeHtml(m.content)}</div>
+          <div class="p-head"><b>${escapeHtml(messageAuthorName(m))}</b> · ${formatTime(m.timestamp)}</div>
+          <div class="p-text">${escapeHtml(m.content || (m.attachment ? "[anexo: " + m.attachment.name + "]" : ""))}</div>
         </div>
         <button class="p-unpin" data-unpin="${escapeHtml(m.id)}" title="Desafixar">✕</button>
       </div>`).join("")
-      : `<p class="panel-empty">Nenhuma mensagem fixada neste canal. Passe o mouse numa mensagem e aperte 📌 para fixar.</p>`);
+      : `<p class="panel-empty">${pinIds.length
+          ? "As fixadas ainda não estão no histórico carregado aqui."
+          : empty}</p>`);
   panel.querySelectorAll("[data-jump]").forEach((el) =>
     el.addEventListener("click", (e) => {
       if (e.target.closest("[data-unpin]")) return;
       closeHeadPanels();
-      jumpToMessage(state.currentChannel, el.dataset.jump);
+      if (isDm) jumpToDmMessage(state.dmCurrent, el.dataset.jump);
+      else jumpToMessage(state.currentChannel, el.dataset.jump);
     }));
   panel.querySelectorAll("[data-unpin]").forEach((btn) =>
-    btn.addEventListener("click", () =>
-      send({ event: "unpin_message", channel_id: state.currentChannel, message_id: btn.dataset.unpin })));
+    btn.addEventListener("click", () => {
+      if (isDm)
+        send({ event: "dm_unpin_message", to: state.dmCurrent,
+               message_id: btn.dataset.unpin });
+      else
+        send({ event: "unpin_message", channel_id: state.currentChannel,
+               message_id: btn.dataset.unpin });
+    }));
 }
-function renderSearchPanel() {
+function renderSearchPanel(forceRefresh = false) {
   const panel = $("search-panel");
   const query = $("search-input").value.trim();
   if (query.length < 2) { panel.classList.add("hidden"); return; }
+  if (state.dmCurrent) {
+    // busca na DM é no servidor (search_dm); cache por conversa+consulta
+    const cached = !forceRefresh && state.dmSearch &&
+      state.dmSearch.nick.toLowerCase() === state.dmCurrent.toLowerCase() &&
+      state.dmSearch.query === query
+      ? state.dmSearch : null;
+    if (!cached) {
+      state.dmSearch = { nick: state.dmCurrent, query, messages: [],
+                         pending: true };
+      if (!send({ event: "search_dm", to: state.dmCurrent, query })) {
+        state.dmSearch = null;
+        panel.innerHTML = `<h4>🔍 Sem conexão para buscar agora.</h4>`;
+        panel.classList.remove("hidden");
+        return;
+      }
+      panel.innerHTML = `<h4>🔍 Buscando na conversa com @${escapeHtml(state.dmCurrent)}…</h4>`;
+      panel.classList.remove("hidden");
+      return;
+    }
+    if (cached.pending) {
+      panel.innerHTML = `<h4>🔍 Buscando na conversa com @${escapeHtml(state.dmCurrent)}…</h4>`;
+      panel.classList.remove("hidden");
+      return;
+    }
+    const results = cached.messages;
+    panel.innerHTML =
+      `<h4>🔍 ${results.length} resultado(s) na conversa com @${escapeHtml(state.dmCurrent)}</h4>` +
+      (results.length ? results.map((m) => `
+        <div class="panel-item" data-jump="${escapeHtml(m.id)}" title="Ir até a mensagem">
+          ${avatarHtml(messageAuthorName(m))}
+          <div class="p-body">
+            <div class="p-head"><b>${escapeHtml(messageAuthorName(m))}</b> · ${formatTime(m.timestamp)}</div>
+            <div class="p-text">${m.content ? highlightSnippet(m.content, query)
+              : escapeHtml(m.attachment ? "[anexo: " + m.attachment.name + "]" : "")}</div>
+          </div>
+        </div>`).join("")
+        : `<p class="panel-empty">Nada encontrado nesta conversa para “${escapeHtml(query)}”.</p>`);
+    panel.classList.remove("hidden");
+    panel.querySelectorAll("[data-jump]").forEach((el) =>
+      el.addEventListener("click", () => {
+        closeHeadPanels();
+        jumpToDmMessage(state.dmCurrent, el.dataset.jump);
+      }));
+    return;
+  }
   const chan = channelById(state.currentChannel);
   const results = searchMessages(state.messages[state.currentChannel] || [], query);
   panel.innerHTML = `<h4>🔍 ${results.length} resultado(s) em #${escapeHtml(chan ? chan.name : "")}</h4>` +
@@ -3109,7 +4555,9 @@ function sendChat() {
   if (!content) return;
   if (/^\/ajuda\b/i.test(content)) {
     input.value = "";
+    deleteDraft(draftKey());
     closeAutocomplete();
+    resizeComposer();
     toast("Comandos da casa: " + HOUSE_COMMANDS.map((c) => c.usage).join(" · "), 9000);
     return;
   }
@@ -3121,7 +4569,12 @@ function sendChat() {
   if (!state.authed) { toast("Você ainda não entrou. Aguarde a conexão."); return; }
   let sent;
   if (state.dmCurrent) {
-    sent = send({ event: "dm_message", to: state.dmCurrent, content });
+    const payload = { event: "dm_message", to: state.dmCurrent, content };
+    if (replyingTo && isDmMessage(replyingTo) &&
+        dmOtherNick(replyingTo, state.name).toLowerCase() ===
+          state.dmCurrent.toLowerCase())
+      payload.reply_to_id = replyingTo.id;
+    sent = send(payload);
   } else {
     const payload = { event: "message", channel_id: state.currentChannel, content };
     if (replyingTo && replyingTo.channel_id === state.currentChannel)
@@ -3132,9 +4585,81 @@ function sendChat() {
     toast("Sem conexão — sua mensagem ficou no campo, tente de novo ao reconectar.");
     return;
   }
-  clearReply();
+  clearReply(true);
   input.value = "";
-  drafts.delete(draftKey());
+  deleteDraft(draftKey());
+  closeAutocomplete();
+  resizeComposer(); // volta a 1 linha
+}
+// Erro com restore (2.7.0): o servidor devolve o que foi recusado e o
+// texto não some — volta à caixa, junta ao digitado ou vira rascunho
+// do destino, com a resposta pendente restaurada quando der.
+function applyRestore(restore) {
+  if (!restore || typeof restore !== "object") return "";
+  const content = String(restore.content ?? "");
+  let restoreKey = null;
+  let list = [];
+  if (restore.kind === "dm" && restore.to) {
+    restoreKey = "dm:" + String(restore.to).toLowerCase();
+    list = state.dms[dmListKey(restore.to)] || [];
+  } else if (restore.kind === "channel" && restore.channel_id) {
+    const chan = channelById(restore.channel_id);
+    restoreKey = (chan && chan.type === "voice" ? "voice:" : "chan:") +
+      restore.channel_id;
+    list = state.messages[restore.channel_id] || [];
+  }
+  if (!restoreKey) return "";
+  const nowServer = Date.now() + state.serverOffsetMs;
+  const alreadyPosted = list.some((m) =>
+    messageAuthorId(m) === myUserId &&
+    Math.abs(nowServer - (m.timestamp || 0)) < 60000 &&
+    ((content.trim() && String(m.content || "").trim() === content.trim()) ||
+     (restore.attachment_id && m.attachment &&
+      m.attachment.id === restore.attachment_id)) &&
+    (!restore.reply_to_id ||
+     (m.reply_to && m.reply_to.id === restore.reply_to_id)));
+  const input = $("msg-input");
+  const currentKey = draftKey();
+  const decision = restoreDecision({
+    content, currentKey, restoreKey,
+    currentValue: input ? input.value : "",
+    existingDraft: draftText(restoreKey),
+    alreadyPosted,
+  });
+  if (decision.action === "ignore-posted") return "";
+  let note = "";
+  if (decision.action === "fill-current" ||
+      decision.action === "merge-current") {
+    input.value = decision.text;
+    setDraft(currentKey, decision.text);
+    resizeComposer();
+    closeAutocomplete();
+    note = decision.action === "merge-current"
+      ? " Seu texto foi juntado ao que já estava na caixa."
+      : " Seu texto voltou para a caixa.";
+  } else if (decision.action === "save-draft" ||
+             decision.action === "merge-draft") {
+    setDraft(restoreKey, decision.text);
+    note = decision.action === "merge-draft"
+      ? " Seu texto foi juntado ao rascunho daquele destino (✏️ na lista)."
+      : " Seu texto ficou guardado como rascunho daquele destino (✏️ na lista).";
+  } else if (decision.action !== "ignore-empty") {
+    note = " Seu texto já estava guardado.";
+  }
+  if (decision.text.length > 2000)
+    note += " Ficou maior que o limite de uma mensagem: envie em partes.";
+  if (restore.reply_to_id) {
+    const original = list.find((m) => m.id === restore.reply_to_id);
+    if (original && currentKey === restoreKey &&
+        decision.action !== "ignore-empty") {
+      setReply(original);
+    } else if (original || decision.action === "ignore-empty") {
+      pendingReplyByDest.set(restoreKey, restore.reply_to_id);
+      if (currentKey === restoreKey) tryRestorePendingReply();
+      else note += " A resposta também ficou guardada para quando você voltar àquele destino.";
+    }
+  }
+  return note;
 }
 
 
@@ -3187,7 +4712,10 @@ async function sendFiles(files) {
   const destKey = draftKey();
   const rawCaption = $("msg-input").value;
   const caption = rawCaption.trim();
-  const replyId = !destDm && replyingTo && replyingTo.channel_id === destChannel
+  const replyId = replyingTo && (destDm
+    ? isDmMessage(replyingTo) &&
+      dmOtherNick(replyingTo, state.name).toLowerCase() === destDm.toLowerCase()
+    : replyingTo.channel_id === destChannel)
     ? replyingTo.id : null;
   const bar = $("attach-bar");
   sendingFiles = true;
@@ -3202,7 +4730,9 @@ async function sendFiles(files) {
         const content = first ? caption : "";
         let sent;
         if (destDm) {
-          sent = send({ event: "dm_message", to: destDm, content, attachment_id: up.id });
+          const payload = { event: "dm_message", to: destDm, content, attachment_id: up.id };
+          if (first && replyId) payload.reply_to_id = replyId;
+          sent = send(payload);
         } else {
           const payload = { event: "message", channel_id: destChannel, content, attachment_id: up.id };
           if (first && replyId) payload.reply_to_id = replyId;
@@ -3213,12 +4743,14 @@ async function sendFiles(files) {
           break;
         }
         if (first) {
-          drafts.delete(destKey);
+          deleteDraft(destKey);
           // só limpa o campo se ele ainda mostra a legenda capturada
           // (texto novo digitado durante o upload não some)
-          if (draftKey() === destKey && $("msg-input").value === rawCaption)
+          if (draftKey() === destKey && $("msg-input").value === rawCaption) {
             $("msg-input").value = "";
-          if (replyingTo && replyingTo.id === replyId) clearReply();
+            resizeComposer();
+          }
+          if (replyingTo && replyingTo.id === replyId) clearReply(true);
         }
         first = false;
       } catch (e) {
@@ -3271,6 +4803,7 @@ function insertAtCursor(input, text) {
   const pos = start + text.length;
   input.focus();
   input.setSelectionRange(pos, pos);
+  if (input.id === "msg-input") { saveDraft(); resizeComposer(); }
 }
 
 
@@ -3345,6 +4878,8 @@ function applyAutocomplete(index) {
   input.focus();
   input.setSelectionRange(pos, pos);
   closeAutocomplete();
+  saveDraft();
+  resizeComposer();
   onTypingInput();
 }
 // Teclas do autocompletar: true = consumiu a tecla.
@@ -3389,20 +4924,29 @@ function openProfileCard(name) {
     : (online ? online.activity : prof.activity);
   const since = memberSinceLabel(nick);
   const isMe = nick.toLowerCase() === String(state.name || "").toLowerCase();
+  const visiblyOnline = online && online.status !== "invisible" &&
+    online.status !== "offline";
+  const known = state.knownMembers.find((m) =>
+    m.name.toLowerCase() === nick.toLowerCase());
+  const seen = !visiblyOnline && known
+    ? lastSeenLabel(known.last_seen_at, Date.now() + state.serverOffsetMs)
+    : "";
+  const mutedPerson = !isMe && isUserMuted(state.notifyPrefs, nick);
   $("profile-card").innerHTML = `
     <div class="pc-banner">${prof.banner
       ? `<img src="${escapeHtml(prof.banner)}" alt="">` : ""}</div>
     <div class="pc-body">
       <div class="pc-avatar">${avatarHtml(nick, "avatar pc-avatar-img", prof.avatar)}${statusDotHtml(status)}</div>
-      <div class="pc-name">${nameHtml(nick, !!(online && online.is_owner))}</div>
-      <div class="pc-sub">${escapeHtml(statusLabel(status))}${activity ? " · " + escapeHtml(activity) : ""}</div>
+      <div class="pc-name">${nameHtml(nick, !!(online && online.is_owner) || state.knownOwnerNames.has(nick.toLowerCase()))}</div>
+      <div class="pc-sub">${escapeHtml(statusLabel(status))}${activity ? " · " + escapeHtml(activity) : ""}${seen ? " · " + escapeHtml(seen) : ""}${mutedPerson ? " · 🔕 silenciado(a) para você" : ""}</div>
       ${prof.bio ? `<div class="pc-bio">${renderContent(prof.bio)}</div>` : ""}
       ${since ? `<div class="pc-since">No servidor desde ${escapeHtml(since)}</div>` : ""}
       <div class="pc-actions">
         ${isMe
           ? `<button class="btn-small" data-pc="edit">✏️ Editar meu perfil</button>`
           : `<button class="btn-small" data-pc="dm">💬 Enviar DM</button>
-             <button class="btn-small" data-pc="mention">@ Mencionar</button>`}
+             <button class="btn-small" data-pc="mention">@ Mencionar</button>
+             <button class="btn-small" data-pc="mute">${mutedPerson ? "🔔 Dessilenciar" : "🔕 Silenciar pessoa"}</button>`}
         <button class="btn-small" data-pc="close">Fechar</button>
       </div>
     </div>`;
@@ -3410,6 +4954,12 @@ function openProfileCard(name) {
   $("profile-card").querySelectorAll("[data-pc]").forEach((btn) =>
     btn.addEventListener("click", () => {
       const act = btn.dataset.pc;
+      if (act === "mute") {
+        // silenciar pelo perfil mantém o cartão aberto, já atualizado
+        togglePersonMuted(nick);
+        openProfileCard(nick);
+        return;
+      }
       $("profile-modal").classList.add("hidden");
       if (act === "dm") selectDm(nick);
       else if (act === "edit") openSettings();
@@ -3468,10 +5018,54 @@ function promptTimeout(name, targetId, identity) {
     duration_minutes: duration, reason: reason.trim(),
   });
 }
+function mutePersonMenuItem(nick) {
+  return isUserMuted(state.notifyPrefs, nick)
+    ? { label: "🔔 Dessilenciar pessoa", fn: () => togglePersonMuted(nick) }
+    : { label: "🔕 Silenciar pessoa", fn: () => togglePersonMuted(nick) };
+}
+// Menu de quem está offline (item 29): mesmo fluxo do online
+// (perfil/DM), sem ações de moderação que precisam de sessão viva.
+function openOfflineMemberMenu(nick, x, y) {
+  if (!nick || nick.toLowerCase() ===
+      String(state.name || "").toLowerCase()) return;
+  const known = state.knownMembers.find((m) =>
+    m.name.toLowerCase() === nick.toLowerCase());
+  const seen = known
+    ? lastSeenLabel(known.last_seen_at, Date.now() + state.serverOffsetMs)
+    : "";
+  openContextMenu(x, y,
+    `<div class="ctx-head">${nameHtml(nick, state.knownOwnerNames.has(nick.toLowerCase()))}</div>
+     <div class="ctx-sub">Offline${seen ? " · " + escapeHtml(seen) : ""}${isUserMuted(state.notifyPrefs, nick) ? " · 🔕 silenciado(a) para você" : ""}</div>`,
+    [
+      { label: "👤 Ver perfil", fn: () => openProfileCard(nick) },
+      { label: "💬 Mensagem direta", fn: () => selectDm(nick) },
+      mutePersonMenuItem(nick),
+    ]);
+}
+// Menu da linha de DM (itens 28/29): perfil, abrir, silenciar, fechar.
+function openDmMenu(nick, x, y) {
+  if (!nick || nick.toLowerCase() ===
+      String(state.name || "").toLowerCase()) return;
+  const online = state.users.find((u) =>
+    u.name.toLowerCase() === nick.toLowerCase() &&
+    u.status !== "invisible" && u.status !== "offline");
+  openContextMenu(x, y,
+    `<div class="ctx-head">${nameHtml(nick, !!(online && online.is_owner) || state.knownOwnerNames.has(nick.toLowerCase()))}</div>
+     <div class="ctx-sub">Mensagem direta${online ? " · online" : " · offline"}${isUserMuted(state.notifyPrefs, nick) ? " · 🔕 silenciado(a) para você" : ""}</div>`,
+    [
+      { label: "👤 Ver perfil", fn: () => openProfileCard(nick) },
+      { label: "💬 Abrir conversa", fn: () => selectDm(nick) },
+      mutePersonMenuItem(nick),
+      { sep: true },
+      { label: "✕ Fechar conversa neste aparelho",
+        fn: () => closeDmConversation(nick) },
+    ]);
+}
 function openMemberMenu(u, x, y) {
   const items = [
     { label: `👤 Ver perfil`, fn: () => openProfileCard(u.name) },
     { label: `💬 Mensagem direta`, fn: () => selectDm(u.name) },
+    mutePersonMenuItem(u.name),
   ];
   if (!u.is_owner && isMod()) {
     items.push({ sep: true });
@@ -3542,7 +5136,7 @@ function promptChannelPrivacy(c) {
 }
 function openChannelMenu(channelId, x, y) {
   const c = channelById(channelId);
-  if (!c || !(can("manage_channels") || can("timeout"))) return;
+  if (!c) return; // silenciar é para todo mundo (item 28)
   const group = sortedChannelsClient(state.channels.filter((x) =>
     x.type === c.type && (x.category_id || null) === (c.category_id || null)));
   const idx = group.findIndex((x) => x.id === c.id);
@@ -3556,7 +5150,17 @@ function openChannelMenu(channelId, x, y) {
       index: dir < 0 ? j : j,
     });
   };
-  const items = [];
+  const mode = channelNotifyMode(state.notifyPrefs, c.id);
+  const modeItem = (value, label) => ({
+    label: (mode === value ? "✓ " : "") + label,
+    fn: () => setChannelNotifyMode(c.id, value),
+  });
+  const items = [
+    modeItem("all", "🔔 Avisar tudo"),
+    modeItem("mentions", "🔔 Só menções"),
+    modeItem("muted", "🔕 Silenciar canal"),
+  ];
+  const modItemsStart = items.length;
   if (can("manage_channels")) items.push(
     { label: "✏️ Renomear canal", fn: () => {
         const name = prompt("Novo nome do canal:", c.name);
@@ -3588,9 +5192,12 @@ function openChannelMenu(channelId, x, y) {
       if (confirm(`Apagar o canal "${c.name}" para todo mundo?${c.type === "text" ? " O histórico dele some junto." : " Quem estiver na voz sai."}`))
         ownerAction("delete_channel", { channel_id: c.id });
     } });
+  if (items.length > modItemsStart) items.splice(modItemsStart, 0, { sep: true });
+  const modeLabel = mode === "muted" ? "🔕 silenciado para você"
+    : mode === "mentions" ? "@ só menções para você" : "avisando tudo";
   openContextMenu(x, y,
     `<div class="ctx-head">${c.private ? "🔒" : c.type === "voice" ? "🔊" : "#"} ${escapeHtml(c.name)}</div>
-     <div class="ctx-sub">${c.private ? "Canal privado — só cargos autorizados veem" : "Opções do canal"}${c.slowmode_secs ? ` · 🐌 modo lento ${c.slowmode_secs}s` : ""}</div>`,
+     <div class="ctx-sub">${c.private ? "Canal privado — só cargos autorizados veem" : "Opções do canal"} · ${modeLabel}${c.slowmode_secs ? ` · 🐌 modo lento ${c.slowmode_secs}s` : ""}</div>`,
     items);
 }
 
@@ -7428,6 +9035,17 @@ function stopTestStreams() {
 }
 
 async function saveAndApplySettings() {
+  // Troca de apelido (item 29): avisa o que fica no apelido velho
+  // ANTES de salvar qualquer coisa; cancelar mantém o apelido (o
+  // resto das configurações ainda salva) e restaura o campo.
+  const nickTyped = $("set-nick").value.trim();
+  let nickChangeOk = true;
+  const nickWarning = state.name
+    ? nickChangeWarning(state.name, nickTyped) : "";
+  if (nickWarning && !confirm(nickWarning + "\n\nTrocar mesmo assim?")) {
+    nickChangeOk = false;
+    $("set-nick").value = state.name;
+  }
   const prev = { ...settings };
   settings.micId = $("set-mic-id").value;
   settings.speakerId = $("set-speaker-id").value;
@@ -7521,12 +9139,18 @@ async function saveAndApplySettings() {
   if (settings.mode === "vad") { voice.pttOpen = false; voice.pttDown = false; }
   updateMicGate();
 
-  const newNick = $("set-nick").value.trim();
+  const newNick = nickChangeOk ? nickTyped : state.name;
   closeSettings();
-  toast("Configurações salvas e aplicadas.");
+  toast(nickChangeOk
+    ? "Configurações salvas e aplicadas."
+    : `Configurações salvas. Apelido mantido: ${state.name}.`);
   if (newNick && newNick !== state.name) {
     settings.nick = newNick; saveSettings();
     state.name = newNick;
+    // silêncio pendente era do apelido velho; o novo começa limpo
+    // até o welcome trazer os silêncios dele
+    state.pendingNotifyPrefs = null;
+    state.notifyPrefs = normalizeNotifyPrefs(null);
     const backToVoice = voice.channelId;
     if (voice.channelId) leaveVoice(false);
     state.wantVoiceChannel = backToVoice;
@@ -7570,6 +9194,16 @@ function openChannelModal(kind, categoryId = "") {
 async function enter() {
   const nick = $("nick-input").value.trim();
   if (!nick) { toast("Escolha um apelido para entrar."); return; }
+  // Apelido diferente do salvo neste aparelho = pessoa nova (item
+  // 29): confirma antes de trocar a identidade guardada aqui.
+  const enterWarning = nickChangeWarning(settings.nick, nick);
+  if (enterWarning &&
+      !confirm(enterWarning + "\n\nEntrar com o apelido novo mesmo assim?"))
+    return;
+  if (enterWarning) {
+    state.pendingNotifyPrefs = null;
+    state.notifyPrefs = normalizeNotifyPrefs(null);
+  }
   const wasBlocked = state.entryBlocked;
   state.entryBlocked = false; // tentativa manual nova
   state.name = nick;
@@ -7702,13 +9336,19 @@ function handleDmCallEvent(msg) {
       dmCall.id = msg.call_id;
       dmCall.peer = msg.from || "";
       dmCall.phase = "ringing-in";
+      // pessoa silenciada: chamada aparece sem tocar/avisar na
+      // bandeja (não recusa sozinho — atender continua sendo escolha)
+      const callerMuted = isUserMuted(state.notifyPrefs, dmCall.peer);
       showCallModal(`${dmCall.peer} está te ligando`,
-        voice.channelId
+        (callerMuted ? "🔕 Pessoa silenciada para você (sem toque). " : "") +
+        (voice.channelId
           ? "Você está numa sala de voz: atender move você para a chamada (sua sala continua lá)."
-          : "Chamada de voz só de vocês dois.",
+          : "Chamada de voz só de vocês dois."),
         true);
-      startRingSound();
-      notifyTray("📞 Chamada no FST", `${dmCall.peer} está te ligando.`);
+      if (!callerMuted) {
+        startRingSound();
+        notifyTray("📞 Chamada no FST", `${dmCall.peer} está te ligando.`);
+      }
       break;
     }
     case "dm_call_accepted": {
@@ -8109,18 +9749,40 @@ function init() {
     resetPinAsOwner(nick);
     $("owner-pin-nick").value = "";
   });
+  // caixa multilinha (2.7.0): Enter envia, Shift+Enter quebra linha,
+  // colar multilinha preserva, IME não envia no Enter da composição
   $("msg-input").addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (autocompleteKeydown(e)) return;
-    if (e.key === "Enter") sendChat();
-    if (e.key === "Escape" && replyingTo) { e.stopPropagation(); clearReply(); }
+    const action = composerKeyAction(e.key, e.shiftKey, e.isComposing);
+    if (action === "send") { e.preventDefault(); sendChat(); }
+    else if (action === "escape" && replyingTo) {
+      e.stopPropagation(); clearReply(true);
+    }
+    // "newline" (Shift+Enter): quebra padrão do textarea
   });
   $("msg-input").addEventListener("input", () => {
+    saveDraft(); // rascunho persistido + ✏️ na lista, a cada tecla
+    resizeComposer();
     onTypingInput();
     updateAutocomplete();
   });
   $("msg-input").addEventListener("click", updateAutocomplete);
   $("msg-input").addEventListener("blur", () => setTimeout(closeAutocomplete, 150));
-  $("reply-cancel").addEventListener("click", () => { clearReply(); $("msg-input").focus(); });
+  $("reply-cancel").addEventListener("click", () => { clearReply(true); $("msg-input").focus(); });
+  restoreDraft(); // rascunho guardado do destino inicial
+  // rolagem: chegar ao fim limpa o botão de novas mensagens
+  $("messages").addEventListener("scroll", () => {
+    if (isNearBottom($("messages"))) clearNewMessages();
+  }, { passive: true });
+  $("new-messages-btn").addEventListener("click", () => {
+    const wrap = $("messages");
+    const reduce = document.body.classList.contains("reduce-motion");
+    wrap.scrollTo({ top: wrap.scrollHeight,
+                    behavior: reduce ? "auto" : "smooth" });
+    clearNewMessages();
+  });
+  window.addEventListener("beforeunload", saveDraft);
   $("btn-mentions").addEventListener("click", () => {
     const panel = $("mentions-panel");
     const opening = panel.classList.contains("hidden");
@@ -8141,7 +9803,7 @@ function init() {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(renderSearchPanel, 150);
   });
-  $("search-input").addEventListener("focus", renderSearchPanel);
+  $("search-input").addEventListener("focus", () => renderSearchPanel(true));
   $("search-input").addEventListener("keydown", (e) => {
     if (e.key === "Escape") { closeHeadPanels(); e.target.blur(); }
   });

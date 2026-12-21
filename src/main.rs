@@ -151,6 +151,15 @@ const MAX_AUTOMOD_WORD_LEN: usize = 80;
 const MAX_DEVICE_SECRETS: usize = 2000;
 const MIN_AFK_MINUTES: i64 = 1;
 const MAX_AFK_MINUTES: i64 = 24 * 60;
+/// Pacote 2.7.0 (servidor): quem reagiu, resposta que avisa o autor,
+/// DM completa (reação/edição/apagar/fixar/buscar), texto restaurado
+/// quando a mensagem é recusada, silenciar canal/pessoa no push e
+/// dados de offline/DMs no welcome.
+const MAX_DM_SEARCH_RESULTS: usize = 50; // busca na DM: 50 mais recentes
+const MAX_NOTIFY_CHANNELS: usize = 100; // por lista (silenciados/só-menções)
+const MAX_NOTIFY_MUTED_USERS: usize = 200;
+const MAX_KNOWN_MEMBERS: usize = 500; // welcome: mais recentes primeiro
+const MAX_DM_SUMMARY_CHARS: usize = 120; // trecho da última mensagem da DM
 
 // ---------------------------------------------------------------------------
 // Modelos persistidos (data.json)
@@ -205,6 +214,12 @@ pub struct Reaction {
     pub emoji: String,
     #[serde(default)]
     pub users: Vec<String>, // user_ids estáveis
+    /// apelidos de quem reagiu, PARALELO a users (mesmo índice), para
+    /// o cliente mostrar "quem reagiu" (2.7.0). Reação antiga sem o
+    /// campo abre com lista vazia; ao alternar, o servidor completa
+    /// com "" nas posições antigas para manter o paralelismo.
+    #[serde(default)]
+    pub names: Vec<String>,
 }
 
 /// Citação da mensagem respondida (snapshot: sobrevive a edição/remoção
@@ -214,6 +229,10 @@ pub struct ReplyRef {
     pub id: String,
     pub author: String,
     pub content: String,
+    /// user_id do autor da original (2.7.0): responder avisa o autor
+    /// como menção. Data antigo abre vazio e o aviso cai no apelido.
+    #[serde(default)]
+    pub author_id: String,
 }
 
 /// Cartão de prévia de link (pacote 2.5.0): buscado pelo servidor,
@@ -342,6 +361,14 @@ pub struct DmMessage {
     /// prévia do primeiro link da DM (2.5.0; data antigo sem ela)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_preview: Option<LinkPreview>,
+    /// DM completa (2.7.0): editada, reações e resposta, igual ao
+    /// canal. Data antigo abre com false/[]/None.
+    #[serde(default)]
+    pub edited: bool,
+    #[serde(default)]
+    pub reactions: Vec<Reaction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<ReplyRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -351,6 +378,33 @@ pub struct DmConversation {
     pub participants: Vec<String>,
     #[serde(default)]
     pub messages: Vec<DmMessage>,
+    /// ids fixados nesta conversa (2.7.0; qualquer um dos dois fixa,
+    /// mesmo teto dos pins de canal). Data antigo abre sem pins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pins: Vec<String>,
+}
+
+/// Preferências de notificação por apelido (2.7.0, item silenciar):
+/// o servidor guarda e o PUSH respeita. Canal silenciado não empurra
+/// nem menção/resposta; canal só-menções empurra só menção direta/
+/// resposta (push geral de canal não existe hoje); pessoa silenciada
+/// não empurra nem em canal nem em DM/chamada. muted_users guarda o
+/// apelido como digitado (comparação sem caixa).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct NotifyPrefs {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub muted_channels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions_only_channels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub muted_users: Vec<String>,
+}
+impl NotifyPrefs {
+    fn is_empty(&self) -> bool {
+        self.muted_channels.is_empty()
+            && self.mentions_only_channels.is_empty()
+            && self.muted_users.is_empty()
+    }
 }
 
 /// Banimento persistido: vale para o par apelido (sem caixa) + user_id.
@@ -654,6 +708,10 @@ struct PersistedData {
     /// Não vai no backup (ver sanitized_backup).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     device_secrets: HashMap<String, DeviceSecret>,
+    /// apelido (profile_key) -> preferências de notificação (2.7.0;
+    /// data antigo abre sem o campo e ninguém está silenciado)
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    notify_prefs: HashMap<String, NotifyPrefs>,
 }
 
 /// Inscrição Web Push de um aparelho (PWA no celular/navegador).
@@ -1150,25 +1208,87 @@ fn clamp_position(v: f64) -> Option<f64> {
     }
 }
 
-/// Monta a citação de resposta a partir da mensagem original (trecho cortado).
-fn make_reply_ref(original: &ChatMessage) -> ReplyRef {
-    let base = if original.content.is_empty() {
-        match &original.attachment {
+/// Trecho citado numa resposta (cortado; anexo sem texto vira rótulo).
+fn reply_quote(content: &str, attachment: &Option<Attachment>) -> String {
+    let base = if content.is_empty() {
+        match attachment {
             Some(a) => format!("[anexo: {}]", a.name),
             None => String::new(),
         }
     } else {
-        original.content.clone()
+        content.to_string()
     };
-    let mut content: String = base.chars().take(MAX_REPLY_QUOTE).collect();
+    let mut quote: String = base.chars().take(MAX_REPLY_QUOTE).collect();
     if base.chars().count() > MAX_REPLY_QUOTE {
-        content.push('…');
+        quote.push('…');
     }
+    quote
+}
+
+/// Monta a citação de resposta a partir da mensagem original (trecho cortado).
+fn make_reply_ref(original: &ChatMessage) -> ReplyRef {
     ReplyRef {
         id: original.id.clone(),
         author: original.author.clone(),
-        content,
+        content: reply_quote(&original.content, &original.attachment),
+        author_id: original.author_id.clone(),
     }
+}
+
+/// Idem para DM (2.7.0): a original precisa existir na mesma conversa
+/// (quem chama confere); author_id é o from_id dela.
+fn make_dm_reply_ref(original: &DmMessage) -> ReplyRef {
+    ReplyRef {
+        id: original.id.clone(),
+        author: original.from.clone(),
+        content: reply_quote(&original.content, &original.attachment),
+        author_id: original.from_id.clone(),
+    }
+}
+
+/// Alterna a reação de uma pessoa mantendo names paralelo a users
+/// (2.7.0). Reação antiga sem names: as posições velhas ganham ""
+/// (apelido desconhecido) para o índice continuar casando. Devolve
+/// true se mudou (emoji novo no teto de reações não muda).
+fn toggle_reaction(
+    reactions: &mut Vec<Reaction>,
+    emoji: &str,
+    user_id: &str,
+    name: &str,
+) -> bool {
+    let changed = match reactions.iter_mut().find(|r| r.emoji == emoji) {
+        Some(r) => {
+            // saneia o paralelismo antes de mexer (data antigo/corrompido)
+            if r.names.len() > r.users.len() {
+                r.names.truncate(r.users.len());
+            }
+            while r.names.len() < r.users.len() {
+                r.names.push(String::new());
+            }
+            if let Some(pos) = r.users.iter().position(|u| u == user_id) {
+                r.users.remove(pos);
+                r.names.remove(pos);
+            } else {
+                r.users.push(user_id.to_string());
+                r.names.push(name.to_string());
+            }
+            true
+        }
+        None => {
+            if reactions.len() >= MAX_REACTIONS_PER_MESSAGE {
+                false
+            } else {
+                reactions.push(Reaction {
+                    emoji: emoji.to_string(),
+                    users: vec![user_id.to_string()],
+                    names: vec![name.to_string()],
+                });
+                true
+            }
+        }
+    };
+    reactions.retain(|r| !r.users.is_empty());
+    changed
 }
 
 /// Fixa/desafixa: retorna true se mudou. Fixar de novo não duplica e
@@ -1203,6 +1323,16 @@ fn prune_pins(data: &mut PersistedData, channel_id: &str) -> bool {
         }
         None => false,
     }
+}
+
+/// Idem nos pins de uma DM (2.7.0): mensagem apagada ou que saiu do
+/// histórico guardado sai dos fixados. Devolve true se mudou.
+fn prune_dm_pins(conv: &mut DmConversation) -> bool {
+    let existing: std::collections::HashSet<&str> =
+        conv.messages.iter().map(|m| m.id.as_str()).collect();
+    let before = conv.pins.len();
+    conv.pins.retain(|id| existing.contains(id.as_str()));
+    conv.pins.len() != before
 }
 
 // ---------------------------------------------------------------------------
@@ -2659,6 +2789,7 @@ fn default_data() -> PersistedData {
         login_history: Vec::new(),
         known_devices: HashMap::new(),
         device_secrets: HashMap::new(),
+        notify_prefs: HashMap::new(),
     }
 }
 
@@ -3446,6 +3577,7 @@ fn sanitized_backup(data: &PersistedData) -> serde_json::Value {
     copy.login_history.clear(); // entradas/aparelhos são da casa, não do backup
     copy.known_devices.clear();
     copy.device_secrets.clear(); // hash de segredo de aparelho não vai no backup
+    copy.notify_prefs.clear(); // quem silenciou quem é assunto de cada um (2.7.0)
     let mut value = serde_json::to_value(&copy).unwrap_or_else(|_| serde_json::json!({}));
     if let Some(obj) = value.as_object_mut() {
         obj.insert(
@@ -3550,6 +3682,136 @@ fn history_meta(
     serde_json::json!({ "channels": channels, "dms": dms })
 }
 
+/// Os dois lados de uma DM do ponto de vista de quem pede (2.7.0):
+/// (meu apelido como guardado, apelido do outro). None se a pessoa
+/// não é participante ou a conversa está malformada — é a trava de
+/// todos os eventos novos de DM.
+fn dm_participants(conv: &DmConversation, my_name: &str) -> Option<(String, String)> {
+    let my_key = profile_key(my_name);
+    let mine = conv.participants.iter()
+        .find(|n| profile_key(n) == my_key)?.clone();
+    let other = conv.participants.iter()
+        .find(|n| profile_key(n) != my_key)?.clone();
+    Some((mine, other))
+}
+
+/// Membros conhecidos p/ a lista offline (2.7.0): known_users +
+/// perfis + quem já conversou comigo por DM, sem duplicar por
+/// apelido (profile_key). Só nome + última vez visto — nenhum
+/// user_id, hash ou segredo sai daqui. Perfil/DM sem known_user
+/// entra com last_seen_at 0 (nome do perfil é a chave minúscula).
+/// Inclui a própria pessoa se ela for conhecida; o cliente filtra.
+/// Mais recentes primeiro, teto MAX_KNOWN_MEMBERS.
+fn known_members(data: &PersistedData, my_name: &str) -> Vec<serde_json::Value> {
+    let mut by_key: HashMap<String, (String, i64)> = HashMap::new();
+    for key in data.profiles.keys() {
+        by_key.entry(key.clone()).or_insert_with(|| (key.clone(), 0));
+    }
+    for conv in data.dms.values() {
+        if let Some((_mine, other)) = dm_participants(conv, my_name) {
+            by_key.entry(profile_key(&other)).or_insert((other, 0));
+        }
+    }
+    for u in data.known_users.values() {
+        if u.name.trim().is_empty() {
+            continue;
+        }
+        let slot = by_key.entry(profile_key(&u.name))
+            .or_insert_with(|| (u.name.clone(), 0));
+        // o known_user mais recente manda no nome exibido e no relógio
+        if u.last_seen_at >= slot.1 {
+            slot.0 = u.name.clone();
+            slot.1 = u.last_seen_at;
+        }
+    }
+    let mut list: Vec<(String, i64)> = by_key.into_values().collect();
+    list.sort_by(|a, b| b.1.cmp(&a.1)
+        .then(a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+    list.truncate(MAX_KNOWN_MEMBERS);
+    list.into_iter()
+        .map(|(name, last_seen_at)| serde_json::json!({
+            "name": name, "last_seen_at": last_seen_at,
+        }))
+        .collect()
+}
+
+/// Resumo de todas as minhas DMs p/ a lista de conversas (2.7.0),
+/// mesmo as não carregadas: outro apelido, trecho da última
+/// mensagem, quando e de quem. Conversa vazia entra com trecho "",
+/// timestamp 0 e last_from "". Recentes primeiro (o cliente pode
+/// reordenar).
+fn dm_summaries(data: &PersistedData, my_name: &str) -> Vec<serde_json::Value> {
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    for conv in data.dms.values() {
+        let Some((_mine, other)) = dm_participants(conv, my_name) else { continue };
+        let (last_content, last_timestamp, last_from) = match conv.messages.last() {
+            Some(m) => {
+                let base = if m.content.is_empty() {
+                    match &m.attachment {
+                        Some(a) => format!("[anexo: {}]", a.name),
+                        None => String::new(),
+                    }
+                } else {
+                    m.content.clone()
+                };
+                let mut trecho: String =
+                    base.chars().take(MAX_DM_SUMMARY_CHARS).collect();
+                if base.chars().count() > MAX_DM_SUMMARY_CHARS {
+                    trecho.push('…');
+                }
+                (trecho, m.timestamp, m.from.clone())
+            }
+            None => (String::new(), 0, String::new()),
+        };
+        out.push(serde_json::json!({
+            "nick": other,
+            "last_content": last_content,
+            "last_timestamp": last_timestamp,
+            "last_from": last_from,
+        }));
+    }
+    out.sort_by(|a, b| {
+        b["last_timestamp"].as_i64().unwrap_or(0)
+            .cmp(&a["last_timestamp"].as_i64().unwrap_or(0))
+            .then(a["nick"].as_str().unwrap_or("").to_lowercase()
+                .cmp(&b["nick"].as_str().unwrap_or("").to_lowercase()))
+    });
+    out
+}
+
+/// Pins de todas as minhas DMs (2.7.0): {apelido do outro: [ids]},
+/// conversa sem fixado entra com lista vazia.
+fn dm_pins_map(data: &PersistedData, my_name: &str) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for conv in data.dms.values() {
+        if let Some((_mine, other)) = dm_participants(conv, my_name) {
+            map.insert(other, serde_json::json!(conv.pins));
+        }
+    }
+    serde_json::Value::Object(map)
+}
+
+/// Busca numa conversa DM (2.7.0): sem acento nem caixa (fold_simple),
+/// no texto e no nome do anexo. Devolve as MAX_DM_SEARCH_RESULTS
+/// mais recentes que casam, em ordem cronológica. Consulta vazia
+/// não casa nada. Quem chama garante que é participante.
+fn search_dm_messages(messages: &[DmMessage], query: &str) -> Vec<DmMessage> {
+    let needle = fold_simple(query.trim());
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut hits: Vec<DmMessage> = messages.iter().rev()
+        .filter(|m| fold_simple(&m.content).contains(&needle)
+            || m.attachment.as_ref()
+                .map(|a| fold_simple(&a.name).contains(&needle))
+                .unwrap_or(false))
+        .take(MAX_DM_SEARCH_RESULTS)
+        .cloned()
+        .collect();
+    hits.reverse(); // cronológica entre as mais recentes
+    hits
+}
+
 // ---------------------------------------------------------------------------
 // Pacote 2.5.0: menções com fronteira, não-lidas offline, caixa de
 // menções e prévia de link (buscada pelo servidor, anti-SSRF)
@@ -3625,9 +3887,38 @@ fn parse_read_markers(v: &serde_json::Value) -> HashMap<String, ReadMarker> {
     out
 }
 
+/// A resposta aponta para esta pessoa? (2.7.0) Casa pelo author_id
+/// (novo) ou pelo apelido (resposta antiga sem author_id). Mensagem
+/// do sistema nunca é "avisada": responder ao Sistema/FST Bot não
+/// vira menção de ninguém.
+fn reply_targets_person(reply: &ReplyRef, name: &str, user_id: &str) -> bool {
+    if matches!(reply.author_id.as_str(), "fst-system" | "fst-bot") {
+        return false;
+    }
+    if reply.author_id.is_empty()
+        && matches!(profile_key(&reply.author).as_str(), "sistema" | "fst bot")
+    {
+        return false; // citação antiga de mensagem do sistema
+    }
+    (!reply.author_id.is_empty() && !user_id.is_empty() && reply.author_id == user_id)
+        || profile_key(&reply.author) == profile_key(name)
+}
+
+/// Esta mensagem chama a pessoa? @apelido no texto OU resposta a
+/// uma mensagem dela (2.7.0) — uma vez só, mesmo com os dois.
+/// Quem chama já exclui a própria mensagem (responder a si mesmo
+/// não avisa) e canal privado sem acesso nem entra na varredura.
+fn message_calls_person(msg: &ChatMessage, name: &str, user_id: &str) -> bool {
+    content_mentions_name(&msg.content, name)
+        || msg.reply_to.as_ref()
+            .map(|r| reply_targets_person(r, name, user_id))
+            .unwrap_or(false)
+}
+
 /// Quantas mensagens depois do marcador contam como não-lidas e
 /// quantas delas mencionam a pessoa. Própria mensagem nunca conta;
 /// mensagem do sistema (boas-vindas) só conta se mencionar a pessoa.
+/// Resposta a mensagem da pessoa conta como menção (2.7.0).
 fn unread_counts(
     list: &[ChatMessage],
     marker: Option<&ReadMarker>,
@@ -3647,7 +3938,7 @@ fn unread_counts(
         if m.author_id == my_user_id || profile_key(&m.author) == profile_key(my_name) {
             continue;
         }
-        let mentioned = content_mentions_name(&m.content, my_name);
+        let mentioned = message_calls_person(m, my_name, my_user_id);
         if m.system && !mentioned {
             continue;
         }
@@ -3675,6 +3966,8 @@ fn dm_unread_count(list: &[DmMessage], marker: Option<&ReadMarker>, my_name: &st
 /// Caixa de menções: varre o histórico guardado dos canais que a
 /// pessoa pode ver (privado sem acesso nem entra), mais recentes
 /// primeiro, teto MAX_MENTIONS_LIST. Própria mensagem fora.
+/// Resposta a mensagem da pessoa entra como menção (2.7.0), marcada
+/// com is_reply/kind="reply" (com @ junto continua uma entrada só).
 fn mentions_for(
     data: &PersistedData,
     name: &str,
@@ -3688,9 +3981,12 @@ fn mentions_for(
             if m.author_id == user_id || profile_key(&m.author) == profile_key(name) {
                 continue;
             }
-            if !content_mentions_name(&m.content, name) {
+            if !message_calls_person(m, name, user_id) {
                 continue;
             }
+            let is_reply = m.reply_to.as_ref()
+                .map(|r| reply_targets_person(r, name, user_id))
+                .unwrap_or(false);
             out.push(serde_json::json!({
                 "message_id": m.id,
                 "channel_id": chan.id,
@@ -3700,6 +3996,9 @@ fn mentions_for(
                 "content": m.content.chars().take(300).collect::<String>(),
                 "timestamp": m.timestamp,
                 "system": m.system,
+                "is_reply": is_reply,
+                "kind": if is_reply { "reply" } else { "mention" },
+                "reply_to": m.reply_to,
             }));
         }
     }
@@ -4363,10 +4662,10 @@ fn spawn_link_preview(state: &SharedState, channel_id: Option<String>, dm_key: O
                 found
             };
             if let Some(msg) = updated {
-                let payload = serde_json::json!({
-                    "event": "dm_message_updated", "message": msg }).to_string();
-                send_to_name(&state, &msg.to, &payload).await;
-                send_to_name(&state, &msg.from, &payload).await;
+                send_to_name(&state, &msg.to,
+                    &dm_message_updated_json(&msg.from, &msg)).await;
+                send_to_name(&state, &msg.from,
+                    &dm_message_updated_json(&msg.to, &msg)).await;
             }
         }
     });
@@ -5554,11 +5853,31 @@ fn upsert_push_sub(data: &mut PersistedData, name: &str, sub: PushSub) -> usize 
 /// Push agrupado e só para quem está OFFLINE (sem sessão aberta): quem
 /// está com o FST aberto já vê na tela e ouve o som. O agrupamento evita
 /// spam de menções seguidas (o service worker também substitui pela tag).
-fn maybe_push(state: &SharedState, name: &str, title: String, body_text: String, tag: &str) {
+/// Respeita o silêncio de quem receberia (2.7.0): author/channel_id
+/// dizem de quem e de onde veio; todos os usos atuais são diretos
+/// (menção, resposta, DM, chamada), então só-menções continua valendo.
+fn maybe_push(
+    state: &SharedState,
+    name: &str,
+    title: String,
+    body_text: String,
+    tag: &str,
+    author: &str,
+    channel_id: Option<&str>,
+) {
     let state = state.clone();
     let name = name.to_string();
     let tag = tag.to_string();
+    let author = author.to_string();
+    let channel_id = channel_id.map(|c| c.to_string());
     tokio::spawn(async move {
+        {
+            let data = state.data.lock().await;
+            let prefs = data.notify_prefs.get(&profile_key(&name));
+            if !push_allowed(prefs, channel_id.as_deref(), &author, true) {
+                return;
+            }
+        }
         {
             let clients = state.clients.lock().await;
             let online = clients
@@ -5584,15 +5903,118 @@ fn maybe_push(state: &SharedState, name: &str, title: String, body_text: String,
     });
 }
 
-/// Apelidos mencionados num texto (@apelido), entre os conhecidos que
-/// têm inscrição de push. Comparação sem caixa, como no cliente.
-fn mentioned_push_names(data: &PersistedData, content: &str, author: &str) -> Vec<String> {
-    // fronteira de palavra (2.5.0): "@Rafael2" não acorda o Rafael
+/// Limpa as preferências que o cliente mandou (2.7.0): ids de canal
+/// curtos sem controle/espaço, apelidos via sanitize_name, sem
+/// duplicar (apelido sem caixa) e com teto por lista. Canal que não
+/// existe (ainda) é guardado — inofensivo e vale se ele surgir.
+fn sanitize_notify_prefs(
+    muted_channels: &[String],
+    mentions_only_channels: &[String],
+    muted_users: &[String],
+) -> NotifyPrefs {
+    fn clean_channels(raw: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for id in raw {
+            let id = id.trim();
+            if id.is_empty() || id.len() > 64
+                || id.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                continue;
+            }
+            if !out.iter().any(|x| x == id) {
+                out.push(id.to_string());
+            }
+            if out.len() >= MAX_NOTIFY_CHANNELS {
+                break;
+            }
+        }
+        out
+    }
+    let mut users: Vec<String> = Vec::new();
+    for raw in muted_users {
+        if let Some(name) = sanitize_name(raw) {
+            if !users.iter().any(|x| profile_key(x) == profile_key(&name)) {
+                users.push(name);
+            }
+        }
+        if users.len() >= MAX_NOTIFY_MUTED_USERS {
+            break;
+        }
+    }
+    NotifyPrefs {
+        muted_channels: clean_channels(muted_channels),
+        mentions_only_channels: clean_channels(mentions_only_channels),
+        muted_users: users,
+    }
+}
+
+/// O push pode sair, dadas as preferências de quem receberia?
+/// (2.7.0, função pura) Pessoa silenciada nunca empurra (canal, DM
+/// ou chamada); canal silenciado não empurra nem menção/resposta;
+/// canal só-menções empurra só o que é direto (menção/resposta) —
+/// push geral de canal não existe hoje, mas a regra fica pronta.
+/// channel_id None = DM/chamada. Silenciado vence só-menções.
+fn push_allowed(
+    prefs: Option<&NotifyPrefs>,
+    channel_id: Option<&str>,
+    author: &str,
+    direct: bool,
+) -> bool {
+    let Some(prefs) = prefs else { return true };
+    if prefs.muted_users.iter()
+        .any(|u| profile_key(u) == profile_key(author))
+    {
+        return false;
+    }
+    if let Some(channel_id) = channel_id {
+        if prefs.muted_channels.iter().any(|c| c == channel_id) {
+            return false;
+        }
+        if !direct
+            && prefs.mentions_only_channels.iter().any(|c| c == channel_id)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Quem recebe push por esta mensagem de canal: @apelido no texto
+/// OU autor da mensagem respondida (2.7.0), entre quem tem inscrição
+/// de push, sem duplicar e sem o próprio autor. O bool diz se é
+/// resposta (p/ o título do push). Canal privado é filtrado por
+/// quem chama (can_view_channel).
+fn push_mention_targets(
+    data: &PersistedData,
+    content: &str,
+    author: &str,
+    reply_to: Option<&ReplyRef>,
+) -> Vec<(String, bool)> {
     data.push_subs
         .keys()
         .filter(|key| *key != &profile_key(author))
-        .filter(|key| content_mentions_name(content, key))
-        .cloned()
+        .filter_map(|key| {
+            let is_reply = reply_to
+                .map(|r| reply_targets_person(r, key, ""))
+                .unwrap_or(false);
+            // fronteira de palavra (2.5.0): "@Rafael2" não acorda o Rafael
+            if is_reply || content_mentions_name(content, key) {
+                Some((key.clone(), is_reply))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Apelidos mencionados num texto (@apelido), entre os conhecidos que
+/// têm inscrição de push. Comparação sem caixa, como no cliente.
+/// (O handler usa push_mention_targets, que inclui resposta.)
+#[cfg(test)]
+fn mentioned_push_names(data: &PersistedData, content: &str, author: &str) -> Vec<String> {
+    push_mention_targets(data, content, author, None)
+        .into_iter()
+        .map(|(key, _is_reply)| key)
         .collect()
 }
 
@@ -7089,6 +7511,19 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             "yt": yt,
             "server_time_ms": now_ms(),
         });
+        // 2.7.0: silêncio guardado, pins de DM, membros conhecidos
+        // (offline) e resumo das DMs — tudo só meu/sem segredo
+        welcome["notify_prefs"] = serde_json::json!(
+            welcome_data.notify_prefs
+                .get(&profile_key(&s.name))
+                .cloned()
+                .unwrap_or_default()
+        );
+        welcome["dm_pins"] = dm_pins_map(&welcome_data, &s.name);
+        welcome["known_members"] =
+            serde_json::json!(known_members(&welcome_data, &s.name));
+        welcome["dm_summaries"] =
+            serde_json::json!(dm_summaries(&welcome_data, &s.name));
         // segredo de aparelho recém-emitido: entregue UMA vez, só
         // para esta sessão; o aparelho guarda e apresenta no hello.
         // Nunca vai em presença/mensagem/backup.
@@ -7181,22 +7616,31 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
 
         // --- chat ----------------------------------------------------------
         "message" => {
-            // anti-spam: no máximo 12 mensagens em 5 segundos
             let now = now_ms();
-            s.recent_msgs.retain(|t| now - *t < 5000);
-            if s.recent_msgs.len() >= 12 {
-                send_direct(state, &s.client_id, err_json("Calma aí! Muitas mensagens seguidas."));
-                return true;
-            }
             let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
             let raw_content = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
             let attachment_id = v
                 .get("attachment_id")
                 .and_then(|x| x.as_str())
                 .unwrap_or("");
+            let reply_to_id = v
+                .get("reply_to_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            // texto não some (2.7.0): toda recusa com erro daqui p/
+            // baixo devolve o original no restore
+            let restore = || restore_channel(
+                channel_id, raw_content, reply_to_id, attachment_id);
+            // anti-spam: no máximo 12 mensagens em 5 segundos
+            s.recent_msgs.retain(|t| now - *t < 5000);
+            if s.recent_msgs.len() >= 12 {
+                send_direct(state, &s.client_id, err_json_restore(
+                    "Calma aí! Muitas mensagens seguidas.", restore()));
+                return true;
+            }
             if s.rules_pending {
-                send_direct(state, &s.client_id,
-                    err_json("Aceite as regras do servidor para conversar."));
+                send_direct(state, &s.client_id, err_json_restore(
+                    "Aceite as regras do servidor para conversar.", restore()));
                 return true;
             }
             let content = match valid_message_content(raw_content) {
@@ -7205,8 +7649,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 None if raw_content.trim().is_empty() => String::new(),
                 None => return true, // texto acima do limite, mesmo com anexo
             };
+            // castigo, automod (palavra/link) e pausa anti-flood
             if let Err(msg) = moderation_block(state, s, &content).await {
-                send_direct(state, &s.client_id, err_json(&msg));
+                send_direct(state, &s.client_id, err_json_restore(&msg, restore()));
                 return true;
             }
             // chat da sala de voz: canal de voz aceita mensagem de quem
@@ -7233,8 +7678,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             };
             if !allowed {
                 if chan_kind.as_deref() == Some("voice") {
-                    send_direct(state, &s.client_id,
-                        err_json("Entre na sala de voz para usar o chat dela."));
+                    send_direct(state, &s.client_id, err_json_restore(
+                        "Entre na sala de voz para usar o chat dela.", restore()));
                 }
                 return true;
             }
@@ -7247,10 +7692,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     let last = lock_std(&state.slowmode_last).get(&key).copied();
                     let wait = slowmode_wait_secs(last, now, chan.slowmode_secs);
                     if wait > 0 {
-                        send_direct(state, &s.client_id, err_json(&format!(
+                        send_direct(state, &s.client_id, err_json_restore(&format!(
                             "🐌 Modo lento neste canal: espere {} segundo(s) para mandar outra mensagem.",
                             wait
-                        )));
+                        ), restore()));
                         return true;
                     }
                 }
@@ -7288,7 +7733,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         url: format!("/uploads/{}", m.id),
                     }),
                     _ => {
-                        send_direct(state, &s.client_id, err_json("Anexo não encontrado no servidor. Envie o arquivo de novo."));
+                        send_direct(state, &s.client_id, err_json_restore(
+                            "Anexo não encontrado no servidor. Envie o arquivo de novo.",
+                            restore()));
                         return true;
                     }
                 }
@@ -7336,26 +7783,41 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             let payload = serde_json::json!({ "event": "message", "message": msg.clone() }).to_string();
             send_to_channel_viewers(state, channel_id, &payload).await;
             // push no celular: mencionado offline recebe (agrupado);
-            // quem está online já viu/ouviu. Canal privado só menciona
-            // quem pode ver o canal.
+            // quem está online já viu/ouviu. Canal privado só avisa
+            // quem pode ver o canal. Responder avisa o autor da
+            // original igual a menção, sem duplicar (2.7.0); o
+            // silêncio de quem recebe é conferido no maybe_push.
             if !msg.system {
                 let (mentioned, channel_name) = {
                     let data = state.data.lock().await;
                     let chan = data.channels.iter().find(|c| c.id == channel_id);
-                    let names = mentioned_push_names(&data, &msg.content, &s.name)
+                    let names = push_mention_targets(
+                        &data, &msg.content, &s.name, msg.reply_to.as_ref())
                         .into_iter()
-                        .filter(|key| chan.map(|c| can_view_channel(&data, c, key, false)).unwrap_or(false))
+                        .filter(|(key, _is_reply)| chan
+                            .map(|c| can_view_channel(&data, c, key, false))
+                            .unwrap_or(false))
                         .collect::<Vec<_>>();
                     (names, chan.map(|c| c.name.clone()).unwrap_or_default())
                 };
-                for key in mentioned {
-                    let preview: String = msg.content.chars().take(120).collect();
+                for (key, is_reply) in mentioned {
+                    let preview: String = if msg.content.is_empty() {
+                        "Enviou um anexo.".to_string()
+                    } else {
+                        msg.content.chars().take(120).collect()
+                    };
                     maybe_push(
                         state,
                         &key,
-                        format!("{} mencionou você no #{}", s.name, channel_name),
+                        if is_reply {
+                            format!("{} respondeu você no #{}", s.name, channel_name)
+                        } else {
+                            format!("{} mencionou você no #{}", s.name, channel_name)
+                        },
                         preview,
                         "mention",
+                        &s.name,
+                        Some(channel_id),
                     );
                 }
             }
@@ -7509,25 +7971,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 .get_mut(channel_id)
                 .and_then(|l| l.iter_mut().find(|m| m.id == message_id))
             {
-                match msg.reactions.iter_mut().find(|r| r.emoji == emoji) {
-                    Some(r) => {
-                        // alterna: se já reagiu, tira; senão, coloca
-                        if let Some(pos) = r.users.iter().position(|u| u == &s.user_id) {
-                            r.users.remove(pos);
-                        } else {
-                            r.users.push(s.user_id.clone());
-                        }
-                    }
-                    None => {
-                        if msg.reactions.len() < MAX_REACTIONS_PER_MESSAGE {
-                            msg.reactions.push(Reaction {
-                                emoji: emoji.to_string(),
-                                users: vec![s.user_id.clone()],
-                            });
-                        }
-                    }
-                }
-                msg.reactions.retain(|r| !r.users.is_empty());
+                // alterna mantendo names paralelo a users (2.7.0)
+                toggle_reaction(&mut msg.reactions, emoji, &s.user_id, &s.name);
                 updated = Some(msg.clone());
             }
             if let Some(msg) = updated {
@@ -8394,20 +8839,26 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         // --- mensagem direta 1x1 -------------------------------------------
         "dm_message" => {
             let now = now_ms();
+            let raw_to = v.get("to").and_then(|x| x.as_str()).unwrap_or("");
+            let raw_content = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
+            let attachment_id = v.get("attachment_id").and_then(|x| x.as_str()).unwrap_or("");
+            let reply_to_id = v.get("reply_to_id").and_then(|x| x.as_str()).unwrap_or("");
+            // texto não some (2.7.0), igual ao canal
+            let restore = || restore_dm(
+                raw_to, raw_content, reply_to_id, attachment_id);
             s.recent_msgs.retain(|t| now - *t < 5000);
             if s.recent_msgs.len() >= 12 {
-                send_direct(state, &s.client_id, err_json("Calma aí! Muitas mensagens seguidas."));
+                send_direct(state, &s.client_id, err_json_restore(
+                    "Calma aí! Muitas mensagens seguidas.", restore()));
                 return true;
             }
-            let to = match v.get("to").and_then(|x| x.as_str()).and_then(sanitize_name) {
+            let to = match sanitize_name(raw_to) {
                 Some(t) if profile_key(&t) != profile_key(&s.name) => t,
                 _ => return true,
             };
-            let raw_content = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
-            let attachment_id = v.get("attachment_id").and_then(|x| x.as_str()).unwrap_or("");
             if s.rules_pending {
-                send_direct(state, &s.client_id,
-                    err_json("Aceite as regras do servidor para conversar."));
+                send_direct(state, &s.client_id, err_json_restore(
+                    "Aceite as regras do servidor para conversar.", restore()));
                 return true;
             }
             let content = match valid_message_content(raw_content) {
@@ -8416,8 +8867,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 None if raw_content.trim().is_empty() => String::new(),
                 None => return true,
             };
+            // castigo, automod (palavra/link) e pausa anti-flood
             if let Err(msg) = moderation_block(state, s, &content).await {
-                send_direct(state, &s.client_id, err_json(&msg));
+                send_direct(state, &s.client_id, err_json_restore(&msg, restore()));
                 return true;
             }
             let content = if attachment_id.is_empty() {
@@ -8438,22 +8890,36 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             url: format!("/uploads/{}", m.id),
                         }),
                         _ => {
-                            send_direct(state, &s.client_id, err_json("Anexo não encontrado no servidor. Envie o arquivo de novo."));
+                            send_direct(state, &s.client_id, err_json_restore(
+                                "Anexo não encontrado no servidor. Envie o arquivo de novo.",
+                                restore()));
                             return true;
                         }
                     }
                 };
                 let key = dm_key(&s.name, &to);
                 if !data.dms.contains_key(&key) && data.dms.len() >= MAX_DM_CONVERSATIONS {
-                    send_direct(state, &s.client_id, err_json("Limite de conversas privadas atingido no servidor."));
+                    send_direct(state, &s.client_id, err_json_restore(
+                        "Limite de conversas privadas atingido no servidor.", restore()));
                     return true;
                 }
                 let conv = data.dms.entry(key).or_insert_with(|| DmConversation {
                     participants: vec![s.name.clone(), to.clone()],
                     messages: Vec::new(),
+                    pins: Vec::new(),
                 });
                 // mantém os apelidos como digitados mais recentemente
                 conv.participants = vec![s.name.clone(), to.clone()];
+                // resposta (2.7.0): só vale se a original existir
+                // NESTA conversa; inválida vira DM comum (não perde
+                // o texto), igual ao canal
+                let reply_to = if reply_to_id.is_empty() || reply_to_id.len() > 64 {
+                    None
+                } else {
+                    conv.messages.iter()
+                        .find(|m| m.id == reply_to_id)
+                        .map(make_dm_reply_ref)
+                };
                 let msg = DmMessage {
                     id: Uuid::new_v4().to_string(),
                     from: s.name.clone(),
@@ -8463,11 +8929,15 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     timestamp: now,
                     attachment,
                     link_preview: None,
+                    edited: false,
+                    reactions: vec![],
+                    reply_to,
                 };
                 conv.messages.push(msg.clone());
                 if conv.messages.len() > MAX_DM_PER_CONVERSATION {
                     let excess = conv.messages.len() - MAX_DM_PER_CONVERSATION;
                     conv.messages.drain(0..excess);
+                    prune_dm_pins(conv);
                 }
                 mark_dirty(state);
                 msg
@@ -8491,6 +8961,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 format!("💬 {}", msg.from),
                 preview,
                 "dm",
+                &msg.from,
+                None,
             );
             flood_after_accepted(state, s).await;
         }
@@ -8507,6 +8979,302 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     send_to_name(state, &to, &payload).await;
                 }
             }
+        }
+
+        // --- DM completa (2.7.0): reagir/editar/apagar/fixar/buscar ---
+        // Só os dois participantes; editar/apagar só a própria (com
+        // aparelho provado, igual ao canal); castigo bloqueia reagir
+        // e editar como no canal. Broadcast p/ todas as sessões dos
+        // dois apelidos, com nick = o outro lado p/ quem recebe.
+        "dm_reaction" => {
+            let to = match v.get("to").and_then(|x| x.as_str()).and_then(sanitize_name) {
+                Some(t) if profile_key(&t) != profile_key(&s.name) => t,
+                _ => return true,
+            };
+            let message_id = v.get("message_id").and_then(|x| x.as_str()).unwrap_or("");
+            let emoji = v.get("emoji").and_then(|x| x.as_str()).unwrap_or("").trim();
+            if message_id.is_empty() || message_id.len() > 64 || !valid_reaction(emoji) {
+                return true;
+            }
+            let updated = {
+                let mut data = state.data.lock().await;
+                // calculado antes do empréstimo mutável; o erro só
+                // sai depois de confirmar que é participante
+                let timed_out = !s.is_owner
+                    && timeout_of(&data, &s.name, now_ms()).is_some();
+                let key = dm_key(&s.name, &to);
+                let Some(conv) = data.dms.get_mut(&key) else { return true };
+                let Some((mine, other)) = dm_participants(conv, &s.name) else {
+                    return true;
+                };
+                if profile_key(&other) != profile_key(&to) {
+                    return true;
+                }
+                if timed_out {
+                    send_direct(state, &s.client_id,
+                        err_json("⏳ Você está de castigo e não pode reagir agora."));
+                    return true;
+                }
+                let mut updated = None;
+                if let Some(msg) = conv.messages.iter_mut().find(|m| m.id == message_id) {
+                    if toggle_reaction(&mut msg.reactions, emoji, &s.user_id, &s.name) {
+                        mark_dirty(state);
+                    }
+                    updated = Some((mine, other, msg.clone()));
+                }
+                updated
+            };
+            if let Some((mine, other, msg)) = updated {
+                send_to_name(state, &mine,
+                    &dm_message_updated_json(&other, &msg)).await;
+                send_to_name(state, &other,
+                    &dm_message_updated_json(&mine, &msg)).await;
+            }
+        }
+
+        "dm_edit_message" => {
+            let to = match v.get("to").and_then(|x| x.as_str()).and_then(sanitize_name) {
+                Some(t) if profile_key(&t) != profile_key(&s.name) => t,
+                _ => return true,
+            };
+            let message_id = v.get("message_id").and_then(|x| x.as_str()).unwrap_or("");
+            let content = match v.get("content").and_then(|x| x.as_str())
+                .and_then(valid_message_content)
+            {
+                Some(c) => c,
+                None => return true,
+            };
+            if message_id.is_empty() || message_id.len() > 64 {
+                return true;
+            }
+            // só participante e só a própria: confere antes da
+            // moderação p/ não vazar nem registrar tentativa alheia
+            {
+                let data = state.data.lock().await;
+                let key = dm_key(&s.name, &to);
+                let ok = data.dms.get(&key)
+                    .and_then(|conv| dm_participants(conv, &s.name)
+                        .filter(|(_mine, other)| profile_key(other) == profile_key(&to))
+                        .map(|_| conv))
+                    .and_then(|conv| conv.messages.iter().find(|m| m.id == message_id))
+                    .map(|m| is_own_message(&m.from_id, &s.user_id, s.device_verified))
+                    .unwrap_or(false);
+                if !ok {
+                    return true;
+                }
+            }
+            // castigo + automod + flood, igual à edição de canal
+            if let Err(msg) = moderation_block(state, s, &content).await {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
+            let updated = {
+                let mut data = state.data.lock().await;
+                let key = dm_key(&s.name, &to);
+                let Some(conv) = data.dms.get_mut(&key) else { return true };
+                let Some((mine, other)) = dm_participants(conv, &s.name) else {
+                    return true;
+                };
+                if profile_key(&other) != profile_key(&to) {
+                    return true;
+                }
+                let mut updated = None;
+                if let Some(msg) = conv.messages.iter_mut().find(|m| m.id == message_id) {
+                    if is_own_message(&msg.from_id, &s.user_id, s.device_verified) {
+                        msg.content = content;
+                        msg.edited = true;
+                        msg.link_preview = None; // cartão era do texto velho
+                        updated = Some((mine, other, msg.clone()));
+                    }
+                }
+                if updated.is_some() {
+                    mark_dirty(state);
+                }
+                updated
+            };
+            if let Some((mine, other, msg)) = updated {
+                send_to_name(state, &mine,
+                    &dm_message_updated_json(&other, &msg)).await;
+                send_to_name(state, &other,
+                    &dm_message_updated_json(&mine, &msg)).await;
+                spawn_link_preview(state, None, Some(dm_key(&mine, &other)),
+                    msg.id.clone(), msg.content.clone());
+            }
+        }
+
+        "dm_delete_message" => {
+            let to = match v.get("to").and_then(|x| x.as_str()).and_then(sanitize_name) {
+                Some(t) if profile_key(&t) != profile_key(&s.name) => t,
+                _ => return true,
+            };
+            let message_id = v.get("message_id").and_then(|x| x.as_str()).unwrap_or("");
+            if message_id.is_empty() || message_id.len() > 64 {
+                return true;
+            }
+            let mut removed: Option<(String, String, DmMessage)> = None;
+            let mut pins_now: Vec<String> = Vec::new();
+            let mut pins_changed = false;
+            let mut attachment_to_delete: Option<UploadMeta> = None;
+            {
+                let mut data = state.data.lock().await;
+                let key = dm_key(&s.name, &to);
+                let Some(conv) = data.dms.get_mut(&key) else { return true };
+                let Some((mine, other)) = dm_participants(conv, &s.name) else {
+                    return true;
+                };
+                if profile_key(&other) != profile_key(&to) {
+                    return true;
+                }
+                // apagar só a própria (DM não tem moderação de terceiro)
+                if let Some(pos) = conv.messages.iter().position(|m| {
+                    m.id == message_id
+                        && is_own_message(&m.from_id, &s.user_id, s.device_verified)
+                }) {
+                    let msg = conv.messages.remove(pos);
+                    pins_changed = prune_dm_pins(conv);
+                    if pins_changed {
+                        pins_now = conv.pins.clone();
+                    }
+                    removed = Some((mine, other, msg));
+                }
+                if let Some((_mine, _other, msg)) = &removed {
+                    // anexo órfão sai do disco/registro, igual ao canal
+                    if let Some(att) = &msg.attachment {
+                        if !referenced_upload_ids(&data).contains(&att.id) {
+                            attachment_to_delete = data.uploads.remove(&att.id);
+                        }
+                    }
+                    mark_dirty(state);
+                }
+            }
+            if let Some((mine, other, msg)) = removed {
+                if let Some(meta) = attachment_to_delete {
+                    let _ = std::fs::remove_file(state.uploads_dir.join(&meta.disk_name));
+                }
+                // nick/other = o outro lado p/ quem recebe; from/to da
+                // mensagem apagada p/ o cliente achar a conversa
+                let deleted = |nick: &str| serde_json::json!({
+                    "event": "dm_message_deleted",
+                    "nick": nick,
+                    "other": nick,
+                    "message_id": msg.id,
+                    "from": msg.from,
+                    "to": msg.to,
+                }).to_string();
+                send_to_name(state, &mine, &deleted(&other)).await;
+                send_to_name(state, &other, &deleted(&mine)).await;
+                if pins_changed {
+                    send_to_name(state, &mine,
+                        &dm_pins_updated_json(&other, &pins_now)).await;
+                    send_to_name(state, &other,
+                        &dm_pins_updated_json(&mine, &pins_now)).await;
+                }
+            }
+        }
+
+        // fixar na DM: qualquer um dos dois, mesmo teto do canal
+        "dm_pin_message" | "dm_unpin_message" => {
+            let to = match v.get("to").and_then(|x| x.as_str()).and_then(sanitize_name) {
+                Some(t) if profile_key(&t) != profile_key(&s.name) => t,
+                _ => return true,
+            };
+            let message_id = v.get("message_id").and_then(|x| x.as_str()).unwrap_or("");
+            if message_id.is_empty() || message_id.len() > 64 {
+                return true;
+            }
+            let changed = {
+                let mut data = state.data.lock().await;
+                let key = dm_key(&s.name, &to);
+                let Some(conv) = data.dms.get_mut(&key) else { return true };
+                let Some((mine, other)) = dm_participants(conv, &s.name) else {
+                    return true;
+                };
+                if profile_key(&other) != profile_key(&to)
+                    || !conv.messages.iter().any(|m| m.id == message_id)
+                {
+                    return true;
+                }
+                if toggle_pin(&mut conv.pins, message_id, event == "dm_pin_message") {
+                    let pins_now = conv.pins.clone();
+                    mark_dirty(state);
+                    Some((mine, other, pins_now))
+                } else {
+                    None
+                }
+            };
+            if let Some((mine, other, pins_now)) = changed {
+                send_to_name(state, &mine,
+                    &dm_pins_updated_json(&other, &pins_now)).await;
+                send_to_name(state, &other,
+                    &dm_pins_updated_json(&mine, &pins_now)).await;
+            }
+        }
+
+        // busca só nesta conversa, só p/ participante (2.7.0)
+        "search_dm" => {
+            let to = match v.get("to").and_then(|x| x.as_str()).and_then(sanitize_name) {
+                Some(t) if profile_key(&t) != profile_key(&s.name) => t,
+                _ => return true,
+            };
+            let query: String = v.get("query").and_then(|x| x.as_str()).unwrap_or("")
+                .chars().take(200).collect();
+            let (nick, messages) = {
+                let data = state.data.lock().await;
+                let key = dm_key(&s.name, &to);
+                match data.dms.get(&key) {
+                    Some(conv) => match dm_participants(conv, &s.name) {
+                        Some((_mine, other))
+                            if profile_key(&other) == profile_key(&to) =>
+                        {
+                            (other, search_dm_messages(&conv.messages, &query))
+                        }
+                        _ => (to.clone(), Vec::new()),
+                    },
+                    None => (to.clone(), Vec::new()),
+                }
+            };
+            send_direct(state, &s.client_id, serde_json::json!({
+                "event": "dm_search_results",
+                "nick": nick,
+                "query": query,
+                "messages": messages,
+            }).to_string());
+        }
+
+        // silenciar (2.7.0): estado completo, substitui o anterior;
+        // vale p/ o apelido da sessão e o push respeita (maybe_push).
+        // Campo ausente = lista vazia. Todas as minhas sessões
+        // recebem o estado guardado p/ sincronizar os aparelhos.
+        "set_notify_prefs" => {
+            let list = |field: &str| -> Vec<String> {
+                v.get(field)
+                    .and_then(|x| x.as_array())
+                    .map(|arr| arr.iter().take(1000)
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect())
+                    .unwrap_or_default()
+            };
+            let mut prefs = sanitize_notify_prefs(
+                &list("muted_channels"),
+                &list("mentions_only_channels"),
+                &list("muted_users"),
+            );
+            // silenciar a si mesmo nao faz sentido (o cliente ja
+            // barra; o servidor nao confia nisso)
+            prefs.muted_users.retain(|u| profile_key(u) != profile_key(&s.name));
+            {
+                let mut data = state.data.lock().await;
+                if prefs.is_empty() {
+                    data.notify_prefs.remove(&profile_key(&s.name));
+                } else {
+                    data.notify_prefs.insert(profile_key(&s.name), prefs.clone());
+                }
+                mark_dirty(state);
+            }
+            let payload = serde_json::json!({
+                "event": "notify_prefs", "notify_prefs": prefs,
+            }).to_string();
+            send_to_name(state, &s.name, &payload).await;
         }
 
         // --- presença de jogo (app de PC detecta o processo) -------------
@@ -8670,7 +9438,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             maybe_push(state, &call.to,
                 format!("📞 {} está te ligando", call.from),
                 "Abra o FST para atender.".to_string(),
-                "call");
+                "call", &call.from, None);
             // timeout de 30s sem resposta
             {
                 let state2 = state.clone();
@@ -8884,17 +9652,24 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 let reply = {
                     let data = state.data.lock().await;
                     let key = dm_key(&s.name, &other);
-                    data.dms.get(&key).map(|conv| serde_json::json!({
-                        "event": "dm_history",
-                        "nick": other,
-                        "messages": conv.messages,
-                    }).to_string())
+                    data.dms.get(&key)
+                        // só participante recebe o histórico (2.7.0)
+                        .filter(|conv| dm_participants(conv, &s.name)
+                            .map(|(_mine, o)| profile_key(&o) == profile_key(&other))
+                            .unwrap_or(false))
+                        .map(|conv| serde_json::json!({
+                            "event": "dm_history",
+                            "nick": other,
+                            "messages": conv.messages,
+                            "pins": conv.pins,
+                        }).to_string())
                 };
                 // sem conversa ainda: responde vazio p/ o cliente
                 // marcar como carregado e sair do "carregando"
                 send_direct(state, &s.client_id, reply.unwrap_or_else(|| {
                     serde_json::json!({
-                        "event": "dm_history", "nick": other, "messages": [],
+                        "event": "dm_history", "nick": other,
+                        "messages": [], "pins": [],
                     }).to_string()
                 }));
             }
@@ -10861,6 +11636,67 @@ fn err_json(msg: &str) -> String {
     serde_json::json!({ "event": "error", "message": msg }).to_string()
 }
 
+/// Texto não some (2.7.0): quando message/dm_message é recusada
+/// depois que o conteúdo já é conhecido (automod, castigo, modo
+/// lento, regras pendentes, flood/anti-spam, anexo não encontrado),
+/// o erro leva `restore` com o que o cliente mandou — conteúdo
+/// ORIGINAL, sem trim/transformação — p/ ele devolver à caixa de
+/// texto. reply_to_id/attachment_id vão null quando não havia.
+/// Mensagem que postou NUNCA leva restore (o aviso de pausa do
+/// flood depois de postar continua erro comum).
+fn restore_channel(
+    channel_id: &str,
+    content: &str,
+    reply_to_id: &str,
+    attachment_id: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "channel",
+        "channel_id": channel_id,
+        "content": content,
+        "reply_to_id": if reply_to_id.is_empty() { serde_json::Value::Null }
+            else { serde_json::json!(reply_to_id) },
+        "attachment_id": if attachment_id.is_empty() { serde_json::Value::Null }
+            else { serde_json::json!(attachment_id) },
+    })
+}
+fn restore_dm(
+    to: &str,
+    content: &str,
+    reply_to_id: &str,
+    attachment_id: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "dm",
+        "to": to,
+        "content": content,
+        "reply_to_id": if reply_to_id.is_empty() { serde_json::Value::Null }
+            else { serde_json::json!(reply_to_id) },
+        "attachment_id": if attachment_id.is_empty() { serde_json::Value::Null }
+            else { serde_json::json!(attachment_id) },
+    })
+}
+fn err_json_restore(msg: &str, restore: serde_json::Value) -> String {
+    serde_json::json!({
+        "event": "error", "message": msg, "restore": restore,
+    }).to_string()
+}
+
+/// DM atualizada (reação/edição/prévia de link): nick é o outro lado
+/// p/ quem recebe, message é a DM completa (from/to dentro dela).
+fn dm_message_updated_json(nick: &str, msg: &DmMessage) -> String {
+    serde_json::json!({
+        "event": "dm_message_updated", "nick": nick, "message": msg,
+    }).to_string()
+}
+
+/// Pins da DM mudaram: nick/other é o outro lado p/ quem recebe.
+fn dm_pins_updated_json(nick: &str, pins: &[String]) -> String {
+    serde_json::json!({
+        "event": "dm_pins_updated", "nick": nick, "other": nick, "pins": pins,
+    }).to_string()
+}
+
 /// Erro com código estável para a interface distinguir o caso sem ler a
 /// mensagem: wrong_password | rate_limited | banned | kicked |
 /// pin_required | pin_wrong | pin_rate_limited.
@@ -11416,8 +12252,9 @@ mod tests {
             messages: vec![DmMessage {
                 id: "d1".to_string(), from: "Bia".to_string(), from_id: "u2".to_string(),
                 to: "Rafael".to_string(), content: "oi".to_string(), timestamp: 40,
-                attachment: None, link_preview: None,
+                attachment: None, link_preview: None, edited: false, reactions: vec![], reply_to: None,
             }],
+            pins: vec![],
         });
         let visible: HashSet<String> = ["geral".to_string()].into_iter().collect();
         let meta = history_meta(&data, "Rafael", &visible);
@@ -12648,13 +13485,13 @@ mod tests {
         let dms = vec![
             DmMessage { id: "d1".into(), from: "Bia".into(), from_id: "u2".into(),
                 to: "Rafael".into(), content: "oi".into(), timestamp: 10,
-                attachment: None, link_preview: None },
+                attachment: None, link_preview: None, edited: false, reactions: vec![], reply_to: None },
             DmMessage { id: "d2".into(), from: "Rafael".into(), from_id: "u1".into(),
                 to: "Bia".into(), content: "oi".into(), timestamp: 20,
-                attachment: None, link_preview: None },
+                attachment: None, link_preview: None, edited: false, reactions: vec![], reply_to: None },
             DmMessage { id: "d3".into(), from: "Bia".into(), from_id: "u2".into(),
                 to: "Rafael".into(), content: "oi de novo".into(), timestamp: 30,
-                attachment: None, link_preview: None },
+                attachment: None, link_preview: None, edited: false, reactions: vec![], reply_to: None },
         ];
         let dm_marker = ReadMarker { id: "d1".into(), ts: 10 };
         assert_eq!(dm_unread_count(&dms, Some(&dm_marker), "Rafael"), 1);
@@ -12862,7 +13699,7 @@ mod tests {
             messages: vec![DmMessage {
                 id: "d1".into(), from: "Ze".into(), from_id: String::new(),
                 to: "Bia".into(), content: "oi".into(), timestamp: 1,
-                attachment: None, link_preview: None,
+                attachment: None, link_preview: None, edited: false, reactions: vec![], reply_to: None,
             }],
             ..Default::default()
         });
@@ -12946,5 +13783,346 @@ mod tests {
         let mut c = clients.remove("1").unwrap();
         clear_voice_presence(&mut c);
         assert!(c.presence.watching_cameras.is_empty());
+    }
+
+    // --- pacote 2.7.0 (servidor) ---------------------------------------
+
+    #[test]
+    fn reacao_names_alterna_paralelo_e_legado() {
+        // reação antiga sem names: posições velhas ganham ""
+        let mut reactions = vec![Reaction {
+            emoji: "👍".into(),
+            users: vec!["u1".into(), "u2".into()],
+            names: vec![],
+        }];
+        assert!(toggle_reaction(&mut reactions, "👍", "u3", "Caio"));
+        assert_eq!(reactions[0].users, vec!["u1", "u2", "u3"]);
+        assert_eq!(reactions[0].names, vec!["", "", "Caio"]);
+        // tirar do meio mantém o paralelismo
+        assert!(toggle_reaction(&mut reactions, "👍", "u1", "Rafael"));
+        assert_eq!(reactions[0].users, vec!["u2", "u3"]);
+        assert_eq!(reactions[0].names, vec!["", "Caio"]);
+        // esvaziou: a reação some
+        assert!(toggle_reaction(&mut reactions, "👍", "u3", "Caio"));
+        assert!(toggle_reaction(&mut reactions, "👍", "u2", "Bia"));
+        assert!(reactions.is_empty());
+        // emoji novo já nasce com nome
+        assert!(toggle_reaction(&mut reactions, "fst-logo", "u1", "Rafael"));
+        assert_eq!(reactions[0].names, vec!["Rafael"]);
+        // teto de emojis distintos continua valendo
+        let mut full: Vec<Reaction> = (0..MAX_REACTIONS_PER_MESSAGE)
+            .map(|i| Reaction {
+                emoji: format!("e{}", i), users: vec!["u1".into()],
+                names: vec!["Rafael".into()],
+            })
+            .collect();
+        assert!(!toggle_reaction(&mut full, "novo", "u2", "Bia"));
+        assert_eq!(full.len(), MAX_REACTIONS_PER_MESSAGE);
+    }
+
+    #[test]
+    fn resposta_conta_como_mencao_sem_duplicar() {
+        let mut data = default_data();
+        for key in ["rafael", "bia"] {
+            data.push_subs.insert(key.into(), vec![PushSub {
+                endpoint: "https://fcm.googleapis.com/x".into(),
+                p256dh: "chave".into(), auth: "auth".into(), created_at: 0,
+            }]);
+        }
+        let reply_rafael = ReplyRef {
+            id: "m0".into(), author: "Rafael".into(),
+            content: "original".into(), author_id: "u1".into(),
+        };
+        let mut m1 = msg250("m1", "Bia", "u2", "concordo", 10);
+        m1.reply_to = Some(reply_rafael.clone());
+        let mut m2 = msg250("m2", "Bia", "u2", "@Rafael olha isso", 20);
+        m2.reply_to = Some(reply_rafael.clone()); // @ + resposta: uma vez só
+        let mut m3 = msg250("m3", "Rafael", "u1", "respondendo a mim", 30);
+        m3.reply_to = Some(reply_rafael.clone());
+        let mut m4 = msg250("m4", "Caio", "u3", "ok", 40);
+        m4.reply_to = Some(ReplyRef {
+            id: "sys".into(), author: "Sistema".into(),
+            content: "boas-vindas".into(), author_id: "fst-system".into(),
+        });
+        data.messages.insert("geral".into(), vec![m1, m2, m3, m4]);
+        // canal privado sem acesso: resposta lá não entra na caixa
+        data.channels.push(Channel {
+            id: "secreto".into(), name: "secreto".into(), kind: "text".into(),
+            private: true, ..Default::default()
+        });
+        let mut m5 = msg250("m5", "Bia", "u2", "no segredo", 50);
+        m5.channel_id = "secreto".into();
+        m5.reply_to = Some(reply_rafael.clone());
+        data.messages.insert("secreto".into(), vec![m5]);
+
+        let items = mentions_for(&data, "Rafael", "u1", false);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["message_id"], "m2");
+        assert_eq!(items[0]["is_reply"], true);
+        assert_eq!(items[0]["kind"], "reply");
+        assert_eq!(items[1]["message_id"], "m1");
+        assert_eq!(mentions_for(&data, "Rafael", "u1", true).len(), 3);
+
+        let list = data.messages["geral"].clone();
+        let marker = ReadMarker { id: "antes".into(), ts: 0 };
+        // não-lidas: m1+m2+m4 (a minha fora); menções: m1+m2, sem duplicar
+        assert_eq!(unread_counts(&list, Some(&marker), "Rafael", "u1"), (3, 2));
+
+        // push: resposta avisa o autor, @ junto não duplica
+        let targets = push_mention_targets(
+            &data, "@Rafael olha isso", "Bia", Some(&reply_rafael));
+        assert_eq!(targets, vec![("rafael".to_string(), true)]);
+        // responder a si mesmo e ao sistema não empurra
+        assert!(push_mention_targets(&data, "oi", "Rafael", Some(&reply_rafael))
+            .is_empty());
+        assert!(!reply_targets_person(
+            &ReplyRef { id: "s".into(), author: "Sistema".into(),
+                content: String::new(), author_id: "fst-system".into() },
+            "Sistema", "u9"));
+        // reply ref de DM carrega o author_id de quem mandou a original
+        let dm = DmMessage {
+            id: "d1".into(), from: "Bia".into(), from_id: "u2".into(),
+            to: "Rafael".into(), content: "oi".into(), timestamp: 1,
+            attachment: None, link_preview: None, edited: false,
+            reactions: vec![], reply_to: None,
+        };
+        assert_eq!(make_dm_reply_ref(&dm).author_id, "u2");
+        assert_eq!(make_reply_ref(&list[0]).author_id, "u2");
+    }
+
+    #[test]
+    fn dm_busca_sem_acento_teto_e_ordem() {
+        let dm = |id: &str, content: &str, ts: i64| DmMessage {
+            id: id.into(), from: "Bia".into(), from_id: "u2".into(),
+            to: "Rafael".into(), content: content.into(), timestamp: ts,
+            attachment: None, link_preview: None, edited: false,
+            reactions: vec![], reply_to: None,
+        };
+        let mut msgs = vec![
+            dm("d1", "Ação de graças amanhã", 10),
+            dm("d2", "outra conversa", 20),
+            dm("d3", "", 30),
+        ];
+        msgs[2].attachment = Some(Attachment {
+            id: "a1".into(), name: "relatório.pdf".into(), size: 1,
+            mime: "application/pdf".into(), kind: "file".into(),
+            url: "/uploads/a1".into(),
+        });
+        let hits = search_dm_messages(&msgs, "acao");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "d1");
+        assert_eq!(search_dm_messages(&msgs, "RELATORIO")[0].id, "d3");
+        assert!(search_dm_messages(&msgs, "   ").is_empty());
+        assert!(search_dm_messages(&msgs, "nada disso").is_empty());
+        // teto: 50 mais recentes, em ordem cronológica
+        let many: Vec<DmMessage> = (0..60)
+            .map(|i| dm(&format!("m{}", i), &format!("item {}", i), i))
+            .collect();
+        let hits = search_dm_messages(&many, "item");
+        assert_eq!(hits.len(), MAX_DM_SEARCH_RESULTS);
+        assert_eq!(hits.first().unwrap().id, "m10");
+        assert_eq!(hits.last().unwrap().id, "m59");
+    }
+
+    #[test]
+    fn dm_pins_prune_e_teto() {
+        let dm = |id: &str| DmMessage {
+            id: id.into(), from: "Bia".into(), from_id: "u2".into(),
+            to: "Rafael".into(), content: "oi".into(), timestamp: 1,
+            attachment: None, link_preview: None, edited: false,
+            reactions: vec![], reply_to: None,
+        };
+        let mut conv = DmConversation {
+            participants: vec!["Rafael".into(), "Bia".into()],
+            messages: vec![dm("d1"), dm("d2")],
+            pins: vec!["d1".into(), "sumiu".into(), "d2".into()],
+        };
+        assert!(prune_dm_pins(&mut conv)); // apagada/fora do histórico sai
+        assert_eq!(conv.pins, vec!["d1".to_string(), "d2".to_string()]);
+        assert!(!prune_dm_pins(&mut conv));
+        // mesmo teto dos pins de canal
+        conv.pins = (0..MAX_PINS_PER_CHANNEL).map(|i| i.to_string()).collect();
+        assert!(!toggle_pin(&mut conv.pins, "extra", true));
+        assert_eq!(conv.pins.len(), MAX_PINS_PER_CHANNEL);
+        // participante é trava: terceiro não é lado da conversa
+        assert!(dm_participants(&conv, "Carlos").is_none());
+        assert_eq!(dm_participants(&conv, "bia"),
+            Some(("Bia".to_string(), "Rafael".to_string())));
+    }
+
+    #[test]
+    fn push_silencio_decisao_e_sanitize() {
+        let prefs = sanitize_notify_prefs(
+            &["geral".into(), "geral".into(), " com espaco ".into(),
+              "".into(), "x".repeat(65)],
+            &["clips".into()],
+            &["Bia".into(), "bia".into(), "  Caio ".into()],
+        );
+        assert_eq!(prefs.muted_channels, vec!["geral".to_string()]);
+        assert_eq!(prefs.mentions_only_channels, vec!["clips".to_string()]);
+        assert_eq!(prefs.muted_users, vec!["Bia".to_string(), "Caio".to_string()]);
+        // tetos por lista
+        let many_channels: Vec<String> =
+            (0..150).map(|i| format!("canal{}", i)).collect();
+        let many_users: Vec<String> =
+            (0..250).map(|i| format!("user{}", i)).collect();
+        let capped = sanitize_notify_prefs(&many_channels, &[], &many_users);
+        assert_eq!(capped.muted_channels.len(), MAX_NOTIFY_CHANNELS);
+        assert_eq!(capped.muted_users.len(), MAX_NOTIFY_MUTED_USERS);
+
+        let p = Some(&prefs);
+        // canal silenciado: nem menção/resposta empurra
+        assert!(!push_allowed(p, Some("geral"), "Ze", true));
+        // só-menções: direto empurra, geral não
+        assert!(push_allowed(p, Some("clips"), "Ze", true));
+        assert!(!push_allowed(p, Some("clips"), "Ze", false));
+        // canal comum e DM de quem não está silenciado: empurra
+        assert!(push_allowed(p, Some("memes"), "Ze", true));
+        assert!(push_allowed(p, None, "Ze", true));
+        // pessoa silenciada: nem canal nem DM (sem caixa)
+        assert!(!push_allowed(p, Some("memes"), "bia", true));
+        assert!(!push_allowed(p, None, "Bia", true));
+        // sem preferência guardada: como antes
+        assert!(push_allowed(None, Some("geral"), "Bia", true));
+        // silenciado vence só-menções no mesmo canal
+        let both = NotifyPrefs {
+            muted_channels: vec!["geral".into()],
+            mentions_only_channels: vec!["geral".into()],
+            muted_users: vec![],
+        };
+        assert!(!push_allowed(Some(&both), Some("geral"), "Ze", true));
+        // backup do dono não leva quem silenciou quem
+        let mut data = default_data();
+        data.notify_prefs.insert("bia".into(), NotifyPrefs {
+            muted_channels: vec![], mentions_only_channels: vec![],
+            muted_users: vec!["Zuleica".into()],
+        });
+        let backup = sanitized_backup(&data).to_string();
+        assert!(!backup.contains("Zuleica"));
+        assert!(!backup.contains("notify_prefs"));
+    }
+
+    #[test]
+    fn data_antigo_dm_e_reacao_sem_campos_novos() {
+        // data de antes da 2.7.0: reação sem names, reply sem
+        // author_id, DM sem edited/reactions/reply_to/pins, sem
+        // notify_prefs — abre tudo com padrão
+        let old = r#"{"channels":[{"id":"geral","name":"geral","type":"text"}],
+          "messages":{"geral":[{"id":"m1","channel_id":"geral","author":"Rafa",
+            "content":"oi","timestamp":1,
+            "reactions":[{"emoji":"👍","users":["u1"]}],
+            "reply_to":{"id":"m0","author":"Bia","content":"antes"}}]},
+          "dms":{"bia\nrafael":{"participants":["Rafael","Bia"],
+            "messages":[{"id":"d1","from":"Bia","to":"Rafael",
+              "content":"oi","timestamp":2}]}}}"#;
+        let data: PersistedData = serde_json::from_str(old).unwrap();
+        let msg = &data.messages["geral"][0];
+        assert!(msg.reactions[0].names.is_empty());
+        assert_eq!(msg.reply_to.as_ref().unwrap().author_id, "");
+        let conv = &data.dms["bia\nrafael"];
+        assert!(conv.pins.is_empty());
+        assert!(!conv.messages[0].edited);
+        assert!(conv.messages[0].reactions.is_empty());
+        assert!(conv.messages[0].reply_to.is_none());
+        assert!(data.notify_prefs.is_empty());
+        // e o que sai já leva os campos novos p/ o cliente
+        let out = serde_json::to_string(&data).unwrap();
+        assert!(out.contains("\"names\":[]"));
+        assert!(out.contains("\"edited\":false"));
+    }
+
+    #[test]
+    fn known_members_dm_summaries_e_pins_sem_segredos() {
+        let mut data = default_data();
+        let mut bia_profile = Profile::default();
+        bia_profile.pin_hash = Some("hash-secreto".into());
+        data.profiles.insert("bia".into(), bia_profile);
+        data.profiles.insert("caio".into(), Profile::default());
+        data.known_users.insert("bia\nuid-bia-secreto".into(), KnownUser {
+            name: "Bia".into(), user_id: "uid-bia-secreto".into(),
+            first_seen_at: 10, last_seen_at: 100,
+        });
+        data.known_users.insert("rafael\nuid-rafael".into(), KnownUser {
+            name: "Rafael".into(), user_id: "uid-rafael".into(),
+            first_seen_at: 10, last_seen_at: 50,
+        });
+        let dm = |id: &str, from: &str, content: String, ts: i64| DmMessage {
+            id: id.into(), from: from.into(), from_id: "u".into(),
+            to: "Rafael".into(), content, timestamp: ts,
+            attachment: None, link_preview: None, edited: false,
+            reactions: vec![], reply_to: None,
+        };
+        data.dms.insert(dm_key("Rafael", "Bia"), DmConversation {
+            participants: vec!["Rafael".into(), "Bia".into()],
+            messages: vec![dm("d1", "Bia", "a".repeat(150), 200)],
+            pins: vec!["d1".into()],
+        });
+        data.dms.insert(dm_key("Rafael", "Ze"), DmConversation {
+            participants: vec!["Rafael".into(), "Ze".into()],
+            messages: vec![],
+            pins: vec![],
+        });
+        // conversa de terceiros não aparece p/ mim
+        data.dms.insert(dm_key("Bia", "Ze"), DmConversation {
+            participants: vec!["Bia".into(), "Ze".into()],
+            messages: vec![dm("d9", "Ze", "segredo".into(), 300)],
+            pins: vec!["d9".into()],
+        });
+
+        let members = known_members(&data, "Rafael");
+        let names: Vec<&str> = members.iter()
+            .map(|m| m["name"].as_str().unwrap()).collect();
+        // Bia uma vez só (perfil+known+DM), recente primeiro
+        assert_eq!(names.iter().filter(|n| **n == "Bia").count(), 1);
+        assert_eq!(members[0]["name"], "Bia");
+        assert_eq!(members[0]["last_seen_at"], 100);
+        assert!(names.contains(&"caio")); // só perfil: chave, sem relógio
+        assert!(names.contains(&"Ze")); // só DM comigo
+        let text = serde_json::to_string(&members).unwrap();
+        assert!(!text.contains("uid-bia-secreto"));
+        assert!(!text.contains("hash-secreto"));
+        assert!(!text.contains("user_id"));
+
+        let summaries = dm_summaries(&data, "Rafael");
+        assert_eq!(summaries.len(), 2); // a de terceiros fica fora
+        assert_eq!(summaries[0]["nick"], "Bia");
+        assert_eq!(summaries[0]["last_timestamp"], 200);
+        assert_eq!(summaries[0]["last_from"], "Bia");
+        assert_eq!(summaries[0]["last_content"].as_str().unwrap()
+            .chars().count(), MAX_DM_SUMMARY_CHARS + 1); // trecho + "…"
+        assert_eq!(summaries[1]["nick"], "Ze"); // vazia também entra
+        assert_eq!(summaries[1]["last_content"], "");
+        assert_eq!(summaries[1]["last_timestamp"], 0);
+
+        let pins = dm_pins_map(&data, "Rafael");
+        assert_eq!(pins["Bia"], serde_json::json!(["d1"]));
+        assert_eq!(pins["Ze"], serde_json::json!([]));
+        assert!(pins.get("segredo").is_none());
+    }
+
+    #[test]
+    fn restore_devolve_texto_original() {
+        let v: serde_json::Value = serde_json::from_str(&err_json_restore(
+            "🤖 Automod barrou sua mensagem.",
+            restore_channel("geral", "  oi @Bia  ", "m1", ""),
+        )).unwrap();
+        assert_eq!(v["event"], "error");
+        assert_eq!(v["message"], "🤖 Automod barrou sua mensagem.");
+        assert_eq!(v["restore"]["kind"], "channel");
+        assert_eq!(v["restore"]["channel_id"], "geral");
+        // conteúdo original, sem trim nem transformação
+        assert_eq!(v["restore"]["content"], "  oi @Bia  ");
+        assert_eq!(v["restore"]["reply_to_id"], "m1");
+        assert!(v["restore"]["attachment_id"].is_null());
+
+        let v: serde_json::Value = serde_json::from_str(&err_json_restore(
+            "⏳ Você está de castigo.",
+            restore_dm("Bia", "/shrug oi", "", "a1"),
+        )).unwrap();
+        assert_eq!(v["restore"]["kind"], "dm");
+        assert_eq!(v["restore"]["to"], "Bia");
+        assert_eq!(v["restore"]["content"], "/shrug oi");
+        assert!(v["restore"]["reply_to_id"].is_null());
+        assert_eq!(v["restore"]["attachment_id"], "a1");
     }
 }

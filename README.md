@@ -693,6 +693,37 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
 
 ---
 
+### 💬 Chat do dia a dia (2.7.0)
+
+- **Caixa multilinha** — **Enter** envia, **Shift+Enter** quebra
+  linha, colar texto de várias linhas preserva; a caixa cresce até
+  ~6 linhas com rolagem interna. Vale em canal, DM e chat da sala.
+- **Rolagem que não se perde** — mensagem nova não arrasta quem lê
+  histórico (botão "N novas mensagens ↓"), re-render preserva
+  rolagem, edição aberta e spoiler revelado, e imagem reserva
+  espaço para a tela não pular.
+- **DM completa** — reagir, responder, editar, apagar a própria,
+  fixar e buscar na DM, igual ao canal.
+- **Texto não some** — se o servidor recusar (automod, modo lento,
+  castigo), o texto volta para a caixa (ou vira rascunho do destino)
+  com o motivo.
+- **Quem reagiu** — passar o mouse/segurar o chip da reação mostra
+  os apelidos.
+- **Responder avisa o autor** — menção, som, push e caixa de
+  menções, sem duplicar se já mencionou com @.
+- **Rascunho guardado** — por canal/DM/sala, neste aparelho,
+  sobrevive fechar e abrir, com ✏️ na lista.
+- **Silenciar** — canal (🔕), pessoa, ou canal "só menções" pelo
+  menu ⋯; som/toast/push respeitam, contadores continuam. Vale
+  para o apelido em todos os aparelhos.
+- **Offline visíveis** — seção Offline na lista de membros (perfil
+  e DM clicáveis, "visto por último"); lista de DMs por conversa
+  recente, com prévia, horário e ✕ para fechar neste aparelho.
+- **Trocar de apelido avisa** o que fica no apelido velho (perfil,
+  cargo, DMs, código pessoal, silêncios) antes de confirmar.
+
+---
+
 ## ⚠️ Limites honestos (importante)
 
 1. **Microfone/câmera/tela exigem `localhost` ou HTTPS.** É regra do

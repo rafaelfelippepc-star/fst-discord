@@ -37,7 +37,19 @@ const api = new Function(
   " wantsMyCamera, outgoingVideoPlan, watchListsFor, canHearSoundboard," +
   " screenEchoWarning, activeTimeoutsCount, adminEditKey," +
   " adminRestoreDecision, sessionRevokedPlan, mobileVoiceSupport," +
-  " mediaSessionPlan };"
+  " mediaSessionPlan, composerKeyAction, COMPOSER_MAX_HEIGHT," +
+  " composerHeight, isNearBottom, shouldAutoScroll, newMessagesLabel," +
+  " anchoredScrollTop, reactionWhoLabel, spoilerKey, isDmMessage," +
+  " dmOtherNick, messageAuthorId, messageAuthorName, normalizeDrafts," +
+  " DRAFTS_MAX_ENTRIES, DRAFT_MAX_CHARS, restoreDecision," +
+  " replyTargetsMe, messageCallKind, normalizeNotifyPrefs," +
+  " notifyPrefsEqual, channelNotifyMode, isUserMuted," +
+  " withChannelNotifyMode, withToggledMutedUser, notifyDecision," +
+  " NOTIFY_MAX_CHANNELS, NOTIFY_MAX_USERS, normalizeKnownMembers," +
+  " offlineMembers, relativeTimeLabel, lastSeenLabel," +
+  " normalizeDmSummaries, dmSummaryFromMessages, mergeDmSummaries," +
+  " dmPreviewLabel, normalizeClosedDms, closedDmsFor, withClosedDm," +
+  " nickChangeWarning };"
 )();
 
 let passed = 0, failed = 0;
@@ -71,7 +83,19 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   outgoingVideoPlan, watchListsFor, canHearSoundboard,
   screenEchoWarning, activeTimeoutsCount, adminEditKey,
   adminRestoreDecision, sessionRevokedPlan, mobileVoiceSupport,
-  mediaSessionPlan } = api;
+  mediaSessionPlan, composerKeyAction, COMPOSER_MAX_HEIGHT,
+  composerHeight, isNearBottom, shouldAutoScroll, newMessagesLabel,
+  anchoredScrollTop, reactionWhoLabel, spoilerKey, isDmMessage,
+  dmOtherNick, messageAuthorId, messageAuthorName, normalizeDrafts,
+  DRAFTS_MAX_ENTRIES, DRAFT_MAX_CHARS, restoreDecision,
+  replyTargetsMe, messageCallKind, normalizeNotifyPrefs,
+  notifyPrefsEqual, channelNotifyMode, isUserMuted,
+  withChannelNotifyMode, withToggledMutedUser, notifyDecision,
+  NOTIFY_MAX_CHANNELS, NOTIFY_MAX_USERS, normalizeKnownMembers,
+  offlineMembers, relativeTimeLabel, lastSeenLabel,
+  normalizeDmSummaries, dmSummaryFromMessages, mergeDmSummaries,
+  dmPreviewLabel, normalizeClosedDms, closedDmsFor, withClosedDm,
+  nickChangeWarning } = api;
 
 // --- qualidade da conexão ---
 check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
@@ -735,7 +759,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     ["request_mentions", "read_state: readState", "fst-read-state-v1",
      "pendingReactions.has(key)", "clearPendingReactions(m.id)",
      "dm_message_updated", "linkPreviewCardHtml(m.link_preview)",
-     "visibilitychange", "noteMentionArrival(m)",
+     "visibilitychange", "noteMentionArrival(m, callKind)",
      'ownerAction("set_link_preview"']
       .every((n) => app250.includes(n)));
   const html250 = fs.readFileSync(path.join(dir, "web", "index.html"), "utf8");
@@ -880,6 +904,463 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   const html260 = fs.readFileSync(path.join(dir, "web", "index.html"), "utf8");
   check("cliente 2.6.0: dica de eco no audio da tela",
     html260.includes("Atenção ao eco"));
+}
+
+
+// --- pacote 2.7.0 (chat): caixa, rolagem, DM, restore, rascunho ---
+{
+  // 17) caixa multilinha
+  check("2.7.0 caixa: Enter envia, Shift+Enter quebra, Esc fecha",
+    composerKeyAction("Enter", false, false) === "send" &&
+    composerKeyAction("Enter", true, false) === "newline" &&
+    composerKeyAction("Escape", false, false) === "escape" &&
+    composerKeyAction("a", false, false) === null);
+  check("2.7.0 caixa: IME compondo nao envia no Enter",
+    composerKeyAction("Enter", false, true) === null &&
+    composerKeyAction("Escape", false, true) === null);
+  check("2.7.0 caixa: altura cresce ate o teto de 160px",
+    COMPOSER_MAX_HEIGHT === 160 &&
+    composerHeight(36) === 36 && composerHeight(160) === 160 &&
+    composerHeight(900) === 160 && composerHeight(0) === 0 &&
+    composerHeight("lixo") === 0);
+
+  // 18/19) rolagem preservada e mensagem nova sem arrastar
+  check("2.7.0 rolagem: perto do fim dentro do limiar de 120px",
+    isNearBottom({ scrollHeight: 1000, scrollTop: 500, clientHeight: 400 }) &&
+    isNearBottom({ scrollHeight: 1000, scrollTop: 480, clientHeight: 400 }) &&
+    !isNearBottom({ scrollHeight: 1000, scrollTop: 479, clientHeight: 400 }) &&
+    isNearBottom({ scrollHeight: 300, scrollTop: 0, clientHeight: 400 }));
+  check("2.7.0 rolagem: so rola perto do fim ou mensagem propria",
+    shouldAutoScroll({ nearBottom: true, mine: false }) &&
+    shouldAutoScroll({ nearBottom: false, mine: true }) &&
+    !shouldAutoScroll({ nearBottom: false, mine: false }));
+  check("2.7.0 rolagem: rotulo do botao de novas mensagens",
+    newMessagesLabel(1) === "1 nova mensagem ↓" &&
+    newMessagesLabel(3) === "3 novas mensagens ↓" &&
+    newMessagesLabel(0) === "0 novas mensagens ↓");
+  check("2.7.0 rolagem: ancora mantem a mensagem visivel no lugar",
+    anchoredScrollTop(500, 10, 60) === 550 &&
+    anchoredScrollTop(500, 60, 10) === 450 &&
+    anchoredScrollTop(500, 10, 10) === 500);
+  check("2.7.0 spoiler: chave estavel por mensagem/posicao/conteudo",
+    spoilerKey("m1", 0, "segredo") === spoilerKey("m1", 0, "segredo") &&
+    spoilerKey("m1", 0, "segredo") !== spoilerKey("m1", 1, "segredo") &&
+    spoilerKey("m1", 0, "segredo") !== spoilerKey("m1", 0, "outro") &&
+    spoilerKey("m1", 0, "segredo") !== spoilerKey("m2", 0, "segredo"));
+
+  // 20/25) DM completa + quem reagiu
+  check("2.7.0 dm: reconhece DM e o outro lado sem caixa",
+    isDmMessage({ from: "Rafa", to: "Bia" }) &&
+    !isDmMessage({ channel_id: "geral", author: "Rafa" }) &&
+    dmOtherNick({ from: "Rafa", to: "Bia" }, "rafa") === "Bia" &&
+    dmOtherNick({ from: "Bia", to: "Rafa" }, "Rafa") === "Bia");
+  check("2.7.0 dm: autor unificado canal/DM",
+    messageAuthorId({ author_id: "a" }) === "a" &&
+    messageAuthorId({ from_id: "b" }) === "b" &&
+    messageAuthorName({ author: "Rafa" }) === "Rafa" &&
+    messageAuthorName({ from: "Bia" }) === "Bia");
+  check("2.7.0 reacao: quem reagiu com apelidos",
+    reactionWhoLabel({ users: ["1", "2"], names: ["Rafa", "Bia"] }) === "Rafa, Bia");
+  check("2.7.0 reacao: legado sem nome vira contagem",
+    reactionWhoLabel({ users: ["1", "2", "3"], names: ["", "", ""] }) === "3 pessoa(s)" &&
+    reactionWhoLabel({ users: ["1", "2"] }) === "2 pessoa(s)");
+  check("2.7.0 reacao: misto apelido + legado, e vazio",
+    reactionWhoLabel({ users: ["1", "2", "3"], names: ["", "Caio", ""] }) ===
+      "Caio, 2 pessoa(s)" &&
+    reactionWhoLabel({ users: [], names: [] }) === "ninguém" &&
+    reactionWhoLabel(null) === "ninguém");
+  {
+    const legado = [{ emoji: "👍", users: ["outro1", "outro2"], names: [] }];
+    const comigo = optimisticReactions(legado, "👍", "eu", true, "Rafa");
+    check("2.7.0 reacao otimista: names paralelo, legado ganha vazio",
+      comigo[0].users.join() === "outro1,outro2,eu" &&
+      JSON.stringify(comigo[0].names) === JSON.stringify(["", "", "Rafa"]) &&
+      reactionWhoLabel(comigo[0]) === "Rafa, 2 pessoa(s)");
+    const semMim = optimisticReactions(comigo, "👍", "eu", false, "Rafa");
+    check("2.7.0 reacao otimista: tirar remove users e names juntos",
+      semMim[0].users.join() === "outro1,outro2" &&
+      JSON.stringify(semMim[0].names) === JSON.stringify(["", ""]));
+  }
+
+  // 27) rascunho persistido: tetos, poda, vazio fora
+  {
+    const norm = normalizeDrafts({ v: 1, drafts: {
+      "chan:geral": { text: "oi", at: 10 },
+      "dm:bia": { text: "   ", at: 20 },
+      "chan:sumiu": { text: "velho", at: 5 },
+      "voice:sala": "texto puro",
+    } }, ["chan:geral", "dm:bia", "voice:sala"]);
+    check("2.7.0 rascunho: poda destino inexistente e vazio",
+      Object.keys(norm).sort().join() === "chan:geral,voice:sala" &&
+      norm["voice:sala"].text === "texto puro");
+    const muitos = {};
+    for (let i = 0; i < DRAFTS_MAX_ENTRIES + 20; i++)
+      muitos["chan:c" + i] = { text: "x", at: i };
+    const cortado = normalizeDrafts({ drafts: muitos });
+    check("2.7.0 rascunho: teto de entradas fica com os recentes",
+      Object.keys(cortado).length === DRAFTS_MAX_ENTRIES &&
+      !!cortado["chan:c" + (DRAFTS_MAX_ENTRIES + 19)] &&
+      !cortado["chan:c0"]);
+    const grande = normalizeDrafts({ drafts: {
+      "chan:a": { text: "y".repeat(DRAFT_MAX_CHARS + 500), at: 1 } } });
+    check("2.7.0 rascunho: teto de caracteres por rascunho",
+      grande["chan:a"].text.length === DRAFT_MAX_CHARS);
+    check("2.7.0 rascunho: lixo vira vazio",
+      Object.keys(normalizeDrafts(null)).length === 0 &&
+      Object.keys(normalizeDrafts("x")).length === 0 &&
+      Object.keys(normalizeDrafts({ drafts: { a: 42 } })).length === 0);
+  }
+
+  // 21) restore sem perder texto
+  check("2.7.0 restore: mesmo destino e caixa vazia devolve o texto",
+    restoreDecision({ content: "oi", currentKey: "chan:a",
+      restoreKey: "chan:a", currentValue: "" }).action === "fill-current" &&
+    restoreDecision({ content: "oi", currentKey: "chan:a",
+      restoreKey: "chan:a", currentValue: "oi" }).action === "fill-current");
+  check("2.7.0 restore: ja digitou outra coisa, junta sem perder",
+    JSON.stringify(restoreDecision({ content: "recusado",
+      currentKey: "chan:a", restoreKey: "chan:a",
+      currentValue: "novo texto" })) ===
+    JSON.stringify({ action: "merge-current",
+                     text: "novo texto\nrecusado" }));
+  check("2.7.0 restore: outro destino vira rascunho dele",
+    restoreDecision({ content: "oi", currentKey: "chan:b",
+      restoreKey: "dm:bia", currentValue: "digitando",
+      existingDraft: "" }).action === "save-draft");
+  check("2.7.0 restore: rascunho diferente nao e sobrescrito, junta",
+    JSON.stringify(restoreDecision({ content: "recusado",
+      currentKey: "chan:b", restoreKey: "dm:bia",
+      existingDraft: "rascunho dela" })) ===
+    JSON.stringify({ action: "merge-draft",
+                     text: "rascunho dela\nrecusado" }));
+  check("2.7.0 restore: ja postou ou ja guardado nao duplica",
+    restoreDecision({ content: "oi", currentKey: "chan:a",
+      restoreKey: "chan:a", currentValue: "",
+      alreadyPosted: true }).action === "ignore-posted" &&
+    restoreDecision({ content: "oi", currentKey: "chan:a",
+      restoreKey: "chan:a", currentValue: "oi\noutra" }).action ===
+      "already-current" &&
+    restoreDecision({ content: "oi", currentKey: "chan:b",
+      restoreKey: "dm:bia", existingDraft: "oi" }).action ===
+      "already-draft" &&
+    restoreDecision({ content: "  ", currentKey: "chan:a",
+      restoreKey: "chan:a" }).action === "ignore-empty");
+
+  // protocolos/travas no cliente
+  const app270 = fs.readFileSync(path.join(dir, "web", "app.js"), "utf8");
+  check("cliente 2.7.0: eventos DM completos presentes",
+    ['"dm_reaction"', '"dm_edit_message"', '"dm_delete_message"',
+     '"dm_pin_message"', '"dm_unpin_message"', '"search_dm"',
+     '"dm_message_deleted"', '"dm_pins_updated"', '"dm_search_results"',
+     "msg.dm_pins", "state.dmPins", "dmPinsFor(", "updatePinsUi()"]
+      .every((n) => app270.includes(n)));
+  check("cliente 2.7.0: restore, rascunho persistido e caixa multilinha",
+    ["applyRestore(msg.restore)", "restoreDecision({",
+     "pendingReplyByDest", '"fst-drafts-v1"', "normalizeDrafts(",
+     "pruneDraftsToKnown()", "draftIndicatorHtml(", "updateDraftIndicators()",
+     "composerKeyAction(e.key", "e.isComposing", "resizeComposer()",
+     "saveDraft(); // rascunho persistido"]
+      .every((n) => app270.includes(n)));
+  check("cliente 2.7.0: rolagem, spoiler, edicao e quem reagiu",
+    ["captureScrollState()", "restoreScrollState(capScroll)",
+     "captureOpenEditor()", "restoreOpenEditor(capEditor",
+     "revealedSpoilers", "spoilerKey(m.id, index",
+     "newMessagesCount", "updateNewMessagesButton()",
+     "reactionWhoLabel(r)", "data-who=", "aria-label=",
+     "longPressed", "}, 500);", "rememberAttachmentDims("]
+      .every((n) => app270.includes(n)));
+  check("cliente 2.7.0: reply na DM no texto e no anexo",
+    (app270.match(/payload\.reply_to_id = replyingTo\.id/g) || []).length >= 1 &&
+    app270.includes("isDmMessage(replyingTo)"));
+  const html270 = fs.readFileSync(path.join(dir, "web", "index.html"), "utf8");
+  check("cliente 2.7.0: textarea rows=1 e botao de novas mensagens",
+    html270.includes('<textarea id="msg-input" rows="1"') &&
+    html270.includes('id="new-messages-btn"') &&
+    html270.includes("Novas mensagens ↓") &&
+    !html270.includes('<input id="msg-input"'));
+  const css270 = fs.readFileSync(path.join(dir, "web", "style.css"), "utf8");
+  check("css 2.7.0: caixa com teto, botao flutuante, ✏️ e imagem reservada",
+    css270.includes("max-height: 160px") &&
+    css270.includes("#new-messages-btn") &&
+    css270.includes(".draft-indicator") &&
+    css270.includes("aspect-ratio: 4 / 3") &&
+    css270.includes(".link-preview-img"));
+
+  // 26) responder avisa o autor: author_id, citacao antiga, sistema
+  check("2.7.0 social reply: author_id igual ao meu avisa",
+    replyTargetsMe({ author: "Rafa", author_id: "u1" }, "Rafa", "u1") &&
+    !replyTargetsMe({ author: "Bia", author_id: "u2" }, "Rafa", "u1"));
+  check("2.7.0 social reply: citacao antiga sem author_id vale pelo apelido",
+    replyTargetsMe({ author: "rafa" }, "Rafa", "u1") &&
+    replyTargetsMe({ author: "Rafa", author_id: "" }, "Rafa", "u1") &&
+    !replyTargetsMe({ author: "Bia" }, "Rafa", "u1"));
+  check("2.7.0 social reply: com author_id de outro, apelido nao basta",
+    !replyTargetsMe({ author: "Rafa", author_id: "u-outro" }, "Rafa", "u1"));
+  check("2.7.0 social reply: sistema nunca e alvo",
+    !replyTargetsMe({ author: "Sistema", author_id: "fst-system" }, "Sistema", "u1") &&
+    !replyTargetsMe({ author: "Sistema" }, "Sistema", "u1") &&
+    !replyTargetsMe(null, "Rafa", "u1"));
+  check("2.7.0 social reply: kind reply uma vez so, mesmo com @ junto",
+    messageCallKind({ author: "Bia", author_id: "u2", content: "@Rafa olha",
+      reply_to: { author: "Rafa", author_id: "u1" } }, "Rafa", "u1") === "reply" &&
+    messageCallKind({ author: "Bia", author_id: "u2", content: "olha isso",
+      reply_to: { author: "Rafa", author_id: "u1" } }, "Rafa", "u1") === "reply");
+  check("2.7.0 social reply: so @ e mention; comum e null",
+    messageCallKind({ author: "Bia", author_id: "u2", content: "oi @Rafa" },
+      "Rafa", "u1") === "mention" &&
+    messageCallKind({ author: "Bia", author_id: "u2", content: "oi gente" },
+      "Rafa", "u1") === null &&
+    messageCallKind({ author: "Bia", author_id: "u2", content: "oi @Rafa2" },
+      "Rafa", "u1") === null);
+  check("2.7.0 social reply: minha mensagem nao me chama (nem auto-resposta)",
+    messageCallKind({ author: "Rafa", author_id: "u1", content: "@Rafa eu",
+      reply_to: { author: "Rafa", author_id: "u1" } }, "Rafa", "u1") === null &&
+    messageCallKind({ author: "Rafa", content: "@Rafa legado" },
+      "Rafa", "u1") === null);
+  check("2.7.0 social reply: sistema mencionando continua mention",
+    messageCallKind({ author: "Sistema", author_id: "fst-system",
+      content: "bem-vindo @Rafa", system: true }, "Rafa", "u1") === "mention");
+
+  // 28) silenciar canal/pessoa + so-mencoes: normalizacao e decisao
+  {
+    const prefs = normalizeNotifyPrefs({
+      muted_channels: ["geral", "geral", " com espaco ", "", "x".repeat(65), "jogos"],
+      mentions_only_channels: ["geral", "avisos"],
+      muted_users: ["Bia", "bia", "Rafa", "  Caio  ", ""],
+    }, "Rafa");
+    check("2.7.0 social silencio: normaliza, dedup, silenciado vence, sem eu",
+      JSON.stringify(prefs.muted_channels) === JSON.stringify(["geral", "jogos"]) &&
+      JSON.stringify(prefs.mentions_only_channels) === JSON.stringify(["avisos"]) &&
+      JSON.stringify(prefs.muted_users) === JSON.stringify(["Bia", "Caio"]));
+    check("2.7.0 social silencio: lixo vira estado vazio",
+      JSON.stringify(normalizeNotifyPrefs(null)) ===
+        JSON.stringify({ muted_channels: [], mentions_only_channels: [],
+                         muted_users: [] }) &&
+      JSON.stringify(normalizeNotifyPrefs("x", "Rafa").muted_users) === "[]");
+    const muitos = { muted_channels: [], muted_users: [] };
+    for (let i = 0; i < NOTIFY_MAX_CHANNELS + 30; i++)
+      muitos.muted_channels.push("c" + i);
+    for (let i = 0; i < NOTIFY_MAX_USERS + 30; i++)
+      muitos.muted_users.push("user" + i);
+    const cortado = normalizeNotifyPrefs(muitos, "Rafa");
+    check("2.7.0 social silencio: tetos 100 canais / 200 pessoas",
+      cortado.muted_channels.length === NOTIFY_MAX_CHANNELS &&
+      cortado.muted_users.length === NOTIFY_MAX_USERS);
+    check("2.7.0 social silencio: igualdade sem depender de ordem/caixa",
+      notifyPrefsEqual(
+        { muted_channels: ["b", "a"], muted_users: ["Bia"] },
+        { muted_channels: ["a", "b"], muted_users: ["bia"] }) &&
+      !notifyPrefsEqual({ muted_channels: ["a"] }, { muted_channels: ["b"] }));
+  }
+  {
+    let prefs = normalizeNotifyPrefs(null, "Rafa");
+    prefs = withChannelNotifyMode(prefs, "geral", "muted");
+    check("2.7.0 social silencio: modo muted entra na lista certa",
+      channelNotifyMode(prefs, "geral") === "muted" &&
+      prefs.muted_channels.includes("geral"));
+    prefs = withChannelNotifyMode(prefs, "geral", "mentions");
+    check("2.7.0 social silencio: trocar p/ so-mencoes sai do silenciado",
+      channelNotifyMode(prefs, "geral") === "mentions" &&
+      !prefs.muted_channels.includes("geral") &&
+      prefs.mentions_only_channels.includes("geral"));
+    prefs = withChannelNotifyMode(prefs, "geral", "all");
+    check("2.7.0 social silencio: avisar tudo limpa as duas listas",
+      channelNotifyMode(prefs, "geral") === "all" &&
+      !prefs.muted_channels.length && !prefs.mentions_only_channels.length);
+    const antes = normalizeNotifyPrefs({ muted_channels: ["a"] }, "Rafa");
+    const depois = withChannelNotifyMode(antes, "b", "muted");
+    check("2.7.0 social silencio: mudanca e imutavel (original intacto)",
+      antes.muted_channels.join() === "a" &&
+      depois.muted_channels.join() === "a,b");
+  }
+  {
+    let prefs = withToggledMutedUser(null, "Bia", "Rafa");
+    check("2.7.0 social silencio: silenciar pessoa sem caixa",
+      isUserMuted(prefs, "bia") && isUserMuted(prefs, "BIA") &&
+      !isUserMuted(prefs, "Caio"));
+    prefs = withToggledMutedUser(prefs, "BIA", "Rafa");
+    check("2.7.0 social silencio: dessilenciar pessoa",
+      !isUserMuted(prefs, "Bia") && !prefs.muted_users.length);
+    const eu = withToggledMutedUser(prefs, "rafa", "Rafa");
+    check("2.7.0 social silencio: nao silencia a si mesmo",
+      !isUserMuted(eu, "Rafa") && notifyPrefsEqual(eu, prefs));
+  }
+  {
+    const prefs = { muted_channels: ["geral"],
+      mentions_only_channels: ["avisos"], muted_users: ["Bia"] };
+    const dec = (channelId, author, direct) =>
+      notifyDecision({ prefs, channelId, author, direct }).alert;
+    check("2.7.0 social silencio: canal silenciado nem mencao/resposta avisa",
+      !dec("geral", "Caio", false) && !dec("geral", "Caio", true));
+    check("2.7.0 social silencio: so-mencoes cala comum, avisa direto",
+      !dec("avisos", "Caio", false) && dec("avisos", "Caio", true));
+    check("2.7.0 social silencio: pessoa silenciada nao avisa em canal nem DM",
+      !dec("livre", "bia", true) && !dec("livre", "Bia", false) &&
+      !dec(null, "Bia", true));
+    check("2.7.0 social silencio: resto avisa normal (canal livre e DM)",
+      dec("livre", "Caio", false) && dec("livre", "Caio", true) &&
+      dec(null, "Caio", true));
+    const cheio = {
+      muted_channels: Array.from({ length: NOTIFY_MAX_CHANNELS },
+        (_, i) => "c" + String(i).padStart(3, "0")),
+      mentions_only_channels: ["avisos"],
+      muted_users: Array.from({ length: NOTIFY_MAX_USERS },
+        (_, i) => "user" + String(i).padStart(3, "0")),
+    };
+    const recusado = withChannelNotifyMode(cheio, "avisos", "muted");
+    check("2.7.0 social silencio: no teto nao expulsa outro canal nem perde modo",
+      channelNotifyMode(recusado, "avisos") === "mentions" &&
+      recusado.muted_channels.length === NOTIFY_MAX_CHANNELS &&
+      recusado.muted_channels.includes("c099"));
+    const recusadoUser = withToggledMutedUser(cheio, "NovaPessoa", "Rafa");
+    check("2.7.0 social silencio: no teto nao expulsa outra pessoa",
+      !isUserMuted(recusadoUser, "NovaPessoa") &&
+      recusadoUser.muted_users.length === NOTIFY_MAX_USERS);
+    check("2.7.0 social silencio: motivo da decisao e explicito",
+      notifyDecision({ prefs, channelId: "geral", author: "Caio",
+        direct: true }).reason === "channel-muted" &&
+      notifyDecision({ prefs, channelId: null, author: "Bia",
+        direct: true }).reason === "user-muted" &&
+      notifyDecision({ prefs, channelId: "avisos", author: "Caio",
+        direct: false }).reason === "mentions-only");
+  }
+
+  // 29) offline visiveis, lista de DMs, fechar conversa, apelido
+  {
+    const known = [
+      { name: "Bia", last_seen_at: 100 },
+      { name: "bia", last_seen_at: 300 },
+      { name: "Caio", last_seen_at: 200 },
+      { name: "Rafa", last_seen_at: 999 },
+      { name: "Duda", last_seen_at: 50 },
+      { name: "", last_seen_at: 10 },
+      "lixo",
+    ];
+    const off = offlineMembers(known, ["Caio", "Rafa"], "Rafa");
+    check("2.7.0 social offline: sem online, sem eu, sem duplicar, recentes 1o",
+      off.map((m) => m.name).join() === "bia,Duda" &&
+      off[0].last_seen_at === 300);
+    check("2.7.0 social offline: quem entra some da secao (vira online)",
+      offlineMembers(known, ["Caio", "Rafa", "Bia"], "Rafa")
+        .map((m) => m.name).join() === "Duda");
+    check("2.7.0 social offline: normalize dedup fica com visto maior",
+      normalizeKnownMembers(known)[0].name === "Rafa" &&
+      normalizeKnownMembers(null).length === 0);
+  }
+  {
+    const now = 1700000000000;
+    check("2.7.0 social tempo: relativo agora/min/h/ontem/dias/data",
+      relativeTimeLabel(now - 30000, now) === "agora" &&
+      relativeTimeLabel(now - 5 * 60000, now) === "há 5 min" &&
+      relativeTimeLabel(now - 3 * 3600000, now) === "há 3h" &&
+      relativeTimeLabel(now - 26 * 3600000, now) === "ontem" &&
+      relativeTimeLabel(now - 3 * 86400000, now) === "há 3 dias" &&
+      relativeTimeLabel(0, now) === "");
+    check("2.7.0 social tempo: visto por ultimo com gramatica",
+      lastSeenLabel(now - 30000, now) === "visto por último agora" &&
+      lastSeenLabel(now - 5 * 60000, now) === "visto por último há 5 min" &&
+      lastSeenLabel(now - 26 * 3600000, now) === "visto por último ontem" &&
+      lastSeenLabel(0, now) === "" &&
+      /^visto por último em \d{2}\/\d{2}/.test(
+        lastSeenLabel(now - 40 * 86400000, now)));
+  }
+  {
+    const summaries = [
+      { nick: "Bia", last_content: "oi do servidor", last_timestamp: 100,
+        last_from: "Bia" },
+      { nick: "Caio", last_content: "fala", last_timestamp: 300,
+        last_from: "Rafa" },
+      { nick: "Rafa", last_content: "eu mesmo", last_timestamp: 999,
+        last_from: "Rafa" },
+    ];
+    const loaded = {
+      Bia: [{ from: "Rafa", to: "Bia", content: "resposta nova",
+              timestamp: 400 }],
+      Duda: [{ from: "Duda", to: "Rafa", content: "",
+               attachment: { name: "print.png" }, timestamp: 200 }],
+      Vazia: [],
+    };
+    const rows = mergeDmSummaries(summaries, loaded, "Rafa");
+    check("2.7.0 social dm lista: funde resumo+carregadas, recente 1o, sem eu",
+      rows.map((r) => r.nick).join() === "Bia,Caio,Duda,Vazia" &&
+      rows[0].last_content === "resposta nova" &&
+      rows[0].last_from === "Rafa");
+    check("2.7.0 social dm lista: carregada velha nao volta no tempo",
+      mergeDmSummaries(summaries,
+        { Caio: [{ from: "Caio", content: "velha", timestamp: 10 }] },
+        "Rafa").find((r) => r.nick === "Caio").last_content === "fala");
+    check("2.7.0 social dm lista: empate vale a carregada (edicao/apagada)",
+      mergeDmSummaries(summaries,
+        { Caio: [{ from: "Rafa", content: "editada", timestamp: 300 }] },
+        "Rafa").find((r) => r.nick === "Caio").last_content === "editada");
+    check("2.7.0 social dm previa: voce, anexo, vazia, quebra de linha",
+      dmPreviewLabel(rows[0], "Rafa") === "Você: resposta nova" &&
+      dmPreviewLabel(rows[2], "Rafa") === "[anexo: print.png]" &&
+      dmPreviewLabel(rows[3], "Rafa") === "Sem mensagens ainda" &&
+      dmPreviewLabel({ last_content: "linha1\nlinha2  fim",
+        last_from: "Bia" }, "Rafa") === "linha1 linha2 fim");
+    check("2.7.0 social dm resumo: da lista carregada e normalize dedup",
+      dmSummaryFromMessages("Bia", []).last_timestamp === 0 &&
+      normalizeDmSummaries([
+        { nick: "Bia", last_timestamp: 1 }, { nick: "bia", last_timestamp: 2 },
+      ]).length === 1);
+  }
+  {
+    let map = withClosedDm({}, "Rafa", "Bia", true);
+    check("2.7.0 social dm fechar: fecha so p/ meu apelido neste aparelho",
+      closedDmsFor(map, "rafa").join() === "bia" &&
+      closedDmsFor(map, "Outro").length === 0);
+    map = withClosedDm(map, "Rafa", "BIA", false);
+    check("2.7.0 social dm fechar: reabrir tira da lista (mensagem nova/abrir)",
+      closedDmsFor(map, "Rafa").length === 0 &&
+      Object.keys(map).length === 0);
+    check("2.7.0 social dm fechar: nao fecha conversa consigo mesmo",
+      Object.keys(withClosedDm({}, "Rafa", "rafa", true)).length === 0);
+    check("2.7.0 social dm fechar: normalize lixo e teto por dono",
+      Object.keys(normalizeClosedDms("lixo")).length === 0 &&
+      normalizeClosedDms({ rafa: Array.from({ length: 250 },
+        (_, i) => "user" + i) }).rafa.length === 200);
+  }
+  {
+    const aviso = nickChangeWarning("Rafa", "RafaNovo");
+    check("2.7.0 social apelido: aviso lista o que fica no apelido velho",
+      aviso.includes('"Rafa"') && aviso.includes('"RafaNovo"') &&
+      aviso.includes("perfil") && aviso.includes("cargo") &&
+      aviso.includes("DMs") && aviso.includes("código pessoal") &&
+      aviso.includes("silêncios") && aviso.includes("pessoa nova"));
+    check("2.7.0 social apelido: sem troca ou so caixa nao avisa",
+      nickChangeWarning("Rafa", "Rafa") === "" &&
+      nickChangeWarning("Rafa", "rafa") === "" &&
+      nickChangeWarning("", "Novo") === "" &&
+      nickChangeWarning("Rafa", "  ") === "");
+  }
+  check("cliente 2.7.0 social: protocolo de silencio sem loop",
+    ['"set_notify_prefs"', 'case "notify_prefs":',
+     "applyNotifyPrefsFromServer(msg.notify_prefs)",
+     "normalizeNotifyPrefs(msg.notify_prefs, state.name)",
+     "pendingNotifyPrefs", "changeNotifyPrefs("]
+      .every((n) => app270.includes(n)));
+  check("cliente 2.7.0 social: menus de canal/membro/perfil/DM/offline",
+    ["Silenciar canal", "Só menções", "Avisar tudo",
+     "Silenciar pessoa", "Dessilenciar", "openOfflineMemberMenu(",
+     "openDmMenu(", "data-dm-close", "closeDmConversation(",
+     "Offline —", "visto por último", "respondeu você"]
+      .every((n) => app270.includes(n)));
+  check("cliente 2.7.0 social: welcome offline/dms e fechadas locais",
+    ["msg.known_members", "msg.dm_summaries", '"fst-closed-dms-v1"',
+     "mergeDmSummaries(state.dmSummaries, state.dms, state.name)",
+     "isDmClosed(other)", "refreshDmSummaryFromList(other)"]
+      .every((n) => app270.includes(n)));
+  check("cliente 2.7.0 social: aviso de apelido nos dois caminhos",
+    ["nickChangeWarning(state.name, nickTyped)",
+     "nickChangeWarning(settings.nick, nick)"]
+      .every((n) => app270.includes(n)) &&
+    html270.includes("começa como pessoa nova") &&
+    html270.includes("responderem uma mensagem minha"));
+  check("css 2.7.0 social: esmaecido, previa DM, offline, resposta",
+    [".badge-muted", ".dm-preview", ".dm-row-btn", ".member.offline",
+     ".notify-indicator", ".msg.replied-to-me", ".mention-kind"]
+      .every((n) => css270.includes(n)));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

@@ -946,5 +946,115 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   fs.rmSync(uploads260, { recursive: true, force: true });
 }
 
+
+// ---------- 2.7.0 pacote 2: chat/DM/social ----------
+{
+  const s270 = startServer(3210);
+  check("2.7.0 servidor sobe", await waitHealth(3210));
+  const RA = new Client(3210, "Rafa", "user-ra270"); await RA.open();
+  const BI = new Client(3210, "Bia", "user-bi270"); await BI.open();
+  const CA = new Client(3210, "Caio", "user-ca270"); await CA.open();
+  RA.send({ event: "hello", name: "Rafa", user_id: "user-ra270" });
+  BI.send({ event: "hello", name: "Bia", user_id: "user-bi270" });
+  CA.send({ event: "hello", name: "Caio", user_id: "user-ca270" });
+  const wRA = await RA.waitFor(m => m.event === "welcome");
+  await BI.waitFor(m => m.event === "welcome");
+  await CA.waitFor(m => m.event === "welcome");
+  check("2.7.0 welcome traz known_members/dm_summaries/notify_prefs/dm_pins",
+    Array.isArray(wRA.known_members) && Array.isArray(wRA.dm_summaries) &&
+    !!wRA.notify_prefs && !!wRA.dm_pins);
+
+  // responder avisa o autor sem @ no texto
+  RA.clear(); BI.clear();
+  RA.send({ event: "message", channel_id: "geral", content: "alguem topa hoje?" });
+  const m1 = await BI.waitFor(m => m.event === "message" && m.message.author === "Rafa");
+  BI.send({ event: "message", channel_id: "geral", content: "topo!",
+    reply_to_id: m1.message.id });
+  const m2 = await RA.waitFor(m => m.event === "message" && m.message.author === "Bia");
+  check("2.7.0 resposta carrega reply_to.author_id",
+    m2?.message.reply_to?.author_id === "user-ra270");
+  RA.clear();
+  RA.send({ event: "request_mentions" });
+  const mentions = await RA.waitFor(m => m.event === "mentions");
+  check("2.7.0 resposta entra na caixa de mencoes como reply",
+    (mentions?.items || []).some(i => i.message_id === m2.message.id && i.is_reply));
+
+  // reacao mostra quem reagiu
+  BI.clear();
+  BI.send({ event: "reaction", channel_id: "geral", message_id: m1.message.id, emoji: "🔥" });
+  const react = await RA.waitFor(m => m.event === "message_updated" &&
+    (m.message.reactions || []).some(r => r.emoji === "🔥"));
+  check("2.7.0 reacao traz names de quem reagiu",
+    (react?.message.reactions.find(r => r.emoji === "🔥")?.names || []).includes("Bia"));
+
+  // DM completa: responder, reagir, editar, fixar, buscar, apagar
+  RA.clear(); BI.clear();
+  RA.send({ event: "dm_message", to: "Bia", content: "oi João, viu o jogo?" });
+  const dm1 = await BI.waitFor(m => m.event === "dm_message" && m.message.from === "Rafa");
+  BI.send({ event: "dm_message", to: "Rafa", content: "vi sim!",
+    reply_to_id: dm1.message.id });
+  const dm2 = await RA.waitFor(m => m.event === "dm_message" && m.message.from === "Bia");
+  check("2.7.0 DM responder com reply_to", dm2?.message.reply_to?.id === dm1.message.id);
+  BI.send({ event: "dm_reaction", to: "Rafa", message_id: dm1.message.id, emoji: "👍" });
+  const dmReact = await RA.waitFor(m => m.event === "dm_message_updated" &&
+    (m.message.reactions || []).length);
+  check("2.7.0 DM reagir com names",
+    (dmReact?.message.reactions[0]?.names || []).includes("Bia"));
+  BI.send({ event: "dm_edit_message", to: "Rafa", message_id: dm2.message.id,
+    content: "vi sim, jogao!" });
+  const dmEdit = await RA.waitFor(m => m.event === "dm_message_updated" &&
+    m.message.id === dm2.message.id && m.message.edited);
+  check("2.7.0 DM editar a propria", !!dmEdit);
+  RA.send({ event: "dm_pin_message", to: "Bia", message_id: dm1.message.id });
+  const dmPins = await BI.waitFor(m => m.event === "dm_pins_updated");
+  check("2.7.0 DM fixar avisa os dois lados",
+    (dmPins?.pins || []).includes(dm1.message.id));
+  RA.clear();
+  RA.send({ event: "search_dm", to: "Bia", query: "joao" });
+  const dmSearch = await RA.waitFor(m => m.event === "dm_search_results");
+  check("2.7.0 buscar na DM sem acento",
+    (dmSearch?.messages || []).some(m => m.id === dm1.message.id));
+  // terceiro nao mexe na DM dos outros
+  RA.clear(); BI.clear();
+  CA.send({ event: "dm_reaction", to: "Bia", message_id: dm1.message.id, emoji: "😂" });
+  await sleep(500);
+  check("2.7.0 terceiro nao reage na DM alheia",
+    !RA.msgs.some(m => m.event === "dm_message_updated"));
+  BI.send({ event: "dm_delete_message", to: "Rafa", message_id: dm2.message.id });
+  const dmDel = await RA.waitFor(m => m.event === "dm_message_deleted");
+  check("2.7.0 DM apagar a propria", dmDel?.message_id === dm2.message.id);
+
+  // silenciar: grava e confirma sanitizado
+  RA.clear();
+  RA.send({ event: "set_notify_prefs", muted_channels: ["geral"],
+    mentions_only_channels: [], muted_users: ["Caio", "Rafa"] });
+  const prefs = await RA.waitFor(m => m.event === "notify_prefs");
+  check("2.7.0 set_notify_prefs confirma sem silenciar a si mesmo",
+    (prefs?.notify_prefs.muted_channels || []).includes("geral") &&
+    (prefs?.notify_prefs.muted_users || []).includes("Caio") &&
+    !(prefs?.notify_prefs.muted_users || []).includes("Rafa"));
+
+  // texto nao some: chat de sala de voz sem estar na sala devolve restore
+  const voiceChan = (wRA.channels || []).find(c => c.type === "voice" && !c.afk);
+  RA.clear();
+  RA.send({ event: "message", channel_id: voiceChan.id, content: "texto que nao pode sumir" });
+  const err = await RA.waitFor(m => m.event === "error" && m.restore);
+  check("2.7.0 recusa devolve restore com o texto",
+    err?.restore?.content === "texto que nao pode sumir" &&
+    err.restore.channel_id === voiceChan.id);
+
+  // resumo de DM e offline no welcome de quem volta
+  const RA2 = new Client(3210, "Rafa", "user-ra270"); await RA2.open();
+  RA2.send({ event: "hello", name: "Rafa", user_id: "user-ra270" });
+  const wRA2 = await RA2.waitFor(m => m.event === "welcome");
+  check("2.7.0 welcome traz resumo da DM e prefs guardadas",
+    (wRA2.dm_summaries || []).some(s => s.nick === "Bia" && s.last_timestamp > 0) &&
+    (wRA2.notify_prefs.muted_channels || []).includes("geral") &&
+    (wRA2.dm_pins.Bia || []).includes(dm1.message.id));
+  RA.close(); BI.close(); CA.close(); RA2.close(); s270.proc.kill();
+  await sleep(300);
+  try { fs.unlinkSync(s270.dataFile); } catch {}
+}
+
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);

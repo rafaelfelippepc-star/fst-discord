@@ -183,7 +183,10 @@ try {
       <!-- Chat de texto: painel lateral recolhível (não empurra o palco) -->
       <section id="chat-panel">
         <div id="messages-wrap">
-          <div id="messages"></div>
+          <div id="messages-scroll-wrap">
+            <div id="messages"></div>
+            <button id="new-messages-btn" class="hidden" title="Ir para as mensagens novas">Novas mensagens ↓</button>
+          </div>
           <div id="typing-bar"></div>
           <div id="input-area">
             <div id="reply-bar" class="hidden">
@@ -194,7 +197,7 @@ try {
             <div id="autocomplete-box" class="hidden" role="listbox" aria-label="Sugestões"></div>
             <div id="input-box">
               <button id="attach-btn" title="Enviar imagem ou arquivo (ou cole com Ctrl+V, ou arraste para o chat)">📎</button>
-              <input id="msg-input" type="text" placeholder="Conversar em #geral — @pessoa, #canal, :emoji, /ajuda" autocomplete="off" maxlength="2000">
+              <textarea id="msg-input" rows="1" placeholder="Conversar em #geral — @pessoa, #canal, :emoji, /ajuda" autocomplete="off" maxlength="2000" aria-label="Mensagem (Enter envia, Shift+Enter quebra linha)" title="Enter envia · Shift+Enter quebra linha"></textarea>
               <button id="emoji-btn" title="Emojis">😀</button>
               <button id="send-btn">Enviar</button>
             </div>
@@ -216,6 +219,7 @@ try {
     <h3 id="login-title">FST — Fracos e sem talento</h3>
     <p>Escolha seu apelido para entrar. Ele fica salvo neste navegador.</p>
     <input id="nick-input" type="text" placeholder="Seu apelido" maxlength="32" autocomplete="off">
+    <small class="set-sub">A identidade é o apelido: entrar com outro apelido começa como pessoa nova — perfil/foto, cargo, DMs, código pessoal e silêncios ficam no apelido antigo.</small>
     <input id="senha-input" type="password" placeholder="Senha do servidor" class="hidden" autocomplete="off">
     <input id="pin-input" type="password" placeholder="Seu código pessoal (se seu apelido tiver um)" class="hidden" autocomplete="off">
     <small class="set-sub hidden" id="pin-hint">🔐 Este apelido tem código pessoal. Digite o código que você definiu em Configurações → Meu perfil. Esqueceu? Peça para o dono remover em Configurações → Dono do servidor.</small>
@@ -457,7 +461,8 @@ try {
       <label class="set-label">Seu apelido
         <input id="set-nick" type="text" maxlength="32" autocomplete="off">
       </label>
-      <label class="set-check"><input id="set-notif" type="checkbox" checked> Notificar quando mencionarem meu @apelido</label>
+      <small class="set-sub">⚠️ Trocar de apelido começa como pessoa nova: perfil (foto/banner/bio), cargo, DMs, código pessoal e silêncios ficam no apelido antigo. Ao salvar com outro apelido, o FST pede confirmação antes de trocar.</small>
+      <label class="set-check"><input id="set-notif" type="checkbox" checked> Notificar quando mencionarem meu @apelido ou responderem uma mensagem minha</label>
       <label class="set-check"><input id="set-game-presence" type="checkbox"> Mostrar o jogo que estou jogando (só no aplicativo de PC)
         <small class="set-sub">Desligado por padrão. Ligando, o aplicativo de PC procura os jogos da turma abertos (Lost Ark, Rust, Dota 2, CS2) e mostra "jogando X há Y" para o grupo. Nada é detectado no navegador/celular, e sua atividade manual continua valendo quando nenhum jogo está aberto.</small>
       </label>

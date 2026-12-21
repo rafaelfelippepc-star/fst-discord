@@ -1,69 +1,41 @@
-FST 2.6.0 - PACOTE 1 DE 4: SEGURANCA E VOZ
-Delta sobre a 2.5.0. So os itens novos deste pacote.
+FST 2.7.0 - PACOTE 2 DE 4: CHAT DO DIA A DIA
+Delta sobre a 2.6.0 (so os itens novos; nao repete o pacote 1).
 
 COMO INSTALAR
-1. Extraia este zip por cima da pasta do FST (substituindo os arquivos).
-   NAO apague target, data.json nem uploads.
-2. Reinicie pelo LIGAR-FST.bat.
-3. Publique a versao 2.6.0 pelo PUBLICAR-ATUALIZACAO.bat e espere o
-   GitHub Actions ficar verde.
-4. Reabra o aplicativo e confira em Configuracoes > Sobre: v2.6.0 dos
-   dois lados (aplicativo e servidor).
+1. Extraia este zip POR CIMA da pasta atual do FST (a que ja tem a
+   2.6.0), substituindo os arquivos. NAO apague target, data.json
+   nem uploads.
+2. Reinicie pelo LIGAR-FST.bat (compila so o que mudou).
+3. Publique a versao 2.7.0 pelo PUBLICAR-ATUALIZACAO.bat, espere o
+   Actions ficar verde e reabra o app.
+4. Confira em Configuracoes -> Sobre: aplicativo e servidor em
+   v2.7.0. Os amigos recebem a atualizacao automatica ao abrir.
 
-OBSERVACAO: o aplicativo de PC nao compila no ambiente onde o pacote
-foi montado (Linux sem bibliotecas graficas). A prova do aplicativo e
-o GitHub Actions no Windows, como sempre. O tauri.conf.json NAO vai
-neste zip de proposito (o seu tem a chave publica real do updater).
+O QUE ENTRA (itens 17-21, 25-29 da analise)
+17. Caixa de mensagem multilinha: Enter envia, Shift+Enter quebra
+    linha, colar preserva, cresce ate ~6 linhas.
+18. Re-render nao perde rolagem, edicao aberta nem spoiler revelado.
+19. Mensagem nova nao arrasta quem le historico (botao "novas
+    mensagens"), imagem reserva espaco p/ tela nao pular.
+20. DM completa: reagir, responder, editar, apagar a propria,
+    fixar e buscar na DM, igual ao canal.
+21. Texto recusado (automod/modo lento/castigo) volta p/ a caixa
+    com o motivo, sem sumir.
+25. Reacao mostra quem reagiu (mouse por cima ou segurar o chip).
+26. Responder avisa o autor: mencao, som, push e caixa de mencoes.
+27. Rascunho guardado por canal/DM/sala neste aparelho, com
+    indicador na lista; sobrevive fechar e abrir.
+28. Silenciar canal/pessoa e canal "so mencoes" (menu ...);
+    som/toast/push respeitam, contadores continuam.
+29. Membros offline visiveis (perfil/DM, visto por ultimo), lista
+    de DMs com previa/horario/fechar, aviso ao trocar de apelido.
 
-O QUE MUDA
-3.  Personificacao fechada: cada aparelho ganha um segredo emitido pelo
-    servidor (guardado so com hash). O user_id publico sozinho nao
-    edita/apaga/reage como outra pessoa. Aparelho antigo migra sozinho
-    na primeira entrada. Dono pode resetar o segredo de um aparelho em
-    Painel > Pessoas.
-4.  Credencial TURN nao sai mais sem login: /api/config publico so
-    entrega STUN; o TURN completo chega depois de entrar.
-5.  Moderador recebe so os dados do painel que a permissao dele exige
-    (sem motivos, sem ids, sem invisivel, sem totais do servidor).
-7.  Trocar a senha do servidor derruba as outras sessoes (quem trocou
-    continua). Trocar a senha de dono derruba as outras sessoes de
-    dono. Se a senha vigente vem da variavel do .bat, ela continua
-    mandando e o painel avisa.
-15. Painel nao apaga mais a edicao em andamento quando redesenha
-    (cargo, categoria e campos em foco sao preservados).
-16. Card de castigos do painel mostra o numero certo (e castigo pelo
-    painel respeita a duracao escolhida).
-30. Tela e audio da tela so sao enviados para quem clicou Assistir;
-    ninguem assistindo = nada enviado, a previa continua. Camera
-    continua automatica para quem esta na sala vendo o quadro, mas so
-    e enviada para quem esta vendo; parar de assistir corta o envio.
-31. Hook do mouse sem leitura/escrita de arquivo no callback, com
-    fila e thread separada; PTT nao fica preso se o hook morrer.
-    Correcao extra: Mouse4 lateral nunca disparava de verdade, agora
-    dispara (e diferente do Mouse5).
-33. Salvar na janelinha do aplicativo nao reverte mais atalhos nem
-    presenca de jogo sincronizados pela pagina; configuracao gravada
-    de forma atomica.
-35. Adaptacao de qualidade da tela mede a direcao certa (o que o
-    espectador recebe de voce).
-36. Aviso de eco ao compartilhar com audio do sistema.
-39. Quem esta no AFK nao ouve soundboard.
-40. Celular: wake lock e MediaSession onde a plataforma permite;
-    aviso claro onde nao da (iPhone/Safari sem compartilhar tela,
-    voz pode suspender ao bloquear).
-41. Atualizacao do aplicativo pode adiar ate sair da voz (ligado por
-    padrao, opcao na janelinha); autostart minimizado na bandeja
-    (pode piscar a janela por um instante ao ligar o PC).
-42. README do aplicativo atualizado com o comportamento real.
+COMPATIBILIDADE
+data.json e configuracoes antigas abrem sem migracao manual.
+Cliente antigo aberto continua funcionando; as novidades aparecem
+ao atualizar a pagina/app.
 
 TESTES
-Servidor 80/80, logica do cliente 197/197, integracao 158/158,
-compilacao sem avisos. Testes novos do aplicativo de PC: 6/6 nas
-funcoes puras (a compilacao completa e no Actions).
-
-TESTE MANUAL RAPIDO SUGERIDO
-- Transmitir tela com ninguem assistindo e depois alguem clicar
-  Assistir (recebe na hora).
-- Editar um cargo no painel enquanto alguem entra/sai.
-- Mouse4 e Mouse5 como PTT fora do aplicativo.
-- Voz no celular bloqueando a tela.
+cargo 88/88, logica 274/274, integracao 173/173.
+Sem browser neste ambiente: rolagem/caixa/botao flutuante vale
+conferir no PC e no celular apos publicar.
