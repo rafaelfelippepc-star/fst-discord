@@ -8,6 +8,12 @@ const $ = (id) => document.getElementById(id);
 
 let config = null;
 let capturingField = null;
+// Atalhos que o usuário realmente mexeu NESTA janela desde que ela
+// abriu (ou desde o último salvar). Só esses vão no save_config: os
+// demais podem ter sido sincronizados pela página do FST depois que a
+// janela abriu, e salvar aqui não pode reverter o que ela sincronizou
+// (o Rust mescla sobre a configuração atual; campo ausente = mantém).
+const atalhosMexidos = new Set();
 
 function setStatus(texto, erro) {
   const el = $("status");
@@ -25,25 +31,44 @@ function renderShortcuts() {
   });
 }
 
+// Só os campos que esta janela edita: endereço/comportamento sempre
+// (a página não sincroniza esses), atalhos só os mexidos aqui.
+// Presença de jogo e atalhos não mexidos nem são enviados — o Rust
+// mantém o que está valendo (sincronizado pela página).
 function readForm() {
   let url = $("server-url").value.trim();
   if (url && !/^https?:\/\//i.test(url)) url = "http://" + url;
-  return {
-    ...config,
+  const parcial = {
     server_url: url,
     autostart: $("autostart").checked,
+    autostart_minimized: $("autostart-minimized").checked,
     minimize_to_tray: $("minimize-to-tray").checked,
+    update_defer_voice: $("update-defer-voice").checked,
   };
+  for (const campo of atalhosMexidos) parcial[campo] = config[campo] || "";
+  return parcial;
 }
 
 async function save() {
-  config = readForm();
+  const parcial = readForm();
   // save_config devolve "" se tudo valeu, ou um aviso legível se algum
   // atalho global falhou (tecla ocupada) — nesse caso a configuração FOI
   // salva e os demais atalhos valem; o aviso é mostrado, sem travar o
   // "Salvar e conectar". Erro de verdade (não conseguiu salvar) rejeita.
-  const aviso = await invoke("save_config", { config });
-  $("server-url").value = config.server_url;
+  const aviso = await invoke("save_config", { config: parcial });
+  atalhosMexidos.clear();
+  // Relê o que ficou valendo (inclui o que a página sincronizou por
+  // trás) p/ a janela mostrar o estado real, não o de quando abriu.
+  try {
+    config = await invoke("get_config");
+  } catch {
+    config = { ...config, ...parcial };
+  }
+  $("server-url").value = config.server_url || "";
+  $("autostart").checked = !!config.autostart;
+  $("autostart-minimized").checked = config.autostart_minimized !== false;
+  $("minimize-to-tray").checked = config.minimize_to_tray !== false;
+  $("update-defer-voice").checked = config.update_defer_voice !== false;
   renderShortcuts();
   return aviso || "";
 }
@@ -171,7 +196,9 @@ async function tentarLinkAutomatico(geracao, tentativa) {
         setStatus("Servidor encontrado. Conectando…");
         config.server_url = link;
         try {
-          await invoke("save_config", { config });
+          // Só o endereço: salvar a configuração inteira daqui
+          // reverteria atalhos/presença sincronizados pela página.
+          await invoke("save_config", { config: { server_url: link } });
           await invoke("connect", { url: link });
           return; // navegou: esta tela sai de cena
         } catch (e) {
@@ -210,7 +237,9 @@ async function init() {
   }
   $("server-url").value = config.server_url || "";
   $("autostart").checked = !!config.autostart;
+  $("autostart-minimized").checked = config.autostart_minimized !== false;
   $("minimize-to-tray").checked = config.minimize_to_tray !== false;
+  $("update-defer-voice").checked = config.update_defer_voice !== false;
   renderShortcuts();
   // Botões ligados ANTES da busca do link: durante a procura o usuário
   // já pode digitar um endereço manual e conectar (isso para a busca).
@@ -236,6 +265,22 @@ async function init() {
 }
 
 function ligarBotoes() {
+  // Voltou p/ esta janela: mostra os atalhos que estão valendo agora
+  // (a página pode ter sincronizado outros enquanto ela estava atrás),
+  // sem atropelar campo que o usuário mexeu aqui e ainda não salvou
+  // nem captura em andamento.
+  window.addEventListener("focus", async () => {
+    if (!config || capturingField) return;
+    try {
+      const atual = await invoke("get_config");
+      for (const campo of ["ptt_shortcut", "ptt_mouse", "mute_shortcut",
+                           "deafen_shortcut"]) {
+        if (!atalhosMexidos.has(campo)) config[campo] = atual[campo];
+      }
+      renderShortcuts();
+    } catch { /* mantém o que está na tela */ }
+  });
+
   $("server-url").addEventListener("input", (e) => {
     enderecoEditadoManual = e.target.value.trim() !== "";
   });
@@ -313,6 +358,7 @@ function ligarBotoes() {
         const nome = { 1: "Mouse3", 2: "Mouse2", 3: "Mouse4", 4: "Mouse5" }[e.button];
         if (!nome) return;
         config.ptt_mouse = nome;
+        atalhosMexidos.add("ptt_mouse");
         capturingField = null;
         renderShortcuts();
         setStatus("Botão do mouse definido: " + nome + ". Clique em Salvar para valer.");
@@ -336,6 +382,7 @@ function ligarBotoes() {
     }
     if (e.key === "Backspace" || e.key === "Delete") {
       config[capturingField] = "";
+      atalhosMexidos.add(capturingField);
       capturingField = null;
       renderShortcuts();
       setStatus("Atalho apagado. Clique em Salvar para valer.");
@@ -345,6 +392,7 @@ function ligarBotoes() {
     const acelerador = acceleratorFromEvent(e);
     if (!acelerador) return; // só modificador apertado: espera a tecla
     config[capturingField] = acelerador;
+    atalhosMexidos.add(capturingField);
     capturingField = null;
     renderShortcuts();
     setStatus("Atalho definido: " + acelerador + ". Clique em Salvar para valer.");

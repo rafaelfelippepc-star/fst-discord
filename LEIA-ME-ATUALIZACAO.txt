@@ -1,88 +1,69 @@
-FST 2.5.0 — menções, não-lidas offline e prévia de link
-Delta sobre a 2.4.2 (só os arquivos desta versão; sem tauri.conf.json).
+FST 2.6.0 - PACOTE 1 DE 4: SEGURANCA E VOZ
+Delta sobre a 2.5.0. So os itens novos deste pacote.
 
 COMO INSTALAR
-1. Extraia este zip POR CIMA da pasta atual do FST.
-   NÃO apague target, data.json nem uploads.
-2. Reinicie pelo LIGAR-FST.bat (compila o servidor de novo).
-3. Publique a 2.5.0 pelo PUBLICAR-ATUALIZACAO.bat, espere o
-   GitHub Actions ficar verde e reabra o app.
-4. Confira em Configurações -> Sobre: v2.5.0 dos dois lados.
+1. Extraia este zip por cima da pasta do FST (substituindo os arquivos).
+   NAO apague target, data.json nem uploads.
+2. Reinicie pelo LIGAR-FST.bat.
+3. Publique a versao 2.6.0 pelo PUBLICAR-ATUALIZACAO.bat e espere o
+   GitHub Actions ficar verde.
+4. Reabra o aplicativo e confira em Configuracoes > Sobre: v2.6.0 dos
+   dois lados (aplicativo e servidor).
 
-O QUE ENTRA (itens 2, 3, 6 e 7 escolhidos)
+OBSERVACAO: o aplicativo de PC nao compila no ambiente onde o pacote
+foi montado (Linux sem bibliotecas graficas). A prova do aplicativo e
+o GitHub Actions no Windows, como sempre. O tauri.conf.json NAO vai
+neste zip de proposito (o seu tem a chave publica real do updater).
 
-2. Errinhos
-   - Reação com clique duplo não alterna duas vezes: o estado
-     pretendido aparece na hora (chip tracejado "enviando...") e a
-     trava por mensagem+emoji segura o segundo clique até o
-     servidor refletir (ou 4s sem resposta, aí volta ao estado real).
-   - Editar mensagem não achata mais o texto: caixa de várias
-     linhas, Enter salva, Shift+Enter quebra linha, Esc cancela.
-
-3. Não-lidas com o app fechado / aba escondida
-   - Cada aparelho guarda a última leitura por canal/DM
-     (localStorage) e manda no hello; o servidor conta o que
-     chegou depois. Abrir o app já mostra os contadores, com @
-     de destaque onde mencionaram você; abrir o canal/DM zera.
-   - Própria mensagem não conta; boas-vindas do sistema só conta
-     se mencionar você. Aparelho novo começa do zero (não inunda
-     com o histórico inteiro). Limite: é por aparelho — ler no PC
-     não zera no celular.
-
-6. Caixa de menções
-   - Botão "@ Menções" no topo com contador de não-lidas: últimas
-     100 menções a você no histórico guardado (canal, autor,
-     trecho, quando), só de canal que você pode ver — menção em
-     canal privado sem acesso não aparece.
-   - Clicar vai até a mensagem (carrega o histórico se precisar)
-     e marca como lida neste aparelho; tem "marcar todas como
-     lidas". A fronteira de palavra vale no servidor também:
-     @Rafael2 não acorda o Rafael (nem no push do celular).
-
-7. Prévia de link estilo Discord
-   - Mensagem de canal ou DM com link ganha cartão (título,
-     descrição, imagem, domínio) buscado pelo SERVIDOR, fora do
-     caminho da mensagem: postar não espera, e se a busca falhar
-     a mensagem fica normal, sem cartão.
-   - Travas anti-SSRF: só http/https na porta padrão, sem
-     usuário/senha na URL, host resolvendo só para IP público
-     (localhost, rede local e metadata 169.254.169.254 barrados,
-     também após redirecionamento — até 3 saltos revalidados),
-     IP fixado na busca (anti DNS rebinding), sem proxy, sem
-     cookies/credenciais, user-agent próprio, timeout 5s, teto
-     256 KB, só HTML, cache por URL (sucesso 6h, falha 10min).
-   - A imagem do cartão carrega direto no aparelho de quem lê,
-     com no-referrer e lazy — não passa pelo seu PC (escolha
-     documentada: o servidor não vira proxy de imagem).
-   - YouTube não ganha cartão (já tem o player), link dentro de
-     bloco de código também não, anexo do próprio FST não.
-     Editar a mensagem apaga o cartão velho e busca o novo.
-   - Dono desliga em Admin -> Servidor -> Prévia de link
-     (vale para mensagem nova; cartão já feito fica).
-
-COMPATIBILIDADE
-- data.json e configurações antigas abrem sem migração (campos
-  novos com padrão: prévia ligada, mensagem antiga sem cartão).
-- Cliente antigo continua funcionando (ignora os campos novos).
+O QUE MUDA
+3.  Personificacao fechada: cada aparelho ganha um segredo emitido pelo
+    servidor (guardado so com hash). O user_id publico sozinho nao
+    edita/apaga/reage como outra pessoa. Aparelho antigo migra sozinho
+    na primeira entrada. Dono pode resetar o segredo de um aparelho em
+    Painel > Pessoas.
+4.  Credencial TURN nao sai mais sem login: /api/config publico so
+    entrega STUN; o TURN completo chega depois de entrar.
+5.  Moderador recebe so os dados do painel que a permissao dele exige
+    (sem motivos, sem ids, sem invisivel, sem totais do servidor).
+7.  Trocar a senha do servidor derruba as outras sessoes (quem trocou
+    continua). Trocar a senha de dono derruba as outras sessoes de
+    dono. Se a senha vigente vem da variavel do .bat, ela continua
+    mandando e o painel avisa.
+15. Painel nao apaga mais a edicao em andamento quando redesenha
+    (cargo, categoria e campos em foco sao preservados).
+16. Card de castigos do painel mostra o numero certo (e castigo pelo
+    painel respeita a duracao escolhida).
+30. Tela e audio da tela so sao enviados para quem clicou Assistir;
+    ninguem assistindo = nada enviado, a previa continua. Camera
+    continua automatica para quem esta na sala vendo o quadro, mas so
+    e enviada para quem esta vendo; parar de assistir corta o envio.
+31. Hook do mouse sem leitura/escrita de arquivo no callback, com
+    fila e thread separada; PTT nao fica preso se o hook morrer.
+    Correcao extra: Mouse4 lateral nunca disparava de verdade, agora
+    dispara (e diferente do Mouse5).
+33. Salvar na janelinha do aplicativo nao reverte mais atalhos nem
+    presenca de jogo sincronizados pela pagina; configuracao gravada
+    de forma atomica.
+35. Adaptacao de qualidade da tela mede a direcao certa (o que o
+    espectador recebe de voce).
+36. Aviso de eco ao compartilhar com audio do sistema.
+39. Quem esta no AFK nao ouve soundboard.
+40. Celular: wake lock e MediaSession onde a plataforma permite;
+    aviso claro onde nao da (iPhone/Safari sem compartilhar tela,
+    voz pode suspender ao bloquear).
+41. Atualizacao do aplicativo pode adiar ate sair da voz (ligado por
+    padrao, opcao na janelinha); autostart minimizado na bandeja
+    (pode piscar a janela por um instante ao ligar o PC).
+42. README do aplicativo atualizado com o comportamento real.
 
 TESTES
-- cargo test --release: 73/73 (5 novos: fronteira de menção,
-  não-lidas offline, caixa respeitando canal privado, validação
-  de URL/SSRF, leitura de OG/twitter/título/entidades).
-- testes-logica.mjs: 177/177 (14 novos).
-- testes-integracao.mjs: 129/129 (cenário 2.5.0: não-lidas
-  offline de canal/DM, caixa de menções, link local sem prévia,
-  edição multilinha, menção privada sem vazar, interruptor do
-  dono). Numa rodada anterior 3 checagens antigas falharam por
-  tempo e passaram na repetição.
-- Compilação sem warnings. App de PC não compila neste Linux:
-  a prova é o GitHub Actions no Windows, como sempre.
+Servidor 80/80, logica do cliente 197/197, integracao 158/158,
+compilacao sem avisos. Testes novos do aplicativo de PC: 6/6 nas
+funcoes puras (a compilacao completa e no Actions).
 
-LIMITE HONESTO DESTA ENTREGA
-- A busca real de prévia contra um site público não pôde ser
-  provada no ambiente de desenvolvimento (o DNS de lá devolve
-  IP falso 198.18.x, que a trava barra corretamente, e a saída
-  direta é bloqueada). Parser, validação e bloqueio foram
-  testados; a prova final é aí: colar um link público (ex.:
-  https://example.com) e ver o cartão aparecer em alguns
-  segundos. Se não aparecer, me manda o link que eu investigo.
+TESTE MANUAL RAPIDO SUGERIDO
+- Transmitir tela com ninguem assistindo e depois alguem clicar
+  Assistir (recebe na hora).
+- Editar um cargo no painel enquanto alguem entra/sai.
+- Mouse4 e Mouse5 como PTT fora do aplicativo.
+- Voz no celular bloqueando a tela.

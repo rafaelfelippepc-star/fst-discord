@@ -146,6 +146,9 @@ const LINK_PREVIEW_CACHE_MAX: usize = 200;
 const LINK_PREVIEW_CACHE_TTL_MS: i64 = 6 * 60 * 60 * 1000; // 6h
 const LINK_PREVIEW_FAIL_TTL_MS: i64 = 10 * 60 * 1000; // falha: 10min
 const MAX_AUTOMOD_WORD_LEN: usize = 80;
+/// Pacote 2.6.0: segredo de aparelho (o user_id é público na presença;
+/// quem prova ser aquele aparelho é o segredo, guardado só como hash).
+const MAX_DEVICE_SECRETS: usize = 2000;
 const MIN_AFK_MINUTES: i64 = 1;
 const MAX_AFK_MINUTES: i64 = 24 * 60;
 
@@ -423,6 +426,20 @@ pub struct LoginEntry {
 }
 fn is_zero_bool(v: &bool) -> bool { !*v }
 
+/// Segredo de aparelho (2.6.0): hash do token aleatório emitido pelo
+/// servidor para um user_id. O token em texto só existe no aparelho
+/// (localStorage) e na entrega única do welcome; aqui fica só o
+/// SHA-256 dele. Nunca vai em presença, mensagem ou backup.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DeviceSecret {
+    #[serde(default)]
+    pub hash: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub last_seen_at: i64,
+}
+
 /// Cargo: nome + cor + permissões (pacote 2.2.0). Uma pessoa tem no
 /// máximo um cargo (user_roles: apelido minúsculo -> id). Cargo sem
 /// permissões continua só visual, como antes. Permissão vale para o
@@ -632,6 +649,11 @@ struct PersistedData {
     /// (hash curto de user_id + navegador resumido; sem rastreamento).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     known_devices: HashMap<String, Vec<String>>,
+    /// user_id -> segredo de aparelho (só hash; data.json antigo abre
+    /// sem o campo e cada aparelho recebe o seu na primeira entrada).
+    /// Não vai no backup (ver sanitized_backup).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    device_secrets: HashMap<String, DeviceSecret>,
 }
 
 /// Inscrição Web Push de um aparelho (PWA no celular/navegador).
@@ -662,6 +684,11 @@ struct Presence {
     /// "AO VIVO" de cada transmissão é quantos têm o id dela aqui
     #[serde(default)]
     watching: Vec<String>,
+    /// client_ids de cuja CÂMERA esta pessoa está vendo o quadro na
+    /// sala (grade automática; "Parar de assistir" sai da lista).
+    /// A câmera só é enviada para quem está nesta lista (2.6.0).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    watching_cameras: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     avatar: Option<String>,
     #[serde(default = "default_status")]
@@ -1502,6 +1529,153 @@ fn pin_nicknames(data: &PersistedData) -> Vec<String> {
     names
 }
 
+// ---------------------------------------------------------------------------
+// Segredo de aparelho (2.6.0)
+//
+// O user_id aparece na presença e nas mensagens (author_id), ou seja,
+// é PÚBLICO: antes, copiar o user_id de alguém no hello bastava para
+// editar/apagar/reagir como essa pessoa. Agora o servidor emite um
+// token aleatório por user_id, guarda só o hash e entrega o token uma
+// única vez ao aparelho (welcome), que o guarda e apresenta no hello.
+// Sem o segredo certo, o user_id apresentado NÃO é assumido: a sessão
+// entra com um user_id novo (e segredo novo), sem travar a entrada.
+// Migração aditiva: user_id ainda sem segredo (aparelho antigo/data.json
+// antigo) recebe um na primeira entrada — quem apresentar primeiro
+// reivindica (TOFU); apelido com código pessoal só reivindica depois
+// de provar o código, e o dono pode resetar o segredo de um aparelho
+// no painel se algo der errado.
+// ---------------------------------------------------------------------------
+
+fn device_secret_hash(token: &str) -> String {
+    hex_encode(&sha256(token.as_bytes()))
+}
+
+fn verify_device_secret(stored_hash: &str, token: &str) -> bool {
+    !stored_hash.is_empty()
+        && !token.is_empty()
+        && token.len() <= 256
+        && const_time_eq(&device_secret_hash(token), stored_hash)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceIdentity {
+    /// segredo certo: assume o user_id apresentado
+    Verified,
+    /// user_id sem segredo ainda: reivindica e emite um agora
+    Claim,
+    /// segredo existe mas não bateu (ou não veio): NÃO assume o
+    /// user_id apresentado; entra com um novo
+    Reassign,
+}
+
+fn decide_device_identity(stored_hash: Option<&str>, presented_secret: &str) -> DeviceIdentity {
+    match stored_hash {
+        None => DeviceIdentity::Claim,
+        Some(hash) if verify_device_secret(hash, presented_secret) => DeviceIdentity::Verified,
+        Some(_) => DeviceIdentity::Reassign,
+    }
+}
+
+/// Registra o hash de um segredo recém-emitido, com teto: acima dele,
+/// sai o aparelho parado há mais tempo (ele recebe identidade nova na
+/// próxima entrada; nada é apagado além do registro do segredo).
+fn store_device_secret(data: &mut PersistedData, user_id: &str, token: &str, now: i64) {
+    if data.device_secrets.len() >= MAX_DEVICE_SECRETS
+        && !data.device_secrets.contains_key(user_id)
+    {
+        if let Some(oldest) = data
+            .device_secrets
+            .iter()
+            .min_by_key(|(_, v)| v.last_seen_at)
+            .map(|(k, _)| k.clone())
+        {
+            data.device_secrets.remove(&oldest);
+        }
+    }
+    data.device_secrets.insert(
+        user_id.to_string(),
+        DeviceSecret {
+            hash: device_secret_hash(token),
+            created_at: now,
+            last_seen_at: now,
+        },
+    );
+}
+
+/// Editar/apagar a própria mensagem exige ser o autor E ter provado o
+/// aparelho (user_id público sozinho não autoriza — 2.6.0).
+fn is_own_message(author_id: &str, session_user_id: &str, device_verified: bool) -> bool {
+    device_verified && !author_id.is_empty() && author_id == session_user_id
+}
+
+/// ICE como quem ainda NÃO entrou pode ver (2.6.0): só STUN público.
+/// Credencial TURN (urls turn:/turns:, username/credential) só vai no
+/// welcome, depois do hello autenticado.
+fn ice_servers_public(ice: &serde_json::Value) -> serde_json::Value {
+    let mut out = Vec::new();
+    if let Some(list) = ice.as_array() {
+        for entry in list {
+            let urls: Vec<String> = match entry.get("urls") {
+                Some(serde_json::Value::String(u)) => vec![u.clone()],
+                Some(serde_json::Value::Array(a)) => a
+                    .iter()
+                    .filter_map(|u| u.as_str().map(|x| x.to_string()))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let stun: Vec<String> = urls
+                .into_iter()
+                .filter(|u| {
+                    let l = u.to_lowercase();
+                    l.starts_with("stun:") || l.starts_with("stuns:")
+                })
+                .collect();
+            if !stun.is_empty() {
+                out.push(serde_json::json!({ "urls": stun }));
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(serde_json::json!({ "urls": "stun:stun.l.google.com:19302" }));
+    }
+    serde_json::Value::Array(out)
+}
+
+/// Banidos como cada um vê (2.6.0): dono completo; moderador não
+/// recebe a lista (banir/desbanir é do dono; no painel ele só vê o
+/// selo "banido" na pessoa, sem motivo nem user_id).
+fn bans_for(bans: &[BanRecord], is_owner: bool) -> Vec<BanRecord> {
+    if is_owner {
+        bans.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Quem cai quando uma senha troca (2.6.0): senha do servidor derruba
+/// todas as outras sessões; senha de dono derruba as outras sessões
+/// de dono. Quem trocou continua (provou a atual e definiu a nova).
+fn session_affected_by_password_change(
+    kind_is_owner_password: bool,
+    session_is_owner: bool,
+    is_changer: bool,
+) -> bool {
+    if is_changer {
+        return false;
+    }
+    if kind_is_owner_password {
+        session_is_owner
+    } else {
+        true
+    }
+}
+
+/// Quem ouve o soundboard (2.6.0): só quem está na MESMA sala e a
+/// sala não é a AFK — quem está no AFK não ouve som da sala.
+fn soundboard_recipient_ok(room: &str, recipient_room: Option<&str>, room_is_afk: bool) -> bool {
+    !room_is_afk && recipient_room == Some(room)
+}
+
 /// O dono pode agir sobre o alvo? Nunca sobre outro dono nem sobre si.
 fn owner_can_act(actor_is_owner: bool, target_is_owner: bool, same_person: bool) -> bool {
     actor_is_owner && !target_is_owner && !same_person
@@ -1744,6 +1918,10 @@ fn owner_log_for(entries: &[OwnerLogEntry], is_owner: bool) -> Vec<OwnerLogEntry
     entries.iter().map(|e| {
         let mut e = e.clone();
         e.detail = String::new();
+        // user_id é assunto do dono no painel (2.6.0): moderador vê
+        // quem fez o quê pelo apelido, sem os ids
+        e.actor_user_id = String::new();
+        e.target_user_id = String::new();
         e
     }).collect()
 }
@@ -2480,6 +2658,7 @@ fn default_data() -> PersistedData {
         push_subs: HashMap::new(),
         login_history: Vec::new(),
         known_devices: HashMap::new(),
+        device_secrets: HashMap::new(),
     }
 }
 
@@ -2640,6 +2819,7 @@ fn purge_watching(clients: &mut HashMap<String, ClientHandle>, gone: &[String]) 
     }
     for c in clients.values_mut() {
         c.presence.watching.retain(|w| !gone.contains(w));
+        c.presence.watching_cameras.retain(|w| !gone.contains(w));
     }
 }
 
@@ -2649,6 +2829,7 @@ fn clear_voice_presence(c: &mut ClientHandle) {
     c.presence.camera = false;
     c.presence.screen = false;
     c.presence.watching.clear();
+    c.presence.watching_cameras.clear();
     c.muted_since_ms = None;
 }
 
@@ -2717,6 +2898,7 @@ fn presence_for_data(
                             u.camera = false;
                             u.screen = false;
                             u.watching.clear();
+                            u.watching_cameras.clear();
                         }
                     }
                 }
@@ -2731,6 +2913,7 @@ fn presence_for_data(
                 u.camera = false;
                 u.screen = false;
                 u.watching.clear();
+                u.watching_cameras.clear();
             }
             if let (Some(data), Some(viewer), Some(chan_id)) =
                 (data, viewer, u.voice_channel.clone())
@@ -2742,6 +2925,7 @@ fn presence_for_data(
                             u.camera = false;
                             u.screen = false;
                             u.watching.clear();
+                            u.watching_cameras.clear();
                             u.afk_muted = false;
                         }
                     }
@@ -2750,6 +2934,12 @@ fn presence_for_data(
             // assistindo: não entrega id de quem transmite numa sala que
             // o espectador não pode ver (nem id que já saiu da voz)
             u.watching.retain(|target_id| {
+                users.iter().find(|t| &t.id == target_id)
+                    .and_then(|t| t.voice_channel.as_deref())
+                    .map(|room| can_view_voice_room(data, viewer, room))
+                    .unwrap_or(false)
+            });
+            u.watching_cameras.retain(|target_id| {
                 users.iter().find(|t| &t.id == target_id)
                     .and_then(|t| t.voice_channel.as_deref())
                     .map(|room| can_view_voice_room(data, viewer, room))
@@ -2806,6 +2996,7 @@ async fn refresh_presence_permissions(state: &SharedState) {
             c.presence.camera = false;
             c.presence.screen = false;
             c.presence.watching.clear();
+            c.presence.watching_cameras.clear();
         }
     }
     // quem caiu no AFK parou de transmitir: sai do "assistindo" alheio
@@ -2936,24 +3127,13 @@ async fn send_to_owners(state: &SharedState, text: &str) {
     }
 }
 
-/// Manda para dono e moderadores (qualquer permissão) — registro e
-/// banidos são informação de moderação, não de amigo comum.
-async fn send_to_moderators(state: &SharedState, text: &str) {
-    let clients = state.clients.lock().await;
-    for c in clients.values() {
-        if !c.presence.name.is_empty()
-            && (c.presence.is_owner || !c.presence.permissions.is_empty())
-        {
-            let _ = c.tx.send(text.to_string());
-        }
-    }
-}
-
 async fn broadcast_bans(state: &SharedState) {
+    // lista de banidos (com motivo e user_id) é só do dono (2.6.0);
+    // moderador vê apenas o selo "banido" no painel, sem motivo/id
     let bans = { state.data.lock().await.bans.clone() };
-    send_to_moderators(
+    send_to_owners(
         state,
-        &serde_json::json!({ "event": "owner_bans", "bans": bans }).to_string(),
+        &serde_json::json!({ "event": "owner_bans", "bans": bans_for(&bans, true) }).to_string(),
     )
     .await;
 }
@@ -3068,6 +3248,7 @@ async fn afk_watch_loop(state: SharedState) {
                     c.presence.camera = false;
                     c.presence.screen = false;
                     c.presence.watching.clear();
+                    c.presence.watching_cameras.clear();
                     c.muted_since_ms = None;
                     moved.push((id.clone(), c.presence.name.clone(), c.presence.user_id.clone()));
                 }
@@ -3264,6 +3445,7 @@ fn sanitized_backup(data: &PersistedData) -> serde_json::Value {
     copy.push_subs.clear(); // inscrições são credenciais dos aparelhos
     copy.login_history.clear(); // entradas/aparelhos são da casa, não do backup
     copy.known_devices.clear();
+    copy.device_secrets.clear(); // hash de segredo de aparelho não vai no backup
     let mut value = serde_json::to_value(&copy).unwrap_or_else(|_| serde_json::json!({}));
     if let Some(obj) = value.as_object_mut() {
         obj.insert(
@@ -4259,6 +4441,7 @@ async fn build_admin_snapshot(
         first_seen_at: i64,
         last_seen_at: i64,
         role_id: Option<String>,
+        has_device_secret: bool,
     }
     let mut people: HashMap<String, PersonRow> = HashMap::new();
     let row_for = |people: &mut HashMap<String, PersonRow>, name: &str, user_id: &str| {
@@ -4359,11 +4542,32 @@ async fn build_admin_snapshot(
             .and_then(|u| u.voice_channel.clone()),
         ..Default::default()
     };
+    // permissões de quem pediu: o payload do moderador só leva o que
+    // a permissão dele exige (2.6.0)
+    let req_perms = permissions_of(&data, requester_name);
+    let req_can = |perm: &str| requester_is_owner || req_perms.iter().any(|x| x == perm);
     for row in people.values_mut() {
         row.role_id = data.user_roles.get(&profile_key(&row.name)).cloned()
             .filter(|id| data.roles.iter().any(|r| &r.id == id));
+        row.has_device_secret = data.device_secrets.contains_key(&row.user_id);
         if !requester_is_owner {
             row.has_pin = false; // quem tem código é assunto do dono
+            row.has_device_secret = false;
+            row.user_id = String::new(); // id é assunto do dono no painel
+            row.ban_reason = String::new(); // motivo de banimento idem
+            row.first_seen_at = 0;
+            row.last_seen_at = 0;
+            if !req_can("move_voice") {
+                row.server_muted = false;
+                row.server_deafened = false;
+            }
+            if !req_can("kick") {
+                row.kicked_until_ms = None;
+            }
+            // sessões (client_id) só para quem age sobre sessão online
+            if !(req_can("move_voice") || req_can("kick") || req_can("timeout")) {
+                row.sessions.clear();
+            }
             // sala privada sem acesso (e chamada DM alheia): nem que a
             // pessoa está nela o moderador fica sabendo pelo snapshot
             row.voice_channels.retain(|vc| {
@@ -4372,6 +4576,8 @@ async fn build_admin_snapshot(
             if row.status == "invisible"
                 && profile_key(&row.name) != profile_key(requester_name)
             {
+                // invisível aparece offline também no painel (2.6.0)
+                row.status = "offline".to_string();
                 row.activity = String::new();
             }
         }
@@ -4404,11 +4610,18 @@ async fn build_admin_snapshot(
                     .and_then(|id| roles_now.iter().find(|x| &x.id == id))
                     .map(|x| sanitize_permissions(&x.permissions))
                     .unwrap_or_default(),
-                "timeout_until_ms": timeouts_now.get(&profile_key(&r.name))
-                    .map(|x| x.until_ms).filter(|u| *u > now),
-                "timeout_reason": timeouts_now.get(&profile_key(&r.name))
-                    .filter(|x| x.until_ms > now)
-                    .map(|x| x.reason.clone()).unwrap_or_default(),
+                "has_device_secret": r.has_device_secret,
+                // castigo: prazo só para quem tem a permissão de
+                // castigo; motivo é só do dono (2.6.0)
+                "timeout_until_ms": if req_can("timeout") {
+                    timeouts_now.get(&profile_key(&r.name))
+                        .map(|x| x.until_ms).filter(|u| *u > now)
+                } else { None },
+                "timeout_reason": if requester_is_owner {
+                    timeouts_now.get(&profile_key(&r.name))
+                        .filter(|x| x.until_ms > now)
+                        .map(|x| x.reason.clone()).unwrap_or_default()
+                } else { String::new() },
             })
         })
         .collect();
@@ -4460,7 +4673,9 @@ async fn build_admin_snapshot(
                 "category_id": c.category_id,
                 "position": c.position,
                 "private": c.private,
-                "allowed_role_ids": c.allowed_role_ids,
+                "allowed_role_ids": if req_can("manage_channels") {
+                    c.allowed_role_ids.clone()
+                } else { Vec::new() },
                 "slowmode_secs": c.slowmode_secs,
             })
         })
@@ -4500,17 +4715,28 @@ async fn build_admin_snapshot(
             "cameras": presences.iter().filter(|u| u.camera && in_visible_voice(u)).count(),
             "known_people": people_list.len(),
             "total_messages": total_messages,
-            "total_dm_messages": total_dm_messages,
+            // total de DMs é só do dono (2.6.0): moderador recebe null
+            "total_dm_messages": if requester_is_owner {
+                serde_json::json!(total_dm_messages)
+            } else { serde_json::Value::Null },
             "text_channels": data.channels.iter()
                 .filter(|c| c.kind == "text" && visible_ids.contains(&c.id)).count(),
             "voice_channels": data.channels.iter()
                 .filter(|c| c.kind == "voice" && visible_ids.contains(&c.id)).count(),
-            "data_file_bytes": data_file_bytes,
-            "upload_files": upload_files,
-            "upload_bytes": upload_bytes,
+            "data_file_bytes": if requester_is_owner {
+                serde_json::json!(data_file_bytes)
+            } else { serde_json::Value::Null },
+            "upload_files": if requester_is_owner {
+                serde_json::json!(upload_files)
+            } else { serde_json::Value::Null },
+            "upload_bytes": if requester_is_owner {
+                serde_json::json!(upload_bytes)
+            } else { serde_json::Value::Null },
             "banned": data.bans.len(),
             "kicked": kicked.len(),
-            "timeouts": data.timeouts.values().filter(|x| x.until_ms > now).count(),
+            // nome que o cliente lê (2.6.0; antes o servidor mandava
+            // "timeouts" e o card mostrava sempre 0)
+            "active_timeouts": data.timeouts.values().filter(|x| x.until_ms > now).count(),
             "private_channels": data.channels.iter()
                 .filter(|c| c.private && visible_ids.contains(&c.id)).count(),
         },
@@ -4519,24 +4745,30 @@ async fn build_admin_snapshot(
         "categories": sorted_categories(&data),
         "roles": data.roles,
         "user_roles": data.user_roles,
-        "server": {
-            "name": data.server.name,
-            "subtitle": data.server.subtitle,
-            "icon": data.server.icon,
-            "welcome_enabled": data.server.welcome_enabled,
-            "welcome_message": data.server.welcome_message,
-            "welcome_channel_id": data.server.welcome_channel_id,
-            "afk_enabled": data.server.afk_enabled,
-            "afk_minutes": data.server.afk_minutes,
-            "afk_channel_id": data.server.afk_channel_id,
-            "rules_enabled": data.server.rules_enabled,
-            "rules_text": data.server.rules_text,
-            "rules_version": data.server.rules_version,
-            "link_preview_enabled": data.server.link_preview_enabled,
-            "rules_accepted_count": data.rules_accepted.values()
-                .filter(|v| **v >= data.server.rules_version).count(),
+        // configurações do servidor são do dono; moderador recebe só
+        // a identidade pública (a mesma do welcome) (2.6.0)
+        "server": if requester_is_owner {
+            serde_json::json!({
+                "name": data.server.name,
+                "subtitle": data.server.subtitle,
+                "icon": data.server.icon,
+                "welcome_enabled": data.server.welcome_enabled,
+                "welcome_message": data.server.welcome_message,
+                "welcome_channel_id": data.server.welcome_channel_id,
+                "afk_enabled": data.server.afk_enabled,
+                "afk_minutes": data.server.afk_minutes,
+                "afk_channel_id": data.server.afk_channel_id,
+                "rules_enabled": data.server.rules_enabled,
+                "rules_text": data.server.rules_text,
+                "rules_version": data.server.rules_version,
+                "link_preview_enabled": data.server.link_preview_enabled,
+                "rules_accepted_count": data.rules_accepted.values()
+                    .filter(|v| **v >= data.server.rules_version).count(),
+            })
+        } else {
+            server_public_json(&data)
         },
-        "bans": data.bans,
+        "bans": bans_for(&data.bans, requester_is_owner),
         "owner_log": owner_log_for(&data.owner_log, requester_is_owner),
         "is_owner": requester_is_owner,
         "my_permissions": permissions_of(&data, requester_name),
@@ -4670,6 +4902,58 @@ async fn disconnect_name(state: &SharedState, name: &str, notice: String) -> usi
     targets.len()
 }
 
+/// Derruba sessões escolhidas por um critério (troca de senha/código,
+/// 2.6.0): avisa com session_revoked (o cliente mostra a tela de
+/// entrada com o motivo e limpa a credencial guardada), some da
+/// presença, revoga e fecha o socket ~300ms depois.
+async fn disconnect_sessions_where<F>(
+    state: &SharedState,
+    except_client_id: &str,
+    notice: String,
+    mut affected: F,
+) -> usize
+where
+    F: FnMut(&Presence) -> bool,
+{
+    let mut targets: Vec<(String, mpsc::UnboundedSender<String>, Arc<Notify>)> = Vec::new();
+    {
+        let mut clients = state.clients.lock().await;
+        for (id, c) in clients.iter_mut() {
+            if id == except_client_id || c.presence.name.is_empty() {
+                continue;
+            }
+            if affected(&c.presence) {
+                targets.push((id.clone(), c.tx.clone(), c.force_close.clone()));
+                clear_voice_presence(c);
+                c.presence.name = String::new();
+            }
+        }
+        let ids: Vec<String> = targets.iter().map(|(id, _, _)| id.clone()).collect();
+        purge_watching(&mut clients, &ids);
+    }
+    if targets.is_empty() {
+        return 0;
+    }
+    {
+        let mut revoked = lock_std(&state.revoked_clients);
+        for (id, _, _) in &targets {
+            revoked.insert(id.clone());
+        }
+    }
+    for (_, tx, _) in &targets {
+        let _ = tx.send(notice.clone());
+    }
+    let closers: Vec<Arc<Notify>> = targets.iter().map(|(_, _, fc)| fc.clone()).collect();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for fc in closers {
+            fc.notify_one();
+        }
+    });
+    broadcast_presence(state).await;
+    targets.len()
+}
+
 /// Alvo de kick/ban/unban: target_id de uma sessão online (client_id da
 /// presença, como nas outras ações do dono) OU name + user_id direto
 /// (serve para quem está offline, ex.: desbanir). Devolve (apelido, user_id).
@@ -4749,7 +5033,9 @@ async fn config(State(state): State<SharedState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "senha_required": current_senha(&state).await.is_some(),
         "dono_enabled": current_dono_senha(&state).await.is_some(),
-        "ice_servers": state.ice_servers,
+        // sem login, só STUN público: credencial TURN só no welcome
+        // depois do hello autenticado (2.6.0)
+        "ice_servers": ice_servers_public(&state.ice_servers),
         "server_time_ms": now_ms(),
         "server": server,
         "vapid_public_key": vapid_public,
@@ -5369,6 +5655,26 @@ async fn upload_identity(
         .ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "Apelido inválido."))?;
     let user_id = header_str(headers, "x-fst-user-id");
     let user_id = if valid_user_id(&user_id) { user_id } else { profile_key(&name) };
+    // segredo de aparelho (2.6.0): se este user_id já tem segredo
+    // registrado, o upload precisa provar que é aquele aparelho —
+    // user_id público copiado não sobe arquivo como outra pessoa.
+    // Sem registro ainda, o hello é quem reivindica/emite; aqui só
+    // não confiamos no user_id para nada além do anti-spam/banimento.
+    {
+        let stored = {
+            let data = state.data.lock().await;
+            data.device_secrets.get(&user_id).map(|d| d.hash.clone())
+        };
+        if let Some(hash) = stored {
+            let given = header_str(headers, "x-fst-device-secret");
+            if !verify_device_secret(&hash, &given) {
+                return Err(json_error(
+                    StatusCode::UNAUTHORIZED,
+                    "Este aparelho não provou ser o dono deste user_id (segredo de aparelho). Entre de novo pelo app e tente outra vez.",
+                ));
+            }
+        }
+    }
     if let Some(senha) = current_senha(state).await {
         let key = auth_key("servidor", ip, &name);
         if let Some(retry) = auth_blocked_for(state, &key, now_ms()) {
@@ -5900,6 +6206,10 @@ struct Session {
     user_agent: String,
     authed: bool,
     is_owner: bool,
+    /// provou o segredo do aparelho para o user_id desta sessão
+    /// (ou acabou de receber um): sem isso, nada de editar/apagar/
+    /// reagir como o dono daquele user_id (2.6.0)
+    device_verified: bool,
     /// instantes das últimas mensagens de chat (anti-spam simples)
     recent_msgs: Vec<i64>,
     /// pedidos ao painel do admin / avisos gerais (limite por sessão)
@@ -5988,6 +6298,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
             user_agent,
             authed: false,
             is_owner: false,
+            device_verified: false,
             recent_msgs: Vec::new(),
             recent_admin: Vec::new(),
             recent_announcements: Vec::new(),
@@ -6443,10 +6754,54 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             }
         }
 
+        // segredo de aparelho (2.6.0): o user_id é público, então ele
+        // sozinho não assume identidade. Com segredo certo, assume;
+        // sem segredo registrado ainda (aparelho antigo), reivindica
+        // e recebe um agora; com segredo registrado e prova errada/
+        // ausente, entra com user_id NOVO (não edita/apaga/reage como
+        // o dono do user_id apresentado, nem pula código pessoal —
+        // o código já foi exigido acima, antes desta etapa).
+        let presented_secret = v
+            .get("device_secret")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let (user_id, issued_device_secret, identity_reassigned) = {
+            let mut data = state.data.lock().await;
+            let stored = data
+                .device_secrets
+                .get(&user_id)
+                .map(|d| d.hash.clone());
+            match decide_device_identity(stored.as_deref(), &presented_secret) {
+                DeviceIdentity::Verified => {
+                    if let Some(rec) = data.device_secrets.get_mut(&user_id) {
+                        if now - rec.last_seen_at >= 3_600_000 {
+                            rec.last_seen_at = now;
+                            mark_dirty(state);
+                        }
+                    }
+                    (user_id, None, false)
+                }
+                DeviceIdentity::Claim => {
+                    let token = hex_encode(&random_bytes32());
+                    store_device_secret(&mut data, &user_id, &token, now);
+                    mark_dirty_now(state);
+                    (user_id, Some(token), false)
+                }
+                DeviceIdentity::Reassign => {
+                    let fresh_id = Uuid::new_v4().to_string();
+                    let token = hex_encode(&random_bytes32());
+                    store_device_secret(&mut data, &fresh_id, &token, now);
+                    mark_dirty_now(state);
+                    (fresh_id, Some(token), true)
+                }
+            }
+        };
         s.user_id = user_id;
         s.name = name;
         s.authed = true;
         s.is_owner = is_owner;
+        s.device_verified = true;
         s.rules_pending = false; // recalculado abaixo, já com o apelido
         // primeira vez deste apelido? (antes de registrar como conhecido;
         // quem já usava o FST não recebe boas-vindas retroativas)
@@ -6727,15 +7082,28 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             "server": server_public,
             "has_pin": has_pin,
             "dono_enabled": dono_cred.is_some(),
+            // credencial TURN só aqui, depois do hello autenticado:
+            // o /api/config público entrega só STUN (2.6.0)
+            "ice_servers": state.ice_servers,
             "vapid_public_key": vapid_public,
             "yt": yt,
             "server_time_ms": now_ms(),
         });
-        // banidos/registro: dono e moderadores; códigos: só dono
+        // segredo de aparelho recém-emitido: entregue UMA vez, só
+        // para esta sessão; o aparelho guarda e apresenta no hello.
+        // Nunca vai em presença/mensagem/backup.
+        if let Some(token) = &issued_device_secret {
+            welcome["device_secret"] = serde_json::json!(token);
+            welcome["identity_reassigned"] = serde_json::json!(identity_reassigned);
+        }
+        // registro: dono completo, moderador sem detalhe/user_ids;
+        // lista de banidos (motivo/user_id): só dono (2.6.0)
         if s.is_owner || !my_permissions.is_empty() {
-            welcome["bans"] = serde_json::json!(bans);
             welcome["owner_log"] =
                 serde_json::json!(owner_log_for(&owner_log, s.is_owner));
+        }
+        if s.is_owner {
+            welcome["bans"] = serde_json::json!(bans_for(&bans, true));
         }
         if s.is_owner {
             welcome["owner_pins"] = serde_json::json!(owner_pins);
@@ -7021,7 +7389,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     .get_mut(channel_id)
                     .and_then(|l| l.iter_mut().find(|m| m.id == message_id))
                 {
-                    if msg.author_id == s.user_id && !msg.system {
+                    if is_own_message(&msg.author_id, &s.user_id, s.device_verified)
+                        && !msg.system {
                         msg.content = content;
                         msg.edited = true;
                         msg.link_preview = None; // cartão era do texto velho
@@ -7061,13 +7430,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 if let Some(list) = data.messages.get_mut(channel_id) {
                     if let Some(pos) = list.iter().position(|m| {
                         m.id == message_id
-                            && (m.author_id == s.user_id || can_delete_others)
+                            && (is_own_message(&m.author_id, &s.user_id, s.device_verified)
+                                || can_delete_others)
                     }) {
                         removed_msg = Some(list.remove(pos));
                     }
                 }
                 if let Some(msg) = &removed_msg {
-                    if msg.author_id != s.user_id {
+                    if !is_own_message(&msg.author_id, &s.user_id, s.device_verified) {
                         mod_deleted_other = Some(msg.author.clone());
                     }
                     pins_changed = prune_pins(&mut data, channel_id);
@@ -7352,6 +7722,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     c.presence.camera = false;
                     c.presence.screen = false;
                     c.presence.watching.clear();
+                    c.presence.watching_cameras.clear();
                     // relógio do AFK: entrou mudo, começa a contar agora
                     c.muted_since_ms = None;
                     refresh_muted_since(c, afk_id.as_deref(), now_ms());
@@ -7395,7 +7766,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "voice_state" => {
-            let afk_id = { state.data.lock().await.server.afk_channel_id.clone() };
+            let (afk_id, afk_rooms) = {
+                let data = state.data.lock().await;
+                let rooms: HashSet<String> = data.channels.iter()
+                    .filter(|c| is_afk_room(&data, &c.id))
+                    .map(|c| c.id.clone()).collect();
+                (data.server.afk_channel_id.clone(), rooms)
+            };
             let mut clients = state.clients.lock().await;
             if let Some(c) = clients.get_mut(&s.client_id) {
                 if let Some(x) = v.get("muted").and_then(|x| x.as_bool()) {
@@ -7409,7 +7786,11 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     }
                 }
                 let in_afk = c.presence.voice_channel.as_deref()
-                    .map(|chan| afk_id.as_deref() == Some(chan)).unwrap_or(false);
+                    .map(|chan| afk_rooms.contains(chan)).unwrap_or(false);
+                if in_afk {
+                    c.presence.watching.clear();
+                    c.presence.watching_cameras.clear();
+                }
                 if let Some(x) = v.get("camera").and_then(|x| x.as_bool()) {
                     c.presence.camera = x && !in_afk;
                 }
@@ -7422,57 +7803,119 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 refresh_muted_since(c, afk_id.as_deref(), now_ms());
             }
             let screen_off = v.get("screen").and_then(|x| x.as_bool()) == Some(false);
-            if screen_off {
-                purge_watching(&mut clients, std::slice::from_ref(&s.client_id));
+            let camera_off = v.get("camera").and_then(|x| x.as_bool()) == Some(false);
+            if screen_off || camera_off {
+                // quem assistia sai da lista (tela e/ou câmera): o
+                // transmissor para de enviar para quem não assiste
+                for c in clients.values_mut() {
+                    if screen_off {
+                        c.presence.watching.retain(|w| w != &s.client_id);
+                    }
+                    if camera_off {
+                        c.presence.watching_cameras.retain(|w| w != &s.client_id);
+                    }
+                }
             }
             drop(clients);
             broadcast_presence(state).await;
         }
 
-        // "Estou assistindo a tela de fulano": alimenta o contador AO VIVO.
-        // Servidor valida: só quem está na sala, alvo na MESMA sala,
-        // transmitindo tela, sem si mesmo, sem duplicar, com teto.
+        // "Estou assistindo a tela/câmera de fulano" (2.6.0): alimenta
+        // o contador AO VIVO e decide para quem o transmissor ENVIA a
+        // trilha (tela só para quem clicou Assistir; câmera só para
+        // quem está vendo o quadro na sala). Servidor valida: só quem
+        // está na sala (fora do AFK), alvo na MESMA sala transmitindo,
+        // sem si mesmo, sem duplicar, com teto.
         "watch_state" => {
-            let requested: Vec<String> = v
-                .get("watching")
-                .and_then(|x| x.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str())
-                        .filter(|id| !id.is_empty() && id.len() <= 64)
-                        .take(MAX_WATCHING)
-                        .map(|id| id.to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let parse_ids = |key: &str| -> Vec<String> {
+                v.get(key)
+                    .and_then(|x| x.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str())
+                            .filter(|id| !id.is_empty() && id.len() <= 64)
+                            .take(MAX_WATCHING)
+                            .map(|id| id.to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let requested = parse_ids("watching");
+            // cliente antigo não manda watching_cameras: mantém o que
+            // estava (câmera dele segue o comportamento de antes até
+            // atualizar; a tela já era sinalizada)
+            let requested_cameras = if v.get("watching_cameras").is_some() {
+                Some(parse_ids("watching_cameras"))
+            } else {
+                None
+            };
+            let afk_rooms = {
+                let data = state.data.lock().await;
+                data.channels.iter()
+                    .filter(|c| is_afk_room(&data, &c.id))
+                    .map(|c| c.id.clone())
+                    .collect::<HashSet<String>>()
+            };
             let mut clients = state.clients.lock().await;
             let my_chan = clients
                 .get(&s.client_id)
                 .and_then(|c| c.presence.voice_channel.clone());
-            let mut valid: Vec<String> = Vec::new();
-            if let Some(chan) = &my_chan {
-                for id in requested {
-                    if id == s.client_id || valid.contains(&id) {
-                        continue;
-                    }
-                    let ok = clients
-                        .get(&id)
-                        .map(|c| {
-                            c.presence.voice_channel.as_deref() == Some(chan.as_str())
-                                && c.presence.screen
-                        })
-                        .unwrap_or(false);
-                    if ok {
-                        valid.push(id);
+            let i_am_afk = my_chan
+                .as_deref()
+                .map(|chan| afk_rooms.contains(chan))
+                .unwrap_or(false);
+            let validate = |clients: &HashMap<String, ClientHandle>,
+                            ids: &[String],
+                            kind: &str|
+             -> Vec<String> {
+                let mut valid: Vec<String> = Vec::new();
+                if i_am_afk {
+                    return valid; // no AFK não assiste nada
+                }
+                if let Some(chan) = &my_chan {
+                    for id in ids {
+                        if id == &s.client_id || valid.contains(id) {
+                            continue;
+                        }
+                        let ok = clients
+                            .get(id)
+                            .map(|c| {
+                                c.presence.voice_channel.as_deref()
+                                    == Some(chan.as_str())
+                                    && if kind == "camera" {
+                                        c.presence.camera
+                                    } else {
+                                        c.presence.screen
+                                    }
+                            })
+                            .unwrap_or(false);
+                        if ok {
+                            valid.push(id.clone());
+                        }
                     }
                 }
-            }
+                valid
+            };
+            let valid = validate(&clients, &requested, "screen");
+            let valid_cameras = requested_cameras
+                .as_ref()
+                .map(|ids| validate(&clients, ids, "camera"));
             let changed = match clients.get_mut(&s.client_id) {
-                Some(c) if c.presence.watching != valid => {
-                    c.presence.watching = valid;
-                    true
+                Some(c) => {
+                    let mut changed = false;
+                    if c.presence.watching != valid {
+                        c.presence.watching = valid;
+                        changed = true;
+                    }
+                    if let Some(cams) = valid_cameras {
+                        if c.presence.watching_cameras != cams {
+                            c.presence.watching_cameras = cams;
+                            changed = true;
+                        }
+                    }
+                    changed
                 }
-                _ => false,
+                None => false,
             };
             drop(clients);
             if changed {
@@ -7830,6 +8273,20 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     None
                 };
                 mark_dirty(state);
+            }
+            // trocar/remover o código derruba as outras sessões do
+            // apelido (quem trocou continua): sessão aberta com o
+            // código velho não segue valendo (2.6.0)
+            {
+                let my_key = profile_key(&s.name);
+                let notice = serde_json::json!({
+                    "event": "session_revoked",
+                    "code": "pin_changed",
+                    "message": "O código pessoal deste apelido foi trocado/removido em outro aparelho. Entre de novo com o código atual.",
+                }).to_string();
+                disconnect_sessions_where(state, &s.client_id, notice, |p| {
+                    profile_key(&p.name) == my_key && !p.is_owner
+                }).await;
             }
             send_direct(
                 state,
@@ -8304,7 +8761,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 return true;
             }
             let now = now_ms();
-            let afk_id = { state.data.lock().await.server.afk_channel_id.clone() };
+            let afk_rooms = {
+                let data = state.data.lock().await;
+                data.channels.iter()
+                    .filter(|c| is_afk_room(&data, &c.id))
+                    .map(|c| c.id.clone())
+                    .collect::<HashSet<String>>()
+            };
             let (room, silenced_by_owner, in_afk) = {
                 let clients = state.clients.lock().await;
                 match clients.get(&s.client_id) {
@@ -8312,8 +8775,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         c.presence.voice_channel.clone(),
                         c.presence.server_muted || c.presence.server_deafened
                             || c.presence.timeout_until_ms > now,
-                        c.presence.voice_channel.is_some()
-                            && c.presence.voice_channel == afk_id,
+                        c.presence.voice_channel.as_deref()
+                            .map(|chan| afk_rooms.contains(chan))
+                            .unwrap_or(false),
                     ),
                     None => (None, false, false),
                 }
@@ -8362,7 +8826,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 room_log.retain(|t| now - *t < 10_000);
                 room_log.push(now);
             }
-            // só quem está na mesma sala ouve (quem disparou também)
+            // só quem está na mesma sala ouve (quem disparou também);
+            // quem está no AFK não ouve soundboard (2.6.0) — o servidor
+            // nem entrega, não depende do cliente calar
             let payload = serde_json::json!({
                 "event": "soundboard",
                 "sound": sound,
@@ -8370,9 +8836,15 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 "from_name": s.name,
             })
             .to_string();
+            let room_is_afk = afk_rooms.contains(&room);
             let clients = state.clients.lock().await;
             for c in clients.values() {
-                if c.presence.voice_channel.as_deref() == Some(room.as_str()) {
+                if soundboard_recipient_ok(
+                    &room,
+                    c.presence.voice_channel.as_deref(),
+                    room_is_afk,
+                ) && !c.presence.afk_muted
+                {
                     let _ = c.tx.send(payload.clone());
                 }
             }
@@ -8549,6 +9021,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                             // move
                                             c.presence.voice_channel = Some(dest.to_string());
                                             c.presence.watching.clear();
+                                            c.presence.watching_cameras.clear();
                                             format!("{} (dono) moveu você para outra sala de voz.", s.name)
                                         }
                                     };
@@ -9057,6 +9530,55 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         );
                     }
                 }
+                // --- resgate: resetar o segredo de um aparelho (2.6.0) --
+                // Só dono (permission_for_action: None). Apaga o hash e
+                // derruba as sessões daquele user_id: na próxima entrada
+                // o aparelho reivindica o user_id e recebe segredo novo.
+                // Serve p/ segredo perdido/comprometido ou reivindicação
+                // errada na migração.
+                "reset_device_secret" => {
+                    let (target_name, target_user_id) =
+                        match resolve_owner_target(state, v).await {
+                            Ok(x) => x,
+                            Err(msg) => {
+                                send_direct(state, &s.client_id, err_json(&msg));
+                                return true;
+                            }
+                        };
+                    let removed = {
+                        let mut data = state.data.lock().await;
+                        let had = data.device_secrets.remove(&target_user_id).is_some();
+                        if had {
+                            push_owner_log(&mut data, owner_log_entry(
+                                s, "reset_device_secret", &target_name,
+                                &target_user_id,
+                                "segredo de aparelho resetado pelo dono (resgate)"));
+                            mark_dirty_now(state);
+                        }
+                        had
+                    };
+                    if !removed {
+                        send_direct(state, &s.client_id, err_json(
+                            "Esse aparelho ainda não tem segredo registrado."));
+                    } else {
+                        let notice = serde_json::json!({
+                            "event": "session_revoked",
+                            "code": "device_secret_reset",
+                            "message": "O dono resetou o segredo deste aparelho. Entre de novo: um segredo novo será emitido para este aparelho.",
+                        }).to_string();
+                        let disconnected = disconnect_identity(
+                            state, &target_name, &target_user_id, notice).await;
+                        broadcast_owner_log(state).await;
+                        send_direct(state, &s.client_id, serde_json::json!({
+                            "event": "owner_action_ok",
+                            "action": "reset_device_secret",
+                            "disconnected_sessions": disconnected,
+                            "message": format!(
+                                "Segredo do aparelho de {} resetado. Na próxima entrada ele recebe um novo.",
+                                target_name),
+                        }).to_string());
+                    }
+                }
                 // --- painel do admin: snapshot completo (só dono) --------
                 "admin_snapshot" => {
                     let now = now_ms();
@@ -9358,6 +9880,36 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             *state.senha.lock().await = new_cred;
                         }
                     }
+                    // Troca efetiva derruba as sessões afetadas (2.6.0):
+                    // senha do servidor -> todas as outras sessões;
+                    // senha de dono -> as outras sessões de dono.
+                    // Quem trocou continua. Com o .bat mandando, a
+                    // senha vigente não mudou: ninguém cai agora.
+                    let mut dropped = 0usize;
+                    if !env_manda {
+                        let notice = serde_json::json!({
+                            "event": "session_revoked",
+                            "code": if is_owner_password {
+                                "owner_password_changed"
+                            } else {
+                                "password_changed"
+                            },
+                            "message": if is_owner_password {
+                                "A senha de dono foi trocada. Esta sessão de dono caiu: entre de novo com a senha nova."
+                            } else if new_password.is_empty() {
+                                "A senha de entrada foi removida pelo dono. Entre de novo (agora sem senha)."
+                            } else {
+                                "A senha de entrada foi trocada pelo dono. Entre de novo com a senha nova."
+                            },
+                        }).to_string();
+                        dropped = disconnect_sessions_where(
+                            state,
+                            &s.client_id,
+                            notice,
+                            |p| session_affected_by_password_change(
+                                is_owner_password, p.is_owner, false),
+                        ).await;
+                    }
                     broadcast_owner_log(state).await;
                     send_direct(
                         state,
@@ -9367,18 +9919,18 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             "action": action,
                             "message": if env_manda {
                                 if is_owner_password {
-                                    "Senha de dono salva no painel. Atenção: o .bat (FST_DONO_SENHA) continua mandando enquanto a variável existir; a nova vale quando tirar a variável e reiniciar."
+                                    "Senha de dono salva no painel. Atenção: o .bat (FST_DONO_SENHA) continua mandando enquanto a variável existir; a nova vale quando tirar a variável e reiniciar. Ninguém caiu agora.".to_string()
                                 } else if new_password.is_empty() {
-                                    "Senha salva do painel removida. Atenção: o .bat (FST_SENHA) continua mandando enquanto a variável existir."
+                                    "Senha salva do painel removida. Atenção: o .bat (FST_SENHA) continua mandando enquanto a variável existir. Ninguém caiu agora.".to_string()
                                 } else {
-                                    "Senha de entrada salva no painel. Atenção: o .bat (FST_SENHA) continua mandando enquanto a variável existir; a nova vale quando tirar a variável e reiniciar."
+                                    "Senha de entrada salva no painel. Atenção: o .bat (FST_SENHA) continua mandando enquanto a variável existir; a nova vale quando tirar a variável e reiniciar. Ninguém caiu agora.".to_string()
                                 }
                             } else if is_owner_password {
-                                "Senha de dono trocada. Use a nova na próxima vez que entrar como dono."
+                                format!("Senha de dono trocada. {} outra(s) sessão(ões) de dono caiu(íram); você continua. Use a nova na próxima vez que entrar como dono.", dropped)
                             } else if new_password.is_empty() {
-                                "Senha de entrada removida. Quem já está dentro continua; novas entradas não pedem senha."
+                                format!("Senha de entrada removida. {} sessão(ões) caiu(íram) e volta(m) sem senha; você continua.", dropped)
                             } else {
-                                "Senha de entrada trocada. Quem já está dentro continua; novas entradas usam a nova."
+                                format!("Senha de entrada trocada. {} sessão(ões) caiu(íram) e precisa(m) entrar com a nova; você continua.", dropped)
                             },
                         })
                         .to_string(),
@@ -9982,13 +10534,22 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
                 // --- castigo temporário (timeout) -------------------------
                 "timeout" | "untimeout" => {
+                    // castigo é por apelido: nome sozinho basta (o
+                    // moderador não recebe user_id no painel — 2.6.0);
+                    // target_id (online) e name+user_id seguem valendo
                     let (target_name, target_user_id) =
                         match resolve_owner_target(state, v).await {
                             Ok(x) => x,
-                            Err(msg) => {
-                                send_direct(state, &s.client_id, err_json(&msg));
-                                return true;
-                            }
+                            Err(_) => match v.get("name").and_then(|x| x.as_str())
+                                .and_then(sanitize_name)
+                            {
+                                Some(n) => (n, String::new()),
+                                None => {
+                                    send_direct(state, &s.client_id, err_json(
+                                        "Informe target_id (pessoa online) ou name para essa ação."));
+                                    return true;
+                                }
+                            },
                         };
                     if let Some(msg) =
                         owner_target_refusal(state, s, &target_name, &target_user_id).await
@@ -10026,7 +10587,11 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         }).to_string());
                         return true;
                     }
-                    let minutes = v.get("minutes").and_then(|x| x.as_i64())
+                    // o cliente manda duration_minutes (campo divergente
+                    // corrigido em 2.6.0: antes o castigo era sempre
+                    // 10 min); minutes segue aceito p/ cliente antigo
+                    let minutes = v.get("duration_minutes").and_then(|x| x.as_i64())
+                        .or_else(|| v.get("minutes").and_then(|x| x.as_i64()))
                         .unwrap_or(10).clamp(MIN_TIMEOUT_MINUTES, MAX_TIMEOUT_MINUTES);
                     let reason = sanitize_ban_reason(
                         v.get("reason").and_then(|x| x.as_str()).unwrap_or(""));
@@ -12202,5 +12767,184 @@ mod tests {
         assert!(parse_link_preview_html("<html><body>oi</body></html>", &url).is_none());
         assert_eq!(decode_html_entities("a &lt;b&gt; &#65; &#x42; &desconhecida;"),
             "a <b> A B &desconhecida;");
+    }
+
+    // --- pacote 2.6.0 ---
+    #[test]
+    fn segredo_aparelho_decide_e_verifica() {
+        let hash = device_secret_hash("token-secreto");
+        assert_ne!(hash, "token-secreto");
+        assert!(verify_device_secret(&hash, "token-secreto"));
+        assert!(!verify_device_secret(&hash, "outro"));
+        assert!(!verify_device_secret(&hash, ""));
+        assert!(!verify_device_secret("", "token-secreto"));
+        // sem segredo registrado: primeiro aparelho reivindica
+        assert!(matches!(decide_device_identity(None, ""),
+            DeviceIdentity::Claim));
+        // com segredo e prova certa: assume a identidade
+        assert!(matches!(decide_device_identity(Some(&hash), "token-secreto"),
+            DeviceIdentity::Verified));
+        // só o user_id público (sem segredo ou errado): NÃO assume
+        assert!(matches!(decide_device_identity(Some(&hash), ""),
+            DeviceIdentity::Reassign));
+        assert!(matches!(decide_device_identity(Some(&hash), "chute"),
+            DeviceIdentity::Reassign));
+        // editar/apagar como autor exige aparelho provado
+        assert!(is_own_message("u1", "u1", true));
+        assert!(!is_own_message("u1", "u1", false));
+        assert!(!is_own_message("u1", "u2", true));
+        assert!(!is_own_message("", "", true));
+    }
+
+    #[test]
+    fn segredo_fora_do_backup_e_data_antigo_abre() {
+        let mut data = default_data();
+        store_device_secret(&mut data, "u1", "token-secreto", 100);
+        let backup = serde_json::to_string(&sanitized_backup(&data)).unwrap();
+        assert!(!backup.contains("token-secreto"));
+        assert!(!backup.contains(&device_secret_hash("token-secreto")));
+        // data.json antigo (sem o campo novo) abre sem migração manual
+        let mut value = serde_json::to_value(&data).unwrap();
+        value.as_object_mut().unwrap().remove("device_secrets");
+        let old: PersistedData = serde_json::from_value(value).unwrap();
+        assert!(old.device_secrets.is_empty());
+        // teto de segredos: o mais velho sai
+        let mut data = default_data();
+        for i in 0..(MAX_DEVICE_SECRETS + 5) {
+            store_device_secret(&mut data, &format!("u{i}"), "t", i as i64);
+        }
+        assert_eq!(data.device_secrets.len(), MAX_DEVICE_SECRETS);
+        assert!(!data.device_secrets.contains_key("u0"));
+    }
+
+    #[test]
+    fn config_publico_sem_turn() {
+        let ice = serde_json::json!([
+            {"urls": "stun:stun.example:3478"},
+            {"urls": ["turn:turn.example:3478", "stuns:stun2.example"],
+             "username": "usuario-turn", "credential": "senha-turn"},
+        ]);
+        let public = ice_servers_public(&ice);
+        let text = public.to_string();
+        assert!(text.contains("stun:stun.example"));
+        assert!(text.contains("stuns:stun2.example"));
+        assert!(!text.contains("turn:"));
+        assert!(!text.contains("usuario-turn"));
+        assert!(!text.contains("senha-turn"));
+        // sem STUN nenhum: reserva pública, nunca TURN
+        let only_turn = serde_json::json!([
+            {"urls": "turn:turn.example", "username": "u", "credential": "c"}]);
+        assert!(ice_servers_public(&only_turn).to_string().contains("stun:"));
+    }
+
+    #[tokio::test]
+    async fn snapshot_moderador_minimizado() {
+        let mut data = default_data();
+        data.roles.push(Role {
+            id: "mod".into(), name: "Mod".into(), color: "#f0b232".into(),
+            permissions: vec!["kick".into(), "timeout".into()],
+        });
+        data.user_roles.insert("bia".into(), "mod".into());
+        data.known_users.insert("ze\nze-uid-secreto".into(), KnownUser {
+            name: "Ze".into(), user_id: "ze-uid-secreto".into(),
+            first_seen_at: 1, last_seen_at: 2,
+        });
+        data.bans.push(BanRecord {
+            name: "Ze".into(), user_id: "ze-uid-secreto".into(),
+            reason: "motivo do ban".into(), banned_by: "Rafa".into(),
+            banned_at: 1,
+        });
+        data.timeouts.insert("ze".into(), TimeoutRecord {
+            name: "Ze".into(), until_ms: now_ms() + 600_000,
+            reason: "motivo do castigo".into(), by: "Rafa".into(),
+        });
+        data.dms.insert("bia\nze".into(), DmConversation {
+            messages: vec![DmMessage {
+                id: "d1".into(), from: "Ze".into(), from_id: String::new(),
+                to: "Bia".into(), content: "oi".into(), timestamp: 1,
+                attachment: None, link_preview: None,
+            }],
+            ..Default::default()
+        });
+        data.owner_log.push(OwnerLogEntry {
+            id: "1".into(), timestamp: 0, actor: "Rafa".into(),
+            actor_user_id: "rafa-uid".into(), action: "ban".into(),
+            target_name: "Ze".into(), target_user_id: "ze-uid-secreto".into(),
+            detail: "motivo do ban".into(),
+        });
+        store_device_secret(&mut data, "ze-uid-secreto", "token", 1);
+        let state = test_state(data, "data.json".into());
+        {
+            let mut clients = state.clients.lock().await;
+            let mut ze = test_client("2", "Ze", Some("voz-geral"));
+            ze.presence.user_id = "ze-uid-secreto".into();
+            ze.presence.status = "invisible".into();
+            clients.insert("2".into(), ze);
+            clients.insert("3".into(), test_client("3", "Bia", Some("voz-geral")));
+        }
+        let snap = build_admin_snapshot(&state, "Bia", false).await;
+        let text = snap.to_string();
+        assert!(!text.contains("ze-uid-secreto"), "moderador recebeu user_id");
+        assert!(!text.contains("rafa-uid"));
+        assert!(!text.contains("motivo do ban"));
+        assert!(!text.contains("motivo do castigo"));
+        assert!(snap["overview"]["total_dm_messages"].is_null());
+        assert!(snap["overview"]["data_file_bytes"].is_null());
+        assert_eq!(snap["overview"]["active_timeouts"], 1);
+        assert_eq!(snap["bans"].as_array().unwrap().len(), 0);
+        let ze = snap["people"].as_array().unwrap().iter()
+            .find(|r| r["name"] == "Ze").unwrap();
+        assert_eq!(ze["user_id"], "");
+        assert_eq!(ze["status"], "offline"); // invisível não vaza
+        assert_eq!(ze["timeout_reason"], "");
+        assert!(ze["timeout_until_ms"].as_i64().unwrap() > 0); // tem permissão
+        assert_eq!(ze["has_device_secret"], false);
+        // dono continua vendo o que precisa
+        let snap = build_admin_snapshot(&state, "Rafa", true).await;
+        let text = snap.to_string();
+        assert!(text.contains("ze-uid-secreto"));
+        assert!(text.contains("motivo do ban"));
+        assert_eq!(snap["overview"]["total_dm_messages"], 1);
+        assert_eq!(snap["overview"]["active_timeouts"], 1);
+        let ze = snap["people"].as_array().unwrap().iter()
+            .find(|r| r["name"] == "Ze").unwrap();
+        assert_eq!(ze["has_device_secret"], true);
+        assert_eq!(ze["timeout_reason"], "motivo do castigo");
+    }
+
+    #[test]
+    fn troca_de_senha_derruba_afetados() {
+        // senha do servidor: todos os outros caem, quem trocou fica
+        assert!(session_affected_by_password_change(false, false, false));
+        assert!(session_affected_by_password_change(false, true, false));
+        assert!(!session_affected_by_password_change(false, true, true));
+        // senha de dono: outra sessão de dono cai, membro fica
+        assert!(session_affected_by_password_change(true, true, false));
+        assert!(!session_affected_by_password_change(true, false, false));
+        assert!(!session_affected_by_password_change(true, true, true));
+    }
+
+    #[test]
+    fn soundboard_nao_chega_no_afk() {
+        assert!(soundboard_recipient_ok("voz-geral", Some("voz-geral"), false));
+        assert!(!soundboard_recipient_ok("afk", Some("afk"), true));
+        assert!(!soundboard_recipient_ok("voz-geral", Some("outra"), false));
+        assert!(!soundboard_recipient_ok("", None, false));
+    }
+
+    #[test]
+    fn watching_cameras_limpa_com_a_tela() {
+        let mut c = test_client("1", "Rafa", Some("voz-geral"));
+        c.presence.watching = vec!["2".into()];
+        c.presence.watching_cameras = vec!["2".into(), "3".into()];
+        let mut clients = HashMap::new();
+        clients.insert("1".into(), c);
+        purge_watching(&mut clients, &["2".to_string()]);
+        assert!(clients["1"].presence.watching.is_empty());
+        assert_eq!(clients["1"].presence.watching_cameras,
+            vec!["3".to_string()]);
+        let mut c = clients.remove("1").unwrap();
+        clear_voice_presence(&mut c);
+        assert!(c.presence.watching_cameras.is_empty());
     }
 }

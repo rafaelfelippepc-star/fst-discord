@@ -33,7 +33,11 @@ const api = new Function(
   " reactionPendingKey, optimisticReactions, editKeyAction," +
   " normalizeReadState, advanceReadMarker, mentionIsUnread," +
   " countUnreadMentions, unreadBadgeLabel, linkPreviewCardHtml," +
-  " arrayBufferToBase64Url };"
+  " arrayBufferToBase64Url, summarizeOutboundVideoLoss, wantsMyScreen," +
+  " wantsMyCamera, outgoingVideoPlan, watchListsFor, canHearSoundboard," +
+  " screenEchoWarning, activeTimeoutsCount, adminEditKey," +
+  " adminRestoreDecision, sessionRevokedPlan, mobileVoiceSupport," +
+  " mediaSessionPlan };"
 )();
 
 let passed = 0, failed = 0;
@@ -62,7 +66,12 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   reactionPendingKey, optimisticReactions, editKeyAction,
   normalizeReadState, advanceReadMarker, mentionIsUnread,
   countUnreadMentions, unreadBadgeLabel, linkPreviewCardHtml,
-  arrayBufferToBase64Url } = api;
+  arrayBufferToBase64Url, summarizeOutboundVideoLoss, wantsMyScreen,
+  wantsMyCamera,
+  outgoingVideoPlan, watchListsFor, canHearSoundboard,
+  screenEchoWarning, activeTimeoutsCount, adminEditKey,
+  adminRestoreDecision, sessionRevokedPlan, mobileVoiceSupport,
+  mediaSessionPlan } = api;
 
 // --- qualidade da conexão ---
 check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
@@ -734,6 +743,143 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     ["btn-mentions", "mentions-panel", "mentions-count",
      "admin-link-preview-enabled", "admin-link-preview-save"]
       .every((n) => html250.includes(n)));
+}
+
+// --- pacote 2.6.0 ---
+{
+  // item 35: perda na direção do espectador (remote-inbound), não a
+  // do que eu recebo (inbound alto não pode derrubar minha tela)
+  const reports = [
+    { type: "outbound-rtp", id: "out-tela", kind: "video",
+      trackId: "tela1", packetsSent: 1000 },
+    { type: "outbound-rtp", id: "out-cam", kind: "video",
+      trackId: "cam1", packetsSent: 500 },
+    { type: "remote-inbound-rtp", id: "ri-tela", kind: "video",
+      localId: "out-tela", packetsLost: 50, fractionLost: 0.05 },
+    { type: "remote-inbound-rtp", id: "ri-cam", kind: "video",
+      localId: "out-cam", packetsLost: 400, fractionLost: 0.8 },
+    { type: "inbound-rtp", id: "in-video", kind: "video",
+      packetsReceived: 100, packetsLost: 900 },
+  ];
+  const out = summarizeOutboundVideoLoss(reports, null, "tela1");
+  check("2.6.0 adaptacao: perda do espectador da tela, ignora camera/inbound",
+    Math.abs(out.lossPct - 5) < 0.01, JSON.stringify(out));
+  const delta = summarizeOutboundVideoLoss(
+    reports.map((r) => r.id === "out-tela" ? { ...r, packetsSent: 2000 }
+      : r.id === "ri-tela" ? { ...r, packetsLost: 60 } : r),
+    out.totals, "tela1");
+  check("2.6.0 adaptacao: delta entre amostras (10/1000 = 1%)",
+    Math.abs(delta.lossPct - 1) < 0.01, JSON.stringify(delta));
+  check("2.6.0 adaptacao: sem relato do receptor, sem chute",
+    summarizeOutboundVideoLoss(
+      [{ type: "inbound-rtp", kind: "video", packetsLost: 99 }],
+      null, "tela1").lossPct === null);
+  check("2.6.0 adaptacao: fractionLost vira porcentagem",
+    summarizeOutboundVideoLoss([
+      { type: "outbound-rtp", id: "o", kind: "video", trackId: "t",
+        packetsSent: 0 },
+      { type: "remote-inbound-rtp", kind: "video", localId: "o",
+        fractionLost: 0.25 },
+    ], null, "t").lossPct === 25);
+
+  // item 30: quem recebe tela/camera
+  const viewer = { id: "b", watching: ["me"], watching_cameras: [] };
+  const camViewer = { id: "c", watching: [], watching_cameras: ["me"] };
+  check("2.6.0 envio: tela so p/ quem clicou Assistir",
+    wantsMyScreen(viewer, "me") && !wantsMyScreen(camViewer, "me") &&
+    !wantsMyScreen({ id: "me", watching: ["me"] }, "me"));
+  check("2.6.0 envio: camera so p/ quem ve o quadro",
+    wantsMyCamera(camViewer, "me") && !wantsMyCamera(viewer, "me"));
+  check("2.6.0 envio: plano 0 assistindo = 0 video",
+    JSON.stringify(outgoingVideoPlan({ hasScreen: true, hasCamera: true,
+      wantsScreen: false, wantsCamera: false })) ===
+      JSON.stringify({ screen: false, camera: false }) &&
+    outgoingVideoPlan({ hasScreen: true, hasCamera: false,
+      wantsScreen: true, wantsCamera: true }).screen === true);
+  const users = [
+    { id: "me", voice_channel: "voz", screen: true, camera: true },
+    { id: "a", voice_channel: "voz", screen: true, camera: true },
+    { id: "b", voice_channel: "voz", screen: true, camera: false },
+    { id: "c", voice_channel: "outra", screen: true, camera: true },
+  ];
+  const lists = watchListsFor(users, "me", "voz",
+    new Set(["b:screen:pending"]), false);
+  check("2.6.0 envio: listas tela=clicada, camera=grade, fora da sala nao",
+    JSON.stringify(lists.watching) === '["a"]' &&
+    JSON.stringify(lists.watchingCameras) === '["a"]',
+    JSON.stringify(lists));
+  check("2.6.0 envio: no AFK nao assisto nada",
+    watchListsFor(users, "me", "voz", new Set(), true)
+      .watchingCameras.length === 0);
+
+  // itens 39/36/16
+  check("2.6.0 afk: soundboard barrado no AFK/ensurdecido/desligado",
+    canHearSoundboard({ enabled: true, volume: 0.5 }) === true &&
+    canHearSoundboard({ enabled: true, volume: 0.5, afkMuted: true }) === false &&
+    canHearSoundboard({ enabled: true, volume: 0.5, deafened: true }) === false &&
+    canHearSoundboard({ enabled: false, volume: 0.5 }) === false);
+  check("2.6.0 eco: aviso so com audio do sistema",
+    screenEchoWarning(true).includes("eco") && screenEchoWarning(false) === "");
+  check("2.6.0 painel: card de castigos le active_timeouts",
+    activeTimeoutsCount({ active_timeouts: 3 }) === 3 &&
+    activeTimeoutsCount({ timeouts: 2 }) === 2 &&
+    activeTimeoutsCount(null) === 0);
+
+  // item 15: chave estavel + decisao de restaurar
+  check("2.6.0 admin: chaves por id/cargo/pessoa/canal",
+    adminEditKey({ id: "admin-new-category-name" }) ===
+      "id:admin-new-category-name" &&
+    adminEditKey({ roleId: "r1", field: "name" }) === "role:r1:name" &&
+    adminEditKey({ roleId: "r1", perm: "kick" }) === "role-perm:r1:kick" &&
+    adminEditKey({ personName: "Ze", field: "role" }) === "person:Ze:role" &&
+    adminEditKey({}) === null);
+  check("2.6.0 admin: restaura edicao, limpa quando servidor alcanca",
+    adminRestoreDecision({ value: "Novo", checked: false },
+      { value: "Velho", checked: false }).restore === true &&
+    adminRestoreDecision({ value: "Novo", checked: false },
+      { value: "Novo", checked: false }).keepDirty === false &&
+    adminRestoreDecision({ value: "", checked: true },
+      { value: "", checked: false }).restore === true);
+
+  // itens 7/40
+  check("2.6.0 sessao: plano de revogacao limpa a credencial certa",
+    sessionRevokedPlan("password_changed").clearSenha === true &&
+    sessionRevokedPlan("owner_password_changed").clearDonoSenha === true &&
+    sessionRevokedPlan("pin_changed").clearPin === true &&
+    sessionRevokedPlan("device_secret_reset").clearSenha === false);
+  const iphone = mobileVoiceSupport({
+    userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)",
+    hasDisplayMedia: false, hasWakeLock: false, hasMediaSession: true,
+  });
+  check("2.6.0 celular: iPhone sem tela + aviso de suspensao",
+    iphone.isIOS && !iphone.canShareScreen && iphone.warnings.length === 2);
+  const android = mobileVoiceSupport({
+    userAgent: "Mozilla/5.0 (Linux; Android 14)",
+    hasDisplayMedia: true, hasWakeLock: true, hasMediaSession: true,
+  });
+  check("2.6.0 celular: android com wake lock/mediasession sem aviso",
+    android.canShareScreen && android.hasWakeLock &&
+    android.warnings.length === 0);
+  check("2.6.0 celular: mediasession reflete voz/mudo",
+    mediaSessionPlan(true, true, "Geral", "FST").title.includes("mutado") &&
+    mediaSessionPlan(false, false).playbackState === "none");
+
+  // protocolos/travas no cliente
+  const app260 = fs.readFileSync(path.join(dir, "web", "app.js"), "utf8");
+  check("cliente 2.6.0: segredo, TURN pos-login, revogacao, envio gated",
+    ["device_secret: myDeviceSecret", "fst-device-secret",
+     "X-FST-Device-Secret", "storeDeviceIdentity(msg.user_id",
+     "msg.ice_servers", 'case "session_revoked"',
+     "watching_cameras: watchingCameras", "syncOutgoingVideoAll()",
+     "summarizeOutboundVideoLoss(", "screenEchoWarning(",
+     "canHearSoundboard({", "wakeLock.request", "mediaSession",
+     "captureAdminEdits()", "restoreAdminEdits(edits)",
+     "activeTimeoutsCount(o)", "reset_device_secret",
+     "pendingCameraWatch"]
+      .every((n) => app260.includes(n)));
+  const html260 = fs.readFileSync(path.join(dir, "web", "index.html"), "utf8");
+  check("cliente 2.6.0: dica de eco no audio da tela",
+    html260.includes("Atenção ao eco"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

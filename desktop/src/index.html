@@ -10,7 +10,7 @@
 <main>
   <h1>FST <span>aplicativo de PC</span></h1>
   <p class="sub">Janela própria para o seu servidor FST, com atalhos
-  <strong>globais</strong> de teclado — funcionam com o jogo em foco.</p>
+  <strong>globais</strong> de teclado e mouse — funcionam com o jogo em foco.</p>
 
   <section>
     <h2>Servidor</h2>
@@ -62,15 +62,23 @@
       Fechar a janela esconde na bandeja do sistema (não encerra)</label>
     <label class="check"><input id="autostart" type="checkbox">
       Iniciar com o Windows</label>
+    <label class="check"><input id="autostart-minimized" type="checkbox">
+      Ao iniciar com o Windows, já ficar minimizado na bandeja
+      (sem abrir janela)</label>
+    <label class="check"><input id="update-defer-voice" type="checkbox">
+      Adiar atualização enquanto eu estiver em voz
+      (avisa ao sair da voz/abrir a janela; nunca reinicia na call)</label>
     <p class="hint">Na bandeja: clique para abrir; menu com
-    Configurações, Mutar, Ensurdecer e Sair.</p>
+    Configurações, Mutar, Ensurdecer, Verificar atualização e Sair.</p>
   </section>
 
   <button id="btn-save" class="primary">Salvar configurações</button>
   <button id="btn-update">Verificar atualização</button>
   <p class="hint">O app também verifica sozinho ao abrir e a cada
   30 minutos: se sair versão nova, o aviso aparece e um clique
-  atualiza e reinicia, sem precisar fechar o app.</p>
+  atualiza e reinicia, sem precisar fechar o app. Com o adiamento
+  acima ligado, o aviso espera você sair da voz ou abrir a janela;
+  "Verificar atualização" aqui sempre mostra na hora.</p>
   <p id="status" role="status"></p>
 </main>
 <script src="main.js"></script>

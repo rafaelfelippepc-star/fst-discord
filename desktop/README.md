@@ -2,26 +2,149 @@
 
 Janela própria para o FST, igual ao Discord instalado: carrega a interface
 do servidor (local ou link HTTPS) numa janela do app, com **atalhos globais
-de teclado** que funcionam **com o jogo em foco** — apertar para falar
-(segurar), mutar e ensurdecer —, **bandeja do sistema** e opção de
-**iniciar com o Windows**.
+de teclado e botão do mouse** que funcionam **com o jogo em foco** —
+apertar para falar (segurar), mutar e ensurdecer —, **bandeja do sistema**,
+**iniciar com o Windows já minimizado na bandeja** e **atualização
+automática** pelo GitHub Releases (adiável enquanto estiver em voz).
 
-> ⚠️ **Este app ainda precisa ser compilado no seu PC** (ele não vem pronto
-> no zip). É um passo único, abaixo. O servidor FST e o modo link **não**
-> dependem dele — o app é um conforto extra, principalmente pelo PTT global.
+> O app é distribuído pronto (instalador + atualização automática pelo
+> GitHub). As instruções de compilar abaixo são só para desenvolvimento.
+> O servidor FST e o modo link **não** dependem do app — ele é um conforto
+> extra, principalmente pelo PTT global.
 
-## Pré-requisitos (Windows, uma única vez)
+## Como usar
 
-1. **Rust** — você já tem (é o mesmo do servidor): <https://rustup.rs>
-2. **Ferramentas de build MSVC** — "Desktop development with C++" do
-   Visual Studio Build Tools: <https://visualstudio.microsoft.com/pt-br/visual-cpp-build-tools/>
-   (o instalador do Rust costuma avisar se faltar)
-3. **WebView2** — já vem no Windows 10/11 atualizado. Se faltar:
-   <https://developer.microsoft.com/pt-br/microsoft-edge/webview2/>
-4. **Node.js** (só para a ferramenta de build do Tauri):
-   <https://nodejs.org> — versão LTS
+1. Abra o app. Na primeira vez aparece a **tela de configuração**.
+2. **Endereço do servidor**: `http://localhost:3000` se o servidor roda no
+   seu PC, ou o link `https://…trycloudflare.com` de quem hospeda
+   (modo link). Clique em **Salvar e conectar**. O endereço fica salvo e
+   nas próximas aberturas o app já entra direto. Se o endereço salvo for
+   um link de túnel (que muda a cada ligação), o app **detecta o link
+   atual sozinho** e conecta quando o servidor ligar — pode deixar aberto
+   procurando (nova tentativa a cada 20s, espaçando depois de ~5 min).
+3. **Atalhos globais — configuração única**: normalmente você **não**
+   configura atalho no app. As teclas/botão escolhidos nas
+   **configurações de voz dentro do FST** são sincronizados para o app e
+   passam a valer globalmente, com o jogo em foco. Não há tecla separada
+   do app nem padrões escondidos: sem nada escolhido no FST, nenhum
+   atalho global está registrado. A janelinha de configuração do app
+   **mostra** o que está valendo e serve de ajuste manual (clique no
+   campo e aperte a tecla/botão; Esc cancela, Backspace apaga; **Salvar**
+   para valer). Salvar na janelinha só altera os campos que você mexeu
+   nela — nunca reverte atalhos/presença de jogo sincronizados pela
+   página. Se a tecla já estiver usada por outro programa, o app avisa
+   quais falharam e mantém os demais.
+   - **PTT de mouse global funciona**: botão lateral **Mouse 4/5**, do
+     meio **Mouse 3** ou direito **Mouse 2**, segurar para falar, com o
+     jogo em foco e **sem bloquear o clique** no jogo (o Mouse 2 também
+     abre o menu do jogo, como qualquer clique direito). Mutar/ensurdecer
+     globais são de teclado. Para o PTT funcionar, ative o modo
+     **apertar para falar** nas configurações de voz dentro do FST; o
+     atraso ao soltar configurado lá vale para o atalho global também.
+   - Trocar a tecla/botão do PTT, sair da voz, fechar/sair do app ou o
+     hook do mouse morrer **solta o PTT preventivamente** — o microfone
+     nunca fica preso aberto por um "soltou" perdido. Se o hook do mouse
+     cair, o app o reinstala sozinho com espera crescente.
+4. **Bandeja**: fechar a janela esconde o app na bandeja (perto do
+   relógio), sem encerrar — a voz continua. Clique no ícone para abrir;
+   botão direito tem **Abrir FST**, **Configurações**, **Mutar**,
+   **Ensurdecer**, **Verificar atualização** e **Sair** (sair de verdade
+   é por ali). Menção com a janela escondida/sem foco gera notificação do
+   sistema, marca o tooltip da bandeja e pisca na barra de tarefas até
+   você voltar. Dá para desligar o "fechar esconde na bandeja" na tela de
+   configuração. Abrir o app de novo com ele já aberto só traz a janela
+   existente para a frente (instância única).
+5. **Iniciar com o Windows**: opção na tela de configuração, com o
+   complemento **já minimizado na bandeja** (ligado por padrão): ao ligar
+   o PC o app sobe escondido, conecta sozinho por trás e nenhuma janela
+   pipoca — clique no ícone da bandeja quando quiser abrir. Desligando o
+   complemento, ele inicia com a janela aberta.
+6. **Atualização automática**: o app verifica ao abrir e a cada 30 min
+   (e no botão **Verificar atualização** da bandeja/configurações). Com a
+   opção **adiar atualização enquanto estiver em voz** ligada (padrão), a
+   verificação automática **não mostra o aviso nem reinicia no meio da
+   call** nem com a janela escondida na bandeja: o aviso aparece ao
+   **sair da voz** ou **abrir a janela**. Se você aceitar e estiver em
+   voz ao terminar de baixar, o reinício espera você sair. Clicar
+   **Depois** adia aquela versão pela sessão (só uma verificação manual
+   volta a oferecer; versão mais nova avisa normalmente). Verificação
+   manual sempre mostra na hora, mesmo em voz.
 
-## Compilar e gerar o instalador
+## Onde ficam configuração e log
+
+Na pasta de configuração do app — no Windows,
+`%APPDATA%\com.fst.discordcaseiro\`:
+
+- `config.json` — endereço do servidor, atalhos, autostart, bandeja,
+  adiamento de atualização, presença de jogo. A escrita é **atômica**
+  (arquivo temporário + renomear): queda de energia no meio de um salvar
+  nunca deixa o arquivo pela metade. Se um `config.json` ilegível for
+  encontrado na abertura, ele é guardado como
+  `config.json.corrompido-<data>` e o app parte do padrão.
+- `fst-desktop.log` — diagnóstico (registro/disparo de atalho global,
+  hook do mouse, atualização, autostart). Passando de 1 MB, gira para
+  `fst-desktop.log.1` (só um antigo é mantido).
+
+## Como os atalhos globais chegam na página
+
+O app escuta as teclas no sistema inteiro (plugin oficial
+`tauri-plugin-global-shortcut`) e o botão do mouse por um hook próprio do
+Windows (`WH_MOUSE_LL`, cujo callback só enfileira o evento para uma
+thread processar — sem I/O no callback, para o Windows não remover o hook
+por lentidão). Ele injeta eventos na página do FST:
+
+```js
+window.dispatchEvent(new CustomEvent('fst-global-ptt', { detail: { pressed: true } }))
+window.dispatchEvent(new CustomEvent('fst-global-mute'))
+window.dispatchEvent(new CustomEvent('fst-global-deafen'))
+window.dispatchEvent(new CustomEvent('fst-game-presence', { detail: { game: 'Rust' } }))
+```
+
+O cliente web (`web/app.js`) escuta esses eventos e age igual ao atalho
+local: PTT abre/fecha com o atraso configurado, mutar/ensurdecer alternam.
+
+No sentido contrário, a página pode chamar estes comandos do app (só
+estes; nenhuma permissão extra é exposta à página remota):
+
+```js
+invoke("set_global_shortcuts", { ptt, mute, deafen }) // atalhos das config. de voz
+invoke("set_game_presence", { enabled, extra })       // presença de jogo
+invoke("set_voice_state", { inVoice: true })          // entrou em voz (adia atualização)
+invoke("set_voice_state", { inVoice: false })         // saiu da voz
+invoke("avisar_bandeja", { titulo, texto })           // menção -> notificação/bandeja
+invoke("verificar_atualizacao_agora")                 // botão do Sobre
+```
+
+## Limites honestos
+
+- **PTT de mouse é só no Windows** (hook `WH_MOUSE_LL`); fora dele, só
+  teclado global. Se o Windows remover o hook em silêncio com a thread
+  viva, não há API para detectar — a defesa é o callback instantâneo
+  (nada para estourar o teto do Windows), a reinstalação quando a thread
+  do hook encerra e um vigia que solta o PTT se o botão ficar "apertado"
+  por mais de 10 minutos (soltou perdido não deixa o mic aberto).
+- **Adiar atualização em voz depende de a página avisar**
+  (`set_voice_state`). Se a página não avisar, o app não sabe que você
+  está em call: vale então o adiamento com a janela escondida/minimizada
+  e o **Depois** por sessão. E se a página avisar "em voz" e nunca avisar
+  a saída (ex.: fechou sem avisar), o aviso automático fica adiado até
+  uma verificação manual — o log registra o motivo de cada adiamento.
+- O app **não é o servidor**: ele só abre a interface. Alguém precisa estar
+  com o servidor ligado (`INICIAR.bat` ou `INICIAR-COM-LINK.bat`).
+- Microfone/câmera/tela dentro do app seguem a mesma regra do navegador:
+  `localhost` ou HTTPS. Com o link HTTPS ou servidor local, funciona;
+  pelo IP da rede local (`http://192.168…`), pode bloquear.
+- Atalho global pode conflitar com o jogo/outro programa se a mesma tecla
+  já estiver registrada — troque a tecla nas configurações de voz do FST.
+- Presença de jogo ("jogando X") é opcional, desligada por padrão, e
+  detecta pelo nome do processo dos jogos da turma + extras configurados.
+
+## Compilar (desenvolvimento, Windows)
+
+Pré-requisitos, uma única vez: **Rust** (<https://rustup.rs>),
+**ferramentas de build MSVC** ("Desktop development with C++" do Visual
+Studio Build Tools), **WebView2** (já vem no Windows 10/11 atualizado) e
+**Node.js** LTS (só para a ferramenta de build do Tauri).
 
 Na pasta `desktop/`:
 
@@ -32,81 +155,9 @@ npm run build
 
 Isso gera o instalador em
 `desktop\src-tauri\target\release\bundle\nsis\` (`.exe` NSIS) e
-`...\bundle\msi\` (`.msi`). Instale um deles e pronto — o app **FST**
-aparece no menu Iniciar.
-
-Para só testar sem instalar (modo desenvolvimento):
-
-```powershell
-npm install
-npm run dev
-```
-
-Alternativa sem Node, usando o CLI via cargo:
-
-```powershell
-cargo install tauri-cli --version "^2"
-cargo tauri build    # ou: cargo tauri dev
-```
-
-(rodando de dentro de `desktop\`).
-
-## Como usar
-
-1. Abra o app. Na primeira vez aparece a **tela de configuração**.
-2. **Endereço do servidor**: `http://localhost:3000` se o servidor roda no
-   seu PC, ou o link `https://…trycloudflare.com` de quem hospeda
-   (modo link). Clique em **Salvar e conectar**. O endereço fica salvo
-   (arquivo `config.json` na pasta de configuração do app) e nas próximas
-   aberturas o app já entra direto.
-3. **Atalhos globais**: clique no botão do atalho e aperte a tecla
-   (padrões: PTT **F9**, mutar **Ctrl+Shift+M**, ensurdecer
-   **Ctrl+Shift+D**). Esc cancela, Backspace apaga. Clique em **Salvar**
-   para valer. Se a tecla já estiver usada por outro programa, o app avisa
-   e mantém os atalhos antigos.
-   - Para o PTT funcionar, ative o modo **apertar para falar** nas
-     configurações de voz **dentro do FST**. O atraso ao soltar que você
-     configurou lá vale para o atalho global também.
-4. **Bandeja**: fechar a janela esconde o app na bandeja (perto do relógio),
-   sem encerrar — a voz continua. Clique no ícone para abrir; botão direito
-   tem **Configurações**, **Mutar**, **Ensurdecer** e **Sair** (sair de
-   verdade é por ali). Dá para desligar esse comportamento e ligar
-   **Iniciar com o Windows** na tela de configuração.
-
-## Como os atalhos globais chegam na página
-
-O app escuta as teclas no sistema inteiro (plugin oficial
-`tauri-plugin-global-shortcut`) e injeta eventos na página do FST:
-
-```js
-window.dispatchEvent(new CustomEvent('fst-global-ptt', { detail: { pressed: true } }))
-window.dispatchEvent(new CustomEvent('fst-global-mute'))
-window.dispatchEvent(new CustomEvent('fst-global-deafen'))
-```
-
-O cliente web (`web/app.js`) escuta esses eventos e age igual ao atalho
-local: PTT abre/fecha com o atraso configurado, mutar/ensurdecer alternam.
-Funciona igual se a página estiver no navegador e algum outro programa
-injetar os mesmos eventos.
-
-## Limites honestos
-
-- **Botão do mouse global NÃO é suportado**: o plugin oficial de atalho
-  global do Tauri só aceita teclado. PTT/mutar de mouse continuam existindo
-  dentro da página, com a janela do FST em foco (como hoje no navegador).
-- **Não foi compilado/testado no Windows** por quem montou este pacote
-  (ambiente Linux sem WebView2/MSVC). O código segue a API do **Tauri v2**
-  com os plugins oficiais v2 (`global-shortcut`, `autostart`) — mesma
-  geração, compatíveis entre si —, mas a primeira compilação é no seu PC.
-  Se der erro de compilação, copie a mensagem inteira e mande para
-  corrigirmos.
-- O app **não é o servidor**: ele só abre a interface. Alguém precisa estar
-  com o servidor ligado (`INICIAR.bat` ou `INICIAR-COM-LINK.bat`).
-- Microfone/câmera/tela dentro do app seguem a mesma regra do navegador:
-  `localhost` ou HTTPS. Com o link HTTPS ou servidor local, funciona;
-  pelo IP da rede local (`http://192.168…`), pode bloquear.
-- Atalho global pode conflitar com o jogo/outro programa se a mesma tecla
-  já estiver registrada — troque a tecla na configuração.
+`...\bundle\msi\` (`.msi`). Para só testar sem instalar: `npm run dev`.
+Alternativa sem Node: `cargo install tauri-cli --version "^2"` e depois
+`cargo tauri build` (ou `dev`), de dentro de `desktop\`.
 
 ## Estrutura
 
@@ -116,11 +167,14 @@ desktop/
   src/                    tela de configuração (HTML/CSS/JS puro, sem bundler)
     index.html  style.css  main.js
   src-tauri/
-    Cargo.toml            tauri 2 + plugins oficiais 2
-    tauri.conf.json       janela, bundle NSIS/MSI, ícones
-    capabilities/         permissões (só core:default; o resto roda no Rust)
+    Cargo.toml            tauri 2 + plugins oficiais 2 (+ windows-sys p/ o hook)
+    tauri.conf.json       janela (nasce escondida; setup decide mostrar), bundle, updater
+    build.rs              comandos expostos à página (permissões allow-*)
+    capabilities/         permissões da tela local e da página remota do FST
     icons/                gerados da logo FST (web/logo.png)
-    src/main.rs           config, atalhos globais, bandeja, autostart
+    src/main.rs           config (mesclagem + escrita atômica), atalhos globais,
+                          hook do mouse, bandeja, autostart minimizado,
+                          atualização adiada em voz, presença de jogo
 ```
 
 Para regenerar os ícones a partir da logo (opcional):

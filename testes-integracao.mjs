@@ -77,7 +77,7 @@ check("presença com 3 usuários", !!pres);
 // chat
 A.clear(); B.clear();
 A.send({ event: "message", channel_id: "geral", content: "oi @Bia <script>alert(1)</script>" });
-const chatB = await B.waitFor(m => m.event === "message");
+const chatB = await B.waitFor(m => m.event === "message" && m.message.author === "Rafa");
 check("chat chega ao outro", !!chatB && chatB.message.author === "Rafa");
 const msgId = chatB.message.id;
 // editar a própria
@@ -283,15 +283,22 @@ await sleep(400);
 const s2 = startServer(3200, { FST_SENHA: "segredo123", FST_TURN_URL: "turn:exemplo.com:3478", FST_TURN_USER: "u", FST_TURN_PASS: "p" });
 check("servidor 2 sobe", await waitHealth(3200));
 const cfg2 = await (await fetch("http://127.0.0.1:3200/api/config")).json();
-check("config exige senha + TURN servido", cfg2.senha_required === true &&
-  cfg2.ice_servers.some(s => String(s.urls).startsWith("turn:") && s.username === "u"));
+// 2.6.0: /api/config é público — TURN (com credencial) só pós-login
+check("config exige senha e NAO entrega TURN sem login",
+  cfg2.senha_required === true &&
+  !JSON.stringify(cfg2).includes("turn:") &&
+  cfg2.ice_servers.every(s => String(s.urls).startsWith("stun")));
 const E = new Client(3200, "Eva", "user-e"); await E.open();
 E.send({ event: "hello", name: "Eva", user_id: "user-e", senha: "errada" });
 check("senha errada é recusada", !!(await E.waitFor(m => m.event === "error")));
 E.close();
 const F = new Client(3200, "Eva", "user-e"); await F.open();
 F.send({ event: "hello", name: "Eva", user_id: "user-e", senha: "segredo123" });
-check("senha certa entra", !!(await F.waitFor(m => m.event === "welcome")));
+const wF = await F.waitFor(m => m.event === "welcome");
+check("senha certa entra", !!wF);
+check("2.6.0 TURN chega no welcome autenticado",
+  (wF?.ice_servers || []).some(s => String(s.urls).startsWith("turn:") &&
+    s.username === "u" && s.credential === "p"));
 F.close(); s2.proc.kill();
 
 // ---------- data.json antigo (sem pins/reply_to) continua abrindo ----------
@@ -344,12 +351,14 @@ check("senha de dono errada no hello nao vira dono (mas entra)", !!wR && wR.is_o
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
 const JPG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
-async function doUpload(pathname, { name = "Rafa", userId = "user-r", filename, type, body }) {
+async function doUpload(pathname, { name = "Rafa", userId = "user-r", filename, type, body,
+    deviceSecret = wR?.device_secret || "" }) {
   const r = await fetch(`http://127.0.0.1:3202${pathname}`, {
     method: "POST",
     headers: {
       "X-FST-Name": encodeURIComponent(name),
       "X-FST-User-Id": userId,
+      "X-FST-Device-Secret": deviceSecret,
       "X-FST-Filename": encodeURIComponent(filename),
       "Content-Type": type,
     },
@@ -672,6 +681,269 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   RA2.close(); BI.close(); CA.close(); s250.proc.kill();
   await sleep(300);
   try { fs.unlinkSync(s250.dataFile); } catch {}
+}
+
+// ---------- pacote 2.6.0 ----------
+{
+  const uploads260 = "/tmp/fst-test-uploads-3208";
+  fs.rmSync(uploads260, { recursive: true, force: true });
+  const s260 = startServer(3208, { FST_DONO_SENHA: "dono123",
+    FST_UPLOADS_DIR: uploads260 });
+  check("2.6.0 servidor sobe", await waitHealth(3208));
+  const RA = new Client(3208, "Rafa", "user-ra260"); await RA.open();
+  const ZE = new Client(3208, "Ze", "user-ze260"); await ZE.open();
+  const BI = new Client(3208, "Bia", "user-bi260"); await BI.open();
+  RA.send({ event: "hello", name: "Rafa", user_id: "user-ra260", dono_senha: "dono123" });
+  ZE.send({ event: "hello", name: "Ze", user_id: "user-ze260" });
+  BI.send({ event: "hello", name: "Bia", user_id: "user-bi260" });
+  const wRA = await RA.waitFor(m => m.event === "welcome");
+  const wZE = await ZE.waitFor(m => m.event === "welcome");
+  const wBI = await BI.waitFor(m => m.event === "welcome");
+  check("2.6.0 primeiro aparelho recebe segredo no welcome",
+    !!wZE?.device_secret && wZE.user_id === "user-ze260");
+  ZE.send({ event: "message", channel_id: "geral", content: "mensagem do Ze" });
+  const zeMsg = await BI.waitFor(m => m.event === "message" &&
+    m.message.content === "mensagem do Ze");
+  check("2.6.0 segredo nao vai em mensagem/presenca dos outros",
+    !!zeMsg && !JSON.stringify(BI.msgs).includes(wZE.device_secret) &&
+    !JSON.stringify(RA.msgs).includes(wZE.device_secret));
+
+  // personificação: só o user_id público, sem o segredo
+  const MA = new Client(3208, "Mallory", "user-ze260"); await MA.open();
+  MA.send({ event: "hello", name: "Mallory", user_id: "user-ze260" });
+  const wMA = await MA.waitFor(m => m.event === "welcome");
+  check("2.6.0 user_id sozinho nao assume identidade (reassigned)",
+    !!wMA && wMA.user_id !== "user-ze260" && wMA.identity_reassigned === true &&
+    !!wMA.device_secret && wMA.device_secret !== wZE.device_secret);
+  BI.clear();
+  MA.send({ event: "edit_message", channel_id: "geral",
+    message_id: zeMsg.message.id, content: "hackeado" });
+  MA.send({ event: "delete_message", channel_id: "geral",
+    message_id: zeMsg.message.id });
+  await sleep(500);
+  check("2.6.0 impostor nao edita nem apaga mensagem do Ze",
+    !BI.msgs.some(m => m.event === "message_updated" &&
+      m.message.content === "hackeado") &&
+    !BI.msgs.some(m => m.event === "message_deleted" &&
+      m.message_id === zeMsg.message.id));
+  MA.send({ event: "reaction", channel_id: "geral",
+    message_id: zeMsg.message.id, emoji: "🔥" });
+  const reactMA = await BI.waitFor(m => m.event === "message_updated" &&
+    m.message.id === zeMsg.message.id && m.message.reactions?.length === 1);
+  check("2.6.0 reacao do impostor nao e como Ze",
+    !!reactMA && !reactMA.message.reactions[0].users.includes("user-ze260") &&
+    reactMA.message.reactions[0].users.includes(wMA.user_id));
+
+  // upload com user_id registrado exige o segredo
+  const upHeaders = (secret) => ({
+    "X-FST-Name": "Ze", "X-FST-User-Id": "user-ze260",
+    "X-FST-Device-Secret": secret,
+    "X-FST-Filename": "x.png", "Content-Type": "image/png",
+  });
+  const png260 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]);
+  const upNo = await fetch("http://127.0.0.1:3208/api/upload",
+    { method: "POST", headers: upHeaders(""), body: png260 });
+  const upYes = await fetch("http://127.0.0.1:3208/api/upload",
+    { method: "POST", headers: upHeaders(wZE.device_secret), body: png260 });
+  check("2.6.0 upload sem segredo 401, com segredo 200",
+    upNo.status === 401 && upYes.status === 200);
+
+  // aparelho legítimo reconecta com segredo e edita a própria
+  ZE.close(); await sleep(300);
+  const ZE2 = new Client(3208, "Ze", "user-ze260"); await ZE2.open();
+  ZE2.send({ event: "hello", name: "Ze", user_id: "user-ze260",
+    device_secret: wZE.device_secret });
+  const wZE2 = await ZE2.waitFor(m => m.event === "welcome");
+  check("2.6.0 reconexao com segredo mantem identidade",
+    wZE2?.user_id === "user-ze260" && !wZE2.device_secret);
+  BI.clear();
+  ZE2.send({ event: "edit_message", channel_id: "geral",
+    message_id: zeMsg.message.id, content: "mensagem do Ze (editada)" });
+  check("2.6.0 dono do aparelho edita a propria mensagem",
+    !!(await BI.waitFor(m => m.event === "message_updated" &&
+      m.message.content.includes("editada"))));
+
+  // moderador: snapshot minimizado + castigo com duration_minutes
+  RA.send({ event: "owner_action", action: "create_role", name: "Mod260",
+    color: "#f0b232", permissions: ["kick", "timeout"] });
+  await RA.waitFor(m => m.event === "owner_action_ok" && m.action === "create_role");
+  RA.clear();
+  RA.send({ event: "owner_action", action: "admin_snapshot" });
+  const snapOwner1 = await RA.waitFor(m => m.event === "admin_snapshot");
+  const modRole = snapOwner1.roles.find(r => r.name === "Mod260");
+  RA.send({ event: "owner_action", action: "assign_role", name: "Bia",
+    role_id: modRole.id });
+  await RA.waitFor(m => m.event === "owner_action_ok" && m.action === "assign_role");
+  RA.send({ event: "owner_action", action: "timeout", name: "Ze",
+    duration_minutes: 60, reason: "motivo secreto do castigo" });
+  await RA.waitFor(m => m.event === "owner_action_ok" && m.action === "timeout");
+  BI.clear();
+  BI.send({ event: "owner_action", action: "admin_snapshot" });
+  const snapMod = await BI.waitFor(m => m.event === "admin_snapshot");
+  const snapModText = JSON.stringify(snapMod);
+  check("2.6.0 moderador sem user_ids/motivos/total DM no payload",
+    !!snapMod && !snapModText.includes("user-ze260") &&
+    !snapModText.includes("motivo secreto") &&
+    snapMod.overview.total_dm_messages === null &&
+    snapMod.bans.length === 0);
+  check("2.6.0 card de castigos: active_timeouts certo",
+    snapMod?.overview?.active_timeouts === 1);
+  const zeRowMod = snapMod.people.find(p => p.name === "Ze");
+  const minsLeft = (zeRowMod.timeout_until_ms - Date.now()) / 60000;
+  check("2.6.0 castigo duration_minutes=60 (nao 10)",
+    minsLeft > 55 && minsLeft <= 60, String(minsLeft));
+  RA.send({ event: "owner_action", action: "untimeout", name: "Ze" });
+  await RA.waitFor(m => m.event === "owner_action_ok" && m.action === "untimeout");
+
+  // watch_state: tela/camera validados, AFK nao assiste
+  const afkChan = wRA.channels.find(c => c.afk);
+  RA.send({ event: "voice_join", channel_id: "voz-geral" });
+  BI.send({ event: "voice_join", channel_id: "voz-geral" });
+  ZE2.send({ event: "voice_join", channel_id: afkChan.id });
+  MA.send({ event: "voice_join", channel_id: afkChan.id });
+  await sleep(300);
+  RA.send({ event: "voice_state", muted: false, deafened: false,
+    camera: false, screen: true, screen_preview: true });
+  await sleep(300);
+  BI.clear();
+  BI.send({ event: "watch_state", watching: [wRA.client_id],
+    watching_cameras: [wRA.client_id] });
+  const presWatch = await BI.waitFor(m => m.event === "presence" &&
+    m.users.some(u => u.id === wBI.client_id &&
+      (u.watching || []).includes(wRA.client_id)));
+  const biPres = presWatch?.users.find(u => u.id === wBI.client_id);
+  check("2.6.0 watch tela aceito, camera desligada nao entra",
+    !!biPres && !(biPres.watching_cameras || []).includes(wRA.client_id));
+  RA.send({ event: "voice_state", muted: false, deafened: false,
+    camera: true, screen: true, screen_preview: true });
+  await sleep(300);
+  BI.clear();
+  BI.send({ event: "watch_state", watching: [wRA.client_id],
+    watching_cameras: [wRA.client_id] });
+  const presCam = await BI.waitFor(m => m.event === "presence" &&
+    m.users.some(u => u.id === wBI.client_id &&
+      (u.watching_cameras || []).includes(wRA.client_id)));
+  check("2.6.0 watch camera aceito com camera ligada", !!presCam);
+  ZE2.clear();
+  ZE2.send({ event: "watch_state", watching: [wRA.client_id],
+    watching_cameras: [wRA.client_id] });
+  await sleep(400);
+  check("2.6.0 AFK nao assiste tela/camera",
+    !ZE2.msgs.some(m => m.event === "presence" && m.users.some(u =>
+      u.id === wZE2.client_id && ((u.watching || []).length ||
+        (u.watching_cameras || []).length))));
+
+  // soundboard: sala normal ouve, AFK nao
+  BI.clear(); MA.clear();
+  RA.send({ event: "soundboard", sound: "buzina" });
+  const sbOk = await BI.waitFor(m => m.event === "soundboard", 3000);
+  ZE2.send({ event: "soundboard", sound: "buzina" });
+  await sleep(600);
+  check("2.6.0 soundboard chega na sala e nao no AFK",
+    !!sbOk && !MA.msgs.some(m => m.event === "soundboard"));
+
+  // reset do segredo pelo dono derruba o aparelho
+  ZE2.clear();
+  RA.send({ event: "owner_action", action: "reset_device_secret",
+    name: "Ze", user_id: "user-ze260" });
+  const revokedZe = await ZE2.waitFor(m => m.event === "session_revoked");
+  check("2.6.0 reset de segredo derruba sessao do aparelho",
+    revokedZe?.code === "device_secret_reset");
+  await sleep(400);
+  const ZE3 = new Client(3208, "Ze", "user-ze260"); await ZE3.open();
+  ZE3.send({ event: "hello", name: "Ze", user_id: "user-ze260" });
+  const wZE3 = await ZE3.waitFor(m => m.event === "welcome");
+  check("2.6.0 apos reset, proxima entrada recebe segredo novo",
+    wZE3?.user_id === "user-ze260" && !!wZE3.device_secret &&
+    wZE3.device_secret !== wZE.device_secret);
+
+  // trocar senha do servidor derruba os outros, quem trocou fica
+  BI.clear(); MA.clear(); ZE3.clear();
+  RA.send({ event: "owner_action", action: "set_server_password",
+    new_password: "entrada123", current_owner_password: "dono123" });
+  const okSenha = await RA.waitFor(m => m.event === "owner_action_ok" &&
+    m.action === "set_server_password");
+  const revokedBi = await BI.waitFor(m => m.event === "session_revoked");
+  check("2.6.0 troca de senha do servidor derruba outras sessoes",
+    !!okSenha && revokedBi?.code === "password_changed");
+  RA.clear();
+  RA.send({ event: "ping" });
+  check("2.6.0 quem trocou a senha continua conectado",
+    !!(await RA.waitFor(m => m.event === "pong")));
+  await sleep(500);
+  const BI2 = new Client(3208, "Bia", "user-bi260"); await BI2.open();
+  BI2.send({ event: "hello", name: "Bia", user_id: "user-bi260",
+    device_secret: wBI.device_secret, senha: "entrada123" });
+  const wBI2 = await BI2.waitFor(m => m.event === "welcome");
+  check("2.6.0 reentrada com a senha nova funciona", !!wBI2);
+
+  // trocar senha de dono derruba outra sessao de dono, membro fica
+  const RA2 = new Client(3208, "Rafa2", "user-ra2260"); await RA2.open();
+  RA2.send({ event: "hello", name: "Rafa2", user_id: "user-ra2260",
+    senha: "entrada123", dono_senha: "dono123" });
+  const wRA2 = await RA2.waitFor(m => m.event === "welcome");
+  check("2.6.0 segunda sessao de dono entra", wRA2?.is_owner === true);
+  // com FST_DONO_SENHA no ambiente, a variavel manda: a troca pelo
+  // painel guarda o hash, mas ninguem cai (a senha vigente nao mudou)
+  RA2.clear(); BI2.clear();
+  RA.send({ event: "owner_action", action: "set_owner_password",
+    new_password: "dono456", current_owner_password: "dono123" });
+  const okDono = await RA.waitFor(m => m.event === "owner_action_ok" &&
+    m.action === "set_owner_password");
+  await sleep(400);
+  check("2.6.0 senha de dono via ambiente: painel avisa e ninguem cai",
+    !!okDono && /ambiente|\.bat/i.test(okDono.message || "") &&
+    !RA2.msgs.some(m => m.event === "session_revoked"),
+    okDono?.message);
+
+  RA.close(); BI.close(); BI2.close(); MA.close(); ZE.close();
+  ZE2.close(); ZE3.close(); RA2.close(); s260.proc.kill();
+  await sleep(500);
+
+  // reinicia SEM a variavel: vale o hash do painel (dono456) e a
+  // troca derruba a outra sessao de dono, membro continua
+  const s261 = spawn(BIN, [], {
+    env: { ...process.env, FST_PORT: "3209",
+      FST_DATA_FILE: s260.dataFile, FST_UPLOADS_DIR: uploads260 },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  check("2.6.0 servidor reinicia com hash do painel", await waitHealth(3209));
+  const RD = new Client(3209, "Rafa", "user-rd260"); await RD.open();
+  const RD2 = new Client(3209, "Rafa2", "user-rd2260"); await RD2.open();
+  const BD = new Client(3209, "Bia", "user-bd260"); await BD.open();
+  RD.send({ event: "hello", name: "Rafa", user_id: "user-rd260",
+    senha: "entrada123", dono_senha: "dono456" });
+  RD2.send({ event: "hello", name: "Rafa2", user_id: "user-rd2260",
+    senha: "entrada123", dono_senha: "dono456" });
+  BD.send({ event: "hello", name: "Bia", user_id: "user-bd260",
+    senha: "entrada123" });
+  const wRD = await RD.waitFor(m => m.event === "welcome");
+  const wRD2 = await RD2.waitFor(m => m.event === "welcome");
+  await BD.waitFor(m => m.event === "welcome");
+  check("2.6.0 duas sessoes de dono com senha do painel",
+    wRD?.is_owner === true && wRD2?.is_owner === true);
+  RD2.clear(); BD.clear();
+  RD.send({ event: "owner_action", action: "set_owner_password",
+    new_password: "dono789", current_owner_password: "dono456" });
+  const okDono2 = await RD.waitFor(m => m.event === "owner_action_ok" &&
+    m.action === "set_owner_password");
+  const revokedRd2 = await RD2.waitFor(m => m.event === "session_revoked");
+  await sleep(400);
+  check("2.6.0 troca de senha de dono derruba outra sessao de dono",
+    !!okDono2 && revokedRd2?.code === "owner_password_changed" &&
+    !BD.msgs.some(m => m.event === "session_revoked"));
+  BD.clear();
+  BD.send({ event: "ping" });
+  check("2.6.0 membro continua apos troca de senha de dono",
+    !!(await BD.waitFor(m => m.event === "pong")));
+  RD.clear();
+  RD.send({ event: "ping" });
+  check("2.6.0 dono que trocou continua conectado",
+    !!(await RD.waitFor(m => m.event === "pong")));
+  RD.close(); RD2.close(); BD.close(); s261.kill();
+  await sleep(300);
+  try { fs.unlinkSync(s260.dataFile); } catch {}
+  fs.rmSync(uploads260, { recursive: true, force: true });
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

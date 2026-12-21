@@ -616,6 +616,83 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
 
 ---
 
+### 🔐 Identidade do aparelho, envio só p/ quem assiste e celular (2.6.0)
+
+- **Segredo de aparelho** — o `user_id` que aparece na presença e nas
+  mensagens é público e, sozinho, não prova nada. Na primeira entrada
+  o servidor emite um **token aleatório** para aquele aparelho
+  (guardado só como hash no servidor e só no navegador do aparelho),
+  entregue uma vez no welcome e apresentado no hello das próximas
+  entradas. Editar/apagar a própria mensagem, reagir como você e
+  enviar anexo com o seu `user_id` exigem esse aparelho provado:
+  copiar o `user_id` de alguém para outro navegador entra com uma
+  identidade **nova** (avisada na tela), sem tocar nas mensagens da
+  pessoa. Aparelho antigo sem segredo recebe um na primeira entrada
+  (migração automática, `data.json` antigo abre sem fazer nada) e o
+  segredo **nunca** vai em presença, mensagem ou backup. Se o
+  aparelho trocar/limpar os dados, o dono usa **Painel → Pessoas →
+  Resetar segredo do aparelho** (as sessões daquele aparelho caem e a
+  próxima entrada recebe um segredo novo). Limite honesto: na
+  migração, o primeiro aparelho que apresentar um `user_id` ainda sem
+  segredo o reivindica — com código pessoal, só depois de provar o
+  código. E quem tem o navegador desbloqueado tem o segredo dele.
+- **TURN só depois do login** — o `/api/config` público entrega só
+  STUN; a credencial TURN chega no welcome, depois de autenticar.
+- **Moderador recebe só o que a permissão exige** — o payload do
+  painel para moderador não traz motivos de banimento/castigo,
+  `user_id`s, total de DMs, tamanho do `data.json`/uploads nem o
+  status invisível dos outros (aparece offline). Expulsar/castigar
+  pelo painel funciona pela sessão online ou pelo apelido.
+- **Trocar senha derruba sessão** — trocar/remover a senha do
+  servidor derruba todas as outras sessões (quem trocou continua e a
+  tela de entrada explica o motivo, sem reconectar com a senha
+  velha); trocar a senha de dono derruba as outras sessões de dono
+  (membros ficam). Trocar/remover o próprio código pessoal também
+  derruba as outras sessões daquele apelido. Exceção honesta: se a
+  senha vigente vem da variável do `.bat` (`FST_SENHA`/
+  `FST_DONO_SENHA`), ela continua mandando enquanto existir — o
+  painel guarda o hash, avisa e ninguém cai na hora.
+- **Painel sem apagar edição** — snapshot novo redesenhando o admin
+  não apaga o que está sendo digitado: cargo (nome/cor/permissões),
+  categoria nova e qualquer campo em foco ou já mexido são
+  preservados (por chave estável, não pela posição na lista).
+- **Card de castigos certo** — servidor e cliente divergiam no nome
+  do campo (`timeouts` × `active_timeouts`) e o card mostrava sempre
+  0; corrigido. Na mesma família, o castigo pelo painel respeita a
+  duração pedida (antes era sempre 10 min).
+- **Tela e câmera só para quem assiste** — quem não clicou
+  **Assistir** não recebe a trilha de vídeo da tela (nem o áudio da
+  tela): só a prévia miniatura, que continua para a sala. **0
+  assistindo = 0 envio de vídeo**; quem clica depois recebe na hora;
+  o teto de upload é recalculado pelos espectadores reais. A câmera
+  continua automática para quem está na sala vendo a grade (sem
+  clique extra), mas só é enviada para quem está vendo o quadro
+  dela: **Parar de assistir** corta o envio, e o quadro vira um
+  **Assistir** para voltar. Quem está no AFK não recebe nem tela nem
+  câmera. (Cliente antigo ainda aberto pode continuar enviando como
+  antes até atualizar a página.)
+- **Adaptação na direção certa** — a qualidade da tela cai/sobe pela
+  perda que o **espectador relata** do que recebe de você
+  (remote-inbound do seu vídeo), não pela perda do que você recebe
+  dele. A bolinha de qualidade continua medindo a sua recepção.
+- **Aviso de eco** — compartilhar tela com áudio do sistema avisa
+  (sem bloquear): se a tela tiver a voz da sala ou o som sair na
+  caixinha, a transmissão pode capturar a voz da galera e devolver
+  eco. Use fone ou compartilhe só a janela do jogo/vídeo.
+- **AFK não ouve soundboard** — o servidor nem entrega o som para
+  quem está no AFK (vale também para sala marcada AFK, não só a
+  configurada), e os sons de entrar/sair da sala já eram barrados.
+  Sons de mensagem/menção do chat continuam (não são som da sala).
+- **Celular** — na voz, o FST pede **wake lock** (tela acesa enquanto
+  está na voz; solta ao sair e repega ao voltar para a aba) e usa
+  **MediaSession** onde a plataforma permite (controles do sistema:
+  play/pause muta/desmuta, stop sai da voz). Onde não dá, avisa
+  claro na entrada da voz: no Safari/iPhone não há compartilhar tela
+  e a voz pode suspender ao bloquear o aparelho ou trocar de app —
+  wake lock/MediaSession não garantem voz em segundo plano no iOS.
+
+---
+
 ## ⚠️ Limites honestos (importante)
 
 1. **Microfone/câmera/tela exigem `localhost` ou HTTPS.** É regra do
@@ -656,9 +733,11 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
    só costuma ser a internet dela ou a rota entre vocês, não o servidor.
 9. **Identidade é o apelido, sem conta** — vale para perfil (foto/status),
    DM e dono: quem souber o apelido entra como aquela pessoa (e vê as DMs
-   dela); quem souber a senha de dono vira dono. Para um grupo de amigos
-   com link privado + senha do servidor, é o equilíbrio certo; não é um
-   sistema de contas de verdade.
+   dela); quem souber a senha de dono vira dono. O que mudou na 2.6.0:
+   editar/apagar/reagir como autor exige o **segredo do aparelho**
+   (copiar o `user_id` público não basta) e código pessoal protege o
+   apelido. Para um grupo de amigos com link privado + senha do
+   servidor, é o equilíbrio certo; não é um sistema de contas.
 10. **Anexos ocupam disco** na pasta `uploads/` (ao lado do `data.json`) e
     não são apagados sozinhos: apagar a mensagem não apaga o arquivo, e
     trocar a foto deixa a antiga em `uploads/avatars/`. De tempos em tempos,

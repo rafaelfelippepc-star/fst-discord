@@ -8,6 +8,7 @@ fn main() {
                 "open_config",
                 "set_global_shortcuts",
                 "set_game_presence",
+                "set_voice_state",
                 "verificar_atualizacao_agora",
                 "avisar_bandeja",
             ]),

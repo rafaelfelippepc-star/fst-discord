@@ -1,21 +1,35 @@
 // FST — aplicativo de PC (Tauri v2)
 //
 // Janela própria carregando a interface do servidor FST (local ou link
-// HTTPS), com atalhos GLOBAIS de teclado (funcionam com o jogo em foco):
-// apertar-para-falar (segurar), mutar e ensurdecer. O app injeta
-// CustomEvents na página — 'fst-global-ptt' {pressed}, 'fst-global-mute',
-// 'fst-global-deafen' — e o cliente web (web/app.js) age igual ao atalho
-// local, inclusive o atraso ao soltar o PTT.
+// HTTPS), com atalhos GLOBAIS de teclado e botão do mouse (funcionam com
+// o jogo em foco): apertar-para-falar (segurar), mutar e ensurdecer. O
+// app injeta CustomEvents na página — 'fst-global-ptt' {pressed},
+// 'fst-global-mute', 'fst-global-deafen' — e o cliente web (web/app.js)
+// age igual ao atalho local, inclusive o atraso ao soltar o PTT. A
+// configuração de atalhos é única: a página sincroniza as teclas/botão
+// escolhidos nas configurações de voz (set_global_shortcuts) e a
+// janelinha do app só ajusta manualmente o que o usuário mexer nela —
+// salvar nela nunca reverte o que a página sincronizou (ver save_config).
 //
-// Bandeja do sistema: fechar/minimizar esconde na bandeja (configurável),
-// menu com abrir/configurações/mutar/ensurdecer/sair, início com o
-// Windows opcional (plugin oficial de autostart). Instância única:
-// abrir o app de novo traz a janela existente para a frente. Menção com
-// a janela escondida/sem foco: comando avisar_bandeja (notificação do
-// sistema + tooltip da bandeja + piscar na barra de tarefas).
+// Bandeja do sistema: fechar esconde na bandeja (configurável), menu com
+// abrir/configurações/mutar/ensurdecer/atualizar/sair, início com o
+// Windows opcional já minimizado na bandeja (plugin oficial de
+// autostart com argumento --minimized). Instância única: abrir o app de
+// novo traz a janela existente para a frente. Menção com a janela
+// escondida/sem foco: comando avisar_bandeja (notificação do sistema +
+// tooltip da bandeja + piscar na barra de tarefas).
+//
+// Atualização automática (GitHub Releases) ao abrir e a cada 30 min,
+// com opção de adiar enquanto estiver em voz (a página avisa pelo
+// comando set_voice_state) ou com a janela escondida na bandeja: o
+// aviso espera sair da voz/abrir a janela, nunca reinicia no meio da
+// call. Ver executar_verificacao_atualizacao.
 //
 // Limite honesto: o plugin oficial de atalho global é só de TECLADO —
-// o botão do mouse global usa hook próprio do Windows (WH_MOUSE_LL).
+// o botão do mouse global usa hook próprio do Windows (WH_MOUSE_LL),
+// cujo callback só enfileira o evento (sem I/O) para uma thread
+// processar; se o hook morrer, o PTT é solto preventivamente e o hook
+// é reinstalado com espera crescente (ver iniciar_hook_mouse).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::{Deserialize, Serialize};
@@ -25,8 +39,8 @@ use std::sync::Mutex;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, State, UserAttentionType, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder, WindowEvent,
+    AppHandle, Manager, RunEvent, State, UserAttentionType, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
@@ -46,7 +60,17 @@ struct Config {
     mute_shortcut: String,
     deafen_shortcut: String,
     autostart: bool,
+    /// Iniciar com o Windows já escondido na bandeja (sem janela visível
+    /// ao ligar o PC). Só vale junto com autostart; ligado por padrão.
+    #[serde(default = "padrao_true")]
+    autostart_minimized: bool,
     minimize_to_tray: bool,
+    /// Adiar o aviso/reinício de atualização enquanto estiver em voz
+    /// (e com a janela escondida na bandeja): o aviso aparece ao sair
+    /// da voz ou abrir a janela. Ligado por padrão — nunca reinicia
+    /// no meio da call. Verificação manual sempre mostra na hora.
+    #[serde(default = "padrao_true")]
+    update_defer_voice: bool,
     /// Presença de jogo: mostrar "jogando X" p/ o grupo (desligado por
     /// padrão; a página sincroniza a preferência das configurações).
     #[serde(default)]
@@ -64,6 +88,10 @@ struct GameDef {
     process: String,
 }
 
+fn padrao_true() -> bool {
+    true
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -73,11 +101,82 @@ impl Default for Config {
             mute_shortcut: String::new(),
             deafen_shortcut: String::new(),
             autostart: false,
+            autostart_minimized: true,
             minimize_to_tray: true,
+            update_defer_voice: true,
             game_presence: false,
             game_extra: Vec::new(),
         }
     }
+}
+
+/// O que a janelinha de configuração do app pode salvar. Campo ausente
+/// (None) = "não mexi nisto, mantém o que está valendo": assim salvar na
+/// janelinha nunca reverte atalhos/presença de jogo que a página
+/// sincronizou depois que a janelinha abriu (ela manda só os campos que
+/// o usuário realmente alterou nela; presença de jogo nem vem daqui).
+/// Campos desconhecidos são ignorados (compatível com tela antiga que
+/// mandava a configuração inteira, inclusive game_presence/game_extra).
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+struct ConfigJanela {
+    server_url: Option<String>,
+    ptt_shortcut: Option<String>,
+    ptt_mouse: Option<String>,
+    mute_shortcut: Option<String>,
+    deafen_shortcut: Option<String>,
+    autostart: Option<bool>,
+    autostart_minimized: Option<bool>,
+    minimize_to_tray: Option<bool>,
+    update_defer_voice: Option<bool>,
+}
+
+/// Mescla o salvamento da janelinha sobre a configuração atual (em
+/// memória, que é onde página/comandos mantêm o estado valendo): só os
+/// campos presentes sobrescrevem; atalhos não mexidos e presença de
+/// jogo (game_presence/game_extra) ficam como estão.
+fn mesclar_config_janela(atual: &Config, janela: &ConfigJanela) -> Config {
+    let mut cfg = atual.clone();
+    if let Some(v) = &janela.server_url {
+        cfg.server_url = v.clone();
+    }
+    if let Some(v) = &janela.ptt_shortcut {
+        cfg.ptt_shortcut = v.clone();
+    }
+    if let Some(v) = &janela.ptt_mouse {
+        cfg.ptt_mouse = v.clone();
+    }
+    if let Some(v) = &janela.mute_shortcut {
+        cfg.mute_shortcut = v.clone();
+    }
+    if let Some(v) = &janela.deafen_shortcut {
+        cfg.deafen_shortcut = v.clone();
+    }
+    if let Some(v) = janela.autostart {
+        cfg.autostart = v;
+    }
+    if let Some(v) = janela.autostart_minimized {
+        cfg.autostart_minimized = v;
+    }
+    if let Some(v) = janela.minimize_to_tray {
+        cfg.minimize_to_tray = v;
+    }
+    if let Some(v) = janela.update_defer_voice {
+        cfg.update_defer_voice = v;
+    }
+    cfg
+}
+
+/// Serializa quem escreve a configuração (janelinha, sincronização da
+/// página, presença de jogo, conectar): sem isto, dois salvamentos
+/// simultâneos poderiam se atropelar e um reverter o outro no arquivo
+/// e no estado. Quem pega esta trava não chama outro comando que a pegue.
+static CONFIG_ESCRITA_TRAVA: Mutex<()> = Mutex::new(());
+
+fn travar_escrita_config() -> std::sync::MutexGuard<'static, ()> {
+    CONFIG_ESCRITA_TRAVA
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 struct AppState {
@@ -95,8 +194,28 @@ fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
 fn load_config(app: &AppHandle) -> Config {
     if let Ok(path) = config_path(app) {
         if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<Config>(&text) {
-                return cfg;
+            match serde_json::from_str::<Config>(&text) {
+                Ok(cfg) => return cfg,
+                Err(e) => {
+                    // Arquivo corrompido (ex.: queda de energia numa
+                    // versão antiga sem escrita atômica): guarda uma
+                    // cópia antes de cair no padrão, para o próximo
+                    // salvamento não apagar o que ainda dá p/ recuperar
+                    // na mão (endereço do servidor, atalhos).
+                    let secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let copia = path.with_file_name(format!("config.json.corrompido-{secs}"));
+                    let _ = std::fs::rename(&path, &copia);
+                    log_diag(
+                        app,
+                        &format!(
+                            "config.json ilegível ({e}); guardado em {} e usando o padrão",
+                            copia.display()
+                        ),
+                    );
+                }
             }
         }
     }
@@ -141,14 +260,46 @@ fn log_diag(app: &AppHandle, msg: &str) {
     }
 }
 
-fn save_config_file(app: &AppHandle, cfg: &Config) -> Result<(), String> {
-    let path = config_path(app)?;
+/// Escrita atômica: grava num arquivo temporário na mesma pasta,
+/// força a descarga p/ o disco (sync_all) e renomeia por cima do
+/// destino. Queda de energia/fechar o app no meio nunca deixa o
+/// config.json pela metade — ou vale o antigo inteiro, ou o novo
+/// inteiro. O temporário leva o pid no nome p/ dois processos nunca
+/// escreverem no mesmo temporário; em erro ele é apagado.
+fn escrever_atomico(path: &std::path::Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("não consegui criar a pasta de configuração: {e}"))?;
     }
+    let nome = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.json".into());
+    let tmp = path.with_file_name(format!("{nome}.{}.tmp", std::process::id()));
+    let resultado = (|| -> Result<(), String> {
+        let mut f = std::fs::File::create(&tmp)
+            .map_err(|e| format!("não consegui salvar a configuração: {e}"))?;
+        f.write_all(text.as_bytes())
+            .map_err(|e| format!("não consegui salvar a configuração: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("não consegui salvar a configuração: {e}"))?;
+        drop(f);
+        // No Windows o rename do Rust substitui o destino existente
+        // (MoveFileEx com REPLACE_EXISTING); mesma pasta = mesmo volume.
+        std::fs::rename(&tmp, path)
+            .map_err(|e| format!("não consegui salvar a configuração: {e}"))
+    })();
+    if resultado.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    resultado
+}
+
+fn save_config_file(app: &AppHandle, cfg: &Config) -> Result<(), String> {
+    let path = config_path(app)?;
     let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("não consegui salvar a configuração: {e}"))
+    escrever_atomico(&path, &text)
 }
 
 /// Atalhos que NÓS registramos e estão valendo agora (textos acelerador).
@@ -172,7 +323,10 @@ fn register_shortcuts(app: &AppHandle, cfg: &Config) -> Result<(), String> {
         ("mutar", cfg.mute_shortcut.trim()),
         ("ensurdecer", cfg.deafen_shortcut.trim()),
     ];
-    let antigos = ATALHOS_REGISTRADOS.lock().unwrap().clone();
+    let antigos = ATALHOS_REGISTRADOS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let antigos_ids: Vec<u32> = antigos
         .iter()
         .filter_map(|t| Shortcut::from_str(t).ok().map(|s| s.id()))
@@ -240,7 +394,9 @@ fn register_shortcuts(app: &AppHandle, cfg: &Config) -> Result<(), String> {
             }
         }
     }
-    *ATALHOS_REGISTRADOS.lock().unwrap() = valendo;
+    *ATALHOS_REGISTRADOS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = valendo;
 
     if falhas.is_empty() {
         Ok(())
@@ -266,9 +422,25 @@ fn dispatch_to_page(app: &AppHandle, js: &str) {
 /// Solta o PTT na página preventivamente. Ao trocar a tecla/botão do
 /// apertar-para-falar com ele ainda apertado, o "soltou" da tecla/botão
 /// antigo nunca chega (atalho desregistrado / hook já olhando outro
-/// botão) e a página ficaria falando para sempre. pressed:false com o
-/// PTT já solto é inofensivo (idempotente na página).
-fn soltar_ptt_preventivo(app: &AppHandle) {
+/// botão) e a página ficaria falando para sempre. O mesmo vale se o
+/// hook do mouse morrer/for removido pelo Windows, ao sair da voz e ao
+/// encerrar o app. pressed:false com o PTT já solto é inofensivo
+/// (idempotente na página).
+///
+/// A trava de dispatch + a geração garantem a ordem contra a thread que
+/// processa os eventos do mouse: um "apertou" já enfileirado antes do
+/// soltar preventivo carrega a geração antiga e é descartado ao sair da
+/// fila, nunca re-aperta depois do soltar.
+fn soltar_ptt_preventivo(app: &AppHandle, motivo: &str) {
+    let _trava = PTT_DISPATCH_TRAVA
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    PTT_MOUSE_GERACAO.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    PTT_MOUSE_APERTADO.store(false, std::sync::atomic::Ordering::SeqCst);
+    *PTT_MOUSE_APERTADO_DESDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    log_diag(app, &format!("PTT solto preventivamente ({motivo})"));
     dispatch_to_page(
         app,
         "window.dispatchEvent(new CustomEvent('fst-global-ptt', { detail: { pressed: false } }))",
@@ -327,22 +499,101 @@ fn toggle_global_aceito(estado: &Mutex<ToggleGlobal>, pressed: bool) -> bool {
 // O plugin oficial de atalhos só aceita teclado; para o mouse usamos um
 // hook global de baixo nível (WH_MOUSE_LL) do próprio Windows, que enxerga
 // os botões mesmo com o jogo em foco, sem bloquear o clique.
+//
+// Regra de ouro do WH_MOUSE_LL: o callback precisa voltar rápido — se
+// demorar (o Windows tem um teto, LowLevelHooksTimeout), o sistema
+// REMOVE o hook em silêncio e o PTT de mouse morre sem aviso, podendo
+// ficar preso apertado. Por isso o callback abaixo NÃO faz I/O nenhum
+// (nem arquivo/log, nem injetar na página, nem alocar texto): ele só
+// confere o botão, deduplica a transição e enfileira um evento pequeno
+// num canal; uma thread separada (processar_eventos_mouse) injeta na
+// página e loga. Se mesmo assim o hook morrer (fila de mensagens
+// encerrada/erro, ou falha ao instalar), a thread do hook solta o PTT
+// preventivamente e reinstala o hook com espera crescente — nunca em
+// loop apertado. Limite honesto: remoção silenciosa pelo Windows com a
+// thread viva não tem como ser detectada por API; a defesa é o
+// callback instantâneo (não há mais o que estourar o teto) + o vigia
+// de "apertado há tempo demais" na thread processadora.
 #[cfg(windows)]
 static APP_GLOBAL: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 /// Botão configurado no padrão do navegador: 1=meio, 2=direito, 3=voltar,
 /// 4=avançar, 0=nenhum.
 static PTT_MOUSE_BTN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// O botão do PTT está considerado apertado agora (transições só).
+static PTT_MOUSE_APERTADO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Geração dos eventos do mouse: soltar preventivo incrementa, e evento
+/// enfileirado de geração antiga é descartado (ver soltar_ptt_preventivo).
+static PTT_MOUSE_GERACAO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Serializa injetar PTT do mouse na página vs. soltar preventivo.
+static PTT_DISPATCH_TRAVA: Mutex<()> = Mutex::new(());
+/// Desde quando o PTT do mouse está apertado (vigia anti-preso).
+static PTT_MOUSE_APERTADO_DESDE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// Teto de apertado contínuo: ninguém segura o PTT por 10 min falando;
+/// passando disso é "soltou" perdido (hook removido em silêncio etc.) e
+/// o vigia solta preventivamente p/ o microfone não ficar aberto.
+const PTT_MOUSE_TETO_APERTADO: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-fn aplicar_ptt_mouse(texto: &str) {
-    let btn = match texto.trim() {
+/// Nome do botão ("Mouse3" etc.) -> número interno; 0 = sem mouse.
+fn botao_mouse_numero(texto: &str) -> u32 {
+    match texto.trim() {
         "Mouse3" => 1,
         "Mouse2" => 2,
         "Mouse4" => 3,
         "Mouse5" => 4,
         _ => 0,
-    };
-    PTT_MOUSE_BTN.store(btn, std::sync::atomic::Ordering::Relaxed);
+    }
 }
+
+fn aplicar_ptt_mouse(texto: &str) {
+    let btn = botao_mouse_numero(texto);
+    let antigo = PTT_MOUSE_BTN.swap(btn, std::sync::atomic::Ordering::SeqCst);
+    // Trocou o botão com o antigo apertado (ou apertado bem na janela
+    // entre o soltar preventivo de quem chamou e esta troca): o
+    // "soltou" do botão antigo não casa mais com o novo e nunca
+    // chegaria — solta agora p/ não ficar preso falando.
+    if antigo != btn && PTT_MOUSE_APERTADO.load(std::sync::atomic::Ordering::SeqCst) {
+        #[cfg(windows)]
+        if let Some(app) = APP_GLOBAL.get() {
+            soltar_ptt_preventivo(app, "troca do botão do mouse com ele apertado");
+            return;
+        }
+        // Sem app/hook ainda (início): só zera o estado e invalida a fila.
+        PTT_MOUSE_GERACAO.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        PTT_MOUSE_APERTADO.store(false, std::sync::atomic::Ordering::SeqCst);
+        *PTT_MOUSE_APERTADO_DESDE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Evento do mouse já filtrado/deduplicado pelo callback do hook.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct EventoMouse {
+    pressed: bool,
+    geracao: u64,
+}
+
+/// Canal callback -> thread processadora. Limitado: se encher (thread
+/// travada), o callback descarta sem bloquear — e marca o soltar
+/// pendente abaixo se o descartado era um "soltou".
+#[cfg(windows)]
+static MOUSE_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<EventoMouse>> =
+    std::sync::OnceLock::new();
+/// Um "soltou" foi descartado por fila cheia nesta geração: a thread
+/// processadora solta preventivamente ao drenar (se nenhum apertar novo
+/// tiver vindo depois — aí o pendente é de um apertar já encerrado).
+#[cfg(windows)]
+static MOUSE_SOLTAR_PENDENTE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static MOUSE_SOLTAR_PENDENTE_GERACAO: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Eventos descartados por fila cheia (a processadora loga a diferença;
+/// o callback nunca loga).
+#[cfg(windows)]
+static MOUSE_DESCARTADOS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[cfg(windows)]
 unsafe extern "system" fn mouse_hook_proc(
@@ -350,9 +601,10 @@ unsafe extern "system" fn mouse_hook_proc(
     wparam: windows_sys::Win32::Foundation::WPARAM,
     lparam: windows_sys::Win32::Foundation::LPARAM,
 ) -> windows_sys::Win32::Foundation::LRESULT {
+    use std::sync::atomic::Ordering;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     if code >= 0 {
-        let btn_alvo = PTT_MOUSE_BTN.load(std::sync::atomic::Ordering::Relaxed);
+        let btn_alvo = PTT_MOUSE_BTN.load(Ordering::Relaxed);
         if btn_alvo != 0 {
             let (btn, pressed) = match wparam as u32 {
                 WM_MBUTTONDOWN => (1, true),
@@ -360,20 +612,31 @@ unsafe extern "system" fn mouse_hook_proc(
                 WM_RBUTTONDOWN => (2, true),
                 WM_RBUTTONUP => (2, false),
                 WM_XBUTTONDOWN | WM_XBUTTONUP => {
-                    // palavra alta do wParam: 1 = lateral voltar, 2 = avançar
-                    let x = ((wparam >> 16) & 0xffff) as u32;
+                    // O botão lateral vem na palavra alta do mouseData
+                    // da MSLLHOOKSTRUCT (lParam): 1 = voltar (Mouse4),
+                    // 2 = avançar (Mouse5). NÃO é o wParam — ler de lá
+                    // fazia os dois laterais virarem Mouse5.
+                    let info = &*(lparam as *const MSLLHOOKSTRUCT);
+                    let x = (info.mouseData >> 16) & 0xffff;
                     (if x == 1 { 3 } else { 4 }, wparam as u32 == WM_XBUTTONDOWN)
                 }
                 _ => (0, false),
             };
-            if btn == btn_alvo {
-                if let Some(app) = APP_GLOBAL.get() {
-                    dispatch_to_page(
-                        app,
-                        &format!(
-                            "window.dispatchEvent(new CustomEvent('fst-global-ptt', {{ detail: {{ pressed: {pressed} }} }}))"
-                        ),
-                    );
+            // Só transições: apertar repetido/soltar sem apertar não
+            // enfileira nada (clique duplo rápido vira apertou/soltou/
+            // apertou/soltou, na ordem, sem duplicar estado).
+            if btn == btn_alvo
+                && PTT_MOUSE_APERTADO.swap(pressed, Ordering::SeqCst) != pressed
+            {
+                let geracao = PTT_MOUSE_GERACAO.load(Ordering::SeqCst);
+                if let Some(tx) = MOUSE_TX.get() {
+                    if tx.try_send(EventoMouse { pressed, geracao }).is_err() {
+                        MOUSE_DESCARTADOS.fetch_add(1, Ordering::Relaxed);
+                        if !pressed {
+                            MOUSE_SOLTAR_PENDENTE_GERACAO.store(geracao, Ordering::SeqCst);
+                            MOUSE_SOLTAR_PENDENTE.store(true, Ordering::SeqCst);
+                        }
+                    }
                 }
             }
         }
@@ -381,32 +644,146 @@ unsafe extern "system" fn mouse_hook_proc(
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
 }
 
+/// Thread que injeta os eventos do mouse na página e loga — todo o I/O
+/// fica aqui, nunca no callback do hook. Também é o vigia anti-preso:
+/// apertado além do teto, ou "soltou" descartado por fila cheia, solta
+/// preventivamente.
+#[cfg(windows)]
+fn processar_eventos_mouse(rx: std::sync::mpsc::Receiver<EventoMouse>) {
+    use std::sync::atomic::Ordering;
+    let mut descartados_logados = 0u32;
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(evento) => {
+                if let Some(app) = APP_GLOBAL.get() {
+                    let _trava = PTT_DISPATCH_TRAVA
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if evento.geracao == PTT_MOUSE_GERACAO.load(Ordering::SeqCst) {
+                        *PTT_MOUSE_APERTADO_DESDE
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = if evento.pressed {
+                            Some(std::time::Instant::now())
+                        } else {
+                            None
+                        };
+                        dispatch_to_page(
+                            app,
+                            &format!(
+                                "window.dispatchEvent(new CustomEvent('fst-global-ptt', {{ detail: {{ pressed: {} }} }}))",
+                                evento.pressed
+                            ),
+                        );
+                    }
+                    // Geração antiga: um soltar preventivo já passou por
+                    // cima deste evento; descartar é o comportamento certo.
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        let Some(app) = APP_GLOBAL.get() else { continue };
+        let descartados = MOUSE_DESCARTADOS.load(Ordering::Relaxed);
+        if descartados != descartados_logados {
+            log_diag(
+                app,
+                &format!(
+                    "hook do mouse: {} evento(s) descartado(s) por fila cheia",
+                    descartados - descartados_logados
+                ),
+            );
+            descartados_logados = descartados;
+        }
+        if MOUSE_SOLTAR_PENDENTE.swap(false, Ordering::SeqCst)
+            && MOUSE_SOLTAR_PENDENTE_GERACAO.load(Ordering::SeqCst)
+                == PTT_MOUSE_GERACAO.load(Ordering::SeqCst)
+            && !PTT_MOUSE_APERTADO.load(Ordering::SeqCst)
+        {
+            soltar_ptt_preventivo(app, "\"soltou\" do mouse descartado por fila cheia");
+        }
+        let apertado_ha = PTT_MOUSE_APERTADO_DESDE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|desde| desde.elapsed());
+        if apertado_ha.map(|d| d > PTT_MOUSE_TETO_APERTADO).unwrap_or(false) {
+            soltar_ptt_preventivo(app, "botão do mouse apertado além do teto (preso?)");
+        }
+    }
+}
+
 #[cfg(windows)]
 fn iniciar_hook_mouse(app: &AppHandle) {
     let _ = APP_GLOBAL.set(app.clone());
+    // Fila + thread processadora, uma única vez: uma segunda chamada
+    // não pode trocar a fila (a processadora antiga morreria e o
+    // callback passaria a descartar tudo).
+    let (tx, rx) = std::sync::mpsc::sync_channel::<EventoMouse>(64);
+    if MOUSE_TX.set(tx).is_err() {
+        return;
+    }
+    std::thread::spawn(move || processar_eventos_mouse(rx));
     std::thread::spawn(|| unsafe {
+        use windows_sys::Win32::Foundation::GetLastError;
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
-        let hook = SetWindowsHookExW(
-            WH_MOUSE_LL,
-            Some(mouse_hook_proc),
-            GetModuleHandleW(std::ptr::null()),
-            0,
-        );
-        if hook.is_null() {
-            if let Some(app) = APP_GLOBAL.get() {
-                log_diag(app, "FALHA ao instalar o hook global do mouse");
+        // Reinstala se morrer, com espera crescente (1s, 2s, 5s, 15s,
+        // 60s, teto 5 min): sem loop apertado nem log a cada instante,
+        // e volta sozinho quando o Windows deixar. Rodou bem por mais
+        // de 1 min antes de morrer: a espera volta ao começo.
+        let esperas = [1u64, 2, 5, 15, 60, 300];
+        let mut tentativa = 0usize;
+        loop {
+            let hook = SetWindowsHookExW(
+                WH_MOUSE_LL,
+                Some(mouse_hook_proc),
+                GetModuleHandleW(std::ptr::null()),
+                0,
+            );
+            if hook.is_null() {
+                let erro = GetLastError();
+                if let Some(app) = APP_GLOBAL.get() {
+                    log_diag(
+                        app,
+                        &format!("FALHA ao instalar o hook global do mouse (erro {erro})"),
+                    );
+                    soltar_ptt_preventivo(app, "hook do mouse não instalou");
+                }
+            } else {
+                if let Some(app) = APP_GLOBAL.get() {
+                    log_diag(app, "hook global do mouse instalado");
+                }
+                let instalado_em = std::time::Instant::now();
+                // O hook só recebe eventos com uma fila de mensagens ativa.
+                let mut msg: MSG = std::mem::zeroed();
+                let mut retorno;
+                loop {
+                    retorno = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+                    if retorno <= 0 {
+                        break;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                UnhookWindowsHookEx(hook);
+                if instalado_em.elapsed() > std::time::Duration::from_secs(60) {
+                    tentativa = 0;
+                }
+                if let Some(app) = APP_GLOBAL.get() {
+                    // retorno 0 = WM_QUIT, -1 = erro. Nos dois casos o
+                    // hook acabou: solta o PTT p/ não ficar preso e
+                    // tenta reinstalar abaixo.
+                    log_diag(
+                        app,
+                        &format!(
+                            "hook global do mouse encerrou (GetMessageW={retorno}); vou reinstalar"
+                        ),
+                    );
+                    soltar_ptt_preventivo(app, "hook do mouse encerrou");
+                }
             }
-            return;
-        }
-        if let Some(app) = APP_GLOBAL.get() {
-            log_diag(app, "hook global do mouse instalado");
-        }
-        // O hook só recebe eventos com uma fila de mensagens ativa.
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            let espera = esperas[tentativa.min(esperas.len() - 1)];
+            tentativa = tentativa.saturating_add(1);
+            std::thread::sleep(std::time::Duration::from_secs(espera));
         }
     });
 }
@@ -429,13 +806,25 @@ fn limpar_aviso_bandeja(app: &AppHandle) {
     }
 }
 
+/// Abertura pelo autostart minimizado ainda não foi "aberta" pelo
+/// usuário: conectar sozinho no servidor não deve pipocar a janela ao
+/// ligar o PC. Qualquer abertura explícita (bandeja, segunda abertura,
+/// conectar pela janelinha) limpa isto via show_main.
+static ABERTURA_MINIMIZADA: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn show_main(app: &AppHandle) {
+    ABERTURA_MINIMIZADA.store(false, std::sync::atomic::Ordering::SeqCst);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
     limpar_aviso_bandeja(app);
+    // Abriu a janela: se havia atualização adiada (em voz/bandeja), é
+    // agora que o aviso pode aparecer (se ainda estiver em voz com o
+    // adiamento ligado, a verificação adia de novo sozinha).
+    disparar_atualizacao_pendente(app);
 }
 
 fn open_config_window(app: &AppHandle) -> Result<(), String> {
@@ -456,48 +845,80 @@ fn open_config_window(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-fn get_config(state: State<'_, AppState>) -> Config {
-    state.config.lock().unwrap().clone()
+/// Configuração valendo agora (cópia), sem envenenar em trava quebrada.
+fn config_atual(state: &State<'_, AppState>) -> Config {
+    state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
-/// Salva a configuração. Devolve Ok("") se tudo valeu, ou Ok(aviso) se
-/// algum atalho global falhou (tecla ocupada): nesse caso a configuração
-/// FOI salva e os demais atalhos valem — a tela mostra o aviso sem travar
-/// o "Salvar e conectar". Err só quando não conseguiu salvar mesmo.
-#[tauri::command]
-fn save_config(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    config: Config,
-) -> Result<String, String> {
-    // Trocou a tecla/botão do PTT: solta antes de aplicar, para não
-    // ficar preso falando se o antigo estava apertado (ver
-    // soltar_ptt_preventivo). Salvar sem trocar o PTT não mexe em nada.
-    {
-        let antigo = state.config.lock().unwrap();
-        if antigo.ptt_shortcut.trim() != config.ptt_shortcut.trim()
-            || antigo.ptt_mouse.trim() != config.ptt_mouse.trim()
-        {
-            drop(antigo);
-            soltar_ptt_preventivo(&app);
-        }
-    }
-    let aviso_atalhos = register_shortcuts(&app, &config).err().unwrap_or_default();
-    // Iniciar com o Windows (plugin oficial; erro aqui não bloqueia salvar).
+fn guardar_config(state: &State<'_, AppState>, cfg: Config) {
+    *state.config.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
+}
+
+/// Aplica "iniciar com o Windows" no plugin oficial. A entrada de
+/// autostart sempre leva o argumento --minimized (registrado na
+/// inicialização do plugin); se a janela abre escondida ou não quem
+/// decide é cfg.autostart_minimized na abertura — assim ligar/desligar
+/// "minimizado" não precisa re-registrar nada. Erro aqui não bloqueia
+/// salvar, mas fica no log (antes ia só p/ stderr, invisível no app).
+fn aplicar_autostart(app: &AppHandle, cfg: &Config) {
     let autolaunch = app.autolaunch();
-    let resultado_autostart = if config.autostart {
+    let resultado = if cfg.autostart {
         autolaunch.enable()
     } else {
         autolaunch.disable()
     };
-    if let Err(e) = resultado_autostart {
-        eprintln!("FST desktop: autostart não aplicado: {e}");
+    if let Err(e) = resultado {
+        log_diag(app, &format!("autostart não aplicado: {e}"));
     }
+}
+
+#[tauri::command]
+fn get_config(state: State<'_, AppState>) -> Config {
+    config_atual(&state)
+}
+
+/// Salva a configuração vinda da janelinha do app, MESCLANDO sobre a
+/// atual: a tela manda só os campos que o usuário mexeu nela (ver
+/// ConfigJanela), então atalhos/presença de jogo sincronizados pela
+/// página depois que a janelinha abriu nunca são revertidos por um
+/// salvar nela. A escrita no disco é atômica (escrever_atomico) e a
+/// trava de escrita serializa com a sincronização da página.
+/// Devolve Ok("") se tudo valeu, ou Ok(aviso) se algum atalho global
+/// falhou (tecla ocupada): nesse caso a configuração FOI salva e os
+/// demais atalhos valem — a tela mostra o aviso sem travar o "Salvar e
+/// conectar". Err só quando não conseguiu salvar mesmo (nada aplicado).
+#[tauri::command]
+fn save_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: ConfigJanela,
+) -> Result<String, String> {
+    let _escrita = travar_escrita_config();
+    let antigo = config_atual(&state);
+    let config = mesclar_config_janela(&antigo, &config);
+    // Trocou a tecla/botão do PTT: solta antes de aplicar, para não
+    // ficar preso falando se o antigo estava apertado (ver
+    // soltar_ptt_preventivo). Salvar sem trocar o PTT não mexe em nada.
+    if antigo.ptt_shortcut.trim() != config.ptt_shortcut.trim()
+        || antigo.ptt_mouse.trim() != config.ptt_mouse.trim()
+    {
+        soltar_ptt_preventivo(&app, "troca de tecla/botão do PTT na janelinha");
+    }
+    // Salva primeiro: se o disco falhar, nada foi aplicado e o estado
+    // continua o antigo (antes os atalhos mudavam e o arquivo não).
     save_config_file(&app, &config)?;
+    guardar_config(&state, config.clone());
+    let aviso_atalhos = register_shortcuts(&app, &config).err().unwrap_or_default();
+    aplicar_autostart(&app, &config);
     aplicar_ptt_mouse(&config.ptt_mouse);
-    log_diag(&app, &format!("configuração salva; PTT mouse = {:?}", config.ptt_mouse));
-    *state.config.lock().unwrap() = config;
+    log_diag(
+        &app,
+        &format!("configuração salva (mesclada); PTT mouse = {:?}", config.ptt_mouse),
+    );
     Ok(aviso_atalhos)
 }
 
@@ -515,18 +936,33 @@ fn connect(
     let parsed: tauri::Url = url
         .parse()
         .map_err(|_| format!("Endereço inválido: \"{url}\""))?;
-    // Guarda o endereço para a próxima abertura já conectar direto.
+    // Guarda o endereço para a próxima abertura já conectar direto —
+    // só o endereço muda; o resto da configuração fica como está
+    // (mesma trava de escrita dos outros salvamentos).
     {
-        let mut cfg = state.config.lock().unwrap();
+        let _escrita = travar_escrita_config();
+        let mut cfg = config_atual(&state);
         cfg.server_url = url.clone();
-        let _ = save_config_file(&app, &cfg);
+        match save_config_file(&app, &cfg) {
+            Ok(()) => guardar_config(&state, cfg),
+            Err(e) => log_diag(&app, &format!("conectar: endereço não salvo: {e}")),
+        }
     }
     let main = app
         .get_webview_window("main")
         .ok_or("janela principal não encontrada")?;
     main.navigate(parsed)
         .map_err(|e| format!("não consegui abrir o endereço: {e}"))?;
-    show_main(&app);
+    // Conexão automática na abertura minimizada (autostart na bandeja)
+    // não pipoca a janela ao ligar o PC; conectar pela janelinha ou já
+    // com a janela aberta mostra/foca como sempre.
+    if window.label() == "config"
+        || !ABERTURA_MINIMIZADA.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        show_main(&app);
+    } else {
+        log_diag(&app, "conectado na abertura minimizada; janela segue na bandeja");
+    }
     // Se quem chamou foi a janelinha de configurações, ela fecha.
     if window.label() == "config" {
         let _ = window.close();
@@ -597,7 +1033,10 @@ fn set_global_shortcuts(
     mute: String,
     deafen: String,
 ) -> Result<(), String> {
-    let antigo = state.config.lock().unwrap().clone();
+    // Mesma trava de escrita do salvar da janelinha: sincronização da
+    // página e salvar manual nunca se atropelam/revertem.
+    let _escrita = travar_escrita_config();
+    let antigo = config_atual(&state);
     let mut cfg = antigo.clone();
     if ptt.starts_with("Mouse") {
         cfg.ptt_mouse = ptt.clone();
@@ -613,14 +1052,16 @@ fn set_global_shortcuts(
     if antigo.ptt_shortcut.trim() != cfg.ptt_shortcut.trim()
         || antigo.ptt_mouse.trim() != cfg.ptt_mouse.trim()
     {
-        soltar_ptt_preventivo(&app);
+        soltar_ptt_preventivo(&app, "troca de tecla/botão do PTT sincronizada da página");
     }
-    // Registra mantendo os que funcionarem; se algum falhar (tecla
-    // ocupada), aplica/salva mesmo assim e só então devolve Err com a
+    // Salva (atômico) antes de aplicar: se o disco falhar, nada muda.
+    // Depois registra mantendo os que funcionarem; se algum falhar
+    // (tecla ocupada), aplica mesmo assim e só então devolve Err com a
     // lista do que falhou — o invoke rejeita e a página mostra o aviso.
+    save_config_file(&app, &cfg)?;
+    guardar_config(&state, cfg.clone());
     let resultado_atalhos = register_shortcuts(&app, &cfg);
     aplicar_ptt_mouse(&cfg.ptt_mouse);
-    save_config_file(&app, &cfg)?;
     log_diag(
         &app,
         &format!(
@@ -628,7 +1069,6 @@ fn set_global_shortcuts(
             cfg.ptt_shortcut, cfg.ptt_mouse, cfg.mute_shortcut, cfg.deafen_shortcut
         ),
     );
-    *state.config.lock().unwrap() = cfg;
     resultado_atalhos
 }
 
@@ -680,11 +1120,14 @@ fn set_game_presence(
             process: g.process.trim().to_lowercase(),
         })
         .collect();
-    let mut cfg = state.config.lock().unwrap().clone();
+    // Sob a trava de escrita, relendo o estado atual: só presença de
+    // jogo muda aqui, o resto (atalhos etc.) fica como está valendo.
+    let _escrita = travar_escrita_config();
+    let mut cfg = config_atual(&state);
     cfg.game_presence = enabled;
     cfg.game_extra = extra;
     save_config_file(&app, &cfg)?;
-    *state.config.lock().unwrap() = cfg;
+    guardar_config(&state, cfg);
     if !enabled {
         dispatch_to_page(
             &app,
@@ -765,7 +1208,12 @@ fn iniciar_presenca_jogo(app: AppHandle) {
                 *pedido = false;
                 forcar
             };
-            let cfg = app.state::<AppState>().config.lock().unwrap().clone();
+            let cfg = app
+                .state::<AppState>()
+                .config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             if !cfg.game_presence {
                 espera_secs = 60;
                 if !avisou_desligado || !ultimo.is_empty() {
@@ -915,8 +1363,92 @@ impl Drop for TravaAtualizacao {
 /// Versão que o usuário adiou clicando "Depois" nesta sessão. A
 /// checagem periódica (30 min) não reprompta a mesma versão — só uma
 /// verificação manual volta a oferecer. Versão mais nova que a adiada
-/// prompta normalmente; fechar e abrir o app limpa o adiamento.
+/// prompta normalmente; fechar e abrir o app limpa o adiamento. É o
+/// adiamento por sessão que vale também quando a página não avisa o
+/// estado de voz (ver EM_VOZ).
 static ATUALIZACAO_ADIADA: Mutex<String> = Mutex::new(String::new());
+
+/// Estado de voz avisado pela página (comando set_voice_state):
+/// Some(true) = em voz, Some(false) = fora de voz, None = a página
+/// ainda não avisou nesta sessão (página antiga/sem o aviso). Com
+/// None não dá p/ saber se está em call: o adiamento automático cai
+/// p/ as outras regras (janela escondida adia; visível mostra o aviso
+/// com "Depois" adiando pela sessão) — documentado no README.
+static EM_VOZ: Mutex<Option<bool>> = Mutex::new(None);
+
+/// Versão cuja oferta foi adiada automaticamente (em voz ou janela
+/// escondida na bandeja). Ao sair da voz ou abrir a janela, a
+/// verificação roda de novo e o aviso aparece. Fica guardada até o
+/// aviso ser mostrado/respondido ou não haver mais atualização.
+static ATUALIZACAO_PENDENTE: Mutex<String> = Mutex::new(String::new());
+
+/// Atualização já baixada/instalada cujo reinício foi adiado porque o
+/// usuário entrou (ou estava) em voz: reinicia ao sair da voz. Se ele
+/// fechar o app antes, a próxima abertura já é a versão nova.
+static REINICIAR_APOS_VOZ: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn em_voz() -> Option<bool> {
+    *EM_VOZ.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Alguma janela do app visível (principal ou configurações)? Janela
+/// minimizada conta como não visível p/ o aviso de atualização: o
+/// diálogo não deve pipocar por cima do jogo/call sem ser chamado.
+fn alguma_janela_visivel(app: &AppHandle) -> bool {
+    ["main", "config"].iter().any(|label| {
+        app.get_webview_window(label)
+            .map(|w| {
+                w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false)
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// Se há atualização adiada esperando, verifica de novo (a trava de
+/// verificação ignora se já houver uma aberta; a pendência só é limpa
+/// quando o aviso é mostrado/respondido ou some a atualização).
+fn disparar_atualizacao_pendente(app: &AppHandle) {
+    let pendente = ATUALIZACAO_PENDENTE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if !pendente.is_empty() {
+        log_diag(
+            app,
+            &format!("updater: atualização {pendente} estava adiada; verificando de novo"),
+        );
+        verificar_atualizacao(app.clone(), false);
+    }
+}
+
+/// A página do FST avisa se o usuário está em voz, p/ a atualização
+/// não interromper a call: invoke("set_voice_state", { inVoice: true })
+/// ao entrar numa sala de voz e { inVoice: false } ao sair/desconectar.
+/// Ao sair da voz: solta o PTT preventivamente (apertado na saída não
+/// fica preso), reinicia se havia reinício adiado e mostra o aviso de
+/// atualização adiada, se houver. Chamadas repetidas com o mesmo valor
+/// são no-op (só a transição p/ fora de voz age).
+#[tauri::command]
+fn set_voice_state(app: AppHandle, in_voice: bool) {
+    let anterior = {
+        let mut estado = EM_VOZ.lock().unwrap_or_else(|e| e.into_inner());
+        let anterior = *estado;
+        *estado = Some(in_voice);
+        anterior
+    };
+    if in_voice || anterior != Some(true) {
+        return;
+    }
+    log_diag(&app, "página avisou: saiu da voz");
+    soltar_ptt_preventivo(&app, "saiu da voz");
+    if REINICIAR_APOS_VOZ.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        log_diag(&app, "updater: reiniciando agora que saiu da voz");
+        app.restart();
+        return;
+    }
+    disparar_atualizacao_pendente(&app);
+}
 
 /// Tenta pegar a trava; None = já tem verificação/diálogo aberto.
 fn tentar_trava_atualizacao() -> Option<TravaAtualizacao> {
@@ -931,6 +1463,16 @@ fn tentar_trava_atualizacao() -> Option<TravaAtualizacao> {
 /// versão nova assinada; se houver, oferece instalar e reiniciar. Sem
 /// internet/sem release, só registra no log e segue. Devolve false sem
 /// fazer nada se já houver uma verificação aberta.
+///
+/// Adiamento (opção update_defer_voice, ligada por padrão): a
+/// verificação AUTOMÁTICA não mostra o diálogo com o usuário em voz
+/// (página avisou via set_voice_state) nem com as janelas escondidas
+/// na bandeja/minimizadas — guarda a versão como pendente e o aviso
+/// aparece ao sair da voz ou abrir a janela. Se a página nunca avisou
+/// o estado de voz, vale a regra da janela + o "Depois" por sessão.
+/// Verificação MANUAL sempre mostra na hora (foi o usuário que pediu).
+/// Aceitou mas está em voz ao terminar de baixar/instalar: o reinício
+/// espera sair da voz (REINICIAR_APOS_VOZ), nunca corta a call.
 async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
     use tauri_plugin_updater::UpdaterExt;
@@ -951,6 +1493,12 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
     match updater.check().await {
         Ok(Some(update)) => {
             log_diag(&app, &format!("atualização disponível: {}", update.version));
+            let cfg = app
+                .state::<AppState>()
+                .config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             // Já clicou "Depois" nesta versão e a checagem é a
             // automática: não reprompta. Manual sempre oferece de novo.
             if !manual
@@ -963,12 +1511,50 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                 );
                 return true;
             }
-            let aceitou = app
-                .dialog()
-                .message(format!(
+            // Adiamento automático: em voz ou sem janela visível, o
+            // diálogo espera (pendente) em vez de pipocar na call/no
+            // jogo ou por cima da bandeja ao ligar o PC.
+            if !manual && cfg.update_defer_voice {
+                let motivo = if em_voz() == Some(true) {
+                    Some("em voz")
+                } else if !alguma_janela_visivel(&app) {
+                    Some("janela escondida/minimizada")
+                } else {
+                    None
+                };
+                if let Some(motivo) = motivo {
+                    *ATUALIZACAO_PENDENTE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = update.version.clone();
+                    log_diag(
+                        &app,
+                        &format!(
+                            "updater: aviso da {} adiado ({motivo}); aparece ao sair da voz/abrir a janela",
+                            update.version
+                        ),
+                    );
+                    return true;
+                }
+            }
+            // Vai mostrar o aviso: a pendência desta versão se resolve
+            // aqui (aceitar ou "Depois" decidem o resto).
+            *ATUALIZACAO_PENDENTE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = String::new();
+            let texto = if cfg.update_defer_voice {
+                format!(
+                    "Nova versão do FST disponível: {}.\nAtualizar agora? O app reinicia sozinho — se você estiver em voz, o reinício espera você sair.",
+                    update.version
+                )
+            } else {
+                format!(
                     "Nova versão do FST disponível: {}.\nAtualizar agora? O app reinicia sozinho.",
                     update.version
-                ))
+                )
+            };
+            let aceitou = app
+                .dialog()
+                .message(texto)
                 .title("FST — atualização")
                 .buttons(MessageDialogButtons::OkCancelCustom(
                     "Atualizar agora".into(),
@@ -977,7 +1563,18 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                 .blocking_show();
             if aceitou {
                 match update.download_and_install(|_, _| {}, || {}).await {
-                    Ok(()) => app.restart(),
+                    Ok(()) => {
+                        if cfg.update_defer_voice && em_voz() == Some(true) {
+                            REINICIAR_APOS_VOZ
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            log_diag(
+                                &app,
+                                "updater: instalada; reinício adiado até sair da voz",
+                            );
+                        } else {
+                            app.restart();
+                        }
+                    }
                     Err(e) => log_diag(&app, &format!("falha ao atualizar: {e}")),
                 }
             } else {
@@ -993,6 +1590,9 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
         }
         Ok(None) => {
             log_diag(&app, "updater: já está na versão mais nova");
+            *ATUALIZACAO_PENDENTE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = String::new();
             if manual {
                 app.dialog()
                     .message("Você já está na versão mais nova do FST.")
@@ -1029,21 +1629,38 @@ async fn verificar_atualizacao_agora(app: AppHandle) -> bool {
 }
 
 fn main() {
+    // Veio do autostart (--minimized na entrada de início com o
+    // Windows): marca já, antes de qualquer conexão automática poder
+    // pipocar a janela. O setup confirma com a configuração
+    // (autostart_minimized) se a janela nasce escondida ou não.
+    if std::env::args().any(|a| a == "--minimized") {
+        ABERTURA_MINIMIZADA.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     tauri::Builder::default()
         // Instância única PRIMEIRO (exigência do plugin no Tauri v2):
         // abrir o app de novo não abre outra janela — traz a existente
         // para a frente, inclusive se estiver escondida na bandeja
         // (show_main mostra, desminimiza, foca e limpa o aviso).
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        // Exceção: segunda abertura vinda do autostart (--minimized)
+        // não traz nada p/ frente — ligar o PC não pipoca janela.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if args.iter().any(|a| a == "--minimized") {
+                log_diag(app, "abertura do autostart com o app já aberto; segue na bandeja");
+                return;
+            }
             log_diag(app, "segunda abertura detectada; trazendo a janela p/ frente");
             show_main(app);
         }))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
+        // A entrada de autostart sempre leva --minimized; quem decide
+        // esconder a janela na abertura é a configuração
+        // (autostart_minimized), então alternar a opção não exige
+        // re-registrar a entrada.
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
-            None,
+            Some(vec!["--minimized"]),
         ))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -1052,7 +1669,12 @@ fn main() {
                         app,
                         &format!("atalho global disparou: id={} estado={:?}", shortcut.id(), event.state()),
                     );
-                    let cfg = app.state::<AppState>().config.lock().unwrap().clone();
+                    let cfg = app
+                        .state::<AppState>()
+                        .config
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     let mesmo = |texto: &str| {
                         !texto.trim().is_empty()
                             && Shortcut::from_str(texto.trim())
@@ -1108,20 +1730,17 @@ fn main() {
             iniciar_presenca_jogo(handle.clone());
             #[cfg(windows)]
             iniciar_hook_mouse(&handle);
+            // Autostart ligado: re-registra a entrada p/ ela ganhar o
+            // argumento --minimized (entradas criadas por versões
+            // antigas não tinham; sem isto o próximo boot abriria a
+            // janela mesmo com "minimizado" ligado).
+            if cfg.autostart {
+                aplicar_autostart(&handle, &cfg);
+            }
             // Titulo da janela definido em codigo, so com caracteres
             // simples: nunca embaralha por codificacao de arquivo.
             if let Some(main) = handle.get_webview_window("main") {
                 let _ = main.set_title("FST - Discord caseiro");
-            }
-            verificar_atualizacao(handle.clone(), false);
-            // Re-verifica a cada 30 minutos com o app aberto: se sair
-            // versao nova, o aviso aparece sozinho, sem fechar o app.
-            {
-                let handle_periodico = handle.clone();
-                std::thread::spawn(move || loop {
-                    std::thread::sleep(std::time::Duration::from_secs(30 * 60));
-                    verificar_atualizacao(handle_periodico.clone(), false);
-                });
             }
 
             // Já tem servidor salvo: conecta direto na abertura — exceto
@@ -1137,6 +1756,37 @@ fn main() {
                 ) {
                     let _ = main.navigate(url);
                 }
+            }
+
+            // A janela nasce escondida (visible:false no tauri.conf,
+            // sem piscar na tela): abertura normal mostra agora;
+            // abertura do autostart com "minimizado" ligado fica só na
+            // bandeja (a página conecta sozinha por trás, sem pipocar).
+            let minimizado = ABERTURA_MINIMIZADA
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && cfg.autostart_minimized;
+            if minimizado {
+                log_diag(&handle, "abertura do autostart: janela escondida na bandeja");
+            } else {
+                ABERTURA_MINIMIZADA.store(false, std::sync::atomic::Ordering::SeqCst);
+                if let Some(main) = handle.get_webview_window("main") {
+                    let _ = main.show();
+                    let _ = main.set_focus();
+                }
+            }
+
+            // Só depois de decidir mostrar/esconder: a checagem
+            // automática adia o aviso se a janela estiver na bandeja.
+            verificar_atualizacao(handle.clone(), false);
+            // Re-verifica a cada 30 minutos com o app aberto: se sair
+            // versao nova, o aviso aparece sozinho (adiado se estiver
+            // em voz/na bandeja), sem fechar o app.
+            {
+                let handle_periodico = handle.clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(30 * 60));
+                    verificar_atualizacao(handle_periodico.clone(), false);
+                });
             }
 
             // Bandeja do sistema.
@@ -1219,12 +1869,25 @@ fn main() {
                         .state::<AppState>()
                         .config
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .minimize_to_tray;
                     if para_bandeja {
                         api.prevent_close();
                         let _ = window.hide();
+                    } else {
+                        // Vai fechar de verdade: PTT apertado não fica
+                        // preso na página que está saindo.
+                        soltar_ptt_preventivo(
+                            window.app_handle(),
+                            "janela principal fechando",
+                        );
                     }
+                }
+                if let WindowEvent::Destroyed = event {
+                    soltar_ptt_preventivo(
+                        window.app_handle(),
+                        "janela principal destruída",
+                    );
                 }
             }
         })
@@ -1235,9 +1898,132 @@ fn main() {
             open_config,
             set_global_shortcuts,
             set_game_presence,
+            set_voice_state,
             verificar_atualizacao_agora,
             avisar_bandeja
         ])
-        .run(tauri::generate_context!())
-        .expect("erro ao rodar o aplicativo FST");
+        .build(tauri::generate_context!())
+        .expect("erro ao montar o aplicativo FST")
+        .run(|app, event| {
+            // Encerrando (Sair da bandeja, fechar sem bandeja, reinício
+            // p/ atualizar): solta o PTT antes de sair, p/ nunca deixar
+            // o estado apertado preso na página.
+            if let RunEvent::ExitRequested { .. } = event {
+                soltar_ptt_preventivo(app, "app encerrando");
+            }
+        });
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    fn config_base() -> Config {
+        Config {
+            server_url: "http://localhost:3000".into(),
+            ptt_shortcut: String::new(),
+            ptt_mouse: "Mouse4".into(),
+            mute_shortcut: "F10".into(),
+            deafen_shortcut: "F11".into(),
+            autostart: true,
+            autostart_minimized: true,
+            minimize_to_tray: true,
+            update_defer_voice: true,
+            game_presence: true,
+            game_extra: vec![GameDef {
+                name: "Jogo X".into(),
+                process: "jogox.exe".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn salvar_na_janelinha_nao_reverte_sincronizado_da_pagina() {
+        // Janelinha só mexeu no endereço e no autostart: atalhos e
+        // presença de jogo sincronizados pela página ficam intactos.
+        let janela = ConfigJanela {
+            server_url: Some("https://exemplo.trycloudflare.com".into()),
+            autostart: Some(false),
+            ..Default::default()
+        };
+        let cfg = mesclar_config_janela(&config_base(), &janela);
+        assert_eq!(cfg.server_url, "https://exemplo.trycloudflare.com");
+        assert!(!cfg.autostart);
+        assert_eq!(cfg.ptt_mouse, "Mouse4");
+        assert_eq!(cfg.mute_shortcut, "F10");
+        assert!(cfg.game_presence);
+        assert_eq!(cfg.game_extra.len(), 1);
+    }
+
+    #[test]
+    fn campo_medido_na_janelinha_sobrescreve() {
+        let janela = ConfigJanela {
+            ptt_mouse: Some(String::new()),
+            ptt_shortcut: Some("F9".into()),
+            update_defer_voice: Some(false),
+            ..Default::default()
+        };
+        let cfg = mesclar_config_janela(&config_base(), &janela);
+        assert_eq!(cfg.ptt_mouse, "");
+        assert_eq!(cfg.ptt_shortcut, "F9");
+        assert!(!cfg.update_defer_voice);
+        assert_eq!(cfg.deafen_shortcut, "F11");
+    }
+
+    #[test]
+    fn escrita_atomica_substitui_e_nao_deixa_temporario() {
+        let dir = std::env::temp_dir().join(format!(
+            "fst-desktop-teste-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let path = dir.join("config.json");
+        escrever_atomico(&path, "{\"a\":1}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":1}");
+        escrever_atomico(&path, "{\"a\":2}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":2}");
+        let restantes: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(restantes, vec!["config.json".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn botao_mouse_numero_mapeia_e_ignora_desconhecido() {
+        assert_eq!(botao_mouse_numero("Mouse3"), 1);
+        assert_eq!(botao_mouse_numero("Mouse2"), 2);
+        assert_eq!(botao_mouse_numero("Mouse4"), 3);
+        assert_eq!(botao_mouse_numero("Mouse5"), 4);
+        assert_eq!(botao_mouse_numero(""), 0);
+        assert_eq!(botao_mouse_numero("Mouse9"), 0);
+    }
+
+    #[test]
+    fn acelerador_de_codigo_converte_e_recusa_modificador() {
+        assert_eq!(acelerador_de_codigo("KeyV").as_deref(), Some("V"));
+        assert_eq!(acelerador_de_codigo("F9").as_deref(), Some("F9"));
+        assert_eq!(acelerador_de_codigo("Numpad1").as_deref(), Some("Num1"));
+        assert_eq!(acelerador_de_codigo("ControlLeft"), None);
+        assert_eq!(acelerador_de_codigo(""), None);
+    }
+
+    #[test]
+    fn padroes_novos_ligados_e_config_antiga_sem_campos() {
+        // config.json de versão antiga (sem os campos novos) carrega
+        // com autostart minimizado e adiamento de atualização ligados.
+        let cfg: Config = serde_json::from_str(
+            "{\"server_url\":\"http://localhost:3000\",\"autostart\":true}",
+        )
+        .unwrap();
+        assert!(cfg.autostart);
+        assert!(cfg.autostart_minimized);
+        assert!(cfg.update_defer_voice);
+        assert!(!cfg.game_presence);
+    }
 }

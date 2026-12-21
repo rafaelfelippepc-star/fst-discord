@@ -120,6 +120,16 @@ function saveSettings() {
 // Dentro do aplicativo de PC, os atalhos escolhidos aqui valem tambem
 // FORA dele (jogo em foco): a pagina manda tecla/botao para o app, que
 // registra globalmente. No navegador comum, nao faz nada.
+// Avisa o aplicativo de PC se estou em voz: com a opcao de adiar a
+// atualizacao, ele nao mostra o dialogo nem reinicia no meio da call;
+// o aviso aparece ao sair da voz. No navegador comum, nao faz nada.
+function notifyAppVoiceState(inVoice) {
+  try {
+    const invoke = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
+    if (!invoke) return;
+    invoke("set_voice_state", { inVoice: !!inVoice }).catch(() => {});
+  } catch {}
+}
 function syncGlobalShortcuts() {
   try {
     const invoke = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
@@ -927,6 +937,150 @@ function linkPreviewCardHtml(preview) {
     </span>${imgHtml}</a>`;
 }
 
+// --- pacote 2.6.0 ---
+// Perda na direção CERTA p/ adaptar minha tela (item 35): o que o
+// ESPECTADOR recebe de mim. Quem relata é o receptor, via
+// remote-inbound-rtp (RTCP receiver report) ligado ao meu
+// outbound-rtp de vídeo da tela (localId/trackId). A perda de
+// inbound-rtp é o que EU recebo dele — não serve p/ isto.
+function summarizeOutboundVideoLoss(reports, prev, screenTrackId) {
+  const list = [...(reports || [])].filter(Boolean);
+  const isVideo = (r) => r.kind === "video" || r.mediaType === "video";
+  let outbound = list.filter((r) => r.type === "outbound-rtp" && isVideo(r));
+  if (screenTrackId) {
+    const mine = outbound.filter((r) => r.trackId === screenTrackId);
+    if (mine.length) outbound = mine; // separa tela de câmera
+  }
+  const outboundIds = new Set(outbound.map((r) => r.id).filter(Boolean));
+  const sent = outbound.reduce((acc, r) => acc + (Number(r.packetsSent) || 0), 0);
+  let lost = 0, hasLost = false, fraction = null;
+  for (const r of list) {
+    if (r.type !== "remote-inbound-rtp" || !isVideo(r)) continue;
+    if (r.localId && outboundIds.size && !outboundIds.has(r.localId)) continue;
+    if (typeof r.packetsLost === "number") { hasLost = true; lost += r.packetsLost; }
+    if (typeof r.fractionLost === "number")
+      fraction = fraction === null ? r.fractionLost : Math.max(fraction, r.fractionLost);
+  }
+  if (!hasLost && fraction === null) return { lossPct: null, totals: null };
+  let lossPct = null;
+  if (hasLost) {
+    let dLost = lost, dSent = sent;
+    if (prev && lost >= prev.lost && sent >= prev.sent) {
+      dLost = lost - prev.lost;
+      dSent = sent - prev.sent;
+    }
+    if (dSent > 0) lossPct = Math.min(100, (dLost / dSent) * 100);
+  }
+  if (lossPct === null && fraction !== null)
+    lossPct = Math.min(100, Math.max(0, fraction * 100));
+  return { lossPct, totals: hasLost ? { lost, sent } : null };
+}
+// Quem recebe minha tela/câmera (item 30): tela só quem clicou
+// Assistir (watching); câmera só quem está vendo o quadro na sala
+// (watching_cameras — grade automática, "Parar de assistir" sai).
+function wantsMyScreen(user, myId) {
+  return !!(user && user.id !== myId && (user.watching || []).includes(myId));
+}
+function wantsMyCamera(user, myId) {
+  return !!(user && user.id !== myId && (user.watching_cameras || []).includes(myId));
+}
+function outgoingVideoPlan({ hasScreen, hasCamera, wantsScreen, wantsCamera }) {
+  return {
+    screen: !!(hasScreen && wantsScreen),
+    camera: !!(hasCamera && wantsCamera),
+  };
+}
+// Listas que sinalizo ao servidor: telas que cliquei Assistir e
+// câmeras cujo quadro estou vendo na sala (sem Assistir p/ câmera:
+// a grade é automática; só sai quem parou de assistir ou está AFK).
+function watchListsFor(users, myId, roomId, notWatchingKeys, afkMuted) {
+  const keys = [...(notWatchingKeys || [])];
+  const stopped = (peerId, kind) =>
+    keys.some((k) => k.startsWith(peerId + ":" + kind + ":"));
+  const watching = [], watchingCameras = [];
+  if (!roomId || afkMuted) return { watching, watchingCameras };
+  for (const u of users || []) {
+    if (!u || u.id === myId || u.voice_channel !== roomId) continue;
+    if (u.screen && !stopped(u.id, "screen")) watching.push(u.id);
+    if (u.camera && !stopped(u.id, "cam")) watchingCameras.push(u.id);
+  }
+  watching.sort(); watchingCameras.sort();
+  return { watching, watchingCameras };
+}
+// Soundboard no AFK (item 39): quem está no AFK não ouve som da sala.
+function canHearSoundboard({ enabled, volume, deafened, afkMuted }) {
+  return !!(enabled && Number(volume) > 0 && !deafened && !afkMuted);
+}
+// Aviso de eco ao compartilhar tela com áudio do sistema (item 36).
+function screenEchoWarning(hasSystemAudio) {
+  if (!hasSystemAudio) return "";
+  return "⚠️ Áudio do sistema ligado: se a tela/janela compartilhada tiver a voz da sala (ou o som sair na caixinha), a transmissão pode capturar a voz da galera e devolver eco. Use fone ou compartilhe só a janela do jogo/vídeo.";
+}
+// Card de castigos do painel (item 16): o servidor manda
+// active_timeouts; o nome antigo (timeouts) é só reserva.
+function activeTimeoutsCount(overview) {
+  if (!overview) return 0;
+  const v = overview.active_timeouts ?? overview.timeouts ?? 0;
+  return Math.max(0, Math.floor(Number(v) || 0));
+}
+// Painel admin sem apagar edição (item 15): chave estável de um campo
+// editável (por id, ou por cargo/pessoa/canal — nunca só pelo índice,
+// que muda quando a lista reordena) e a decisão de restaurar.
+function adminEditKey(desc) {
+  if (!desc) return null;
+  if (desc.id) return "id:" + desc.id;
+  if (desc.roleId && desc.field) return `role:${desc.roleId}:${desc.field}`;
+  if (desc.roleId && desc.perm) return `role-perm:${desc.roleId}:${desc.perm}`;
+  if (desc.newRolePerm) return "new-role-perm:" + desc.newRolePerm;
+  if (desc.personName && desc.field) return `person:${desc.personName}:${desc.field}`;
+  if (desc.channelId && desc.field) return `channel:${desc.channelId}:${desc.field}`;
+  return null;
+}
+function adminRestoreDecision(captured, current) {
+  if (!captured) return { restore: false, keepDirty: false };
+  const sameValue = String(captured.value ?? "") === String(current?.value ?? "");
+  const sameChecked = !!captured.checked === !!current?.checked;
+  if (sameValue && sameChecked) return { restore: false, keepDirty: false };
+  return { restore: true, keepDirty: true };
+}
+// Sessão derrubada pelo servidor (item 7): o que limpar e onde focar.
+function sessionRevokedPlan(code) {
+  return {
+    clearSenha: code === "password_changed",
+    clearDonoSenha: code === "owner_password_changed",
+    clearPin: code === "pin_changed",
+    focusId: code === "owner_password_changed" ? "dono-input"
+      : code === "pin_changed" ? "pin-input" : "senha-input",
+  };
+}
+// Celular (item 40): o que a plataforma permite e o aviso honesto.
+function mobileVoiceSupport(env = {}) {
+  const ua = String(env.userAgent || "");
+  const isIOS = /iPhone|iPad|iPod/i.test(ua) ||
+    (/Macintosh/i.test(ua) && Number(env.maxTouchPoints) > 1);
+  const canShareScreen = !!env.hasDisplayMedia;
+  const warnings = [];
+  if (!canShareScreen)
+    warnings.push("neste aparelho/navegador não dá para compartilhar a tela" +
+      (isIOS ? " (Safari/iPhone não oferece isso)" : ""));
+  if (isIOS)
+    warnings.push("no iPhone a voz pode suspender ao bloquear a tela ou trocar de app — mantenha o FST aberto");
+  return {
+    isIOS, canShareScreen,
+    hasWakeLock: !!env.hasWakeLock,
+    hasMediaSession: !!env.hasMediaSession,
+    warnings,
+  };
+}
+function mediaSessionPlan(inVoice, muted, roomName, serverName) {
+  if (!inVoice) return { playbackState: "none", title: "", artist: "" };
+  return {
+    playbackState: "playing",
+    title: (roomName || "Voz") + (muted ? " · mutado" : ""),
+    artist: serverName || "FST",
+  };
+}
+
 /* === lógica pura (testável) — fim === */
 
 // ---------------------------------------------------------------------------
@@ -1023,6 +1177,21 @@ if (!myUserId) {
   myUserId = (crypto.randomUUID ? crypto.randomUUID() : "u" + Date.now() + Math.random().toString(16).slice(2));
   try { localStorage.setItem("fst-user-id", myUserId); } catch {}
 }
+// Segredo deste aparelho (2.6.0): emitido pelo servidor uma vez e
+// guardado só aqui. O user_id é público (presença/mensagens); é o
+// segredo que prova que este aparelho é o dono daquele user_id.
+let myDeviceSecret = "";
+try { myDeviceSecret = localStorage.getItem("fst-device-secret") || ""; } catch {}
+function storeDeviceIdentity(userId, secret) {
+  if (userId) {
+    myUserId = userId;
+    try { localStorage.setItem("fst-user-id", myUserId); } catch {}
+  }
+  if (secret) {
+    myDeviceSecret = secret;
+    try { localStorage.setItem("fst-device-secret", myDeviceSecret); } catch {}
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Estado geral
@@ -1096,6 +1265,7 @@ const layout = {
   notWatching: new Set(),// chaves de transmissão/câmera que não estou assistindo
   seenScreens: new Set(),// transmissões de tela já vistas (live nova não abre sozinha)
   pendingWatch: new Set(),// peerIds: cliquei Assistir, trilha ainda não chegou
+  pendingCameraWatch: new Set(),// peerIds: voltei a assistir a câmera, trilha a caminho
   ytWatching: true,      // false = ocultei o vídeo do YouTube só para mim
   ytPanelOpen: false,    // painel do YouTube aberto no palco
   chatOpen: true,
@@ -1110,6 +1280,7 @@ function resetLiveWatchState() {
   layout.seenScreens.clear();
   layout.notWatching.clear();
   layout.pendingWatch.clear();
+  layout.pendingCameraWatch.clear();
   layout.previews = {};
 }
 
@@ -1440,6 +1611,7 @@ function startWatchdog(ws) {
 function sendHello(force = false) {
   if (state.helloSent && !force) return false; // um hello por socket
   const ok = send({ event: "hello", name: state.name, user_id: myUserId,
+    device_secret: myDeviceSecret,
     senha: state.senha, dono_senha: state.donoSenha, pin_code: state.pinCode,
     open_channel: state.dmCurrent ? "" : state.currentChannel,
     open_dm: state.dmCurrent || "",
@@ -1534,7 +1706,16 @@ function handleServerEvent(msg) {
       state.reconnectDelay = 1000; // backoff zera só com entrada aceita
       resumeLocalTracks();
       state.clientId = msg.client_id;
-      if (msg.user_id) myUserId = msg.user_id;
+      // identidade do aparelho: grava user_id (inclusive se o
+      // servidor trocou) e o segredo recém-emitido, se veio
+      storeDeviceIdentity(msg.user_id, msg.device_secret);
+      if (msg.device_secret && msg.identity_reassigned) {
+        toast("🔐 Este aparelho entrou com uma identidade nova (o user_id guardado já tinha segredo de outro aparelho). Mensagens antigas daquele user_id não dá para editar daqui; o dono pode resetar o segredo no painel se foi engano.", 9000);
+      }
+      // TURN só chega aqui, depois do login (o /api/config é público
+      // e só entrega STUN)
+      if (Array.isArray(msg.ice_servers) && msg.ice_servers.length)
+        state.iceServers = msg.ice_servers;
       state.name = msg.name;
       state.channels = msg.channels || [];
       state.categories = msg.categories || [];
@@ -1602,6 +1783,47 @@ function handleServerEvent(msg) {
       } else if (restoreVoiceChat) {
         selectVoiceChat(restoreVoiceChat); // restaura o chat da sala (e o histórico)
       }
+      break;
+    }
+    case "session_revoked": {
+      // senha/código trocado ou segredo resetado: esta sessão caiu.
+      // Limpa a credencial guardada que venceu e mostra a entrada
+      // com o motivo — sem reconectar em loop com a senha velha.
+      const plan = sessionRevokedPlan(msg.code);
+      if (plan.clearSenha) {
+        state.senha = "";
+        try {
+          localStorage.removeItem("fst-senha");
+          sessionStorage.removeItem("fst-senha");
+        } catch {}
+        $("senha-input").value = "";
+        $("senha-input").classList.remove("hidden");
+        state.senhaRequired = true;
+      }
+      if (plan.clearDonoSenha) {
+        state.donoSenha = "";
+        state.isOwner = false;
+        try { sessionStorage.removeItem("fst-dono-senha"); } catch {}
+        $("dono-input").value = "";
+      }
+      if (plan.clearPin) {
+        state.pinCode = "";
+        try { localStorage.removeItem("fst-pin"); } catch {}
+        $("pin-input").value = "";
+        $("pin-input").classList.remove("hidden");
+        $("pin-hint").classList.remove("hidden");
+      }
+      state.entryBlocked = true;
+      state.authed = false;
+      const el = $("login-error");
+      el.textContent = msg.message || "Sua sessão foi encerrada. Entre de novo.";
+      el.classList.remove("hidden");
+      $("nick-input").value = state.name || settings.nick || "";
+      $("nick-modal").classList.remove("hidden");
+      closeAdmin();
+      if (state.ws) try { state.ws.close(); } catch {}
+      setTimeout(() => { const f = $(plan.focusId); if (f) f.focus(); }, 50);
+      toast("🔐 " + (msg.message || "Sessão encerrada. Entre de novo."), 8000);
       break;
     }
     case "error": {
@@ -1961,6 +2183,9 @@ function handleServerEvent(msg) {
       if (adminIsOpen()) setTimeout(requestAdminSnapshot, 350);
       break;
     case "admin_snapshot":
+      // captura a edição em andamento ANTES de trocar o snapshot
+      // (as chaves usam os ids do snapshot velho) — item 15
+      pendingAdminEdits = captureAdminEdits();
       state.admin = msg;
       if (Array.isArray(msg.bans)) state.bans = normalizeBans(msg.bans);
       if (Array.isArray(msg.owner_log)) state.ownerLog = normalizeOwnerLog(msg.owner_log);
@@ -2920,6 +3145,7 @@ function uploadHeaders(filename) {
   return {
     "X-FST-Name": encodeURIComponent(state.name),
     "X-FST-User-Id": myUserId,
+    "X-FST-Device-Secret": myDeviceSecret,
     "X-FST-Filename": encodeURIComponent(filename),
     "X-FST-Senha": encodeURIComponent(state.senha || ""),
     "X-FST-Pin": encodeURIComponent(state.pinCode || ""),
@@ -3370,6 +3596,13 @@ function openChannelMenu(channelId, x, y) {
 
 // --- soundboard: sons sintetizados (WebAudio, sem arquivos) ---
 function playSoundboard(sound, fromName, isMe) {
+  // no AFK não ouve soundboard (o servidor nem entrega; trava local
+  // cobre a corrida de cair no AFK com o evento a caminho)
+  if (!canHearSoundboard({
+    enabled: settings.soundboardEnabled,
+    volume: settings.soundboardVolume,
+    deafened: voice.deafened, afkMuted: voice.afkMuted,
+  })) return;
   const meta = SOUNDBOARD_SOUNDS.find((x) => x.id === sound);
   $("sb-last").textContent = `${fromName} tocou ${meta ? meta.label : sound}`;
   if (!isMe) toast(`🎛️ ${fromName} tocou ${meta ? meta.label : sound}`, 2600);
@@ -3714,9 +3947,122 @@ function adminChannelName(id) {
             channelById(id);
   return c ? c.name : id;
 }
+// --- painel sem apagar edição em andamento (item 15) ---
+// Snapshot novo redesenha as abas (innerHTML): sem isto, cargo sendo
+// editado (nome/cor/permissões), categoria nova e qualquer campo de
+// texto em foco/digitado voltavam ao valor do servidor. Captura os
+// campos sujos (digitados) ou em foco, por chave estável, e restaura
+// depois do redesenho. Campo que já bate com o servidor limpa o
+// "sujo" sozinho (salvar e receber o snapshot não trava a edição).
+let pendingAdminEdits = null;
+let adminDirtyTracking = false;
+function adminFieldDesc(el) {
+  const snap = state.admin || {};
+  const roleAt = (i) => (snap.roles || [])[Number(i)];
+  const personAt = (i) => (snap.people || [])[Number(i)];
+  const channelAt = (i) => (snap.channels || [])[Number(i)];
+  if (el.id) return { id: el.id };
+  if (el.dataset.roleName !== undefined) {
+    const r = roleAt(el.dataset.roleName);
+    return r ? { roleId: r.id, field: "name" } : null;
+  }
+  if (el.dataset.roleColor !== undefined) {
+    const r = roleAt(el.dataset.roleColor);
+    return r ? { roleId: r.id, field: "color" } : null;
+  }
+  if (el.dataset.rolePerm !== undefined) {
+    const r = roleAt(el.dataset.rolePerm);
+    return r ? { roleId: r.id, perm: el.value } : null;
+  }
+  if (el.dataset.newRolePerm !== undefined)
+    return { newRolePerm: el.value };
+  if (el.dataset.adminRole !== undefined) {
+    const person = personAt(el.dataset.adminRole);
+    return person ? { personName: person.name, field: "role" } : null;
+  }
+  if (el.dataset.adminMoveTarget !== undefined) {
+    const person = personAt(el.dataset.adminMoveTarget);
+    return person ? { personName: person.name, field: "move-target" } : null;
+  }
+  if (el.dataset.adminChanCat !== undefined) {
+    const c = channelAt(el.dataset.adminChanCat);
+    return c ? { channelId: c.id, field: "category" } : null;
+  }
+  return null;
+}
+function adminEditableFields() {
+  const modal = $("admin-modal");
+  if (!modal) return [];
+  return [...modal.querySelectorAll("input, select, textarea")]
+    .filter((el) => el.type !== "password" && el.type !== "file");
+}
+function captureAdminEdits() {
+  const out = new Map();
+  for (const el of adminEditableFields()) {
+    // select de ação imediata (cargo da pessoa, mover, categoria do
+    // canal) não restaura: se o servidor recusou, o valor dele manda
+    if (el.tagName === "SELECT") continue;
+    const focused = document.activeElement === el;
+    if (!focused && !el.dataset.adminDirty) continue;
+    const key = adminEditKey(adminFieldDesc(el));
+    if (!key) continue;
+    out.set(key, {
+      value: el.value, checked: !!el.checked,
+      dirty: !!el.dataset.adminDirty, focused,
+      selectionStart: focused && typeof el.selectionStart === "number"
+        ? el.selectionStart : null,
+      selectionEnd: focused && typeof el.selectionEnd === "number"
+        ? el.selectionEnd : null,
+    });
+  }
+  return out;
+}
+function restoreAdminEdits(captured) {
+  if (!captured || !captured.size) return;
+  for (const el of adminEditableFields()) {
+    const key = adminEditKey(adminFieldDesc(el));
+    if (!key || !captured.has(key)) continue;
+    const saved = captured.get(key);
+    const decision = adminRestoreDecision(saved,
+      { value: el.value, checked: !!el.checked });
+    if (decision.restore) {
+      if (el.type === "checkbox" || el.type === "radio") el.checked = saved.checked;
+      else el.value = saved.value;
+      if (decision.keepDirty) el.dataset.adminDirty = "1";
+      else delete el.dataset.adminDirty;
+    } else {
+      delete el.dataset.adminDirty; // já bate com o servidor
+    }
+    if (saved.focused && document.activeElement !== el) {
+      el.focus();
+      if (saved.selectionStart !== null && typeof el.setSelectionRange === "function") {
+        try { el.setSelectionRange(saved.selectionStart, saved.selectionEnd); } catch {}
+      }
+    }
+  }
+}
+function trackAdminDirty() {
+  if (adminDirtyTracking) return;
+  adminDirtyTracking = true;
+  const modal = $("admin-modal");
+  if (!modal) return;
+  const mark = (e) => {
+    const el = e.target;
+    if (el && el.matches && el.matches("input, select, textarea") &&
+        el.type !== "password" && el.type !== "file")
+      el.dataset.adminDirty = "1";
+  };
+  modal.addEventListener("input", mark);
+  modal.addEventListener("change", mark);
+}
 function renderAdmin() {
   if (!adminIsOpen()) return;
+  trackAdminDirty();
   const snap = state.admin;
+  // edição em andamento: a captura do handler do snapshot (chaves do
+  // snapshot velho) manda; redesenho local captura aqui mesmo
+  const edits = pendingAdminEdits || captureAdminEdits();
+  pendingAdminEdits = null;
   const sub = $("admin-subtitle");
   if (sub) sub.textContent = snap
     ? `${state.isOwner ? "👑 Dono" : "🛡️ Moderador (limitado às suas permissões)"} · servidor v${snap.overview.version} · ligado há ${formatUptime(snap.overview.uptime_ms)} · atualizado agora`
@@ -3728,6 +4074,8 @@ function renderAdmin() {
   renderAdminChannels(snap);
   renderAdminLog(snap);
   if (state.isOwner) { renderAdminSessions(snap); renderAdminServer(snap); }
+  restoreAdminEdits(edits);
+  updateWelcomePreview();
 }
 function renderAdminOverview(snap) {
   const o = snap.overview;
@@ -3739,12 +4087,14 @@ function renderAdminOverview(snap) {
     [o.streaming, "transmitindo tela"],
     [o.known_people, "pessoas conhecidas"],
     [o.total_messages, "mensagens nos canais"],
-    [o.total_dm_messages, "mensagens diretas"],
+    // total de DMs, data.json e uploads são só do dono: o servidor
+    // manda null p/ moderador e o card nem aparece
+    ...(o.total_dm_messages == null ? [] : [[o.total_dm_messages, "mensagens diretas"]]),
     [`${o.text_channels} texto · ${o.voice_channels} voz`, "canais"],
-    [formatBytes(o.data_file_bytes), "tamanho do data.json"],
-    [`${o.upload_files} arquivos · ${formatBytes(o.upload_bytes)}`, "pasta de uploads"],
+    ...(o.data_file_bytes == null ? [] : [[formatBytes(o.data_file_bytes), "tamanho do data.json"]]),
+    ...(o.upload_files == null ? [] : [[`${o.upload_files} arquivos · ${formatBytes(o.upload_bytes)}`, "pasta de uploads"]]),
     [`${o.banned} banidos · ${o.kicked} expulsos`, "moderação ativa"],
-    [`${o.active_timeouts || 0} castigo(s) · ${o.private_channels || 0} canal(is) privado(s)`, "permissões"],
+    [`${activeTimeoutsCount(o)} castigo(s) · ${o.private_channels || 0} canal(is) privado(s)`, "permissões"],
   ];
   $("admin-overview").innerHTML =
     `<div class="admin-cards">` + cards.map(([v, label]) =>
@@ -3809,7 +4159,7 @@ function renderAdminPeople(snap) {
     }
     if (canAct && session && state.isOwner)
       actions.push(`<button class="btn-small" data-admin-act="disconnect" data-person="${index}">Desconectar</button>`);
-    if (canAct && p.user_id && can("kick"))
+    if (canAct && (session || p.user_id) && can("kick"))
       actions.push(`<button class="btn-small" data-admin-act="kick" data-person="${index}">Expulsar 30min</button>`);
     if (canAct && p.user_id && state.isOwner && !p.banned)
       actions.push(`<button class="btn-small danger" data-admin-act="ban" data-person="${index}">Banir</button>`);
@@ -3817,6 +4167,8 @@ function renderAdminPeople(snap) {
       actions.push(`<button class="btn-small" data-admin-act="unban" data-person="${index}">Desbanir</button>`);
     if (p.has_pin && state.isOwner)
       actions.push(`<button class="btn-small" data-admin-act="reset_pin" data-person="${index}">Remover código</button>`);
+    if (p.has_device_secret && p.user_id && state.isOwner)
+      actions.push(`<button class="btn-small" data-admin-act="reset_device" data-person="${index}" title="Apaga o segredo deste aparelho; na próxima entrada ele recebe um novo">Resetar segredo do aparelho</button>`);
     const roleOptions = `<option value="">sem cargo</option>` +
       (snap.roles || []).map((r) =>
         `<option value="${escapeHtml(r.id)}" ${p.role_id === r.id ? "selected" : ""}>🏷️ ${escapeHtml(r.name)}</option>`).join("");
@@ -3851,8 +4203,11 @@ function renderAdminRoles(snap) {
   const counts = {};
   for (const id of Object.values(snap.user_roles || {})) counts[id] = (counts[id] || 0) + 1;
   const newPerms = $("admin-new-role-perms");
-  if (newPerms && !newPerms.innerHTML)
+  if (newPerms && (!newPerms.innerHTML ||
+      newPerms.dataset.owner !== String(!!state.isOwner))) {
     newPerms.innerHTML = permCheckboxesHtml("new-role", 0, [], !state.isOwner);
+    newPerms.dataset.owner = String(!!state.isOwner);
+  }
   const createForm = document.querySelector("#admin-pane-roles .admin-row-form");
   if (createForm) createForm.classList.toggle("hidden", !state.isOwner);
   if (newPerms) newPerms.classList.toggle("hidden", !state.isOwner);
@@ -3913,15 +4268,24 @@ function adminPersonAction(btn) {
     if (session) ownerAction(action, { target_id: session });
     return;
   }
-  if (action === "timeout") { promptTimeout(p.name, null, identity); return; }
-  if (action === "untimeout") { ownerAction("untimeout", identity); return; }
+  if (action === "timeout") { promptTimeout(p.name, session || null, identity); return; }
+  if (action === "untimeout") {
+    ownerAction("untimeout", session ? { target_id: session } : { name: p.name });
+    return;
+  }
   if (action === "disconnect") {
     if (confirm(`Desconectar ${p.name} do servidor? A pessoa cai agora, mas pode entrar de novo.`))
       ownerAction("disconnect", identity);
     return;
   }
   if (action === "kick") {
-    if (confirm(`Expulsar ${p.name} por 30 minutos?`)) ownerAction("kick", identity);
+    if (confirm(`Expulsar ${p.name} por 30 minutos?`))
+      ownerAction("kick", session ? { target_id: session } : identity);
+    return;
+  }
+  if (action === "reset_device") {
+    if (confirm(`Resetar o segredo do aparelho de ${p.name}? As sessões desse aparelho caem e, na próxima entrada, ele recebe um segredo novo (volta a poder editar as próprias mensagens).`))
+      ownerAction("reset_device_secret", identity);
     return;
   }
   if (action === "ban") {
@@ -4100,6 +4464,7 @@ const ADMIN_ACTION_LABELS = {
   automod_block: "🤖 automod barrou mensagem de",
   automod_flood: "🤖 automod pausou (flood)",
   delete_message: "apagou mensagem de",
+  reset_device_secret: "resetou o segredo do aparelho de",
   set_server_password: "trocou a senha de entrada",
   set_owner_password: "trocou a senha de dono",
 };
@@ -4554,6 +4919,89 @@ function updateMicGate() {
   updateVoiceButtons();
 }
 
+// --- celular: voz em segundo plano onde a plataforma permite (40) ---
+// Wake lock segura a tela acesa enquanto está na voz (solta ao sair;
+// o navegador solta sozinho ao esconder a aba e a gente repega ao
+// voltar). MediaSession mostra a chamada nos controles do sistema
+// (play/pause = desmutar/mutar, stop = sair) onde existir. Onde não
+// dá (Safari/iPhone sem tela, suspensão ao bloquear), avisa claro.
+let voiceWakeLock = null;
+let mobileVoiceWarned = false;
+function currentMobileSupport() {
+  return mobileVoiceSupport({
+    userAgent: navigator.userAgent,
+    maxTouchPoints: navigator.maxTouchPoints,
+    hasDisplayMedia: !!(navigator.mediaDevices &&
+      navigator.mediaDevices.getDisplayMedia),
+    hasWakeLock: !!(navigator.wakeLock && navigator.wakeLock.request),
+    hasMediaSession: "mediaSession" in navigator,
+  });
+}
+async function acquireVoiceWakeLock() {
+  const support = currentMobileSupport();
+  if (!support.hasWakeLock || voiceWakeLock || document.hidden) return;
+  try {
+    voiceWakeLock = await navigator.wakeLock.request("screen");
+    voiceWakeLock.addEventListener("release", () => { voiceWakeLock = null; });
+  } catch { voiceWakeLock = null; /* sem permissão/bateria: segue sem */ }
+}
+function releaseVoiceWakeLock() {
+  if (voiceWakeLock) {
+    try { voiceWakeLock.release(); } catch {}
+    voiceWakeLock = null;
+  }
+}
+function updateMediaSession() {
+  if (!("mediaSession" in navigator)) return;
+  try {
+    const plan = mediaSessionPlan(!!voice.channelId,
+      voice.muted || voice.deafened || voice.afkMuted,
+      $("voice-channel-name") ? $("voice-channel-name").textContent : "",
+      state.server && state.server.name);
+    navigator.mediaSession.playbackState = plan.playbackState;
+    if (plan.playbackState === "none") {
+      navigator.mediaSession.metadata = null;
+      for (const action of ["play", "pause", "stop", "togglecallmute"]) {
+        try { navigator.mediaSession.setActionHandler(action, null); } catch {}
+      }
+      return;
+    }
+    if (typeof MediaMetadata === "function") {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: plan.title, artist: plan.artist,
+        album: "FST — Discord caseiro",
+        artwork: [{ src: "icon-192.png", sizes: "192x192", type: "image/png" }],
+      });
+    }
+    const handlers = {
+      play: () => { if (voice.muted) setMuted(false); },
+      pause: () => { if (!voice.muted) setMuted(true); },
+      stop: () => leaveVoice(true),
+      togglecallmute: () => toggleMute(),
+    };
+    for (const [action, fn] of Object.entries(handlers)) {
+      try { navigator.mediaSession.setActionHandler(action, fn); } catch {}
+    }
+  } catch { /* plataforma sem suporte completo: segue sem */ }
+}
+function warnMobileVoiceLimits() {
+  if (mobileVoiceWarned) return;
+  const support = currentMobileSupport();
+  if (!support.warnings.length) return;
+  mobileVoiceWarned = true;
+  toast("📱 Aviso deste aparelho: " + support.warnings.join("; ") + ".", 9000);
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || !voice.channelId) return;
+  // voltou p/ a aba/app: repega o wake lock e acorda os contextos
+  // de áudio que o sistema pode ter suspendido em segundo plano
+  acquireVoiceWakeLock();
+  for (const ctx of [voice.audioCtx, voice.outputCtx, soundCtx]) {
+    if (ctx && ctx.state === "suspended") ctx.resume().catch(() => {});
+  }
+  updateMediaSession();
+});
+
 async function joinVoice(channelId) {
   const gen = ++voice.joinGen; // último clique vence
   state.wantVoiceChannel = null; // join explícito substitui a volta automática
@@ -4592,10 +5040,13 @@ async function joinVoice(channelId) {
     return;
   }
   voice.channelId = channelId;
+  notifyAppVoiceState(true);
   // entrou direto no AFK: totalmente mutado já localmente (o servidor
-  // confirma na presença); saiu dele para outra sala: limpa na hora
-  voice.afkMuted = channelId === state.server.afk_channel_id;
+  // confirma na presença); saiu dele para outra sala: limpa na hora.
+  // Vale a sala configurada E a marcada afk na lista de canais.
   const ch = channelById(channelId);
+  voice.afkMuted = channelId === state.server.afk_channel_id ||
+    !!(ch && ch.afk);
   layout.chatOpen = false;      // palco ocupa o centro; chat fica no botão 💬
   layout.membersOpen = false;
   $("voice-status").classList.remove("hidden");
@@ -4613,6 +5064,9 @@ async function joinVoice(channelId) {
   updateLayout();
   renderChannels(); renderVoiceTiles();
   syncWatchState();
+  acquireVoiceWakeLock();
+  updateMediaSession();
+  warnMobileVoiceLimits();
 }
 
 // Desmonta o pipeline do microfone de verdade: RNNoise, source,
@@ -4645,6 +5099,9 @@ function leaveVoice(notify = true) {
   const wasInVoice = !!voice.channelId;
   if (voice.channelId && notify) send({ event: "voice_leave" });
   voice.channelId = null;
+  notifyAppVoiceState(false);
+  releaseVoiceWakeLock();
+  updateMediaSession();
   voice.afkMuted = false;
   teardownAllPeers();
   stopCamera(false);
@@ -4753,6 +5210,7 @@ function setMuted(m) {
   if (m) voice.speaking = false;
   if (changed) playSound(m ? "mute" : "unmute", { force: true });
   updateMicGate(); sendVoiceState(); updateSpeakingUi(); reflectOwnVoiceState();
+  updateMediaSession();
 }
 // Botão/atalho do mic: ensurdecido, o clique desensurdece (e
 // desmuta) em vez de só inverter o mudo por baixo do headset.
@@ -4901,15 +5359,8 @@ async function renegotiateWithPeer(peer) {
   };
   ensureSender("mic", voice.processedTrack, voice.processedStream,
     () => applyAudioBitrates(peer));
-  if (voice.camStream)
-    ensureSender("cam", voice.camStream.getVideoTracks()[0], voice.camStream,
-      applyCameraBitrate);
-  if (voice.screenStream) {
-    ensureSender("screen", voice.screenStream.getVideoTracks()[0],
-      voice.screenStream, (s) => applyScreenQualityToSender(s, peer));
-    ensureSender("screenAudio", voice.screenStream.getAudioTracks()[0],
-      voice.screenStream, () => applyAudioBitrates(peer));
-  }
+  // vídeo só p/ quem assiste: pedir reanúncio não fura o Assistir
+  if (syncOutgoingVideo(peer)) added = true;
   announceStreams(peer);
   // addTrack já dispara negotiationneeded; sem trilha nova, oferta
   // explícita para o outro lado receber ontrack/classificação de novo
@@ -4990,6 +5441,8 @@ function applyScreenBitrateBudget() {
 }
 function screenBitrateNoteText() {
   if (!voice.screenStream) return "";
+  if (!countWatchers(state.users, state.clientId))
+    return "👁 ninguém assistindo ainda — o vídeo não está sendo enviado (só a prévia)";
   const eff = effectiveScreenBitrate();
   const adapted = [...voice.peers.values()].some((p) => p.screenFactor < 1);
   if (eff >= screenPreset().bitrate && !adapted) return "";
@@ -5041,6 +5494,7 @@ function ensurePeer(peerId) {
     iceWarn: false, iceRestartAttempts: 0, // CGNAT/sem conexão direta
     quality: null, qualityTotals: null, // {level,rttMs,lossPct} + totais p/ delta
     screenFactor: 1, screenGoodStreak: 0, screenAdjustAt: 0, // tela adaptativa (L6)
+    screenStatsTotals: null, // totais remote-inbound da MINHA tela p/ delta
   };
   voice.peers.set(peerId, peer);
 
@@ -5084,13 +5538,10 @@ function ensurePeer(peerId) {
       if (peer.senders.screen) applyScreenQualityToSender(peer.senders.screen, peer);
     }
   };
-  // trilhas locais atuais
+  // trilhas locais atuais: microfone p/ a sala; tela/câmera só p/
+  // quem assiste (syncOutgoingVideo, pela presença dele)
   if (voice.processedTrack) peer.senders.mic = pc.addTrack(voice.processedTrack, voice.processedStream);
-  if (voice.camStream) {
-    peer.senders.cam = pc.addTrack(voice.camStream.getVideoTracks()[0], voice.camStream);
-    applyCameraBitrate(peer.senders.cam);
-  }
-  if (voice.screenStream) addScreenTracksToPeer(peer);
+  syncOutgoingVideo(peer);
   applyAudioBitrates(peer);
   announceStreams(peer);
   return peer;
@@ -5107,6 +5558,60 @@ function addScreenTracksToPeer(peer) {
     peer.senders.screenAudio = peer.pc.addTrack(audio, voice.screenStream);
     applyAudioBitrates(peer);
   }
+}
+
+// Envio de vídeo só para quem assiste (item 30): tela só para quem
+// clicou Assistir; câmera só para quem está vendo o quadro na sala
+// (grade automática). Quem não assiste NÃO recebe a trilha (nem o
+// áudio da tela) — só a prévia miniatura, que continua p/ a sala.
+// 0 assistindo = 0 envio de vídeo. Quem clica depois entra na
+// presença (watching/watching_cameras) e recebe na hora, aqui.
+function syncOutgoingVideo(peer) {
+  if (!peer || peer.pc.signalingState === "closed") return false;
+  const viewer = userById(peer.id);
+  const plan = outgoingVideoPlan({
+    hasScreen: !!voice.screenStream,
+    hasCamera: !!voice.camStream,
+    wantsScreen: wantsMyScreen(viewer, state.clientId),
+    wantsCamera: wantsMyCamera(viewer, state.clientId),
+  });
+  let changed = false;
+  const syncSender = (key, want, track, stream, apply) => {
+    const cur = peer.senders[key];
+    if (want && track && track.readyState === "live") {
+      if (cur && cur.track === track) return;
+      if (cur) { try { peer.pc.removeTrack(cur); } catch {} }
+      announceStreams(peer); // classifica antes de a trilha chegar
+      peer.senders[key] = peer.pc.addTrack(track, stream);
+      if (apply) apply(peer.senders[key]);
+      changed = true;
+    } else if (cur) {
+      try { peer.pc.removeTrack(cur); } catch {}
+      peer.senders[key] = null;
+      changed = true;
+    }
+  };
+  syncSender("cam", plan.camera,
+    voice.camStream && voice.camStream.getVideoTracks()[0],
+    voice.camStream, applyCameraBitrate);
+  syncSender("screen", plan.screen,
+    voice.screenStream && voice.screenStream.getVideoTracks()[0],
+    voice.screenStream, (sender) => applyScreenQualityToSender(sender, peer));
+  syncSender("screenAudio", plan.screen,
+    voice.screenStream && voice.screenStream.getAudioTracks()[0],
+    voice.screenStream, () => applyAudioBitrates(peer));
+  if (!plan.screen && peer.screenFactor !== 1) {
+    peer.screenFactor = 1;
+    peer.screenGoodStreak = 0;
+    peer.screenStatsTotals = null;
+  }
+  return changed;
+}
+function syncOutgoingVideoAll() {
+  let changed = false;
+  for (const peer of voice.peers.values())
+    changed = syncOutgoingVideo(peer) || changed;
+  return changed;
 }
 
 function closePeer(peerId) {
@@ -5131,12 +5636,21 @@ function syncVoicePeers() {
   const ids = new Set(inChannel.map((u) => u.id));
   for (const u of inChannel) ensurePeer(u.id);
   for (const id of [...voice.peers.keys()]) if (!ids.has(id)) closePeer(id);
-  // presença diz que transmite mas a trilha não chegou aqui (voltei
-  // para a sala / entrei com a live rolando): peço reanúncio+renegociação
+  // quem clicou Assistir (ou parou) entra/sai do envio agora
+  syncOutgoingVideoAll();
+  // presença diz que transmite, eu assisto, mas a trilha não chegou
+  // aqui (voltei para a sala / cliquei agora): peço reanúncio.
+  // Quem NÃO assiste não pede — e o transmissor não envia p/ ele.
+  const mine = watchListsFor(state.users, state.clientId, voice.channelId,
+    layout.notWatching, voice.afkMuted);
   for (const u of inChannel) {
     const peer = voice.peers.get(u.id);
-    if (peer && ((u.screen && !peer.remote.screenStream) ||
-                 (u.camera && !peer.remote.camStream)))
+    if (!peer) continue;
+    const wantScreen = mine.watching.includes(u.id) ||
+      layout.pendingWatch.has(u.id);
+    const wantCamera = mine.watchingCameras.includes(u.id);
+    if ((wantScreen && u.screen && !peer.remote.screenStream) ||
+        (wantCamera && u.camera && !peer.remote.camStream))
       requestStreamsFrom(u.id);
   }
   applyScreenBitrateBudget();
@@ -5232,6 +5746,7 @@ function reclassifyRemoteStreams(peer) {
     else peer.remote.unknownVideo.push(s);
   }
   if (peer.remote.screenStream) layout.pendingWatch.delete(peer.id);
+  if (peer.remote.camStream) layout.pendingCameraWatch.delete(peer.id);
   const audios = [peer.remote.micStream, peer.remote.screenAudioStream,
     ...(peer.remote.unknownAudio || [])].filter(Boolean);
   peer.remote.micStream = null; peer.remote.screenAudioStream = null;
@@ -5399,17 +5914,26 @@ setInterval(async () => {
   for (const peer of [...voice.peers.values()]) {
     try {
       const report = await peer.pc.getStats();
-      const { rttMs, lossPct, totals } = summarizeStats(report.values(), peer.qualityTotals);
+      const reports = [...report.values()];
+      const { rttMs, lossPct, totals } = summarizeStats(reports, peer.qualityTotals);
       if (totals) peer.qualityTotals = totals;
       peer.quality = { level: classifyQuality(rttMs, lossPct), rttMs, lossPct };
-      // tela adaptativa (L6): só para quem está assistindo MINHA tela,
-      // no máximo um ajuste a cada 6s por pessoa (sem oscilar)
+      // tela adaptativa (L6 + item 35): mede a direção certa — a
+      // perda que o ESPECTADOR relata do que recebe de mim
+      // (remote-inbound da minha tela), não a perda do que eu recebo
+      // dele (inbound, que é a bolinha de qualidade acima). Só para
+      // quem está assistindo MINHA tela, um ajuste a cada 6s.
       if (voice.screenStream && peer.senders.screen &&
           Date.now() - peer.screenAdjustAt >= 6000) {
         const viewer = userById(peer.id);
-        const watchingMe = viewer && (viewer.watching || []).includes(state.clientId);
+        const watchingMe = wantsMyScreen(viewer, state.clientId);
         if (watchingMe) {
-          const next = nextScreenFactor(peer.screenFactor, peer.quality.level, peer.screenGoodStreak);
+          const screenTrack = voice.screenStream.getVideoTracks()[0];
+          const out = summarizeOutboundVideoLoss(
+            reports, peer.screenStatsTotals, screenTrack && screenTrack.id);
+          if (out.totals) peer.screenStatsTotals = out.totals;
+          const level = classifyQuality(rttMs, out.lossPct);
+          const next = nextScreenFactor(peer.screenFactor, level, peer.screenGoodStreak);
           peer.screenGoodStreak = next.goodStreak;
           if (next.factor !== peer.screenFactor) {
             peer.screenFactor = next.factor;
@@ -5438,14 +5962,13 @@ setInterval(async () => {
 let lastWatchSent = "";
 function syncWatchState() {
   if (!voice.channelId) { lastWatchSent = ""; return; }
-  const watching = state.users
-    .filter((u) => u.id !== state.clientId && u.voice_channel === voice.channelId && u.screen)
-    .filter((u) => ![...layout.notWatching].some((k) => k.startsWith(u.id + ":screen:")))
-    .map((u) => u.id)
-    .sort();
-  const key = watching.join(",");
+  const { watching, watchingCameras } = watchListsFor(
+    state.users, state.clientId, voice.channelId,
+    layout.notWatching, voice.afkMuted);
+  const key = watching.join(",") + "|" + watchingCameras.join(",");
   if (key === lastWatchSent) return;
-  if (send({ event: "watch_state", watching })) lastWatchSent = key;
+  if (send({ event: "watch_state", watching, watching_cameras: watchingCameras }))
+    lastWatchSent = key;
 }
 
 function updateSpeakingUi() {
@@ -5498,10 +6021,9 @@ async function toggleCamera() {
     return;
   }
   voice.camStream = stream;
-  for (const peer of voice.peers.values()) {
-    peer.senders.cam = peer.pc.addTrack(voice.camStream.getVideoTracks()[0], voice.camStream);
-    applyCameraBitrate(peer.senders.cam);
-  }
+  // só recebe quem está vendo o quadro na sala: a presença nova faz
+  // cada um sinalizar watching_cameras e o envio entra na hora
+  syncOutgoingVideoAll();
   announceStreamsToAll();
   sendVoiceState(); updateVoiceButtons(); renderVoiceTiles();
 }
@@ -5528,11 +6050,10 @@ async function replaceCameraTrack() {
   for (const peer of voice.peers.values()) {
     if (peer.senders.cam) {
       try { await peer.senders.cam.replaceTrack(track); } catch {}
-    } else {
-      peer.senders.cam = peer.pc.addTrack(track, stream);
+      applyCameraBitrate(peer.senders.cam);
     }
-    applyCameraBitrate(peer.senders.cam);
   }
+  syncOutgoingVideoAll(); // quem assiste e ainda não tinha sender entra
   if (old) old.getTracks().forEach((t) => t.stop());
   announceStreamsToAll(); // stream novo: os outros reclassificam
   renderVoiceTiles();
@@ -5554,6 +6075,10 @@ async function toggleScreen() {
   if (voice.screenStream) { stopScreen(true); return; }
   if (voice.screenOpening) return; // clique duplo não abre dois seletores
   if (voice.afkMuted) { toast("💤 No AFK a tela fica desligada — volte para outra sala.", 5000); return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+    toast("📱 Neste aparelho/navegador não dá para compartilhar a tela (o Safari do iPhone não oferece isso). Você ainda pode assistir à tela dos outros e usar câmera/voz.", 8000);
+    return;
+  }
   const preset = SCREEN_PRESETS[$("screen-quality").value] || SCREEN_PRESETS["720p30"];
   const wantAudio = $("screen-audio").checked;
   const channelId = voice.channelId;
@@ -5587,13 +6112,18 @@ async function toggleScreen() {
   const vtrack = voice.screenStream.getVideoTracks()[0];
   vtrack.contentHint = preset.fps >= 60 ? "motion" : "detail";
   vtrack.onended = () => stopScreen(true); // parou pelo botão do navegador
-  for (const peer of voice.peers.values()) addScreenTracksToPeer(peer);
+  // vídeo/áudio da tela só para quem clicar Assistir; a sala vê a
+  // prévia miniatura enquanto isso (0 assistindo = 0 envio)
+  syncOutgoingVideoAll();
   announceStreamsToAll();
   sendVoiceState(); updateVoiceButtons(); renderVoiceTiles();
   startPreviewLoop();
   voice.screenBitrateApplied = null;
   applyScreenBitrateBudget();
-  toast(`Transmitindo tela em ${$("screen-quality").value.replace("p", "p · ")}fps para ${voice.peers.size} pessoa(s). Cada espectador consome seu upload — veja o README.`, 6000);
+  toast(`Transmitindo tela em ${$("screen-quality").value.replace("p", "p · ")}fps. Só recebe o vídeo quem clicar Assistir (a sala vê a prévia); cada espectador consome seu upload.`, 6000);
+  const echoWarning = screenEchoWarning(
+    voice.screenStream.getAudioTracks().length > 0);
+  if (echoWarning) setTimeout(() => toast(echoWarning, 9000), 6500);
 }
 function stopScreen(notify) {
   stopPreviewLoop();
@@ -5702,6 +6232,20 @@ function renderVoiceTiles() {
         layout.notWatching.add(`${t.peerId}:screen:pending`);
     }
     if (t.cam) addVideo(t.cam, "cam", "📹 CÂMERA", "câmera");
+    else if (!t.isMe && t.presenceCamera &&
+        (layout.pendingCameraWatch.has(t.peerId) ||
+         [...layout.notWatching].some((k) => k.startsWith(t.peerId + ":cam:")))) {
+      // parei de assistir à câmera (a trilha nem é enviada p/ mim):
+      // quadro com Assistir p/ voltar, sem depender da trilha
+      cards.push({ ...t, stream: null, kind: "cam", badge: "📹 CÂMERA",
+        label: "câmera", key: `${t.peerId}:cam:pending` });
+      hasVideo = true;
+      if (!layout.pendingCameraWatch.has(t.peerId)) {
+        for (const k of [...layout.notWatching])
+          if (k.startsWith(t.peerId + ":cam:")) layout.notWatching.delete(k);
+        layout.notWatching.add(`${t.peerId}:cam:pending`);
+      }
+    }
     if (!hasVideo && t.unknown) addVideo(t.unknown, "cam", "📹", "câmera");
     if (!hasVideo) cards.push({ ...t, stream: null, kind: "avatar", key: `${t.peerId}:avatar` });
   }
@@ -5726,6 +6270,9 @@ function renderVoiceTiles() {
   for (const id of [...layout.pendingWatch])
     if (!cards.some((c) => c.peerId === id && c.kind === "screen"))
       layout.pendingWatch.delete(id);
+  for (const id of [...layout.pendingCameraWatch])
+    if (!cards.some((c) => c.peerId === id && c.kind === "cam"))
+      layout.pendingCameraWatch.delete(id);
 
   // Reconciliação: reaproveita o elemento de cada quadro pela chave —
   // o <video> NÃO é recriado nem tem o srcObject trocado quando o
@@ -5742,6 +6289,8 @@ function renderVoiceTiles() {
       ? screenCardShape({ isMe: c.isMe, presenceScreen: c.presenceScreen,
           hasStream: !!c.stream, notWatching: layout.notWatching.has(c.key),
           pending: layout.pendingWatch.has(c.peerId) })
+      : c.kind === "cam" && !c.stream && !c.isMe
+        ? (layout.pendingCameraWatch.has(c.peerId) ? "pending" : "not")
       : c.stream && !c.isMe && layout.notWatching.has(c.key)
         ? "not" : c.stream ? "video" : "avatar";
     const shapeKey = `${shape}:${c.kind}:${c.isMe ? 1 : 0}`;
@@ -5808,10 +6357,15 @@ function createTileEl(c, shape, shapeKey) {
     const peer = voice.peers.get(el.dataset.peer);
     if (peer) applyPeerVolume(peer); // áudio da tela volta junto
     if (el.dataset.kind === "cam") {
-      // câmera não usa pendingWatch (ele é da tela): sem trilha,
-      // só peço reanúncio e o quadro abre quando ela chegar
-      if (!peer || !peer.remote.camStream)
+      // volto a ver o quadro: sinalizo watching_cameras e o
+      // transmissor passa a me enviar a câmera na hora
+      for (const k of [...layout.notWatching])
+        if (k.startsWith(el.dataset.peer + ":cam:")) layout.notWatching.delete(k);
+      if (!peer || !peer.remote.camStream) {
+        layout.pendingCameraWatch.add(el.dataset.peer);
         requestStreamsFrom(el.dataset.peer, true);
+      }
+      syncWatchState();
       renderVoiceTiles();
       return;
     }
@@ -5831,6 +6385,7 @@ function createTileEl(c, shape, shapeKey) {
   if (cancelWatchBtn) cancelWatchBtn.addEventListener("click", () => {
     // desfaz o Assistir pendente: volta p/ prévia e sai da contagem
     layout.pendingWatch.delete(el.dataset.peer);
+    layout.pendingCameraWatch.delete(el.dataset.peer);
     layout.notWatching.add(el.dataset.key);
     const peer = voice.peers.get(el.dataset.peer);
     if (peer) applyPeerVolume(peer);
@@ -5840,6 +6395,7 @@ function createTileEl(c, shape, shapeKey) {
   const unwatchBtn = el.querySelector("[data-unwatch]");
   if (unwatchBtn) unwatchBtn.addEventListener("click", () => {
     if (el.dataset.kind === "screen") layout.pendingWatch.delete(el.dataset.peer);
+    if (el.dataset.kind === "cam") layout.pendingCameraWatch.delete(el.dataset.peer);
     layout.notWatching.add(el.dataset.key);
     if (layout.focusedKey === el.dataset.key) layout.focusedKey = null;
     const peer = voice.peers.get(el.dataset.peer);

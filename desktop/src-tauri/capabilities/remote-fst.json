@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "remote-fst",
-  "description": "Pagina do servidor FST (local, link HTTPS ou dominio proprio) pode SOMENTE sincronizar os atalhos globais escolhidos nas configuracoes de voz e pedir aviso de mencao na bandeja (avisar_bandeja). Nenhuma permissao notification:* e exposta: quem notifica e o Rust.",
+  "description": "Pagina do servidor FST (local, link HTTPS ou dominio proprio) pode SOMENTE sincronizar os atalhos globais escolhidos nas configuracoes de voz, a presenca de jogo, avisar se esta em voz (set_voice_state, p/ adiar atualizacao) e pedir aviso de mencao na bandeja (avisar_bandeja). Nenhuma permissao notification:* e exposta: quem notifica e o Rust.",
   "windows": [
     "main"
   ],
@@ -17,6 +17,7 @@
     "allow-set-global-shortcuts",
     "allow-avisar-bandeja",
     "allow-verificar-atualizacao-agora",
-    "allow-set-game-presence"
+    "allow-set-game-presence",
+    "allow-set-voice-state"
   ]
 }
