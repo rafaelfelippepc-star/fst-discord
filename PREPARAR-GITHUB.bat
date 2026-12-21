@@ -41,7 +41,14 @@ if not exist "%CHAVE_DIR%\updater.key" (
   echo Ela vai pedir uma SENHA para a chave: escolha uma e guarde.
   echo Sem essa chave/senha, ninguem recebe atualizacao depois.
   pushd desktop
-  if not exist node_modules call npm install
+  if not exist node_modules (
+    if exist package-lock.json (call npm ci) else (call npm install)
+    if errorlevel 1 (
+      echo [ERRO] Nao consegui instalar as dependencias do app.
+      popd
+      pause & exit /b 1
+    )
+  )
   call npm run tauri signer generate -- -w "%CHAVE_DIR%\updater.key"
   popd
   if not exist "%CHAVE_DIR%\updater.key" (
@@ -78,18 +85,40 @@ if errorlevel 1 (
   pause & exit /b 1
 )
 
+rem --- copia a chave privada p/ a area de transferencia (item 85) ---
+rem NUNCA abrir a chave no Bloco de Notas nem mostrar na tela: ela
+rem vazaria em print/compartilhamento. O caminho e so colar no secret
+rem do GitHub e limpar a area de transferencia logo depois.
+powershell -NoProfile -Command "Set-Clipboard -Value ((Get-Content -LiteralPath '%CHAVE_DIR%\updater.key' -Raw).Trim())"
+if errorlevel 1 type "%CHAVE_DIR%\updater.key" | clip
+if errorlevel 1 (
+  echo [ERRO] Nao consegui copiar a chave para a area de transferencia.
+  echo Rode manualmente, sem abrir o arquivo:  type "%CHAVE_DIR%\updater.key" ^| clip
+  pause & exit /b 1
+)
+
 echo.
 echo ==================================================
 echo   ULTIMO PASSO (uma vez, no site do GitHub):
-echo   1. Abra seu repositorio > Settings > Secrets and
-echo      variables > Actions > New repository secret
+echo   A chave privada JA ESTA COPIADA (area de transferencia).
+echo   Ela nao vai abrir na tela: nao abra o arquivo da chave
+echo   nem tire print dele.
+echo   1. Na pagina que vai abrir: New repository secret
 echo   2. Nome: TAURI_SIGNING_PRIVATE_KEY
-echo      Valor: todo o conteudo do arquivo que vai abrir
-echo      no Bloco de Notas (copie tudo, cole, salve)
+echo      Valor: aperte Ctrl+V para colar a chave e salve
 echo   3. Outro secret: TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 echo      Valor: a senha que voce escolheu para a chave
+echo   4. SO DEPOIS de salvar os dois, volte aqui e aperte
+echo      uma tecla: este script limpa a area de transferencia.
 echo   Depois disso, publicar = rodar PUBLICAR-ATUALIZACAO.bat
 echo ==================================================
-start "" notepad "%CHAVE_DIR%\updater.key"
 start "" "%REPO_URL%/settings/secrets/actions"
+pause
+
+rem --- limpa a chave da area de transferencia ---
+powershell -NoProfile -Command "Set-Clipboard -Value 'limpo'"
+if errorlevel 1 echo limpo| clip
+echo Area de transferencia limpa.
+echo Se o historico da area de transferencia (Win+V) estiver
+echo ligado, abra o Win+V e limpe o historico tambem.
 pause

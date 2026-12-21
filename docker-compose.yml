@@ -1,16 +1,27 @@
+# FST na nuvem: servidor + Caddy (HTTPS automatico) + coturn (TURN).
+# Valores vem do .env gerado pelo instalar-na-nuvem.sh (chmod 600,
+# nunca vai para o GitHub). Variavel obrigatoria faltando = o compose
+# para com erro em vez de subir com senha vazia/conhecida.
 services:
   fst:
     build: .
     restart: unless-stopped
     environment:
-      # dentro da rede do compose o Caddy precisa alcançar o FST;
-      # a porta 3000 NÃO é publicada no host (só o Caddy expõe)
+      # dentro da rede do compose o Caddy precisa alcancar o FST;
+      # a porta 3000 NAO e publicada no host (so o Caddy expoe)
       FST_BIND: 0.0.0.0
-      FST_SENHA: ${FST_SENHA}
+      FST_SENHA: ${FST_SENHA:?defina FST_SENHA no .env (rode instalar-na-nuvem.sh)}
       FST_DONO_SENHA: ${FST_DONO_SENHA:-}
-      FST_TURN_URL: turn:${DOMAIN}:3478
-      FST_TURN_USER: ${TURN_USER}
-      FST_TURN_PASS: ${TURN_PASS}
+      # Proxy confiavel (item 52): a porta 3000 nao e publicada, so o
+      # Caddy alcanca o FST, entao o servidor pode confiar no
+      # X-Forwarded-For que o Caddy sobrescreve (ver Caddyfile).
+      # NUNCA ligue isto se a porta ficar exposta direto.
+      FST_TRUST_PROXY: "1"
+      FST_TURN_URL: turn:${DOMAIN:?defina DOMAIN no .env}:3478
+      # Credencial TURN temporaria por sessao (item 52): o servidor
+      # gera usuario com validade de 12h + HMAC deste segredo; o
+      # segredo em si nunca vai para os aparelhos.
+      FST_TURN_SECRET: ${TURN_PASS:?defina TURN_PASS no .env (rode instalar-na-nuvem.sh)}
     volumes:
       - dados:/dados
   caddy:
@@ -20,7 +31,7 @@ services:
       - "80:80"
       - "443:443"
     environment:
-      DOMAIN: ${DOMAIN}
+      DOMAIN: ${DOMAIN:?defina DOMAIN no .env}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_dados:/data
@@ -30,10 +41,18 @@ services:
     image: coturn/coturn:latest
     restart: unless-stopped
     network_mode: host
+    # TURN com credencial temporaria (item 52): --use-auth-secret +
+    # segredo por instalacao (64 hex, gerado pelo
+    # instalar-na-nuvem.sh). O servidor FST gera usuario com
+    # validade + HMAC por sessao; quem vaza uma credencial so tem
+    # algumas horas de TURN, nao o segredo.
+    # Observacao: o segredo aparece no comando do container (docker
+    # inspect/ps no host o mostram); proteja o acesso ao host/.env.
     command: >
       -n --log-file=stdout
-      --realm=${DOMAIN}
-      --user=${TURN_USER}:${TURN_PASS}
+      --realm=${DOMAIN:?defina DOMAIN no .env}
+      --use-auth-secret
+      --static-auth-secret=${TURN_PASS:?defina TURN_PASS no .env}
       --lt-cred-mech
       --min-port=49152 --max-port=65535
       --no-multicast-peers

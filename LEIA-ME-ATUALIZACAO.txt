@@ -1,66 +1,47 @@
-FST 2.11.0 - pacote 3 (travamentos), delta sobre a 2.10.0
-Auditoria de estados presos: itens 36-41 e 57-74 (24 itens).
+FST 2.12.0 — Robustez do servidor (Pacote 4 da auditoria)
+Delta sobre a 2.11.0: só os arquivos novos desta versão.
 
-O QUE MUDA:
-- Voz/midia: banido/expulso/desconectado sai da voz e nao reentra
-  sozinho; castigo para camera/tela/previa; presenca reconcilia
-  sala velha (36). Arquivo arrastado fora do chat nao navega a
-  pagina (38). Configuracoes nao pede camera/microfone ao abrir,
-  so a aba Voz e video, e a escolha salva nao some (39). Troca de
-  mic/camera e previa assincronas revalidadas, captura orfa para
-  (40, 60). Peer morto recria com teto sem sair/reentrar (59).
-  Microfone/camera que some desliga e avisa, sem abrir outro
-  sozinho (74).
-- Rede/chat/push: todo fetch tem prazo e upload tem Cancelar (37).
-  Editor destrava em recusa/queda/prazo (57). Historico pede de
-  novo com espera crescente, aviso e botao (58). Apelido/senha/
-  codigo so gravam apos o welcome confirmar (63). Rascunhos e
-  leitura separados por apelido (64). Apagar nao-lida desconta do
-  contador/mencoes (65). Fixada antiga visivel e desafixavel (66).
-  Busca na DM/mencoes com prazo e retry limitado (67). Envio e
-  recusa correlacionados por client_msg_id (68). Contador e limite
-  de 2000 sem corte silencioso (69). Push so "ativado" com
-  confirmacao do servidor; rotacao reenvia (41). Toque na
-  notificacao abre o canal/DM (70).
-- YouTube: autoplay bloqueado ao recarregar/reconectar tenta
-  retomar sincronizado e mostra "Clique para tocar" (some ao
-  tocar, nao pausa para todos) (61). API do player com prazo,
-  retry limitado e "Tentar de novo"; player morto recria. Link sem
-  conexao nao se perde (campo so limpa apos enviar; recusado
-  volta); clique duplo nao duplica; pular/remover idempotentes
-  (62).
-- App de PC: recarregar durante a call nao adia a atualizacao
-  para sempre (pagina avisa estado ao carregar/welcome/sair; app
-  zera a cada navegacao) (71). Conectar manual que falha retoma a
-  busca automatica do link; endereco HTTPS morto nem navega (72).
-  Atalho so-modificador (Ctrl), combo (Ctrl+V) ou mouse em
-  mutar/ensurdecer e recusado na captura com explicacao - atalho
-  e uma tecla so (ou mouse no PTT); antigo invalido e avisado
-  (73).
+O QUE MUDA
+- Inundação: teto de conexões, prazo de 30s para entrar, limite de
+  eventos por sessão, sinalização com teto, broadcasts sem clonar o
+  banco inteiro. Automod não amplifica disco/CPU em rajada.
+- Anexos: cota por contador persistido com reserva (rajada paralela
+  não estoura); anexo vinculado ao contexto (arquivo de DM não
+  republica em canal, nem por outra pessoa); limpeza de órfãos só
+  apaga órfão com mais de 1 hora.
+- Apelidos inventados têm teto/poda (turma com código/cargo/foto
+  nunca é podada); DM só para apelido conhecido/online/conversa
+  existente; criar canal limitado a 5/hora para não-moderador.
+- Durabilidade: data.json com fsync, encerramento gracioso também
+  no SIGTERM e trava de instância (dois FST com o mesmo data.json:
+  o segundo é recusado). Permissão restrita do data.json onde dá.
+- /api/config público reduzido; headers CSP/anti-iframe em tudo,
+  sem quebrar YouTube/RNNoise/prévia/anexos.
+- Kit nuvem: curl/certificados na imagem, proxy confiável atrás do
+  Caddy e TURN com credencial temporária por sessão (12h).
+- Release: actions pinadas por SHA, npm ci e testes de integração
+  no workflow antes de assinar. PREPARAR-GITHUB não abre a chave no
+  Bloco de Notas. Instalador da nuvem com senha oculta e quoting
+  seguro.
 
-COMO INSTALAR:
-1. Extraia este zip por cima da pasta do FST (2.10.0), substituindo
-   os arquivos. Sao 9 arquivos + este LEIA-ME. Nao vem tauri.conf,
-   LIGAR nem data.json - nada disso e tocado.
-2. Reinicie o FST do jeito de sempre e publique a versao 2.11.0
-   pelo PUBLICAR-ATUALIZACAO.bat (o de sempre, nao vem neste zip).
-   O app de PC atualiza sozinho pelo GitHub Actions/release.
-3. Amigos: fechar e reabrir a pagina/app para pegar a versao nova.
+MUDANÇAS VISÍVEIS
+- DM para apelido que nunca entrou: recusada (texto volta p/ caixa).
+- Anexo não republica em outro canal/DM.
+- Limpeza de órfãos espera 1 hora.
+- Segundo FST com o mesmo data.json não abre (avisa o motivo).
 
-CONFERIR (prova real e no seu PC/celular - sem navegador aqui, e o
-desktop nao compila neste ambiente; a prova dele e o Actions):
-- YouTube tocando: recarregar a pagina - retoma ou mostra
-  "Clique para tocar"; clicar retoma sincronizado.
-- Colar link com o servidor fora do ar: o link fica no campo.
-- Clique duplo em + Fila/Tocar agora: entra uma vez so.
-- Em voz no app, recarregar a pagina: aviso de atualizacao nao
-  fica preso. Conectar endereco manual errado: busca retoma.
-- Capturar Ctrl sozinho, Ctrl+V e mouse em mutar: recusa
-  explicando, sem salvar. Tecla so e mouse no PTT valem fora.
+INSTALAÇÃO
+1. Feche o FST (janela do servidor) se estiver aberto.
+2. Extraia este zip POR CIMA da pasta do FST, substituindo os
+   arquivos. NÃO apague target, data.json nem uploads.
+3. Abra pelo LIGAR-FST.bat de sempre.
+4. Publique a atualização como 2.12.0 pelo PUBLICAR-ATUALIZACAO.bat.
+5. Confira em Configurações > Sobre: servidor e aplicativo v2.12.0.
 
-TESTES RODADOS: cargo test 108/108; node testes-logica.mjs
-424/424 (inclui simulacao de checkout CRLF do Windows, 424/424);
-integracao 236/236 contra o binario release; node --check nos JS.
-Desktop: sem webkit/gtk aqui - sintaxe conferida, compilacao e
-prova do GitHub Actions ao publicar.
-Nao apague data.json, uploads nem a pasta target.
+Data.json antigo abre sem migração manual. O desktop só é provado
+no GitHub Actions (Windows) ao publicar.
+
+Tambem nesta versao (pedido do Rafael): o botao de expandir (tela
+cheia) do compartilhamento de tela agora alterna - clicar expande,
+clicar de novo no mesmo botao ou no quadro expandido volta ao
+normal. Esc continua saindo. Vale para camera e YouTube tambem.

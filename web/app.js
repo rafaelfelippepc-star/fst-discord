@@ -3173,6 +3173,35 @@ function setFocused(key) {
   renderVoiceTiles();
 }
 
+// Tela cheia como alternância (pedido do Rafael, 2.12.0): clicar no ⛶
+// expande, clicar de novo no mesmo botão (ou no quadro expandido) volta
+// ao normal. Esc continua saindo (navegador). Vale p/ tela, câmera e YT.
+function toggleFullscreen(el) {
+  if (!el) return;
+  if (document.fullscreenElement === el) {
+    if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
+  } else if (el.requestFullscreen) {
+    el.requestFullscreen().catch(() => {});
+  }
+}
+function syncFullscreenButtons() {
+  const fsEl = document.fullscreenElement || null;
+  document.querySelectorAll("[data-fs]").forEach((btn) => {
+    const on = !!fsEl && btn.closest(".tile") === fsEl;
+    btn.textContent = on ? "🗗" : "⛶";
+    btn.title = on ? "Sair da tela cheia (ou clique no quadro / Esc)" : "Tela cheia (clique de novo para voltar)";
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+  const ytBtn = document.getElementById("yt-fs");
+  if (ytBtn) {
+    const on = !!fsEl && fsEl.id === "yt-player-wrap";
+    ytBtn.title = on ? "Sair da tela cheia (ou Esc)" : "Tela cheia (clique de novo para voltar)";
+    ytBtn.dataset.tip = on ? "Sair da tela cheia" : "Tela cheia";
+    ytBtn.setAttribute("aria-pressed", on ? "true" : "false");
+  }
+}
+document.addEventListener("fullscreenchange", syncFullscreenButtons);
+
 // ---------------------------------------------------------------------------
 // Sons sintetizados (WebAudio, sem arquivos). O AudioContext só nasce após
 // a primeira interação do usuário — antes disso, silêncio e nenhum erro.
@@ -6849,13 +6878,15 @@ function uploadHeaders(filename) {
     "X-FST-Pin": encodeURIComponent(state.pinCode || ""),
   };
 }
-async function uploadBlob(blob, filename, avatar = false, channelId = "", sinal) {
+async function uploadBlob(blob, filename, avatar = false, channelId = "", sinal, dmTo = "") {
   const check = validateUploadFile({ name: filename, size: blob.size }, avatar);
   if (!check.ok) throw new Error(check.error);
   const headers = { ...uploadHeaders(filename),
     "Content-Type": blob.type || check.mime };
   // anexo de canal: servidor confere a permissão já no upload (56)
   if (channelId && !avatar) headers["X-FST-Channel-Id"] = channelId;
+  // anexo de DM vinculado à conversa (item 46 da auditoria 2.12.0)
+  if (dmTo && !avatar) headers["X-FST-Dm-To"] = encodeURIComponent(dmTo);
   const { ok, status, data } = await fetchJsonComPrazo(
     avatar ? "/api/avatar" : "/api/upload",
     { method: "POST", headers, body: blob },
@@ -6928,7 +6959,7 @@ async function sendFiles(files) {
       bar.classList.remove("hidden");
       try {
         const up = await uploadBlob(file, name, false,
-          destDm ? "" : destChannel, uploadAbort.signal);
+          destDm ? "" : destChannel, uploadAbort.signal, destDm || "");
         const content = first ? caption : "";
         const clientMsgId = newClientMsgId();
         let sent;
@@ -9346,6 +9377,10 @@ function watchCameraTrackEnded(stream) {
 }
 
 function leaveVoice(notify = true) {
+  // sair da voz com quadro em tela cheia: sai da tela cheia junto
+  if (document.fullscreenElement && document.fullscreenElement.classList &&
+      document.fullscreenElement.classList.contains("tile") && document.exitFullscreen)
+    document.exitFullscreen().catch(() => {});
   voice.joinGen++; // join pendente não ressuscita depois de sair
   voice.joinPendingGen = null;
   voice.micSwitchGen++; // troca de mic em voo não ressuscita captura (40)
@@ -10849,7 +10884,7 @@ function createTileEl(c, shape, shapeKey) {
   }${
     shape === "video" && c.isMe && c.kind === "screen"
       ? `<button class="watch-btn stop-live" data-stop-live title="Encerrar sua transmissão de tela para todo mundo">⏹ Parar transmissão</button>` : ""
-  }${shape === "video" ? `<button class="fs-btn" data-fs title="Tela cheia">⛶</button>` : ""}</div>`;
+  }${shape === "video" ? `<button class="fs-btn" data-fs title="Tela cheia (clique de novo para voltar)" aria-pressed="false">⛶</button>` : ""}</div>`;
   const iceHtml = `<div class="ice-warn hidden"></div>`;
   if (shape === "not" || shape === "pending") {
     el.innerHTML = `${badgeHtml}<img class="tile-preview hidden" alt="Prévia da transmissão">
@@ -10866,6 +10901,8 @@ function createTileEl(c, shape, shapeKey) {
   }
   el.addEventListener("click", (e) => {
     if (e.target.closest("input,button") || el.classList.contains("not-watching")) return;
+    // expandido em tela cheia: clicar no quadro volta ao normal
+    if (document.fullscreenElement === el) { toggleFullscreen(el); return; }
     setFocused(layout.focusedKey === el.dataset.key ? null : el.dataset.key);
   });
   const watchBtn = el.querySelector("[data-watch]");
@@ -10924,9 +10961,7 @@ function createTileEl(c, shape, shapeKey) {
   const stopBtn = el.querySelector("[data-stop-live]");
   if (stopBtn) stopBtn.addEventListener("click", () => stopScreen(true));
   const fsBtn = el.querySelector("[data-fs]");
-  if (fsBtn) fsBtn.addEventListener("click", () => {
-    if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
-  });
+  if (fsBtn) fsBtn.addEventListener("click", () => toggleFullscreen(el));
   const vol = el.querySelector("[data-vol]");
   if (vol) vol.addEventListener("input", () => {
     const peerId = el.dataset.peer;
@@ -13727,10 +13762,7 @@ function init() {
   $("yt-watch-again").addEventListener("click", openYt);
   $("yt-focus").addEventListener("click", () =>
     setFocused(layout.focusedKey === "yt" ? null : "yt"));
-  $("yt-fs").addEventListener("click", () => {
-    const wrap = $("yt-player-wrap");
-    if (wrap.requestFullscreen) wrap.requestFullscreen().catch(() => {});
-  });
+  $("yt-fs").addEventListener("click", () => toggleFullscreen($("yt-player-wrap")));
   $("yt-close").addEventListener("click", () => {
     // fechar = encerrar o player NESTE aparelho (iframe destruído:
     // sem rede/CPU/áudio aqui). Não pausa nem para para os outros —

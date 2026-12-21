@@ -1211,11 +1211,14 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   const upCaio = await upload280(CAIO, "Caio", "user-caio280");
   check("2.8.0 upload com permissao de anexar passa", upCaio.status === 200,
     JSON.stringify(upCaio));
-  ZE.clear();
+  ZE.clear(); CAIO.clear();
   ZE.send({ event: "message", channel_id: "geral", content: "anexo alheio",
     attachment_id: upCaio.data.id });
-  check("2.8.0 anexo em canal livre continua valendo",
-    !!(await CAIO.waitFor(m => m.event === "message" && m.message.attachment)));
+  const anexoErr = await ZE.waitFor(m => m.event === "error");
+  const anexoVazou = await CAIO.waitFor(
+    m => m.event === "message" && m.message.attachment, 800);
+  check("2.12.0 anexo alheio/de outro canal nao republica (item 46)",
+    !!anexoErr && !anexoVazou);
 
   // falar/tela em voz: speak_blocked na presenca, tela recusada
   ZE.clear();
@@ -1574,6 +1577,86 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   await sleep(300);
   try { fs.unlinkSync(s293.dataFile); } catch {}
   fs.rmSync("/tmp/fst-uploads-293", { recursive: true, force: true });
+}
+
+// ---------- 2.12.0 robustez do servidor (pacote 4) ----------
+{
+  const s212 = startServer(3214, { FST_DONO_SENHA: "dono212",
+    FST_UPLOADS_DIR: "/tmp/fst-uploads-212" });
+  check("2.12.0 servidor sobe", await waitHealth(3214));
+  const cfgRes = await fetch("http://127.0.0.1:3214/api/config");
+  const cfg212 = await cfgRes.json();
+  check("2.12.0 config publico reduzido (sem regras/config)",
+    cfg212.server && cfg212.server.name !== undefined
+    && cfg212.server.rules_text === undefined
+    && cfg212.server.afk_minutes === undefined,
+    JSON.stringify(cfg212.server));
+  check("2.12.0 headers CSP/anti-iframe/referrer",
+    (cfgRes.headers.get("content-security-policy") || "").includes("frame-ancestors 'none'")
+    && cfgRes.headers.get("x-frame-options") === "DENY"
+    && cfgRes.headers.get("referrer-policy") === "no-referrer");
+  const R = new Client(3214, "Rafa", "user-rafa212"); await R.open();
+  const B = new Client(3214, "Bia", "user-bia212"); await B.open();
+  R.send({ event: "hello", name: "Rafa", user_id: "user-rafa212" });
+  B.send({ event: "hello", name: "Bia", user_id: "user-bia212" });
+  const wR212 = await R.waitFor(m => m.event === "welcome");
+  await B.waitFor(m => m.event === "welcome");
+  // DM p/ apelido inventado: recusada com restore (item 49)
+  R.clear();
+  R.send({ event: "dm_message", to: "Inventado212", content: "oi?" });
+  const dmErr = await R.waitFor(m => m.event === "error");
+  check("2.12.0 DM p/ inventado recusada",
+    !!dmErr && /não encontrada/.test(dmErr.message || ""), JSON.stringify(dmErr));
+  // anexo de DM vinculado: posta na DM, nao republica no canal (46)
+  const up = await fetch("http://127.0.0.1:3214/api/upload", {
+    method: "POST",
+    headers: { "X-FST-Name": "Rafa", "X-FST-User-Id": "user-rafa212",
+      "X-FST-Filename": "nota.txt", "X-FST-Dm-To": "Bia",
+      "X-FST-Device-Secret": wR212.device_secret || "",
+      "Content-Type": "text/plain" },
+    body: "segredo da DM" });
+  const upData = await up.json();
+  check("2.12.0 upload de DM aceito", up.ok && !!upData.id, JSON.stringify(upData));
+  B.clear();
+  R.send({ event: "dm_message", to: "Bia", content: "", attachment_id: upData.id });
+  const dmOk = await B.waitFor(m => m.event === "dm_message" && m.message.attachment);
+  check("2.12.0 anexo chega na DM certa", !!dmOk);
+  R.clear(); B.clear();
+  R.send({ event: "message", channel_id: "geral", content: "",
+    attachment_id: upData.id });
+  const repErr = await R.waitFor(m => m.event === "error");
+  const vazou = await B.waitFor(m => m.event === "message" && m.message.attachment, 800);
+  check("2.12.0 anexo de DM nao republica no canal", !!repErr && !vazou);
+  // limpeza de orfaos nao apaga upload recente (item 55)
+  const up2 = await fetch("http://127.0.0.1:3214/api/upload", {
+    method: "POST",
+    headers: { "X-FST-Name": "Rafa", "X-FST-User-Id": "user-rafa212",
+      "X-FST-Filename": "recente.txt", "X-FST-Channel-Id": "geral",
+      "X-FST-Device-Secret": wR212.device_secret || "",
+      "Content-Type": "text/plain" },
+    body: "ainda vou mandar" });
+  const up2Data = await up2.json();
+  R.send({ event: "owner_login", senha: "dono212" });
+  await R.waitFor(m => m.event === "owner_ok");
+  R.clear();
+  R.send({ event: "owner_action", action: "cleanup_orphans", confirm: true });
+  await R.waitFor(m => m.event === "owner_action_ok");
+  const ainda = await fetch(`http://127.0.0.1:3214/uploads/${up2Data.id}`);
+  check("2.12.0 cleanup preserva orfao recente", ainda.ok);
+  // segunda instancia com mesmo data.json e recusada (item 50)
+  const dup = spawn(BIN, [], { env: { ...process.env, FST_PORT: "3215",
+    FST_DATA_FILE: s212.dataFile }, stdio: ["ignore", "pipe", "pipe"] });
+  const dupExit = await new Promise(res => {
+    const t = setTimeout(() => res(null), 4000);
+    dup.on("exit", code => { clearTimeout(t); res(code); });
+  });
+  check("2.12.0 segunda instancia recusada", dupExit === 1, String(dupExit));
+  R.close(); B.close();
+  s212.proc.kill();
+  await sleep(300);
+  try { fs.unlinkSync(s212.dataFile); } catch {}
+  try { fs.unlinkSync(s212.dataFile + ".lock"); } catch {}
+  fs.rmSync("/tmp/fst-uploads-212", { recursive: true, force: true });
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

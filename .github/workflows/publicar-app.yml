@@ -7,23 +7,54 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    # teto para um teste travado nao segurar o job por horas
+    timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      # Actions pinadas por SHA completo (item 84): tag/branch pode ser
+      # reapontada e este job tem a chave de assinatura do updater.
+      # Versao legivel fica no comentario; atualizar = trocar o SHA
+      # de proposito, revisando a release nova.
+      # checkout/setup-node subiram de v4 para v7 porque a v4 roda no
+      # runtime Node 20, removido dos runners do GitHub em 2026; os
+      # inputs usados aqui nao mudaram.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 20
-      - uses: dtolnay/rust-toolchain@stable
+          # nenhum passo faz git push; nao deixar o token configurado
+          # para os passos seguintes (npm/cargo/tauri)
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # Node 24 (antes 20): o 20 saiu de suporte e os testes de
+          # integracao usam WebSocket/fetch globais, estaveis do 22+.
+          node-version: 24
+          package-manager-cache: false
+      # rust-toolchain nao publica tag de versao: SHA da master +
+      # toolchain explicita (o @stable era uma branch movel).
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10 (tag v1)
+        with:
+          toolchain: stable
       # Testes ANTES de compilar/publicar: se algum falhar, o job para
       # aqui e nenhuma release e publicada.
       - name: Testes do servidor (cargo test)
         run: cargo test
       - name: Testes de logica do cliente
         run: node testes-logica.mjs
+      # Os testes de integracao sobem o binario release
+      # (target/release/fst.exe no Windows) em portas locais; o
+      # cargo test so gera o binario de teste, entao compila antes.
+      # Eles usam arquivos em /tmp: garante a pasta no runner Windows.
+      - name: Compilar servidor (release) para os testes de integracao
+        run: cargo build --release
+      - name: Testes de integracao (servidor real)
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:SystemDrive\tmp" | Out-Null
+          node testes-integracao.mjs
+      # npm ci (nao install): instala exatamente o desktop/package-lock.json
       - name: Instalar dependencias do app
         working-directory: desktop
-        run: npm install
+        run: npm ci
       - name: Compilar, assinar e publicar a release
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}

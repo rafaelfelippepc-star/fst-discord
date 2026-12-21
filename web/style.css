@@ -2668,3 +2668,10 @@ body.reduce-motion #msg-sheet { animation: none; }
 .attach-cancel { flex-shrink: 0; }
 /* item 66: fixada sem conteúdo carregado (ainda desafixa) */
 .panel-item.pin-missing .p-text { color: var(--text-faint); font-style: italic; }
+
+/* quadro em tela cheia: rodapé (com o ⛶ de voltar) sempre alcançável,
+   inclusive no toque; vídeo ocupa tudo sem cortar */
+.tile:fullscreen { background: #000; border-radius: 0; }
+.tile:fullscreen video { width: 100%; height: 100%; object-fit: contain; }
+.tile:fullscreen .tile-foot { opacity: 1; }
+#yt-player-wrap:fullscreen { background: #000; }

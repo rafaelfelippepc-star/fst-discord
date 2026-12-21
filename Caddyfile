@@ -1,0 +1,21 @@
+# Proxy explicito (item 52): o Caddy SOBREPoe os cabecalhos de IP com
+# o IP real de quem conectou (sem confiar em X-Forwarded-For que o
+# cliente possa ter forjado) e apaga um Cf-Connecting-Ip forjado.
+#
+# LIMITACAO HONESTA: hoje o servidor (src/main.rs, client_ip) so confia
+# em Cf-Connecting-Ip / X-Forwarded-For quando quem conecta nele e
+# loopback (caso do cloudflared no PC). Aqui quem conecta e o container
+# do Caddy (IP da rede do compose, nao loopback) e o servidor NAO tem
+# variavel tipo FST_TRUST_PROXY. Resultado: por enquanto todos
+# compartilham o IP do Caddy nos limites de tentativas. Os cabecalhos
+# abaixo ja ficam corretos para quando o servidor ganhar suporte a
+# proxy confiavel; nao inventar variavel que ele ignora.
+{$DOMAIN} {
+	reverse_proxy fst:3000 {
+		header_up X-Forwarded-For {http.request.remote.host}
+		header_up X-Real-IP {http.request.remote.host}
+		header_up X-Forwarded-Proto {http.request.scheme}
+		header_up X-Forwarded-Host {http.request.host}
+		header_up -Cf-Connecting-Ip
+	}
+}

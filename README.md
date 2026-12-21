@@ -953,6 +953,62 @@ volta.
   igual dentro e fora do app; atalho antigo inválido é avisado em
   vez de morrer em silêncio (73).
 
+### 🛡️ Robustez do servidor (2.12.0)
+
+Auditoria de inundação/abuso e durabilidade (itens 33, 34, 43, 46,
+49–55 e 81–86): o servidor aguenta abuso e queda sem perder o
+histórico nem travar a turma.
+
+- **Inundação** — teto de conexões (200 no total, 40 sem login),
+  prazo de 30s para entrar, limite de eventos por categoria por
+  sessão, sinalização WebRTC com teto de tamanho, fila por cliente
+  com teto e broadcasts/hello sem clonar o banco inteiro (33).
+  Automod agrupa o registro e grava em lote: mensagem barrada em
+  rajada não amplifica disco/CPU (34). Prévia de link tem teto de
+  buscas simultâneas, deduplica URL em andamento e só mantém imagem
+  de host que resolve para IP público (51). Painel do admin monta o
+  snapshot fora da trava e sem loops quadráticos (53).
+- **Anexos e cota** — cota de uploads por contador persistido com
+  reserva atômica (rajada paralela não estoura; reconcilia com o
+  disco na subida) (43). Anexo vinculado ao contexto: arquivo de DM
+  não republica em canal (nem o contrário, nem por outra pessoa);
+  anexo antigo sem vínculo só posta por quem subiu e uma vez no
+  contexto (46). Upload é registrado antes de gravar o arquivo e a
+  limpeza de órfãos só apaga órfão com mais de 1 hora — upload
+  aguardando a mensagem nunca some (55).
+- **Apelidos e canais** — tetos/poda de apelidos inventados e mapas
+  auxiliares (quem tem código, foto, cargo, é dono ou está banido
+  nunca é podado); DM só para apelido conhecido/online/conversa
+  existente; criação de canal limitada a 5/hora para quem não é
+  dono/moderador (49). Sessão banida/revogada não conclui evento
+  que estava esperando trava (54).
+- **Durabilidade** — `data.json` gravado com fsync do arquivo e da
+  pasta, encerramento gracioso também no SIGTERM (docker stop) e
+  trava de instância: dois FST com o mesmo `data.json` não se
+  sobrescrevem (o segundo é recusado com explicação; trava de
+  processo morto é removida sozinha) (50). Permissão restrita do
+  `data.json` onde dá: 0600 no Unix e tentativa via `icacls` no
+  Windows (83).
+- **Superfície pública** — `/api/config` reduzido ao necessário para
+  a tela de entrada (regras/configurações só depois do login; VAPID
+  nasce na subida, requisição pública não escreve no banco) (81).
+  Headers CSP/anti-iframe/Referrer-Policy/nosniff/Permissions-Policy
+  em toda resposta, sem quebrar YouTube, RNNoise, prévia nem anexos
+  (82).
+- **Kit nuvem e release** — imagem Docker com `curl`/`ca-certificates`,
+  proxy confiável atrás do Caddy (`FST_TRUST_PROXY=1`, só com a porta
+  fechada) e TURN com credencial temporária por sessão (12h, HMAC;
+  o segredo nunca vai para os aparelhos) (52). Workflow com actions
+  pinadas por SHA, `npm ci` com lockfile e testes de integração antes
+  de assinar/publicar (84). `PREPARAR-GITHUB.bat` não abre a chave no
+  Bloco de Notas: copia para a área de transferência e limpa depois
+  (85). Instalador da nuvem lê senhas ocultas e grava o `.env` com
+  quoting seguro (86).
+
+Mudanças visíveis: DM para apelido que nunca entrou é recusada;
+anexo não republica em outro contexto; limpeza de órfãos espera 1h;
+abrir um segundo FST com o mesmo `data.json` é recusado.
+
 ---
 
 ## ⚠️ Limites honestos (importante)
@@ -1128,8 +1184,10 @@ call INICIAR.bat
 | `FST_PORT` | Porta do servidor | `3000` |
 | `FST_SENHA` | Senha exigida para entrar | sem senha |
 | `FST_TURN_URL` | URL do servidor TURN (ex.: `turn:meu-turn.com:3478`) | — |
-| `FST_TURN_USER` | Usuário do TURN | — |
-| `FST_TURN_PASS` | Senha do TURN | — |
+| `FST_TURN_USER` | Usuário fixo do TURN (legado) | — |
+| `FST_TURN_PASS` | Senha fixa do TURN (legado) | — |
+| `FST_TURN_SECRET` | Segredo HMAC do coturn: credencial TURN temporária por sessão (12h) | — |
+| `FST_TRUST_PROXY` | `1` = confia no X-Forwarded-For do proxy (só com a porta fechada, kit nuvem) | desligado |
 | `FST_DATA_FILE` | Caminho do arquivo de histórico | `data.json` |
 | `FST_DONO_SENHA` | Senha de dono (poderes de moderação 👑) | sem dono |
 | `FST_UPLOADS_DIR` | Pasta dos anexos e fotos | `uploads/` ao lado do `data.json` |

@@ -2508,5 +2508,34 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
 }
 
 
+// 2.12.0: anexo de DM manda o destino p/ vincular ao contexto (46)
+{
+  const app212 = fs.readFileSync(path.join(dir, "web", "app.js"), "utf8")
+    .replace(/\r\n/g, "\n"); // Windows checkout usa CRLF
+  check("2.12.0 upload de DM manda X-FST-Dm-To",
+    app212.includes('headers["X-FST-Dm-To"] = encodeURIComponent(dmTo)') &&
+    app212.includes('destDm ? "" : destChannel, uploadAbort.signal, destDm || ""'));
+}
+
+// 2.12.0 (pedido do Rafael): ⛶ alterna tela cheia; clicar no quadro
+// expandido volta ao normal; YouTube igual; sair da voz sai da tela cheia
+{
+  const appFs = fs.readFileSync(path.join(dir, "web", "app.js"), "utf8")
+    .replace(/\r\n/g, "\n");
+  const cssFs = fs.readFileSync(path.join(dir, "web", "style.css"), "utf8")
+    .replace(/\r\n/g, "\n");
+  check("2.12.0 tela cheia alterna no botão e no quadro (tela/câmera/YT)",
+    appFs.includes("function toggleFullscreen(el)") &&
+    appFs.includes("if (document.fullscreenElement === el)") &&
+    appFs.includes('fsBtn.addEventListener("click", () => toggleFullscreen(el))') &&
+    appFs.includes('toggleFullscreen($("yt-player-wrap"))') &&
+    appFs.includes("if (document.fullscreenElement === el) { toggleFullscreen(el); return; }") &&
+    appFs.includes('document.addEventListener("fullscreenchange", syncFullscreenButtons)') &&
+    appFs.split("requestFullscreen").length === 3); // só no helper + guarda
+  check("2.12.0 sair da voz sai da tela cheia; rodapé alcançável em tela cheia",
+    appFs.includes('document.fullscreenElement.classList.contains("tile")') &&
+    cssFs.includes(".tile:fullscreen .tile-foot { opacity: 1; }"));
+}
+
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);
