@@ -1390,3 +1390,49 @@ body.reduce-motion *, body.reduce-motion *::before, body.reduce-motion *::after 
 /* Entrada de aparelho novo destacada no painel (S6) */
 .admin-row.login-new-device { border-left: 3px solid #f0b232; padding-left: 8px; }
 .admin-tag.danger-tag { color: #f0b232; border-color: #f0b232; }
+
+/* ---------- pacote 2.5.0: menções, prévia de link, editor ---------- */
+.channel.mention-unread { color: var(--text-strong); }
+.channel .badge.mention-badge, .voice-chat-btn .badge.mention-badge {
+  background: var(--accent); margin-left: auto;
+}
+.channel .badge.mention-badge + .badge { margin-left: 4px; }
+#btn-mentions.has-unread { border: 1px solid var(--accent); }
+.panel-item.mention-unread-item {
+  background: var(--accent-soft);
+  border-left: 3px solid var(--accent);
+}
+.mention-new {
+  background: var(--accent); color: var(--on-accent); font-size: 10.5px;
+  font-weight: 700; border-radius: 8px; padding: 0 6px; margin-left: 4px;
+}
+.mentions-actions { display: flex; justify-content: flex-end; margin-bottom: 6px; }
+.reaction.pending { opacity: .65; outline: 1px dashed var(--accent); }
+.msg-edit-box { flex-wrap: wrap; align-items: flex-start; }
+.msg-edit-box textarea {
+  flex: 1 1 100%; background: var(--bg-0); border: 1px solid var(--border);
+  color: var(--text); border-radius: 4px; padding: 8px; font-size: 14px;
+  font-family: inherit; resize: vertical; min-height: 44px;
+}
+.msg-edit-actions { display: flex; gap: 6px; }
+.msg-edit-hint { color: var(--text-faint); font-size: 11.5px; align-self: center; }
+.link-preview {
+  display: flex; gap: 12px; margin-top: 6px; max-width: 520px;
+  background: var(--bg-1); border: 1px solid var(--border);
+  border-left: 4px solid var(--accent); border-radius: 6px;
+  padding: 10px 12px; text-decoration: none; color: var(--text);
+}
+.link-preview:hover { background: var(--bg-hover); }
+.link-preview-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+.link-preview-domain { font-size: 11.5px; color: var(--text-faint); }
+.link-preview-title { font-weight: 700; color: var(--text-strong); font-size: 14.5px; overflow-wrap: anywhere; }
+.link-preview-desc {
+  font-size: 13px; color: var(--text-dim); overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+}
+.link-preview-img {
+  width: 96px; height: 72px; object-fit: cover; border-radius: 4px; flex-shrink: 0;
+}
+@media (max-width: 640px) {
+  .link-preview-img { width: 72px; height: 56px; }
+}

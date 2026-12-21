@@ -30,6 +30,9 @@ const api = new Function(
   " mergeHistory, nextScreenFactor, screenBitrateForPeer," +
   " screenCardShape, ytShouldLoadPlayer, ytStateEventIsEcho," +
   " mentionsName, ytEndedShouldReport," +
+  " reactionPendingKey, optimisticReactions, editKeyAction," +
+  " normalizeReadState, advanceReadMarker, mentionIsUnread," +
+  " countUnreadMentions, unreadBadgeLabel, linkPreviewCardHtml," +
   " arrayBufferToBase64Url };"
 )();
 
@@ -56,6 +59,9 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   mergeHistory, nextScreenFactor, screenBitrateForPeer,
   screenCardShape, ytShouldLoadPlayer, ytStateEventIsEcho,
   mentionsName, ytEndedShouldReport,
+  reactionPendingKey, optimisticReactions, editKeyAction,
+  normalizeReadState, advanceReadMarker, mentionIsUnread,
+  countUnreadMentions, unreadBadgeLabel, linkPreviewCardHtml,
   arrayBufferToBase64Url } = api;
 
 // --- qualidade da conexão ---
@@ -652,6 +658,82 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     css.includes("#call-modal { z-index: 140; }") &&
     css.includes(".msg:focus-within .msg-actions") &&
     css.includes("@media (hover: none)"));
+}
+
+
+// --- pacote 2.5.0: reação otimista, editor, não-lidas, menções, prévia ---
+{
+  const base = [{ emoji: "👍", users: ["outro"] }];
+  const added = optimisticReactions(base, "👍", "eu", true);
+  check("reacao otimista: entra na hora sem mexer no original",
+    added[0].users.join() === "outro,eu" && base[0].users.join() === "outro");
+  const removed = optimisticReactions(added, "👍", "eu", false);
+  check("reacao otimista: sai na hora", removed[0].users.join() === "outro");
+  const fresh = optimisticReactions([], "🔥", "eu", true);
+  check("reacao otimista: emoji novo nasce com 1",
+    fresh.length === 1 && fresh[0].users.join() === "eu");
+  check("reacao otimista: tirar a ultima some o chip",
+    optimisticReactions(fresh, "🔥", "eu", false).length === 0);
+  check("editor: Enter salva, Shift+Enter quebra, Esc cancela",
+    editKeyAction("Enter", false) === "save" &&
+    editKeyAction("Enter", true) === "newline" &&
+    editKeyAction("Escape", false) === "cancel" &&
+    editKeyAction("a", false) === null);
+  const rs = normalizeReadState({
+    channels: { geral: { id: "m1", ts: 10 }, ruim: "x" },
+    dms: { bia: { id: "d1", ts: 20 } },
+    mentions_ts: 100, mentions_read_ids: ["m9", 42],
+  });
+  check("read-state: normaliza marcadores e ids",
+    rs.channels.geral.id === "m1" && !rs.channels.ruim &&
+    rs.dms.bia.ts === 20 && rs.mentions_ts === 100 &&
+    rs.mentions_read_ids.join() === "m9");
+  check("read-state: lixo vira vazio",
+    normalizeReadState(null).mentions_ts === null &&
+    Object.keys(normalizeReadState("x").channels).length === 0);
+  const markers = {};
+  check("marcador: avanca e nao volta",
+    advanceReadMarker(markers, "geral", { id: "m2", timestamp: 50 }) &&
+    !advanceReadMarker(markers, "geral", { id: "m1", timestamp: 40 }) &&
+    markers.geral.id === "m2");
+  const items = [
+    { message_id: "a", timestamp: 50 },
+    { message_id: "b", timestamp: 150 },
+    { message_id: "m9", timestamp: 200 },
+  ];
+  check("mencoes nao-lidas: relogio + ids lidos",
+    countUnreadMentions(items, rs) === 1 &&
+    countUnreadMentions(items, normalizeReadState(null)) === 3);
+  check("badge: teto 99+",
+    unreadBadgeLabel(3) === "3" && unreadBadgeLabel(150) === "99+" &&
+    unreadBadgeLabel(0) === "0");
+  const card = linkPreviewCardHtml({
+    url: "https://example.com/pagina", domain: "example.com",
+    title: "<script>alert(1)</script>", description: "desc & tal",
+    image: "https://example.com/capa.png",
+  });
+  check("previa: cartao escapa titulo/descricao e imagem lazy no-referrer",
+    card.includes("&lt;script&gt;") && !card.includes("<script>") &&
+    card.includes("desc &amp; tal") &&
+    card.includes('loading="lazy"') && card.includes('referrerpolicy="no-referrer"') &&
+    card.includes('rel="noopener noreferrer"'));
+  check("previa: url perigosa ou sem titulo nao vira cartao",
+    linkPreviewCardHtml({ url: "javascript:alert(1)", title: "x" }) === "" &&
+    linkPreviewCardHtml({ url: "https://example.com", title: "  " }) === "" &&
+    linkPreviewCardHtml(null) === "");
+  const app250 = fs.readFileSync(path.join(dir, "web", "app.js"), "utf8");
+  check("cliente 2.5.0: protocolos e travas presentes",
+    ["request_mentions", "read_state: readState", "fst-read-state-v1",
+     "pendingReactions.has(key)", "clearPendingReactions(m.id)",
+     "dm_message_updated", "linkPreviewCardHtml(m.link_preview)",
+     "visibilitychange", "noteMentionArrival(m)",
+     'ownerAction("set_link_preview"']
+      .every((n) => app250.includes(n)));
+  const html250 = fs.readFileSync(path.join(dir, "web", "index.html"), "utf8");
+  check("cliente 2.5.0: botao/painel de mencoes e interruptor no admin",
+    ["btn-mentions", "mentions-panel", "mentions-count",
+     "admin-link-preview-enabled", "admin-link-preview-save"]
+      .every((n) => html250.includes(n)));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

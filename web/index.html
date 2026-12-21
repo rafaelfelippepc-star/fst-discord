@@ -72,10 +72,12 @@ try {
       <button class="head-btn" id="btn-yt" title="YouTube juntos">▶ YouTube juntos</button>
       <button class="head-btn neutral" id="btn-chat" title="Mostrar/ocultar o chat de texto">💬 Chat <span id="chat-badge" class="chat-badge hidden">0</span></button>
       <button class="head-btn neutral" id="btn-members" title="Mostrar/ocultar membros">👥</button>
+      <button class="head-btn neutral" id="btn-mentions" title="Caixa de menções: quem chamou você">@ Menções <span id="mentions-count" class="chat-badge hidden">0</span></button>
       <button class="head-btn neutral" id="btn-pins" title="Mensagens fixadas deste canal">📌 <span id="pins-count" class="chat-badge hidden">0</span></button>
       <input id="search-input" type="text" placeholder="🔍 Buscar neste canal" autocomplete="off"
         title="Busca nas mensagens guardadas deste canal">
       <span id="conn-status" class="conn-off">● conectando…</span>
+      <div id="mentions-panel" class="head-panel hidden"></div>
       <div id="pins-panel" class="head-panel hidden"></div>
       <div id="search-panel" class="head-panel hidden"></div>
     </header>
@@ -595,6 +597,13 @@ try {
           <p class="set-sub">Conta só o tempo <b>mudo contínuo dentro de voz</b> (ensurdecido também conta). Desmutar zera o relógio; quem já está no AFK não é movido de novo. A pessoa recebe um aviso e fica no registro.</p>
           <div class="set-test">
             <button class="btn-small" id="admin-afk-save">Salvar AFK</button>
+          </div>
+
+          <h4>Prévia de link</h4>
+          <label class="set-check"><input id="admin-link-preview-enabled" type="checkbox" checked> Mostrar cartão de prévia (título, descrição e imagem) quando alguém colar um link</label>
+          <p class="set-sub">Quem busca a página é o servidor, com travas: só link público http/https, sem acesso à sua rede local, sem cookies e com tempo/tamanho limitados. YouTube não ganha cartão (já tem o player). Desligar vale para mensagem nova; cartão já feito fica.</p>
+          <div class="set-test">
+            <button class="btn-small" id="admin-link-preview-save">Salvar prévia de link</button>
           </div>
 
           <h4>Regras do servidor</h4>

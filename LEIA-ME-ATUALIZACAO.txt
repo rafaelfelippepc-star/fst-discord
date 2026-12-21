@@ -1,106 +1,88 @@
-FST 2.4.2 - VOLTAR PARA A LIVE + FECHAR O YOUTUBE + CACA A ERRINHOS
-=====================================================================
-Delta sobre a 2.4.1. Extrair por cima da pasta fst-discord-v2 sem
-apagar target, data.json nem uploads. Reiniciar pelo LIGAR-FST.bat
-e publicar a 2.4.2 pelo PUBLICAR-ATUALIZACAO.bat. Conferir no
-Sobre: v2.4.2 dos dois lados.
+FST 2.5.0 — menções, não-lidas offline e prévia de link
+Delta sobre a 2.4.2 (só os arquivos desta versão; sem tauri.conf.json).
 
-OS DOIS PROBLEMAS ORIGINAIS
----------------------------
-1. Sair e voltar para a sala com live rolando: o quadro com previa
-   + botao Assistir aparece mesmo antes de o video chegar; clicar
-   pede as trilhas de novo ao transmissor e abre video/audio
-   contando como espectador. Sair apaga a memoria da live,
-   sinalizacao em ordem por peer, audio da tela nao e confundido
-   com microfone. Vale para sair/voltar, desconectar/reconectar e
-   entrar com a live ja em andamento.
-2. Fechar o YouTube (X) destroi o player neste aparelho: sem rede,
-   CPU ou audio aqui, sem pausar para os outros. Reabrir volta
-   sincronizado no tempo atual. Pausar e parar continuam para todos.
-3. Pausar/soltar rapido o YouTube: so contava o primeiro comando
-   (janela anti-eco engolia o segundo). Agora o ultimo clique manda.
+COMO INSTALAR
+1. Extraia este zip POR CIMA da pasta atual do FST.
+   NÃO apague target, data.json nem uploads.
+2. Reinicie pelo LIGAR-FST.bat (compila o servidor de novo).
+3. Publique a 2.5.0 pelo PUBLICAR-ATUALIZACAO.bat, espere o
+   GitHub Actions ficar verde e reabra o app.
+4. Confira em Configurações -> Sobre: v2.5.0 dos dois lados.
 
-ERRINHOS DA MESMA FAMILIA CORRIGIDOS NESTE PACOTE
--------------------------------------------------
-YouTube/voz/tela/chamada (cliente):
-- Seek rapido dentro da janela anti-eco nao e mais engolido nem
-  desfeito pela correcao de deriva; pause/play antes do eco do
-  servidor tambem vale; timer de pausa nao pausa o video errado;
-  fim do video nao pula o proximo por aviso duplicado/atrasado;
-  pular/remover da fila com clique duplo nao pula dois.
-- Assistir pendente da para cancelar; assistir camera nao abre a
-  live da tela sozinha depois.
-- Entrar em sala rapido: ultimo clique vence, sair no meio nao
-  ressuscita; camera/tela clique duplo nao vaza stream e sair no
-  meio nao liga sozinho; teste de microfone/camera nao vaza ao
-  fechar no meio.
-- Reconectar nao recoloca na sala quem saiu durante a queda.
-- Chamada DM: clique duplo nao liga duas vezes, evento de chamada
-  antiga nao encerra a nova, queda reseta o toque.
-- Sinal de quem ja saiu nao recria conexao com seu mic/tela;
-  tentativas de ICE so contam quando disparam; socket velho nao
-  processa mensagem; AFK nao ouve sons de entrar/sair; castigo
-  fecha seu microfone; clicar no mic ensurdecido desensurdece;
-  sair da voz desliga o processamento de ruido e o medidor.
+O QUE ENTRA (itens 2, 3, 6 e 7 escolhidos)
 
-Chat/painel (cliente):
-- Mensagem nao some da caixa se o envio falhar; anexo vai para a
-  conversa escolhida mesmo trocando de canal durante o upload;
-  colar imagem com painel aberto nao envia para o chat; digitando
-  vale por conversa; busca nao reaparece sobre a DM.
-- Chat da sala de voz volta certo apos reconectar; rascunho e por
-  conversa (nao vaza de DM para canal); historico repedido ao
-  reconectar sem duplicar; contador de espectadores ressincroniza;
-  socket duplicado e mensagem duplicada barrados.
-- Codigo pessoal so e salvo no aparelho depois da confirmacao do
-  servidor (codigo atual errado nao sobrescreve o bom).
-- Chamada entrante aparece acima do painel admin; acoes da
-  mensagem acessiveis no toque e no teclado; mencao so com o nome
-  inteiro (@Rafael2 e e-mail nao notificam o Rafael) e som de
-  mencao respeita as notificacoes desligadas.
+2. Errinhos
+   - Reação com clique duplo não alterna duas vezes: o estado
+     pretendido aparece na hora (chip tracejado "enviando...") e a
+     trava por mensagem+emoji segura o segundo clique até o
+     servidor refletir (ou 4s sem resposta, aí volta ao estado real).
+   - Editar mensagem não achata mais o texto: caixa de várias
+     linhas, Enter salva, Shift+Enter quebra linha, Esc cancela.
 
-Servidor:
-- Anti-flood conta so mensagem aceita (tentativa barrada e edicao
-  nao contam; a mensagem que dispara a pausa e postada).
-- Soundboard avisa o cooldown em vez de ignorar em silencio, e
-  barrado pela sala cheia nao gasta seu cooldown.
-- Push que nao entregou nao bloqueia o proximo por 20s.
-- Canal privado nao vaza para moderador sem acesso (quem esta
-  dentro, registro, contadores), nem na presenca de quem assiste,
-  nem para socket sem login (YouTube/cargos so para quem entrou).
-- Push do mesmo aparelho troca de apelido sem continuar recebendo
-  do antigo; invisivel nao mostra atividade no perfil.
-- Fim/pular do YouTube conferem o item da fila; fila nao duplica
-  no clique duplo; hello repetido ignorado.
-- Sessao zumbi (notebook dormiu) expira em ~75s: presenca nao fica
-  presa e push volta a chegar. Mute do dono sobrevive a reconexao.
-  Contador de espectadores nao fica inflado com quem saiu.
-- Salvamento so marca como gravado depois de gravar; data.json
-  corrompido e preservado como data.json.corrompido-<data> em vez
-  de ser sobrescrito.
-- Castigo vale para moderador tambem; palavra proibida casa a
-  palavra inteira ("cuidado" nao cai em bloqueio de "cu").
-- Clique duplo em mutar/mover/castigo ja aplicado nao duplica
-  aviso nem registro.
+3. Não-lidas com o app fechado / aba escondida
+   - Cada aparelho guarda a última leitura por canal/DM
+     (localStorage) e manda no hello; o servidor conta o que
+     chegou depois. Abrir o app já mostra os contadores, com @
+     de destaque onde mencionaram você; abrir o canal/DM zera.
+   - Própria mensagem não conta; boas-vindas do sistema só conta
+     se mencionar você. Aparelho novo começa do zero (não inunda
+     com o histórico inteiro). Limite: é por aparelho — ler no PC
+     não zera no celular.
 
-App de PC:
-- Presenca de jogo volta ao religar (e ao recarregar a pagina),
-  sem esperar o jogo fechar/abrir.
-- PTT nao fica preso ao trocar o atalho com o botao apertado.
-- Clicar "Depois" na atualizacao nao pergunta de novo a cada
-  30 min na mesma sessao; log com teto; Salvar/Conectar sem
-  clique duplo; tecla segurada nao alterna mutar em rajada.
+6. Caixa de menções
+   - Botão "@ Menções" no topo com contador de não-lidas: últimas
+     100 menções a você no histórico guardado (canal, autor,
+     trecho, quando), só de canal que você pode ver — menção em
+     canal privado sem acesso não aparece.
+   - Clicar vai até a mensagem (carrega o histórico se precisar)
+     e marca como lida neste aparelho; tem "marcar todas como
+     lidas". A fronteira de palavra vale no servidor também:
+     @Rafael2 não acorda o Rafael (nem no push do celular).
+
+7. Prévia de link estilo Discord
+   - Mensagem de canal ou DM com link ganha cartão (título,
+     descrição, imagem, domínio) buscado pelo SERVIDOR, fora do
+     caminho da mensagem: postar não espera, e se a busca falhar
+     a mensagem fica normal, sem cartão.
+   - Travas anti-SSRF: só http/https na porta padrão, sem
+     usuário/senha na URL, host resolvendo só para IP público
+     (localhost, rede local e metadata 169.254.169.254 barrados,
+     também após redirecionamento — até 3 saltos revalidados),
+     IP fixado na busca (anti DNS rebinding), sem proxy, sem
+     cookies/credenciais, user-agent próprio, timeout 5s, teto
+     256 KB, só HTML, cache por URL (sucesso 6h, falha 10min).
+   - A imagem do cartão carrega direto no aparelho de quem lê,
+     com no-referrer e lazy — não passa pelo seu PC (escolha
+     documentada: o servidor não vira proxy de imagem).
+   - YouTube não ganha cartão (já tem o player), link dentro de
+     bloco de código também não, anexo do próprio FST não.
+     Editar a mensagem apaga o cartão velho e busca o novo.
+   - Dono desliga em Admin -> Servidor -> Prévia de link
+     (vale para mensagem nova; cartão já feito fica).
+
+COMPATIBILIDADE
+- data.json e configurações antigas abrem sem migração (campos
+  novos com padrão: prévia ligada, mensagem antiga sem cartão).
+- Cliente antigo continua funcionando (ignora os campos novos).
 
 TESTES
-------
-cargo test --release: 68/68. testes-logica.mjs: 163/163.
-testes-integracao.mjs: 119/119. node --check OK.
-O app de PC nao compila neste ambiente: a prova e o GitHub
-Actions no Windows ao publicar, como nas versoes anteriores.
+- cargo test --release: 73/73 (5 novos: fronteira de menção,
+  não-lidas offline, caixa respeitando canal privado, validação
+  de URL/SSRF, leitura de OG/twitter/título/entidades).
+- testes-logica.mjs: 177/177 (14 novos).
+- testes-integracao.mjs: 129/129 (cenário 2.5.0: não-lidas
+  offline de canal/DM, caixa de menções, link local sem prévia,
+  edição multilinha, menção privada sem vazar, interruptor do
+  dono). Numa rodada anterior 3 checagens antigas falharam por
+  tempo e passaram na repetição.
+- Compilação sem warnings. App de PC não compila neste Linux:
+  a prova é o GitHub Actions no Windows, como sempre.
 
-TESTE RAPIDO SUGERIDO
----------------------
-A transmite, B sai e volta: previa + Assistir funcionando.
-YouTube tocando: X para o audio na hora so para voce; reabrir
-volta no tempo certo; pausar e soltar rapido vale o ultimo.
-Entrar/sair de sala e ligar/desligar camera rapido sem travar.
+LIMITE HONESTO DESTA ENTREGA
+- A busca real de prévia contra um site público não pôde ser
+  provada no ambiente de desenvolvimento (o DNS de lá devolve
+  IP falso 198.18.x, que a trava barra corretamente, e a saída
+  direta é bloqueada). Parser, validação e bloqueio foram
+  testados; a prova final é aí: colar um link público (ex.:
+  https://example.com) e ver o cartão aparecer em alguns
+  segundos. Se não aparecer, me manda o link que eu investigo.

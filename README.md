@@ -574,6 +574,46 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   preservado, presença de jogo volta ao religar e PTT não fica
   preso ao trocar o atalho
 
+### 🔔 Menções, não-lidas offline e prévia de link (2.5.0)
+
+- **Caixa de menções** — botão **@ Menções** no topo, com contador de
+  não-lidas: últimas 100 menções a você no histórico guardado
+  (canal, autor, trecho e quando), só de canal que você pode ver —
+  menção em canal privado sem acesso não aparece. Clicar vai até a
+  mensagem e marca como lida **neste aparelho**; tem "marcar todas
+  como lidas". A fronteira de palavra vale no servidor também
+  (`@Rafael2` não acorda o Rafael, nem no push)
+- **Não-lidas com o app fechado** — cada aparelho guarda a última
+  leitura por canal/DM e manda no hello; o servidor conta o que
+  chegou depois, então abrir o app (ou voltar para a aba escondida)
+  já mostra os contadores certos, com **@** de destaque onde
+  mencionaram você. Abrir o canal/DM zera; a própria mensagem e
+  boas-vindas do sistema não contam (sistema só conta se mencionar
+  você). Aparelho novo começa do zero, sem inundar com o histórico.
+  Limite: é por aparelho — ler no PC não zera no celular
+- **Prévia de link estilo Discord** — mensagem (canal ou DM) com
+  link mostra cartão com título, descrição, imagem e domínio. Quem
+  busca a página é o **servidor**, fora do caminho da mensagem
+  (postar não espera; falha = sem cartão, mensagem normal), com
+  travas anti-SSRF: só http/https na porta padrão, sem
+  usuário/senha na URL, host resolvendo **só** para IP público
+  (localhost, rede local e metadata barrados, também após
+  redirecionamento — no máximo 3 saltos revalidados), IP fixado na
+  busca contra DNS rebinding, sem proxy, sem cookies, timeout de
+  5s, teto de 256 KB, só HTML, cache por URL. A imagem do cartão
+  carrega direto no aparelho de quem lê, com `no-referrer` e lazy
+  (não passa pelo PC do dono). YouTube não ganha cartão (já tem o
+  player), link em bloco de código também não, e o dono desliga no
+  **painel Admin → Servidor → Prévia de link** (vale para mensagem
+  nova; cartão já feito fica). Editar a mensagem apaga o cartão
+  velho e busca o do texto novo
+- **Errinhos** — reação com clique duplo não alterna duas vezes: o
+  estado pretendido aparece na hora (chip tracejado "enviando…") e
+  a trava por mensagem+emoji segura o segundo clique até o
+  servidor refletir; editar mensagem usa caixa de várias linhas
+  (**Enter** salva, **Shift+Enter** quebra linha, **Esc** cancela),
+  sem achatar o texto
+
 ---
 
 ## ⚠️ Limites honestos (importante)

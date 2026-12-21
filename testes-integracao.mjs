@@ -584,5 +584,95 @@ fs.rmSync(uploadsDir, { recursive: true, force: true });
 try { fs.unlinkSync(s4.dataFile); } catch {}
 check("uploads de teste limpos", !fs.existsSync(uploadsDir));
 
+
+// ---------- 2.5.0: não-lidas offline, caixa de menções, prévia ----------
+{
+  const s250 = startServer(3207, { FST_DONO_SENHA: "dono123" });
+  check("2.5.0 servidor sobe", await waitHealth(3207));
+  const RA = new Client(3207, "Rafa", "user-ra250"); await RA.open();
+  const BI = new Client(3207, "Bia", "user-bi250"); await BI.open();
+  RA.send({ event: "hello", name: "Rafa", user_id: "user-ra250", dono_senha: "dono123" });
+  BI.send({ event: "hello", name: "Bia", user_id: "user-bi250" });
+  const wRA = await RA.waitFor(m => m.event === "welcome");
+  await BI.waitFor(m => m.event === "welcome");
+  check("2.5.0 welcome traz contadores de nao-lidas",
+    !!wRA && !!wRA.unread && typeof wRA.unread.mentions_unread === "number");
+  BI.send({ event: "message", channel_id: "geral", content: "primeira" });
+  const first = await RA.waitFor(m => m.event === "message" && m.message.content === "primeira");
+  BI.send({ event: "dm_message", to: "Rafa", content: "dm um" });
+  const dmFirst = await RA.waitFor(m => m.event === "dm_message");
+  RA.close();
+  await sleep(300);
+  BI.send({ event: "message", channel_id: "geral", content: "oi @Rafa offline" });
+  BI.send({ event: "message", channel_id: "geral", content: "@Rafa2 nao e voce" });
+  BI.send({ event: "message", channel_id: "geral", content: "link local http://127.0.0.1:3207/admin" });
+  BI.send({ event: "dm_message", to: "Rafa", content: "dm offline" });
+  await sleep(600);
+  const RA2 = new Client(3207, "Rafa", "user-ra250"); await RA2.open();
+  RA2.send({ event: "hello", name: "Rafa", user_id: "user-ra250", dono_senha: "dono123",
+    read_state: {
+      channels: { geral: { id: first.message.id, ts: first.message.timestamp } },
+      dms: { bia: { id: dmFirst.message.id, ts: dmFirst.message.timestamp } },
+      mentions_ts: null, mentions_read_ids: [],
+    } });
+  const wRA2 = await RA2.waitFor(m => m.event === "welcome");
+  check("2.5.0 nao-lidas offline: canal conta, mencao destaca, @Rafa2 nao",
+    wRA2?.unread?.channels?.geral?.unread === 3 &&
+    wRA2?.unread?.channels?.geral?.mentions === 1 &&
+    wRA2?.unread?.mentions_unread === 1,
+    JSON.stringify(wRA2?.unread));
+  check("2.5.0 nao-lidas offline: DM conta",
+    wRA2?.unread?.dms?.Bia === 1, JSON.stringify(wRA2?.unread?.dms));
+  RA2.send({ event: "request_mentions" });
+  const box = await RA2.waitFor(m => m.event === "mentions");
+  check("2.5.0 caixa de mencoes: so mencao de verdade",
+    !!box && box.items.length === 1 && box.items[0].content.includes("offline") &&
+    box.items[0].channel_id === "geral");
+  // link local: mensagem posta normal, sem cartão (SSRF barrado)
+  RA2.send({ event: "request_history", channel_id: "geral" });
+  const hist250 = await RA2.waitFor(m => m.event === "history" && m.channel_id === "geral");
+  const localMsg = hist250?.messages.find(m => m.content.includes("127.0.0.1"));
+  check("2.5.0 link local posta sem previa", !!localMsg && !localMsg.link_preview);
+  // edição preserva quebras de linha
+  RA2.clear(); BI.clear();
+  RA2.send({ event: "message", channel_id: "geral", content: "linha1\nlinha2" });
+  const multi = await BI.waitFor(m => m.event === "message" && m.message.content.includes("linha1"));
+  RA2.send({ event: "edit_message", channel_id: "geral", message_id: multi.message.id,
+    content: "a\nb\nc" });
+  const edited = await BI.waitFor(m => m.event === "message_updated" && m.message.id === multi.message.id);
+  check("2.5.0 edicao preserva varias linhas", edited?.message?.content === "a\nb\nc");
+  // menção em canal privado não vaza para quem não tem acesso
+  RA2.send({ event: "owner_action", action: "create_channel", name: "segredo250",
+    type: "text", private: true, allowed_role_ids: [] });
+  const priv = await RA2.waitFor(m => m.event === "channel_created" && m.channel.name === "segredo250");
+  if (priv) RA2.send({ event: "owner_action", action: "set_channel_privacy",
+    channel_id: priv.channel.id, private: true, allowed_role_ids: [] });
+  await sleep(300);
+  const CA = new Client(3207, "Caio", "user-ca250"); await CA.open();
+  CA.send({ event: "hello", name: "Caio", user_id: "user-ca250" });
+  await CA.waitFor(m => m.event === "welcome");
+  if (priv) {
+    RA2.send({ event: "message", channel_id: priv.channel.id, content: "oi @Caio segredo" });
+    await sleep(400);
+  }
+  CA.send({ event: "request_mentions" });
+  const boxCaio = await CA.waitFor(m => m.event === "mentions");
+  check("2.5.0 mencao em canal privado nao vaza na caixa",
+    !!priv && !!boxCaio && boxCaio.items.length === 0,
+    JSON.stringify(boxCaio?.items));
+  // dono desliga/liga a prévia pelo painel
+  RA2.clear();
+  RA2.send({ event: "owner_action", action: "set_link_preview", enabled: false });
+  check("2.5.0 dono desliga previa de link",
+    !!(await RA2.waitFor(m => m.event === "owner_action_ok" && m.action === "set_link_preview")));
+  RA2.clear();
+  RA2.send({ event: "owner_action", action: "set_link_preview", enabled: true });
+  check("2.5.0 dono religa previa de link",
+    !!(await RA2.waitFor(m => m.event === "owner_action_ok" && m.action === "set_link_preview")));
+  RA2.close(); BI.close(); CA.close(); s250.proc.kill();
+  await sleep(300);
+  try { fs.unlinkSync(s250.dataFile); } catch {}
+}
+
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);

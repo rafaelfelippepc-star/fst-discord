@@ -831,6 +831,102 @@ function ytEndedShouldReport({ now, applyingUntil, key, lastKey, hasPlayer }) {
   return key !== lastKey;
 }
 
+
+// --- pacote 2.5.0: reação otimista, editor, não-lidas, menções, prévia ---
+// Reação com clique duplo: o estado pretendido aparece na hora e a
+// trava por mensagem+emoji segura o segundo clique até o servidor
+// refletir (message_updated) ou o prazo vencer.
+function reactionPendingKey(messageId, emoji) {
+  return String(messageId) + "\n" + String(emoji);
+}
+function optimisticReactions(reactions, emoji, myId, wantMine) {
+  const list = (reactions || []).map((r) => ({
+    emoji: r.emoji, users: [...(r.users || [])],
+  }));
+  let entry = list.find((r) => r.emoji === emoji);
+  if (wantMine) {
+    if (!entry) { entry = { emoji, users: [] }; list.push(entry); }
+    if (!entry.users.includes(myId)) entry.users.push(myId);
+  } else if (entry) {
+    entry.users = entry.users.filter((u) => u !== myId);
+  }
+  return list.filter((r) => r.users.length > 0);
+}
+// Editor de mensagem: Enter salva, Shift+Enter quebra linha, Esc cancela.
+function editKeyAction(key, shiftKey) {
+  if (key === "Enter") return shiftKey ? "newline" : "save";
+  if (key === "Escape") return "cancel";
+  return null;
+}
+// Estado de leitura por aparelho (não-lidas offline + caixa de
+// menções): última mensagem vista por canal/DM + relógio/ids das
+// menções já lidas. Normaliza o que vier do localStorage.
+function normalizeReadState(raw) {
+  const out = { channels: {}, dms: {}, mentions_ts: null, mentions_read_ids: [] };
+  if (!raw || typeof raw !== "object") return out;
+  for (const kind of ["channels", "dms"]) {
+    const src = raw[kind];
+    if (!src || typeof src !== "object") continue;
+    for (const [key, val] of Object.entries(src).slice(0, 200)) {
+      if (!val || typeof val !== "object") continue;
+      const id = typeof val.id === "string" ? val.id.slice(0, 64) : "";
+      const ts = Number(val.ts) || 0;
+      if (id || ts > 0) out[kind][String(key).slice(0, 80)] = { id, ts };
+    }
+  }
+  if (Number.isFinite(raw.mentions_ts)) out.mentions_ts = raw.mentions_ts;
+  if (Array.isArray(raw.mentions_read_ids)) {
+    out.mentions_read_ids = raw.mentions_read_ids
+      .filter((x) => typeof x === "string").slice(-200);
+  }
+  return out;
+}
+// Avança o marcador só para frente (mensagem velha não volta o relógio).
+function advanceReadMarker(markers, key, message) {
+  if (!key || !message || !message.id) return false;
+  const ts = Number(message.timestamp) || 0;
+  const prev = markers[key];
+  if (prev && prev.ts > ts) return false;
+  if (prev && prev.id === message.id) return false;
+  markers[key] = { id: String(message.id), ts };
+  return true;
+}
+function mentionIsUnread(item, readState) {
+  if (!item) return false;
+  if ((readState.mentions_read_ids || []).includes(item.message_id)) return false;
+  if (readState.mentions_ts == null) return true;
+  return (Number(item.timestamp) || 0) > readState.mentions_ts;
+}
+function countUnreadMentions(items, readState) {
+  return (items || []).filter((i) => mentionIsUnread(i, readState)).length;
+}
+function unreadBadgeLabel(n) {
+  const v = Math.max(0, Math.floor(Number(n) || 0));
+  return v > 99 ? "99+" : String(v);
+}
+// Cartão de prévia de link: só texto escapado, link http(s) conferido
+// de novo aqui (o servidor já validou), imagem direta com
+// no-referrer + lazy (não passa pelo PC do Rafael nem vaza a página).
+function linkPreviewCardHtml(preview) {
+  if (!preview || typeof preview !== "object") return "";
+  const url = String(preview.url || "");
+  if (!/^https?:\/\/[^\s"'<>]+$/i.test(url)) return "";
+  const title = String(preview.title || "").trim();
+  if (!title) return "";
+  const domain = String(preview.domain || "").trim();
+  const description = String(preview.description || "").trim();
+  const image = String(preview.image || "");
+  const imgHtml = /^https?:\/\/[^\s"'<>]+$/i.test(image)
+    ? `<img class="link-preview-img" src="${escapeHtml(image)}" alt="" loading="lazy" referrerpolicy="no-referrer">`
+    : "";
+  return `<a class="link-preview" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">
+    <span class="link-preview-body">
+      ${domain ? `<span class="link-preview-domain">${escapeHtml(domain)}</span>` : ""}
+      <span class="link-preview-title">${escapeHtml(title)}</span>
+      ${description ? `<span class="link-preview-desc">${escapeHtml(description)}</span>` : ""}
+    </span>${imgHtml}</a>`;
+}
+
 /* === lógica pura (testável) — fim === */
 
 // ---------------------------------------------------------------------------
@@ -956,6 +1052,8 @@ const state = {
   historyRequests: new Set(), // pedidos de histórico em voo (anti-duplicado)
   helloSent: false, // hello já mandado neste socket (sem duplicar)
   unread: {}, typing: {}, // channelId -> {clientId: {name, until}}
+  unreadMentions: {}, // channelId -> menções não-lidas (destaque)
+  mentionsUnread: 0, mentionsItems: null, // caixa de menções (2.5.0)
   reconnectDelay: 1000, reconnectTimer: null, pingTimer: null,
   lastWsMsgAt: 0, pingSentAt: 0, watchdogTimer: null, // conexão zumbi
   entryBlocked: false, // banido/expulso: não reconectar em loop
@@ -966,7 +1064,8 @@ const state = {
   roles: [], userRoles: {}, // cargos (um por apelido, com permissões)
   server: { name: "FST", subtitle: "Fracos e sem talento", icon: null,
             afk_enabled: true, afk_minutes: 60, afk_channel_id: null,
-            rules_enabled: false, rules_text: "", rules_version: 1 },
+            rules_enabled: false, rules_text: "", rules_version: 1,
+            link_preview_enabled: true },
   vapidPublicKey: "", // chave pública de push (welcome/config)
   effectiveSpeakerId: null, // saída escolhida se existir; "" = padrão
   wantVoiceChannel: null, // canal de voz para (re)entrar após conectar
@@ -1013,12 +1112,159 @@ function resetLiveWatchState() {
   layout.pendingWatch.clear();
   layout.previews = {};
 }
+
+// ---------------------------------------------------------------------------
+// Não-lidas offline + caixa de menções (2.5.0): última leitura por
+// canal/DM guardada NESTE aparelho (localStorage), mandada no hello;
+// o servidor conta o que chegou com o app fechado/aba escondida.
+// ---------------------------------------------------------------------------
+let readState = normalizeReadState(null);
+try { readState = normalizeReadState(JSON.parse(localStorage.getItem("fst-read-state-v1") || "null")); } catch {}
+function saveReadState() {
+  try { localStorage.setItem("fst-read-state-v1", JSON.stringify(readState)); } catch {}
+}
+const pendingReactions = new Map(); // chave -> {wantMine, timer}
+let pendingJump = null; // {channel_id, message_id} aguardando histórico
+function chatVisibleNow() {
+  return !document.hidden && !(stageIsActive() && !layout.chatOpen);
+}
+function isViewingChannel(id) {
+  return !state.dmCurrent && state.currentChannel === id && chatVisibleNow();
+}
+function isViewingDm(nick) {
+  return !!state.dmCurrent &&
+    state.dmCurrent.toLowerCase() === String(nick).toLowerCase() &&
+    !document.hidden;
+}
+function latestKnownChannelMsg(id) {
+  const list = state.messages[id] || [];
+  if (list.length) return list[list.length - 1];
+  const meta = ((state.historyMeta || {}).channels || {})[id];
+  return meta && meta.last_id ? { id: meta.last_id, timestamp: meta.last_ts || 0 } : null;
+}
+function latestKnownDmMsg(nick) {
+  const list = state.dms[nick] || [];
+  if (list.length) return list[list.length - 1];
+  const meta = ((state.historyMeta || {}).dms || {})[nick];
+  return meta && meta.last_id ? { id: meta.last_id, timestamp: meta.last_ts || 0 } : null;
+}
+function updateMentionsBadge() {
+  const badge = $("mentions-count");
+  if (!badge) return;
+  const n = state.mentionsItems
+    ? countUnreadMentions(state.mentionsItems, readState)
+    : state.mentionsUnread;
+  state.mentionsUnread = n;
+  badge.textContent = unreadBadgeLabel(n);
+  badge.classList.toggle("hidden", !n);
+  const btn = $("btn-mentions");
+  if (btn) btn.classList.toggle("has-unread", !!n);
+}
+function markMentionItemsRead(pred) {
+  if (!state.mentionsItems) return;
+  let changed = false;
+  for (const item of state.mentionsItems) {
+    if (pred(item) && mentionIsUnread(item, readState)) {
+      readState.mentions_read_ids.push(item.message_id);
+      changed = true;
+    }
+  }
+  if (changed) {
+    readState.mentions_read_ids = readState.mentions_read_ids.slice(-200);
+    saveReadState();
+  }
+  updateMentionsBadge();
+}
+// Abrir/ver o canal zera as não-lidas dele e avança o marcador deste
+// aparelho (menções daquele canal contam como vistas).
+function markChannelRead(id, message) {
+  if (!id) return;
+  state.unread[id] = 0;
+  delete state.unreadMentions[id];
+  const latest = message || latestKnownChannelMsg(id);
+  if (latest) advanceReadMarker(readState.channels, id, latest);
+  saveReadState();
+  markMentionItemsRead((item) => item.channel_id === id);
+}
+function markDmRead(nick, message) {
+  if (!nick) return;
+  state.dmUnread[nick] = 0;
+  const latest = message || latestKnownDmMsg(nick);
+  if (latest) advanceReadMarker(readState.dms, nick.toLowerCase(), latest);
+  saveReadState();
+}
+function noteMentionArrival(m) {
+  state.unreadMentions[m.channel_id] = (state.unreadMentions[m.channel_id] || 0) + 1;
+  if (state.mentionsItems &&
+      !state.mentionsItems.some((i) => i.message_id === m.id)) {
+    const chan = channelById(m.channel_id);
+    state.mentionsItems.unshift({
+      message_id: m.id, channel_id: m.channel_id,
+      channel_name: chan ? chan.name : m.channel_id,
+      channel_kind: chan ? chan.type : "text",
+      author: m.author, content: String(m.content || "").slice(0, 300),
+      timestamp: m.timestamp, system: !!m.system,
+    });
+    state.mentionsItems = state.mentionsItems.slice(0, 100);
+  }
+  state.mentionsUnread++;
+  updateMentionsBadge();
+  if (!$("mentions-panel").classList.contains("hidden")) renderMentionsPanel();
+}
+// Welcome: aplica os contadores do servidor e inicializa marcador de
+// quem nunca teve (aparelho novo não inunda com o histórico inteiro).
+function applyWelcomeUnread(msg) {
+  const unread = msg.unread || {};
+  state.unread = {};
+  state.unreadMentions = {};
+  for (const [id, counts] of Object.entries(unread.channels || {})) {
+    if (counts && counts.unread) state.unread[id] = counts.unread;
+    if (counts && counts.mentions) state.unreadMentions[id] = counts.mentions;
+  }
+  state.dmUnread = {};
+  for (const [nick, n] of Object.entries(unread.dms || {})) {
+    if (n) state.dmUnread[nick] = n;
+  }
+  state.mentionsUnread = Number(unread.mentions_unread) || 0;
+  const meta = state.historyMeta || {};
+  for (const [id, m] of Object.entries(meta.channels || {})) {
+    if (!readState.channels[id] && m && m.last_id)
+      readState.channels[id] = { id: m.last_id, ts: m.last_ts || 0 };
+  }
+  for (const [nick, m] of Object.entries(meta.dms || {})) {
+    const key = nick.toLowerCase();
+    if (!readState.dms[key] && m && m.last_id)
+      readState.dms[key] = { id: m.last_id, ts: m.last_ts || 0 };
+  }
+  saveReadState();
+  // o que já está aberto e visível conta como lido; aba escondida, não
+  if (state.dmCurrent) {
+    if (isViewingDm(state.dmCurrent)) markDmRead(state.dmCurrent);
+  } else if (isViewingChannel(state.voiceChatChannel || state.currentChannel)) {
+    markChannelRead(state.voiceChatChannel || state.currentChannel);
+  }
+  updateMentionsBadge();
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || !state.authed) return;
+  // voltou para a aba: o que está aberto foi visto agora
+  if (state.dmCurrent) markDmRead(state.dmCurrent);
+  else if (chatVisibleNow()) markChannelRead(state.currentChannel);
+  renderChannels();
+});
+
 function stageIsActive() {
   return !!voice.channelId || layout.ytPanelOpen || !!(yt.server && yt.server.current);
 }
 function setChatOpen(open) {
   layout.chatOpen = open;
-  if (open) { layout.chatUnread = 0; }
+  if (open) {
+    layout.chatUnread = 0;
+    if (!state.dmCurrent && !document.hidden) {
+      markChannelRead(state.currentChannel);
+      renderChannels();
+    }
+  }
   updateLayout();
   if (open) scrollMessages();
 }
@@ -1196,7 +1442,8 @@ function sendHello(force = false) {
   const ok = send({ event: "hello", name: state.name, user_id: myUserId,
     senha: state.senha, dono_senha: state.donoSenha, pin_code: state.pinCode,
     open_channel: state.dmCurrent ? "" : state.currentChannel,
-    open_dm: state.dmCurrent || "" });
+    open_dm: state.dmCurrent || "",
+    read_state: readState });
   if (ok) state.helloSent = true;
   return ok;
 }
@@ -1330,6 +1577,8 @@ function handleServerEvent(msg) {
         const firstText = state.channels.find((c) => c.type === "text");
         if (firstText) state.currentChannel = firstText.id;
       }
+      applyWelcomeUnread(msg);
+      send({ event: "request_mentions" });
       updateAdminVisibility();
       renderChannels(); renderMessages(); renderMembers(); updatePinsUi();
       maybeShowRules();
@@ -1491,6 +1740,11 @@ function handleServerEvent(msg) {
       state.loadedChannels.add(msg.channel_id);
       if (!state.dmCurrent && msg.channel_id === state.currentChannel) {
         renderMessages(); updatePinsUi();
+        if (chatVisibleNow()) { markChannelRead(msg.channel_id); renderChannels(); }
+      }
+      if (pendingJump && pendingJump.channel_id === msg.channel_id) {
+        const jump = pendingJump; pendingJump = null;
+        jumpToMessage(jump.channel_id, jump.message_id);
       }
       break;
     }
@@ -1501,6 +1755,7 @@ function handleServerEvent(msg) {
       state.loadedDms.add(nick.toLowerCase());
       if (state.dmCurrent && state.dmCurrent.toLowerCase() === nick.toLowerCase()) {
         renderMessages();
+        if (!document.hidden) { markDmRead(nick); renderChannels(); }
       }
       break;
     }
@@ -1522,6 +1777,7 @@ function handleServerEvent(msg) {
       if (m.id && chanList.some((x) => x.id === m.id)) break; // duplicada
       chanList.push(m);
       const viewing = !state.dmCurrent && m.channel_id === state.currentChannel;
+      const mentionedMe = m.author_id !== myUserId && mentionsName(m.content, state.name);
       if (viewing) {
         appendMessageEl(m);
         if (stageIsActive() && !layout.chatOpen && m.author_id !== myUserId) {
@@ -1530,11 +1786,19 @@ function handleServerEvent(msg) {
         } else {
           scrollMessages();
         }
-      } else if (m.author_id !== myUserId) {
-        state.unread[m.channel_id] = (state.unread[m.channel_id] || 0) + 1;
-        renderChannels();
       }
-      const mentionedMe = maybeNotifyMention(m);
+      if (m.author_id !== myUserId && !(m.system && !mentionedMe)) {
+        if (isViewingChannel(m.channel_id)) {
+          markChannelRead(m.channel_id, m);
+        } else {
+          state.unread[m.channel_id] = (state.unread[m.channel_id] || 0) + 1;
+          if (mentionedMe) noteMentionArrival(m);
+          renderChannels();
+        }
+      } else if (m.author_id === myUserId && isViewingChannel(m.channel_id)) {
+        markChannelRead(m.channel_id, m);
+      }
+      maybeNotifyMention(m);
       if (!mentionedMe && m.author_id !== myUserId) {
         const visible = m.channel_id === state.currentChannel &&
           !(stageIsActive() && !layout.chatOpen) && !document.hidden;
@@ -1547,7 +1811,15 @@ function handleServerEvent(msg) {
       const list = state.messages[m.channel_id] || [];
       const i = list.findIndex((x) => x.id === m.id);
       if (i >= 0) list[i] = m;
-      if (!state.dmCurrent && m.channel_id === state.currentChannel) renderMessages(false);
+      clearPendingReactions(m.id); // servidor refletiu: trava solta
+      if (!state.dmCurrent && m.channel_id === state.currentChannel)
+        refreshMessageEl(m);
+      break;
+    }
+    case "mentions": {
+      state.mentionsItems = Array.isArray(msg.items) ? msg.items : [];
+      updateMentionsBadge();
+      if (!$("mentions-panel").classList.contains("hidden")) renderMentionsPanel();
       break;
     }
     case "message_deleted": {
@@ -1622,6 +1894,8 @@ function handleServerEvent(msg) {
         appendMessageEl(m);
         scrollMessages();
         if (!mine) playSound("message");
+        if (!document.hidden) markDmRead(other, m);
+        else if (!mine) state.dmUnread[other] = (state.dmUnread[other] || 0) + 1;
       } else if (!mine) {
         state.dmUnread[other] = (state.dmUnread[other] || 0) + 1;
         if (settings.notifications) playSound("mention");
@@ -1632,6 +1906,16 @@ function handleServerEvent(msg) {
         }
       }
       renderChannels();
+      break;
+    }
+    case "dm_message_updated": {
+      const m = msg.message;
+      const other = m.from.toLowerCase() === state.name.toLowerCase() ? m.to : m.from;
+      const list = state.dms[other] || [];
+      const i = list.findIndex((x) => x.id === m.id);
+      if (i >= 0) list[i] = m;
+      if (state.dmCurrent && state.dmCurrent.toLowerCase() === other.toLowerCase())
+        refreshMessageEl(m);
       break;
     }
     case "dm_typing": {
@@ -1855,9 +2139,11 @@ function renderChannels() {
     ? ` draggable="true" data-drag-channel="${escapeHtml(c.id)}" title="Arraste para reordenar ou mudar de categoria"` : "";
   const textRow = (c) => {
     const unread = state.unread[c.id] || 0;
-    return `<div class="channel ${!state.dmCurrent && !state.voiceChatChannel && c.id === state.currentChannel ? "active" : ""} ${unread ? "unread" : ""}" data-text-channel="${escapeHtml(c.id)}"${dragAttrs(c)}>
+    const mentionUnread = state.unreadMentions[c.id] || 0;
+    return `<div class="channel ${!state.dmCurrent && !state.voiceChatChannel && c.id === state.currentChannel ? "active" : ""} ${unread ? "unread" : ""} ${mentionUnread ? "mention-unread" : ""}" data-text-channel="${escapeHtml(c.id)}"${dragAttrs(c)}>
       <span class="hash">${c.private ? "🔒" : "#"}</span><span>${escapeHtml(c.name)}</span>${c.slowmode_secs ? `<span class="slow-tag" title="Modo lento: uma mensagem a cada ${c.slowmode_secs}s por pessoa">🐌 ${c.slowmode_secs}s</span>` : ""}
-      ${unread ? `<span class="badge">${unread}</span>` : ""}
+      ${mentionUnread ? `<span class="badge mention-badge" title="${mentionUnread} menção(ões) não-lida(s)">@${unreadBadgeLabel(mentionUnread)}</span>` : ""}
+      ${unread ? `<span class="badge">${unreadBadgeLabel(unread)}</span>` : ""}
       ${canManage || can("timeout") ? `<button class="chan-menu-btn" data-chan-menu="${escapeHtml(c.id)}" title="Opções do canal">⋯</button>` : ""}</div>`;
   };
   const voiceRow = (c) => {
@@ -1865,7 +2151,7 @@ function renderChannels() {
     const unread = state.unread[c.id] || 0;
     let html = `<div class="channel ${voice.channelId === c.id ? "active" : ""}" data-voice-channel="${escapeHtml(c.id)}" title="${c.afk ? "Sala AFK: quem fica mudo por " + escapeHtml(afkMinutesLabel(state.server.afk_minutes || 60)) + " cai aqui" : "Clique para entrar na voz"}"${dragAttrs(c)}>
       <span class="hash">${c.afk ? "💤" : c.private ? "🔒" : "🔊"}</span><span>${escapeHtml(c.name)}</span>${c.afk ? `<span class="afk-tag" title="Sala AFK automática">AFK</span>` : ""}
-      <button class="chan-menu-btn voice-chat-btn ${state.voiceChatChannel === c.id ? "on" : ""}" data-voice-chat="${escapeHtml(c.id)}" title="Chat de texto desta sala de voz">💬${unread ? `<span class="badge">${unread}</span>` : ""}</button>
+      <button class="chan-menu-btn voice-chat-btn ${state.voiceChatChannel === c.id ? "on" : ""}" data-voice-chat="${escapeHtml(c.id)}" title="Chat de texto desta sala de voz">💬${state.unreadMentions[c.id] ? `<span class="badge mention-badge">@</span>` : ""}${unread ? `<span class="badge">${unreadBadgeLabel(unread)}</span>` : ""}</button>
       ${canManage ? `<button class="chan-menu-btn" data-chan-menu="${escapeHtml(c.id)}" title="Opções do canal">⋯</button>` : ""}</div>`;
     if (occupants.length) {
       html += `<div class="voice-occupants">` + occupants.map((u) => `
@@ -1907,7 +2193,7 @@ function renderChannels() {
       html += `<div class="channel dm-row ${state.dmCurrent && state.dmCurrent.toLowerCase() === nick.toLowerCase() ? "active" : ""} ${unread ? "unread" : ""}" data-dm="${escapeHtml(nick)}">
         ${online ? avatarWithStatusHtml(online) : avatarHtml(nick)}
         <span>${nameHtml(nick, !!(online && online.is_owner))}</span>
-        ${unread ? `<span class="badge">${unread}</span>` : ""}</div>`;
+        ${unread ? `<span class="badge">${unreadBadgeLabel(unread)}</span>` : ""}</div>`;
     }
   }
   html += `<div class="chan-group" data-drop-cat=""><span>Canais de voz</span>${canCreate ? `<button data-create="voice" title="Criar canal de voz">＋</button>` : ""}</div>`;
@@ -2114,7 +2400,7 @@ function selectTextChannel(id) {
   state.dmCurrent = null;
   $("btn-dm-call").classList.add("hidden");
   state.voiceChatChannel = null;
-  state.unread[id] = 0;
+  markChannelRead(id);
   clearReply();
   closeHeadPanels();
   clearTimeout(searchTimer);
@@ -2149,7 +2435,7 @@ function selectVoiceChat(id) {
   requestChannelHistory(id);
   state.dmCurrent = null;
   $("btn-dm-call").classList.add("hidden");
-  state.unread[id] = 0;
+  markChannelRead(id);
   clearReply();
   closeHeadPanels();
   clearTimeout(searchTimer);
@@ -2173,7 +2459,7 @@ function selectDm(nick) {
   state.dmCurrent = nick;
   requestDmHistory(nick);
   state.voiceChatChannel = null;
-  state.dmUnread[nick] = 0;
+  markDmRead(nick);
   if (!state.dms[nick]) state.dms[nick] = [];
   clearReply();
   closeHeadPanels();
@@ -2242,9 +2528,16 @@ function messageEl(m) {
   const div = document.createElement("div");
   div.className = "msg" + (mentioned ? " mentioned" : "") + (m.system ? " system-msg" : "");
   div.dataset.messageId = m.id;
-  const reactions = (m.reactions || []).map((r) =>
-    `<button class="reaction ${r.users.includes(myUserId) ? "mine" : ""}" data-reaction="${escapeHtml(r.emoji)}" title="${r.users.length} reação(ões)">${reactionLabel(r.emoji)} ${r.users.length}</button>`
-  ).join("");
+  let shownReactions = m.reactions || [];
+  for (const [key, pending] of pendingReactions) {
+    const [mid, emoji] = key.split("\n");
+    if (mid === m.id)
+      shownReactions = optimisticReactions(shownReactions, emoji, myUserId, pending.wantMine);
+  }
+  const reactions = shownReactions.map((r) => {
+    const pending = pendingReactions.has(reactionPendingKey(m.id, r.emoji));
+    return `<button class="reaction ${r.users.includes(myUserId) ? "mine" : ""} ${pending ? "pending" : ""}" data-reaction="${escapeHtml(r.emoji)}" title="${r.users.length} reação(ões)${pending ? " (enviando…)" : ""}">${reactionLabel(r.emoji)} ${r.users.length}</button>`;
+  }).join("");
   const isPinned = !isDm && (state.pins[m.channel_id] || []).includes(m.id);
   const quote = m.reply_to
     ? `<div class="reply-quote" data-reply-target="${escapeHtml(m.reply_to.id)}" title="Ir até a mensagem original">↩ <b>@${escapeHtml(m.reply_to.author)}</b> ${escapeHtml(m.reply_to.content)}</div>`
@@ -2264,6 +2557,7 @@ function messageEl(m) {
       <div class="msg-head"><span class="msg-author" style="color:${authorColor}">${m.system ? escapeHtml(author) : nameHtml(author, isOwnerName(author))}</span>${m.system ? ' <span class="role-badge system-badge" title="Mensagem automática do servidor">sistema</span>' : ""}
       <span class="msg-time">${formatTime(m.timestamp)}</span>${isPinned ? ' <span class="msg-pin-mark" title="Mensagem fixada">📌</span>' : ""}</div>
       ${m.content ? `<div class="msg-content">${renderContent(m.content)}${m.edited ? ' <span class="msg-edited">(editado)</span>' : ""}</div>` : ""}
+      ${linkPreviewCardHtml(m.link_preview)}
       ${attachmentHtml(m.attachment)}
       ${reactions ? `<div class="reactions">${reactions}</div>` : ""}
     </div>
@@ -2278,6 +2572,8 @@ function messageEl(m) {
     </div>`}`;
   const img = div.querySelector("[data-lightbox]");
   if (img) img.addEventListener("click", () => openLightbox(img.dataset.lightbox));
+  const previewImg = div.querySelector(".link-preview-img");
+  if (previewImg) previewImg.addEventListener("error", () => previewImg.remove());
   div.querySelectorAll("[data-spoiler]").forEach((sp) =>
     sp.addEventListener("click", () => sp.classList.add("revealed")));
   // clicar no nome/avatar abre o cartão de perfil (não nas mensagens do sistema)
@@ -2299,12 +2595,12 @@ function messageEl(m) {
     if (quoteEl) quoteEl.addEventListener("click", () => jumpToMessage(m.channel_id, m.reply_to.id));
     div.querySelectorAll("[data-react],[data-reaction]").forEach((btn) =>
       btn.addEventListener("click", () =>
-        send({ event: "reaction", channel_id: m.channel_id, message_id: m.id, emoji: btn.dataset.react || btn.dataset.reaction })));
+        sendReaction(m, btn.dataset.react || btn.dataset.reaction)));
     div.querySelector("[data-react-logo]").addEventListener("click", () =>
-      send({ event: "reaction", channel_id: m.channel_id, message_id: m.id, emoji: "fst-logo" }));
+      sendReaction(m, "fst-logo"));
     div.querySelector("[data-react-more]").addEventListener("click", (e) =>
       openEmojiPanel(e.clientX, e.clientY, Object.assign(
-        (emoji) => send({ event: "reaction", channel_id: m.channel_id, message_id: m.id, emoji }),
+        (emoji) => sendReaction(m, emoji),
         { reaction: true })));
     const editBtn = div.querySelector("[data-edit]");
     if (editBtn) editBtn.addEventListener("click", () => startEditMessage(div, m));
@@ -2319,25 +2615,69 @@ function messageEl(m) {
 
 function startEditMessage(div, m) {
   const body = div.querySelector(".msg-body");
-  const old = body.innerHTML;
+  const lines = String(m.content || "").split("\n").length;
   body.innerHTML = `<div class="msg-edit-box">
-      <input type="text" maxlength="2000" value="${escapeHtml(m.content)}">
-      <button class="btn-small" data-save>Salvar</button>
-      <button class="btn-small" data-cancel>Cancelar</button></div>`;
-  const input = body.querySelector("input");
+      <textarea maxlength="2000" rows="${Math.min(8, Math.max(2, lines))}"></textarea>
+      <div class="msg-edit-actions">
+        <button class="btn-small" data-save>Salvar</button>
+        <button class="btn-small" data-cancel>Cancelar</button>
+      </div>
+      <small class="msg-edit-hint">Enter salva · Shift+Enter quebra linha · Esc cancela</small></div>`;
+  const input = body.querySelector("textarea");
+  input.value = m.content; // quebras de linha preservadas, sem achatar
   input.focus(); input.setSelectionRange(input.value.length, input.value.length);
   const save = () => {
     const content = input.value.trim();
     if (content && content !== m.content)
       send({ event: "edit_message", channel_id: m.channel_id, message_id: m.id, content });
-    else body.innerHTML = old;
+    else refreshMessageEl(m);
   };
   body.querySelector("[data-save]").addEventListener("click", save);
-  body.querySelector("[data-cancel]").addEventListener("click", () => renderMessages(false));
+  body.querySelector("[data-cancel]").addEventListener("click", () => refreshMessageEl(m));
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") save();
-    if (e.key === "Escape") renderMessages(false);
+    const action = editKeyAction(e.key, e.shiftKey);
+    if (action === "save") { e.preventDefault(); save(); }
+    if (action === "cancel") { e.preventDefault(); refreshMessageEl(m); }
+    // "newline" (Shift+Enter): comportamento padrão do textarea
   });
+}
+// Troca só o quadro da mensagem (reação/prévia/edição) sem redesenhar
+// a conversa inteira nem perder a rolagem.
+function refreshMessageEl(m) {
+  const wrap = $("messages");
+  const el = wrap.querySelector(`.msg[data-message-id="${CSS.escape(m.id)}"]`);
+  if (el) el.replaceWith(messageEl(m));
+}
+// Reação: feedback imediato do estado pretendido + trava curta por
+// mensagem+emoji — clique duplo não alterna duas vezes. A trava solta
+// quando o servidor reflete (message_updated) ou em 4s sem resposta.
+function sendReaction(m, emoji) {
+  if (!emoji) return;
+  const key = reactionPendingKey(m.id, emoji);
+  if (pendingReactions.has(key)) return; // já enviando esta reação
+  const entry = (m.reactions || []).find((r) => r.emoji === emoji);
+  const wantMine = !(entry && entry.users.includes(myUserId));
+  const timer = setTimeout(() => {
+    pendingReactions.delete(key);
+    refreshMessageEl(m); // sem confirmação: volta ao estado do servidor
+  }, 4000);
+  pendingReactions.set(key, { wantMine, timer });
+  refreshMessageEl(m);
+  const sent = send({ event: "reaction", channel_id: m.channel_id, message_id: m.id, emoji });
+  if (!sent) {
+    clearTimeout(timer);
+    pendingReactions.delete(key);
+    refreshMessageEl(m);
+    toast("Sem conexão — a reação não foi enviada.");
+  }
+}
+function clearPendingReactions(messageId) {
+  for (const [key, pending] of [...pendingReactions]) {
+    if (key.split("\n")[0] === messageId) {
+      clearTimeout(pending.timer);
+      pendingReactions.delete(key);
+    }
+  }
 }
 
 function renderMessages(scroll = true) {
@@ -2431,6 +2771,54 @@ function jumpToMessage(channelId, messageId) {
 function closeHeadPanels() {
   $("pins-panel").classList.add("hidden");
   $("search-panel").classList.add("hidden");
+  $("mentions-panel").classList.add("hidden");
+}
+// Caixa de menções (2.5.0): últimas menções a mim no histórico do
+// servidor; clicar vai até a mensagem e marca como lida neste aparelho.
+function renderMentionsPanel() {
+  const panel = $("mentions-panel");
+  const items = state.mentionsItems;
+  if (!items) {
+    panel.innerHTML = `<h4>@ Menções</h4><p class="panel-empty">Carregando…</p>`;
+    return;
+  }
+  const unread = countUnreadMentions(items, readState);
+  panel.innerHTML = `<h4>@ Menções (${items.length})${unread ? ` · ${unread} não-lida(s)` : ""}</h4>` +
+    (items.length
+      ? `<div class="mentions-actions"><button class="btn-small" data-mentions-read-all>Marcar todas como lidas</button></div>` +
+        items.map((item) => `
+      <div class="panel-item ${mentionIsUnread(item, readState) ? "mention-unread-item" : ""}" data-mention-jump="${escapeHtml(item.message_id)}" title="Ir até a mensagem">
+        ${avatarHtml(item.author)}
+        <div class="p-body">
+          <div class="p-head"><b>${escapeHtml(item.author)}</b> em ${item.channel_kind === "voice" ? "🔊" : "#"}${escapeHtml(item.channel_name)} · ${formatTime(item.timestamp)}${mentionIsUnread(item, readState) ? ' <span class="mention-new">nova</span>' : ""}</div>
+          <div class="p-text">${escapeHtml(item.content)}</div>
+        </div>
+      </div>`).join("")
+      : `<p class="panel-empty">Ninguém mencionou você ainda. Quando chamarem com @${escapeHtml(state.name || "seu-apelido")}, aparece aqui.</p>`);
+  panel.querySelector("[data-mentions-read-all]")?.addEventListener("click", () => {
+    readState.mentions_ts = items.length
+      ? Math.max(...items.map((i) => Number(i.timestamp) || 0))
+      : Date.now() + state.serverOffsetMs;
+    readState.mentions_read_ids = [];
+    saveReadState();
+    updateMentionsBadge();
+    renderMentionsPanel();
+  });
+  panel.querySelectorAll("[data-mention-jump]").forEach((el) =>
+    el.addEventListener("click", () => {
+      const item = items.find((i) => i.message_id === el.dataset.mentionJump);
+      if (!item) return;
+      markMentionItemsRead((i) => i.message_id === item.message_id);
+      closeHeadPanels();
+      const chan = channelById(item.channel_id);
+      if (chan && chan.type === "voice") selectVoiceChat(item.channel_id);
+      else selectTextChannel(item.channel_id);
+      if (state.loadedChannels.has(item.channel_id)) {
+        jumpToMessage(item.channel_id, item.message_id);
+      } else {
+        pendingJump = { channel_id: item.channel_id, message_id: item.message_id };
+      }
+    }));
 }
 function updatePinsUi() {
   if (state.dmCurrent) return;
@@ -3818,6 +4206,7 @@ function renderAdminServer(snap) {
         `<option value="${escapeHtml(c.id)}" ${c.id === current ? "selected" : ""}>#${escapeHtml(c.name)}</option>`).join("");
   }
   updateWelcomePreview();
+  fillCheck("admin-link-preview-enabled", srv.link_preview_enabled !== false);
   fillCheck("admin-rules-enabled", !!srv.rules_enabled);
   fill("admin-rules-text", srv.rules_text || "");
   const rulesStatus = $("admin-rules-status");
@@ -7136,6 +7525,11 @@ function init() {
       channel_id: $("admin-welcome-channel").value,
     });
   });
+  $("admin-link-preview-save").addEventListener("click", () => {
+    ownerAction("set_link_preview", {
+      enabled: $("admin-link-preview-enabled").checked,
+    });
+  });
   $("admin-afk-save").addEventListener("click", () => {
     const minutes = Math.floor(Number($("admin-afk-minutes").value) || 0);
     if (minutes < 1 || minutes > 1440) {
@@ -7171,6 +7565,16 @@ function init() {
   $("msg-input").addEventListener("click", updateAutocomplete);
   $("msg-input").addEventListener("blur", () => setTimeout(closeAutocomplete, 150));
   $("reply-cancel").addEventListener("click", () => { clearReply(); $("msg-input").focus(); });
+  $("btn-mentions").addEventListener("click", () => {
+    const panel = $("mentions-panel");
+    const opening = panel.classList.contains("hidden");
+    closeHeadPanels();
+    if (opening) {
+      renderMentionsPanel();
+      panel.classList.remove("hidden");
+      send({ event: "request_mentions" });
+    }
+  });
   $("btn-pins").addEventListener("click", () => {
     const panel = $("pins-panel");
     const opening = panel.classList.contains("hidden");
@@ -7186,7 +7590,7 @@ function init() {
     if (e.key === "Escape") { closeHeadPanels(); e.target.blur(); }
   });
   document.addEventListener("click", (e) => {
-    if (!e.target.closest("#pins-panel, #btn-pins, #search-panel, #search-input"))
+    if (!e.target.closest("#pins-panel, #btn-pins, #search-panel, #search-input, #mentions-panel, #btn-mentions"))
       closeHeadPanels();
   });
 

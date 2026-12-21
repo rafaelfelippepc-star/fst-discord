@@ -136,6 +136,15 @@ const ZOMBIE_TIMEOUT_MS: i64 = 75_000;
 /// dentro desta janela é o mesmo pedido, não entra duas vezes.
 const YT_ENQUEUE_DEDUP_MS: i64 = 2_000;
 const MAX_GAME_NAME: usize = 40;
+/// Pacote 2.5.0: caixa de menções (últimas N), não-lidas offline e
+/// prévia de link buscada pelo servidor com travas anti-SSRF.
+const MAX_MENTIONS_LIST: usize = 100;
+const LINK_PREVIEW_TIMEOUT_SECS: u64 = 5;
+const LINK_PREVIEW_MAX_BYTES: usize = 256 * 1024;
+const LINK_PREVIEW_MAX_REDIRECTS: usize = 3;
+const LINK_PREVIEW_CACHE_MAX: usize = 200;
+const LINK_PREVIEW_CACHE_TTL_MS: i64 = 6 * 60 * 60 * 1000; // 6h
+const LINK_PREVIEW_FAIL_TTL_MS: i64 = 10 * 60 * 1000; // falha: 10min
 const MAX_AUTOMOD_WORD_LEN: usize = 80;
 const MIN_AFK_MINUTES: i64 = 1;
 const MAX_AFK_MINUTES: i64 = 24 * 60;
@@ -204,6 +213,20 @@ pub struct ReplyRef {
     pub content: String,
 }
 
+/// Cartão de prévia de link (pacote 2.5.0): buscado pelo servidor,
+/// guardado junto da mensagem. Só texto já limpo — o cliente escapa
+/// tudo de novo ao montar o cartão (nada do site executa aqui).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LinkPreview {
+    pub url: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    pub domain: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
@@ -228,6 +251,9 @@ pub struct ChatMessage {
     /// mensagem do sistema/servidor (boas-vindas): não é uma pessoa
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub system: bool,
+    /// prévia do primeiro link da mensagem (2.5.0; data antigo sem ela)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_preview: Option<LinkPreview>,
 }
 
 /// Anexo de uma mensagem (snapshot dos metadados; o arquivo em si fica em
@@ -310,6 +336,9 @@ pub struct DmMessage {
     pub timestamp: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment: Option<Attachment>,
+    /// prévia do primeiro link da DM (2.5.0; data antigo sem ela)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_preview: Option<LinkPreview>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -503,6 +532,9 @@ pub struct ServerSettings {
     /// todo mundo (menos o dono) aceita de novo na próxima entrada
     #[serde(default = "default_rules_version")]
     pub rules_version: i64,
+    /// prévia de link nas mensagens (2.5.0; dono desliga no painel)
+    #[serde(default = "default_true")]
+    pub link_preview_enabled: bool,
 }
 impl Default for ServerSettings {
     fn default() -> Self {
@@ -519,6 +551,7 @@ impl Default for ServerSettings {
             rules_enabled: false,
             rules_text: String::new(),
             rules_version: default_rules_version(),
+            link_preview_enabled: true,
         }
     }
 }
@@ -875,6 +908,9 @@ struct AppState {
     /// tarefa save_loop grava no máximo a cada SAVE_DEBOUNCE_MS
     save_state: std::sync::Mutex<SaveState>,
     save_notify: Notify,
+    /// cache de prévia de link: url -> (quando, prévia ou falha).
+    /// Só em memória: reiniciar limpa e a próxima mensagem refaz.
+    link_preview_cache: std::sync::Mutex<HashMap<String, (i64, Option<LinkPreview>)>>,
 }
 
 /// Estado do salvador em lote. `dirty_since_ms` = primeira mudança ainda
@@ -1871,6 +1907,7 @@ fn server_public_json(data: &PersistedData) -> serde_json::Value {
         "rules_enabled": data.server.rules_enabled,
         "rules_text": data.server.rules_text,
         "rules_version": data.server.rules_version,
+        "link_preview_enabled": data.server.link_preview_enabled,
     })
 }
 /// Apaga um cargo e limpa quem tinha ele. Devolve o cargo removido.
@@ -2413,6 +2450,7 @@ fn default_data() -> PersistedData {
             reply_to: None,
             attachment: None,
             system: true,
+            link_preview: None,
         }],
     );
     PersistedData {
@@ -3330,6 +3368,828 @@ fn history_meta(
     serde_json::json!({ "channels": channels, "dms": dms })
 }
 
+// ---------------------------------------------------------------------------
+// Pacote 2.5.0: menções com fronteira, não-lidas offline, caixa de
+// menções e prévia de link (buscada pelo servidor, anti-SSRF)
+// ---------------------------------------------------------------------------
+
+/// Menção de verdade no servidor, mesma regra do cliente: "@Rafael"
+/// vale; "@Rafael2" (outra pessoa), "email@Rafael.com" e "oi@Rafael"
+/// (colado numa palavra) não. Ponto final de frase ("@Rafael.") vale.
+fn content_mentions_name(content: &str, name: &str) -> bool {
+    let nick = name.trim().to_lowercase();
+    if nick.is_empty() {
+        return false;
+    }
+    let lower = content.to_lowercase();
+    let needle = format!("@{}", nick);
+    let chars: Vec<char> = lower.chars().collect();
+    let needle_chars: Vec<char> = needle.chars().collect();
+    if needle_chars.len() > chars.len() {
+        return false;
+    }
+    for start in 0..=(chars.len() - needle_chars.len()) {
+        if chars[start..start + needle_chars.len()] != needle_chars[..] {
+            continue;
+        }
+        // antes do @: começo ou caractere que não é letra/número/_/.
+        if start > 0 {
+            let prev = chars[start - 1];
+            if prev.is_alphanumeric() || prev == '_' || prev == '.' {
+                continue;
+            }
+        }
+        // depois do apelido: não pode continuar o nome (letra/número/_)
+        // nem ser domínio de e-mail (".com"); ponto de frase vale.
+        let after = start + needle_chars.len();
+        if after < chars.len() {
+            let next = chars[after];
+            if next.is_alphanumeric() || next == '_' {
+                continue;
+            }
+            if next == '.'
+                && chars.get(after + 1).map(|c| c.is_alphanumeric()).unwrap_or(false)
+            {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Marcador de leitura que o aparelho manda no hello: última mensagem
+/// vista por canal/DM. Ausente = aparelho novo (não-lidas começam do
+/// zero, sem inundar com o histórico inteiro).
+#[derive(Debug, Clone, Default)]
+struct ReadMarker {
+    id: String,
+    ts: i64,
+}
+fn parse_read_markers(v: &serde_json::Value) -> HashMap<String, ReadMarker> {
+    let mut out = HashMap::new();
+    if let Some(obj) = v.as_object() {
+        for (key, val) in obj.iter().take(200) {
+            if key.len() > 80 {
+                continue;
+            }
+            let id = val.get("id").and_then(|x| x.as_str()).unwrap_or("");
+            let ts = val.get("ts").and_then(|x| x.as_i64()).unwrap_or(0);
+            if id.len() <= 64 && ts >= 0 {
+                out.insert(key.clone(), ReadMarker { id: id.to_string(), ts });
+            }
+        }
+    }
+    out
+}
+
+/// Quantas mensagens depois do marcador contam como não-lidas e
+/// quantas delas mencionam a pessoa. Própria mensagem nunca conta;
+/// mensagem do sistema (boas-vindas) só conta se mencionar a pessoa.
+fn unread_counts(
+    list: &[ChatMessage],
+    marker: Option<&ReadMarker>,
+    my_name: &str,
+    my_user_id: &str,
+) -> (usize, usize) {
+    let Some(marker) = marker else { return (0, 0) };
+    // posição do marcador na lista; se ele já saiu do histórico
+    // guardado (teto por canal), vale o relógio dele
+    let start = match list.iter().rposition(|m| m.id == marker.id) {
+        Some(pos) => pos + 1,
+        None => list.iter().position(|m| m.timestamp > marker.ts).unwrap_or(list.len()),
+    };
+    let mut unread = 0usize;
+    let mut mentions = 0usize;
+    for m in &list[start..] {
+        if m.author_id == my_user_id || profile_key(&m.author) == profile_key(my_name) {
+            continue;
+        }
+        let mentioned = content_mentions_name(&m.content, my_name);
+        if m.system && !mentioned {
+            continue;
+        }
+        unread += 1;
+        if mentioned {
+            mentions += 1;
+        }
+    }
+    (unread, mentions)
+}
+
+/// Não-lidas de DM depois do marcador (só mensagens do outro lado).
+fn dm_unread_count(list: &[DmMessage], marker: Option<&ReadMarker>, my_name: &str) -> usize {
+    let Some(marker) = marker else { return 0 };
+    let start = match list.iter().rposition(|m| m.id == marker.id) {
+        Some(pos) => pos + 1,
+        None => list.iter().position(|m| m.timestamp > marker.ts).unwrap_or(list.len()),
+    };
+    list[start..]
+        .iter()
+        .filter(|m| profile_key(&m.from) != profile_key(my_name))
+        .count()
+}
+
+/// Caixa de menções: varre o histórico guardado dos canais que a
+/// pessoa pode ver (privado sem acesso nem entra), mais recentes
+/// primeiro, teto MAX_MENTIONS_LIST. Própria mensagem fora.
+fn mentions_for(
+    data: &PersistedData,
+    name: &str,
+    user_id: &str,
+    is_owner: bool,
+) -> Vec<serde_json::Value> {
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    for chan in visible_channels(data, name, is_owner) {
+        let Some(list) = data.messages.get(&chan.id) else { continue };
+        for m in list {
+            if m.author_id == user_id || profile_key(&m.author) == profile_key(name) {
+                continue;
+            }
+            if !content_mentions_name(&m.content, name) {
+                continue;
+            }
+            out.push(serde_json::json!({
+                "message_id": m.id,
+                "channel_id": chan.id,
+                "channel_name": chan.name,
+                "channel_kind": chan.kind,
+                "author": m.author,
+                "content": m.content.chars().take(300).collect::<String>(),
+                "timestamp": m.timestamp,
+                "system": m.system,
+            }));
+        }
+    }
+    out.sort_by_key(|m| std::cmp::Reverse(m["timestamp"].as_i64().unwrap_or(0)));
+    out.truncate(MAX_MENTIONS_LIST);
+    out
+}
+
+// --- prévia de link -------------------------------------------------------
+// O servidor busca a página (nunca o aparelho de quem lê) com travas:
+// só http/https nas portas padrão, sem usuário/senha na URL, host que
+// resolve SÓ para IP público (localhost/LAN/metadata barrados, também
+// após redirecionamento), IP fixado no curl (--resolve) contra DNS
+// rebinding, sem proxy, sem cookies, timeout curto, teto de bytes,
+// só HTML. Falha em qualquer ponto = sem cartão, mensagem normal.
+
+#[derive(Debug, Clone, PartialEq)]
+struct PreviewUrl {
+    scheme: String, // http | https
+    host: String,   // minúsculas, sem colchetes
+    port: u16,
+    path_query: String, // /caminho?query (nunca vazio)
+}
+impl PreviewUrl {
+    fn full(&self) -> String {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        format!("{}://{}{}", self.scheme, host, self.path_query)
+    }
+}
+
+/// Primeiro link http(s) da mensagem que merece prévia: ignora anexo
+/// do próprio FST (/uploads/), YouTube (já tem player) e link dentro
+/// de bloco de código. Pontuação final de frase não entra no link.
+fn first_preview_url(content: &str) -> Option<String> {
+    // tira blocos ```...``` e código `inline`: link ali é exemplo, não cartão
+    let mut clean = String::with_capacity(content.len());
+    let mut rest = content;
+    loop {
+        if let Some(pos) = rest.find("```") {
+            clean.push_str(&rest[..pos]);
+            clean.push(' ');
+            let after = &rest[pos + 3..];
+            match after.find("```") {
+                Some(end) => rest = &after[end + 3..],
+                None => break,
+            }
+        } else {
+            clean.push_str(rest);
+            break;
+        }
+    }
+    let mut no_inline = String::with_capacity(clean.len());
+    let mut in_code = false;
+    for ch in clean.chars() {
+        if ch == '`' {
+            in_code = !in_code;
+            no_inline.push(' ');
+        } else if in_code {
+            no_inline.push(' ');
+        } else {
+            no_inline.push(ch);
+        }
+    }
+    for token in no_inline.split_whitespace() {
+        let start = match (token.find("http://"), token.find("https://")) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => continue,
+        };
+        let raw = token[start..].trim_end_matches(|c| {
+            matches!(c, ')' | ']' | '}' | '.' | ',' | '!' | '?' | ';' | ':' | '"' | '\'' | '>')
+        });
+        if let Some(parsed) = parse_preview_url(raw) {
+            if is_youtube_host(&parsed.host) {
+                continue; // YouTube já tem o player juntos
+            }
+            return Some(parsed.full());
+        }
+    }
+    None
+}
+
+fn is_youtube_host(host: &str) -> bool {
+    matches!(
+        host,
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com"
+            | "youtu.be" | "www.youtu.be" | "youtube-nocookie.com"
+            | "www.youtube-nocookie.com"
+    )
+}
+
+/// Valida e quebra a URL. Só http/https, porta padrão (explícita só
+/// se for a padrão), sem userinfo, host plausível e não-local.
+fn parse_preview_url(raw: &str) -> Option<PreviewUrl> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 2048 || raw.chars().any(|c| c.is_control() || c == ' ') {
+        return None;
+    }
+    let (scheme, rest) = if let Some(r) = raw.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        return None;
+    };
+    let (authority, path_query) = match rest.find(|c| c == '/' || c == '?' || c == '#') {
+        Some(pos) => {
+            let (a, p) = rest.split_at(pos);
+            let p = p.split('#').next().unwrap_or("/");
+            (a, if p.is_empty() { "/".to_string() }
+                else if p.starts_with('?') { format!("/{}", p) }
+                else { p.to_string() })
+        }
+        None => (rest, "/".to_string()),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None; // userinfo fora (phishing/credencial embutida)
+    }
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        // IPv6 literal [::1] ou [::1]:443
+        let close = stripped.find(']')?;
+        let host = &stripped[..close];
+        let tail = &stripped[close + 1..];
+        let port = if tail.is_empty() {
+            None
+        } else {
+            Some(tail.strip_prefix(':')?.parse::<u16>().ok()?)
+        };
+        (host.to_lowercase(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+                (h.to_lowercase(), Some(p.parse::<u16>().ok()?))
+            }
+            _ => (authority.to_lowercase(), None),
+        }
+    };
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port = port.unwrap_or(default_port);
+    if port != default_port {
+        return None; // só porta padrão: nada de varrer serviço interno
+    }
+    if host.is_empty() || host.len() > 253 {
+        return None;
+    }
+    // nomes locais óbvios nem chegam no DNS
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".home")
+        || host.ends_with(".lan")
+        || host.ends_with(".intranet")
+        || host.ends_with(".corp")
+        || !host.contains('.') && host.parse::<IpAddr>().is_err()
+    {
+        return None;
+    }
+    if !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'_')) {
+        return None;
+    }
+    // IP literal já nasce validado aqui; nome é validado na resolução
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !is_public_ip(ip) {
+            return None;
+        }
+    }
+    Some(PreviewUrl {
+        scheme: scheme.to_string(),
+        host,
+        port,
+        path_query,
+    })
+}
+
+/// IP público de verdade? Barra loopback, LAN, link-local (inclui o
+/// metadata 169.254.169.254), CGNAT, documentação, multicast, ULA…
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(o[0] == 0 // 0.0.0.0/8 "esta rede"
+                || o[0] == 10 // LAN
+                || o[0] == 127 // loopback
+                || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT
+                || (o[0] == 169 && o[1] == 254) // link-local + metadata
+                || (o[0] == 172 && (16..=31).contains(&o[1])) // LAN
+                || (o[0] == 192 && o[1] == 168) // LAN
+                || (o[0] == 192 && o[1] == 0) // 192.0.0.0/24 + TEST-NET-1 parcial
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // benchmark
+                || (o[0] == 198 && o[1] == 51) // TEST-NET-2
+                || (o[0] == 203 && o[1] == 0) // TEST-NET-3
+                || o[0] >= 224) // multicast + reservado + broadcast
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentação
+                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)) // discard 100::/64
+        }
+    }
+}
+
+/// Resolve o host e exige TODOS os endereços públicos (um privado no
+/// meio já barra). Devolve o IP que será fixado no curl.
+fn resolve_public_ip(url: &PreviewUrl) -> Option<IpAddr> {
+    use std::net::ToSocketAddrs;
+    if let Ok(ip) = url.host.parse::<IpAddr>() {
+        return if is_public_ip(ip) { Some(ip) } else { None };
+    }
+    let addrs: Vec<SocketAddr> = (url.host.as_str(), url.port)
+        .to_socket_addrs()
+        .ok()?
+        .collect();
+    if addrs.is_empty() || addrs.iter().any(|a| !is_public_ip(a.ip())) {
+        return None;
+    }
+    // prefere IPv4 (curl --resolve com IPv6 também funciona)
+    addrs
+        .iter()
+        .find(|a| a.ip().is_ipv4())
+        .or_else(|| addrs.first())
+        .map(|a| a.ip())
+}
+
+/// Resolve redirecionamento relativo/absoluto contra a URL atual.
+fn resolve_redirect(base: &PreviewUrl, location: &str) -> Option<PreviewUrl> {
+    let loc = location.trim();
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return parse_preview_url(loc);
+    }
+    if let Some(rest) = loc.strip_prefix("//") {
+        return parse_preview_url(&format!("{}://{}", base.scheme, rest));
+    }
+    if loc.starts_with('/') {
+        return parse_preview_url(&format!(
+            "{}://{}{}",
+            base.scheme,
+            if base.host.contains(':') {
+                format!("[{}]", base.host)
+            } else {
+                base.host.clone()
+            },
+            loc
+        ));
+    }
+    // relativo ao diretório atual
+    let dir = match base.path_query.rfind('/') {
+        Some(pos) => &base.path_query[..pos + 1],
+        None => "/",
+    };
+    parse_preview_url(&format!(
+        "{}://{}{}{}",
+        base.scheme,
+        if base.host.contains(':') {
+            format!("[{}]", base.host)
+        } else {
+            base.host.clone()
+        },
+        dir,
+        loc
+    ))
+}
+
+/// Uma busca via curl do sistema (como o push): IP validado e fixado
+/// com --resolve (o nome continua valendo p/ SNI/certificado), sem
+/// proxy, sem seguir redirecionamento (quem segue somos nós,
+/// revalidando cada salto), teto de bytes lendo a saída.
+fn preview_fetch_once(url: &PreviewUrl, ip: IpAddr) -> Option<(u32, Vec<(String, String)>, Vec<u8>)> {
+    use std::io::Read;
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-sS",
+        "--max-time", &LINK_PREVIEW_TIMEOUT_SECS.to_string(),
+        "--connect-timeout", "3",
+        "--noproxy", "*",
+        "--proto", "=http,https",
+        "--compressed",
+        "--max-redirs", "0",
+        "-A", "FST-LinkPreview/2.5 (Discord caseiro; busca titulo/descricao p/ cartao)",
+        "-H", "Accept: text/html,application/xhtml+xml",
+        "-H", "Accept-Language: pt-BR,pt;q=0.9,en;q=0.5",
+        "-D", "-", // cabeçalhos na frente do corpo, separados por linha vazia
+    ]);
+    if url.host.parse::<IpAddr>().is_err() {
+        // fixa o IP já validado: DNS não muda entre conferir e buscar
+        cmd.arg("--resolve")
+            .arg(format!("{}:{}:{}", url.host, url.port, ip));
+    }
+    cmd.arg(url.full());
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let mut out = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut buf = [0u8; 8192];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    if out.len() > LINK_PREVIEW_MAX_BYTES + 64 * 1024 {
+                        let _ = child.kill();
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    let _ = child.wait();
+    // separa cabeçalhos (pode haver 100-continue etc.: fica o último bloco)
+    let text = String::from_utf8_lossy(&out).to_string();
+    let mut status: u32;
+    let mut headers: Vec<(String, String)>;
+    let mut rest = text.as_str();
+    loop {
+        let split = rest.find("\r\n\r\n").map(|p| (p, 4))
+            .or_else(|| rest.find("\n\n").map(|p| (p, 2)));
+        let Some((pos, sep)) = split else { return None };
+        let head = &rest[..pos];
+        let first = head.lines().next().unwrap_or("");
+        let code: u32 = first
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        if code == 0 {
+            return None;
+        }
+        status = code;
+        headers = head
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                line.split_once(':')
+                    .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
+            })
+            .collect();
+        rest = &rest[pos + sep..];
+        if !(100..200).contains(&status) {
+            break;
+        }
+    }
+    let body = rest.as_bytes()[..rest.len().min(LINK_PREVIEW_MAX_BYTES)].to_vec();
+    Some((status, headers, body))
+}
+
+/// Busca a prévia seguindo no máximo 3 redirecionamentos, cada salto
+/// revalidado (host, porta, DNS público, IP fixado). Só HTML.
+fn fetch_link_preview_blocking(start: &str) -> Option<LinkPreview> {
+    let mut url = parse_preview_url(start)?;
+    for hop in 0..=LINK_PREVIEW_MAX_REDIRECTS {
+        let ip = resolve_public_ip(&url)?;
+        let (status, headers, body) = preview_fetch_once(&url, ip)?;
+        if (300..400).contains(&status) {
+            if hop == LINK_PREVIEW_MAX_REDIRECTS {
+                return None;
+            }
+            let location = headers
+                .iter()
+                .find(|(k, _)| k == "location")
+                .map(|(_, v)| v.clone())?;
+            url = resolve_redirect(&url, &location)?;
+            if is_youtube_host(&url.host) {
+                return None;
+            }
+            continue;
+        }
+        if status != 200 {
+            return None;
+        }
+        let ctype = headers
+            .iter()
+            .find(|(k, _)| k == "content-type")
+            .map(|(_, v)| v.to_lowercase())
+            .unwrap_or_default();
+        if !ctype.contains("text/html") && !ctype.contains("application/xhtml") {
+            return None;
+        }
+        let html = String::from_utf8_lossy(&body).to_string();
+        return parse_link_preview_html(&html, &url);
+    }
+    None
+}
+
+/// Decodifica entidades HTML comuns (nomeadas básicas + numéricas).
+fn decode_html_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let Some(end) = tail.find(';').filter(|e| *e <= 12) else {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        };
+        let ent = &tail[1..end];
+        let decoded: Option<String> = match ent {
+            "amp" => Some("&".into()),
+            "lt" => Some("<".into()),
+            "gt" => Some(">".into()),
+            "quot" => Some("\"".into()),
+            "apos" | "#39" | "#x27" => Some("'".into()),
+            "nbsp" => Some(" ".into()),
+            _ => {
+                if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32).map(|c| c.to_string())
+                } else if let Some(dec) = ent.strip_prefix('#') {
+                    dec.parse::<u32>().ok().and_then(char::from_u32).map(|c| c.to_string())
+                } else {
+                    None
+                }
+            }
+        };
+        match decoded {
+            Some(d) => {
+                out.push_str(&d);
+                rest = &tail[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn clean_preview_text(raw: &str, max_chars: usize) -> String {
+    let decoded = decode_html_entities(raw);
+    let collapsed: String = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(max_chars).collect::<String>().trim().to_string()
+}
+
+/// Lê um atributo de uma tag (aspas simples, duplas ou sem aspas).
+fn html_attr(tag: &str, attr: &str) -> Option<String> {
+    let lower = tag.to_lowercase();
+    let mut search = 0usize;
+    while let Some(pos) = lower[search..].find(attr) {
+        let start = search + pos;
+        // fronteira: antes não pode ser letra (data-content != content)
+        let before_ok = start == 0
+            || !lower.as_bytes()[start - 1].is_ascii_alphanumeric()
+                && lower.as_bytes()[start - 1] != b'-';
+        let after = start + attr.len();
+        if before_ok {
+            let tail = tag[after..].trim_start();
+            if let Some(tail) = tail.strip_prefix('=') {
+                let tail = tail.trim_start();
+                if let Some(q) = tail.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                    let inner = &tail[q.len_utf8()..];
+                    if let Some(end) = inner.find(q) {
+                        return Some(inner[..end].to_string());
+                    }
+                } else {
+                    let end = tail.find(|c: char| c.is_whitespace() || c == '>').unwrap_or(tail.len());
+                    if end > 0 {
+                        return Some(tail[..end].to_string());
+                    }
+                }
+            }
+        }
+        search = start + attr.len();
+    }
+    None
+}
+
+/// Extrai título/descrição/imagem (Open Graph > twitter > <title>/
+/// meta description). Imagem só http(s) pública plausível; o cliente
+/// carrega direto com no-referrer + lazy (documentado no LEIA-ME).
+fn parse_link_preview_html(html: &str, url: &PreviewUrl) -> Option<LinkPreview> {
+    let lower = html.to_lowercase();
+    let mut og_title = None;
+    let mut og_desc = None;
+    let mut og_image = None;
+    let mut tw_title = None;
+    let mut tw_desc = None;
+    let mut tw_image = None;
+    let mut meta_desc = None;
+    let mut search = 0usize;
+    while let Some(pos) = lower[search..].find("<meta") {
+        let start = search + pos;
+        let Some(end) = lower[start..].find('>') else { break };
+        let tag = &html[start..start + end + 1];
+        search = start + end + 1;
+        let key = html_attr(tag, "property")
+            .or_else(|| html_attr(tag, "name"))
+            .unwrap_or_default()
+            .to_lowercase();
+        let Some(content) = html_attr(tag, "content") else { continue };
+        match key.as_str() {
+            "og:title" => og_title = og_title.or(Some(content)),
+            "og:description" => og_desc = og_desc.or(Some(content)),
+            "og:image" | "og:image:url" | "og:image:secure_url" => {
+                og_image = og_image.or(Some(content))
+            }
+            "twitter:title" => tw_title = tw_title.or(Some(content)),
+            "twitter:description" => tw_desc = tw_desc.or(Some(content)),
+            "twitter:image" | "twitter:image:src" => tw_image = tw_image.or(Some(content)),
+            "description" => meta_desc = meta_desc.or(Some(content)),
+            _ => {}
+        }
+        if search > 128 * 1024 {
+            break; // meta mora no <head>; não varre a página inteira
+        }
+    }
+    let title_tag = lower.find("<title").and_then(|start| {
+        let open_end = lower[start..].find('>')? + start + 1;
+        let close = lower[open_end..].find("</title>")? + open_end;
+        Some(html[open_end..close].to_string())
+    });
+    let title = clean_preview_text(
+        og_title.or(tw_title).or(title_tag).as_deref().unwrap_or(""),
+        160,
+    );
+    if title.is_empty() {
+        return None;
+    }
+    let description = clean_preview_text(
+        og_desc.or(tw_desc).or(meta_desc).as_deref().unwrap_or(""),
+        300,
+    );
+    let image = og_image.or(tw_image).and_then(|raw| {
+        let raw = decode_html_entities(raw.trim());
+        let absolute = if raw.starts_with("http://") || raw.starts_with("https://") {
+            raw
+        } else if let Some(rest) = raw.strip_prefix("//") {
+            format!("{}://{}", url.scheme, rest)
+        } else if raw.starts_with('/') {
+            format!(
+                "{}://{}{}",
+                url.scheme,
+                if url.host.contains(':') {
+                    format!("[{}]", url.host)
+                } else {
+                    url.host.clone()
+                },
+                raw
+            )
+        } else {
+            return None;
+        };
+        // imagem também passa pela validação de URL (porta padrão,
+        // sem userinfo, host não-local, IP literal público)
+        parse_preview_url(&absolute).map(|p| p.full())
+    });
+    Some(LinkPreview {
+        url: url.full(),
+        title,
+        description,
+        image,
+        domain: url.host.clone(),
+    })
+}
+
+/// Prévia com cache (sucesso 6h, falha 10min, teto de entradas).
+async fn link_preview_cached(state: &SharedState, url: &str) -> Option<LinkPreview> {
+    let now = now_ms();
+    {
+        let cache = lock_std(&state.link_preview_cache);
+        if let Some((at, preview)) = cache.get(url) {
+            let ttl = if preview.is_some() {
+                LINK_PREVIEW_CACHE_TTL_MS
+            } else {
+                LINK_PREVIEW_FAIL_TTL_MS
+            };
+            if now - *at < ttl {
+                return preview.clone();
+            }
+        }
+    }
+    let owned = url.to_string();
+    let preview = tokio::task::spawn_blocking(move || fetch_link_preview_blocking(&owned))
+        .await
+        .ok()
+        .flatten();
+    {
+        let mut cache = lock_std(&state.link_preview_cache);
+        if cache.len() >= LINK_PREVIEW_CACHE_MAX {
+            cache.retain(|_, (at, _)| now - *at < LINK_PREVIEW_FAIL_TTL_MS);
+            if cache.len() >= LINK_PREVIEW_CACHE_MAX {
+                cache.clear();
+            }
+        }
+        cache.insert(url.to_string(), (now, preview.clone()));
+    }
+    preview
+}
+
+/// Depois de postar/editar: busca a prévia fora do caminho da
+/// mensagem (quem mandou não espera) e, se vier, grava na mensagem e
+/// avisa quem está vendo (message_updated / dm_message_updated).
+/// Se a mensagem foi editada/apagada no meio, o resultado é jogado
+/// fora (confere id + conteúdo antes de gravar).
+fn spawn_link_preview(state: &SharedState, channel_id: Option<String>, dm_key: Option<String>, message_id: String, content: String) {
+    let Some(url) = first_preview_url(&content) else { return };
+    let state = state.clone();
+    tokio::spawn(async move {
+        {
+            let data = state.data.lock().await;
+            if !data.server.link_preview_enabled {
+                return;
+            }
+        }
+        let Some(preview) = link_preview_cached(&state, &url).await else { return };
+        if let Some(channel_id) = channel_id {
+            let updated = {
+                let mut data = state.data.lock().await;
+                let mut found = None;
+                if let Some(msg) = data
+                    .messages
+                    .get_mut(&channel_id)
+                    .and_then(|l| l.iter_mut().find(|m| m.id == message_id))
+                {
+                    if msg.content == content && msg.link_preview.as_ref() != Some(&preview) {
+                        msg.link_preview = Some(preview);
+                        found = Some(msg.clone());
+                    }
+                }
+                if found.is_some() {
+                    mark_dirty(&state);
+                }
+                found
+            };
+            if let Some(msg) = updated {
+                let payload = serde_json::json!({
+                    "event": "message_updated", "message": msg }).to_string();
+                send_to_channel_viewers(&state, &channel_id, &payload).await;
+            }
+        } else if let Some(key) = dm_key {
+            let updated = {
+                let mut data = state.data.lock().await;
+                let mut found = None;
+                if let Some(conv) = data.dms.get_mut(&key) {
+                    if let Some(msg) = conv.messages.iter_mut().find(|m| m.id == message_id) {
+                        if msg.content == content && msg.link_preview.as_ref() != Some(&preview) {
+                            msg.link_preview = Some(preview);
+                            found = Some(msg.clone());
+                        }
+                    }
+                }
+                if found.is_some() {
+                    mark_dirty(&state);
+                }
+                found
+            };
+            if let Some(msg) = updated {
+                let payload = serde_json::json!({
+                    "event": "dm_message_updated", "message": msg }).to_string();
+                send_to_name(&state, &msg.to, &payload).await;
+                send_to_name(&state, &msg.from, &payload).await;
+            }
+        }
+    });
+}
+
 /// Monta o snapshot completo do painel. Só deve ser chamado para sessão
 /// de dono já validada — contém banidos, registro e quem tem código.
 async fn build_admin_snapshot(
@@ -3672,6 +4532,7 @@ async fn build_admin_snapshot(
             "rules_enabled": data.server.rules_enabled,
             "rules_text": data.server.rules_text,
             "rules_version": data.server.rules_version,
+            "link_preview_enabled": data.server.link_preview_enabled,
             "rules_accepted_count": data.rules_accepted.values()
                 .filter(|v| **v >= data.server.rules_version).count(),
         },
@@ -4440,11 +5301,11 @@ fn maybe_push(state: &SharedState, name: &str, title: String, body_text: String,
 /// Apelidos mencionados num texto (@apelido), entre os conhecidos que
 /// têm inscrição de push. Comparação sem caixa, como no cliente.
 fn mentioned_push_names(data: &PersistedData, content: &str, author: &str) -> Vec<String> {
-    let lower = content.to_lowercase();
+    // fronteira de palavra (2.5.0): "@Rafael2" não acorda o Rafael
     data.push_subs
         .keys()
         .filter(|key| *key != &profile_key(author))
-        .filter(|key| lower.contains(&format!("@{}", key)))
+        .filter(|key| content_mentions_name(content, key))
         .cloned()
         .collect()
 }
@@ -5623,6 +6484,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         reply_to: None,
                         attachment: None,
                         system: true,
+                        link_preview: None,
                     };
                     let list = data.messages.entry(channel_id.clone()).or_default();
                     list.push(msg.clone());
@@ -5647,7 +6509,23 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             .unwrap_or("").to_string();
         let open_dm = v.get("open_dm").and_then(|x| x.as_str())
             .unwrap_or("").to_string();
-        let (channels, messages, pins, profile, profiles, my_dms, bans, owner_log, has_pin, owner_pins, roles, user_roles, server_public, categories, member_since, rules_pending, my_permissions, my_timeout, welcome_data, hist_meta) = {
+        // não-lidas offline (2.5.0): o aparelho manda a última leitura
+        // por canal/DM e o relógio das menções já vistas; o servidor
+        // conta o que chegou depois (só canal visível p/ esta pessoa)
+        let read_state = v.get("read_state").cloned().unwrap_or(serde_json::Value::Null);
+        let read_channels = parse_read_markers(
+            read_state.get("channels").unwrap_or(&serde_json::Value::Null));
+        let read_dms = parse_read_markers(
+            read_state.get("dms").unwrap_or(&serde_json::Value::Null));
+        let mentions_seen_ts = read_state.get("mentions_ts").and_then(|x| x.as_i64());
+        let mentions_read_ids: HashSet<String> = read_state
+            .get("mentions_read_ids")
+            .and_then(|x| x.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_str())
+                .filter(|s| s.len() <= 64).take(200)
+                .map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+        let (channels, messages, pins, profile, profiles, my_dms, bans, owner_log, has_pin, owner_pins, roles, user_roles, server_public, categories, member_since, rules_pending, my_permissions, my_timeout, welcome_data, hist_meta, unread_json) = {
             let data = state.data.lock().await;
             let profile = data
                 .profiles
@@ -5699,6 +6577,54 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 .filter(|(id, _)| **id == initial_channel)
                 .map(|(k, v)| (k.clone(), v.clone())).collect();
             let hist_meta = history_meta(&data, &s.name, &visible_ids);
+            // contadores de não-lidas/menções desde a última leitura
+            // deste aparelho (canal privado sem acesso não conta nada)
+            let unread_json = {
+                let mut chans = serde_json::Map::new();
+                for (id, list) in &data.messages {
+                    if !visible_ids.contains(id) {
+                        continue;
+                    }
+                    let (unread, mentions) = unread_counts(
+                        list, read_channels.get(id), &s.name, &s.user_id);
+                    if unread > 0 || mentions > 0 {
+                        chans.insert(id.clone(), serde_json::json!({
+                            "unread": unread, "mentions": mentions,
+                        }));
+                    }
+                }
+                let mut dms = serde_json::Map::new();
+                for conv in data.dms.values() {
+                    let mine = conv.participants.iter()
+                        .any(|n| profile_key(n) == profile_key(&s.name));
+                    if !mine { continue; }
+                    if let Some(other) = conv.participants.iter()
+                        .find(|n| profile_key(n) != profile_key(&s.name))
+                    {
+                        let marker = read_dms.get(&profile_key(other))
+                            .or_else(|| read_dms.get(other.as_str()));
+                        let unread = dm_unread_count(&conv.messages, marker, &s.name);
+                        if unread > 0 {
+                            dms.insert(other.clone(), serde_json::json!(unread));
+                        }
+                    }
+                }
+                // menções não-lidas da caixa: desde o relógio do
+                // aparelho; sem relógio (primeira vez) conta as da
+                // lista (teto 100) p/ a pessoa ver o que já chamaram
+                let mentions_unread = mentions_for(&data, &s.name, &s.user_id, s.is_owner)
+                    .iter()
+                    .filter(|m| !mentions_read_ids
+                        .contains(m["message_id"].as_str().unwrap_or("")))
+                    .filter(|m| mentions_seen_ts
+                        .map(|ts| m["timestamp"].as_i64().unwrap_or(0) > ts)
+                        .unwrap_or(true))
+                    .count();
+                serde_json::json!({
+                    "channels": chans, "dms": dms,
+                    "mentions_unread": mentions_unread,
+                })
+            };
             let pins: HashMap<String, Vec<String>> = data.pins.iter()
                 .filter(|(id, _)| visible_ids.contains(*id))
                 .map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -5727,6 +6653,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 my_timeout,
                 data.clone(),
                 hist_meta,
+                unread_json,
             )
         };
         s.rules_pending = rules_pending;
@@ -5786,6 +6713,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             "profiles": profiles,
             "dms": my_dms,
             "history_meta": hist_meta,
+            "unread": unread_json,
             "is_owner": s.is_owner,
             "my_permissions": my_permissions,
             "my_timeout": my_timeout.as_ref().map(|r| serde_json::json!({
@@ -6021,6 +6949,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 reply_to: if system { None } else { reply_to },
                 attachment,
                 system,
+                link_preview: None,
             };
             let list = data.messages.entry(channel_id.to_string()).or_default();
             list.push(msg.clone());
@@ -6062,6 +6991,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     );
                 }
             }
+            if !msg.system {
+                spawn_link_preview(state, Some(channel_id.to_string()), None,
+                    msg.id.clone(), msg.content.clone());
+            }
             flood_after_accepted(state, s).await;
         }
 
@@ -6091,6 +7024,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     if msg.author_id == s.user_id && !msg.system {
                         msg.content = content;
                         msg.edited = true;
+                        msg.link_preview = None; // cartão era do texto velho
                         updated = Some(msg.clone());
                     }
                 }
@@ -6101,8 +7035,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             };
             if let Some(updated) = updated {
                 let payload = serde_json::json!({
-                    "event": "message_updated", "message": updated }).to_string();
+                    "event": "message_updated", "message": updated.clone() }).to_string();
                 send_to_channel_viewers(state, channel_id, &payload).await;
+                spawn_link_preview(state, Some(channel_id.to_string()), None,
+                    updated.id.clone(), updated.content.clone());
             }
         }
 
@@ -6278,6 +7214,18 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }).to_string();
                 send_to_channel_viewers(state, channel_id, &payload).await;
             }
+        }
+
+        // caixa de menções (2.5.0): últimas menções a mim no histórico
+        // guardado, só de canal que eu posso ver
+        "request_mentions" => {
+            let items = {
+                let data = state.data.lock().await;
+                mentions_for(&data, &s.name, &s.user_id, s.is_owner)
+            };
+            send_direct(state, &s.client_id, serde_json::json!({
+                "event": "mentions", "items": items,
+            }).to_string());
         }
 
         "typing" => {
@@ -7057,6 +8005,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     content,
                     timestamp: now,
                     attachment,
+                    link_preview: None,
                 };
                 conv.messages.push(msg.clone());
                 if conv.messages.len() > MAX_DM_PER_CONVERSATION {
@@ -7071,6 +8020,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             let payload = serde_json::json!({ "event": "dm_message", "message": msg.clone() }).to_string();
             send_to_name(state, &msg.to, &payload).await;
             send_to_name(state, &msg.from, &payload).await;
+            spawn_link_preview(state, None, Some(dm_key(&msg.from, &msg.to)),
+                msg.id.clone(), msg.content.clone());
             // push no celular do destinatário offline (agrupado por DM)
             let preview = if msg.content.is_empty() {
                 "Enviou um arquivo para você.".to_string()
@@ -8737,6 +9688,29 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         Err(msg) => send_direct(state, &s.client_id, err_json(&msg)),
                     }
                 }
+                // --- prévia de link: ligar/desligar (2.5.0) ---------------
+                "set_link_preview" => {
+                    let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+                    {
+                        let mut data = state.data.lock().await;
+                        data.server.link_preview_enabled = enabled;
+                        push_owner_log(&mut data, owner_log_entry(
+                            s, "set_link_preview", "", "",
+                            if enabled { "prévia de link ligada" }
+                            else { "prévia de link desligada" }));
+                        mark_dirty_now(state);
+                    }
+                    broadcast_server(state).await;
+                    broadcast_owner_log(state).await;
+                    send_direct(state, &s.client_id, serde_json::json!({
+                        "event": "owner_action_ok", "action": action,
+                        "message": if enabled {
+                            "Prévia de link ligada: link em mensagem nova ganha cartão."
+                        } else {
+                            "Prévia de link desligada: mensagem nova não ganha cartão (os já feitos ficam)."
+                        },
+                    }).to_string());
+                }
                 // --- categorias, ordem, tópico e regras (pacote 2.1.0) ---
                 "create_category" | "rename_category" => {
                     let name = match v.get("name").and_then(|x| x.as_str())
@@ -9417,6 +10391,7 @@ async fn main() {
         slowmode_last: std::sync::Mutex::new(HashMap::new()),
         save_state: std::sync::Mutex::new(SaveState::default()),
         save_notify: Notify::new(),
+        link_preview_cache: std::sync::Mutex::new(HashMap::new()),
     });
 
     // vigia do AFK (mudo por 1 hora -> sala AFK; ver afk_watch_loop)
@@ -9650,7 +10625,7 @@ mod tests {
             id: "m1".into(), channel_id: "geral".into(), author: "Rafa".into(),
             author_id: "u1".into(), content: "x".repeat(300), timestamp: 0,
             edited: false, reactions: vec![], reply_to: None, attachment: None,
-            system: false,
+            system: false, link_preview: None,
         };
         let r = make_reply_ref(&msg);
         assert_eq!(r.id, "m1");
@@ -9867,6 +10842,7 @@ mod tests {
             author: "Rafael".to_string(), author_id: "u1".to_string(),
             content: "oi".to_string(), timestamp: ts, edited: false,
             reactions: vec![], reply_to: None, attachment: None, system: false,
+            link_preview: None,
         };
         data.messages.insert("geral".to_string(), vec![msg("m1", "geral", 10), msg("m2", "geral", 20)]);
         data.messages.insert("secreto".to_string(), vec![msg("m3", "secreto", 30)]);
@@ -9875,7 +10851,7 @@ mod tests {
             messages: vec![DmMessage {
                 id: "d1".to_string(), from: "Bia".to_string(), from_id: "u2".to_string(),
                 to: "Rafael".to_string(), content: "oi".to_string(), timestamp: 40,
-                attachment: None,
+                attachment: None, link_preview: None,
             }],
         });
         let visible: HashSet<String> = ["geral".to_string()].into_iter().collect();
@@ -10372,7 +11348,7 @@ mod tests {
             author_id: "fst-system".into(),
             content: "👋 Novo entrou".into(), timestamp: 0,
             edited: false, reactions: vec![], reply_to: None,
-            attachment: None, system: true,
+            attachment: None, system: true, link_preview: None,
         });
         assert!(!nickname_already_known(&data2, "Novo"));
     }
@@ -10554,6 +11530,7 @@ mod tests {
             id: "m1".into(), channel_id: "geral".into(), author: "Bia".into(),
             author_id: "u1".into(), content: "".into(), timestamp: 0,
             edited: false, reactions: vec![], reply_to: None,
+            link_preview: None,
             attachment: Some(Attachment {
                 id: "usado".into(), name: "x.png".into(), size: 10,
                 mime: "image/png".into(), kind: "image".into(),
@@ -10791,6 +11768,7 @@ mod tests {
             slowmode_last: std::sync::Mutex::new(HashMap::new()),
             save_state: std::sync::Mutex::new(SaveState::default()),
             save_notify: Notify::new(),
+            link_preview_cache: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -11056,4 +12034,173 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // --- pacote 2.5.0: menções, não-lidas, prévia de link --------------
+    fn msg250(id: &str, author: &str, author_id: &str, content: &str, ts: i64) -> ChatMessage {
+        ChatMessage {
+            id: id.into(), channel_id: "geral".into(), author: author.into(),
+            author_id: author_id.into(), content: content.into(), timestamp: ts,
+            edited: false, reactions: vec![], reply_to: None, attachment: None,
+            system: false, link_preview: None,
+        }
+    }
+
+    #[test]
+    fn mencao_fronteira_de_palavra_no_servidor() {
+        assert!(content_mentions_name("oi @Rafael tudo bem?", "Rafael"));
+        assert!(content_mentions_name("@rafael.", "Rafael"));
+        assert!(content_mentions_name("(@Rafael)", "Rafael"));
+        assert!(!content_mentions_name("oi @Rafael2", "Rafael"));
+        assert!(!content_mentions_name("email@Rafael.com", "Rafael"));
+        assert!(!content_mentions_name("oi@Rafael", "Rafael"));
+        assert!(!content_mentions_name("sem mencao", "Rafael"));
+        assert!(!content_mentions_name("@Rafael", ""));
+    }
+
+    #[test]
+    fn nao_lidas_offline_conta_depois_do_marcador() {
+        let mut sys = msg250("s1", "Sistema", "fst-system", "👋 Novo entrou", 40);
+        sys.system = true;
+        let mut sys_mencao = msg250("s2", "Sistema", "fst-system", "👋 @Rafael chegou", 50);
+        sys_mencao.system = true;
+        let list = vec![
+            msg250("m1", "Bia", "u2", "antes", 10),
+            msg250("m2", "Bia", "u2", "oi @Rafael", 20),
+            msg250("m3", "Rafael", "u1", "minha", 30),
+            sys,
+            sys_mencao,
+            msg250("m4", "Caio", "u3", "depois", 60),
+        ];
+        // sem marcador (aparelho novo): nada inunda
+        assert_eq!(unread_counts(&list, None, "Rafael", "u1"), (0, 0));
+        // marcador em m1: m2 (menção) + sistema que menciona + m4;
+        // a minha e o sistema comum não contam
+        let marker = ReadMarker { id: "m1".into(), ts: 10 };
+        assert_eq!(unread_counts(&list, Some(&marker), "Rafael", "u1"), (3, 2));
+        // marcador que já saiu do histórico: vale o relógio
+        let velho = ReadMarker { id: "sumiu".into(), ts: 55 };
+        assert_eq!(unread_counts(&list, Some(&velho), "Rafael", "u1"), (1, 0));
+        // DM: só do outro lado
+        let dms = vec![
+            DmMessage { id: "d1".into(), from: "Bia".into(), from_id: "u2".into(),
+                to: "Rafael".into(), content: "oi".into(), timestamp: 10,
+                attachment: None, link_preview: None },
+            DmMessage { id: "d2".into(), from: "Rafael".into(), from_id: "u1".into(),
+                to: "Bia".into(), content: "oi".into(), timestamp: 20,
+                attachment: None, link_preview: None },
+            DmMessage { id: "d3".into(), from: "Bia".into(), from_id: "u2".into(),
+                to: "Rafael".into(), content: "oi de novo".into(), timestamp: 30,
+                attachment: None, link_preview: None },
+        ];
+        let dm_marker = ReadMarker { id: "d1".into(), ts: 10 };
+        assert_eq!(dm_unread_count(&dms, Some(&dm_marker), "Rafael"), 1);
+        assert_eq!(dm_unread_count(&dms, None, "Rafael"), 0);
+    }
+
+    #[test]
+    fn caixa_de_mencoes_respeita_canal_privado_e_ordem() {
+        let mut data = default_data();
+        data.channels.push(Channel {
+            id: "secreto".into(), name: "secreto".into(), kind: "text".into(),
+            private: true, ..Default::default()
+        });
+        data.messages.insert("geral".into(), vec![
+            msg250("m1", "Bia", "u2", "oi @Rafael", 10),
+            msg250("m2", "Rafael", "u1", "@Rafael eu mesmo", 20),
+            msg250("m3", "Caio", "u3", "@Rafael2 nao e ele", 30),
+            msg250("m4", "Bia", "u2", "de novo @Rafael!", 40),
+        ]);
+        let mut secret = msg250("m5", "Bia", "u2", "@Rafael no segredo", 50);
+        secret.channel_id = "secreto".into();
+        data.messages.insert("secreto".into(), vec![secret]);
+        // sem acesso ao privado: só as duas do geral, recente primeiro
+        let items = mentions_for(&data, "Rafael", "u1", false);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["message_id"], "m4");
+        assert_eq!(items[1]["message_id"], "m1");
+        // dono vê também a do privado
+        let items = mentions_for(&data, "Rafael", "u1", true);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["channel_id"], "secreto");
+    }
+
+    #[test]
+    fn previa_url_validacao_e_ssrf() {
+        // boas
+        assert!(parse_preview_url("https://example.com/pagina?x=1").is_some());
+        assert!(parse_preview_url("http://sub.example.com.br/").is_some());
+        assert!(parse_preview_url("https://example.com:443/a").is_some());
+        assert!(parse_preview_url("https://8.8.8.8/a").is_some());
+        // ruins/perigosas
+        for bad in [
+            "ftp://example.com/",
+            "javascript:alert(1)",
+            "https://user:pass@example.com/",
+            "https://example.com:8443/",
+            "http://example.com:3000/",
+            "http://localhost/admin",
+            "http://localhost:3000/",
+            "http://127.0.0.1/",
+            "http://10.0.0.5/",
+            "http://192.168.1.1/",
+            "http://172.16.0.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/",
+            "http://[::1]/",
+            "http://[fe80::1]/",
+            "http://[fd00::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://roteador.local/",
+            "http://intranet/",
+            "https://example .com/",
+        ] {
+            assert!(parse_preview_url(bad).is_none(), "devia barrar: {}", bad);
+        }
+        assert!(is_public_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_public_ip("192.168.0.1".parse().unwrap()));
+        assert!(!is_public_ip("::1".parse().unwrap()));
+        // primeiro link: ignora YouTube, código e pontuação final
+        assert_eq!(
+            first_preview_url("veja https://www.youtube.com/watch?v=x e https://example.com/a."),
+            Some("https://example.com/a".to_string()));
+        assert_eq!(first_preview_url("`https://example.com/`"), None);
+        assert_eq!(first_preview_url("```\nhttps://example.com/\n```"), None);
+        assert_eq!(first_preview_url("sem link"), None);
+        assert_eq!(
+            first_preview_url("(https://example.com/pagina)"),
+            Some("https://example.com/pagina".to_string()));
+        // redirecionamento relativo e para privado
+        let base = parse_preview_url("https://example.com/a/b").unwrap();
+        assert_eq!(resolve_redirect(&base, "/c").unwrap().full(), "https://example.com/c");
+        assert_eq!(resolve_redirect(&base, "d").unwrap().full(), "https://example.com/a/d");
+        assert!(resolve_redirect(&base, "http://127.0.0.1/").is_none());
+        assert!(resolve_redirect(&base, "//192.168.1.1/x").is_none());
+    }
+
+    #[test]
+    fn previa_html_og_twitter_titulo_e_entidades() {
+        let url = parse_preview_url("https://example.com/pagina").unwrap();
+        let html = r#"<html><head><title>Titulo da aba</title>
+            <meta property="og:title" content="Titulo &amp; OG">
+            <meta property="og:description" content="Descricao  com   espacos">
+            <meta property="og:image" content="/img/capa.png">
+            </head><body>oi</body></html>"#;
+        let p = parse_link_preview_html(html, &url).unwrap();
+        assert_eq!(p.title, "Titulo & OG");
+        assert_eq!(p.description, "Descricao com espacos");
+        assert_eq!(p.image.as_deref(), Some("https://example.com/img/capa.png"));
+        assert_eq!(p.domain, "example.com");
+        // sem OG: cai no <title> + meta description
+        let html2 = "<title>So titulo</title><meta name=\"description\" content=\"desc\">";
+        let p2 = parse_link_preview_html(html2, &url).unwrap();
+        assert_eq!(p2.title, "So titulo");
+        assert_eq!(p2.description, "desc");
+        assert!(p2.image.is_none());
+        // imagem perigosa some, cartão fica
+        let html3 = "<title>x</title><meta property=\"og:image\" content=\"http://192.168.1.1/x.png\">";
+        assert!(parse_link_preview_html(html3, &url).unwrap().image.is_none());
+        // sem título nenhum: sem cartão
+        assert!(parse_link_preview_html("<html><body>oi</body></html>", &url).is_none());
+        assert_eq!(decode_html_entities("a &lt;b&gt; &#65; &#x42; &desconhecida;"),
+            "a <b> A B &desconhecida;");
+    }
 }
