@@ -277,7 +277,7 @@ try {
       </div>
       <input id="set-banner-input" type="file" class="hidden" accept="image/png,image/jpeg,image/webp">
       <label class="set-label">Bio (sobre você, até 300 caracteres)
-        <textarea id="set-bio" maxlength="300" rows="3" placeholder="Ex.: jogo Rust e Lost Ark, só apareço à noite"></textarea>
+        <textarea id="set-bio" maxlength="300" rows="3"></textarea>
       </label>
       <label class="set-label">Status
         <select id="set-status">
@@ -288,7 +288,7 @@ try {
         </select>
       </label>
       <label class="set-label">Atividade (o que você está fazendo)
-        <input id="set-activity" type="text" maxlength="60" placeholder="Ex.: jogando Rust" autocomplete="off">
+        <input id="set-activity" type="text" maxlength="60" autocomplete="off">
       </label>
       <p class="set-sub" id="pin-status">🔓 Seu apelido não tem código pessoal: quem tiver a senha do servidor pode entrar com ele e ler suas mensagens diretas.</p>
       <label class="set-label hidden" id="pin-current-row">Código pessoal atual
@@ -302,6 +302,12 @@ try {
         <button class="btn-small hidden" id="set-pin-remove">Remover código</button>
         <small class="set-sub">Opcional. Com código, entrar com seu apelido pede o código (fica lembrado neste navegador/app, igual à senha do servidor). O servidor guarda só um hash com salt — nem o dono vê seu código. Se esquecer, o dono remove em Configurações → Dono do servidor.</small>
       </div>
+
+      <label class="set-label">Seu apelido
+        <input id="set-nick" type="text" maxlength="32" autocomplete="off">
+      </label>
+      <small class="set-sub">⚠️ Trocar de apelido começa como pessoa nova: perfil (foto/banner/bio), cargo, DMs, código pessoal e silêncios ficam no apelido antigo. Ao salvar com outro apelido, o FST pede confirmação antes de trocar.</small>
+      <div class="settings-save-row"><button class="btn-primary" id="settings-save">Salvar apelido e perfil</button></div>
 
       <h4>Tema</h4>
       <p class="set-sub">Clique num tema e ele aplica na hora, sem precisar salvar. O tema é só seu: cada pessoa escolhe o dela neste navegador.</p>
@@ -469,16 +475,12 @@ try {
       </div>
 
       <h4>Outros</h4>
-      <label class="set-label">Seu apelido
-        <input id="set-nick" type="text" maxlength="32" autocomplete="off">
-      </label>
-      <small class="set-sub">⚠️ Trocar de apelido começa como pessoa nova: perfil (foto/banner/bio), cargo, DMs, código pessoal e silêncios ficam no apelido antigo. Ao salvar com outro apelido, o FST pede confirmação antes de trocar.</small>
       <label class="set-check"><input id="set-notif" type="checkbox" checked> Notificar quando mencionarem meu @apelido ou responderem uma mensagem minha</label>
       <label class="set-check"><input id="set-game-presence" type="checkbox"> Mostrar o jogo que estou jogando (só no aplicativo de PC)
         <small class="set-sub">Desligado por padrão. Ligando, o aplicativo de PC procura os jogos da turma abertos (Lost Ark, Rust, Dota 2, CS2) e mostra "jogando X há Y" para o grupo. Nada é detectado no navegador/celular, e sua atividade manual continua valendo quando nenhum jogo está aberto.</small>
       </label>
       <label class="set-label">Outros jogos para detectar (opcional, um por linha: Nome=processo.exe)
-        <textarea id="set-game-extra" rows="2" maxlength="600" placeholder="Ex.: Valorant=VALORANT-Win64-Shipping.exe"></textarea>
+        <textarea id="set-game-extra" rows="2" maxlength="600"></textarea>
       </label>
       <p class="set-sub"><b>🔔 Notificações neste aparelho (push)</b> — menção, DM e chamada chegam mesmo com o FST fechado, enviadas pelo servidor do FST. No iPhone, instale o FST na tela inicial primeiro (Safari → Compartilhar → Adicionar à Tela de Início) e ative por lá. Se o link do servidor mudar, pode precisar ativar de novo neste aparelho.</p>
       <div class="set-test">
@@ -488,8 +490,6 @@ try {
       </div>
       <p class="set-sub" id="push-status">Verificando este aparelho…</p>
     </div>
-    <button class="btn-primary" id="settings-save">Salvar apelido e perfil</button>
-    <button class="btn-secondary" id="settings-close">Fechar</button>
   </div>
 </div>
 

@@ -41,6 +41,16 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
+rem Trava de seguranca: atalho local com senhas nunca pode estar no repo.
+rem Se estiver rastreado, o .gitignore nao protege - para aqui.
+git ls-files -- "LIGAR*.bat" "LIGAR*.cmd" "ligar*.bat" "ligar*.cmd" "data.json" "data.json.corrompido-*" "*.key" | findstr . >nul
+if not errorlevel 1 (
+  echo [ERRO] Arquivo local com senha/dados esta no repositorio:
+  git ls-files -- "LIGAR*.bat" "LIGAR*.cmd" "ligar*.bat" "ligar*.cmd" "data.json" "data.json.corrompido-*" "*.key"
+  echo Rode o LIMPAR-LIGAR-DO-GITHUB.bat antes de publicar.
+  pause
+  exit /b 1
+)
 echo ^(alem disso, a versao %VERSAO% sera gravada nos arquivos do app^)
 echo.
 set "CONFIRMA="
@@ -59,6 +69,15 @@ powershell -NoProfile -Command "$v='%VERSAO%'; $f='desktop\src-tauri\tauri.conf.
 if errorlevel 1 ( echo [ERRO] Nao consegui gravar a versao. & pause & exit /b 1 )
 
 git add -A
+rem Segunda trava: nada de senha/dados pode entrar no commit.
+git diff --cached --name-only | findstr /I /R "^LIGAR.*\.bat$ ^LIGAR.*\.cmd$ ^data\.json ^.*\.key$" >nul
+if not errorlevel 1 (
+  echo [ERRO] Arquivo com senha/dados entrou na lista do commit. Cancelando:
+  git diff --cached --name-only | findstr /I /R "^LIGAR.*\.bat$ ^LIGAR.*\.cmd$ ^data\.json ^.*\.key$"
+  git reset >nul
+  pause
+  exit /b 1
+)
 git commit -m "FST app v%VERSAO%"
 git tag v%VERSAO%
 git push origin main

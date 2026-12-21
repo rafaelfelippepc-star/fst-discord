@@ -780,6 +780,32 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
 
 ---
 
+
+### 🩹 Correção das Configurações (2.9.1)
+
+- **Configurações opacas de novo** — nos temas degradê a tela cheia
+  ficou transparente e o chat aparecia através dela; agora nav e
+  corpo usam o fundo sólido do tema, igual à prévia aprovada. O
+  painel do admin e os painéis flutuantes (fixadas/busca, ações da
+  mensagem) ganharam o mesmo cuidado.
+- **Amostras de tema em grade** — os cartões de miniatura tinham
+  herdado a largura antiga do seletor de bolinhas e viraram tirinhas
+  com nome cortado; agora são cartões regulares com nome inteiro,
+  check no selecionado e selo "padrão" no Ônix.
+- **Botões no lugar** — "Salvar apelido e perfil" virou botão normal
+  dentro da aba Meu perfil (o apelido mudou para essa aba também) e
+  a faixa "Fechar" saiu: fecha no ✕ ou no Esc.
+- **Coluna confortável e sinal de rolagem** — em tela larga os campos
+  esticavam de ponta a ponta e nada indicava mais opções abaixo;
+  agora o conteúdo fica numa coluna de até 760px, a barra de rolagem
+  está sempre visível e uma pílula "Mais opções abaixo" aparece
+  enquanto houver conteúdo escondido, sumindo no fim (Configurações
+  e painel do admin; no celular ocupa a largura toda).
+- **Sem exemplos nos campos** — Bio, Atividade e Outros jogos para
+  detectar não mostram mais texto de exemplo dentro do campo.
+
+---
+
 ## ⚠️ Limites honestos (importante)
 
 1. **Microfone/câmera/tela exigem `localhost` ou HTTPS.** É regra do

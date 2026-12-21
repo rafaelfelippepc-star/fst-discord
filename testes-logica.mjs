@@ -1625,5 +1625,49 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
      "theme-mini", 'icon("crown"'].every((n) => app290.includes(n)));
 }
 
+
+// --- correção 2.9.1: configurações opacas (prints do Rafael) ---
+{
+  const css291 = fs.readFileSync(path.join(dir, "web", "style.css"), "utf8");
+  const html291 = fs.readFileSync(path.join(dir, "web", "index.html"), "utf8");
+  check("2.9.1 css: configurações/admin/popovers opacos (modal-bg)",
+    ["#settings-modal { background: var(--modal-bg); }",
+     ".settings-layout, .settings-content { background: var(--modal-bg); }",
+     ".head-panel, .msg-actions",
+     ".modal.admin-modal { background: var(--modal-bg); }"]
+      .every((n) => css291.includes(n)));
+  check("2.9.1 css: amostra de tema sem largura residual de 58px",
+    css291.includes(".theme-option {\n  display: block; width: auto; min-width: 0;") &&
+    css291.includes("grid-template-columns: repeat(3, minmax(0, 1fr));") &&
+    css291.includes(".theme-check { position: static; }") &&
+    css291.includes("max-width: none; margin-top: 0; text-align: left;"));
+  check("2.9.1 html: sem faixa Fechar, salvar só em Meu perfil",
+    !html291.includes('id="settings-close"') &&
+    html291.indexOf('id="settings-save"') > html291.indexOf('id="set-nick"') &&
+    html291.indexOf('id="settings-save"') < html291.indexOf("<h4>Tema</h4>") &&
+    html291.indexOf('id="set-nick"') < html291.indexOf("<h4>Tema</h4>"));
+  check("2.9.1 css: salvar com largura normal, conteúdo sem teto antigo",
+    css291.includes("#settings-save {\n  width: auto;") &&
+    css291.includes(".settings-content { max-height: none;"));
+  const app291 = fs.readFileSync(path.join(dir, "web", "app.js"), "utf8");
+  check("2.9.1 css: coluna de 760px e barra de rolagem sempre visível",
+    css291.includes(".settings-pane { max-width: 760px; margin-inline: auto; }") &&
+    css291.includes(".admin-pane { max-width: 760px; margin-inline: auto; }") &&
+    css291.includes("overflow-y: scroll; /* barra sempre presente") &&
+    css291.includes(".settings-pane, .admin-pane { max-width: none; }"));
+  check("2.9.1 cliente: pílula de mais opções some no fim (config + admin)",
+    ["function attachScrollHint(scroller, host)",
+     "Mais opções abaixo",
+     'host.classList.toggle("has-more", hasMore)',
+     "updateSettingsScrollHint = attachScrollHint(conteudo, layout)",
+     'document.querySelector(".admin-content")',
+     "host._scrollHintUpdate = queue"].every((n) => app291.includes(n)) &&
+    css291.includes(".scroll-host.has-more .scroll-more-hint { opacity: 1;"));
+  check("2.9.1 html: exemplos removidos de Bio/Atividade/Outros jogos",
+    !html291.includes("jogo Rust e Lost Ark") &&
+    !html291.includes('placeholder="Ex.: jogando Rust"') &&
+    !html291.includes("VALORANT-Win64-Shipping"));
+}
+
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);

@@ -1,51 +1,51 @@
-FST 2.9.0 — Pacote 4 de 4: visual (prévia aprovada pelo Rafael)
-Delta sobre a 2.8.0. Só cliente web + testes + README.
-Sem tauri.conf.json, sem mudança no servidor.
+FST 2.9.1 — correção das Configurações (delta sobre a 2.9.0)
+============================================================
 
-O QUE ENTRA
-60 Reset de CSS: sem deslocamento de 8px, campo não vaza de modal.
-61 Mensagens agrupadas da mesma pessoa (7 min), divisor de data,
-   divisor de mensagens novas com selo NOVO, emoji sozinho jumbo,
-   hora curta (data no divisor, completa ao passar o mouse).
-62 Cor do nome/cargo sempre legível: clareia em tema escuro,
-   escurece em tema claro, preservando a cor escolhida.
-63 Ícones monocromáticos de um conjunto só nos controles
-   (cabeçalho, palco, painel do usuário, caixa de mensagem,
-   ações da mensagem, coroa do dono, canais).
-64 Cabeçalho só ícones com dica rápida; YouTube vermelho só
-   quando está tocando.
-65 Topos alinhados em 48px e badges padronizados (vermelho,
-   formato único, menção igual ao Discord).
-66 Palco: avatar que escala com o quadro, nome em pílula,
-   selo AO VIVO, controles redondos que aparecem no hover/toque,
-   Sair em pílula vermelha. Qualidade/áudio da tela continuam
-   nos controles do palco.
-67 Painel do usuário com bolinha de status; mudo com um corte só.
-68 Foco visível no Tab; canais/membros/DMs com Enter/Espaço.
-70 Login e modais com contraste, rótulos nos campos e foco claro.
-71 Configurações em tela cheia estilo Discord, interruptores,
-   aplica na hora com aviso "Aplicado" (apelido/perfil no botão
-   "Salvar apelido e perfil", para não trocar no meio).
-72 Celular: chat em tela cheia, canais em gaveta (botão ☰),
-   alvos de 44px, sem zoom automático ao digitar no iPhone.
-73 Barra de rolagem fina no tema e badges padronizados.
-74 Tipografia com hierarquia (categorias, nomes, horas, títulos).
-75 Amostra de tema como miniatura da interface, com selo
-   "padrão" no Ônix (que continua o tema padrão).
+O que estava quebrado nos prints e foi corrigido:
+- Configurações TRANSPARENTES nos temas degradê: o chat/palco/
+  YouTube aparecia através da tela. Causa: nesses temas os fundos
+  do app são translúcidos (vidro sobre o degradê) e a tela cheia
+  usava essas variáveis. Agora nav, corpo e cabeçalho usam o fundo
+  sólido do tema, igual à prévia aprovada. Painel do admin, campos
+  de modal e painéis flutuantes (fixadas/busca, ações da mensagem)
+  ganharam o mesmo cuidado.
+- Amostras de tema em tirinhas estreitas com nome cortado: tinham
+  herdado a largura antiga (58px) do seletor de bolinhas. Agora são
+  cartões de miniatura em grade regular, nome inteiro embaixo,
+  check no selecionado e selo "padrão" no Ônix.
+- "Salvar apelido e perfil" e "Fechar" como faixas de ponta a
+  ponta: salvar virou botão normal dentro da aba Meu perfil (o
+  campo do apelido mudou para essa aba também) e a faixa Fechar
+  saiu — fecha no X circular ou no Esc.
+- Título da aba repetido (ex.: "Aparência" + "TEMA") não aparece
+  mais nas abas de uma seção só.
+- Coluna confortável e sinal de rolagem (print de Voz e vídeo):
+  em tela larga os campos e sliders esticavam de ponta a ponta e
+  nada indicava que havia mais opções abaixo. Agora o conteúdo
+  fica numa coluna de até 760px (estilo Discord), a barra de
+  rolagem está sempre visível e uma pílula "Mais opções abaixo"
+  aparece enquanto houver conteúdo escondido, sumindo ao chegar
+  no fim — clicar nela desce a página. Vale para todas as abas
+  das Configurações e para o painel do admin; no celular o
+  conteúdo continua ocupando a largura toda.
+- Exemplos removidos de dentro dos campos Bio, Atividade e
+  Outros jogos para detectar.
 
-INSTALAÇÃO
-1. Extraia por cima da 2.8.0, sem apagar target, data.json
-   nem uploads.
+Instalação:
+1. Extraia este zip POR CIMA da pasta do FST (2.9.0), sem apagar
+   target, data.json nem uploads.
 2. Reinicie pelo LIGAR-FST.bat.
-3. Publique a 2.9.0 pelo PUBLICAR-ATUALIZACAO.bat e espere o
-   Actions ficar verde.
-4. Reabra o app e confira Configurações → Sobre: v2.9.0 dos
-   dois lados.
+3. Publique a versão 2.9.1 pelo PUBLICAR-ATUALIZACAO.bat e espere
+   o Actions ficar verde.
+4. Reabra o app e confira Configurações -> Sobre: v2.9.1 dos dois
+   lados (aplicativo e servidor).
 
-TESTE RÁPIDO
-- Mandar 3 mensagens seguidas: só a primeira tem avatar/nome.
-- Passar o mouse numa agrupada: a hora aparece à esquerda.
-- Emoji sozinho sai gigante; com texto, normal.
-- Configurações: mexer num interruptor vale na hora.
-- No celular: ☰ abre a gaveta de canais; tocar fora fecha.
-- Na live: controles aparecem ao passar o mouse/tocar.
+Teste rápido: abra Configurações num tema degradê (ex.: Lavanda) —
+a tela tem que ser opaca, sem o chat atrás; em Aparência, os temas
+aparecem em grade de cartões com nome inteiro; em Meu perfil, o
+botão Salvar tem tamanho normal; em Voz e vídeo, os campos ficam
+numa coluna no meio da tela, com a barra de rolagem visível e a
+pílula "Mais opções abaixo" até você chegar no fim da aba.
+
+Testes: cargo 99/99, lógica 326/326, integração 224/224.
+

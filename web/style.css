@@ -2113,3 +2113,185 @@ body.reduce-motion #sidebar, body.reduce-motion #stage-controls { transition: no
 [data-theme="ceu"] .owner-name, [data-theme="areia"] .owner-name,
 [data-theme="rosa-pastel"] .owner-name { color: #92400e !important; }
 .owner-name svg.ic { color: inherit; }
+
+/* =====================================================================
+   Correção 2.9.1 — Configurações opacas (prints do Rafael, 19:05).
+   Causas: nos temas degradê --bg-1/--bg-2 são translúcidos (vidro
+   sobre o degradê do app) e a tela cheia usava essas variáveis, então
+   o chat aparecia através dela; a amostra de tema herdou a largura
+   antiga de 58px do seletor de bolinhas; e .btn-primary/.btn-secondary
+   são 100% de largura (feitos para o login), virando faixas no rodapé.
+   Superfície de modal/configuração/admin/popover é sempre opaca:
+   --modal-bg é sólido em todos os temas.
+   ===================================================================== */
+#settings-modal { background: var(--modal-bg); }
+#settings-modal .modal.wide {
+  background: var(--modal-bg); color: var(--text);
+}
+.settings-head {
+  background: var(--modal-bg);
+  border-bottom: 1px solid var(--border);
+}
+#settings-modal .settings-scroll,
+.settings-layout, .settings-content { background: var(--modal-bg); }
+.settings-nav {
+  background: var(--modal-bg);
+  background: color-mix(in srgb, var(--modal-bg) 92%, var(--text-strong));
+  border-right: 1px solid var(--border);
+  margin-right: 0;
+}
+.settings-nav-item { width: 100%; }
+/* campos dentro de modal: opacos também nos temas degradê */
+.modal input[type="text"], .modal input[type="password"],
+.modal select, .modal textarea {
+  background: var(--modal-bg);
+  background: color-mix(in srgb, var(--modal-bg) 92%, var(--text-strong));
+}
+.modal .btn-small, .modal .btn-secondary {
+  background: var(--modal-bg);
+  background: color-mix(in srgb, var(--modal-bg) 88%, var(--text-strong));
+}
+.modal .btn-small:hover, .modal .btn-secondary:hover {
+  background: color-mix(in srgb, var(--modal-bg) 80%, var(--text-strong));
+}
+/* salvar: botão normal no fluxo da aba Meu perfil; fechar é o ✕/Esc */
+.settings-save-row { margin: 18px 0 6px; }
+#settings-save {
+  width: auto; min-width: 220px; max-width: 100%;
+  padding: 12px 20px; margin: 0;
+}
+@media (max-width: 760px) {
+  #settings-save { width: 100%; min-width: 0; }
+  .settings-nav { padding: 16px 6px 10px 10px; }
+  .settings-head { padding: 14px 14px 10px; }
+  .settings-head .set-sub { display: none; }
+}
+/* amostras de tema: grade regular de cartões (sem a largura residual) */
+.theme-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  max-width: 980px;
+}
+.theme-option {
+  display: block; width: auto; min-width: 0;
+}
+.theme-swatch {
+  width: 100%; height: auto; display: block; position: relative;
+  background: var(--modal-bg); color: var(--text);
+}
+.theme-swatch:hover { transform: none; }
+.theme-card-foot {
+  background: var(--modal-bg);
+  background: color-mix(in srgb, var(--modal-bg) 94%, var(--text-strong));
+  flex-wrap: wrap;
+}
+.theme-name {
+  max-width: none; margin-top: 0; text-align: left;
+  white-space: normal; overflow-wrap: anywhere;
+}
+.theme-check { position: static; }
+@media (max-width: 760px) {
+  .theme-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+/* irmãos: admin e popovers também opacos nos temas degradê */
+.modal.admin-modal { background: var(--modal-bg); }
+.admin-card, .admin-row, .owner-row {
+  background: var(--modal-bg);
+  background: color-mix(in srgb, var(--modal-bg) 94%, var(--text-strong));
+}
+.head-panel, .msg-actions {
+  background: var(--modal-bg);
+}
+.banner-preview {
+  background: var(--modal-bg);
+  background: color-mix(in srgb, var(--modal-bg) 92%, var(--text-strong));
+}
+
+/* resíduos do modal antigo que a tela cheia herdava */
+#settings-modal .modal.wide { overflow: hidden; }
+#settings-modal .settings-scroll { margin-bottom: 0; min-height: 0; }
+.settings-layout { min-height: 0; }
+.settings-content { max-height: none; height: 100%; min-height: 0; min-width: 0; }
+.settings-nav { min-height: 0; }
+.modal.admin-modal { overflow: hidden; }
+.set-test { flex-wrap: wrap; }
+.profile-actions { min-width: 0; }
+.profile-actions .set-sub { max-width: 560px; }
+
+/* 2.9.1 (print Voz e vídeo) — coluna confortável + sinal de rolagem.
+   Em tela larga os campos esticavam de ponta a ponta e nada indicava
+   que havia mais opções abaixo, além da barrinha fina na lateral.
+   Agora o conteúdo mora numa coluna de até 760px (estilo Discord),
+   a barra de rolagem fica sempre visível e uma pílula discreta
+   "Mais opções abaixo" aparece enquanto houver conteúdo escondido,
+   sumindo ao chegar no fim. Vale para Configurações e admin. */
+.settings-layout, .admin-layout { position: relative; }
+.settings-pane { max-width: 760px; margin-inline: auto; }
+.admin-pane { max-width: 760px; margin-inline: auto; }
+.settings-content, .admin-content {
+  overflow-y: scroll; /* barra sempre presente, não só no hover */
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--text-dim) 65%, transparent)
+    color-mix(in srgb, var(--modal-bg) 88%, var(--text-strong));
+  padding-bottom: 76px; /* última opção não fica atrás da pílula */
+}
+.settings-content::-webkit-scrollbar,
+.admin-content::-webkit-scrollbar { width: 12px; }
+.settings-content::-webkit-scrollbar-track,
+.admin-content::-webkit-scrollbar-track {
+  background: color-mix(in srgb, var(--modal-bg) 88%, var(--text-strong));
+}
+.settings-content::-webkit-scrollbar-thumb,
+.admin-content::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text-dim) 65%, transparent);
+  border: 3px solid var(--modal-bg); border-radius: 8px;
+  background-clip: padding-box;
+}
+.settings-content::-webkit-scrollbar-thumb:hover,
+.admin-content::-webkit-scrollbar-thumb:hover {
+  background: var(--text-dim); background-clip: padding-box;
+}
+/* degradê na borda inferior enquanto houver conteúdo abaixo */
+.scroll-host::after {
+  content: ""; position: absolute; left: 0; right: 12px; bottom: 0;
+  height: 56px; pointer-events: none; z-index: 4; opacity: 0;
+  transition: opacity .2s;
+  background: linear-gradient(to bottom, transparent, var(--modal-bg));
+}
+.scroll-host.has-more::after { opacity: 1; }
+.scroll-more-hint {
+  position: absolute; bottom: 14px; z-index: 5;
+  transform: translateX(-50%);
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 7px 14px; border-radius: 999px; cursor: pointer;
+  font-size: 12.5px; font-weight: 600; color: var(--text);
+  background: var(--modal-bg);
+  background: color-mix(in srgb, var(--modal-bg) 88%, var(--text-strong));
+  border: 1px solid var(--border);
+  box-shadow: 0 6px 18px rgba(0,0,0,.35);
+  opacity: 0; pointer-events: none; transition: opacity .2s;
+}
+.scroll-host.has-more .scroll-more-hint { opacity: 1; pointer-events: auto; }
+.scroll-more-hint .chev { display: inline-block; animation: scroll-hint-bob 1.6s ease-in-out infinite; }
+@keyframes scroll-hint-bob {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(2px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .scroll-more-hint .chev { animation: none; }
+  .scroll-host::after, .scroll-more-hint { transition: none; }
+}
+body.reduce-motion .scroll-more-hint .chev { animation: none; }
+/* pílula centrada na coluna de conteúdo, não na tela inteira */
+.settings-layout .scroll-more-hint { left: calc(210px + (100% - 210px) / 2); }
+.admin-layout .scroll-more-hint { left: calc(218px + (100% - 218px) / 2); }
+.settings-layout.scroll-host::after { left: 210px; }
+.admin-layout.scroll-host::after { left: 218px; }
+@media (max-width: 760px) {
+  .settings-pane, .admin-pane { max-width: none; }
+  .settings-layout .scroll-more-hint { left: calc(118px + (100% - 118px) / 2); }
+  .settings-layout.scroll-host::after { left: 118px; }
+}
+@media (max-width: 720px) {
+  .admin-layout .scroll-more-hint { left: 50%; }
+  .admin-layout.scroll-host::after { left: 0; }
+}

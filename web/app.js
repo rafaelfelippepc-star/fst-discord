@@ -6321,6 +6321,9 @@ function openAdmin(tab) {
   if (!isMod()) { toast("O painel é para o dono e moderadores (cargo com permissão)."); return; }
   closeSettings(); // fecha de verdade: para teste de mic/câmera junto
   $("admin-modal").classList.remove("hidden");
+  updateAdminScrollHint = attachScrollHint(
+    document.querySelector(".admin-content"),
+    document.querySelector(".admin-layout"));
   if (tab) setAdminTab(tab);
   renderAdmin();
   requestAdminSnapshot();
@@ -6340,6 +6343,7 @@ function setAdminTab(tab) {
     if (pane) pane.classList.toggle("hidden", name !== tab);
   }
   if (tab === "log" || tab === "sessions" || tab === "invites") requestAdminSnapshot(); // fresco ao abrir
+  requestAnimationFrame(() => updateAdminScrollHint());
 }
 function clearAdminPasswordFields() {
   for (const id of ["admin-server-password-new", "admin-server-password-confirm",
@@ -9983,6 +9987,54 @@ async function preencherSobre() {
   }
 }
 
+
+// Pílula "Mais opções abaixo" (2.9.1): aparece enquanto a área de
+// conteúdo tiver coisa escondida embaixo e some ao chegar no fim.
+// Clicar desce quase uma tela. Usada nas Configurações e no admin.
+function attachScrollHint(scroller, host) {
+  if (!scroller || !host) return () => {};
+  if (host._scrollHintUpdate) return host._scrollHintUpdate;
+  host.classList.add("scroll-host");
+  const hint = document.createElement("button");
+  hint.type = "button";
+  hint.className = "scroll-more-hint";
+  hint.setAttribute("aria-label", "Rolar para ver mais opções");
+  hint.innerHTML = '<span class="chev" aria-hidden="true">⌄</span> Mais opções abaixo';
+  host.appendChild(hint);
+  let queued = false;
+  const update = () => {
+    queued = false;
+    const rest = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
+    const hasMore = rest > 24;
+    host.classList.toggle("has-more", hasMore);
+    hint.tabIndex = hasMore ? 0 : -1; // invisível não entra no Tab
+    hint.setAttribute("aria-hidden", hasMore ? "false" : "true");
+  };
+  const queue = () => { if (!queued) { queued = true; requestAnimationFrame(update); } };
+  hint.addEventListener("click", () => {
+    const reduce = document.body.classList.contains("reduce-motion") ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    scroller.scrollBy({ top: Math.max(240, scroller.clientHeight * 0.75),
+      behavior: reduce ? "auto" : "smooth" });
+  });
+  scroller.addEventListener("scroll", queue, { passive: true });
+  window.addEventListener("resize", queue);
+  if (window.ResizeObserver) {
+    const ro = new ResizeObserver(queue);
+    ro.observe(scroller);
+    [...scroller.children].forEach((el) => ro.observe(el));
+  }
+  if (window.MutationObserver) {
+    new MutationObserver(queue).observe(scroller,
+      { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
+  }
+  queue();
+  host._scrollHintUpdate = queue;
+  return queue;
+}
+let updateSettingsScrollHint = () => {};
+let updateAdminScrollHint = () => {};
+
 function montarNavConfiguracoes() {
   if (settingsNavPronta) return;
   settingsNavPronta = true;
@@ -10020,6 +10072,11 @@ function montarNavConfiguracoes() {
     titulo.textContent = rotulo;
     painel.appendChild(titulo);
     titulos.forEach((t2) => (secoes.get(t2) || []).forEach((el) => painel.appendChild(el)));
+    // aba de uma seção só: o <h4> repetiria o título da aba (2.9.1)
+    if (titulos.length === 1) {
+      const h4 = painel.querySelector(":scope > h4");
+      if (h4) h4.classList.add("hidden");
+    }
     if (rotulo.includes("Sobre")) {
       const div = document.createElement("div");
       div.innerHTML = `
@@ -10070,6 +10127,7 @@ function montarNavConfiguracoes() {
       nav.querySelectorAll(".settings-nav-item").forEach((x) => x.classList.remove("active"));
       btn.classList.add("active");
       conteudo.scrollTop = 0;
+      requestAnimationFrame(() => updateSettingsScrollHint());
       if (rotulo.includes("Dono")) requestOwnerAdmin(); // banidos/registro frescos
       if (rotulo.includes("Sobre")) preencherSobre();
     });
@@ -10077,6 +10135,7 @@ function montarNavConfiguracoes() {
   });
   layout.append(nav, conteudo);
   scroll.replaceChildren(layout);
+  updateSettingsScrollHint = attachScrollHint(conteudo, layout);
 }
 
 async function openSettings() {
@@ -11127,7 +11186,7 @@ function init() {
     else toast("🔔 Enviando teste…");
   });
   $("vc-settings").addEventListener("click", openSettings);
-  $("settings-close").addEventListener("click", closeSettings);
+  $("settings-close")?.addEventListener("click", closeSettings); // faixa Fechar removida na 2.9.1 (✕/Esc fecham)
   $("settings-save").addEventListener("click", () => saveAndApplySettings());
   $("settings-close-x")?.addEventListener("click", closeSettings);
   // 2.9.0: configurações aplicam na hora (sem botão salvar); apelido
