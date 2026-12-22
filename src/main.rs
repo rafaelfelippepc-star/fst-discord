@@ -313,6 +313,21 @@ const SNAPSHOT_MAX_WAIT_MS: i64 = 1_500;
 /// Cache do host do link publicado (item 22): reler o arquivo no
 /// máximo a cada tanto (antes: 2-3 leituras por pedido HTTP/WS).
 const LINK_HOST_CACHE_MS: i64 = 500;
+/// Auditoria pós-2.23.0 item 2: flood WebSocket pré-login. Quadro
+/// binário/ping e texto grande escapavam do rate-limit por evento,
+/// renovavam o relogio do zumbi e geravam pong sem teto (40 MB em
+/// 0,5s sem login). Teto de quadro pré-login = maior evento legítimo
+/// antes do hello (hello, 16 KiB); orçamento de quadros/bytes por
+/// janela; quadro de controle (ping/pong/binário) com teto próprio;
+/// abuso repetido fecha a conexão.
+const MAX_PRELOGIN_FRAME_BYTES: usize = 16 * 1024;
+const MAX_PRELOGIN_FRAMES_PER_WINDOW: u32 = 240;
+const MAX_PRELOGIN_BYTES_PER_WINDOW: usize = 256 * 1024;
+const MAX_CONTROL_FRAMES_PER_WINDOW: u32 = 120;
+const MAX_OVERSIZED_STRIKES: u32 = 8;
+/// Maior quadro legítimo do cliente (screen_preview ~94 KiB): o teto
+/// de frame/mensagem do upgrade cai de 256 KiB p/ isto.
+const MAX_WS_FRAME_BYTES: usize = 128 * 1024;
 
 // ---------------------------------------------------------------------------
 // Modelos persistidos (data.json)
@@ -1157,7 +1172,7 @@ impl YtState {
 /// p/ sair logo DEPOIS do welcome — antes a mensagem que chegava
 /// nessa janela não estava no snapshot nem era entregue (nome
 /// ainda vazio) e sumia até recarregar. None = fora da janela.
-type HoldQueue = Arc<std::sync::Mutex<Option<Vec<String>>>>;
+type HoldQueue = Arc<std::sync::Mutex<Option<Vec<Arc<String>>>>>;
 
 /// Partes de envio de uma sessão, clonáveis e acessíveis sem a
 /// trava de clientes: é o que permite send_direct síncrono e na
@@ -1165,7 +1180,9 @@ type HoldQueue = Arc<std::sync::Mutex<Option<Vec<String>>>>;
 /// inclusive o welcome atrás de um evento ao vivo).
 #[derive(Clone)]
 struct SenderParts {
-    tx: mpsc::Sender<String>,
+    // item 44 (pós-2.23.0): payload compartilhado — broadcast p/
+    // N destinatários clona o Arc, não a String inteira por pessoa
+    tx: mpsc::Sender<Arc<String>>,
     /// bytes enfileirados ainda não enviados (item 23): enqueue
     /// soma, a tarefa de envio subtrai ao receber da fila
     queued_bytes: Arc<AtomicUsize>,
@@ -1277,7 +1294,8 @@ impl SenderParts {
     /// Enfileira p/ esta sessão. true = entrou (fila ou espera do
     /// welcome); false = descartável que caiu ou sessão fechando
     /// p/ ressincronizar (crítico sem lugar na fila).
-    fn enqueue(&self, payload: String) -> bool {
+    fn enqueue(&self, payload: impl Into<Arc<String>>) -> bool {
+        let payload: Arc<String> = payload.into();
         let disposable = payload_is_disposable(&payload);
         let bytes = payload.len();
         // Item 17 (pós-2.22.0): RESERVA os bytes atomicamente ANTES
@@ -1353,7 +1371,7 @@ impl SenderParts {
 }
 
 struct ClientHandle {
-    tx: mpsc::Sender<String>,
+    tx: mpsc::Sender<Arc<String>>,
     queued_bytes: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     hold: HoldQueue,
@@ -3563,7 +3581,114 @@ fn remove_ban(data: &mut PersistedData, name: &str, user_id: &str) -> Option<Ban
 }
 
 /// Acrescenta ao registro do dono, respeitando o teto (sai o mais velho).
-fn push_owner_log(data: &mut PersistedData, entry: OwnerLogEntry) {
+/// Mascara segredo em texto que vai p/ log (item 29, pós-2.23.0):
+/// userinfo de URL (https://usuario:senha@host, turn:user:pass@host)
+/// e valor de parâmetro/campo sensível (token=, access_token=,
+/// api_key=, password=, senha=, secret=, auth=, Bearer ...). O log
+/// do dono é persistido, vai p/ painel e p/ backup; erro de
+/// configuração ecoava FST_TURN_URL/FST_ALLOWED_HOSTS crus. Texto
+/// comum sem esses padrões passa intacto.
+fn mask_secrets_for_log(text: &str) -> String {
+    const SENSITIVE_KEYS: [&str; 10] = [
+        "access_token", "api_key", "apikey", "password", "passwd",
+        "senha", "secret", "token", "auth", "credential",
+    ];
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // userinfo: "://" ou "turn:"/"turns:"/"stun:" seguido de
+        // algo@ antes de / ? # espaço — troca o trecho por ***
+        let rest = &text[i..];
+        let scheme_len = if rest.starts_with("://") {
+            Some(3)
+        } else if rest.get(..6).map(|h| h.eq_ignore_ascii_case("turns:"))
+            .unwrap_or(false)
+        {
+            Some(6)
+        } else if rest.get(..5).map(|h| {
+            h.eq_ignore_ascii_case("turn:")
+                || h.eq_ignore_ascii_case("stun:")
+        }).unwrap_or(false)
+        {
+            Some(5)
+        } else {
+            None
+        };
+        if let Some(scheme_len) = scheme_len {
+            let after = &rest[scheme_len..];
+            let end = after.find(|c: char| {
+                c == '/' || c == '?' || c == '#' || c.is_whitespace()
+                    || c == '"' || c == '\''
+            }).unwrap_or(after.len());
+            let authority = &after[..end];
+            if let Some(at) = authority.rfind('@') {
+                if at > 0 {
+                    out.push_str(&rest[..scheme_len]);
+                    out.push_str("***");
+                    i += scheme_len + at;
+                    continue;
+                }
+            }
+        }
+        // chave sensível seguida de = ou : (com aspas opcionais)
+        // prefixo curto em minúsculas p/ comparar chaves (sem
+        // alocar a string inteira a cada caractere)
+        let lower_rest: String = rest.chars().take(16)
+            .collect::<String>().to_lowercase();
+        let mut masked = false;
+        for key in SENSITIVE_KEYS {
+            if lower_rest.starts_with(key) {
+                let after_key = &rest[key.len()..];
+                let trimmed = after_key.trim_start_matches(['"', '\'']);
+                let sep_len = after_key.len() - trimmed.len();
+                if trimmed.starts_with('=') || trimmed.starts_with(':') {
+                    // "auth" sozinho em prosa ("auth: ...") também
+                    // mascara o valor: log não precisa dele
+                    let value_start = key.len() + sep_len + 1;
+                    let value = &rest[value_start..];
+                    let value = value.trim_start_matches([' ', '"', '\'']);
+                    let skipped = rest[value_start..].len() - value.len();
+                    let value_len = value.find(|c: char| {
+                        c.is_whitespace() || c == '&' || c == '"'
+                            || c == '\'' || c == ',' || c == ';'
+                    }).unwrap_or(value.len());
+                    if value_len > 0 {
+                        out.push_str(&rest[..value_start + skipped]);
+                        out.push_str("***");
+                        i += value_start + skipped + value_len;
+                        masked = true;
+                    }
+                }
+                break;
+            }
+        }
+        if masked {
+            continue;
+        }
+        if lower_rest.starts_with("bearer ") {
+            let value = &rest[7..];
+            let value_len = value.find(|c: char| {
+                c.is_whitespace() || c == '"' || c == '\''
+            }).unwrap_or(value.len());
+            if value_len > 0 {
+                out.push_str(&rest[..7]);
+                out.push_str("***");
+                i += 7 + value_len;
+                continue;
+            }
+        }
+        let ch_len = rest.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&rest[..ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+fn push_owner_log(data: &mut PersistedData, mut entry: OwnerLogEntry) {
+    // item 29: detalhe livre (motivo, anúncio, trecho de mensagem
+    // do automod) não guarda token/userinfo em claro no registro
+    entry.detail = mask_secrets_for_log(&entry.detail);
     data.owner_log.push(entry);
     if data.owner_log.len() > MAX_OWNER_LOG {
         let excess = data.owner_log.len() - MAX_OWNER_LOG;
@@ -6390,28 +6515,33 @@ async fn flush_save(state: &SharedState) {
         }
         s.generation
     };
-    // 2.18.0 (item 38): clona sob a trava e serializa FORA dela —
-    // serializar o data.json inteiro segurando a trava atrasava toda
-    // a rajada de mensagens a cada salvamento. O clone e bem mais
-    // barato que o JSON (sem escapar/formatar) e a escrita ja era fora.
     {
         let s = lock_std(&state.save_state);
         if generation <= s.written_generation && s.dirty_since_ms.is_none() {
             return;
         }
     }
-    let snapshot = {
-        let data = state.data.lock().await;
-        data.clone()
-    };
-    // serializar + escrever + fsync em spawn_blocking (item 24):
-    // data.json grande não segura worker do Tokio
-    let path = state.data_file.clone();
+    // Item 44 (pós-2.23.0): serializa SOB a trava de dados, sem o
+    // clone integral do banco a cada flush (antes: clone profundo
+    // de tudo + serializar o clone = duas passadas e o dobro de
+    // memória a cada salvamento). A serialização roda em
+    // spawn_blocking (worker do Tokio livre) com blocking_lock;
+    // a trava é solta ANTES de escrever/fsync no disco. Troca
+    // consciente: quem espera a trava de dados espera a
+    // serialização (uma passada) em vez do clone (também uma
+    // passada, com alocação por string) — CPU/memória totais
+    // caem; a escrita continua fora da trava. Mudança que chega
+    // durante a escrita mantém o "sujo" pela geração, como antes.
+    let state_blocking = state.clone();
     let saved = tokio::task::spawn_blocking(move || {
-        match serde_json::to_string(&snapshot) {
-            Ok(text) if !text.is_empty() => save_data_text(&path, &text),
-            _ => false,
-        }
+        let text = {
+            let data = state_blocking.data.blocking_lock();
+            match serde_json::to_string(&*data) {
+                Ok(text) if !text.is_empty() => text,
+                _ => return false,
+            }
+        };
+        save_data_text(&state_blocking.data_file, &text)
     }).await.unwrap_or(false);
     if saved {
         let mut s = lock_std(&state.save_state);
@@ -6509,8 +6639,9 @@ async fn prune_runtime_maps(state: &SharedState) {
 
 /// Tarefa que grava o data.json em lote. Acorda a cada mudança e a
 /// cada 500 ms; grava quando a janela fecha ou há pedido crítico.
-/// A clonagem/escrita acontece fora do lock de dados: quem está
-/// conversando não espera o disco.
+/// A escrita/fsync acontece fora do lock de dados: quem está
+/// conversando não espera o disco (item 44: serializa sob a trava
+/// em spawn_blocking, sem clone integral).
 async fn save_loop(state: SharedState) {
     loop {
         tokio::select! {
@@ -6552,6 +6683,77 @@ fn restrict_file_permissions(_path: &str) {}
 /// fsync do arquivo, renomeia por cima e fsync da pasta (onde der).
 /// Queda de energia não perde o que já foi confirmado nem corrompe
 /// o arquivo antigo. Devolve true só se ficou gravado.
+/// Pasta temporária restrita p/ o salvamento no Windows (item 18,
+/// pós-2.23.0). Antes o icacls era spawnado a CADA salvamento,
+/// porque o rename troca o arquivo e a ACL da subida não sobrevive.
+/// Agora o temporário nasce numa subpasta `.fst-save-tmp` com ACL
+/// restrita ao usuário (herdável): o arquivo já nasce restrito e o
+/// rename p/ a pasta do data.json (mesmo volume) mantém a ACL.
+/// icacls roda só quando a pasta é criada/recriada ou o usuário
+/// muda — resultado em cache por pasta+usuário+criação da pasta.
+/// Se qualquer passo falhar, devolve None e o salvamento cai no
+/// caminho antigo (temporário ao lado + icacls no arquivo final).
+#[cfg(windows)]
+fn windows_save_tmp_dir(
+    parent: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    use std::collections::HashMap as Map;
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Map<std::path::PathBuf,
+            (String, Option<SystemTime>)>>,
+    > = std::sync::OnceLock::new();
+    let user = std::env::var("USERNAME").ok()?;
+    let user = user.trim().to_string();
+    if user.is_empty() {
+        return None;
+    }
+    let dir = parent.join(".fst-save-tmp");
+    // trava durante o icacls: dois salvamentos não spawnam juntos
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Map::new()));
+    let mut cache = lock_std(cache);
+    let created = std::fs::metadata(&dir).ok()
+        .filter(|m| m.is_dir())
+        .and_then(|m| m.created().ok());
+    if std::fs::metadata(&dir).map(|m| m.is_dir()).unwrap_or(false)
+        && cache.get(&dir) == Some(&(user.clone(), created))
+    {
+        return Some(dir);
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    let status = std::process::Command::new("icacls")
+        .args([
+            dir.to_string_lossy().as_ref(),
+            "/inheritance:r",
+            "/grant:r",
+            &format!("{}:(OI)(CI)F", user),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    if !status.success() {
+        return None;
+    }
+    // temporários de uma queda anterior não acumulam na pasta
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().contains(".tmp-") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let created = std::fs::metadata(&dir).ok()
+        .and_then(|m| m.created().ok());
+    cache.insert(dir.clone(), (user, created));
+    Some(dir)
+}
+#[cfg(not(windows))]
+fn windows_save_tmp_dir(
+    _parent: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    None
+}
+
 fn save_data(path: &str, data: &PersistedData) -> bool {
     match serde_json::to_string(data) {
         Ok(text) => save_data_text(path, &text),
@@ -6571,7 +6773,23 @@ fn save_data_text(path: &str, text: &str) -> bool {
     }
     // Etapa C (38): temporário com nome ÚNICO (pid+uuid) — nome fixo
     // colidia com outro processo/usuário local plantando symlink.
-    let tmp = format!("{}.tmp-{}-{}", path, std::process::id(), Uuid::new_v4());
+    // Item 18: no Windows o temporário nasce na pasta restrita
+    // (ACL herdada, icacls em cache); sem ela, ao lado do arquivo.
+    let parent = std::path::Path::new(path).parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let tmp_dir = windows_save_tmp_dir(&parent);
+    let tmp_name = format!(
+        "{}.tmp-{}-{}",
+        std::path::Path::new(path).file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "data.json".to_string()),
+        std::process::id(), Uuid::new_v4());
+    let tmp = match &tmp_dir {
+        Some(dir) => dir.join(&tmp_name),
+        None => parent.join(&tmp_name),
+    };
     let written = (|| -> std::io::Result<()> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -6586,18 +6804,18 @@ fn save_data_text(path: &str, text: &str) -> bool {
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        restrict_file_permissions(&tmp);
+        restrict_file_permissions(&tmp.to_string_lossy());
         std::fs::rename(&tmp, path)?;
         restrict_file_permissions(path);
-        // Etapa C (55): Windows reaplica a ACL a cada salvamento
-        // (rename troca o arquivo; ACL só da subida não bastava).
-        restrict_data_file_windows(path);
+        // Item 18: com a pasta temporária restrita o arquivo já
+        // nasceu com a ACL certa e o rename a mantém — sem spawn.
+        // Sem ela (fallback), reaplica a ACL no arquivo final,
+        // como na Etapa C (55).
+        if tmp_dir.is_none() {
+            restrict_data_file_windows(path);
+        }
         // fsync da pasta: o rename em si também precisa sobreviver
         // à queda (no Windows abrir pasta assim falha — ignora)
-        let parent = std::path::Path::new(path).parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
         if let Ok(dir) = std::fs::File::open(&parent) {
             let _ = dir.sync_all();
         }
@@ -7328,8 +7546,9 @@ async fn send_to_channel_viewers(state: &SharedState, channel_id: &str, payload:
                                     c.presence.is_owner))
             .map(|c| c.sender()).collect()
     };
+    let shared: Arc<String> = Arc::new(payload.to_string());
     for sender in recipients {
-        let _ = sender.enqueue(payload.to_string());
+        let _ = sender.enqueue(shared.clone());
     }
 }
 
@@ -7429,8 +7648,9 @@ async fn send_to_name(state: &SharedState, name: &str, text: &str) {
                 && profile_key(&c.presence.name) == key)
             .map(|c| c.sender()).collect()
     };
+    let shared: Arc<String> = Arc::new(text.to_string());
     for sender in recipients {
-        let _ = sender.enqueue(text.to_string());
+        let _ = sender.enqueue(shared.clone());
     }
 }
 
@@ -7443,8 +7663,9 @@ async fn send_to_authed(state: &SharedState, payload: &str) {
             .filter(|c| !c.presence.name.is_empty())
             .map(|c| c.sender()).collect()
     };
+    let shared: Arc<String> = Arc::new(payload.to_string());
     for sender in recipients {
-        let _ = sender.enqueue(payload.to_string());
+        let _ = sender.enqueue(shared.clone());
     }
 }
 
@@ -7477,8 +7698,9 @@ async fn send_to_owners(state: &SharedState, text: &str) {
             .filter(|c| c.presence.is_owner && !c.presence.name.is_empty())
             .map(|c| c.sender()).collect()
     };
+    let shared: Arc<String> = Arc::new(text.to_string());
     for sender in recipients {
-        let _ = sender.enqueue(text.to_string());
+        let _ = sender.enqueue(shared.clone());
     }
 }
 
@@ -7536,10 +7758,12 @@ async fn broadcast_owner_log(state: &SharedState) {
                     || !c.presence.permissions.is_empty()))
             .map(|c| (c.sender(), c.presence.is_owner)).collect()
     };
+    let owner_shared: Arc<String> = Arc::new(owner_payload);
+    let mod_shared: Arc<String> = Arc::new(mod_payload);
     for (sender, is_owner) in recipients {
         let _ = sender.enqueue(
-            if is_owner { owner_payload.clone() }
-            else { mod_payload.clone() });
+            if is_owner { owner_shared.clone() }
+            else { mod_shared.clone() });
     }
 }
 
@@ -8378,18 +8602,22 @@ fn sanitized_backup(data: &PersistedData) -> serde_json::Value {
     value
 }
 
-/// Token de backup: uso único e curto. Gera, guarda e devolve o token;
-/// o download confere e consome (ver consume_backup_token).
+/// Token de backup: uso único e curto. Gera, guarda SÓ O HASH
+/// (item 44, pós-2.23.0 — antes o token em claro morava no mapa em
+/// memória) e devolve o token; o download confere e consome.
+fn backup_token_hash(token: &str) -> String {
+    hex_encode(&sha256(token.as_bytes()))
+}
 fn issue_backup_token(map: &mut HashMap<String, i64>, now: i64) -> String {
     map.retain(|_, until| *until > now);
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    map.insert(token.clone(), now + BACKUP_TOKEN_TTL_MS);
+    map.insert(backup_token_hash(&token), now + BACKUP_TOKEN_TTL_MS);
     token
 }
 
 fn consume_backup_token(map: &mut HashMap<String, i64>, token: &str, now: i64) -> bool {
     map.retain(|_, until| *until > now);
-    match map.remove(token) {
+    match map.remove(&backup_token_hash(token)) {
         Some(until) => until > now,
         None => false,
     }
@@ -9335,7 +9563,8 @@ fn preview_fetch_once(url: &PreviewUrl, ip: IpAddr) -> Option<(u32, Vec<(String,
         cmd.arg("--resolve")
             .arg(format!("{}:{}:{}", url.host, url.port, ip));
     }
-    cmd.arg(url.full());
+    // item 44: "--" antes da URL — ela nunca vira opcao do curl
+    cmd.arg("--").arg(url.full());
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::null());
@@ -9868,7 +10097,8 @@ fn fetch_yt_title_blocking(video_id: &str) -> Option<String> {
         "-H", "Accept: application/json",
         "-D", "-", // cabeçalhos na frente do corpo
     ]);
-    cmd.arg(yt_oembed_url(video_id));
+    // item 44: "--" antes da URL, igual a previa/push
+    cmd.arg("--").arg(yt_oembed_url(video_id));
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::null());
@@ -10768,6 +10998,7 @@ async fn disconnect_identity(
     user_id: &str,
     notice: String,
 ) -> usize {
+    let notice: Arc<String> = Arc::new(notice);
     let mut targets: Vec<(String, SenderParts)> = Vec::new();
     {
         let mut clients = state.clients.lock().await;
@@ -10820,6 +11051,7 @@ async fn disconnect_identity(
 /// já entra sem código — ou define um novo). Sessões de dono com o mesmo
 /// apelido ficam (o dono resgatando o próprio código não se derruba).
 async fn disconnect_name(state: &SharedState, name: &str, notice: String) -> usize {
+    let notice: Arc<String> = Arc::new(notice);
     let key = profile_key(name);
     let mut targets: Vec<(String, SenderParts)> = Vec::new();
     {
@@ -10897,6 +11129,7 @@ where
     F: FnMut(&Presence) -> bool,
     G: FnMut(&PendingSession) -> bool,
 {
+    let notice: Arc<String> = Arc::new(notice);
     let mut targets: Vec<(String, SenderParts)> = Vec::new();
     let mut target_names: Vec<String> = Vec::new();
     {
@@ -11052,13 +11285,19 @@ async fn send_and_close(state: &SharedState, client_id: &str, payload: String) {
 // HTTP
 // ---------------------------------------------------------------------------
 
-async fn health() -> Json<serde_json::Value> {
+async fn health() -> impl IntoResponse {
     // Etapa C (81): endpoint público sem metadado de versão/app —
     // quem precisa da versão já está logado (welcome/snapshot).
-    Json(serde_json::json!({ "status": "ok" }))
+    // Item 24 (pós-2.23.0): no-store — proxy/cache não guarda nem
+    // serve health/config velhos (config tem horário do servidor,
+    // chave VAPID e se senha é exigida).
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "status": "ok" })),
+    )
 }
 
-async fn config(State(state): State<SharedState>) -> Json<serde_json::Value> {
+async fn config(State(state): State<SharedState>) -> impl IntoResponse {
     // Item 81: público só recebe o necessário p/ a tela de entrada.
     // Regras/configurações completas só depois do login (welcome),
     // e nada aqui escreve no banco (VAPID nasce na subida).
@@ -11074,7 +11313,9 @@ async fn config(State(state): State<SharedState>) -> Json<serde_json::Value> {
             .unwrap_or_default();
         (server, vapid_public)
     };
-    Json(serde_json::json!({
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
         "senha_required": current_senha(&state).await.is_some(),
         "dono_enabled": current_dono_senha(&state).await.is_some(),
         // sem login, só STUN público: credencial TURN só no welcome
@@ -11083,7 +11324,8 @@ async fn config(State(state): State<SharedState>) -> Json<serde_json::Value> {
         "server_time_ms": now_ms(),
         "server": server,
         "vapid_public_key": vapid_public,
-    }))
+        })),
+    )
 }
 
 /// Headers de endurecimento em toda resposta. Etapa C (81): CSP sem
@@ -11932,55 +12174,101 @@ async fn send_push_to_name(
     let now_s = now_ms() / 1000;
     let mut delivered = 0usize;
     let mut dead: Vec<String> = Vec::new();
-    for sub in &subs {
-        // item 26: teto global — simultâneos (semáforo) e por
-        // minuto (janela); excesso é descartado, não enfileira
-        // curl sem fim atrás de rajada de menções
-        let Ok(_permit) = state.push_permits.clone().try_acquire_owned() else {
-            break;
-        };
-        {
-            let now = now_ms();
-            let mut log = lock_std(&state.push_global_log);
-            log.retain(|t| now - *t < 60_000);
-            if log.len() >= PUSH_MAX_PER_MINUTE {
+    // Item 25 (pós-2.23.0): aparelhos em PARALELO com teto — antes
+    // era um curl de cada vez (até 5 aparelhos x 15s = ~75s p/
+    // entregar p/ todos). Lotes de PUSH_MAX_CONCURRENT (o mesmo
+    // teto global de simultâneos): dentro do lote os curl rodam
+    // juntos; o próximo lote só começa quando o anterior termina,
+    // então o 5º aparelho não é descartado por falta de vaga nem
+    // a rajada enfileira curl sem fim (item 26 continua valendo:
+    // sem vaga global ou acima do teto por minuto, para aqui).
+    let mut index = 0usize;
+    while index < subs.len() {
+        let mut stop_after_lote = false;
+        type Job = (
+            String,
+            tokio::sync::OwnedSemaphorePermit,
+            Vec<(String, String)>,
+            Vec<u8>,
+        );
+        let mut jobs: Vec<Job> = Vec::new();
+        while index < subs.len() && jobs.len() < PUSH_MAX_CONCURRENT {
+            let sub = &subs[index];
+            index += 1;
+            // item 26: teto global — simultâneos (semáforo) e por
+            // minuto (janela); excesso é descartado, não enfileira
+            // curl sem fim atrás de rajada de menções
+            let Ok(permit) = state.push_permits.clone()
+                .try_acquire_owned() else {
+                // sem vaga global: manda o lote já preparado e para
+                stop_after_lote = true;
+                break;
+            };
+            {
+                let now = now_ms();
+                let mut log = lock_std(&state.push_global_log);
+                log.retain(|t| now - *t < 60_000);
+                if log.len() >= PUSH_MAX_PER_MINUTE {
+                    stop_after_lote = true;
+                    break;
+                }
+                log.push(now);
+            }
+            if !valid_push_endpoint(&sub.endpoint) {
+                dead.push(sub.endpoint.clone());
+                continue;
+            }
+            let (Some(jwt), Some(body)) = (
+                vapid_jwt(&priv_b64, &sub.endpoint, now_s),
+                push_encrypt(sub, payload.as_bytes()),
+            ) else {
+                continue;
+            };
+            let headers = vec![
+                ("Authorization".to_string(), format!("vapid t={}, k={}", jwt, pub_b64)),
+                ("Content-Encoding".to_string(), "aes128gcm".to_string()),
+                ("Content-Type".to_string(), "application/octet-stream".to_string()),
+                ("TTL".to_string(), "86400".to_string()),
+                ("Urgency".to_string(), "high".to_string()),
+                ("Topic".to_string(), tag.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(32).collect()),
+            ];
+            jobs.push((sub.endpoint.clone(), permit, headers, body));
+        }
+        if jobs.is_empty() {
+            if stop_after_lote {
                 break;
             }
-            log.push(now);
-        }
-        if !valid_push_endpoint(&sub.endpoint) {
-            dead.push(sub.endpoint.clone());
             continue;
         }
-        let (Some(jwt), Some(body)) = (
-            vapid_jwt(&priv_b64, &sub.endpoint, now_s),
-            push_encrypt(sub, payload.as_bytes()),
-        ) else {
-            continue;
-        };
-        let headers = vec![
-            ("Authorization".to_string(), format!("vapid t={}, k={}", jwt, pub_b64)),
-            ("Content-Encoding".to_string(), "aes128gcm".to_string()),
-            ("Content-Type".to_string(), "application/octet-stream".to_string()),
-            ("TTL".to_string(), "86400".to_string()),
-            ("Urgency".to_string(), "high".to_string()),
-            ("Topic".to_string(), tag.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(32).collect()),
-        ];
-        let endpoint = sub.endpoint.clone();
-        let status = tokio::task::spawn_blocking(move || push_post_curl(&endpoint, &headers, &body))
-            .await
-            .unwrap_or(0);
-        match status {
-            200..=299 => delivered += 1,
-            // 404/410: inscrição morta, remove. 401/403 é erro de
-            // configuração/autenticação VAPID (auditoria item 26):
-            // NÃO apaga inscrição boa — mantém e registra, p/ voltar
-            // a entregar quando a chave/configuração se resolver.
-            404 | 410 => dead.push(sub.endpoint.clone()),
-            401 | 403 => {
-                eprintln!("AVISO: push recusado com {} (autenticação VAPID?) p/ {}; inscrição mantida.", status, name);
+        let mut tasks = tokio::task::JoinSet::new();
+        for (endpoint, permit, headers, body) in jobs {
+            tasks.spawn(async move {
+                // a vaga global vale durante o curl inteiro
+                let _permit = permit;
+                let curl_endpoint = endpoint.clone();
+                let status = tokio::task::spawn_blocking(move || {
+                    push_post_curl(&curl_endpoint, &headers, &body)
+                }).await.unwrap_or(0);
+                (endpoint, status)
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            let Ok((endpoint, status)) = joined else { continue };
+            match status {
+                200..=299 => delivered += 1,
+                // 404/410: inscrição morta, remove. 401/403 é erro de
+                // configuração/autenticação VAPID (auditoria item 26):
+                // NÃO apaga inscrição boa — mantém e registra, p/ voltar
+                // a entregar quando a chave/configuração se resolver.
+                404 | 410 => dead.push(endpoint),
+                401 | 403 => {
+                    eprintln!("AVISO: push recusado com {} (autenticação VAPID?) p/ {}; inscrição mantida.", status, name);
+                }
+                _ => {}
             }
-            _ => {}
+        }
+        if stop_after_lote {
+            break;
         }
     }
     if !dead.is_empty() {
@@ -12828,6 +13116,41 @@ async fn read_body_after_auth(
     }
 }
 
+/// Grava um upload sem expor arquivo pela metade (item 19,
+/// pós-2.23.0): temporário único NO MESMO diretório, fsync do
+/// arquivo, rename p/ o caminho final e fsync do diretório (onde
+/// der). Antes gravava direto no caminho final: queda no meio
+/// deixava anexo truncado registrado como bom. Falha em qualquer
+/// passo apaga o temporário e devolve false.
+fn write_upload_atomic(path: &std::path::Path, body: &[u8]) -> bool {
+    use std::io::Write;
+    let Some(parent) = path.parent() else { return false };
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let file_name = path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}-{}", file_name, std::process::id(), Uuid::new_v4()));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true).create_new(true).open(&tmp)?;
+        file.write_all(body)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.is_ok()
+}
+
 async fn handle_upload(
     state: &SharedState,
     headers: &HeaderMap,
@@ -13027,10 +13350,7 @@ async fn handle_upload_kind(
         let path = path.clone();
         let body = body.clone();
         tokio::task::spawn_blocking(move || {
-            path.parent()
-                .map(|parent| std::fs::create_dir_all(parent).is_ok())
-                .unwrap_or(true)
-                && std::fs::write(&path, &body).is_ok()
+            write_upload_atomic(&path, &body)
         }).await.unwrap_or(false)
     };
     if !write_ok {
@@ -13234,10 +13554,7 @@ async fn upload_server_icon(
         let path = path.clone();
         let body = body.clone();
         tokio::task::spawn_blocking(move || {
-            path.parent()
-                .map(|parent| std::fs::create_dir_all(parent).is_ok())
-                .unwrap_or(true)
-                && std::fs::write(&path, &body).is_ok()
+            write_upload_atomic(&path, &body)
         }).await.unwrap_or(false)
     };
     if !write_ok {
@@ -13498,8 +13815,16 @@ async fn upload_session_exchange(
         map.insert(
             hex_encode(&sha256(cookie_value.as_bytes())), session);
     }
-    let https = header_str(&headers, "x-forwarded-proto")
-        .eq_ignore_ascii_case("https")
+    // Item 21 (pós-2.23.0): X-Forwarded-Proto só vale atrás de
+    // proxy confiável (FST_TRUST_PROXY=1), igual ao HSTS — sem isso
+    // qualquer cliente forjava o cabeçalho e decidia o Secure do
+    // próprio cookie. Origin https continua valendo: é o navegador
+    // atestando o esquema da página (túnel Cloudflare chega em
+    // loopback sem trust_proxy e o cookie precisa do Secure).
+    let https = (state.trust_proxy
+        && header_str(&headers, "x-forwarded-proto")
+            .split(',').next().unwrap_or("").trim()
+            .eq_ignore_ascii_case("https"))
         || header_str(&headers, "origin")
             .to_lowercase().starts_with("https://");
     let cookie = format!(
@@ -13543,12 +13868,29 @@ fn upload_authorized(
         return false;
     }
     let mine = upload_uploader_matches(meta, session);
-    let profile_referenced = data.profiles.values().any(|p| {
-        p.avatar.as_deref() == Some(url.as_str())
-            || p.banner.as_deref() == Some(url.as_str())
-    });
+    // Item 44 (pós-2.23.0): nada de varrer todos os perfis a cada
+    // download (antes a varredura rodava até p/ anexo de canal/DM,
+    // que nem usa o resultado). Avatar/banner tem o dono no
+    // context_id (profile_key gravado no upload): consulta direta.
+    // Legado sem context_id cai na varredura, só nesse ramo.
+    let profile_referenced = || {
+        if !meta.context_id.is_empty()
+            && matches!(meta.context_kind.as_str(), "avatar" | "banner")
+        {
+            return data.profiles.get(&meta.context_id).map(|p| {
+                p.avatar.as_deref() == Some(url.as_str())
+                    || p.banner.as_deref() == Some(url.as_str())
+            }).unwrap_or(false);
+        }
+        data.profiles.values().any(|p| {
+            p.avatar.as_deref() == Some(url.as_str())
+                || p.banner.as_deref() == Some(url.as_str())
+        })
+    };
     match meta.context_kind.as_str() {
-        "avatar" | "banner" => profile_referenced || mine || session.is_owner,
+        "avatar" | "banner" => {
+            profile_referenced() || mine || session.is_owner
+        }
         "server_icon" => session.is_owner,
         "channel" => {
             let referenced = data.messages.get(&meta.context_id)
@@ -13582,7 +13924,7 @@ fn upload_authorized(
         }
         // legado sem contexto: vale a referência atual, se houver
         _ => {
-            if profile_referenced {
+            if profile_referenced() {
                 return true;
             }
             for (channel_id, list) in &data.messages {
@@ -13669,11 +14011,40 @@ async fn serve_upload(
         Ok(f) => f,
         Err(_) => return not_found(),
     };
-    let file_len = file.metadata().await.map(|m| m.len()).unwrap_or(meta.size);
+    let (file_len, mtime_ms) = match file.metadata().await {
+        Ok(m) => (
+            m.len(),
+            m.modified().ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(meta.created_at),
+        ),
+        Err(_) => (meta.size, meta.created_at),
+    };
     // teto de bytes do stream: nunca além do registrado/teto de
     // upload, mesmo se o arquivo no disco cresceu por fora
     let byte_cap = file_len.min(MAX_UPLOAD_BYTES as u64)
         .min(if meta.size > 0 { meta.size } else { file_len });
+    // Item 20 (pós-2.23.0): ETag + revalidação. A autorização já
+    // foi conferida acima (sem sessão/contexto é 404, nem 304
+    // vaza existência); cache privado de 1 dia revalida com
+    // If-None-Match e recebe 304 sem corpo se nada mudou.
+    let etag = upload_etag(&meta.id, byte_cap, mtime_ms);
+    if headers.get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| if_none_match_matches(v, &etag))
+        .unwrap_or(false)
+    {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL,
+                 "private, max-age=86400, must-revalidate".to_string()),
+            ],
+            Body::empty(),
+        ).into_response();
+    }
     // item 70: Range dentro do teto servível
     let range = headers.get(header::RANGE)
         .and_then(|v| v.to_str().ok())
@@ -13743,7 +14114,9 @@ async fn serve_upload(
             (header::CONTENT_TYPE, meta.mime.clone()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (header::CONTENT_DISPOSITION, disposition),
-            (header::CACHE_CONTROL, "private, max-age=86400".to_string()),
+            (header::CACHE_CONTROL,
+             "private, max-age=86400, must-revalidate".to_string()),
+            (header::ETAG, etag),
             (header::CONTENT_LENGTH, range_len.to_string()),
             (header::ACCEPT_RANGES, "bytes".to_string()),
         ],
@@ -13758,6 +14131,21 @@ async fn serve_upload(
         }
     }
     response
+}
+
+/// ETag forte do anexo (item 20, pós-2.23.0): id (imutável) +
+/// tamanho servível + mtime do arquivo. Se o arquivo for trocado
+/// no disco por fora, o ETag muda e o cache revalida p/ valer.
+fn upload_etag(id: &str, size: u64, mtime_ms: i64) -> String {
+    format!("\"fst-up-{}-{}-{}\"", id, size, mtime_ms)
+}
+/// If-None-Match casa com este ETag? (lista, "*", forma fraca W/)
+fn if_none_match_matches(header_value: &str, etag: &str) -> bool {
+    header_value.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        candidate == "*"
+            || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
+    })
 }
 
 fn pct_encode(raw: &str) -> String {
@@ -13792,7 +14180,8 @@ async fn admin_backup(
     let valid = {
         let map = lock_std(&state.backup_tokens);
         !token.is_empty()
-            && map.get(&token).map(|exp| *exp > now_ms()).unwrap_or(false)
+            && map.get(&backup_token_hash(&token))
+                .map(|exp| *exp > now_ms()).unwrap_or(false)
     };
     if !valid {
         return (
@@ -14073,8 +14462,8 @@ async fn ws_handler(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .chars().take(300).collect::<String>();
-    ws.max_message_size(MAX_WS_BYTES)
-        .max_frame_size(MAX_WS_BYTES)
+    ws.max_message_size(MAX_WS_FRAME_BYTES)
+        .max_frame_size(MAX_WS_FRAME_BYTES)
         .on_upgrade(move |socket| handle_socket(socket, state, ip, user_agent))
 }
 
@@ -14171,6 +14560,111 @@ fn event_rate_ok(
     slot.1 <= limit
 }
 
+/// Decisão da guarda de quadros (item 2, pós-2.23.0).
+#[derive(Debug, PartialEq, Eq)]
+enum FrameDecision {
+    /// processa o quadro; renew = renova o relógio do zumbi
+    Accept { renew: bool },
+    /// descarta o quadro (sem renovar o zumbi)
+    Drop,
+    /// abuso: fecha a conexão
+    Close,
+}
+
+/// Guarda por conexão contra flood de quadro que escapava do
+/// rate-limit por evento: texto acima do teto do evento/pré-login,
+/// binário e ping de protocolo. Antes qualquer quadro renovava o
+/// zumbi e ping gerava pong sem teto, sem login nenhum. Agora:
+/// - pré-login, quadro de texto >16 KiB é strike (8 = fecha) e há
+///   orçamento de quadros/bytes por janela de 10s;
+/// - quadro de controle (ping/pong/binário) tem teto por janela;
+///   binário repetido fecha (cliente legítimo só manda texto JSON);
+/// - só quadro de texto dentro do teto — e pong de quem já entrou
+///   (resposta ao ping do servidor) — renova o zumbi. Ping/binário/
+///   texto grande nunca renovam. O prazo de login (10 min) continua
+///   valendo por cima para quem não entra.
+#[derive(Default)]
+struct FrameGuard {
+    window_start_ms: i64,
+    prelogin_frames: u32,
+    prelogin_bytes: usize,
+    control_frames: u32,
+    binary_frames: u32,
+    oversized_strikes: u32,
+}
+impl FrameGuard {
+    fn roll_window(&mut self, now: i64) {
+        if now - self.window_start_ms >= EVENT_RATE_WINDOW_MS {
+            self.window_start_ms = now;
+            self.prelogin_frames = 0;
+            self.prelogin_bytes = 0;
+            self.control_frames = 0;
+            self.binary_frames = 0;
+            self.oversized_strikes = 0;
+        }
+    }
+    fn check_text(
+        &mut self,
+        authed: bool,
+        len: usize,
+        event_max: usize,
+        now: i64,
+    ) -> FrameDecision {
+        self.roll_window(now);
+        let cap = if authed {
+            event_max.min(MAX_WS_BYTES)
+        } else {
+            event_max.min(MAX_PRELOGIN_FRAME_BYTES)
+        };
+        if len > cap {
+            self.oversized_strikes += 1;
+            return if self.oversized_strikes >= MAX_OVERSIZED_STRIKES {
+                FrameDecision::Close
+            } else {
+                FrameDecision::Drop
+            };
+        }
+        if !authed {
+            self.prelogin_frames += 1;
+            self.prelogin_bytes = self.prelogin_bytes.saturating_add(len);
+            if self.prelogin_frames > MAX_PRELOGIN_FRAMES_PER_WINDOW
+                || self.prelogin_bytes > MAX_PRELOGIN_BYTES_PER_WINDOW
+            {
+                return FrameDecision::Close;
+            }
+        }
+        FrameDecision::Accept { renew: true }
+    }
+    /// kind: "ping" | "pong" | "binary"
+    fn check_control(
+        &mut self,
+        authed: bool,
+        kind: &str,
+        len: usize,
+        now: i64,
+    ) -> FrameDecision {
+        self.roll_window(now);
+        self.control_frames += 1;
+        if kind == "binary" {
+            self.binary_frames += 1;
+        }
+        if !authed {
+            self.prelogin_bytes = self.prelogin_bytes.saturating_add(len);
+            if self.prelogin_bytes > MAX_PRELOGIN_BYTES_PER_WINDOW {
+                return FrameDecision::Close;
+            }
+        }
+        if self.control_frames > MAX_CONTROL_FRAMES_PER_WINDOW
+            || self.binary_frames >= MAX_OVERSIZED_STRIKES
+        {
+            return FrameDecision::Close;
+        }
+        // pong de quem entrou prova que o socket vive; ping/binário
+        // não renovam nada (era o zumbi eterno sem login)
+        FrameDecision::Accept { renew: authed && kind == "pong" }
+    }
+}
+
 async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_agent: String) {
     use futures_util::{SinkExt, StreamExt};
 
@@ -14209,7 +14703,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
     // mesmo parado na tela de entrada — nunca fica 75s em silêncio.
     let last_seen = Arc::new(AtomicI64::new(now_ms()));
     let (direct_tx, mut direct_rx) =
-        mpsc::channel::<String>(SEND_QUEUE_CAP); // fila com teto (item 33)
+        mpsc::channel::<Arc<String>>(SEND_QUEUE_CAP); // fila com teto (item 33)
     let rules_pending_flag = Arc::new(AtomicBool::new(false));
     let rules_seen_flag = Arc::new(AtomicI64::new(0));
     let hold: HoldQueue = Arc::new(std::sync::Mutex::new(None));
@@ -14320,7 +14814,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
                         let _ = queued_send.try_update(
                             Ordering::Relaxed, Ordering::Relaxed,
                             |q| Some(q.saturating_sub(text.len())));
-                        send_or_close!(WsMessage::Text(text.into()), 'send_loop)
+                        send_or_close!(WsMessage::Text(text.as_ref().into()), 'send_loop)
                     }
                     None => break,
                 },
@@ -14372,27 +14866,62 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
             event_rates: HashMap::new(),
             rate_warned_at_ms: 0,
         };
+        // item 2 (pós-2.23.0): guarda de quadros desta conexão
+        let mut frame_guard = FrameGuard::default();
         while let Some(Ok(msg)) = receiver.next().await {
-            // qualquer quadro é sinal de vida (texto, pong do ping do
-            // servidor, ping do cliente...)
-            last_seen.store(now_ms(), Ordering::Relaxed);
+            // Item 2: ping/pong/binário com teto por janela —
+            // 20 mil pings não viram 20 mil pongs; quem passa do
+            // teto (ou manda binário repetido) é fechado. Só pong
+            // de quem já entrou renova o zumbi.
+            let control = match &msg {
+                WsMessage::Ping(data) => Some(("ping", data.len())),
+                WsMessage::Pong(data) => Some(("pong", data.len())),
+                WsMessage::Binary(data) => Some(("binary", data.len())),
+                _ => None,
+            };
+            if let Some((kind, len)) = control {
+                match frame_guard.check_control(
+                    session.authed, kind, len, now_ms(),
+                ) {
+                    FrameDecision::Accept { renew } => {
+                        if renew {
+                            last_seen.store(now_ms(), Ordering::Relaxed);
+                        }
+                    }
+                    FrameDecision::Drop => {}
+                    FrameDecision::Close => break,
+                }
+                continue;
+            }
             match msg {
                 WsMessage::Text(text) => {
-                    if text.len() > MAX_WS_BYTES {
-                        continue;
-                    }
                     // Item 21 (pós-2.22.0): categoria, teto de bytes
                     // e rate-limit conferidos no texto cru, ANTES do
                     // parse — antes qualquer quadro de 256 KiB virava
                     // Value completo p/ só depois o rate-limit
                     // descartar (CPU de graça p/ quem inunda).
                     // payload_event lê só as chaves do nível de cima.
+                    // Item 2: teto pré-login (16 KiB), orçamento por
+                    // janela e strike p/ texto grande — descartado
+                    // NÃO renova o zumbi; abuso repetido fecha.
                     let event_name = payload_event(&text);
-                    if text.len() > event_max_bytes(event_name) {
-                        continue;
+                    match frame_guard.check_text(
+                        session.authed, text.len(),
+                        event_max_bytes(event_name), now_ms(),
+                    ) {
+                        FrameDecision::Accept { .. } => {}
+                        FrameDecision::Drop => continue,
+                        FrameDecision::Close => break,
                     }
                     let rate_limited = !event_rate_ok(
                         &mut session.event_rates, event_name, now_ms());
+                    if !rate_limited {
+                        // sinal de vida: texto dentro do teto e do
+                        // rate-limit (item 2). Quem está na tela de
+                        // entrada pingando a cada 5s continua vivo
+                        // até o prazo de login; flood não renova.
+                        last_seen.store(now_ms(), Ordering::Relaxed);
+                    }
                     if rate_limited {
                         // Recusa com campo (restore/código) precisa
                         // do JSON — mas só parseia quadro pequeno;
@@ -14445,7 +14974,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
                     }
                 }
                 WsMessage::Close(_) => break,
-                _ => {} // Ping/Pong/Binary: o navegador responde pong sozinho
+                _ => {} // controle já tratado acima
             }
         }
     });
@@ -14702,6 +15231,31 @@ async fn participation_block(
     timeout.map(|rec| format!(
         "⏳ Você está de castigo e não pode {} por mais {}.",
         action_label, timeout_label(rec.until_ms, now_ms())))
+}
+
+/// Mídia barrada p/ esta sessão? (item 22, pós-2.23.0) Castigo
+/// barra sinalização/anúncio de câmera/tela SEMPRE — antes a
+/// exceção "regras pendentes" do participation_block deixava quem
+/// estava de castigo E com regras pendentes sinalizar mídia na
+/// continuação/AFK. Regras pendentes sozinhas NÃO barram aqui:
+/// quem já estava na voz quando as regras mudaram continua nela
+/// (kept_in_voice, 2.15.0) e precisa renegociar WebRTC; entrada
+/// nova e mensagem continuam travadas pela flag. Sala AFK nunca
+/// sinaliza mídia (lá é totalmente mutado). Dono nunca é barrado.
+fn media_signal_blocked(
+    is_owner: bool,
+    timed_out: bool,
+    in_afk_room: bool,
+) -> bool {
+    !is_owner && (timed_out || in_afk_room)
+}
+/// Está de castigo agora? (só castigo, sem regras pendentes)
+async fn session_timed_out(state: &SharedState, s: &Session) -> bool {
+    if s.is_owner {
+        return false;
+    }
+    let data = state.data.lock().await;
+    timeout_of_identity(&data, &s.name, &s.user_id, now_ms()).is_some()
 }
 
 /// Decisão do soundboard sem gravar nada: teto da sala primeiro (quem
@@ -16155,7 +16709,7 @@ async fn handle_event(
                 // item 17: devolve a reserva dos guardados que não
                 // forem p/ a fila (revogado/fila cheia) — vazamento
                 // deixava o contador cheio p/ sempre.
-                let release_queued = |parts: &SenderParts, list: &[String]| {
+                let release_queued = |parts: &SenderParts, list: &[Arc<String>]| {
                     let total: usize = list.iter().map(|p| p.len()).sum();
                     let _ = parts.queued_bytes.try_update(
                         Ordering::Relaxed, Ordering::Relaxed,
@@ -16176,7 +16730,7 @@ async fn handle_event(
                     sender.queued_bytes.fetch_add(
                         welcome_text.len(), Ordering::Relaxed);
                     let mut ok =
-                        sender.tx.try_send(welcome_text).is_ok();
+                        sender.tx.try_send(Arc::new(welcome_text)).is_ok();
                     if !ok {
                         release_queued(&sender, &queued);
                     } else {
@@ -16230,6 +16784,7 @@ async fn handle_event(
             // quem já estava dentro recebe a boas-vindas ao vivo
             // (quem chegou já a viu no histórico do welcome)
             let payload = serde_json::json!({ "event": "message", "message": msg }).to_string();
+            let payload: Arc<String> = Arc::new(payload);
             let chan_id = msg.channel_id.clone();
             // quem chegou já viu no welcome; os demais, só quem vê o canal
             let data = { ChannelAccess::from_data(&*state.data.lock().await) };
@@ -16255,6 +16810,7 @@ async fn handle_event(
                     "ip_masked": entry.ip_masked,
                     "timestamp": entry.timestamp,
                 }).to_string();
+                let payload: Arc<String> = Arc::new(payload);
                 let clients = state.clients.lock().await;
                 for (id, c) in clients.iter() {
                     if id != &s.client_id && c.presence.is_owner {
@@ -17001,6 +17557,7 @@ async fn handle_event(
                 "client_id": s.client_id,
                 "name": s.name,
             }).to_string();
+            let payload: Arc<String> = Arc::new(payload);
             for sender in recipients {
                 let _ = sender.enqueue(payload.clone());
             }
@@ -17378,10 +17935,11 @@ async fn handle_event(
         }
 
         "voice_state" => {
-            // item 3: castigo não anuncia câmera/tela (mutar/
-            // ensurdecer continua — ouvir é permitido)
-            let media_blocked = participation_block(state, s, "transmitir").await.is_some()
-                && !s.rules_pending.load(Ordering::Relaxed);
+            // item 3 + item 22 (pós-2.23.0): castigo não anuncia
+            // câmera/tela (mutar/ensurdecer continua — ouvir é
+            // permitido), mesmo com regras pendentes junto
+            let media_blocked = media_signal_blocked(
+                s.is_owner, session_timed_out(state, s).await, false);
             let (afk_id, afk_rooms, roles, user_roles, channels, pins) = {
                 let data = state.data.lock().await;
                 let rooms: HashSet<String> = data.channels.iter()
@@ -17676,6 +18234,7 @@ async fn handle_event(
                 "image": image,
                 "timestamp": now,
             }).to_string();
+            let payload: Arc<String> = Arc::new(payload);
             for c in clients.values() {
                 if c.presence.id == s.client_id { continue; }
                 if c.presence.voice_channel.as_deref() != Some(room.as_str()) { continue; }
@@ -17687,10 +18246,13 @@ async fn handle_event(
         // Sinalização WebRTC: só entre quem está no MESMO canal de voz,
         // entregue só ao destinatário, com o remetente carimbado pelo servidor.
         "signal" => {
-            // item 3: castigo não sinaliza mídia (cliente modificado
-            // em timeout não entra nem negocia WebRTC)
-            if participation_block(state, s, "usar a voz").await.is_some()
-                && !s.rules_pending.load(Ordering::Relaxed)
+            // item 3 + item 22 (pós-2.23.0): castigo não sinaliza
+            // mídia (cliente modificado em timeout não entra nem
+            // negocia WebRTC) — nem com regras pendentes junto,
+            // que era a brecha da continuação. Sala AFK também
+            // não sinaliza (conferido abaixo com a sala atual).
+            if media_signal_blocked(
+                s.is_owner, session_timed_out(state, s).await, false)
             {
                 return true;
             }
@@ -17709,10 +18271,24 @@ async fn handle_event(
             {
                 return true;
             }
+            // item 22: quem está na sala AFK não sinaliza mídia
+            // (nem p/ outro ocupante do AFK)
+            let afk_rooms: HashSet<String> = {
+                let data = state.data.lock().await;
+                data.channels.iter()
+                    .filter(|c| is_afk_room(&data, &c.id))
+                    .map(|c| c.id.clone())
+                    .collect()
+            };
             let clients = state.clients.lock().await;
             let my_chan = clients
                 .get(&s.client_id)
                 .and_then(|c| c.presence.voice_channel.clone());
+            if my_chan.as_deref()
+                .map(|chan| afk_rooms.contains(chan)).unwrap_or(false)
+            {
+                return true;
+            }
             let target = clients.get(to);
             let target_chan = target.and_then(|c| c.presence.voice_channel.clone());
             if my_chan.is_some() && my_chan == target_chan {
@@ -18566,6 +19142,7 @@ async fn handle_event(
                     "from": s.name,
                     "client_id": s.client_id,
                 }).to_string();
+                let payload: Arc<String> = Arc::new(payload);
                 for sender in recipients {
                     let _ = sender.enqueue(payload.clone());
                 }
@@ -19395,6 +19972,7 @@ async fn handle_event(
                 "from_name": s.name,
             })
             .to_string();
+            let payload: Arc<String> = Arc::new(payload);
             let room_is_afk = afk_rooms.contains(&room);
             let clients = state.clients.lock().await;
             for c in clients.values() {
@@ -20641,6 +21219,7 @@ async fn handle_event(
                         "timestamp": now,
                     })
                     .to_string();
+                    let payload: Arc<String> = Arc::new(payload);
                     let mut delivered = 0usize;
                     {
                         let clients = state.clients.lock().await;
@@ -21855,6 +22434,7 @@ async fn handle_event(
                         "event": "owner_notice", "action": "disconnect",
                         "message": format!("{} (dono) derrubou esta conexão. Você pode entrar de novo.", s.name),
                     }).to_string();
+                    let notice: Arc<String> = Arc::new(notice);
                     // derruba só esta sessão (não o apelido inteiro)
                     let mut targets = Vec::new();
                     {
@@ -22541,7 +23121,7 @@ fn validate_env(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
 #[tokio::main]
 async fn main() {
     if let Err(msg) = validate_env(|name| std::env::var(name).ok()) {
-        eprintln!("ERRO de configuração: {}", msg);
+        eprintln!("ERRO de configuração: {}", mask_secrets_for_log(&msg));
         eprintln!("O FST não subiu. Corrija e abra de novo.");
         std::process::exit(1);
     }
@@ -22884,6 +23464,11 @@ async fn main() {
                             continue;
                         }
                     };
+                    // Item 23 (pós-2.23.0): TCP_NODELAY nos sockets
+                    // aceitos — quadro pequeno de chat/sinalização
+                    // não espera o Nagle juntar com o próximo
+                    // (latência de até ~40ms atrás do túnel/LAN).
+                    let _ = stream.set_nodelay(true);
                     // teto de conexões: acima dele, fecha na hora
                     // (slowloris em massa não esgota descritores)
                     let permit = match tcp_permits.clone()
@@ -26278,7 +26863,7 @@ mod tests {
     }
 
     // --- correções pacote 3 (2.16.0, itens 14/15/16) ---------------
-    fn sender_parts(cap: usize) -> (SenderParts, mpsc::Receiver<String>) {
+    fn sender_parts(cap: usize) -> (SenderParts, mpsc::Receiver<Arc<String>>) {
         let (tx, rx) = mpsc::channel(cap);
         (SenderParts {
             tx,
@@ -26319,24 +26904,24 @@ mod tests {
         assert!(!event_is_disposable("error"));
 
         let (sender, mut rx) = sender_parts(2);
-        assert!(sender.enqueue(r#"{"event":"message","n":1}"#.into()));
-        assert!(sender.enqueue(r#"{"event":"presence"}"#.into()));
+        assert!(sender.enqueue(r#"{"event":"message","n":1}"#.to_string()));
+        assert!(sender.enqueue(r#"{"event":"presence"}"#.to_string()));
         // descartável com fila cheia cai, sem fechar a sessão
-        assert!(!sender.enqueue(r#"{"event":"typing"}"#.into()));
+        assert!(!sender.enqueue(r#"{"event":"typing"}"#.to_string()));
         assert!(!sender.closed.load(Ordering::Relaxed));
         // crítico com fila cheia fecha p/ reconectar/ressincronizar
-        assert!(!sender.enqueue(r#"{"event":"message","n":2}"#.into()));
+        assert!(!sender.enqueue(r#"{"event":"message","n":2}"#.to_string()));
         assert!(sender.closed.load(Ordering::Relaxed));
-        assert_eq!(rx.try_recv().unwrap(), r#"{"event":"message","n":1}"#);
+        assert_eq!(&*rx.try_recv().unwrap(), r#"{"event":"message","n":1}"#);
     }
 
     #[test]
     fn espera_do_welcome_guarda_na_ordem_e_descarta_typing() {
         let (sender, mut rx) = sender_parts(8);
         *lock_std(&sender.hold) = Some(Vec::new());
-        assert!(sender.enqueue(r#"{"event":"message","n":1}"#.into()));
-        assert!(!sender.enqueue(r#"{"event":"typing"}"#.into()));
-        assert!(sender.enqueue(r#"{"event":"dm_message","n":2}"#.into()));
+        assert!(sender.enqueue(r#"{"event":"message","n":1}"#.to_string()));
+        assert!(!sender.enqueue(r#"{"event":"typing"}"#.to_string()));
+        assert!(sender.enqueue(r#"{"event":"dm_message","n":2}"#.to_string()));
         // nada sai antes do welcome
         assert!(rx.try_recv().is_err());
         let queued = lock_std(&sender.hold).take().unwrap();
@@ -26344,7 +26929,7 @@ mod tests {
         assert!(queued[0].contains(r#""n":1"#));
         assert!(queued[1].contains(r#""n":2"#));
         // fora da janela, volta a enfileirar direto
-        assert!(sender.enqueue(r#"{"event":"presence"}"#.into()));
+        assert!(sender.enqueue(r#"{"event":"presence"}"#.to_string()));
         assert!(rx.try_recv().unwrap().contains("presence"));
     }
 
@@ -27225,5 +27810,153 @@ mod tests {
         data2.server.icon = Some("/uploads/anexo1".into());
         assert!(upload_authorized(
             &data2, &meta("server_icon", "server_icon"), None));
+    }
+
+    // --- auditoria pós-2.23.0 (servidor) ---------------------------
+    #[test]
+    fn guarda_quadros_prelogin_e_controle() {
+        // item 2: texto grande pré-login é strike e fecha no teto
+        let mut guard = FrameGuard::default();
+        for _ in 0..MAX_OVERSIZED_STRIKES - 1 {
+            assert_eq!(
+                guard.check_text(false, 64 * 1024, 64 * 1024, 1_000),
+                FrameDecision::Drop);
+        }
+        assert_eq!(
+            guard.check_text(false, 64 * 1024, 64 * 1024, 1_000),
+            FrameDecision::Close);
+        // hello/ping legítimos pré-login passam e renovam
+        let mut guard = FrameGuard::default();
+        assert_eq!(
+            guard.check_text(false, 512, 16 * 1024, 1_000),
+            FrameDecision::Accept { renew: true });
+        // orçamento de bytes pré-login fecha o flood de quadros
+        // dentro do teto individual
+        let mut guard = FrameGuard::default();
+        let mut decision = FrameDecision::Accept { renew: true };
+        for _ in 0..100 {
+            decision = guard.check_text(false, 16 * 1024, 16 * 1024, 1_000);
+            if decision == FrameDecision::Close {
+                break;
+            }
+        }
+        assert_eq!(decision, FrameDecision::Close);
+        // ping de protocolo não renova e tem teto por janela
+        let mut guard = FrameGuard::default();
+        assert_eq!(
+            guard.check_control(false, "ping", 0, 1_000),
+            FrameDecision::Accept { renew: false });
+        let mut decision = FrameDecision::Accept { renew: false };
+        for _ in 0..MAX_CONTROL_FRAMES_PER_WINDOW + 1 {
+            decision = guard.check_control(false, "ping", 0, 1_000);
+        }
+        assert_eq!(decision, FrameDecision::Close);
+        // pong de quem entrou renova; binário repetido fecha
+        let mut guard = FrameGuard::default();
+        assert_eq!(
+            guard.check_control(true, "pong", 0, 1_000),
+            FrameDecision::Accept { renew: true });
+        let mut decision = FrameDecision::Accept { renew: false };
+        for _ in 0..MAX_OVERSIZED_STRIKES {
+            decision = guard.check_control(true, "binary", 10, 1_000);
+        }
+        assert_eq!(decision, FrameDecision::Close);
+        // janela nova zera os contadores
+        assert_eq!(
+            guard.check_control(true, "binary", 10,
+                1_000 + EVENT_RATE_WINDOW_MS),
+            FrameDecision::Accept { renew: false });
+        // autenticado: prévia grande legítima passa, acima do teto
+        // do evento é strike
+        let mut guard = FrameGuard::default();
+        assert_eq!(
+            guard.check_text(true, 94 * 1024, 94 * 1024, 1_000),
+            FrameDecision::Accept { renew: true });
+        assert_eq!(
+            guard.check_text(true, 128 * 1024, 8 * 1024, 1_000),
+            FrameDecision::Drop);
+    }
+
+    #[test]
+    fn castigo_e_afk_barram_sinal_de_midia() {
+        // item 22: castigo barra mesmo com regras pendentes (a
+        // decisão nem olha a flag); AFK barra; dono nunca; regras
+        // pendentes sozinhas (continuação) não barram aqui
+        assert!(media_signal_blocked(false, true, false));
+        assert!(media_signal_blocked(false, true, true));
+        assert!(media_signal_blocked(false, false, true));
+        assert!(!media_signal_blocked(false, false, false));
+        assert!(!media_signal_blocked(true, true, true));
+    }
+
+    #[test]
+    fn mascara_segredo_em_log() {
+        // item 29: userinfo e parâmetros sensíveis somem do log
+        assert_eq!(
+            mask_secrets_for_log("https://usuario:senha123@exemplo.com/x"),
+            "https://***@exemplo.com/x");
+        assert_eq!(
+            mask_secrets_for_log("turn:usuario:senha123@turn.exemplo.com:3478"),
+            "turn:***@turn.exemplo.com:3478");
+        assert_eq!(
+            mask_secrets_for_log("veja https://exemplo.com/a?token=abc123&x=1"),
+            "veja https://exemplo.com/a?token=***&x=1");
+        assert_eq!(
+            mask_secrets_for_log("Authorization: Bearer abc123"),
+            "Authorization: Bearer ***");
+        assert_eq!(
+            mask_secrets_for_log("senha=abc123 fim"),
+            "senha=*** fim");
+        // texto comum e URL sem userinfo passam intactos
+        assert_eq!(
+            mask_secrets_for_log("https://exemplo.com/caminho?x=1"),
+            "https://exemplo.com/caminho?x=1");
+        assert_eq!(
+            mask_secrets_for_log("autor: Bia entrou na sala"),
+            "autor: Bia entrou na sala");
+    }
+
+    #[test]
+    fn etag_anexo_e_if_none_match() {
+        // item 20
+        let etag = upload_etag("abc", 123, 456);
+        assert_eq!(etag, "\"fst-up-abc-123-456\"");
+        assert!(if_none_match_matches(&etag, &etag));
+        assert!(if_none_match_matches("*", &etag));
+        assert!(if_none_match_matches(
+            &format!("\"outro\", W/{}", etag), &etag));
+        assert!(!if_none_match_matches("\"outro\"", &etag));
+        assert_ne!(upload_etag("abc", 124, 456), etag);
+    }
+
+    #[test]
+    fn upload_atomico_grava_e_nao_deixa_temporario() {
+        // item 19
+        let dir = std::env::temp_dir().join(format!(
+            "fst-upload-test-{}-{}", std::process::id(), Uuid::new_v4()));
+        let path = dir.join("sub").join("arquivo.bin");
+        assert!(write_upload_atomic(&path, b"conteudo"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"conteudo");
+        // nenhum temporário sobrou na pasta
+        let leftovers: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "sobrou temporário: {:?}", leftovers);
+        // regravar por cima também funciona (rename substitui)
+        assert!(write_upload_atomic(&path, b"outro"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"outro");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn token_backup_so_hash_na_memoria() {
+        // item 44: o mapa guarda o hash, nunca o token em claro
+        let mut map = HashMap::new();
+        let token = issue_backup_token(&mut map, 1_000);
+        assert!(!map.contains_key(&token));
+        assert!(map.contains_key(&backup_token_hash(&token)));
+        assert!(consume_backup_token(&mut map, &token, 2_000));
     }
 }

@@ -19,6 +19,12 @@ elif ! command -v sudo >/dev/null 2>&1; then
   exit 1
 fi
 
+# Health de verdade (item 35): corpo do FST, nao qualquer 200.
+saude_fst_url() {
+  curl -q -fsS --max-time "$2" "$1" 2>/dev/null \
+    | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'
+}
+
 lembrete_security_list() {
   echo "Lembre de abrir na Security List da Oracle (senao ninguem"
   echo "acessa / a voz nao conecta): 80/tcp, 443/tcp, 443/udp,"
@@ -72,7 +78,8 @@ read_secret() {
 # "source" (51: .env editado na mao nao executa codigo aqui).
 env_get() {
   local linha valor aspas_simples="'" aspas_duplas='"'
-  linha="$(grep -E "^$1=" .env | head -n 1 || true)"
+  # CRLF de editor Windows nao entra no valor (item 43).
+  linha="$(grep -E "^$1=" .env | head -n 1 | tr -d '\r' || true)"
   valor="${linha#*=}"
   if [[ "$valor" == "$aspas_simples"*"$aspas_simples" ]]; then
     valor="${valor:1:${#valor}-2}"
@@ -101,6 +108,34 @@ ipv4_valido() {
     [ "$octeto" -le 255 ] || return 1
   done
   return 0
+}
+
+# .env editado no Windows (CRLF) ou DOMAIN em maiusculas
+# quebrava Caddy/allowed-hosts (item 43): normaliza no lugar,
+# temporario 600, antes de validar/subir.
+normalizar_env() {
+  [ -f .env ] || return 0
+  local domain domain_minusculo precisa=0
+  domain="$(env_get DOMAIN)"
+  domain_minusculo="$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]')"
+  grep -q $'\r' .env && precisa=1
+  [ "$domain" != "$domain_minusculo" ] && precisa=1
+  [ "$precisa" = "1" ] || return 0
+  umask 077
+  local tmp_env
+  tmp_env="$(mktemp .env.tmp.XXXXXX)"
+  trap 'rm -f "$tmp_env"' EXIT
+  if [[ "$domain" =~ ^[A-Za-z0-9.-]+$ ]]; then
+    tr -d '\r' < .env | sed "s|^DOMAIN=.*|DOMAIN=$domain_minusculo|" \
+      > "$tmp_env"
+  else
+    tr -d '\r' < .env > "$tmp_env"
+  fi
+  chmod 600 "$tmp_env"
+  mv "$tmp_env" .env
+  trap - EXIT
+  chmod 600 .env
+  echo ".env normalizado (CRLF removido, DOMAIN em minusculas)."
 }
 
 validar_env_existente() {
@@ -283,7 +318,8 @@ fi
 # so quem instalava por aqui entrava no grupo). Sem grupo, todo
 # comando manual precisa de sudo. Aviso honesto: grupo docker =
 # acesso equivalente a root nesta maquina.
-usuario_docker="${SUDO_USER:-$USER}"
+# Sem USER no ambiente (cron/systemd) o set -u derrubava aqui.
+usuario_docker="${SUDO_USER:-${USER:-$(id -un)}}"
 if [ "$usuario_docker" != "root" ] && id "$usuario_docker" >/dev/null 2>&1; then
   getent group docker >/dev/null 2>&1 || sudo groupadd docker
   case " $(id -nG "$usuario_docker") " in
@@ -301,8 +337,16 @@ if [ "$usuario_docker" != "root" ] && id "$usuario_docker" >/dev/null 2>&1; then
             confirma_grupo=""
             ;;
         esac
-      else
+      elif [ "${FST_GRUPO_DOCKER:-}" = "sim" ]; then
+        # Opt-in explicito p/ automacao (item 12).
         confirma_grupo="s"
+      else
+        # Item 12: fora de TTY NUNCA concede grupo docker (=
+        # root) sem perguntar. Automacao que quer: FST_GRUPO_DOCKER=sim.
+        echo "Sem terminal p/ perguntar: NAO adicionei ao grupo docker."
+        echo "Comandos manuais vao pedir sudo. P/ conceder mesmo assim,"
+        echo "rode com FST_GRUPO_DOCKER=sim (grupo docker equivale a root)."
+        confirma_grupo=""
       fi
       if [ -n "${confirma_grupo:-}" ]; then
       sudo usermod -aG docker "$usuario_docker"
@@ -418,6 +462,7 @@ else
       exit 1
     fi
   done
+  normalizar_env
   validar_env_existente
   if ! grep -Eq '^TURN_EXTERNAL_IP=.+' .env; then
     TURN_EXTERNAL_IP="$(detectar_ip_publico)"
@@ -517,17 +562,36 @@ if command -v ip6tables >/dev/null 2>&1; then
   persistir_regras_fst /etc/iptables/rules.v6
 fi
 
+# Hash da config montada ANTES de subir (item 33): recriar
+# caddy+coturn em TODA rodada derrubava sessoes/voz de quem
+# estava usando, mesmo sem nada ter mudado.
+hash_config() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
 gerar_coturn_conf
 echo "Conferindo o docker-compose.yml..."
 sudo docker compose config -q
 echo "Compilando e subindo (primeira vez demora alguns minutos)..."
 sudo docker compose up -d --build
 # Config montada mudou (Caddyfile/coturn.conf) nem sempre recria o
-# container no up comum (29): recria Caddy/coturn p/ a config nova
-# valer de verdade. Volumes (certificados/dados) ficam intactos;
+# container no up comum (29): recria SO o servico cuja config
+# mudou de verdade. Volumes (certificados/dados) ficam intactos;
 # imagens pinadas por digest nao flutuam sozinhas — atualizar e
 # deliberado, trocando o digest no docker-compose.yml.
-sudo docker compose up -d --no-deps --force-recreate caddy coturn
+# Carimbo do que esta valendo: sem ele (primeira rodada), o up
+# acima ja criou os containers com a config atual.
+carimbo=".fst-nuvem-config.sha256"
+caddy_hash="$(hash_config Caddyfile)"
+coturn_hash="$(hash_config coturn.conf)"
+if [ -f "$carimbo" ]; then
+  if ! grep -qx "caddy $caddy_hash" "$carimbo"; then
+    echo "Caddyfile mudou: recriando o Caddy p/ valer."
+    sudo docker compose up -d --no-deps --force-recreate caddy
+  fi
+  if ! grep -qx "coturn $coturn_hash" "$carimbo"; then
+    echo "coturn.conf mudou: recriando o coturn p/ valer (voz em andamento cai)."
+    sudo docker compose up -d --no-deps --force-recreate coturn
+  fi
+fi
+printf 'caddy %s\ncoturn %s\n' "$caddy_hash" "$coturn_hash" > "$carimbo"
 
 # Healthcheck de verdade (Etapa D item 59): so anuncia "no ar"
 # depois que o servidor responde dentro do container; se nao
@@ -536,7 +600,8 @@ echo "Aguardando o servidor responder..."
 saude_ok=0
 for _ in $(seq 1 30); do
   if sudo docker compose exec -T fst curl -q -fsS --max-time 3 \
-       http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
+       http://127.0.0.1:3000/api/health 2>/dev/null \
+       | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'; then
     saude_ok=1
     break
   fi
@@ -567,6 +632,30 @@ if [ "$turn_ok" != "1" ]; then
   lembrete_security_list
   exit 1
 fi
+# Prova STUN de verdade (item 33): TCP aberto nao prova que o
+# coturn responde UDP nem que o relay funciona. Binding request
+# STUN (tipo 0x0001, magic 0x2112A442) e espera a resposta
+# 0x0101. Isto prova o coturn respondendo NESTA maquina — nao
+# prova a Security List nem o relay de fora (so um teste de voz
+# de outra rede prova; o banner final diz isso).
+stun_ok=0
+for _ in 1 2 3; do
+  resposta="$(timeout 4 bash -c '
+    exec 3<>/dev/udp/127.0.0.1/3478
+    printf "\000\001\000\000\041\022\244\102fstfstfstfst" >&3
+    head -c 20 <&3 | od -An -tx1 | tr -d " \n"
+  ' 2>/dev/null || true)"
+  case "$resposta" in
+    0101*) stun_ok=1; break ;;
+  esac
+  sleep 2
+done
+if [ "$stun_ok" != "1" ]; then
+  echo "[AVISO] O coturn ouve TCP 3478, mas nao respondeu ao STUN"
+  echo "        UDP local: a voz de quem esta atras de NAT pode"
+  echo "        nao conectar. Logs: sudo docker compose logs coturn"
+  lembrete_security_list
+fi
 sudo docker compose ps
 DOMAIN="$(env_get DOMAIN)"
 # So anuncia HTTPS depois de conferir de FORA (51): health interno
@@ -574,7 +663,7 @@ DOMAIN="$(env_get DOMAIN)"
 echo "Conferindo o HTTPS de fora (https://$DOMAIN/api/health)..."
 https_ok=0
 for _ in $(seq 1 15); do
-  if curl -q -fsS --max-time 5 "https://$DOMAIN/api/health" >/dev/null 2>&1; then
+  if saude_fst_url "https://$DOMAIN/api/health" 5; then
     https_ok=1
     break
   fi
@@ -599,4 +688,8 @@ echo "    80/tcp, 443/tcp, 443/udp (site HTTPS)"
 echo "    3478/tcp e 3478/udp (TURN)"
 echo "    49152-65535/udp (faixa de relay do TURN — sem ela a voz"
 echo "    de quem esta atras de NAT nao conecta)"
+echo "  As conferencias daqui sao locais (HTTPS/STUN nesta"
+echo "  maquina): elas NAO provam a Security List nem o relay de"
+echo "  fora. Teste entrando em voz de outra rede (ex.: dados"
+echo "  moveis) p/ confirmar a voz de verdade."
 echo "=================================================="

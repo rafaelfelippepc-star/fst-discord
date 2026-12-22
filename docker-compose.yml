@@ -52,7 +52,13 @@ services:
       # X-Forwarded-For que o Caddy sobrescreve (Cf-Connecting-Ip e
       # ignorado nesse modo). NUNCA ligue isto com a porta exposta.
       FST_TRUST_PROXY: "1"
-      FST_TURN_URL: turn:${DOMAIN:?defina DOMAIN no .env}:3478
+      # TURN so UDP nesta URL (item 32): o servidor aceita UMA
+      # FST_TURN_URL; o coturn ouve TCP+UDP 3478 e o firewall ja
+      # abre os dois, mas sem uma segunda URL ?transport=tcp o
+      # cliente nao tenta TCP quando UDP e bloqueado. TURNS
+      # (TLS 5349) nao configurado: precisaria de certificado
+      # p/ o coturn. Limite documentado no README.
+      FST_TURN_URL: turn:${DOMAIN:?defina DOMAIN no .env}:3478?transport=udp
       # Credencial TURN temporaria por sessao (item 52): o servidor
       # gera usuario com validade de 12h + HMAC deste segredo; o
       # segredo em si nunca vai para os aparelhos.
@@ -60,7 +66,8 @@ services:
     volumes:
       - dados:/dados
     healthcheck:
-      test: ["CMD", "curl", "-q", "-fsS", "http://127.0.0.1:3000/api/health"]
+      # Corpo conferido (item 35): qualquer 200 nao e o FST.
+      test: ["CMD", "sh", "-c", "curl -q -fsS http://127.0.0.1:3000/api/health | grep -q '\"status\":\"ok\"'"]
       interval: 30s
       timeout: 5s
       start_period: 20s
@@ -129,12 +136,19 @@ services:
     # interno e a voz nao conecta de fora), quotas por usuario/total
     # e teto de banda por sessao, e faixas privadas NEGADAS como
     # peer (relay nao vira ponte p/ rede interna/metadata da nuvem).
-    # Segredo FORA do comando (53): vai no coturn.conf (chmod 600
-    # dono nobody/65534 — usuario da imagem; 600 do usuario do
-    # host era ilegivel p/ o coturn e a voz morria em silencio,
-    # pos-2.21.2 item 10 — gerado pelo instalar-na-nuvem.sh a
-    # partir do .env, montado somente-leitura). docker inspect/ps
-    # nao mostram mais o segredo. network_mode host continua (relay UDP 49152-65535
+    # Segredo do coturn FORA do comando (53): vai no coturn.conf
+    # (chmod 600 dono nobody/65534 — usuario da imagem; 600 do
+    # usuario do host era ilegivel p/ o coturn e a voz morria em
+    # silencio, pos-2.21.2 item 10 — gerado pelo
+    # instalar-na-nuvem.sh a partir do .env, montado
+    # somente-leitura): ps/inspect nao mostram ESTE segredo no
+    # comando. ATENCAO (item 32): as senhas do servico fst
+    # (FST_SENHA/FST_DONO_SENHA/FST_TURN_SECRET) vao no
+    # environment e APARECEM no docker inspect p/ quem tem
+    # acesso ao Docker — que ja equivale a root nesta maquina
+    # (VM de um dono so). Mover p/ secrets/file exige o servidor
+    # ler senha de arquivo, o que ele ainda nao faz.
+    # network_mode host continua (relay UDP 49152-65535
     # nao cabe em mapeamento de portas); denied-peer + quotas
     # limitam o estrago. TLS/DTLS de TURN nao configurado: a
     # credencial e temporaria (HMAC 12h) e o relay e UDP/TCP 3478.

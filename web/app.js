@@ -1173,111 +1173,174 @@ function mentionsName(content, name) {
 // BALANCEADO fica — https://pt.wikipedia.org/wiki/X_(desambiguação)
 // não pode perder o ")" que faz parte do endereço.
 function trimUrlTail(raw) {
+  // pós-2.23.0 (3): contagem única — antes count() varria a URL a
+  // cada ")" cortado (link com milhares de ")" era O(n²) e travava
+  // o render de 200 mensagens por segundos).
   let url = String(raw ?? "");
   let tail = "";
-  const count = (ch) => url.split(ch).length - 1;
+  let openParen = 0, closeParen = 0, openBracket = 0, closeBracket = 0;
+  for (const ch of url) {
+    if (ch === "(") openParen++;
+    else if (ch === ")") closeParen++;
+    else if (ch === "[") openBracket++;
+    else if (ch === "]") closeBracket++;
+  }
   while (url.length) {
     const last = url[url.length - 1];
     const strip = ".,!?;:".includes(last) ||
-      (last === ")" && count(")") > count("(")) ||
-      (last === "]" && count("]") > count("["));
+      (last === ")" && closeParen > openParen) ||
+      (last === "]" && closeBracket > openBracket);
     if (!strip) break;
+    if (last === ")") closeParen--;
+    else if (last === "]") closeBracket--;
     tail = last + tail;
     url = url.slice(0, -1);
   }
   return { url, tail };
 }
-function mdInline(text, depth = 0) {
+// pós-2.23.0 (3): teto de elementos formatados por mensagem. Sem
+// teto, "||"×1000 virava ~93 mil caracteres de HTML (400 spoilers)
+// e "**a**" repetido idem — uma mensagem maliciosa travava a tela
+// de todo mundo. Passou do teto, o resto sai como texto literal
+// (nada some, só não formata). Spoiler tem sub-teto menor porque
+// o invólucro dele é o maior (~190 caracteres por elemento).
+const FORMAT_MAX_NODES = 160;
+const FORMAT_MAX_SPOILERS = 40;
+function formatBudget() { return { nodes: 0, spoilers: 0 }; }
+function budgetTake(budget, spoiler = false) {
+  if (!budget) return true;
+  if (budget.nodes >= FORMAT_MAX_NODES) return false;
+  if (spoiler && budget.spoilers >= FORMAT_MAX_SPOILERS) return false;
+  budget.nodes++;
+  if (spoiler) budget.spoilers++;
+  return true;
+}
+function mdInline(text, depth = 0, budget = null) {
   // 2.20.0 (17): teto de aninhamento — além dele, texto literal
-  if (depth >= 6) return escapeHtml(text);
+  const src = String(text ?? "");
+  if (depth >= 6) return escapeHtml(src);
+  if (!budget) budget = formatBudget();
   let html = "";
-  let rest = String(text ?? "");
+  let pos = 0; // índice, sem fatiar o resto a cada token (O(n²))
   let prevChar = ""; // p/ não marcar "@dominio" de e-mail como menção
+  // [regex sticky, montar(match)] — ordem importa: link antes de
+  // itálico, ** antes de *, __ antes de _
   const patterns = [
-    // [regex, montar(match)] — ordem importa: link antes de itálico,
-    // ** antes de *, __ antes de _
-    [/^https?:\/\/[^\s<>"']+/, (m) => {
+    [/https?:\/\/[^\s<>"']+/y, (m) => {
       const { url, tail } = trimUrlTail(m[0]);
       return `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>${escapeHtml(tail)}`;
     }],
-    [/^\*\*([\s\S]+?)\*\*/, (m) => `<b>${mdInline(m[1], depth + 1)}</b>`],
-    [/^__([\s\S]+?)__/, (m) => `<u>${mdInline(m[1], depth + 1)}</u>`],
-    [/^~~([\s\S]+?)~~/, (m) => `<s>${mdInline(m[1], depth + 1)}</s>`],
-    [/^\*([^*\n]+?)\*/, (m) => `<i>${mdInline(m[1], depth + 1)}</i>`],
-    [/^_([^_\n]+?)_(?![\p{L}\p{N}_])/u, (m) => `<i>${mdInline(m[1], depth + 1)}</i>`],
-    [/^@([\p{L}\p{N}_]+(?:[.+\-][\p{L}\p{N}_]+)*)/u,
+    [/\*\*([\s\S]+?)\*\*/y, (m) => `<b>${mdInline(m[1], depth + 1, budget)}</b>`],
+    [/__([\s\S]+?)__/y, (m) => `<u>${mdInline(m[1], depth + 1, budget)}</u>`],
+    [/~~([\s\S]+?)~~/y, (m) => `<s>${mdInline(m[1], depth + 1, budget)}</s>`],
+    [/\*([^\*\n]+?)\*/y, (m) => `<i>${mdInline(m[1], depth + 1, budget)}</i>`],
+    [/_([^_\n]+?)_(?![\p{L}\p{N}_])/uy, (m) => `<i>${mdInline(m[1], depth + 1, budget)}</i>`],
+    [/@([\p{L}\p{N}_]+(?:[.+\\-][\p{L}\p{N}_]+)*)/uy,
       (m) => /[\p{L}\p{N}_.]/u.test(prevChar)
         ? escapeHtml(m[0])
         : `<span class="mention">@${escapeHtml(m[1])}</span>`],
-    [/^:fst:/, () => `<img class="inline-fst" src="logo.png" alt="FST" title="FST" decoding="async">`],
+    [/:fst:/y, () => `<img class="inline-fst" src="logo.png" alt="FST" title="FST" decoding="async">`],
   ];
-  while (rest.length) {
+  while (pos < src.length) {
+    if (budget.nodes >= FORMAT_MAX_NODES) {
+      html += escapeHtml(src.slice(pos)); // teto: resto literal
+      break;
+    }
     let matched = false;
     for (const [re, build] of patterns) {
-      const m = rest.match(re);
+      re.lastIndex = pos;
+      const m = re.exec(src);
       if (m) {
-        html += build(m);
+        if (budgetTake(budget)) html += build(m);
+        else html += escapeHtml(m[0]);
         prevChar = m[0].slice(-1);
-        rest = rest.slice(m[0].length);
+        pos += m[0].length;
         matched = true;
         break;
       }
     }
     if (!matched) {
       // consome até o próximo caractere que pode abrir formatação
-      const next = rest.slice(1).search(/[*_~@:]|https?:\/\//);
-      const take = next < 0 ? rest.length : next + 1;
-      html += escapeHtml(rest.slice(0, take));
-      prevChar = rest[take - 1] || prevChar;
-      rest = rest.slice(take);
+      const rest = src.slice(pos + 1);
+      const next = rest.search(/[*_~@:]|https?:\/\//);
+      const take = next < 0 ? src.length - pos : next + 1;
+      html += escapeHtml(src.slice(pos, pos + take));
+      prevChar = src[pos + take - 1] || prevChar;
+      pos += take;
     }
   }
   return html;
 }
 const FORMAT_MAX_DEPTH = 4; // 2.20.0 (17): teto citação/spoiler
-function formatContent(content, depth = 0) {
-  const text = String(content ?? "");
+function formatContent(content, depth = 0, budget = null) {
+  const src = String(content ?? "");
+  if (!budget) budget = formatBudget();
   let html = "";
-  let rest = text;
-  while (rest.length) {
+  let pos = 0;
+  const codeBlockRe = /```[^\n`]*\n?([\s\S]*?)(?:```|$)/y;
+  const quoteRe = /(?:>[ ]?.*(?:\n|$))+/y;
+  const inlineCodeRe = /`([^`\n]+)`/y;
+  const spoilerRe = /\|\|([\s\S]+?)\|\|/y;
+  while (pos < src.length) {
+    if (budget.nodes >= FORMAT_MAX_NODES) {
+      html += escapeHtml(src.slice(pos)); // teto: resto literal
+      break;
+    }
     // bloco de código ``` ... ``` (linguagem opcional na 1ª linha)
-    let m = rest.match(/^```[^\n`]*\n?([\s\S]*?)(?:```|$)/);
-    if (rest.startsWith("```") && m) {
-      html += `<pre class="md-code"><code>${escapeHtml(m[1].replace(/\n$/, ""))}</code></pre>`;
-      rest = rest.slice(m[0].length);
-      continue;
+    if (src.startsWith("```", pos)) {
+      codeBlockRe.lastIndex = pos;
+      const m = codeBlockRe.exec(src);
+      if (m) {
+        html += budgetTake(budget)
+          ? `<pre class="md-code"><code>${escapeHtml(m[1].replace(/\n$/, ""))}</code></pre>`
+          : escapeHtml(m[0]);
+        pos += m[0].length;
+        continue;
+      }
     }
     // citação: linhas seguidas começando com "> "
-    m = rest.match(/^(?:>[ ]?.*(?:\n|$))+/);
-    if (m && rest.startsWith(">")) {
-      const inner = m[0].replace(/\n$/, "").split("\n")
-        .map((l) => l.replace(/^>[ ]?/, "")).join("\n");
-      html += depth >= FORMAT_MAX_DEPTH
-        ? `<blockquote class="md-quote">${escapeHtml(inner)}</blockquote>`
-        : `<blockquote class="md-quote">${formatContent(inner, depth + 1)}</blockquote>`;
-      rest = rest.slice(m[0].length);
-      continue;
+    if (src[pos] === ">") {
+      quoteRe.lastIndex = pos;
+      const m = quoteRe.exec(src);
+      if (m) {
+        const inner = m[0].replace(/\n$/, "").split("\n")
+          .map((l) => l.replace(/^>[ ]?/, "")).join("\n");
+        html += !budgetTake(budget)
+          ? escapeHtml(m[0])
+          : depth >= FORMAT_MAX_DEPTH
+          ? `<blockquote class="md-quote">${escapeHtml(inner)}</blockquote>`
+          : `<blockquote class="md-quote">${formatContent(inner, depth + 1, budget)}</blockquote>`;
+        pos += m[0].length;
+        continue;
+      }
     }
     // código inline e spoiler: conteúdo literal, sem formatar dentro
-    m = rest.match(/^`([^`\n]+)`/);
+    inlineCodeRe.lastIndex = pos;
+    let m = inlineCodeRe.exec(src);
     if (m) {
-      html += `<code class="md-inline-code">${escapeHtml(m[1])}</code>`;
-      rest = rest.slice(m[0].length);
+      html += budgetTake(budget)
+        ? `<code class="md-inline-code">${escapeHtml(m[1])}</code>`
+        : escapeHtml(m[0]);
+      pos += m[0].length;
       continue;
     }
-    m = rest.match(/^\|\|([\s\S]+?)\|\|/);
+    spoilerRe.lastIndex = pos;
+    m = spoilerRe.exec(src);
     if (m) {
       // 2.20.0 (16): conteúdo aria-hidden até revelar — leitor de
       // tela não lê o spoiler escondido navegando pela mensagem
-      html += `<span class="md-spoiler" title="Spoiler — clique para revelar" data-spoiler tabindex="-1" role="button" aria-expanded="false" aria-label="Spoiler — ativar para revelar"><span class="md-spoiler-text" aria-hidden="true">${escapeHtml(m[1])}</span></span>`;
-      rest = rest.slice(m[0].length);
+      html += budgetTake(budget, true)
+        ? `<span class="md-spoiler" title="Spoiler — clique para revelar" data-spoiler tabindex="-1" role="button" aria-expanded="false" aria-label="Spoiler — ativar para revelar"><span class="md-spoiler-text" aria-hidden="true">${escapeHtml(m[1])}</span></span>`
+        : escapeHtml(m[0]);
+      pos += m[0].length;
       continue;
     }
     // texto comum até o próximo bloco especial
-    const next = rest.slice(1).search(/```|`|\|\||\n>/);
-    const take = next < 0 ? rest.length : next + 1;
-    html += mdInline(rest.slice(0, take), depth);
-    rest = rest.slice(take);
+    const rest = src.slice(pos + 1);
+    const next = rest.search(/```|`|\|\||\n>/);
+    const take = next < 0 ? src.length - pos : next + 1;
+    html += mdInline(src.slice(pos, pos + take), depth, budget);
+    pos += take;
   }
   return html;
 }
@@ -2486,10 +2549,12 @@ function diagReason(d = {}) {
 // --- visual 2.9.0: cor de nome legível, agrupamento, emoji jumbo ---
 // Ajusta a luminosidade da cor do cargo até legível no tema: tema
 // escuro clareia (alvo L>=62%), tema claro escurece (alvo L<=38%),
-// preservando o matiz. Aceita #rgb/#rrggbb; inválida volta como veio.
+// preservando o matiz. Aceita #rgb/#rrggbb; inválida vira cor
+// neutra segura (pós-2.23.0 item 36: antes voltava como veio e
+// uma cor fora do padrão injetava CSS no style do admin).
 function readableNameColor(color, lightTheme, bgLumOverride) {
   const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(color || "").trim());
-  if (!m) return color;
+  if (!m) return lightTheme ? "hsl(0 0% 32%)" : "hsl(0 0% 78%)";
   let hex = m[1];
   if (hex.length === 3) hex = hex.split("").map((c) => c + c).join("");
   const r = parseInt(hex.slice(0, 2), 16) / 255;
@@ -3503,6 +3568,13 @@ function screenQualityEffective(preset, trackSettings) {
 // Etapa B (78): teto da fila de sinalização por peer. Candidato ICE
 // velho é descartável; descrição/anúncio quase nunca (só em rajada
 // absurda, p/ a fila não crescer p/ sempre com peer travado).
+// pós-2.23.0 (37): prévia de tela é descartável — com o buffer do
+// WebSocket cheio (túnel travado), enfileirar quadro de 4s em 4s só
+// atrasa mensagem/voz atrás dele. Acima do teto, pula o quadro.
+const PREVIEW_MAX_BUFFERED_BYTES = 256 * 1024;
+function shouldDropPreview(bufferedAmount) {
+  return (Number(bufferedAmount) || 0) > PREVIEW_MAX_BUFFERED_BYTES;
+}
 function signalQueuePlan(pendingCount, type) {
   const n = Math.max(0, Math.floor(Number(pendingCount) || 0));
   if (type === "candidate") return n >= 60 ? "drop" : "queue";
@@ -3732,15 +3804,9 @@ function resolveTheme(choice) {
 }
 // Etapa A (69): a barra do navegador/PWA acompanha o tema — tema
 // claro com theme-color preto ficava com faixa preta no topo.
-const THEME_COLORS = {
-  onix: "#000000", escuro: "#1e1f22", cinza: "#34363c",
-  claro: "#ffffff", menta: "#ecfdf5", "por-do-sol": "#fff7ed",
-  lavanda: "#f3f0ff", "algodao-doce": "#fff0f6", limao: "#f7fee7",
-  ceu: "#f0f9ff", areia: "#fffaf5", "rosa-pastel": "#fff1f2",
-  crepusculo: "#2a1a3e", neon: "#1e0a38", floresta: "#0a2417",
-  vinho: "#2b0a12", oceano: "#041e3a", ametista: "#211a45",
-  terra: "#2e2019", "azul-royal": "#0a1638",
-};
+// pós-2.23.0 (38): a cor mora só no CSS (--theme-color por tema);
+// o mapa duplicado daqui saiu. O script inline do index.html
+// mantém a cópia pré-pintura (hash CSP — não mexer sem o servidor).
 function applyTheme() {
   settings.theme = normalizeThemeId(settings.theme); // 2.20.0 (61)
   const resolved = resolveTheme(settings.theme);
@@ -3748,8 +3814,11 @@ function applyTheme() {
   const meta = THEMES.find((t) => t.id === resolved);
   document.documentElement.style.colorScheme = meta && meta.light ? "light" : "dark";
   const themeMeta = document.querySelector('meta[name="theme-color"]');
-  if (themeMeta) themeMeta.setAttribute("content",
-    THEME_COLORS[resolved] || "#000000");
+  if (themeMeta) {
+    const cor = getComputedStyle(document.documentElement)
+      .getPropertyValue("--theme-color").trim();
+    themeMeta.setAttribute("content", cor || "#000000");
+  }
 }
 function selectTheme(id) {
   settings.theme = normalizeThemeId(id);
@@ -4068,7 +4137,7 @@ function updateDrawerBadge() {
 // Busca do cabeçalho no celular (item 4): lupa abre o campo ocupando
 // o cabeçalho inteiro, com voltar; no desktop o campo é o de sempre.
 let mobileSearchOpen = false;
-function setMobileSearchOpen(open) {
+function setMobileSearchOpen(open, opts = {}) {
   // item 9: a lupa expande em qualquer largura em que ela aparece
   // (celular e janela estreita), não só até 760px
   mobileSearchOpen = !!open;
@@ -4082,7 +4151,8 @@ function setMobileSearchOpen(open) {
     renderSearchPanel(true);
   } else {
     closeHeadPanels();
-    if (btn && document.activeElement === $("search-input")) btn.focus();
+    if (opts.focusBack !== false && btn &&
+        document.activeElement === $("search-input")) btn.focus();
   }
 }
 
@@ -4390,6 +4460,16 @@ function focusModalInitial(modal) {
   focusModalContainer(modal);
 }
 let modalObserver = null;
+// pós-2.23.0 (15): modal instanciado tarde entra no mesmo
+// observador (foco inicial/retorno) dos que nascem na página
+function observeModalEl(modal) {
+  if (!modal) return;
+  observeLayer(modal);
+  if (modalObserver)
+    modalObserver.observe(modal,
+      { attributes: true, attributeFilter: ["class"],
+        attributeOldValue: true });
+}
 function watchModals() {
   if (modalObserver || typeof MutationObserver !== "function") return;
   modalObserver = new MutationObserver((mutations) => {
@@ -4445,12 +4525,8 @@ function watchModals() {
       }
     }
   });
-  for (const modal of document.querySelectorAll(".modal-backdrop")) {
-    observeLayer(modal);
-    modalObserver.observe(modal,
-      { attributes: true, attributeFilter: ["class"],
-        attributeOldValue: true });
-  }
+  for (const modal of document.querySelectorAll(".modal-backdrop"))
+    observeModalEl(modal);
   // 2.20.0 (14): trava de Tab da camada do topo (não só modal)
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Tab") return;
@@ -5455,6 +5531,10 @@ function notifyTray(titulo, texto) {
 
 function send(obj) {
   if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    // pós-2.23.0 (37): prévia não enfileira atrás de túnel travado
+    if (obj && obj.event === "screen_preview" &&
+        shouldDropPreview(state.ws.bufferedAmount))
+      return false;
     state.ws.send(JSON.stringify(obj));
     return true;
   }
@@ -5475,9 +5555,18 @@ async function fetchComPrazo(url, opts, kind, ler, sinalExterno) {
   const controller = new AbortController();
   let timedOut = false;
   let userCancelled = false;
+  // pós-2.23.0 (6): prazo ABSOLUTO do início ao fim da leitura do
+  // corpo. Resposta que goteja não renova o prazo a cada pedaço, e
+  // mesmo se a leitura ignorar o abort (WebView), a corrida abaixo
+  // destrava quem espera no prazo — nunca pendura para sempre.
+  let rejectDeadline;
+  const deadline = new Promise((_, reject) => { rejectDeadline = reject; });
   const timer = setTimeout(() => {
     timedOut = true;
     try { controller.abort(); } catch {}
+    const err = new Error("fst-deadline");
+    err.name = "AbortError";
+    rejectDeadline(err);
   }, fetchTimeoutFor(kind));
   const onExternalAbort = () => {
     userCancelled = true;
@@ -5488,8 +5577,11 @@ async function fetchComPrazo(url, opts, kind, ler, sinalExterno) {
     else sinalExterno.addEventListener("abort", onExternalAbort, { once: true });
   }
   try {
-    const r = await fetch(url, { ...(opts || {}), signal: controller.signal });
-    return ler ? await ler(r) : r;
+    const work = (async () => {
+      const r = await fetch(url, { ...(opts || {}), signal: controller.signal });
+      return ler ? await ler(r) : r;
+    })();
+    return await Promise.race([work, deadline]);
   } catch (e) {
     if (timedOut || userCancelled || (e && e.name === "AbortError")) {
       const err = new Error(fetchErrorText(kind, e && e.name, userCancelled, timedOut));
@@ -5510,7 +5602,11 @@ async function fetchComPrazo(url, opts, kind, ler, sinalExterno) {
 async function fetchJsonComPrazo(url, opts, kind, sinalExterno) {
   return fetchComPrazo(url, opts, kind, async (r) => {
     let data = {};
-    try { data = await r.json(); } catch {}
+    try { data = await r.json(); }
+    catch (e) {
+      // corpo cortado pelo prazo/cancelamento não é resposta válida
+      if (e && e.name === "AbortError") throw e;
+    }
     return { ok: r.ok, status: r.status, data };
   }, sinalExterno);
 }
@@ -5612,12 +5708,31 @@ function sendHello(force = false) {
   if (ok) state.helloSent = true;
   return ok;
 }
+let reconnectCountdownTimer = null;
+function stopReconnectCountdown() {
+  clearInterval(reconnectCountdownTimer);
+  reconnectCountdownTimer = null;
+}
+function startReconnectCountdown(delayMs) {
+  stopReconnectCountdown();
+  const deadline = Date.now() + Math.max(0, delayMs);
+  const tick = () => {
+    const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    setConnStatus(false, left > 0
+      ? `● desconectado — reconectando em ${left}s…`
+      : "● desconectado — reconectando…");
+    if (left <= 0) stopReconnectCountdown();
+  };
+  tick();
+  reconnectCountdownTimer = setInterval(tick, 250);
+}
 function connect() {
   // socket saudável (aberto ou abrindo) não é substituído: trocar
   // derrubava a sessão boa e duplicava hello/reconexão
   if (state.ws && (state.ws.readyState === WebSocket.OPEN ||
       state.ws.readyState === WebSocket.CONNECTING)) return;
   clearTimeout(state.reconnectTimer);
+  stopReconnectCountdown();
   state.helloSent = false;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/ws`);
@@ -5681,8 +5796,11 @@ function connect() {
       resetLiveWatchState(); // voltar = live nova (prévia + Assistir)
     }
     if ((wasAuthed || state.name) && !state.entryBlocked) {
-      setConnStatus(false,
-        `● desconectado — reconectando em ${Math.round(state.reconnectDelay / 1000)}s…`);
+      // pós-2.23.0 (38): contagem de verdade (antes o "em Xs"
+      // ficava estático até reconectar)
+      if (typeof navigator !== "undefined" && navigator.onLine === false)
+        setConnStatus(false, "● sem internet — aguardando a rede voltar…");
+      else startReconnectCountdown(state.reconnectDelay);
       state.reconnectTimer = setTimeout(connect, state.reconnectDelay);
       state.reconnectDelay = Math.min(state.reconnectDelay * 1.6, 10000);
     } else {
@@ -5694,6 +5812,7 @@ function connect() {
 
 let lastConnAnnounced = null;
 function setConnStatus(on, text) {
+  if (on) stopReconnectCountdown();
   const el = $("conn-status");
   const label = String(text || "").replace(/^●\s*/, "");
   if (el.textContent !== label) el.textContent = label;
@@ -6567,7 +6686,9 @@ function handleServerEvent(msg) {
           toast(`💬 ${m.from}: ${(m.content || "[anexo]").slice(0, 90)}`);
         if (alert && settings.notifications && "Notification" in window &&
             Notification.permission === "granted" && document.hidden) {
-          try { new Notification("FST — mensagem direta", { body: `${m.from}: ${(m.content || "[anexo]").slice(0, 120)}`, icon: "logo.png" }); } catch {}
+          showPageNotification("FST — mensagem direta",
+            `${m.from}: ${(m.content || "[anexo]").slice(0, 120)}`,
+            { kind: "dm", nick: other });
         }
       }
       renderChannels();
@@ -7068,6 +7189,44 @@ function applyServerIdentity() {
 // settings.notifications e o silêncio (item 28): canal silenciado
 // ou pessoa silenciada não faz som/toast/notificação nem de menção;
 // só-menções avisa o direto normal.
+// pós-2.23.0 (13): notificação da página aberta com tag por
+// conversa (a nova substitui a anterior da mesma conversa, sem
+// empilhar sem limite), clique leva à conversa e fallback pelo
+// service worker — no Chrome Android o construtor Notification
+// lança ("Illegal constructor") e só registration.showNotification
+// funciona; antes a notificação simplesmente não aparecia.
+function showPageNotification(title, body, dest) {
+  const tag = dest && dest.kind === "dm"
+    ? "fst-dm-" + String(dest.nick || "").toLowerCase()
+    : dest && dest.kind === "channel"
+    ? "fst-chan-" + String(dest.channelId || "")
+    : "fst";
+  const url = dest && dest.kind === "dm"
+    ? "/?dm=" + encodeURIComponent(dest.nick || "")
+    : dest && dest.kind === "channel"
+    ? "/?canal=" + encodeURIComponent(dest.channelId || "")
+    : "/";
+  try {
+    const n = new Notification(title, {
+      body, icon: "logo.png", tag, renotify: true,
+    });
+    n.onclick = () => {
+      try { window.focus(); } catch {}
+      try { n.close(); } catch {}
+      applyPushDest(dest);
+    };
+    return;
+  } catch { /* construtor barrado: tenta pelo service worker */ }
+  try {
+    if (!("serviceWorker" in navigator)) return;
+    navigator.serviceWorker.getRegistration()
+      .then((reg) => reg && reg.showNotification(title, {
+        body, icon: "/icon-192.png", badge: "/icon-192.png",
+        tag, renotify: true, data: { url },
+      }))
+      .catch(() => {});
+  } catch { /* sem notificação: toast/som já avisaram */ }
+}
 function maybeNotifyMention(m, kind) {
   const callKind = kind || messageCallKind(m, state.name, myUserId, myRoleId());
   if (!callKind || !state.name) return false;
@@ -7086,7 +7245,8 @@ function maybeNotifyMention(m, kind) {
   notifyTray(title, `${m.author} ${verb}: ${preview.slice(0, 120)}`);
   toast(`${m.author} ${verb}: ${preview.slice(0, 90)}`);
   if ("Notification" in window && Notification.permission === "granted" && document.hidden) {
-    try { new Notification(title, { body: `${m.author}: ${preview.slice(0, 120)}`, icon: "logo.png" }); } catch {}
+    showPageNotification(title, `${m.author}: ${preview.slice(0, 120)}`,
+      { kind: "channel", channelId: m.channel_id });
   }
   return true;
 }
@@ -8044,6 +8204,14 @@ function revealSpoilerEl(sp) {
   sp.removeAttribute("title");
   sp.querySelector(".md-spoiler-text")?.removeAttribute("aria-hidden");
 }
+function unrevealSpoilerEl(sp) {
+  if (!sp) return;
+  sp.classList.remove("revealed");
+  sp.setAttribute("aria-expanded", "false");
+  sp.setAttribute("aria-label", "Spoiler — ativar para revelar");
+  sp.setAttribute("title", "Spoiler — clique para revelar");
+  sp.querySelector(".md-spoiler-text")?.setAttribute("aria-hidden", "true");
+}
 function wireSpoilers(root) {
   if (!root) return;
   root.querySelectorAll("[data-spoiler]").forEach((sp) => {
@@ -8211,6 +8379,34 @@ function openMsgSheet(m, ctx) {
 // eventos sao delegados uma vez so no #messages. O visual (hover/
 // focus-within, folha no toque, Assistir etc.) nao muda.
 const msgElSource = new WeakMap(); // div -> mensagem (fallback)
+// pós-2.23.0 (4): assinatura do que o nó da mensagem mostra. Nó
+// com a mesma assinatura é reaproveitado no re-render (foco,
+// seleção de texto, GIF/imagem e editor sobrevivem a evento
+// alheio); mudou qualquer coisa visível, o nó é refeito.
+const msgElSignature = new WeakMap(); // div -> assinatura
+function messageElSignature(m, grouped, pinned) {
+  const author = messageAuthorName(m);
+  const role = m.system ? null : roleForName(author);
+  const pending = [];
+  for (const [key, entry] of pendingReactions) {
+    const [mid, emoji] = key.split("\n");
+    if (mid === m.id) pending.push([emoji, !!entry.wantMine]);
+  }
+  try {
+    return JSON.stringify([
+      m.id, m.content || "", !!m.edited, m.timestamp || 0,
+      author, messageAuthorId(m), !!m.system,
+      m.reply_to || null, m.attachment || null,
+      m.link_preview || null, m.reactions || [], pending,
+      !!grouped, !!pinned, messageCallKind(m, state.name, myUserId, myRoleId()),
+      avatarUrlFor(author), isOwnerName(author),
+      role ? [role.name, readableRoleColor(role.color),
+        (role.permissions || []).length > 0] : null,
+      m.system ? (state.server && state.server.icon) || "" : "",
+      myUserId, state.name || "",
+    ]);
+  } catch { return null; } // sem assinatura: sempre refaz
+}
 function msgContext(div) {
   const stored = msgElSource.get(div);
   const m = stored ? currentMessageVersion(stored) : null;
@@ -8489,6 +8685,7 @@ function messageEl(m, opts = {}) {
     <button type="button" class="msg-dots" data-msg-dots tabindex="-1" aria-label="Ações da mensagem" aria-haspopup="dialog">${icon("dots")}</button>
     <div class="msg-actions"></div>`;
   msgElSource.set(div, m);
+  msgElSignature.set(div, messageElSignature(m, grouped, isPinned));
   wireMessagesDelegation();
   // 32: link fora do Tab (centenas de paradas era o defeito);
   // spoiler ja nasce tabindex=-1 no formatContent
@@ -8867,6 +9064,46 @@ function jumpWindowToEnd() {
   renderMessages(false);
   scrollMessages();
 }
+// pós-2.23.0 (4): captura foco (elemento + seleção de campo) e
+// seleção de texto dentro da lista; restaura depois da
+// reconciliação se o nó continuou no DOM mas perdeu o foco.
+function captureMessagesFocus(wrap) {
+  const ae = document.activeElement;
+  const cap = { el: null, start: null, end: null, range: null };
+  if (ae && ae !== document.body && wrap.contains(ae)) {
+    cap.el = ae;
+    if (typeof ae.selectionStart === "number") {
+      cap.start = ae.selectionStart;
+      cap.end = ae.selectionEnd;
+    }
+  }
+  try {
+    const sel = window.getSelection && window.getSelection();
+    if (sel && sel.rangeCount && !sel.isCollapsed &&
+        wrap.contains(sel.anchorNode))
+      cap.range = sel.getRangeAt(0).cloneRange();
+  } catch { /* sem seleção */ }
+  return cap;
+}
+function restoreMessagesFocus(wrap, cap) {
+  if (!cap) return;
+  if (cap.el && wrap.contains(cap.el) &&
+      document.activeElement !== cap.el) {
+    try { cap.el.focus({ preventScroll: true }); } catch { cap.el.focus(); }
+    if (cap.start != null && typeof cap.el.setSelectionRange === "function") {
+      try { cap.el.setSelectionRange(cap.start, cap.end); } catch {}
+    }
+  }
+  if (cap.range && wrap.contains(cap.range.startContainer)) {
+    try {
+      const sel = window.getSelection();
+      if (sel && (sel.isCollapsed || !wrap.contains(sel.anchorNode))) {
+        sel.removeAllRanges();
+        sel.addRange(cap.range);
+      }
+    } catch { /* seleção não restaurável */ }
+  }
+}
 function renderMessages(scroll = true) {
   const wrap = $("messages");
   const destKey = draftKey();
@@ -8875,7 +9112,10 @@ function renderMessages(scroll = true) {
   const capEditor = captureOpenEditor();
   const capScroll = destChanged || lastRenderedDestKey === null
     ? null : captureScrollState();
-  wrap.innerHTML = "";
+  // pós-2.23.0 (4): foco/seleção dentro da lista p/ restaurar se
+  // um nó reaproveitado precisar se mover (mover derruba o foco)
+  const capFocus = captureMessagesFocus(wrap);
+  if (destChanged) wrap.innerHTML = "";
   const list = state.dmCurrent
     ? (state.dms[dmListKey(state.dmCurrent)] || [])
     : (state.messages[state.currentChannel] || []);
@@ -8883,6 +9123,7 @@ function renderMessages(scroll = true) {
     ? !state.loadedDms.has(state.dmCurrent.toLowerCase())
     : !state.loadedChannels.has(state.currentChannel);
   if (loading && !list.length) {
+    wrap.innerHTML = "";
     const key = state.dmCurrent
       ? "dm:" + state.dmCurrent.toLowerCase()
       : "chan:" + state.currentChannel;
@@ -8939,42 +9180,94 @@ function renderMessages(scroll = true) {
     const pinnedIds = new Set(state.dmCurrent
       ? dmPinsFor(state.dmCurrent)
       : (state.pins[state.currentChannel] || []));
-    const frag = document.createDocumentFragment();
+    // pós-2.23.0 (4): nós desejados na ordem, reaproveitando os
+    // inalterados que já estão no DOM (mesmo destino)
+    const existingMsgs = new Map();
+    const existingDividers = new Map();
+    let existingOlderBtn = null;
+    if (!destChanged) {
+      for (const el of wrap.children) {
+        if (el.classList.contains("msg") && el.dataset.messageId)
+          existingMsgs.set(el.dataset.messageId, el);
+        else if (el.dataset && el.dataset.dividerKey)
+          existingDividers.set(el.dataset.dividerKey, el);
+        else if (el.classList.contains("msg-older-btn"))
+          existingOlderBtn = el;
+      }
+    }
+    const desired = [];
     if (plan.hiddenOlder > 0) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "btn-small msg-older-btn";
+      const btn = existingOlderBtn || document.createElement("button");
+      if (!existingOlderBtn) {
+        btn.type = "button";
+        btn.className = "btn-small msg-older-btn";
+        btn.addEventListener("click", revealOlderMessages);
+      }
       btn.textContent =
         `↑ Mostrar mensagens anteriores (${plan.hiddenOlder} ocultas)`;
-      btn.addEventListener("click", revealOlderMessages);
-      frag.appendChild(btn);
+      desired.push(btn);
     }
     visible.forEach((m, vi) => {
       const idx = plan.start + vi;
       if (!prev || !sameMessageDay(prev.timestamp, m.timestamp)) {
-        const div = document.createElement("div");
-        div.innerHTML = dateDividerHtml(m.timestamp);
-        frag.appendChild(div.firstElementChild);
+        const key = "date:" + new Date(m.timestamp).toDateString();
+        let divider = existingDividers.get(key);
+        if (!divider) {
+          const div = document.createElement("div");
+          div.innerHTML = dateDividerHtml(m.timestamp);
+          divider = div.firstElementChild;
+          divider.dataset.dividerKey = key;
+        }
+        desired.push(divider);
         prev = null; // dia novo quebra o agrupamento
       }
       if (unreadIdx >= 0 && idx === Math.max(unreadIdx, plan.start)) {
-        const div = document.createElement("div");
-        div.innerHTML = unreadDividerHtml();
-        frag.appendChild(div.firstElementChild);
+        let divider = existingDividers.get("unread");
+        if (!divider) {
+          const div = document.createElement("div");
+          div.innerHTML = unreadDividerHtml();
+          divider = div.firstElementChild;
+          divider.dataset.dividerKey = "unread";
+        }
+        desired.push(divider);
         prev = null;
       }
-      const msgEl = messageEl(m, { grouped: shouldGroupMessage(prev, m),
-        pinnedIds });
-      if (!firstMsgPlaced) { msgEl.classList.add("msg-first"); firstMsgPlaced = true; }
-      frag.appendChild(msgEl);
+      const grouped = shouldGroupMessage(prev, m);
+      const signature = messageElSignature(m, grouped, pinnedIds.has(m.id));
+      const existing = existingMsgs.get(m.id);
+      const msgEl = existing && signature !== null &&
+          msgElSignature.get(existing) === signature
+        ? existing
+        : messageEl(m, { grouped, pinnedIds });
+      msgEl.classList.toggle("msg-first", !firstMsgPlaced);
+      firstMsgPlaced = true;
+      desired.push(msgEl);
       prev = m;
     });
-    wrap.appendChild(frag);
+    if (visible.length) {
+      // reconcilia sem mover quem já está no lugar (mover derruba
+      // foco/seleção e reinicia GIF); o que sobrou sai
+      let cursor = wrap.firstChild;
+      for (const node of desired) {
+        if (cursor === node) cursor = cursor.nextSibling;
+        else wrap.insertBefore(node, cursor);
+      }
+      while (cursor) {
+        const next = cursor.nextSibling;
+        cursor.remove();
+        cursor = next;
+      }
+    }
   }
   lastRenderedDestKey = destKey;
   if (destChanged) clearNewMessages();
-  // edição aberta continua se a mensagem segue na lista (mesmo destino)
-  if (!destChanged) restoreOpenEditor(capEditor, list);
+  // edição aberta continua se a mensagem segue na lista (mesmo
+  // destino); se o nó foi reaproveitado, o editor já está lá —
+  // recriar perderia foco/seleção à toa (pós-2.23.0 item 4)
+  const editorKept = !destChanged && capEditor &&
+    !!wrap.querySelector(".msg-edit-box textarea");
+  if (!destChanged && !editorKept) restoreOpenEditor(capEditor, list);
+  restoreMessagesFocus(wrap, capFocus);
   if (destChanged || !capScroll)
     scrollMessages();
   else
@@ -9009,8 +9302,12 @@ function appendMessageEl(m) {
   const lastMsg = destList[destList.length - 1];
   const prevMsg = (lastMsg && lastMsg.id !== m.id
     ? lastMsg : destList[destList.length - 2]) || null;
-  if (prevMsg && !sameMessageDay(prevMsg.timestamp, m.timestamp))
+  if (prevMsg && !sameMessageDay(prevMsg.timestamp, m.timestamp)) {
     wrap.insertAdjacentHTML("beforeend", dateDividerHtml(m.timestamp));
+    const divider = wrap.lastElementChild;
+    if (divider) divider.dataset.dividerKey =
+      "date:" + new Date(m.timestamp).toDateString();
+  }
   const el = messageEl(m, {
     grouped: prevMsg && sameMessageDay(prevMsg.timestamp, m.timestamp) &&
       shouldGroupMessage(prevMsg, m),
@@ -9303,7 +9600,13 @@ function tryRestorePendingReply() {
   setReply(original, { focus: false });
 }
 function highlightMessageEl(el) {
-  el.scrollIntoView({ behavior: "smooth", block: "center" });
+  // pós-2.23.0 (37): reduzir-movimento vale também aqui (rolagem
+  // suave ignorava o ajuste; a animação o CSS já desliga e o
+  // fundo estático .highlight continua marcando a mensagem)
+  const reduce = document.body.classList.contains("reduce-motion") ||
+    (typeof matchMedia === "function" &&
+      matchMedia("(prefers-reduced-motion: reduce)").matches);
+  el.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "center" });
   el.classList.remove("highlight");
   void el.offsetWidth; // reinicia a animação
   el.classList.add("highlight");
@@ -9988,7 +10291,60 @@ function uploadHeaders(filename) {
     "X-FST-Pin": encodeURIComponent(state.pinCode || ""),
   };
 }
-async function uploadBlob(blob, filename, avatar = false, channelId = "", sinal, dmTo = "") {
+// pós-2.23.0 (14): upload com progresso de verdade (XHR — fetch
+// não expõe progresso de envio). Mesmo prazo, mesmo cancelar
+// (sinal externo) e mesmos erros em português do fetchComPrazo.
+function xhrUploadJson(url, headers, blob, kind, sinal, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let userCancelled = false;
+    const fail = (code, timedOut) => {
+      const err = new Error(fetchErrorText(kind,
+        code === "network" ? "" : "AbortError", userCancelled, timedOut));
+      err.code = code;
+      reject(err);
+    };
+    xhr.open("POST", url, true);
+    xhr.timeout = fetchTimeoutFor(kind);
+    for (const [k, v] of Object.entries(headers))
+      xhr.setRequestHeader(k, v);
+    if (xhr.upload && typeof onProgress === "function") {
+      xhr.upload.addEventListener("progress", (e) => {
+        try {
+          onProgress(e.lengthComputable && e.total > 0
+            ? Math.min(100, Math.round((e.loaded / e.total) * 100))
+            : null, e.loaded || 0, e.total || blob.size || 0);
+        } catch { /* barra é enfeite: nunca quebra o upload */ }
+      });
+    }
+    const onAbort = () => {
+      userCancelled = true;
+      try { xhr.abort(); } catch {}
+    };
+    if (sinal) {
+      if (sinal.aborted) { onAbort(); fail("cancelled", false); return; }
+      sinal.addEventListener("abort", onAbort, { once: true });
+    }
+    const cleanup = () => {
+      if (sinal) sinal.removeEventListener("abort", onAbort);
+    };
+    xhr.addEventListener("load", () => {
+      cleanup();
+      let data = {};
+      try { data = JSON.parse(xhr.responseText || "{}"); } catch {}
+      resolve({ ok: xhr.status >= 200 && xhr.status < 300,
+        status: xhr.status, data });
+    });
+    xhr.addEventListener("error", () => { cleanup(); fail("network", false); });
+    xhr.addEventListener("timeout", () => { cleanup(); fail("timeout", true); });
+    xhr.addEventListener("abort", () => {
+      cleanup();
+      fail(userCancelled ? "cancelled" : "timeout", !userCancelled);
+    });
+    xhr.send(blob);
+  });
+}
+async function uploadBlob(blob, filename, avatar = false, channelId = "", sinal, dmTo = "", onProgress = null) {
   const check = validateUploadFile({ name: filename, size: blob.size }, avatar);
   if (!check.ok) throw new Error(check.error);
   const headers = { ...uploadHeaders(filename),
@@ -9997,10 +10353,9 @@ async function uploadBlob(blob, filename, avatar = false, channelId = "", sinal,
   if (channelId && !avatar) headers["X-FST-Channel-Id"] = channelId;
   // anexo de DM vinculado à conversa (item 46 da auditoria 2.12.0)
   if (dmTo && !avatar) headers["X-FST-Dm-To"] = encodeURIComponent(dmTo);
-  const { ok, status, data } = await fetchJsonComPrazo(
+  const { ok, status, data } = await xhrUploadJson(
     avatar ? "/api/avatar" : "/api/upload",
-    { method: "POST", headers, body: blob },
-    avatar ? "avatar" : "upload", sinal);
+    headers, blob, avatar ? "avatar" : "upload", sinal, onProgress);
   if (!ok) throw new Error(data.error || `O servidor recusou o arquivo (erro ${status}).`);
   return data; // {id,name,size,mime,kind,url}
 }
@@ -10067,11 +10422,31 @@ async function sendFiles(files) {
       cancelBtn.addEventListener("click", () => {
         if (uploadAbort) uploadAbort.abort();
       });
-      bar.append(label, cancelBtn);
+      // pós-2.23.0 (14): barra + percentual do envio
+      const progress = document.createElement("progress");
+      progress.className = "attach-progress";
+      progress.max = 100;
+      progress.value = 0;
+      progress.setAttribute("aria-label", "Progresso do envio de " + name);
+      const pct = document.createElement("span");
+      pct.className = "attach-pct";
+      pct.textContent = "0%";
+      bar.append(label, progress, pct, cancelBtn);
       bar.classList.remove("hidden");
       try {
         const up = await uploadBlob(file, name, false,
-          destDm ? "" : destChannel, uploadAbort.signal, destDm || "");
+          destDm ? "" : destChannel, uploadAbort.signal, destDm || "",
+          (percent, loaded, total) => {
+            if (percent == null) {
+              progress.removeAttribute("value"); // indeterminado
+              pct.textContent = formatBytes(loaded) +
+                (total ? " de " + formatBytes(total) : "");
+            } else {
+              progress.value = percent;
+              pct.textContent = percent + "%";
+            }
+            label.textContent = `Enviando ${name} (${formatBytes(file.size)})…`;
+          });
         const content = first ? caption : "";
         const clientMsgId = newClientMsgId();
         let sent;
@@ -10297,8 +10672,19 @@ function autocompleteItems(ctx) {
     }
     const names = new Map();
     for (const u of state.users) if (u.name) names.set(u.name.toLowerCase(), u.name);
+    // pós-2.23.0 (37): offline com a capitalização de verdade
+    // (knownMembers/resumos guardam o apelido como ele é; a chave
+    // de profiles é minúscula e sugeria "@rafael" p/ "Rafael")
+    for (const m of state.knownMembers || [])
+      if (m.name && !names.has(m.name.toLowerCase()))
+        names.set(m.name.toLowerCase(), m.name);
+    for (const dm of state.dmSummaries || [])
+      if (dm.nick && !names.has(dm.nick.toLowerCase()))
+        names.set(dm.nick.toLowerCase(), dm.nick);
     for (const key of Object.keys(state.profiles || {}))
       if (!names.has(key)) names.set(key, key);
+    // pós-2.23.0 (37): não sugere a si mesmo
+    names.delete(String(state.name || "").toLowerCase());
     const people = [...names.values()]
       .filter((n) => foldText(n).includes(foldText(q)) &&
         !mass.some((x) => x.label.toLowerCase() === ("@" + n).toLowerCase()))
@@ -10307,10 +10693,14 @@ function autocompleteItems(ctx) {
     return [...mass, ...people].slice(0, 8);
   }
   if (ctx.kind === "channel")
-    return state.channels.filter((c) => c.type === "text" &&
+    // pós-2.23.0 (37): sala de voz também aparece, mas sem '#'
+    // (o '#' é do canal de texto; voz entra com 🔊)
+    return state.channels.filter((c) =>
         foldText(c.name).includes(foldText(q)))
       .slice(0, 8)
-      .map((c) => ({ label: "#" + c.name, hint: c.topic || "", insert: "#" + c.name + " " }));
+      .map((c) => c.type === "voice"
+        ? { label: "🔊 " + c.name, hint: "sala de voz", insert: c.name + " " }
+        : { label: "#" + c.name, hint: c.topic || "", insert: "#" + c.name + " " });
   // emoji pelo nome
   return Object.entries(EMOJI_NAMES)
     .filter(([name]) => foldStartsWith(name, q) || foldText(name).includes(foldText(q)))
@@ -10409,6 +10799,11 @@ let profileCardHtml = ""; // pos-2.22.0 (12): assinatura do cartao
 function openProfileCard(name) {
   const nick = String(name || "").trim();
   if (!nick) return;
+  // pós-2.23.0 (38): spoiler da bio não fica revelado ao trocar
+  // de perfil nem ao reabrir o cartão depois de fechar (a
+  // atualização ao vivo do MESMO perfil aberto continua sem fechar)
+  const resetSpoilers = profileCardNick !== nick ||
+    $("profile-modal").classList.contains("hidden");
   profileCardNick = nick;
   const prof = state.profiles[nick.toLowerCase()] || {};
   const online = state.users.find((u) => u.name.toLowerCase() === nick.toLowerCase());
@@ -10468,6 +10863,9 @@ function openProfileCard(name) {
         }
       }));
   }
+  if (resetSpoilers)
+    $("profile-card").querySelectorAll("[data-spoiler]")
+      .forEach(unrevealSpoilerEl);
   closeDrawerForOverlay("modal");
   $("profile-modal").classList.remove("hidden");
 }
@@ -11385,6 +11783,7 @@ function updateAdminVisibility() {
 }
 function openAdmin(tab) {
   if (!isMod()) { toast("O painel é para o dono e moderadores (cargo com permissão)."); return; }
+  if (!ensureLazyModal("admin")) return; // pós-2.23.0 (15)
   closeDrawerForOverlay("modal");
   closeSettings(); // fecha de verdade: para teste de mic/câmera junto
   $("admin-modal").classList.remove("hidden");
@@ -11396,7 +11795,7 @@ function openAdmin(tab) {
   renderAdmin();
   requestAdminSnapshot();
 }
-function closeAdmin() { $("admin-modal").classList.add("hidden"); }
+function closeAdmin() { $("admin-modal")?.classList.add("hidden"); }
 function requestAdminSnapshot() {
   if (!isMod()) return;
   if (!send({ event: "owner_action", action: "admin_snapshot" }))
@@ -11726,7 +12125,7 @@ function renderAdminPeople(snap) {
     const personRole = (snap.roles || []).find((r) => r.id === p.role_id);
     const tags = [
       p.online ? `<span class="admin-tag on">online</span>` : `<span class="admin-tag">offline</span>`,
-      personRole ? `<span class="admin-tag" style="color:${escapeHtml(personRole.color)};border:1px solid ${escapeHtml(personRole.color)}">${escapeHtml(personRole.name)}</span>` : "",
+      personRole ? `<span class="admin-tag"${validRoleColor(personRole.color) ? ` style="color:${readableRoleColor(personRole.color)};border:1px solid ${readableRoleColor(personRole.color)}"` : ""}>${escapeHtml(personRole.name)}</span>` : "",
       p.is_owner ? `<span class="admin-tag">👑 dono</span>` : "",
       p.has_pin ? `<span class="admin-tag">🔐 código</span>` : "",
       p.banned ? `<span class="admin-tag bad">banido</span>` : "",
@@ -11839,7 +12238,7 @@ function renderAdminRoles(snap) {
       </div>
       ${state.isOwner ? `<div class="admin-actions">
         <input type="text" maxlength="24" value="${escapeHtml(r.name)}" data-role-name="${index}" title="Nome do cargo" aria-label="Nome do cargo ${escapeHtml(r.name)}">
-        <input type="color" value="${escapeHtml(r.color)}" data-role-color="${index}" title="Cor do cargo" aria-label="Cor do cargo ${escapeHtml(r.name)}">
+        <input type="color" value="${validRoleColor(r.color) ? escapeHtml(r.color) : "#99aab5"}" data-role-color="${index}" title="Cor do cargo" aria-label="Cor do cargo ${escapeHtml(r.name)}">
         <input type="number" min="-1000" max="1000" step="1" value="${r.position || 0}" data-role-position="${index}" title="Posição na hierarquia (maior = mais alto)" aria-label="Posição do cargo ${escapeHtml(r.name)} na hierarquia (maior = mais alto)" style="width:6.5em">
         <button class="btn-small" data-role-save="${index}">Salvar</button>
         <button class="btn-small danger" data-role-delete="${index}">🗑️ Apagar</button>
@@ -12699,7 +13098,8 @@ function startMeterLoop() {
     const rms = micRms();
     // medidor nas configurações
     const fill = $("mic-meter-fill");
-    if (fill && !$("settings-modal").classList.contains("hidden"))
+    if (fill && $("settings-modal") &&
+        !$("settings-modal").classList.contains("hidden"))
       fill.style.width = clamp(rms * 400, 0, 100) + "%";
     if (!voice.channelId) return;
     if (state.myTimeout && state.myTimeout.until_ms <= Date.now()) {
@@ -13170,6 +13570,7 @@ async function sendScreenPreview() {
   if (!state.authed || state.entryBlocked) return;
   if (state.myTimeout && state.myTimeout.until_ms > Date.now()) return;
   if (!previewAudience()) return;
+  if (state.ws && shouldDropPreview(state.ws.bufferedAmount)) return;
   const track = voice.screenStream.getVideoTracks()[0];
   if (!track || track.readyState !== "live") return;
   // item 60: captura é assíncrona — parar a transmissão/sair/castigo
@@ -15695,7 +16096,7 @@ function renderYtQueue() {
     }
   wrap.innerHTML = queue.map((item, i) => `
     <div class="queue-item">
-      <img src="https://i.ytimg.com/vi/${escapeHtml(item.video_id)}/hqdefault.jpg" alt="">
+      <img src="https://i.ytimg.com/vi/${escapeHtml(item.video_id)}/hqdefault.jpg" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">
       <div class="q-info"><b title="${escapeHtml(ytItemLabel(item))}">${i + 1}. ${escapeHtml(ytItemLabel(item))}</b>
       <small title="por ${escapeHtml(item.added_by)}">por ${escapeHtml(item.added_by)}</small></div>
       <button data-yt-remove="${escapeHtml(item.id)}" title="Remover da fila" ${yt.actionLocked ? "disabled" : ""}>✕</button>
@@ -15809,7 +16210,7 @@ async function ensureDeviceLabels() {
     const plan = deviceLabelsPlan(
       { labelsKnown: deviceLabelsKnown, denied: deviceLabelsDenied });
     if (plan !== "request") return;
-    if ($("settings-modal").classList.contains("hidden")) return; // fechou no meio
+    if (!$("settings-modal") || $("settings-modal").classList.contains("hidden")) return; // fechou no meio
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
     try {
       const tmp = await navigator.mediaDevices
@@ -15836,7 +16237,8 @@ async function onDeviceChange() {
     catch { return; }
     const idsOf = (kind) => devices
       .filter((d) => d.kind === kind).map((d) => d.deviceId);
-    const settingsOpen = !$("settings-modal").classList.contains("hidden");
+    const settingsOpen = !!$("settings-modal") &&
+      !$("settings-modal").classList.contains("hidden");
     await populateDevices(settingsOpen); // mantém seleção não salva da tela
     // saída de áudio: escolhida voltou/sumiu => reaplica em tudo
     // (saída não captura nada; cair p/ padrão aqui é o comportamento)
@@ -15894,6 +16296,8 @@ async function populateDevices(keepDomSelection = false) {
   if (devices.some((d) => d.label)) deviceLabelsKnown = true;
   const fill = (selectId, kind, current, fallbackLabel) => {
     const sel = $(selectId);
+    if (!sel) // configurações ainda no template (pós-2.23.0 item 15)
+      return devices.filter((d) => d.kind === kind && d.deviceId);
     const wanted = keepDomSelection && sel.value ? sel.value : (current || "");
     const options = deviceOptionsPlan(devices, kind, wanted, fallbackLabel);
     sel.innerHTML = options.map((o) =>
@@ -15914,8 +16318,8 @@ async function populateDevices(keepDomSelection = false) {
   else state.effectiveSpeakerId = "";
   const sinkSupported = typeof HTMLMediaElement !== "undefined" &&
     typeof HTMLMediaElement.prototype.setSinkId === "function";
-  $("speaker-unsupported").classList.toggle("hidden", sinkSupported);
-  $("set-speaker-id").disabled = !sinkSupported;
+  $("speaker-unsupported")?.classList.toggle("hidden", sinkSupported);
+  if ($("set-speaker-id")) $("set-speaker-id").disabled = !sinkSupported;
 }
 
 // Configuracoes organizadas igual ao Discord: menu lateral de
@@ -16205,6 +16609,7 @@ function montarNavConfiguracoesInner(scroll) {
 }
 
 async function openSettings() {
+  if (!ensureLazyModal("settings")) return; // pós-2.23.0 (15)
   closeDrawerForOverlay("modal"); // engrenagem dentro da gaveta (item 1)
   montarNavConfiguracoes();
   resetSettingsMobilePage(); // celular: abre na lista (item 11)
@@ -16275,7 +16680,7 @@ function updateSettingsModeRows() {
   $("set-vad-row").classList.toggle("hidden", ptt);
 }
 function closeSettings() {
-  $("settings-modal").classList.add("hidden");
+  $("settings-modal")?.classList.add("hidden");
   stopTestStreams();
   capturingShortcut = null;
   refreshShortcutButtons();
@@ -16403,9 +16808,11 @@ function stopTestStreams() {
   if (testMicStream) { testMicStream.getTracks().forEach((t) => t.stop()); testMicStream = null; }
   if (testCamStream) { testCamStream.getTracks().forEach((t) => t.stop()); testCamStream = null; }
   clearInterval(testMeterTimer); testMeterTimer = null;
-  $("cam-preview").style.display = "none";
-  $("cam-preview").srcObject = null;
-  $("mic-meter-fill").style.width = "0%";
+  if ($("cam-preview")) {
+    $("cam-preview").style.display = "none";
+    $("cam-preview").srcObject = null;
+  }
+  if ($("mic-meter-fill")) $("mic-meter-fill").style.width = "0%";
 }
 
 let settingsAppliedTimer = null;
@@ -16424,6 +16831,41 @@ function showSettingsApplied() {
     pill.classList.remove("show");
     pill.setAttribute("aria-hidden", "true");
   }, 1600);
+}
+// pós-2.23.0 (37): slider aplica DURANTE o arrasto (antes só o
+// rótulo mudava e o efeito vinha ao soltar, no change). Aplicação
+// leve por campo + salvar adiado; o change final continua rodando
+// o aplicar completo de sempre.
+let sliderSaveTimer = null;
+function applySliderLive(id, rawValue) {
+  const value = Number(rawValue);
+  if (!Number.isFinite(value)) return false;
+  switch (id) {
+    case "set-font-size":
+      settings.fontSize = clamp(value || 15, 12, 20); applyA11y(); break;
+    case "set-input-vol":
+      settings.inputVol = value;
+      if (voice.inputGain) voice.inputGain.gain.value = value / 100;
+      break;
+    case "set-output-vol":
+      settings.outputVol = value; applyAllVolumes(); break;
+    case "set-vad":
+      settings.vadSensitivity = value; break; // limiar lê ao vivo
+    case "set-ptt-delay":
+      settings.pttDelayMs = value; break;
+    case "set-sounds-vol":
+      settings.soundsVolume = value; break;
+    case "set-ducking-intensity":
+      settings.duckingIntensity = Math.min(90, Math.max(0, value));
+      updateDucking(); break;
+    case "set-soundboard-vol":
+      settings.soundboardVolume = value; break;
+    default:
+      return false;
+  }
+  clearTimeout(sliderSaveTimer);
+  sliderSaveTimer = setTimeout(saveSettings, 250);
+  return true;
 }
 async function saveAndApplySettings(opts = {}) {
   // Troca de apelido (item 29): avisa o que fica no apelido velho
@@ -17253,14 +17695,390 @@ function onResizeCoalesced(fn) {
     requestAnimationFrame(() => { queued = false; fn(); });
   });
 }
-function init() {
-  // pos-2.22.0 (39): instancia os modais grandes que nasceram em
-  // <template> inerte, antes de qualquer fiacao/observador
-  for (const tplId of ["tpl-settings-modal", "tpl-admin-modal"]) {
-    const tpl = $(tplId);
-    if (tpl && tpl.content)
-      tpl.replaceWith(tpl.content.cloneNode(true));
+// pós-2.23.0 (15): modais grandes (configurações/admin) só são
+// instanciados do <template> inerte na primeira abertura — antes
+// os ~186 nós e toda a fiação custavam no carregamento inicial
+// mesmo para quem nunca abre. A fiação roda uma vez, ao instanciar.
+let settingsModalWired = false;
+let adminModalWired = false;
+function ensureLazyModal(kind) {
+  const modalId = kind === "admin" ? "admin-modal" : "settings-modal";
+  const existing = $(modalId);
+  if (existing) return existing;
+  const tpl = $(kind === "admin" ? "tpl-admin-modal" : "tpl-settings-modal");
+  if (!tpl || !tpl.content) return null;
+  tpl.replaceWith(tpl.content.cloneNode(true));
+  const modal = $(modalId);
+  if (!modal) return null;
+  observeModalEl(modal); // foco/trava de Tab igual aos demais
+  if (kind === "admin") {
+    if (!adminModalWired) { adminModalWired = true; wireAdminModal(); }
+    updateAdminVisibility(); // abas dono/moderador já no estado certo
+  } else if (!settingsModalWired) {
+    settingsModalWired = true;
+    wireSettingsModal();
   }
+  return modal;
+}
+function wireSettingsModal() {
+  for (const id of ["set-avatar-input", "set-banner-input"]) {
+    const el = $(id);
+    if (el) el.accept = AVATAR_ACCEPT;
+  }
+  $("set-soundboard-vol").addEventListener("input", (e) =>
+    $("set-soundboard-vol-label").textContent = e.target.value + "%");
+  // perfil / dono nas configurações
+  $("set-avatar-btn").addEventListener("click", () => $("set-avatar-input").click());
+  $("set-avatar-input").addEventListener("change", (e) => {
+    if (e.target.files[0]) uploadAvatarFile(e.target.files[0]);
+    e.target.value = "";
+  });
+  $("set-avatar-clear").addEventListener("click", () => {
+    avatarUploadGate.invalidate(); // 2.20.0 (60)
+    send({ event: "profile_update", avatar_clear: true });
+    if (state.profile) state.profile.avatar = null;
+    updateMyPanel(); refreshAvatarPreview(); renderMembers(); renderChannels();
+  });
+  $("set-banner-btn").addEventListener("click", () => $("set-banner-input").click());
+  $("set-banner-input").addEventListener("change", (e) => {
+    if (e.target.files[0]) uploadBannerFile(e.target.files[0]);
+    e.target.value = "";
+  });
+  $("set-banner-clear").addEventListener("click", () => {
+    bannerUploadGate.invalidate(); // 2.20.0 (60)
+    send({ event: "profile_update", banner_clear: true });
+    if (state.profile) state.profile.banner = null;
+    if (state.profiles[state.name.toLowerCase()])
+      state.profiles[state.name.toLowerCase()].banner = null;
+    refreshBannerPreview();
+  });
+  $("set-font-size").addEventListener("input", (e) =>
+    $("set-font-size-label").textContent = e.target.value + "px");
+  $("set-owner-login").addEventListener("click", () => {
+    const senha = $("set-dono-senha").value;
+    if (!senha) { toast("Digite a senha de dono."); return; }
+    // item 63 (irmão): só grava após o owner_ok confirmar — senha
+    // errada aqui não sobrescreve a que estava salva na aba
+    if (!send({ event: "owner_login", senha })) {
+      toast("Você ainda não entrou. Aguarde a conexão.");
+      return;
+    }
+    pendingOwnerLogin = senha;
+  });
+  $("set-dono-senha").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") $("set-owner-login").click();
+  });
+  $("btn-open-admin").addEventListener("click", openAdmin);
+  $("set-pin-save").addEventListener("click", () => submitPinUpdate(false));
+  $("set-pin-remove").addEventListener("click", () => {
+    if (confirm("Remover seu código pessoal? Seu apelido volta a entrar sem código."))
+      submitPinUpdate(true);
+  });
+  $("owner-pin-reset").addEventListener("click", () => {
+    const nick = $("owner-pin-nick").value.trim();
+    if (!nick) { toast("Digite o apelido para remover o código."); return; }
+    if (resetPinAsOwner(nick))
+      clearFieldAfterConfirm("reset_pin", "owner-pin-nick");
+  });
+  $("settings-back")?.addEventListener("click", settingsMobileBack);
+  $("btn-push-enable").addEventListener("click", enablePush);
+  $("btn-push-disable").addEventListener("click", disablePush);
+  $("btn-push-test").addEventListener("click", () => {
+    if (!send({ event: "push_test" })) toast("Entre no FST para enviar o teste.");
+    else toast("🔔 Enviando teste…");
+  });
+  $("settings-save").addEventListener("click", () =>
+    saveAndApplySettings().catch((e) =>
+      reportClientError("aplicar configurações", e)));
+  $("settings-close-x")?.addEventListener("click", closeSettings);
+  // 2.9.0: configurações aplicam na hora (sem botão salvar); apelido
+  // e campos de texto livre só no botão, p/ não trocar no meio.
+  $("settings-modal").addEventListener("input", (e) => {
+    // pós-2.23.0 (37): slider vale no arrasto, não só ao soltar
+    if (e.target && e.target.type === "range")
+      applySliderLive(e.target.id, e.target.value);
+  });
+  $("settings-modal").addEventListener("change", (e) => {
+    const id = e.target && e.target.id;
+    // pós-2.21.2 (22): senha/código/arquivo têm fluxo próprio
+    if (!settingsInstantApply(id)) return;
+    // 2.17.0 (item 27): falhou no meio, avisa — sem "Aplicado ✓"
+    saveAndApplySettings({ instant: true, fromId: id }).catch((e) =>
+      reportClientError("aplicar configurações", e));
+  });
+  $("set-mode-vad").addEventListener("change", updateSettingsModeRows);
+  $("set-mode-ptt").addEventListener("change", updateSettingsModeRows);
+  $("set-input-vol").addEventListener("input", (e) =>
+    $("set-input-vol-label").textContent = e.target.value + "%");
+  $("set-output-vol").addEventListener("input", (e) =>
+    $("set-output-vol-label").textContent = e.target.value + "%");
+  $("set-vad").addEventListener("input", (e) =>
+    $("set-vad-label").textContent = e.target.value + "%");
+  $("set-ptt-delay").addEventListener("input", (e) =>
+    $("set-ptt-delay-label").textContent = e.target.value + " ms");
+  for (const kind of Object.keys(SHORTCUTS)) {
+    $(SHORTCUTS[kind].btnId).addEventListener("click", () => startShortcutCapture(kind));
+  }
+  window.addEventListener("keydown", (e) => {
+    if (!capturingShortcut) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const kind = capturingShortcut;
+    if (e.code === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey &&
+        !e.metaKey) { finishShortcutCapture(); return; }
+    if ((e.code === "Delete" || e.code === "Backspace") && kind !== "ptt" &&
+        !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+      settings[SHORTCUTS[kind].codeKey] = "";
+      settings[SHORTCUTS[kind].labelKey] = "";
+      saveSettings();
+      syncGlobalShortcuts();
+      finishShortcutCapture();
+      return;
+    }
+    // Item 73: modificador sozinho/combo/tecla que não vale fora do
+    // app é recusado explicando, e a captura CONTINUA esperando uma
+    // tecla válida — nada é salvo que morra no global em silêncio.
+    const plan = shortcutCapturePlan({ kind, code: e.code, key: e.key,
+      ctrlKey: e.ctrlKey, altKey: e.altKey, shiftKey: e.shiftKey,
+      metaKey: e.metaKey });
+    if (!plan.ok) {
+      toast("⚠️ " + plan.message, 7000);
+      const btn = $(SHORTCUTS[kind].btnId);
+      btn.textContent = kind === "ptt"
+        ? "Não vale fora do app — aperte uma tecla só ou botão do mouse (Esc cancela)…"
+        : "Não vale fora do app — aperte uma tecla só do teclado (Esc cancela)…";
+      btn.classList.add("capturing");
+      return;
+    }
+    assignShortcut(kind, plan.code, plan.label);
+    finishShortcutCapture();
+  }, true);
+  // captura de botão do mouse: meio (Mouse 3) e laterais (Mouse 4/5), e o
+  // direito (Mouse 2). O esquerdo (0) é recusado: é o clique normal da tela.
+  window.addEventListener("mousedown", (e) => {
+    if (!capturingShortcut) return;
+    if (e.button === 0) return; // clique normal: continua esperando
+    const code = PTT_MOUSE_BY_BUTTON[e.button];
+    if (!code) return;
+    e.preventDefault();
+    e.stopPropagation();
+    // Item 73: mouse global só no PTT; mutar/ensurdecer no mouse
+    // morreria fora do app — recusa explicando e segue capturando.
+    const mousePlan = shortcutMouseCapturePlan(capturingShortcut);
+    if (!mousePlan.ok) {
+      toast("⚠️ " + mousePlan.message, 7000);
+      const btn = $(SHORTCUTS[capturingShortcut].btnId);
+      btn.textContent = "Mouse só no apertar-para-falar — aperte " +
+        "uma tecla (Esc cancela)…";
+      btn.classList.add("capturing");
+      pttSuppressNavUntil = Date.now() + 1000;
+      return;
+    }
+    assignShortcut(capturingShortcut, code, PTT_MOUSE_LABEL[code]);
+    pttSuppressNavUntil = Date.now() + 1000;
+    finishShortcutCapture();
+  }, true);
+  $("set-sounds-vol").addEventListener("input", (e) =>
+    $("set-sounds-vol-label").textContent = e.target.value + "%");
+  $("set-ducking-intensity").addEventListener("input", (e) =>
+    $("set-ducking-intensity-label").textContent = e.target.value + "%");
+  $("set-test-sound").addEventListener("click", () =>
+    playSound("join", { force: true, test: true, volume: Number($("set-sounds-vol").value) }));
+
+  $("set-test-mic").addEventListener("click", () => toggleMicTest());
+  // trocar dispositivo/processamento encerra o teste (ele usava os antigos)
+  for (const id of ["set-mic-id", "set-speaker-id", "set-echo", "set-noise", "set-noise-strong",
+                    "set-agc", "set-input-vol", "set-output-vol"]) {
+    $(id).addEventListener("change", () => { if (micTest) stopMicTest(); });
+  }
+  $("set-test-cam").addEventListener("click", async () => {
+    if (testCamStarting) return; // clique duplo não abre duas câmeras
+    testCamStarting = true;
+    const gen = ++testCamGen;
+    try {
+      const video = {};
+      if ($("set-camera-id").value) video.deviceId = { ideal: $("set-camera-id").value };
+      const stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+      if (gen !== testCamGen) { // fechou as configurações no meio
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      if (testCamStream) testCamStream.getTracks().forEach((t) => t.stop());
+      testCamStream = stream;
+      const testTrack = stream.getVideoTracks()[0];
+      if (testTrack) testTrack.onended = () => { // câmera de teste sumiu (74)
+        if (testCamStream === stream) {
+          stopTestStreams();
+          toast("📹 A câmera de teste sumiu — teste encerrado.", 6000);
+        }
+      };
+      populateDevices(true).catch(() => {}); // nomes com permissão (39)
+      const el = $("cam-preview");
+      el.srcObject = testCamStream;
+      el.style.display = "block";
+    } catch (e) {
+      toast("Sem acesso à câmera (" + e.name + ").", 6000);
+    } finally {
+      testCamStarting = false;
+    }
+  });
+
+}
+function wireAdminModal() {
+  const iconInput = $("admin-server-icon-input");
+  if (iconInput) iconInput.accept = AVATAR_ACCEPT;
+  $("admin-rules-save").addEventListener("click", () => {
+    const enabled = $("admin-rules-enabled").checked;
+    const text = $("admin-rules-text").value.trim();
+    if (enabled && !text) { toast("Escreva as regras antes de ligar."); return; }
+    if (ownerAction("set_rules", {
+      enabled, text, ask_again: $("admin-rules-ask-again").checked,
+    })) clearFieldAfterConfirm("set_rules", "admin-rules-ask-again");
+  });
+  $("admin-close").addEventListener("click", closeAdmin);
+  $("admin-refresh").addEventListener("click", requestAdminSnapshot);
+  document.querySelectorAll("[data-admin-tab]").forEach((btn) =>
+    btn.addEventListener("click", () => setAdminTab(btn.dataset.adminTab)));
+  wireTablist(document.querySelector(".admin-nav"), "[data-admin-tab]",
+    (tab) => setAdminTab(tab.dataset.adminTab)); // 2.20.0 (54)
+  document.querySelector(".admin-nav")?.addEventListener("scroll",
+    updateAdminTabsHint, { passive: true });
+  onResizeCoalesced(updateAdminTabsHint);
+  $("admin-people-search").addEventListener("input", () => {
+    if (state.admin) renderAdminPeople(state.admin);
+  });
+  $("admin-log-search").addEventListener("input", () => {
+    if (state.admin) renderAdminLog(state.admin);
+  });
+  $("admin-create-channel").addEventListener("click", () => {
+    const name = $("admin-new-channel-name").value.trim();
+    if (!name) { toast("Dê um nome ao canal."); return; }
+    if (ownerAction("create_channel", { name, type: $("admin-new-channel-type").value }))
+      clearFieldAfterConfirm("create_channel", "admin-new-channel-name");
+  });
+  $("admin-new-channel-name").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") $("admin-create-channel").click();
+  });
+  $("admin-announce-send").addEventListener("click", () => {
+    const message = $("admin-announce-text").value.trim();
+    if (!message) { toast("Escreva o aviso primeiro."); return; }
+    if (ownerAction("announce", { message }))
+      clearFieldAfterConfirm("announce", "admin-announce-text");
+  });
+  $("admin-announce-text").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") $("admin-announce-send").click();
+  });
+  $("admin-server-password-save").addEventListener("click", () =>
+    submitAdminPassword("server", false));
+  $("admin-server-password-remove").addEventListener("click", () =>
+    submitAdminPassword("server", true));
+  $("admin-owner-password-save").addEventListener("click", () =>
+    submitAdminPassword("owner", false));
+  $("admin-backup").addEventListener("click", () =>
+    ownerAction("backup_token"));
+  $("admin-invite-create").addEventListener("click", createInviteFromForm);
+  $("admin-invite-copy").addEventListener("click", async () => {
+    const input = $("admin-invite-code");
+    if (!input.value) return;
+    try {
+      await navigator.clipboard.writeText(input.value);
+      toast("📋 Código copiado! Mande para a pessoa colar no campo de senha da entrada.");
+    } catch {
+      input.select();
+      try { document.execCommand("copy"); toast("📋 Código copiado!"); }
+      catch { toast("Selecione o código e copie com Ctrl+C."); }
+    }
+  });
+  $("admin-create-role").addEventListener("click", () => {
+    const name = $("admin-new-role-name").value.trim();
+    if (!name) { toast("Dê um nome ao cargo."); return; }
+    const position = Math.floor(Number($("admin-new-role-position").value));
+    if (!Number.isFinite(position) || position < -1000 || position > 1000) {
+      toast("🪜 A posição do cargo vai de −1000 a 1000 (maior = mais alto).");
+      return;
+    }
+    if (ownerAction("create_role", {
+      name, color: $("admin-new-role-color").value, position,
+      permissions: collectPerms('[data-new-role-perm="0"]'),
+    })) {
+      clearFieldAfterConfirm("create_role", "admin-new-role-name");
+      clearFieldAfterConfirm("create_role", "admin-new-role-position", "0");
+    }
+  });
+  $("admin-new-role-name").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") $("admin-create-role").click();
+  });
+  $("admin-automod-save").addEventListener("click", () => {
+    ownerAction("set_automod", {
+      words: $("admin-automod-words").value.split("\n").map((s) => s.trim()).filter(Boolean),
+      action_mode: $("admin-automod-action").value,
+      block_links_no_role: $("admin-automod-block-links").checked,
+      flood_count: Math.floor(Number($("admin-automod-flood-count").value) || 8),
+      flood_window_secs: Math.floor(Number($("admin-automod-flood-window").value) || 5),
+      flood_pause_secs: Math.floor(Number($("admin-automod-flood-pause").value) || 30),
+    });
+  });
+  $("admin-uploads-quota-save").addEventListener("click", () => {
+    const gb = Number($("admin-uploads-quota-gb").value) || 0;
+    if (gb <= 0) { toast("Informe a cota em GB (ex.: 2)."); return; }
+    ownerAction("set_uploads_quota", { quota_bytes: Math.round(gb * 1073741824) });
+  });
+  $("admin-uploads-cleanup").addEventListener("click", () => {
+    const up = state.admin && state.admin.uploads;
+    const preview = up
+      ? `Prévia: ${up.orphan_files || 0} órfão(s) conhecidos (${formatBytes(up.orphan_bytes || 0)}), mais arquivos soltos sem registro que a varredura achar.`
+      : "A varredura acha os órfãos na hora.";
+    if (confirm(`Limpar arquivos órfãos da pasta uploads?\n${preview}\nArquivo referenciado por mensagem/perfil/servidor NUNCA é apagado. Não tem desfazer.`))
+      ownerAction("cleanup_orphans", { confirm: true });
+  });
+  $("admin-server-identity-save").addEventListener("click", () => {
+    const name = $("admin-server-name").value.trim();
+    if (!name) { toast("Dê um nome ao servidor."); return; }
+    ownerAction("set_server_identity", {
+      name, subtitle: $("admin-server-subtitle").value.trim(),
+    });
+  });
+  $("admin-server-icon-btn").addEventListener("click", () =>
+    $("admin-server-icon-input").click());
+  $("admin-server-icon-input").addEventListener("change", (e) => {
+    if (e.target.files[0]) uploadServerIconFile(e.target.files[0]);
+    e.target.value = "";
+  });
+  $("admin-server-icon-clear").addEventListener("click", () => {
+    if (confirm("Voltar para a logo padrão do FST?")) ownerAction("clear_server_icon");
+  });
+  $("admin-welcome-message").addEventListener("input", updateWelcomePreview);
+  $("admin-welcome-save").addEventListener("click", () => {
+    const message = $("admin-welcome-message").value.trim();
+    if (!message) { toast("Escreva a mensagem de boas-vindas (use {nome})."); return; }
+    ownerAction("set_welcome", {
+      enabled: $("admin-welcome-enabled").checked,
+      message,
+      channel_id: $("admin-welcome-channel").value,
+    });
+  });
+  $("admin-link-preview-save").addEventListener("click", () => {
+    ownerAction("set_link_preview", {
+      enabled: $("admin-link-preview-enabled").checked,
+    });
+  });
+  $("admin-afk-save").addEventListener("click", () => {
+    const minutes = Math.floor(Number($("admin-afk-minutes").value) || 0);
+    if (minutes < 1 || minutes > 1440) {
+      toast("Tempo do AFK precisa ser de 1 a 1440 minutos (60 = 1 hora).");
+      return;
+    }
+    ownerAction("set_afk", {
+      enabled: $("admin-afk-enabled").checked,
+      minutes,
+      channel_id: $("admin-afk-channel").value,
+    });
+  });
+}
+
+function init() {
+  // pós-2.23.0 (15): settings/admin ficam no <template> inerte
+  // até a primeira abertura (ensureLazyModal)
   // 2.17.0 (item 28): storage barrado não mata mais o app, mas a
   // pessoa precisa saber que nada fica salvo neste aparelho
   if (storageBlocked)
@@ -17531,35 +18349,6 @@ function init() {
   $("vc-soundboard").addEventListener("click", () =>
     setSoundboardOpen($("soundboard-panel").classList.contains("hidden")));
   $("sb-close").addEventListener("click", () => setSoundboardOpen(false));
-  $("set-soundboard-vol").addEventListener("input", (e) =>
-    $("set-soundboard-vol-label").textContent = e.target.value + "%");
-  // perfil / dono nas configurações
-  $("set-avatar-btn").addEventListener("click", () => $("set-avatar-input").click());
-  $("set-avatar-input").addEventListener("change", (e) => {
-    if (e.target.files[0]) uploadAvatarFile(e.target.files[0]);
-    e.target.value = "";
-  });
-  $("set-avatar-clear").addEventListener("click", () => {
-    avatarUploadGate.invalidate(); // 2.20.0 (60)
-    send({ event: "profile_update", avatar_clear: true });
-    if (state.profile) state.profile.avatar = null;
-    updateMyPanel(); refreshAvatarPreview(); renderMembers(); renderChannels();
-  });
-  $("set-banner-btn").addEventListener("click", () => $("set-banner-input").click());
-  $("set-banner-input").addEventListener("change", (e) => {
-    if (e.target.files[0]) uploadBannerFile(e.target.files[0]);
-    e.target.value = "";
-  });
-  $("set-banner-clear").addEventListener("click", () => {
-    bannerUploadGate.invalidate(); // 2.20.0 (60)
-    send({ event: "profile_update", banner_clear: true });
-    if (state.profile) state.profile.banner = null;
-    if (state.profiles[state.name.toLowerCase()])
-      state.profiles[state.name.toLowerCase()].banner = null;
-    refreshBannerPreview();
-  });
-  $("set-font-size").addEventListener("input", (e) =>
-    $("set-font-size-label").textContent = e.target.value + "px");
   // regras: aceitar libera a conversa (registrado no servidor)
   $("rules-accept").addEventListener("click", () => {
     if (!send({ event: "rules_accept" }))
@@ -17571,183 +18360,10 @@ function init() {
   $("my-avatar").addEventListener("click", () => {
     if (state.name) openProfileCard(state.name);
   });
-  $("admin-rules-save").addEventListener("click", () => {
-    const enabled = $("admin-rules-enabled").checked;
-    const text = $("admin-rules-text").value.trim();
-    if (enabled && !text) { toast("Escreva as regras antes de ligar."); return; }
-    if (ownerAction("set_rules", {
-      enabled, text, ask_again: $("admin-rules-ask-again").checked,
-    })) clearFieldAfterConfirm("set_rules", "admin-rules-ask-again");
-  });
-  $("set-owner-login").addEventListener("click", () => {
-    const senha = $("set-dono-senha").value;
-    if (!senha) { toast("Digite a senha de dono."); return; }
-    // item 63 (irmão): só grava após o owner_ok confirmar — senha
-    // errada aqui não sobrescreve a que estava salva na aba
-    if (!send({ event: "owner_login", senha })) {
-      toast("Você ainda não entrou. Aguarde a conexão.");
-      return;
-    }
-    pendingOwnerLogin = senha;
-  });
-  $("set-dono-senha").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") $("set-owner-login").click();
-  });
   // painel do admin
   $("btn-admin").addEventListener("click", openAdmin);
-  $("btn-open-admin").addEventListener("click", openAdmin);
-  $("admin-close").addEventListener("click", closeAdmin);
-  $("admin-refresh").addEventListener("click", requestAdminSnapshot);
   $("admin-banner-close").addEventListener("click", () =>
     $("admin-banner").classList.add("hidden"));
-  document.querySelectorAll("[data-admin-tab]").forEach((btn) =>
-    btn.addEventListener("click", () => setAdminTab(btn.dataset.adminTab)));
-  wireTablist(document.querySelector(".admin-nav"), "[data-admin-tab]",
-    (tab) => setAdminTab(tab.dataset.adminTab)); // 2.20.0 (54)
-  document.querySelector(".admin-nav")?.addEventListener("scroll",
-    updateAdminTabsHint, { passive: true });
-  onResizeCoalesced(updateAdminTabsHint);
-  $("admin-people-search").addEventListener("input", () => {
-    if (state.admin) renderAdminPeople(state.admin);
-  });
-  $("admin-log-search").addEventListener("input", () => {
-    if (state.admin) renderAdminLog(state.admin);
-  });
-  $("admin-create-channel").addEventListener("click", () => {
-    const name = $("admin-new-channel-name").value.trim();
-    if (!name) { toast("Dê um nome ao canal."); return; }
-    if (ownerAction("create_channel", { name, type: $("admin-new-channel-type").value }))
-      clearFieldAfterConfirm("create_channel", "admin-new-channel-name");
-  });
-  $("admin-new-channel-name").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") $("admin-create-channel").click();
-  });
-  $("admin-announce-send").addEventListener("click", () => {
-    const message = $("admin-announce-text").value.trim();
-    if (!message) { toast("Escreva o aviso primeiro."); return; }
-    if (ownerAction("announce", { message }))
-      clearFieldAfterConfirm("announce", "admin-announce-text");
-  });
-  $("admin-announce-text").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") $("admin-announce-send").click();
-  });
-  $("admin-server-password-save").addEventListener("click", () =>
-    submitAdminPassword("server", false));
-  $("admin-server-password-remove").addEventListener("click", () =>
-    submitAdminPassword("server", true));
-  $("admin-owner-password-save").addEventListener("click", () =>
-    submitAdminPassword("owner", false));
-  $("admin-backup").addEventListener("click", () =>
-    ownerAction("backup_token"));
-  $("admin-invite-create").addEventListener("click", createInviteFromForm);
-  $("admin-invite-copy").addEventListener("click", async () => {
-    const input = $("admin-invite-code");
-    if (!input.value) return;
-    try {
-      await navigator.clipboard.writeText(input.value);
-      toast("📋 Código copiado! Mande para a pessoa colar no campo de senha da entrada.");
-    } catch {
-      input.select();
-      try { document.execCommand("copy"); toast("📋 Código copiado!"); }
-      catch { toast("Selecione o código e copie com Ctrl+C."); }
-    }
-  });
-  $("admin-create-role").addEventListener("click", () => {
-    const name = $("admin-new-role-name").value.trim();
-    if (!name) { toast("Dê um nome ao cargo."); return; }
-    const position = Math.floor(Number($("admin-new-role-position").value));
-    if (!Number.isFinite(position) || position < -1000 || position > 1000) {
-      toast("🪜 A posição do cargo vai de −1000 a 1000 (maior = mais alto).");
-      return;
-    }
-    if (ownerAction("create_role", {
-      name, color: $("admin-new-role-color").value, position,
-      permissions: collectPerms('[data-new-role-perm="0"]'),
-    })) {
-      clearFieldAfterConfirm("create_role", "admin-new-role-name");
-      clearFieldAfterConfirm("create_role", "admin-new-role-position", "0");
-    }
-  });
-  $("admin-new-role-name").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") $("admin-create-role").click();
-  });
-  $("admin-automod-save").addEventListener("click", () => {
-    ownerAction("set_automod", {
-      words: $("admin-automod-words").value.split("\n").map((s) => s.trim()).filter(Boolean),
-      action_mode: $("admin-automod-action").value,
-      block_links_no_role: $("admin-automod-block-links").checked,
-      flood_count: Math.floor(Number($("admin-automod-flood-count").value) || 8),
-      flood_window_secs: Math.floor(Number($("admin-automod-flood-window").value) || 5),
-      flood_pause_secs: Math.floor(Number($("admin-automod-flood-pause").value) || 30),
-    });
-  });
-  $("admin-uploads-quota-save").addEventListener("click", () => {
-    const gb = Number($("admin-uploads-quota-gb").value) || 0;
-    if (gb <= 0) { toast("Informe a cota em GB (ex.: 2)."); return; }
-    ownerAction("set_uploads_quota", { quota_bytes: Math.round(gb * 1073741824) });
-  });
-  $("admin-uploads-cleanup").addEventListener("click", () => {
-    const up = state.admin && state.admin.uploads;
-    const preview = up
-      ? `Prévia: ${up.orphan_files || 0} órfão(s) conhecidos (${formatBytes(up.orphan_bytes || 0)}), mais arquivos soltos sem registro que a varredura achar.`
-      : "A varredura acha os órfãos na hora.";
-    if (confirm(`Limpar arquivos órfãos da pasta uploads?\n${preview}\nArquivo referenciado por mensagem/perfil/servidor NUNCA é apagado. Não tem desfazer.`))
-      ownerAction("cleanup_orphans", { confirm: true });
-  });
-  $("admin-server-identity-save").addEventListener("click", () => {
-    const name = $("admin-server-name").value.trim();
-    if (!name) { toast("Dê um nome ao servidor."); return; }
-    ownerAction("set_server_identity", {
-      name, subtitle: $("admin-server-subtitle").value.trim(),
-    });
-  });
-  $("admin-server-icon-btn").addEventListener("click", () =>
-    $("admin-server-icon-input").click());
-  $("admin-server-icon-input").addEventListener("change", (e) => {
-    if (e.target.files[0]) uploadServerIconFile(e.target.files[0]);
-    e.target.value = "";
-  });
-  $("admin-server-icon-clear").addEventListener("click", () => {
-    if (confirm("Voltar para a logo padrão do FST?")) ownerAction("clear_server_icon");
-  });
-  $("admin-welcome-message").addEventListener("input", updateWelcomePreview);
-  $("admin-welcome-save").addEventListener("click", () => {
-    const message = $("admin-welcome-message").value.trim();
-    if (!message) { toast("Escreva a mensagem de boas-vindas (use {nome})."); return; }
-    ownerAction("set_welcome", {
-      enabled: $("admin-welcome-enabled").checked,
-      message,
-      channel_id: $("admin-welcome-channel").value,
-    });
-  });
-  $("admin-link-preview-save").addEventListener("click", () => {
-    ownerAction("set_link_preview", {
-      enabled: $("admin-link-preview-enabled").checked,
-    });
-  });
-  $("admin-afk-save").addEventListener("click", () => {
-    const minutes = Math.floor(Number($("admin-afk-minutes").value) || 0);
-    if (minutes < 1 || minutes > 1440) {
-      toast("Tempo do AFK precisa ser de 1 a 1440 minutos (60 = 1 hora).");
-      return;
-    }
-    ownerAction("set_afk", {
-      enabled: $("admin-afk-enabled").checked,
-      minutes,
-      channel_id: $("admin-afk-channel").value,
-    });
-  });
-  $("set-pin-save").addEventListener("click", () => submitPinUpdate(false));
-  $("set-pin-remove").addEventListener("click", () => {
-    if (confirm("Remover seu código pessoal? Seu apelido volta a entrar sem código."))
-      submitPinUpdate(true);
-  });
-  $("owner-pin-reset").addEventListener("click", () => {
-    const nick = $("owner-pin-nick").value.trim();
-    if (!nick) { toast("Digite o apelido para remover o código."); return; }
-    if (resetPinAsOwner(nick))
-      clearFieldAfterConfirm("reset_pin", "owner-pin-nick");
-  });
   // caixa multilinha (2.7.0): Enter envia, Shift+Enter quebra linha,
   // colar multilinha preserva, IME não envia no Enter da composição
   $("msg-input").addEventListener("keydown", (e) => {
@@ -17813,6 +18429,24 @@ function init() {
     clearNewMessages();
   });
   window.addEventListener("beforeunload", () => { saveDraft(); flushDrafts(); });
+  // pós-2.23.0 (38): rede caiu/voltou — avisa na hora e, ao
+  // voltar, reconecta já em vez de esperar o backoff inteiro
+  window.addEventListener("offline", () => {
+    stopReconnectCountdown();
+    setConnStatus(false, "● sem internet — aguardando a rede voltar…");
+    if (state.ws && state.ws.readyState !== WebSocket.CLOSED) {
+      try { state.ws.close(); } catch {} // onclose agenda a volta
+    }
+  });
+  window.addEventListener("online", () => {
+    if (state.entryBlocked) return;
+    if (state.ws && (state.ws.readyState === WebSocket.OPEN ||
+        state.ws.readyState === WebSocket.CONNECTING)) return;
+    clearTimeout(state.reconnectTimer);
+    stopReconnectCountdown();
+    state.reconnectDelay = 1000;
+    connect();
+  });
   $("btn-mentions").addEventListener("click", () => {
     const panel = $("mentions-panel");
     const opening = panel.classList.contains("hidden");
@@ -17881,147 +18515,10 @@ function init() {
   $("call-accept").addEventListener("click", () => acceptDmCall(false));
   $("call-accept-cam").addEventListener("click", () => acceptDmCall(true));
   $("call-hangup").addEventListener("click", hangupDmCall);
-  $("btn-push-enable").addEventListener("click", enablePush);
-  $("btn-push-disable").addEventListener("click", disablePush);
-  $("btn-push-test").addEventListener("click", () => {
-    if (!send({ event: "push_test" })) toast("Entre no FST para enviar o teste.");
-    else toast("🔔 Enviando teste…");
-  });
   $("vc-settings").addEventListener("click", () => {
     closeStageMoreMenu();
     openSettings();
   });
-  $("settings-save").addEventListener("click", () =>
-    saveAndApplySettings().catch((e) =>
-      reportClientError("aplicar configurações", e)));
-  $("settings-close-x")?.addEventListener("click", closeSettings);
-  // 2.9.0: configurações aplicam na hora (sem botão salvar); apelido
-  // e campos de texto livre só no botão, p/ não trocar no meio.
-  $("settings-modal").addEventListener("change", (e) => {
-    const id = e.target && e.target.id;
-    // pós-2.21.2 (22): senha/código/arquivo têm fluxo próprio
-    if (!settingsInstantApply(id)) return;
-    // 2.17.0 (item 27): falhou no meio, avisa — sem "Aplicado ✓"
-    saveAndApplySettings({ instant: true, fromId: id }).catch((e) =>
-      reportClientError("aplicar configurações", e));
-  });
-  $("set-mode-vad").addEventListener("change", updateSettingsModeRows);
-  $("set-mode-ptt").addEventListener("change", updateSettingsModeRows);
-  $("set-input-vol").addEventListener("input", (e) =>
-    $("set-input-vol-label").textContent = e.target.value + "%");
-  $("set-output-vol").addEventListener("input", (e) =>
-    $("set-output-vol-label").textContent = e.target.value + "%");
-  $("set-vad").addEventListener("input", (e) =>
-    $("set-vad-label").textContent = e.target.value + "%");
-  $("set-ptt-delay").addEventListener("input", (e) =>
-    $("set-ptt-delay-label").textContent = e.target.value + " ms");
-  for (const kind of Object.keys(SHORTCUTS)) {
-    $(SHORTCUTS[kind].btnId).addEventListener("click", () => startShortcutCapture(kind));
-  }
-  window.addEventListener("keydown", (e) => {
-    if (!capturingShortcut) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const kind = capturingShortcut;
-    if (e.code === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey &&
-        !e.metaKey) { finishShortcutCapture(); return; }
-    if ((e.code === "Delete" || e.code === "Backspace") && kind !== "ptt" &&
-        !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
-      settings[SHORTCUTS[kind].codeKey] = "";
-      settings[SHORTCUTS[kind].labelKey] = "";
-      saveSettings();
-      syncGlobalShortcuts();
-      finishShortcutCapture();
-      return;
-    }
-    // Item 73: modificador sozinho/combo/tecla que não vale fora do
-    // app é recusado explicando, e a captura CONTINUA esperando uma
-    // tecla válida — nada é salvo que morra no global em silêncio.
-    const plan = shortcutCapturePlan({ kind, code: e.code, key: e.key,
-      ctrlKey: e.ctrlKey, altKey: e.altKey, shiftKey: e.shiftKey,
-      metaKey: e.metaKey });
-    if (!plan.ok) {
-      toast("⚠️ " + plan.message, 7000);
-      const btn = $(SHORTCUTS[kind].btnId);
-      btn.textContent = kind === "ptt"
-        ? "Não vale fora do app — aperte uma tecla só ou botão do mouse (Esc cancela)…"
-        : "Não vale fora do app — aperte uma tecla só do teclado (Esc cancela)…";
-      btn.classList.add("capturing");
-      return;
-    }
-    assignShortcut(kind, plan.code, plan.label);
-    finishShortcutCapture();
-  }, true);
-  // captura de botão do mouse: meio (Mouse 3) e laterais (Mouse 4/5), e o
-  // direito (Mouse 2). O esquerdo (0) é recusado: é o clique normal da tela.
-  window.addEventListener("mousedown", (e) => {
-    if (!capturingShortcut) return;
-    if (e.button === 0) return; // clique normal: continua esperando
-    const code = PTT_MOUSE_BY_BUTTON[e.button];
-    if (!code) return;
-    e.preventDefault();
-    e.stopPropagation();
-    // Item 73: mouse global só no PTT; mutar/ensurdecer no mouse
-    // morreria fora do app — recusa explicando e segue capturando.
-    const mousePlan = shortcutMouseCapturePlan(capturingShortcut);
-    if (!mousePlan.ok) {
-      toast("⚠️ " + mousePlan.message, 7000);
-      const btn = $(SHORTCUTS[capturingShortcut].btnId);
-      btn.textContent = "Mouse só no apertar-para-falar — aperte " +
-        "uma tecla (Esc cancela)…";
-      btn.classList.add("capturing");
-      pttSuppressNavUntil = Date.now() + 1000;
-      return;
-    }
-    assignShortcut(capturingShortcut, code, PTT_MOUSE_LABEL[code]);
-    pttSuppressNavUntil = Date.now() + 1000;
-    finishShortcutCapture();
-  }, true);
-  $("set-sounds-vol").addEventListener("input", (e) =>
-    $("set-sounds-vol-label").textContent = e.target.value + "%");
-  $("set-ducking-intensity").addEventListener("input", (e) =>
-    $("set-ducking-intensity-label").textContent = e.target.value + "%");
-  $("set-test-sound").addEventListener("click", () =>
-    playSound("join", { force: true, test: true, volume: Number($("set-sounds-vol").value) }));
-
-  $("set-test-mic").addEventListener("click", () => toggleMicTest());
-  // trocar dispositivo/processamento encerra o teste (ele usava os antigos)
-  for (const id of ["set-mic-id", "set-speaker-id", "set-echo", "set-noise", "set-noise-strong",
-                    "set-agc", "set-input-vol", "set-output-vol"]) {
-    $(id).addEventListener("change", () => { if (micTest) stopMicTest(); });
-  }
-  $("set-test-cam").addEventListener("click", async () => {
-    if (testCamStarting) return; // clique duplo não abre duas câmeras
-    testCamStarting = true;
-    const gen = ++testCamGen;
-    try {
-      const video = {};
-      if ($("set-camera-id").value) video.deviceId = { ideal: $("set-camera-id").value };
-      const stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
-      if (gen !== testCamGen) { // fechou as configurações no meio
-        stream.getTracks().forEach((t) => t.stop());
-        return;
-      }
-      if (testCamStream) testCamStream.getTracks().forEach((t) => t.stop());
-      testCamStream = stream;
-      const testTrack = stream.getVideoTracks()[0];
-      if (testTrack) testTrack.onended = () => { // câmera de teste sumiu (74)
-        if (testCamStream === stream) {
-          stopTestStreams();
-          toast("📹 A câmera de teste sumiu — teste encerrado.", 6000);
-        }
-      };
-      populateDevices(true).catch(() => {}); // nomes com permissão (39)
-      const el = $("cam-preview");
-      el.srcObject = testCamStream;
-      el.style.display = "block";
-    } catch (e) {
-      toast("Sem acesso à câmera (" + e.name + ").", 6000);
-    } finally {
-      testCamStarting = false;
-    }
-  });
-
   $("new-channel-save").addEventListener("click", () => {
     const name = $("new-channel-name").value.trim();
     if (!name) { toast("Dê um nome ao canal."); return; }
@@ -18173,13 +18670,15 @@ function init() {
     }
   });
   // configurações no celular: voltar da página para a lista (item 11)
-  $("settings-back")?.addEventListener("click", settingsMobileBack);
   // girar/redimensionar: palco/chat, busca e configurações acompanham
   // a largura sem perder voz/YouTube/estado (só exibição muda)
   onResizeCoalesced(() => {
-    // item 9: lupa só expande onde ela aparece (estreito); no largo
-    // o campo volta ao normal sem perder o texto
-    if (innerWidth > 1100 && mobileSearchOpen) setMobileSearchOpen(false);
+    // item 9 + pós-2.23.0 (37): a lupa só existe até 900px (CSS);
+    // entre 901–1100 o estado "busca aberta" ficava dessincronizado
+    // (aria-expanded preso, voltar invisível). Passou de 900, fecha
+    // sem roubar o foco p/ o botão escondido e sem perder o texto.
+    if (innerWidth > 900 && mobileSearchOpen)
+      setMobileSearchOpen(false, { focusBack: false });
     if (!isMembersOverlayWidth()) layout.membersMobileOpen = false;
     updateLayout();
     syncDrawerA11y(); // 2.18.0 (35): girar/redimensionar reavalia a gaveta

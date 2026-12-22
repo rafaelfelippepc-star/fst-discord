@@ -16,8 +16,8 @@ rem  quick tunnel, sem conta) e mostra o link https + senha
 rem  prontos para mandar aos amigos. Ctrl+C ou fechar esta
 rem  janela encerra servidor e tunel juntos (mesma janela).
 rem  Senha: neste modo ela e EXIGIDA. Se FST_SENHA nao estiver
-rem  definida, uma senha forte e legivel (4 palavras de uma lista
-rem  de 128 (6 palavras) + numero de 4 digitos (~55 bits),
+rem  definida, uma senha forte e legivel (6 palavras de uma lista
+rem  de 128 + numero de 4 digitos (~55 bits),
 rem  sorteados com o RNG
 rem  criptografico do .NET) e gerada so para esta ligacao e
 rem  mostrada aqui. FST_DONO_SENHA e opcional e
@@ -137,7 +137,7 @@ if not defined FST_DONO_SENHA (
 rem Senha de dono igual a do servidor e barrada (14): quem tem a
 rem dos amigos viraria dono. Comparacao no PowerShell, sem ecoar.
 if defined FST_DONO_SENHA (
-  powershell -NoProfile -Command "if ($env:FST_DONO_SENHA -eq $env:FST_SENHA) { exit 1 } else { exit 0 }"
+  powershell -NoProfile -Command "if ($env:FST_DONO_SENHA -ceq $env:FST_SENHA) { exit 1 } else { exit 0 }"
   if errorlevel 1 (
     echo [ERRO] A senha de dono nao pode ser igual a senha do servidor.
     echo        Escolha uma senha de dono diferente e clique de novo.
@@ -222,9 +222,14 @@ if "!TUNEL_OK!"=="0" (
   )
   if "!TUNEL_OK!"=="1" (
     move /y "ferramentas\cloudflared.exe.tmp" "ferramentas\cloudflared.exe" >nul
-    if errorlevel 1 set "TUNEL_OK=0"
-    echo cloudflared !CF_VERSAO! baixado e conferido ^(SHA-256 ok^):
-    "ferramentas\cloudflared.exe" --version
+    if errorlevel 1 (
+      set "TUNEL_OK=0"
+      echo [ERRO] Baixei e conferi o cloudflared, mas nao consegui
+      echo        gravar em ferramentas\cloudflared.exe ^(em uso/disco^).
+    ) else (
+      echo cloudflared !CF_VERSAO! baixado e conferido ^(SHA-256 ok^):
+      "ferramentas\cloudflared.exe" --version
+    )
   ) else (
     if exist "ferramentas\cloudflared.exe.tmp" del "ferramentas\cloudflared.exe.tmp"
     echo [AVISO] Sem cloudflared conferido ^(sem internet ou hash nao bateu^).
@@ -232,6 +237,11 @@ if "!TUNEL_OK!"=="0" (
   )
 )
 
+rem Link da ligacao anterior (item 8): guardado p/ limpar o
+rem PUBLICADO (compare-e-limpa) se esta ligacao morrer na subida
+rem - antes o servidor morria e o link velho ficava publicado.
+set "LINK_ANTERIOR="
+if exist link-atual.txt for /f "delims=" %%L in (link-atual.txt) do set "LINK_ANTERIOR=%%L"
 rem Link velho nao vale nesta ligacao (56): limpa o arquivo local ja
 rem (o servidor nao libera host antigo - item 7); o publicado e
 rem trocado quando o tunel sobe ou limpo se ele falhar.
@@ -257,7 +267,7 @@ rem processo chamado fst", que podia ser outro e ser morto no lugar.
 set "SERVIDOR_OK=0"
 for /L %%i in (1,1,30) do (
   if "!SERVIDOR_OK!"=="0" (
-    curl -q -fs --max-time 2 -o nul "http://127.0.0.1:%PORTA%/api/health" && set "SERVIDOR_OK=1"
+    curl -q -fs --max-time 2 "http://127.0.0.1:%PORTA%/api/health" | findstr /R "status.:.ok" >nul && set "SERVIDOR_OK=1"
     if "!SERVIDOR_OK!"=="0" timeout /t 1 /nobreak >nul
   )
 )
@@ -269,6 +279,9 @@ if "!SERVIDOR_OK!"=="0" (
   powershell -NoProfile -Command "Get-Content 'ferramentas\servidor-erro.log' -Tail 15 -ErrorAction SilentlyContinue"
   if defined SERVIDOR_PID taskkill /PID !SERVIDOR_PID! /T /F >nul 2>nul
   call :mata_fst_novos
+  set "LINK="
+  set "LINK_ESPERADO=!LINK_ANTERIOR!"
+  if defined LINK_ANTERIOR call :publica_link
   pause
   exit /b 1
 )
@@ -278,6 +291,9 @@ if not defined SERVIDOR_PID (
   echo        feche o outro programa ou use set FST_PORT=3001 antes.
   rem O nosso, se subiu sem ser o dono da porta, nao fica orfao (6)
   call :mata_fst_novos
+  set "LINK="
+  set "LINK_ESPERADO=!LINK_ANTERIOR!"
+  if defined LINK_ANTERIOR call :publica_link
   pause
   exit /b 1
 )
@@ -287,7 +303,7 @@ echo Servidor no ar em http://localhost:%PORTA% ^(para voce, PID !SERVIDOR_PID!,
 rem --- sobe o tunel HTTPS ---
 set "LINK="
 set "LINK_PUBLICADO=0"
-set "LINK_ESPERADO="
+set "LINK_ESPERADO=!LINK_ANTERIOR!"
 set "TUNEL_PID="
 if "!TUNEL_OK!"=="1" (
   rem Re-hash IMEDIATAMENTE antes de rodar (10): binario trocado
@@ -363,7 +379,7 @@ if defined LINK (
   set "LINK_OK=0"
   for /L %%i in (1,1,15) do (
     if "!LINK_OK!"=="0" (
-      curl -q -fs --max-time 3 -o nul "!LINK!/api/health" && set "LINK_OK=1"
+      curl -q -fs --max-time 3 "!LINK!/api/health" | findstr /R "status.:.ok" >nul && set "LINK_OK=1"
       if "!LINK_OK!"=="0" timeout /t 1 /nobreak >nul
     )
   )
@@ -386,10 +402,15 @@ rem O pai do PowerShell e o cmd /c do for; o avo e o cmd deste .bat.
 rem Junto vai o instante de criacao: PID reutilizado por outro
 rem processo nao e confundido com esta janela pelo vigia.
 for /f "tokens=1,2 delims=|" %%P in ('powershell -NoProfile -Command "$pai=(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId; $avo=(Get-CimInstance Win32_Process -Filter \"ProcessId=$pai\").ParentProcessId; $proc=Get-Process -Id $avo -ErrorAction SilentlyContinue; if ($proc) { \"$avo|$($proc.StartTime.Ticks)\" }"') do ( set "PAI_PID=%%P" & set "PAI_CRIADO=%%Q" )
+rem Heartbeat da supervisao (item 30): pai cmd de cmd /k nunca
+rem morre; o vigia usa este arquivo renovado como prova de vida.
+echo vivo> ferramentas\fst-vigia-heartbeat.txt
 if defined PAI_PID (
   set "TUNEL_PID_ARG=0"
   if defined TUNEL_PID set "TUNEL_PID_ARG=!TUNEL_PID!"
-  start "" powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -PaiPid !PAI_PID! -PaiCriado !PAI_CRIADO! -ServidorPid !SERVIDOR_PID! -TunelPid !TUNEL_PID_ARG! -ServidorCriado "!SERVIDOR_CRIADO!" -TunelCriado "!TUNEL_CRIADO!" -LinkEsperado "!LINK!"
+  set "LINK_VIGIA=!LINK!"
+  if not defined LINK_VIGIA set "LINK_VIGIA=!LINK_ANTERIOR!"
+  start "" powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -PaiPid !PAI_PID! -PaiCriado !PAI_CRIADO! -ServidorPid !SERVIDOR_PID! -TunelPid !TUNEL_PID_ARG! -ServidorCriado "!SERVIDOR_CRIADO!" -TunelCriado "!TUNEL_CRIADO!" -LinkEsperado "!LINK_VIGIA!" -Heartbeat "%~dp0ferramentas\fst-vigia-heartbeat.txt"
 )
 
 start "" "http://localhost:%PORTA%"
@@ -397,9 +418,26 @@ start "" "http://localhost:%PORTA%"
 rem --- supervisiona: servidor morreu = encerra o tunel junto ---
 set "TUNEL_AVISADO=0"
 set "LINK_RETRY=0"
+set "HEARTBEAT_N=0"
+set "TUNEL_BUSCA=0"
 :supervisiona
 tasklist /FI "PID eq %SERVIDOR_PID%" 2>nul | findstr /R /C:" %SERVIDOR_PID% " >nul
 if errorlevel 1 goto servidor_caiu
+set /a HEARTBEAT_N+=1
+if !HEARTBEAT_N! GEQ 5 (
+  set "HEARTBEAT_N=0"
+  echo vivo> ferramentas\fst-vigia-heartbeat.txt
+)
+rem Tunel sem PID (item 9): a busca inicial pode nao achar (subida
+rem lenta) e o tunel ficava orfao, fora da supervisao/vigia, sem
+rem detectar queda. Redescobre a cada ~10s ate achar.
+if not defined TUNEL_PID if "!TUNEL_OK!"=="1" (
+  set /a TUNEL_BUSCA+=1
+  if !TUNEL_BUSCA! GEQ 5 (
+    set "TUNEL_BUSCA=0"
+    call :descobre_tunel
+  )
+)
 if defined TUNEL_PID (
   tasklist /FI "PID eq !TUNEL_PID!" 2>nul | findstr /R /C:" !TUNEL_PID! " >nul
   if errorlevel 1 (
@@ -443,6 +481,10 @@ rem PID reutilizado por outro programa nunca e morto)
 if defined TUNEL_PID (
   powershell -NoProfile -Command "$exe=(Resolve-Path 'ferramentas\cloudflared.exe').Path; $p=Get-Process -Id !TUNEL_PID! -ErrorAction SilentlyContinue; if ($p -and $p.Path -eq $exe) { exit 0 } else { exit 1 }"
   if not errorlevel 1 taskkill /PID !TUNEL_PID! /T /F >nul 2>nul
+) else if "!TUNEL_OK!"=="1" (
+  rem Sem PID conhecido (item 9): encerra o orfao pelo executavel
+  rem exato + linha de comando desta porta, nunca cloudflared alheio.
+  powershell -NoProfile -Command "$exe=(Resolve-Path 'ferramentas\cloudflared.exe').Path; Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.ExecutablePath -eq $exe -and $_.CommandLine -like '*tunnel --url http://127.0.0.1:%PORTA% *' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
 )
 set "LINK="
 call :publica_link
@@ -472,6 +514,13 @@ if defined LINK (
   set "LINK_ESPERADO="
   exit /b 0
 )
+
+rem Redescobre o PID do tunel (item 9): executavel exato + linha
+rem de comando desta porta, o mais novo.
+:descobre_tunel
+for /f "delims=" %%P in ('powershell -NoProfile -Command "$exe=(Resolve-Path 'ferramentas\cloudflared.exe').Path; Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.ExecutablePath -eq $exe -and $_.CommandLine -like '*tunnel --url http://127.0.0.1:%PORTA% *' } | Sort-Object CreationDate -Descending | Select-Object -First 1 -ExpandProperty ProcessId"') do set "TUNEL_PID=%%P"
+if defined TUNEL_PID for /f "delims=" %%C in ('powershell -NoProfile -Command "(Get-Process -Id !TUNEL_PID!).StartTime.Ticks"') do set "TUNEL_CRIADO=%%C"
+goto :eof
 
 rem Encerra fst.exe desta ligacao (nao estavam na foto inicial)
 :mata_fst_novos

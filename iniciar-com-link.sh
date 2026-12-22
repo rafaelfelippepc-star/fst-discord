@@ -107,6 +107,12 @@ sha256_esperado_cloudflared() {
   esac
 }
 
+# Health de verdade (item 35): corpo do FST, nao qualquer 200.
+saude_fst() {
+  curl -q -fsS --max-time "$2" "$1" 2>/dev/null \
+    | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'
+}
+
 porta_ocupada() {
   (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
 }
@@ -263,13 +269,22 @@ publicar_link() {
          return 1 ;;
     esac
   fi
-  if [ -n "$novo_link" ]; then
-    printf '%s\n' "$novo_link" > link-atual.txt
-  else
-    : > link-atual.txt
-  fi
-  command -v git >/dev/null 2>&1 || return 1
-  [ -d .git ] || return 1
+  # Arquivo local so depois de conferir o publicado (item 8):
+  # zerar antes apagava link de outra ligacao quando a limpeza
+  # era recusada. Limpar so zera o local se for o desta ligacao.
+  gravar_local() {
+    if [ -n "$novo_link" ]; then
+      printf '%s\n' "$novo_link" > link-atual.txt
+    else
+      local local_atual=""
+      [ -f link-atual.txt ] && local_atual="$(tr -d '[:space:]' < link-atual.txt)"
+      if [ -z "$local_atual" ] || [ "$local_atual" = "$esperado" ]; then
+        : > link-atual.txt
+      fi
+    fi
+  }
+  command -v git >/dev/null 2>&1 || { gravar_local; return 1; }
+  [ -d .git ] || { gravar_local; return 1; }
   # Repo conferido (5): origin tem que ser o repo do endpoint do
   # updater (o que os apps consultam), senao publica no vazio.
   local conf_repo origin_repo
@@ -277,6 +292,7 @@ publicar_link() {
     desktop/src-tauri/tauri.conf.json 2>/dev/null | head -n 1)
   if [ -z "$conf_repo" ]; then
     echo "[AVISO] Updater sem repo configurado (rode o PREPARAR-GITHUB); link nao publicado."
+    gravar_local
     return 1
   fi
   origin_repo=$(git remote get-url origin 2>/dev/null | sed -E \
@@ -284,11 +300,13 @@ publicar_link() {
   if [ "$(printf '%s' "$origin_repo" | tr '[:upper:]' '[:lower:]')" \
        != "$(printf '%s' "$conf_repo" | tr '[:upper:]' '[:lower:]')" ]; then
     echo "[AVISO] Origin ($origin_repo) nao e o repo dos apps ($conf_repo); link nao publicado."
+    gravar_local
     return 1
   fi
   local _tentativa
   for _tentativa in 1 2; do
     if ! GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=20 git fetch -q origin main 2>/dev/null; then
+      gravar_local
       echo "[AVISO] Sem contato com o GitHub: link gravado local, nao publicado."
       return 1
     fi
@@ -296,12 +314,13 @@ publicar_link() {
     if git cat-file -e origin/main:link-atual.txt 2>/dev/null; then
       atual="$(git show origin/main:link-atual.txt 2>/dev/null | tr -d '[:space:]')"
     fi
-    [ "$atual" = "$novo_link" ] && return 0
-    # Limpar so o link DESTA ligacao (5): limpeza atrasada nao
-    # apaga link mais novo de outra ligacao.
-    if [ -z "$novo_link" ] && [ -n "$esperado" ] && [ -n "$atual" ] \
+    if [ "$atual" = "$novo_link" ]; then gravar_local; return 0; fi
+    # Limpar so o link DESTA ligacao (5/8): esperado vazio nao
+    # apaga link de outra ligacao; quem limpa diz qual e o seu.
+    if [ -z "$novo_link" ] && [ -n "$atual" ] \
        && [ "$atual" != "$esperado" ]; then
-      echo "Link publicado ja e outro (mais novo); nao limpo."
+      echo "Link publicado e de outra ligacao; nao limpo."
+      gravar_local
       return 0
     fi
     local indice_tmp blob arvore commit
@@ -339,6 +358,7 @@ publicar_link() {
       return 1
     fi
     if GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=20 git push -q origin "$commit:main" 2>/dev/null; then
+      gravar_local
       if [ -n "$novo_link" ]; then
         echo "Link publicado: quem tem o app conecta sozinho ao abrir."
       else
@@ -445,6 +465,12 @@ main() {
   fi
 
   local pid_servidor="" pid_tunel="" link="" link_publicado=0 encerrando=0
+  # Link da ligacao anterior (item 8): guardado p/ limpar o
+  # PUBLICADO (compare-e-limpa) se esta ligacao morrer na subida
+  # — antes o servidor morria, o script saia e o link velho
+  # ficava publicado apontando p/ nada.
+  local link_anterior=""
+  [ -f link-atual.txt ] && link_anterior="$(tr -d '[:space:]' < link-atual.txt)"
   # Link velho nao vale nesta ligacao (56): limpa o arquivo local ja
   # (o servidor nao libera host antigo); o publicado e trocado/limpo
   # quando o tunel sobe ou falha.
@@ -473,11 +499,14 @@ main() {
     [ -n "$pid_servidor" ] && kill -9 "$pid_servidor" 2>/dev/null
     [ -n "$pid_tunel" ] && wait "$pid_tunel" 2>/dev/null
     [ -n "$pid_servidor" ] && wait "$pid_servidor" 2>/dev/null
-    if [ "$link_publicado" = "1" ] || [ -n "$link" ]; then
+    if [ "$link_publicado" = "1" ] || [ -n "$link" ] \
+       || [ -n "$link_anterior" ]; then
       # Limpar com retry curto (6): falha de rede nao deixa link
       # morto publicado; compare-e-limpa protege link mais novo.
-      publicar_link "" "$link" || { sleep 3; publicar_link "" "$link"; } \
-        || { sleep 5; publicar_link "" "$link"; } || true
+      local esperado_limpeza="${link:-$link_anterior}"
+      publicar_link "" "$esperado_limpeza" \
+        || { sleep 3; publicar_link "" "$esperado_limpeza"; } \
+        || { sleep 5; publicar_link "" "$esperado_limpeza"; } || true
     else
       : > link-atual.txt
     fi
@@ -499,9 +528,10 @@ main() {
     if ! kill -0 "$pid_servidor" 2>/dev/null; then
       echo "[ERRO] O servidor fechou ao iniciar (porta $PORTA ocupada?)."
       echo "       Feche o outro programa ou use FST_PORT=3001."
+      [ -n "$link_anterior" ] && publicar_link "" "$link_anterior" || true
       exit 1
     fi
-    if curl -q -fsS --max-time 2 -o /dev/null "http://127.0.0.1:$PORTA/api/health" 2>/dev/null; then
+    if saude_fst "http://127.0.0.1:$PORTA/api/health" 2; then
       saude_ok=1
       break
     fi
@@ -511,7 +541,7 @@ main() {
     echo "[ERRO] O servidor nao respondeu em http://127.0.0.1:$PORTA em 60s."
     kill "$pid_servidor" 2>/dev/null
     wait "$pid_servidor" 2>/dev/null
-    publicar_link ""
+    [ -n "$link_anterior" ] && publicar_link "" "$link_anterior" || true
     exit 1
   fi
   echo "Servidor no ar em http://localhost:$PORTA (para você, confirmado)."
@@ -545,7 +575,7 @@ main() {
   if [ -n "$link" ]; then
     local link_ok=0
     for i in $(seq 1 15); do
-      if curl -q -fsS --max-time 3 -o /dev/null "$link/api/health" 2>/dev/null; then
+      if saude_fst "$link/api/health" 3; then
         link_ok=1
         break
       fi
@@ -557,10 +587,11 @@ main() {
     fi
     if publicar_link "$link"; then link_publicado=1; fi
   else
-    # Tunel falhou: limpa link velho (qualquer um, esta ligacao
-    # nao publicou) e marca p/ nao limpar de novo no encerramento
-    # se conseguiu; falhou, supervisao/encerramento tentam de novo.
-    if publicar_link ""; then link_publicado=1; fi
+    # Tunel falhou: limpa o link da ligacao anterior (so ele —
+    # esperado vazio nao apaga link de outra ligacao, item 8).
+    if [ -z "$link_anterior" ] || publicar_link "" "$link_anterior"; then
+      link_publicado=1
+    fi
   fi
 
   echo
@@ -614,8 +645,10 @@ main() {
       link_retry=$((link_retry + 1))
       if [ "$link_retry" -ge 15 ]; then
         link_retry=0
-        if [ "$tunel_avisado" = "1" ]; then
-          if publicar_link "" "$link"; then link_publicado=1; link=""; fi
+        if [ "$tunel_avisado" = "1" ] || [ -z "$link" ]; then
+          if publicar_link "" "${link:-$link_anterior}"; then
+            link_publicado=1; link=""
+          fi
         elif publicar_link "$link"; then
           link_publicado=1
         fi

@@ -22,12 +22,22 @@ if errorlevel 1 (
 rem Node 20 ou mais novo (engines do package.json): o CI usa 24,
 rem mas publicar/compilar local nao exige essa versao exata.
 for /f "delims=" %%V in ('node -v 2^>nul') do set "NODE_VERSAO=%%V"
-echo !NODE_VERSAO!| findstr /R "^v[2-9][0-9]\." >nul
+echo !NODE_VERSAO!| findstr /R "^v[2-9][0-9][0-9]*\." >nul
 if errorlevel 1 (
   echo [ERRO] Node !NODE_VERSAO! encontrado, mas o app compila com Node 20 ou mais novo.
   echo Instale o Node 20 ou mais novo em https://nodejs.org e clique de novo.
   pause
   exit /b 1
+)
+rem Arquitetura (item 39): instalador e x64; em ARM64/x86 o
+rem build/NSIS nao gera o mesmo instalador - avisa antes.
+if /i not "%PROCESSOR_ARCHITECTURE%"=="AMD64" if /i not "%PROCESSOR_ARCHITEW6432%"=="AMD64" (
+  echo [AVISO] Windows %PROCESSOR_ARCHITECTURE%: este script gera
+  echo         instalador x64 ^(AMD64^). Neste PC ele pode falhar ou
+  echo         gerar instalador que nao e o distribuido.
+  set "CONTINUA_ARQ="
+  set /p "CONTINUA_ARQ=Compilar assim mesmo? Digite S: "
+  if /i not "!CONTINUA_ARQ!"=="S" if /i not "!CONTINUA_ARQ!"=="SIM" ( echo Cancelado. & pause & exit /b 1 )
 )
 where cargo >nul 2>nul
 if errorlevel 1 (
@@ -66,13 +76,25 @@ if not exist package-lock.json (
   pause
   exit /b 1
 )
-call npm ci --ignore-scripts --fetch-timeout=120000 --fetch-retries=2
-if errorlevel 1 (
-  echo.
-  echo [ERRO] O npm ci falhou. Copie as mensagens acima e mande
-  echo para corrigirmos.
-  pause
-  exit /b 1
+rem Cache por hash do lock (item 39): npm ci a cada compilacao
+rem baixava/apagava tudo de novo. Se o package-lock nao mudou e
+rem a CLI esta no lugar, reusa node_modules.
+set "LOCK_HASH="
+for /f "delims=" %%H in ('powershell -NoProfile -Command "(Get-FileHash 'package-lock.json' -Algorithm SHA256).Hash"') do set "LOCK_HASH=%%H"
+set "LOCK_CACHE="
+if exist "node_modules\.fst-lock-hash" for /f "delims=" %%H in (node_modules\.fst-lock-hash) do set "LOCK_CACHE=%%H"
+if defined LOCK_HASH if "!LOCK_HASH!"=="!LOCK_CACHE!" if exist "node_modules\.bin\tauri.cmd" (
+  echo Dependencias ja instaladas p/ este package-lock ^(cache^): pulando npm ci.
+) else (
+  call npm ci --ignore-scripts --fetch-timeout=120000 --fetch-retries=2
+  if errorlevel 1 (
+    echo.
+    echo [ERRO] O npm ci falhou. Copie as mensagens acima e mande
+    echo para corrigirmos.
+    pause
+    exit /b 1
+  )
+  if defined LOCK_HASH echo !LOCK_HASH!> "node_modules\.fst-lock-hash"
 )
 
 echo.
@@ -95,13 +117,8 @@ if errorlevel 1 (
   exit /b 1
 )
 
-echo.
-echo ==================================================
-echo   PRONTO! Instalador gerado em:
-echo   src-tauri\target\release\bundle\nsis\
-echo   Abra a pasta, rode o .exe de instalacao e o app FST
-echo   aparece no menu Iniciar.
-echo ==================================================
+rem PRONTO so depois de conferir o instalador novo (item 39):
+rem anunciar antes escondia instalador velho/ausente.
 for /f "delims=" %%V in ('powershell -NoProfile -Command "(Get-Content -Raw 'src-tauri\tauri.conf.json' | ConvertFrom-Json).version"') do set "VERSAO_APP=%%V"
 set "INSTALADOR=src-tauri\target\release\bundle\nsis\FST_!VERSAO_APP!_x64-setup.exe"
 if not exist "!INSTALADOR!" (
@@ -118,6 +135,12 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-echo Instalador conferido: !INSTALADOR!
+echo.
+echo ==================================================
+echo   PRONTO! Instalador gerado e conferido:
+echo   !INSTALADOR!
+echo   Abra a pasta, rode o .exe de instalacao e o app FST
+echo   aparece no menu Iniciar.
+echo ==================================================
 start "" "src-tauri\target\release\bundle\nsis"
 pause

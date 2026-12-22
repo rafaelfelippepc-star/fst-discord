@@ -37,20 +37,44 @@ function renderShortcuts() {
   });
 }
 
+// Host alcancavel so pela rede local/privada (pos-2.23.0 item
+// 26): servidor caseiro/LAN/Tailscale nao tem certificado p/
+// esse endereco, entao o esquema pelado vira http. Nome/IP
+// publico vira https (senha nunca vai em HTTP puro por
+// esquecimento do esquema). IP publico pelado tambem vira
+// https: certificado p/ IP e raro, mas http silencioso num
+// endereco publico e pior — quem serve http num IP publico
+// digita "http://" explicito e a escolha fica visivel.
+function hostPrivado(host) {
+  if (!host) return true;
+  if (host === "localhost" || host.endsWith(".local") ||
+      host.endsWith(".ts.net")) return true; // mDNS / Tailscale
+  if (host.includes(":")) { // IPv6 literal (sem colchetes)
+    if (host === "::1" || host === "::") return true;
+    const primeiro = parseInt(host.split(":")[0] || "0", 16);
+    if ((primeiro & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((primeiro & 0xfe00) === 0xfc00) return true; // fc00::/7 unico-local
+    const v4 = host.match(/::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    return v4 ? hostPrivado(v4[1]) : false; // publico: https
+  }
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    return a === 127 || a === 10 || a === 0 ||
+      (a === 172 && b >= 16 && b <= 31) || // privado
+      (a === 192 && b === 168) || // privado
+      (a === 169 && b === 254) || // link-local
+      (a === 100 && b >= 64 && b <= 127) || // CGNAT/Tailscale
+      (a === 198 && (b === 18 || b === 19)); // benchmarking
+  }
+  return !host.includes("."); // nome curto da LAN (ex.: "servidor")
+}
 function urlDoCampo() {
   let url = $("server-url").value.trim();
   if (url && !/^https?:\/\//i.test(url)) {
-    // Dominio pelado (27): publico vira https (senha nunca vai em
-    // HTTP puro por esquecimento do esquema); localhost/IP
-    // privado da rede local continua http, como o servidor local.
     const host = url.split(/[/?#]/)[0].split("@").pop()
       .replace(/:\d+$/, "").replace(/^\[|\]$/g, "").toLowerCase();
-    const privado = host === "localhost" || host.endsWith(".local") ||
-      host === "::1" || /^127\./.test(host) || /^10\./.test(host) ||
-      /^192\.168\./.test(host) ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-      !host.includes(".");
-    url = (privado ? "http://" : "https://") + url;
+    url = (hostPrivado(host) ? "http://" : "https://") + url;
   }
   return url;
 }
@@ -67,6 +91,9 @@ function readForm({ excluirServidor = false } = {}) {
     if (excluirServidor && campo === "server_url") continue;
     parcial[campo] = CAMPOS_FORM[campo]();
   }
+  // Item 7: campo excluido deste save continua "mexido" — senao o
+  // preencherForm abaixo sobrescrevia o endereco digitado pelo
+  // salvo antigo bem no Salvar e conectar.
   for (const campo of atalhosMexidos.keys()) {
     parcial[campo] = config[campo] || "";
   }
@@ -103,6 +130,7 @@ async function save(opcoes) {
   // save (42): edição feita enquanto salvava continua pendente e
   // não é sobrescrita pelo reler abaixo.
   for (const [campo, contador] of fotoCampos) {
+    if (opcoes && opcoes.excluirServidor && campo === "server_url") continue;
     if (camposMexidos.get(campo) === contador &&
         CAMPOS_FORM[campo]() === fotoValores[campo]) {
       camposMexidos.delete(campo);
@@ -225,25 +253,33 @@ function imagemCarrega(url, ms) {
 }
 
 async function servidorResponde(link) {
+  // Prazo TOTAL da prova (item 6): resposta que goteja nao trava
+  // a tela — cada camada recebe so o tempo que resta, e a leitura
+  // do corpo tambem esta dentro do prazo (fetchTextoComTimeout
+  // so desliga o timer depois de ler o corpo inteiro).
+  const prazo = Date.now() + 9000;
+  const resta = () => Math.max(0, prazo - Date.now());
   const health = link.replace(/\/+$/, "") + "/api/health";
   try {
-    const r = await fetchComTimeout(health, {}, 5000);
-    if (!r.ok) return false;
+    const corpo = await fetchTextoComTimeout(health, Math.min(5000, resta()));
     // Corpo legivel tem que ser o health do FST (27): 200 de outro
     // servico na mesma porta nao prova servidor FST no ar.
-    const corpo = await r.text().catch(() => "");
     if (corpo) return /"status"\s*:\s*"ok"/.test(corpo);
     return true;
   } catch {
-    // Sem CORS (caso atual) ou rede fora: segue para as provas.
+    // Sem CORS (caso atual), HTTP de erro ou rede fora: segue
+    // para as provas opacas abaixo, dentro do mesmo prazo.
+    if (!resta()) return false;
   }
   try {
-    await fetchComTimeout(health, { mode: "no-cors" }, 5000);
+    await fetchComTimeout(health, { mode: "no-cors" },
+      Math.min(4000, resta()));
   } catch {
     return false;
   }
+  if (!resta()) return false;
   return imagemCarrega(
-    link.replace(/\/+$/, "") + "/logo.png?t=" + Date.now(), 5000);
+    link.replace(/\/+$/, "") + "/logo.png?t=" + Date.now(), resta());
 }
 
 // Busca insistente do link (só na janela main): repete a cada ~20s
@@ -384,19 +420,26 @@ async function init() {
   }
 }
 
+let reprovaFixoAtiva = false;
 async function reprovarServidorFixo(tentativa) {
   const url = config && config.server_url;
-  if (!url || usaLinkDeTunel(url)) return;
+  if (!url || usaLinkDeTunel(url)) { reprovaFixoAtiva = false; return; }
+  reprovaFixoAtiva = true;
   setStatus("O servidor salvo (" + url + ") ainda não respondeu. " +
     "Tentativa " + tentativa + ": conecto sozinho quando ele voltar, " +
     "ou corrija o endereço acima.", true);
   if (await servidorResponde(url)) {
-    if (enderecoEditadoManual) return;
+    if (enderecoEditadoManual) { reprovaFixoAtiva = false; return; }
     try {
       await invoke("connect", { url });
+      reprovaFixoAtiva = false;
       return;
     } catch { /* segue reprova */ }
   }
+  // Item 27: digitou manual no meio — a reprova pausa, mas apagar
+  // o campo retoma (o listener de input chama de novo); sem isto
+  // ela morria e o servidor que voltasse nunca conectava.
+  if (enderecoEditadoManual) { reprovaFixoAtiva = false; return; }
   setTimeout(() => reprovarServidorFixo(tentativa + 1),
     buscaLinkIntervalo(tentativa));
 }
@@ -425,6 +468,18 @@ function ligarBotoes() {
   $("server-url").addEventListener("input", (e) => {
     enderecoEditadoManual = e.target.value.trim() !== "";
     marcarMexido(camposMexidos, "server_url");
+    // Item 27: apagou o campo = volta p/ o automatico na hora,
+    // sem esperar o backoff (que pode ser de minutos) nem ficar
+    // morto se a busca/reprova tinha pausado pelo manual.
+    if (!enderecoEditadoManual && config &&
+        window.__TAURI__.window.getCurrentWindow().label === "main") {
+      if (usaLinkDeTunel(config.server_url)) {
+        pararBuscaLink();
+        tentarLinkAutomatico(buscaLinkGeracao, 1);
+      } else if (!reprovaFixoAtiva) {
+        reprovarServidorFixo(1);
+      }
+    }
   });
   for (const [id, campo] of [["autostart", "autostart"],
       ["autostart-minimized", "autostart_minimized"],
@@ -464,6 +519,15 @@ function ligarBotoes() {
   }
 
   $("btn-save").addEventListener("click", () => comTravaSalvar(async () => {
+    // Item 28: salvar SO o endereco trocava o servidor salvo sem
+    // navegar/provar — a janela seguia no antigo e a proxima
+    // abertura ia p/ um endereco nunca conferido. Endereco novo
+    // pelo Salvar faz o mesmo caminho do Salvar e conectar.
+    const urlNova = camposMexidos.has("server_url") ? urlDoCampo() : "";
+    if (urlNova && urlNova !== (config.server_url || "")) {
+      await conectarManual();
+      return;
+    }
     try {
       const aviso = await save();
       if (aviso) setStatus("Configurações salvas, mas: " + aviso, true);
@@ -473,7 +537,10 @@ function ligarBotoes() {
     }
   }));
 
-  $("btn-connect").addEventListener("click", () => comTravaSalvar(async () => {
+  $("btn-connect").addEventListener("click", () =>
+    comTravaSalvar(conectarManual));
+
+  async function conectarManual() {
     // Manual pausa a busca; se falhar, ela RETOMA (72). Endereço
     // morto não é salvo nem navegado (43): https provado aqui
     // (health+logo), http provado no Rust (connect) antes de salvar.
@@ -497,7 +564,7 @@ function ligarBotoes() {
       if (buscaEstavaAtiva) retomarBuscaLink(String(e));
       else setStatus(String(e), true);
     }
-  }));
+  }
 
   document.querySelectorAll(".capture").forEach((btn) => {
     btn.addEventListener("click", () => {

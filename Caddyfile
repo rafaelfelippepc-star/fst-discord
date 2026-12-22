@@ -23,7 +23,11 @@
 	servers {
 		timeouts {
 			read_header 10s
-			read_body 120s
+			# read_body 10m (item 43): upload de 10 MB em conexao
+			# lenta (100 kbps) leva ~13 min; 120s cortava anexo
+			# legitimo. O teto de 12 MB do request_body continua
+			# limitando o estrago de corpo pendurado.
+			read_body 10m
 			idle 5m
 		}
 	}

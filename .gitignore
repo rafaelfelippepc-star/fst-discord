@@ -38,3 +38,4 @@ release-tmp/
 # instrucoes locais dos pacotes e script de limpeza antigo: nao publicar
 LEIA-ME*.txt
 LIMPAR-LIGAR-DO-GITHUB.bat
+.fst-nuvem-config.sha256

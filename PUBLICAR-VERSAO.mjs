@@ -166,17 +166,56 @@ function conteudoSuspeito(rel, buf) {
     for (const m of texto.matchAll(
       /(?:^|[\s;{,])(?:set\s+|export\s+|\$env:)?["']?FST_(?:DONO_)?SENHA["']?\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|([^\s;"',}]+))/gm)) {
       const valor = m[1] ?? m[2] ?? m[3] ?? "";
-      // Expansao shell vazia (variavel com operador e default
-      // vazio, como nos .sh) nao e senha literal; default literal
-      // continua barrado: o valor capturado nao e so o operador.
-      if (!valor || /^[!%$(\[{]/.test(valor) || valor.includes("%%") ||
-          valor.includes("${") || valor.includes("$env:") ||
+      // So expansao DE VERDADE pula (item 11): senha literal
+      // comecando com !, % ou $ ("!minhasenha", "%abc", "$abc-def"
+      // num .bat) era pulada como se fosse variavel. A forma tem
+      // que fechar como expansao do shell daquele arquivo:
+      // .bat/.cmd: %VAR%, %VAR:~0,3%, !VAR!, %%i; .sh: $VAR,
+      // ${VAR}, ${VAR:-} (default vazio); .ps1: $var, $env:VAR.
+      // Default literal (${VAR:-segredo}) continua barrado.
+      if (!valor || ehExpansao(valor, rel) ||
           /^[-+?=]$/.test(valor)) continue;
       if (SENHAS_DE_EXEMPLO.has(valor.toLowerCase())) continue;
       return "senha literal (FST_SENHA/FST_DONO_SENHA) gravada em arquivo";
     }
   }
   return null;
+}
+
+function ehExpansao(valor, rel) {
+  const bat = /\.(bat|cmd)$/i.test(rel);
+  const ps1 = /\.ps1$/i.test(rel);
+  if (bat) {
+    return /^%([A-Za-z_][A-Za-z0-9_]*|[0-9]|~[a-zA-Z]*[0-9])(:[^%]*)?%$/.test(valor) ||
+      /^![A-Za-z_][A-Za-z0-9_]*(:[^!]*)?!$/.test(valor) ||
+      /^%%[A-Za-z~]/.test(valor);
+  }
+  if (ps1) {
+    return /^\$env:[A-Za-z_][A-Za-z0-9_]*$/i.test(valor) ||
+      /^\$[A-Za-z_][A-Za-z0-9_]*$/.test(valor) ||
+      /^\$\{[^}]+\}$/.test(valor);
+  }
+  // sh e demais (env/yaml/json): $VAR / ${VAR} / ${VAR:-} /
+  // $(comando) sao expansao; % e ! sao literais aqui.
+  if (/^\$[A-Za-z_][A-Za-z0-9_]*$/.test(valor)) return true;
+  if (/^\$\([^)]*\)$/.test(valor)) return true;
+  // ${VAR:?mensagem} (compose): o texto e a mensagem de erro,
+  // nao senha; a captura pode truncar no primeiro espaco.
+  if (/^\$\{[A-Za-z_][A-Za-z0-9_]*:\?/.test(valor) ||
+      /^\$\{[A-Za-z_][A-Za-z0-9_]*\?/.test(valor)) return true;
+  // printf 'FST_SENHA=%s' (instalador): formato, nao senha.
+  if (/^%[a-zA-Z](\\[nr])?$/.test(valor)) return true;
+  // Captura sem aspas corta no "}": ${VAR}, ${VAR:-} e ${VAR-}
+  // chegam truncados; com default literal o texto vem junto e
+  // continua barrado abaixo.
+  if (/^\$\{[A-Za-z_][A-Za-z0-9_]*(:?-)?$/.test(valor)) return true;
+  const chave = valor.match(/^\$\{([A-Za-z_][A-Za-z0-9_]*)(:?[-+?=])([^}]*)\}$/);
+  if (chave) {
+    // ${VAR:-} / ${VAR-} default vazio: expansao. Com default
+    // literal, e senha gravada com roupa de expansao: barra.
+    return chave[3] === "";
+  }
+  return /^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/.test(valor);
 }
 
 function ler(rel) {
@@ -288,10 +327,13 @@ function tauriMigrado() {
   const j = repairTauriConf(antes);
   j.app = j.app || {};
   j.app.windows = [];
-  // Item 83: um instalador so (NSIS). Migrado aqui p/ nao precisar
-  // sobrescrever o tauri.conf do Rafael (que tem a chave real) com
-  // o modelo de placeholder: reparar/publicar/compilar aplicam.
-  j.bundle.targets = ["nsis"];
+  // Item 83/41: NSIS sempre presente (updater); target extra que
+  // o dono configurou nao e apagado pela migracao.
+  if (!Array.isArray(j.bundle.targets) || !j.bundle.targets.length) {
+    j.bundle.targets = ["nsis"];
+  } else if (!j.bundle.targets.includes("nsis")) {
+    j.bundle.targets = [...j.bundle.targets, "nsis"];
+  }
   // Pos-2.22 (44/45/46): o conf do Rafael NAO e sobrescrito pelo
   // pacote (tem a chave real), entao as decisoes de instalador/
   // seguranca sao aplicadas AQUI, na migracao, preservando
@@ -305,23 +347,34 @@ function tauriMigrado() {
   // - instalador NSIS x64 p/ usuario atual, portugues, WebView2
   //   com bootstrapper embutido (sem baixar o bootstrapper; o
   //   runtime ainda baixa se faltar) e sem downgrade silencioso.
-  j.app.withGlobalTauri = false;
+  // Item 41: customizacao existente e PRESERVADA — a migracao so
+  // preenche o que falta (antes sobrescrevia CSP/installMode/
+  // linguagens que o dono tinha ajustado, a cada reparar).
+  // Excecoes estruturais: windows=[] (janela nasce em codigo) e
+  // nsis presente nos targets (updater precisa dele).
+  if (j.app.withGlobalTauri === undefined) j.app.withGlobalTauri = false;
   j.app.security = j.app.security || {};
-  j.app.security.csp =
-    "default-src 'self' tauri: http://tauri.localhost; " +
-    "script-src 'self'; style-src 'self'; " +
-    "img-src 'self' data: blob: http: https:; " +
-    "connect-src 'self' tauri: http://tauri.localhost http: https:; " +
-    "object-src 'none'; base-uri 'none'; form-action 'none'; " +
-    "frame-ancestors 'none'";
-  j.bundle.createUpdaterArtifacts = true;
+  if (!j.app.security.csp) {
+    j.app.security.csp =
+      "default-src 'self' tauri: http://tauri.localhost; " +
+      "script-src 'self'; style-src 'self'; " +
+      "img-src 'self' data: blob: http: https:; " +
+      "connect-src 'self' tauri: http://tauri.localhost http: https:; " +
+      "object-src 'none'; base-uri 'none'; form-action 'none'; " +
+      "frame-ancestors 'none'";
+  }
+  if (j.bundle.createUpdaterArtifacts === undefined) {
+    j.bundle.createUpdaterArtifacts = true;
+  }
   const win = j.bundle.windows || {};
-  win.webviewInstallMode = { type: "embedBootstrapper", silent: true };
-  win.allowDowngrades = false;
+  if (!win.webviewInstallMode) {
+    win.webviewInstallMode = { type: "embedBootstrapper", silent: true };
+  }
+  if (win.allowDowngrades === undefined) win.allowDowngrades = false;
   win.nsis = {
-    ...(win.nsis || {}),
     installMode: "currentUser",
     languages: ["PortugueseBR"],
+    ...(win.nsis || {}),
   };
   j.bundle.windows = win;
   if (pubAntes && j.plugins?.updater?.pubkey !== pubAntes) {
@@ -464,7 +517,9 @@ function gitOk(args) {
   } catch { return false; }
 }
 function listaZ(saida) {
-  return (saida || "").split("\0").map((s) => s.trim()).filter(Boolean);
+  // SEM trim (item 40): caminho com espaco na borda (" arquivo.txt")
+  // virava outro caminho e o blob staged escapava da varredura.
+  return (saida || "").split("\0").filter((s) => s.length > 0);
 }
 function arquivosCandidatos() {
   const rastreados = listaZ(git(["ls-files", "--cached", "-z"]));
@@ -476,6 +531,44 @@ function arquivosCandidatos() {
 // varredura de conteudo nao pode pular blob grande em silencio
 // (gitBuffer devolve null acima de 64 MB e o segredo passava).
 const TETO_PUBLICAVEL_BYTES = 16 * 1024 * 1024;
+// Cache por conteudo (item 40): adicionar-publicaveis roda as
+// guardas duas vezes (antes/depois do add) e o mesmo blob aparece
+// na arvore de trabalho, no indice e em varios commits — varrer
+// uma vez por conteudo (hash + classe do arquivo), nao por vez.
+const CACHE_SUSPEITO = new Map();
+function suspeitoCacheado(rel, buf) {
+  const classe = /\.(png|ico|wasm)$/i.test(rel) ? "bin"
+    : /^testes-[a-z0-9-]+\.mjs$/.test(rel) ? "teste"
+    : /\.(bat|cmd)$/i.test(rel) ? "bat"
+    : /\.ps1$/i.test(rel) ? "ps1" : "geral";
+  const chave = classe + ":" +
+    crypto.createHash("sha256").update(buf).digest("hex");
+  if (!CACHE_SUSPEITO.has(chave)) {
+    CACHE_SUSPEITO.set(chave, conteudoSuspeito(rel, buf));
+  }
+  return CACHE_SUSPEITO.get(chave);
+}
+// Tamanhos de varios blobs num processo so (item 40: era um
+// cat-file por arquivo staged e por blob de cada commit).
+function tamanhosBlobs(oids) {
+  const mapa = new Map();
+  const unicos = [...new Set(oids.filter(Boolean))];
+  if (!unicos.length) return mapa;
+  try {
+    const saida = execFileSync("git",
+      ["cat-file", "--batch-check=%(objectname) %(objectsize)"],
+      { cwd: raiz, encoding: "utf8", input: unicos.join("\n") + "\n",
+        env: { ...process.env, ...GIT_ENV },
+        stdio: ["pipe", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 });
+    for (const linha of saida.split("\n")) {
+      const [oid, tamanho] = linha.trim().split(/\s+/);
+      if (oid && /^\d+$/.test(tamanho || "")) {
+        mapa.set(oid, Number(tamanho));
+      }
+    }
+  } catch { /* sem tamanho: a leitura do blob decide */ }
+  return mapa;
+}
 function guardas() {
   const problemas = [];
   const candidatos = arquivosCandidatos();
@@ -491,7 +584,7 @@ function guardas() {
         if (fs.statSync(p).size > TETO_PUBLICAVEL_BYTES) {
           problemas.push(`${rel} (arquivo ignorado gigante rastreado)`);
         } else {
-          const motivo = conteudoSuspeito(rel, fs.readFileSync(p));
+          const motivo = suspeitoCacheado(rel, fs.readFileSync(p));
           if (motivo) {
             problemas.push(`${rel} (arquivo ignorado com ${motivo}: ` +
               "tire o segredo e considere-o vazado se ja foi enviado)");
@@ -510,75 +603,102 @@ function guardas() {
           "projeto; binario/backup nao publica)");
         continue;
       }
-      const motivo = conteudoSuspeito(rel, fs.readFileSync(p));
+      const motivo = suspeitoCacheado(rel, fs.readFileSync(p));
       if (motivo) problemas.push(`${rel} (${motivo})`);
     }
   }
-  for (const rel of listaZ(git(["diff", "--cached", "--name-only", "-z"]))) {
+  // Staged pelo indice (oid direto, sem ":caminho" que quebrava
+  // com espaco na borda — item 40) e tamanho em lote.
+  const staged = listaZ(git(["diff", "--cached", "--name-only", "-z"]));
+  const indice = new Map();
+  for (const entrada of listaZ(git(["ls-files", "--stage", "-z"]))) {
+    const tab = entrada.indexOf("\t");
+    if (tab < 0) continue;
+    const meta = entrada.slice(0, tab).trim().split(/\s+/);
+    if (meta[1]) indice.set(entrada.slice(tab + 1), meta[1]);
+  }
+  const tamanhosStaged = tamanhosBlobs(
+    staged.map((rel) => indice.get(rel)));
+  for (const rel of staged) {
     if (!ignorado(rel) && !publicavel(rel)) {
       problemas.push(`${rel} staged (fora da allowlist)`);
       continue;
     }
+    const oid = indice.get(rel);
     // Tamanho antes de ler o blob (item 25): blob >64 MB fazia o
     // gitBuffer devolver null e a varredura pulava em silencio.
-    const tamanho = Number((git(["cat-file", "-s", `:${rel}`],
-      { permitirFalha: true }) || "").trim());
-    if (Number.isFinite(tamanho) && tamanho > TETO_PUBLICAVEL_BYTES) {
+    const tamanho = oid ? tamanhosStaged.get(oid) : undefined;
+    if (tamanho !== undefined && tamanho > TETO_PUBLICAVEL_BYTES) {
       problemas.push(`${rel} staged (maior que 16 MB; nao publica)`);
       continue;
     }
-    const blob = gitBuffer(["show", `:${rel}`]);
-    if (blob === null && tamanho > 0) {
-      problemas.push(`${rel} staged (nao consegui ler p/ varrer; nao publica)`);
+    const blob = oid ? gitBuffer(["cat-file", "-p", oid]) : null;
+    if (blob === null && (tamanho === undefined || tamanho > 0)) {
+      // Deletado staged nao tem blob no indice: nao e problema.
+      if (oid) {
+        problemas.push(`${rel} staged (nao consegui ler p/ varrer; nao publica)`);
+      }
       continue;
     }
     if (blob !== null) {
-      const motivo = conteudoSuspeito(rel, blob);
+      const motivo = suspeitoCacheado(rel, blob);
       if (motivo) problemas.push(`${rel} staged (${motivo})`);
     }
   }
-  if (gitOk(["rev-parse", "--verify", "-q", "origin/main"]) &&
-      gitOk(["rev-parse", "--verify", "-q", "HEAD"])) {
-    // Item 3: varre CADA commit local nao publicado, nao so o diff
+  if (gitOk(["rev-parse", "--verify", "-q", "HEAD"])) {
+    // Item 3: varre CADA commit que o push envia, nao so o diff
     // liquido origin..HEAD — segredo que entrou num commit e saiu
-    // no seguinte some do diff, mas continua no historico que o
-    // push envia. Arvore inteira de cada commit (blob repetido e
-    // conferido uma vez so) + mensagem do commit.
-    const commits = git(["rev-list", "origin/main..HEAD"],
-      { permitirFalha: true }) || "";
-    const blobsVistos = new Set();
-    for (const commit of commits.split("\n").map((c) => c.trim()).filter(Boolean)) {
-      const mensagem = gitBuffer(["log", "-1", "--format=%B", commit]);
-      if (mensagem) {
-        const motivo = conteudoSuspeito("commit", mensagem);
-        if (motivo) {
-          problemas.push(
-            `commit local ${commit.slice(0, 8)} (mensagem: ${motivo})`);
+    // no seguinte some do diff, mas continua no historico.
+    // Item 11: sem origin/main (primeiro push do PREPARAR), o
+    // historico INTEIRO vai junto — varre todos os commits do
+    // HEAD, nao nenhum (antes a guarda pulava justo no primeiro
+    // envio, com o historico que ja existia na pasta).
+    const temOrigin = gitOk(
+      ["rev-parse", "--verify", "-q", "origin/main"]);
+    const faixa = temOrigin ? "origin/main..HEAD" : "HEAD";
+    const commits = (git(["rev-list", faixa],
+      { permitirFalha: true }) || "")
+      .split("\n").map((c) => c.trim()).filter(Boolean);
+    // Mensagens em lote (item 40: era um git log por commit).
+    if (commits.length) {
+      const log = gitBuffer(["log", "--format=%H%x1f%B%x1e", faixa]);
+      if (log) {
+        for (const registro of log.toString("utf8").split("\x1e")) {
+          const sep = registro.indexOf("\x1f");
+          if (sep < 0) continue;
+          const commit = registro.slice(0, sep).trim();
+          const motivo = suspeitoCacheado("commit",
+            Buffer.from(registro.slice(sep + 1), "utf8"));
+          if (motivo && commit) {
+            problemas.push(
+              `commit ${commit.slice(0, 8)} (mensagem: ${motivo})`);
+          }
         }
       }
-      const arvore = gitBuffer(["ls-tree", "-r", "-z", commit]);
+    }
+    const blobsVistos = new Set();
+    for (const commit of commits) {
+      // ls-tree -l ja traz o tamanho (item 40): nada de cat-file
+      // por blob/commit. Formato: "<modo> <tipo> <oid> <tam>\t<rel>".
+      const arvore = gitBuffer(["ls-tree", "-r", "-l", "-z", commit]);
       if (!arvore) continue;
       for (const entrada of arvore.toString("utf8").split("\0").filter(Boolean)) {
         const tab = entrada.indexOf("\t");
         if (tab < 0) continue;
-        // ls-tree: "<modo> <tipo> <oid>\t<caminho>"; tamanho vem
-        // do cat-file -s ANTES de ler o blob (25: blob >16 MB nao
-        // e lido inteiro p/ descobrir que era grande).
         const meta = entrada.slice(0, tab).trim().split(/\s+/);
         const oid = meta[2];
-        const tamanho = oid
-          ? Number(git(["cat-file", "-s", oid], { permitirFalha: true }))
-          : NaN;
+        const tamanho = /^\d+$/.test(meta[3] || "")
+          ? Number(meta[3]) : NaN;
         const rel = entrada.slice(tab + 1);
         if (!ignorado(rel) && !publicavel(rel)) {
           problemas.push(
-            `${rel} em commit local ${commit.slice(0, 8)} nao publicado (fora da allowlist)`);
+            `${rel} em commit ${commit.slice(0, 8)} (fora da allowlist)`);
           continue;
         }
         if (Number.isFinite(tamanho) &&
             tamanho > TETO_PUBLICAVEL_BYTES) {
           problemas.push(
-            `${rel} em commit local ${commit.slice(0, 8)} nao publicado (maior que 16 MB)`);
+            `${rel} em commit ${commit.slice(0, 8)} (maior que 16 MB)`);
           continue;
         }
         if (!oid || blobsVistos.has(oid)) continue;
@@ -586,14 +706,14 @@ function guardas() {
         const blob = gitBuffer(["cat-file", "-p", oid]);
         if (blob === null && tamanho > 0) {
           problemas.push(
-            `${rel} em commit local ${commit.slice(0, 8)} nao publicado (nao consegui ler p/ varrer)`);
+            `${rel} em commit ${commit.slice(0, 8)} (nao consegui ler p/ varrer)`);
           continue;
         }
         if (blob) {
-          const motivo = conteudoSuspeito(rel, blob);
+          const motivo = suspeitoCacheado(rel, blob);
           if (motivo) {
             problemas.push(
-              `${rel} em commit local ${commit.slice(0, 8)} nao publicado (${motivo})`);
+              `${rel} em commit ${commit.slice(0, 8)} (${motivo})`);
           }
         }
       }
@@ -665,6 +785,16 @@ function estadoPublicacao(versao, { remoteLocalTeste = false } = {}) {
     throw new Error("Remote origin nao configurado. Rode o PREPARAR-GITHUB.bat.");
   }
   if (!remoteLocalTeste) {
+    // Pushurl tambem (item 31): fetch certo com pushurl p/ outro
+    // repo publicava a versao no lugar errado sem ninguem ver.
+    const pushUrl = git(["remote", "get-url", "--push", "origin"],
+      { permitirFalha: true });
+    const doPush = donoRepoDoRemote(pushUrl || "");
+    if (!doPush || doPush.dono.toLowerCase() !== destino.dono.toLowerCase() ||
+        doPush.repo.toLowerCase() !== destino.repo.toLowerCase()) {
+      throw new Error(
+        "A URL de PUSH do origin (pushurl) nao e o repositorio do updater. Confira com: git remote -v");
+    }
     const doRemote = donoRepoDoRemote(remoteUrl);
     if (!doRemote) {
       throw new Error("O remote origin nao e um repositorio do GitHub. Confira com: git remote -v");
@@ -966,7 +1096,9 @@ function verificarAssinaturaMinisign(pubkey, assinatura, bytes, instalador) {
 
 // PREPARAR-GITHUB (item 5): sempre atualiza endpoint + pubkey.
 function prepararGithub(urlRepo, caminhoPub) {
-  const m = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/
+  // Dono do GitHub: letra/numero/hifen (sem _ nem ponto); repo:
+  // letra/numero/._- (item 31: aspas/&/espaco nunca passam).
+  const m = /^https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)\/([A-Za-z0-9._-]+?)(?:\.git)?\/?$/
     .exec((urlRepo || "").trim());
   if (!m) throw new Error(`URL invalida: ${urlRepo}. Use https://github.com/voce/fst-discord`);
   const [, dono, repo] = m;

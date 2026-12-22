@@ -48,7 +48,7 @@ set "FST_TRUST_PROXY="
 rem Rede local explicita (2.9.3): este atalho e o modo casa/LAN.
 rem HTTP puro na rede local - so em rede de confianca e com senha.
 if not defined FST_LAN set "FST_LAN=1"
-if not defined FST_BIND echo [AVISO] Rede local ABERTA neste modo ^(amigos no Wi-Fi/cabo entram pelo IP local, HTTP puro^). Para amigos de fora, use o INICIAR-COM-LINK.bat ^(HTTPS, rede local fechada^).
+if not defined FST_BIND if not "!FST_LAN!"=="0" echo [AVISO] Rede local ABERTA neste modo ^(amigos no Wi-Fi/cabo entram pelo IP local, HTTP puro^). Para amigos de fora, use o INICIAR-COM-LINK.bat ^(HTTPS, rede local fechada^).
 rem Senha da LAN (64): sem FST_SENHA, qualquer um no Wi-Fi entra so
 rem com apelido. Oferece definir OCULTA; Enter pula com aviso.
 if not defined FST_SENHA (
@@ -86,7 +86,7 @@ echo Compilando e iniciando o servidor na porta %FST_PORT%...
 echo Na primeira vez demora alguns minutos. Nas proximas, abre rapido.
 echo.
 echo   Voce:           http://localhost:%FST_PORT%
-echo   Amigos na rede: http://SEU-IP-LOCAL:%FST_PORT%
+if not "!FST_LAN!"=="0" echo   Amigos na rede: http://SEU-IP-LOCAL:%FST_PORT%
 echo.
 echo Deixe esta janela ABERTA enquanto estiver usando.
 echo Para encerrar o servidor: feche esta janela ou aperte Ctrl+C.
@@ -94,7 +94,7 @@ echo.
 
 rem Dono igual ao servidor e barrado (14), sem ecoar senhas
 if defined FST_DONO_SENHA if defined FST_SENHA (
-  powershell -NoProfile -Command "if ($env:FST_DONO_SENHA -eq $env:FST_SENHA) { exit 1 } else { exit 0 }"
+  powershell -NoProfile -Command "if ($env:FST_DONO_SENHA -ceq $env:FST_SENHA) { exit 1 } else { exit 0 }"
   if errorlevel 1 (
     echo [ERRO] A senha de dono nao pode ser igual a senha do servidor.
     pause
@@ -114,7 +114,7 @@ rem Abre o navegador so quando o /api/health responder (64), com
 rem teto curto: servidor ja compilado sobe em segundos; vigia
 rem longo abria o navegador p/ outro servico que pegasse a porta
 rem depois (32).
-start "" /min cmd /c "for /L %%i in (1,1,60) do (curl -q -fs --connect-timeout 2 --max-time 2 -o nul http://127.0.0.1:%FST_PORT%/api/health && (start http://localhost:%FST_PORT% & exit) || timeout /t 2 >nul)"
+start "" /min cmd /c "for /L %%i in (1,1,60) do (curl -q -fs --connect-timeout 2 --max-time 2 http://127.0.0.1:%FST_PORT%/api/health | findstr /R status.:.ok >nul && (start http://localhost:%FST_PORT% & exit) || timeout /t 2 >nul)"
 target\release\fst.exe
 set "CODIGO_SAIDA=%ERRORLEVEL%"
 

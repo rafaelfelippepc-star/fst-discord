@@ -1,6 +1,6 @@
 [package]
 name = "fst"
-version = "2.23.0"
+version = "2.24.0"
 edition = "2021"
 description = "FST — Discord caseiro (Fracos e sem talento): chat, voz, vídeo, tela e YouTube juntos, em Rust"
 license = "MIT"
@@ -31,3 +31,9 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 
 [profile.release]
 opt-level = 2
+# item 44 (pós-2.23.0): strip de símbolos — binário menor p/
+# baixar/atualizar, sem custo de compilação. LTO (mesmo thin)
+# NÃO adotado: aumenta o tempo de link no CI/PC do Rafael sem
+# ganho medido neste servidor (gargalo é rede/disco, não CPU);
+# reavaliar com medição se um dia fizer falta.
+strip = "symbols"

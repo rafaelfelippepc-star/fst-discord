@@ -21,7 +21,8 @@ param(
   [int]$TunelPid = 0,
   [string]$ServidorCriado = '',
   [string]$TunelCriado = '',
-  [string]$LinkEsperado = ''
+  [string]$LinkEsperado = '',
+  [string]$Heartbeat = ''
 )
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
@@ -68,20 +69,38 @@ function Publicar-Link([string]$NovoLink, [string]$Esperado = '') {
     Write-Host '[AVISO] Link em formato desconhecido; nao publico.'
     return $false
   }
-  # Arquivo local sempre gravado: o servidor libera o host exato dele.
-  if ($NovoLink) {
-    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'link-atual.txt'),
-      $NovoLink + "`n", (New-Object Text.UTF8Encoding $false))
-  } else {
-    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'link-atual.txt'),
-      '', (New-Object Text.UTF8Encoding $false))
+  # Arquivo local (item 8): so grava DEPOIS de conferir o que
+  # esta publicado. Zerar antes apagava o link local de outra
+  # ligacao quando a limpeza era recusada pelo compare-e-limpa.
+  # Limpar so zera o local se ele for o link desta ligacao.
+  $gravarLocal = {
+    $caminhoLocal = Join-Path $PSScriptRoot 'link-atual.txt'
+    if ($NovoLink) {
+      [IO.File]::WriteAllText($caminhoLocal,
+        $NovoLink + "`n", (New-Object Text.UTF8Encoding $false))
+    } else {
+      $localAtual = ''
+      if (Test-Path $caminhoLocal) {
+        $localAtual = (Get-Content -Raw $caminhoLocal).Trim()
+      }
+      if (-not $localAtual -or
+          ($Esperado -and $localAtual -eq $Esperado.Trim())) {
+        [IO.File]::WriteAllText($caminhoLocal,
+          '', (New-Object Text.UTF8Encoding $false))
+      }
+    }
   }
-  if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return $false }
-  if (-not (Test-Path (Join-Path $PSScriptRoot '.git'))) { return $false }
-  if (-not (Repo-Confere)) { return $false }
+  if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+    & $gravarLocal; return $false
+  }
+  if (-not (Test-Path (Join-Path $PSScriptRoot '.git'))) {
+    & $gravarLocal; return $false
+  }
+  if (-not (Repo-Confere)) { & $gravarLocal; return $false }
   foreach ($tentativa in 1..2) {
     $env:GIT_HTTP_LOW_SPEED_LIMIT='1'; $env:GIT_HTTP_LOW_SPEED_TIME='20'; git fetch -q origin main 2>$null
     if ($LASTEXITCODE -ne 0) {
+      & $gravarLocal
       Write-Host '[AVISO] Sem contato com o GitHub: link gravado local, nao publicado.'
       return $false
     }
@@ -90,13 +109,14 @@ function Publicar-Link([string]$NovoLink, [string]$Esperado = '') {
     if ($LASTEXITCODE -eq 0) {
       $atual = (git show 'origin/main:link-atual.txt' 2>$null | Out-String).Trim()
     }
-    if ($atual -eq $NovoLink.Trim()) { return $true }
-    # Limpar so o link DESTA ligacao (5): vigia velho/limpeza
-    # atrasada nao apaga link mais novo ja publicado por outra
-    # ligacao.
-    if (-not $NovoLink -and $Esperado -and $atual -and
-        $atual -ne $Esperado.Trim()) {
-      Write-Host 'Link publicado ja e outro (mais novo); nao limpo.'
+    if ($atual -eq $NovoLink.Trim()) { & $gravarLocal; return $true }
+    # Limpar so o link DESTA ligacao (5/8): esperado VAZIO nao
+    # apaga link de outra ligacao, e esperado diferente tambem
+    # nao. Quem limpa tem que dizer qual link e o seu.
+    if (-not $NovoLink -and $atual -and
+        (-not $Esperado -or $atual -ne $Esperado.Trim())) {
+      Write-Host 'Link publicado e de outra ligacao; nao limpo.'
+      & $gravarLocal
       return $true
     }
     $indiceTmp = Join-Path ([IO.Path]::GetTempPath()) `
@@ -148,6 +168,7 @@ function Publicar-Link([string]$NovoLink, [string]$Esperado = '') {
     }
     git push -q origin "${commit}:main" 2>$null
     if ($LASTEXITCODE -eq 0) {
+      & $gravarLocal
       if ($NovoLink) {
         Write-Host 'Link publicado no GitHub: quem tem o app detecta sozinho.'
       } else {
@@ -199,12 +220,15 @@ if ($Modo -eq 'publicar') {
 }
 
 function Limpar-Link-ComRetry {
-  # Limpeza que falha (rede/GitHub fora) tenta de novo por ate
-  # ~10 min (5): desistir na primeira deixava link morto publicado
-  # p/ sempre. Compare-e-limpa protege link mais novo no caminho.
-  foreach ($tentativa in 1..30) {
+  # Limpeza que falha (rede/GitHub fora) tenta de novo com
+  # backoff (item 30: nada de git fetch a cada 2s/20s p/ sempre
+  # com o tunel caido): 20s, 40s, 80s... teto 5 min, ~15 min no
+  # total. Compare-e-limpa protege link mais novo no caminho.
+  $espera = 20
+  foreach ($tentativa in 1..12) {
     if (Publicar-Link '' $LinkEsperado) { return }
-    Start-Sleep -Seconds 20
+    Start-Sleep -Seconds $espera
+    $espera = [Math]::Min($espera * 2, 300)
   }
 }
 
@@ -221,9 +245,20 @@ function PaiVivo {
   return $true
 }
 $tunelAvisado = $false
+$proximaLimpeza = [DateTime]::MinValue
+$esperaLimpeza = 20
 while ($true) {
   Start-Sleep -Seconds 2
   $paiVivo = PaiVivo
+  # Pai cmd que nunca morre (item 30): .bat rodado de um cmd /k
+  # ou terminal que fica aberto — o processo pai segue vivo
+  # depois que o .bat acabou. O heartbeat que a supervisao do
+  # .bat renova e a prova de vida de verdade: parado ha 3 min
+  # (folga p/ um publicar lento no meio), a janela acabou.
+  if ($paiVivo -and $Heartbeat -and (Test-Path $Heartbeat)) {
+    $idade = (Get-Date) - (Get-Item $Heartbeat).LastWriteTime
+    if ($idade.TotalSeconds -gt 180) { $paiVivo = $false }
+  }
   # Servidor/tunel vivos = PID ainda e o NOSSO executavel (PID
   # reutilizado por outro programa nao segura o link no ar).
   $servidorVivo = ProcessoNosso $ServidorPid 'target\release\fst.exe' $ServidorCriado
@@ -242,9 +277,15 @@ while ($true) {
   }
   if ($TunelPid -gt 0 -and
       -not (ProcessoNosso $TunelPid 'ferramentas\cloudflared.exe' $TunelCriado) -and
-      -not $tunelAvisado) {
-    # So marca avisado quando limpar de verdade; falhou, tenta no
-    # proximo ciclo do vigia (sem bloquear a vigilancia do pai).
-    if (Publicar-Link '' $LinkEsperado) { $tunelAvisado = $true }
+      -not $tunelAvisado -and (Get-Date) -ge $proximaLimpeza) {
+    # So marca avisado quando limpar de verdade; falhou, tenta de
+    # novo com backoff (item 30: git fetch a cada 2s com o tunel
+    # caido martelava o GitHub e a rede a noite toda).
+    if (Publicar-Link '' $LinkEsperado) {
+      $tunelAvisado = $true
+    } else {
+      $proximaLimpeza = (Get-Date).AddSeconds($esperaLimpeza)
+      $esperaLimpeza = [Math]::Min($esperaLimpeza * 2, 300)
+    }
   }
 }

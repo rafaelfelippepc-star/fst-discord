@@ -56,7 +56,8 @@ set "CONFIRMADO=0"
 if /i "!CONFIRMA!"=="S" set "CONFIRMADO=1"
 if /i "!CONFIRMA!"=="SIM" set "CONFIRMADO=1"
 if "!CONFIRMADO!"=="0" (
-  echo Cancelado. Nada foi alterado nem enviado.
+  echo Cancelado. Nada foi enviado. ^(O reparo do tauri.conf,
+  echo se houve, ficou so neste PC.^)
   pause
   exit /b 0
 )

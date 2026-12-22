@@ -2378,14 +2378,9 @@ body.reduce-motion .scroll-more-hint .chev { animation: none; }
    dentro de max-width/hover:none.
    ===================================================================== */
 
-/* --- item 1: gaveta (120) nunca cobre modal/menu/painel --- */
-.head-panel { z-index: 125; }
-.modal-backdrop { z-index: 140; }
-#admin-modal { z-index: 150; }
-#lightbox { z-index: 155; }
-#context-menu { z-index: 160; }
-#emoji-panel { z-index: 165; }
-#call-modal { z-index: 170; }
+/* --- item 1: gaveta (120) nunca cobre modal/menu/painel ---
+   (z-index na escala única consolidada mais abaixo; o bloco
+   duplicado daqui saiu na pós-2.23.0 item 38) */
 
 /* --- item 4: título com reticências em qualquer largura --- */
 #channel-title {
@@ -2861,9 +2856,6 @@ body.reduce-motion #msg-sheet { animation: none; }
   background: none; border: none; color: inherit; font: inherit;
   text-align: left; padding: 0; cursor: pointer;
 }
-.tile-foot .vol-group {
-  display: none;
-}
 .tile-foot .watch-btn {
   flex: none; white-space: nowrap;
 }
@@ -3319,17 +3311,16 @@ body.density-compact .msg.grouped { padding-left: 54px; }
    Só no toque (pointer: coarse): a área clicável cresce sem mudar
    o desenho no desktop. Botões pequenos ganham área invisível ao
    redor (::after); onde o ::after já tem outro papel, a caixa cresce. */
-.hit44 { position: relative; }
 @media (pointer: coarse) {
   .head-btn, .chan-menu-btn, .dm-row-btn, .queue-item button,
   .panel-item .p-unpin, #reply-cancel, .msg-dots,
   .chan-group button, .tile-menu-btn, .members-overlay-close,
-  .settings-close-x, .hit44 { position: relative; }
+  .settings-close-x { position: relative; }
   .head-btn::after, .chan-menu-btn::after, .dm-row-btn::after,
   .queue-item button::after, .panel-item .p-unpin::after,
   #reply-cancel::after, .msg-dots::after, .chan-group button::after,
   .tile-menu-btn::after, .members-overlay-close::after,
-  .settings-close-x::after, .hit44::after {
+  .settings-close-x::after {
     content: ""; position: absolute; display: block;
     left: 50%; top: 50%; transform: translate(-50%, -50%);
     width: max(100%, 44px); height: max(100%, 44px);
@@ -4033,7 +4024,7 @@ body.members-overlay-open #member-list,
   .queue-item button::before, .panel-item .p-unpin::before,
   #reply-cancel::before, .msg-dots::before, .chan-group button::before,
   .tile-menu-btn::before, .members-overlay-close::before,
-  .settings-close-x::before, .hit44::before {
+  .settings-close-x::before {
     content: ""; position: absolute; display: block;
     left: 50%; top: 50%; transform: translate(-50%, -50%);
     width: max(100%, 44px); height: max(100%, 44px);
@@ -4341,12 +4332,12 @@ body.members-overlay-open #member-list,
   .head-btn, .chan-menu-btn, .dm-row-btn, .queue-item button,
   .panel-item .p-unpin, #reply-cancel, .msg-dots,
   .chan-group button, .tile-menu-btn, .members-overlay-close,
-  .settings-close-x, .hit44 { z-index: 0; }
+  .settings-close-x { z-index: 0; }
   .head-btn::before, .chan-menu-btn::before, .dm-row-btn::before,
   .queue-item button::before, .panel-item .p-unpin::before,
   #reply-cancel::before, .msg-dots::before, .chan-group button::before,
   .tile-menu-btn::before, .members-overlay-close::before,
-  .settings-close-x::before, .hit44::before { z-index: -1; }
+  .settings-close-x::before { z-index: -1; }
 }
 
 /* --- 32: amarelo/verde fixos ilegíveis no tema claro ---
@@ -5241,3 +5232,105 @@ span.att-card { cursor: default; opacity: .75; }
 }
 .chan-cat .row-primary { gap: 6px; }
 .panel-item .row-primary { gap: 8px; }
+
+/* =====================================================================
+   Pós-2.23.0 — cliente web (itens 14, 16, 37, 38). Só correções:
+   Ônix não muda; layout aprovado idem.
+   ===================================================================== */
+/* --- 38: cor da barra do navegador por tema, fonte única no CSS
+   (o JS lê --theme-color; o inline do index.html é a cópia
+   pré-pintura com hash CSP) --- */
+:root, [data-theme="onix"] { --theme-color: #000000; }
+[data-theme="escuro"] { --theme-color: #1e1f22; }
+[data-theme="cinza"] { --theme-color: #34363c; }
+[data-theme="claro"] { --theme-color: #ffffff; }
+[data-theme="menta"] { --theme-color: #ecfdf5; }
+[data-theme="por-do-sol"] { --theme-color: #fff7ed; }
+[data-theme="lavanda"] { --theme-color: #f3f0ff; }
+[data-theme="algodao-doce"] { --theme-color: #fff0f6; }
+[data-theme="limao"] { --theme-color: #f7fee7; }
+[data-theme="ceu"] { --theme-color: #f0f9ff; }
+[data-theme="areia"] { --theme-color: #fffaf5; }
+[data-theme="rosa-pastel"] { --theme-color: #fff1f2; }
+[data-theme="crepusculo"] { --theme-color: #2a1a3e; }
+[data-theme="neon"] { --theme-color: #1e0a38; }
+[data-theme="floresta"] { --theme-color: #0a2417; }
+[data-theme="vinho"] { --theme-color: #2b0a12; }
+[data-theme="oceano"] { --theme-color: #041e3a; }
+[data-theme="ametista"] { --theme-color: #211a45; }
+[data-theme="terra"] { --theme-color: #2e2019; }
+[data-theme="azul-royal"] { --theme-color: #0a1638; }
+
+/* --- 16: contraste residual fora do Ônix (texto pequeno >=4,5:1)
+   Escuro faint era 2,53:1 no pior fundo; Cinza verde 2,69 /
+   vermelho 2,27 como texto; Claro faint 3,74; branco sobre o
+   vermelho #f23f43 era 3,77. --- */
+[data-theme="escuro"] {
+  --text-faint: #ccd1da; /* >=6,5:1 até no bg-active */
+  --red: #d92d20; --red-hover: #b42318; /* branco sobre: 4,83:1 */
+}
+[data-theme="cinza"] {
+  --red: #d92d20; --red-hover: #b42318; /* branco sobre: 4,83:1 */
+}
+[data-theme="claro"] {
+  --text-faint: #4a4d55; /* >=5,99:1 até no bg-active */
+}
+/* vermelho/verde como TEXTO pequeno usa a variante legível do
+   tema (a cor crua é p/ fundo/ponto, não p/ letra miúda) */
+[data-theme="escuro"] .login-error,
+[data-theme="cinza"] .login-error,
+[data-theme="claro"] .login-error,
+[data-theme="escuro"] .date-divider.unread-divider,
+[data-theme="cinza"] .date-divider.unread-divider,
+[data-theme="claro"] .date-divider.unread-divider,
+[data-theme="escuro"] #char-counter.over,
+[data-theme="cinza"] #char-counter.over,
+[data-theme="claro"] #char-counter.over,
+[data-theme="escuro"] .msg-edit-counter.over,
+[data-theme="cinza"] .msg-edit-counter.over,
+[data-theme="claro"] .msg-edit-counter.over,
+[data-theme="escuro"] #context-menu button.ctx-item.danger,
+[data-theme="cinza"] #context-menu button.ctx-item.danger,
+[data-theme="claro"] #context-menu button.ctx-item.danger,
+[data-theme="escuro"] .msg-sheet-action.danger,
+[data-theme="cinza"] .msg-sheet-action.danger,
+[data-theme="claro"] .msg-sheet-action.danger,
+[data-theme="escuro"] .msg-sheet-action.danger svg.ic,
+[data-theme="cinza"] .msg-sheet-action.danger svg.ic,
+[data-theme="claro"] .msg-sheet-action.danger svg.ic,
+[data-theme="escuro"] .queue-item button:hover,
+[data-theme="cinza"] .queue-item button:hover,
+[data-theme="claro"] .queue-item button:hover {
+  color: var(--red-text, var(--red));
+}
+/* etiqueta "online" do admin: branco sobre o verde cru era 3,18:1 */
+[data-theme="escuro"] .admin-tag.on,
+[data-theme="cinza"] .admin-tag.on { background: #157347; }
+/* offline no Claro: opacidade .72 derrubava a atividade miúda */
+[data-theme="claro"] .member.offline { opacity: .85; }
+
+/* --- 14: barra de progresso do upload --- */
+#attach-bar .attach-progress {
+  flex: 1 1 90px; min-width: 70px; height: 8px;
+  appearance: none; border: 0; border-radius: 4px;
+  background: var(--bg-3); overflow: hidden;
+}
+#attach-bar .attach-progress::-webkit-progress-bar {
+  background: var(--bg-3); border-radius: 4px;
+}
+#attach-bar .attach-progress::-webkit-progress-value {
+  background: var(--accent); border-radius: 4px;
+}
+#attach-bar .attach-progress::-moz-progress-bar {
+  background: var(--accent); border-radius: 4px;
+}
+#attach-bar .attach-pct {
+  flex: none; font-variant-numeric: tabular-nums;
+  color: var(--text-dim); min-width: 3ch; text-align: right;
+}
+
+/* --- 37: highlight sem animação continua visível (fundo fixo) --- */
+body.reduce-motion .msg.highlight { background: var(--mentioned-bg); }
+@media (prefers-reduced-motion: reduce) {
+  .msg.highlight { background: var(--mentioned-bg); }
+}

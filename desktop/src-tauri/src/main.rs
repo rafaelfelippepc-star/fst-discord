@@ -82,14 +82,19 @@ struct Config {
     /// Tamanho/posicao da janela principal (item 46): restaurado na
     /// abertura, conferido contra os monitores atuais (monitor que
     /// saiu nao deixa a janela fora da tela). None = padrao.
+    /// Posicao em coordenadas LOGICAS (pos-2.23.0 item 5), igual ao
+    /// tamanho: salvar o fisico e restaurar como logico fazia a
+    /// janela derivar a cada abertura com escala != 100%.
+    /// Config antiga (inteiro fisico) le como f64 e e corrigida no
+    /// primeiro salvamento.
     #[serde(default)]
     window_width: Option<f64>,
     #[serde(default)]
     window_height: Option<f64>,
     #[serde(default)]
-    window_x: Option<i32>,
+    window_x: Option<f64>,
     #[serde(default)]
-    window_y: Option<i32>,
+    window_y: Option<f64>,
     #[serde(default)]
     window_maximized: bool,
 }
@@ -580,6 +585,7 @@ fn register_shortcuts(
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = valendo;
 
+    atualizar_ids_atalhos(&efetiva);
     let resultado = if falhas.is_empty() {
         Ok(())
     } else {
@@ -589,6 +595,25 @@ fn register_shortcuts(
         ))
     };
     (efetiva, resultado)
+}
+
+/// IDs dos atalhos valendo (ptt/mutar/ensurdecer), p/ o handler
+/// global comparar sem clonar a config inteira nem reparsear os
+/// tres aceleradores a CADA evento — inclusive auto-repeat com a
+/// tecla segurada (item 41). Atualizado em register_shortcuts,
+/// unico caminho que muda o que esta registrado.
+static ATALHO_IDS: Mutex<(Option<u32>, Option<u32>, Option<u32>)> =
+    Mutex::new((None, None, None));
+
+fn atualizar_ids_atalhos(cfg: &Config) {
+    let id = |texto: &str| {
+        let t = texto.trim();
+        if t.is_empty() { None }
+        else { Shortcut::from_str(t).ok().map(|s| s.id()) }
+    };
+    *ATALHO_IDS.lock().unwrap_or_else(|e| e.into_inner()) =
+        (id(&cfg.ptt_shortcut), id(&cfg.mute_shortcut),
+         id(&cfg.deafen_shortcut));
 }
 
 /// Atalhos da config efetiva diferem dos pedidos? (fallback do item 37)
@@ -1379,9 +1404,11 @@ fn validar_server_url(bruto: &str) -> Result<String, String> {
     if url.len() > 2048 || url.chars().any(|c| c.is_control() || c == ' ') {
         return Err("Endereço do servidor inválido (muito longo ou com espaços).".into());
     }
+    // Sem ecoar o texto (item 29): endereco colado pode trazer
+    // userinfo/token, e este erro vai p/ tela e p/ o log.
     let parsed: tauri::Url = url
         .parse()
-        .map_err(|_| format!("Endereço inválido: \"{url}\""))?;
+        .map_err(|_| "Endereço inválido.".to_string())?;
     if origem_de(&parsed).is_none() {
         return Err(
             "O endereço precisa ser http:// ou https:// com um host, sem usuário/senha embutidos."
@@ -1518,6 +1545,12 @@ fn nome_download_seguro(bruto: &str) -> String {
         .to_string();
     let limpo: String = base
         .chars()
+        // Bidi/isolates (item 41): U+202E e cia. invertem a ordem
+        // visual do nome ("foto\u{202e}gnp.exe" le como .png) —
+        // fora do nome final, igual a controle.
+        .filter(|c| !matches!(c,
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            | '\u{200e}' | '\u{200f}' | '\u{feff}'))
         .map(|c| {
             if c.is_control() || "<>:\"/\\|?*".contains(c) {
                 '_'
@@ -1589,6 +1622,10 @@ fn url_sem_token(url: &tauri::Url) -> String {
     let mut limpa = url.clone();
     limpa.set_query(None);
     limpa.set_fragment(None);
+    // Userinfo tambem fora (item 29): https://user:senha@host
+    // negado nao pode gravar a senha no log.
+    let _ = limpa.set_username("");
+    let _ = limpa.set_password(None);
     limpa.to_string()
 }
 
@@ -1807,14 +1844,19 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
         .unwrap_or(1280.0);
     let altura = cfg.window_height.filter(|v| (560.0..=4320.0).contains(v))
         .unwrap_or(800.0);
+    // Posicao logica x monitores (fisicos): converte cada monitor
+    // pela escala DELE antes de comparar (item 5).
     let posicao_valida = match (cfg.window_x, cfg.window_y) {
         (Some(x), Some(y)) => app.available_monitors()
             .map(|monitores| monitores.iter().any(|m| {
+                let escala = m.scale_factor();
                 let pos = m.position();
                 let tam = m.size();
-                x >= pos.x - 100 && y >= pos.y - 50
-                    && x < pos.x + tam.width as i32
-                    && y < pos.y + tam.height as i32
+                let (mx, my) = (pos.x as f64 / escala, pos.y as f64 / escala);
+                let (mw, mh) = (tam.width as f64 / escala,
+                                tam.height as f64 / escala);
+                x >= mx - 100.0 && y >= my - 50.0
+                    && x < mx + mw && y < my + mh
             }))
             .unwrap_or(false),
         _ => false,
@@ -1827,8 +1869,7 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
         .min_inner_size(800.0, 560.0)
         .visible(false);
     if posicao_valida {
-        builder = builder.position(
-            cfg.window_x.unwrap() as f64, cfg.window_y.unwrap() as f64);
+        builder = builder.position(cfg.window_x.unwrap(), cfg.window_y.unwrap());
     }
     if cfg.window_maximized {
         builder = builder.maximized(true);
@@ -1854,7 +1895,7 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                 log_diag_limitado(
                     &handle_new,
                     "nova-janela-negada",
-                    &format!("nova janela negada: {url}"),
+                    &format!("nova janela negada: {}", url_sem_token(&url)),
                 );
             }
             NewWindowResponse::Deny
@@ -1931,19 +1972,40 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                         if success { "concluído" } else { "falhou" },
                         url_sem_token(&url)),
                 );
-                if success {
+                {
                     use tauri_plugin_notification::NotificationExt;
                     let nome = path
                         .as_ref()
                         .and_then(|p| p.file_name())
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "arquivo".into());
-                    let _ = handle_dl
-                        .notification()
-                        .builder()
-                        .title("FST — download concluído")
-                        .body(format!("{nome} salvo na pasta de downloads."))
-                        .show();
+                    if success {
+                        let _ = handle_dl
+                            .notification()
+                            .builder()
+                            .title("FST — download concluído")
+                            .body(format!("{nome} salvo na pasta de downloads."))
+                            .show();
+                    } else {
+                        // Item 17: falha avisada (antes so log) e o
+                        // arquivo vazio reservado sai — senao ele
+                        // ficava em Downloads e a nova tentativa
+                        // virava "nome (1)" p/ sempre.
+                        if let Some(caminho) = &path {
+                            let vazio = std::fs::metadata(caminho)
+                                .map(|m| m.len() == 0).unwrap_or(false);
+                            if vazio {
+                                let _ = std::fs::remove_file(caminho);
+                            }
+                        }
+                        let _ = handle_dl
+                            .notification()
+                            .builder()
+                            .title("FST — download falhou")
+                            .body(format!(
+                                "{nome} nao foi baixado. Tente de novo; nenhum arquivo vazio ficou na pasta de downloads."))
+                            .show();
+                    }
                 }
                 true
             }
@@ -2015,8 +2077,9 @@ fn guardar_config_app(app: &AppHandle, cfg: Config) {
 /// inicialização do plugin); se a janela abre escondida ou não quem
 /// decide é cfg.autostart_minimized na abertura — assim ligar/desligar
 /// "minimizado" não precisa re-registrar nada. Erro aqui não bloqueia
-/// salvar, mas fica no log (antes ia só p/ stderr, invisível no app).
-fn aplicar_autostart(app: &AppHandle, cfg: &Config) {
+/// salvar, mas VOLTA como aviso p/ a tela mostrar (item 28: so no
+/// log, o usuario achava que tinha ligado e o app nao abria no boot).
+fn aplicar_autostart(app: &AppHandle, cfg: &Config) -> Option<String> {
     // Item 75 + pos-2.21.2 item 9: ligado RE-REGISTRA sempre
     // (enable sobrescreve a entrada): entrada antiga sem o
     // argumento --minimized, ou apontando p/ caminho velho do exe,
@@ -2027,18 +2090,27 @@ fn aplicar_autostart(app: &AppHandle, cfg: &Config) {
     if cfg.autostart {
         if let Err(e) = autolaunch.enable() {
             log_diag(app, &format!("autostart não aplicado: {e}"));
+            return Some(format!(
+                "iniciar com o Windows não foi aplicado ({e}); a opção ficou salva, mas o app pode não abrir sozinho no próximo boot"));
         }
-        return;
+        return None;
     }
     match autolaunch.is_enabled() {
         Ok(true) => {
             if let Err(e) = autolaunch.disable() {
                 log_diag(app, &format!("autostart não aplicado: {e}"));
+                return Some(format!(
+                    "não consegui desligar o iniciar com o Windows ({e}); ele pode continuar abrindo no boot"));
             }
         }
         Ok(false) => {}
-        Err(e) => log_diag(app, &format!("autostart não conferido: {e}")),
+        Err(e) => {
+            log_diag(app, &format!("autostart não conferido: {e}"));
+            return Some(format!(
+                "não consegui conferir o iniciar com o Windows ({e})"));
+        }
     }
+    None
 }
 
 #[tauri::command]
@@ -2130,7 +2202,7 @@ fn save_config_blocking(
     } else {
         config
     };
-    aplicar_autostart(&app, &config);
+    let aviso_autostart = aplicar_autostart(&app, &config);
     aplicar_ptt_mouse(&config.ptt_mouse);
     if let Ok(url) = config.server_url.trim().parse::<tauri::Url>() {
         registrar_capability_servidor(&app, &url);
@@ -2139,7 +2211,9 @@ fn save_config_blocking(
         &app,
         &format!("configuração salva (mesclada); PTT mouse = {:?}", config.ptt_mouse),
     );
-    Ok(aviso_atalhos)
+    Ok([aviso_atalhos, aviso_autostart.unwrap_or_default()]
+        .into_iter().filter(|a| !a.is_empty())
+        .collect::<Vec<_>>().join("; "))
 }
 
 /// O servidor responde neste endereço? (item 43: endereço morto não
@@ -2150,6 +2224,13 @@ fn save_config_blocking(
 fn servidor_responde_probe(url: &tauri::Url) -> bool {
     use std::io::{Read, Write};
     use std::net::ToSocketAddrs;
+    // Prazo TOTAL (item 6): timeout por leitura nao basta —
+    // resposta gotejando 1 byte a cada 2,9s segurava a prova por
+    // horas. DNS continua sem prazo proprio do std; quem chama
+    // poem teto na thread inteira (connect/setup).
+    let prazo = std::time::Instant::now()
+        + std::time::Duration::from_secs(6);
+    let resta = move || prazo.saturating_duration_since(std::time::Instant::now());
     let Some((scheme, host, porta)) = origem_de(url) else {
         return false;
     };
@@ -2164,15 +2245,17 @@ fn servidor_responde_probe(url: &tauri::Url) -> bool {
     // Item 78: tenta TODOS os enderecos resolvidos (IPv6 morto na
     // frente nao condena um servidor que responde no IPv4).
     for endereco in enderecos.take(8) {
+        if resta().is_zero() { return false; }
         let Ok(mut fluxo) = std::net::TcpStream::connect_timeout(
-            &endereco, std::time::Duration::from_secs(3)) else {
+            &endereco,
+            resta().min(std::time::Duration::from_secs(3))) else {
             continue;
         };
         if scheme == "https" {
             return true;
         }
-        let _ = fluxo.set_read_timeout(Some(std::time::Duration::from_secs(3)));
-        let _ = fluxo.set_write_timeout(Some(std::time::Duration::from_secs(3)));
+        let _ = fluxo.set_read_timeout(Some(resta()));
+        let _ = fluxo.set_write_timeout(Some(resta()));
         let host_header = if host.contains(':') {
             format!("[{host}]:{porta}")
         } else {
@@ -2187,6 +2270,8 @@ fn servidor_responde_probe(url: &tauri::Url) -> bool {
         let mut resposta = Vec::new();
         let mut buf = [0u8; 256];
         loop {
+            if resta().is_zero() { return false; }
+            let _ = fluxo.set_read_timeout(Some(resta()));
             match fluxo.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -2230,8 +2315,16 @@ async fn connect(
         .map_err(|_| format!("Endereço inválido: \"{url}\""))?;
     // Item 43: so salva/navega depois de provar que responde.
     let parsed_probe = parsed.clone();
+    // Teto total com DNS incluso (item 6): to_socket_addrs nao tem
+    // prazo no std e pendurava o conectar p/ sempre num DNS morto.
+    // A thread pode ficar presa no DNS, mas o comando responde.
     let responde = tauri::async_runtime::spawn_blocking(move || {
-        servidor_responde_probe(&parsed_probe)
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(servidor_responde_probe(&parsed_probe));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(8))
+            .unwrap_or(false)
     }).await.unwrap_or(false);
     if !responde {
         return Err(format!(
@@ -3095,6 +3188,13 @@ fn instalar_pendente(app: &AppHandle) -> bool {
         }
         Err(e) => {
             log_diag(app, &format!("falha ao instalar atualização pendente: {e}"));
+            // Item 10: falha nao e silenciosa (so log nao avisa
+            // ninguem); a proxima verificacao oferece de novo.
+            use tauri_plugin_notification::NotificationExt;
+            let _ = app.notification().builder()
+                .title("FST — atualização não instalou")
+                .body("A atualização baixada não conseguiu instalar. Verifique de novo em Configurações ou na bandeja.")
+                .show();
             // Volta p/ pendencia de aviso: proxima verificacao
             // oferece/baixa de novo em vez de sumir em silencio.
             *ATUALIZACAO_PENDENTE
@@ -3289,6 +3389,15 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
     {
         if em_voz() == Some(true) {
             log_diag(&app, "updater: instalação pendente aguardando sair da voz");
+            // Item 10: verificacao MANUAL em voz nao some sem
+            // dialogo — quem clicou merece a resposta.
+            if manual {
+                use tauri_plugin_dialog::DialogExt;
+                app.dialog()
+                    .message("A atualização já foi baixada e instala sozinha quando você sair da voz (instalar agora fecharia o app no meio da call).")
+                    .title("FST — atualização")
+                    .blocking_show();
+            }
             return true;
         }
         return instalar_pendente(&app);
@@ -3297,6 +3406,12 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
         Ok(u) => u,
         Err(e) => {
             log_diag(&app, &format!("updater indisponível: {e}"));
+            if manual {
+                app.dialog()
+                    .message("Não consegui verificar a atualização agora. Tente de novo daqui a pouco.")
+                    .title("FST — atualização")
+                    .blocking_show();
+            }
             return true;
         }
     };
@@ -3407,21 +3522,41 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                                     "A versão {} instala sozinha quando você sair da voz.",
                                     update.version))
                                 .show();
+                            if manual {
+                                app.dialog()
+                                    .message(format!(
+                                        "A versão {} foi baixada e instala sozinha quando você sair da voz.",
+                                        update.version))
+                                    .title("FST — atualização")
+                                    .blocking_show();
+                            }
                         } else {
                             match update.install(&bytes) {
                                 Ok(()) => {
                                     #[cfg(not(windows))]
                                     app.restart();
                                 }
-                                Err(e) => log_diag(
-                                    &app,
-                                    &format!("falha ao instalar atualização: {e}"),
-                                ),
+                                Err(e) => {
+                                    // Item 10: aceitou atualizar e
+                                    // falhou — dialogo, nao so log.
+                                    log_diag(
+                                        &app,
+                                        &format!("falha ao instalar atualização: {e}"),
+                                    );
+                                    app.dialog()
+                                        .message("A atualização baixou, mas não conseguiu instalar. Feche e abra o app e verifique de novo; se repetir, baixe o instalador na página de releases do GitHub.")
+                                        .title("FST — atualização")
+                                        .blocking_show();
+                                }
                             }
                         }
                     }
                     Err(e) => {
-                        log_diag(&app, &format!("falha ao baixar atualização: {e}"))
+                        log_diag(&app, &format!("falha ao baixar atualização: {e}"));
+                        app.dialog()
+                            .message("Não consegui baixar a atualização (sem internet ou o GitHub não respondeu). Nada foi instalado; tente de novo daqui a pouco.")
+                            .title("FST — atualização")
+                            .blocking_show();
                     }
                 }
             } else {
@@ -3519,6 +3654,13 @@ fn agendar_salvar_janela(app: &AppHandle) {
                 tamanho.width as f64 / escala,
                 tamanho.height as f64 / escala,
             );
+            // Posicao LOGICA (item 5): outer_position e fisico;
+            // builder.position restaura logico. Sem dividir, escala
+            // 125% empurrava a janela 25% a cada abertura.
+            let (pos_x, pos_y) = (
+                posicao.x as f64 / escala,
+                posicao.y as f64 / escala,
+            );
             // Maximizada: guarda so a marca; tamanho/posicao de
             // restauracao ficam os de antes de maximizar.
             let mudou = if maximizada {
@@ -3529,13 +3671,13 @@ fn agendar_salvar_janela(app: &AppHandle) {
                 let m = cfg.window_maximized
                     || cfg.window_width != Some(largura)
                     || cfg.window_height != Some(altura)
-                    || cfg.window_x != Some(posicao.x)
-                    || cfg.window_y != Some(posicao.y);
+                    || cfg.window_x != Some(pos_x)
+                    || cfg.window_y != Some(pos_y);
                 cfg.window_maximized = false;
                 cfg.window_width = Some(largura);
                 cfg.window_height = Some(altura);
-                cfg.window_x = Some(posicao.x);
-                cfg.window_y = Some(posicao.y);
+                cfg.window_x = Some(pos_x);
+                cfg.window_y = Some(pos_y);
                 m
             };
             if mudou {
@@ -3598,19 +3740,11 @@ fn main() {
                 .with_handler(|app, shortcut, event| {
                     // Item 75: sem log por evento de atalho (I/O a
                     // cada apertar/soltar); registro/falha ja logam.
-                    let cfg = app
-                        .state::<AppState>()
-                        .config
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    let mesmo = |texto: &str| {
-                        !texto.trim().is_empty()
-                            && Shortcut::from_str(texto.trim())
-                                .map(|s| s.id() == shortcut.id())
-                                .unwrap_or(false)
-                    };
-                    if mesmo(&cfg.ptt_shortcut) {
+                    // Item 41: so compara IDs cacheados — nada de
+                    // clonar config/reparsear por evento/auto-repeat.
+                    let (id_ptt, id_mutar, id_ensurdecer) = *ATALHO_IDS
+                        .lock().unwrap_or_else(|e| e.into_inner());
+                    if id_ptt == Some(shortcut.id()) {
                         let pressed = event.state() == ShortcutState::Pressed;
                         // Auto-repeat do sistema nao redispara (86):
                         // so transicoes apertou/soltou vao p/ a pagina.
@@ -3626,7 +3760,7 @@ fn main() {
                                 "window.dispatchEvent(new CustomEvent('fst-global-ptt', {{ detail: {{ pressed: {pressed} }} }}))"
                             ),
                         );
-                    } else if mesmo(&cfg.mute_shortcut) {
+                    } else if id_mutar == Some(shortcut.id()) {
                         // Alternância com anti auto-repeat: Pressed
                         // repetido com a tecla segurada não alterna em
                         // rajada (ver toggle_global_aceito).
@@ -3639,7 +3773,7 @@ fn main() {
                                 "window.dispatchEvent(new CustomEvent('fst-global-mute'))",
                             );
                         }
-                    } else if mesmo(&cfg.deafen_shortcut) {
+                    } else if id_ensurdecer == Some(shortcut.id()) {
                         if toggle_global_aceito(
                             &TOGGLE_ENSURDECER,
                             event.state() == ShortcutState::Pressed,
@@ -3673,7 +3807,7 @@ fn main() {
             // janela mesmo com "minimizado" ligado).
             // Sempre sincroniza (item 75): ligado re-registra com
             // --minimized; desligado remove entrada orfa se sobrou.
-            aplicar_autostart(&handle, &cfg);
+            let _ = aplicar_autostart(&handle, &cfg);
             // Janela principal em codigo (handlers do item 29; o
             // tauri.conf nao declara janela nenhuma). Etapa E: conf
             // antigo (pre-2.19.0, com a janela declarada e a chave do
@@ -4167,5 +4301,13 @@ mod testes {
             "https://exemplo.com/uploads/a.png?token=segredo".parse().unwrap();
         assert_eq!(url_sem_token(&com_token),
                    "https://exemplo.com/uploads/a.png");
+        // pos-2.23.0 (29): userinfo tambem nao vai p/ o log
+        let com_senha: tauri::Url =
+            "https://user:segredo@exemplo.com/x?y=1".parse().unwrap();
+        assert_eq!(url_sem_token(&com_senha), "https://exemplo.com/x");
+        // pos-2.23.0 (41): bidi nao disfarca extensao no download
+        assert_eq!(nome_download_seguro("foto\u{202e}gnp.exe"),
+                   "fotognp.exe");
+        assert!(extensao_perigosa_download("foto\u{202e}gnp.exe"));
     }
 }

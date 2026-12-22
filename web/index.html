@@ -253,18 +253,18 @@ try {
     <h3 id="login-title">FST — Fracos e sem talento</h3>
     <p>Escolha seu apelido para entrar. Ele fica salvo neste navegador.</p>
     <label class="field-label" for="nick-input">Apelido</label>
-    <input id="nick-input" type="text" placeholder="Seu apelido" maxlength="32" autocomplete="off">
+    <input id="nick-input" name="username" type="text" placeholder="Seu apelido" maxlength="32" autocomplete="username" autocapitalize="off" spellcheck="false">
     <small class="set-sub">A identidade é o apelido: entrar com outro apelido começa como pessoa nova — perfil/foto, cargo, DMs, código pessoal e silêncios ficam no apelido antigo.</small>
     <label class="field-label hidden" id="senha-label" for="senha-input">Senha do servidor ou convite</label>
-    <input id="senha-input" type="password" placeholder="Senha do servidor ou código de convite" class="hidden" autocomplete="off">
+    <input id="senha-input" name="password" type="password" placeholder="Senha do servidor ou código de convite" class="hidden" autocomplete="current-password">
     <small class="set-sub hidden" id="senha-hint">Recebeu um código de convite (começa com FST-)? Cole ele aqui, no lugar da senha. Ele fica lembrado neste aparelho.</small>
     <label class="field-label hidden" id="pin-label" for="pin-input">Código pessoal</label>
-    <input id="pin-input" type="password" placeholder="Seu código pessoal (se seu apelido tiver um)" class="hidden" autocomplete="off">
+    <input id="pin-input" name="pin" type="password" placeholder="Seu código pessoal (se seu apelido tiver um)" class="hidden" autocomplete="one-time-code">
     <small class="set-sub hidden" id="pin-hint">Este apelido tem código pessoal. Digite o código que você definiu em Configurações → Meu perfil. Esqueceu? Peça para o dono remover em Configurações → Dono do servidor.</small>
     <details id="owner-login-box">
       <summary>Entrar como dono (opcional)</summary>
       <label class="field-label" id="dono-label" for="dono-input">Senha de dono (opcional)</label>
-      <input id="dono-input" type="password" placeholder="Senha de dono" autocomplete="off">
+      <input id="dono-input" name="owner-password" type="password" placeholder="Senha de dono" autocomplete="current-password">
       <small class="set-sub">Só funciona se o servidor foi iniciado com FST_DONO_SENHA. A senha fica só nesta aba (sessionStorage), nunca salva de forma permanente.</small>
     </details>
     <p id="login-error" class="login-error hidden"></p>

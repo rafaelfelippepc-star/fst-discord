@@ -12,8 +12,11 @@ COPY web ./web
 # cache p/ /app/fst-bin no MESMO RUN (cache mount nao aparece no
 # COPY --from). Strip+LTO fino so no Docker (binario menor/rapido
 # sem penalizar o build local do Windows); incremental desligado.
-RUN --mount=type=cache,id=fst-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=fst-cargo-target,target=/app/target \
+# Cache com id proprio do projeto + locked no target (item 43):
+# id generico compartilhava o cache com outro build na mesma
+# maquina e builds simultaneos disputavam o mesmo target.
+RUN --mount=type=cache,id=fst-discord-v2-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=fst-discord-v2-cargo-target,target=/app/target,sharing=locked \
     CARGO_INCREMENTAL=0 \
     CARGO_PROFILE_RELEASE_STRIP=true \
     CARGO_PROFILE_RELEASE_LTO=thin \
@@ -45,6 +48,7 @@ ENV FST_PORT=3000 FST_DATA_FILE=/dados/data.json FST_UPLOADS_DIR=/dados/uploads
 VOLUME /dados
 EXPOSE 3000
 # Healthcheck da imagem (o compose tambem define o dele)
+# Corpo conferido (item 35): qualquer 200 nao prova o FST.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD curl -q -fsS "http://127.0.0.1:\${FST_PORT:-3000}/api/health" || exit 1
+  CMD curl -q -fsS "http://127.0.0.1:\${FST_PORT:-3000}/api/health" | grep -q '"status":"ok"' || exit 1
 CMD ["fst"]

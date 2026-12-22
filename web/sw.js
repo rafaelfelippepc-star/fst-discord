@@ -165,6 +165,16 @@ self.addEventListener("fetch", (event) => {
   // servidor revalidam igual), sem o custo do worker por GET.
 });
 
+// Pós-2.23.0 (36): URL do push só vale se for da própria origem —
+// payload fora do padrão não abre site externo ao tocar.
+function safePushUrl(raw) {
+  try {
+    const url = new URL(String(raw || "/"), self.location.origin);
+    if (url.origin !== self.location.origin) return "/";
+    return url.pathname + url.search;
+  } catch { return "/"; }
+}
+
 // Notificação push (menção/DM/chamada com o app fechado): o servidor
 // manda o payload cifrado; aqui só mostra e, ao tocar, foca/abre o FST.
 self.addEventListener("push", (event) => {
@@ -177,14 +187,15 @@ self.addEventListener("push", (event) => {
     badge: "/icon-192.png",
     tag: data.tag || "fst",
     renotify: true,
-    data: { url: data.url || "/" },
+    data: { url: safePushUrl(data.url) },
   };
   event.waitUntil(self.registration.showNotification(title, options));
 });
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const url = (event.notification.data && event.notification.data.url) || "/";
+  const url = safePushUrl(
+    event.notification.data && event.notification.data.url);
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     for (const client of windows) {

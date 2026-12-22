@@ -11,7 +11,7 @@ set "GIT_HTTP_LOW_SPEED_TIME=20"
 echo ==================================================
 echo   FST no GitHub + atualizacao automatica do app
 echo   Rode uma vez (rodar de novo atualiza repo/chave).
-echo   PUBLICAR-ATUALIZACAO.bat
+echo   Depois, publicar = PUBLICAR-ATUALIZACAO.bat
 echo ==================================================
 echo.
 echo Antes: crie um repositorio VAZIO e PUBLICO no github.com
@@ -21,8 +21,11 @@ echo sem conta. O codigo fica visivel; senhas NAO vao para la.
 echo.
 set /p "REPO_URL=Cole a URL do repositorio (https://github.com/voce/fst-discord): "
 if not defined REPO_URL ( echo Sem URL, cancelando. & pause & exit /b 1 )
-rem Etapa D (58): URL conferida antes de qualquer passo
-echo !REPO_URL! | findstr /R /I "^https://github.com/[^/][^/]*/[^/][^/]*$" >nul
+rem Etapa D (58) + item 31: URL conferida antes de qualquer
+rem passo, so com caracteres de dono/repo do GitHub. A regex
+rem antiga aceitava aspas e & colados: a URL depois entra em
+rem comandos do cmd e um & executava o resto da linha.
+echo !REPO_URL! | findstr /R /I "^https://github\.com/[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-][A-Za-z0-9._-]*$" >nul
 if errorlevel 1 (
   echo [ERRO] URL invalida: "!REPO_URL!"
   echo Use o formato https://github.com/voce/fst-discord ^(sem .git^).
@@ -44,7 +47,7 @@ if errorlevel 1 (
 )
 
 for /f "delims=" %%V in ('node -v 2^>nul') do set "NODE_VERSAO=%%V"
-echo !NODE_VERSAO!| findstr /R "^v[2-9][0-9]\." >nul
+echo !NODE_VERSAO!| findstr /R "^v[2-9][0-9][0-9]*\." >nul
 if errorlevel 1 (
   echo [ERRO] Node !NODE_VERSAO! encontrado, mas o app usa Node 20 ou mais novo.
   echo Instale o Node 20 ou mais novo em https://nodejs.org e rode de novo.
@@ -104,7 +107,7 @@ if not exist "%CHAVE_DIR%\updater.key.pub" (
   echo        recebem mais atualizacao automatica^).
   pause & exit /b 1
 )
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-VERSAO.ps1" -Modo preparar-github -Versao "%REPO_URL%" -Argumento2 "%CHAVE_DIR%\updater.key.pub"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-VERSAO.ps1" -Modo preparar-github -Versao "!REPO_URL!" -Argumento2 "%CHAVE_DIR%\updater.key.pub"
 if errorlevel 1 (
   echo [ERRO] Nao consegui gravar/conferir chave publica e endereco.
   echo        Nada foi enviado ao GitHub.
@@ -142,13 +145,22 @@ if errorlevel 1 (
 rem Remote: se ja existe apontando p/ outro lugar, nao troca em silencio
 set "REMOTE_ATUAL="
 for /f "delims=" %%U in ('git remote get-url origin 2^>nul') do set "REMOTE_ATUAL=%%U"
-if defined REMOTE_ATUAL if /i not "!REMOTE_ATUAL!"=="%REPO_URL%" (
+if defined REMOTE_ATUAL if /i not "!REMOTE_ATUAL!"=="!REPO_URL!" (
   echo [AVISO] Remote origin atual: !REMOTE_ATUAL!
-  echo         Vou trocar para:     %REPO_URL%
+  echo         Vou trocar para:     !REPO_URL!
 )
 git remote remove origin >nul 2>nul
-git remote add origin "%REPO_URL%"
+git remote add origin "!REPO_URL!"
 if errorlevel 1 ( echo [ERRO] Nao consegui configurar o remote origin. & pause & exit /b 1 )
+rem Pushurl conferido (item 31): fetch certo com push p/ outro
+rem lugar enviava o codigo p/ repo errado sem ninguem ver.
+set "PUSH_URL="
+for /f "delims=" %%U in ('git remote get-url --push origin 2^>nul') do set "PUSH_URL=%%U"
+if /i not "!PUSH_URL!"=="!REPO_URL!" (
+  echo [ERRO] A URL de push do origin ^(!PUSH_URL!^) nao e a informada.
+  echo        Confira com: git remote -v
+  pause & exit /b 1
+)
 rem Repo ja tinha commits (ex.: link publicado)? Sincroniza sem
 rem perder nada antes do push, em vez de falhar para sempre.
 git ls-remote --exit-code origin refs/heads/main >nul 2>nul
@@ -203,7 +215,7 @@ echo   4. SO DEPOIS de salvar os dois, volte aqui e aperte
 echo      uma tecla: este script limpa a area de transferencia.
 echo   Depois disso, publicar = rodar PUBLICAR-ATUALIZACAO.bat
 echo ==================================================
-start "" "%REPO_URL%/settings/secrets/actions"
+start "" "!REPO_URL!/settings/secrets/actions"
 pause
 
 rem --- limpa a chave, SO se ela ainda estiver na area (9) ---

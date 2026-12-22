@@ -36,7 +36,16 @@ unset FST_TRUST_PROXY
 # Rede local explícita (2.9.3): modo casa/LAN, HTTP puro na rede.
 export FST_LAN="${FST_LAN:-1}"
 export FST_PORT="$PORTA"
-echo "[AVISO] Rede local ABERTA neste modo (HTTP puro). Para amigos de fora, use ./iniciar-com-link.sh (HTTPS, rede local fechada)."
+# Aviso so quando a LAN esta mesmo aberta (item 42: FST_LAN=0
+# nao pode anunciar rede aberta).
+if [ "$FST_LAN" != "0" ]; then
+  echo "[AVISO] Rede local ABERTA neste modo (HTTP puro). Para amigos de fora, use ./iniciar-com-link.sh (HTTPS, rede local fechada)."
+fi
+# Health de verdade (item 35): corpo do FST, nao qualquer 200.
+saude_fst() {
+  curl -q -fsS --max-time "$2" "$1" 2>/dev/null \
+    | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'
+}
 
 # Senha da LAN (item 64): sem FST_SENHA, qualquer um no Wi-Fi entra
 # so com apelido. Oferece definir oculta; Enter pula com aviso.
@@ -87,7 +96,7 @@ for _ in $(seq 1 60); do
     echo "       Feche o outro programa ou use FST_PORT=3001."
     exit 1
   fi
-  if curl -q -fsS --max-time 2 -o /dev/null "http://127.0.0.1:$PORTA/api/health" 2>/dev/null; then
+  if saude_fst "http://127.0.0.1:$PORTA/api/health" 2; then
     saude_ok=1
     break
   fi
@@ -108,7 +117,7 @@ fi
 echo "=================================================="
 echo "  FST — Discord caseiro v2 (no ar, confirmado)"
 echo "  Você:           http://localhost:$PORTA"
-echo "  Amigos na rede: http://SEU-IP-LOCAL:$PORTA"
+[ "$FST_LAN" != "0" ] && echo "  Amigos na rede: http://SEU-IP-LOCAL:$PORTA"
 echo "  Deixe este terminal aberto. Encerrar: Ctrl+C"
 echo "=================================================="
 if command -v xdg-open >/dev/null 2>&1; then

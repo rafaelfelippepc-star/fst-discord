@@ -158,6 +158,12 @@ invoke("verificar_atualizacao_agora")                 // botão do Sobre
   uma verificação manual — o log registra o motivo de cada adiamento.
 - O app **não é o servidor**: ele só abre a interface. Alguém precisa estar
   com o servidor ligado (`INICIAR.bat` ou `INICIAR-COM-LINK.bat`).
+- **Endereço sem esquema** (`192.168.0.10:3000`, `meu-pc`, domínio):
+  rede local/privada/CGNAT/Tailscale (`100.64–127.x`, `*.ts.net`,
+  `*.local`, IPv6 local) vira `http://` — esses endereços não têm
+  certificado. Nome ou IP **público** pelado vira `https://` (senha
+  nunca vai em HTTP puro por esquecimento); se o seu servidor público
+  só serve HTTP, digite `http://` explicitamente.
 - Microfone/câmera/tela dentro do app seguem a mesma regra do navegador:
   `localhost` ou HTTPS. Com o link HTTPS ou servidor local, funciona;
   pelo IP da rede local (`http://192.168…`), pode bloquear.

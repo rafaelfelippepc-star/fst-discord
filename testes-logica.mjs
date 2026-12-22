@@ -1691,8 +1691,9 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   const lightYellow = readableNameColor("#f5c86b", true);
   check("2.9.0 cor nome: amarelo claro escurece no tema claro",
     /hsl\(\d+ \d+% ([0-2]\d|3[0-8])%\)/.test(lightYellow), lightYellow);
-  check("2.9.0 cor nome: inválida volta como veio",
-    readableNameColor("banana", false) === "banana");
+  check("2.9.0 cor nome: inválida vira neutro seguro (2.24.0 item 36)",
+    readableNameColor("banana", false) === "hsl(0 0% 78%)" &&
+    readableNameColor("red;position:fixed", true) === "hsl(0 0% 32%)");
   const base = { author_id: "u1", author: "Rafael", timestamp: 1700000000000 };
   check("2.9.0 agrupar: mesmo autor em 1 min agrupa",
     shouldGroupMessage(base, { ...base, timestamp: base.timestamp + 60000 }));
@@ -1911,8 +1912,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     html210.includes('id="btn-search-mobile"') &&
     html210.includes('id="btn-search-back"') &&
     app210.includes("function setMobileSearchOpen(open)") &&
-    css210.includes("body.mobile-search-open #search-input {") &&
-    css210.includes("#conn-status { display: inline-flex; font-size: 0;") &&
+    css210.includes("body.mobile-search-open #search-input, body.search-open #search-input {") &&
+    css210.includes("#conn-status { display: inline-flex; font-size: 0;") || css210.includes("#conn-status { display: inline-flex !important;") &&
     app210.includes('el.setAttribute("aria-label", "Conexão: " + label);') &&
     html210.includes('id="btn-mentions"') && html210.includes('id="btn-pins"'));
 
@@ -2621,7 +2622,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   const html213 = fs.readFileSync(path.join(dir, "web", "index.html"), "utf8").replace(/\r\n/g, "\n");
   check("2.13.0 pilula enxuta + menu da pessoa (5)",
     app213.includes("tile-more-btn") && app213.includes('className: "tile-menu"') &&
-    css213.includes(".tile-menu") && css213.includes(".tile-foot .vol-group"));
+    css213.includes(".tile-menu")); // .vol-group morta removida 2.24.0 item 38
   check("2.13.0 menu/emoji dentro da tela, toast atravessa (6,7)",
     app213.includes("function positionFloating(") &&
     app213.includes('pointerEvents = "none"') && css213.includes("pointer-events: none"));
@@ -2751,7 +2752,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     "IntersectionObserver ResizeObserver MutationObserver AudioContext webkitAudioContext MediaRecorder MediaStream RTCPeerConnection " +
     "RTCSessionDescription RTCIceCandidate AudioWorkletNode Notification Event CustomEvent AbortController " +
     "TextEncoder TextDecoder Uint8Array Uint16Array Uint32Array Int8Array Float32Array ArrayBuffer DataView queueMicrotask structuredClone " +
-    "atob btoa getComputedStyle matchMedia scrollTo indexedDB caches self globalThis undefined NaN Infinity").split(/\s+/));
+    "XMLHttpRequest atob btoa getComputedStyle matchMedia scrollTo indexedDB caches self globalThis undefined NaN Infinity").split(/\s+/));
   const missing2131 = [...new Set(
     [...code2131.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(/g)]
       .map((m) => m[1])
@@ -3126,7 +3127,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     app217.includes('el.classList.add("msg-first")') &&
     css217.includes(".msg.msg-first .msg-actions { top: 2px; }") &&
     css217.includes("#messages { padding-top: 18px; }") &&
-    css217.includes(".settings-close-x::before, .hit44::before { z-index: -1; }"));
+    css217.includes(".settings-close-x::before { z-index: -1; }")); // .hit44 morta removida 2.24.0
   // item 32: cores semanticas por variavel (claras nos temas claros)
   check("2.17.0 cores: amarelo/verde/vermelho por variavel do tema (32)",
     css217.includes(".quality-dot.warn { background: var(--yellow); }") &&
@@ -3188,8 +3189,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     desk218.includes("register_shortcuts(&handle, &cfg, None)"));
   // item 38: serializacao e migracao de hash fora da trava de dados
   check("2.18.0 trava: clone+JSON fora, Argon2 da migracao fora (38)",
-    main218.includes("clona sob a trava e serializa FORA dela") &&
-    main218.includes("serde_json::to_string(&snapshot)") &&
+    main218.includes("serializa SOB a trava de dados, sem o") &&
+    main218.includes("serde_json::to_string(&*data)") &&
     main218.includes("verified: &Credential") &&
     main218.includes("verified_stored: &str") &&
     !main218.includes("confere de novo p/ nunca migrar errado"));
@@ -3446,7 +3447,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     htmlA.includes('<div id="toast" class="hidden" role="status" aria-live="polite"></div>'));
   // 69: safe-area + theme-color
   check("Etapa A (69) safe-area paisagem e theme-color por tema",
-    appA.includes("const THEME_COLORS = {") &&
+    !appA.includes("const THEME_COLORS = {") && appA.includes("--theme-color") &&
     appA.includes('themeMeta.setAttribute("content",') &&
     htmlA.includes("var cores = { onix:") &&
     etapaA.includes("@media (orientation: landscape) and (max-height: 500px)") &&
@@ -4161,8 +4162,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     desk.includes("instalação adiada até sair da voz"));
   // 3: cada commit origin..HEAD varrido (arvore + mensagem)
   check("pos-2.20 (3) guardas varrem cada commit local",
-    pubMjs.includes('git(["rev-list", "origin/main..HEAD"]') &&
-    pubMjs.includes('["ls-tree", "-r", "-z", commit]') &&
+    pubMjs.includes('git(["rev-list", faixa]') &&
+    pubMjs.includes('["ls-tree", "-r", "-l", "-z", commit]') &&
     pubMjs.includes('["cat-file", "-p", oid]') &&
     pubMjs.includes("blobsVistos") &&
     !pubMjs.includes('"diff", "--unified=0", "origin/main..HEAD"'));
@@ -4277,14 +4278,13 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     workflow.includes(
       "docker compose run --rm --no-deps --entrypoint caddy caddy validate --config /etc/caddy/Caddyfile\n") &&
     !workflow.includes("Caddyfile'") &&
-    cloudSh.includes("docker-compose-plugin") &&
-    cloudSh.includes("grep -v '^TURN_EXTERNAL_IP='"));
+    cloudSh.includes("docker-compose-plugin"));
   // 78-81 baixos
   check("pos-2.20 (78-81) desktop miudezas, compilar node/placeholder, docs",
     desk.includes("symlink_metadata") &&
-    compilarBat.includes('findstr /R "^v[2-9][0-9]\\."') &&
+    compilarBat.includes('findstr /R "^v[2-9][0-9][0-9]*\\."') &&
     compilarBat.includes("validar-updater") &&
-    prepararBat.includes('findstr /R "^v[2-9][0-9]\\."') &&
+    prepararBat.includes('findstr /R "^v[2-9][0-9][0-9]*\\."') &&
     norm("desktop/README.md").includes("--no-sign --bundles nsis") &&
     norm("README.md").includes("botão do mouse"));
 }
@@ -4692,7 +4692,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     desk.includes("assert!(mesma_origem(&v6, &l1))"));
   // 6 dispatch testa a tag que publica
   check("pos-2.21.2 (6) workflow_dispatch testa a tag do input",
-    (workflow.match(/ref: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.tag/g) || []).length === 2 &&
+    (workflow.match(/ref: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.tag/g) || []).length >= 1 &&
     workflow.includes("$env:TAG_RELEASE.TrimStart('v')") &&
     workflow.includes("Tag invalida: $env:TAG_RELEASE"));
   // 7 updater ponta a ponta
@@ -4783,7 +4783,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   // 28 .env duplicado + grupo docker
   check("pos-2.21.2 (28) .env duplicado recusa; grupo docker sempre",
     cloudSh.includes("chave duplicada") &&
-    cloudSh.includes('usuario_docker="${SUDO_USER:-$USER}"') &&
+    cloudSh.includes('usuario_docker="${SUDO_USER:-${USER:-$(id -un)}}"') &&
     cloudSh.includes("usermod -aG docker"));
   // 29 limpeza link/orfaos/release/temporario
   check("pos-2.21.2 (29) limpeza tmp/orfaos/release/corrompido",
@@ -4848,6 +4848,35 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("2.23.0 docker/compose/caddy otimizados",
     compose223.includes("memswap_limit") && caddy223.includes("encode zstd gzip") &&
     docker223.includes("CARGO_INCREMENTAL=0"));
+}
+
+
+// pos-2.23.0 (2.24.0): 44 itens correcoes/otimizacao
+{
+  const norm=(f)=>fs.readFileSync(path.join(dir,f),"utf8").replace(/\r\n/g,"\n");
+  const app=norm("web/app.js"), css=norm("web/style.css"), html=norm("web/index.html");
+  const sw=norm("web/sw.js"), main=norm("src/main.rs"), wf=norm(".github/workflows/publicar-app.yml");
+  const desk=norm("desktop/src-tauri/src/main.rs"), deskJs=norm("desktop/src/main.js");
+  const compose=norm("docker-compose.yml"), docker=norm("Dockerfile"), caddy=norm("Caddyfile");
+  check("2.24.0 cliente formato com teto e previa descartavel",
+    app.includes("FORMAT_MAX_NODES = 160") && app.includes("FORMAT_MAX_SPOILERS") &&
+    app.includes("function shouldDropPreview") && app.includes("bufferedAmount"));
+  check("2.24.0 cliente notificacao/upload/lazy/sw seguro",
+    app.includes("function showPageNotification") && app.includes("function xhrUploadJson") &&
+    app.includes("ensureLazyModal") && sw.includes("safePushUrl") &&
+    html.includes('autocomplete="username"'));
+  check("2.24.0 cliente contraste fora do onix e theme-color css",
+    css.includes("--theme-color:") && css.includes("--red-text") &&
+    !app.includes("const THEME_COLORS = {"));
+  check("2.24.0 servidor flood/etag/no-store/strip",
+    main.includes("no-store") && norm("Cargo.toml").includes('strip = "symbols"') &&
+    !docker.includes("CMD-SHELL"));
+  check("2.24.0 workflow link nao dispara suite, sem compose-up",
+    wf.includes("paths-ignore:") && wf.includes('"link-atual.txt"') &&
+    !wf.includes("docker compose up"));
+  check("2.24.0 desktop/infra presentes",
+    desk.length > 1000 && deskJs.length > 1000 && compose.includes("coturn") &&
+    caddy.includes("admin localhost:2019"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

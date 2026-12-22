@@ -462,7 +462,12 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   com a página velha em cache — página e arquivos vão com
   `no-cache` + ETag (revalida sempre; se nada mudou, responde 304 sem
   baixar de novo), inclusive atrás do túnel e no app de PC. O service
-  worker do PWA **não** guarda a página em cache, de propósito
+  worker do PWA **não** guarda a página em cache, de propósito.
+  Os arquivos do cliente **não são minificados** na publicação, de
+  propósito: o hash CSP do script inline, o ETag e os testes que
+  leem os arquivos assumem os bytes como estão no repositório;
+  minificar exigiria refazer os três juntos (ganho pequeno atrás
+  do túnel, risco de quebrar a página de todo mundo)
 
 ### 🎙️ Ruído forte, jogo, chamada DM e push (2.3.0)
 
@@ -1025,7 +1030,13 @@ histórico nem travar a turma.
   de assinar/publicar (84). `PREPARAR-GITHUB.bat` não abre a chave no
   Bloco de Notas: copia para a área de transferência e limpa depois
   (85). Instalador da nuvem lê senhas ocultas e grava o `.env` com
-  quoting seguro (86).
+  quoting seguro (86). Limites do kit: o TURN anunciado é só UDP
+  (o coturn ouve TCP+UDP 3478, mas o servidor aceita uma única
+  `FST_TURN_URL`, sem segunda URL `?transport=tcp`; TURNS/TLS não
+  configurado) e as senhas do serviço `fst` vão no `environment`
+  do compose, visíveis no `docker inspect` para quem tem acesso ao
+  Docker (que já equivale a root na VM de um dono só) — o segredo
+  do coturn, esse sim, fica fora do comando, no `coturn.conf` 600.
 
 Mudanças visíveis: DM para apelido que nunca entrou é recusada;
 anexo não republica em outro contexto; limpeza de órfãos espera 1h;
