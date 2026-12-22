@@ -356,7 +356,13 @@ const MAX_PRELOGIN_FRAME_BYTES: usize = 16 * 1024;
 const MAX_PRELOGIN_FRAMES_PER_WINDOW: u32 = 240;
 const MAX_PRELOGIN_BYTES_PER_WINDOW: usize = 256 * 1024;
 const MAX_CONTROL_FRAMES_PER_WINDOW: u32 = 120;
-const MAX_OVERSIZED_STRIKES: u32 = 8;
+/// Strikes (quadro grande/binário) que FECHAM a conexão: fecha
+/// NO N-ésimo. Item 22 (pós-2.29.0): os dois tipos de limite do
+/// FrameGuard têm semântica nomeada e consistente — orçamento
+/// MAX_* é inclusivo (exatamente o teto cabe, fecha ao passar,
+/// `>`), strike é limiar de fechamento (fecha ao atingir, `>=`).
+/// Antes os dois se misturavam sem nome e pareciam inconsistência.
+const OVERSIZED_STRIKES_TO_CLOSE: u32 = 8;
 /// Maior quadro legítimo do cliente (screen_preview ~94 KiB): o teto
 /// de frame/mensagem do upgrade cai de 256 KiB p/ isto.
 const MAX_WS_FRAME_BYTES: usize = 128 * 1024;
@@ -806,7 +812,7 @@ pub struct TimeoutRecord {
 /// Automod simples, editável no painel (só dono). Padrão: sem palavras,
 /// links liberados, freio anti-flood ligado em nível que não atrapalha
 /// conversa normal (o anti-spam antigo de 12/5s continua existindo).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutomodSettings {
     #[serde(default)]
     pub words: Vec<String>,
@@ -1559,7 +1565,8 @@ struct AppState {
     upload_log: Mutex<HashMap<String, Vec<i64>>>,
     /// cooldown do soundboard por client_id + teto por sala de voz
     soundboard_log: Mutex<HashMap<String, Vec<i64>>>,
-    /// limite de tentativas de senha: chave escopo|IP|apelido -> erros
+    /// limite de tentativas de senha: chave estruturada
+    /// (escopo+IP+apelido, com comprimento) -> erros
     /// (Mutex comum: seção curtíssima, nunca segurada através de await)
     auth_attempts: std::sync::Mutex<HashMap<String, AuthAttempts>>,
     /// expulsões temporárias (30 min, só em memória: reiniciar limpa)
@@ -1641,9 +1648,12 @@ struct AppState {
     /// Etapa C (51): flood do automod por identidade estável
     /// (apelido+user_id), não por sessão: reconectar não zera.
     automod_flood: std::sync::Mutex<HashMap<String, (Vec<i64>, i64)>>,
-    /// item 32 (pos-2.26.0): automod em Arc cacheado por geracao
-    /// de dados — mensagem nao clona as 200 palavras toda vez
-    automod_cache: std::sync::Mutex<Option<(u64, Arc<AutomodBundle>)>>,
+    /// item 32 (pos-2.26.0) + item 20 (pós-2.29.0): automod em
+    /// Arc cacheado pelo CONTEÚDO da configuração — a geração
+    /// global de salvamento sobe a cada mensagem e derrotava o
+    /// cache (rebuild das formas dobradas, 453µs/msg com a lista
+    /// cheia). Mensagem comum só compara a configuração.
+    automod_cache: std::sync::Mutex<Option<Arc<AutomodBundle>>>,
     /// Etapa C (20/53): última poda global dos mapas em memória.
     last_runtime_prune_ms: std::sync::Mutex<i64>,
     /// Etapa C (21): teto de pedidos HTTP simultâneos (slowloris/
@@ -1749,6 +1759,10 @@ struct SaveState {
     /// último aviso de falha de salvamento mostrado ao dono
     /// (throttle: save que recusa a cada 5s não vira spam na tela)
     last_save_warning_ms: i64,
+    /// tamanho do último data.json serializado (item 21,
+    /// pós-2.29.0): buffer da próxima serialização já nasce
+    /// desse tamanho, sem cópias de crescimento sob a trava
+    last_serialized_bytes: usize,
 }
 
 /// Decide se já é hora de gravar: pedido crítico grava na hora; mudança
@@ -1966,18 +1980,30 @@ fn parse_youtube_url(raw: &str) -> Option<(String, f64)> {
     // Etapa C (43): host de verdade, não substring. Antes qualquer
     // site com "/shorts/ID" ou "youtube" no caminho entrava como
     // vídeo. Aceita com/sem esquema, www/m/music/nocookie.
-    let rest = s
-        .strip_prefix("https://")
-        .or_else(|| s.strip_prefix("http://"))
-        .or_else(|| s.strip_prefix("//"))
-        .unwrap_or(s);
+    // item 22 (pós-2.29.0): esquema sem caixa ("HTTPS://...")
+    // e host com ponto final ("www.youtube.com.") são o mesmo
+    // link — antes os dois eram recusados como não-YouTube
+    let lower_prefix = s.get(..8).unwrap_or("").to_ascii_lowercase();
+    let rest = if lower_prefix.starts_with("https://") {
+        &s[8..]
+    } else if lower_prefix.starts_with("http://") {
+        &s[7..]
+    } else if let Some(rest) = s.strip_prefix("//") {
+        rest
+    } else {
+        s
+    };
     let (hostport, path_query) = match rest.find(['/', '?', '#']) {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
     };
     // userinfo/porta fora: host é o que vem depois do último '@'
     let host = hostport.rsplit('@').next().unwrap_or("");
-    let host = host.split(':').next().unwrap_or("").to_lowercase();
+    let mut host = host.split(':').next().unwrap_or("")
+        .to_lowercase();
+    if host.ends_with('.') {
+        host.pop(); // ponto final do FQDN
+    }
     let is_short = host == "youtu.be" || host == "www.youtu.be";
     let is_yt = matches!(
         host.as_str(),
@@ -3587,12 +3613,25 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
+    // Item 2 (pós-2.29.0): total, sem panic. Antes fatiava
+    // &text[i..i+2] por byte: hash legado adulterado com caractere
+    // multibyte (ex.: "v1$1$éé$...") quebrava fronteira UTF-8 e
+    // derrubava o processo a cada tentativa (crash loop via
+    // data.json). Agora lê bytes e recusa qualquer não-hex.
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    bytes.as_chunks::<2>().0.iter()
+        .map(|pair| Some((nibble(pair[0])? << 4) | nibble(pair[1])?))
         .collect()
 }
 
@@ -4182,13 +4221,36 @@ struct AuthAttempts {
     in_flight: u32,
 }
 
+/// Chave estruturada com comprimento de cada campo (item 1,
+/// pós-2.29.0 — URGENTE). Antes era "escopo|IP|apelido" e o balde
+/// agregado derivava cortando no ÚLTIMO '|': apelido com '|' dentro
+/// (ex.: "x0|y0", "x1|y1", rotacionando) fazia o agregado virar
+/// "servidor|IP|xN" — balde novo a cada tentativa, 0/60 barradas,
+/// força bruta sem teto. Com comprimento prefixado, '|' (e ':' e
+/// qualquer separador) dentro de apelido/IP é só dado: o agregado
+/// é sempre o mesmo escopo+IP, 5 por apelido e 20 por IP, sem
+/// trancar NAT (o primário continua por apelido).
 fn auth_key(scope: &str, ip: &str, name: &str) -> String {
-    format!("{}|{}|{}", scope, ip, profile_key(name))
+    let name = profile_key(name);
+    format!("v2:{}:{}:{}:{}:{}:{}",
+        scope.len(), scope, ip.len(), ip, name.len(), name)
+}
+
+/// Lê um campo "comprimento:valor" da chave estruturada a partir
+/// de `pos`; devolve (valor, próxima posição). None = chave fora
+/// do formato (teste/chave antiga: só o balde primário vale).
+fn auth_key_field(key: &str, pos: usize) -> Option<(&str, usize)> {
+    let rest = key.get(pos..)?;
+    let colon = rest.find(':')?;
+    let len: usize = rest[..colon].parse().ok()?;
+    let start = pos + colon + 1;
+    let end = start.checked_add(len)?;
+    Some((key.get(start..end)?, end))
 }
 
 /// Baldes de uma tentativa (chave, erros livres antes do bloqueio):
-/// - primário escopo|IP|apelido: 5 erros bloqueiam (como sempre);
-/// - senha do servidor/dono ganha TAMBÉM o agregado escopo|IP com
+/// - primário escopo+IP+apelido: 5 erros bloqueiam (como sempre);
+/// - senha do servidor/dono ganha TAMBÉM o agregado escopo+IP com
 ///   20: variar o apelido não contorna (o agregado bloqueia), mas
 ///   atrás de NAT/túnel — todo mundo no mesmo IP — o erro de uma
 ///   pessoa não tranca o grupo inteiro no 5º erro dela (era o
@@ -4196,10 +4258,20 @@ fn auth_key(scope: &str, ip: &str, name: &str) -> String {
 ///   protege um apelido.
 fn auth_buckets(key: &str) -> Vec<(String, u32)> {
     let mut buckets = vec![(key.to_string(), 5u32)];
-    let scope = key.split('|').next().unwrap_or("");
-    if scope == "servidor" || scope == "dono" {
-        if let Some(pos) = key.rfind('|') {
-            buckets.push((key[..pos].to_string(), 20));
+    let parsed = (|| {
+        let mut pos = key.strip_prefix("v2:").map(|_| 3)?;
+        let (scope, next) = auth_key_field(key, pos)?;
+        pos = next.checked_add(1)?; // ':' entre campos
+        if key.as_bytes().get(next) != Some(&b':') {
+            return None;
+        }
+        let (ip, _) = auth_key_field(key, pos)?;
+        Some((scope, ip))
+    })();
+    if let Some((scope, ip)) = parsed {
+        if scope == "servidor" || scope == "dono" {
+            buckets.push((format!("v2agg:{}:{}:{}:{}",
+                scope.len(), scope, ip.len(), ip), 20));
         }
     }
     buckets
@@ -6136,14 +6208,16 @@ fn prepare_automod_words(words: &[String]) -> Vec<PreparedAutomodWord> {
 #[derive(Debug)]
 struct AutomodBundle {
     settings: AutomodSettings,
-    words: Vec<PreparedAutomodWord>,
+    /// formas dobradas em Arc próprio: mudar só flood/ação não
+    /// reprepara a lista (item 20, pós-2.29.0)
+    words: Arc<Vec<PreparedAutomodWord>>,
 }
 impl std::ops::Deref for AutomodBundle {
     type Target = AutomodSettings;
     fn deref(&self) -> &AutomodSettings { &self.settings }
 }
 fn automod_bundle(settings: AutomodSettings) -> AutomodBundle {
-    let words = prepare_automod_words(&settings.words);
+    let words = Arc::new(prepare_automod_words(&settings.words));
     AutomodBundle { settings, words }
 }
 
@@ -6220,7 +6294,7 @@ fn automod_violation_prepared(
                 }
             }
         }
-        for w in &bundle.words {
+        for w in bundle.words.iter() {
             let whole = if w.simple {
                 tokens.contains(w.folded.as_str())
             } else {
@@ -7009,7 +7083,43 @@ fn corrupted_backup_path(path: &str, now: i64) -> String {
 /// Item 20: salva um struct campo a campo — campo estragado volta
 /// ao padrão, o resto fica (antes um campo ruim derrubava o bloco
 /// inteiro: canal, DM, server...). Devolve (valor, campos caídos).
-fn salvage_struct_value<T: serde::de::DeserializeOwned>(
+/// Valor vazio/padrão cuja ausência na serialização não perde
+/// nada (skip_serializing_if legítimo: None/false/0/""/[]/{}).
+fn salvage_emptyish(v: &serde_json::Value) -> bool {
+    matches!(v, serde_json::Value::Null
+        | serde_json::Value::Bool(false))
+        || v.as_i64() == Some(0)
+        || v.as_str() == Some("")
+        || v.as_array().map(|a| a.is_empty()).unwrap_or(false)
+        || v.as_object().map(|o| o.is_empty()).unwrap_or(false)
+}
+
+/// Quantos campos de `input` somem em `output` (round-trip de
+/// serialização), recursivo em objetos/listas: campo
+/// desconhecido aninhado (dentro de anexo, p.ex.) também conta.
+fn salvage_lost_fields(
+    input: &serde_json::Value,
+    output: &serde_json::Value,
+) -> usize {
+    match (input, output) {
+        (serde_json::Value::Object(inp),
+         serde_json::Value::Object(out)) => {
+            inp.iter().map(|(k, v)| match out.get(k) {
+                Some(o) => salvage_lost_fields(v, o),
+                None if salvage_emptyish(v) => 0,
+                None => 1,
+            }).sum()
+        }
+        (serde_json::Value::Array(inp),
+         serde_json::Value::Array(out)) if inp.len() == out.len() => {
+            inp.iter().zip(out.iter())
+                .map(|(a, b)| salvage_lost_fields(a, b)).sum()
+        }
+        _ => 0,
+    }
+}
+
+fn salvage_struct_value<T: serde::de::DeserializeOwned + Serialize>(
     v: &serde_json::Value,
     base: serde_json::Value,
 ) -> Option<(serde_json::Value, usize)> {
@@ -7022,10 +7132,40 @@ fn salvage_struct_value<T: serde::de::DeserializeOwned>(
     for (k, field) in obj {
         let mut trial = out.clone();
         trial.insert(k.clone(), field.clone());
-        if serde_json::from_value::<T>(serde_json::Value::Object(trial)).is_ok() {
-            out.insert(k.clone(), field.clone());
-        } else {
-            dropped += 1;
+        match serde_json::from_value::<T>(
+            serde_json::Value::Object(trial))
+        {
+            Ok(parsed) => {
+                // Item 22 (pós-2.29.0): campo desconhecido (de
+                // versão mais nova, p.ex.) era aceito pelo serde,
+                // sumia na próxima gravação e ninguém sabia.
+                // Round-trip: se o campo não volta na serialização
+                // e o valor não é o vazio/padrão (skip_serializing
+                // legítimo), ele conta como descartado — quem
+                // chama preserva o original e avisa no log.
+                let round_trip = serde_json::to_value(&parsed)
+                    .unwrap_or(serde_json::Value::Null);
+                let lost = match round_trip.as_object()
+                    .and_then(|o| o.get(k))
+                {
+                    Some(o) => salvage_lost_fields(field, o),
+                    None if salvage_emptyish(field) => 0,
+                    None => 1,
+                };
+                if lost == 0 {
+                    out.insert(k.clone(), field.clone());
+                } else {
+                    // campo conhecido com subcampo desconhecido:
+                    // mantém o campo, conta o que some dentro
+                    if round_trip.as_object()
+                        .map(|o| o.contains_key(k)).unwrap_or(false)
+                    {
+                        out.insert(k.clone(), field.clone());
+                    }
+                    dropped += lost;
+                }
+            }
+            Err(_) => dropped += 1,
         }
     }
     if serde_json::from_value::<T>(serde_json::Value::Object(out.clone())).is_ok() {
@@ -7296,6 +7436,24 @@ fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
     salvage_plain!("uploads_total_bytes", u64);
     salvage_plain!("uploads_total_files", u64);
     salvage_plain!("device_secret_tombstones", Vec<String>);
+    // Item 22 (pós-2.29.0): o que sobrou no objeto é campo que
+    // esta versão não conhece — antes sumia em silêncio na
+    // próxima gravação. Agora entra no relatório de descartados:
+    // load_data preserva o original ao lado e avisa no log.
+    if !obj.is_empty() {
+        let names: Vec<String> = obj.keys().take(20).map(|k| {
+            k.chars().filter(|c| !c.is_control()).take(64)
+                .collect::<String>()
+        }).collect();
+        dropped.push(format!(
+            "campos desconhecidos: {}{}",
+            names.join(", "),
+            if obj.len() > names.len() {
+                format!(" (+{} outros)", obj.len() - names.len())
+            } else {
+                String::new()
+            }));
+    }
     let data = serde_json::from_value::<PersistedData>(
         serde_json::Value::Object(cleaned)).ok()?;
     Some((data, dropped))
@@ -7646,42 +7804,68 @@ fn prune_data_to_budget(
     budget: usize,
 ) -> (bool, Vec<String>) {
     let mut pruned_attachments: Vec<String> = Vec::new();
+    // Item 21 (pós-2.29.0): UMA estimativa O(histórico) por poda
+    // (antes eram até três: inicial + conferência + de novo na
+    // fase de órfãos), entradas sem clonar a chave do canal/DM
+    // por mensagem, e retain sem clonar chave por mensagem nem
+    // varrer listas sem poda — tudo isto roda sob a trava de
+    // dados (prune_runtime_maps, a cada ~60s).
     let estimate = estimated_data_bytes(data);
     if estimate <= budget {
         return (false, pruned_attachments);
     }
-    // (timestamp, eh_dm, chave, posição na lista, bytes estimados)
+    // (timestamp, eh_dm, índice da chave, posição, bytes estimados)
     // A posição importa: lista fora de ordem (data adulterado) não
     // pode fazer a poda drenar a frente da lista contando o byte
     // de outra mensagem — sai exatamente quem foi escolhido.
-    let mut entries: Vec<(i64, bool, String, usize, usize)> = Vec::new();
-    for (key, list) in &data.messages {
-        for (i, m) in list.iter().enumerate() {
-            entries.push((m.timestamp, false, key.clone(), i,
-                estimated_chat_message_bytes(m)));
+    let (mut remaining, drop_chan, drop_dm) = {
+        let mut keys: Vec<&String> = Vec::new();
+        let mut entries: Vec<(i64, bool, usize, usize, usize)> =
+            Vec::new();
+        for (key, list) in &data.messages {
+            let key_idx = keys.len();
+            keys.push(key);
+            for (i, m) in list.iter().enumerate() {
+                entries.push((m.timestamp, false, key_idx, i,
+                    estimated_chat_message_bytes(m)));
+            }
         }
-    }
-    for (key, conv) in &data.dms {
-        for (i, m) in conv.messages.iter().enumerate() {
-            entries.push((m.timestamp, true, key.clone(), i,
-                estimated_dm_message_bytes(m)));
+        for (key, conv) in &data.dms {
+            let key_idx = keys.len();
+            keys.push(key);
+            for (i, m) in conv.messages.iter().enumerate() {
+                entries.push((m.timestamp, true, key_idx, i,
+                    estimated_dm_message_bytes(m)));
+            }
         }
-    }
-    entries.sort_by_key(|(ts, _, _, _, _)| *ts);
-    let mut remaining = estimate;
-    let mut drop_at: HashSet<(bool, String, usize)> = HashSet::new();
-    for (_, is_dm, key, index, bytes) in entries {
-        if remaining <= budget {
-            break;
+        entries.sort_by_key(|(ts, _, _, _, _)| *ts);
+        let mut remaining = estimate;
+        let mut drop_chan: HashMap<String, HashSet<usize>> =
+            HashMap::new();
+        let mut drop_dm: HashMap<String, HashSet<usize>> =
+            HashMap::new();
+        for (_, is_dm, key_idx, index, bytes) in entries {
+            if remaining <= budget {
+                break;
+            }
+            remaining = remaining.saturating_sub(bytes);
+            let map = if is_dm { &mut drop_dm } else { &mut drop_chan };
+            // chave clonada só na primeira poda da lista
+            match map.get_mut(keys[key_idx].as_str()) {
+                Some(set) => { set.insert(index); }
+                None => {
+                    map.insert(keys[key_idx].clone(),
+                               HashSet::from([index]));
+                }
+            }
         }
-        remaining = remaining.saturating_sub(bytes);
-        drop_at.insert((is_dm, key, index));
-    }
-    if !drop_at.is_empty() {
-        for (key, list) in data.messages.iter_mut() {
+        (remaining, drop_chan, drop_dm)
+    };
+    for (key, indices) in &drop_chan {
+        if let Some(list) = data.messages.get_mut(key) {
             let mut index = 0usize;
             list.retain(|m| {
-                let keep = !drop_at.contains(&(false, key.clone(), index));
+                let keep = !indices.contains(&index);
                 index += 1;
                 if !keep {
                     if let Some(a) = &m.attachment {
@@ -7693,13 +7877,19 @@ fn prune_data_to_budget(
             let existing: HashSet<&str> =
                 list.iter().map(|m| m.id.as_str()).collect();
             if let Some(pins) = data.pins.get_mut(key) {
+                // pin removido também sai da estimativa restante
+                remaining = remaining.saturating_sub(pins.iter()
+                    .filter(|id| !existing.contains(id.as_str()))
+                    .map(|id| json_string_bytes(id) + 1).sum::<usize>());
                 pins.retain(|id| existing.contains(id.as_str()));
             }
         }
-        for (key, conv) in data.dms.iter_mut() {
+    }
+    for (key, indices) in &drop_dm {
+        if let Some(conv) = data.dms.get_mut(key) {
             let mut index = 0usize;
             conv.messages.retain(|m| {
-                let keep = !drop_at.contains(&(true, key.clone(), index));
+                let keep = !indices.contains(&index);
                 index += 1;
                 if !keep {
                     if let Some(a) = &m.attachment {
@@ -7710,14 +7900,19 @@ fn prune_data_to_budget(
             });
             let existing: HashSet<&str> = conv.messages.iter()
                 .map(|m| m.id.as_str()).collect();
+            remaining = remaining.saturating_sub(conv.pins.iter()
+                .filter(|id| !existing.contains(id.as_str()))
+                .map(|id| json_string_bytes(id) + 1).sum::<usize>());
             conv.pins.retain(|id| existing.contains(id.as_str()));
         }
     }
     // ainda acima (metadado de upload dominando): orfaos mais
     // antigos saem — referenciado nunca sai por orcamento.
     // A conta de cada órfão é a estimativa real dele (antes: 640
-    // fixo, que subestimava registro com strings longas).
-    if estimated_data_bytes(data) > budget && !data.uploads.is_empty() {
+    // fixo, que subestimava registro com strings longas). O
+    // restante já é a estimativa exata pós-poda (mensagens e
+    // pins subtraídos), sem reestimar o histórico inteiro.
+    if remaining > budget && !data.uploads.is_empty() {
         let referenced = referenced_upload_id_refs(data);
         let mut orphans: Vec<(String, i64, usize)> = data.uploads.iter()
             .filter(|(id, _)| !referenced.contains(id.as_str()))
@@ -7726,13 +7921,12 @@ fn prune_data_to_budget(
                                 + json_string_bytes(id)))
             .collect();
         orphans.sort_by_key(|(_, ts, _)| *ts);
-        let mut estimate = estimated_data_bytes(data);
         for (id, _, bytes) in orphans {
-            if estimate <= budget {
+            if remaining <= budget {
                 break;
             }
             data.uploads.remove(&id);
-            estimate = estimate.saturating_sub(bytes);
+            remaining = remaining.saturating_sub(bytes);
         }
     }
     (true, pruned_attachments)
@@ -8705,7 +8899,7 @@ async fn flush_save_inner(state: &SharedState, final_flush: bool) {
     // flush final. Agora cada tentativa tem número e o rename é
     // conferido sob a trava do save_state contra o selo final.
     let _flush_guard = state.save_flush_lock.lock().await;
-    let (generation, attempt) = {
+    let (generation, attempt, capacity_hint) = {
         let mut s = lock_std(&state.save_state);
         if !final_flush
             && (s.dirty_since_ms.is_none() || s.sealed_attempt != 0)
@@ -8717,7 +8911,7 @@ async fn flush_save_inner(state: &SharedState, final_flush: bool) {
         if final_flush {
             s.sealed_attempt = attempt;
         }
-        (s.generation, attempt)
+        (s.generation, attempt, s.last_serialized_bytes)
     };
     // Item 44 (pós-2.23.0): serializa SOB a trava de dados, sem o
     // clone integral do banco a cada flush (antes: clone profundo
@@ -8735,13 +8929,24 @@ async fn flush_save_inner(state: &SharedState, final_flush: bool) {
     // era só eprintln, o servidor seguia sem gravar e o restart
     // perdia tudo sem aviso nenhum na interface).
     #[derive(Clone, Copy, PartialEq)]
-    enum SaveOutcome { Saved, Failed, OverCap(usize) }
+    enum SaveOutcome { Saved(usize), Failed, OverCap(usize) }
     let state_blocking = state.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let text = {
             let data = state_blocking.data.blocking_lock();
-            match serde_json::to_string(&*data) {
-                Ok(text) if !text.is_empty() => text,
+            // item 21 (pós-2.29.0): buffer pré-dimensionado pelo
+            // tamanho do save anterior — serializar sob a trava
+            // sem as cópias de crescimento do String (to_string
+            // dobra a capacidade várias vezes com histórico grande)
+            let hint = capacity_hint
+                .min(MAX_DATA_FILE_BYTES as usize);
+            let mut buf = Vec::with_capacity(
+                hint.saturating_add(hint / 16));
+            match serde_json::to_writer(&mut buf, &*data)
+                .ok()
+                .and_then(|_| String::from_utf8(buf).ok())
+            {
+                Some(text) if !text.is_empty() => text,
                 _ => return SaveOutcome::Failed,
             }
         };
@@ -8767,9 +8972,18 @@ async fn flush_save_inner(state: &SharedState, final_flush: bool) {
                 s.renamed_attempt = attempt;
                 Ok(true)
             });
-        if saved { SaveOutcome::Saved } else { SaveOutcome::Failed }
+        if saved {
+            SaveOutcome::Saved(text.len())
+        } else {
+            SaveOutcome::Failed
+        }
     }).await.unwrap_or(SaveOutcome::Failed);
-    if outcome == SaveOutcome::Saved {
+    if let SaveOutcome::Saved(bytes) | SaveOutcome::OverCap(bytes)
+        = outcome
+    {
+        lock_std(&state.save_state).last_serialized_bytes = bytes;
+    }
+    if matches!(outcome, SaveOutcome::Saved(_)) {
         let mut s = lock_std(&state.save_state);
         s.written_generation = s.written_generation.max(generation);
         s.writes += 1;
@@ -11471,44 +11685,70 @@ fn search_dm_messages(messages: &[DmMessage], query: &str) -> Vec<DmMessage> {
 /// Menção de verdade no servidor, mesma regra do cliente: "@Rafael"
 /// vale; "@Rafael2" (outra pessoa), "email@Rafael.com" e "oi@Rafael"
 /// (colado numa palavra) não. Ponto final de frase ("@Rafael.") vale.
+///
+/// Item 3 (pós-2.29.0): sem baixar o texto inteiro p/ minúsculas
+/// nem montar Vec<char> a cada chamada — 2000x"@" sob a trava de
+/// dados custava 36,4ms (push_mention_targets gerava candidato
+/// com alocação p/ cada @ x comprimento). Agora só posições de
+/// '@' com fronteira são conferidas, comparando caractere a
+/// caractere (minúsculas na hora, sem alocação além do apelido).
+fn mention_at(content: &str, at: usize, needle: &[char]) -> bool {
+    // needle = apelido em minúsculas, sem o '@'; at = byte do '@'
+    if needle.is_empty() {
+        return false;
+    }
+    let mut idx = 0usize;
+    let mut after: Option<char> = None;
+    let mut after_next: Option<char> = None;
+    'scan: for c in content[at + 1..].chars() {
+        for lc in c.to_lowercase() {
+            if idx < needle.len() {
+                if lc != needle[idx] {
+                    return false;
+                }
+                idx += 1;
+            } else if after.is_none() {
+                after = Some(lc);
+            } else {
+                after_next = Some(lc);
+                break 'scan;
+            }
+        }
+    }
+    if idx < needle.len() {
+        return false;
+    }
+    // depois do apelido: não pode continuar o nome (letra/número/_)
+    // nem ser domínio de e-mail (".com"); ponto de frase vale.
+    match after {
+        None => true,
+        Some(next) => {
+            !(next.is_alphanumeric() || next == '_')
+                && !(next == '.'
+                    && after_next.map(|c| c.is_alphanumeric())
+                        .unwrap_or(false))
+        }
+    }
+}
+
 fn content_mentions_name(content: &str, name: &str) -> bool {
-    let nick = name.trim().to_lowercase();
-    if nick.is_empty() {
+    let needle: Vec<char> =
+        name.trim().to_lowercase().chars().collect();
+    if needle.is_empty() || !content.contains('@') {
         return false;
     }
-    let lower = content.to_lowercase();
-    let needle = format!("@{}", nick);
-    let chars: Vec<char> = lower.chars().collect();
-    let needle_chars: Vec<char> = needle.chars().collect();
-    if needle_chars.len() > chars.len() {
-        return false;
-    }
-    for start in 0..=(chars.len() - needle_chars.len()) {
-        if chars[start..start + needle_chars.len()] != needle_chars[..] {
-            continue;
+    // antes do @: começo ou caractere que não é letra/número/_/.
+    // (vale o último caractere da forma minúscula, como antes)
+    let mut prev: Option<char> = None;
+    for (i, c) in content.char_indices() {
+        if c == '@'
+            && !prev.map(|p| p.is_alphanumeric() || p == '_' || p == '.')
+                .unwrap_or(false)
+            && mention_at(content, i, &needle)
+        {
+            return true;
         }
-        // antes do @: começo ou caractere que não é letra/número/_/.
-        if start > 0 {
-            let prev = chars[start - 1];
-            if prev.is_alphanumeric() || prev == '_' || prev == '.' {
-                continue;
-            }
-        }
-        // depois do apelido: não pode continuar o nome (letra/número/_)
-        // nem ser domínio de e-mail (".com"); ponto de frase vale.
-        let after = start + needle_chars.len();
-        if after < chars.len() {
-            let next = chars[after];
-            if next.is_alphanumeric() || next == '_' {
-                continue;
-            }
-            if next == '.'
-                && chars.get(after + 1).map(|c| c.is_alphanumeric()).unwrap_or(false)
-            {
-                continue;
-            }
-        }
-        return true;
+        prev = c.to_lowercase().last();
     }
     false
 }
@@ -11564,64 +11804,115 @@ fn reply_targets_person(reply: &ReplyRef, name: &str, user_id: &str) -> bool {
 /// fazem parte do token ("Mod-Chefe" chama), com pontuação final
 /// de frase aparada progressivamente. Devolve (todos, ids).
 fn detect_mass_mentions(content: &str, roles: &[Role]) -> (bool, Vec<String>) {
-    let chars: Vec<char> = content.chars().collect();
+    // Item 3 (pós-2.29.0): chaves dos cargos dobradas UMA vez e
+    // indexadas (antes: fold do nome de cada cargo p/ cada token
+    // e p/ cada aparo de pontuação, com String nova por tentativa
+    // — texto cheio de @ travava a trava de dados). Token cujo
+    // núcleo (sem pontuação final) já é maior que qualquer alvo
+    // nem é dobrado; aparo só consulta quando o comprimento pode
+    // casar. Semântica igual: @todos/@everyone/@here e @Cargo,
+    // token inteiro primeiro, pontuação final aparada.
+    if !content.contains('@') {
+        return (false, Vec::new()); // pré-filtro: nem monta o índice
+    }
+    let mut role_by_key: HashMap<String, Vec<String>> = HashMap::new();
+    let mut max_target_bytes = "everyone".len();
+    let mut max_target_chars = "everyone".chars().count();
+    for role in roles {
+        let key = fold_simple(&role.name.chars()
+            .filter(|c| !c.is_whitespace()).collect::<String>());
+        if key.is_empty() {
+            continue;
+        }
+        max_target_bytes = max_target_bytes.max(key.len());
+        max_target_chars = max_target_chars.max(key.chars().count());
+        role_by_key.entry(key).or_default().push(role.id.clone());
+    }
+    let total_role_ids: usize = role_by_key.values()
+        .flat_map(|ids| ids.iter()).collect::<HashSet<_>>().len();
     let mut everyone = false;
     let mut role_ids: Vec<String> = Vec::new();
+    let bytes = content.as_bytes();
     let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i] != '@' {
-            i += 1;
+    let mut prev: Option<char> = None;
+    while i < bytes.len() {
+        let c = content[i..].chars().next().unwrap_or('\0');
+        if c != '@' {
+            prev = Some(c);
+            i += c.len_utf8();
             continue;
         }
         // antes do @: começo ou caractere que não cola palavra/e-mail
-        if i > 0 {
-            let prev = chars[i - 1];
-            if prev.is_alphanumeric() || prev == '_' || prev == '.' {
-                i += 1;
-                continue;
-            }
-        }
-        let start = i + 1;
-        let mut end = start;
-        while end < chars.len() && (chars[end].is_alphanumeric()
-            || matches!(chars[end], '_' | '.' | '+' | '-'))
+        if prev.map(|p| p.is_alphanumeric() || p == '_' || p == '.')
+            .unwrap_or(false)
         {
-            end += 1;
-        }
-        if end == start {
+            prev = Some('@');
             i += 1;
             continue;
         }
-        // token inteiro primeiro; pontuação final de frase
-        // ("@Mod-Chefe.") apara até casar ou acabar
-        let mut cand_end = end;
-        loop {
-            let token: String = chars[start..cand_end].iter().collect();
-            let folded = fold_simple(&token);
-            let is_everyone = matches!(folded.as_str(),
-                "todos" | "everyone" | "here");
-            let mut matched = is_everyone;
-            if is_everyone {
-                everyone = true;
-            }
-            for role in roles {
-                let key = fold_simple(&role.name.chars()
-                    .filter(|c| !c.is_whitespace()).collect::<String>());
-                if !key.is_empty() && key == folded {
-                    matched = true;
-                    if !role_ids.contains(&role.id) {
-                        role_ids.push(role.id.clone());
-                    }
-                }
-            }
-            if matched || cand_end <= start
-                || !matches!(chars[cand_end - 1], '.' | '+' | '-')
+        let start = i + 1;
+        let mut end = start;
+        let mut core_end = start; // fim sem pontuação final
+        while end < bytes.len() {
+            let tc = content[end..].chars().next().unwrap_or('\0');
+            if !(tc.is_alphanumeric()
+                || matches!(tc, '_' | '.' | '+' | '-'))
             {
                 break;
             }
-            cand_end -= 1;
+            end += tc.len_utf8();
+            if !matches!(tc, '.' | '+' | '-') {
+                core_end = end;
+            }
         }
+        if end == start {
+            prev = Some('@');
+            i += 1;
+            continue;
+        }
+        // núcleo maior que qualquer alvo: nenhum aparo casa
+        // (dobrar nunca encurta a contagem de caracteres do token)
+        if core_end > start
+            && content[start..core_end].chars().count()
+                <= max_target_chars
+        {
+            let mut folded = fold_simple(&content[start..end]);
+            // aparo de pontuação final sem consultar comprimento
+            // que não pode casar ("@todos........" não vira
+            // quadrático de hash)
+            while folded.len() > max_target_bytes
+                && folded.ends_with(['.', '+', '-'])
+            {
+                folded.pop();
+            }
+            loop {
+                let is_everyone = matches!(folded.as_str(),
+                    "todos" | "everyone" | "here");
+                let mut matched = is_everyone;
+                if is_everyone {
+                    everyone = true;
+                }
+                if let Some(ids) = role_by_key.get(folded.as_str()) {
+                    matched = true;
+                    for id in ids {
+                        if !role_ids.contains(id) {
+                            role_ids.push(id.clone());
+                        }
+                    }
+                }
+                if matched
+                    || !folded.ends_with(['.', '+', '-'])
+                {
+                    break;
+                }
+                folded.pop();
+            }
+        }
+        prev = content[start..end].chars().next_back();
         i = end;
+        if everyone && role_ids.len() >= total_role_ids {
+            break; // nada mais p/ achar
+        }
     }
     (everyone, role_ids)
 }
@@ -11940,6 +12231,8 @@ fn first_preview_url(content: &str) -> Option<String> {
 }
 
 fn is_youtube_host(host: &str) -> bool {
+    // ponto final do FQDN é o mesmo host (item 22, pós-2.29.0)
+    let host = host.strip_suffix('.').unwrap_or(host);
     matches!(
         host,
         "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com"
@@ -12662,7 +12955,14 @@ fn parse_link_preview_html(html: &str, url: &PreviewUrl) -> Option<LinkPreview> 
 /// (conferindo o cache no caminho) em vez de descartar na hora.
 async fn link_preview_cached(state: &SharedState, url: &str) -> Option<LinkPreview> {
     // espera máxima: busca leva até ~4 saltos x 5s; 30s cobre com folga
-    let deadline = now_ms() + 30_000;
+    // Item 22 (pós-2.29.0): quem ESPERA outra busca não desiste
+    // antes dela terminar — o prazo de 30s valia do próprio
+    // pedido e o waiter voltava None com o fetch ainda em voo
+    // (cartão perdido mesmo com a busca dando certo logo depois).
+    // Waiter espera até o teto duro; quem assume como buscador
+    // depois de esperar ganha o próprio prazo de vaga.
+    let hard_deadline = now_ms() + 90_000;
+    let mut deadline = now_ms() + 30_000;
     loop {
         let now = now_ms();
         {
@@ -12686,12 +12986,15 @@ async fn link_preview_cached(state: &SharedState, url: &str) -> Option<LinkPrevi
             inflight.insert(url.to_string())
         };
         if !sou_buscador {
-            if now_ms() >= deadline {
+            if now_ms() >= hard_deadline {
                 return None;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         }
+        // assumiu depois de esperar: prazo de vaga próprio
+        // (sem passar do teto duro)
+        deadline = deadline.max((now_ms() + 30_000).min(hard_deadline));
         // vaga de concorrência com retry: rajada de links diferentes
         // enfileira por instantes em vez de perder o cartão
         let permit = loop {
@@ -15345,6 +15648,17 @@ async fn send_push_to_name_filtered(
                 dead.push(sub.endpoint.clone());
                 continue;
             }
+            // item 22 (pós-2.29.0): JWT/criptografia ANTES de
+            // consumir vaga e orçamento por minuto — inscrição
+            // que falha aqui não queima o teto de quem tem
+            // aparelho válido esperando no mesmo lote (antes o
+            // orçamento era gasto e o push nem tentava sair)
+            let (Some(jwt), Some(body)) = (
+                vapid_jwt(&priv_b64, &sub.endpoint, now_s),
+                push_encrypt(sub, payload.as_bytes()),
+            ) else {
+                continue;
+            };
             // item 26: teto global — simultâneos (semáforo) e por
             // minuto (janela); excesso é descartado, não enfileira
             // curl sem fim atrás de rajada de menções
@@ -15364,12 +15678,6 @@ async fn send_push_to_name_filtered(
                 }
                 log.push(now);
             }
-            let (Some(jwt), Some(body)) = (
-                vapid_jwt(&priv_b64, &sub.endpoint, now_s),
-                push_encrypt(sub, payload.as_bytes()),
-            ) else {
-                continue;
-            };
             let headers = vec![
                 ("Authorization".to_string(), format!("vapid t={}, k={}", jwt, pub_b64)),
                 ("Content-Encoding".to_string(), "aes128gcm".to_string()),
@@ -15679,6 +15987,18 @@ fn sanitize_notify_prefs(
 /// canal só-menções empurra só o que é direto (menção/resposta) —
 /// push geral de canal não existe hoje, mas a regra fica pronta.
 /// channel_id None = DM/chamada. Silenciado vence só-menções.
+/// Quem recebe silenciou quem manda? (item 22, pós-2.29.0:
+/// chamada DM de silenciado tocava na tela — o push já
+/// respeitava, o toque ao vivo não)
+fn user_muted_by(data: &PersistedData, recipient: &str, author: &str)
+    -> bool
+{
+    data.notify_prefs.get(&profile_key(recipient))
+        .map(|prefs| prefs.muted_users.iter()
+            .any(|u| profile_key(u) == profile_key(author)))
+        .unwrap_or(false)
+}
+
 fn push_allowed(
     prefs: Option<&NotifyPrefs>,
     channel_id: Option<&str>,
@@ -15743,31 +16063,45 @@ fn push_mention_targets(
             push_target(&mut out, &reply_key, "reply");
         }
     }
-    if content.contains('@') {
-        let chars: Vec<char> = content.chars().collect();
+    if content.contains('@') && !keys.is_empty() {
+        // Item 3 (pós-2.29.0): antes cada '@' gerava candidato
+        // p/ cada comprimento até MAX_NAME (collect + profile_key
+        // com alocação): "@"x2000 = 36,4ms sob a trava de dados.
+        // Agora: posições de '@' com fronteira uma vez, inscritos
+        // indexados pela primeira letra da chave, e conferência
+        // pontual sem alocação (mention_at). Semântica igual:
+        // @apelido com fronteira, sem caixa.
+        let mut by_first: HashMap<char, Vec<&String>> = HashMap::new();
+        for key in &keys {
+            if let Some(first) = key.chars().next() {
+                by_first.entry(first).or_default().push(key);
+            }
+        }
         let mut mentioned: Vec<String> = Vec::new();
-        for (i, c) in chars.iter().enumerate() {
-            if *c != '@' {
-                continue;
-            }
-            if i > 0 {
-                let prev = chars[i - 1];
-                if prev.is_alphanumeric() || prev == '_' || prev == '.' {
-                    continue;
-                }
-            }
-            let max_len = MAX_NAME.min(chars.len() - i - 1);
-            for len in 1..=max_len {
-                let candidate: String =
-                    chars[i + 1..i + 1 + len].iter().collect();
-                let key = profile_key(candidate.trim());
-                if key_set.contains(key.as_str())
-                    && !mentioned.contains(&key)
-                    && content_mentions_name(content, &key)
+        let mut prev: Option<char> = None;
+        for (i, c) in content.char_indices() {
+            if c == '@'
+                && !prev.map(|p| p.is_alphanumeric()
+                    || p == '_' || p == '.').unwrap_or(false)
+            {
+                if let Some(first) = content[i + 1..].chars().next()
+                    .and_then(|c| c.to_lowercase().next())
                 {
-                    mentioned.push(key);
+                    if let Some(candidates) = by_first.get(&first) {
+                        for key in candidates {
+                            if mentioned.contains(key) {
+                                continue;
+                            }
+                            let needle: Vec<char> =
+                                key.chars().collect();
+                            if mention_at(content, i, &needle) {
+                                mentioned.push((*key).clone());
+                            }
+                        }
+                    }
                 }
             }
+            prev = Some(c);
         }
         mentioned.sort();
         for key in mentioned {
@@ -17380,10 +17714,14 @@ fn upload_authorized(
             if !referenced {
                 return mine || session.is_owner;
             }
-            data.channels.iter().find(|c| c.id == meta.context_id)
-                .map(|ch| can_view_channel(
-                    data, ch, &session.name, session.is_owner))
-                .unwrap_or(false)
+            // item 22 (pós-2.29.0): canal sumido (apagado, mas a
+            // mensagem/anexo ficaram) não tranca todo mundo —
+            // dono provado e quem subiu baixam; terceiro, não
+            match data.channels.iter().find(|c| c.id == meta.context_id) {
+                Some(ch) => can_view_channel(
+                    data, ch, &session.name, session.is_owner),
+                None => mine || session.is_owner,
+            }
         }
         "dm" => {
             let Some(conv) = data.dms.get(&meta.context_id) else {
@@ -17416,11 +17754,14 @@ fn upload_authorized(
                     m.attachment.as_ref()
                         .map(|a| a.id == meta.id).unwrap_or(false)
                 }) {
-                    return data.channels.iter()
+                    return match data.channels.iter()
                         .find(|c| &c.id == channel_id)
-                        .map(|ch| can_view_channel(
-                            data, ch, &session.name, session.is_owner))
-                        .unwrap_or(false);
+                    {
+                        Some(ch) => can_view_channel(
+                            data, ch, &session.name, session.is_owner),
+                        // canal sumido: idem acima (item 22)
+                        None => mine || session.is_owner,
+                    };
                 }
             }
             for conv in data.dms.values() {
@@ -18166,7 +18507,7 @@ impl FrameGuard {
                 }
             }
             return if self.oversized_times.len() as u32
-                    >= MAX_OVERSIZED_STRIKES {
+                    >= OVERSIZED_STRIKES_TO_CLOSE {
                 FrameDecision::Close
             } else {
                 FrameDecision::Drop
@@ -18201,7 +18542,7 @@ impl FrameGuard {
         }
         if self.control_times.len() as u32
                 > MAX_CONTROL_FRAMES_PER_WINDOW
-            || self.binary_times.len() as u32 >= MAX_OVERSIZED_STRIKES
+            || self.binary_times.len() as u32 >= OVERSIZED_STRIKES_TO_CLOSE
         {
             return FrameDecision::Close;
         }
@@ -18628,21 +18969,30 @@ fn flood_record_accepted(
 /// Depois de postar (canal ou DM): registra no anti-flood e, se
 /// disparou, liga a pausa e registra no log. Só o dono é isento.
 async fn automod_settings(state: &SharedState) -> Arc<AutomodBundle> {
-    let generation = data_generation(state);
-    if let Some((gen, bundle)) = &*lock_std(&state.automod_cache) {
-        if *gen == generation {
+    // Item 20 (pós-2.29.0): cache pelo conteúdo da configuração,
+    // não pela geração global de salvamento (que sobe a cada
+    // mensagem e fazia rebuild das até 200 palavras dobradas por
+    // mensagem). Comparar a configuração sob a trava é memcmp de
+    // strings curtas; repreparar só quando ela muda de verdade —
+    // e mesmo aí, se a lista de palavras é a mesma, as formas
+    // dobradas são reaproveitadas do Arc anterior.
+    let data = state.data.lock().await;
+    let mut cache = lock_std(&state.automod_cache);
+    if let Some(bundle) = &*cache {
+        if bundle.settings == data.automod {
             return bundle.clone();
         }
+        if bundle.settings.words == data.automod.words {
+            let reused = Arc::new(AutomodBundle {
+                settings: data.automod.clone(),
+                words: bundle.words.clone(),
+            });
+            *cache = Some(reused.clone());
+            return reused;
+        }
     }
-    let (bundle, generation) = {
-        let data = state.data.lock().await;
-        // item 2: palavras dobradas preparadas aqui, uma vez por
-        // geracao da configuracao, nao por mensagem
-        (Arc::new(automod_bundle(data.automod.clone())),
-         data_generation(state))
-    };
-    *lock_std(&state.automod_cache) =
-        Some((generation, bundle.clone()));
+    let bundle = Arc::new(automod_bundle(data.automod.clone()));
+    *cache = Some(bundle.clone());
     bundle
 }
 async fn flood_after_accepted(state: &SharedState, s: &mut Session) {
@@ -20548,9 +20898,20 @@ async fn handle_event(
         }
         broadcast_presence(state).await;
         {
+            // item 22: chamada de quem eu silenciei não re-toca
+            // no hello (silêncio pode ter caído com ela tocando)
+            let muted_callers: Vec<String> = {
+                let data = state.data.lock().await;
+                data.notify_prefs.get(&profile_key(&s.name))
+                    .map(|prefs| prefs.muted_users.iter()
+                        .map(|u| profile_key(u)).collect())
+                    .unwrap_or_default()
+            };
             let calls = state.calls.lock().await;
             for call in calls.values() {
-                if !call.active && profile_key(&call.to) == profile_key(&s.name) {
+                if !call.active && profile_key(&call.to) == profile_key(&s.name)
+                    && !muted_callers.contains(&profile_key(&call.from))
+                {
                     send_direct(state, &s.client_id, serde_json::json!({
                         "event": "dm_call_incoming",
                         "call_id": call.id,
@@ -21080,13 +21441,35 @@ async fn handle_event(
                 if !can { return true; }
                 let can_delete_others =
                     has_permission(&data, &s.name, s.is_owner, "delete_messages");
-                if let Some(list) = data.messages.get_mut(channel_id) {
-                    if let Some(pos) = list.iter().position(|m| {
-                        m.id == message_id
-                            && (is_own_message(&m.author_id, &s.user_id, s.device_verified)
-                                || can_delete_others)
-                    }) {
-                        removed_msg = Some(list.remove(pos));
+                // item 22 (pós-2.29.0): moderador apagando mensagem
+                // dos outros respeita a hierarquia (antes apagava
+                // até do dono/cargo maior). Própria mensagem e
+                // mesmo apelido ficam; dono provado sempre pode.
+                let target = data.messages.get(channel_id)
+                    .and_then(|list| list.iter()
+                        .find(|m| m.id == message_id))
+                    .map(|m| (m.author.clone(), m.author_id.clone()));
+                let hierarchy_ok = match &target {
+                    Some((author, author_id)) => s.is_owner
+                        || is_own_message(author_id, &s.user_id,
+                            s.device_verified)
+                        || profile_key(author) == profile_key(&s.name)
+                        || hierarchy_refusal(&data, &s.name, false,
+                            author,
+                            is_known_owner_name(&data, author))
+                            .is_none(),
+                    None => false,
+                };
+                if hierarchy_ok {
+                    if let Some(list) = data.messages.get_mut(channel_id) {
+                        if let Some(pos) = list.iter().position(|m| {
+                            m.id == message_id
+                                && (is_own_message(&m.author_id,
+                                        &s.user_id, s.device_verified)
+                                    || can_delete_others)
+                        }) {
+                            removed_msg = Some(list.remove(pos));
+                        }
                     }
                 }
                 if let Some(msg) = &removed_msg {
@@ -23547,12 +23930,13 @@ async fn handle_event(
                         "client_call_id": client_call_id })));
                 return true;
             }
-            let (my_timeout, to_banned, to_known) = {
+            let (my_timeout, to_banned, to_known, to_muted_me) = {
                 let data = state.data.lock().await;
                 (timeout_of_identity(&data, &s.name, &s.user_id, now_ms()).is_some(),
                  data.bans.iter().any(|b| profile_key(&b.name) == profile_key(&to)),
                  nickname_already_known(&data, &to)
-                     || data.dms.contains_key(&dm_key(&s.name, &to)))
+                     || data.dms.contains_key(&dm_key(&s.name, &to)),
+                 user_muted_by(&data, &to, &s.name))
             };
             let to_known = to_known || {
                 let clients = state.clients.lock().await;
@@ -23577,6 +23961,15 @@ async fn handle_event(
             if to_banned {
                 send_direct(state, &s.client_id, err_json_code_fields(
                     "Essa pessoa foi banida do servidor.",
+                    "dm_call_refused", serde_json::json!({
+                        "client_call_id": client_call_id })));
+                return true;
+            }
+            if to_muted_me {
+                // item 22: silenciado não toca nem gera push; a
+                // recusa é genérica p/ não revelar o silêncio
+                send_direct(state, &s.client_id, err_json_code_fields(
+                    "📞 Essa pessoa não pode receber chamada agora.",
                     "dm_call_refused", serde_json::json!({
                         "client_call_id": client_call_id })));
                 return true;
@@ -23883,8 +24276,10 @@ async fn handle_event(
                 "{}\nchannel\n{}", state.data_file, channel_id);
             enum Hist {
                 Cached(Arc<String>),
-                Snapshot(u64, Vec<ChatMessage>, Vec<String>,
-                         Vec<ChatMessage>),
+                // item 21 (pós-2.29.0): sem clonar as fixadas sob
+                // a trava (segunda cópia + varredura) — derivadas
+                // fora dela, do snapshot já clonado
+                Snapshot(u64, Vec<ChatMessage>, Vec<String>),
                 Denied,
             }
             let hist = {
@@ -23901,7 +24296,6 @@ async fn handle_event(
                                     .cloned().unwrap_or_default(),
                                 data.pins.get(&channel_id)
                                     .cloned().unwrap_or_default(),
-                                pinned_channel_messages(&data, &channel_id),
                             ),
                         }
                     }
@@ -23912,8 +24306,16 @@ async fn handle_event(
                 Hist::Cached(payload) => {
                     send_direct_arc(state, &s.client_id, payload);
                 }
-                Hist::Snapshot(generation, messages, pins, pin_messages) => {
+                Hist::Snapshot(generation, messages, pins) => {
                     let reply = tokio::task::spawn_blocking(move || {
+                        let by_id: HashMap<&str, &ChatMessage> =
+                            messages.iter()
+                                .map(|m| (m.id.as_str(), m)).collect();
+                        let pin_messages: Vec<&ChatMessage> = pins
+                            .iter()
+                            .filter_map(|id| by_id.get(id.as_str())
+                                .copied())
+                            .collect();
                         serde_json::json!({
                             "event": "history",
                             "channel_id": channel_id,
@@ -23943,8 +24345,7 @@ async fn handle_event(
                     dm_key(&s.name, &other), profile_key(&s.name));
                 enum DmHist {
                     Cached(Arc<String>),
-                    Snapshot(u64, Vec<DmMessage>, Vec<String>,
-                             Vec<DmMessage>),
+                    Snapshot(u64, Vec<DmMessage>, Vec<String>),
                     Empty,
                 }
                 let hist = {
@@ -23964,7 +24365,6 @@ async fn handle_event(
                                     generation,
                                     conv.messages.clone(),
                                     conv.pins.clone(),
-                                    pinned_dm_messages(conv),
                                 ),
                             }
                         }
@@ -23975,9 +24375,19 @@ async fn handle_event(
                     DmHist::Cached(payload) => {
                         send_direct_arc(state, &s.client_id, payload);
                     }
-                    DmHist::Snapshot(generation, messages, pins, pin_messages) => {
+                    DmHist::Snapshot(generation, messages, pins) => {
                         let other2 = other.clone();
                         let reply = tokio::task::spawn_blocking(move || {
+                            let by_id: HashMap<&str, &DmMessage> =
+                                messages.iter()
+                                    .map(|m| (m.id.as_str(), m))
+                                    .collect();
+                            let pin_messages: Vec<&DmMessage> = pins
+                                .iter()
+                                .filter_map(|id| {
+                                    by_id.get(id.as_str()).copied()
+                                })
+                                .collect();
                             serde_json::json!({
                                 "event": "dm_history",
                                 "nick": other2,
@@ -29684,8 +30094,18 @@ mod tests {
         let mut value = serde_json::to_value(&data).unwrap();
         value["messages"][&chan][0]["timestamp"] = serde_json::json!("lixo");
         value["server"]["name"] = serde_json::json!(12345);
+        // item 22 (pós-2.29.0): campo desconhecido (topo e dentro
+        // de struct em salvage) não some em silêncio — entra no
+        // relatório e o original é preservado por load_data
+        value["campo_do_futuro"] = serde_json::json!({"x": 1});
+        value["server"]["recurso_novo"] = serde_json::json!("ligado");
         let (back, dropped) = parse_data_partial(&value.to_string()).unwrap();
         assert!(!dropped.is_empty());
+        assert!(dropped.iter().any(|d|
+            d.contains("campos desconhecidos")
+                && d.contains("campo_do_futuro")), "{dropped:?}");
+        assert!(dropped.iter().any(|d| d.starts_with("server")),
+                "{dropped:?}");
         assert_eq!(back.messages[&chan].len(), 2);
         assert_eq!(back.messages[&chan][1].content, "também fica");
     }
@@ -31336,6 +31756,16 @@ mod tests {
         assert!(parse_youtube_url("https://www.youtube.com/shorts/dQw4w9WgXcQ").is_some());
         assert!(parse_youtube_url("https://youtu.be/dQw4w9WgXcQ?t=30").is_some());
         assert!(parse_youtube_url("dQw4w9WgXcQ").is_some());
+        // item 22 (pós-2.29.0): esquema maiúsculo e host com
+        // ponto final são o mesmo link
+        assert_eq!(
+            parse_youtube_url("HTTPS://WWW.YOUTUBE.COM./watch?v=dQw4w9WgXcQ")
+                .unwrap().0, "dQw4w9WgXcQ");
+        assert_eq!(
+            parse_youtube_url("Http://youtu.be./dQw4w9WgXcQ?t=30")
+                .unwrap().0, "dQw4w9WgXcQ");
+        assert!(is_youtube_host("www.youtube.com."));
+        assert!(!is_youtube_host("youtube.com.evil.com."));
         // timestamp gigante tem teto de 24h / é recusado
         assert!(parse_timestamp("999999999999").map(|t| t <= 86_400.0).unwrap_or(true));
         assert!(parse_timestamp("1m30s").map(|t| (t - 90.0).abs() < 0.01).unwrap_or(false));
@@ -32057,7 +32487,7 @@ mod tests {
             FrameDecision::Close);
         // autenticado: oversized continua só strike, fecha no teto
         let mut guard = FrameGuard::default();
-        for _ in 0..MAX_OVERSIZED_STRIKES - 1 {
+        for _ in 0..OVERSIZED_STRIKES_TO_CLOSE - 1 {
             assert_eq!(
                 guard.check_text(true, 128 * 1024, 64 * 1024, 1_000),
                 FrameDecision::Drop);
@@ -32097,7 +32527,7 @@ mod tests {
             guard.check_control(true, "pong", 0, 1_000),
             FrameDecision::Accept { renew: true });
         let mut decision = FrameDecision::Accept { renew: false };
-        for _ in 0..MAX_OVERSIZED_STRIKES {
+        for _ in 0..OVERSIZED_STRIKES_TO_CLOSE {
             decision = guard.check_control(true, "binary", 10, 1_000);
         }
         assert_eq!(decision, FrameDecision::Close);
@@ -33231,6 +33661,80 @@ mod tests {
     }
 
     #[test]
+    fn balde_senha_pipe_no_apelido_nao_contorna_agregado() {
+        // item 1 (pós-2.29.0): apelido "xN|yN" rotacionando fazia
+        // o agregado (cortado no último '|') virar balde novo a
+        // cada tentativa — 0/60 barradas. Chave estruturada:
+        // o agregado é o mesmo escopo+IP e barra no 20º erro.
+        let mut map: HashMap<String, AuthAttempts> = HashMap::new();
+        let t0 = 3_000_000;
+        for i in 0..19 {
+            let key = auth_key("servidor", "203.0.113.7",
+                &format!("x{}|y{}", i, i));
+            assert_eq!(register_auth_failure(&mut map, &key, t0 + i),
+                       None, "erro {} ainda livre", i + 1);
+        }
+        // NAT: apelido comum no mesmo IP ainda não está trancado
+        assert_eq!(auth_retry_after(
+            &map, &auth_key("servidor", "203.0.113.7", "Bia"), t0 + 19),
+            None);
+        let key = auth_key("servidor", "203.0.113.7", "x19|y19");
+        assert_eq!(register_auth_failure(&mut map, &key, t0 + 19),
+                   Some(5), "20º erro barra pelo agregado");
+        // qualquer apelido novo (com ou sem pipe) nesse IP espera,
+        // e nem reserva tentativa; outro IP segue livre
+        for name in ["x20|y20", "Bia", "a|b|c", "||"] {
+            let key = auth_key("servidor", "203.0.113.7", name);
+            assert_eq!(auth_retry_after(&map, &key, t0 + 19), Some(5),
+                       "{name} barrado pelo agregado");
+            assert!(reserve_auth_attempt(&mut map, &key, t0 + 19).is_err(),
+                    "{name} nem reserva");
+        }
+        assert_eq!(auth_retry_after(
+            &map, &auth_key("servidor", "198.51.100.9", "x20|y20"),
+            t0 + 19), None);
+        // primário continua 5 por apelido, pipe incluído; dono tem
+        // agregado próprio; código pessoal não ganha agregado
+        let mut map: HashMap<String, AuthAttempts> = HashMap::new();
+        for i in 0..4 {
+            assert_eq!(register_auth_failure(&mut map,
+                &auth_key("dono", "203.0.113.7", "a|b"), t0 + i), None);
+        }
+        assert_eq!(register_auth_failure(&mut map,
+            &auth_key("dono", "203.0.113.7", "a|b"), t0 + 4), Some(5));
+        assert_eq!(auth_retry_after(&map,
+            &auth_key("servidor", "203.0.113.7", "a|b"), t0 + 4), None,
+            "escopos não se misturam");
+        assert_eq!(auth_buckets(
+            &auth_key("codigo", "203.0.113.7", "a|b")).len(), 1);
+        // apelidos que colidiriam na chave velha são baldes distintos
+        assert_ne!(auth_key("servidor", "1.2.3.4", "a|b"),
+                   auth_key("servidor", "1.2.3.4|a", "b"));
+    }
+
+    #[test]
+    fn hash_legado_adulterado_nao_entra_em_panic() {
+        // item 2 (pós-2.29.0): hex_decode fatiava por byte e
+        // quebrava UTF-8 — data.json adulterado = crash loop.
+        assert_eq!(hex_decode("00ff10"), Some(vec![0x00, 0xff, 0x10]));
+        assert_eq!(hex_decode(""), Some(vec![]));
+        for bad in ["éé", "aé", "é", "zz", "0g", "abc", "🦊🦊",
+                    "12 34", "+1", "-1"] {
+            assert_eq!(hex_decode(bad), None, "{bad:?} recusado");
+        }
+        // registro v1 adulterado inteiro: recusa, nunca panic
+        let digest = "00".repeat(32);
+        for stored in [
+            format!("v1$1000$éé${}", digest),
+            format!("v1$1000$abcd$éé{}", &digest[4..]),
+            "v1$1000$🦊🦊$🦊".to_string(),
+            "v1$999999999$abcd$abcd".to_string(),
+        ] {
+            assert!(!verify_pin_hash(&stored, "1234"), "{stored}");
+        }
+    }
+
+    #[test]
     fn referencia_upload_consulta_pontual() {
         let mut data = default_data();
         assert!(!upload_is_referenced(&data, "anexo1"));
@@ -33241,6 +33745,124 @@ mod tests {
         profile.avatar = Some("/uploads/anexo2".into());
         assert!(upload_is_referenced(&data, "anexo2"));
         assert!(!upload_is_referenced(&data, "anexo3"));
+    }
+
+    #[test]
+    fn mencoes_muitos_arrobas_semantica() {
+        // item 3 (pós-2.29.0): texto cheio de @ não muda a
+        // semântica — @todos/@cargo/@nome com fronteira
+        let roles = vec![
+            role280("r1", "Mod Chefe", 10, &[]),
+            role280("r2", "Veteranos", 1, &[]),
+        ];
+        let flood = "@".repeat(2000);
+        assert_eq!(detect_mass_mentions(&flood, &roles),
+                   (false, vec![]));
+        assert!(!content_mentions_name(&flood, "Rafael"));
+        let mixed = format!("{} @todos", "@a ".repeat(400));
+        assert_eq!(detect_mass_mentions(&mixed, &roles),
+                   (true, vec![]));
+        // pontuação final longa apara até casar; token longo sem
+        // alvo não casa nem trava
+        assert_eq!(detect_mass_mentions(
+            &format!("@todos{}", ".".repeat(500)), &roles),
+            (true, vec![]));
+        assert_eq!(detect_mass_mentions(
+            &format!("@{} @Veteranos.", "x".repeat(500)), &roles),
+            (false, vec!["r2".to_string()]));
+        assert_eq!(detect_mass_mentions("oi @ModChefe.", &roles),
+                   (false, vec!["r1".to_string()]));
+        // nome com espaço e fronteiras de sempre
+        assert!(content_mentions_name("oi @Ana Maria!", "Ana Maria"));
+        assert!(!content_mentions_name("oi @Ana Maria2", "Ana Maria"));
+        assert!(!content_mentions_name("email@Ana.com", "Ana"));
+        assert!(content_mentions_name("(@Ana).", "Ana"));
+    }
+
+    #[tokio::test]
+    async fn automod_cache_por_conteudo_nao_por_geracao() {
+        // item 20 (pós-2.29.0): geração global sobe a cada
+        // mensagem e não pode derrotar o cache
+        let mut data = default_data();
+        data.automod.words = vec!["palavrao".into()];
+        let state = test_state(data, "data.json".into());
+        let first = automod_settings(&state).await;
+        mark_dirty(&state); // mensagem comum: geração sobe
+        mark_dirty(&state);
+        let second = automod_settings(&state).await;
+        assert!(Arc::ptr_eq(&first, &second),
+                "mesma configuração = mesmo bundle");
+        // mudar só o flood reaproveita as formas dobradas
+        {
+            let mut data = state.data.lock().await;
+            data.automod.flood_count = 99;
+        }
+        let third = automod_settings(&state).await;
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert!(Arc::ptr_eq(&first.words, &third.words),
+                "lista igual = palavras preparadas reaproveitadas");
+        assert_eq!(third.flood_count, 99);
+        // mudar a lista reprepara
+        {
+            let mut data = state.data.lock().await;
+            data.automod.words = vec!["outra".into()];
+        }
+        let fourth = automod_settings(&state).await;
+        assert!(!Arc::ptr_eq(&third.words, &fourth.words));
+        assert_eq!(fourth.words[0].folded, "outra");
+    }
+
+    #[test]
+    fn chamada_dm_respeita_silenciado_e_download_canal_sumido() {
+        // item 22 (pós-2.29.0)
+        let mut data = default_data();
+        data.notify_prefs.insert("bia".into(), NotifyPrefs {
+            muted_users: vec!["Chato".into()],
+            ..Default::default()
+        });
+        assert!(user_muted_by(&data, "Bia", "chato"));
+        assert!(!user_muted_by(&data, "Bia", "Rafa"));
+        assert!(!user_muted_by(&data, "Rafa", "Chato"));
+        // canal sumido: dono provado e quem subiu baixam o anexo
+        // referenciado; terceiro autenticado, não
+        let attachment = Attachment {
+            id: "anexo1".into(), name: "foto.png".into(), size: 10,
+            mime: "image/png".into(), kind: "image".into(),
+            url: "/uploads/anexo1".into(),
+        };
+        data.messages.entry("sumido".into()).or_default()
+            .push(ChatMessage {
+                id: "m1".into(), channel_id: "sumido".into(),
+                author: "Bia".into(), author_id: "u-bia".into(),
+                content: String::new(), timestamp: 0, edited: false,
+                reactions: vec![], reply_to: None,
+                attachment: Some(attachment), system: false,
+                link_preview: None, mention_everyone: false,
+                mention_role_ids: vec![],
+            });
+        let meta = UploadMeta {
+            id: "anexo1".into(), disk_name: "anexo1.png".into(),
+            original_name: "foto.png".into(), size: 10,
+            mime: "image/png".into(), kind: "image".into(),
+            uploader: "Bia".into(), created_at: 0,
+            context_kind: "channel".into(),
+            context_id: "sumido".into(), uploader_id: "u-bia".into(),
+        };
+        let session = |name: &str, is_owner: bool| UploadSession {
+            name: name.into(),
+            user_id: format!("u-{}", profile_key(name)),
+            is_owner, invite_hash: String::new(),
+            expires_at_ms: i64::MAX, senha_epoch: 0, dono_epoch: 0,
+            pin_fingerprint: String::new(),
+            device_fingerprint: String::new(),
+        };
+        assert!(upload_authorized(&data, &meta,
+            Some(&session("Rafa", true))), "dono provado baixa");
+        assert!(upload_authorized(&data, &meta,
+            Some(&session("Bia", false))), "quem subiu baixa");
+        assert!(!upload_authorized(&data, &meta,
+            Some(&session("Ana", false))), "terceiro não baixa");
+        assert!(!upload_authorized(&data, &meta, None));
     }
 
     #[test]
@@ -33257,12 +33879,43 @@ mod tests {
         assert_eq!(guard.check_control(true, "ping", 0, 1_000),
                    FrameDecision::Close);
         let mut guard = FrameGuard::default();
-        for _ in 0..MAX_OVERSIZED_STRIKES - 1 {
+        for _ in 0..OVERSIZED_STRIKES_TO_CLOSE - 1 {
             assert_eq!(
                 guard.check_control(true, "binary", 10, 1_000),
                 FrameDecision::Accept { renew: false });
         }
         assert_eq!(guard.check_control(true, "binary", 10, 1_000),
+                   FrameDecision::Close);
+        // pré-login: orçamento de quadros inclusivo igual ao de
+        // controle (240 cabem, 241º fecha) e o de bytes idem
+        // (256 KiB exatos cabem, 1 byte além fecha) — item 22
+        let mut guard = FrameGuard::default();
+        for _ in 0..MAX_PRELOGIN_FRAMES_PER_WINDOW {
+            assert_eq!(
+                guard.check_text(false, 1, 16 * 1024, 1_000),
+                FrameDecision::Accept { renew: true });
+        }
+        assert_eq!(guard.check_text(false, 1, 16 * 1024, 1_000),
+                   FrameDecision::Close);
+        let mut guard = FrameGuard::default();
+        for _ in 0..(MAX_PRELOGIN_BYTES_PER_WINDOW
+            / MAX_PRELOGIN_FRAME_BYTES)
+        {
+            assert_eq!(
+                guard.check_text(false, MAX_PRELOGIN_FRAME_BYTES,
+                                 MAX_PRELOGIN_FRAME_BYTES, 1_000),
+                FrameDecision::Accept { renew: true });
+        }
+        assert_eq!(guard.check_text(false, 1, 16 * 1024, 1_000),
+                   FrameDecision::Close);
+        // strike de texto grande fecha NO N-ésimo, como o binário
+        let mut guard = FrameGuard::default();
+        for _ in 0..OVERSIZED_STRIKES_TO_CLOSE - 1 {
+            assert_eq!(
+                guard.check_text(true, 128 * 1024, 64 * 1024, 1_000),
+                FrameDecision::Drop);
+        }
+        assert_eq!(guard.check_text(true, 128 * 1024, 64 * 1024, 1_000),
                    FrameDecision::Close);
     }
 }

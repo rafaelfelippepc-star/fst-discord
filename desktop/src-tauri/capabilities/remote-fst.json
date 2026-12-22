@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "remote-fst",
-  "description": "Pagina do servidor FST pode sincronizar atalhos/presenca/voz, avisar mencao e pedir atualizacao. A lista de sufixos de tunel e so a porta de entrada inicial do Tauri: dominio proprio/LAN/porta customizada entram pela capability dinamica da origem EXATA salva, e o Rust recusa todo comando se a URL atual nao for o servidor SALVO, com rate limit. Nenhuma permissao notification:* e exposta.",
+  "description": "Pagina do servidor FST pode sincronizar atalhos/presenca/voz, avisar mencao e pedir atualizacao. A lista de sufixos de tunel e so a porta de entrada inicial do Tauri: dominio proprio/LAN/porta customizada entram pela capability dinamica da origem EXATA salva, e o Rust recusa todo comando se a URL atual nao for o servidor SALVO, com rate limit. Nenhuma permissao notification:* e exposta. Shim __TAURI__ so existe no frame principal (pos-2.29.0 item 19): iframe embutido pela pagina nao recebe invoke, e o Rust confere a URL da janela contra o servidor salvo em todo comando.",
   "windows": [
     "main"
   ],

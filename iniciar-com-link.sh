@@ -20,7 +20,40 @@
 # sha256_esperado_cloudflared pelos da página oficial da release nova
 # ("SHA256 Checksums") — versão e hashes juntos, sempre.
 set -u
-cd "$(dirname "$0")" || exit 1
+# Symlink p/ este script (pos-2.29.0 item 30): resolve o
+# caminho real antes do cd (ver iniciar.sh).
+_fst_script="$0"
+while [ -L "$_fst_script" ]; do
+  _fst_dir="$(cd "$(dirname "$_fst_script")" && pwd)" || exit 1
+  _fst_script="$(readlink "$_fst_script")"
+  case "$_fst_script" in /*) ;; *) _fst_script="$_fst_dir/$_fst_script" ;; esac
+done
+cd "$(dirname "$_fst_script")" || exit 1
+unset _fst_script _fst_dir
+# Variavel herdada VAZIA (pos-2.29.0 item 15): FST_SENHA=""
+# gerava senha nova aqui, mas FST_DONO_SENHA=""/FST_PORT=""
+# herdados seguiam p/ o servidor/compilacao como erro ou
+# valor torto. Vazia = apagada, com aviso (ver iniciar.sh).
+for _fst_var in FST_SENHA FST_DONO_SENHA FST_PORT; do
+  if [ -n "${!_fst_var+x}" ] && [ -z "${!_fst_var}" ]; then
+    echo "[AVISO] $_fst_var estava definida mas VAZIA no ambiente; ignorando (vale como nao definida)."
+    unset "$_fst_var"
+  fi
+done
+unset _fst_var
+# CARGO_TARGET_DIR herdado (pos-2.29.0 item 16): build numa
+# pasta, execucao do binario velho em ./target. Neutralizado.
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+  echo "[AVISO] CARGO_TARGET_DIR do ambiente ignorado neste lancador (build e execucao ficam em ./target)."
+  unset CARGO_TARGET_DIR
+fi
+# Ambiente Git herdado (pos-2.29.0 item 28): GIT_DIR/
+# GIT_WORK_TREE/GIT_INDEX_FILE e cia. apontavam o publicar do
+# link p/ OUTRO repositorio/indice. Neutralizados aqui; o
+# indice temporario do publicar_link e definido por comando.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE \
+  GIT_PREFIX GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM
 # HOME ausente (cron/systemd) nao derruba com set -u (item 40).
 [ -n "${HOME:-}" ] && export PATH="$HOME/.cargo/bin:$PATH"
 
@@ -143,12 +176,39 @@ saude_fst() {
   # --noproxy: health local/link nunca vai pelo proxy do ambiente
   # (http_proxy herdado mandava 127.0.0.1 p/ fora e a conferencia
   # falhava/confirmava pelo caminho errado).
-  curl -q -fsS --noproxy '*' --max-time "$2" "$1" 2>/dev/null \
-    | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'
+  # Corpo EXATO (pos-2.29.0 item 30): substring passava com
+  # outro servico/JSON contendo "status":"ok".
+  local corpo
+  corpo="$(curl -q -fsS --noproxy '*' --max-time "$2" "$1" 2>/dev/null)" || return 1
+  corpo="$(printf '%s' "$corpo" | tr -d '[:space:]')"
+  [ "$corpo" = '{"status":"ok"}' ]
+}
+
+# URL sem credencial p/ tela/log (pos-2.29.0 item 14): remote
+# com usuario:token@ (ou ?token=) nao ecoa o segredo.
+mascarar_url() {
+  printf '%s' "$1" | sed -E \
+    -e 's#(://)[^/@[:space:]]+@#\1***@#g' \
+    -e 's#([?&]([Tt]oken|[Aa]ccess_token|[Pp]assword|[Ss]enha|[Ss]ecret|[Kk]ey)=)[^&#[:space:]]+#\1***#g'
+}
+
+# Comprimento em caracteres, nao bytes de locale (item 30).
+comprimento_texto() {
+  local n
+  n="$(printf '%s' "$1" | LC_ALL=C.UTF-8 wc -m 2>/dev/null | tr -d ' ')"
+  case "$n" in ''|*[!0-9]*)
+    n="$(printf '%s' "$1" | LC_ALL=en_US.UTF-8 wc -m 2>/dev/null | tr -d ' ')" ;;
+  esac
+  case "$n" in ''|*[!0-9]*) n="${#1}" ;; esac
+  printf '%s' "$n"
 }
 
 porta_ocupada() {
-  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+  # /dev/tcp pega listener IPv4; ss (quando existe) pega tambem
+  # o IPv6-only, que o servidor descobriria so na subida (30).
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0
+  command -v ss >/dev/null 2>&1 \
+    && ss -ltn 2>/dev/null | grep -Eq "[:.]$1[[:space:]]"
 }
 
 abrir_navegador() {
@@ -318,16 +378,37 @@ publicar_link() {
   # Arquivo local so depois de conferir o publicado (item 8):
   # zerar antes apagava link de outra ligacao quando a limpeza
   # era recusada. Limpar so zera o local se for o desta ligacao.
+  # Pos-2.29.0 item 12: falha ao gravar o link LOCAL nao e
+  # ignorada. Publicar no GitHub sem gravar o local deixava os
+  # apps conectando num host que o servidor NAO liberou (ele
+  # libera o host do link-atual.txt local) — sucesso anunciado,
+  # ninguem entra. Paridade com o PUBLICAR-LINK.ps1: gravar
+  # devolve status e toda falha local vira publicacao falhada
+  # (quem chama tenta de novo; o retry do laco principal cobre).
   gravar_local() {
     if [ -n "$novo_link" ]; then
-      printf '%s\n' "$novo_link" > link-atual.txt
+      if ! printf '%s\n' "$novo_link" > link-atual.txt 2>/dev/null; then
+        echo "[AVISO] Nao consegui gravar o link-atual.txt local (permissao/disco?); publicacao marcada como falhada."
+        return 1
+      fi
+      # Confere o que ficou gravado (disco cheio no meio etc.).
+      local conferido=""
+      conferido="$(tr -d '[:space:]' < link-atual.txt 2>/dev/null)"
+      if [ "$conferido" != "$novo_link" ]; then
+        echo "[AVISO] O link-atual.txt local nao confere com o link; publicacao marcada como falhada."
+        return 1
+      fi
     else
       local local_atual=""
-      [ -f link-atual.txt ] && local_atual="$(tr -d '[:space:]' < link-atual.txt)"
+      [ -f link-atual.txt ] && local_atual="$(tr -d '[:space:]' < link-atual.txt 2>/dev/null)"
       if [ -z "$local_atual" ] || [ "$local_atual" = "$esperado" ]; then
-        : > link-atual.txt
+        if ! : > link-atual.txt 2>/dev/null; then
+          echo "[AVISO] Nao consegui limpar o link-atual.txt local (permissao/disco?); limpeza marcada como falhada."
+          return 1
+        fi
       fi
     fi
+    return 0
   }
   command -v git >/dev/null 2>&1 || { gravar_local; return 1; }
   [ -d .git ] || { gravar_local; return 1; }
@@ -345,7 +426,7 @@ publicar_link() {
     's#^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)##; s#\.git$##; s#/$##')
   if [ "$(printf '%s' "$origin_repo" | tr '[:upper:]' '[:lower:]')" \
        != "$(printf '%s' "$conf_repo" | tr '[:upper:]' '[:lower:]')" ]; then
-    echo "[AVISO] Origin ($origin_repo) nao e o repo dos apps ($conf_repo); link nao publicado."
+    echo "[AVISO] Origin ($(mascarar_url "$origin_repo")) nao e o repo dos apps ($conf_repo); link nao publicado."
     gravar_local
     return 1
   fi
@@ -365,7 +446,7 @@ publicar_link() {
       's#^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)##; s#\.git$##; s#/$##')
     if [ "$(printf '%s' "$push_repo" | tr '[:upper:]' '[:lower:]')" \
          != "$(printf '%s' "$conf_repo" | tr '[:upper:]' '[:lower:]')" ]; then
-      echo "[AVISO] URL de push do origin ($push_url) nao e o repo dos apps ($conf_repo); link nao publicado."
+      echo "[AVISO] URL de push do origin ($(mascarar_url "$push_url")) nao e o repo dos apps ($conf_repo); link nao publicado."
       gravar_local
       return 1
     fi
@@ -383,14 +464,22 @@ EOF
     if git cat-file -e origin/main:link-atual.txt 2>/dev/null; then
       atual="$(git show origin/main:link-atual.txt 2>/dev/null | tr -d '[:space:]')"
     fi
-    if [ "$atual" = "$novo_link" ]; then gravar_local; return 0; fi
+    if [ "$atual" = "$novo_link" ]; then gravar_local; return $?; fi
     # Limpar so o link DESTA ligacao (5/8): esperado vazio nao
     # apaga link de outra ligacao; quem limpa diz qual e o seu.
     if [ -z "$novo_link" ] && [ -n "$atual" ] \
        && [ "$atual" != "$esperado" ]; then
       echo "Link publicado e de outra ligacao; nao limpo."
       gravar_local
-      return 0
+      return $?
+    fi
+    # Item 12: link NOVO so publica se o local gravar ANTES —
+    # publicar sem o host liberado localmente mandava os apps
+    # p/ um endereco que o servidor recusa. Falhou local =
+    # nao publica e quem chama tenta de novo.
+    if [ -n "$novo_link" ] && ! gravar_local; then
+      echo "[AVISO] Link NAO publicado: sem gravar o link-atual.txt local o servidor nao libera o host."
+      return 1
     fi
     local indice_tmp blob arvore commit
     indice_tmp="$(mktemp "${TMPDIR:-/tmp}/fst-link-index.XXXXXX")" || return 1
@@ -430,7 +519,10 @@ EOF
       return 1
     fi
     if GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=20 git push -q origin "$commit:main" 2>/dev/null; then
-      gravar_local
+      if ! gravar_local; then
+        echo "[AVISO] Link foi p/ o GitHub, mas o local nao gravou: o servidor pode nao liberar o host ate a proxima tentativa."
+        return 1
+      fi
       if [ -n "$novo_link" ]; then
         echo "Link publicado: quem tem o app conecta sozinho ao abrir."
       else
@@ -568,10 +660,10 @@ main() {
   fi
   # Senha fraca definida na mao (30): link publico na internet;
   # avisa sem ecoar e sem bloquear (a escolha e do dono).
-  if [ "${#FST_SENHA}" -lt 12 ]; then
+  if [ "$(comprimento_texto "$FST_SENHA")" -lt 12 ]; then
     echo "[AVISO] A senha do servidor tem menos de 12 caracteres e o link fica publico na internet. Considere uma senha longa (ou nao defina FST_SENHA p/ gerar uma forte a cada ligacao)."
   fi
-  if [ -n "${FST_DONO_SENHA:-}" ] && [ "${#FST_DONO_SENHA}" -lt 12 ]; then
+  if [ -n "${FST_DONO_SENHA:-}" ] && [ "$(comprimento_texto "$FST_DONO_SENHA")" -lt 12 ]; then
     echo "[AVISO] A senha de DONO tem menos de 12 caracteres (poderes de moderacao). Considere uma senha longa e diferente da do servidor."
   fi
 
@@ -591,7 +683,15 @@ main() {
   # Link velho nao vale nesta ligacao (56): limpa o arquivo local ja
   # (o servidor nao libera host antigo); o publicado e trocado/limpo
   # quando o tunel sobe ou falha.
-  : > link-atual.txt
+  # Item 12: nao conseguir limpar/gravar o local e erro alto —
+  # seguir anunciava link com host nao liberado (ou host velho
+  # liberado) sem ninguem saber.
+  if ! : > link-atual.txt 2>/dev/null; then
+    echo "[ERRO] Nao consegui gravar o link-atual.txt nesta pasta"
+    echo "       (permissao/disco?). Sem ele o servidor nao libera"
+    echo "       o host do link. Corrija e rode de novo."
+    exit 1
+  fi
   encerrar() {
     # Segundo Ctrl+C durante a limpeza e ignorado (46): nao orfana
     # servidor/tunel nem deixa link velho publicado.
@@ -637,7 +737,8 @@ main() {
       local esperado_limpeza="${link:-$link_anterior}"
       limpar_link_com_retry "$esperado_limpeza"
     else
-      : > link-atual.txt
+      : > link-atual.txt 2>/dev/null \
+        || echo "[AVISO] Nao consegui limpar o link-atual.txt local."
     fi
     # Pasta temporaria do cloudflared (macOS) nao acumula a cada ligacao.
     [ -n "$PASTA_CLOUDFLARED_TMP" ] && rm -rf "$PASTA_CLOUDFLARED_TMP"

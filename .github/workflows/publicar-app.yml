@@ -14,22 +14,12 @@ on:
   push:
     branches: [main]
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
-    # Pos-2.23.0 item 1: ligar/desligar o link publica SO o
-    # link-atual.txt (commit isolado); isso nao dispara a suite
-    # inteira. paths-ignore so pula quando TODOS os arquivos do
-    # push estao na lista: push que mistura link + codigo testa
-    # normalmente. Push de tag de versao nao e so-link (a versao
-    # muda nos arquivos), entao a release nao e pulada por isto.
-    paths-ignore:
-      - "link-atual.txt"
-      # So docs (item 37): suite inteira nao roda p/ README.
-      # Tag de versao muda arquivos de versao, entao a release
-      # nao e pulada por isto.
-      - "**/*.md"
+    # SEM paths-ignore (pos-2.29.0 item 32): ele valia tambem
+    # p/ push de TAG — tag manual num commit so-docs/so-link
+    # pulava a release inteira em silencio. O pulo de so-link/
+    # so-docs agora e decisao do job preparar, so p/ push da
+    # main e PR; tag e dispatch nunca pulam.
   pull_request:
-    paths-ignore:
-      - "link-atual.txt"
-      - "**/*.md"
   workflow_dispatch:
     inputs:
       tag:
@@ -76,13 +66,56 @@ jobs:
           BEFORE_SHA: ${{ github.event.before }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          INPUT_TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
           rodar=true
           docker=true
           bundle=true
-          if [ "$GITHUB_EVENT_NAME" = "push" ] && \
+          # Dispatch texto livre validado CEDO (item 32): tag
+          # fora do formato ou inexistente falhava so no meio
+          # dos jobs (checkout/versao), gastando a suite.
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            if ! printf '%s' "$INPUT_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::Tag do dispatch invalida: '$INPUT_TAG' (esperado vX.Y.Z)"
+              exit 1
+            fi
+            if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$INPUT_TAG" \
+                >/dev/null 2>&1; then
+              echo "::error::Tag $INPUT_TAG nao existe neste repositorio"
+              exit 1
+            fi
+          fi
+          # Arquivos do push/PR (compare) uma vez so: decide o
+          # pulo so-link/so-docs, docker e bundle. Tag/dispatch
+          # nao entram (nunca pulam). Falha/base desconhecida/
+          # truncado = arquivos vazio = roda tudo.
+          arquivos=""
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] || \
+             { [ "$GITHUB_EVENT_NAME" = "push" ] && \
+               [ "$GITHUB_REF" = "refs/heads/main" ]; }; then
+            if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+              base_cmp="$BASE_SHA"; head_cmp="$HEAD_SHA"
+            else
+              base_cmp="$BEFORE_SHA"; head_cmp="$GITHUB_SHA"
+            fi
+            case "$base_cmp" in
+              ""|0000000000000000000000000000000000000000) ;;
+              *) arquivos="$(gh api --paginate \
+                   "repos/$GITHUB_REPOSITORY/compare/$base_cmp...$head_cmp" \
+                   --jq '.files[].filename' 2>/dev/null || true)"
+                 if [ "$(printf '%s\n' "$arquivos" | wc -l)" -ge 300 ]; then
+                   arquivos=""
+                 fi ;;
+            esac
+          fi
+          if [ -n "$arquivos" ] && ! printf '%s\n' "$arquivos" | \
+               grep -Ev '^(link-atual\.txt|.*\.md)$' | grep -q .; then
+            rodar=false; docker=false; bundle=false
+            echo "Push/PR so de link-atual.txt/docs: suite pulada (tag/dispatch nunca pulam)."
+          fi
+          if [ "$rodar" = "true" ] && [ "$GITHUB_EVENT_NAME" = "push" ] && \
              [ "$GITHUB_REF" = "refs/heads/main" ]; then
             # Tag ESPECIFICA da versao deste commit (Cargo.toml),
             # sem listar todas as tags do repo a cada push: o
@@ -107,8 +140,34 @@ jobs:
                   --jq '.object.sha' 2>/dev/null || true)"
               fi
               if [ -n "$tag_sha" ] && [ "$tag_sha" = "$GITHUB_SHA" ]; then
-                rodar=false
-                echo "Commit ja tem a tag v$versao: a execucao da tag testa e publica; esta da main nao duplica."
+                # Dedupe com sinal (item 32): main verde pulando
+                # enquanto a execucao da tag FALHOU era verde
+                # enganoso. Espera a execucao da tag aparecer
+                # (poll curto); falhou/cancelou = main testa.
+                # Residuo: tag que falha DEPOIS desta decisao
+                # nao volta p/ a main ja concluida — re-rodar a
+                # main testa (a tag vermelha continua visivel).
+                conclusao=""
+                for _ in 1 2 3 4 5 6 7 8 9; do
+                  conclusao="$(gh api \
+                    "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$GITHUB_SHA&event=push&per_page=20" \
+                    --jq "[.workflow_runs[] | select(.head_branch == \"v$versao\")] | first | (.conclusion // .status // \"\")" \
+                    2>/dev/null || true)"
+                  [ -n "$conclusao" ] && [ "$conclusao" != "null" ] && break
+                  sleep 10
+                done
+                case "$conclusao" in
+                  failure|cancelled|timed_out|startup_failure)
+                    echo "Execucao da tag v$versao terminou em $conclusao: a main testa em vez de pular."
+                    ;;
+                  ""|null)
+                    echo "Execucao da tag v$versao nao apareceu; a main testa (nunca pula no escuro)."
+                    ;;
+                  *)
+                    rodar=false
+                    echo "Commit ja tem a tag v$versao (execucao: $conclusao): quem testa e publica e a tag."
+                    ;;
+                esac
               fi
             fi
           fi
@@ -120,22 +179,8 @@ jobs:
           if [ "$rodar" = "false" ]; then
             docker=false
             bundle=false
-          elif [ "$GITHUB_EVENT_NAME" = "push" ] && \
-               [ "$GITHUB_REF" = "refs/heads/main" ] || \
-               [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-              base="$BASE_SHA"; head="$HEAD_SHA"
-            else
-              base="$BEFORE_SHA"; head="$GITHUB_SHA"
-            fi
-            case "$base" in
-              ""|0000000000000000000000000000000000000000) ;;
-              *)
-                arquivos="$(gh api --paginate \
-                  "repos/$GITHUB_REPOSITORY/compare/$base...$head" \
-                  --jq '.files[].filename' 2>/dev/null || true)"
-                if [ -n "$arquivos" ] && \
-                   [ "$(printf '%s\n' "$arquivos" | wc -l)" -lt 300 ]; then
+          elif [ -n "$arquivos" ]; then
+                if true; then
                   if ! printf '%s\n' "$arquivos" | grep -Eq \
                      '^(Dockerfile|docker-compose\.yml|Caddyfile|instalar-na-nuvem\.sh|\.dockerignore|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.github/workflows/publicar-app\.yml|src/|web/)'; then
                     docker=false
@@ -146,14 +191,16 @@ jobs:
                   # instalador em todo push era o passo mais caro
                   # p/ mudanca que nao toca o app. Tag/dispatch
                   # sempre compilam (compilar, sem condicao).
+                  # web/ e src/main.rs entram (item 32): mudanca
+                  # na pagina/servidor quebra o contrato com o
+                  # desktop (comandos do shim, eventos, rotas) e
+                  # o cargo test do app era pulado justo ai.
                   if ! printf '%s\n' "$arquivos" | grep -Eq \
-                     '^(desktop/|\.github/workflows/publicar-app\.yml|PUBLICAR-VERSAO\.mjs|rust-toolchain\.toml)'; then
+                     '^(desktop/|web/|src/main\.rs|\.github/workflows/publicar-app\.yml|PUBLICAR-VERSAO\.mjs|rust-toolchain\.toml)'; then
                     bundle=false
                     echo "Sem mudanca no desktop neste push/PR: bundle de teste pulado."
                   fi
                 fi
-                ;;
-            esac
           fi
           echo "rodar=$rodar" >> "$GITHUB_OUTPUT"
           echo "docker=$docker" >> "$GITHUB_OUTPUT"
@@ -341,10 +388,13 @@ jobs:
         timeout-minutes: 10
         run: |
           bash -n iniciar.sh iniciar-com-link.sh instalar-na-nuvem.sh
-          # Sem shellcheck o lint NAO passa em silencio: falha alto.
-          command -v shellcheck
-          shellcheck --version | head -n 2
-          shellcheck -S warning iniciar.sh iniciar-com-link.sh instalar-na-nuvem.sh
+          # Shellcheck PINADO por imagem (item 32): o do runner
+          # flutuava de versao e o lint mudava sem mudanca nossa.
+          docker run --rm -v "$PWD:/mnt" -w /mnt \
+            koalaman/shellcheck:v0.10.0 --version | head -n 2
+          docker run --rm -v "$PWD:/mnt" -w /mnt \
+            koalaman/shellcheck:v0.10.0 -S warning \
+            iniciar.sh iniciar-com-link.sh instalar-na-nuvem.sh
       # Pos-2.28.0 item 29: piso Node 20 declarado (engines/.nvmrc)
       # testado de verdade, leve: os outros jobs usam Node 24 e
       # sintaxe/API nova passava aqui e quebrava no PC com Node
@@ -356,7 +406,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         timeout-minutes: 5
         with:
-          node-version: 20
+          node-version: 20.19.0
           package-manager-cache: false
       - name: Piso Node 20 (sintaxe e publicador)
         timeout-minutes: 5
@@ -590,7 +640,10 @@ jobs:
               "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
               "192.168.0.0/16", "198.18.0.0/15", "240.0.0.0/4",
               "::1/128", "fc00::/7", "fe80::/10", "2001:db8::/32",
-              "100::/64", "64:ff9b::/96"]
+              "100::/64", "64:ff9b::/96",
+              # Pos-2.29.0 item 31: transicao/benchmarking/ORCHID
+              "2001::/32", "2001:2::/48", "2001:20::/28",
+              "2002::/16"]
           for rede_txt in exigidas:
               rede = ipaddress.ip_network(rede_txt)
               confere(any(a.version == rede.version and

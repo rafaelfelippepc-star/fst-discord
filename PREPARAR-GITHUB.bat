@@ -3,6 +3,16 @@ chcp 65001 >nul
 title FST - preparar GitHub
 cd /d "%~dp0"
 setlocal EnableDelayedExpansion
+rem PowerShell ausente (pos-2.29.0 item 29): sem ele, checagem
+rem via powershell devolvia 9009 e era lida como resultado real
+rem (senha curta/dono igual/health). Erro honesto ja no inicio.
+where powershell >nul 2>nul
+if errorlevel 1 (
+  echo [ERRO] O PowerShell nao foi encontrado neste Windows.
+  echo        Ele e necessario p/ este script funcionar direito.
+  pause
+  exit /b 1
+)
 set "GIT_TERMINAL_PROMPT=0"
 rem Rede travada nao pendura ls-remote/fetch/push p/ sempre (30)
 set "GIT_HTTP_LOW_SPEED_LIMIT=1"
@@ -67,6 +77,17 @@ if errorlevel 1 (
 
 rem --- chave de assinatura das atualizacoes (fora do repositorio) ---
 set "CHAVE_DIR=%USERPROFILE%\.fst"
+rem Symlink/junction recusado (pos-2.29.0 item 29): .fst ou
+rem updater.key como link apontava a chave p/ outro lugar
+rem (pasta sincronizada/compartilhada) e icacls/geracao seguiam
+rem o link em silencio. Reparse point = para aqui.
+powershell -NoProfile -Command "foreach ($c in @($env:USERPROFILE + '\.fst', $env:USERPROFILE + '\.fst\updater.key', $env:USERPROFILE + '\.fst\updater.key.pub')) { $i=Get-Item -LiteralPath $c -Force -ErrorAction SilentlyContinue; if ($i -and ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { exit 1 } }; exit 0"
+if errorlevel 1 (
+  echo [ERRO] %CHAVE_DIR% ou a chave e um link ^(symlink/junction^).
+  echo        Nao sigo link com a chave privada: apague o link e
+  echo        deixe a pasta/arquivo de verdade em %CHAVE_DIR%.
+  pause & exit /b 1
+)
 if not exist "%CHAVE_DIR%" mkdir "%CHAVE_DIR%"
 rem Pos-2.28.0 item 31: pasta da chave com ACL RESTRITA (so este
 rem usuario + SYSTEM, sem heranca). Pasta pre-criada com ACL larga
@@ -162,6 +183,14 @@ if errorlevel 1 (
     echo [ERRO] Sem nome p/ commit. Configure: git config user.name "Seu Nome"
     pause & exit /b 1
   )
+  rem Aspas/controle no nome quebram o git config "..." (item 29)
+  set "FST_TMP_VALOR=!NOME_GIT!"
+  powershell -NoProfile -Command "if ($env:FST_TMP_VALOR -match '[\x22\x00-\x1f]') { exit 1 } else { exit 0 }"
+  if errorlevel 1 (
+    echo [ERRO] Nome com aspas/caractere de controle nao vale p/ commit.
+    echo        Configure na mao: git config user.name "Seu Nome"
+    pause & exit /b 1
+  )
   git config user.name "!NOME_GIT!"
   if errorlevel 1 (
     echo [ERRO] Nao consegui gravar o user.name. Nada foi enviado.
@@ -172,7 +201,21 @@ rem EMAIL limpo antes (22): herdado do ambiente, ele sobrescrevia
 rem o user.email ja configurado mesmo sem o set /p rodar.
 set "EMAIL="
 git config user.email >nul 2>nul || set /p "EMAIL=Seu e-mail do GitHub: "
-if defined EMAIL git config user.email "!EMAIL!"
+if defined EMAIL (
+  set "FST_TMP_VALOR=!EMAIL!"
+  powershell -NoProfile -Command "if ($env:FST_TMP_VALOR -match '[\x22\x00-\x20]') { exit 1 } else { exit 0 }"
+  if errorlevel 1 (
+    echo [ERRO] E-mail com aspas/espaco/controle nao vale.
+    echo        Configure na mao: git config user.email "voce@exemplo.com"
+    pause & exit /b 1
+  )
+  git config user.email "!EMAIL!"
+  if errorlevel 1 (
+    echo [ERRO] Nao consegui gravar o user.email. Nada foi enviado.
+    pause & exit /b 1
+  )
+)
+set "FST_TMP_VALOR="
 rem Branch tem que ser main (58). Primeira vez SEM commits:
 rem rev-parse --abbrev-ref HEAD devolve "HEAD" (branch ainda nao
 rem nasceu) e o script recusava a propria branch main recem-criada.
@@ -222,7 +265,8 @@ rem Remote: se ja existe apontando p/ outro lugar, nao troca em silencio
 set "REMOTE_ATUAL="
 for /f "delims=" %%U in ('git remote get-url origin 2^>nul') do set "REMOTE_ATUAL=%%U"
 if defined REMOTE_ATUAL if /i not "!REMOTE_ATUAL!"=="!REPO_URL!" (
-  echo [AVISO] Remote origin atual: !REMOTE_ATUAL!
+  call :mascara_url "!REMOTE_ATUAL!"
+  echo [AVISO] Remote origin atual: !URL_MASCARADA!
   echo         Vou trocar para:     !REPO_URL!
 )
 rem Pushurls conferidas ANTES de apagar o remote (23): o
@@ -241,7 +285,8 @@ for /f "delims=" %%U in ('git remote get-url --push --all origin 2^>nul') do (
 set "PUSH_URL_TMP="
 if defined PUSH_URL_ERRADA (
   echo [ERRO] O origin ja tem URL de push diferente da informada:
-  echo        !PUSH_URL_ERRADA!
+  call :mascara_url "!PUSH_URL_ERRADA!"
+  echo        !URL_MASCARADA!
   echo        Nada foi apagado nem enviado. Se essa pushurl e
   echo        intencional ^(espelho^), ajuste na mao com:
   echo        git remote set-url --push origin !REPO_URL!
@@ -258,7 +303,8 @@ for /f "delims=" %%U in ('git remote get-url --push --all origin 2^>nul') do (
   if /i "%%U"=="!REPO_URL!" ( set "PUSH_URL_OK=1" ) else ( set "PUSH_URL_ERRADA=%%U" )
 )
 if defined PUSH_URL_ERRADA (
-  echo [ERRO] Uma URL de push do origin ^(!PUSH_URL_ERRADA!^) nao e a informada.
+  call :mascara_url "!PUSH_URL_ERRADA!"
+  echo [ERRO] Uma URL de push do origin ^(!URL_MASCARADA!^) nao e a informada.
   echo        Confira com: git remote -v
   pause & exit /b 1
 )
@@ -299,8 +345,16 @@ if errorlevel 1 (
   echo         Depois, limpe tambem o historico Win+V.
   type "%CHAVE_DIR%\updater.key" | clip
 )
+rem Confere o que ficou na area (item 29): anunciar "JA ESTA
+rem COPIADA" sem conferir fazia colar outra coisa no secret.
+powershell -NoProfile -STA -Command "Add-Type -AssemblyName System.Windows.Forms; try { $bruto=Get-Content -LiteralPath $env:FST_CHAVE_ARQUIVO -Raw; $chave=if ($bruto) { $bruto.Trim() } else { '' }; if ($chave -and [System.Windows.Forms.Clipboard]::GetText().Trim() -eq $chave) { exit 0 } else { exit 1 } } catch { exit 1 }"
 if errorlevel 1 (
-  echo [ERRO] Nao consegui copiar a chave para a area de transferencia.
+  echo [AVISO] A area de transferencia nao confere com a chave; tentando copia comum...
+  type "%CHAVE_DIR%\updater.key" | clip
+  powershell -NoProfile -STA -Command "Add-Type -AssemblyName System.Windows.Forms; try { $bruto=Get-Content -LiteralPath $env:FST_CHAVE_ARQUIVO -Raw; $chave=if ($bruto) { $bruto.Trim() } else { '' }; if ($chave -and [System.Windows.Forms.Clipboard]::GetText().Trim() -eq $chave) { exit 0 } else { exit 1 } } catch { exit 1 }"
+)
+if errorlevel 1 (
+  echo [ERRO] Nao consegui copiar a chave para a area de transferencia ^(conferido^).
   echo Rode manualmente, sem abrir o arquivo:  type "%CHAVE_DIR%\updater.key" ^| clip
   pause & exit /b 1
 )
@@ -334,3 +388,11 @@ set "FST_CHAVE_ARQUIVO="
 echo Se o historico da area de transferencia (Win+V) estiver
 echo ligado, abra o Win+V e confira/limpe o historico tambem.
 pause
+
+rem --- sub-rotina: mascara credencial de URL p/ tela (item 14) ---
+:mascara_url
+set "FST_TMP_URL=%~1"
+set "URL_MASCARADA=(url oculta)"
+for /f "delims=" %%M in ('powershell -NoProfile -Command "$u=$env:FST_TMP_URL -replace '([a-z][a-z0-9+.-]*://)[^/@\s]+@','$1***@'; $u -replace '([?&](token|access_token|password|senha|secret|key)=)[^&#\s]+','$1***'"') do set "URL_MASCARADA=%%M"
+set "FST_TMP_URL="
+goto :eof

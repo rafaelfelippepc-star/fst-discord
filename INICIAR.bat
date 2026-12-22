@@ -23,6 +23,20 @@ echo   FST - Discord caseiro v2
 echo ==================================================
 echo.
 
+rem PowerShell ausente (pos-2.29.0 item 29): sem ele, checagem
+rem via powershell devolvia 9009 e era lida como resultado real
+rem (senha curta/dono igual/health). Erro honesto ja no inicio.
+where powershell >nul 2>nul
+if errorlevel 1 (
+  echo [ERRO] O PowerShell nao foi encontrado neste Windows.
+  echo        Ele e necessario p/ este script funcionar direito.
+  pause
+  exit /b 1
+)
+rem CARGO_TARGET_DIR herdado (item 16): compilava p/ outra pasta
+rem e executava o binario VELHO de target\release.
+if defined CARGO_TARGET_DIR echo [AVISO] CARGO_TARGET_DIR do ambiente ignorado ^(build e execucao sempre em target\release daqui^).
+set "CARGO_TARGET_DIR="
 where cargo >nul 2>nul
 if errorlevel 1 (
   if exist "%USERPROFILE%\.cargo\bin\cargo.exe" (
@@ -59,6 +73,12 @@ rem Pos-2.28.0 item 25: quem manda no bind e FST_BIND herdado
 rem (o servidor prefere ele ao FST_LAN). Anunciar LAN aberta com
 rem FST_BIND=127.0.0.1 herdado mandava amigo tentar IP que nao
 rem escuta; FST_BIND=0.0.0.0 com FST_LAN=0 escondia LAN aberta.
+rem Trim igual ao servidor (pos-2.29.0 item 17): ele apara
+rem espacos de FST_BIND/FST_LAN antes de decidir o bind; sem
+rem aparar aqui, " 127.0.0.1 " anunciava LAN aberta (fechada de
+rem verdade) e " 0.0.0.0 " escondia LAN aberta.
+if defined FST_BIND call :apara FST_BIND
+if defined FST_LAN call :apara FST_LAN
 set "LAN_ABERTA=0"
 set "LAN_ENDERECO=SEU-IP-LOCAL"
 if defined FST_BIND (
@@ -178,3 +198,14 @@ for /f "delims=" %%S in ('powershell -NoProfile -Command "$s=Read-Host 'Senha do
 if not defined SENHA_TMP ( endlocal & exit /b 1 )
 endlocal & set "SENHA_TMP=%SENHA_TMP%"
 exit /b 0
+
+rem --- sub-rotina: apara espacos das bordas de %1 (item 17) ---
+:apara
+set "APARA_TMP=!%~1!"
+:apara_ini
+if "!APARA_TMP:~0,1!"==" " ( set "APARA_TMP=!APARA_TMP:~1!" & goto apara_ini )
+:apara_fim
+if "!APARA_TMP:~-1!"==" " ( set "APARA_TMP=!APARA_TMP:~0,-1!" & goto apara_fim )
+set "%~1=!APARA_TMP!"
+set "APARA_TMP="
+goto :eof

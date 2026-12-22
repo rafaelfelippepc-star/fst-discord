@@ -3,6 +3,20 @@ chcp 65001 >nul
 title FST - compilar aplicativo de PC
 cd /d "%~dp0"
 setlocal EnableDelayedExpansion
+rem PowerShell ausente (pos-2.29.0 item 29): sem ele, checagem
+rem via powershell devolvia 9009 e era lida como resultado real
+rem (senha curta/dono igual/health). Erro honesto ja no inicio.
+rem CARGO_TARGET_DIR herdado (item 16): compilava p/ outra pasta
+rem e executava o binario VELHO de target\release.
+if defined CARGO_TARGET_DIR echo [AVISO] CARGO_TARGET_DIR do ambiente ignorado ^(build e execucao sempre em target\release daqui^).
+set "CARGO_TARGET_DIR="
+where powershell >nul 2>nul
+if errorlevel 1 (
+  echo [ERRO] O PowerShell nao foi encontrado neste Windows.
+  echo        Ele e necessario p/ este script funcionar direito.
+  pause
+  exit /b 1
+)
 
 echo ==================================================
 echo   FST - aplicativo de PC: compilar e gerar instalador

@@ -5395,13 +5395,12 @@ body.reduce-motion .msg.highlight { background: var(--mentioned-bg); }
    Pós-2.27.0 — cliente: tokens, toque, editor, teclado, payload.
    ===================================================================== */
 :root {
-  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px;
-  --radius-sm: 4px; --radius-md: 8px; --radius-lg: 12px;
+  --space-2: 8px; --space-3: 12px; --space-4: 16px;
+  --radius-md: 8px;
   --touch-target: 44px;
   --font-editor: 16px; /* abaixo disso o iPhone dá zoom ao focar */
   --kb-inset: 0px;
   --z-toast: 200; --z-splash: 400;
-  --dur-fast: .15s;
 }
 /* splash de abertura: some pelo JS; se o app.js nem carregar, a
    animação tira da frente sozinha em 10s (nunca prende a tela) */
@@ -5422,7 +5421,12 @@ body.reduce-motion .msg.highlight { background: var(--mentioned-bg); }
   to { opacity: 0; visibility: hidden; pointer-events: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  #boot-splash { animation-duration: .01s; }
+  /* pós-2.29.0 (24): sem o atraso de 10s (só a duração era .01s,
+     o delay da animação continuava prendendo a splash) */
+  #boot-splash { animation: boot-splash-out .01s ease 0s forwards; }
+}
+body.reduce-motion #boot-splash {
+  animation: boot-splash-out .01s ease 0s forwards;
 }
 .noscript-box {
   position: fixed; inset: 0; z-index: var(--z-splash);
@@ -5511,4 +5515,71 @@ body.kb-open #input-area {
   }
   .md-spoiler { padding: 2px 6px; }
   .reaction { min-width: var(--touch-target); justify-content: center; }
+}
+
+/* =====================================================================
+   Pós-2.29.0 — cliente (itens 5, 9, 23, 24). Só correções.
+   ===================================================================== */
+/* --- 5: cabeçalho do celular cabe em 320/360/390 sem cortar ---
+   Causa: @media (pointer:coarse) min-width:44px nas .head-btn
+   anulava os degraus de largura (38/36/34px): dono em DM (gaveta+
+   admin+chamada+YouTube+membros+menções+fixadas+busca = 8×44px)
+   estourava 390px e cortava busca/bolinha de conexão. Agora a
+   largura segue o degrau (min-width:0), a altura de toque fica
+   44px e a área ::after continua 44px na vertical. Conta no pior
+   caso (8 botões + título + bolinha + gaps 2px + padding 12px):
+   390px→botões 36px (título ~61px), 360px→34px (título ~47px),
+   320px→30px (título ~39px). Sem corte em nenhum. */
+@media (max-width: 760px) {
+  #chat-header { gap: 2px; padding-inline: max(6px, var(--safe-left)) max(6px, var(--safe-right)); }
+  #chat-header .head-btn {
+    width: 38px; height: 44px;
+    min-width: 0; min-height: 44px; flex: none;
+  }
+  #channel-title { flex: 1 1 32px; min-width: 32px; }
+  #conn-status { flex: none; }
+}
+@media (max-width: 400px) {
+  #chat-header .head-btn { width: 36px; }
+}
+@media (max-width: 380px) {
+  #chat-header .head-btn { width: 34px; height: 44px; }
+}
+@media (max-width: 340px) {
+  #chat-header .head-btn { width: 30px; }
+  #channel-title { min-width: 24px; }
+}
+/* busca aberta: voltar também sem min-width de 44px estourando */
+@media (max-width: 760px) {
+  body.mobile-search-open #btn-search-back,
+  body.search-open #btn-search-back { min-width: 0; }
+}
+/* --- 9: ícone de enviar legível no Escuro/Cinza ---
+   --accent (#5865f2) sobre --bg-3 era 2,47:1 (Escuro) e 1,66:1
+   (Cinza). Clareado a 35% do accent: 7,10:1 e 4,79:1 (ícone
+   >=3:1 e até texto >=4,5:1). Ônix padrão intocado. */
+[data-theme="escuro"], [data-theme="cinza"] {
+  --accent-text: var(--accent);
+  --accent-text: color-mix(in srgb, var(--accent) 35%, #fff);
+}
+/* --- 23: eu mesmo não parece clicável --- */
+.member.is-self, .occupant.is-self { cursor: default; }
+/* --- 24: toast selecionável/dispensável --- */
+#toast {
+  pointer-events: auto;
+  user-select: text; -webkit-user-select: text;
+  display: flex; align-items: flex-start; gap: 10px;
+  text-align: left;
+}
+#toast.hidden { display: none; }
+#toast-text { flex: 1 1 auto; min-width: 0; }
+#toast-close {
+  flex: none; width: 32px; height: 32px; margin: -6px -10px -6px 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: transparent; border: none; border-radius: 6px;
+  color: var(--text-dim); font: inherit; cursor: pointer;
+}
+#toast-close:hover { background: var(--bg-hover); color: var(--text); }
+@media (pointer: coarse) {
+  #toast-close { width: 44px; height: 44px; margin: -12px -14px -12px 0; }
 }

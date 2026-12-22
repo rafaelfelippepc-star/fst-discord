@@ -256,12 +256,7 @@ function armToastTimer() {
 }
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
-    if (toastTimer) {
-      toastRemainingMs = Math.max(0,
-        toastRemainingMs - (Date.now() - toastStartedAt));
-      clearTimeout(toastTimer);
-      toastTimer = null;
-    }
+    pauseToastTimer();
   } else if (toastRemainingMs > 0 &&
       !$("toast").classList.contains("hidden")) {
     armToastTimer(); // voltou: o aviso ainda esta la, prazo retoma
@@ -271,20 +266,56 @@ let toastGeneration = 0;
 let toastCurrent = null; // {msg, ms, important}
 let toastQueue = [];
 let toastShownAt = 0;
+// pós-2.29.0 (24): toast selecionável e dispensável — texto pode
+// ser selecionado/copiado e o ✕ fecha já (antes pointer-events:
+// none: nem selecionar nem fechar). Passar o mouse/focar pausa o
+// prazo p/ não sumir no meio da seleção/leitura.
+function pauseToastTimer() {
+  if (!toastTimer) return;
+  toastRemainingMs = Math.max(0,
+    toastRemainingMs - (Date.now() - toastStartedAt));
+  clearTimeout(toastTimer);
+  toastTimer = null;
+}
+function dismissToast() {
+  if (!toastCurrent) return;
+  clearTimeout(toastTimer);
+  toastTimer = null;
+  toastGeneration++; // frame pendente não repõe o texto
+  advanceToastQueue();
+}
+function wireToastOnce(el) {
+  if (!el || el.dataset.wired) return;
+  el.dataset.wired = "1";
+  el.querySelector("#toast-close")
+    ?.addEventListener("click", dismissToast);
+  el.addEventListener("mouseenter", pauseToastTimer);
+  el.addEventListener("focusin", pauseToastTimer);
+  const resume = () => {
+    if (toastCurrent && !toastTimer &&
+        !el.contains(document.activeElement) &&
+        !el.matches(":hover")) {
+      toastRemainingMs = Math.max(toastRemainingMs, 1500);
+      armToastTimer();
+    }
+  };
+  el.addEventListener("mouseleave", resume);
+  el.addEventListener("focusout", resume);
+}
 function showToastItem(item) {
   toastCurrent = item;
   toastShownAt = Date.now();
   const generation = ++toastGeneration; // 2.20.0 (56)
   const el = $("toast");
-  // item 7: aviso nunca rouba o clique dos controles atrás dele
-  el.style.pointerEvents = "none";
+  wireToastOnce(el);
   el.classList.toggle("toast-important", !!item.important);
   // Etapa A (68): aria-live so anuncia se o texto entra com a
   // regiao ja visivel — limpa, mostra e preenche no proximo frame
-  el.textContent = "";
+  const textEl = $("toast-text") || el;
+  textEl.textContent = "";
   el.classList.remove("hidden");
   requestAnimationFrame(() => {
-    if (generation === toastGeneration) el.textContent = item.msg;
+    if (generation === toastGeneration) textEl.textContent = item.msg;
   });
   toastRemainingMs = item.ms;
   armToastTimer();
@@ -705,9 +736,12 @@ function cutText(text, max) {
   }
   return str.slice(0, end);
 }
-// Pós-2.28.0 (8): texto seguro p/ rótulo acessível — spoiler
-// ||...|| nunca vaza no aria-label (nem cortado no meio); sem
-// fechamento, o resto também fica oculto por segurança.
+// Pós-2.28.0 (8) + pós-2.29.0 (4): helper ÚNICO de prévia segura —
+// spoiler ||...|| nunca vaza fora da mensagem (prévia de DM, toast/
+// notificação de DM e menção, painéis de menções/fixadas, folha de
+// ações, barra "Respondendo a", busca, aria-label, citação); sem
+// fechamento, o resto também fica oculto por segurança. Toda
+// superfície que mostra trecho de mensagem passa por aqui.
 function spoilerSafeText(text) {
   return String(text ?? "")
     .replace(/\|\|[\s\S]*?\|\|/g, "spoiler oculto")
@@ -1033,13 +1067,17 @@ function searchMessages(messages, query, limit = 50) {
   const q = foldText(query).trim();
   if (q.length < 2) return [];
   return (messages || [])
-    .filter((m) => foldText(m.content).includes(q) || foldText(m.author).includes(q))
+    // pós-2.29.0 (4): termo dentro de spoiler não casa (não vaza)
+    .filter((m) => foldText(spoilerSafeText(m.content)).includes(q) ||
+      foldText(m.author).includes(q))
     .slice(-limit)
     .reverse(); // mais recentes primeiro
 }
 // Trecho ao redor do termo, já escapado, com <mark> no termo encontrado.
 function highlightSnippet(text, query) {
-  const raw = String(text ?? "");
+  // pós-2.29.0 (4): trecho da busca mascarado (inclusive busca na
+  // DM vinda do servidor, que pode casar dentro do spoiler)
+  const raw = spoilerSafeText(text);
   const q = foldText(String(query ?? "").trim());
   // Auditoria (29): procura no texto DOBRADO (sem acento/caixa) e
   // destaca o trecho original — antes "acao" achava "ação" na busca
@@ -2586,7 +2624,7 @@ function mergeDmSummaries(summaries, loadedDms, myName) {
       a.nick.toLowerCase().localeCompare(b.nick.toLowerCase()));
 }
 function dmPreviewLabel(summary, myName) {
-  const text = String((summary && summary.last_content) || "")
+  const text = spoilerSafeText((summary && summary.last_content) || "")
     .replace(/\s+/g, " ").trim();
   if (!text) return "Sem mensagens ainda";
   const short = text.length > 90 ? cutText(text, 89).trimEnd() + "…" : text;
@@ -4333,9 +4371,15 @@ function dateDividerKind(ts, nowMs) {
 }
 // Teclado do celular: quanto da janela o teclado cobre (visualViewport).
 // Diferença pequena é barra do navegador, não teclado.
-function keyboardInsetPx(innerHeight, vvHeight, vvOffsetTop) {
-  const inset = (Number(innerHeight) || 0) - (Number(vvHeight) || 0) -
-    (Number(vvOffsetTop) || 0);
+function keyboardInsetPx(innerHeight, vvHeight, vvOffsetTop, vvScale) {
+  // pós-2.29.0 (8): pinch zoom encolhe o visualViewport igual ao
+  // teclado — sem a escala, dar zoom encolhia o app (--kb-inset).
+  // A altura visual × escala volta às coordenadas do layout: zoom
+  // puro dá inset ~0; teclado de verdade continua contando.
+  const rawScale = Number(vvScale);
+  const scale = Number.isFinite(rawScale) && rawScale > 1 ? rawScale : 1;
+  const inset = (Number(innerHeight) || 0) -
+    (Number(vvHeight) || 0) * scale - (Number(vvOffsetTop) || 0);
   return inset >= 80 ? Math.round(inset) : 0;
 }
 // Imagem reserva: o que fazer quando um <img> falha, por marcação.
@@ -4480,6 +4524,7 @@ function syncAnimatedImages() {
       else if (img.dataset.frozenSrc === "1" && img.dataset.animatedSrc) {
         const original = img.dataset.animatedSrc;
         delete img.dataset.frozenSrc;
+        delete img.dataset.animatedSrc; // (6) não restaura de novo
         img.src = original;
       } else if (img.dataset.frozenSrc === "failed") {
         delete img.dataset.frozenSrc; // tentar de novo ao religar
@@ -4495,6 +4540,11 @@ document.addEventListener("load", (e) => {
     freezeAnimatedImage(el);
 }, true);
 function renderThemePicker() {
+  // pós-2.29.0 (10): reconstruir a grade destruía o botão focado
+  // (foco caía no body ao trocar de tema pelo teclado/clique)
+  const focusedThemeId = document.activeElement &&
+    document.activeElement.dataset
+    ? document.activeElement.dataset.themeId : null;
   settings.theme = normalizeThemeId(settings.theme); // 2.20.0 (61)
   const current = THEMES.find((t) => t.id === settings.theme);
   for (const [gridId, group] of [["theme-default-grid", "padrao"], ["theme-color-grid", "colorido"]]) {
@@ -4526,6 +4576,12 @@ function renderThemePicker() {
       btn.addEventListener("click", () => selectTheme(btn.dataset.themeId));
     });
     wireRovingGrid(grid, "[data-theme-id]");
+  }
+  if (focusedThemeId) {
+    const equivalent = document.querySelector(
+      `[data-theme-id="${CSS.escape(focusedThemeId)}"]`);
+    if (equivalent && document.activeElement !== equivalent)
+      equivalent.focus({ preventScroll: true });
   }
   const label = $("theme-current");
   if (label && current) {
@@ -7504,7 +7560,7 @@ function handleServerEvent(msg) {
       const alert = !mine && notifyDecision({ prefs: state.notifyPrefs,
         channelId: null, author: m.from, direct: true }).alert;
       if (alert && settings.notifications)
-        notifyTray("FST — mensagem direta", `${m.from}: ${cutText(m.content || "[anexo]", 120)}`);
+        notifyTray("FST — mensagem direta", `${m.from}: ${cutText(spoilerSafeText(m.content) || "[anexo]", 120)}`);
       if (state.dmCurrent && state.dmCurrent.toLowerCase() === other.toLowerCase()) {
         appendMessageEl(m); // rolagem decidida lá (perto do fim/minha)
         if (alert) announceNewMessage(m.from); // pós-2.28.0 (7)
@@ -7522,11 +7578,11 @@ function handleServerEvent(msg) {
         addDmUnread(other);
         if (alert && settings.notifications) playSound("mention");
         if (alert)
-          toast(`💬 ${m.from}: ${cutText(m.content || "[anexo]", 90)}`);
+          toast(`💬 ${m.from}: ${cutText(spoilerSafeText(m.content) || "[anexo]", 90)}`);
         if (alert && settings.notifications && "Notification" in window &&
             Notification.permission === "granted" && document.hidden) {
           showPageNotification("FST — mensagem direta",
-            `${m.from}: ${cutText(m.content || "[anexo]", 120)}`,
+            `${m.from}: ${cutText(spoilerSafeText(m.content) || "[anexo]", 120)}`,
             { kind: "dm", nick: other });
         }
       }
@@ -7924,6 +7980,7 @@ function handleServerEvent(msg) {
       if (msg.from_id && typeof msg.image === "string" &&
           msg.image.startsWith("data:image/")) {
         layout.previews[msg.from_id] = { image: msg.image, at: Date.now() };
+        schedulePreviewExpiry(msg.from_id); // (11) expira sozinha
         renderVoiceTiles();
       }
       break;
@@ -8003,6 +8060,7 @@ function updateMyPanel() {
 }
 
 // Nome/ícone do servidor (editável no painel) em toda a interface.
+let lastServerIdentityName = null; // pós-2.29.0 (23)
 function applyServerIdentity() {
   const srv = state.server || {};
   const name = srv.name || "FST";
@@ -8010,9 +8068,23 @@ function applyServerIdentity() {
   const icon = safeMediaUrl(srv.icon, "image") || "logo.png"; // 34
   document.title = subtitle ? `${name} — ${subtitle}` : name;
   const set = (id, fn) => { const el = $(id); if (el) fn(el); };
-  set("server-name-img", (el) => { el.referrerPolicy = "no-referrer"; el.dataset.imgFallbackSrc = "logo.png"; el.src = icon; el.alt = name; });
-  set("server-bar-img", (el) => { el.referrerPolicy = "no-referrer"; el.dataset.imgFallbackSrc = "logo.png"; el.src = icon; el.alt = name; });
-  set("server-bar-icon", (el) => { el.title = subtitle ? `${name} — ${subtitle}` : name; });
+  // (23) decorativo: o nome já está no texto ao lado / no
+  // aria-label do botão — alt repetia o nome no leitor de tela
+  set("server-name-img", (el) => { el.referrerPolicy = "no-referrer"; el.dataset.imgFallbackSrc = "logo.png"; el.src = icon; el.alt = ""; });
+  set("server-bar-img", (el) => { el.referrerPolicy = "no-referrer"; el.dataset.imgFallbackSrc = "logo.png"; el.src = icon; el.alt = ""; });
+  set("server-bar-icon", (el) => {
+    el.title = subtitle ? `${name} — ${subtitle}` : name;
+    // (23) nome acessível acompanha o renomear (era fixo "FST …")
+    el.setAttribute("aria-label",
+      `${subtitle ? `${name} — ${subtitle}` : name} (servidor atual)`);
+  });
+  set("app-title", (el) => {
+    el.textContent = subtitle ? `${name} — ${subtitle}` : name;
+  });
+  if (lastServerIdentityName !== null &&
+      lastServerIdentityName !== name)
+    announce(`O servidor foi renomeado para ${name}.`);
+  lastServerIdentityName = name;
   set("server-name-title", (el) => { el.textContent = name; el.title = name; });
   set("server-name-subtitle", (el) => { el.textContent = subtitle; el.title = subtitle; });
   set("login-logo", (el) => { el.referrerPolicy = "no-referrer"; el.dataset.imgFallbackSrc = "logo.png"; el.src = icon; el.alt = name; });
@@ -8080,7 +8152,7 @@ function maybeNotifyMention(m, kind) {
   const title = callKind === "reply" ? "FST — resposta"
     : callKind === "everyone" ? "FST — @todos"
     : callKind === "role" ? "FST — seu cargo" : "FST — menção";
-  const preview = String(m.content || "[anexo]");
+  const preview = spoilerSafeText(m.content) || "[anexo]"; // (4)
   playSound("mention");
   notifyTray(title, `${m.author} ${verb}: ${cutText(preview, 120)}`);
   toast(`${m.author} ${verb}: ${cutText(preview, 90)}`);
@@ -8163,8 +8235,10 @@ function renderChannels() {
       <button tabindex="-1" class="chan-menu-btn voice-chat-btn ${state.voiceChatChannel === c.id ? "on" : ""}" data-voice-chat="${escapeHtml(c.id)}" data-tip="Chat da sala" aria-pressed="${state.voiceChatChannel === c.id}" aria-label="Chat de texto da sala ${escapeHtml(c.name)}">${icon("msg", "ic-inline")}${state.unreadMentions[c.id] ? `<span class="badge mention-badge${muted ? " badge-muted" : ""}">@</span>` : ""}${unread ? `<span class="badge${muted ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}</button>
       <button class="chan-menu-btn" tabindex="-1" data-chan-menu="${escapeHtml(c.id)}" data-tip="Opções do canal" aria-label="Opções do canal ${escapeHtml(c.name)}" aria-haspopup="menu">⋯</button></div>`;
     if (occupants.length) {
-      html += `<div class="voice-occupants" data-voice-occupants="${escapeHtml(c.id)}">` + occupants.map((u) => `
-        <div class="occupant" data-occupant="${escapeHtml(u.id)}" tabindex="-1" role="button" aria-haspopup="menu" aria-label="Opções de ${escapeHtml(u.name)} — ${escapeHtml(statusLabel(u.status))}${voiceStateLabel(u) ? ", " + escapeHtml(voiceStateLabel(u)) : ""}" title="${escapeHtml(u.name)} — clique para opções">
+      html += `<div class="voice-occupants" data-voice-occupants="${escapeHtml(c.id)}">` + occupants.map((u) => (u.id === state.clientId
+        // pós-2.29.0 (23): eu mesmo não sou botão
+        ? `<div class="occupant is-self" data-occupant="${escapeHtml(u.id)}" title="${escapeHtml(u.name)} (você)">`
+        : `<div class="occupant" data-occupant="${escapeHtml(u.id)}" tabindex="-1" role="button" aria-haspopup="menu" aria-label="Opções de ${escapeHtml(u.name)} — ${escapeHtml(statusLabel(u.status))}${voiceStateLabel(u) ? ", " + escapeHtml(voiceStateLabel(u)) : ""}" title="${escapeHtml(u.name)} — clique para opções">`) + `
           ${avatarWithStatusHtml(u)}
           <span class="occ-name" title="${escapeHtml(u.name)}">${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}</span>
           ${voice.channelId === c.id && u.id !== state.clientId ? qualityDotHtml(u.id) : ""}
@@ -8223,7 +8297,7 @@ function renderChannels() {
       const preview = dmPreviewLabel(row, state.name);
       const when = relativeTimeLabel(row.last_timestamp, nowMs);
       html += `<div class="channel dm-row ${state.dmCurrent && state.dmCurrent.toLowerCase() === nick.toLowerCase() ? "active" : ""} ${unread ? "unread" : ""}${mutedPerson ? " notify-muted" : ""}" data-draft-key="dm:${escapeHtml(nick.toLowerCase())}" title="${escapeHtml(nick)}${preview ? " — " + escapeHtml(preview) : ""}">
-        <button type="button" class="row-primary" tabindex="-1" data-dm="${escapeHtml(nick)}"${state.dmCurrent && state.dmCurrent.toLowerCase() === nick.toLowerCase() ? ' aria-current="page"' : ""} aria-label="Conversa com ${escapeHtml(nick)} — ${escapeHtml(online ? statusLabel(online.status) : "Offline")}${unread ? `, ${unread} não-lida(s)` : ""}${draftText("dm:" + nick.toLowerCase()).trim() ? ", rascunho não enviado" : ""}">${online ? avatarWithStatusHtml(online) : `<span class="avatar-wrap">${avatarHtml(nick)}${statusDotHtml("offline")}</span>`}
+        <button type="button" class="row-primary" tabindex="-1" data-dm="${escapeHtml(nick)}"${state.dmCurrent && state.dmCurrent.toLowerCase() === nick.toLowerCase() ? ' aria-current="page"' : ""} aria-label="Conversa com ${escapeHtml(nick)} — ${escapeHtml(online ? statusLabel(online.status) : "Offline")}${unread ? `, ${unread} não-lida(s)` : ""}${preview ? `. Última mensagem${when ? " " + escapeHtml(when) : ""}: ${escapeHtml(preview)}` : ""}${draftText("dm:" + nick.toLowerCase()).trim() ? ", rascunho não enviado" : ""}">${online ? avatarWithStatusHtml(online) : `<span class="avatar-wrap">${avatarHtml(nick)}${statusDotHtml("offline")}</span>`}
         <span class="dm-info"><span class="dm-name">${nameHtml(nick, !!(online && online.is_owner) || state.knownOwnerNames.has(nick.toLowerCase()))}${mutedPerson ? `<span class="notify-indicator" title="Pessoa silenciada para você: sem som/toast/notificação">${icon("bellOff", "ic-inline")}</span>` : ""}${draftIndicatorHtml("dm:" + nick.toLowerCase())}</span><span class="dm-preview" title="${escapeHtml(preview)}">${escapeHtml(preview)}</span></span>
         ${when ? `<span class="dm-time">${escapeHtml(when)}</span>` : ""}
         ${unread ? `<span class="badge${mutedPerson ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}</button>
@@ -8258,7 +8332,7 @@ function renderChannels() {
   });
   wireChannelListOnce(wrap);
   wireRovingList(wrap,
-    ".channel, .chan-cat, .chan-group, .occupant");
+    ".channel, .chan-cat, .chan-group, .occupant:not(.is-self)"); // (23)
   updateSpeakingUi();
   scheduleDrawerBadge();
 }
@@ -8465,7 +8539,12 @@ function renderMembers() {
       ? ` <span class="timeout-tag" title="De castigo por mais ${escapeHtml(timeoutRemainingLabel(u.timeout_until_ms))}">castigo</span>` : "";
     const estado = [statusLabel(u.status),
       vc ? voiceStateLabel(u) : ""].filter(Boolean).join(", ");
-    return `<div class="member" tabindex="-1" role="button" aria-haspopup="menu" data-member="${escapeHtml(u.id)}" aria-label="${escapeHtml(u.name)}${sub ? " — " + escapeHtml(sub) : ""}${estado ? " (" + escapeHtml(estado) + ")" : ""}" title="${escapeHtml(u.name)}${sub ? " — " + escapeHtml(sub) : ""} · clique para mensagem direta${isMod() ? " e ações de moderação" : ""}">
+    // pós-2.29.0 (23): eu mesmo não sou botão (clique não fazia nada)
+    const isSelf = u.id === state.clientId;
+    const openTag = isSelf
+      ? `<div class="member is-self" data-member="${escapeHtml(u.id)}" title="${escapeHtml(u.name)} (você)${sub ? " — " + escapeHtml(sub) : ""}">`
+      : `<div class="member" tabindex="-1" role="button" aria-haspopup="menu" data-member="${escapeHtml(u.id)}" aria-label="${escapeHtml(u.name)}${sub ? " — " + escapeHtml(sub) : ""}${estado ? " (" + escapeHtml(estado) + ")" : ""}" title="${escapeHtml(u.name)}${sub ? " — " + escapeHtml(sub) : ""} · clique para mensagem direta${isMod() ? " e ações de moderação" : ""}">`;
+    return openTag + `
       ${avatarWithStatusHtml(u)}
       <div class="m-info"><b title="${escapeHtml(u.name)}">${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}${mutedTag(u.name, u.id === state.clientId)}${timeoutTag}</b>
       <span class="m-activity" title="${escapeHtml(sub)}">${escapeHtml(sub)}</span></div>
@@ -8504,7 +8583,7 @@ function renderMembers() {
       if (off) openOfflineMemberMenu(off.dataset.offlineMember, e.clientX, e.clientY);
     });
   }
-  wireRovingList(wrap, ".member");
+  wireRovingList(wrap, ".member:not(.is-self)"); // (23)
   updateSpeakingUi();
 }
 
@@ -9214,8 +9293,8 @@ function openMsgSheet(m, ctx) {
   if (!wrap) return;
   msgSheetReturnFocus = ctx.returnFocus || null;
   const author = messageAuthorName(m);
-  const preview = cutText(String(m.content || (m.attachment ? "[anexo]" : ""))
-    .replace(/\s+/g, " "), 90);
+  const preview = cutText(spoilerSafeText(m.content ||
+    (m.attachment ? "[anexo]" : "")).replace(/\s+/g, " "), 90); // (4)
   $("msg-sheet-head").innerHTML =
     `<b>${escapeHtml(author)}</b>${preview ? " · " + escapeHtml(preview) : ""}`;
   const reactRow = $("msg-sheet-reactions");
@@ -10292,6 +10371,22 @@ function renderTyping() {
   const title = names.length > 2 ? names.join(", ") : "";
   if (typingBar.title !== title) typingBar.title = title;
 }
+// pós-2.29.0 (11): miniatura de prévia vale 12s (quadro a cada
+// ~4s); vencida, some com o selo AO VIVO do quadro não-assistido
+// mesmo sem nenhum outro redesenho acontecer.
+const PREVIEW_TTL_MS = 12000;
+const previewExpiryTimers = new Map();
+function schedulePreviewExpiry(fromId) {
+  clearTimeout(previewExpiryTimers.get(fromId));
+  previewExpiryTimers.set(fromId, setTimeout(() => {
+    previewExpiryTimers.delete(fromId);
+    const pv = layout.previews[fromId];
+    if (pv && Date.now() - pv.at >= PREVIEW_TTL_MS) {
+      delete layout.previews[fromId];
+      renderVoiceTiles();
+    }
+  }, PREVIEW_TTL_MS + 50));
+}
 setInterval(() => {
   pruneStaleMaps();
   if (!document.hidden) renderTyping(); // aba oculta: nada p/ desenhar
@@ -10312,11 +10407,16 @@ function pruneStaleMaps() {
   const inRoom = new Set(state.users
     .filter((u) => u.voice_channel === voice.channelId)
     .map((u) => u.id));
+  let previewPruned = false;
   for (const id of Object.keys(layout.previews)) {
     const pv = layout.previews[id];
-    if (!pv || now - pv.at > 30000 || !inRoom.has(id))
+    // (11) TTL único da miniatura (era 30s aqui e 12s no quadro)
+    if (!pv || now - pv.at > PREVIEW_TTL_MS || !inRoom.has(id)) {
       delete layout.previews[id];
+      previewPruned = true;
+    }
   }
+  if (previewPruned) renderVoiceTiles(); // selo/miniatura somem já
   pruneMapToSize(pendingReplyByDest, 50);
   // Etapa B (78): os demais mapas de sessão também têm teto/poda
   for (const [k, v] of pendingSends)
@@ -10466,7 +10566,7 @@ function ackPendingSendByEcho(destKey, content) {
 }
 function setReply(m, opts = {}) {
   replyingTo = m;
-  const text = String(m.content || "").trim() ||
+  const text = spoilerSafeText(m.content).trim() || // (4)
     (m.attachment ? `[anexo: ${m.attachment.name}]` : "");
   $("reply-bar-text").textContent =
     `Respondendo a @${messageAuthorName(m)}: ${cutText(text, 90)}`;
@@ -10677,11 +10777,11 @@ function renderMentionsPanel() {
           const isReply = item.is_reply || item.kind === "reply";
           const mutedChan = channelNotifyMode(state.notifyPrefs, item.channel_id) === "muted";
           return `
-      <div class="panel-item ${mentionIsUnread(item, readState) ? "mention-unread-item" : ""}${mutedChan ? " mention-muted-item" : ""}" title="Ir até a mensagem — ${escapeHtml(item.author)} em #${escapeHtml(item.channel_name)}: ${escapeHtml(item.content || "[anexo]")}">
+      <div class="panel-item ${mentionIsUnread(item, readState) ? "mention-unread-item" : ""}${mutedChan ? " mention-muted-item" : ""}" title="Ir até a mensagem — ${escapeHtml(item.author)} em #${escapeHtml(item.channel_name)}: ${escapeHtml(spoilerSafeText(item.content) || "[anexo]")}">
         <button type="button" class="row-primary" tabindex="-1" data-mention-jump="${escapeHtml(item.message_id)}" aria-label="Ir até a mensagem de ${escapeHtml(item.author)}">${avatarHtml(item.author)}
         <div class="p-body">
           <div class="p-head"><b>${escapeHtml(item.author)}</b> ${isReply ? "respondeu você" : item.kind === "everyone" ? "mencionou @todos" : item.kind === "role" ? "mencionou seu cargo" : "mencionou você"} em ${item.channel_kind === "voice" ? "🔊" : "#"}${escapeHtml(item.channel_name)} · ${formatTime(item.timestamp)}${isReply ? ' <span class="mention-kind">↩ resposta</span>' : ""}${mutedChan ? ' <span class="mention-kind" title="Canal silenciado para você">🔕</span>' : ""}${mentionIsUnread(item, readState) ? ' <span class="mention-new">nova</span>' : ""}</div>
-          <div class="p-text">${escapeHtml(item.content || "[anexo]")}</div>
+          <div class="p-text">${escapeHtml(spoilerSafeText(item.content) || "[anexo]")}</div>
         </div></button>
       </div>`;
         }).join("")
@@ -10761,7 +10861,7 @@ function renderPinsPanel() {
         <button type="button" class="row-primary" tabindex="-1" data-jump="${escapeHtml(m.id)}" aria-label="Ir até a mensagem de ${escapeHtml(messageAuthorName(m))}">${avatarHtml(messageAuthorName(m))}
         <div class="p-body">
           <div class="p-head"><b>${escapeHtml(messageAuthorName(m))}</b> · ${formatTime(m.timestamp)}</div>
-          <div class="p-text" title="${escapeHtml(m.content || (m.attachment ? "[anexo: " + m.attachment.name + "]" : ""))}">${escapeHtml(m.content || (m.attachment ? "[anexo: " + m.attachment.name + "]" : ""))}</div>
+          <div class="p-text" title="${escapeHtml(spoilerSafeText(m.content) || (m.attachment ? "[anexo: " + m.attachment.name + "]" : ""))}">${escapeHtml(spoilerSafeText(m.content) || (m.attachment ? "[anexo: " + m.attachment.name + "]" : ""))}</div>
         </div></button>
         <button class="p-unpin" tabindex="-1" data-unpin="${escapeHtml(m.id)}" title="Desafixar" aria-label="Desafixar mensagem de ${escapeHtml(messageAuthorName(m))}">✕</button>
       </div>` : `
@@ -11466,7 +11566,15 @@ function openLightbox(url, caption) {
   if (!safe) return;
   closeDrawerForOverlay("lightbox");
   const img = $("lightbox-img");
+  // pós-2.29.0 (6): estado da imagem anterior (GIF congelado por
+  // "reduzir animações") não vaza p/ a nova — sem limpar, o
+  // frozenSrc velho impedia congelar a nova e o sync restaurava a
+  // antiga por cima. Limpa antes de trocar; o load congela a nova
+  // se reduzir animações estiver ligado.
+  delete img.dataset.frozenSrc;
+  delete img.dataset.animatedSrc;
   img.src = safe;
+  if (img.complete && img.naturalWidth) freezeAnimatedImage(img);
   img.alt = caption || "Imagem ampliada";
   const cap = $("lightbox-caption");
   if (cap) {
@@ -11485,7 +11593,11 @@ function closeLightbox() {
   box.classList.add("hidden");
   // Etapa B (77): não retém a imagem ampliada na memória/DOM fechado
   const img = $("lightbox-img");
-  if (img) { img.removeAttribute("src"); img.alt = ""; }
+  if (img) {
+    img.removeAttribute("src"); img.alt = "";
+    delete img.dataset.frozenSrc; // (6) idem ao fechar
+    delete img.dataset.animatedSrc;
+  }
   const cap = $("lightbox-caption");
   if (cap) cap.textContent = "";
   if (lightboxReturnFocus && document.contains(lightboxReturnFocus) &&
@@ -12836,6 +12948,10 @@ function adminChannelName(id) {
 // "sujo" sozinho (salvar e receber o snapshot não trava a edição).
 let pendingAdminEdits = null;
 let adminDirtyTracking = false;
+// (7) selects cujo valor só vale ao clicar Salvar do grupo
+const ADMIN_SAVE_LATER_SELECTS = new Set([
+  "admin-welcome-channel", "admin-afk-channel", "admin-automod-action",
+]);
 function adminFieldDesc(el) {
   const snap = state.admin || {};
   const roleAt = (i) => (snap.roles || [])[Number(i)];
@@ -12912,9 +13028,13 @@ function captureAdminEdits() {
     };
   }
   for (const el of adminEditableFields()) {
-    // select de ação imediata não restaura VALOR (servidor manda),
-    // mas o foco volta para ele (59)
-    if (el.tagName === "SELECT") {
+    // pós-2.29.0 (7): select de "salvar depois" (boas-vindas/AFK/
+    // automod) preserva a edição suja igual aos outros campos —
+    // antes o snapshot de 350ms reconstruía e revertia a escolha
+    // antes de a pessoa clicar Salvar. Select de ação imediata
+    // continua sem restaurar VALOR (servidor manda), só o foco (59).
+    if (el.tagName === "SELECT" &&
+        !ADMIN_SAVE_LATER_SELECTS.has(el.id)) {
       if (document.activeElement === el) {
         const key = adminEditKey(adminFieldDesc(el));
         if (key) out.set(key, { focused: true, focusOnly: true });
@@ -12950,7 +13070,17 @@ function restoreAdminEdits(captured) {
       { value: el.value, checked: !!el.checked });
     if (decision.restore) {
       if (el.type === "checkbox" || el.type === "radio") el.checked = saved.checked;
-      else el.value = saved.value;
+      else if (el.tagName === "SELECT" && saved.value &&
+          ![...el.options].some((o) => o.value === saved.value)) {
+        // (7) canal escolhido foi apagado no meio: o valor sujo
+        // continua visível/selecionado (pessoa troca ou salva e o
+        // servidor recusa) em vez de sumir em silêncio
+        const opt = document.createElement("option");
+        opt.value = saved.value;
+        opt.textContent = "(canal removido)";
+        el.appendChild(opt);
+        el.value = saved.value;
+      } else el.value = saved.value;
       if (decision.keepDirty) el.dataset.adminDirty = "1";
       else delete el.dataset.adminDirty;
     } else {
@@ -14551,6 +14681,18 @@ function previewAudience() {
     !(u.watching || []).includes(state.clientId)).length;
 }
 let previewInFlight = false;
+// pós-2.29.0 (11): video/canvas da prévia reusados entre quadros
+// (antes: elemento + MediaStream + canvas novos a cada 4s)
+let previewVideoEl = null;
+let previewCanvasEl = null;
+let previewTrackRef = null;
+function releasePreviewCapture() {
+  if (previewVideoEl) {
+    try { previewVideoEl.pause(); } catch {}
+    previewVideoEl.srcObject = null;
+  }
+  previewTrackRef = null;
+}
 async function sendScreenPreview() {
   if (previewInFlight) return; // captura anterior ainda em voo: não empilha
   if (settings.screenPreview === false || !voice.screenStream) return;
@@ -14574,11 +14716,17 @@ async function sendScreenPreview() {
     trackLive: track.readyState === "live",
   });
   previewInFlight = true;
-  const video = document.createElement("video");
+  if (!previewVideoEl) {
+    previewVideoEl = document.createElement("video");
+    previewVideoEl.muted = true;
+    previewVideoEl.playsInline = true;
+  }
+  const video = previewVideoEl;
   try {
-    video.muted = true;
-    video.playsInline = true;
-    video.srcObject = new MediaStream([track]);
+    if (previewTrackRef !== track) {
+      previewTrackRef = track;
+      video.srcObject = new MediaStream([track]);
+    }
     await video.play();
     if (!stillValid()) return;
     // espera um quadro de verdade (no máximo ~600ms)
@@ -14591,8 +14739,10 @@ async function sendScreenPreview() {
     if (!stillValid() || !video.videoWidth) return;
     const w = 320;
     const h = Math.max(1, Math.round(w * video.videoHeight / video.videoWidth));
-    const canvas = document.createElement("canvas");
-    canvas.width = w; canvas.height = h;
+    if (!previewCanvasEl) previewCanvasEl = document.createElement("canvas");
+    const canvas = previewCanvasEl;
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
     canvas.getContext("2d").drawImage(video, 0, 0, w, h);
     const image = canvas.toDataURL("image/jpeg", 0.55);
     if (image.length > 90 * 1024) return; // servidor recusaria
@@ -14601,8 +14751,10 @@ async function sendScreenPreview() {
   } catch { /* prévia é enfeite: nunca atrapalha a live */ }
   finally {
     previewInFlight = false;
+    // (11) pausa entre quadros (não decodifica à toa), mas o
+    // elemento/stream ficam p/ o próximo quadro reusar
     try { video.pause(); } catch {}
-    video.srcObject = null;
+    if (!stillValid()) releasePreviewCapture();
   }
 }
 function startPreviewLoop() {
@@ -14615,6 +14767,7 @@ function stopPreviewLoop() {
   if (previewTimer) clearInterval(previewTimer);
   previewTimer = null;
   voice.previewGen++; // captura de prévia em voo não envia mais (60)
+  releasePreviewCapture(); // (11) solta a trilha ao parar/sair
 }
 
 function reflectOwnVoiceState() {
@@ -16286,12 +16439,17 @@ function createTileEl(c, shape, shapeKey) {
 function updateTileEl(el, c, shape) {
   const spot = layout.focusedKey === c.key;
   el.className = "tile" + (shape === "not" || shape === "pending" ? " not-watching" : "") + (spot ? " spot" : "");
-  el.title = shape === "not" || shape === "pending" ? "" : "Clique para focar no centro";
+  el.title = shape === "not" || shape === "pending" ? ""
+    : spot ? "Clique para voltar à grade" : "Clique para focar no centro";
   el.setAttribute("aria-label",
     `${c.name}${c.kind === "screen" ? " — transmissão de tela" : c.kind === "cam" ? " — câmera" : " — na voz"}` +
     (voiceStateLabel(c) ? ". " + voiceStateLabel(c) : "") +
-    (spot ? ". Focado no centro." : "") +
-    (shape === "not" || shape === "pending" ? "" : ". Enter foca no centro."));
+    // pós-2.29.0 (23): quadro já focado anuncia a ação real do
+    // Enter/clique (voltar), não "foca no centro" de novo
+    (shape === "not" || shape === "pending"
+      ? ". Use o botão Assistir para ver."
+      : spot ? ". Focado no centro. Enter volta à grade."
+      : ". Enter foca no centro."));
   // vídeo: só troca srcObject se o stream mudou de verdade
   const video = el.querySelector("video");
   if (video) video.setAttribute("aria-label",
@@ -16320,13 +16478,21 @@ function updateTileEl(el, c, shape) {
   const previewImg = el.querySelector(".tile-preview");
   if (previewImg) {
     const preview = layout.previews[c.peerId];
-    const fresh = preview && Date.now() - preview.at < 12000;
+    const fresh = preview && Date.now() - preview.at < PREVIEW_TTL_MS;
+    if (preview && !fresh) delete layout.previews[c.peerId]; // (11)
     previewImg.alt = "Prévia da transmissão de " + c.name;
     const previewUrl = safeMediaUrl(preview && preview.image, "image");
     if (fresh && previewUrl && previewImg.src !== previewUrl)
       previewImg.src = previewUrl;
+    if (!fresh && previewImg.getAttribute("src"))
+      previewImg.removeAttribute("src"); // não retém quadro velho
     previewImg.classList.toggle("hidden", !fresh);
     if (slot) slot.classList.toggle("hidden", !!fresh);
+    // (11) selo AO VIVO do quadro não-assistido acompanha a
+    // miniatura: prévia vencida/sem prévia, selo some (o botão
+    // Assistir e o rótulo continuam dizendo que está transmitindo)
+    const liveBadge = el.querySelector(".live-badge");
+    if (liveBadge) liveBadge.classList.toggle("hidden", !fresh);
   }
   const viewers = el.querySelector(".live-badge .viewers");
   if (viewers) viewers.innerHTML =
@@ -19375,8 +19541,7 @@ function init() {
       updateLayout();
     }
   });
-  // soundboard
-  renderSoundboard();
+  // soundboard: grade monta só na 1ª abertura (pós-2.29.0 item 25)
   // 2.9.3: a altura real da barra de controles (ela quebra em 2-3
   // linhas em janela estreita/celular) vira --stage-controls-h; o CSS
   // usa esse valor para reservar o rodapé do palco e para o painel do
@@ -19394,6 +19559,7 @@ function init() {
       closeEmojiPanel({ restoreFocus: false });
       closeContextMenu({ restoreFocus: false });
     }
+    if (open) renderSoundboard(); // (25) lazy, uma vez (grade igual não reconstrói)
     $("soundboard-panel").classList.toggle("hidden", !open);
     $("vc-soundboard").setAttribute("aria-expanded", open ? "true" : "false");
     syncStageControlsReserve();
@@ -19949,7 +20115,7 @@ function init() {
       cancelAnimationFrame(kbRaf);
       kbRaf = requestAnimationFrame(() => {
         const inset = keyboardInsetPx(window.innerHeight,
-          vv.height, vv.offsetTop);
+          vv.height, vv.offsetTop, vv.scale); // (8) pinch ≠ teclado
         document.documentElement.style.setProperty(
           "--kb-inset", inset + "px");
         const wasOpen = document.body.classList.contains("kb-open");
@@ -20003,11 +20169,13 @@ if ("serviceWorker" in navigator) {
 }
 if ("serviceWorker" in navigator && window.isSecureContext &&
     !(window.__TAURI__ && window.__TAURI__.core)) {
-  window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js").then((reg) => {
+  // pós-2.29.0 (24): registra já (app.js é defer — DOM pronto),
+  // sem esperar o window.load (imagens lentas adiavam o SW/push);
+  // updateViaCache none: checagem de worker novo nunca vem do cache
+  navigator.serviceWorker.register("/sw.js", { updateViaCache: "none" })
+    .then((reg) => {
       reg.update().catch(() => {}); // worker novo entra sem prender o velho
     }).catch(() => { /* sem PWA: o FST funciona igual no navegador */ });
-  });
 }
 
 function hideBootSplash() {

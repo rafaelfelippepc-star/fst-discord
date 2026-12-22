@@ -59,8 +59,10 @@ automática** pelo GitHub Releases (adiável enquanto estiver em voz).
    quais falharam e mantém os demais.
    - **PTT de mouse global funciona**: botão lateral **Mouse 4/5**, do
      meio **Mouse 3** ou direito **Mouse 2**, segurar para falar, com o
-     jogo em foco e **sem bloquear o clique** no jogo (o Mouse 2 também
-     abre o menu do jogo, como qualquer clique direito). Mutar/ensurdecer
+     jogo em foco e **sem bloquear o clique** no jogo. Exceção: com
+     **Mouse 2** e **em voz**, fora das janelas do FST o clique
+     direito é só o PTT (não abre o menu do jogo ao soltar); fora
+     de voz, ou dentro do FST, é clique direito normal. Mutar/ensurdecer
      globais são de teclado. Para o PTT funcionar, ative o modo
      **apertar para falar** nas configurações de voz dentro do FST; o
      atraso ao soltar configurado lá vale para o atalho global também.
@@ -263,3 +265,21 @@ desktop/
 
 Para regenerar os ícones a partir da logo (opcional):
 `npm run tauri icon ..\web\logo.png` (de dentro de `desktop\`).
+
+
+## Segurança e diagnóstico (pós-2.29.0)
+
+- O shim `window.__TAURI__` (comandos mínimos da página) só
+  existe no **frame principal** e só na origem do servidor
+  salvo: iframe embutido pela página não recebe `invoke`, e o
+  Rust confere a URL da janela em todo comando (capability
+  `remote-fst.json`).
+- A janela de **configurações recusa qualquer download**; na
+  janela principal, download `data:` só vale vindo da tela
+  local ou da origem salva, e extensões perigosas são
+  barradas.
+- Se o app travar com panic, o registro vai p/
+  `fst-desktop.log` na pasta de configuração do app
+  (`%APPDATA%\com.fst.discordcaseiro` no Windows).
+- Se o Explorer reiniciar e o ícone da bandeja sumir, o app
+  readiciona o ícone sozinho.

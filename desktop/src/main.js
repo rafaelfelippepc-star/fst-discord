@@ -592,6 +592,18 @@ async function init() {
   try {
     config = await invoke("get_config");
   } catch (e) {
+    // Listeners mesmo sem config (pos-2.29.0 item 27): antes
+    // ligarBotoes so rodava no sucesso — get_config falhando,
+    // a configuracao revelada era uma tela morta (Salvar/
+    // Conectar/captura sem listener nenhum). Liga ja, com
+    // config vazia de reserva; o retry preenche sem atropelar
+    // o que a pessoa mexer (soNaoMexidos abaixo).
+    if (!config) {
+      config = { server_url: "", ptt_shortcut: "", ptt_mouse: "",
+        mute_shortcut: "", deafen_shortcut: "" };
+    }
+    ligarBotoes();
+    renderShortcuts();
     setStatus("Não consegui ler a configuração: " + e +
       " Tentando de novo em breve…", true);
     initTentativas++;
@@ -603,7 +615,9 @@ async function init() {
     setTimeout(init, buscaLinkIntervalo(initTentativas));
     return;
   }
-  preencherForm(config);
+  // Retry apos falha: nao atropela campo mexido enquanto a
+  // config nao lia (item 27).
+  preencherForm(config, { soNaoMexidos: botoesLigados });
   renderShortcuts();
   ligarBotoes();
   if (config.server_url && !usaLinkDeTunel(config.server_url)) {

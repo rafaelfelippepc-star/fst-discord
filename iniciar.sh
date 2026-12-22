@@ -4,7 +4,39 @@
 # anuncia "no ar" (e abre o navegador) depois que /api/health
 # responde — antes anunciava e abria no escuro apos 6s fixos.
 set -u
-cd "$(dirname "$0")" || exit 1
+# Symlink p/ este script (pos-2.29.0 item 30): dirname do LINK
+# apontava p/ outra pasta e o cargo rodava fora do projeto.
+# Resolve o caminho real (readlink -f no GNU; laco manual no
+# macOS, que nao tem -f) e entra na pasta de verdade.
+_fst_script="$0"
+while [ -L "$_fst_script" ]; do
+  _fst_dir="$(cd "$(dirname "$_fst_script")" && pwd)" || exit 1
+  _fst_script="$(readlink "$_fst_script")"
+  case "$_fst_script" in /*) ;; *) _fst_script="$_fst_dir/$_fst_script" ;; esac
+done
+cd "$(dirname "$_fst_script")" || exit 1
+unset _fst_script _fst_dir
+# Variavel herdada VAZIA (pos-2.29.0 item 15): FST_SENHA="" /
+# FST_BIND="" no ambiente nao e "sem senha/sem bind" p/ o
+# servidor — ele recusa os dois como erro de configuracao e a
+# subida morria depois de compilar, com o anuncio dizendo o
+# contrario. Vazia = apagada aqui, com aviso honesto; quem
+# quer senha define uma de verdade (ou responde ao pedido).
+for _fst_var in FST_SENHA FST_BIND FST_LAN FST_PORT FST_DONO_SENHA; do
+  if [ -n "${!_fst_var+x}" ] && [ -z "${!_fst_var}" ]; then
+    echo "[AVISO] $_fst_var estava definida mas VAZIA no ambiente; ignorando (vale como nao definida)."
+    unset "$_fst_var"
+  fi
+done
+unset _fst_var
+# CARGO_TARGET_DIR herdado (pos-2.29.0 item 16): o cargo
+# compilava p/ outra pasta e este script executava o binario
+# VELHO de ./target/release. Neutralizado: build e execucao
+# sempre na mesma pasta do projeto.
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+  echo "[AVISO] CARGO_TARGET_DIR do ambiente ignorado neste lancador (build e execucao ficam em ./target)."
+  unset CARGO_TARGET_DIR
+fi
 # HOME ausente (cron/systemd) nao derruba com set -u (item 40).
 [ -n "${HOME:-}" ] && export PATH="$HOME/.cargo/bin:$PATH"
 PORTA="${FST_PORT:-3000}"
@@ -43,6 +75,27 @@ export FST_PORT="$PORTA"
 # escuta; FST_BIND=0.0.0.0 com FST_LAN=0 escondia LAN aberta.
 LAN_ABERTA=0
 LAN_ENDERECO="SEU-IP-LOCAL"
+# Espacos nas bordas (pos-2.29.0 item 17): o servidor faz trim
+# de FST_BIND/FST_LAN antes de interpretar; anunciar sem trim
+# dizia "LAN aberta" p/ " 127.0.0.1 " (loopback de verdade) e
+# escondia " 0.0.0.0 ". Normaliza igual ao servidor e exporta
+# ja limpo.
+aparar() {
+  local v="$1"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  printf '%s' "$v"
+}
+if [ -n "${FST_BIND:-}" ]; then
+  FST_BIND="$(aparar "$FST_BIND")"
+  export FST_BIND
+  if [ -z "$FST_BIND" ]; then
+    echo "[AVISO] FST_BIND so tinha espacos; ignorando (vale o FST_LAN deste modo)."
+    unset FST_BIND
+  fi
+fi
+FST_LAN="$(aparar "$FST_LAN")"
+export FST_LAN
 if [ -n "${FST_BIND:-}" ]; then
   case "$FST_BIND" in
     0.0.0.0|::) LAN_ABERTA=1 ;;
@@ -63,8 +116,26 @@ fi
 # Health de verdade (item 35): corpo do FST, nao qualquer 200.
 saude_fst() {
   # --noproxy: health local nunca vai pelo proxy do ambiente.
-  curl -q -fsS --noproxy '*' --max-time "$2" "$1" 2>/dev/null \
-    | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'
+  # Corpo EXATO (pos-2.29.0 item 30): substring "status":"ok"
+  # dentro de outro JSON/servico passava como se fosse o FST.
+  local corpo
+  corpo="$(curl -q -fsS --noproxy '*' --max-time "$2" "$1" 2>/dev/null)" || return 1
+  corpo="$(printf '%s' "$corpo" | tr -d '[:space:]')"
+  [ "$corpo" = '{"status":"ok"}' ]
+}
+# Comprimento em CARACTERES (pos-2.29.0 item 30): ${#var} conta
+# bytes em locale C e caracteres em UTF-8 — o aviso de senha
+# curta mudava conforme o locale do terminal. wc -m com locale
+# UTF-8 disponivel; sem nenhum, cai p/ bytes (aviso a menos,
+# nunca a mais p/ senha multibyte... bytes >= caracteres).
+comprimento_texto() {
+  local n
+  n="$(printf '%s' "$1" | LC_ALL=C.UTF-8 wc -m 2>/dev/null | tr -d ' ')"
+  case "$n" in ''|*[!0-9]*)
+    n="$(printf '%s' "$1" | LC_ALL=en_US.UTF-8 wc -m 2>/dev/null | tr -d ' ')" ;;
+  esac
+  case "$n" in ''|*[!0-9]*) n="${#1}" ;; esac
+  printf '%s' "$n"
 }
 
 # Senha da LAN (item 64): sem FST_SENHA, qualquer um no Wi-Fi entra
@@ -83,15 +154,28 @@ if [ -z "${FST_SENHA:-}" ] && [ -t 0 ]; then
   unset senha_tmp
 fi
 
-if [ -n "${FST_SENHA:-}" ] && [ "${#FST_SENHA}" -lt 12 ]; then
+if [ -n "${FST_SENHA:-}" ] && [ "$(comprimento_texto "$FST_SENHA")" -lt 12 ]; then
   echo "[AVISO] A senha do servidor tem menos de 12 caracteres (rede local em HTTP puro). Considere uma senha longa."
 fi
-if [ -n "${FST_DONO_SENHA:-}" ] && [ "${#FST_DONO_SENHA}" -lt 12 ]; then
+if [ -n "${FST_DONO_SENHA:-}" ] && [ "$(comprimento_texto "$FST_DONO_SENHA")" -lt 12 ]; then
   echo "[AVISO] A senha de DONO tem menos de 12 caracteres (poderes de moderacao). Considere uma senha longa e diferente da do servidor."
 fi
 if [ -n "${FST_DONO_SENHA:-}" ] && [ -n "${FST_SENHA:-}" ] \
    && [ "$FST_DONO_SENHA" = "$FST_SENHA" ]; then
   echo "[ERRO] A senha de dono nao pode ser igual a senha do servidor."
+  exit 1
+fi
+
+# Porta ocupada conferida ANTES de compilar (pos-2.29.0 item
+# 30): antes so descobria depois do build, com o servidor
+# morrendo na subida. /dev/tcp pega listener IPv4; ss (quando
+# existe) pega tambem IPv6-only.
+if (exec 3<>"/dev/tcp/127.0.0.1/$PORTA") 2>/dev/null \
+   || { command -v ss >/dev/null 2>&1 \
+        && ss -ltn 2>/dev/null | grep -Eq "[:.]$PORTA[[:space:]]"; }; then
+  echo "[ERRO] A porta $PORTA ja esta ocupada — provavelmente ja tem um FST"
+  echo "       (ou outro programa) aberto. Feche o outro e rode de novo,"
+  echo "       ou use outra porta:  FST_PORT=3001 ./iniciar.sh"
   exit 1
 fi
 

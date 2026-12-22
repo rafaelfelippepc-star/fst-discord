@@ -97,6 +97,22 @@ struct Config {
     window_y: Option<f64>,
     #[serde(default)]
     window_maximized: bool,
+    /// Posicao/tamanho FISICOS (pos-2.29.0 item 27, DPI misto):
+    /// converter fisico->logico pela escala do monitor atual e
+    /// restaurar como logico deriva quando os monitores tem
+    /// escalas diferentes (a origem logica muda de monitor p/
+    /// monitor). O fisico e a verdade do Windows: restaurado
+    /// com set_position/set_size fisicos, conferido contra a
+    /// work area fisica. Os logicos acima ficam de reserva
+    /// (config antiga / plataforma sem fisico salvo).
+    #[serde(default)]
+    window_phys_x: Option<i32>,
+    #[serde(default)]
+    window_phys_y: Option<i32>,
+    #[serde(default)]
+    window_phys_w: Option<u32>,
+    #[serde(default)]
+    window_phys_h: Option<u32>,
 }
 
 /// Um jogo detectável pelo nome do processo.
@@ -133,6 +149,10 @@ impl Default for Config {
             window_x: None,
             window_y: None,
             window_maximized: false,
+            window_phys_x: None,
+            window_phys_y: None,
+            window_phys_w: None,
+            window_phys_h: None,
         }
     }
 }
@@ -905,6 +925,24 @@ static MOUSE_SOLTAR_PENDENTE_GERACAO: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 /// Eventos descartados por fila cheia (a processadora loga a diferença;
 /// o callback nunca loga).
+/// Espelho atomico do EM_VOZ p/ o callback do hook (item 27):
+/// callback nao pode pegar Mutex (espera = hook removido).
+static EM_VOZ_ATOMICO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// HWNDs das nossas janelas (0 = ainda nao existe): Mouse2
+/// suprimido nao vale dentro do proprio FST (menu de contexto
+/// da pagina continua funcionando).
+#[cfg(windows)]
+static JANELA_MAIN_HWND: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static JANELA_CONFIG_HWND: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// O apertar do Mouse2 foi suprimido: o soltar correspondente
+/// tambem e (senao o menu abre no soltar — item 27).
+#[cfg(windows)]
+static MOUSE2_SUPRIMIDO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 #[cfg(windows)]
 static MOUSE_DESCARTADOS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -922,8 +960,8 @@ unsafe extern "system" fn mouse_hook_proc(
             let (btn, pressed) = match wparam as u32 {
                 WM_MBUTTONDOWN => (1, true),
                 WM_MBUTTONUP => (1, false),
-                WM_RBUTTONDOWN => (2, true),
-                WM_RBUTTONUP => (2, false),
+                WM_RBUTTONDOWN | WM_NCRBUTTONDOWN => (2, true),
+                WM_RBUTTONUP | WM_NCRBUTTONUP => (2, false),
                 WM_XBUTTONDOWN | WM_XBUTTONUP => {
                     // O botão lateral vem na palavra alta do mouseData
                     // da MSLLHOOKSTRUCT (lParam): 1 = voltar (Mouse4),
@@ -949,6 +987,27 @@ unsafe extern "system" fn mouse_hook_proc(
             // Só transições: apertar repetido/soltar sem apertar não
             // enfileira nada (clique duplo rápido vira apertou/soltou/
             // apertou/soltou, na ordem, sem duplicar estado).
+            // Mouse2 em voz (pos-2.29.0 item 27): sem suprimir,
+            // soltar o PTT abria o menu de contexto do jogo/app
+            // (captura terminava em menu). Em voz e fora das
+            // nossas janelas, o clique direito e SO o PTT:
+            // apertar e soltar nao chegam ao programa da frente.
+            // Fora de voz ou dentro do FST, clique normal.
+            let suprimir_mouse2 = btn == 2 && btn_alvo == 2
+                && !injetado
+                && EM_VOZ_ATOMICO.load(Ordering::Relaxed)
+                && {
+                    let frente = GetForegroundWindow() as usize;
+                    frente != 0
+                        && frente != JANELA_MAIN_HWND.load(Ordering::Relaxed)
+                        && frente != JANELA_CONFIG_HWND.load(Ordering::Relaxed)
+                };
+            if suprimir_mouse2 && pressed {
+                MOUSE2_SUPRIMIDO.store(true, Ordering::SeqCst);
+            }
+            let suprimir = suprimir_mouse2
+                || (btn == 2 && !pressed
+                    && MOUSE2_SUPRIMIDO.swap(false, Ordering::SeqCst));
             if !injetado && btn == btn_alvo
                 && PTT_MOUSE_APERTADO.swap(pressed, Ordering::SeqCst) != pressed
             {
@@ -972,6 +1031,9 @@ unsafe extern "system" fn mouse_hook_proc(
                         }
                     }
                 }
+            }
+            if suprimir {
+                return 1;
             }
         }
     }
@@ -1134,6 +1196,110 @@ fn iniciar_hook_mouse(app: &AppHandle) {
             let espera = esperas[tentativa.min(esperas.len() - 1)];
             tentativa = tentativa.saturating_add(1);
             std::thread::sleep(std::time::Duration::from_secs(espera));
+        }
+    });
+}
+
+/// Guarda os HWNDs das nossas janelas p/ o hook do Mouse2
+/// (item 27) e religa a bandeja se o Explorer reiniciar.
+#[cfg(windows)]
+fn registrar_hwnds(app: &AppHandle) {
+    if let Some(main) = app.get_webview_window("main") {
+        if let Ok(h) = main.hwnd() {
+            JANELA_MAIN_HWND.store(
+                h.0 as usize, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    if let Some(config) = app.get_webview_window("config") {
+        if let Ok(h) = config.hwnd() {
+            JANELA_CONFIG_HWND.store(
+                h.0 as usize, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// Bandeja apos o Explorer reiniciar (pos-2.29.0 item 27):
+/// quando o explorer.exe cai e volta, ele manda a mensagem
+/// registrada "TaskbarCreated" p/ todas as janelas de topo e
+/// os icones de bandeja somem ate o dono readicionar. Janela
+/// message-only propria escuta isso e forca o icone a voltar
+/// (esconde+mostra, tooltip restaurado). Sem isto, fechar p/
+/// bandeja depois de um restart do Explorer deixava o app
+/// rodando sem icone nenhum p/ reabrir.
+#[cfg(windows)]
+fn vigiar_bandeja_explorer(app: AppHandle) {
+    static INICIADO: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if INICIADO.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || unsafe {
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let nome_classe: Vec<u16> = "FstTaskbarWatcher\0"
+            .encode_utf16().collect();
+        let nome_msg: Vec<u16> = "TaskbarCreated\0"
+            .encode_utf16().collect();
+        let msg_taskbar = RegisterWindowMessageW(nome_msg.as_ptr());
+        if msg_taskbar == 0 {
+            return;
+        }
+        // O AppHandle vai pelo GWLP_USERDATA da janela.
+        unsafe extern "system" fn proc_bandeja(
+            hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM,
+        ) -> LRESULT {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                DefWindowProcW, GetWindowLongPtrW, GWLP_USERDATA,
+            };
+            let bruto = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if bruto != 0 {
+                let dados = &*(bruto as *const (AppHandle, u32));
+                if msg == dados.1 {
+                    if let Some(tray) = dados.0.tray_by_id("fst-tray") {
+                        let _ = tray.set_visible(false);
+                        let _ = tray.set_visible(true);
+                        let _ = tray.set_tooltip(Some(TOOLTIP_BANDEJA));
+                    }
+                    log_diag(&dados.0,
+                        "Explorer reiniciou (TaskbarCreated): icone da bandeja readicionado");
+                    return 0;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        let classe = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(proc_bandeja),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: GetModuleHandleW(std::ptr::null()),
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: nome_classe.as_ptr(),
+        };
+        if RegisterClassW(&classe) == 0 {
+            return;
+        }
+        let hwnd = CreateWindowExW(
+            0, nome_classe.as_ptr(), std::ptr::null(),
+            0, 0, 0, 0, 0,
+            HWND_MESSAGE, std::ptr::null_mut(),
+            classe.hInstance, std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        // Vive enquanto o processo viver (nunca liberado).
+        let dados = Box::leak(Box::new((app, msg_taskbar)));
+        SetWindowLongPtrW(
+            hwnd, GWLP_USERDATA, dados as *mut _ as isize);
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
     });
 }
@@ -1890,8 +2056,31 @@ fn navegacao_permitida(app: &AppHandle, url: &tauri::Url) -> bool {
 /// Download pode comecar? (item 29) Anexo/backup saem como blob da
 /// propria pagina ou link do servidor salvo; download de origem
 /// alheia nao comeca em silencio dentro do app.
-fn download_permitido(app: &AppHandle, url: &tauri::Url) -> bool {
+fn download_permitido(
+    app: &AppHandle,
+    url: &tauri::Url,
+    pagina_atual: Option<&tauri::Url>,
+) -> bool {
     if url.scheme() == "data" {
+        // Origem do data: (pos-2.29.0 item 27): a URL nao diz
+        // quem gerou — quem diz e a pagina atual. Data gerado
+        // fora do servidor salvo/tela local (iframe alheio,
+        // pagina trocada no meio) nao baixa. Sem pagina legivel
+        // = recusa (backup legitimo sai da pagina do servidor).
+        let origem_ok = pagina_atual
+            .map(|atual| {
+                if url_local_do_app(atual) {
+                    return true;
+                }
+                let salvo = server_url_do_app(app);
+                salvo.trim().parse::<tauri::Url>()
+                    .map(|salvo_url| mesma_origem(atual, &salvo_url))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !origem_ok {
+            return false;
+        }
         // Teto do data: (28): backup/anexo legitimo cabe folgado;
         // data: de centenas de MB so enche memoria/disco.
         if url.as_str().len() > 64 * 1024 * 1024 { return false; }
@@ -2014,7 +2203,18 @@ fn extensao_perigosa_download(nome: &str) -> bool {
             | "sct" | "wsc" | "ins" | "isp" | "iso" | "img" | "vhd"
             | "vhdx" | "crx" | "xpi" | "desktop" | "flatpakref"
             | "themepack" | "deskthemepack" | "msstyles" | "xaml"
-            | "deploy" | "sfx" | "torrent" | "dmg" | "mpkg")
+            | "deploy" | "sfx" | "torrent" | "dmg" | "mpkg"
+            // Pos-2.29.0 item 27: faltavam macros Office novas,
+            // Access/OneNote, extensao de editor, app mobile e
+            // script de automacao — todos executam codigo ou
+            // embutem arquivo executavel ao abrir.
+            | "xll" | "xla" | "wll" | "accde" | "accdr" | "ade"
+            | "adp" | "mde" | "one" | "onetoc2" | "iqy" | "slk"
+            | "vsix" | "ipa" | "xapk" | "apks" | "mobileconfig"
+            | "provisionprofile" | "ahk" | "au3" | "ps2" | "psc2"
+            | "vba" | "class" | "dex" | "swf" | "shtml" | "xht"
+            | "svgz" | "xsl" | "xslt" | "elf" | "ko" | "so"
+            | "dylib" | "ax" | "nupkg" | "mof" | "pol")
     };
     // Sem ponto nao ha extensao (o rsplit devolve o nome inteiro).
     (base.contains('.') && perigosa(&ext))
@@ -2039,6 +2239,16 @@ fn extensao_perigosa_download(nome: &str) -> bool {
 /// exposta p/ pagina remota; quem barra comando e a capability +
 /// a conferencia de origem no Rust, como antes.
 const SHIM_TAURI: &str = r#"
+// Pos-2.29.0 item 19: SO no frame principal. O script de
+// inicializacao roda em TODO frame (inclusive iframe que a
+// pagina do servidor um dia embuta — YouTube, previa de link):
+// sem esta guarda, um iframe de outra origem herdava o invoke
+// e os comandos da pagina, porque a conferencia de origem no
+// Rust olha a URL da JANELA (o servidor salvo), nao a do
+// frame chamador. Iframe nao ganha __TAURI__ nenhum; comando
+// continua exigindo capability (origem salva) + pagina do
+// servidor salvo no Rust, como documentado no remote-fst.json.
+if (window.top === window.self) {
 Object.defineProperty(window, '__TAURI__', { value: Object.freeze({
   core: Object.freeze({
     invoke: (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args),
@@ -2052,6 +2262,7 @@ Object.defineProperty(window, '__TAURI__', { value: Object.freeze({
     }),
   }),
 }) });
+}
 "#;
 
 /// Posicao salva dentro da area VISIVEL (19): work area dos
@@ -2139,7 +2350,7 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
     if cfg.window_maximized {
         builder = builder.maximized(true);
     }
-    builder
+    let janela = builder
         .on_navigation(move |url| navegacao_permitida(&handle_nav, url))
         .on_new_window(move |url, _features| {
             // Item 39: _blank da MESMA origem nao fica morto — navega
@@ -2165,7 +2376,7 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
             }
             NewWindowResponse::Deny
         })
-        .on_download(move |_webview, event| match event {
+        .on_download(move |webview, event| match event {
             DownloadEvent::Requested { url, destination } => {
                 // item 20: vaga reservada atomicamente ja na
                 // entrada; toda recusa abaixo devolve a vaga
@@ -2175,7 +2386,8 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                         "download recusado: teto de simultaneos");
                     return false;
                 }
-                if !download_permitido(&handle_dl, &url) {
+                if !download_permitido(
+                    &handle_dl, &url, webview.url().ok().as_ref()) {
                     registrar_recusa_download(&url);
                     liberar_download(&DOWNLOADS_ATIVOS);
                     log_diag_limitado(&handle_dl, "download-recusado",
@@ -2235,10 +2447,13 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                         return false;
                     }
                 }
-                if let Ok(mut destinos) = DOWNLOADS_DESTINOS.lock() {
-                    destinos.push((destination.clone(),
+                // Trava envenenada recupera (item 27): pular o
+                // registro vazava a vaga e o Finished virava
+                // "estranho" p/ sempre.
+                DOWNLOADS_DESTINOS
+                    .lock().unwrap_or_else(|e| e.into_inner())
+                    .push((destination.clone(),
                         hash_url_download(&url)));
-                }
                 log_diag(&handle_dl, &format!("download iniciado: {}", destination.display()));
                 true
             }
@@ -2256,7 +2471,9 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                 let hash = hash_url_download(&url);
                 let reservado = {
                     let mut achou = false;
-                    if let Ok(mut destinos) = DOWNLOADS_DESTINOS.lock() {
+                    {
+                        let mut destinos = DOWNLOADS_DESTINOS
+                            .lock().unwrap_or_else(|e| e.into_inner());
                         let pos = destinos.iter().position(|(d, h)| {
                             match &path {
                                 Some(caminho) => d == caminho
@@ -2286,9 +2503,10 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                             }
                         };
                         if !recusado {
-                            if let Ok(mut destinos) =
-                                DOWNLOADS_DESTINOS.lock()
                             {
+                                let mut destinos = DOWNLOADS_DESTINOS
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
                                 if let Some(pos) = destinos.iter()
                                     .position(|(_, h)| *h == hash)
                                 {
@@ -2352,19 +2570,55 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
             _ => true,
         })
         .build()
-        .map_err(|e| format!("não consegui criar a janela principal: {e}"))
+        .map_err(|e| format!("não consegui criar a janela principal: {e}"))?;
+    // DPI misto (pos-2.29.0 item 27): fisico salvo manda sobre
+    // o logico do builder, conferido contra a work area FISICA
+    // dos monitores (monitor que saiu nao deixa a janela fora
+    // da tela). Maximizada nao mexe (o builder ja maximizou).
+    if !cfg.window_maximized {
+        if let (Some(px), Some(py), Some(pw), Some(ph)) = (
+            cfg.window_phys_x, cfg.window_phys_y,
+            cfg.window_phys_w, cfg.window_phys_h,
+        ) {
+            if (400..=15360).contains(&pw) && (300..=8640).contains(&ph) {
+                let areas: Vec<(f64, f64, f64, f64)> = app
+                    .available_monitors()
+                    .map(|monitores| monitores.iter().map(|m| {
+                        let area = m.work_area();
+                        (area.position.x as f64,
+                         area.position.y as f64,
+                         area.size.width as f64,
+                         area.size.height as f64)
+                    }).collect())
+                    .unwrap_or_default();
+                if let Some((ax, ay)) = posicao_janela_visivel(
+                    px as f64, py as f64, pw as f64, ph as f64, &areas)
+                {
+                    let _ = janela.set_size(
+                        tauri::PhysicalSize::new(pw, ph));
+                    let _ = janela.set_position(
+                        tauri::PhysicalPosition::new(
+                            ax.round() as i32, ay.round() as i32));
+                }
+            }
+        }
+    }
+    Ok(janela)
 }
 
 fn open_config_window(app: &AppHandle) -> Result<(), String> {
     // Instância única: clicar de novo só traz a mesma janela para a
     // frente (mostra, desminimiza e foca) — nunca abre outra.
     if let Some(window) = app.get_webview_window("config") {
+        #[cfg(windows)]
+        registrar_hwnds(app);
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
         return Ok(());
     }
     let handle_nav = app.clone();
+    let handle_dl_cfg = app.clone();
     WebviewWindowBuilder::new(app, "config", WebviewUrl::App("index.html".into()))
         .title("FST — Configurações do aplicativo")
         .initialization_script(SHIM_TAURI)
@@ -2385,12 +2639,26 @@ fn open_config_window(app: &AppHandle) -> Result<(), String> {
             }
         })
         .on_new_window(|_url, _features| NewWindowResponse::Deny)
+        // Download na janela de configuracoes (pos-2.29.0 item
+        // 27): sem handler, valia o comportamento padrao do
+        // WebView (baixar p/ Downloads sem as guardas da janela
+        // principal). Tela local nao baixa nada: recusa e loga.
+        .on_download(move |_webview, event| {
+            if let DownloadEvent::Requested { url, .. } = event {
+                log_diag_limitado(&handle_dl_cfg, "config-download",
+                    &format!("download recusado nas configuracoes: {}",
+                        url_sem_token(&url)));
+            }
+            false
+        })
         .inner_size(560.0, 760.0)
         .min_inner_size(420.0, 520.0)
         .resizable(true)
         .center()
         .build()
         .map_err(|e| format!("não consegui abrir as configurações: {e}"))?;
+    #[cfg(windows)]
+    registrar_hwnds(app);
     Ok(())
 }
 
@@ -3649,6 +3917,7 @@ fn em_voz() -> Option<bool> {
 /// atualização para sempre. Não dispara nada aqui: quem decide é o
 /// próximo set_voice_state da página nova (ou a regra da janela).
 fn zerar_estado_voz(motivo: &str) {
+    EM_VOZ_ATOMICO.store(false, std::sync::atomic::Ordering::SeqCst);
     let anterior = {
         let mut estado = EM_VOZ.lock().unwrap_or_else(|e| e.into_inner());
         let anterior = *estado;
@@ -3759,6 +4028,7 @@ fn set_voice_state(app: AppHandle, window: WebviewWindow, in_voice: bool) {
     if pagina_do_servidor_salvo(&app, &window).is_err() {
         return;
     }
+    EM_VOZ_ATOMICO.store(in_voice, std::sync::atomic::Ordering::SeqCst);
     let anterior = {
         let mut estado = EM_VOZ.lock().unwrap_or_else(|e| e.into_inner());
         let anterior = *estado;
@@ -3944,8 +4214,62 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                 // Item 2: baixa (e confere a assinatura) SEM
                 // instalar. Install no Windows encerra o app na
                 // hora; em voz, ele espera a saida da call.
-                match update.download(|_, _| {}, || {}).await {
+                // Progresso + teto (pos-2.29.0 item 27): o
+                // callback era vazio — download gigante/travado
+                // nao deixava rastro e bytes sem teto iam p/
+                // memoria. Log a cada 10% (e no fim); teto de
+                // 512 MB conferido no total anunciado e nos
+                // bytes finais (instalador de verdade tem
+                // dezenas de MB; acima disso nao instala).
+                const UPDATER_TETO_BYTES: u64 = 512 * 1024 * 1024;
+                let progresso_app = app.clone();
+                let ultimo_pct = std::sync::Arc::new(
+                    std::sync::atomic::AtomicU64::new(u64::MAX));
+                let baixado = std::sync::Arc::new(
+                    std::sync::atomic::AtomicU64::new(0));
+                let baixado_cb = baixado.clone();
+                let resultado_download = update.download(
+                    move |chunk, total| {
+                        let soma = baixado_cb.fetch_add(
+                            chunk as u64,
+                            std::sync::atomic::Ordering::SeqCst)
+                            + chunk as u64;
+                        if let Some(total) = total {
+                            if total > UPDATER_TETO_BYTES {
+                                log_diag_limitado(&progresso_app,
+                                    "updater-teto",
+                                    &format!("updater: total anunciado {total} bytes acima do teto; nao instala"));
+                            }
+                            if total > 0 {
+                                let pct = soma.saturating_mul(100)
+                                    / total;
+                                let anterior = ultimo_pct.swap(
+                                    pct / 10,
+                                    std::sync::atomic::Ordering::SeqCst);
+                                if anterior != pct / 10 {
+                                    log_diag(&progresso_app,
+                                        &format!("updater: baixando {pct}% ({soma}/{total} bytes)"));
+                                }
+                            }
+                        }
+                    },
+                    || {},
+                ).await;
+                match resultado_download {
                     Ok(bytes) => {
+                        if bytes.len() as u64 > UPDATER_TETO_BYTES {
+                            log_diag(&app, &format!(
+                                "updater: {} bytes acima do teto de {UPDATER_TETO_BYTES}; nao instala",
+                                bytes.len()));
+                            app.dialog()
+                                .message("A atualização baixada é grande demais para ser o instalador do FST e não foi instalada. Baixe o instalador na página de releases do GitHub.")
+                                .title("FST — atualização")
+                                .blocking_show();
+                            return true;
+                        }
+                        log_diag(&app, &format!(
+                            "updater: download concluido ({} bytes)",
+                            bytes.len()));
                         // Pos-2.28.0 item 23: rele a preferencia
                         // AGORA, nao a foto de antes do dialogo/
                         // download — desligar o adiamento durante
@@ -4126,12 +4450,20 @@ fn agendar_salvar_janela(app: &AppHandle) {
                     || cfg.window_width != Some(largura)
                     || cfg.window_height != Some(altura)
                     || cfg.window_x != Some(pos_x)
-                    || cfg.window_y != Some(pos_y);
+                    || cfg.window_y != Some(pos_y)
+                    || cfg.window_phys_x != Some(posicao.x)
+                    || cfg.window_phys_y != Some(posicao.y)
+                    || cfg.window_phys_w != Some(tamanho.width)
+                    || cfg.window_phys_h != Some(tamanho.height);
                 cfg.window_maximized = false;
                 cfg.window_width = Some(largura);
                 cfg.window_height = Some(altura);
                 cfg.window_x = Some(pos_x);
                 cfg.window_y = Some(pos_y);
+                cfg.window_phys_x = Some(posicao.x);
+                cfg.window_phys_y = Some(posicao.y);
+                cfg.window_phys_w = Some(tamanho.width);
+                cfg.window_phys_h = Some(tamanho.height);
                 m
             };
             if mudou {
@@ -4144,7 +4476,69 @@ fn agendar_salvar_janela(app: &AppHandle) {
     });
 }
 
+/// Panic nao some no escuro (pos-2.29.0 item 27): app de
+/// bandeja sem console (windows_subsystem) morria sem deixar
+/// rastro nenhum. O hook grava payload+local no mesmo
+/// fst-desktop.log da pasta de configuracao (caminho montado
+/// na mao: panic pode vir antes do AppHandle existir) e
+/// mantem o comportamento padrao depois.
+fn instalar_hook_panic() {
+    let padrao = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs()).unwrap_or(0);
+        let local = info.location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "local desconhecido".into());
+        let payload = info.payload();
+        let msg = if let Some(t) = payload.downcast_ref::<&str>() {
+            t.to_string()
+        } else if let Some(t) = payload.downcast_ref::<String>() {
+            t.clone()
+        } else {
+            "panic sem mensagem".into()
+        };
+        let msg: String = msg.replace(['\r', '\n'], " ")
+            .chars().take(1000).collect();
+        eprintln!("FST desktop: PANIC em {local}: {msg}");
+        if let Some(dir) = pasta_config_sem_app() {
+            let _ = std::fs::create_dir_all(&dir);
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true).append(true)
+                .open(dir.join("fst-desktop.log"))
+            {
+                let _ = writeln!(f, "[{secs}] PANIC em {local}: {msg}");
+            }
+        }
+        padrao(info);
+    }));
+}
+fn pasta_config_sem_app() -> Option<PathBuf> {
+    // Mesmo identifier do tauri.conf (com.fst.discordcaseiro).
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA")
+            .map(|d| PathBuf::from(d).join("com.fst.discordcaseiro"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|d| PathBuf::from(d)
+            .join("Library/Application Support/com.fst.discordcaseiro"))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME")
+                .map(|d| PathBuf::from(d).join(".config")))
+            .map(|d| d.join("com.fst.discordcaseiro"))
+    }
+}
+
 fn main() {
+    instalar_hook_panic();
     // Veio do autostart (--minimized na entrada de início com o
     // Windows): marca já, antes de qualquer conexão automática poder
     // pipocar a janela. O setup confirma com a configuração
@@ -4453,6 +4847,11 @@ fn main() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;
+            #[cfg(windows)]
+            {
+                registrar_hwnds(&handle);
+                vigiar_bandeja_explorer(handle.clone());
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -4460,7 +4859,12 @@ fn main() {
             // rajada so agenda; uma thread grava 1s depois do
             // ultimo evento, e so se mudou de verdade.
             if window.label() == "main"
-                && matches!(event, WindowEvent::Resized(_) | WindowEvent::Moved(_))
+                && matches!(event, WindowEvent::Resized(_)
+                    | WindowEvent::Moved(_)
+                    // DPI misto (item 27): arrastar p/ monitor de
+                    // outra escala muda a escala sem resize/move
+                    // as vezes; o fisico salvo tem que acompanhar.
+                    | WindowEvent::ScaleFactorChanged { .. })
             {
                 agendar_salvar_janela(window.app_handle());
             }

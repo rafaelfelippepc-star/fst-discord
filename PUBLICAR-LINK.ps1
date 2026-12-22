@@ -23,11 +23,65 @@ param(
   [string]$TunelCriado = '',
   [string]$LinkEsperado = '',
   [string]$Heartbeat = '',
-  [int]$Porta = 0
+  [int]$Porta = 0,
+  # Vigia de SUBIDA (pos-2.29.0 item 18): sobe cedo, antes de
+  # compilar/baixar; so observa pai/heartbeat. Fechar a janela
+  # durante a subida encerra tunel/servidor orfaos e limpa o
+  # link (anterior ou o novo ja publicado). O vigia principal
+  # assume depois e o .bat encerra este.
+  [switch]$Subida
 )
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $env:GIT_TERMINAL_PROMPT = '0'
+# Ambiente Git herdado neutralizado (pos-2.29.0 item 28/29):
+# GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE e cia. apontavam os
+# comandos daqui p/ outro repo/indice; GIT_CONFIG_* injetava
+# config. Fora (o indice temporario proprio e definido na
+# hora, por cima).
+foreach ($chaveGit in @('GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE',
+    'GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES',
+    'GIT_COMMON_DIR','GIT_NAMESPACE','GIT_PREFIX',
+    'GIT_CEILING_DIRECTORIES','GIT_DISCOVERY_ACROSS_FILESYSTEM',
+    'GIT_CONFIG','GIT_CONFIG_GLOBAL','GIT_CONFIG_SYSTEM',
+    'GIT_CONFIG_COUNT','GIT_SSH','GIT_SSH_COMMAND','GIT_ASKPASS',
+    'SSH_ASKPASS','GIT_EXTERNAL_DIFF','GIT_PAGER','PAGER')) {
+  Remove-Item "Env:$chaveGit" -ErrorAction SilentlyContinue
+}
+Get-ChildItem Env: | Where-Object {
+  $_.Name -match '^GIT_CONFIG_(KEY|VALUE)_\d+$' } |
+  ForEach-Object { Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue }
+$env:GIT_EDITOR = 'true'
+$env:GIT_SEQUENCE_EDITOR = 'true'
+
+function Mascarar-Url([string]$Texto) {
+  # URL sem credencial p/ tela/log (pos-2.29.0 item 14).
+  $t = "$Texto" -replace '([a-z][a-z0-9+.-]*://)[^/@\s]+@', '$1***@'
+  $t = $t -replace '([?&](token|access_token|password|senha|secret|key)=)[^&#\s]+', '$1***'
+  return $t
+}
+function CaminhoExe([string]$ExeRelativo) {
+  # Caminho montado SEM exigir existencia (pos-2.29.0 item 29):
+  # Resolve-Path lancava se o exe foi movido/renomeado com o
+  # servidor rodando, e o vigia concluia "morreu" e limpava o
+  # link com o servidor vivo. GetFullPath nao toca o disco.
+  return [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $ExeRelativo))
+}
+function Encerrar-Gracioso([int]$ProcessoPid) {
+  # Gracioso antes de forcar (item 29): pede p/ fechar, espera
+  # ate 3s, so entao forca. Quem chama ja conferiu que o PID
+  # e o nosso executavel.
+  try {
+    $proc = Get-Process -Id $ProcessoPid -ErrorAction SilentlyContinue
+    if (-not $proc) { return }
+    $null = $proc.CloseMainWindow()
+    if (-not $proc.WaitForExit(3000)) {
+      Stop-Process -Id $ProcessoPid -Force -ErrorAction SilentlyContinue
+    }
+  } catch {
+    Stop-Process -Id $ProcessoPid -Force -ErrorAction SilentlyContinue
+  }
+}
 
 function Repo-Confere {
   # Publicar/limpar so no repo que os apps consultam (5): o
@@ -73,7 +127,7 @@ function Repo-Confere {
       '^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$')
     if (-not $mp.Success -or
         "$($mp.Groups[1].Value)/$($mp.Groups[2].Value)" -ine $esperado) {
-      Write-Host "[AVISO] URL de push do origin ($pushUrl) nao e o repo dos apps ($esperado); link nao publicado."
+      Write-Host "[AVISO] URL de push do origin ($(Mascarar-Url $pushUrl)) nao e o repo dos apps ($esperado); link nao publicado."
       return $false
     }
   }
@@ -253,7 +307,7 @@ function ProcessoNosso([int]$ProcessoPid, [string]$ExeRelativo,
     return $false
   }
   try {
-    $esperado = (Resolve-Path (Join-Path $PSScriptRoot $ExeRelativo)).Path
+    $esperado = CaminhoExe $ExeRelativo
     return ($proc.Path -eq $esperado)
   } catch { return $false }
 }
@@ -262,7 +316,7 @@ function Encerrar-Orfao([int]$ProcessoPid, [string]$ExeRelativo,
   # So mata se o PID ainda for exatamente o nosso executavel
   # (PID reutilizado por outro programa nunca e morto).
   if (ProcessoNosso $ProcessoPid $ExeRelativo $Criado) {
-    Stop-Process -Id $ProcessoPid -Force -ErrorAction SilentlyContinue
+    Encerrar-Gracioso $ProcessoPid
     return
   }
   # Vigia sem PID do tunel (item 15): a busca inicial do .bat
@@ -272,12 +326,29 @@ function Encerrar-Orfao([int]$ProcessoPid, [string]$ExeRelativo,
   if ($ProcessoPid -le 0 -and $Porta -gt 0 -and
       $ExeRelativo -like '*cloudflared.exe') {
     try {
-      $exe = (Resolve-Path (Join-Path $PSScriptRoot $ExeRelativo)).Path
+      $exe = CaminhoExe $ExeRelativo
       Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" |
         Where-Object { $_.ExecutablePath -eq $exe -and
           $_.CommandLine -like "*tunnel --url http://127.0.0.1:$Porta *" } |
+        ForEach-Object { Encerrar-Gracioso $_.ProcessId }
+    } catch { }
+  }
+  # Vigia de subida sem PID do servidor (item 18): quem escuta
+  # na porta e e o nosso fst.exe e orfao da subida interrompida.
+  # Listener alheio na frente nao esconde o nosso (item 29:
+  # itera TODOS, nao so o primeiro).
+  if ($ProcessoPid -le 0 -and $Porta -gt 0 -and
+      $ExeRelativo -like '*fst.exe') {
+    try {
+      $exe = CaminhoExe $ExeRelativo
+      Get-NetTCPConnection -LocalPort $Porta -State Listen `
+          -ErrorAction SilentlyContinue |
         ForEach-Object {
-          Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+          $proc = Get-Process -Id $_.OwningProcess `
+            -ErrorAction SilentlyContinue
+          if ($proc -and $proc.Path -eq $exe) {
+            Encerrar-Gracioso $proc.Id
+          }
         }
     } catch { }
   }
@@ -319,7 +390,8 @@ function PaiVivo {
       return $false
     }
     $idade = (Get-Date) - (Get-Item $Heartbeat).LastWriteTime
-    return ($idade.TotalSeconds -le 180)
+    $limiar = if ($Subida) { 1800 } else { 180 }
+    return ($idade.TotalSeconds -le $limiar)
   }
   $proc = Get-Process -Id $PaiPid -ErrorAction SilentlyContinue
   if (-not $proc) { return $false }
@@ -356,6 +428,18 @@ while ($true) {
       (Test-Path $Heartbeat)) {
     $paiVivo = $true
   }
+  # Heartbeat com PID (pos-2.29.0 item 29): o conteudo e
+  # "vivo <paiPid>"; se o PID gravado nao e o pai desta
+  # ligacao, o arquivo e de outra (ou o pai trocou) e nao
+  # prova vida desta janela.
+  if ($paiVivo -and $PaiPid -gt 0 -and $Heartbeat -and
+      (Test-Path $Heartbeat)) {
+    try {
+      $conteudoHb = Get-Content -Raw $Heartbeat -ErrorAction Stop
+      if ($conteudoHb -match 'vivo\s+(\d+)' -and
+          [int]$Matches[1] -ne $PaiPid) { $paiVivo = $false }
+    } catch { }
+  }
   # Pai cmd que nunca morre (item 30): .bat rodado de um cmd /k
   # ou terminal que fica aberto — o processo pai segue vivo
   # depois que o .bat acabou. O heartbeat que a supervisao do
@@ -364,11 +448,38 @@ while ($true) {
   if ($paiVivo -and $Heartbeat -and (Test-Path $Heartbeat) -and
       $agora -ge $gracaAte) {
     $idade = (Get-Date) - (Get-Item $Heartbeat).LastWriteTime
-    if ($idade.TotalSeconds -gt 180) { $paiVivo = $false }
+    # Subida (item 18): compilar/baixar leva minutos sem
+    # renovar heartbeat (cargo e um comando so) — limiar de
+    # 30 min e a morte de verdade e o PID do pai; o limiar
+    # curto e so p/ nao vazar vigia de cmd /k esquecido.
+    $limiar = if ($Subida) { 1800 } else { 180 }
+    if ($idade.TotalSeconds -gt $limiar) { $paiVivo = $false }
   }
   # Servidor/tunel vivos = PID ainda e o NOSSO executavel (PID
   # reutilizado por outro programa nao segura o link no ar).
   $servidorVivo = ProcessoNosso $ServidorPid 'target\release\fst.exe' $ServidorCriado
+  if ($Subida -and -not $paiVivo) {
+    # Janela fechada DURANTE a subida (item 18): tunel/servidor
+    # orfaos encerrados pelo executavel+porta (ainda nao ha PID
+    # conhecido) e link limpo — o novo ja publicado se o
+    # link-atual.txt local tiver um, senao o anterior. Sem
+    # isto, fechar na compilacao/download deixava orfao e/ou
+    # link publicado apontando p/ nada.
+    Encerrar-Orfao 0 'ferramentas\cloudflared.exe' ''
+    Encerrar-Orfao 0 'target\release\fst.exe' ''
+    try {
+      $localSubida = Get-Content -Raw `
+        (Join-Path $PSScriptRoot 'link-atual.txt') -ErrorAction Stop
+      if ($localSubida -and $localSubida.Trim()) {
+        $script:LinkEsperado = $localSubida.Trim()
+      }
+    } catch { }
+    Limpar-Link-ComRetry
+    if ($Heartbeat) {
+      Remove-Item $Heartbeat -Force -ErrorAction SilentlyContinue
+    }
+    exit 0
+  }
   if (-not $paiVivo) {
     # Janela fechada / Ctrl+C matou o .bat: encerra orfaos e limpa
     # o link publicado (antes ele ficava no ar apontando p/ nada).
@@ -380,7 +491,7 @@ while ($true) {
     }
     exit 0
   }
-  if (-not $servidorVivo) {
+  if (-not $Subida -and -not $servidorVivo) {
     Encerrar-Orfao $TunelPid 'ferramentas\cloudflared.exe' $TunelCriado
     Limpar-Link-ComRetry
     if ($Heartbeat) {
@@ -388,7 +499,7 @@ while ($true) {
     }
     exit 0
   }
-  if ($TunelPid -gt 0 -and
+  if (-not $Subida -and $TunelPid -gt 0 -and
       -not (ProcessoNosso $TunelPid 'ferramentas\cloudflared.exe' $TunelCriado) -and
       -not $tunelAvisado -and (Get-Date) -ge $proximaLimpeza) {
     # So marca avisado quando limpar de verdade; falhou, tenta de

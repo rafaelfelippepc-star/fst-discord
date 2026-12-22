@@ -1975,3 +1975,60 @@ ignorado/commit local, link confere repositório e não apaga
 link novo, workflow com cache só nos testes e sem duplicar
 suíte, assinatura sem npm, Docker/Caddy/compose otimizados.
 O passo `compose up` continua fora do CI (2.22.3).
+
+### 🩹 Auditorias pós-2.23.0 — correções (2.24.0 a 2.29.0)
+
+Rodadas de auditoria só de correções, nada novo. **2.24.0**:
+cliente (formato/prévia, notificação, upload, lazy-load,
+service worker, contraste), servidor (flood, ETag, no-store)
+e workflow (publicar só o link não dispara a suíte; segue sem
+`compose up` no CI). **2.25.0**: preparar-GitHub
+(symbolic-ref), shutdown gracioso, X-Forwarded-For/proxies
+confiáveis, coturn (hash, sudo, nome do compose) e cache do
+CI. **2.26.0**: settings/TDZ, acessibilidade/contraste,
+markdown, `safeMediaUrl`, fingerprint de assets, publicador
+(pushurls e conf seguro), compose com proxy pinado, desktop
+(timeout, download, mouse) e lançadores (vigia/instalador).
+**2.27.0–2.29.0**: rodadas seguintes da mesma auditoria
+contínua (correções finas em cliente, servidor, desktop,
+scripts e infra, sem recurso novo).
+
+### 🩹 Auditoria pós-2.29.0 — desktop/scripts/infra (2.30.0)
+
+Só correções. Link `.sh` não publica sem gravar o
+`link-atual.txt` local (paridade com o `.ps1`); guarda do
+`tauri.conf` no CI confere `withGlobalTauri`/CSP/
+`assetProtocol`/capabilities (tag manual não contorna); URL
+com credencial mascarada em tela/log; lançadores tratam
+variável vazia herdada, `CARGO_TARGET_DIR` herdado e espaços
+em `FST_BIND`/`FST_LAN` igual ao servidor; vigia de subida no
+`INICIAR-COM-LINK.bat` (fechar a janela durante a subida não
+deixa órfão nem link publicado); shim `__TAURI__` só no frame
+principal. Desktop: download recusado na janela de
+configurações, `data:` confere origem, mais extensões
+perigosas barradas, locks envenenados recuperados, updater
+com teto/progresso, log de panic, bandeja volta após o
+Explorer reiniciar, posição física salva (DPI misto), Mouse 2
+em voz não abre o menu do jogo, tela de configuração com
+botões vivos mesmo se a leitura falhar. Publicador:
+restauração atômica, ambiente Git herdado neutralizado,
+arquivos obrigatórios na árvore final, `porcelain -z`,
+autor/tagger na varredura e padrões novos de segredo
+(Bearer/URL com senha/base64 quebrado). Scripts Windows:
+PowerShell ausente é erro honesto, vigia conferido ao subir,
+sufixo de log sem colisão, teto de log na sessão, PID pelo
+listener certo, encerramento gracioso, heartbeat com PID,
+executável movido não confunde o vigia, PREPARAR recusa
+symlink da chave e confere o clipboard. Scripts `.sh`:
+health exato, pré-checagem de porta, senha sem depender de
+locale, symlink do script resolvido, domínio com espaço não
+vira outro, `.env` lido igual ao Compose, hash de build com
+symlink/modo, `rules.v4` sem seguir symlink e prova só-local
+não grava sucesso. Compose/Caddy: faixas negadas do coturn
+com Teredo/6to4/benchmarking/ORCHID, `init: true` e idle do
+Caddy reconciliado com o ping do WebSocket. CI: `paths-ignore`
+não vale mais p/ tag (pulo só-link/só-docs virou decisão do
+job preparar, só main/PR), main testa se a execução da tag
+falhar, bundle confere contrato página↔desktop, dispatch
+validado cedo, Node do piso e shellcheck pinados. Sem
+`compose up` no CI, como antes.

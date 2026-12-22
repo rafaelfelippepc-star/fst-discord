@@ -51,12 +51,12 @@ try {
     <p>Ative o JavaScript neste navegador para entrar no chat de texto e voz da turma.</p>
   </div>
 </noscript>
-<h1 class="sr-only">FST — Fracos e sem talento</h1>
+<h1 class="sr-only" id="app-title">FST — Fracos e sem talento</h1>
 <div id="app">
   <!-- Barra de servidores -->
   <nav id="server-bar" aria-label="Servidores">
     <button class="server-icon active" id="server-bar-icon" aria-current="page" title="FST — Fracos e sem talento" aria-label="FST — Fracos e sem talento (servidor atual)">
-      <img src="logo.png" alt="FST" id="server-bar-img" decoding="async" fetchpriority="high">
+      <img src="logo.png" alt="" id="server-bar-img" decoding="async">
     </button>
     <div class="server-sep"></div>
     <button class="server-icon yt-server" id="btn-yt-bar" title="YouTube juntos" data-tip="YouTube juntos" aria-label="YouTube juntos"><svg class="ic " viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><path d="M7 4.5v15l13-7.5z"/></svg></button>
@@ -65,7 +65,7 @@ try {
   <!-- Sidebar de canais -->
   <aside id="sidebar">
     <div id="server-name">
-      <img src="logo.png" alt="FST" id="server-name-img" decoding="async">
+      <img src="logo.png" alt="" id="server-name-img" decoding="async">
       <div class="server-name-text"><b id="server-name-title">FST</b><small id="server-name-subtitle">Fracos e sem talento</small></div><span class="server-chev" aria-hidden="true"><svg class="ic ic-chan" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></span>
     </div>
     <div id="channel-list" aria-label="Canais e conversas"></div>
@@ -268,7 +268,7 @@ try {
 <div class="modal-backdrop" id="nick-modal">
   <div class="modal" role="dialog" aria-modal="true" aria-label="Entrar no FST">
    <form id="login-form" method="post" action="#">
-    <img class="login-logo" src="logo.png" alt="FST" id="login-logo" decoding="async" fetchpriority="high">
+    <img class="login-logo" src="logo.png" alt="FST" id="login-logo" decoding="async">
     <h3 id="login-title">FST — Fracos e sem talento</h3>
     <p>Escolha seu apelido para entrar. Ele fica salvo neste navegador.</p>
     <label class="field-label" for="nick-input">Apelido</label>
@@ -878,7 +878,7 @@ try {
   </div>
 </div>
 
-<div id="toast" class="hidden" role="status" aria-live="polite"></div>
+<div id="toast" class="hidden"><span id="toast-text" role="status" aria-live="polite"></span><button type="button" id="toast-close" aria-label="Fechar aviso" title="Fechar aviso">✕</button></div>
 <div id="live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 <div id="live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
 </body>

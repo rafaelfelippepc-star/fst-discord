@@ -8,7 +8,17 @@
 # $, #, aspas, barra e espacos nao corrompem o valor). Nunca rode
 # este script com "bash -x": isso imprimiria as senhas.
 set -euo pipefail
-cd "$(dirname "$0")" || exit 1
+# Symlink p/ este script (pos-2.29.0 item 30): resolve o
+# caminho real antes do cd (ver iniciar.sh) — .env/compose
+# sao os da pasta do projeto, nao os da pasta do link.
+_fst_script="$0"
+while [ -L "$_fst_script" ]; do
+  _fst_dir="$(cd "$(dirname "$_fst_script")" && pwd)" || exit 1
+  _fst_script="$(readlink "$_fst_script")"
+  case "$_fst_script" in /*) ;; *) _fst_script="$_fst_dir/$_fst_script" ;; esac
+done
+cd "$(dirname "$_fst_script")" || exit 1
+unset _fst_script _fst_dir
 
 # Rodando como root sem sudo instalado (29): sudo vira funcao
 # transparente; sem root e sem sudo, para com explicacao.
@@ -28,7 +38,29 @@ saude_fst_url() {
   local url="$1" timeout="$2"
   shift 2
   corpo=$(curl -q -fsS --noproxy '*' --max-time "$timeout" "$@" "$url" 2>/dev/null) || return 1
-  grep -q '"status"[[:space:]]*:[[:space:]]*"ok"' <<<"$corpo"
+  # Corpo EXATO (pos-2.29.0 item 30), nao substring.
+  [ "$(printf '%s' "$corpo" | tr -d '[:space:]')" = '{"status":"ok"}' ]
+}
+
+# Comprimento em caracteres, nao bytes de locale (item 30).
+comprimento_texto() {
+  local n
+  n="$(printf '%s' "$1" | LC_ALL=C.UTF-8 wc -m 2>/dev/null | tr -d ' ')"
+  case "$n" in ''|*[!0-9]*)
+    n="$(printf '%s' "$1" | LC_ALL=en_US.UTF-8 wc -m 2>/dev/null | tr -d ' ')" ;;
+  esac
+  case "$n" in ''|*[!0-9]*) n="${#1}" ;; esac
+  printf '%s' "$n"
+}
+# Apara SO as bordas (pos-2.29.0 item 30): apagar TODOS os
+# espacos transformava "fst .duckdns.org" em outro dominio
+# (fst.duckdns.org) e "1.2.3 .4" em outro IP, em silencio.
+# Espaco no meio agora e erro de validacao, nao correcao.
+aparar_bordas() {
+  local v="$1"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  printf '%s' "$v"
 }
 
 # apt-get unico (32): timeout/retry de rede, espera o lock do
@@ -96,16 +128,51 @@ env_get() {
   # CRLF de editor Windows nao entra no valor (item 43).
   linha="$(grep -E "^$1=" .env | head -n 1 | tr -d '\r' || true)"
   valor="${linha#*=}"
-  if [[ "$valor" == "$aspas_simples"*"$aspas_simples" ]]; then
-    valor="${valor:1:${#valor}-2}"
-  elif [[ "$valor" == "$aspas_duplas"*"$aspas_duplas" ]]; then
-    valor="${valor:1:${#valor}-2}"
-    valor="${valor//\\\\/$'\x01'}"
-    valor="${valor//\\\"/\"}"
-    valor="${valor//\\\$/$}"
-    valor="${valor//\\t/$'\t'}"
-    valor="${valor//\\r/$'\r'}"
-    valor="${valor//$'\x01'/\\}"
+  # Paridade com o parser do Compose (pos-2.29.0 item 30):
+  # espacos nas bordas do valor sem aspas nao fazem parte dele;
+  # comentario no fim (espaco + #) fora de aspas e comentario,
+  # nao valor; depois da aspa de fechamento so pode vir espaco/
+  # comentario. Antes env_get devolvia "valor # comentario" e
+  # validava um DOMAIN/senha que o Compose nao enxergava.
+  valor="$(aparar_bordas "$valor")"
+  if [[ "$valor" == "$aspas_simples"* ]]; then
+    # Simples: literal ate a proxima aspa simples.
+    local resto="${valor:1}"
+    valor="${resto%%"$aspas_simples"*}"
+  elif [[ "$valor" == "$aspas_duplas"* ]]; then
+    # Duplas: ate a aspa nao escapada; decodifica SO os escapes
+    # que o env_quote grava (validar_env_existente recusa os
+    # outros nas senhas). Placeholder p/ \\ sem colidir com
+    # controle cru do valor: usa sequencia improvavel e confere
+    # antes — controle cru em aspas duplas ja e recusado nas
+    # senhas; nas outras chaves, nao pode virar barra.
+    local resto="${valor:1}" i=0 c
+    valor=""
+    while [ "$i" -lt "${#resto}" ]; do
+      c="${resto:i:1}"
+      if [ "$c" = '\' ] && [ $((i + 1)) -lt "${#resto}" ]; then
+        case "${resto:i+1:1}" in
+          '\') valor="$valor"'\' ;;
+          '"') valor="$valor\"" ;;
+          '$') valor="$valor$" ;;
+          t) valor="$valor"$'\t' ;;
+          r) valor="$valor"$'\r' ;;
+          n) valor="$valor"$'\n' ;;
+          *) valor="$valor\\${resto:i+1:1}" ;;
+        esac
+        i=$((i + 2))
+      elif [ "$c" = '"' ]; then
+        break
+      else
+        valor="$valor$c"
+        i=$((i + 1))
+      fi
+    done
+  else
+    # Sem aspas: comentario " #..." sai; $$ do Compose vira $.
+    valor="${valor%%[[:space:]]#*}"
+    valor="$(aparar_bordas "$valor")"
+    valor="${valor//\$\$/$}"
   fi
   printf '%s' "$valor"
 }
@@ -316,10 +383,10 @@ validar_env_existente() {
   fi
   # Senha curta ja gravada (32): avisa sem bloquear a instalacao
   # existente, igual a leitura nova.
-  if [ "${#senha}" -lt 12 ]; then
+  if [ "$(comprimento_texto "$senha")" -lt 12 ]; then
     echo "[AVISO] FST_SENHA do .env tem menos de 12 caracteres num endereco publico permanente. Considere trocar por uma longa."
   fi
-  if [ -n "$dono" ] && [ "${#dono}" -lt 12 ]; then
+  if [ -n "$dono" ] && [ "$(comprimento_texto "$dono")" -lt 12 ]; then
     echo "[AVISO] FST_DONO_SENHA do .env tem menos de 12 caracteres (moderacao)."
   fi
   turn="$(env_get TURN_PASS)"
@@ -602,7 +669,7 @@ if [ ! -f .env ]; then
   echo "e aponte para o IP publico desta maquina antes de continuar."
   while true; do
     read -rp "Seu dominio (ex.: fst.duckdns.org): " DOMAIN
-    DOMAIN="$(printf '%s' "$DOMAIN" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+    DOMAIN="$(aparar_bordas "$DOMAIN" | tr '[:upper:]' '[:lower:]')"
     if [[ "$DOMAIN" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] && [ "${#DOMAIN}" -le 253 ]; then
       break
     fi
@@ -612,14 +679,14 @@ if [ ! -f .env ]; then
   echo "As senhas nao aparecem enquanto voce digita."
   read_secret "Senha do servidor (amigos digitam ao entrar): "
   FST_SENHA="$REPLY_SECRET"
-  if [ "${#FST_SENHA}" -lt 12 ]; then
+  if [ "$(comprimento_texto "$FST_SENHA")" -lt 12 ]; then
     echo "[AVISO] Senha do servidor com menos de 12 caracteres num"
     echo "        endereco publico permanente. Considere uma longa."
   fi
   while true; do
     read_secret "Senha de dono/moderacao (so sua; Enter vazio = sem dono): " vazia-ok
     FST_DONO_SENHA="$REPLY_SECRET"
-    if [ -n "$FST_DONO_SENHA" ] && [ "${#FST_DONO_SENHA}" -lt 12 ]; then
+    if [ -n "$FST_DONO_SENHA" ] && [ "$(comprimento_texto "$FST_DONO_SENHA")" -lt 12 ]; then
       echo "[AVISO] Senha de dono com menos de 12 caracteres (moderacao)."
     fi
     if [ -n "$FST_DONO_SENHA" ] && [ "$FST_DONO_SENHA" = "$FST_SENHA" ]; then
@@ -644,7 +711,7 @@ if [ ! -f .env ]; then
   TURN_EXTERNAL_IP="$(detectar_ip_publico)"
   while ! ipv4_publico_valido "$TURN_EXTERNAL_IP"; do
     read -rp "IP publico desta maquina (p/ o TURN/voz): " TURN_EXTERNAL_IP
-    TURN_EXTERNAL_IP="$(printf '%s' "$TURN_EXTERNAL_IP" | tr -d '[:space:]')"
+    TURN_EXTERNAL_IP="$(aparar_bordas "$TURN_EXTERNAL_IP")"
   done
   echo "IP publico do TURN: $TURN_EXTERNAL_IP"
 
@@ -685,7 +752,7 @@ else
     TURN_EXTERNAL_IP="$(detectar_ip_publico)"
     while ! ipv4_publico_valido "$TURN_EXTERNAL_IP"; do
       read -rp "IP publico desta maquina (p/ o TURN/voz): " TURN_EXTERNAL_IP
-      TURN_EXTERNAL_IP="$(printf '%s' "$TURN_EXTERNAL_IP" | tr -d '[:space:]')"
+      TURN_EXTERNAL_IP="$(aparar_bordas "$TURN_EXTERNAL_IP")"
     done
     # Substitui linha vazia/duplicada em vez de anexar outra (o
     # env_get le a primeira e o compose pode ler a ultima: os dois
@@ -770,6 +837,16 @@ if sudo iptables -S FORWARD 2>/dev/null | head -n 1 | grep -q 'DROP'; then
 fi
 persistir_regras_fst() {
   local arquivo="$1"
+  # Symlink plantado (pos-2.29.0 item 30): rules.v4/v6 ou a
+  # pasta como link faziam o sudo ler/gravar no alvo errado
+  # (ou o mv trocar o link e a regra sumir no reboot). Link
+  # aqui e erro alto, nao caminho a seguir.
+  if sudo test -L /etc/iptables || sudo test -L "$arquivo"; then
+    echo "ERRO: $arquivo (ou /etc/iptables) e um link simbolico."
+    echo "Nao persisto regra de firewall seguindo link. Confira"
+    echo "o caminho e rode de novo."
+    exit 1
+  fi
   sudo install -d -m 0755 /etc/iptables
   if ! sudo test -f "$arquivo"; then
     printf '*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n' \
@@ -887,9 +964,16 @@ sudo docker compose config -q
 # (Dockerfile/.dockerignore/Cargo/src/web) + imagem existente =
 # sobe sem build; carimbo so grava apos as conferencias abaixo.
 carimbo_build=".fst-nuvem-build.sha256"
-build_hash="$(find .dockerignore Dockerfile Cargo.toml Cargo.lock src web \
-  -type f -print0 2>/dev/null | sort -z | xargs -0 sha256sum 2>/dev/null \
-  | sha256sum | cut -d' ' -f1)"
+# Hash inclui symlink (alvo) e MODO (pos-2.29.0 item 30):
+# find -type f pulava link (trocar o alvo nao mudava o hash e
+# a imagem velha subia) e sha256sum nao ve bit executavel
+# (script que vira executavel mudava a imagem sem mudar hash).
+build_hash="$({
+  find .dockerignore Dockerfile Cargo.toml Cargo.lock src web \
+    \( -type f -o -type l \) -printf '%m %y %p -> %l\n' 2>/dev/null | sort
+  find .dockerignore Dockerfile Cargo.toml Cargo.lock src web \
+    -type f -print0 2>/dev/null | sort -z | xargs -0 sha256sum 2>/dev/null
+} | sha256sum | cut -d' ' -f1)"
 precisa_build=1
 if hash_valido "$build_hash" && [ -f "$carimbo_build" ] \
    && grep -qx "$build_hash" "$carimbo_build" \
@@ -969,7 +1053,7 @@ for _ in $(seq 1 30); do
   corpo=$(sudo docker compose exec -T fst sh -c \
        'curl -q -fsS --noproxy "*" --max-time 3 "http://127.0.0.1:${FST_PORT:-3000}/api/health"' \
        2>/dev/null) || corpo=""
-  if grep -q '"status"[[:space:]]*:[[:space:]]*"ok"' <<<"$corpo"; then
+  if [ "$(printf '%s' "$corpo" | tr -d '[:space:]')" = '{"status":"ok"}' ]; then
     saude_ok=1
     break
   fi
@@ -1073,20 +1157,39 @@ fi
 # Carimbo so agora, com saude/TURN/HTTPS conferidos: e ele que
 # diz "esta config ja esta valendo" p/ a proxima rodada nao
 # recriar a toa — e p/ trocar TURN_PASS/Caddyfile recriar de novo.
-if ! printf 'caddy %s\ncoturn %s\n' "$caddy_hash" "$coturn_hash" \
-     > "$carimbo"; then
-  echo "[AVISO] Nao consegui gravar $carimbo; a proxima rodada"
-  echo "        pode recriar caddy/coturn sem necessidade."
-fi
-if hash_valido "$build_hash"; then
-  if ! printf '%s\n' "$build_hash" > "$carimbo_build"; then
-    echo "[AVISO] Nao consegui gravar $carimbo_build; a proxima"
-    echo "        rodada pode recompilar sem necessidade."
+# Pos-2.29.0 item 30: prova SO-LOCAL (STUN nao respondeu ou
+# HTTPS so pelo --resolve local) NAO grava sucesso — o carimbo
+# dizia "config valendo" e a rodada seguinte nem recriava nem
+# reconferia, com a voz/site mortos de fora p/ sempre.
+sucesso_provado=1
+[ "$stun_ok" = "1" ] || sucesso_provado=0
+[ "$https_ok" = "1" ] || sucesso_provado=0
+if [ "$sucesso_provado" = "1" ]; then
+  if ! printf 'caddy %s\ncoturn %s\n' "$caddy_hash" "$coturn_hash" \
+       > "$carimbo"; then
+    echo "[AVISO] Nao consegui gravar $carimbo; a proxima rodada"
+    echo "        pode recriar caddy/coturn sem necessidade."
   fi
+  if hash_valido "$build_hash"; then
+    if ! printf '%s\n' "$build_hash" > "$carimbo_build"; then
+      echo "[AVISO] Nao consegui gravar $carimbo_build; a proxima"
+      echo "        rodada pode recompilar sem necessidade."
+    fi
+  fi
+else
+  echo "[AVISO] Sem prova de fora (STUN/HTTPS publico), NAO gravei"
+  echo "        o carimbo de sucesso: a proxima rodada reconfere"
+  echo "        e recria o que precisar. Teste de outra rede e"
+  echo "        rode este script de novo p/ fechar a conferencia."
 fi
 echo
 echo "=================================================="
-echo "  FST no ar: https://$DOMAIN"
+if [ "$sucesso_provado" = "1" ]; then
+  echo "  FST no ar: https://$DOMAIN"
+else
+  echo "  FST subiu, mas o acesso DE FORA nao foi provado daqui:"
+  echo "  https://$DOMAIN (teste de outra rede; ver avisos acima)"
+fi
 echo "  Mande esse link + a senha do servidor aos amigos."
 echo "  No app de PC, use esse endereco como servidor."
 echo "  Lembre de abrir na Security List da Oracle (senao ninguem"

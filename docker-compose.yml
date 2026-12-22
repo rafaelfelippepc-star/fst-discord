@@ -30,6 +30,11 @@ services:
   fst:
     build: .
     restart: unless-stopped
+    # init (pos-2.29.0 item 31): PID 1 de verdade recolhe
+    # zumbi e repassa sinal; sem ele, processo filho morto
+    # (curl de push/preview) acumulava e o stop dependia so
+    # do grace period.
+    init: true
     <<: *limites
     # Tetos por servico (36), abaixo do padrao 1g: servidor e
     # leve (upload teto 10 MB); tmpfs conta p/ o mem_limit, entao
@@ -88,7 +93,8 @@ services:
       # $${FST_PORT:-3000}: $$ escapa a interpolacao do compose e
       # quem expande e o shell DENTRO do container, na porta em
       # que o servidor realmente esta escutando.
-      test: ["CMD", "sh", "-c", "curl -q -fsS --noproxy '*' http://127.0.0.1:$${FST_PORT:-3000}/api/health | grep -q '\"status\":\"ok\"'"]
+      # Corpo EXATO (pos-2.29.0 item 30/31), nao substring.
+      test: ["CMD", "sh", "-c", "test \"$(curl -q -fsS --noproxy '*' http://127.0.0.1:$${FST_PORT:-3000}/api/health | tr -d '[:space:]')\" = '{\"status\":\"ok\"}'"]
       interval: 30s
       timeout: 5s
       start_period: 20s
@@ -97,6 +103,7 @@ services:
   caddy:
     image: caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
     restart: unless-stopped
+    init: true
     <<: *limites
     mem_limit: 256m
     memswap_limit: 256m
@@ -141,6 +148,7 @@ services:
   coturn:
     image: coturn/coturn:4.19.2-r0@sha256:ccdbc51e6f072130b0fc9eebda21f8d026d0a25581746c52557e887818011a3f
     restart: unless-stopped
+    init: true
     <<: *limites
     mem_limit: 512m
     memswap_limit: 512m
@@ -226,6 +234,15 @@ services:
       - "--denied-peer-ip=64:ff9b::-64:ff9b:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=100::-100:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=2001:db8::-2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"
+      # Transicao/especial v6 (pos-2.29.0 item 31): Teredo
+      # 2001::/32, benchmarking 2001:2::/48, ORCHIDv2
+      # 2001:20::/28 e 6to4 2002::/16 embutem IPv4 no endereco
+      # — relay p/ eles e ponte disfarcada p/ o IPv4 embutido
+      # (inclusive privado/metadata). Negados como peer.
+      - "--denied-peer-ip=2001::-2001:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+      - "--denied-peer-ip=2001:2:0::-2001:2:0:ffff:ffff:ffff:ffff:ffff"
+      - "--denied-peer-ip=2001:20::-2001:2f:ffff:ffff:ffff:ffff:ffff:ffff"
+      - "--denied-peer-ip=2002::-2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=::ffff:0:0-::ffff:ffff:ffff"
       - "--denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"

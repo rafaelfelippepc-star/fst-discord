@@ -3,6 +3,16 @@ chcp 65001 >nul
 title FST - publicar atualizacao do app
 cd /d "%~dp0"
 setlocal EnableDelayedExpansion
+rem PowerShell ausente (pos-2.29.0 item 29): sem ele, checagem
+rem via powershell devolvia 9009 e era lida como resultado real
+rem (senha curta/dono igual/health). Erro honesto ja no inicio.
+where powershell >nul 2>nul
+if errorlevel 1 (
+  echo [ERRO] O PowerShell nao foi encontrado neste Windows.
+  echo        Ele e necessario p/ este script funcionar direito.
+  pause
+  exit /b 1
+)
 set "GIT_TERMINAL_PROMPT=0"
 rem Rede travada nao pendura ls-remote/fetch/push p/ sempre (30)
 set "GIT_HTTP_LOW_SPEED_LIMIT=1"

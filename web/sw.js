@@ -65,6 +65,12 @@ self.addEventListener("activate", (event) => {
         .filter((k) => k.startsWith("fst-"))
         .map((k) => caches.delete(k)));
     } catch { /* sem Cache Storage: segue */ }
+    // pós-2.29.0 (24): navigation preload — a navegação começa em
+    // paralelo com a subida do worker (offline responde mais cedo)
+    try {
+      if (self.registration.navigationPreload)
+        await self.registration.navigationPreload.enable();
+    } catch { /* sem preload: fetch normal */ }
     await self.clients.claim();
   })());
 });
@@ -151,9 +157,24 @@ self.addEventListener("fetch", (event) => {
   if (req.mode === "navigate") {
     event.respondWith((async () => {
       try {
-        // abertura lenta por túnel não é "fora do ar" (item 13):
-        // 45s até os cabeçalhos antes de mostrar a tela offline
-        const resp = await fetchComPrazo(req, 45000);
+        // pós-2.29.0 (24): offline não espera 45s — 12s até os
+        // cabeçalhos (preload quando houver) e cai na tela que
+        // procura o link atual; túnel lento-mas-vivo acima disso
+        // mostra essa tela com "Tentar de novo" em vez de branco.
+        let resp = null;
+        if (event.preloadResponse) {
+          let timer = null;
+          try {
+            resp = await Promise.race([
+              event.preloadResponse,
+              new Promise((_, reject) => {
+                timer = setTimeout(
+                  () => reject(new Error("prazo")), 12000);
+              }),
+            ]);
+          } finally { clearTimeout(timer); }
+        }
+        if (!resp) resp = await fetchComPrazo(req, 12000);
         // Túnel morto costuma responder 5xx (ex.: 530 do Cloudflare):
         // trata como fora do ar em vez de mostrar a página de erro
         // dele. Etapa B (74): 404/401/403 é o servidor RESPONDENDO —
@@ -188,20 +209,35 @@ self.addEventListener("push", (event) => {
   let data = {};
   try { data = event.data ? event.data.json() : {}; } catch { /* payload estranho */ }
   const title = data.title || "FST";
+  // pós-2.29.0 (24): silent/ações só se o servidor pedir, com
+  // sanitização (máx. 2 ações, textos curtos, ids conhecidos) —
+  // payload estranho não inventa botão nem silencia à força.
+  const silent = data.silent === true;
+  const actions = Array.isArray(data.actions)
+    ? data.actions
+        .filter((a) => a && ["open", "dismiss"].includes(a.action) &&
+          typeof a.title === "string" && a.title.trim())
+        .slice(0, 2)
+        .map((a) => ({ action: a.action,
+          title: a.title.trim().slice(0, 32) }))
+    : [];
   const options = {
     body: data.body || "Você tem novidade no FST.",
     icon: "/icon-192.png",
     badge: "/icon-192.png",
     tag: data.tag || "fst",
-    renotify: true,
+    renotify: !silent,
+    silent,
     timestamp: Date.now(),
     data: { url: safePushUrl(data.url) },
   };
+  if (actions.length) options.actions = actions;
   event.waitUntil(self.registration.showNotification(title, options));
 });
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
+  if (event.action === "dismiss") return; // (24) só dispensa
   const url = safePushUrl(
     event.notification.data && event.notification.data.url);
   event.waitUntil((async () => {

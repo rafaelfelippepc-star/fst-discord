@@ -56,7 +56,8 @@ VOLUME /dados
 EXPOSE ${FST_PORT}
 # Healthcheck da imagem (o compose tambem define o dele), forma
 # exec CMD ["sh","-c",...] — nunca forma shell solta.
-# Corpo conferido (item 35): qualquer 200 nao prova o FST.
+# Corpo EXATO conferido (item 35/30): qualquer 200/substring
+# nao prova o FST.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD ["sh", "-c", "curl -q -fsS --noproxy '*' http://127.0.0.1:${FST_PORT:-3000}/api/health | grep -q '\"status\":\"ok\"'"]
+  CMD ["sh", "-c", "test \"$(curl -q -fsS --noproxy '*' http://127.0.0.1:${FST_PORT:-3000}/api/health | tr -d '[:space:]')\" = '{\"status\":\"ok\"}'"]
 CMD ["fst"]

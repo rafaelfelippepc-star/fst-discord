@@ -8,8 +8,14 @@
 # X-Forwarded-For daqui — Cf-Connecting-Ip e ignorado no client_ip.
 # Limites/timeouts (54/37): corpo um pouco acima do teto de upload
 # do servidor (10 MB), cabecalho/corpo nao podem pendurar,
-# discagem/resposta com prazo. SEM timeout de escrita/ociosidade
-# de WebSocket (mataria a conexao longa do chat/voz).
+# discagem/resposta com prazo. SEM timeout de escrita.
+# idle 5m (pos-2.29.0 item 31): fecha conexao SEM trafego por
+# 5 min — o WebSocket do chat/voz tem ping do servidor a cada
+# 30s, entao conexao viva nunca fica ociosa esse tempo; o que
+# o idle derruba e conexao morta/pendurada (peer sumiu sem
+# fechar), que era o que o comentario antigo temia matar.
+# Se um dia o ping do servidor sair, este idle tem que sair
+# junto (ou subir p/ bem acima do intervalo de ping).
 # DNS DIRETO p/ esta VM, sem proxy da Cloudflare na frente (37):
 # com a nuvem laranja, quem conecta aqui e a borda da Cloudflare e
 # o X-Forwarded-For sobrescrito vira IP da borda (rate-limit/IP
@@ -30,6 +36,8 @@
 			# legitimo. O teto de 12 MB do request_body continua
 			# limitando o estrago de corpo pendurado.
 			read_body 10m
+			# Ver cabecalho: ping WS de 30s mantem viva; idle
+			# so derruba conexao sem trafego nenhum.
 			idle 5m
 		}
 	}

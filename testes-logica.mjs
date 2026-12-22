@@ -461,7 +461,9 @@ check("cliente: protocolos da leva 4 presentes no app.js",
   ['pin_code: state.pinCode', '"pin_update"', '"pin_updated"',
    '"owner_pins"', 'action: "reset_pin"', 'action: "list_pins"',
    '"X-FST-Pin"', "isServerSilenced(userById(peer.id))",
-   'max="200"', "createMediaStreamSource", 'register("/sw.js")',
+   'max="200"', "createMediaStreamSource",
+   // pos-2.29 (24): SW registra ja, sem cache HTTP do worker
+   'register("/sw.js", { updateViaCache: "none" })',
    "checkBtn.disabled"]
     .every((n) => app.includes(n)));
 
@@ -2166,7 +2168,12 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     appB.includes("rnnoiseWasmPromise = null; // falha não fica guardada"));
   check("37 sw: navegacao/assets/api com prazo, pagina offline idem",
     swB.includes("function fetchComPrazo(req, ms)") &&
-    swB.includes("fetchComPrazo(req, 45000)") &&
+    // pos-2.29 (24): navegacao 12s (era 45s) + navigation preload;
+    // offline cai cedo na tela que procura o link atual
+    swB.includes("fetchComPrazo(req, 12000)") &&
+    !swB.includes("fetchComPrazo(req, 45000)") &&
+    swB.includes("navigationPreload.enable()") &&
+    swB.includes("event.preloadResponse") &&
     swB.includes("fetchComPrazo(req, 30000)") &&
     !swB.includes("event.respondWith(fetch(req))"));
 
@@ -2630,9 +2637,15 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("2.13.0 pilula enxuta + menu da pessoa (5)",
     app213.includes("tile-more-btn") && app213.includes('className: "tile-menu"') &&
     css213.includes(".tile-menu")); // .vol-group morta removida 2.24.0 item 38
-  check("2.13.0 menu/emoji dentro da tela, toast atravessa (6,7)",
+  check("2.13.0 menu/emoji dentro da tela, toast selecionavel (6,7)",
     app213.includes("function positionFloating(") &&
-    app213.includes('pointerEvents = "none"') && css213.includes("pointer-events: none"));
+    // pos-2.29 (24): toast deixou de atravessar o clique de
+    // proposito — texto selecionavel/copiavel e X dispensa,
+    // mouse/foco pausa o prazo (antes pointer-events:none)
+    css213.includes("#toast {\n  pointer-events: auto;\n  user-select: text;") &&
+    app213.includes("function dismissToast()") &&
+    app213.includes('el.querySelector("#toast-close")') &&
+    app213.includes('el.addEventListener("mouseenter", pauseToastTimer)'));
   check("2.13.0 membros sobreposto, busca lupa, status (9)",
     app213.includes('classList.toggle("members-overlay"') && html213.includes('id="members-veil"') &&
     app213.includes("isMembersOverlayWidth()") && css213.includes(".members-overlay"));
@@ -2963,10 +2976,12 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   const main216 = norm("src/main.rs");
 
   // item 13: prazo so ate os cabecalhos; corpo nao corta; fetch fiel
-  check("2.16.0 sw: prazo ate cabecalhos, anexo 120s, navegacao 45s (13)",
+  check("2.16.0 sw: prazo ate cabecalhos, anexo 120s, navegacao 12s (13)",
     sw216.includes("o prazo vale só até os CABEÇALHOS") &&
     sw216.includes("fetchComPrazo(req, 120000)") &&
-    sw216.includes("fetchComPrazo(req, 45000)") &&
+    // pos-2.29 (24): 45s -> 12s ate os cabecalhos, com preload
+    sw216.includes("fetchComPrazo(req, 12000)") &&
+    !sw216.includes("fetchComPrazo(req, 45000)") &&
     !sw216.includes("fetchComPrazo(req, 15000)") &&
     sw216.includes("clearTimeout(timer); return resp;"));
   check("2.16.0 sw: reconstrucao preserva mode/redirect/referrer/credentials (13)",
@@ -3195,9 +3210,14 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     desk218.includes("register_shortcuts(app, &cfg, Some(&antigo))") &&
     desk218.includes("register_shortcuts(&handle, &cfg, None)"));
   // item 38: serializacao e migracao de hash fora da trava de dados
-  check("2.18.0 trava: clone+JSON fora, Argon2 da migracao fora (38)",
+  check("2.18.0 trava: serializa sem clone, Argon2 da migracao fora (38)",
     main218.includes("serializa SOB a trava de dados, sem o") &&
-    main218.includes("serde_json::to_string(&*data)") &&
+    // pos-2.29 (21): to_writer em buffer pre-dimensionado pelo
+    // save anterior (sem clone e sem copias de crescimento)
+    main218.includes("serde_json::to_writer(&mut buf, &*data)") &&
+    main218.includes("Vec::with_capacity(") &&
+    main218.includes("last_serialized_bytes") &&
+    !main218.includes("serde_json::to_string(&*data)") &&
     main218.includes("verified: &Credential") &&
     main218.includes("verified_stored: &str") &&
     !main218.includes("confere de novo p/ nunca migrar errado"));
@@ -3451,7 +3471,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     htmlA.includes('id="admin-pane-overview" role="tabpanel"') &&
     appA.includes('nav.setAttribute("role", "tablist");') &&
     appA.includes('painel.setAttribute("role", "tabpanel");') &&
-    htmlA.includes('<div id="toast" class="hidden" role="status" aria-live="polite"></div>'));
+    // pos-2.29 (24): aria-live no span do texto + botao fechar
+    htmlA.includes('<div id="toast" class="hidden"><span id="toast-text" role="status" aria-live="polite"></span><button type="button" id="toast-close" aria-label="Fechar aviso"'));
   // 69: safe-area + theme-color
   check("Etapa A (69) safe-area paisagem e theme-color por tema",
     !appA.includes("const THEME_COLORS = {") && appA.includes("--theme-color") &&
@@ -3592,7 +3613,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     detectMassMentionsClient("oi @Simples.", rolesB).roleIds.join() === "r4" &&
     detectMassMentionsClient("oi @Mod-Chefe.", rolesB).roleIds.join() === "r1" &&
     autocompleteContext("@Mod+", 5).kind === "mention" &&
-    rsB.includes("matches!(chars[end], '_' | '.' | '+' | '-')"));
+    // pos-2.29 (3): tokenizador novo, mesmos simbolos no token
+    // e aparo de pontuacao final progressivo
+    rsB.includes("matches!(tc, '_' | '.' | '+' | '-')") &&
+    rsB.includes("folded.ends_with(['.', '+', '-'])"));
   // 26: instant não publica texto meio digitado
   check("Etapa B (26) instant nao publica bio/atividade meio digitadas",
     appB2.includes("const newActivity = instant") &&
@@ -4168,7 +4192,12 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   // 2: baixa sem instalar; em voz instala so ao sair
   check("pos-2.20 (2) updater baixa separado e instala ao sair da voz",
     desk.includes("INSTALACAO_PENDENTE") &&
-    desk.includes("update.download(|_, _| {}, || {})") &&
+    // pos-2.29 (27): download separado, mas com progresso
+    // logado e teto de bytes (callback nao e mais vazio)
+    desk.includes("let resultado_download = update.download(") &&
+    desk.includes("UPDATER_TETO_BYTES") &&
+    desk.includes("updater: baixando {pct}%") &&
+    desk.includes("bytes.len() as u64 > UPDATER_TETO_BYTES") &&
     !desk.includes("download_and_install") &&
     desk.includes("fn instalar_pendente") &&
     desk.includes("instalação adiada até sair da voz"));
@@ -4249,7 +4278,9 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   // 30-53: workflow/release/assinatura
   check("pos-2.20 (30-53) workflow release sem corrida nem rebaixar latest",
     workflow.includes("'fst-release'") &&
-    workflow.includes("command -v shellcheck") &&
+    // pos-2.29 (32): shellcheck pinado por imagem, nao o do runner
+    workflow.includes("koalaman/shellcheck:v0.10.0 -S warning") &&
+    !workflow.includes("command -v shellcheck") &&
     workflow.includes('FST_${versao}_x64-setup.exe') &&
     workflow.includes("nao rebaixo") &&
     pubMjs.includes("trusted comment") &&
@@ -4268,7 +4299,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     linkSh.includes("fn normalizar_porta") === false &&
     linkSh.includes("normalizar_porta()") &&
     iniciarSh.includes('PORTA="${PORTA#0}"') &&
-    linkSh.includes('cd "$(dirname "$0")" || exit 1') &&
+    // pos-2.29 (30): symlink resolvido antes do cd
+    linkSh.includes('while [ -L "$_fst_script" ]') &&
+    linkSh.includes('cd "$(dirname "$_fst_script")" || exit 1') &&
+    !linkSh.includes('cd "$(dirname "$0")"') &&
     cloudSh.includes("ipv4_valido()") &&
     !cloudSh.includes("grep -Eq '^[0-9a-f]{64}$'"));
   // Docker/compose/coturn/Caddy/instalador
@@ -4284,7 +4318,9 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     // sintaxe do compose e derrubou o docker build no CI em 4s).
     !dockerfile.includes("CMD-SHELL") &&
     // 2.26.0: HEALTHCHECK em forma exec conferindo o corpo ok
-    dockerfile.includes('CMD ["sh", "-c", "curl -q -fsS') &&
+    // pos-2.29 (30/31): health confere o corpo EXATO, nao so 200
+    dockerfile.includes('CMD ["sh", "-c", "test \\"$(curl -q -fsS') &&
+    dockerfile.includes('\\"status\\":\\"ok\\"') &&
     // 2.21.2: aspa solta no fim da linha do caddy validate derrubava
     // o passo com bash exit 2 DEPOIS do build (77s); a linha certa e
     // entrypoint caddy + servico caddy + comando validate, sem aspa.
@@ -4800,7 +4836,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     cloudSh.includes("usermod -aG docker"));
   // 29 limpeza link/orfaos/release/temporario
   check("pos-2.21.2 (29) limpeza tmp/orfaos/release/corrompido",
-    pubMjs.includes("tmpAtual") &&
+    // pos-2.29 (28): temporario imprevisivel + rename, limpo no erro
+    pubMjs.includes('".tmp-fst-" + crypto.randomBytes(8)') &&
+    pubMjs.includes("fs.renameSync(tmp, p)") &&
+    pubMjs.includes("fs.unlinkSync(tmp)") &&
     linkSh.includes(".cloudflared-bin.*") &&
     cloudSh.includes('mktemp .env.tmp.XXXXXX') &&
     workflow.includes("delete-asset") &&
@@ -4809,8 +4848,13 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("pos-2.21.2 (30) atalho antigo, senha fraca, timeout, pinos",
     desk.includes("nao_liberados") &&
     linkBat.includes("menos de 12 caracteres") &&
-    linkSh.includes('"${#FST_SENHA}" -lt 12') &&
-    cloudSh.includes('"${#FST_SENHA}" -lt 12') &&
+    // pos-2.29 (30): comprimento em CARACTERES, nao bytes/locale
+    linkSh.includes('comprimento_texto "$FST_SENHA"') &&
+    linkSh.includes('comprimento_texto "$FST_DONO_SENHA"') &&
+    cloudSh.includes('comprimento_texto "$FST_SENHA"') &&
+    cloudSh.includes('comprimento_texto "$senha"') &&
+    !linkSh.includes('"${#FST_SENHA}" -lt 12') &&
+    !cloudSh.includes('"${#FST_SENHA}" -lt 12') &&
     linkBat.includes("-TimeoutSec 120") &&
     linkSh.includes("--speed-limit 1024") &&
     linkSh.includes("wget --timeout=30") &&
@@ -4885,7 +4929,12 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     main.includes("no-store") && norm("Cargo.toml").includes('strip = "symbols"') &&
     !docker.includes("CMD-SHELL"));
   check("2.24.0 workflow link nao dispara suite, sem compose-up",
-    wf.includes("paths-ignore:") && wf.includes('"link-atual.txt"') &&
+    // pos-2.29 (32): SEM paths-ignore (valia p/ tag e pulava a
+    // release); pulo so-link/so-docs e decisao do job preparar,
+    // so main/PR — tag/dispatch nunca pulam
+    !wf.includes("\n    paths-ignore:") &&
+    wf.includes("grep -Ev '^(link-atual\\.txt|.*\\.md)$'") &&
+    wf.includes("tag/dispatch nunca pulam") &&
     !wf.includes("docker compose up"));
   check("2.24.0 desktop/infra presentes",
     desk.length > 1000 && deskJs.length > 1000 && compose.includes("coturn") &&
@@ -4987,7 +5036,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     docker.includes("EXPOSE ${FST_PORT}") && !docker.includes("CMD-SHELL"));
   check("2.26.0 (5/9/36/37) workflow lint/coturn/verify-tag/docs",
     wf.includes("--verify-tag") && wf.includes("coturn-flags:") &&
-    !wf.includes("continue-on-error: true") && wf.includes('"**/*.md"') &&
+    !wf.includes("continue-on-error: true") &&
+    // pos-2.29 (32): docs no pulo do preparar, nao paths-ignore
+    wf.includes("grep -Ev '^(link-atual\\.txt|.*\\.md)$'") &&
+    !wf.includes('"**/*.md"') &&
     !wf.includes("docker compose up") && !wf.includes("[int]$Matches") &&
     wf.includes("LASTEXITCODE"));
   check("2.26.0 (12/13/14/39) desktop timeout/download/mouse/strip",
@@ -4997,7 +5049,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("2.26.0 (15/16) lancador vigia e instalador ip/firewall",
     inst.includes("ipv4_publico_valido") && inst.includes("DOCKER-USER") &&
     link.includes("fst-vigia-heartbeat-!LOG_SUFIXO!.txt") &&
-    link.includes("-Porta %PORTA%"));
+    // pos-2.29 (18/29): argumento quotado na lista do
+    // Start-Process, vigia de subida e o definitivo
+    (link.match(/'-Porta','%PORTA%'/g) || []).length >= 2 &&
+    link.includes("'-Modo','vigia','-Subida'"));
 }
 
 // Pós-2.26.0 cliente: itens 3,4,5,16,17,18,19,20,21,28,29,30
@@ -5124,7 +5179,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("pos-2.26 (34) CI cargo desktop condicional, timeouts, docs PR, sem open_config",
     passoDesktop.slice(0,300).includes("if: needs.preparar.outputs.bundle == 'true'") &&
     (wf.match(/timeout-minutes:/g)||[]).length >= 25 &&
-    wf.includes("pull_request:\n    paths-ignore:") &&
+    // pos-2.29 (32): docs PR pulam pelo preparar, sem
+    // paths-ignore (que tambem pulava tag manual)
+    !wf.includes("\n    paths-ignore:") &&
+    wf.includes("Push/PR so de link-atual.txt/docs: suite pulada") &&
     !wf.includes("docker compose up") &&
     !desk.includes("fn open_config(") &&
     !buildRs.includes('"open_config"') &&
@@ -5594,6 +5652,492 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     preparar228.includes("icacls") && compilar228.includes("CreateNew"));
   check("pos-2.28 (34) publicador migracao sempre na retomada",
     pub228.includes('gravar(preparar("versao", versao), { backupTauri: true });'));
+}
+
+
+// Pos-2.29.0 (2.30.0): 33 itens — servidor/cliente/desktop/scripts/infra.
+// Checks dos itens principais pedidos: 1,2,4,5,7,8,9,12,13,14,
+// 15,16,17,18 e 27-33. Onde a funcao e pura/extraivel, roda de
+// verdade; onde e Rust/shell/.bat, confere a forma + o teste
+// unitario/comportamento que o CI executa na plataforma certa.
+{
+  const norm = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const srv = norm("src/main.rs"), app229 = norm("web/app.js"),
+    css229 = norm("web/style.css"), html229 = norm("web/index.html"),
+    sw229 = norm("web/sw.js"), pub229 = norm("PUBLICAR-VERSAO.mjs"),
+    desk229 = norm("desktop/src-tauri/src/main.rs"),
+    deskJs229 = norm("desktop/src/main.js"),
+    cap229 = norm("desktop/src-tauri/capabilities/remote-fst.json"),
+    wf229 = norm(".github/workflows/publicar-app.yml"),
+    compose229 = norm("docker-compose.yml"), caddy229 = norm("Caddyfile"),
+    iniciarSh229 = norm("iniciar.sh"), linkSh229 = norm("iniciar-com-link.sh"),
+    nuvem229 = norm("instalar-na-nuvem.sh"),
+    iniciarBat229 = norm("INICIAR.bat"), linkBat229 = norm("INICIAR-COM-LINK.bat"),
+    prepararBat229 = norm("PREPARAR-GITHUB.bat"),
+    publicarBat229 = norm("PUBLICAR-ATUALIZACAO.bat"),
+    compilarBat229 = norm("desktop/COMPILAR-APP.bat"),
+    vigia229 = norm("PUBLICAR-LINK.ps1"),
+    readme229 = norm("README.md"), deskReadme229 = norm("desktop/README.md");
+
+  // (1) auth_key estruturada: comprimento prefixado, pipe e dado.
+  // Apelido "xN|yN" rotacionando nao cria balde agregado novo:
+  // agregado escopo+IP (20) barra, primario por apelido (5) fica,
+  // codigo pessoal sem agregado, colisao da chave velha distinta.
+  check("pos-2.29 (1) auth_key estruturada, pipe nao contorna agregado",
+    srv.includes('format!("v2:{}:{}:{}:{}:{}:{}",') &&
+    srv.includes("scope.len(), scope, ip.len(), ip, name.len(), name") &&
+    srv.includes("fn auth_key_field(key: &str, pos: usize)") &&
+    srv.includes("let end = start.checked_add(len)?;") &&
+    srv.includes('format!("v2agg:{}:{}:{}:{}",') &&
+    srv.includes("let mut buckets = vec![(key.to_string(), 5u32)];") &&
+    srv.includes('if scope == "servidor" || scope == "dono"') &&
+    !srv.includes("rsplit('|')") && !srv.includes("split('|')") &&
+    srv.includes("fn balde_senha_pipe_no_apelido_nao_contorna_agregado()") &&
+    srv.includes('auth_key("servidor", "203.0.113.7", "x19|y19")') &&
+    srv.includes('assert_ne!(auth_key("servidor", "1.2.3.4", "a|b"),') &&
+    srv.includes('auth_key("codigo", "203.0.113.7", "a|b")).len(), 1)'));
+
+  // (2) hex_decode total: bytes + nibble, sem fatiar &str por byte.
+  check("pos-2.29 (2) hex_decode sem panic em hash adulterado",
+    srv.includes("let bytes = text.as_bytes();") &&
+    srv.includes("if !bytes.len().is_multiple_of(2)") &&
+    srv.includes("bytes.as_chunks::<2>().0.iter()") &&
+    srv.includes("b'0'..=b'9'") && srv.includes("b'a'..=b'f'") &&
+    srv.includes("b'A'..=b'F'") &&
+    !srv.includes("&text[i..i + 2]") &&
+    srv.includes("fn hash_legado_adulterado_nao_entra_em_panic()") &&
+    srv.includes('assert_eq!(hex_decode("00ff10"), Some(vec![0x00, 0xff, 0x10]));') &&
+    srv.includes('"éé", "aé", "é", "zz", "0g", "abc", "🦊🦊"') &&
+    srv.includes('format!("v1$1000$éé${}", digest)'));
+
+  // (4) spoilerSafeText: mascara fechado, aberto e multiplo; e
+  // TODA superficie de trecho passa por ele (DM, toast/notificacao,
+  // mencoes, fixadas, folha, respondendo, citacao, busca, aria).
+  const spStart = app229.indexOf("function spoilerSafeText(text)");
+  const spEnd = app229.indexOf("// Pós-2.28.0 (8): rótulo", spStart);
+  const spoilerSafeText = new Function(
+    app229.slice(spStart, spEnd) + "\nreturn spoilerSafeText;")();
+  check("pos-2.29 (4) spoilerSafeText mascara em todas as superficies",
+    spStart > -1 &&
+    spoilerSafeText("oi ||segredo|| tchau") === "oi spoiler oculto tchau" &&
+    spoilerSafeText("a ||um|| b ||dois|| c") ===
+      "a spoiler oculto b spoiler oculto c" &&
+    spoilerSafeText("a ||sem fechar o resto") === "a spoiler oculto" &&
+    spoilerSafeText("sem spoiler") === "sem spoiler" &&
+    spoilerSafeText(null) === "" && spoilerSafeText(undefined) === "" &&
+    (app229.match(/spoilerSafeText\(/g) || []).length >= 14 &&
+    app229.includes("spoilerSafeText((summary && summary.last_content)") &&
+    app229.includes("cutText(spoilerSafeText(m.content)") &&
+    app229.includes("const preview = spoilerSafeText(m.content)") &&
+    app229.includes("cutText(spoilerSafeText(m.content ||") &&
+    app229.includes("spoilerSafeText(m.reply_to.content)") &&
+    app229.includes("spoilerSafeText(item.content)") &&
+    app229.includes("const text = spoilerSafeText(m.content).trim()") &&
+    app229.includes("spoilerSafeText(msg.content)"));
+  check("pos-2.29 (4) busca nao casa nem mostra dentro do spoiler",
+    searchMessages(
+      [{ id: "1", author: "Bia", content: "oi ||segredo|| tchau" },
+       { id: "2", author: "Ze", content: "segredo aberto" }],
+      "segredo").map((m) => m.id).join() === "2" &&
+    !highlightSnippet("oi ||segredo|| tchau", "tchau")
+      .includes("segredo") &&
+    highlightSnippet("oi ||segredo|| tchau", "tchau")
+      .includes("spoiler oculto") &&
+    dmPreviewLabel({ last_content: "oi ||segredo||", last_from: "Bia" },
+      "Rafael").includes("spoiler oculto") &&
+    !dmPreviewLabel({ last_content: "oi ||segredo||", last_from: "Bia" },
+      "Rafael").includes("segredo"));
+
+  // (5) cabecalho celular: degraus de largura vencem o
+  // min-width:44px do pointer:coarse; altura de toque fica 44px.
+  // Conta do pior caso: 8 botoes + titulo minimo + bolinha
+  // (9px+2) + 9 gaps de 2px + padding 12px cabe em 390/360/320.
+  const css229Tail = css229.slice(css229.indexOf("Pós-2.29.0 — cliente"));
+  const degraus = [...css229Tail.matchAll(
+    /@media \(max-width: (\d+)px\) \{\s+#chat-header \.head-btn \{ width: (\d+)px/g)]
+    .map((m) => [Number(m[1]), Number(m[2])]);
+  const cabe = (vw, w, tituloMin) =>
+    8 * w + tituloMin + 11 + 9 * 2 + 12 <= vw;
+  check("pos-2.29 (5) cabecalho celular degraus cabem 320/360/390",
+    css229Tail.includes("width: 38px; height: 44px;") &&
+    css229Tail.includes("min-width: 0; min-height: 44px; flex: none;") &&
+    JSON.stringify(degraus) ===
+      JSON.stringify([[400, 36], [380, 34], [340, 30]]) &&
+    cabe(390, 36, 32) && cabe(360, 34, 32) && cabe(320, 30, 24) &&
+    css229Tail.includes("#channel-title { flex: 1 1 32px; min-width: 32px; }") &&
+    css229Tail.includes("#channel-title { min-width: 24px; }") &&
+    css229Tail.includes("body.mobile-search-open #btn-search-back,") &&
+    css229Tail.includes("body.search-open #btn-search-back { min-width: 0; }"));
+
+  // (7) selects "salvar depois" sujos sobrevivem ao snapshot;
+  // select imediato continua so com foco (servidor manda no valor);
+  // canal apagado no meio vira opcao visivel, nao some em silencio.
+  check("pos-2.29 (7) selects admin salvar-depois preservam edicao suja",
+    app229.includes("const ADMIN_SAVE_LATER_SELECTS = new Set([") &&
+    app229.includes('"admin-welcome-channel", "admin-afk-channel", "admin-automod-action"') &&
+    ["admin-welcome-channel", "admin-afk-channel", "admin-automod-action"]
+      .every((id) => html229.includes(`id="${id}"`)) &&
+    app229.includes("!ADMIN_SAVE_LATER_SELECTS.has(el.id)") &&
+    app229.includes("out.set(key, { focused: true, focusOnly: true })") &&
+    app229.includes("if (!focused && !el.dataset.adminDirty) continue;") &&
+    app229.includes('opt.textContent = "(canal removido)";') &&
+    app229.includes("el.appendChild(opt);") &&
+    adminRestoreDecision({ value: "canal-novo", checked: false },
+      { value: "canal-velho", checked: false }).restore === true &&
+    adminRestoreDecision({ value: "canal-novo", checked: false },
+      { value: "canal-novo", checked: false }).restore === false);
+
+  // (8) keyboardInset com escala: pinch zoom nao encolhe o app,
+  // teclado de verdade (mesmo com zoom) continua contando.
+  check("pos-2.29 (8) keyboardInset escala separa pinch de teclado",
+    keyboardInsetPx(800, 400, 0, 2) === 0 &&
+    keyboardInsetPx(800, 500, 0, 1.5) === 0 &&
+    keyboardInsetPx(800, 300, 0, 2) === 200 &&
+    keyboardInsetPx(800, 400, 20, 1.5) === 180 &&
+    keyboardInsetPx(800, 500, 0, 1) === 300 &&
+    keyboardInsetPx(800, 500, 0, 0.5) === 300 &&
+    keyboardInsetPx(800, 500, 0, NaN) === 300 &&
+    keyboardInsetPx(800, 500, 0) === 300 &&
+    keyboardInsetPx(800, 760, 0, 1) === 0 &&
+    app229.includes("vv.height, vv.offsetTop, vv.scale)"));
+
+  // (9) contraste do enviar: accent clareado 35% p/ branco sobre
+  // o --bg-3 FINAL de Escuro/Cinza >= 4,5:1 (accent puro < 3:1);
+  // Onix (padrao) fora da regra.
+  const hexRgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+  const lum = (rgb) => rgb.map((v) => {
+      const c = v / 255;
+      return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    }).reduce((s, c, i) => s + c * [0.2126, 0.7152, 0.0722][i], 0);
+  const contraste = (a, b) => {
+    const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+  };
+  const accent = hexRgb("#5865f2");
+  const accentTexto = accent.map((v) => Math.round(v * 0.35 + 255 * 0.65));
+  const bgEscuro = hexRgb("#383a40"), bgCinza = hexRgb("#51535b");
+  check("pos-2.29 (9) contraste enviar escuro/cinza >=4.5, onix intacto",
+    css229Tail.includes('[data-theme="escuro"], [data-theme="cinza"] {') &&
+    css229Tail.includes(
+      "--accent-text: color-mix(in srgb, var(--accent) 35%, #fff);") &&
+    !css229Tail.includes('[data-theme="onix"]') &&
+    css229.includes("#send-btn { color: var(--accent-text); }") &&
+    contraste(accent, bgEscuro) < 3 && contraste(accent, bgCinza) < 3 &&
+    contraste(accentTexto, bgEscuro) >= 4.5 &&
+    contraste(accentTexto, bgCinza) >= 4.5);
+
+  // (12) link .sh: grava/confere o local ANTES de publicar o novo
+  // (host liberado pelo servidor e o do arquivo local); falha
+  // local = nao publica e devolve falha p/ quem chama tentar.
+  const gateLocal = linkSh229.indexOf(
+    'if [ -n "$novo_link" ] && ! gravar_local; then');
+  check("pos-2.29 (12) link sh grava local antes de publicar host",
+    linkSh229.includes("gravar_local() {") &&
+    linkSh229.includes("publicacao marcada como falhada") &&
+    linkSh229.includes('conferido="$(tr -d \'[:space:]\' < link-atual.txt') &&
+    linkSh229.includes('if [ "$conferido" != "$novo_link" ]; then') &&
+    gateLocal > -1 &&
+    gateLocal < linkSh229.indexOf('git push -q origin "$commit:main"') &&
+    linkSh229.includes(
+      "Link NAO publicado: sem gravar o link-atual.txt local") &&
+    linkSh229.includes('if [ "$atual" = "$novo_link" ]; then gravar_local; return $?; fi') &&
+    linkSh229.includes("limpeza marcada como falhada"));
+
+  // (13) validar-updater: conf real passa; cada inseguranca
+  // (tag manual sem migracao) e recusada com erro nomeado.
+  const segIni = pub229.indexOf("const CSP_ESPERADA =");
+  const segFim = pub229.indexOf("function validarUpdaterConf", segIni);
+  const { validarSegurancaTauri } = new Function(
+    pub229.slice(segIni, segFim) +
+    "\nreturn { validarSegurancaTauri, CSP_ESPERADA };")();
+  const confReal = JSON.parse(norm("desktop/src-tauri/tauri.conf.json"));
+  const recusa = (mexe) => {
+    const copia = JSON.parse(JSON.stringify(confReal));
+    mexe(copia);
+    try { validarSegurancaTauri(copia); return false; }
+    catch { return true; }
+  };
+  let confRealOk = true;
+  try { validarSegurancaTauri(confReal); } catch { confRealOk = false; }
+  check("pos-2.29 (13) validar-updater recusa tauri.conf inseguro",
+    segIni > -1 && confRealOk &&
+    recusa((j) => { j.app.withGlobalTauri = true; }) &&
+    recusa((j) => { j.app.windows = [{ label: "main" }]; }) &&
+    recusa((j) => { j.app.security.csp = null; }) &&
+    recusa((j) => { j.app.security.csp = "default-src *"; }) &&
+    recusa((j) => {
+      j.app.security.dangerousDisableAssetCspModification = true; }) &&
+    recusa((j) => {
+      j.app.security.assetProtocol = { enable: true, scope: ["**"] }; }) &&
+    recusa((j) => { j.app.security.capabilities = ["default"]; }) &&
+    recusa((j) => { j.bundle.createUpdaterArtifacts = false; }) &&
+    recusa((j) => { j.bundle.windows.allowDowngrades = true; }) &&
+    pub229.includes("validarSegurancaTauri(j);") &&
+    (wf229.match(/validar-updater/g) || []).length >= 4);
+
+  // (14) URL mascarada: credencial nunca ecoa em tela/log/erro,
+  // nos tres lugares (publicador, link .sh, vigia .ps1).
+  const pubIni = pub229.indexOf("const SENHAS_DE_EXEMPLO");
+  const pubFim = pub229.indexOf("function ler(rel)", pubIni);
+  const pubApi = new Function(pub229.slice(pubIni, pubFim) +
+    "\nreturn { conteudoSuspeito, mascararUrl };")();
+  const urlComSenha = "https://usuario:" + "segredo123" +
+    "@github.com/dono/repo.git";
+  check("pos-2.29 (14) URL mascarada sem credencial em tela/log",
+    pubApi.mascararUrl(urlComSenha) ===
+      "https://***@github.com/dono/repo.git" &&
+    !pubApi.mascararUrl(urlComSenha).includes("segredo123") &&
+    pubApi.mascararUrl("https://x.test/a?token=abc123&b=1") ===
+      "https://x.test/a?token=***&b=1" &&
+    pubApi.mascararUrl("https://x.test/a?b=1&password=abc123") ===
+      "https://x.test/a?b=1&password=***" &&
+    pubApi.mascararUrl("https://github.com/dono/repo.git") ===
+      "https://github.com/dono/repo.git" &&
+    pubApi.mascararUrl("git@github.com:dono/repo.git") ===
+      "git@github.com:dono/repo.git" &&
+    linkSh229.includes("mascarar_url() {") &&
+    linkSh229.includes('$(mascarar_url "$push_url")') &&
+    vigia229.includes("function Mascarar-Url([string]$Texto)") &&
+    vigia229.includes("$(Mascarar-Url $pushUrl)") &&
+    pub229.includes("mascararUrl(pushUrl)") &&
+    pub229.includes("mascararUrl(urlRepo)"));
+
+  // (15) variavel herdada vazia nos .sh: apagada com aviso antes
+  // de porta/senha/bind; no .bat, vazia ja e "nao definida".
+  check("pos-2.29 (15) variavel vazia herdada nao derruba lancador sh",
+    iniciarSh229.includes(
+      "for _fst_var in FST_SENHA FST_BIND FST_LAN FST_PORT FST_DONO_SENHA; do") &&
+    linkSh229.includes("for _fst_var in FST_SENHA FST_DONO_SENHA FST_PORT; do") &&
+    [iniciarSh229, linkSh229].every((t) =>
+      t.includes('[ -n "${!_fst_var+x}" ] && [ -z "${!_fst_var}" ]') &&
+      t.includes("estava definida mas VAZIA no ambiente") &&
+      t.includes('unset "$_fst_var"')) &&
+    iniciarSh229.indexOf("VAZIA no ambiente") <
+      iniciarSh229.indexOf('PORTA="${FST_PORT:-3000}"') &&
+    linkSh229.indexOf("VAZIA no ambiente") <
+      linkSh229.indexOf('PORTA="${FST_PORT:-3000}"'));
+
+  // (16) CARGO_TARGET_DIR herdado neutralizado em todo lancador
+  // (build e execucao na mesma pasta, sem binario velho).
+  check("pos-2.29 (16) CARGO_TARGET_DIR herdado neutralizado",
+    [iniciarSh229, linkSh229].every((t) =>
+      t.includes('if [ -n "${CARGO_TARGET_DIR:-}" ]; then') &&
+      t.includes("unset CARGO_TARGET_DIR")) &&
+    [iniciarBat229, linkBat229, compilarBat229].every((t) =>
+      t.includes("if defined CARGO_TARGET_DIR echo [AVISO]") &&
+      t.includes('set "CARGO_TARGET_DIR="')));
+
+  // (17) trim de FST_BIND/FST_LAN igual ao servidor (anuncio nao
+  // diz LAN aberta p/ loopback com espacos, nem esconde 0.0.0.0).
+  check("pos-2.29 (17) espacos FST_BIND/FST_LAN aparados igual servidor",
+    iniciarSh229.includes("aparar() {") &&
+    iniciarSh229.includes('FST_BIND="$(aparar "$FST_BIND")"') &&
+    iniciarSh229.includes('FST_LAN="$(aparar "$FST_LAN")"') &&
+    iniciarSh229.includes("FST_BIND so tinha espacos; ignorando") &&
+    iniciarBat229.includes("if defined FST_BIND call :apara FST_BIND") &&
+    iniciarBat229.includes("if defined FST_LAN call :apara FST_LAN") &&
+    iniciarBat229.includes(":apara_ini") &&
+    iniciarBat229.includes(":apara_fim") &&
+    srv.includes("bind.and_then(|b| b.trim().parse::<IpAddr>().ok())") &&
+    srv.includes("lan.map(|v| v.trim().to_lowercase())") &&
+    linkBat229.includes('set "FST_BIND=127.0.0.1"') &&
+    linkSh229.includes('export FST_BIND="127.0.0.1"'));
+
+  // (18) vigia de subida: sobe antes de senha/build/tunel, limpa
+  // orfao+link se a janela fechar no meio; principal assume depois.
+  check("pos-2.29 (18) vigia de subida nao deixa orfao nem link",
+    linkBat229.includes("'-Modo','vigia','-Subida'") &&
+    linkBat229.indexOf("VIGIA_SUBIDA_PID") <
+      linkBat229.indexOf("Senha do servidor: exigida") &&
+    linkBat229.includes("Vigia de subida cumprido: encerra") &&
+    vigia229.includes("[switch]$Subida") &&
+    vigia229.includes("if ($Subida -and -not $paiVivo) {") &&
+    vigia229.includes("Encerrar-Orfao 0 'ferramentas\\cloudflared.exe' ''") &&
+    vigia229.includes("Encerrar-Orfao 0 'target\\release\\fst.exe' ''") &&
+    vigia229.includes("$limiar = if ($Subida) { 1800 } else { 180 }") &&
+    vigia229.includes("Limpar-Link-ComRetry"));
+
+  // (27) desktop: download da config recusado, data: com origem,
+  // extensoes novas, shim so no frame principal.
+  check("pos-2.29 (27) desktop download/data/extensoes/shim",
+    desk229.includes("download recusado nas configuracoes") &&
+    desk229.includes("let origem_ok = pagina_atual") &&
+    desk229.includes("mesma_origem(atual, &salvo_url)") &&
+    desk229.includes('"xll" | "xla" | "wll" | "accde" | "accdr"') &&
+    desk229.includes('"vsix" | "ipa" | "xapk" | "apks" | "mobileconfig"') &&
+    desk229.includes('"ahk" | "au3" | "ps2" | "psc2"') &&
+    desk229.includes("if (window.top === window.self) {") &&
+    cap229.includes("frame principal (pos-2.29.0 item 19)"));
+  // (27) desktop: DPI fisico, Mouse2 em voz, bandeja pos-Explorer,
+  // panic com log, lock envenenado recupera, config viva sem leitura.
+  check("pos-2.29 (27) desktop DPI/mouse2/bandeja/panic/locks/config",
+    desk229.includes("window_phys_x: Option<i32>") &&
+    desk229.includes("tauri::PhysicalSize::new(pw, ph)") &&
+    desk229.includes("tauri::PhysicalPosition::new(") &&
+    desk229.includes("static MOUSE2_SUPRIMIDO") &&
+    desk229.includes("EM_VOZ_ATOMICO.load(Ordering::Relaxed)") &&
+    desk229.includes("JANELA_MAIN_HWND.load(Ordering::Relaxed)") &&
+    desk229.includes('let nome_msg: Vec<u16> = "TaskbarCreated\\0"') &&
+    desk229.includes("fn vigiar_bandeja_explorer(app: AppHandle)") &&
+    desk229.includes("fn instalar_hook_panic()") &&
+    desk229.includes('dir.join("fst-desktop.log")') &&
+    (desk229.match(/unwrap_or_else\(\|e\| e\.into_inner\(\)\)/g) || [])
+      .length >= 5 &&
+    deskJs229.includes("Listeners mesmo sem config (pos-2.29.0 item 27)") &&
+    deskJs229.includes("preencherForm(config, { soNaoMexidos: botoesLigados })"));
+
+  // (28) publicador: padroes novos de segredo barram de verdade
+  // (Bearer, URL com senha, base64 quebrado) sem falso positivo.
+  const bearer = "Authori" + "zation: Bear" + "er " +
+    "abc123def456ghi789jkl012mno345";
+  const blobQuebrado = Buffer.from(
+    "untrusted comment: minisign " + "sec" + "ret key\n" +
+    "RWRTYQ".repeat(30), "utf8").toString("base64");
+  const blobLinhas = blobQuebrado.match(/.{1,40}/g).join("\n");
+  // usuario/segredo sao placeholder conhecido (ignorado de
+  // proposito); credencial com cara real barra.
+  const urlSenhaReal = "https://rafael:" + "X9k2mQ7z" +
+    "@github.com/dono/repo.git";
+  check("pos-2.29 (28) publicador barra bearer/url-senha/base64 quebrado",
+    pubApi.conteudoSuspeito("x.txt", Buffer.from(bearer)) !== null &&
+    pubApi.conteudoSuspeito("x.txt", Buffer.from(urlSenhaReal)) !== null &&
+    pubApi.conteudoSuspeito("x.txt", Buffer.from(urlComSenha)) === null &&
+    pubApi.conteudoSuspeito("x.txt", Buffer.from(blobLinhas)) !== null &&
+    pubApi.conteudoSuspeito("x.txt",
+      Buffer.from("Bear" + "er <redacted>")) === null &&
+    pubApi.conteudoSuspeito("x.txt",
+      Buffer.from("https://usuario:senha@exemplo.test/repo")) === null &&
+    pubApi.conteudoSuspeito("testes-logica.mjs",
+      Buffer.from(norm("testes-logica.mjs"))) === null);
+  // (28) publicador: restauracao atomica, ambiente Git herdado
+  // fora, obrigatorios na arvore, porcelain -z, autor/tagger.
+  const obrigatorios = [...pub229.matchAll(
+    /const ARQUIVOS_OBRIGATORIOS = \[([\s\S]*?)\];/g)]
+    .flatMap((m) => [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]));
+  check("pos-2.29 (28) publicador atomico/git-env/obrigatorios/porcelain",
+    pub229.includes("Restauracao ATOMICA (pos-2.29.0 item 28)") &&
+    pub229.includes("else gravarAtomico(p, originais.get(rel));") &&
+    pub229.includes("falhasRestauracao.push") &&
+    pub229.includes("const GIT_ENV_FORA = [") &&
+    pub229.includes('"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"') &&
+    pub229.includes("/^GIT_CONFIG_(KEY|VALUE)_\\d+$/") &&
+    pub229.includes("env: ambienteGit()") &&
+    obrigatorios.length >= 25 &&
+    obrigatorios.every((rel) => fs.existsSync(path.join(dir, rel))) &&
+    pub229.includes('git(["status", "--porcelain", "-z"])') &&
+    pub229.includes('"--format=%H%x1f%an <%ae> %cn <%ce>%n%B%x1e"') &&
+    pub229.includes('"--format=%(refname:short)%x1f%(taggername) <%(taggeremail)>%n%(contents)%x1e"') &&
+    linkSh229.includes("unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE"));
+
+  // (29) scripts Windows: PowerShell ausente e erro honesto nos
+  // cinco .bat; vigia conferido, GUID, teto de log, PID certo,
+  // gracioso, heartbeat com PID, exe movido, PREPARAR symlink/clip.
+  check("pos-2.29 (29) scripts windows powershell/vigia/log/pid/preparar",
+    [iniciarBat229, linkBat229, prepararBat229, publicarBat229,
+     compilarBat229].every((t) =>
+      t.includes("where powershell >nul 2>nul") &&
+      t.includes("O PowerShell nao foi encontrado")) &&
+    linkBat229.includes("Vigia principal CONFERIDO (item 29)") &&
+    linkBat229.includes("call :pid_vivo !VIGIA_PID!") &&
+    linkBat229.includes("[Guid]::NewGuid().ToString('N').Substring(0,12)") &&
+    linkBat229.includes("Teto de log na sessao (item 29)") &&
+    linkBat229.includes("$_.Length -gt 20MB") &&
+    linkBat229.includes("Itera TODOS os listeners (item 29)") &&
+    linkBat229.includes("echo vivo !PAI_PID!>") &&
+    vigia229.includes("[int]$Matches[1] -ne $PaiPid") &&
+    vigia229.includes("function CaminhoExe([string]$ExeRelativo)") &&
+    vigia229.includes("return [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $ExeRelativo))") &&
+    vigia229.includes("function Encerrar-Gracioso([int]$ProcessoPid)") &&
+    vigia229.includes("$null = $proc.CloseMainWindow()") &&
+    prepararBat229.includes("Symlink/junction recusado (pos-2.29.0 item 29)") &&
+    prepararBat229.includes("[IO.FileAttributes]::ReparsePoint") &&
+    prepararBat229.includes("Confere o que ficou na area (item 29)") &&
+    prepararBat229.includes("[System.Windows.Forms.Clipboard]::GetText().Trim() -eq $chave"));
+
+  // (30) scripts .sh: health exato, porta antes do build, senha
+  // em caracteres, symlink resolvido, dominio sem apagar espaco
+  // do meio, .env igual ao Compose, hash symlink/modo, rules sem
+  // seguir link, prova so-local nao grava sucesso.
+  check("pos-2.29 (30) scripts sh health/porta/locale/symlink/env/hash",
+    [iniciarSh229, linkSh229, nuvem229].every((t) =>
+      t.includes('while [ -L "$_fst_script" ]') &&
+      t.includes('cd "$(dirname "$_fst_script")" || exit 1') &&
+      t.includes("comprimento_texto() {") &&
+      t.includes("LC_ALL=C.UTF-8 wc -m")) &&
+    [iniciarSh229, linkSh229, nuvem229].every((t) =>
+      t.includes("= '{\"status\":\"ok\"}' ]")) &&
+    iniciarSh229.indexOf("Porta ocupada conferida ANTES de compilar") <
+      iniciarSh229.indexOf("cargo build --release --locked") &&
+    nuvem229.includes("aparar_bordas() {") &&
+    nuvem229.includes("Espaco no meio agora e erro de validacao") &&
+    nuvem229.includes("Paridade com o parser do Compose (pos-2.29.0 item 30)") &&
+    nuvem229.includes('valor="${valor%%[[:space:]]#*}"') &&
+    nuvem229.includes('valor="${valor//\\$\\$/$}"') &&
+    nuvem229.includes("\\( -type f -o -type l \\) -printf '%m %y %p -> %l\\n'") &&
+    nuvem229.includes("if sudo test -L /etc/iptables || sudo test -L \"$arquivo\"; then") &&
+    nuvem229.includes("sucesso_provado=1") &&
+    nuvem229.includes('[ "$stun_ok" = "1" ] || sucesso_provado=0') &&
+    nuvem229.includes('[ "$https_ok" = "1" ] || sucesso_provado=0') &&
+    nuvem229.includes('if [ "$sucesso_provado" = "1" ]; then'));
+
+  // (31) compose/Caddy: init nos tres servicos, faixas v6 de
+  // transicao negadas (compose + conferencia do CI), idle 5m
+  // reconciliado com o ping, health de corpo exato.
+  check("pos-2.29 (31) compose/caddy init/faixas-v6/idle/health",
+    (compose229.match(/^\s+init: true$/gm) || []).length === 3 &&
+    compose229.includes(
+      '"--denied-peer-ip=2001::-2001:ffff:ffff:ffff:ffff:ffff:ffff:ffff"') &&
+    compose229.includes(
+      '"--denied-peer-ip=2001:2:0::-2001:2:0:ffff:ffff:ffff:ffff:ffff"') &&
+    compose229.includes(
+      '"--denied-peer-ip=2001:20::-2001:2f:ffff:ffff:ffff:ffff:ffff:ffff"') &&
+    compose229.includes(
+      '"--denied-peer-ip=2002::-2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff"') &&
+    wf229.includes('"2001::/32", "2001:2::/48", "2001:20::/28",') &&
+    wf229.includes('"2002::/16"]') &&
+    caddy229.includes("\t\t\tidle 5m") &&
+    caddy229.includes("ping WS de 30s mantem viva") &&
+    compose229.includes("tr -d '[:space:]'") &&
+    compose229.includes('\\"status\\":\\"ok\\"'));
+
+  // (32) CI: sem paths-ignore p/ tag, main testa se a tag falhar,
+  // bundle com contrato web/servidor, dispatch cedo, pinos.
+  check("pos-2.29 (32) CI tag/main/bundle/dispatch/pinos sem compose-up",
+    !wf229.includes("\n    paths-ignore:") &&
+    wf229.includes("SEM paths-ignore (pos-2.29.0 item 32)") &&
+    wf229.includes("failure|cancelled|timed_out|startup_failure)") &&
+    wf229.includes("a main testa em vez de pular") &&
+    wf229.includes("nunca pula no escuro") &&
+    wf229.includes(
+      "'^(desktop/|web/|src/main\\.rs|\\.github/workflows/publicar-app\\.yml|PUBLICAR-VERSAO\\.mjs|rust-toolchain\\.toml)'") &&
+    wf229.includes("Tag do dispatch invalida") &&
+    wf229.indexOf("Tag do dispatch invalida") <
+      wf229.indexOf("arquivos=\"\"") &&
+    wf229.includes("node-version: 20.19.0") &&
+    wf229.includes("koalaman/shellcheck:v0.10.0 -S warning") &&
+    !wf229.includes("docker compose up"));
+
+  // (33) README: secao pos-2.29 descreve o que foi feito (sem
+  // prometer compose-up no CI) e o desktop documenta seguranca.
+  const readme229Secao = readme229.slice(
+    readme229.indexOf("Auditoria pós-2.29.0"));
+  check("pos-2.29 (33) README pos-2.29 coerente com o codigo",
+    readme229Secao.includes("desktop/scripts/infra (2.30.0)") &&
+    readme229Secao.includes("Link `.sh` não publica sem gravar o") &&
+    readme229Secao.includes("guarda do") &&
+    readme229Secao.includes("URL") &&
+    readme229Secao.includes("vigia de subida no") &&
+    readme229Secao.includes("shim `__TAURI__` só no frame") &&
+    readme229Secao.includes("`porcelain -z`") &&
+    readme229Secao.includes("`paths-ignore`") &&
+    readme229Secao.includes("Sem") &&
+    readme229Secao.includes("`compose up` no CI, como antes.") &&
+    deskReadme229.includes("## Segurança e diagnóstico (pós-2.29.0)") &&
+    deskReadme229.includes("frame principal") &&
+    deskReadme229.includes("configurações recusa qualquer download") &&
+    deskReadme229.includes("fst-desktop.log") &&
+    sw229.includes("navigationPreload.enable()"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
