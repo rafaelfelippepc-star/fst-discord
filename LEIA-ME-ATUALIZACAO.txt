@@ -1,37 +1,37 @@
-FST 2.13.0 - Pacote 5 (acabamento visual) + Pacote 4 + correcoes
-================================================================
+FST 2.13.1 - correcao das regressoes da 2.13.0 (delta sobre a 2.13.0)
+Só cliente web + testes + README. Servidor nao mudou.
 
-IMPORTANTE: a 2.12.0 NAO publicou - o GitHub Actions falhou nos
-testes do servidor no Windows (o teste da trava de instancia
-assumia que o PID 1 esta vivo, o que nao vale no Windows). A tag
-v2.12.0 existe, mas nao virou release. Publique direto a 2.13.0.
-
-Este zip e CUMULATIVO desde a 2.11.0: contem tudo do Pacote 4
-(robustez do servidor, 2.12.0), a alternancia de tela cheia
-(expandir pelo botao/menu e clicar de novo volta ao normal), a
-correcao do teste da trava e o Pacote 5 inteiro (acabamento
-visual, itens 5, 6, 7, 9, 10, 12-29, 75-80). Nao precisa extrair
-a 2.12.0 antes; se ja extraiu, extrair esta por cima tambem vale.
+O que corrige (prints do Rafael, 2026-12-21 21:22):
+1. Erro ao entrar na voz: "isAfkRoom is not defined". A funcao
+   faltava; agora existe (sala marcada AFK ou a configurada) e um
+   teste novo varre o app.js inteiro atras de chamada sem definicao.
+2. Palco com 1 pessoa: o quadro ficava pequeno no canto (a dica de
+   "sozinho na voz" ocupava uma coluna da grade). A dica agora flutua
+   sobre o palco e o quadro unico volta a ser grande e centrado;
+   2/4/9 pessoas dividem a area como antes, live focada igual.
+3. Controles da voz desalinhados: "Tela: 1080p" e "audio da tela"
+   empilhados a esquerda e o botao Sair cortado. Barra volta a ser
+   uma fileira centrada no desktop (qualidade/audio na mesma barra;
+   menu ... so no celular) e o Sair inteiro.
+4. Tooltip do botao Chat virava coluna de letras (C/h/a/t). Agora e
+   pilula horizontal; tooltips nas bordas ancoram para dentro
+   (cabecalho, palco e painel do usuario conferidos).
+5. Cabecalho do YouTube juntos cortado dos dois lados ("uTube
+   juntos", volume cortado). Sem margem negativa; titulo e volume
+   encolhem sem cortar. Cabecalhos de voz e chat conferidos igual.
 
 Como instalar:
-1. Feche o servidor (Ctrl+C na janela do LIGAR-FST.bat).
+1. Feche o servidor.
 2. Extraia este zip por cima da pasta do FST. NAO apague target,
-   data.json, uploads nem o seu LIGAR-FST.bat.
-3. Abra pelo LIGAR-FST.bat e confira que subiu.
-4. Rode o PUBLICAR-ATUALIZACAO.bat e publique a versao 2.13.0.
-5. Reabra o aplicativo e confira em Configuracoes > Sobre:
-   aplicativo e servidor em v2.13.0.
+   data.json, uploads nem o LIGAR-FST.bat.
+3. Abra pelo LIGAR-FST.bat e publique a versao 2.13.1 pelo
+   PUBLICAR-ATUALIZACAO.bat.
+4. Confira no app: Configuracoes -> Sobre, v2.13.1 dos dois lados.
+5. Teste rapido: entrar na voz sozinho (quadro grande, sem erro),
+   passar o mouse nos botoes do cabecalho (tooltip horizontal),
+   abrir o YouTube juntos (titulo e volume inteiros) e olhar a
+   barra de controles (uma fileira centrada, Sair inteiro).
 
-O que muda (resumo):
-- Pilula do quadro so com nome, parar e menu (volumes, diagnostico
-  e tela cheia no menu da pessoa); menu/emoji dentro da tela;
-  aviso nao rouba clique.
-- Membros sobreposto em janela estreita, busca em lupa, bolinha de
-  conexao sempre visivel; controles do palco no celular em uma
-  fileira com menu de qualidade/audio.
-- Caixa de mensagem alinhada com foco visivel, teclado nos
-  clicaveis, contraste melhor, reticencias, estados vazios,
-  anexo em tamanho natural, safe-area do iPhone.
-- Regras valem ao vivo: mudar o texto pede aceite novo de quem ja
-  esta dentro, sem reconectar (dono nunca trava).
-- Robustez do servidor do Pacote 4 e tela cheia que alterna.
+Testes: cargo 114/114, logica 442/442 (6 novos, incluindo a varredura
+de funcoes nao definidas), simulacao de checkout CRLF do Windows
+442/442, integracao 245/245.

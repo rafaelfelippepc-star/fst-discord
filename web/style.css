@@ -3546,3 +3546,101 @@ body.reduce-motion *::after {
 }
 .plain-name { color: inherit; }
 body.members-overlay-open #member-list { /* idem members-mobile-open */ }
+
+/* =====================================================================
+   Correção 2.13.1 — regressões da 2.13.0 (prints do Rafael, 21:22)
+   1. "isAfkRoom is not defined" ao entrar na voz (app.js).
+   2. Palco: a dica de "sozinho na voz" era item da grade
+      (grid-column 1/-1) e empurrava o quadro único p/ uma coluna
+      estreita no canto. Agora a dica é pílula flutuante sobre o
+      palco e a grade volta a preencher tudo: 1 pessoa = quadro
+      grande centrado; 2/4/9 dividem a área como antes.
+   3. Controles: os rótulos qualidade/áudio voltavam do menu ⋯
+      carregando .stage-more-item (width:100%), quebrando a barra
+      em linhas empilhadas à esquerda; e o Sair perdia a largura
+      p/ .vc-btn.big (especificidade) e saía cortado. Barra volta
+      a ser uma fileira centrada no desktop; ⋯ só no celular.
+   4. Tooltip data-tip virava coluna de letras: sem largura, o
+      ::after absoluto encolhia p/ caber no botão. Pílula
+      horizontal (width:max-content) com teto e quebra só em
+      texto longo; nas bordas ancora p/ dentro (tip-left/right).
+   5. Cabeçalho do YouTube cortado dos dois lados: margem negativa
+      (-14px) do item 27 estourava o palco. Sem margem negativa,
+      respiro interno e filhos que encolhem (título/volume).
+   ===================================================================== */
+
+/* --- 2: grade do palco preenche; dica flutua, não ocupa coluna --- */
+#voice-grid {
+  position: relative;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+}
+#voice-grid.focused {
+  grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr));
+}
+.voice-alone-hint {
+  position: absolute; left: 50%; bottom: 12px; z-index: 5;
+  transform: translateX(-50%);
+  width: max-content; max-width: calc(100% - 28px);
+  padding: 8px 16px; border-radius: 999px;
+  background: rgba(0,0,0,.68); color: #e3e5e8;
+  font-size: 13.5px; text-align: center; pointer-events: none;
+}
+.voice-alone-hint.hidden { display: none; }
+
+/* --- 3: barra de controles em uma fileira centrada --- */
+#stage-controls {
+  flex-wrap: nowrap; justify-content: center;
+}
+#stage-controls > * { flex: none; }
+#stage-controls .spacer { flex: 1 1 0; min-width: 0; }
+#stage-controls > .quality-label {
+  width: auto; white-space: nowrap; color: #fff;
+}
+#stage-controls .vc-btn.big.leave-pill {
+  width: auto; min-width: 104px; padding: 0 22px; gap: 8px;
+  white-space: nowrap;
+}
+@media (max-width: 760px) {
+  #stage-controls .vc-btn.big.leave-pill {
+    min-width: 0; padding: 0 16px;
+  }
+}
+
+/* --- 4: tooltip em pílula horizontal --- */
+[data-tip]::after {
+  width: max-content;
+  max-width: min(240px, calc(100vw - 16px));
+  white-space: normal; overflow-wrap: normal; word-break: normal;
+  text-align: center;
+}
+[data-tip].tip-left::after { left: 0; right: auto; }
+[data-tip].tip-right::after { left: auto; right: 0; }
+
+/* --- 5: cabeçalhos do palco/chat sem corte horizontal --- */
+#voice-stage-head, #yt-head {
+  margin: 0 0 8px; padding: 0 2px; min-width: 0; max-width: 100%;
+}
+#yt-head > b { flex: none; white-space: nowrap; }
+#yt-head .yt-now { flex: 1 1 auto; min-width: 0; }
+#yt-head .spacer { flex: 1 1 0; min-width: 0; }
+#yt-head .quality-label {
+  flex: 0 1 auto; min-width: 0; white-space: nowrap;
+}
+#yt-head .quality-label input[type="range"] {
+  width: clamp(44px, 9vw, 84px); min-width: 36px;
+}
+#voice-stage-head .spacer { flex: 1 1 0; min-width: 0; }
+#chat-header { min-width: 0; max-width: 100%; }
+#chat-header h2 {
+  min-width: 0; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis;
+}
+#chat-header .topic { flex: 0 1 auto; min-width: 0; }
+#chat-header .head-btn, #chat-header .icon-btn { flex: none; }
+/* 2.13.1 irmãos: janela estreita de desktop não corta o Sair */
+@media (min-width: 761px) and (max-width: 1100px) {
+  #stage-controls { gap: 8px; padding-inline: 10px; }
+  #stage-controls .vc-btn.big { width: 46px; height: 46px; }
+  #stage-controls .vc-btn.big.leave-pill { min-width: 92px; padding: 0 16px; }
+  #stage-controls > .quality-label select { max-width: 118px; }
+}

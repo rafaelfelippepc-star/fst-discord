@@ -1040,6 +1040,21 @@ tela cheia e a correção desse teste.
   texto pede aceite novo de quem já está dentro, sem reconectar
   (80).
 
+### 🩹 Correção do palco (2.13.1)
+
+Regressões da 2.13.0 vistas em uso: entrar na voz dava erro
+(`isAfkRoom is not defined` — função que faltava, agora definida e
+com teste que varre o `app.js` atrás de chamada sem definição); com
+1 pessoa o quadro encolhia no canto (a dica de "sozinho na voz"
+ocupava uma coluna da grade — agora flutua sobre o palco e o quadro
+único volta a ser grande e centrado); a barra de controles quebrava
+em linhas empilhadas à esquerda com o Sair cortado (rótulos de
+qualidade/áudio carregavam a classe do menu ⋯ — barra volta a ser
+uma fileira centrada no desktop, ⋯ só no celular); tooltip do botão
+Chat virava coluna de letras (agora pílula horizontal, ancorada nas
+bordas); cabeçalho do YouTube juntos cortado dos dois lados (margem
+negativa removida; título e volume encolhem sem cortar).
+
 ---
 
 ## ⚠️ Limites honestos (importante)

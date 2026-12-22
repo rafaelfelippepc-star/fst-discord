@@ -637,6 +637,12 @@ function roleForNameFrom(roles, userRoles, name) {
 function welcomePreview(template, name) {
   return String(template || "").replaceAll("{nome}", name).replaceAll("{name}", name);
 }
+// Sala AFK de verdade: a marcada afk na lista OU a configurada no
+// servidor (mesma regra do joinVoice). channel pode vir null.
+function isAfkRoom(channel, afkChannelId) {
+  return !!(channel && (channel.afk ||
+    (afkChannelId && channel.id === afkChannelId)));
+}
 function afkMinutesLabel(minutes) {
   const m = Math.max(0, Math.floor(Number(minutes) || 0));
   if (m === 60) return "1 hora";
@@ -2967,6 +2973,18 @@ function watchTooltips() {
     subtree: true, childList: true,
     attributes: true, attributeFilter: ["title", "data-tip"],
   });
+  // borda da tela: tooltip ancora p/ dentro (cabeçalho à direita,
+  // painel do usuário à esquerda) em vez de vazar/cortar
+  const placeTip = (e) => {
+    const el = e.target.closest && e.target.closest("[data-tip]");
+    if (!el || !el.getBoundingClientRect) return;
+    const r = el.getBoundingClientRect();
+    el.classList.toggle("tip-left", r.left < 90);
+    el.classList.toggle("tip-right",
+      window.innerWidth - r.right < 90 && r.left >= 90);
+  };
+  document.addEventListener("pointerover", placeTip, { passive: true });
+  document.addEventListener("focusin", placeTip);
   // toque não deixa tooltip grudado: suprime durante o toque e um
   // instante depois (o :hover do toque dura até tocar em outro lugar)
   document.addEventListener("pointerdown", (e) => {
@@ -3601,7 +3619,7 @@ function syncStageMoreMenu() {
     btn.classList.remove("hidden");
     for (const label of [qualityLabel, audioLabel]) {
       if (label && label.parentNode !== menu) {
-        label.classList.add("stage-more-row");
+        label.classList.add("stage-more-row", "stage-more-item");
         menu.appendChild(label);
       }
     }
@@ -3622,10 +3640,15 @@ function syncStageMoreMenu() {
     btn.classList.add("hidden");
     const mic = $("vc-mic");
     for (const label of [qualityLabel, audioLabel]) {
-      if (label && label.parentNode !== controls) {
-        label.classList.remove("stage-more-row");
-        if (mic) controls.insertBefore(label, mic);
-        else controls.appendChild(label);
+      if (label) {
+        // na faixa do desktop o rótulo é item inline da fileira:
+        // sem as classes do menu (stage-more-item tem width:100% e
+        // quebrava a barra em linhas empilhadas à esquerda)
+        label.classList.remove("stage-more-row", "stage-more-item");
+        if (label.parentNode !== controls) {
+          if (mic) controls.insertBefore(label, mic);
+          else controls.appendChild(label);
+        }
       }
     }
   }
@@ -11797,7 +11820,7 @@ function renderVoiceTiles() {
     }
     if (hint) {
       const room = channelById(voice.channelId);
-      const afk = isAfkRoom(room);
+      const afk = isAfkRoom(room, state.server.afk_channel_id);
       const text = afk
         ? "💤 Você está na sala AFK: ninguém ouve e você não ouve ninguém. Entre numa sala de voz para conversar."
         : "🎙️ Você está sozinho(a) aqui por enquanto. Quem entrar na sala aparece neste palco.";

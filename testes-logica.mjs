@@ -22,7 +22,7 @@ const api = new Function(
   " isZombieConnection, trayShouldNotify, validPersonalCode," +
   " isServerSilenced, peerVolumePlan, clampUserVolume," +
   " formatUptime, adminLogMatches, passwordSourceLabel," +
-  " validRoleColor, roleForNameFrom, welcomePreview, afkMinutesLabel," +
+  " validRoleColor, roleForNameFrom, welcomePreview, afkMinutesLabel, isAfkRoom," +
   " formatContent, autocompleteContext, HOUSE_COMMANDS, EMOJI_NAMES," +
   " PERMISSION_DEFS, hasPerm, isModeratorClient, anyRoleHasPerm," +
   " timeoutRemainingLabel, quotaPercent, formatGameDuration," +
@@ -95,7 +95,7 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   isZombieConnection, trayShouldNotify, validPersonalCode,
   isServerSilenced, peerVolumePlan, clampUserVolume,
   formatUptime, adminLogMatches, passwordSourceLabel,
-  validRoleColor, roleForNameFrom, welcomePreview, afkMinutesLabel,
+  validRoleColor, roleForNameFrom, welcomePreview, afkMinutesLabel, isAfkRoom,
   formatContent, autocompleteContext, HOUSE_COMMANDS, EMOJI_NAMES,
   PERMISSION_DEFS, hasPerm, isModeratorClient, anyRoleHasPerm,
   timeoutRemainingLabel, quotaPercent, formatGameDuration,
@@ -2571,6 +2571,114 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     app213.includes("reconcileKeyedChildren") && app213.includes("cat-unread-badge") &&
     app213.includes("refreshOpenPanels()") && app213.includes("rules_updated") &&
     app213.includes("focusComposer()"));
+}
+
+// --- correcao 2.13.1: regressoes dos prints do Rafael (21:22) ---
+{
+  check("2.13.1 isAfkRoom: marcada, configurada, normal e null",
+    isAfkRoom({ id: "a", afk: true }, null) === true &&
+    isAfkRoom({ id: "a" }, "a") === true &&
+    isAfkRoom({ id: "a" }, "b") === false &&
+    isAfkRoom(null, "a") === false &&
+    isAfkRoom(undefined, undefined) === false);
+  const app2131 = fs.readFileSync(path.join(dir, "web", "app.js"), "utf8")
+    .replace(/\r\n/g, "\n");
+  const css2131 = fs.readFileSync(path.join(dir, "web", "style.css"), "utf8")
+    .replace(/\r\n/g, "\n");
+  check("2.13.1 palco: dica flutua, grade preenche (quadro unico grande)",
+    css2131.includes(".voice-alone-hint {\n  position: absolute;") &&
+    css2131.includes("minmax(min(240px, 100%), 1fr)"));
+  check("2.13.1 controles: uma fileira centrada, Sair inteiro, rotulo inline",
+    css2131.includes("#stage-controls {\n  flex-wrap: nowrap; justify-content: center;") &&
+    css2131.includes("#stage-controls .vc-btn.big.leave-pill") &&
+    css2131.includes("#stage-controls > .quality-label") &&
+    app2131.includes('label.classList.remove("stage-more-row", "stage-more-item")'));
+  check("2.13.1 tooltip pilula horizontal + ancora nas bordas",
+    css2131.includes("[data-tip]::after {\n  width: max-content;") &&
+    app2131.includes('el.classList.toggle("tip-left"') &&
+    app2131.includes('el.classList.toggle("tip-right"'));
+  check("2.13.1 cabecalhos sem margem negativa nem corte (YT/voz/chat)",
+    css2131.includes("#voice-stage-head, #yt-head {\n  margin: 0 0 8px;") &&
+    css2131.includes("#yt-head .quality-label input[type=\"range\"]") &&
+    css2131.includes("#chat-header h2 {"));
+  // Analise estatica: toda funcao chamada no app.js existe (pega o
+  // "isAfkRoom is not defined" e irmaos). Remove comentarios, strings,
+  // templates (mantendo ${}) e regex; coleta declaracoes e parametros;
+  // o que sobra chamado e nao declarado/builtin reprova.
+  const stripJs = (src) => {
+    let out = "", i = 0, state = "code";
+    const tpl = [];
+    while (i < src.length) {
+      const c = src[i], n = src[i + 1] || "";
+      if (state === "code") {
+        if (c === "/" && n === "/") { state = "line"; out += "  "; i += 2; continue; }
+        if (c === "/" && n === "*") { state = "block"; out += "  "; i += 2; continue; }
+        if (c === "/" && /(^|[=(:,;!&|?{}\[\n]|\breturn|\btypeof|\bcase)\s*$/.test(out.slice(-12))) { state = "regex"; out += " "; i++; continue; }
+        if (c === '"' || c === "'") { state = c; out += " "; i++; continue; }
+        if (c === "`") { state = "tpl"; out += " "; i++; continue; }
+        if (c === "}" && tpl.length && tpl[tpl.length - 1] === 0) { tpl.pop(); state = "tpl"; out += " "; i++; continue; }
+        if (c === "{" && tpl.length) tpl[tpl.length - 1]++;
+        if (c === "}" && tpl.length) tpl[tpl.length - 1]--;
+        out += c; i++; continue;
+      }
+      if (state === "line") { out += c === "\n" ? "\n" : " "; if (c === "\n") state = "code"; i++; continue; }
+      if (state === "block") {
+        if (c === "*" && n === "/") { state = "code"; out += "  "; i += 2; }
+        else { out += c === "\n" ? "\n" : " "; i++; }
+        continue;
+      }
+      if (state === '"' || state === "'") {
+        if (c === "\\") { out += "  "; i += 2; }
+        else { if (c === state) state = "code"; out += c === "\n" ? "\n" : " "; i++; }
+        continue;
+      }
+      if (state === "regex" || state === "regexclass") {
+        if (c === "\\") { out += "  "; i += 2; continue; }
+        if (state === "regex" && c === "[") { state = "regexclass"; out += " "; i++; continue; }
+        if (state === "regexclass" && c === "]") { state = "regex"; out += " "; i++; continue; }
+        if (state === "regex" && c === "/") {
+          state = "code"; out += " "; i++;
+          while (i < src.length && /[a-z]/i.test(src[i])) { out += " "; i++; }
+          continue;
+        }
+        if (c === "\n") state = "code";
+        out += c === "\n" ? "\n" : " "; i++; continue;
+      }
+      if (c === "\\") { out += "  "; i += 2; continue; }
+      if (c === "`") { state = "code"; out += " "; i++; continue; }
+      if (c === "$" && n === "{") { tpl.push(0); state = "code"; out += "  "; i += 2; continue; }
+      out += c === "\n" ? "\n" : " "; i++;
+    }
+    return out;
+  };
+  const code2131 = stripJs(app2131);
+  const declared2131 = new Set();
+  for (const m of code2131.matchAll(/\bfunction\s*\*?\s*([A-Za-z_$][\w$]*)/g)) declared2131.add(m[1]);
+  for (const m of code2131.matchAll(/\bclass\s+([A-Za-z_$][\w$]*)/g)) declared2131.add(m[1]);
+  for (const m of code2131.matchAll(/\b(?:const|let|var)\s+([^;=]+?)(?==|;|\bin\b|\bof\b)/g))
+    for (const id of m[1].matchAll(/[A-Za-z_$][\w$]*/g)) declared2131.add(id[0]);
+  for (const m of code2131.matchAll(/\(([^()]*)\)\s*=>/g))
+    for (const id of m[1].matchAll(/[A-Za-z_$][\w$]*/g)) declared2131.add(id[0]);
+  for (const m of code2131.matchAll(/\bfunction\s*\*?\s*[A-Za-z_$][\w$]*\s*\(([^()]*)\)/g))
+    for (const id of m[1].matchAll(/[A-Za-z_$][\w$]*/g)) declared2131.add(id[0]);
+  for (const m of code2131.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*=>/g)) declared2131.add(m[1]);
+  for (const m of code2131.matchAll(/\bcatch\s*\(\s*([A-Za-z_$][\w$]*)/g)) declared2131.add(m[1]);
+  const builtins2131 = new Set(("if for while switch catch return typeof instanceof in of new delete void await yield async " +
+    "console Math JSON Object Array String Number Boolean Promise Set Map WeakMap WeakSet Symbol BigInt Date RegExp Error TypeError RangeError SyntaxError " +
+    "parseInt parseFloat isNaN isFinite encodeURIComponent decodeURIComponent encodeURI decodeURI setTimeout clearTimeout setInterval clearInterval " +
+    "requestAnimationFrame cancelAnimationFrame fetch URL URLSearchParams FormData Blob File FileReader Image Audio Option Worker WebSocket MediaMetadata " +
+    "document window navigator location history localStorage sessionStorage crypto performance alert confirm prompt " +
+    "IntersectionObserver ResizeObserver MutationObserver AudioContext webkitAudioContext MediaRecorder MediaStream RTCPeerConnection " +
+    "RTCSessionDescription RTCIceCandidate AudioWorkletNode Notification Event CustomEvent AbortController " +
+    "TextEncoder TextDecoder Uint8Array Uint16Array Uint32Array Int8Array Float32Array ArrayBuffer DataView queueMicrotask structuredClone " +
+    "atob btoa getComputedStyle matchMedia scrollTo indexedDB caches self globalThis undefined NaN Infinity").split(/\s+/));
+  const missing2131 = [...new Set(
+    [...code2131.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(/g)]
+      .map((m) => m[1])
+      .filter((name) => !declared2131.has(name) && !builtins2131.has(name)))];
+  check("2.13.1 app.js sem chamada a funcao nao definida" +
+      (missing2131.length ? " (faltam: " + missing2131.join(", ") + ")" : ""),
+    missing2131.length === 0);
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
