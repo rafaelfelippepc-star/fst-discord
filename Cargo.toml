@@ -1,6 +1,6 @@
 [package]
 name = "fst"
-version = "2.22.2"
+version = "2.22.3"
 edition = "2021"
 description = "FST — Discord caseiro (Fracos e sem talento): chat, voz, vídeo, tela e YouTube juntos, em Rust"
 license = "MIT"

@@ -85,6 +85,8 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+      - /var/tmp
+      - /run
     network_mode: host
     # TURN com credencial temporaria (item 52): --use-auth-secret +
     # segredo por instalacao (64 hex, gerado pelo

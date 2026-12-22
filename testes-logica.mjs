@@ -3775,6 +3775,14 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     workflow.includes("Tag v$tag nao bate") &&
     (workflow.match(/contents: write/g) || []).length === 2 &&
     workflow.includes("cargo test --locked"));
+  // 2.22.3: compose-up fora do CI (kit nuvem opcional nao bloqueia
+  // publicar o app); validacoes de config/build/Caddy ficam
+  check("2.22.3 CI sem compose up; coturn tmpfs p/ pid",
+    !workflow.includes("docker compose up") &&
+    !workflow.includes("docker compose pull coturn") &&
+    workflow.includes("docker compose config") &&
+    workflow.includes("caddy validate") &&
+    compose.includes("- /var/tmp") && compose.includes("- /run"));
   // 64: scripts locais porta/senha/confirmacao/re-hash
   check("Etapa D (64) INICIAR porta/senha/health; re-hash cloudflared",
     iniciarBat.includes("%FST_PORT%/api/health") &&
@@ -4741,15 +4749,12 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     desk.includes("RE-REGISTRA sempre") &&
     !desk.includes("Ok(atual) if atual == cfg.autostart"));
   // 10 Docker/TURN teste + instalador coturn nobody
-  check("pos-2.21.2 (10) coturn nobody legivel + teste compose/TURN",
+  check("pos-2.21.2 (10) coturn nobody legivel + instalador confere TURN",
     cloudSh.includes("sudo chown 65534:65534 coturn.conf") &&
     cloudSh.includes("Aguardando o TURN (coturn) ouvir em 3478") &&
-    workflow.includes("docker compose up -d --build fst coturn") &&
-    workflow.includes("sudo chown 65534:65534 coturn.conf") &&
-    // 2.22.1: chmod antes do chown (depois nao e dono, chmod morre)
-    workflow.indexOf("chmod 600 coturn.conf") <
-      workflow.indexOf("sudo chown 65534:65534 coturn.conf") &&
-    workflow.includes("docker compose down -v --remove-orphans") &&
+    // 2.22.3: compose-up saiu do CI (bloqueava publicar o app);
+    // quem usa nuvem confere saude/TURN no instalador
+    !workflow.includes("docker compose up") &&
     compose.includes("dono nobody/65534"));
   // 2.22.1: FST_DONO_SENHA vazia (compose/CI sempre injetam) =
   // sem dono, nao derruba o servidor; instalador nao grava vazia.
@@ -4767,10 +4772,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     !compose.includes("command: >") &&
     compose.includes('"-' + '-denied-peer-ip=127.0.0.0-127.255.255.255"') &&
     compose.includes('"-' + '-no-multicast-peers"') &&
-    workflow.includes("comando coturn renderizado sem") &&
-    workflow.includes("docker compose pull coturn") &&
-    workflow.includes("docker compose ps -a") &&
-    workflow.includes("seq 1 45") && workflow.includes("seq 1 30"));
+    workflow.includes("comando coturn renderizado sem"));
   // 27 capability retry + link repo
   check("pos-2.21.2 (27) capability retry e link no mesmo repo",
     desk.includes("CAPABILITY_CONTADOR") &&

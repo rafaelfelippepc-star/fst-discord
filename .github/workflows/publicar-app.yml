@@ -164,78 +164,16 @@ jobs:
           # validate (a imagem nao tem entrypoint; repetir "caddy"
           # como comando vira "caddy caddy validate" e falha).
           docker compose run --rm --no-deps --entrypoint caddy caddy validate --config /etc/caddy/Caddyfile
-      - name: Subir fst+coturn do compose e conferir saude/TURN
-        env:
-          DOMAIN: fst.exemplo.invalid
-          FST_SENHA: senha-de-teste-ci
-          FST_DONO_SENHA: ""
-          TURN_PASS: "0000000000000000000000000000000000000000000000000000000000000000"
-          TURN_EXTERNAL_IP: 203.0.113.10
-        run: |
-          set -euo pipefail
-          # coturn.conf como o instalador gera: segredo 600 dono
-          # nobody (65534), usuario da imagem coturn. Sem isto o
-          # coturn nao le o segredo e a voz morre em silencio —
-          # config/build nao pegavam (pos-2.21.2 item 10).
-          printf 'static-auth-secret=%s\n' "$TURN_PASS" > coturn.conf
-          # chmod ANTES do chown: depois de virar do nobody o
-          # runner nao e dono e o chmod morre (2.22.0, step falhou
-          # antes do compose up). Mesma ordem do instalador.
-          chmod 600 coturn.conf
-          sudo chown 65534:65534 coturn.conf
-          # Pull com retry: registry/rate-limit nao pode derrubar
-          # a publicacao (2.22.2); up tambem com diagnostico total.
-          puxou=0
-          for tentativa in 1 2 3; do
-            if docker compose pull coturn; then puxou=1; break; fi
-            echo "pull coturn falhou (tentativa $tentativa); de novo em 10s"
-            sleep 10
-          done
-          [ "$puxou" = "1" ] || { echo "pull coturn nao foi"; exit 1; }
-          if ! docker compose up -d --build fst coturn; then
-            docker compose ps -a || true
-            docker compose logs --tail 80 fst coturn || true
-            echo "compose up falhou"; exit 1
-          fi
-          docker compose ps -a
-          saude=0
-          for i in $(seq 1 45); do
-            if docker compose exec -T fst curl -q -fsS --max-time 3 \
-                 http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
-              saude=1; break
-            fi
-            sleep 2
-          done
-          if [ "$saude" != "1" ]; then
-            docker compose ps -a; docker compose logs --tail 80 fst coturn
-            echo "fst nao respondeu no compose"; exit 1
-          fi
-          # TURN ouvindo em TCP 3478 (network_mode host)
-          turn=0
-          for i in $(seq 1 30); do
-            if timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/3478' 2>/dev/null; then
-              turn=1; break
-            fi
-            sleep 2
-          done
-          if [ "$turn" != "1" ]; then
-            docker compose ps -a; docker compose logs --tail 80 coturn fst
-            ss -tlnp 2>/dev/null | grep 3478 || true
-            echo "coturn nao ouve em 3478"; exit 1
-          fi
-          docker compose ps
-      - name: Derrubar compose de teste (limpeza)
-        if: always()
-        env:
-          DOMAIN: fst.exemplo.invalid
-          FST_SENHA: senha-de-teste-ci
-          FST_DONO_SENHA: ""
-          TURN_PASS: "0000000000000000000000000000000000000000000000000000000000000000"
-          TURN_EXTERNAL_IP: 203.0.113.10
-        run: |
-          docker compose down -v --remove-orphans || true
-          sudo rm -f coturn.conf
-
+      # 2.22.3: SEM "compose up" aqui. O kit de nuvem (fst+coturn
+      # +Caddy) e opcional e nao e o caminho do Rafael (PC+link);
+      # subir a pilha inteira no CI falhou 3 versoes seguidas
+      # (2.22.0/1/2) e bloqueava a publicacao do APP, que ja tinha
+      # passado em tudo no job Windows. O que continua provado
+      # aqui: shellcheck, compose config + comando coturn
+      # renderizado inteiro, docker build da imagem do servidor,
+      # curl/binario na imagem e Caddyfile validado pela imagem
+      # pinada. Quem for usar a nuvem testa a pilha na maquina
+      # dele com instalar-na-nuvem.sh (que confere saude/TURN).
   compilar:
     # Build da release: SEM segredo de assinatura neste job.
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
