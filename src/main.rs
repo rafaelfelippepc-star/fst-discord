@@ -6719,7 +6719,20 @@ fn windows_save_tmp_dir(
     {
         return Some(dir);
     }
-    std::fs::create_dir_all(&dir).ok()?;
+    // NUNCA create_dir_all aqui: se a pasta do data.json não
+    // existe, criar a cadeia inteira transformaria um caminho
+    // impossível em salvamento "bem-sucedido" numa pasta nova
+    // (foi o que derrubou o cargo test da tag v2.24.1 no Windows:
+    // flush p/ sem-pasta/data.json gravava e limpava o sujo).
+    // Só cria a subpasta temporária se a pasta-mãe já existe.
+    if !parent.is_dir() {
+        return None;
+    }
+    match std::fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(_) if dir.is_dir() => {}
+        Err(_) => return None,
+    }
     let status = std::process::Command::new("icacls")
         .args([
             dir.to_string_lossy().as_ref(),
@@ -27948,6 +27961,18 @@ mod tests {
         assert!(write_upload_atomic(&path, b"outro"));
         assert_eq!(std::fs::read(&path).unwrap(), b"outro");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_sem_pasta_mae_nao_cria_pasta_nem_grava() {
+        // regressão v2.24.1 (Windows): a pasta temporária restrita
+        // criava a cadeia inteira e o salvamento impossível virava
+        // sucesso; caminho sem pasta-mãe tem que falhar sem criar nada
+        let dir = std::env::temp_dir().join(format!(
+            "fst-save-test-{}-{}", std::process::id(), Uuid::new_v4()));
+        let path = dir.join("sem-pasta").join("data.json");
+        assert!(!save_data(&path.to_string_lossy(), &default_data()));
+        assert!(!dir.exists(), "não pode criar a pasta-mãe");
     }
 
     #[test]

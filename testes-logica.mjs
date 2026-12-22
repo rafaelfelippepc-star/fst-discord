@@ -4883,5 +4883,20 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     caddy.includes("admin localhost:2019"));
 }
 
+// correcao 2.24.2: pasta temporaria restrita do Windows nao pode
+// criar a pasta-mae (create_dir_all derrubou o cargo test da tag
+// v2.24.1: salvamento impossivel virava sucesso)
+{
+  const norm=(f)=>fs.readFileSync(path.join(dir,f),"utf8").replace(/\r\n/g,"\n");
+  const main=norm("src/main.rs");
+  const trecho=main.slice(main.indexOf("fn windows_save_tmp_dir"),
+    main.indexOf("fn save_data("));
+  check("2.24.2 save windows sem create_dir_all na pasta-mae",
+    trecho.includes("if !parent.is_dir()") &&
+    trecho.includes("std::fs::create_dir(&dir)") &&
+    !trecho.includes("create_dir_all(&dir)") &&
+    main.includes("save_sem_pasta_mae_nao_cria_pasta_nem_grava"));
+}
+
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);
