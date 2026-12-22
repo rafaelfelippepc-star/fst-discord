@@ -4898,5 +4898,21 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     main.includes("save_sem_pasta_mae_nao_cria_pasta_nem_grava"));
 }
 
+// 2.25.0: 16 itens auditoria pos-2.24.2
+{
+  const norm=(f)=>fs.readFileSync(path.join(dir,f),"utf8").replace(/\r\n/g,"\n");
+  const main=norm("src/main.rs"), app=norm("web/app.js"), html=norm("web/index.html"),
+    wf=norm(".github/workflows/publicar-app.yml"), prep=norm("PREPARAR-GITHUB.bat"),
+    inst=norm("instalar-na-nuvem.sh"), compose=norm("docker-compose.yml");
+  check("2.25.0 preparar primeira vez symbolic-ref", prep.includes("symbolic-ref --short HEAD"));
+  check("2.25.0 shutdown sem regressao", main.includes("begin_shutdown") && main.includes("flush_save_final"));
+  check("2.25.0 xff gate + trusted proxies", main.includes("FST_TRUSTED_PROXY_IPS"));
+  check("2.25.0 coturn hash sudo + compose name", inst.includes("sudo sha256sum") && compose.includes("name: fst"));
+  check("2.25.0 cliente defer/referrer/alert/mqdefault",
+    html.includes("defer") && html.includes('role="alert"') &&
+    app.includes("referrerpolicy") && app.includes("mqdefault"));
+  check("2.25.0 CI cache testes", wf.includes("actions/cache"));
+}
+
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);

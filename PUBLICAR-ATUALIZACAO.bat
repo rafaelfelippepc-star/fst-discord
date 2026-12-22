@@ -22,8 +22,11 @@ if errorlevel 1 ( pause & exit /b 1 )
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-VERSAO.ps1" -Modo validar-updater
 if errorlevel 1 ( pause & exit /b 1 )
 powershell -NoProfile -Command "$c=Get-Content -Encoding utf8 'desktop\src-tauri\tauri.conf.json' -Raw | ConvertFrom-Json; Write-Host ('Versao atual: ' + $c.version)"
-echo Se uma publicacao anterior parou no meio, digite a MESMA
-echo versao de novo: ela retoma de onde parou, sem duplicar.
+echo Se uma publicacao anterior parou ANTES do push, digite a
+echo MESMA versao de novo: ela retoma de onde parou, sem duplicar.
+echo Se o push ja chegou ^(tag ja existe no GitHub^), rodar de novo
+echo NAO retoma: release falhada se retoma na aba Actions ^(Re-run
+echo jobs ou Run workflow com a tag^); codigo novo = numero maior.
 set /p "VERSAO=Nova versao (ex.: 2.19.3): "
 if not defined VERSAO ( echo Sem versao, cancelando. & pause & exit /b 1 )
 
@@ -62,9 +65,11 @@ if "!CONFIRMADO!"=="0" (
   exit /b 0
 )
 echo.
-rem Publica retomavel: grava a versao, commit so de arquivo
-rem publicavel, confere a arvore do commit, tag e push atomico
-rem main+tag. Falha no meio: rode de novo com a mesma versao.
+rem Publica retomavel ANTES do push: grava a versao, commit so de
+rem arquivo publicavel, confere a arvore do commit, tag e push
+rem atomico main+tag. Falha antes do push: mesma versao de novo.
+rem Push ja chegou (tag no GitHub): nao retoma por aqui; Actions
+rem Re-run jobs / workflow_dispatch com a tag, ou numero maior.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-VERSAO.ps1" -Modo publicar -Versao %VERSAO%
 if errorlevel 1 ( pause & exit /b 1 )
 echo.

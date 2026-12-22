@@ -303,6 +303,29 @@ publicar_link() {
     gravar_local
     return 1
   fi
+  # Pushurl tambem, igual ao PUBLICAR-LINK.ps1: fetch certo +
+  # push p/ outro repo publicava onde nenhum app le. --all:
+  # com varias pushurls o git empurra p/ TODAS.
+  local push_urls push_url push_repo
+  push_urls="$(git remote get-url --push --all origin 2>/dev/null)"
+  if [ -z "$push_urls" ]; then
+    echo "[AVISO] Origin sem URL de push; link nao publicado."
+    gravar_local
+    return 1
+  fi
+  while IFS= read -r push_url; do
+    [ -n "$push_url" ] || continue
+    push_repo=$(printf '%s' "$push_url" | sed -E \
+      's#^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)##; s#\.git$##; s#/$##')
+    if [ "$(printf '%s' "$push_repo" | tr '[:upper:]' '[:lower:]')" \
+         != "$(printf '%s' "$conf_repo" | tr '[:upper:]' '[:lower:]')" ]; then
+      echo "[AVISO] URL de push do origin ($push_url) nao e o repo dos apps ($conf_repo); link nao publicado."
+      gravar_local
+      return 1
+    fi
+  done <<EOF
+$push_urls
+EOF
   local _tentativa
   for _tentativa in 1 2; do
     if ! GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=20 git fetch -q origin main 2>/dev/null; then
@@ -371,6 +394,40 @@ publicar_link() {
   echo "[AVISO] Nao consegui publicar o link no GitHub - os amigos"
   echo "        com o app vao precisar colar o link na mao desta vez."
   return 1
+}
+
+# Limpeza com o MESMO retry do vigia do .bat (PUBLICAR-LINK.ps1
+# Limpar-Link-ComRetry): backoff 20s, 40s, 80s... teto 5 min por
+# espera, ~15 min no total. Antes o .sh tentava 3x em 8s e uma
+# falha de rede um pouco mais longa deixava link morto publicado.
+# Compare-e-limpa protege link mais novo no caminho. Aqui nao ha
+# vigia escondido, entao a espera e nesta janela: Ctrl+C de novo
+# desiste da limpeza (servidor/tunel ja encerrados neste ponto).
+limpar_link_com_retry() {
+  local esperado="${1:-}" espera=20 prazo restante dormir
+  local interrompida=0
+  prazo=$(( $(date +%s) + 900 ))
+  trap 'interrompida=1' INT
+  while true; do
+    if publicar_link "" "$esperado"; then break; fi
+    [ "$interrompida" = "1" ] && break
+    restante=$(( prazo - $(date +%s) ))
+    [ "$restante" -le 0 ] && break
+    dormir="$espera"
+    [ "$dormir" -gt "$restante" ] && dormir="$restante"
+    echo "[AVISO] Limpeza do link falhou; tentando de novo em ${dormir}s"
+    echo "        (ate ~15 min no total; Ctrl+C de novo desiste)."
+    sleep "$dormir"
+    [ "$interrompida" = "1" ] && break
+    espera=$(( espera * 2 ))
+    [ "$espera" -gt 300 ] && espera=300
+  done
+  trap '' INT TERM HUP
+  if [ "$interrompida" = "1" ]; then
+    echo "[AVISO] Limpeza interrompida: o link antigo pode seguir"
+    echo "        publicado ate a proxima ligacao limpar/trocar."
+  fi
+  return 0
 }
 
 main() {
@@ -501,12 +558,11 @@ main() {
     [ -n "$pid_servidor" ] && wait "$pid_servidor" 2>/dev/null
     if [ "$link_publicado" = "1" ] || [ -n "$link" ] \
        || [ -n "$link_anterior" ]; then
-      # Limpar com retry curto (6): falha de rede nao deixa link
-      # morto publicado; compare-e-limpa protege link mais novo.
+      # Limpar com o retry do vigia do .bat (~15 min, backoff):
+      # falha de rede nao deixa link morto publicado;
+      # compare-e-limpa protege link mais novo.
       local esperado_limpeza="${link:-$link_anterior}"
-      publicar_link "" "$esperado_limpeza" \
-        || { sleep 3; publicar_link "" "$esperado_limpeza"; } \
-        || { sleep 5; publicar_link "" "$esperado_limpeza"; } || true
+      limpar_link_com_retry "$esperado_limpeza"
     else
       : > link-atual.txt
     fi
@@ -660,8 +716,9 @@ main() {
   trap '' INT TERM HUP
   [ -n "$pid_tunel" ] && kill "$pid_tunel" 2>/dev/null
   [ -n "$pid_tunel" ] && wait "$pid_tunel" 2>/dev/null
-  # Servidor morto nao deixa link velho publicado (9), com retry.
-  publicar_link "" "$link" || { sleep 3; publicar_link "" "$link"; } || true
+  # Servidor morto nao deixa link velho publicado (9), com o
+  # mesmo retry do vigia do .bat (~15 min, backoff).
+  limpar_link_com_retry "$link"
   [ -n "$PASTA_CLOUDFLARED_TMP" ] && rm -rf "$PASTA_CLOUDFLARED_TMP"
   exit 1
 }

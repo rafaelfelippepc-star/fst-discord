@@ -37,6 +37,9 @@ function Repo-Confere {
     $conf = Get-Content -Raw -LiteralPath `
       (Join-Path $PSScriptRoot 'desktop\src-tauri\tauri.conf.json')
   } catch { return $false }
+  # Arquivo vazio: Get-Content -Raw devolve $null no PS 5.1 e o
+  # regex em $null lanca excecao em vez de "nao casou".
+  if (-not $conf) { return $false }
   $m = [regex]::Match($conf,
     'github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/releases/latest/download/latest\.json')
   if (-not $m.Success) {
@@ -55,6 +58,23 @@ function Repo-Confere {
   if ($atualRepo -ine $esperado) {
     Write-Host "[AVISO] Origin ($atualRepo) nao e o repo dos apps ($esperado); link nao publicado."
     return $false
+  }
+  # Pushurl tambem (fetch certo + push p/ outro repo publicava o
+  # link onde nenhum app le). --all: com varias pushurls o git
+  # empurra p/ TODAS, entao todas tem que ser o repo esperado.
+  $pushUrls = @(git remote get-url --push --all origin 2>$null)
+  if ($pushUrls.Count -eq 0) {
+    Write-Host '[AVISO] Origin sem URL de push; link nao publicado.'
+    return $false
+  }
+  foreach ($pushUrl in $pushUrls) {
+    $mp = [regex]::Match("$pushUrl".Trim(),
+      '^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$')
+    if (-not $mp.Success -or
+        "$($mp.Groups[1].Value)/$($mp.Groups[2].Value)" -ine $esperado) {
+      Write-Host "[AVISO] URL de push do origin ($pushUrl) nao e o repo dos apps ($esperado); link nao publicado."
+      return $false
+    }
   }
   return $true
 }
@@ -81,7 +101,11 @@ function Publicar-Link([string]$NovoLink, [string]$Esperado = '') {
     } else {
       $localAtual = ''
       if (Test-Path $caminhoLocal) {
-        $localAtual = (Get-Content -Raw $caminhoLocal).Trim()
+        # PS 5.1: Get-Content -Raw de arquivo VAZIO devolve $null
+        # e .Trim() em $null derrubava a limpeza (link-atual.txt
+        # vazio e o estado normal sem link).
+        $conteudoLocal = Get-Content -Raw $caminhoLocal
+        if ($conteudoLocal) { $localAtual = $conteudoLocal.Trim() }
       }
       if (-not $localAtual -or
           ($Esperado -and $localAtual -eq $Esperado.Trim())) {
@@ -222,12 +246,17 @@ if ($Modo -eq 'publicar') {
 function Limpar-Link-ComRetry {
   # Limpeza que falha (rede/GitHub fora) tenta de novo com
   # backoff (item 30: nada de git fetch a cada 2s/20s p/ sempre
-  # com o tunel caido): 20s, 40s, 80s... teto 5 min, ~15 min no
-  # total. Compare-e-limpa protege link mais novo no caminho.
+  # com o tunel caido): 20s, 40s, 80s... teto 5 min por espera e
+  # ~15 min no TOTAL (prazo, nao contagem de tentativas: 12
+  # tentativas com esse backoff somavam ~45 min de espera, bem
+  # alem do anunciado). Compare-e-limpa protege link mais novo.
   $espera = 20
-  foreach ($tentativa in 1..12) {
+  $prazo = (Get-Date).AddMinutes(15)
+  while ($true) {
     if (Publicar-Link '' $LinkEsperado) { return }
-    Start-Sleep -Seconds $espera
+    $restante = ($prazo - (Get-Date)).TotalSeconds
+    if ($restante -le 0) { return }
+    Start-Sleep -Seconds ([Math]::Min($espera, [Math]::Ceiling($restante)))
     $espera = [Math]::Min($espera * 2, 300)
   }
 }

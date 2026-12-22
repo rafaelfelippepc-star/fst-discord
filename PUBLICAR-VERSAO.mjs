@@ -18,8 +18,11 @@
 // suspeito (chave privada/senha literal) antes; publicar confere
 // branch, remoto EXATO (o do endpoint do updater), atraso/divergencia
 // do origin (link publicado por tras nao envenena: ff/rebase seguro
-// sem perder alteracao local) e a arvore do commit, e RERUN da mesma
-// versao retoma de onde parou (commit/tag/push parcial).
+// sem perder alteracao local) e a arvore do commit. RERUN da mesma
+// versao retoma SO o que parou ANTES do push (commit/tag locais);
+// se o push ja chegou (tag no GitHub), nao ha retomada por aqui:
+// release que falhou se retoma no Actions (Re-run jobs ou
+// workflow_dispatch com a tag), codigo novo pede numero maior.
 // JSON e tratado com JSON.parse/stringify (o ConvertFrom-Json do
 // PowerShell 5.1 recusa package-lock.json valido). Nada e gravado
 // sem validar: temporario imprevisivel + fsync + rename; em falha,
@@ -522,9 +525,10 @@ function listaZ(saida) {
   return (saida || "").split("\0").filter((s) => s.length > 0);
 }
 function arquivosCandidatos() {
-  const rastreados = listaZ(git(["ls-files", "--cached", "-z"]));
-  const soltos = listaZ(git(["ls-files", "--others", "--exclude-standard", "-z"]));
-  return [...new Set([...rastreados, ...soltos])];
+  // Um processo so: --cached --others lista rastreados + soltos
+  // (conferido; o Set tira qualquer duplicado).
+  return [...new Set(listaZ(git(
+    ["ls-files", "--cached", "--others", "--exclude-standard", "-z"])))];
 }
 // Teto de tamanho de arquivo publicavel (item 25): o maior hoje
 // tem ~1,2 MB. Acima disto e binario/backup disfarcado — e a
@@ -536,17 +540,37 @@ const TETO_PUBLICAVEL_BYTES = 16 * 1024 * 1024;
 // na arvore de trabalho, no indice e em varios commits — varrer
 // uma vez por conteudo (hash + classe do arquivo), nao por vez.
 const CACHE_SUSPEITO = new Map();
-function suspeitoCacheado(rel, buf) {
-  const classe = /\.(png|ico|wasm)$/i.test(rel) ? "bin"
+function classeSuspeito(rel) {
+  return /\.(png|ico|wasm)$/i.test(rel) ? "bin"
     : /^testes-[a-z0-9-]+\.mjs$/.test(rel) ? "teste"
     : /\.(bat|cmd)$/i.test(rel) ? "bat"
     : /\.ps1$/i.test(rel) ? "ps1" : "geral";
-  const chave = classe + ":" +
+}
+function suspeitoCacheado(rel, buf) {
+  const chave = classeSuspeito(rel) + ":" +
     crypto.createHash("sha256").update(buf).digest("hex");
   if (!CACHE_SUSPEITO.has(chave)) {
     CACHE_SUSPEITO.set(chave, conteudoSuspeito(rel, buf));
   }
   return CACHE_SUSPEITO.get(chave);
+}
+// Cache por OID (guardas mais rapidas sem enfraquecer): blob e
+// commit sao imutaveis pelo oid, entao o resultado da varredura
+// daquele oid+classe e a arvore daquele commit nao mudam entre
+// as chamadas de guardas() do mesmo processo (adicionar roda 2x).
+// Antes cada chamada relia cada blob com um cat-file proprio so
+// p/ re-hashear o mesmo conteudo. Arquivo da arvore de trabalho
+// continua lido e hasheado sempre (ele pode mudar sem mudar oid).
+const CACHE_OID_SUSPEITO = new Map();
+const CACHE_ARVORE_COMMIT = new Map();
+function suspeitoBlobOid(rel, oid, tamanho) {
+  const chave = classeSuspeito(rel) + ":" + oid;
+  if (CACHE_OID_SUSPEITO.has(chave)) return CACHE_OID_SUSPEITO.get(chave);
+  const blob = gitBuffer(["cat-file", "-p", oid]);
+  if (blob === null && tamanho > 0) return undefined; // nao leu
+  const motivo = blob ? suspeitoCacheado(rel, blob) : null;
+  CACHE_OID_SUSPEITO.set(chave, motivo);
+  return motivo;
 }
 // Tamanhos de varios blobs num processo so (item 40: era um
 // cat-file por arquivo staged e por blob de cada commit).
@@ -632,17 +656,15 @@ function guardas() {
       problemas.push(`${rel} staged (maior que 16 MB; nao publica)`);
       continue;
     }
-    const blob = oid ? gitBuffer(["cat-file", "-p", oid]) : null;
-    if (blob === null && (tamanho === undefined || tamanho > 0)) {
-      // Deletado staged nao tem blob no indice: nao e problema.
-      if (oid) {
+    // Deletado staged nao tem blob no indice: nao e problema.
+    if (oid) {
+      const motivo = suspeitoBlobOid(rel, oid,
+        tamanho === undefined ? 1 : tamanho);
+      if (motivo === undefined) {
         problemas.push(`${rel} staged (nao consegui ler p/ varrer; nao publica)`);
+      } else if (motivo) {
+        problemas.push(`${rel} staged (${motivo})`);
       }
-      continue;
-    }
-    if (blob !== null) {
-      const motivo = suspeitoCacheado(rel, blob);
-      if (motivo) problemas.push(`${rel} staged (${motivo})`);
     }
   }
   if (gitOk(["rev-parse", "--verify", "-q", "HEAD"])) {
@@ -680,7 +702,13 @@ function guardas() {
     for (const commit of commits) {
       // ls-tree -l ja traz o tamanho (item 40): nada de cat-file
       // por blob/commit. Formato: "<modo> <tipo> <oid> <tam>\t<rel>".
-      const arvore = gitBuffer(["ls-tree", "-r", "-l", "-z", commit]);
+      // Arvore cacheada pelo oid do commit (imutavel) entre as
+      // chamadas de guardas() deste processo.
+      if (!CACHE_ARVORE_COMMIT.has(commit)) {
+        CACHE_ARVORE_COMMIT.set(commit,
+          gitBuffer(["ls-tree", "-r", "-l", "-z", commit]));
+      }
+      const arvore = CACHE_ARVORE_COMMIT.get(commit);
       if (!arvore) continue;
       for (const entrada of arvore.toString("utf8").split("\0").filter(Boolean)) {
         const tab = entrada.indexOf("\t");
@@ -701,20 +729,19 @@ function guardas() {
             `${rel} em commit ${commit.slice(0, 8)} (maior que 16 MB)`);
           continue;
         }
-        if (!oid || blobsVistos.has(oid)) continue;
-        blobsVistos.add(oid);
-        const blob = gitBuffer(["cat-file", "-p", oid]);
-        if (blob === null && tamanho > 0) {
+        // Visto por oid+classe: mesmo blob como .bat e como geral
+        // tem regras diferentes; pular pela segunda classe furava.
+        const visto = oid ? classeSuspeito(rel) + ":" + oid : "";
+        if (!oid || blobsVistos.has(visto)) continue;
+        blobsVistos.add(visto);
+        const motivo = suspeitoBlobOid(rel, oid,
+          Number.isFinite(tamanho) ? tamanho : 1);
+        if (motivo === undefined) {
           problemas.push(
             `${rel} em commit ${commit.slice(0, 8)} (nao consegui ler p/ varrer)`);
-          continue;
-        }
-        if (blob) {
-          const motivo = suspeitoCacheado(rel, blob);
-          if (motivo) {
-            problemas.push(
-              `${rel} em commit ${commit.slice(0, 8)} (${motivo})`);
-          }
+        } else if (motivo) {
+          problemas.push(
+            `${rel} em commit ${commit.slice(0, 8)} (${motivo})`);
         }
       }
     }
@@ -773,9 +800,12 @@ function estadoPublicacao(versao, { remoteLocalTeste = false } = {}) {
   if (!gitOk(["rev-parse", "--git-dir"])) {
     throw new Error("Esta pasta nao e o repositorio git do FST. Rode o PREPARAR-GITHUB.bat.");
   }
-  const branch = git(["rev-parse", "--abbrev-ref", "HEAD"]).trim();
+  // symbolic-ref le a branch mesmo sem commit (rev-parse devolvia
+  // "HEAD" na branch recem-nascida); destacado = vazio, sem fallback.
+  const branch = (git(["symbolic-ref", "--short", "-q", "HEAD"],
+    { permitirFalha: true }) || "").trim();
   if (branch !== "main") {
-    throw new Error(`Branch atual e "${branch}", nao main. Publicacao so sai da main.`);
+    throw new Error(`Branch atual e "${branch || "(destacado, sem branch)"}", nao main. Publicacao so sai da main.`);
   }
   const { conf, atual } = versoesArquivos();
   const destino = validarUpdaterConf(conf);
@@ -815,7 +845,28 @@ function estadoPublicacao(versao, { remoteLocalTeste = false } = {}) {
     throw new Error("Sem contato com o GitHub (ls-remote falhou). Confira internet/login e rode de novo; nada foi alterado.");
   }
   if (tagRemota.trim()) {
-    throw new Error(`A tag v${versao} ja existe NO GITHUB: essa versao ja foi publicada. Escolha um numero maior.`);
+    // Push ja chegou: rodar a MESMA versao aqui nao retoma nada
+    // (a tag ja existe e nao e recriada). Retomada de release
+    // falhada e no Actions; numero maior e p/ codigo novo.
+    const alvo = git(["ls-remote", "origin",
+      `refs/tags/v${versao}^{}`], { permitirFalha: true }) || "";
+    const commitTag = (alvo.trim().split(/\s+/)[0] ||
+      tagRemota.trim().split(/\s+/)[0] || "");
+    const headLocal = git(["rev-parse", "HEAD"],
+      { permitirFalha: true });
+    const mesmoCommit = headLocal &&
+      commitTag === headLocal.trim();
+    throw new Error(
+      `A tag v${versao} ja existe NO GITHUB` +
+      (mesmoCommit
+        ? " neste mesmo commit: o push ja chegou, nao ha o que " +
+          "retomar por aqui. "
+        : ` apontando p/ outro commit (${commitTag.slice(0, 8)}): ` +
+          "essa versao ja foi publicada de outra arvore. ") +
+      `Se a compilacao/release da v${versao} falhou, retome no ` +
+      "GitHub: aba Actions > Re-run jobs na execucao da tag, ou " +
+      `Run workflow (workflow_dispatch) informando a tag v${versao}. ` +
+      "Para publicar codigo novo, escolha um numero maior.");
   }
   git(["fetch", "-q", "origin", "main"]);
   const [atras, frente] = git(["rev-list", "--left-right", "--count",
@@ -831,8 +882,9 @@ function conferirPublicacao(versao, opcoes) {
   guardas();
   console.log(`Versao atual nos arquivos: ${e.atual}`);
   if (e.retomar) {
-    console.log(`Retomando a publicacao da v${versao} (versao ja gravada; ` +
-      "commit/tag/push que faltarem sao completados, sem duplicar).");
+    console.log(`Retomando a publicacao da v${versao} (versao ja gravada ` +
+      "nos arquivos e a tag ainda NAO existe no GitHub; commit/tag/" +
+      "push que faltarem sao completados, sem duplicar).");
   } else {
     console.log(`Nova versao: ${versao} (maior que a atual).`);
   }
@@ -967,14 +1019,19 @@ function publicar(versao, opcoes) {
         const headAtual = git(["rev-parse", "HEAD"]).trim();
         if (commitRemoto === headAtual) {
           console.log(`A tag v${versao} ja esta no GitHub neste ` +
-            "mesmo commit (envio anterior tinha chegado). Nada a refazer.");
+            "mesmo commit (o push tinha chegado). Nada a reenviar: " +
+            "se a compilacao/release falhar, retome no Actions " +
+            "(Re-run jobs ou workflow_dispatch com a tag " +
+            `v${versao}), nao rodando o PUBLICAR de novo.`);
           return;
         }
         throw new Error(
           `A tag v${versao} ja existe no GitHub apontando p/ outro ` +
           `commit (${commitRemoto.slice(0, 8)}), nao p/ este ` +
           `(${headAtual.slice(0, 8)}). Essa versao ja foi publicada ` +
-          "de outra arvore: escolha um numero maior.");
+          "de outra arvore: p/ este codigo escolha um numero maior " +
+          `(release da v${versao} falhada se retoma no Actions, ` +
+          "Re-run jobs ou workflow_dispatch com a tag).");
       }
       if (tentativa === 1 && !mainRemota.startsWith(head)) {
         console.log("O GitHub avancou no meio (link publicado?): " +
@@ -988,9 +1045,14 @@ function publicar(versao, opcoes) {
         continue;
       }
       throw new Error(
-        `${err.message} Commit e tag locais estao prontos: confira ` +
-        `login/internet e rode o PUBLICAR de novo com a MESMA versao ` +
-        `${versao} para retomar (nao escolha numero novo).`);
+        `${err.message} Commit e tag locais estao prontos e a tag ` +
+        `v${versao} ainda nao apareceu no GitHub: confira login/` +
+        "internet e rode o PUBLICAR de novo com a MESMA versao " +
+        `${versao} para retomar o push (nao escolha numero novo). ` +
+        `Se a tag v${versao} aparecer no GitHub no meio tempo, o ` +
+        "push chegou e nao ha retomada por aqui: release falhada " +
+        "se retoma no Actions (Re-run jobs ou workflow_dispatch " +
+        `com a tag v${versao}), codigo novo pede numero maior.`);
     }
   }
 }

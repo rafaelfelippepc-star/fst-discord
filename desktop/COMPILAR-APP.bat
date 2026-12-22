@@ -79,18 +79,46 @@ if not exist package-lock.json (
 rem Cache por hash do lock (item 39): npm ci a cada compilacao
 rem baixava/apagava tudo de novo. Se o package-lock nao mudou e
 rem a CLI esta no lugar, reusa node_modules.
+rem Auto-cura: hash batendo nao prova node_modules inteiro
+rem (instalacao interrompida, antivirus apagou arquivo, copia
+rem parcial). Reusa SO se a CLI do Tauri responde de verdade;
+rem faltando/quebrado = npm ci de novo, sem o usuario apagar
+rem pasta na mao. O carimbo so e gravado apos a CLI responder.
 set "LOCK_HASH="
 for /f "delims=" %%H in ('powershell -NoProfile -Command "(Get-FileHash 'package-lock.json' -Algorithm SHA256).Hash"') do set "LOCK_HASH=%%H"
 set "LOCK_CACHE="
 if exist "node_modules\.fst-lock-hash" for /f "delims=" %%H in (node_modules\.fst-lock-hash) do set "LOCK_CACHE=%%H"
-if defined LOCK_HASH if "!LOCK_HASH!"=="!LOCK_CACHE!" if exist "node_modules\.bin\tauri.cmd" (
-  echo Dependencias ja instaladas p/ este package-lock ^(cache^): pulando npm ci.
+set "REUSA_DEPS=0"
+if defined LOCK_HASH if "!LOCK_HASH!"=="!LOCK_CACHE!" if exist "node_modules\.bin\tauri.cmd" if exist "node_modules\@tauri-apps\cli\package.json" (
+  call "node_modules\.bin\tauri.cmd" --version >nul 2>nul
+  if not errorlevel 1 set "REUSA_DEPS=1"
+)
+if "!REUSA_DEPS!"=="1" (
+  echo Dependencias ja instaladas e conferidas p/ este package-lock ^(cache^): pulando npm ci.
 ) else (
+  if exist node_modules echo node_modules faltando, quebrado ou de outro package-lock: reinstalando com npm ci...
   call npm ci --ignore-scripts --fetch-timeout=120000 --fetch-retries=2
   if errorlevel 1 (
     echo.
     echo [ERRO] O npm ci falhou. Copie as mensagens acima e mande
     echo para corrigirmos.
+    pause
+    exit /b 1
+  )
+  if not exist "node_modules\.bin\tauri.cmd" (
+    echo.
+    echo [ERRO] npm ci terminou mas a CLI do Tauri nao apareceu em
+    echo        node_modules\.bin\tauri.cmd. Apague a pasta
+    echo        node_modules e clique neste arquivo de novo.
+    pause
+    exit /b 1
+  )
+  call "node_modules\.bin\tauri.cmd" --version >nul 2>nul
+  if errorlevel 1 (
+    echo.
+    echo [ERRO] A CLI do Tauri foi instalada mas nao responde
+    echo        ^(tauri --version falhou^). Apague a pasta
+    echo        node_modules e clique neste arquivo de novo.
     pause
     exit /b 1
   )

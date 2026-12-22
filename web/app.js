@@ -98,8 +98,11 @@ function avatarUrlFor(name) {
 }
 function avatarHtml(name, cls = "avatar", avatarUrl) {
   const url = safeMediaUrl(avatarUrl || avatarUrlFor(name), "image");
-  if (url) return `<div class="${cls}"><img src="${escapeHtml(url)}" alt="" decoding="async"></div>`;
   const initial = escapeHtml(avatarInitial(name)); // pós-2.21.2 (18)
+  // imagem externa: sem referrer, lazy, e se falhar (http bloqueado,
+  // host fora do ar) o ouvinte global de erro troca pela inicial —
+  // handler inline não roda (CSP sem unsafe-inline)
+  if (url) return `<div class="${cls}" style="background:${colorFor(name)}"><img src="${escapeHtml(url)}" alt="" decoding="async" loading="lazy" referrerpolicy="no-referrer" data-avatar-initial="${initial}"></div>`;
   return `<div class="${cls}" style="background:${colorFor(name)}">${initial}</div>`;
 }
 function statusDotHtml(status) {
@@ -412,7 +415,9 @@ function syncGlobalShortcuts() {
    Funções sem DOM/rede: o harness testes-logica.mjs extrai este bloco
    do app.js e testa direto. Não usar document/window/localStorage aqui. */
 function escapeHtml(s) {
-  return String(s ?? "")
+  const str = String(s ?? "");
+  if (!/[&<>"']/.test(str)) return str; // caminho rápido (flood @/:)
+  return str
     .replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
@@ -1215,72 +1220,156 @@ function budgetTake(budget, spoiler = false) {
   if (spoiler) budget.spoilers++;
   return true;
 }
+// Regexes do formatador fora da função: antes a lista de padrões era
+// remontada a cada chamada recursiva. Sticky + lastIndex recolocado
+// antes de cada exec — a recursão pode mexer no lastIndex, mas o
+// match já foi capturado e nada depende dele depois.
+const MD_LINK_RE = /https?:\/\/[^\s<>"']+/y;
+const MD_BOLD_RE = /\*\*([\s\S]+?)\*\*/y;
+const MD_UNDERLINE_RE = /__([\s\S]+?)__/y;
+const MD_STRIKE_RE = /~~([\s\S]+?)~~/y;
+const MD_ITALIC_STAR_RE = /\*([^\*\n]+?)\*/y;
+const MD_ITALIC_UNDER_RE = /_([^_\n]+?)_(?![\p{L}\p{N}_])/uy;
+const MD_MENTION_RE = /@([\p{L}\p{N}_]+(?:[.+\\-][\p{L}\p{N}_]+)*)/uy;
+const MD_FST_RE = /:fst:/y;
+const MD_MENTION_START_RE = /[\p{L}\p{N}_]/u;
+const MD_MENTION_PREV_RE = /[\p{L}\p{N}_.]/u;
+// próximo caractere que pode abrir formatação (busca sem fatiar a
+// string: o slice(pos+1) antigo copiava o resto a cada token e um
+// flood de "@"/"::" virava O(n²) — ~15ms por mensagem de 20 mil)
+const MD_NEXT_SPECIAL_RE = /[*_~@:]|https?:\/\//g;
 function mdInline(text, depth = 0, budget = null) {
   // 2.20.0 (17): teto de aninhamento — além dele, texto literal
   const src = String(text ?? "");
   if (depth >= 6) return escapeHtml(src);
   if (!budget) budget = formatBudget();
+  // caminho rápido: sem caractere especial nem link, é texto puro
+  MD_NEXT_SPECIAL_RE.lastIndex = 0;
+  if (!MD_NEXT_SPECIAL_RE.test(src)) return escapeHtml(src);
+  // último fechamento de cada marcador: sem fechamento à frente o
+  // padrão nem é tentado ("**" + 20 mil letras varria até o fim a
+  // cada posição). Só pula tentativas que falhariam de qualquer jeito.
+  const lastBold = src.lastIndexOf("**");
+  const lastUnderline = src.lastIndexOf("__");
+  const lastStrike = src.lastIndexOf("~~");
+  const lastStar = src.lastIndexOf("*");
+  const lastUnder = src.lastIndexOf("_");
   let html = "";
   let pos = 0; // índice, sem fatiar o resto a cada token (O(n²))
   let prevChar = ""; // p/ não marcar "@dominio" de e-mail como menção
-  // [regex sticky, montar(match)] — ordem importa: link antes de
-  // itálico, ** antes de *, __ antes de _
-  const patterns = [
-    [/https?:\/\/[^\s<>"']+/y, (m) => {
-      const { url, tail } = trimUrlTail(m[0]);
-      return `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>${escapeHtml(tail)}`;
-    }],
-    [/\*\*([\s\S]+?)\*\*/y, (m) => `<b>${mdInline(m[1], depth + 1, budget)}</b>`],
-    [/__([\s\S]+?)__/y, (m) => `<u>${mdInline(m[1], depth + 1, budget)}</u>`],
-    [/~~([\s\S]+?)~~/y, (m) => `<s>${mdInline(m[1], depth + 1, budget)}</s>`],
-    [/\*([^\*\n]+?)\*/y, (m) => `<i>${mdInline(m[1], depth + 1, budget)}</i>`],
-    [/_([^_\n]+?)_(?![\p{L}\p{N}_])/uy, (m) => `<i>${mdInline(m[1], depth + 1, budget)}</i>`],
-    [/@([\p{L}\p{N}_]+(?:[.+\\-][\p{L}\p{N}_]+)*)/uy,
-      (m) => /[\p{L}\p{N}_.]/u.test(prevChar)
-        ? escapeHtml(m[0])
-        : `<span class="mention">@${escapeHtml(m[1])}</span>`],
-    [/:fst:/y, () => `<img class="inline-fst" src="logo.png" alt="FST" title="FST" decoding="async">`],
-  ];
   while (pos < src.length) {
     if (budget.nodes >= FORMAT_MAX_NODES) {
       html += escapeHtml(src.slice(pos)); // teto: resto literal
       break;
     }
-    let matched = false;
-    for (const [re, build] of patterns) {
-      re.lastIndex = pos;
-      const m = re.exec(src);
-      if (m) {
-        if (budgetTake(budget)) html += build(m);
-        else html += escapeHtml(m[0]);
-        prevChar = m[0].slice(-1);
-        pos += m[0].length;
-        matched = true;
-        break;
+    // despacho pelo 1º caractere: cada padrão só casa começando com
+    // o seu (link com "h", menção com "@", :fst: com ":" etc.) —
+    // tentar os 8 em toda posição era o custo do flood
+    const ch = src[pos];
+    let m = null;
+    let build = null;
+    if (ch === "h") {
+      MD_LINK_RE.lastIndex = pos;
+      m = MD_LINK_RE.exec(src);
+      if (m) build = () => {
+        const { url, tail } = trimUrlTail(m[0]);
+        return `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>${escapeHtml(tail)}`;
+      };
+    } else if (ch === "*") {
+      if (src[pos + 1] === "*" && lastBold > pos + 1) {
+        MD_BOLD_RE.lastIndex = pos;
+        m = MD_BOLD_RE.exec(src);
+        if (m) build = () => `<b>${mdInline(m[1], depth + 1, budget)}</b>`;
       }
+      if (!m && lastStar > pos + 1) {
+        MD_ITALIC_STAR_RE.lastIndex = pos;
+        m = MD_ITALIC_STAR_RE.exec(src);
+        if (m) build = () => `<i>${mdInline(m[1], depth + 1, budget)}</i>`;
+      }
+    } else if (ch === "_") {
+      if (src[pos + 1] === "_" && lastUnderline > pos + 1) {
+        MD_UNDERLINE_RE.lastIndex = pos;
+        m = MD_UNDERLINE_RE.exec(src);
+        if (m) build = () => `<u>${mdInline(m[1], depth + 1, budget)}</u>`;
+      }
+      if (!m && lastUnder > pos + 1) {
+        MD_ITALIC_UNDER_RE.lastIndex = pos;
+        m = MD_ITALIC_UNDER_RE.exec(src);
+        if (m) build = () => `<i>${mdInline(m[1], depth + 1, budget)}</i>`;
+      }
+    } else if (ch === "~") {
+      if (src[pos + 1] === "~" && lastStrike > pos + 1) {
+        MD_STRIKE_RE.lastIndex = pos;
+        m = MD_STRIKE_RE.exec(src);
+        if (m) build = () => `<s>${mdInline(m[1], depth + 1, budget)}</s>`;
+      }
+    } else if (ch === "@") {
+      MD_MENTION_RE.lastIndex = pos;
+      m = MD_MENTION_RE.exec(src);
+      if (m) build = () => MD_MENTION_PREV_RE.test(prevChar)
+        ? escapeHtml(m[0])
+        : `<span class="mention">@${escapeHtml(m[1])}</span>`;
+    } else if (ch === ":") {
+      MD_FST_RE.lastIndex = pos;
+      m = MD_FST_RE.exec(src);
+      if (m) build = () =>
+        `<img class="inline-fst" src="logo.png" alt="FST" title="FST" decoding="async">`;
     }
-    if (!matched) {
-      // consome até o próximo caractere que pode abrir formatação
-      const rest = src.slice(pos + 1);
-      const next = rest.search(/[*_~@:]|https?:\/\//);
-      const take = next < 0 ? src.length - pos : next + 1;
-      html += escapeHtml(src.slice(pos, pos + take));
-      prevChar = src[pos + take - 1] || prevChar;
-      pos += take;
+    if (m) {
+      if (budgetTake(budget)) html += build();
+      else html += escapeHtml(m[0]);
+      prevChar = m[0].slice(-1);
+      pos += m[0].length;
+      continue;
     }
+    // sem casamento nesta posição: consome a sequência de uma vez
+    if (ch === "@" || ch === ":") {
+      // flood de "@"/"::"/"@:": consome de uma vez toda a sequência
+      // que não abre token, parando antes do "@" de uma menção ou
+      // do ":" de um :fst: ("@@Rafael", "::fst:", "@:@:...")
+      let end = pos;
+      while (end < src.length && (src[end] === "@" || src[end] === ":")) {
+        const prox = src[end + 1] || "";
+        const abre = src[end] === "@"
+          ? prox !== "@" && prox !== ":" && MD_MENTION_START_RE.test(prox)
+          : prox === "f" && src.startsWith("fst:", end + 1);
+        if (abre && end > pos) break;
+        if (abre) break; // não devia chegar: teria casado acima
+        end++;
+      }
+      if (end === pos) end = pos + 1; // segurança: sempre avança
+      html += escapeHtml(src.slice(pos, end));
+      prevChar = src[end - 1];
+      pos = end;
+      continue;
+    }
+    if (ch === "*" || ch === "_" || ch === "~") {
+      html += escapeHtml(ch);
+      prevChar = ch;
+      pos += 1;
+      continue;
+    }
+    // texto comum até o próximo caractere que pode abrir formatação
+    MD_NEXT_SPECIAL_RE.lastIndex = pos + 1;
+    const next = MD_NEXT_SPECIAL_RE.exec(src);
+    const take = next ? next.index - pos : src.length - pos;
+    html += escapeHtml(src.slice(pos, pos + take));
+    prevChar = src[pos + take - 1] || prevChar;
+    pos += take;
   }
   return html;
 }
 const FORMAT_MAX_DEPTH = 4; // 2.20.0 (17): teto citação/spoiler
+const FORMAT_CODE_BLOCK_RE = /```[^\n`]*\n?([\s\S]*?)(?:```|$)/y;
+const FORMAT_QUOTE_RE = /(?:>[ ]?.*(?:\n|$))+/y;
+const FORMAT_INLINE_CODE_RE = /`([^`\n]+)`/y;
+const FORMAT_SPOILER_RE = /\|\|([\s\S]+?)\|\|/y;
+const FORMAT_NEXT_SPECIAL_RE = /```|`|\|\||\n>/g;
 function formatContent(content, depth = 0, budget = null) {
   const src = String(content ?? "");
   if (!budget) budget = formatBudget();
   let html = "";
   let pos = 0;
-  const codeBlockRe = /```[^\n`]*\n?([\s\S]*?)(?:```|$)/y;
-  const quoteRe = /(?:>[ ]?.*(?:\n|$))+/y;
-  const inlineCodeRe = /`([^`\n]+)`/y;
-  const spoilerRe = /\|\|([\s\S]+?)\|\|/y;
   while (pos < src.length) {
     if (budget.nodes >= FORMAT_MAX_NODES) {
       html += escapeHtml(src.slice(pos)); // teto: resto literal
@@ -1288,8 +1377,8 @@ function formatContent(content, depth = 0, budget = null) {
     }
     // bloco de código ``` ... ``` (linguagem opcional na 1ª linha)
     if (src.startsWith("```", pos)) {
-      codeBlockRe.lastIndex = pos;
-      const m = codeBlockRe.exec(src);
+      FORMAT_CODE_BLOCK_RE.lastIndex = pos;
+      const m = FORMAT_CODE_BLOCK_RE.exec(src);
       if (m) {
         html += budgetTake(budget)
           ? `<pre class="md-code"><code>${escapeHtml(m[1].replace(/\n$/, ""))}</code></pre>`
@@ -1300,8 +1389,8 @@ function formatContent(content, depth = 0, budget = null) {
     }
     // citação: linhas seguidas começando com "> "
     if (src[pos] === ">") {
-      quoteRe.lastIndex = pos;
-      const m = quoteRe.exec(src);
+      FORMAT_QUOTE_RE.lastIndex = pos;
+      const m = FORMAT_QUOTE_RE.exec(src);
       if (m) {
         const inner = m[0].replace(/\n$/, "").split("\n")
           .map((l) => l.replace(/^>[ ]?/, "")).join("\n");
@@ -1314,31 +1403,35 @@ function formatContent(content, depth = 0, budget = null) {
         continue;
       }
     }
-    // código inline e spoiler: conteúdo literal, sem formatar dentro
-    inlineCodeRe.lastIndex = pos;
-    let m = inlineCodeRe.exec(src);
-    if (m) {
-      html += budgetTake(budget)
-        ? `<code class="md-inline-code">${escapeHtml(m[1])}</code>`
-        : escapeHtml(m[0]);
-      pos += m[0].length;
-      continue;
+    // código inline e spoiler: conteúdo literal, sem formatar dentro.
+    // Despacho pelo caractere: as regexes só casam com "`"/"|" aqui.
+    if (src[pos] === "`") {
+      FORMAT_INLINE_CODE_RE.lastIndex = pos;
+      const m = FORMAT_INLINE_CODE_RE.exec(src);
+      if (m) {
+        html += budgetTake(budget)
+          ? `<code class="md-inline-code">${escapeHtml(m[1])}</code>`
+          : escapeHtml(m[0]);
+        pos += m[0].length;
+        continue;
+      }
+    } else if (src[pos] === "|") {
+      FORMAT_SPOILER_RE.lastIndex = pos;
+      const m = FORMAT_SPOILER_RE.exec(src);
+      if (m) {
+        // 2.20.0 (16): conteúdo aria-hidden até revelar — leitor de
+        // tela não lê o spoiler escondido navegando pela mensagem
+        html += budgetTake(budget, true)
+          ? `<span class="md-spoiler" title="Spoiler — clique para revelar" data-spoiler tabindex="-1" role="button" aria-expanded="false" aria-label="Spoiler — ativar para revelar"><span class="md-spoiler-text" aria-hidden="true">${escapeHtml(m[1])}</span></span>`
+          : escapeHtml(m[0]);
+        pos += m[0].length;
+        continue;
+      }
     }
-    spoilerRe.lastIndex = pos;
-    m = spoilerRe.exec(src);
-    if (m) {
-      // 2.20.0 (16): conteúdo aria-hidden até revelar — leitor de
-      // tela não lê o spoiler escondido navegando pela mensagem
-      html += budgetTake(budget, true)
-        ? `<span class="md-spoiler" title="Spoiler — clique para revelar" data-spoiler tabindex="-1" role="button" aria-expanded="false" aria-label="Spoiler — ativar para revelar"><span class="md-spoiler-text" aria-hidden="true">${escapeHtml(m[1])}</span></span>`
-        : escapeHtml(m[0]);
-      pos += m[0].length;
-      continue;
-    }
-    // texto comum até o próximo bloco especial
-    const rest = src.slice(pos + 1);
-    const next = rest.search(/```|`|\|\||\n>/);
-    const take = next < 0 ? src.length - pos : next + 1;
+    // texto comum até o próximo bloco especial (sem fatiar o resto)
+    FORMAT_NEXT_SPECIAL_RE.lastIndex = pos + 1;
+    const next = FORMAT_NEXT_SPECIAL_RE.exec(src);
+    const take = next ? next.index - pos : src.length - pos;
     html += mdInline(src.slice(pos, pos + take), depth, budget);
     pos += take;
   }
@@ -1635,8 +1728,8 @@ function linkPreviewCardHtml(preview) {
   if (!title) return "";
   const domain = String(preview.domain || "").trim();
   const description = String(preview.description || "").trim();
-  const image = String(preview.image || "");
-  const imgHtml = /^https?:\/\/[^\s"'<>]+$/i.test(image)
+  const image = safeMediaUrl(String(preview.image || ""), "image");
+  const imgHtml = /^https:\/\/[^\s"'<>]+$/i.test(image)
     ? `<img class="link-preview-img" src="${escapeHtml(image)}" alt="" width="96" height="72" loading="lazy" decoding="async" referrerpolicy="no-referrer">`
     : "";
   return `<a class="link-preview" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">
@@ -3614,10 +3707,28 @@ function requestNotificationPermissionSafe(ctor) {
     } catch { finish(null); }
   });
 }
+// Host local/LAN: http dele NÃO sobe p/ https (servidor caseiro na
+// rede interna costuma não ter certificado; quebrar o avatar de
+// quem hospeda na LAN seria pior que o http).
+function isLocalOrLanHost(host) {
+  const h = String(host || "").toLowerCase().replace(/\.$/, "");
+  if (!h || h === "localhost" || h.endsWith(".local")) return true;
+  if (!h.includes(".")) return true; // nome simples da rede interna
+  if (h === "::1" || h.startsWith("[")) return true; // IPv6 literal
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const a = Number(m[1]), b = Number(m[2]);
+  return a === 127 || a === 10 || a === 0 ||
+    (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) ||
+    (a === 169 && b === 254);
+}
 // 34: URL de anexo/avatar/banner/icone so vira href/src com esquema
 // seguro. Relativa (uploads/logo) e http/https sempre; blob: idem;
 // data: so imagem raster (nunca data:text/html nem svg com script).
 // javascript:/vbscript:/file:/protocol-relative/controle = "".
+// Imagem externa http:// sobe p/ https:// (a CSP img-src só aceita
+// https:/self/data/blob — http era bloqueado e virava ícone quebrado
+// na página https do túnel); localhost/LAN fica como está.
 function safeMediaUrl(url, kind) {
   let u = String(url ?? "").replace(/^[\u0000-\u0020]+/, "").trim();
   if (!u || /[\u0000-\u001f\u007f\\]/.test(u)) return "";
@@ -3625,6 +3736,15 @@ function safeMediaUrl(url, kind) {
   const scheme = u.match(/^([a-z][a-z0-9+.-]*):/i);
   if (!scheme) return u; // relativa: /uploads/..., logo.png
   const s = scheme[1].toLowerCase();
+  if (s === "http" && kind === "image") {
+    const host = (u.slice(scheme[0].length).replace(/^\/\//, "")
+      .split(/[/?#]/)[0].split("@").pop() || "")
+      .replace(/:\d+$/, "");
+    if (!isLocalOrLanHost(host))
+      return "https://" + u.slice(scheme[0].length).replace(/^\/\//, "")
+        .replace(/^([^/?#]+):80(?=[/?#]|$)/, "$1"); // :80 não existe em https
+    return u;
+  }
   if (s === "http" || s === "https" || s === "blob") return u;
   if (s === "data" &&
       /^data:image\/(png|jpeg|gif|webp);base64,[a-z0-9+/=]+$/i.test(u))
@@ -4272,13 +4392,19 @@ function watchTooltips() {
   document.addEventListener("focusin", placeTip);
   // rolando a lista, o tooltip não fica grudado/cortado no botão:
   // suprime durante a rolagem e um instante depois (item 17)
+  let tipScrollQueued = false;
   document.addEventListener("scroll", () => {
-    const el = document.querySelector("[data-tip]:hover");
-    if (!el) return;
-    el.classList.add("tooltip-suppressed");
-    clearTimeout(el._tipTimer);
-    el._tipTimer = setTimeout(() =>
-      el.classList.remove("tooltip-suppressed"), 250);
+    if (tipScrollQueued) return; // coalesce: 1x por frame, não por evento
+    tipScrollQueued = true;
+    requestAnimationFrame(() => {
+      tipScrollQueued = false;
+      const el = document.querySelector("[data-tip]:hover");
+      if (!el) return;
+      el.classList.add("tooltip-suppressed");
+      clearTimeout(el._tipTimer);
+      el._tipTimer = setTimeout(() =>
+        el.classList.remove("tooltip-suppressed"), 250);
+    });
   }, { passive: true, capture: true });
   // toque não deixa tooltip grudado: suprime durante o toque e um
   // instante depois (o :hover do toque dura até tocar em outro lugar)
@@ -5628,7 +5754,22 @@ function refreshUploadSession(token) {
 }
 document.addEventListener("error", (ev) => {
   const el = ev.target;
-  if (!el || el.tagName !== "IMG" || !uploadSessionReady) return;
+  if (!el || el.tagName !== "IMG") return;
+  // avatar/banner/ícone externo que falhou: inicial no lugar da foto,
+  // logo no lugar do ícone, ou some (banner) — nunca ícone quebrado
+  if (el.dataset.avatarInitial !== undefined && el.parentElement) {
+    const pai = el.parentElement;
+    if (el.dataset.avatarColor) pai.style.background = el.dataset.avatarColor;
+    pai.textContent = el.dataset.avatarInitial;
+    return;
+  }
+  if (el.dataset.imgFallbackSrc &&
+      !(el.getAttribute("src") || "").endsWith(el.dataset.imgFallbackSrc)) {
+    el.src = el.dataset.imgFallbackSrc;
+    return;
+  }
+  if (el.dataset.imgRemove) { el.remove(); return; }
+  if (!uploadSessionReady) return;
   const src = el.getAttribute("src") || "";
   if (!src.startsWith("/uploads/") || el.dataset.fstUploadRetry) return;
   el.dataset.fstUploadRetry = "1";
@@ -7148,7 +7289,7 @@ function updateMyPanel() {
   const prof = state.profile || {};
   const av = $("my-avatar");
   if (safeMediaUrl(prof.avatar, "image")) {
-    av.innerHTML = `<img src="${escapeHtml(safeMediaUrl(prof.avatar, "image"))}" alt="" decoding="async">`;
+    av.innerHTML = `<img src="${escapeHtml(safeMediaUrl(prof.avatar, "image"))}" alt="" decoding="async" referrerpolicy="no-referrer" data-avatar-initial="${escapeHtml(avatarInitial(state.name))}" data-avatar-color="${colorFor(state.name)}">`;
     av.style.background = "transparent";
   } else {
     av.textContent = avatarInitial(state.name); // pós-2.21.2 (18)
@@ -7170,15 +7311,15 @@ function applyServerIdentity() {
   const icon = safeMediaUrl(srv.icon, "image") || "logo.png"; // 34
   document.title = subtitle ? `${name} — ${subtitle}` : name;
   const set = (id, fn) => { const el = $(id); if (el) fn(el); };
-  set("server-name-img", (el) => { el.src = icon; el.alt = name; });
-  set("server-bar-img", (el) => { el.src = icon; el.alt = name; });
+  set("server-name-img", (el) => { el.referrerPolicy = "no-referrer"; el.dataset.imgFallbackSrc = "logo.png"; el.src = icon; el.alt = name; });
+  set("server-bar-img", (el) => { el.referrerPolicy = "no-referrer"; el.dataset.imgFallbackSrc = "logo.png"; el.src = icon; el.alt = name; });
   set("server-bar-icon", (el) => { el.title = subtitle ? `${name} — ${subtitle}` : name; });
   set("server-name-title", (el) => { el.textContent = name; el.title = name; });
   set("server-name-subtitle", (el) => { el.textContent = subtitle; el.title = subtitle; });
-  set("login-logo", (el) => { el.src = icon; el.alt = name; });
+  set("login-logo", (el) => { el.referrerPolicy = "no-referrer"; el.dataset.imgFallbackSrc = "logo.png"; el.src = icon; el.alt = name; });
   set("login-title", (el) => { el.textContent = subtitle ? `${name} — ${subtitle}` : name; });
   set("nick-save", (el) => { el.textContent = "Entrar no " + name; });
-  set("about-server-logo", (el) => { el.src = icon; el.alt = name; });
+  set("about-server-logo", (el) => { el.referrerPolicy = "no-referrer"; el.dataset.imgFallbackSrc = "logo.png"; el.src = icon; el.alt = name; });
   set("about-server-name", (el) => { el.textContent = name; });
   set("about-server-subtitle", (el) => {
     el.textContent = subtitle ? `${subtitle} — Discord caseiro` : "Discord caseiro";
@@ -8256,7 +8397,7 @@ function attachmentHtml(a) {
     const sizeAttrs = dims
       ? ` width="${dims[0]}" height="${dims[1]}" style="aspect-ratio:${dims[0]} / ${dims[1]};width:min(420px,100%,${dims[0]}px)"`
       : "";
-    return `<div class="msg-attachment"><img class="att-img" src="${url}" alt="${name}" title="${name} (${formatBytes(a.size)}) — clique para ampliar" data-lightbox="${url}" data-att-key="${escapeHtml(a.id || a.url)}" loading="lazy" tabindex="-1" role="button" aria-label="Ampliar imagem ${name}" decoding="async"${sizeAttrs}></div>`;
+    return `<div class="msg-attachment"><img class="att-img" src="${url}" alt="${name}" title="${name} (${formatBytes(a.size)}) — clique para ampliar" data-lightbox="${url}" data-att-key="${escapeHtml(a.id || a.url)}" loading="lazy" tabindex="-1" role="button" aria-label="Ampliar imagem ${name}" decoding="async" referrerpolicy="no-referrer"${sizeAttrs}></div>`;
   }
   const mime = String(a.mime || ""); // Etapa B (77): sem mime não lança
   const icon = mime === "application/pdf" ? "📕"
@@ -8671,7 +8812,7 @@ function messageEl(m, opts = {}) {
     ${grouped
       ? `<span class="msg-grouped-time" title="${formatTimeFull(m.timestamp)}">${formatTime(m.timestamp)}</span>`
       : m.system
-      ? `<div class="avatar"><img src="${escapeHtml(safeMediaUrl(state.server.icon, "image") || "logo.png")}" alt="" decoding="async"></div>`
+      ? `<div class="avatar"><img src="${escapeHtml(safeMediaUrl(state.server.icon, "image") || "logo.png")}" alt="" decoding="async" loading="lazy" referrerpolicy="no-referrer" data-img-fallback-src="logo.png"></div>`
       : avatarHtml(author)}
     <div class="msg-body">
       ${quote}
@@ -10717,7 +10858,7 @@ function closeAutocomplete() {
   const input = $("msg-input");
   if (input) {
     input.setAttribute("aria-expanded", "false");
-    input.setAttribute("aria-activedescendant", "");
+    input.removeAttribute("aria-activedescendant");
   }
 }
 function updateAutocomplete() {
@@ -10823,7 +10964,7 @@ function openProfileCard(name) {
   const mutedPerson = !isMe && isUserMuted(state.notifyPrefs, nick);
   const cardHtml = `
     <div class="pc-banner">${safeMediaUrl(prof.banner, "image")
-      ? `<img src="${escapeHtml(safeMediaUrl(prof.banner, "image"))}" alt="" decoding="async">` : ""}</div>
+      ? `<img src="${escapeHtml(safeMediaUrl(prof.banner, "image"))}" alt="" decoding="async" loading="lazy" referrerpolicy="no-referrer" data-img-remove="1">` : ""}</div>
     <div class="pc-body">
       <div class="pc-avatar">${avatarHtml(nick, "avatar pc-avatar-img", prof.avatar)}${statusDotHtml(status)}</div>
       <div class="pc-name" title="${escapeHtml(nick)}">${nameHtml(nick, !!(online && online.is_owner) || state.knownOwnerNames.has(nick.toLowerCase()))}</div>
@@ -11655,14 +11796,14 @@ function refreshBannerPreview() {
   if (!el) return;
   // pós-2.21.2 (19): prévia também passa pelo safeMediaUrl
   const url = safeMediaUrl(state.profile && state.profile.banner, "image");
-  el.innerHTML = url ? `<img src="${escapeHtml(url)}" alt="">` : "";
+  el.innerHTML = url ? `<img src="${escapeHtml(url)}" alt="" decoding="async" referrerpolicy="no-referrer" data-img-remove="1">` : "";
   el.classList.toggle("empty", !url);
 }
 function refreshAvatarPreview() {
   const el = $("set-avatar-preview");
   if (!el) return;
   const url = safeMediaUrl(state.profile && state.profile.avatar, "image");
-  if (url) { el.innerHTML = `<img src="${escapeHtml(url)}" alt="">`; el.style.background = "transparent"; }
+  if (url) { el.innerHTML = `<img src="${escapeHtml(url)}" alt="" decoding="async" referrerpolicy="no-referrer" data-avatar-initial="${escapeHtml(avatarInitial(state.name))}" data-avatar-color="${colorFor(state.name)}">`; el.style.background = "transparent"; }
   else {
     el.textContent = avatarInitial(state.name); // pós-2.21.2 (18)
     el.style.background = colorFor(state.name);
@@ -12752,7 +12893,7 @@ function renderAdminServer(snap) {
   fill("admin-server-name", srv.name || "FST");
   fill("admin-server-subtitle", srv.subtitle || "");
   const iconPreview = $("admin-server-icon-preview");
-  if (iconPreview) iconPreview.src = safeMediaUrl(srv.icon, "image") || "logo.png";
+  if (iconPreview) { iconPreview.referrerPolicy = "no-referrer"; iconPreview.dataset.imgFallbackSrc = "logo.png"; iconPreview.src = safeMediaUrl(srv.icon, "image") || "logo.png"; }
   fillCheck("admin-welcome-enabled", srv.welcome_enabled !== false);
   fill("admin-welcome-message", srv.welcome_message || "");
   const welcomeSel = $("admin-welcome-channel");
@@ -15192,7 +15333,7 @@ function createTileEl(c, shape, shapeKey) {
   }<button class="tile-more-btn tile-menu-btn" tabindex="-1" data-tile-menu aria-label="Opções de ${escapeHtml(c.name)}" aria-haspopup="menu">⋯</button></div>`;
   const iceHtml = `<div class="ice-warn hidden"></div>`;
   if (shape === "not" || shape === "pending") {
-    el.innerHTML = `${badgeHtml}<img class="tile-preview hidden" alt="Prévia da transmissão">
+    el.innerHTML = `${badgeHtml}<img class="tile-preview hidden" alt="Prévia da transmissão" decoding="async" referrerpolicy="no-referrer">
       <span class="tile-avatar-slot"></span>
       <div class="not-watching-label"></div>
       ${shape === "pending"
@@ -16096,7 +16237,7 @@ function renderYtQueue() {
     }
   wrap.innerHTML = queue.map((item, i) => `
     <div class="queue-item">
-      <img src="https://i.ytimg.com/vi/${escapeHtml(item.video_id)}/hqdefault.jpg" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">
+      <img src="https://i.ytimg.com/vi/${escapeHtml(item.video_id)}/mqdefault.jpg" alt="" width="64" height="36" loading="lazy" decoding="async" referrerpolicy="no-referrer">
       <div class="q-info"><b title="${escapeHtml(ytItemLabel(item))}">${i + 1}. ${escapeHtml(ytItemLabel(item))}</b>
       <small title="por ${escapeHtml(item.added_by)}">por ${escapeHtml(item.added_by)}</small></div>
       <button data-yt-remove="${escapeHtml(item.id)}" title="Remover da fila" ${yt.actionLocked ? "disabled" : ""}>✕</button>
@@ -16448,7 +16589,7 @@ function refreshSettingsMobileProfile() {
     : (prof.status || "online");
   box.innerHTML =
     `<span class="settings-mobile-avatar">${safeMediaUrl(prof.avatar, "image")
-      ? `<img src="${escapeHtml(safeMediaUrl(prof.avatar, "image"))}" alt="">`
+      ? `<img src="${escapeHtml(safeMediaUrl(prof.avatar, "image"))}" alt="" decoding="async" loading="lazy" referrerpolicy="no-referrer" data-avatar-initial="${escapeHtml(avatarInitial(name))}">`
       : escapeHtml(avatarInitial(name))}</span>
      <span class="settings-mobile-who"><b>${escapeHtml(name)}</b><small class="status-${escapeHtml(statusClass)}">${escapeHtml(status)}</small></span>`;
 }
@@ -17178,7 +17319,7 @@ const dmCallCancelledClientIds = [];
 function callAvatarHtml(nick) {
   const prof = state.profiles[nick.toLowerCase()] || {};
   return safeMediaUrl(prof.avatar, "image")
-    ? `<img src="${escapeHtml(safeMediaUrl(prof.avatar, "image"))}" alt="">`
+    ? `<img src="${escapeHtml(safeMediaUrl(prof.avatar, "image"))}" alt="" decoding="async" referrerpolicy="no-referrer" data-avatar-initial="${escapeHtml(avatarInitial(nick))}">`
     : escapeHtml(avatarInitial(nick));
 }
 function showCallModal(title, subtitle, incoming) {
@@ -18399,7 +18540,12 @@ function init() {
   restoreDraft(); // rascunho guardado do destino inicial
   // rolagem: chegar ao fim limpa o botão de novas mensagens
   let windowRevealAt = 0;
+  let messagesScrollQueued = false;
   $("messages").addEventListener("scroll", () => {
+    if (messagesScrollQueued) return; // coalesce: 1x por frame
+    messagesScrollQueued = true;
+    requestAnimationFrame(() => {
+    messagesScrollQueued = false;
     const wrap = $("messages");
     if (isNearBottom(wrap)) {
       // 31: fim do DOM mas nao da conversa: desce a janela
@@ -18414,6 +18560,7 @@ function init() {
       windowRevealAt = Date.now();
       revealOlderMessages(); // 31: historico ao rolar p/ cima
     }
+    });
   }, { passive: true });
   $("new-messages-btn").addEventListener("click", () => {
     // 31: se a janela nao encosta no fim, salta p/ o fim dela

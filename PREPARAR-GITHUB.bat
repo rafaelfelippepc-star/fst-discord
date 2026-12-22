@@ -119,10 +119,32 @@ if not exist .git git init -b main
 git config user.name >nul 2>nul || git config user.name "Rafael"
 git config user.email >nul 2>nul || set /p "EMAIL=Seu e-mail do GitHub: "
 if defined EMAIL git config user.email "!EMAIL!"
-rem Branch tem que ser main (58)
+rem Branch tem que ser main (58). Primeira vez SEM commits:
+rem rev-parse --abbrev-ref HEAD devolve "HEAD" (branch ainda nao
+rem nasceu) e o script recusava a propria branch main recem-criada.
+rem symbolic-ref le o nome da branch mesmo sem commit; fallback
+rem main so quando ainda nao ha commit (HEAD destacado COM commit
+rem nao vira main em silencio: cai no erro abaixo).
 set "BRANCH_ATUAL="
-for /f "delims=" %%B in ('git rev-parse --abbrev-ref HEAD 2^>nul') do set "BRANCH_ATUAL=%%B"
+for /f "delims=" %%B in ('git symbolic-ref --short HEAD 2^>nul') do set "BRANCH_ATUAL=%%B"
+set "SEM_COMMITS=0"
+git rev-parse --verify -q HEAD >nul 2>nul
+if errorlevel 1 set "SEM_COMMITS=1"
+if not defined BRANCH_ATUAL if "!SEM_COMMITS!"=="1" set "BRANCH_ATUAL=main"
+if "!SEM_COMMITS!"=="1" if not "!BRANCH_ATUAL!"=="main" (
+  rem Sem commit nenhum, apontar o HEAD p/ main nao perde nada:
+  rem .git antigo nascido como master ja nasce na main no
+  rem primeiro commit, sem exigir checkout manual.
+  git symbolic-ref HEAD refs/heads/main
+  if errorlevel 1 (
+    echo [ERRO] Nao consegui apontar a branch inicial p/ main.
+    pause & exit /b 1
+  )
+  echo Branch inicial "!BRANCH_ATUAL!" sem commits: ajustada p/ main.
+  set "BRANCH_ATUAL=main"
+)
 if not "!BRANCH_ATUAL!"=="main" (
+  if not defined BRANCH_ATUAL set "BRANCH_ATUAL=(destacado, sem branch)"
   echo [ERRO] Branch atual e "!BRANCH_ATUAL!", nao main. Troque p/ main
   echo        ^(git checkout -b main^) e rode de novo.
   pause & exit /b 1
@@ -185,7 +207,9 @@ rem por variavel de ambiente (apostrofo no caminho nao quebra o
 rem PowerShell). Um vigia oculto limpa em 2 min se a chave ainda
 rem estiver la, mesmo se esta janela for fechada no meio.
 set "FST_CHAVE_ARQUIVO=%CHAVE_DIR%\updater.key"
-powershell -NoProfile -STA -Command "Add-Type -AssemblyName System.Windows.Forms; $chave=(Get-Content -LiteralPath $env:FST_CHAVE_ARQUIVO -Raw).Trim(); $obj=New-Object System.Windows.Forms.DataObject; $obj.SetData([System.Windows.Forms.DataFormats]::UnicodeText,$chave); foreach($fmt in 'ExcludeClipboardContentFromMonitorProcessing','CanIncludeInClipboardHistory','CanUploadToCloudClipboard'){ $ms=New-Object System.IO.MemoryStream; $ms.Write([BitConverter]::GetBytes([int]0),0,4); $obj.SetData($fmt,$ms) }; [System.Windows.Forms.Clipboard]::SetDataObject($obj,$true)"
+rem Trim seguro p/ arquivo vazio (PS 5.1: -Raw vazio = $null e
+rem .Trim() derruba): chave vazia falha alto, nao copia vazio.
+powershell -NoProfile -STA -Command "Add-Type -AssemblyName System.Windows.Forms; $bruto=Get-Content -LiteralPath $env:FST_CHAVE_ARQUIVO -Raw; if (-not $bruto -or -not $bruto.Trim()) { exit 1 }; $chave=$bruto.Trim(); $obj=New-Object System.Windows.Forms.DataObject; $obj.SetData([System.Windows.Forms.DataFormats]::UnicodeText,$chave); foreach($fmt in 'ExcludeClipboardContentFromMonitorProcessing','CanIncludeInClipboardHistory','CanUploadToCloudClipboard'){ $ms=New-Object System.IO.MemoryStream; $ms.Write([BitConverter]::GetBytes([int]0),0,4); $obj.SetData($fmt,$ms) }; [System.Windows.Forms.Clipboard]::SetDataObject($obj,$true)"
 if errorlevel 1 (
   echo [AVISO] Copia protegida falhou; usando copia comum.
   echo         Depois, limpe tambem o historico Win+V.
@@ -196,7 +220,7 @@ if errorlevel 1 (
   echo Rode manualmente, sem abrir o arquivo:  type "%CHAVE_DIR%\updater.key" ^| clip
   pause & exit /b 1
 )
-start "" powershell -NoProfile -STA -WindowStyle Hidden -Command "Start-Sleep -Seconds 120; Add-Type -AssemblyName System.Windows.Forms; try { $chave=(Get-Content -LiteralPath $env:FST_CHAVE_ARQUIVO -Raw).Trim(); if ([System.Windows.Forms.Clipboard]::GetText().Trim() -eq $chave) { [System.Windows.Forms.Clipboard]::Clear() } } catch {}"
+start "" powershell -NoProfile -STA -WindowStyle Hidden -Command "Start-Sleep -Seconds 120; Add-Type -AssemblyName System.Windows.Forms; try { $bruto=Get-Content -LiteralPath $env:FST_CHAVE_ARQUIVO -Raw; $chave=if ($bruto) { $bruto.Trim() } else { '' }; if ($chave -and [System.Windows.Forms.Clipboard]::GetText().Trim() -eq $chave) { [System.Windows.Forms.Clipboard]::Clear() } } catch {}"
 
 echo.
 echo ==================================================
@@ -220,7 +244,7 @@ pause
 
 rem --- limpa a chave, SO se ela ainda estiver na area (9) ---
 rem (nao apaga outra coisa que voce tenha copiado depois)
-powershell -NoProfile -STA -Command "Add-Type -AssemblyName System.Windows.Forms; try { $chave=(Get-Content -LiteralPath $env:FST_CHAVE_ARQUIVO -Raw).Trim(); if ([System.Windows.Forms.Clipboard]::GetText().Trim() -eq $chave) { [System.Windows.Forms.Clipboard]::Clear(); 'limpa' } else { 'ja nao estava la' } } catch { exit 1 }"
+powershell -NoProfile -STA -Command "Add-Type -AssemblyName System.Windows.Forms; try { $bruto=Get-Content -LiteralPath $env:FST_CHAVE_ARQUIVO -Raw; $chave=if ($bruto) { $bruto.Trim() } else { '' }; if ($chave -and [System.Windows.Forms.Clipboard]::GetText().Trim() -eq $chave) { [System.Windows.Forms.Clipboard]::Clear(); 'limpa' } else { 'ja nao estava la' } } catch { exit 1 }"
 if errorlevel 1 echo [AVISO] Nao confirmei a limpeza; o vigia limpa em ate 2 min se a chave ainda estiver la.
 set "FST_CHAVE_ARQUIVO="
 echo Se o historico da area de transferencia (Win+V) estiver

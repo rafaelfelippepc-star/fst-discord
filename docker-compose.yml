@@ -4,6 +4,12 @@
 # para com erro em vez de subir com senha vazia/conhecida.
 # Etapa D (60): imagens pinadas, healthchecks, limites de
 # CPU/memoria/processos, read-only onde da, log com rotacao.
+# Nome do projeto FIXO: sem ele o compose usa o nome da pasta e
+# mover/renomear a pasta criava containers/volumes novos (dados
+# "sumiam"). ATENCAO instalacao antiga sem este nome: o projeto
+# muda p/ fst e os volumes antigos (ex.: <pasta>_dados) nao sao
+# reusados sozinhos — migre os volumes antes de subir por cima.
+name: fst
 x-limites: &limites
   mem_limit: 1g
   # Sem swap alem da memoria (36): estouro mata o container em vez
@@ -40,8 +46,11 @@ services:
       - /tmp
     environment:
       # dentro da rede do compose o Caddy precisa alcancar o FST;
-      # a porta 3000 NAO e publicada no host (so o Caddy expoe)
+      # a porta NAO e publicada no host (so o Caddy expoe)
       FST_BIND: 0.0.0.0
+      # Porta unica da verdade: servidor, Caddy (reverse_proxy) e
+      # healthcheck leem o mesmo FST_PORT (padrao 3000).
+      FST_PORT: "${FST_PORT:-3000}"
       FST_SENHA: ${FST_SENHA:?defina FST_SENHA no .env (rode instalar-na-nuvem.sh)}
       FST_DONO_SENHA: ${FST_DONO_SENHA:-}
       # Host EXATO do dominio (Etapa D item 7): sem sufixo dinamico
@@ -67,7 +76,10 @@ services:
       - dados:/dados
     healthcheck:
       # Corpo conferido (item 35): qualquer 200 nao e o FST.
-      test: ["CMD", "sh", "-c", "curl -q -fsS http://127.0.0.1:3000/api/health | grep -q '\"status\":\"ok\"'"]
+      # $${FST_PORT:-3000}: $$ escapa a interpolacao do compose e
+      # quem expande e o shell DENTRO do container, na porta em
+      # que o servidor realmente esta escutando.
+      test: ["CMD", "sh", "-c", "curl -q -fsS http://127.0.0.1:$${FST_PORT:-3000}/api/health | grep -q '\"status\":\"ok\"'"]
       interval: 30s
       timeout: 5s
       start_period: 20s
@@ -93,6 +105,9 @@ services:
       - "443:443/udp"
     environment:
       DOMAIN: ${DOMAIN:?defina DOMAIN no .env}
+      # Mesmo FST_PORT do servico fst: o Caddyfile usa
+      # {$FST_PORT:3000} no reverse_proxy.
+      FST_PORT: "${FST_PORT:-3000}"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_dados:/data

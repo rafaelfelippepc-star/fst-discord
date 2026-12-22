@@ -21,8 +21,8 @@ fi
 
 # Health de verdade (item 35): corpo do FST, nao qualquer 200.
 saude_fst_url() {
-  curl -q -fsS --max-time "$2" "$1" 2>/dev/null \
-    | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'
+  corpo=$(curl -q -fsS --max-time "$2" "$1" 2>/dev/null) || return 1
+  grep -q '"status"[[:space:]]*:[[:space:]]*"ok"' <<<"$corpo"
 }
 
 lembrete_security_list() {
@@ -145,8 +145,8 @@ validar_env_existente() {
   # subir com outro (dominio/senha/IP diferentes). Recusa alto,
   # so com o nome da chave (nunca o valor).
   repetidas=""
-  for chave in DOMAIN FST_SENHA FST_DONO_SENHA TURN_USER TURN_PASS \
-      TURN_EXTERNAL_IP; do
+  for chave in DOMAIN FST_SENHA FST_DONO_SENHA FST_PORT TURN_USER \
+      TURN_PASS TURN_EXTERNAL_IP; do
     if [ "$(grep -c "^${chave}=" .env || true)" -gt 1 ]; then
       repetidas="$repetidas $chave"
     fi
@@ -182,6 +182,22 @@ validar_env_existente() {
     echo "ERRO: TURN_EXTERNAL_IP do .env nao e um IPv4 valido."
     exit 1
   fi
+  # FST_PORT opcional (padrao 3000 no compose/Caddy/healthcheck):
+  # lixo aqui subia servidor numa porta e proxy/health em outra.
+  local porta_env
+  porta_env="$(env_get FST_PORT)"
+  if [ -n "$porta_env" ]; then
+    case "$porta_env" in
+      *[!0-9]*|0*)
+        echo "ERRO: FST_PORT do .env nao e um numero de porta valido."
+        exit 1
+        ;;
+    esac
+    if [ "${#porta_env}" -gt 5 ] || [ "$porta_env" -gt 65535 ]; then
+      echo "ERRO: FST_PORT do .env fora da faixa 1-65535."
+      exit 1
+    fi
+  fi
   perm="$(stat -c '%a' .env 2>/dev/null || echo '')"
   if [ "$perm" != "600" ]; then
     chmod 600 .env
@@ -210,6 +226,13 @@ gerar_coturn_conf() {
   if ! sudo chown 65534:65534 coturn.conf; then
     echo "ERRO: nao consegui dar o coturn.conf p/ o usuario do coturn"
     echo "(65534:65534). Sem isso ele nao le o segredo e a voz morre."
+    exit 1
+  fi
+  # Confere dono+permissao de verdade (nao so o chown sem erro):
+  # 600 de outro dono = coturn sem segredo e voz morta em silencio.
+  if [ "$(sudo stat -c '%u:%g %a' coturn.conf 2>/dev/null)" != "65534:65534 600" ]; then
+    echo "ERRO: coturn.conf nao ficou 65534:65534 com permissao 600."
+    echo "Sem isso o coturn nao le o segredo e a voz morre."
     exit 1
   fi
 }
@@ -565,8 +588,25 @@ fi
 # Hash da config montada ANTES de subir (item 33): recriar
 # caddy+coturn em TODA rodada derrubava sessoes/voz de quem
 # estava usando, mesmo sem nada ter mudado.
-hash_config() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+# sudo OBRIGATORIO no hash: coturn.conf e 600 do nobody (65534),
+# entao sha256sum como usuario comum devolvia VAZIO — o carimbo
+# gravava "coturn " e trocar o TURN_PASS nunca recriava o coturn
+# (segredo novo no FST, velho no coturn, voz morta com "sucesso").
+hash_config() { sudo sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+hash_valido() {
+  case "$1" in *[!0-9a-f]*|"") return 1 ;; esac
+  [ "${#1}" = "64" ]
+}
 gerar_coturn_conf
+carimbo=".fst-nuvem-config.sha256"
+caddy_hash="$(hash_config Caddyfile)"
+coturn_hash="$(hash_config coturn.conf)"
+if ! hash_valido "$caddy_hash" || ! hash_valido "$coturn_hash"; then
+  echo "ERRO: nao consegui ler/hashar Caddyfile/coturn.conf"
+  echo "(hash vazio/invalido). Sem hash confiavel nao sei se a"
+  echo "config mudou, entao nao subo nem anuncio sucesso."
+  exit 1
+fi
 echo "Conferindo o docker-compose.yml..."
 sudo docker compose config -q
 echo "Compilando e subindo (primeira vez demora alguns minutos)..."
@@ -577,21 +617,31 @@ sudo docker compose up -d --build
 # imagens pinadas por digest nao flutuam sozinhas — atualizar e
 # deliberado, trocando o digest no docker-compose.yml.
 # Carimbo do que esta valendo: sem ele (primeira rodada), o up
-# acima ja criou os containers com a config atual.
-carimbo=".fst-nuvem-config.sha256"
-caddy_hash="$(hash_config Caddyfile)"
-coturn_hash="$(hash_config coturn.conf)"
-if [ -f "$carimbo" ]; then
-  if ! grep -qx "caddy $caddy_hash" "$carimbo"; then
-    echo "Caddyfile mudou: recriando o Caddy p/ valer."
-    sudo docker compose up -d --no-deps --force-recreate caddy
+# acima ja criou os containers com a config atual. O carimbo so
+# e gravado DEPOIS das conferencias de saude/TURN/HTTPS abaixo:
+# gravar antes marcava config como aplicada mesmo com a subida
+# falhando, e a rodada seguinte nao recriava mais nada.
+recriar_se_mudou() {
+  local servico="$1" hash="$2" id_antes id_depois
+  [ -f "$carimbo" ] || return 0
+  grep -qx "$servico $hash" "$carimbo" && return 0
+  echo "$servico: config mudou, recriando p/ valer."
+  id_antes="$(sudo docker compose ps -q "$servico" 2>/dev/null || true)"
+  sudo docker compose up -d --no-deps --force-recreate "$servico"
+  id_depois="$(sudo docker compose ps -q "$servico" 2>/dev/null || true)"
+  # Sucesso so apos conferir: container novo de verdade (ID
+  # trocou), nao o velho rodando com a config/segredo antigo.
+  if [ -z "$id_depois" ] ||
+     { [ -n "$id_antes" ] && [ "$id_depois" = "$id_antes" ]; }; then
+    echo "ERRO: $servico nao foi recriado com a config nova"
+    echo "(container nao trocou). Estado e logs:"
+    sudo docker compose ps || true
+    sudo docker compose logs --tail 50 "$servico" || true
+    exit 1
   fi
-  if ! grep -qx "coturn $coturn_hash" "$carimbo"; then
-    echo "coturn.conf mudou: recriando o coturn p/ valer (voz em andamento cai)."
-    sudo docker compose up -d --no-deps --force-recreate coturn
-  fi
-fi
-printf 'caddy %s\ncoturn %s\n' "$caddy_hash" "$coturn_hash" > "$carimbo"
+}
+recriar_se_mudou caddy "$caddy_hash"
+recriar_se_mudou coturn "$coturn_hash"
 
 # Healthcheck de verdade (Etapa D item 59): so anuncia "no ar"
 # depois que o servidor responde dentro do container; se nao
@@ -599,9 +649,12 @@ printf 'caddy %s\ncoturn %s\n' "$caddy_hash" "$coturn_hash" > "$carimbo"
 echo "Aguardando o servidor responder..."
 saude_ok=0
 for _ in $(seq 1 30); do
-  if sudo docker compose exec -T fst curl -q -fsS --max-time 3 \
-       http://127.0.0.1:3000/api/health 2>/dev/null \
-       | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'; then
+  # Porta do container (${FST_PORT:-3000}), nao 3000 fixo: FST_PORT
+  # trocado no .env mudava o servidor e a conferencia batia no vazio.
+  corpo=$(sudo docker compose exec -T fst sh -c \
+       'curl -q -fsS --max-time 3 "http://127.0.0.1:${FST_PORT:-3000}/api/health"' \
+       2>/dev/null) || corpo=""
+  if grep -q '"status"[[:space:]]*:[[:space:]]*"ok"' <<<"$corpo"; then
     saude_ok=1
     break
   fi
@@ -676,6 +729,14 @@ if [ "$https_ok" != "1" ]; then
   echo "certificado do Caddy. Logs: sudo docker compose logs caddy"
   lembrete_security_list
   exit 1
+fi
+# Carimbo so agora, com saude/TURN/HTTPS conferidos: e ele que
+# diz "esta config ja esta valendo" p/ a proxima rodada nao
+# recriar a toa — e p/ trocar TURN_PASS/Caddyfile recriar de novo.
+if ! printf 'caddy %s\ncoturn %s\n' "$caddy_hash" "$coturn_hash" \
+     > "$carimbo"; then
+  echo "[AVISO] Nao consegui gravar $carimbo; a proxima rodada"
+  echo "        pode recriar caddy/coturn sem necessidade."
 fi
 echo
 echo "=================================================="

@@ -57,26 +57,82 @@ jobs:
     timeout-minutes: 5
     outputs:
       rodar: ${{ steps.decidir.outputs.rodar }}
+      docker: ${{ steps.decidir.outputs.docker }}
     steps:
       - name: Este commit ja e uma tag de versao? (deduplicar main x tag)
         id: decidir
         env:
+          BEFORE_SHA: ${{ github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
           rodar=true
+          docker=true
           if [ "$GITHUB_EVENT_NAME" = "push" ] && \
              [ "$GITHUB_REF" = "refs/heads/main" ]; then
-            refs="$(gh api --paginate \
-              "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" \
-              --jq '.[] | select(.ref | test("^refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+$")) | .object.sha' \
-              2>/dev/null || true)"
-            if printf '%s\n' "$refs" | grep -qx "$GITHUB_SHA"; then
-              rodar=false
-              echo "Commit ja tem tag de versao: a execucao da tag testa e publica; esta da main nao duplica."
+            # Tag ESPECIFICA da versao deste commit (Cargo.toml),
+            # sem listar todas as tags do repo a cada push: o
+            # commit de publicacao grava a versao e a tag v<versao>
+            # aponta p/ ele. Falha/ausencia = testa (nunca pula
+            # no escuro); tag anotada e desreferenciada.
+            versao="$(gh api \
+              "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$GITHUB_SHA" \
+              --jq '.content' 2>/dev/null | base64 -d 2>/dev/null \
+              | sed -n 's/^version = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"/\1/p' \
+              | head -n 1)"
+            if printf '%s' "$versao" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              ref="$(gh api \
+                "repos/$GITHUB_REPOSITORY/git/ref/tags/v$versao" \
+                --jq '.object.sha + " " + .object.type' \
+                2>/dev/null || true)"
+              tag_sha="${ref%% *}"
+              tag_tipo="${ref##* }"
+              if [ "$tag_tipo" = "tag" ] && [ -n "$tag_sha" ]; then
+                tag_sha="$(gh api \
+                  "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" \
+                  --jq '.object.sha' 2>/dev/null || true)"
+              fi
+              if [ -n "$tag_sha" ] && [ "$tag_sha" = "$GITHUB_SHA" ]; then
+                rodar=false
+                echo "Commit ja tem a tag v$versao: a execucao da tag testa e publica; esta da main nao duplica."
+              fi
             fi
           fi
+          # docker-nuvem so quando o kit de nuvem muda (paths):
+          # push so de desktop/docs/scripts nao recompila a imagem
+          # inteira. Tag/dispatch sempre conferem o kit. Falha da
+          # API, base desconhecida ou compare truncado (300
+          # arquivos) = roda, nunca pula no escuro.
+          if [ "$rodar" = "false" ]; then
+            docker=false
+          elif [ "$GITHUB_EVENT_NAME" = "push" ] && \
+               [ "$GITHUB_REF" = "refs/heads/main" ] || \
+               [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+              base="$BASE_SHA"; head="$HEAD_SHA"
+            else
+              base="$BEFORE_SHA"; head="$GITHUB_SHA"
+            fi
+            case "$base" in
+              ""|0000000000000000000000000000000000000000) ;;
+              *)
+                arquivos="$(gh api --paginate \
+                  "repos/$GITHUB_REPOSITORY/compare/$base...$head" \
+                  --jq '.files[].filename' 2>/dev/null || true)"
+                if [ -n "$arquivos" ] && \
+                   [ "$(printf '%s\n' "$arquivos" | wc -l)" -lt 300 ] && \
+                   ! printf '%s\n' "$arquivos" | grep -Eq \
+                     '^(Dockerfile|docker-compose\.yml|Caddyfile|instalar-na-nuvem\.sh|\.dockerignore|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.github/workflows/publicar-app\.yml|src/|web/)'; then
+                  docker=false
+                  echo "Sem mudanca no kit de nuvem neste push/PR: docker-nuvem pulado."
+                fi
+                ;;
+            esac
+          fi
           echo "rodar=$rodar" >> "$GITHUB_OUTPUT"
+          echo "docker=$docker" >> "$GITHUB_OUTPUT"
 
   testes:
     needs: preparar
@@ -96,9 +152,11 @@ jobs:
         with:
           node-version: 24.22.1
           # Cache SO no job de testes (42): npm/cargo registry sao
-          # conteudo conferido por integridade/checksum do lock.
-          # Nenhum cache de target/ e nenhum cache nos jobs que
-          # compilam/assinam a release (artefato sempre limpo).
+          # conteudo conferido por integridade/checksum do lock, e
+          # o target/ abaixo so acelera teste/bundle sem assinar.
+          # NENHUM cache nos jobs que compilam/assinam a release:
+          # instalador assinado sempre sai de build limpo, cache
+          # envenenado de teste nao alcanca a assinatura.
           cache: npm
           cache-dependency-path: desktop/package-lock.json
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10 (tag v1)
@@ -112,6 +170,20 @@ jobs:
           key: windows-cargo-1.100.1-${{ hashFiles('Cargo.lock', 'desktop/src-tauri/Cargo.lock') }}
           restore-keys: |
             windows-cargo-1.100.1-
+      # target/ do servidor + do app, SO p/ testes (mesmo pin de
+      # actions/cache acima): recompilar tudo do zero a cada push
+      # era o grosso do tempo do job. Chave por toolchain+locks;
+      # restore parcial reaproveita dependencias e o cargo
+      # invalida pelo fingerprint o que mudou. Jobs compilar/
+      # assinar-e-publicar NAO restauram isto de proposito.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target
+            desktop/src-tauri/target
+          key: windows-2022-target-1.100.1-${{ hashFiles('Cargo.lock', 'desktop/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            windows-2022-target-1.100.1-
       - name: Conferir versao (tag x arquivos)
         shell: pwsh
         run: |
@@ -232,7 +304,9 @@ jobs:
   # aqui fica vermelha no Actions p/ corrigir, sem travar o app.
   docker-nuvem:
     needs: preparar
-    if: needs.preparar.outputs.rodar == 'true'
+    # Paths (preparar): push/PR sem mudanca no kit de nuvem nao
+    # recompila a imagem inteira; tag/dispatch sempre conferem.
+    if: needs.preparar.outputs.rodar == 'true' && needs.preparar.outputs.docker == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -240,9 +314,18 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
           persist-credentials: false
+      # Cache de camadas do BuildKit (mesmo pin de actions/cache
+      # do job de testes): sem ele cada rodada baixava base e
+      # recompilava do zero mesmo sem mudanca no Dockerfile/src.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/.buildx-cache
+          key: docker-nuvem-${{ hashFiles('Dockerfile', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'src/**', 'web/**') }}
+          restore-keys: |
+            docker-nuvem-
       - name: Versoes das ferramentas do runner (evidencia, sem travar)
         run: |
-          docker --version; docker compose version
+          docker --version; docker compose version; docker buildx version
       - name: Validar Docker e compose
         env:
           DOMAIN: fst.exemplo.invalid
@@ -267,7 +350,19 @@ jobs:
           if grep -q -- "- '#'" <<<"$renderizado"; then
             echo "comando coturn com token de comentario"; exit 1
           fi
-          docker build -t fst-ci .
+          # Build com cache local: builder docker-container e
+          # obrigatorio p/ exportar cache (o driver docker padrao
+          # recusa --cache-to). Troca o cache no fim p/ ele nao
+          # crescer sem teto a cada rodada.
+          docker buildx create --use --name fst-ci-builder || \
+            docker buildx use fst-ci-builder
+          mkdir -p /tmp/.buildx-cache
+          docker buildx build --load \
+            --cache-from type=local,src=/tmp/.buildx-cache \
+            --cache-to type=local,dest=/tmp/.buildx-cache-new,mode=max \
+            -t fst-ci .
+          rm -rf /tmp/.buildx-cache
+          mv /tmp/.buildx-cache-new /tmp/.buildx-cache
           docker run --rm --entrypoint sh fst-ci -c 'command -v curl && ls -l /usr/local/bin/fst'
           # Caddyfile de verdade validado pela imagem pinada do compose.
           # Sintaxe: --entrypoint caddy + servico caddy + comando

@@ -71,6 +71,7 @@ function offlinePage() {
   const html = `<!DOCTYPE html>
 <html lang="pt-BR"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#000000">
 <title>FST — servidor indisponível</title>
 <style>
   body{background:#000;color:#eee;font-family:system-ui,sans-serif;
@@ -85,7 +86,7 @@ function offlinePage() {
 </style></head><body><main>
 <div class="logo" role="img" aria-label="FST">F</div>
 <h1>FST fora do ar</h1>
-<p id="msg">O servidor não respondeu neste endereço. Procurando o link atual…</p>
+<p id="msg" role="status" aria-live="polite">O servidor não respondeu neste endereço. Procurando o link atual…</p>
 <button id="retry" type="button">Tentar de novo</button>
 <script>
   var LINK_ATUAL_URL = ${JSON.stringify(LINK_ATUAL_URL)};
@@ -120,7 +121,7 @@ function offlinePage() {
 </main></body></html>`;
   return new Response(html, {
     status: 503,
-    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
   });
 }
 
@@ -171,7 +172,7 @@ function safePushUrl(raw) {
   try {
     const url = new URL(String(raw || "/"), self.location.origin);
     if (url.origin !== self.location.origin) return "/";
-    return url.pathname + url.search;
+    return url.pathname + url.search + url.hash;
   } catch { return "/"; }
 }
 
@@ -187,6 +188,7 @@ self.addEventListener("push", (event) => {
     badge: "/icon-192.png",
     tag: data.tag || "fst",
     renotify: true,
+    timestamp: Date.now(),
     data: { url: safePushUrl(data.url) },
   };
   event.waitUntil(self.registration.showNotification(title, options));

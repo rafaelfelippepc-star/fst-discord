@@ -23,6 +23,9 @@
 //!   FST_DATA_FILE caminho do data.json (padrão: data.json na pasta atual)
 //!   FST_DONO_SENHA senha de dono (sem ela, ninguém é dono e nada muda)
 //!   FST_UPLOADS_DIR pasta dos anexos/fotos (padrão: uploads/ ao lado do data.json)
+//!   FST_TRUST_PROXY=1 confia no X-Forwarded-For do proxy próprio
+//!                 (Caddy); FST_TRUSTED_PROXY_IPS="172.18.0.0/16,..."
+//!                 pina quais peers podem ser esse proxy
 //!
 //! Rodar: `cargo run --release`  ->  http://localhost:3000
 
@@ -235,6 +238,24 @@ const MAX_DEVICE_TOMBSTONES: usize = 4_000;
 const MAX_HTTP_CONCURRENT: usize = 64;
 const HTTP_REQUEST_TIMEOUT_SECS: u64 = 30;
 const HTTP_BODY_TIMEOUT_SECS: u64 = 60;
+/// Upload lento (item 3): o prazo do CORPO é proporcional ao tamanho
+/// declarado, com piso de ~16 KiB/s (~128 kbps) e teto de 10 min —
+/// igual ao read_body do Caddy. Antes eram 60 s fixos na leitura
+/// (120 s no guard): anexo de 10 MB em conexão lenta era cortado
+/// aqui mesmo com o proxy deixando passar. Avatar de 1 MB ganha
+/// ~64 s; corpo pequeno mantém os 60 s. O teto de BYTES não muda e
+/// headers continuam com HTTP_HEADER_TIMEOUT_SECS (slowloris).
+const HTTP_UPLOAD_BODY_MAX_SECS: u64 = 600;
+const HTTP_UPLOAD_MIN_RATE_BYTES_PER_SEC: usize = 16 * 1024;
+/// Folga do guard além do prazo do corpo: autenticação (Argon2),
+/// validação e escrita do arquivo depois que o corpo chegou.
+const HTTP_UPLOAD_GRACE_SECS: u64 = 60;
+/// Varredura de pasta (item 16/13): profundidade e entradas com
+/// teto, iterativa — pasta plantada funda/enorme não estoura a
+/// pilha nem trava a subida/painel. Uploads reais têm profundidade
+/// 2 (raiz + avatars/banners) e teto de 100 mil registros.
+const DIR_STATS_MAX_DEPTH: usize = 16;
+const DIR_STATS_MAX_ENTRIES: u64 = 250_000;
 /// Título do YouTube: concorrência e cache (43).
 const YT_TITLE_MAX_CONCURRENT: usize = 2;
 const YT_TITLE_CACHE_MAX: usize = 200;
@@ -1682,6 +1703,24 @@ struct SaveState {
     /// maior geração já gravada (item 19): flush velho nunca
     /// sobrescreve o novo
     written_generation: u64,
+    /// item 2 (shutdown): eventos WS e pedidos HTTP que mutam
+    /// estado em voo. O encerramento espera zerar antes do flush
+    /// final; evento novo nem começa depois do sinal (a checagem
+    /// e o incremento são atômicos sob esta trava).
+    inflight: usize,
+    /// item 2: número da tentativa de salvamento (sobe a cada
+    /// flush). O rename só acontece se a tentativa não for mais
+    /// velha que a selada pelo flush final — save destacado
+    /// (spawn_blocking de uma tarefa abortada) não renomeia por
+    /// cima do flush final e não regride o data.json.
+    save_attempt: u64,
+    /// tentativa do flush final (0 = ainda não selado). Depois do
+    /// selo, só ela renomeia: o flush final é a última escrita.
+    sealed_attempt: u64,
+    /// maior tentativa que já renomeou: tentativa mais velha que
+    /// terminar depois (thread bloqueante destacada) não renomeia
+    /// por cima de uma mais nova, com ou sem shutdown.
+    renamed_attempt: u64,
 }
 
 /// Decide se já é hora de gravar: pedido crítico grava na hora; mudança
@@ -2429,30 +2468,131 @@ fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), St
             check_image_dimensions(w, h, avatar)
         }
         "pdf" => {
-            let tail = String::from_utf8_lossy(&b[b.len().saturating_sub(2048)..]);
-            if !tail.contains("%%EOF") {
-                return bad("PDF incompleto (sem o marcador de fim).");
+            // item 12: header com versão, %%EOF FINAL (nada colado
+            // depois dele), startxref apontando p/ xref/trailer ou
+            // p/ o objeto do xref stream, e script também na forma
+            // escapada (/Java#53cript). Antes bastava %%EOF em
+            // qualquer lugar dos últimos 2 KB: PDF truncado/polyglot
+            // com conteúdo colado depois passava como "válido".
+            if b.len() < 8 || !b[5].is_ascii_digit() || b[6] != b'.'
+                || !b[7].is_ascii_digit()
+            {
+                return bad("PDF sem cabeçalho de versão válido.");
             }
-            let whole = String::from_utf8_lossy(b).to_lowercase();
-            if whole.contains("/javascript") || whole.contains("/openaction")
+            let tail_start = b.len().saturating_sub(2048);
+            let tail = &b[tail_start..];
+            let Some(eof_rel) = tail.windows(5)
+                .rposition(|w| w == b"%%EOF") else {
+                return bad("PDF incompleto (sem o marcador de fim).");
+            };
+            if !tail[eof_rel + 5..].iter()
+                .all(|c| c.is_ascii_whitespace())
+            {
+                return bad("PDF com conteúdo colado depois do fim foi recusado.");
+            }
+            let before = String::from_utf8_lossy(&tail[..eof_rel]);
+            let Some(sx) = before.rfind("startxref") else {
+                return bad("PDF sem o índice final (startxref).");
+            };
+            let xref_offset: usize = before[sx + "startxref".len()..]
+                .trim_start()
+                .chars().take_while(|c| c.is_ascii_digit())
+                .collect::<String>().parse()
+                .map_err(|_| "PDF com índice final ilegível.".to_string())?;
+            if xref_offset >= tail_start + eof_rel {
+                return bad("PDF com índice final apontando para fora do arquivo.");
+            }
+            // o alvo do startxref é a tabela xref ou o objeto do
+            // xref stream ("N G obj"); janela pequena tolera o
+            // deslocamento de poucos bytes de geradores comuns
+            let win_start = xref_offset.saturating_sub(16);
+            let win_end = (xref_offset + 64).min(b.len());
+            let window = String::from_utf8_lossy(&b[win_start..win_end]);
+            if !window.contains("xref") && !window.contains(" obj") {
+                return bad("PDF com índice final inconsistente foi recusado.");
+            }
+            // nomes PDF escapam bytes com #XX: decodifica antes de
+            // procurar script/ação automática, senão /Java#53cript
+            // passava direto. (Script dentro de stream comprimido
+            // continua invisível sem um parser completo — o que
+            // dá para ver no texto cru é conferido aqui.)
+            let mut decoded: Vec<u8> = Vec::with_capacity(b.len());
+            let mut i = 0usize;
+            while i < b.len() {
+                if b[i] == b'#' && i + 2 < b.len() {
+                    let hex = |c: u8| -> Option<u8> {
+                        match c {
+                            b'0'..=b'9' => Some(c - b'0'),
+                            b'a'..=b'f' => Some(c - b'a' + 10),
+                            b'A'..=b'F' => Some(c - b'A' + 10),
+                            _ => None,
+                        }
+                    };
+                    if let (Some(hi), Some(lo)) =
+                        (hex(b[i + 1]), hex(b[i + 2]))
+                    {
+                        decoded.push((hi << 4) | lo);
+                        i += 3;
+                        continue;
+                    }
+                }
+                decoded.push(b[i].to_ascii_lowercase());
+                i += 1;
+            }
+            let whole = String::from_utf8_lossy(&decoded);
+            // /JS e /AA são nomes curtos: só contam como token
+            // inteiro (/JSON, /Aardvark não são script)
+            let has_name = |name: &str| -> bool {
+                let bytes = whole.as_bytes();
+                let mut from = 0usize;
+                while let Some(pos) = whole[from..].find(name) {
+                    let end = from + pos + name.len();
+                    let next = bytes.get(end).copied().unwrap_or(b' ');
+                    if !next.is_ascii_alphanumeric()
+                        && !matches!(next, b'-' | b'_' | b'.' | b'+')
+                    {
+                        return true;
+                    }
+                    from = end;
+                }
+                false
+            };
+            if whole.contains("/javascript") || has_name("/js")
+                || whole.contains("/openaction") || has_name("/aa")
                 || whole.contains("/launch") || whole.contains("<script")
             {
                 return bad("PDF com script/ação automática foi recusado.");
             }
+            // trailer (xref clássico) ou /XRef (xref stream)
+            if !before.contains("trailer") && !whole.contains("/xref") {
+                return bad("PDF sem trailer/índice foi recusado.");
+            }
             Ok(())
         }
         "zip" => {
-            // diretório central: EOCD no fim exato, entradas com nome
-            // seguro e tamanho descompactado declarado sob teto.
+            // item 12: diretório central coerente de verdade —
+            // EOCD (ou ZIP64) no fim exato, sem multi-disco, cada
+            // entrada com header local correspondente (nome e
+            // faixa de dados dentro do arquivo, sem sobrepor o
+            // diretório), sem symlink/especial Unix, sem caminho
+            // de fuga e tamanho descompactado sob teto. Antes só
+            // o central era lido: symlink e header local falso
+            // passavam como "ZIP válido".
             if b.len() < 22 {
                 return bad("ZIP incompleto.");
             }
+            let rd16 = |p: usize| u16::from_le_bytes([b[p], b[p + 1]]);
+            let rd32 = |p: usize| u32::from_le_bytes(
+                [b[p], b[p + 1], b[p + 2], b[p + 3]]);
+            let rd64 = |p: usize| u64::from_le_bytes([
+                b[p], b[p + 1], b[p + 2], b[p + 3],
+                b[p + 4], b[p + 5], b[p + 6], b[p + 7]]);
             let search_from = b.len().saturating_sub(22 + 65_536);
             let mut eocd: Option<usize> = None;
             let mut i = b.len() - 22;
             loop {
-                if &b[i..i+4] == b"PK\x05\x06" {
-                    let comment = u16::from_le_bytes([b[i+20], b[i+21]]) as usize;
+                if &b[i..i + 4] == b"PK\x05\x06" {
+                    let comment = rd16(i + 20) as usize;
                     if i + 22 + comment == b.len() {
                         eocd = Some(i);
                         break;
@@ -2464,38 +2604,196 @@ fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), St
             let Some(eocd) = eocd else {
                 return bad("ZIP sem o diretório final (ou com conteúdo colado depois).");
             };
-            let entries = u16::from_le_bytes([b[eocd+10], b[eocd+11]]) as usize;
+            let entries16 = rd16(eocd + 10);
+            let cd_size32 = rd32(eocd + 12);
+            let cd_off32 = rd32(eocd + 16);
+            let zip64 = entries16 == 0xFFFF
+                || cd_size32 == 0xFFFF_FFFF || cd_off32 == 0xFFFF_FFFF
+                || rd16(eocd + 8) == 0xFFFF;
+            // (entradas, tamanho do central, início do central,
+            // fim do central = onde começa o registro final)
+            let (entries, cd_size, cd_off, cd_end): (u64, u64, u64, usize) =
+                if zip64 {
+                    // locator ZIP64 imediatamente antes do EOCD
+                    if eocd < 20 || &b[eocd - 20..eocd - 16] != b"PK\x06\x07" {
+                        return bad("ZIP64 sem o localizador do diretório final.");
+                    }
+                    let rec = rd64(eocd - 20 + 8);
+                    let rec = usize::try_from(rec)
+                        .map_err(|_| "ZIP64 inconsistente.".to_string())?;
+                    if rec + 56 > eocd - 20
+                        || &b[rec..rec + 4] != b"PK\x06\x06"
+                    {
+                        return bad("ZIP64 com registro final inconsistente.");
+                    }
+                    let rec_size = rd64(rec + 4);
+                    // registro (12 + rec_size) termina no locator
+                    if rec_size < 44
+                        || rec as u64 + 12 + rec_size != (eocd - 20) as u64
+                        || rd32(rec + 16) != 0 || rd32(rec + 20) != 0
+                    {
+                        return bad("ZIP64 multi-disco ou inconsistente foi recusado.");
+                    }
+                    (rd64(rec + 32), rd64(rec + 40), rd64(rec + 48), rec)
+                } else {
+                    if rd16(eocd + 4) != 0 || rd16(eocd + 6) != 0
+                        || rd16(eocd + 8) != entries16
+                    {
+                        return bad("ZIP multi-disco não é aceito.");
+                    }
+                    (entries16 as u64, cd_size32 as u64,
+                     cd_off32 as u64, eocd)
+                };
             if entries > 10_000 {
                 return bad("ZIP com entradas demais foi recusado.");
             }
-            let cd_size = u32::from_le_bytes([b[eocd+12], b[eocd+13], b[eocd+14], b[eocd+15]]) as usize;
-            let cd_off = u32::from_le_bytes([b[eocd+16], b[eocd+17], b[eocd+18], b[eocd+19]]) as usize;
-            if cd_off.checked_add(cd_size).map(|e| e != eocd).unwrap_or(true) {
+            if cd_off.checked_add(cd_size) != Some(cd_end as u64) {
                 return bad("ZIP com diretório central inconsistente foi recusado.");
             }
-            let mut pos = cd_off;
+            let mut pos = cd_off as usize;
             let mut total_uncompressed: u64 = 0;
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
             for _ in 0..entries {
-                if pos + 46 > eocd || &b[pos..pos+4] != b"PK\x01\x02" {
+                if pos + 46 > cd_end || &b[pos..pos + 4] != b"PK\x01\x02" {
                     return bad("ZIP corrompido.");
                 }
-                let uncompressed = u32::from_le_bytes([b[pos+24], b[pos+25], b[pos+26], b[pos+27]]) as u64;
-                total_uncompressed = total_uncompressed.saturating_add(uncompressed);
+                let host = b[pos + 5]; // versão "made by": sistema
+                let flags = rd16(pos + 8);
+                let method = rd16(pos + 10);
+                let mut compressed = rd32(pos + 20) as u64;
+                let mut uncompressed = rd32(pos + 24) as u64;
+                let name_len = rd16(pos + 28) as usize;
+                let extra_len = rd16(pos + 30) as usize;
+                let comment_len = rd16(pos + 32) as usize;
+                let disk_start = rd16(pos + 34);
+                let ext_attrs = rd32(pos + 38);
+                let mut local_off = rd32(pos + 42) as u64;
+                let name_start = pos + 46;
+                let name_end = name_start.checked_add(name_len)
+                    .filter(|e| *e <= cd_end)
+                    .ok_or_else(|| "ZIP corrompido.".to_string())?;
+                let extra_start = name_end;
+                let extra_end = extra_start.checked_add(extra_len)
+                    .filter(|e| *e <= cd_end)
+                    .ok_or_else(|| "ZIP corrompido.".to_string())?;
+                let entry_end = extra_end.checked_add(comment_len)
+                    .filter(|e| *e <= cd_end)
+                    .ok_or_else(|| "ZIP corrompido.".to_string())?;
+                if disk_start != 0 {
+                    return bad("ZIP multi-disco não é aceito.");
+                }
+                // ZIP64 da entrada: valores reais no extra 0x0001,
+                // na ordem dos campos sentinela
+                if uncompressed == 0xFFFF_FFFF
+                    || compressed == 0xFFFF_FFFF
+                    || local_off == 0xFFFF_FFFF
+                {
+                    let mut p = extra_start;
+                    let mut found: Option<(usize, usize)> = None;
+                    while p + 4 <= extra_end {
+                        let tag = rd16(p);
+                        let len = rd16(p + 2) as usize;
+                        if p + 4 + len > extra_end {
+                            return bad("ZIP corrompido.");
+                        }
+                        if tag == 0x0001 {
+                            found = Some((p + 4, p + 4 + len));
+                        }
+                        p += 4 + len;
+                    }
+                    let Some((mut q, q_end)) = found else {
+                        return bad("ZIP64 sem os tamanhos reais da entrada.");
+                    };
+                    let take64 = |q: &mut usize| -> Option<u64> {
+                        if *q + 8 > q_end { return None; }
+                        let v = rd64(*q);
+                        *q += 8;
+                        Some(v)
+                    };
+                    if uncompressed == 0xFFFF_FFFF {
+                        uncompressed = take64(&mut q)
+                            .ok_or_else(|| "ZIP64 corrompido.".to_string())?;
+                    }
+                    if compressed == 0xFFFF_FFFF {
+                        compressed = take64(&mut q)
+                            .ok_or_else(|| "ZIP64 corrompido.".to_string())?;
+                    }
+                    if local_off == 0xFFFF_FFFF {
+                        local_off = take64(&mut q)
+                            .ok_or_else(|| "ZIP64 corrompido.".to_string())?;
+                    }
+                }
+                total_uncompressed =
+                    total_uncompressed.saturating_add(uncompressed);
                 if total_uncompressed > 200 * 1024 * 1024 {
                     return bad("ZIP descompacta para tamanho absurdo e foi recusado.");
                 }
-                let name_len = u16::from_le_bytes([b[pos+28], b[pos+29]]) as usize;
-                let extra_len = u16::from_le_bytes([b[pos+30], b[pos+31]]) as usize;
-                let comment_len = u16::from_le_bytes([b[pos+32], b[pos+33]]) as usize;
-                let name_end = pos + 46 + name_len;
-                if name_end > eocd {
-                    return bad("ZIP corrompido.");
+                if method == 0 && compressed != uncompressed
+                    && flags & 0x1 == 0
+                {
+                    return bad("ZIP corrompido (entrada sem compressão com tamanhos diferentes).");
                 }
-                let name = String::from_utf8_lossy(&b[pos+46..name_end]).replace('\\', "/");
-                if name.starts_with('/') || name.split('/').any(|seg| seg == "..") {
+                let raw_name = &b[name_start..name_end];
+                if raw_name.is_empty() || raw_name.contains(&0) {
+                    return bad("ZIP com entrada sem nome foi recusado.");
+                }
+                let name = String::from_utf8_lossy(raw_name)
+                    .replace('\\', "/");
+                let drive = name.len() >= 2
+                    && name.as_bytes()[1] == b':'
+                    && name.as_bytes()[0].is_ascii_alphabetic();
+                if drive || name.starts_with('/')
+                    || name.split('/').any(|seg| seg == "..")
+                {
                     return bad("ZIP com caminho de fuga dentro foi recusado.");
                 }
-                pos = name_end + extra_len + comment_len;
+                // symlink/especial Unix: modo nos 16 bits altos dos
+                // atributos externos (host 3 = Unix). Arquivo comum,
+                // pasta e modo sem tipo (0, ex.: Python writestr)
+                // passam; symlink/fifo/dispositivo/socket, não.
+                if host == 3 {
+                    let mode = ext_attrs >> 16;
+                    let kind = mode & 0o170_000;
+                    if mode != 0 && !matches!(kind, 0 | 0o100_000 | 0o040_000) {
+                        return bad("ZIP com link simbólico ou arquivo especial dentro foi recusado.");
+                    }
+                }
+                // header local correspondente: assinatura, mesmo
+                // nome e dados terminando antes do central
+                let local = usize::try_from(local_off)
+                    .map_err(|_| "ZIP corrompido.".to_string())?;
+                if local + 30 > cd_off as usize
+                    || &b[local..local + 4] != b"PK\x03\x04"
+                {
+                    return bad("ZIP com entrada sem o cabeçalho local correspondente.");
+                }
+                let l_name_len = rd16(local + 26) as usize;
+                let l_extra_len = rd16(local + 28) as usize;
+                let data_start = local + 30 + l_name_len + l_extra_len;
+                if data_start > cd_off as usize
+                    || &b[local + 30..local + 30 + l_name_len] != raw_name
+                {
+                    return bad("ZIP com entrada divergente do cabeçalho local.");
+                }
+                let data_end = (data_start as u64)
+                    .checked_add(compressed)
+                    .filter(|e| *e <= cd_off)
+                    .ok_or_else(|| {
+                        "ZIP com dados invadindo o diretório central."
+                            .to_string()
+                    })? as usize;
+                ranges.push((local, data_end));
+                pos = entry_end;
+            }
+            if pos != cd_end {
+                return bad("ZIP com diretório central inconsistente foi recusado.");
+            }
+            // entradas não se sobrepõem (nem aos dados uma da outra)
+            ranges.sort_unstable();
+            for pair in ranges.windows(2) {
+                if pair[1].0 < pair[0].1 {
+                    return bad("ZIP com entradas sobrepostas foi recusado.");
+                }
             }
             Ok(())
         }
@@ -3432,13 +3730,90 @@ fn auth_succeeded(state: &SharedState, key: &str) {
     clear_auth_failures(&mut lock_std(&state.auth_attempts), key);
 }
 
+/// Peer que pode ser o proxy próprio: loopback, rede privada,
+/// link-local ou ULA (Caddy em container chega de IP privado do
+/// compose; cloudflared, de loopback). Peer PÚBLICO nunca é o
+/// proxy: se a porta vazar p/ a internet com FST_TRUST_PROXY=1,
+/// quem conectar direto não forja X-Forwarded-For. (LAN privada
+/// com trust_proxy ligado continua sendo confiança do operador —
+/// o kit nuvem não publica a porta; quem expõe na LAN não deve
+/// ligar FST_TRUST_PROXY.)
+fn peer_is_trusted_proxy(peer: IpAddr) -> bool {
+    // Allowlist explícita opcional (FST_TRUSTED_PROXY_IPS=
+    // "172.18.0.0/16,127.0.0.1"): definida, SÓ ela manda — é o
+    // jeito de pinar o Caddy e não confiar em qualquer IP privado
+    // da LAN. Definida mas sem entrada válida: não confia em
+    // ninguém (fail-closed, erro de configuração não vira brecha).
+    static ALLOWLIST: std::sync::OnceLock<
+        Option<Vec<(IpAddr, u32)>>,
+    > = std::sync::OnceLock::new();
+    let allowlist = ALLOWLIST.get_or_init(|| {
+        std::env::var("FST_TRUSTED_PROXY_IPS").ok().map(|raw| {
+            raw.split(',').filter_map(|entry| {
+                let entry = entry.trim();
+                let (ip, prefix) = match entry.split_once('/') {
+                    Some((ip, prefix)) => {
+                        (ip.trim().parse::<IpAddr>().ok()?,
+                         prefix.trim().parse::<u32>().ok()?)
+                    }
+                    None => {
+                        let ip = entry.parse::<IpAddr>().ok()?;
+                        (ip, if ip.is_ipv4() { 32 } else { 128 })
+                    }
+                };
+                let max = if ip.is_ipv4() { 32 } else { 128 };
+                (prefix <= max).then_some((ip, prefix))
+            }).collect()
+        })
+    });
+    if let Some(list) = allowlist {
+        let peer = match peer {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped()
+                .map(IpAddr::V4).unwrap_or(peer),
+            v4 => v4,
+        };
+        return list.iter().any(|(net, prefix)| {
+            match (peer, net) {
+                (IpAddr::V4(p), IpAddr::V4(n)) => {
+                    let mask = if *prefix == 0 {
+                        0
+                    } else {
+                        u32::MAX << (32 - prefix)
+                    };
+                    u32::from(p) & mask == u32::from(*n) & mask
+                }
+                (IpAddr::V6(p), IpAddr::V6(n)) => {
+                    let mask = if *prefix == 0 {
+                        0
+                    } else {
+                        u128::MAX << (128 - prefix)
+                    };
+                    u128::from(p) & mask == u128::from(*n) & mask
+                }
+                _ => false,
+            }
+        });
+    }
+    match peer {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private()
+            || v4.is_link_local() || v4.is_unspecified(),
+        IpAddr::V6(v6) => v6.is_loopback()
+            || (v6.segments()[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+            || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local
+            || v6.to_ipv4_mapped()
+                .map(|v4| peer_is_trusted_proxy(IpAddr::V4(v4)))
+                .unwrap_or(false),
+    }
+}
+
 /// IP de quem conectou (Etapa D, item 61 — de quem confiar em quê):
-/// - FST_TRUST_PROXY=1 (proxy próprio na frente, ex.: Caddy do kit
-///   nuvem, porta fechada): vale SÓ o primeiro X-Forwarded-For, que o
-///   Caddy sobrescreve com o IP real. Cf-Connecting-Ip é IGNORADO
-///   aqui: atrás de outro proxy ele é forjável pelo cliente (o
-///   Cloudflare não está no caminho p/ sobrescrevê-lo) e preferi-lo
-///   deixava fugir do limite de tentativas trocando o cabeçalho.
+/// - FST_TRUST_PROXY=1 E peer loopback/proxy confiável (item 13:
+///   antes qualquer peer forjava se a porta vazasse): vale SÓ o
+///   primeiro X-Forwarded-For, que o Caddy sobrescreve com o IP
+///   real. Cf-Connecting-Ip é IGNORADO aqui: atrás de outro proxy
+///   ele é forjável pelo cliente (o Cloudflare não está no caminho
+///   p/ sobrescrevê-lo) e preferi-lo deixava fugir do limite de
+///   tentativas trocando o cabeçalho.
 /// - Peer loopback E Host = link publicado (cloudflared no mesmo
 ///   PC, modo link): vale o Cf-Connecting-Ip que o túnel injeta.
 ///   Item 79: loopback sozinho NÃO confia mais — processo/site local
@@ -3454,13 +3829,14 @@ fn client_ip(
     via_published_link: bool,
 ) -> String {
     let forwarded_first = x_forwarded_for.map(|x| x.split(',').next().unwrap_or(""));
-    let candidatos: [Option<&str>; 2] = if trust_proxy {
-        [forwarded_first, None]
-    } else if peer.is_loopback() && via_published_link {
-        [cf_connecting_ip, forwarded_first]
-    } else {
-        [None, None]
-    };
+    let candidatos: [Option<&str>; 2] =
+        if trust_proxy && peer_is_trusted_proxy(peer) {
+            [forwarded_first, None]
+        } else if peer.is_loopback() && via_published_link {
+            [cf_connecting_ip, forwarded_first]
+        } else {
+            [None, None]
+        };
     for candidate in candidatos {
         if let Some(raw) = candidate {
             if let Ok(ip) = raw.trim().parse::<IpAddr>() {
@@ -3488,13 +3864,43 @@ fn request_ip(state: &SharedState, peer: IpAddr, headers: &HeaderMap) -> String 
             host.trim_end_matches('.') == link_host,
         _ => false,
     };
+    // item 13: X-Forwarded-For só entra com trust_proxy E peer
+    // confiável. No modo link (sem trust_proxy) ele NÃO é fallback
+    // quando o Cf-Connecting-Ip falta: através do túnel, o XFF que
+    // chega pode ter sido plantado pelo cliente (a borda só
+    // acrescenta o IP real no fim) — sem Cf, vale o peer loopback
+    // e o limite de tentativas aperta p/ todo mundo junto, em vez
+    // de cada um forjar o próprio IP.
+    let x_forwarded_for =
+        if state.trust_proxy && peer_is_trusted_proxy(peer) {
+            headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+        } else {
+            None
+        };
     client_ip(
         peer,
         headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()),
-        headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
+        x_forwarded_for,
         state.trust_proxy,
         via_published_link,
     )
+}
+
+/// X-Forwarded-Proto https só vale do proxy confiável (item 13,
+/// mesmo gate do XFF): trust_proxy ligado mas peer público direto
+/// não decide HSTS/Secure do cookie forjando o cabeçalho.
+fn forwarded_proto_https(
+    state: &SharedState,
+    peer: Option<IpAddr>,
+    headers: &HeaderMap,
+) -> bool {
+    state.trust_proxy
+        && peer.map(peer_is_trusted_proxy).unwrap_or(false)
+        && headers.get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.split(',').next().unwrap_or("").trim()
+                .eq_ignore_ascii_case("https"))
+            .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -4197,8 +4603,20 @@ fn role_list_allows(
     is_owner: bool,
     role_ids: &[String],
 ) -> bool {
-    role_list_allows_parts(&data.roles, &data.user_roles, &pin_names(data),
-                           name, is_owner, role_ids)
+    // item 16: confere o código só desta pessoa — antes montava o
+    // conjunto de TODOS os apelidos com código a cada chamada
+    // (voice_state/signal pagavam isso por evento)
+    if is_owner || role_ids.is_empty() {
+        return true;
+    }
+    if !nickname_has_pin(data, name) {
+        return false;
+    }
+    match data.user_roles.get(&profile_key(name)) {
+        Some(id) => data.roles.iter().any(|r| &r.id == id)
+            && role_ids.iter().any(|x| x == id),
+        None => false,
+    }
 }
 /// Mesma regra só com cargos/atribuições (presença/voice_state não
 /// precisam clonar o data.json inteiro p/ conferir permissão).
@@ -5154,17 +5572,6 @@ fn rules_accept_version(seen: i64, current: i64) -> Option<i64> {
     } else {
         None
     }
-}
-fn member_since_map(data: &PersistedData) -> HashMap<String, i64> {
-    let mut out: HashMap<String, i64> = HashMap::new();
-    for u in data.known_users.values() {
-        if u.first_seen_at > 0 {
-            let key = profile_key(&u.name);
-            let slot = out.entry(key).or_insert(u.first_seen_at);
-            if u.first_seen_at < *slot { *slot = u.first_seen_at; }
-        }
-    }
-    out
 }
 /// Comandos da casa que o servidor resolve (resultado como mensagem do
 /// sistema, nunca forjado como se a pessoa tivesse digitado).
@@ -6504,23 +6911,73 @@ fn is_shutting_down(state: &SharedState) -> bool {
 /// mudança nova chegou no meio (geração). Escrita que falha mantém o
 /// pendente e o save_loop tenta de novo no ciclo seguinte (com uma
 /// pausa curta para não martelar um disco cheio).
-async fn flush_save(state: &SharedState) {
-    // item 19: flushes serializados — dois flushes concorrentes
-    // (save_loop + desligamento) não regredem o data.json
-    let _flush_guard = state.save_flush_lock.lock().await;
-    let generation = {
-        let s = lock_std(&state.save_state);
-        if s.dirty_since_ms.is_none() {
-            return;
-        }
-        s.generation
-    };
-    {
-        let s = lock_std(&state.save_state);
-        if generation <= s.written_generation && s.dirty_since_ms.is_none() {
-            return;
-        }
+/// Guarda de trabalho em voo (item 2): evento WS / pedido HTTP que
+/// muta estado segura isto do começo ao fim. O encerramento espera
+/// o contador zerar antes do flush final — evento que já estava
+/// processando quando o sinal chegou termina e entra no flush;
+/// evento novo nem começa (begin_inflight recusa após o sinal, e a
+/// checagem+incremento são atômicos sob a trava do save_state,
+/// mesma trava que begin_shutdown usa p/ ligar a flag).
+struct InflightGuard(SharedState);
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        let mut s = lock_std(&self.0.save_state);
+        s.inflight = s.inflight.saturating_sub(1);
     }
+}
+fn begin_inflight(state: &SharedState) -> Option<InflightGuard> {
+    let mut s = lock_std(&state.save_state);
+    if is_shutting_down(state) {
+        return None;
+    }
+    s.inflight += 1;
+    Some(InflightGuard(state.clone()))
+}
+/// Liga o encerramento atomicamente c/ begin_inflight: ou o
+/// trabalho entrou no contador antes (e o flush final espera), ou
+/// vê a flag e não começa. Sem janela entre checar e contar.
+fn begin_shutdown(state: &SharedState) {
+    let _s = lock_std(&state.save_state);
+    state.shutting_down.store(true, Ordering::Relaxed);
+}
+fn inflight_count(state: &SharedState) -> usize {
+    lock_std(&state.save_state).inflight
+}
+
+async fn flush_save(state: &SharedState) {
+    flush_save_inner(state, false).await;
+}
+/// Flush final do encerramento (item 2): sela o salvamento — a
+/// partir daqui nenhuma tentativa mais velha renomeia por cima,
+/// mesmo que o spawn_blocking dela (de tarefa abortada) termine
+/// depois. Grava mesmo sem "sujo": é a garantia de ser a última
+/// escrita e de cobrir save destacado ainda em voo.
+async fn flush_save_final(state: &SharedState) {
+    flush_save_inner(state, true).await;
+}
+async fn flush_save_inner(state: &SharedState, final_flush: bool) {
+    // item 19: flushes serializados — dois flushes concorrentes
+    // (save_loop + desligamento) não regredem o data.json. Item 2:
+    // a serialização sozinha não bastava — abortar a tarefa que
+    // espera o spawn_blocking soltava esta trava com a escrita
+    // ainda viva na thread bloqueante, que renomeava depois do
+    // flush final. Agora cada tentativa tem número e o rename é
+    // conferido sob a trava do save_state contra o selo final.
+    let _flush_guard = state.save_flush_lock.lock().await;
+    let (generation, attempt) = {
+        let mut s = lock_std(&state.save_state);
+        if !final_flush
+            && (s.dirty_since_ms.is_none() || s.sealed_attempt != 0)
+        {
+            return;
+        }
+        s.save_attempt += 1;
+        let attempt = s.save_attempt;
+        if final_flush {
+            s.sealed_attempt = attempt;
+        }
+        (s.generation, attempt)
+    };
     // Item 44 (pós-2.23.0): serializa SOB a trava de dados, sem o
     // clone integral do banco a cada flush (antes: clone profundo
     // de tudo + serializar o clone = duas passadas e o dobro de
@@ -6541,7 +6998,25 @@ async fn flush_save(state: &SharedState) {
                 _ => return false,
             }
         };
-        save_data_text(&state_blocking.data_file, &text)
+        // rename guardado: sob a trava do save_state, só renomeia
+        // se esta tentativa não for mais velha que o selo final.
+        // A trava é segurada DURANTE o rename p/ não haver janela
+        // entre conferir e renomear.
+        let guard_state = state_blocking.clone();
+        save_data_text_guarded(
+            &state_blocking.data_file, &text,
+            &move |tmp: &std::path::Path, path: &str| {
+                let mut s = lock_std(&guard_state.save_state);
+                if attempt < s.renamed_attempt
+                    || (s.sealed_attempt != 0
+                        && attempt < s.sealed_attempt)
+                {
+                    return Ok(false); // save velho: não renomeia
+                }
+                std::fs::rename(tmp, path)?;
+                s.renamed_attempt = attempt;
+                Ok(true)
+            })
     }).await.unwrap_or(false);
     if saved {
         let mut s = lock_std(&state.save_state);
@@ -6554,10 +7029,16 @@ async fn flush_save(state: &SharedState) {
         }
         // geração mudou: chegou mudança durante a escrita; continua
         // sujo e o próximo ciclo grava de novo (nada se perde)
-    } else {
+    } else if !final_flush {
         let mut s = lock_std(&state.save_state);
-        s.next_retry_ms = now_ms() + 5_000;
-        eprintln!("AVISO: não consegui gravar {}. Tentando de novo em 5s.", state.data_file);
+        // tentativa barrada pelo selo não é falha de disco: o flush
+        // final já gravou (ou está gravando) por cima
+        if s.sealed_attempt == 0 || attempt >= s.sealed_attempt {
+            s.next_retry_ms = now_ms() + 5_000;
+            eprintln!("AVISO: não consegui gravar {}. Tentando de novo em 5s.", state.data_file);
+        }
+    } else {
+        eprintln!("AVISO: não consegui gravar {} no encerramento.", state.data_file);
     }
 }
 
@@ -6774,6 +7255,22 @@ fn save_data(path: &str, data: &PersistedData) -> bool {
     }
 }
 fn save_data_text(path: &str, text: &str) -> bool {
+    save_data_text_guarded(path, text, &|tmp, path| {
+        std::fs::rename(tmp, path)?;
+        Ok(true)
+    })
+}
+/// Igual, mas quem chama decide o rename (item 2): a guarda recebe
+/// (temporário, destino), renomeia se ainda valer e devolve
+/// Ok(false) p/ abortar sem renomear (save velho após o selo do
+/// flush final — o temporário é apagado e o arquivo fica como o
+/// flush final deixou).
+fn save_data_text_guarded(
+    path: &str,
+    text: &str,
+    rename_guard: &dyn Fn(&std::path::Path, &str)
+        -> std::io::Result<bool>,
+) -> bool {
     use std::io::Write;
     // item 21: nunca grava um data.json que a próxima subida
     // recusaria pelo teto — o estado em memória continua valendo
@@ -6818,7 +7315,13 @@ fn save_data_text(path: &str, text: &str) -> bool {
         file.sync_all()?;
         drop(file);
         restrict_file_permissions(&tmp.to_string_lossy());
-        std::fs::rename(&tmp, path)?;
+        if !rename_guard(&tmp, path)? {
+            // barrado pela guarda (item 2): não é erro de disco,
+            // mas o temporário sai e o destino fica intacto
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "salvamento velho barrado pelo flush final"));
+        }
         restrict_file_permissions(path);
         // Item 18: com a pasta temporária restrita o arquivo já
         // nasceu com a ACL certa e o rename a mantém — sem spawn.
@@ -7690,6 +8193,12 @@ async fn broadcast_yt(state: &SharedState) {
     send_to_authed(state, &payload).await;
 }
 
+fn send_direct_arc(state: &SharedState, client_id: &str, payload: Arc<String>) {
+    let sender = lock_std(&state.senders).get(client_id).cloned();
+    if let Some(sender) = sender {
+        let _ = sender.enqueue(payload);
+    }
+}
 fn send_direct(state: &SharedState, client_id: &str, text: String) {
     // 2.16.0 (itens 14/16): síncrono e na ordem de quem chama —
     // antes era um spawn por envio e as respostas podiam trocar
@@ -8064,11 +8573,18 @@ fn owner_log_entry(
 }
 
 /// Grava a ação no registro (persistido) e manda a lista nova aos donos.
+/// Item 16: gravação em LOTE (mark_dirty), sem forçar flush do
+/// data.json inteiro a cada ação — quem fez a ação crítica
+/// (banir, cargo, senha) já marca mark_dirty_now por ela mesma;
+/// o registro entra no mesmo lote ou no próximo (≤2 s, e o flush
+/// final do encerramento cobre). Antes cada registro disparava
+/// uma serialização+fsync completa, às vezes a segunda da mesma
+/// ação.
 async fn record_owner_action(state: &SharedState, entry: OwnerLogEntry) {
     {
         let mut data = state.data.lock().await;
         push_owner_log(&mut data, entry);
-        mark_dirty_now(state);
+        mark_dirty(state);
     }
     broadcast_owner_log(state).await;
 }
@@ -8636,35 +9152,106 @@ fn consume_backup_token(map: &mut HashMap<String, i64>, token: &str, now: i64) -
     }
 }
 
-/// Contagem e tamanho de uma pasta (uploads), com teto de arquivos
-/// varridos para o painel nunca travar numa pasta gigante.
-/// Varredura completa da pasta (2.12.0, item 43): usada na subida
-/// p/ reconciliar o contador persistido e como conferência — a
-/// cota do dia a dia usa o contador, não isto. Sem teto de
-/// entradas: teto aqui era o que subcontava a cota.
+/// Contagem e tamanho de uma pasta (uploads). Varredura completa
+/// da pasta (2.12.0, item 43): usada na subida p/ reconciliar o
+/// contador persistido e como conferência — a cota do dia a dia
+/// usa o contador, não isto.
+/// Item 13: iterativa (pilha própria) com teto de profundidade e
+/// de entradas. Antes era recursiva sem teto: pasta plantada com
+/// milhares de níveis estourava a pilha do processo na subida, e
+/// milhões de entradas travavam a varredura. Os tetos são folgados
+/// sobre o uso real (profundidade 2, até 100 mil registros); se
+/// estourar, conta o que viu e avisa — subcontar a cota nesse caso
+/// patológico é melhor que não subir.
 fn dir_stats(dir: &std::path::Path) -> (u64, u64) {
-    fn walk(dir: &std::path::Path, files: &mut u64, bytes: &mut u64) {
-        let entries = match std::fs::read_dir(dir) {
+    let (mut files, mut bytes) = (0u64, 0u64);
+    let mut seen: u64 = 0;
+    let mut truncated = false;
+    let mut stack: Vec<(std::path::PathBuf, usize)> =
+        vec![(dir.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
-            Err(_) => return,
+            Err(_) => continue,
         };
         for entry in entries.flatten() {
-            let path = entry.path();
+            seen += 1;
+            if seen > DIR_STATS_MAX_ENTRIES {
+                truncated = true;
+                break;
+            }
             match entry.file_type() {
-                Ok(ft) if ft.is_dir() => walk(&path, files, bytes),
+                // symlink não é seguido (file_type não resolve):
+                // link p/ fora da pasta não entra na conta
+                Ok(ft) if ft.is_dir() => {
+                    if depth < DIR_STATS_MAX_DEPTH {
+                        stack.push((entry.path(), depth + 1));
+                    } else {
+                        truncated = true;
+                    }
+                }
                 Ok(ft) if ft.is_file() => {
-                    *files += 1;
+                    files += 1;
                     if let Ok(meta) = entry.metadata() {
-                        *bytes += meta.len();
+                        bytes += meta.len();
                     }
                 }
                 _ => {}
             }
         }
+        if truncated && seen > DIR_STATS_MAX_ENTRIES {
+            break;
+        }
     }
-    let (mut files, mut bytes) = (0u64, 0u64);
-    walk(dir, &mut files, &mut bytes);
+    if truncated {
+        eprintln!(
+            "AVISO: pasta de uploads funda/enorme demais p/ varrer \
+             inteira (teto de {} entradas, profundidade {}); \
+             contador reconciliado com o que foi visto.",
+            DIR_STATS_MAX_ENTRIES, DIR_STATS_MAX_DEPTH);
+    }
     (files, bytes)
+}
+
+/// Cache simples de payloads de histórico/busca já serializados
+/// (item 16): abrir o mesmo canal/DM ou repetir a busca sem nada
+/// ter mudado não clona+serializa tudo de novo. Invalidação pela
+/// geração de salvamento: toda mutação persistida marca sujo e
+/// sobe a geração, então payload de geração velha nunca é servido
+/// (a geração é capturada sob a trava de dados, junto da
+/// conferência de acesso — canal que virou privado continua
+/// barrado antes de olhar o cache). Tetos pequenos: é cache, não
+/// segunda cópia do banco.
+fn payload_cache() -> &'static std::sync::Mutex<
+    HashMap<String, (u64, Arc<String>)>,
+> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, (u64, Arc<String>)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+fn payload_cache_get(key: &str, generation: u64) -> Option<Arc<String>> {
+    let cache = lock_std(payload_cache());
+    match cache.get(key) {
+        Some((gen, payload)) if *gen == generation => {
+            Some(payload.clone())
+        }
+        _ => None,
+    }
+}
+fn payload_cache_put(key: String, generation: u64, payload: Arc<String>) {
+    if payload.len() > 8 * 1024 * 1024 {
+        return;
+    }
+    let mut cache = lock_std(payload_cache());
+    if cache.len() >= 32 && !cache.contains_key(&key) {
+        cache.clear(); // simples: encheu, recomeça
+    }
+    cache.insert(key, (generation, payload));
+}
+/// Geração atual de mutações persistidas (ver payload_cache).
+fn data_generation(state: &SharedState) -> u64 {
+    lock_std(&state.save_state).generation
 }
 
 /// Metadados do histórico para o welcome leve (leveza L1): contagem e
@@ -8736,26 +9323,44 @@ fn dm_participants(conv: &DmConversation, my_name: &str) -> Option<(String, Stri
 /// entra com last_seen_at 0 (nome do perfil é a chave minúscula).
 /// Inclui a própria pessoa se ela for conhecida; o cliente filtra.
 /// Mais recentes primeiro, teto MAX_KNOWN_MEMBERS.
+#[cfg(test)]
 fn known_members(data: &PersistedData, my_name: &str) -> Vec<serde_json::Value> {
+    known_members_from(
+        data.profiles.keys().cloned().collect(),
+        data.dms.values()
+            .filter_map(|conv| dm_participants(conv, my_name)
+                .map(|(_mine, other)| other))
+            .collect(),
+        data.known_users.values()
+            .map(|u| (u.name.clone(), u.last_seen_at)).collect(),
+    )
+}
+/// Item 16: mesma lista a partir de dados leves (chaves de perfil,
+/// apelidos de DM, nome+última visita) — o hello extrai isto sob a
+/// trava em vez de clonar perfis/known_users inteiros e monta a
+/// lista fora dela.
+fn known_members_from(
+    profile_keys: Vec<String>,
+    dm_others: Vec<String>,
+    known_users: Vec<(String, i64)>,
+) -> Vec<serde_json::Value> {
     let mut by_key: HashMap<String, (String, i64)> = HashMap::new();
-    for key in data.profiles.keys() {
-        by_key.entry(key.clone()).or_insert_with(|| (key.clone(), 0));
+    for key in profile_keys {
+        by_key.entry(key.clone()).or_insert_with(|| (key, 0));
     }
-    for conv in data.dms.values() {
-        if let Some((_mine, other)) = dm_participants(conv, my_name) {
-            by_key.entry(profile_key(&other)).or_insert((other, 0));
-        }
+    for other in dm_others {
+        by_key.entry(profile_key(&other)).or_insert((other, 0));
     }
-    for u in data.known_users.values() {
-        if u.name.trim().is_empty() {
+    for (name, last_seen_at) in known_users {
+        if name.trim().is_empty() {
             continue;
         }
-        let slot = by_key.entry(profile_key(&u.name))
-            .or_insert_with(|| (u.name.clone(), 0));
+        let slot = by_key.entry(profile_key(&name))
+            .or_insert_with(|| (name.clone(), 0));
         // o known_user mais recente manda no nome exibido e no relógio
-        if u.last_seen_at >= slot.1 {
-            slot.0 = u.name.clone();
-            slot.1 = u.last_seen_at;
+        if last_seen_at >= slot.1 {
+            slot.0 = name;
+            slot.1 = last_seen_at;
         }
     }
     let mut list: Vec<(String, i64)> = by_key.into_values().collect();
@@ -10012,7 +10617,12 @@ fn spawn_link_preview(state: &SharedState, channel_id: Option<String>, dm_key: O
                 let mut data = state.data.lock().await;
                 // item 69: dono desligou a prévia com a busca em
                 // andamento — o resultado não entra mais.
-                if !data.server.link_preview_enabled {
+                // item 2: idem no encerramento, conferido SOB a
+                // trava: ou aplica antes da serialização do flush
+                // final (que espera esta trava), ou não aplica.
+                if !data.server.link_preview_enabled
+                    || is_shutting_down(&state)
+                {
                     return;
                 }
                 let mut found = None;
@@ -10039,7 +10649,9 @@ fn spawn_link_preview(state: &SharedState, channel_id: Option<String>, dm_key: O
         } else if let Some(key) = dm_key {
             let updated = {
                 let mut data = state.data.lock().await;
-                if !data.server.link_preview_enabled {
+                if !data.server.link_preview_enabled
+                    || is_shutting_down(&state)
+                {
                     return;
                 }
                 let mut found = None;
@@ -11358,12 +11970,10 @@ async fn security_headers(
     // HSTS só onde faz sentido (81): pedido que chegou por HTTPS de
     // verdade atrás de proxy confiável (FST_TRUST_PROXY=1 + proto
     // https). Em localhost/LAN HTTP, HSTS trancaria o acesso local.
-    let via_https = state.trust_proxy && request.headers()
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.split(',').next().unwrap_or("").trim()
-            .eq_ignore_ascii_case("https"))
-        .unwrap_or(false);
+    let peer = request.extensions()
+        .get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
+    let via_https =
+        forwarded_proto_https(&state, peer, request.headers());
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_SECURITY_POLICY,
@@ -11417,6 +12027,19 @@ fn acquire_http_ip_slot(state: &SharedState, ip: &str) -> Option<HttpIpSlot> {
     Some(HttpIpSlot { state: state.clone(), ip: ip.to_string() })
 }
 
+/// Prazo p/ o corpo de um upload chegar (item 3): proporcional ao
+/// tamanho (declarado, ou o teto da rota se chunked), piso de
+/// HTTP_BODY_TIMEOUT_SECS, teto de 10 min (= read_body do Caddy).
+/// 10 MB ganha os 10 min; avatar de 1 MB, ~64 s; arquivo pequeno,
+/// 60 s. Quem manda mais devagar que ~16 KiB/s continua cortado —
+/// é o anti-slowloris do corpo, só que proporcional.
+fn upload_body_timeout_secs(max_bytes: usize, declared: Option<usize>) -> u64 {
+    let bytes = declared.unwrap_or(max_bytes).min(max_bytes);
+    let proportional =
+        (bytes / HTTP_UPLOAD_MIN_RATE_BYTES_PER_SEC) as u64;
+    proportional.clamp(HTTP_BODY_TIMEOUT_SECS, HTTP_UPLOAD_BODY_MAX_SECS)
+}
+
 async fn http_guard(
     State(state): State<SharedState>,
     request: axum::extract::Request,
@@ -11426,6 +12049,19 @@ async fn http_guard(
     if path == "/ws" {
         return next.run(request).await;
     }
+    // item 2: POST (upload/backup/sessão) em voo segura a guarda —
+    // o flush final espera ele registrar o que tiver de registrar.
+    // POST novo após o sinal nem começa. GET não muta: fora.
+    let _inflight = if request.method() == axum::http::Method::POST {
+        match begin_inflight(&state) {
+            Some(guard) => Some(guard),
+            None => return (StatusCode::SERVICE_UNAVAILABLE,
+                    "Servidor encerrando. Tente de novo em instantes.")
+                .into_response(),
+        }
+    } else {
+        None
+    };
     if is_shutting_down(&state) && path != "/api/health" {
         // item 23: conexão keep-alive antiga não começa trabalho
         // novo (upload/download) durante o encerramento
@@ -11435,16 +12071,16 @@ async fn http_guard(
     }
     let is_upload = path == "/api/upload" || path == "/api/avatar"
         || path == "/api/banner" || path == "/api/admin/server-icon";
+    let declared_len = request.headers().get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok());
     // Item 19 (pós-2.22.0): teto do corpo em TODA rota. Upload já
     // tinha teto/prazo na leitura (read_body_after_auth); as demais
     // rotas não leem corpo nenhum (token vai no cabeçalho) e mesmo
     // assim aceitavam corpo sem teto declarado/chunked, segurando
     // conexão e vaga. Declarado acima do teto: 413 sem ler.
     if !is_upload {
-        let declared = request.headers().get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<usize>().ok());
-        if declared.map(|len| len > MAX_HTTP_BODY_BYTES).unwrap_or(false) {
+        if declared_len.map(|len| len > MAX_HTTP_BODY_BYTES).unwrap_or(false) {
             return (StatusCode::PAYLOAD_TOO_LARGE,
                     "Corpo do pedido grande demais para esta rota.")
                 .into_response();
@@ -11508,8 +12144,16 @@ async fn http_guard(
         axum::extract::Request::from_parts(
             parts, Body::from_stream(stream))
     };
+    // item 3: upload ganha o prazo proporcional do corpo + folga
+    // p/ autenticar/validar/gravar; o resto mantém o prazo curto
     let timeout_secs = if is_upload {
-        HTTP_BODY_TIMEOUT_SECS * 2
+        let route_max = if path == "/api/upload" {
+            MAX_UPLOAD_BYTES + 1024
+        } else {
+            MAX_AVATAR_BYTES + 1024
+        };
+        upload_body_timeout_secs(route_max, declared_len)
+            + HTTP_UPLOAD_GRACE_SECS
     } else {
         HTTP_REQUEST_TIMEOUT_SECS
     };
@@ -13083,11 +13727,11 @@ async fn read_body_after_auth(
     body: Body,
     max_bytes: usize,
 ) -> Result<Bytes, (StatusCode, Json<serde_json::Value>)> {
-    if let Some(len) = headers
+    let declared = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<usize>().ok())
-    {
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    if let Some(len) = declared {
         if len > max_bytes {
             // Etapa C (21): dreno COM teto de bytes e de tempo —
             // antes drenava ilimitado antes do 413 (quem mandava
@@ -13112,9 +13756,13 @@ async fn read_body_after_auth(
             ));
         }
     }
-    // corpo lento também tem prazo (21): slowloris de upload morre
+    // corpo lento também tem prazo (21), proporcional ao tamanho
+    // (item 3: até 10 min p/ 10 MB, igual ao Caddy; antes 60 s
+    // fixos cortavam anexo legítimo em conexão lenta). O teto de
+    // bytes continua o mesmo e quem manda devagar demais morre.
     match tokio::time::timeout(
-        Duration::from_secs(HTTP_BODY_TIMEOUT_SECS),
+        Duration::from_secs(
+            upload_body_timeout_secs(max_bytes, declared)),
         axum::body::to_bytes(body, max_bytes),
     ).await {
         Ok(Ok(bytes)) => Ok(bytes),
@@ -13793,6 +14441,7 @@ fn upload_session_from_cookie(
 /// mandam sozinhos em /uploads.
 async fn upload_session_exchange(
     State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> axum::response::Response {
     if !request_origin_ok(&headers) {
@@ -13834,10 +14483,7 @@ async fn upload_session_exchange(
     // próprio cookie. Origin https continua valendo: é o navegador
     // atestando o esquema da página (túnel Cloudflare chega em
     // loopback sem trust_proxy e o cookie precisa do Secure).
-    let https = (state.trust_proxy
-        && header_str(&headers, "x-forwarded-proto")
-            .split(',').next().unwrap_or("").trim()
-            .eq_ignore_ascii_case("https"))
+    let https = forwarded_proto_https(&state, Some(peer.ip()), &headers)
         || header_str(&headers, "origin")
             .to_lowercase().starts_with("https://");
     let cookie = format!(
@@ -14466,6 +15112,13 @@ async fn ws_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
+    if is_shutting_down(&state) {
+        // item 2: ninguém entra no encerramento (o /ws escapava
+        // do http_guard e a sessão nova processava no flush final)
+        return (StatusCode::SERVICE_UNAVAILABLE,
+                "Servidor encerrando. Tente de novo em instantes.")
+            .into_response();
+    }
     let ip = request_ip(&state, peer.ip(), &headers);
     if !request_origin_ok(&headers) {
         return (StatusCode::FORBIDDEN, "Origem não permitida.").into_response();
@@ -14680,6 +15333,10 @@ impl FrameGuard {
 
 async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_agent: String) {
     use futures_util::{SinkExt, StreamExt};
+    // item 2: upgrade que correu com o sinal não vira sessão nova
+    if is_shutting_down(&state) {
+        return;
+    }
 
     // contadores de conexão (item 33): confere de novo aqui (a
     // checagem do ws_handler pode ter corrido com outra conexão)
@@ -14908,6 +15565,11 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
             }
             match msg {
                 WsMessage::Text(text) => {
+                    // item 2: sinal chegou — nem parseia evento
+                    // novo; fecha p/ o flush final ser o último
+                    if is_shutting_down(&state2) {
+                        break;
+                    }
                     // Item 21 (pós-2.22.0): categoria, teto de bytes
                     // e rate-limit conferidos no texto cru, ANTES do
                     // parse — antes qualquer quadro de 256 KiB virava
@@ -15550,6 +16212,14 @@ async fn handle_event(
     raw: &str,
     rate_limited: bool,
 ) -> bool {
+    // item 2: encerrando, evento novo NÃO processa (fecha a
+    // sessão; o cliente reconecta depois e reenvia) — antes os
+    // eventos continuavam durante o flush final e o que chegava
+    // depois da serialização se perdia. Quem já estava processando
+    // quando o sinal chegou segura a guarda e o flush espera.
+    let Some(_inflight) = begin_inflight(state) else {
+        return false;
+    };
     // sessão expulsa/banida pelo dono: qualquer evento fecha a conexão
     if lock_std(&state.revoked_clients).contains(&s.client_id) {
         return false;
@@ -16135,8 +16805,12 @@ async fn handle_event(
                     permissions_of(&data, &s.name),
                     timeout_of_identity(&data, &s.name, &s.user_id, now)
                         .map(|r| r.until_ms).unwrap_or(0),
-                    member_since_map(&data)
-                        .get(&profile_key(&s.name)).copied().unwrap_or(now),
+                    // item 16: só o meu "desde quando", sem montar
+                    // o mapa de todo mundo
+                    data.known_users.values()
+                        .filter(|u| u.first_seen_at > 0
+                            && profile_key(&u.name) == profile_key(&s.name))
+                        .map(|u| u.first_seen_at).min().unwrap_or(now),
                 )
             };
             let mut clients = state.clients.lock().await;
@@ -16208,7 +16882,8 @@ async fn handle_event(
                  user_roles, server_public, categories, rules_pending,
                  my_permissions, my_timeout, channel_access, notify_prefs,
                  role_needs, hist_meta, unread_chans, unread_dms,
-                 mention_candidates, mention_role_id) = {
+                 mention_candidates, mention_role_id,
+                 profile_keys, known_light, dm_others) = {
                 let data = state.data.lock().await;
                 let profile = data
                     .profiles
@@ -16216,21 +16891,29 @@ async fn handle_event(
                     .cloned()
                     .unwrap_or_default();
                 let has_pin = profile.pin_hash.is_some();
-                // lite p/ varreduras fora da trava: perfis sem
-                // segredo, conhecidos e só as MINHAS conversas
-                // (fixadas + última mensagem de cada uma).
-                let mut lite_profiles = data.profiles.clone();
-                for p in lite_profiles.values_mut() {
-                    p.pin_hash = None;
-                    p.pin_first_allowed = false;
-                }
+                // item 16: sob a trava só dados leves p/ as
+                // varreduras de fora — chaves de perfil e
+                // (nome, última visita, primeira visita) dos
+                // conhecidos. Antes clonava TODOS os perfis e
+                // known_users a cada hello p/ depois filtrar ~200.
+                // lite fica só com as MINHAS conversas (fixadas +
+                // última mensagem de cada uma).
+                let profile_keys: Vec<String> =
+                    data.profiles.keys().cloned().collect();
+                let known_light: Vec<(String, i64, i64)> = data
+                    .known_users.values()
+                    .map(|u| (u.name.clone(), u.last_seen_at,
+                              u.first_seen_at))
+                    .collect();
                 let mut lite_dms: HashMap<String, DmConversation> =
                     HashMap::new();
                 let mut my_dms: HashMap<String, Vec<DmMessage>> =
                     HashMap::new();
+                let mut dm_others: Vec<String> = Vec::new();
                 for (key, conv) in &data.dms {
                     let Some((_mine, other)) =
                         dm_participants(conv, &s.name) else { continue };
+                    dm_others.push(other.clone());
                     if !open_dm.is_empty()
                         && profile_key(&other) == profile_key(&open_dm)
                     {
@@ -16250,8 +16933,6 @@ async fn handle_event(
                     });
                 }
                 let lite = PersistedData {
-                    profiles: lite_profiles,
-                    known_users: data.known_users.clone(),
                     dms: lite_dms,
                     ..Default::default()
                 };
@@ -16309,6 +16990,27 @@ async fn handle_event(
                     .collect();
                 let (mention_candidates, mention_role_id) =
                     mentions_candidates(&data, &s.name, &s.user_id, s.is_owner);
+                // item 16: bans/registro/pins só clonam p/ quem
+                // recebe no welcome (dono; registro também
+                // moderador) — membro comum não pagava o clone
+                let my_permissions = permissions_of(&data, &s.name);
+                let bans = if s.is_owner {
+                    data.bans.clone()
+                } else {
+                    Vec::new()
+                };
+                let owner_log = if s.is_owner
+                    || !my_permissions.is_empty()
+                {
+                    data.owner_log.clone()
+                } else {
+                    Vec::new()
+                };
+                let owner_pins = if s.is_owner {
+                    pin_nicknames(&data)
+                } else {
+                    Vec::new()
+                };
                 (
                     lite,
                     channels,
@@ -16317,16 +17019,16 @@ async fn handle_event(
                     pin_messages,
                     profile_for_others(&profile, true),
                     my_dms,
-                    data.bans.clone(),
-                    data.owner_log.clone(),
+                    bans,
+                    owner_log,
                     has_pin,
-                    pin_nicknames(&data),
+                    owner_pins,
                     data.roles.clone(),
                     data.user_roles.clone(),
                     server_public_json(&data),
                     sorted_categories(&data),
                     rules_required(&data, &s.name, s.is_owner),
-                    permissions_of(&data, &s.name),
+                    my_permissions,
                     timeout_of_identity(&data, &s.name, &s.user_id, now),
                     ChannelAccess::from_data(&data),
                     data.notify_prefs.get(&profile_key(&s.name))
@@ -16337,19 +17039,28 @@ async fn handle_event(
                     unread_dms,
                     mention_candidates,
                     mention_role_id,
+                    profile_keys,
+                    known_light,
+                    dm_others,
                 )
             };
             // --- fora da trava global ---
-            let known = known_members(&lite, &s.name);
+            // item 16: conhecidos montados dos dados leves; perfis
+            // relevantes clonados numa segunda trava curta, só os
+            // que vão no welcome (antes: todos os perfis clonados
+            // sob a trava p/ filtrar aqui)
+            let known = known_members_from(
+                profile_keys,
+                dm_others.clone(),
+                known_light.iter()
+                    .map(|(name, last, _)| (name.clone(), *last))
+                    .collect(),
+            );
             let relevant_names: HashSet<String> = {
                 let mut set: HashSet<String> = HashSet::new();
                 set.insert(profile_key(&s.name));
-                for conv in lite.dms.values() {
-                    if let Some((_mine, other)) =
-                        dm_participants(conv, &s.name)
-                    {
-                        set.insert(profile_key(&other));
-                    }
+                for other in &dm_others {
+                    set.insert(profile_key(other));
                 }
                 for m in &known {
                     if let Some(n) = m["name"].as_str() {
@@ -16358,20 +17069,32 @@ async fn handle_event(
                 }
                 set
             };
-            let profiles: HashMap<String, Profile> = lite
-                .profiles
-                .iter()
-                .filter(|(k, _)| relevant_names.contains(*k))
-                .map(|(k, p)| {
-                    let is_self = *k == profile_key(&s.name);
-                    (k.clone(), profile_for_others(p, is_self))
-                })
-                .collect();
-            let member_since: HashMap<String, i64> =
-                member_since_map(&lite)
-                    .into_iter()
-                    .filter(|(k, _)| relevant_names.contains(k))
-                    .collect();
+            let profiles: HashMap<String, Profile> = {
+                let data = state.data.lock().await;
+                relevant_names.iter()
+                    .filter_map(|k| data.profiles.get(k).map(|p| {
+                        let is_self = *k == profile_key(&s.name);
+                        (k.clone(), profile_for_others(p, is_self))
+                    }))
+                    .collect()
+            };
+            let member_since: HashMap<String, i64> = {
+                let mut out: HashMap<String, i64> = HashMap::new();
+                for (name, _last, first) in &known_light {
+                    if *first <= 0 {
+                        continue;
+                    }
+                    let key = profile_key(name);
+                    if !relevant_names.contains(&key) {
+                        continue;
+                    }
+                    let slot = out.entry(key).or_insert(*first);
+                    if *first < *slot {
+                        *slot = *first;
+                    }
+                }
+                out
+            };
             // menções não-lidas: conferência cara fora da trava e
             // fora do worker async (item 8)
             let (m_name, m_user_id) = (s.name.clone(), s.user_id.clone());
@@ -17953,75 +18676,76 @@ async fn handle_event(
             // permitido), mesmo com regras pendentes junto
             let media_blocked = media_signal_blocked(
                 s.is_owner, session_timed_out(state, s).await, false);
-            let (afk_id, afk_rooms, roles, user_roles, channels, pins) = {
-                let data = state.data.lock().await;
-                let rooms: HashSet<String> = data.channels.iter()
-                    .filter(|c| is_afk_room(&data, &c.id))
-                    .map(|c| c.id.clone()).collect();
-                (data.server.afk_channel_id.clone(), rooms,
-                 data.roles.clone(), data.user_roles.clone(), data.channels.clone(),
-                 pin_names(&data))
-            };
+            // item 16: nada de clonar roles/user_roles/channels/
+            // pins a cada voice_state (mute/deafen é frequente).
+            // Decide sob as travas (dados -> clientes, ordem do
+            // resto do servidor) só com referências: AFK da MINHA
+            // sala e permissão de tela do MEU cargo.
             let mut screen_refused = false;
-            let mut clients = state.clients.lock().await;
-            if let Some(c) = clients.get_mut(&s.client_id) {
-                if let Some(x) = v.get("muted").and_then(|x| x.as_bool()) {
-                    // mutado pelo dono: não desmuta sozinho
-                    c.presence.muted = x || c.presence.server_muted || c.presence.server_deafened;
+            {
+                let data = state.data.lock().await;
+                let mut clients = state.clients.lock().await;
+                if let Some(c) = clients.get_mut(&s.client_id) {
+                    if let Some(x) = v.get("muted").and_then(|x| x.as_bool()) {
+                        // mutado pelo dono: não desmuta sozinho
+                        c.presence.muted = x || c.presence.server_muted || c.presence.server_deafened;
+                    }
+                    if let Some(x) = v.get("deafened").and_then(|x| x.as_bool()) {
+                        c.presence.deafened = x || c.presence.server_deafened;
+                        if c.presence.deafened {
+                            c.presence.muted = true;
+                        }
+                    }
+                    let in_afk = c.presence.voice_channel.as_deref()
+                        .map(|chan| is_afk_room(&data, chan))
+                        .unwrap_or(false);
+                    if in_afk {
+                        c.presence.watching.clear();
+                        c.presence.watching_cameras.clear();
+                    }
+                    if let Some(x) = v.get("camera").and_then(|x| x.as_bool()) {
+                        // item 75: câmera fantasma fora da voz não anuncia
+                        c.presence.camera = x && !in_afk && !media_blocked
+                            && c.presence.voice_channel.is_some();
+                    }
+                    if let Some(x) = v.get("screen").and_then(|x| x.as_bool()) {
+                        // tela por canal (2.8.0): sem o cargo na lista, o
+                        // servidor recusa e avisa (chamada DM libera)
+                        let screen_ok = c.presence.voice_channel.as_ref()
+                            .and_then(|id| data.channels.iter()
+                                .find(|ch| &ch.id == id))
+                            .map(|ch| role_list_allows(
+                                &data, &c.presence.name,
+                                c.presence.is_owner, &ch.screen_role_ids))
+                            .unwrap_or(true);
+                        if x && !in_afk && !screen_ok {
+                            screen_refused = true;
+                        }
+                        c.presence.screen = x && !in_afk && screen_ok
+                            && !media_blocked
+                            && c.presence.voice_channel.is_some();
+                    }
+                    if let Some(x) = v.get("screen_preview").and_then(|x| x.as_bool()) {
+                        c.presence.screen_preview = x;
+                    }
+                    refresh_muted_since(
+                        c, data.server.afk_channel_id.as_deref(), now_ms());
                 }
-                if let Some(x) = v.get("deafened").and_then(|x| x.as_bool()) {
-                    c.presence.deafened = x || c.presence.server_deafened;
-                    if c.presence.deafened {
-                        c.presence.muted = true;
+                let screen_off = v.get("screen").and_then(|x| x.as_bool()) == Some(false);
+                let camera_off = v.get("camera").and_then(|x| x.as_bool()) == Some(false);
+                if screen_off || camera_off {
+                    // quem assistia sai da lista (tela e/ou câmera): o
+                    // transmissor para de enviar para quem não assiste
+                    for c in clients.values_mut() {
+                        if screen_off {
+                            c.presence.watching.retain(|w| w != &s.client_id);
+                        }
+                        if camera_off {
+                            c.presence.watching_cameras.retain(|w| w != &s.client_id);
+                        }
                     }
                 }
-                let in_afk = c.presence.voice_channel.as_deref()
-                    .map(|chan| afk_rooms.contains(chan)).unwrap_or(false);
-                if in_afk {
-                    c.presence.watching.clear();
-                    c.presence.watching_cameras.clear();
-                }
-                if let Some(x) = v.get("camera").and_then(|x| x.as_bool()) {
-                    // item 75: câmera fantasma fora da voz não anuncia
-                    c.presence.camera = x && !in_afk && !media_blocked
-                        && c.presence.voice_channel.is_some();
-                }
-                if let Some(x) = v.get("screen").and_then(|x| x.as_bool()) {
-                    // tela por canal (2.8.0): sem o cargo na lista, o
-                    // servidor recusa e avisa (chamada DM libera)
-                    let screen_ok = c.presence.voice_channel.as_ref()
-                        .and_then(|id| channels.iter().find(|ch| &ch.id == id))
-                        .map(|ch| role_list_allows_parts(
-                            &roles, &user_roles, &pins, &c.presence.name,
-                            c.presence.is_owner, &ch.screen_role_ids))
-                        .unwrap_or(true);
-                    if x && !in_afk && !screen_ok {
-                        screen_refused = true;
-                    }
-                    c.presence.screen = x && !in_afk && screen_ok
-                        && !media_blocked
-                        && c.presence.voice_channel.is_some();
-                }
-                if let Some(x) = v.get("screen_preview").and_then(|x| x.as_bool()) {
-                    c.presence.screen_preview = x;
-                }
-                refresh_muted_since(c, afk_id.as_deref(), now_ms());
             }
-            let screen_off = v.get("screen").and_then(|x| x.as_bool()) == Some(false);
-            let camera_off = v.get("camera").and_then(|x| x.as_bool()) == Some(false);
-            if screen_off || camera_off {
-                // quem assistia sai da lista (tela e/ou câmera): o
-                // transmissor para de enviar para quem não assiste
-                for c in clients.values_mut() {
-                    if screen_off {
-                        c.presence.watching.retain(|w| w != &s.client_id);
-                    }
-                    if camera_off {
-                        c.presence.watching_cameras.retain(|w| w != &s.client_id);
-                    }
-                }
-            }
-            drop(clients);
             if screen_refused {
                 send_direct(state, &s.client_id, err_json(
                     "🖥️ Você não tem permissão para transmitir a tela nesta sala."));
@@ -18058,21 +18782,28 @@ async fn handle_event(
             } else {
                 None
             };
-            let afk_rooms = {
-                let data = state.data.lock().await;
-                data.channels.iter()
-                    .filter(|c| is_afk_room(&data, &c.id))
-                    .map(|c| c.id.clone())
-                    .collect::<HashSet<String>>()
+            // item 16: só a MINHA sala importa — sem montar o
+            // conjunto de salas AFK a cada watch_state
+            let my_chan_snapshot = {
+                let clients = state.clients.lock().await;
+                clients.get(&s.client_id)
+                    .and_then(|c| c.presence.voice_channel.clone())
+            };
+            let snapshot_is_afk = match my_chan_snapshot.as_deref() {
+                Some(chan) => {
+                    let data = state.data.lock().await;
+                    is_afk_room(&data, chan)
+                }
+                None => false,
             };
             let mut clients = state.clients.lock().await;
             let my_chan = clients
                 .get(&s.client_id)
                 .and_then(|c| c.presence.voice_channel.clone());
-            let i_am_afk = my_chan
-                .as_deref()
-                .map(|chan| afk_rooms.contains(chan))
-                .unwrap_or(false);
+            // sala mudou entre o snapshot e agora: o AFK conferido
+            // era da sala velha — trata como AFK (não assiste nada
+            // neste evento; o próximo watch_state já vem certo)
+            let i_am_afk = snapshot_is_afk || my_chan != my_chan_snapshot;
             let validate = |clients: &HashMap<String, ClientHandle>,
                             ids: &[String],
                             kind: &str|
@@ -18259,16 +18990,6 @@ async fn handle_event(
         // Sinalização WebRTC: só entre quem está no MESMO canal de voz,
         // entregue só ao destinatário, com o remetente carimbado pelo servidor.
         "signal" => {
-            // item 3 + item 22 (pós-2.23.0): castigo não sinaliza
-            // mídia (cliente modificado em timeout não entra nem
-            // negocia WebRTC) — nem com regras pendentes junto,
-            // que era a brecha da continuação. Sala AFK também
-            // não sinaliza (conferido abaixo com a sala atual).
-            if media_signal_blocked(
-                s.is_owner, session_timed_out(state, s).await, false)
-            {
-                return true;
-            }
             let to = v.get("to").and_then(|x| x.as_str()).unwrap_or("");
             if to.is_empty() || to == s.client_id {
                 return true;
@@ -18284,27 +19005,52 @@ async fn handle_event(
             {
                 return true;
             }
-            // item 22: quem está na sala AFK não sinaliza mídia
-            // (nem p/ outro ocupante do AFK)
-            let afk_rooms: HashSet<String> = {
-                let data = state.data.lock().await;
-                data.channels.iter()
-                    .filter(|c| is_afk_room(&data, &c.id))
-                    .map(|c| c.id.clone())
-                    .collect()
+            // item 16: snapshot das salas (2 clones de String) e
+            // UMA trava de dados p/ castigo+AFK da minha sala.
+            // Antes: session_timed_out travava os dados e depois
+            // montava um HashSet com TODAS as salas AFK a cada
+            // sinal (candidato ICE é rajada).
+            let (my_chan, target_chan) = {
+                let clients = state.clients.lock().await;
+                (
+                    clients.get(&s.client_id)
+                        .and_then(|c| c.presence.voice_channel.clone()),
+                    clients.get(to)
+                        .and_then(|c| c.presence.voice_channel.clone()),
+                )
             };
-            let clients = state.clients.lock().await;
-            let my_chan = clients
-                .get(&s.client_id)
-                .and_then(|c| c.presence.voice_channel.clone());
-            if my_chan.as_deref()
-                .map(|chan| afk_rooms.contains(chan)).unwrap_or(false)
-            {
+            // item 3 + item 22 (pós-2.23.0): castigo não sinaliza
+            // mídia (cliente modificado em timeout não entra nem
+            // negocia WebRTC) — nem com regras pendentes junto.
+            // Sala AFK também não sinaliza (nem p/ outro ocupante).
+            let blocked = {
+                let data = state.data.lock().await;
+                let timed_out = !s.is_owner
+                    && timeout_of_identity(&data, &s.name, &s.user_id, now_ms())
+                        .is_some();
+                let in_afk = my_chan.as_deref()
+                    .map(|chan| is_afk_room(&data, chan))
+                    .unwrap_or(false);
+                media_signal_blocked(s.is_owner, timed_out, in_afk)
+            };
+            if blocked {
                 return true;
             }
-            let target = clients.get(to);
-            let target_chan = target.and_then(|c| c.presence.voice_channel.clone());
             if my_chan.is_some() && my_chan == target_chan {
+                // reconfere as salas no instante da entrega: quem
+                // trocou de sala/caiu no meio não recebe sinal da
+                // sala velha
+                let clients = state.clients.lock().await;
+                let still_same = clients.get(&s.client_id)
+                        .and_then(|c| c.presence.voice_channel.as_ref())
+                        == my_chan.as_ref()
+                    && clients.get(to)
+                        .and_then(|c| c.presence.voice_channel.as_ref())
+                        == target_chan.as_ref();
+                if !still_same {
+                    return true;
+                }
+                let target = clients.get(to);
                 // Etapa C (42): teto por (remetente -> alvo) em
                 // sinais e bytes na janela. Excesso é DESCARTADO —
                 // antes 600 sinais de 64 KiB enchiam a fila crítica
@@ -19444,33 +20190,60 @@ async fn handle_event(
             let query: String = v.get("query").and_then(|x| x.as_str()).unwrap_or("")
                 .chars().take(200).collect();
             // item 13: sob a trava só clona a conversa; dobrar texto,
-            // filtrar e serializar vão p/ fora da trava e do worker
-            let (nick, snapshot) = {
+            // filtrar e serializar vão p/ fora da trava e do worker.
+            // item 16: busca repetida sem mudança vem do cache de
+            // payload (participante conferido antes, sob a trava).
+            let cache_key = format!(
+                "{}\nsearch\n{}\n{}\n{}", state.data_file,
+                dm_key(&s.name, &to), profile_key(&s.name), query);
+            enum Search {
+                Cached(Arc<String>),
+                Snapshot(u64, String, Vec<DmMessage>),
+            }
+            let search = {
                 let data = state.data.lock().await;
                 let key = dm_key(&s.name, &to);
+                let generation = data_generation(state);
                 match data.dms.get(&key) {
                     Some(conv) => match dm_participants(conv, &s.name) {
                         Some((_mine, other))
                             if profile_key(&other) == profile_key(&to) =>
                         {
-                            (other, conv.messages.clone())
+                            match payload_cache_get(&cache_key, generation) {
+                                Some(payload) => Search::Cached(payload),
+                                None => Search::Snapshot(
+                                    generation, other,
+                                    conv.messages.clone()),
+                            }
                         }
-                        _ => (to.clone(), Vec::new()),
+                        _ => Search::Snapshot(
+                            generation, to.clone(), Vec::new()),
                     },
-                    None => (to.clone(), Vec::new()),
+                    None => Search::Snapshot(
+                        generation, to.clone(), Vec::new()),
                 }
             };
-            let reply = tokio::task::spawn_blocking(move || {
-                let messages = search_dm_messages(&snapshot, &query);
-                serde_json::json!({
-                    "event": "dm_search_results",
-                    "nick": nick,
-                    "query": query,
-                    "messages": messages,
-                }).to_string()
-            }).await;
-            if let Ok(reply) = reply {
-                send_direct(state, &s.client_id, reply);
+            match search {
+                Search::Cached(payload) => {
+                    send_direct_arc(state, &s.client_id, payload);
+                }
+                Search::Snapshot(generation, nick, snapshot) => {
+                    let reply = tokio::task::spawn_blocking(move || {
+                        let messages = search_dm_messages(&snapshot, &query);
+                        serde_json::json!({
+                            "event": "dm_search_results",
+                            "nick": nick,
+                            "query": query,
+                            "messages": messages,
+                        }).to_string()
+                    }).await;
+                    if let Ok(reply) = reply {
+                        let payload = Arc::new(reply);
+                        payload_cache_put(
+                            cache_key, generation, payload.clone());
+                        send_direct_arc(state, &s.client_id, payload);
+                    }
+                }
             }
         }
 
@@ -20008,60 +20781,109 @@ async fn handle_event(
             let channel_id = v.get("channel_id").and_then(|x| x.as_str())
                 .unwrap_or("").to_string();
             // item 13: sob a trava só o snapshot; serializar o
-            // histórico inteiro vai p/ fora da trava e do worker
-            let snapshot = {
+            // histórico inteiro vai p/ fora da trava e do worker.
+            // item 16: payload cacheado por geração — reabrir o
+            // canal sem mudança nenhuma não clona nem serializa.
+            // Acesso é conferido ANTES do cache, sob a mesma trava.
+            let cache_key = format!(
+                "{}\nchannel\n{}", state.data_file, channel_id);
+            enum Hist {
+                Cached(Arc<String>),
+                Snapshot(u64, Vec<ChatMessage>, Vec<String>,
+                         Vec<ChatMessage>),
+                Denied,
+            }
+            let hist = {
                 let data = state.data.lock().await;
                 let chan = data.channels.iter().find(|c| c.id == channel_id);
                 match chan {
                     Some(ch) if can_view_channel(&data, ch, &s.name, s.is_owner) => {
-                        Some((
-                            data.messages.get(&channel_id)
-                                .cloned().unwrap_or_default(),
-                            data.pins.get(&channel_id)
-                                .cloned().unwrap_or_default(),
-                            pinned_channel_messages(&data, &channel_id),
-                        ))
+                        let generation = data_generation(state);
+                        match payload_cache_get(&cache_key, generation) {
+                            Some(payload) => Hist::Cached(payload),
+                            None => Hist::Snapshot(
+                                generation,
+                                data.messages.get(&channel_id)
+                                    .cloned().unwrap_or_default(),
+                                data.pins.get(&channel_id)
+                                    .cloned().unwrap_or_default(),
+                                pinned_channel_messages(&data, &channel_id),
+                            ),
+                        }
                     }
-                    _ => None,
+                    _ => Hist::Denied,
                 }
             };
-            if let Some((messages, pins, pin_messages)) = snapshot {
-                let reply = tokio::task::spawn_blocking(move || {
-                    serde_json::json!({
-                        "event": "history",
-                        "channel_id": channel_id,
-                        "messages": messages,
-                        "pins": pins,
-                        "pin_messages": pin_messages,
-                    }).to_string()
-                }).await;
-                if let Ok(reply) = reply {
-                    send_direct(state, &s.client_id, reply);
+            match hist {
+                Hist::Cached(payload) => {
+                    send_direct_arc(state, &s.client_id, payload);
                 }
+                Hist::Snapshot(generation, messages, pins, pin_messages) => {
+                    let reply = tokio::task::spawn_blocking(move || {
+                        serde_json::json!({
+                            "event": "history",
+                            "channel_id": channel_id,
+                            "messages": messages,
+                            "pins": pins,
+                            "pin_messages": pin_messages,
+                        }).to_string()
+                    }).await;
+                    if let Ok(reply) = reply {
+                        let payload = Arc::new(reply);
+                        payload_cache_put(
+                            cache_key, generation, payload.clone());
+                        send_direct_arc(state, &s.client_id, payload);
+                    }
+                }
+                Hist::Denied => {}
             }
         }
         "request_dm_history" => {
             let nick = v.get("nick").and_then(|x| x.as_str()).unwrap_or("");
             if let Some(other) = sanitize_name(nick) {
-                // item 13: idem — snapshot sob a trava, JSON fora
-                let snapshot = {
+                // item 13: idem — snapshot sob a trava, JSON fora.
+                // item 16: cache por geração (participante conferido
+                // antes do cache, sob a mesma trava)
+                let cache_key = format!(
+                    "{}\ndm\n{}\n{}", state.data_file,
+                    dm_key(&s.name, &other), profile_key(&s.name));
+                enum DmHist {
+                    Cached(Arc<String>),
+                    Snapshot(u64, Vec<DmMessage>, Vec<String>,
+                             Vec<DmMessage>),
+                    Empty,
+                }
+                let hist = {
                     let data = state.data.lock().await;
                     let key = dm_key(&s.name, &other);
-                    data.dms.get(&key)
+                    match data.dms.get(&key)
                         // só participante recebe o histórico (2.7.0)
                         .filter(|conv| dm_participants(conv, &s.name)
                             .map(|(_mine, o)| profile_key(&o) == profile_key(&other))
                             .unwrap_or(false))
-                        .map(|conv| (
-                            conv.messages.clone(),
-                            conv.pins.clone(),
-                            pinned_dm_messages(conv),
-                        ))
+                    {
+                        Some(conv) => {
+                            let generation = data_generation(state);
+                            match payload_cache_get(&cache_key, generation) {
+                                Some(payload) => DmHist::Cached(payload),
+                                None => DmHist::Snapshot(
+                                    generation,
+                                    conv.messages.clone(),
+                                    conv.pins.clone(),
+                                    pinned_dm_messages(conv),
+                                ),
+                            }
+                        }
+                        None => DmHist::Empty,
+                    }
                 };
-                let reply = match snapshot {
-                    Some((messages, pins, pin_messages)) => {
+                match hist {
+                    DmHist::Cached(payload) => {
+                        send_direct_arc(state, &s.client_id, payload);
+                    }
+                    DmHist::Snapshot(generation, messages, pins, pin_messages) => {
                         let other2 = other.clone();
-                        tokio::task::spawn_blocking(move || {
+                        let reply = tokio::task::spawn_blocking(move || {
                             serde_json::json!({
                                 "event": "dm_history",
                                 "nick": other2,
@@ -20069,18 +20891,32 @@ async fn handle_event(
                                 "pins": pins,
                                 "pin_messages": pin_messages,
                             }).to_string()
-                        }).await.ok()
+                        }).await.ok();
+                        match reply {
+                            Some(reply) => {
+                                let payload = Arc::new(reply);
+                                payload_cache_put(
+                                    cache_key, generation, payload.clone());
+                                send_direct_arc(
+                                    state, &s.client_id, payload);
+                            }
+                            None => send_direct(state, &s.client_id,
+                                serde_json::json!({
+                                    "event": "dm_history", "nick": other,
+                                    "messages": [], "pins": [],
+                                }).to_string()),
+                        }
                     }
-                    None => None,
-                };
-                // sem conversa ainda: responde vazio p/ o cliente
-                // marcar como carregado e sair do "carregando"
-                send_direct(state, &s.client_id, reply.unwrap_or_else(|| {
-                    serde_json::json!({
-                        "event": "dm_history", "nick": other,
-                        "messages": [], "pins": [],
-                    }).to_string()
-                }));
+                    // sem conversa ainda: responde vazio p/ o cliente
+                    // marcar como carregado e sair do "carregando"
+                    DmHist::Empty => {
+                        send_direct(state, &s.client_id,
+                            serde_json::json!({
+                                "event": "dm_history", "nick": other,
+                                "messages": [], "pins": [],
+                            }).to_string());
+                    }
+                }
             }
         }
         // convites (2.8.0, só dono; também aceitos como action do
@@ -22603,25 +23439,34 @@ async fn handle_event(
                     };
                     let (sweep_files, sweep_bytes) =
                         tokio::task::spawn_blocking(move || {
-                            fn sweep(
-                                dir: &std::path::Path, base: &std::path::Path,
-                                known: &HashSet<String>, files: &mut u64,
-                                bytes: &mut u64, budget: &mut u32,
-                            ) {
-                                if *budget == 0 { return; }
-                                let entries = match std::fs::read_dir(dir) {
-                                    Ok(e) => e, Err(_) => return,
+                            // item 13: iterativa com teto de
+                            // profundidade (antes recursiva: pasta
+                            // funda plantada estourava a pilha
+                            // dentro do orçamento de entradas)
+                            let mut files = 0u64;
+                            let mut bytes = 0u64;
+                            let mut budget = 20_000u32;
+                            let base = stray.clone();
+                            let mut stack: Vec<(std::path::PathBuf, usize)> =
+                                vec![(stray, 0)];
+                            while let Some((dir, depth)) = stack.pop() {
+                                if budget == 0 { break; }
+                                let entries = match std::fs::read_dir(&dir) {
+                                    Ok(e) => e, Err(_) => continue,
                                 };
                                 for entry in entries.flatten() {
-                                    if *budget == 0 { return; }
-                                    *budget -= 1;
+                                    if budget == 0 { break; }
+                                    budget -= 1;
                                     let path = entry.path();
                                     match entry.file_type() {
                                         Ok(ft) if ft.is_symlink() => {}
-                                        Ok(ft) if ft.is_dir() =>
-                                            sweep(&path, base, known, files, bytes, budget),
+                                        Ok(ft) if ft.is_dir() => {
+                                            if depth < DIR_STATS_MAX_DEPTH {
+                                                stack.push((path, depth + 1));
+                                            }
+                                        }
                                         Ok(ft) if ft.is_file() => {
-                                            let rel = path.strip_prefix(base)
+                                            let rel = path.strip_prefix(&base)
                                                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                                                 .unwrap_or_default();
                                             if !known.contains(&rel) {
@@ -22635,8 +23480,8 @@ async fn handle_event(
                                                     let size = entry.metadata()
                                                         .map(|m| m.len()).unwrap_or(0);
                                                     if std::fs::remove_file(&path).is_ok() {
-                                                        *files += 1;
-                                                        *bytes += size;
+                                                        files += 1;
+                                                        bytes += size;
                                                     }
                                                 }
                                             }
@@ -22645,11 +23490,6 @@ async fn handle_event(
                                     }
                                 }
                             }
-                            let mut files = 0u64;
-                            let mut bytes = 0u64;
-                            let mut budget = 20_000u32;
-                            sweep(&stray.clone(), &stray, &known,
-                                  &mut files, &mut bytes, &mut budget);
                             (files, bytes)
                         }).await.unwrap_or((0, 0));
                     files += sweep_files;
@@ -23455,8 +24295,10 @@ async fn main() {
             }
             // item 23: aquieta JÁ no sinal — tarefa de fundo nova
             // não nasce e resultado atrasado não aplica efeito
-            shutdown_state.shutting_down
-                .store(true, Ordering::Relaxed);
+            // item 2: atômico c/ begin_inflight — trabalho novo
+            // não começa; o que já estava em voo é contado e o
+            // flush final espera por ele
+            begin_shutdown(&shutdown_state);
             shutdown_state.save_notify.notify_waiters();
             println!("Encerrando com calma e gravando o histórico...");
         };
@@ -23527,24 +24369,55 @@ async fn main() {
             while conns.try_join_next().is_some() {}
         }
         drop(listener);
-        // espera curta pelas conexões abertas; depois corta (WS
-        // aberto não segura o encerramento p/ sempre)
-        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        // item 2: ordem do encerramento —
+        // 1) já parou de aceitar (listener fora) e de processar
+        //    evento/pedido novo (flag no sinal, gates no
+        //    handle_event/http_guard/ws_handler);
+        // 2) espera o que já estava em voo terminar (evento no
+        //    meio, upload registrando) p/ entrar no flush final.
+        //    Teto de 8 s: trabalho travado não segura o
+        //    encerramento p/ sempre (docker stop mata em ~10 s) —
+        //    o que passar disso é cortado e não entra, em vez de
+        //    entrar depois do flush e se perder em silêncio;
+        // 3) fecha as sessões WS (send/recv são tarefas destacadas,
+        //    fora do JoinSet das conexões: antes elas seguiam
+        //    processando durante e depois do flush final);
+        // 4) corta as conexões HTTP que restarem.
+        afk_task.abort();
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_secs(8);
+        while inflight_count(&state_shutdown) > 0
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if inflight_count(&state_shutdown) > 0 {
+            eprintln!(
+                "AVISO: {} trabalho(s) ainda em voo no encerramento;                  cortando p/ gravar o histórico.",
+                inflight_count(&state_shutdown));
+        }
+        let senders: Vec<SenderParts> =
+            lock_std(&state_shutdown.senders).values().cloned().collect();
+        for sender in senders {
+            sender.close();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
             while conns.join_next().await.is_some() {}
         }).await;
         conns.abort_all();
     }
-    // item 23: aquieta os loops ANTES do flush final — AFK aborta
-    // (dorme 30s), save_loop sai sozinho ao ver a flag (sem abortar
-    // no meio de uma escrita); só então grava a última vez
-    afk_task.abort();
+    // item 23+2: save_loop sai sozinho ao ver a flag; se ele estiver
+    // no meio de um flush, espera — e se passar do teto e abortar,
+    // o spawn_blocking destacado NÃO renomeia depois do selo do
+    // flush final (guarda de tentativa no rename).
     state_shutdown.save_notify.notify_waiters();
     if tokio::time::timeout(Duration::from_secs(5), &mut save_task)
         .await.is_err()
     {
         save_task.abort();
     }
-    flush_save(&state_shutdown).await;
+    // última escrita, selada: nada renomeia por cima depois dela
+    flush_save_final(&state_shutdown).await;
     release_instance_lock(&instance_lock);
     let _ = StatusCode::OK; // (mantém o import usado em builds futuros)
 }
