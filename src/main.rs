@@ -21574,12 +21574,25 @@ fn validate_env(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
                 "FST_LAN=\"{}\" não é 1 nem 0. Use FST_LAN=1 p/ abrir                  na rede local ou apague a variável.", lan));
         }
     }
-    for name in ["FST_SENHA", "FST_DONO_SENHA"] {
-        if let Some(v) = get(name) {
-            if v.trim().is_empty() {
-                return Err(format!(
-                    "{} está definida mas VAZIA: a senha NÃO estaria                      valendo e ninguém avisaria. Defina a senha ou                      apague a variável do .bat.", name));
-            }
+    // FST_SENHA vazia continua fatal (servidor aberto sem a pessoa
+    // saber). FST_DONO_SENHA vazia = "sem dono", caminho legitimo:
+    // o compose sempre injeta a variavel (default vazio) e o
+    // instalador na nuvem oferece Enter vazio — derrubar aqui
+    // quebrava o CI e instalacao real sem dono (2.22.0). So
+    // espacos continua erro: parece senha digitada errada.
+    if let Some(v) = get("FST_SENHA") {
+        if v.trim().is_empty() {
+            return Err(
+                "FST_SENHA está definida mas VAZIA: a senha NÃO estaria \
+                 valendo e ninguém avisaria. Defina a senha ou \
+                 apague a variável do .bat.".to_string());
+        }
+    }
+    if let Some(v) = get("FST_DONO_SENHA") {
+        if !v.is_empty() && v.trim().is_empty() {
+            return Err(
+                "FST_DONO_SENHA só tem espaços: defina a senha de dono \
+                 ou deixe a variável vazia/apague p/ ficar sem dono.".to_string());
         }
     }
     if let Some(v) = get("FST_ALLOWED_HOSTS") {
@@ -21649,6 +21662,9 @@ async fn main() {
     let senha = std::env::var("FST_SENHA")
         .ok()
         .filter(|s| !s.is_empty());
+    if matches!(std::env::var("FST_DONO_SENHA"), Ok(ref v) if v.is_empty()) {
+        eprintln!("AVISO: FST_DONO_SENHA vazia = sem senha de dono (painel de dono desligado).");
+    }
     let dono_senha = std::env::var("FST_DONO_SENHA")
         .ok()
         .filter(|s| !s.is_empty());
@@ -25801,6 +25817,10 @@ mod tests {
         assert!(validate_env(get(vec![("FST_PORT", "8080")])).is_ok());
         assert!(validate_env(get(vec![("FST_BIND", "999.1.1.1")])).is_err());
         assert!(validate_env(get(vec![("FST_SENHA", "   ")])).is_err());
+        assert!(validate_env(get(vec![("FST_SENHA", "")])).is_err());
+        // 2.22.1: dono vazio = sem dono (compose/CI sempre injetam)
+        assert!(validate_env(get(vec![("FST_DONO_SENHA", "")])).is_ok());
+        assert!(validate_env(get(vec![("FST_DONO_SENHA", "   ")])).is_err());
         assert!(validate_env(get(vec![("FST_LAN", "talvez")])).is_err());
         assert!(validate_env(get(vec![("FST_TURN_URL", "turn:exemplo.com:3478")])).is_err());
         assert!(validate_env(get(vec![

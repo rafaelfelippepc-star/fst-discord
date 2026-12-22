@@ -4252,7 +4252,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     !cloudSh.includes("grep -Eq '^[0-9a-f]{64}$'"));
   // Docker/compose/coturn/Caddy/instalador
   check("pos-2.20 infra coturn sem cli/tls, caddy admin local, health porta",
-    compose.includes("--no-cli") && compose.includes("--no-tls") &&
+    // 2.22.1: flags antigas removidas no coturn 4.19 (desconhecidas)
+    !compose.includes("--no-cli") && !compose.includes("--no-dtls") &&
+    !compose.includes("--no-loopback-peers") &&
+    compose.includes("--no-tls") && compose.includes("--no-multicast-peers") &&
     compose.includes("::ffff:0:0-::ffff:ffff:ffff") &&
     caddy.includes("admin localhost:2019") &&
     dockerfile.includes("${FST_PORT:-3000}") &&
@@ -4743,8 +4746,18 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     cloudSh.includes("Aguardando o TURN (coturn) ouvir em 3478") &&
     workflow.includes("docker compose up -d --build fst coturn") &&
     workflow.includes("sudo chown 65534:65534 coturn.conf") &&
+    // 2.22.1: chmod antes do chown (depois nao e dono, chmod morre)
+    workflow.indexOf("chmod 600 coturn.conf") <
+      workflow.indexOf("sudo chown 65534:65534 coturn.conf") &&
     workflow.includes("docker compose down -v --remove-orphans") &&
     compose.includes("dono nobody/65534"));
+  // 2.22.1: FST_DONO_SENHA vazia (compose/CI sempre injetam) =
+  // sem dono, nao derruba o servidor; instalador nao grava vazia.
+  check("2.22.1 dono vazio nao derruba (CI/compose/instalador)",
+    workflow.includes('FST_DONO_SENHA: ""') &&
+    compose.includes("FST_DONO_SENHA: ${FST_DONO_SENHA:-}") &&
+    cloudSh.includes('if [ -n "$FST_DONO_SENHA" ]; then') &&
+    norm("src/main.rs").includes("FST_DONO_SENHA vazia = sem senha de dono"));
   // 27 capability retry + link repo
   check("pos-2.21.2 (27) capability retry e link no mesmo repo",
     desk.includes("CAPABILITY_CONTADOR") &&

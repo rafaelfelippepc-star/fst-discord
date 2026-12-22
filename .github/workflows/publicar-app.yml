@@ -164,8 +164,11 @@ jobs:
           # coturn nao le o segredo e a voz morre em silencio —
           # config/build nao pegavam (pos-2.21.2 item 10).
           printf 'static-auth-secret=%s\n' "$TURN_PASS" > coturn.conf
-          sudo chown 65534:65534 coturn.conf
+          # chmod ANTES do chown: depois de virar do nobody o
+          # runner nao e dono e o chmod morre (2.22.0, step falhou
+          # antes do compose up). Mesma ordem do instalador.
           chmod 600 coturn.conf
+          sudo chown 65534:65534 coturn.conf
           docker compose up -d --build fst coturn
           saude=0
           for i in $(seq 1 30); do

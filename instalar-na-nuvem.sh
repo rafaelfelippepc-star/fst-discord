@@ -310,7 +310,11 @@ if [ ! -f .env ]; then
     # DOMAIN ja validado (so [a-z0-9.-]) e TURN_PASS e hex: sem aspas.
     printf 'DOMAIN=%s\n' "$DOMAIN"
     printf 'FST_SENHA=%s\n' "$(env_quote "$FST_SENHA")"
-    printf 'FST_DONO_SENHA=%s\n' "$(env_quote "$FST_DONO_SENHA")"
+    # Sem dono: nao grava a linha (vazia ja vale como sem dono no
+    # servidor, mas ausente e mais claro e nao depende disso).
+    if [ -n "$FST_DONO_SENHA" ]; then
+      printf 'FST_DONO_SENHA=%s\n' "$(env_quote "$FST_DONO_SENHA")"
+    fi
     printf 'TURN_USER=fst\n'
     printf 'TURN_PASS=%s\n' "$TURN_PASS"
     printf 'TURN_EXTERNAL_IP=%s\n' "$TURN_EXTERNAL_IP"
