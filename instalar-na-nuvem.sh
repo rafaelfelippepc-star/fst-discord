@@ -20,9 +20,24 @@ elif ! command -v sudo >/dev/null 2>&1; then
 fi
 
 # Health de verdade (item 35): corpo do FST, nao qualquer 200.
+# --noproxy (32): health/metadata/IP publico nunca vao pelo proxy
+# do ambiente (metadata com Authorization vazaria p/ o proxy e o
+# ipify devolveria o IP do proxy, nao o desta maquina).
+# Args extras de curl depois do timeout (ex.: --resolve).
 saude_fst_url() {
-  corpo=$(curl -q -fsS --max-time "$2" "$1" 2>/dev/null) || return 1
+  local url="$1" timeout="$2"
+  shift 2
+  corpo=$(curl -q -fsS --noproxy '*' --max-time "$timeout" "$@" "$url" 2>/dev/null) || return 1
   grep -q '"status"[[:space:]]*:[[:space:]]*"ok"' <<<"$corpo"
+}
+
+# apt-get unico (32): timeout/retry de rede, espera o lock do
+# dpkg (unattended-upgrades de VM nova segurando o lock derrubava
+# a instalacao na hora) e nunca pergunta interativo no meio.
+apt_get() {
+  sudo env DEBIAN_FRONTEND=noninteractive apt-get \
+    -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
+    -o Acquire::Retries=3 -o DPkg::Lock::Timeout=300 "$@"
 }
 
 lembrete_security_list() {
@@ -273,6 +288,14 @@ validar_env_existente() {
     echo "ERRO: a senha de dono do .env e igual a do servidor. Troque uma delas no .env."
     exit 1
   fi
+  # Senha curta ja gravada (32): avisa sem bloquear a instalacao
+  # existente, igual a leitura nova.
+  if [ "${#senha}" -lt 12 ]; then
+    echo "[AVISO] FST_SENHA do .env tem menos de 12 caracteres num endereco publico permanente. Considere trocar por uma longa."
+  fi
+  if [ -n "$dono" ] && [ "${#dono}" -lt 12 ]; then
+    echo "[AVISO] FST_DONO_SENHA do .env tem menos de 12 caracteres (moderacao)."
+  fi
   turn="$(env_get TURN_PASS)"
   if [[ ! "$turn" =~ ^[0-9a-f]{64}$ ]]; then
     echo "ERRO: TURN_PASS do .env nao e o segredo de 64 hex esperado. Apague o .env e rode de novo p/ gerar outro."
@@ -349,7 +372,9 @@ gerar_coturn_conf() {
 # na tela, e um update do repositorio no meio nao mistura conjunto).
 versao_candidata() {
   local v
-  v="$(apt-cache policy "$1" 2>/dev/null | awk '/Candidate:/ {print $2}')"
+  # LC_ALL=C (32): em Ubuntu pt-BR o rotulo vira "Candidato:" e
+  # o awk nao achava versao nenhuma.
+  v="$(LC_ALL=C apt-cache policy "$1" 2>/dev/null | awk '/Candidate:/ {print $2}')"
   if [ -z "$v" ] || [ "$v" = "(none)" ]; then
     echo "ERRO: pacote $1 sem versao candidata no apt." >&2
     exit 1
@@ -381,8 +406,8 @@ if ! command -v docker >/dev/null 2>&1; then
       ;;
   esac
   echo "Instalando Docker (repositorio APT oficial assinado)..."
-  sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 update
-  sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 install -y \
+  apt_get update
+  apt_get install -y \
     "ca-certificates=$(versao_candidata ca-certificates)" \
     "curl=$(versao_candidata curl)" \
     "gnupg=$(versao_candidata gnupg)"
@@ -398,14 +423,14 @@ if ! command -v docker >/dev/null 2>&1; then
   . /etc/os-release
   echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu ${VERSION_CODENAME} stable" \
     | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
-  sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 update
+  apt_get update
   # Conjunto pinado (30): DOCKER_VERSION manda no ce/cli se dado;
   # containerd/buildx/compose tambem vao em versao exata resolvida
   # (ou CONTAINERD_VERSION/BUILDX_VERSION/COMPOSE_VERSION), nunca
   # flutuando no meio da instalacao.
   versao_ce="${DOCKER_VERSION:-$(versao_candidata docker-ce)}"
   echo "Instalando Docker pinado: docker-ce=$versao_ce"
-  sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 install -y \
+  apt_get install -y \
     "docker-ce=$versao_ce" "docker-ce-cli=$versao_ce" \
     "containerd.io=${CONTAINERD_VERSION:-$(versao_candidata containerd.io)}" \
     "docker-buildx-plugin=${BUILDX_VERSION:-$(versao_candidata docker-buildx-plugin)}" \
@@ -430,18 +455,18 @@ if ! sudo docker info >/dev/null 2>&1; then
 fi
 if ! sudo docker compose version >/dev/null 2>&1; then
   echo "Instalando o plugin 'docker compose' (repositorio oficial)..."
-  sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 update
+  apt_get update
   # Sem mascara (29): se o repo do Docker nao esta configurado
   # (Docker veio de outra origem), o pacote nao existe no apt e o
   # erro tem que dizer isso, nao virar compose ausente generico.
-  if ! grep -q 'Candidate: [0-9]' <<<"$(apt-cache policy docker-compose-plugin 2>/dev/null)"; then
+  if ! grep -q 'Candidate: [0-9]' <<<"$(LC_ALL=C apt-cache policy docker-compose-plugin 2>/dev/null)"; then
     echo "ERRO: pacote docker-compose-plugin sem candidato no apt."
     echo "O repositorio oficial do Docker nao parece configurado nesta"
     echo "maquina. Configure-o (download.docker.com) ou instale o"
     echo "plugin compose v2 e rode de novo."
     exit 1
   fi
-  sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 install -y \
+  apt_get install -y \
     "docker-compose-plugin=${COMPOSE_VERSION:-$(versao_candidata docker-compose-plugin)}"
 fi
 # Grupo docker (item 28): vale tambem p/ Docker JA instalado (antes
@@ -497,14 +522,14 @@ fi
 # interno em silencio).
 detectar_ip_publico() {
   local ip=""
-  ip="$(curl -q -fsS --max-time 3 -H 'Authorization: Bearer Oracle' \
+  ip="$(curl -q -fsS --noproxy '*' --max-time 3 -H 'Authorization: Bearer Oracle' \
     http://169.254.169.254/opc/v2/vnics/ 2>/dev/null \
     | grep -Eo '"publicIp"[^,]*' | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' \
     | head -n 1 || true)"
   if [ -z "$ip" ]; then
     # -4 forcado (29): sem ele, maquina dual-stack pode devolver
     # IPv6 e o TURN anunciaria endereco que o relay nao usa.
-    ip="$(curl -q -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+    ip="$(curl -q -4 -fsS --noproxy '*' --max-time 5 https://api.ipify.org 2>/dev/null || true)"
   fi
   printf '%s' "$ip" | tr -d '[:space:]'
 }
@@ -662,10 +687,8 @@ if ! command -v netfilter-persistent >/dev/null 2>&1; then
   echo "Instalando iptables-persistent (firewall sobrevive ao reboot)..."
   echo "iptables-persistent iptables-persistent/autosave_v4 boolean false" | sudo debconf-set-selections
   echo "iptables-persistent iptables-persistent/autosave_v6 boolean false" | sudo debconf-set-selections
-  sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 update
-  sudo env DEBIAN_FRONTEND=noninteractive apt-get \
-    -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
-    -o Acquire::Retries=3 install -y \
+  apt_get update
+  apt_get install -y \
     "iptables-persistent=$(versao_candidata iptables-persistent)"
 fi
 # Habilita no boot SEMPRE (item 16): ja instalado mas desabilitado
@@ -736,8 +759,29 @@ if ! hash_valido "$caddy_hash" || ! hash_valido "$coturn_hash"; then
 fi
 echo "Conferindo o docker-compose.yml..."
 sudo docker compose config -q
-echo "Compilando e subindo (primeira vez demora alguns minutos)..."
-sudo docker compose up -d --build
+# Build so quando as entradas mudam (24): "up --build" em toda
+# rodada recompilava/recriava o fst e derrubava quem estava em
+# voz, mesmo sem mudanca nenhuma. Carimbo do hash das entradas
+# (Dockerfile/.dockerignore/Cargo/src/web) + imagem existente =
+# sobe sem build; carimbo so grava apos as conferencias abaixo.
+carimbo_build=".fst-nuvem-build.sha256"
+build_hash="$(find .dockerignore Dockerfile Cargo.toml Cargo.lock src web \
+  -type f -print0 2>/dev/null | sort -z | xargs -0 sha256sum 2>/dev/null \
+  | sha256sum | cut -d' ' -f1)"
+precisa_build=1
+if hash_valido "$build_hash" && [ -f "$carimbo_build" ] \
+   && grep -qx "$build_hash" "$carimbo_build" \
+   && { sudo docker image inspect fst-fst >/dev/null 2>&1 \
+        || [ -n "$(sudo docker compose images -q fst 2>/dev/null)" ]; }; then
+  precisa_build=0
+fi
+if [ "$precisa_build" = "1" ]; then
+  echo "Compilando e subindo (primeira vez demora alguns minutos)..."
+  sudo docker compose up -d --build
+else
+  echo "Servidor sem mudanca nas entradas do build: subindo sem recompilar."
+  sudo docker compose up -d
+fi
 # Config montada mudou (Caddyfile/coturn.conf) nem sempre recria o
 # container no up comum (29): recria SO o servico cuja config
 # mudou de verdade. Volumes (certificados/dados) ficam intactos;
@@ -779,7 +823,7 @@ for _ in $(seq 1 30); do
   # Porta do container (${FST_PORT:-3000}), nao 3000 fixo: FST_PORT
   # trocado no .env mudava o servidor e a conferencia batia no vazio.
   corpo=$(sudo docker compose exec -T fst sh -c \
-       'curl -q -fsS --max-time 3 "http://127.0.0.1:${FST_PORT:-3000}/api/health"' \
+       'curl -q -fsS --noproxy "*" --max-time 3 "http://127.0.0.1:${FST_PORT:-3000}/api/health"' \
        2>/dev/null) || corpo=""
   if grep -q '"status"[[:space:]]*:[[:space:]]*"ok"' <<<"$corpo"; then
     saude_ok=1
@@ -838,22 +882,47 @@ if [ "$stun_ok" != "1" ]; then
 fi
 sudo docker compose ps
 DOMAIN="$(env_get DOMAIN)"
-# So anuncia HTTPS depois de conferir de FORA (51): health interno
-# nao prova DNS/certificado/Security List.
-echo "Conferindo o HTTPS de fora (https://$DOMAIN/api/health)..."
+# HTTPS conferido sem depender de hairpin (24): curl daqui p/ o
+# proprio dominio/IP publico pode falhar na nuvem (a VM nao
+# alcanca o proprio IP publico) mesmo com o site no ar p/ todo
+# mundo — e, quando funciona, tambem nao prova a Security List.
+# Entao: tenta o caminho publico E o local (--resolve p/
+# 127.0.0.1, certificado valido do dominio no Caddy). Publico ok
+# = caminho inteiro provado daqui. So local ok apos algumas
+# tentativas = Caddy/certificado/servidor provados, caminho de
+# fora NAO provado (hairpin/DNS/Security List): avisa e segue,
+# sem anunciar sucesso de fora nem derrubar instalacao boa.
+echo "Conferindo o HTTPS (https://$DOMAIN/api/health)..."
 https_ok=0
+https_local_ok=0
 for _ in $(seq 1 15); do
   if saude_fst_url "https://$DOMAIN/api/health" 5; then
     https_ok=1
     break
   fi
+  if saude_fst_url "https://$DOMAIN/api/health" 5 \
+       --resolve "$DOMAIN:443:127.0.0.1"; then
+    https_local_ok=$((https_local_ok + 1))
+    # Certificado ja vale localmente: da algumas chances ao
+    # caminho publico e depois conclui hairpin/sem prova externa.
+    [ "$https_local_ok" -ge 3 ] && break
+  fi
   sleep 4
 done
-if [ "$https_ok" != "1" ]; then
+if [ "$https_ok" != "1" ] && [ "$https_local_ok" -ge 3 ]; then
+  echo "[AVISO] HTTPS responde localmente com certificado do dominio,"
+  echo "        mas nao pelo caminho publico a partir desta maquina"
+  echo "        (hairpin da nuvem, DNS ainda propagando ou Security"
+  echo "        List fechada). NAO provei o acesso de fora: teste"
+  echo "        https://$DOMAIN de outra rede (ex.: dados moveis) e"
+  echo "        confira DNS/Security List se nao abrir."
+  lembrete_security_list
+elif [ "$https_ok" != "1" ]; then
   echo "ERRO: o servidor responde por dentro, mas https://$DOMAIN/api/health"
-  echo "nao respondeu de fora. Confira: DNS do dominio apontando p/ esta"
-  echo "maquina, Security List da Oracle (80/443 tcp, 443 udp) e aguarde o"
-  echo "certificado do Caddy. Logs: sudo docker compose logs caddy"
+  echo "nao respondeu nem localmente com certificado. Confira: DNS do"
+  echo "dominio apontando p/ esta maquina, Security List da Oracle"
+  echo "(80/443 tcp, 443 udp) e aguarde o certificado do Caddy."
+  echo "Logs: sudo docker compose logs caddy"
   lembrete_security_list
   exit 1
 fi
@@ -864,6 +933,12 @@ if ! printf 'caddy %s\ncoturn %s\n' "$caddy_hash" "$coturn_hash" \
      > "$carimbo"; then
   echo "[AVISO] Nao consegui gravar $carimbo; a proxima rodada"
   echo "        pode recriar caddy/coturn sem necessidade."
+fi
+if hash_valido "$build_hash"; then
+  if ! printf '%s\n' "$build_hash" > "$carimbo_build"; then
+    echo "[AVISO] Nao consegui gravar $carimbo_build; a proxima"
+    echo "        rodada pode recompilar sem necessidade."
+  fi
 fi
 echo
 echo "=================================================="

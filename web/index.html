@@ -3,6 +3,9 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="description" content="FST — Fracos e sem talento: chat de texto e voz da turma, com tela compartilhada e YouTube juntos.">
+<meta name="color-scheme" content="dark light">
+<meta name="format-detection" content="telephone=no">
 <title>FST — Fracos e sem talento</title>
 <!-- PWA instalável no celular (tema Ônix/preto). O link do túnel muda a
      cada ligação: o ícone instalado aponta para o endereço da instalação;
@@ -37,6 +40,17 @@ try {
 </script>
 </head>
 <body>
+<div id="boot-splash" aria-hidden="true">
+  <img src="logo.png" alt="" decoding="async" fetchpriority="high">
+  <span>Carregando o FST…</span>
+</div>
+<noscript>
+  <style>#boot-splash{display:none}</style>
+  <div class="noscript-box" role="alert">
+    <h2>O FST precisa de JavaScript</h2>
+    <p>Ative o JavaScript neste navegador para entrar no chat de texto e voz da turma.</p>
+  </div>
+</noscript>
 <h1 class="sr-only">FST — Fracos e sem talento</h1>
 <div id="app">
   <!-- Barra de servidores -->
@@ -215,7 +229,7 @@ try {
       <section id="chat-panel">
         <div id="messages-wrap">
           <div id="messages-scroll-wrap">
-            <div id="messages" role="log" aria-live="off" aria-label="Mensagens"></div>
+            <div id="messages" role="log" aria-label="Mensagens"></div>
             <button id="new-messages-btn" class="hidden" title="Ir para as mensagens novas">Novas mensagens ↓</button>
           </div>
           <div id="typing-bar" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -228,7 +242,7 @@ try {
             <div id="autocomplete-box" class="hidden" role="listbox" aria-label="Sugestões"></div>
             <div id="input-box">
               <button id="attach-btn" title="Enviar imagem ou arquivo (ou cole com Ctrl+V, ou arraste para a conversa)" data-tip="Enviar imagem ou arquivo" aria-label="Enviar imagem ou arquivo"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 12.5-8.5 8.5a5.5 5.5 0 0 1-7.8-7.8L13 5a3.7 3.7 0 0 1 5.2 5.2l-8.2 8.2a1.85 1.85 0 0 1-2.6-2.6L14 9.2"/></svg></button>
-              <textarea id="msg-input" rows="1" enterkeyhint="send" placeholder="Conversar em #geral — @pessoa, #canal, :emoji, /ajuda" autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="autocomplete-box" aria-label="Mensagem (Enter envia, Shift+Enter quebra linha)" title="Enter envia · Shift+Enter quebra linha"></textarea>
+              <textarea id="msg-input" rows="1" enterkeyhint="send" placeholder="Conversar em #geral — @pessoa, #canal, :emoji, /ajuda" autocomplete="off" role="combobox" aria-haspopup="listbox" aria-autocomplete="list" aria-expanded="false" aria-controls="autocomplete-box" aria-label="Mensagem (Enter envia, Shift+Enter quebra linha)" title="Enter envia · Shift+Enter quebra linha"></textarea>
               <span id="char-counter" class="hidden" aria-hidden="true"></span>
               <button id="emoji-btn" title="Emojis" data-tip="Emojis" aria-label="Emojis"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0"/><line x1="9" y1="9.5" x2="9.01" y2="9.5" stroke-width="2.6"/><line x1="15" y1="9.5" x2="15.01" y2="9.5" stroke-width="2.6"/></svg></button>
               <button id="send-btn" title="Enviar (Enter)" data-tip="Enviar (Enter)" aria-label="Enviar"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 3 10.5 13.5"/><path d="M21 3 14 21l-3.5-7.5L3 10z"/></svg></button>
@@ -252,26 +266,28 @@ try {
 <!-- Modal: entrada -->
 <div class="modal-backdrop" id="nick-modal">
   <div class="modal" role="dialog" aria-modal="true" aria-label="Entrar no FST">
+   <form id="login-form" method="post" action="#">
     <img class="login-logo" src="logo.png" alt="FST" id="login-logo" decoding="async" fetchpriority="high">
     <h3 id="login-title">FST — Fracos e sem talento</h3>
     <p>Escolha seu apelido para entrar. Ele fica salvo neste navegador.</p>
     <label class="field-label" for="nick-input">Apelido</label>
-    <input id="nick-input" name="username" type="text" placeholder="Seu apelido" maxlength="32" autocomplete="username" autocapitalize="off" spellcheck="false">
+    <input id="nick-input" name="username" type="text" placeholder="Seu apelido" maxlength="32" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="next">
     <small class="set-sub">A identidade é o apelido: entrar com outro apelido começa como pessoa nova — perfil/foto, cargo, DMs, código pessoal e silêncios ficam no apelido antigo.</small>
     <label class="field-label hidden" id="senha-label" for="senha-input">Senha do servidor ou convite</label>
-    <input id="senha-input" name="password" type="password" placeholder="Senha do servidor ou código de convite" class="hidden" autocomplete="current-password">
+    <input id="senha-input" name="password" type="password" placeholder="Senha do servidor ou código de convite" class="hidden" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go">
     <small class="set-sub hidden" id="senha-hint">Recebeu um código de convite (começa com FST-)? Cole ele aqui, no lugar da senha. Ele fica lembrado neste aparelho.</small>
     <label class="field-label hidden" id="pin-label" for="pin-input">Código pessoal</label>
-    <input id="pin-input" name="pin" type="password" placeholder="Seu código pessoal (se seu apelido tiver um)" class="hidden" autocomplete="one-time-code">
+    <input id="pin-input" name="pin" type="password" placeholder="Seu código pessoal (se seu apelido tiver um)" class="hidden" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go">
     <small class="set-sub hidden" id="pin-hint">Este apelido tem código pessoal. Digite o código que você definiu em Configurações → Meu perfil. Esqueceu? Peça para o dono remover em Configurações → Dono do servidor.</small>
     <details id="owner-login-box">
       <summary>Entrar como dono (opcional)</summary>
       <label class="field-label" id="dono-label" for="dono-input">Senha de dono (opcional)</label>
-      <input id="dono-input" name="owner-password" type="password" placeholder="Senha de dono" autocomplete="current-password">
+      <input id="dono-input" name="owner-password" type="password" placeholder="Senha de dono" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go">
       <small class="set-sub">Só funciona se o servidor foi iniciado com FST_DONO_SENHA. A senha fica só nesta aba (sessionStorage), nunca salva de forma permanente.</small>
     </details>
     <p id="login-error" class="login-error hidden" role="alert"></p>
-    <button class="btn-primary" id="nick-save">Entrar</button>
+    <button class="btn-primary" id="nick-save" type="submit">Entrar</button>
+   </form>
   </div>
 </div>
 
@@ -848,6 +864,16 @@ try {
     <input id="ask-input" aria-label="Resposta" type="text" autocomplete="off">
     <button class="btn-primary" id="ask-ok">Confirmar</button>
     <button class="btn-secondary" id="ask-cancel">Cancelar</button>
+  </div>
+</div>
+
+<div class="modal-backdrop hidden" id="confirm-modal">
+  <div class="modal confirm-modal" role="alertdialog" aria-modal="true"
+       aria-labelledby="confirm-title" aria-describedby="confirm-text">
+    <h3 id="confirm-title">Confirmar</h3>
+    <p id="confirm-text" style="white-space:pre-line"></p>
+    <button class="btn-primary" id="confirm-ok" type="button">Confirmar</button>
+    <button class="btn-secondary" id="confirm-cancel" type="button">Cancelar</button>
   </div>
 </div>
 

@@ -43,3 +43,4 @@ release-tmp/
 LEIA-ME*.txt
 LIMPAR-LIGAR-DO-GITHUB.bat
 .fst-nuvem-config.sha256
+.fst-nuvem-build.sha256

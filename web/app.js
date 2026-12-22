@@ -251,8 +251,7 @@ function armToastTimer() {
   toastStartedAt = Date.now();
   toastTimer = setTimeout(() => {
     toastTimer = null;
-    toastRemainingMs = 0;
-    $("toast").classList.add("hidden");
+    advanceToastQueue(); // próximo da fila, ou some
   }, toastRemainingMs);
 }
 document.addEventListener("visibilitychange", () => {
@@ -269,20 +268,48 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 let toastGeneration = 0;
-function toast(msg, ms = 4200) {
+let toastCurrent = null; // {msg, ms, important}
+let toastQueue = [];
+let toastShownAt = 0;
+function showToastItem(item) {
+  toastCurrent = item;
+  toastShownAt = Date.now();
   const generation = ++toastGeneration; // 2.20.0 (56)
   const el = $("toast");
   // item 7: aviso nunca rouba o clique dos controles atrás dele
   el.style.pointerEvents = "none";
+  el.classList.toggle("toast-important", !!item.important);
   // Etapa A (68): aria-live so anuncia se o texto entra com a
   // regiao ja visivel — limpa, mostra e preenche no proximo frame
   el.textContent = "";
   el.classList.remove("hidden");
   requestAnimationFrame(() => {
-    if (generation === toastGeneration) el.textContent = msg;
+    if (generation === toastGeneration) el.textContent = item.msg;
   });
-  toastRemainingMs = ms;
+  toastRemainingMs = item.ms;
   armToastTimer();
+}
+function advanceToastQueue() {
+  const next = toastQueue.shift() || null;
+  if (next) { showToastItem(next); return; }
+  toastCurrent = null;
+  toastRemainingMs = 0;
+  $("toast").classList.add("hidden");
+}
+function toast(msg, ms = 4200) {
+  const item = { msg: String(msg ?? ""), ms: Math.max(1200, Number(ms) || 4200),
+    important: toastIsImportant(msg, ms) };
+  if (!item.msg.trim()) return;
+  if (!toastCurrent) { showToastItem(item); return; }
+  if (toastCurrent.msg === item.msg) return; // já está na tela
+  // importante não espera atrás de aviso comum já lido (600ms+):
+  // toma a tela; o comum descartado já teve seu tempo mínimo
+  if (item.important && !toastCurrent.important &&
+      Date.now() - toastShownAt >= 600) {
+    showToastItem(item);
+    return;
+  }
+  toastQueue = toastEnqueue(toastQueue, item);
 }
 
 // Etapa B (29): pergunta de texto em modal próprio. O prompt nativo não
@@ -329,6 +356,55 @@ function askText(title, initial = "", hint = "") {
   });
   const result = askTextQueue.then(run, run);
   askTextQueue = result.catch(() => {});
+  return result;
+}
+
+// Pós-2.27.0 (cliente): confirmação em modal próprio no lugar do
+// confirm nativo (quebra o visual, não existe direito no WebView
+// do app e não dá p/ focar o Cancelar em ação destrutiva).
+// Promise<boolean>, com fila igual à do askText.
+let askConfirmQueue = Promise.resolve();
+const askConfirmPending = new Map();
+function askConfirm(text, opts = {}) {
+  const key = String(text || "");
+  if (askConfirmPending.has(key)) return askConfirmPending.get(key);
+  const run = () => new Promise((resolve) => {
+    const box = $("confirm-modal");
+    if (!box) { resolve(false); return; } // sem modal: não confirma nada
+    const plan = confirmDialogPlan(text);
+    $("confirm-text").textContent = String(text || "");
+    const ok = $("confirm-ok"), cancel = $("confirm-cancel");
+    ok.textContent = opts.okLabel || plan.okLabel;
+    ok.classList.toggle("btn-danger", plan.danger && !opts.neutral);
+    ok.classList.toggle("btn-primary", !(plan.danger && !opts.neutral));
+    cancel.textContent = opts.cancelLabel || "Cancelar";
+    const returnFocus = document.activeElement;
+    box.classList.remove("hidden");
+    const done = (value) => {
+      box.classList.add("hidden");
+      ok.onclick = null; cancel.onclick = null; box.onclick = null;
+      box.onkeydown = null;
+      if (returnFocus && document.contains(returnFocus) &&
+          returnFocus.focus) returnFocus.focus();
+      resolve(value);
+    };
+    ok.onclick = () => done(true);
+    cancel.onclick = () => done(false);
+    box.onclick = (e) => { if (e.target === box) done(false); };
+    box.onkeydown = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault(); e.stopPropagation(); done(false);
+      }
+    };
+    (plan.focusCancel && !opts.neutral ? cancel : ok).focus();
+  });
+  const result = askConfirmQueue.then(run, run);
+  askConfirmQueue = result.catch(() => {});
+  askConfirmPending.set(key, result);
+  result.finally(() => {
+    if (askConfirmPending.get(key) === result)
+      askConfirmPending.delete(key);
+  }).catch(() => {});
   return result;
 }
 
@@ -1901,7 +1977,7 @@ function linkPreviewCardHtml(preview) {
   const description = String(preview.description || "").trim();
   const image = safeMediaUrl(String(preview.image || ""), "image");
   const imgHtml = /^https:\/\/[^\s"'<>]+$/i.test(image)
-    ? `<img class="link-preview-img" src="${escapeHtml(image)}" alt="" width="96" height="72" loading="lazy" decoding="async" referrerpolicy="no-referrer">`
+    ? `<img class="link-preview-img" src="${escapeHtml(image)}" alt="" width="96" height="72" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-img-remove="1">`
     : "";
   return `<a class="link-preview" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">
     <span class="link-preview-body">
@@ -2389,7 +2465,7 @@ function offlineMembers(known, onlineNames, myName) {
 // Horário relativo curto p/ lista de DMs e "visto por último".
 function relativeTimeLabel(ts, nowMs) {
   const t = Number(ts) || 0;
-  if (!t) return "";
+  if (!t || !Number.isFinite(t)) return "";
   const diff = Math.max(0, (Number(nowMs) || 0) - t);
   const min = Math.floor(diff / 60000);
   if (min < 1) return "agora";
@@ -4183,6 +4259,80 @@ function toastExpiryPlan(hidden, remainingMs) {
     : { action: "run", remainingMs: ms };
 }
 
+// Pós-2.27.0 (cliente): fila de toast — aviso importante não é
+// apagado pelo próximo aviso comum, e repetido não enfileira 2x.
+function toastIsImportant(msg, ms) {
+  return Number(ms) >= 7000 || /^[⚠🔐📞]/.test(String(msg || ""));
+}
+function toastEnqueue(queue, item, maxQueue = 4) {
+  const q = Array.isArray(queue) ? queue.slice() : [];
+  if (!item || !String(item.msg || "").trim()) return q;
+  if (q.some((x) => x.msg === item.msg)) return q; // repetido: já está na fila
+  if (item.important) {
+    const at = q.findIndex((x) => !x.important);
+    if (at < 0) q.push(item); else q.splice(at, 0, item);
+  } else q.push(item);
+  while (q.length > Math.max(1, maxQueue)) {
+    const drop = q.findIndex((x) => !x.important);
+    q.splice(drop < 0 ? 0 : drop, 1); // comum mais velho sai primeiro
+  }
+  return q;
+}
+// Datas: diferença de calendário local (não 24h fixas — DST e
+// virada de meia-noite) e timestamp inválido nunca vira "Invalid Date".
+function calendarDayDiff(ts, nowMs) {
+  const t = Number(ts), n = Number(nowMs);
+  if (!Number.isFinite(t) || t <= 0 || !Number.isFinite(n)) return null;
+  const day = (ms) => { const d = new Date(ms);
+    return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()); };
+  return Math.round((day(n) - day(t)) / 86400000);
+}
+function dateDividerKind(ts, nowMs) {
+  const diff = calendarDayDiff(ts, nowMs);
+  if (diff === null) return "invalida";
+  if (diff === 0) return "hoje";
+  if (diff === 1) return "ontem";
+  return "data";
+}
+// Teclado do celular: quanto da janela o teclado cobre (visualViewport).
+// Diferença pequena é barra do navegador, não teclado.
+function keyboardInsetPx(innerHeight, vvHeight, vvOffsetTop) {
+  const inset = (Number(innerHeight) || 0) - (Number(vvHeight) || 0) -
+    (Number(vvOffsetTop) || 0);
+  return inset >= 80 ? Math.round(inset) : 0;
+}
+// Imagem reserva: o que fazer quando um <img> falha, por marcação.
+function imageFallbackPlan(marks, src) {
+  const m = marks || {};
+  if (m.avatarInitial !== undefined) return "inicial";
+  if (m.imgFallbackSrc && !String(src || "").endsWith(m.imgFallbackSrc))
+    return "reserva";
+  if (m.imgRemove) return "remover";
+  if (String(src || "").startsWith("/uploads/") && !m.fstUploadRetry)
+    return "tentar-upload";
+  return "ocultar"; // nunca ícone quebrado (link preview, thumb, anexo)
+}
+// Confirmação própria: ação destrutiva ganha botão vermelho e foco
+// inicial no Cancelar (Enter distraído não apaga nada).
+function confirmDialogPlan(text) {
+  const t = String(text || "");
+  const danger = /^(apagar|banir|expulsar|revogar|remover|limpar|desconectar|derrubar|parar o vídeo|resetar)/i
+    .test(t.trim());
+  return { danger, okLabel: danger ? "Sim, confirmar" : "Confirmar",
+    focusCancel: danger };
+}
+// Reconstrução: assinatura barata do HTML — desenho igual ao
+// anterior não toca no DOM (foco/rolagem/imagens ficam).
+function renderSignature(html) {
+  const str = String(html ?? "");
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return str.length + ":" + (h >>> 0).toString(36);
+}
+
 /* === lógica pura (testável) — fim === */
 
 // ---------------------------------------------------------------------------
@@ -5242,8 +5392,21 @@ function wireRovingGrid(container, itemSelector) {
 // presença nova não derruba foco, rolagem nem arrasto em andamento.
 // Nó igual não é tocado; nó mudado atualiza no lugar e devolve o
 // foco p/ o equivalente (mesmo data-* / botão) se ele estava dentro.
+function setInnerHtmlIfChanged(el, html) {
+  if (!el) return false;
+  const sig = renderSignature(html);
+  if (el._fstRenderSig === sig) return false;
+  el._fstRenderSig = sig;
+  el.innerHTML = html;
+  return true;
+}
 function reconcileKeyedChildren(wrap, html, keyOf) {
   if (!wrap) return;
+  // pós-2.27.0: presença/estado que não muda o desenho não reconstrói
+  // a lista (template + outerHTML de cada linha a cada evento)
+  const sig = renderSignature(html);
+  if (wrap._fstRenderSig === sig && wrap.children.length) return;
+  wrap._fstRenderSig = sig;
   const tpl = document.createElement("template");
   tpl.innerHTML = html;
   const fresh = [...tpl.content.children];
@@ -6162,7 +6325,15 @@ document.addEventListener("error", (ev) => {
   const el = ev.target;
   if (!el || el.tagName !== "IMG") return;
   // avatar/banner/ícone externo que falhou: inicial no lugar da foto,
-  // logo no lugar do ícone, ou some (banner) — nunca ícone quebrado
+  // logo no lugar do ícone, ou some (banner) — nunca ícone quebrado.
+  // Pós-2.27.0: decisão pura (imageFallbackPlan) e img sem marcação
+  // nenhuma também some em vez de mostrar o ícone quebrado.
+  const plan = imageFallbackPlan(el.dataset, el.getAttribute("src") || "");
+  if (plan === "ocultar") {
+    el.classList.add("img-broken");
+    el.removeAttribute("src");
+    return;
+  }
   if (el.dataset.avatarInitial !== undefined && el.parentElement) {
     const pai = el.parentElement;
     if (el.dataset.avatarColor) pai.style.background = el.dataset.avatarColor;
@@ -8139,8 +8310,8 @@ function openCategoryMenu(catId, x, y) {
       { label: "⬇️ Mover categoria para baixo", fn: () => moveCat(1) },
       { label: "➕ Criar canal de texto aqui", fn: () => openChannelModal("text", cat.id) },
       { label: "➕ Criar canal de voz aqui", fn: () => openChannelModal("voice", cat.id) },
-      { label: "🗑️ Apagar categoria", danger: true, fn: () => {
-          if (confirm(`Apagar a categoria "${cat.name}"? Os canais continuam, só saem da categoria.`))
+      { label: "🗑️ Apagar categoria", danger: true, fn: async () => {
+          if (await askConfirm(`Apagar a categoria "${cat.name}"? Os canais continuam, só saem da categoria.`))
             ownerAction("delete_category", { category_id: cat.id });
         } },
     ], { rebuild: (rx, ry) => openCategoryMenu(cat.id, rx, ry) });
@@ -8746,6 +8917,7 @@ const dateLongFmt = new Intl.DateTimeFormat("pt-BR",
   { day: "numeric", month: "long", year: "numeric" });
 const formatTimeCache = new Map(); // minuto -> "HH:MM"
 function formatTime(ts) {
+  if (!Number.isFinite(Number(ts)) || Number(ts) <= 0) return "--:--";
   const minute = Math.floor(Number(ts) / 60000);
   let hm = formatTimeCache.get(minute);
   if (hm === undefined) {
@@ -8756,15 +8928,15 @@ function formatTime(ts) {
   return hm; // 2.9.0: hora curta; a data vai no divisor
 }
 function formatTimeFull(ts) {
+  if (!Number.isFinite(Number(ts)) || Number(ts) <= 0) return "data desconhecida";
   return `${dateFmt.format(new Date(ts))} às ${formatTime(ts)}`;
 }
 function dateDividerHtml(ts) {
-  const d = new Date(ts);
-  const today = new Date();
-  const yesterday = new Date(today.getTime() - 86400000);
-  const label = d.toDateString() === today.toDateString() ? "Hoje"
-    : d.toDateString() === yesterday.toDateString() ? "Ontem"
-    : dateLongFmt.format(d);
+  const kind = dateDividerKind(ts, Date.now());
+  const label = kind === "hoje" ? "Hoje"
+    : kind === "ontem" ? "Ontem"
+    : kind === "invalida" ? "Data desconhecida"
+    : dateLongFmt.format(new Date(ts));
   return `<div class="date-divider" role="separator" aria-label="${escapeHtml(label)}"><span>${escapeHtml(label)}</span></div>`;
 }
 function unreadDividerHtml() {
@@ -9030,8 +9202,8 @@ function msgContext(div) {
                channel_id: m.channel_id, message_id: m.id });
     if (!sent) toast("Sem conexão — não deu para fixar/desafixar agora.");
   };
-  const deleteMessage = () => {
-    if (!confirm("Apagar esta mensagem para todo mundo?")) return;
+  const deleteMessage = async () => {
+    if (!await askConfirm("Apagar esta mensagem para todo mundo?")) return;
     const sent = isDm
       ? send({ event: "dm_delete_message", to: otherNick, message_id: m.id })
       : send({ event: "delete_message", channel_id: m.channel_id, message_id: m.id });
@@ -9433,8 +9605,13 @@ function startEditMessage(div, m, restore = null) {
     },
   };
   if (saving) setSaving(true);
-  const save = () => {
-    if (saving) return; // clique duplo/Enter repetido não salva 2x
+  let saveConfirming = false;
+  const save = async () => {
+    if (saving || saveConfirming) return; // clique duplo não salva 2x
+    saveConfirming = true;
+    try { await saveInner(); } finally { saveConfirming = false; }
+  };
+  const saveInner = async () => {
     const content = input.value.trim();
     if (composerCharState(content).over) {
       toast(`Edição com ${messageCharCount(content)} caracteres — o limite é ${MESSAGE_MAX_CHARS}. Nada foi cortado.`, 7000);
@@ -9457,7 +9634,7 @@ function startEditMessage(div, m, restore = null) {
       // @todos/@cargo novo na edição confirma igual ao envio (48);
       // recusar mantém o editor aberto com o texto
       if (!isDmMessage(m) &&
-          !confirmMassMentionIfNeeded(content, payload, m)) return;
+          !await confirmMassMentionIfNeeded(content, payload, m)) return;
       setSaving(true);
       const sent = send(payload);
       if (!sent) {
@@ -10635,7 +10812,7 @@ function renderSearchPanel(forceRefresh = false) {
 // restore p/ não perder texto/resposta/anexo e reenvia confirmado
 // só se a pessoa aceitar; na edição, reabre o editor se recusar.
 let massRefusalInFlight = false;
-function handleMassMentionRefusal(msg) {
+async function handleMassMentionRefusal(msg) {
   if (massRefusalInFlight) return; // confirmação já aberta: não duplica
   massRefusalInFlight = true;
   try {
@@ -10644,7 +10821,7 @@ function handleMassMentionRefusal(msg) {
       const det = detectMassMentionsClient(r.content || "", state.roles);
       const text = massMentionConfirmText(det) ||
         "📣 Esta mensagem menciona muita gente (@todos ou um cargo inteiro). Enviar assim mesmo?";
-      if (confirm(text)) {
+      if (await askConfirm(text, { neutral: true, okLabel: "Enviar mesmo assim" })) {
         const clientMsgId = newClientMsgId();
         const payload = { event: "message", channel_id: r.channel_id,
           content: r.content || "", confirm_mass_mention: true,
@@ -10686,8 +10863,9 @@ function handleMassMentionRefusal(msg) {
         return;
       }
       const det = detectMassMentionsClient(content, state.roles);
-      if (confirm(massMentionConfirmText(det) ||
-          "📣 Esta edição menciona muita gente. Salvar assim mesmo?")) {
+      if (await askConfirm(massMentionConfirmText(det) ||
+          "📣 Esta edição menciona muita gente. Salvar assim mesmo?",
+          { neutral: true, okLabel: "Salvar mesmo assim" })) {
         send({ event: "edit_message", channel_id: msg.channel_id,
                message_id: msg.message_id, content,
                confirm_mass_mention: true });
@@ -10707,17 +10885,29 @@ function handleMassMentionRefusal(msg) {
 // moderador confirma antes de enviar @todos/@cargo; recusar mantém
 // o texto na caixa (quem chama não limpa nada). Devolve true se pode
 // enviar (e marca payload.confirm_mass_mention quando confirmou).
-function confirmMassMentionIfNeeded(content, payload, old) {
+let massConfirmInFlight = false;
+async function confirmMassMentionIfNeeded(content, payload, old) {
   if (isMod()) return true; // dono/moderador não confirma (servidor idem)
   const det = detectMassMentionsClient(content, state.roles);
   if (!det.everyone && !det.roleIds.length) return true;
   if (old && !massMentionIsNewClient(
       old.mention_everyone, old.mention_role_ids, det)) return true;
-  if (!confirm(massMentionConfirmText(det))) return false;
+  if (massConfirmInFlight) return false; // modal já aberto: não duplica envio
+  massConfirmInFlight = true;
+  try {
+  if (!await askConfirm(massMentionConfirmText(det), { neutral: true, okLabel: "Enviar mesmo assim" })) return false;
+  } finally { massConfirmInFlight = false; }
   if (payload) payload.confirm_mass_mention = true;
   return true;
 }
-function sendChat() {
+let chatSendInFlight = false;
+async function sendChat() {
+  if (chatSendInFlight) return;
+  chatSendInFlight = true;
+  try { await sendChatInner(); }
+  finally { chatSendInFlight = false; }
+}
+async function sendChatInner() {
   const input = $("msg-input");
   const content = input.value.trim();
   if (!content) return;
@@ -10765,7 +10955,7 @@ function sendChat() {
       client_msg_id: clientMsgId };
     if (replyingTo && replyingTo.channel_id === state.currentChannel)
       payload.reply_to_id = replyingTo.id;
-    if (!confirmMassMentionIfNeeded(content, payload)) return; // texto fica na caixa
+    if (!await confirmMassMentionIfNeeded(content, payload)) return; // texto fica na caixa
     sent = send(payload);
   }
   if (!sent) {
@@ -11003,10 +11193,13 @@ async function sendFiles(files) {
     return;
   }
   const confirmPayload = {};
+  sendingFiles = true; // trava já: confirmar é assíncrono agora
   if (!destDm && caption &&
-      !confirmMassMentionIfNeeded(caption, confirmPayload)) return;
+      !await confirmMassMentionIfNeeded(caption, confirmPayload)) {
+    sendingFiles = false;
+    return;
+  }
   const bar = $("attach-bar");
-  sendingFiles = true;
   uploadAbort = new AbortController();
   let first = true;
   let entregues = 0;
@@ -11340,7 +11533,8 @@ function updateAutocomplete() {
   box.innerHTML = items.map((it, i) =>
     `<div class="ac-item ${i === keepIndex ? "active" : ""}" data-ac="${i}"
        id="ac-option-${i}" role="option"
-       aria-selected="${i === keepIndex ? "true" : "false"}">
+       aria-selected="${i === keepIndex ? "true" : "false"}"
+       aria-posinset="${i + 1}" aria-setsize="${items.length}">
        <span>${escapeHtml(it.label)}</span>${it.hint ? `<small>${escapeHtml(it.hint)}</small>` : ""}
      </div>`).join("");
   box.classList.remove("hidden");
@@ -11815,13 +12009,13 @@ function openMemberMenu(u, x, y) {
         items.push({ label: "⏳ Castigo temporário…", fn: () => promptTimeout(u.name, u.id) });
     }
     if (can("kick"))
-      items.push({ label: "🚪 Expulsar do servidor", danger: true, fn: () => {
-        if (confirm(`Expulsar ${u.name} do servidor? A pessoa cai agora, mas pode entrar de novo depois.`))
+      items.push({ label: "🚪 Expulsar do servidor", danger: true, fn: async () => {
+        if (await askConfirm(`Expulsar ${u.name} do servidor? A pessoa cai agora, mas pode entrar de novo depois.`))
           ownerAction("kick", { target_id: u.id });
       } });
     if (state.isOwner)
-      items.push({ label: "⛔ Banir do servidor (dono)", danger: true, fn: () => {
-        if (confirm(`Banir ${u.name} do servidor? A pessoa cai e não consegue entrar de novo até você desbanir no painel.`))
+      items.push({ label: "⛔ Banir do servidor (dono)", danger: true, fn: async () => {
+        if (await askConfirm(`Banir ${u.name} do servidor? A pessoa cai e não consegue entrar de novo até você desbanir no painel.`))
           ownerAction("ban", { target_id: u.id });
       } });
   }
@@ -11847,7 +12041,7 @@ async function promptSlowmode(c) {
 }
 async function promptChannelPrivacy(c) {
   if (c.private) {
-    if (confirm(`Tornar "${c.name}" público? Todo mundo volta a ver o canal.`))
+    if (await askConfirm(`Tornar "${c.name}" público? Todo mundo volta a ver o canal.`))
       ownerAction("set_channel_privacy", { channel_id: c.id, private: false, allowed_role_ids: [] });
     return;
   }
@@ -12019,8 +12213,8 @@ function openChannelMenu(channelId, x, y) {
     items.push({ label: "📁 Tirar da categoria",
       fn: () => ownerAction("move_channel", {
         channel_id: c.id, category_id: "", index: 9999 }) });
-  if (can("manage_channels")) items.push({ label: "🗑️ Apagar canal", danger: true, fn: () => {
-      if (confirm(`Apagar o canal "${c.name}" para todo mundo?${c.type === "text" ? " O histórico dele some junto." : " Quem estiver na voz sai."}`))
+  if (can("manage_channels")) items.push({ label: "🗑️ Apagar canal", danger: true, fn: async () => {
+      if (await askConfirm(`Apagar o canal "${c.name}" para todo mundo?${c.type === "text" ? " O histórico dele some junto." : " Quem estiver na voz sai."}`))
         ownerAction("delete_channel", { channel_id: c.id });
     } });
   if (items.length > modItemsStart) items.splice(modItemsStart, 0, { sep: true });
@@ -12142,8 +12336,10 @@ function playSoundboard(sound, fromName, isMe) {
     Math.max(50, (lastEnd - ctx.currentTime) * 1000 + 100));
 }
 function renderSoundboard() {
-  $("soundboard-grid").innerHTML = SOUNDBOARD_SOUNDS.map((x) =>
-    `<button data-sb="${x.id}">${x.label}</button>`).join("");
+  if (!setInnerHtmlIfChanged($("soundboard-grid"),
+      SOUNDBOARD_SOUNDS.map((x) =>
+        `<button data-sb="${x.id}">${x.label}</button>`).join("")))
+    return; // grade igual: botões e ouvintes ficam
   $("soundboard-grid").querySelectorAll("[data-sb]").forEach((btn) =>
     btn.addEventListener("click", () => {
       if (!voice.channelId) { toast("Entre num canal de voz para usar o soundboard."); return; }
@@ -12320,10 +12516,10 @@ function renderOwnerAdmin() {
       <button class="btn-small" data-unban="${i}">Desbanir</button>
     </div>`).join("");
   bansEl.querySelectorAll("[data-unban]").forEach((btn) =>
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const b = Array.isArray(state.bans) ? state.bans[Number(btn.dataset.unban)] : null;
       if (!b) return;
-      if (!confirm(`Desbanir ${b.nick}? A pessoa volta a poder entrar.`)) return;
+      if (!await askConfirm(`Desbanir ${b.nick}? A pessoa volta a poder entrar.`)) return;
       send({ event: "owner_action", action: "unban", nick: b.nick, user_id: b.user_id });
       state.bans = state.bans.filter((x) => x !== b); // otimista; a lista é repedida
       renderOwnerAdmin();
@@ -12352,8 +12548,8 @@ function renderOwnerAdmin() {
   else logEl.innerHTML = state.ownerLog.slice(-50).reverse().map((e) => `
     <div class="owner-row"><span>${e.at ? `<small class="set-sub">${escapeHtml(fmtOwnerWhen(e.at))}</small> ` : ""}<b>${escapeHtml(e.actor)}</b> · ${escapeHtml(e.action)}${e.target ? ` · ${escapeHtml(e.target)}` : ""}</span></div>`).join("");
 }
-function resetPinAsOwner(nick) {
-  if (!confirm(`Remover o código pessoal de ${nick}? A pessoa cai se estiver dentro e volta a entrar sem código (pode definir um novo depois).`)) return false;
+async function resetPinAsOwner(nick) {
+  if (!await askConfirm(`Remover o código pessoal de ${nick}? A pessoa cai se estiver dentro e volta a entrar sem código (pode definir um novo depois).`)) return false;
   if (!send({ event: "owner_action", action: "reset_pin", name: nick })) {
     toast("Sem conexão — o pedido não foi enviado.");
     return false;
@@ -12875,13 +13071,13 @@ function renderAdminRoles(snap) {
       });
     }));
   $("admin-roles").querySelectorAll("[data-role-delete]").forEach((btn) =>
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const role = state.admin.roles[Number(btn.dataset.roleDelete)];
-      if (role && confirm(`Apagar o cargo "${role.name}"? Quem tinha ele fica sem cargo (e sem as permissões).`))
+      if (role && await askConfirm(`Apagar o cargo "${role.name}"? Quem tinha ele fica sem cargo (e sem as permissões).`))
         ownerAction("delete_role", { role_id: role.id });
     }));
 }
-function adminPersonAction(btn) {
+async function adminPersonAction(btn) {
   const p = state.admin && state.admin.people[Number(btn.dataset.person)];
   if (!p) return;
   const action = btn.dataset.adminAct;
@@ -12903,17 +13099,17 @@ function adminPersonAction(btn) {
     return;
   }
   if (action === "disconnect") {
-    if (confirm(`Desconectar ${p.name} do servidor? A pessoa cai agora, mas pode entrar de novo.`))
+    if (await askConfirm(`Desconectar ${p.name} do servidor? A pessoa cai agora, mas pode entrar de novo.`))
       ownerAction("disconnect", identity);
     return;
   }
   if (action === "kick") {
-    if (confirm(`Expulsar ${p.name} por 30 minutos?`))
+    if (await askConfirm(`Expulsar ${p.name} por 30 minutos?`))
       ownerAction("kick", session ? { target_id: session } : identity);
     return;
   }
   if (action === "reset_device") {
-    if (confirm(`Resetar o segredo do aparelho de ${p.name}? As sessões desse aparelho caem e, na próxima entrada, ele recebe um segredo novo (volta a poder editar as próprias mensagens).`))
+    if (await askConfirm(`Resetar o segredo do aparelho de ${p.name}? As sessões desse aparelho caem e, na próxima entrada, ele recebe um segredo novo (volta a poder editar as próprias mensagens).`))
       ownerAction("reset_device_secret", identity);
     return;
   }
@@ -12926,17 +13122,17 @@ function adminPersonAction(btn) {
     return;
   }
   if (action === "unban") {
-    if (confirm(`Desbanir ${p.name}? A pessoa volta a poder entrar.`))
+    if (await askConfirm(`Desbanir ${p.name}? A pessoa volta a poder entrar.`))
       ownerAction("unban", identity);
     return;
   }
   if (action === "allow_pin") {
-    if (confirm(`Liberar ${p.name} a definir o primeiro código pessoal? Só libere se você tem certeza de que é a pessoa dona do apelido.`))
+    if (await askConfirm(`Liberar ${p.name} a definir o primeiro código pessoal? Só libere se você tem certeza de que é a pessoa dona do apelido.`))
       ownerAction("allow_pin", { name: p.name });
     return;
   }
   if (action === "reset_pin") {
-    if (confirm(`Remover o código pessoal de ${p.name}? A pessoa cai se estiver dentro e volta a entrar sem código.`))
+    if (await askConfirm(`Remover o código pessoal de ${p.name}? A pessoa cai se estiver dentro e volta a entrar sem código.`))
       ownerAction("reset_pin", { name: p.name });
   }
 }
@@ -13020,10 +13216,10 @@ function renderAdminInvites(snap) {
     </div>`;
   }).join("");
   box.querySelectorAll("[data-invite-revoke]").forEach((btn) =>
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const inv = state.invites.find((x) => x.id === btn.dataset.inviteRevoke);
       if (!inv || btn.disabled) return;
-      if (!confirm(`Revogar o convite "${inv.label || "(sem rótulo)"}"? Quem já entrou com ele continua dentro, mas ninguém novo usa esse código.`)) return;
+      if (!await askConfirm(`Revogar o convite "${inv.label || "(sem rótulo)"}"? Quem já entrou com ele continua dentro, mas ninguém novo usa esse código.`)) return;
       btn.disabled = true; // clique duplo não manda duas vezes
       if (!send({ event: "invite_revoke", id: inv.id })) {
         btn.disabled = false;
@@ -13174,7 +13370,7 @@ function renderAdminChannels(snap) {
     if (e.key === "Enter") createCat();
   });
   $("admin-channels").querySelectorAll("[data-admin-cat]").forEach((btn) =>
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const cat = cats[Number(btn.dataset.cat)];
       if (!cat) return;
       const act = btn.dataset.adminCat;
@@ -13189,7 +13385,7 @@ function renderAdminChannels(snap) {
           if (name && name.trim())
             ownerAction("rename_category", { category_id: cat.id, name: name.trim() });
         });
-      } else if (confirm(`Apagar a categoria "${cat.name}"? Os canais continuam, só saem da categoria.`)) {
+      } else if (await askConfirm(`Apagar a categoria "${cat.name}"? Os canais continuam, só saem da categoria.`)) {
         ownerAction("delete_category", { category_id: cat.id });
       }
     }));
@@ -13200,7 +13396,7 @@ function renderAdminChannels(snap) {
         channel_id: c.id, category_id: sel.value, index: 9999 });
     }));
   $("admin-channels").querySelectorAll("[data-admin-chan]").forEach((btn) =>
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const c = state.admin.channels[Number(btn.dataset.channel)];
       if (!c) return;
       const act = btn.dataset.adminChan;
@@ -13234,7 +13430,7 @@ function renderAdminChannels(snap) {
           if (name && name.trim())
             ownerAction("rename_channel", { channel_id: c.id, name: name.trim() });
         });
-      } else if (confirm(`Apagar o canal "${c.name}" para todo mundo?${c.type === "text" ? " O histórico dele some junto." : " Quem estiver na voz sai."}`)) {
+      } else if (await askConfirm(`Apagar o canal "${c.name}" para todo mundo?${c.type === "text" ? " O histórico dele some junto." : " Quem estiver na voz sai."}`)) {
         ownerAction("delete_channel", { channel_id: c.id });
       }
     }));
@@ -13314,9 +13510,9 @@ function renderAdminSessions(snap) {
       : `<p class="set-sub empty-note">Nenhuma entrada registrada ainda.</p>`;
   }
   el.querySelectorAll("[data-kill-session]").forEach((btn) =>
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const s = (state.admin.sessions || [])[Number(btn.dataset.killSession)];
-      if (s && confirm(`Derrubar a sessão de ${s.name} (${s.device})? Só essa conexão cai, sem banir; a pessoa pode voltar.`))
+      if (s && await askConfirm(`Derrubar a sessão de ${s.name} (${s.device})? Só essa conexão cai, sem banir; a pessoa pode voltar.`))
         ownerAction("disconnect_session", { client_id: s.client_id });
     }));
 }
@@ -13435,7 +13631,7 @@ async function uploadServerIconFile(file) {
     toast("🖼️ " + (e.message || "Não consegui enviar o ícone."), 6000);
   }
 }
-function submitAdminPassword(kind, remove) {
+async function submitAdminPassword(kind, remove) {
   const current = $("admin-current-owner-password").value;
   if (!current) { toast("Digite sua senha de dono atual para confirmar."); return; }
   let next = "";
@@ -13447,7 +13643,7 @@ function submitAdminPassword(kind, remove) {
     }
     if (next !== confirmValue) { toast("A confirmação não bate com a nova senha."); return; }
   }
-  if (remove && !confirm("Remover a senha de entrada? Qualquer pessoa com o link vai poder entrar (o código pessoal de cada apelido continua valendo).")) return;
+  if (remove && !await askConfirm("Remover a senha de entrada? Qualquer pessoa com o link vai poder entrar (o código pessoal de cada apelido continua valendo).")) return;
   if (kind === "owner") pendingOwnerPassword = next;
   else pendingServerPassword = next;
   const sent = send({
@@ -15297,26 +15493,16 @@ function syncWatchState() {
 }
 
 function updateSpeakingUi() {
-  document.querySelectorAll("[data-occupant]").forEach((el) => {
-    const id = el.dataset.occupant;
-    const speaking = id === state.clientId
+  // uma varredura só (antes três) e só mexe na classe quando muda —
+  // isto roda a cada início/fim de fala de cada pessoa
+  document.querySelectorAll(
+    "[data-occupant], [data-member], .tile[data-peer]").forEach((el) => {
+    const id = el.dataset.occupant || el.dataset.member || el.dataset.peer;
+    const speaking = (id === state.clientId || id === "me")
       ? voice.speaking
       : !!(voice.peers.get(id) && voice.peers.get(id).speaking);
-    el.classList.toggle("speaking", speaking);
-  });
-  document.querySelectorAll("[data-member]").forEach((el) => {
-    const id = el.dataset.member;
-    const speaking = id === state.clientId
-      ? voice.speaking
-      : !!(voice.peers.get(id) && voice.peers.get(id).speaking);
-    el.classList.toggle("speaking", speaking);
-  });
-  document.querySelectorAll(".tile[data-peer]").forEach((el) => {
-    const id = el.dataset.peer;
-    const speaking = id === "me"
-      ? voice.speaking
-      : !!(voice.peers.get(id) && voice.peers.get(id).speaking);
-    el.classList.toggle("speaking", speaking);
+    if (el.classList.contains("speaking") !== speaking)
+      el.classList.toggle("speaking", speaking);
   });
 }
 
@@ -16055,6 +16241,9 @@ window.addEventListener("keydown", (e) => {
 // Atalhos de mutar/ensurdecer (tecla): não disparam digitando no chat,
 // nem repetindo com a tecla segurada.
 window.addEventListener("keydown", (e) => {
+  // tecla que não é atalho sai antes de qualquer varredura do DOM
+  if (e.code !== settings.muteCode && e.code !== settings.deafenCode)
+    return;
   if (capturingShortcut || e.repeat || isTypingTarget(e)) return;
   const isMouseCode = (code) =>
     Object.prototype.hasOwnProperty.call(PTT_BUTTON_BY_CODE, code);
@@ -16736,19 +16925,20 @@ function renderYtQueue() {
   const wrap = $("yt-queue");
   const queue = yt.server ? yt.server.queue || [] : [];
     if (!queue.length) {
-      wrap.innerHTML = `<div class="empty-state compact panel-empty-state">
+      setInnerHtmlIfChanged(wrap,
+        `<div class="empty-state compact panel-empty-state">
         <b class="empty-state-title">Fila vazia</b>
         <p class="empty-state-text">Cole um link acima e aperte + Fila para enfileirar o próximo vídeo.</p>
-      </div>`;
+      </div>`);
       return;
     }
-  wrap.innerHTML = queue.map((item, i) => `
+  if (!setInnerHtmlIfChanged(wrap, queue.map((item, i) => `
     <div class="queue-item">
-      <img src="https://i.ytimg.com/vi/${escapeHtml(item.video_id)}/mqdefault.jpg" alt="" width="64" height="36" loading="lazy" decoding="async" referrerpolicy="no-referrer">
+      <img src="https://i.ytimg.com/vi/${escapeHtml(item.video_id)}/mqdefault.jpg" alt="" width="64" height="36" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-img-remove="1">
       <div class="q-info"><b title="${escapeHtml(ytItemLabel(item))}">${i + 1}. ${escapeHtml(ytItemLabel(item))}</b>
       <small title="por ${escapeHtml(item.added_by)}">por ${escapeHtml(item.added_by)}</small></div>
       <button data-yt-remove="${escapeHtml(item.id)}" title="Remover da fila" aria-label="Remover da fila: ${escapeHtml(ytItemLabel(item) || "vídeo")}" ${yt.actionLocked ? "disabled" : ""}>✕</button>
-    </div>`).join("");
+    </div>`).join(""))) return; // fila igual: foco/rolagem ficam
   wrap.querySelectorAll("[data-yt-remove]").forEach((btn) =>
     btn.addEventListener("click", () => {
       if (!lockYtActions()) return;
@@ -17150,6 +17340,7 @@ function montarNavConfiguracoesInner(scroll) {
   const perfilMobile = document.createElement("div");
   perfilMobile.id = "settings-mobile-profile";
   perfilMobile.className = "settings-mobile-profile";
+  perfilMobile.setAttribute("role", "presentation"); // não é aba
   nav.appendChild(perfilMobile);
   categorias.forEach(([rotulo, titulos, icone, resumo], i) => {
     const painel = document.createElement("section");
@@ -17157,7 +17348,6 @@ function montarNavConfiguracoesInner(scroll) {
     painel.id = "settings-pane-" + i;
     painel.tabIndex = 0;
     painel.setAttribute("role", "tabpanel"); // Etapa A (68)
-    painel.setAttribute("aria-label", rotulo);
     painel.setAttribute("aria-labelledby", "settings-tab-" + i);
     const titulo = document.createElement("h3");
     titulo.className = "settings-pane-title";
@@ -17527,7 +17717,7 @@ async function saveAndApplySettings(opts = {}) {
   let nickChangeOk = true;
   const nickWarning = !instant && state.name
     ? nickChangeWarning(state.name, nickTyped) : "";
-  if (nickWarning && !confirm(nickWarning + "\n\nTrocar mesmo assim?")) {
+  if (nickWarning && !await askConfirm(nickWarning + "\n\nTrocar mesmo assim?", { neutral: true, okLabel: "Trocar mesmo assim" })) {
     nickChangeOk = false;
     $("set-nick").value = state.name;
   }
@@ -17766,6 +17956,7 @@ function openChannelModal(kind, categoryId = "") {
 // só grava neste aparelho depois do welcome confirmar. Errar a senha
 // ou o apelido não sobrescreve o que estava salvo e funcionando.
 let pendingLogin = null; // {nick, senha?, pin?, donoSenha?}
+let enterConfirming = false;
 let pendingOwnerLogin = null; // senha de dono aguardando owner_ok (63)
 async function enter() {
   const nick = $("nick-input").value.trim();
@@ -17773,13 +17964,17 @@ async function enter() {
   // Etapa B (78): Enter duplo/clique repetido enquanto a primeira
   // tentativa aguarda o welcome não sobrescreve o pendingLogin
   // (apelido/senha/código de tentativas diferentes se misturavam)
+  if (enterConfirming) return; // modal de troca de apelido aberto
   if (!enterAttemptAllowed(pendingLogin, Date.now())) return;
   // Apelido diferente do salvo neste aparelho = pessoa nova (item
   // 29): confirma antes de trocar a identidade guardada aqui.
   const enterWarning = nickChangeWarning(settings.nick, nick);
+  enterConfirming = !!enterWarning;
+  try {
   if (enterWarning &&
-      !confirm(enterWarning + "\n\nEntrar com o apelido novo mesmo assim?"))
+      !await askConfirm(enterWarning + "\n\nEntrar com o apelido novo mesmo assim?", { neutral: true, okLabel: "Entrar mesmo assim" }))
     return;
+  } finally { enterConfirming = false; }
   if (enterWarning) {
     state.pendingNotifyPrefs = null;
     state.notifyPrefs = normalizeNotifyPrefs(null);
@@ -18428,14 +18623,14 @@ function wireSettingsModal() {
   });
   $("btn-open-admin").addEventListener("click", openAdmin);
   $("set-pin-save").addEventListener("click", () => submitPinUpdate(false));
-  $("set-pin-remove").addEventListener("click", () => {
-    if (confirm("Remover seu código pessoal? Seu apelido volta a entrar sem código."))
+  $("set-pin-remove").addEventListener("click", async () => {
+    if (await askConfirm("Remover seu código pessoal? Seu apelido volta a entrar sem código."))
       submitPinUpdate(true);
   });
-  $("owner-pin-reset").addEventListener("click", () => {
+  $("owner-pin-reset").addEventListener("click", async () => {
     const nick = $("owner-pin-nick").value.trim();
     if (!nick) { toast("Digite o apelido para remover o código."); return; }
-    if (resetPinAsOwner(nick))
+    if (await resetPinAsOwner(nick))
       clearFieldAfterConfirm("reset_pin", "owner-pin-nick");
   });
   $("settings-back")?.addEventListener("click", settingsMobileBack);
@@ -18681,12 +18876,12 @@ function wireAdminModal() {
     if (gb <= 0) { toast("Informe a cota em GB (ex.: 2)."); return; }
     ownerAction("set_uploads_quota", { quota_bytes: Math.round(gb * 1073741824) });
   });
-  $("admin-uploads-cleanup").addEventListener("click", () => {
+  $("admin-uploads-cleanup").addEventListener("click", async () => {
     const up = state.admin && state.admin.uploads;
     const preview = up
       ? `Prévia: ${up.orphan_files || 0} órfão(s) conhecidos (${formatBytes(up.orphan_bytes || 0)}), mais arquivos soltos sem registro que a varredura achar.`
       : "A varredura acha os órfãos na hora.";
-    if (confirm(`Limpar arquivos órfãos da pasta uploads?\n${preview}\nArquivo referenciado por mensagem/perfil/servidor NUNCA é apagado. Não tem desfazer.`))
+    if (await askConfirm(`Limpar arquivos órfãos da pasta uploads?\n${preview}\nArquivo referenciado por mensagem/perfil/servidor NUNCA é apagado. Não tem desfazer.`))
       ownerAction("cleanup_orphans", { confirm: true });
   });
   $("admin-server-identity-save").addEventListener("click", () => {
@@ -18702,8 +18897,8 @@ function wireAdminModal() {
     if (e.target.files[0]) uploadServerIconFile(e.target.files[0]);
     e.target.value = "";
   });
-  $("admin-server-icon-clear").addEventListener("click", () => {
-    if (confirm("Voltar para a logo padrão do FST?")) ownerAction("clear_server_icon");
+  $("admin-server-icon-clear").addEventListener("click", async () => {
+    if (await askConfirm("Voltar para a logo padrão do FST?")) ownerAction("clear_server_icon");
   });
   $("admin-welcome-message").addEventListener("input", updateWelcomePreview);
   $("admin-welcome-save").addEventListener("click", () => {
@@ -18828,10 +19023,12 @@ function init() {
         $("pin-label")?.classList.remove("hidden");
   }
 
-  $("nick-save").addEventListener("click", enter);
-  $("nick-input").addEventListener("keydown", (e) => { if (e.key === "Enter") enter(); });
-  $("senha-input").addEventListener("keydown", (e) => { if (e.key === "Enter") enter(); });
-  $("pin-input").addEventListener("keydown", (e) => { if (e.key === "Enter") enter(); });
+  // form de verdade: Enter em qualquer campo e o botão Entrar
+  // passam pelo mesmo submit (gerenciador de senha reconhece)
+  $("login-form")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    enter();
+  });
   $("pin-input").addEventListener("input", () => { pinInputEdited = true; });
   // (3) trocar o apelido digitado troca o código pré-preenchido
   // pelo lembrado daquele apelido (ou limpa) — nunca o do anterior
@@ -18845,7 +19042,6 @@ function init() {
     }
   });
   // Auditoria (39): Enter no campo da senha de dono não entrava
-  $("dono-input").addEventListener("keydown", (e) => { if (e.key === "Enter") enter(); });
 
   $("send-btn").addEventListener("click", sendChat);
   // anexos: botão, Ctrl+V e arrastar-e-soltar
@@ -19107,9 +19303,16 @@ function init() {
                     behavior: reduce ? "auto" : "smooth" });
     clearNewMessages();
   });
-  window.addEventListener("beforeunload", () => {
+  const flushLocalState = () => {
     saveDraft(); flushDrafts(); flushSettingsSave();
+  };
+  window.addEventListener("beforeunload", flushLocalState);
+  // pós-2.27.0: no celular a aba morre em segundo plano sem
+  // beforeunload — ocultar a página já grava rascunho/configuração
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) flushLocalState();
   });
+  window.addEventListener("pagehide", flushLocalState);
   // pós-2.23.0 (38): rede caiu/voltou — avisa na hora e, ao
   // voltar, reconecta já em vez de esperar o backoff inteiro
   window.addEventListener("offline", () => {
@@ -19493,6 +19696,7 @@ function init() {
   // botão/link e focáveis como mensagem/membro/quadro já usam o
   // espaço — antes fazia a ação local E pausava o vídeo junto)
   document.addEventListener("keydown", (e) => {
+    if (e.code !== "Space" || e.repeat) return; // só espaço interessa
     const t = e.target;
     const localAction = !!(t && (t.isContentEditable ||
       (t.closest && t.closest(SPACE_LOCAL_ACTION_SELECTOR))));
@@ -19530,13 +19734,14 @@ function init() {
     loadYtApi(true);
     if (yt.server) applyYtState(yt.server, true);
   });
-  $("yt-stop").addEventListener("click", () => {
+  $("yt-stop").addEventListener("click", async () => {
     if (yt.actionLocked) return;
     // confirmação só com fila ou vídeo de outra pessoa (item 37 —
     // ver ytStopNeedsConfirm): parar o próprio vídeo sem fila vai direto
     if (ytStopNeedsConfirm(yt.server && yt.server.current,
         yt.server && yt.server.queue, state.name) &&
-        !confirm("Parar o vídeo e limpar a fila para todo mundo?")) return;
+        !await askConfirm("Parar o vídeo e limpar a fila para todo mundo?")) return;
+    if (yt.actionLocked) return; // outra ação entrou enquanto confirmava
     if (!lockYtActions()) return;
     if (!send({ event: "yt_stop" })) unlockYtActions();
   });
@@ -19551,13 +19756,41 @@ function init() {
 
   updateVoiceButtons();
   updateLayout();
+  // pós-2.27.0: teclado do celular — o app encolhe pela altura que
+  // o teclado cobre (visualViewport), então a caixa de mensagem e
+  // os modais nunca ficam atrás dele (iPhone/Android)
+  if (window.visualViewport) {
+    const vv = window.visualViewport;
+    let kbRaf = 0;
+    const syncKeyboard = () => {
+      cancelAnimationFrame(kbRaf);
+      kbRaf = requestAnimationFrame(() => {
+        const inset = keyboardInsetPx(window.innerHeight,
+          vv.height, vv.offsetTop);
+        document.documentElement.style.setProperty(
+          "--kb-inset", inset + "px");
+        const wasOpen = document.body.classList.contains("kb-open");
+        document.body.classList.toggle("kb-open", inset > 0);
+        if (inset > 0 && !wasOpen && isNearBottom($("messages")))
+          scrollMessages();
+      });
+    };
+    vv.addEventListener("resize", syncKeyboard);
+    vv.addEventListener("scroll", syncKeyboard);
+  }
+  // pós-2.27.0: config e WebSocket em paralelo (antes o socket só
+  // abria depois do /api/config responder — túnel lento somava os
+  // dois tempos). O hello automático continua esperando a config,
+  // que diz se precisa de senha.
+  connect();
   loadConfig().then(() => {
-    connect();
     if (settings.nick && (!state.senhaRequired || state.senha)) {
       // já tem apelido salvo: entra direto (o modal some no welcome)
       state.name = settings.nick;
       if (state.ws && state.ws.readyState === WebSocket.OPEN)
         sendHello();
+      else if (!state.ws || state.ws.readyState > WebSocket.OPEN)
+        connect(); // socket caiu durante a config: reconecta já
     }
   });
 }
@@ -19594,6 +19827,10 @@ if ("serviceWorker" in navigator && window.isSecureContext &&
   });
 }
 
+function hideBootSplash() {
+  const el = $("boot-splash");
+  if (el) el.remove();
+}
 document.addEventListener("DOMContentLoaded", () => {
   // 2.17.0 (item 27): init que lança mostra o problema na tela de
   // entrada em vez de deixar uma página morta sem explicação
@@ -19607,5 +19844,5 @@ document.addEventListener("DOMContentLoaded", () => {
         el.classList.remove("hidden");
       }
     } catch {}
-  }
+  } finally { hideBootSplash(); }
 });

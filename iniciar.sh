@@ -44,7 +44,8 @@ if [ "$FST_LAN" != "0" ]; then
 fi
 # Health de verdade (item 35): corpo do FST, nao qualquer 200.
 saude_fst() {
-  curl -q -fsS --max-time "$2" "$1" 2>/dev/null \
+  # --noproxy: health local nunca vai pelo proxy do ambiente.
+  curl -q -fsS --noproxy '*' --max-time "$2" "$1" 2>/dev/null \
     | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'
 }
 
@@ -66,6 +67,9 @@ fi
 
 if [ -n "${FST_SENHA:-}" ] && [ "${#FST_SENHA}" -lt 12 ]; then
   echo "[AVISO] A senha do servidor tem menos de 12 caracteres (rede local em HTTP puro). Considere uma senha longa."
+fi
+if [ -n "${FST_DONO_SENHA:-}" ] && [ "${#FST_DONO_SENHA}" -lt 12 ]; then
+  echo "[AVISO] A senha de DONO tem menos de 12 caracteres (poderes de moderacao). Considere uma senha longa e diferente da do servidor."
 fi
 if [ -n "${FST_DONO_SENHA:-}" ] && [ -n "${FST_SENHA:-}" ] \
    && [ "$FST_DONO_SENHA" = "$FST_SENHA" ]; then

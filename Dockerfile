@@ -34,10 +34,14 @@ FROM debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b50
 # flutuando livre a cada build; ponto de seguranca do Debian 13
 # dentro da familia entra, troca de familia e deliberada junto
 # com a imagem base. Timeout/retry p/ download nao pendurar.
-RUN apt-get -o Acquire::http::Timeout=30 \
-      -o Acquire::https::Timeout=30 -o Acquire::Retries=3 update \
- && apt-get -o Acquire::http::Timeout=30 \
+RUN DEBIAN_FRONTEND=noninteractive apt-get \
+      -o Acquire::http::Timeout=30 \
       -o Acquire::https::Timeout=30 -o Acquire::Retries=3 \
+      -o DPkg::Lock::Timeout=60 update \
+ && DEBIAN_FRONTEND=noninteractive apt-get \
+      -o Acquire::http::Timeout=30 \
+      -o Acquire::https::Timeout=30 -o Acquire::Retries=3 \
+      -o DPkg::Lock::Timeout=60 \
       install -y --no-install-recommends \
       'curl=8.14.1-*' 'ca-certificates=202*' \
  && rm -rf /var/lib/apt/lists/*
@@ -54,5 +58,5 @@ EXPOSE ${FST_PORT}
 # exec CMD ["sh","-c",...] — nunca forma shell solta.
 # Corpo conferido (item 35): qualquer 200 nao prova o FST.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD ["sh", "-c", "curl -q -fsS http://127.0.0.1:${FST_PORT:-3000}/api/health | grep -q '\"status\":\"ok\"'"]
+  CMD ["sh", "-c", "curl -q -fsS --noproxy '*' http://127.0.0.1:${FST_PORT:-3000}/api/health | grep -q '\"status\":\"ok\"'"]
 CMD ["fst"]

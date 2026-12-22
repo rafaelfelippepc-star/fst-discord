@@ -19,6 +19,9 @@ echo (botao New, nome ex.: fst-discord, sem README).
 echo Publico e necessario para os amigos baixarem/atualizarem
 echo sem conta. O codigo fica visivel; senhas NAO vao para la.
 echo.
+rem Limpa antes do set /p (22): Enter sozinho mantem o valor
+rem herdado do ambiente (REPO_URL/EMAIL de outro contexto).
+set "REPO_URL="
 set /p "REPO_URL=Cole a URL do repositorio (https://github.com/voce/fst-discord): "
 if not defined REPO_URL ( echo Sem URL, cancelando. & pause & exit /b 1 )
 rem Etapa D (58) + item 31: URL conferida antes de qualquer
@@ -125,6 +128,9 @@ if errorlevel 1 (
 rem --- primeiro envio do codigo ---
 if not exist .git git init -b main
 git config user.name >nul 2>nul || git config user.name "Rafael"
+rem EMAIL limpo antes (22): herdado do ambiente, ele sobrescrevia
+rem o user.email ja configurado mesmo sem o set /p rodar.
+set "EMAIL="
 git config user.email >nul 2>nul || set /p "EMAIL=Seu e-mail do GitHub: "
 if defined EMAIL git config user.email "!EMAIL!"
 rem Branch tem que ser main (58). Primeira vez SEM commits:
@@ -179,13 +185,33 @@ if defined REMOTE_ATUAL if /i not "!REMOTE_ATUAL!"=="!REPO_URL!" (
   echo [AVISO] Remote origin atual: !REMOTE_ATUAL!
   echo         Vou trocar para:     !REPO_URL!
 )
+rem Pushurls conferidas ANTES de apagar o remote (23): o
+rem "git remote remove" apaga fetch E pushurls; conferir depois
+rem era teatro (a pushurl nova sempre batia) e uma pushurl
+rem customizada (espelho/outro repo) sumia em silencio. Pushurl
+rem existente diferente da informada PARA aqui, sem apagar nada:
+rem quem decide o destino do push e o dono, nao este script.
+rem --all: com varias pushurls o git empurra p/ TODAS.
+set "PUSH_URL_ERRADA="
+for /f "delims=" %%U in ('git remote get-url --push --all origin 2^>nul') do (
+  set "PUSH_URL_TMP=%%U"
+  if /i "!PUSH_URL_TMP:~-4!"==".git" set "PUSH_URL_TMP=!PUSH_URL_TMP:~0,-4!"
+  if /i not "!PUSH_URL_TMP!"=="!REPO_URL!" set "PUSH_URL_ERRADA=%%U"
+)
+set "PUSH_URL_TMP="
+if defined PUSH_URL_ERRADA (
+  echo [ERRO] O origin ja tem URL de push diferente da informada:
+  echo        !PUSH_URL_ERRADA!
+  echo        Nada foi apagado nem enviado. Se essa pushurl e
+  echo        intencional ^(espelho^), ajuste na mao com:
+  echo        git remote set-url --push origin !REPO_URL!
+  echo        e rode este arquivo de novo. Confira: git remote -v
+  pause & exit /b 1
+)
 git remote remove origin >nul 2>nul
 git remote add origin "!REPO_URL!"
 if errorlevel 1 ( echo [ERRO] Nao consegui configurar o remote origin. & pause & exit /b 1 )
-rem Pushurl conferido (item 31): fetch certo com push p/ outro
-rem lugar enviava o codigo p/ repo errado sem ninguem ver.
-rem --all: com varias pushurls o git empurra p/ TODAS; conferir so
-rem a primeira deixava a segunda (errada) receber o codigo tambem.
+rem Conferencia final da pushurl recriada (item 31).
 set "PUSH_URL_OK=0"
 set "PUSH_URL_ERRADA="
 for /f "delims=" %%U in ('git remote get-url --push --all origin 2^>nul') do (

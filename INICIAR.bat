@@ -112,6 +112,16 @@ if defined FST_DONO_SENHA if defined FST_SENHA (
     exit /b 1
   )
 )
+rem Senha curta (32): avisa sem bloquear, igual aos outros modos;
+rem aqui nao avisava nada (LAN em HTTP puro).
+if defined FST_SENHA (
+  powershell -NoProfile -Command "if ($env:FST_SENHA.Length -lt 12) { exit 1 }"
+  if errorlevel 1 echo [AVISO] A senha do servidor tem menos de 12 caracteres ^(rede local em HTTP puro^). Considere uma senha longa.
+)
+if defined FST_DONO_SENHA (
+  powershell -NoProfile -Command "if ($env:FST_DONO_SENHA.Length -lt 12) { exit 1 }"
+  if errorlevel 1 echo [AVISO] A senha de DONO tem menos de 12 caracteres ^(poderes de moderacao^). Considere uma senha longa e diferente da do servidor.
+)
 rem Compila e roda o exe DIRETO (32): cargo run era um processo
 rem no meio — Ctrl+C/fechar a janela podia matar o cargo e deixar
 rem o fst.exe orfao segurando a porta.
@@ -124,8 +134,11 @@ if errorlevel 1 (
 rem Abre o navegador so quando o /api/health responder (64), com
 rem teto curto: servidor ja compilado sobe em segundos; vigia
 rem longo abria o navegador p/ outro servico que pegasse a porta
-rem depois (32).
-start "" /min cmd /c "for /L %%i in (1,1,30) do (curl -q -fs --connect-timeout 2 --max-time 2 http://127.0.0.1:%FST_PORT%/api/health | findstr /R status.:.ok >nul && (start http://localhost:%FST_PORT% & exit) || timeout /t 2 >nul)"
+rem depois (32). Health EXATO (32): corpo inteiro ancorado
+rem (^..status...ok..$ = {"status":"ok"} sem espacos), nao
+rem substring solta que qualquer servico com status/ok passava.
+rem --noproxy: 127.0.0.1 nunca vai pelo proxy do ambiente.
+start "" /min cmd /c "for /L %%i in (1,1,30) do (curl -q -fs --noproxy * --connect-timeout 2 --max-time 2 http://127.0.0.1:%FST_PORT%/api/health | findstr /R ^^..status...ok..$ >nul && (start http://localhost:%FST_PORT% & exit) || timeout /t 2 >nul)"
 target\release\fst.exe
 set "CODIGO_SAIDA=%ERRORLEVEL%"
 

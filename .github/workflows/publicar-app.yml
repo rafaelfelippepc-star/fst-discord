@@ -170,10 +170,12 @@ jobs:
       # na tela do dispatch — antes testava um commit e publicava
       # outro. Push/PR seguem no ref padrao do checkout.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        timeout-minutes: 5
         with:
           node-version: 24.22.1
           # Cache SO no job de testes (42): npm/cargo registry sao
@@ -185,9 +187,11 @@ jobs:
           cache: npm
           cache-dependency-path: desktop/package-lock.json
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10 (tag v1)
+        timeout-minutes: 10
         with:
           toolchain: 1.100.1
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 10
         with:
           path: |
             ~/.cargo/registry
@@ -202,6 +206,7 @@ jobs:
       # invalida pelo fingerprint o que mudou. Jobs compilar/
       # assinar-e-publicar NAO restauram isto de proposito.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 10
         with:
           path: |
             target
@@ -210,6 +215,7 @@ jobs:
           restore-keys: |
             windows-2022-target-1.100.1-
       - name: Conferir versao (tag x arquivos)
+        timeout-minutes: 5
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -242,6 +248,7 @@ jobs:
             if ($tag -ne $conf) { throw "Tag v$tag nao bate com a versao $conf dos arquivos" }
           }
       - name: Conferir updater (pubkey/endpoint x este repo, sem placeholder)
+        timeout-minutes: 5
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -255,6 +262,7 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { throw "Updater invalido" }
       - name: Lint de scripts (Node e PowerShell)
+        timeout-minutes: 5
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -325,6 +333,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
           persist-credentials: false
@@ -350,6 +359,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
           persist-credentials: false
@@ -357,12 +367,14 @@ jobs:
       # do job de testes): sem ele cada rodada baixava base e
       # recompilava do zero mesmo sem mudanca no Dockerfile/src.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 10
         with:
           path: /tmp/.buildx-cache
           key: docker-nuvem-${{ hashFiles('Dockerfile', '.dockerignore', 'docker-compose.yml', 'Caddyfile', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'src/**', 'web/**') }}
           restore-keys: |
             docker-nuvem-
       - name: Versoes das ferramentas do runner (evidencia)
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           docker --version
@@ -435,6 +447,7 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
           persist-credentials: false
@@ -448,7 +461,7 @@ jobs:
             exit 1
           fi
           echo "Imagem pinada: $imagem"
-          docker pull -q "$imagem"
+          timeout 300 docker pull -q "$imagem"
           # --help pode sair != 0; o que importa e o texto.
           ajuda="$(docker run --rm --entrypoint turnserver "$imagem" --help 2>&1 || true)"
           if [ -z "$ajuda" ]; then
@@ -456,8 +469,17 @@ jobs:
             exit 1
           fi
           faltando=0
-          for flag in $(grep -oE '"--[a-z][a-z0-9-]*' docker-compose.yml | tr -d '"' | sort -u); do
-            if ! printf '%s' "$ajuda" | grep -q -- "$flag"; then
+          # So as flags da lista command do coturn (32): grep no
+          # arquivo inteiro pegava flag citada em comentario e
+          # substring casava prefixo de outra flag (--no-tls
+          # passava por --no-tls-alguma-coisa no help).
+          flags="$(sed -n 's/^[[:space:]]*-[[:space:]]*"\(--[a-z][a-z0-9-]*\).*/\1/p' docker-compose.yml | sort -u)"
+          if [ -z "$flags" ]; then
+            echo "Nenhuma flag do coturn encontrada no command do compose"
+            exit 1
+          fi
+          for flag in $flags; do
+            if ! printf '%s' "$ajuda" | grep -Eq -- "(^|[^a-z0-9-])$flag([^a-z0-9-]|$)"; then
               echo "Flag do compose fora do --help da imagem: $flag"
               faltando=1
             fi
@@ -480,17 +502,21 @@ jobs:
       instalador: ${{ steps.bundle.outputs.instalador }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
         with:
           ref: ${{ env.TAG_RELEASE }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        timeout-minutes: 5
         with:
           node-version: 24.22.1
           package-manager-cache: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10 (tag v1)
+        timeout-minutes: 10
         with:
           toolchain: 1.100.1
       - name: Validar tag, versao e updater antes de compilar
+        timeout-minutes: 5
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -504,6 +530,7 @@ jobs:
           node PUBLICAR-VERSAO.mjs validar-updater "${{ github.repository }}"
           if ($LASTEXITCODE -ne 0) { throw "Updater invalido; nada compilado" }
       - name: Estado da release (retomada idempotente)
+        timeout-minutes: 10
         id: estado
         shell: pwsh
         env:
@@ -614,10 +641,12 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
         with:
           ref: ${{ env.TAG_RELEASE }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        timeout-minutes: 5
         with:
           node-version: 24.22.1
           package-manager-cache: false

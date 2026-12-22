@@ -99,7 +99,9 @@ const api = new Function(
   " avatarInitial, adminChannelsOrdered, settingsInstantApply," +
   " PROFILE_IMAGE_SOURCE_MAX_BYTES, profileImageSourceCheck," +
   " decodedImageSizeCheck, imageHeaderSize, cutText, voiceStateLabel," +
-  " normalizeSavedPins, savedPinFor, withSavedPin, isAnimatedImageName };"
+  " normalizeSavedPins, savedPinFor, withSavedPin, isAnimatedImageName," +
+  " toastIsImportant, toastEnqueue, calendarDayDiff, dateDividerKind," +
+  " keyboardInsetPx, imageFallbackPlan, confirmDialogPlan, renderSignature };"
 )();
 
 let passed = 0, failed = 0;
@@ -191,7 +193,9 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   PROFILE_IMAGE_SOURCE_MAX_BYTES, profileImageSourceCheck,
   decodedImageSizeCheck, imageHeaderSize, foldText, cutText,
   voiceStateLabel, normalizeSavedPins, savedPinFor, withSavedPin,
-  isAnimatedImageName } = api;
+  isAnimatedImageName, toastIsImportant, toastEnqueue, calendarDayDiff,
+  dateDividerKind, keyboardInsetPx, imageFallbackPlan, confirmDialogPlan,
+  renderSignature } = api;
 
 // --- qualidade da conexão ---
 check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
@@ -3891,7 +3895,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     pubMjs.includes("randomBytes") &&
     pubMjs.includes("conferir-publicacao"));
   check("pos-2.19.2 (51/53/54) nuvem https externo, coturn, caddy",
-    cloudSh.includes("Conferindo o HTTPS de fora") &&
+    cloudSh.includes("Conferindo o HTTPS (https://$DOMAIN/api/health)") &&
+    cloudSh.includes("hairpin da nuvem") &&
     cloudSh.includes("validar_env_existente") &&
     cloudSh.includes("gerar_coturn_conf") &&
     compose.includes("coturn.conf:/etc/coturn/turnserver.conf:ro") &&
@@ -4956,7 +4961,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("2.26.0 (33/39) slider toque, inputmode, Enter dono",
     app.includes('data-unit="%" aria-valuetext=') &&
     app.includes('inputmode="numeric" min="0" max="99"') &&
-    app.includes('$("dono-input").addEventListener("keydown"') &&
+    app.includes('$("login-form")?.addEventListener("submit"') &&
     css.includes('input[type="range"] {\n    min-height: 44px;'));
   check("2.26.0 (17/18) contraste offline e link mencionado",
     css.includes(".member.offline .m-activity { color: var(--text); }") &&
@@ -5244,6 +5249,223 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     appYt.includes('$("yt-volume").addEventListener("input", onYtVolume);') &&
     appYt.includes('$("yt-close").addEventListener("click", () => {') &&
     appYt.includes("destroyLocalYtPlayer();"));
+}
+
+
+// --- pós-2.27.0 cliente ---
+{
+  const norm = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const appC = norm("web/app.js"), htmlC = norm("web/index.html"),
+    cssC = norm("web/style.css"), swC = norm("web/sw.js");
+  // toast: importante não some atrás de comum, repetido não duplica
+  check("pos-2.27 toast importante por prazo/icone",
+    toastIsImportant("oi", 9000) && toastIsImportant("⚠️ cuidado", 3000) &&
+    !toastIsImportant("Texto copiado.", 4200));
+  const q1 = toastEnqueue([{ msg: "a" }, { msg: "b" }],
+    { msg: "c", important: true });
+  check("pos-2.27 toast importante fura fila de comuns",
+    q1.map((x) => x.msg).join(",") === "c,a,b");
+  check("pos-2.27 toast repetido nao enfileira",
+    toastEnqueue(q1, { msg: "a" }).length === 3);
+  check("pos-2.27 toast fila tem teto, comum velho sai",
+    toastEnqueue([{ msg: "1" }, { msg: "2" }, { msg: "3" }, { msg: "4" }],
+      { msg: "5", important: true }).map((x) => x.msg).join(",") ===
+      "5,2,3,4");
+  check("pos-2.27 toast fila no app (advance/preempt)",
+    appC.includes("function advanceToastQueue()") &&
+    appC.includes("toastQueue = toastEnqueue(toastQueue, item)"));
+  // datas por calendario local, invalido nao quebra
+  const noon = new Date(2026, 11, 22, 12).getTime();
+  check("pos-2.27 data hoje/ontem/invalida",
+    dateDividerKind(noon - 3600000, noon) === "hoje" &&
+    dateDividerKind(new Date(2026, 11, 21, 23, 59).getTime(), noon) ===
+      "ontem" &&
+    dateDividerKind(0, noon) === "invalida" &&
+    dateDividerKind("x", noon) === "invalida" &&
+    calendarDayDiff(new Date(2026, 0, 1).getTime(),
+      new Date(2026, 0, 3).getTime()) === 2);
+  check("pos-2.27 formatTime invalido nao vira Invalid Date",
+    appC.includes('return "--:--"') &&
+    appC.includes('"data desconhecida"'));
+  // teclado celular
+  check("pos-2.27 teclado inset so acima de 80px",
+    keyboardInsetPx(800, 500, 0) === 300 &&
+    keyboardInsetPx(800, 760, 0) === 0 &&
+    keyboardInsetPx(800, 500, 20) === 280);
+  check("pos-2.27 visualViewport ligado ao --kb-inset",
+    appC.includes("window.visualViewport") &&
+    appC.includes('"--kb-inset"') &&
+    cssC.includes("height: calc(100dvh - var(--kb-inset))"));
+  // imagem reserva
+  check("pos-2.27 imagem reserva plano",
+    imageFallbackPlan({ avatarInitial: "R" }, "x") === "inicial" &&
+    imageFallbackPlan({ imgFallbackSrc: "logo.png" }, "http://a/b.png") ===
+      "reserva" &&
+    imageFallbackPlan({ imgRemove: "1" }, "x") === "remover" &&
+    imageFallbackPlan({}, "/uploads/1.png") === "tentar-upload" &&
+    imageFallbackPlan({}, "https://x/y.png") === "ocultar" &&
+    cssC.includes(".img-broken { visibility: hidden; }"));
+  // confirm proprio, sem confirm nativo
+  check("pos-2.27 confirm destrutivo foca cancelar",
+    confirmDialogPlan("Apagar o canal?").danger &&
+    confirmDialogPlan("Apagar o canal?").focusCancel &&
+    !confirmDialogPlan("Tornar publico?").danger);
+  check("pos-2.27 sem confirm() nativo, modal proprio",
+    !/[^a-zA-Z]confirm\(/.test(appC.replace(/askConfirm\(/g, "")) &&
+    appC.includes("function askConfirm(text, opts = {})") &&
+    htmlC.includes('id="confirm-modal"') &&
+    htmlC.includes('role="alertdialog"'));
+  // login form + PIN nao e one-time-code
+  check("pos-2.27 login form e PIN current-password",
+    htmlC.includes('<form id="login-form"') &&
+    htmlC.includes('id="nick-save" type="submit"') &&
+    !htmlC.includes("one-time-code") &&
+    /id="pin-input"[^>]*autocomplete="current-password"/.test(htmlC) &&
+    appC.includes('$("login-form")?.addEventListener("submit"'));
+  // flush ao ocultar + abertura paralela
+  check("pos-2.27 flush visibilitychange/pagehide",
+    appC.includes('window.addEventListener("pagehide", flushLocalState)') &&
+    appC.includes("if (document.hidden) flushLocalState()"));
+  check("pos-2.27 abertura paralela config/WS",
+    appC.indexOf("connect();\n  loadConfig()") > -1);
+  // reconstrucao por assinatura
+  check("pos-2.27 assinatura de render estavel e sensivel",
+    renderSignature("<div>a</div>") === renderSignature("<div>a</div>") &&
+    renderSignature("<div>a</div>") !== renderSignature("<div>b</div>") &&
+    appC.includes("wrap._fstRenderSig === sig") &&
+    appC.includes("function setInnerHtmlIfChanged"));
+  // noscript/meta/splash
+  check("pos-2.27 noscript meta splash",
+    htmlC.includes("<noscript>") &&
+    htmlC.includes('name="description"') &&
+    htmlC.includes('id="boot-splash"') &&
+    appC.includes("hideBootSplash") &&
+    cssC.includes("#boot-splash"));
+  // aria
+  check("pos-2.27 aria combobox/log/tabpanel",
+    htmlC.includes('aria-haspopup="listbox"') &&
+    !htmlC.includes('role="log" aria-live') &&
+    appC.includes("aria-posinset") &&
+    !appC.includes('painel.setAttribute("aria-label", rotulo)'));
+  // editor 16px + toque + tokens + content-visibility
+  check("pos-2.27 editor 16px toque tokens content-visibility",
+    cssC.includes("--font-editor: 16px") &&
+    cssC.includes("font-size: var(--font-editor)") &&
+    cssC.includes("--touch-target: 44px") &&
+    cssC.includes("content-visibility: auto") &&
+    cssC.includes(".btn-primary, .btn-secondary, .btn-danger"));
+  // SW offline safe-area e cache so do FST
+  check("pos-2.27 SW offline safe-area/cache fst-",
+    swC.includes("viewport-fit=cover") &&
+    swC.includes("env(safe-area-inset-top") &&
+    swC.includes('k.startsWith("fst-")'));
+  // varreduras por tecla com saida barata
+  check("pos-2.27 tecla sem varredura desnecessaria",
+    appC.includes('if (e.code !== "Space" || e.repeat) return;') &&
+    appC.includes("e.code !== settings.muteCode"));
+}
+
+
+// pos-2.27.0 desktop/scripts/infra (11/12/18/19/21/22/23/24/32)
+{
+  const norm=(f)=>fs.readFileSync(path.join(dir,f),"utf8").replace(/\r\n/g,"\n");
+  const linkSh=norm("iniciar-com-link.sh"), iniciarSh=norm("iniciar.sh"),
+    nuvem=norm("instalar-na-nuvem.sh"), pub=norm("PUBLICAR-VERSAO.mjs"),
+    desk=norm("desktop/src-tauri/src/main.rs"),
+    iniciarBat=norm("INICIAR.bat"), linkBat=norm("INICIAR-COM-LINK.bat"),
+    prepararBat=norm("PREPARAR-GITHUB.bat"),
+    publicarBat=norm("PUBLICAR-ATUALIZACAO.bat"),
+    compilarBat=norm("desktop/COMPILAR-APP.bat"),
+    wf=norm(".github/workflows/publicar-app.yml"),
+    dockerfile=norm("Dockerfile"), compose=norm("docker-compose.yml"),
+    gitign=norm(".gitignore");
+  check("pos-2.27 (11) link .sh limpeza com retry em toda saida",
+    (linkSh.match(/limpar_link_com_retry/g)||[]).length >= 5 &&
+    linkSh.includes('limpar_link_com_retry "${link:-$link_anterior}"') &&
+    linkSh.includes("trap 'interrompida=1' INT TERM HUP") &&
+    linkSh.includes('sleep "$dormir" &') &&
+    linkSh.includes('wait "$pid_dormir"'));
+  check("pos-2.27 (12) retomada confere/regrava lockfiles",
+    pub.includes("function versoesCompletas") &&
+    pub.includes("v.pkgLock === versao") &&
+    pub.includes("v.cargoLock === versao") &&
+    pub.includes("v.cargoAppLock === versao") &&
+    pub.includes("desktop/package-lock.json nao encontrado") &&
+    pub.includes("else if (!versoesCompletas(versoesArquivos(), versao))"));
+  check("pos-2.27 (18) probe Rust guarda single-flight e comentario honesto",
+    desk.includes("static PROBE_EM_ANDAMENTO") &&
+    desk.includes("fn servidor_responde_com_guarda") &&
+    desk.includes("static CONNECT_EM_ANDAMENTO") &&
+    desk.includes("fn resposta_health_ok") &&
+    desk.includes("health exato legivel OU") &&
+    !desk.includes("já conferiu /api/health + ícones"));
+  check("pos-2.27 (19) janela nasce na area visivel (work area, clamp)",
+    desk.includes("fn posicao_janela_visivel") &&
+    desk.includes("m.work_area()") &&
+    desk.includes("janela_posicao_cabe_na_area_visivel_19") &&
+    !desk.includes("x >= mx - 100.0"));
+  check("pos-2.27 (21) atalho desregistrar conferido e falha visivel",
+    (desk.match(/gs\.is_registered\(shortcut\)/g)||[]).length >= 3 &&
+    desk.includes("nao consegui liberar o atalho antigo") &&
+    desk.includes("ele segue capturando a tecla"));
+  check("pos-2.27 (22) set /p limpa a variavel antes de ler",
+    prepararBat.indexOf('set "REPO_URL="') <
+      prepararBat.indexOf('set /p "REPO_URL=') &&
+    prepararBat.indexOf('set "EMAIL="') <
+      prepararBat.indexOf('set /p "EMAIL=') &&
+    publicarBat.indexOf('set "VERSAO="') <
+      publicarBat.indexOf('set /p "VERSAO=') &&
+    publicarBat.includes('set "CONFIRMA="') &&
+    compilarBat.includes('set "CONTINUA_ARQ="') &&
+    compilarBat.includes('set "CONTINUA="'));
+  check("pos-2.27 (23) PREPARAR confere pushurls antes de apagar remote",
+    prepararBat.indexOf("Pushurls conferidas ANTES de apagar") > -1 &&
+    prepararBat.indexOf("Pushurls conferidas ANTES de apagar") <
+      prepararBat.indexOf("git remote remove origin") &&
+    prepararBat.includes("Nada foi apagado nem enviado"));
+  check("pos-2.27 (24) nuvem hairpin nao derruba e build so com mudanca",
+    nuvem.includes('--resolve "$DOMAIN:443:127.0.0.1"') &&
+    nuvem.includes("hairpin da nuvem") &&
+    nuvem.includes("NAO provei o acesso de fora") &&
+    nuvem.includes('carimbo_build=".fst-nuvem-build.sha256"') &&
+    nuvem.includes("subindo sem recompilar") &&
+    gitign.includes(".fst-nuvem-build.sha256"));
+  const passos=(wf.match(/^      - (name:|uses:)/gm)||[]).length;
+  const timeouts=(wf.match(/^        timeout-minutes:/gm)||[]).length;
+  check("pos-2.27 (32) CI timeout em todo passo e flags coturn com fronteira",
+    passos > 0 && timeouts >= passos &&
+    wf.includes("timeout 300 docker pull") &&
+    wf.includes("So as flags da lista command do coturn") &&
+    wf.includes("([^a-z0-9-]|$)") &&
+    !wf.includes("grep -oE '\"--[a-z]"));
+  check("pos-2.27 (32) repo caixa, sem flag de teste no publicador",
+    pub.includes("a.toLowerCase() === esperado(dono, repo).toLowerCase()") &&
+    pub.includes("urlsEsperadas") &&
+    !pub.includes("remote-local-teste") &&
+    !pub.includes("remoteLocalTeste"));
+  check("pos-2.27 (32) health .bat exato e senha curta avisada",
+    iniciarBat.includes("^^..status...ok..$") &&
+    linkBat.includes("HEALTH_TMP.Trim() -ceq") &&
+    !linkBat.includes('findstr /R "status.:.ok"') &&
+    iniciarBat.includes("A senha do servidor tem menos de 12") &&
+    iniciarBat.includes("A senha de DONO tem menos de 12") &&
+    iniciarSh.includes("A senha de DONO tem menos de 12") &&
+    nuvem.includes("FST_SENHA do .env tem menos de 12"));
+  check("pos-2.27 (32) apt lock/locale e curl sem proxy local/metadata",
+    nuvem.includes("DPkg::Lock::Timeout=300") &&
+    nuvem.includes("LC_ALL=C apt-cache policy") &&
+    nuvem.includes("apt_get() {") &&
+    !nuvem.includes("sudo apt-get -o Acquire") &&
+    linkSh.includes("--noproxy '*'") &&
+    iniciarSh.includes("--noproxy '*'") &&
+    nuvem.includes("Authorization: Bearer Oracle") &&
+    (nuvem.match(/--noproxy/g)||[]).length >= 4 &&
+    iniciarBat.includes("--noproxy *") &&
+    linkBat.includes('--noproxy "*"') &&
+    dockerfile.includes("--noproxy '*'") &&
+    compose.includes("--noproxy '*'") &&
+    dockerfile.includes("DEBIAN_FRONTEND=noninteractive"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

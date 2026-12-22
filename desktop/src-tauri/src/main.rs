@@ -545,7 +545,12 @@ fn register_shortcuts(
             Ok(shortcut) if valendo_ids.contains(&shortcut.id()) => Err(format!(
                 "{nome} (\"{texto}\") usa a mesma tecla de outra função"
             )),
-            Ok(shortcut) if antigos_ids.contains(&shortcut.id()) => {
+            // So pula o registro se estiver registrado DE VERDADE
+            // (21): a lista interna podia dizer que sim apos um
+            // unregister que liberou no sistema mas falhou aqui —
+            // atalho morto em silencio, "ocupado" p/ os outros.
+            Ok(shortcut) if antigos_ids.contains(&shortcut.id())
+                && gs.is_registered(shortcut) => {
                 Ok(shortcut)
             }
             Ok(shortcut) => match gs.register(shortcut) {
@@ -577,6 +582,18 @@ fn register_shortcuts(
             texto_antigo, antigo_id, &antigos_ids, &valendo_ids,
         ) {
             Some(mantido) => {
+                // Antigo da lista mas fora do sistema (21): registra
+                // de novo; se nem isso der, nao finge que manteve.
+                let antigo_shortcut = Shortcut::from_str(&mantido).ok();
+                let registrado = antigo_shortcut
+                    .map(|s| gs.is_registered(s)
+                        || gs.register(s).is_ok())
+                    .unwrap_or(false);
+                if !registrado {
+                    falhas.push(format!(
+                        "{falha}; o atalho antigo \"{mantido}\" tambem nao registrou"));
+                    continue;
+                }
                 log_diag(app, &format!(
                     "atalho novo de {nome} falhou; mantido o antigo {mantido}"));
                 valendo_ids.push(antigo_id.unwrap());
@@ -603,21 +620,47 @@ fn register_shortcuts(
     for texto in &antigos {
         match Shortcut::from_str(texto) {
             Ok(shortcut) => {
-                if !valendo_ids.contains(&shortcut.id()) {
-                    match gs.unregister(shortcut) {
-                        Ok(()) => log_diag(app, &format!("atalho antigo liberado: {texto}")),
-                        Err(e) => {
+                if valendo_ids.contains(&shortcut.id()) {
+                    continue;
+                }
+                // Ja fora do sistema = liberado (21), mesmo que a
+                // lista interna ainda o tivesse.
+                if !gs.is_registered(shortcut) {
+                    continue;
+                }
+                match gs.unregister(shortcut) {
+                    Ok(()) => log_diag(app, &format!("atalho antigo liberado: {texto}")),
+                    Err(e) => {
+                        if gs.is_registered(shortcut) {
+                            // Segue capturando a tecla no sistema:
+                            // mantem na lista p/ tentar de novo E
+                            // avisa quem chamou (21) — antes o
+                            // sucesso era anunciado com a tecla
+                            // antiga ainda presa.
                             log_diag(app, &format!(
                                 "não consegui liberar {texto}: {e} (tento de novo no próximo registro)"));
                             nao_liberados.push(texto.clone());
+                            falhas.push(format!(
+                                "nao consegui liberar o atalho antigo \"{texto}\" (ele segue capturando a tecla; tento de novo no proximo salvamento)"));
+                        } else {
+                            log_diag(app, &format!(
+                                "atalho antigo liberado apesar do erro: {texto} ({e})"));
                         }
                     }
                 }
             }
-            Err(_) => nao_liberados.push(texto.clone()),
+            Err(_) => {
+                nao_liberados.push(texto.clone());
+                falhas.push(format!(
+                    "atalho antigo \"{texto}\" ilegivel; nao consegui liberar"));
+            }
         }
     }
-    valendo.extend(nao_liberados);
+    for texto in nao_liberados {
+        if !valendo.contains(&texto) {
+            valendo.push(texto);
+        }
+    }
     *ATALHOS_REGISTRADOS
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = valendo;
@@ -1715,6 +1758,38 @@ fn url_sem_token(url: &tauri::Url) -> String {
 static DOWNLOADS_ATIVOS: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 const DOWNLOADS_TETO_SIMULTANEOS: u32 = 4;
+/// Item 20 (pos-2.27.0): destinos dos downloads reservados. O
+/// Finished so libera a vaga se o caminho e um dos reservados —
+/// Finished de download recusado/estranho nao rouba a vaga de
+/// outro que esta baixando.
+static DOWNLOADS_DESTINOS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Reserva uma vaga de download atomicamente (item 20): conferir
+/// o teto e ocupar a vaga e UM passo — antes era load() p/
+/// conferir e fetch_add() so depois das validacoes, e rajada de
+/// Requested em paralelo passava toda pelo teto de 4.
+fn reservar_download(
+    contador: &std::sync::atomic::AtomicU32,
+) -> bool {
+    contador.fetch_update(
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+        |n| {
+            if n >= DOWNLOADS_TETO_SIMULTANEOS {
+                None
+            } else {
+                Some(n + 1)
+            }
+        },
+    ).is_ok()
+}
+fn liberar_download(contador: &std::sync::atomic::AtomicU32) {
+    contador.fetch_update(
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+        |n| Some(n.saturating_sub(1)),
+    ).ok();
+}
 
 /// Navegacao da janela principal pode ir p/ esta URL? (item 29)
 /// Tela local, blob/data/about e o servidor SALVO: sim. Qualquer
@@ -1913,6 +1988,43 @@ Object.defineProperty(window, '__TAURI__', { value: Object.freeze({
 }) });
 "#;
 
+/// Posicao salva dentro da area VISIVEL (19): work area dos
+/// monitores (sem barra de tarefas/dock), nao o monitor inteiro,
+/// e a janela INTEIRA (largura/altura), nao so o canto superior
+/// esquerdo — antes x/y perto da borda direita/inferior nascia
+/// quase toda fora da tela, atras da barra de tarefas inclusive.
+/// Devolve a posicao ajustada (clamp) p/ caber na area de maior
+/// intersecao; intersecao pequena demais (<160x80 visiveis, ex.:
+/// monitor que saiu) = None e a janela nasce na posicao padrao.
+/// Areas em coordenadas logicas: (x, y, largura, altura).
+fn posicao_janela_visivel(
+    x: f64, y: f64, largura: f64, altura: f64,
+    areas: &[(f64, f64, f64, f64)],
+) -> Option<(f64, f64)> {
+    if !x.is_finite() || !y.is_finite()
+        || !largura.is_finite() || !altura.is_finite()
+    {
+        return None;
+    }
+    let mut melhor: Option<((f64, f64, f64, f64), f64, f64)> = None;
+    for &(ax, ay, aw, ah) in areas {
+        if !(aw > 0.0 && ah > 0.0) { continue; }
+        let vis_w = (x + largura).min(ax + aw) - x.max(ax);
+        let vis_h = (y + altura).min(ay + ah) - y.max(ay);
+        if vis_w < 160.0 || vis_h < 80.0 { continue; }
+        let area_vis = vis_w * vis_h;
+        if melhor.map(|(_, _, a)| area_vis > a).unwrap_or(true) {
+            melhor = Some(((ax, ay, aw, ah), vis_w, area_vis));
+        }
+    }
+    let ((ax, ay, aw, ah), _, _) = melhor?;
+    let novo_x = if largura >= aw { ax }
+        else { x.clamp(ax, ax + aw - largura) };
+    let novo_y = if altura >= ah { ay }
+        else { y.clamp(ay, ay + ah - altura) };
+    Some((novo_x, novo_y))
+}
+
 fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
     let handle_nav = app.clone();
     let handle_new = app.clone();
@@ -1925,22 +2037,28 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
         .unwrap_or(1280.0);
     let altura = cfg.window_height.filter(|v| (560.0..=4320.0).contains(v))
         .unwrap_or(800.0);
-    // Posicao logica x monitores (fisicos): converte cada monitor
-    // pela escala DELE antes de comparar (item 5).
-    let posicao_valida = match (cfg.window_x, cfg.window_y) {
+    // Posicao logica x area visivel dos monitores (fisica):
+    // converte a work area de cada monitor pela escala DELE
+    // antes de comparar (item 5) e ajusta p/ a janela caber
+    // inteira nela (19).
+    let posicao_ajustada = match (cfg.window_x, cfg.window_y) {
         (Some(x), Some(y)) => app.available_monitors()
-            .map(|monitores| monitores.iter().any(|m| {
-                let escala = m.scale_factor();
-                let pos = m.position();
-                let tam = m.size();
-                let (mx, my) = (pos.x as f64 / escala, pos.y as f64 / escala);
-                let (mw, mh) = (tam.width as f64 / escala,
-                                tam.height as f64 / escala);
-                x >= mx - 100.0 && y >= my - 50.0
-                    && x < mx + mw && y < my + mh
-            }))
-            .unwrap_or(false),
-        _ => false,
+            .map(|monitores| {
+                let areas: Vec<(f64, f64, f64, f64)> = monitores
+                    .iter()
+                    .map(|m| {
+                        let escala = m.scale_factor();
+                        let area = m.work_area();
+                        (area.position.x as f64 / escala,
+                         area.position.y as f64 / escala,
+                         area.size.width as f64 / escala,
+                         area.size.height as f64 / escala)
+                    })
+                    .collect();
+                posicao_janela_visivel(x, y, largura, altura, &areas)
+            })
+            .unwrap_or(None),
+        _ => None,
     };
     let mut builder = WebviewWindowBuilder::new(
         app, "main", WebviewUrl::App("index.html".into()))
@@ -1949,8 +2067,8 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
         .inner_size(largura, altura)
         .min_inner_size(800.0, 560.0)
         .visible(false);
-    if posicao_valida {
-        builder = builder.position(cfg.window_x.unwrap(), cfg.window_y.unwrap());
+    if let Some((pos_x, pos_y)) = posicao_ajustada {
+        builder = builder.position(pos_x, pos_y);
     }
     if cfg.window_maximized {
         builder = builder.maximized(true);
@@ -1983,14 +2101,15 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
         })
         .on_download(move |_webview, event| match event {
             DownloadEvent::Requested { url, destination } => {
-                if DOWNLOADS_ATIVOS.load(std::sync::atomic::Ordering::SeqCst)
-                    >= DOWNLOADS_TETO_SIMULTANEOS
-                {
+                // item 20: vaga reservada atomicamente ja na
+                // entrada; toda recusa abaixo devolve a vaga
+                if !reservar_download(&DOWNLOADS_ATIVOS) {
                     log_diag_limitado(&handle_dl, "download-rajada",
                         "download recusado: teto de simultaneos");
                     return false;
                 }
                 if !download_permitido(&handle_dl, &url) {
+                    liberar_download(&DOWNLOADS_ATIVOS);
                     log_diag_limitado(&handle_dl, "download-recusado",
                         &format!("download recusado (origem alheia): {}", url_sem_token(&url)));
                     return false;
@@ -2016,6 +2135,7 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                     || extensao_perigosa_download(
                         &nome_download_seguro(&nome_pedido))
                 {
+                    liberar_download(&DOWNLOADS_ATIVOS);
                     log_diag_limitado(&handle_dl, "download-executavel",
                         &format!("download de executavel bloqueado: {nome_pedido}"));
                     use tauri_plugin_notification::NotificationExt;
@@ -2039,20 +2159,41 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                 match destino_download_unico(&pasta, &nome_pedido) {
                     Some(destino) => *destination = destino,
                     None => {
+                        liberar_download(&DOWNLOADS_ATIVOS);
                         log_diag_limitado(&handle_dl, "download-sem-destino",
                             "download recusado: nao consegui reservar destino seguro");
                         return false;
                     }
                 }
-                DOWNLOADS_ATIVOS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Ok(mut destinos) = DOWNLOADS_DESTINOS.lock() {
+                    destinos.push(destination.clone());
+                }
                 log_diag(&handle_dl, &format!("download iniciado: {}", destination.display()));
                 true
             }
             DownloadEvent::Finished { url, path, success } => {
-                DOWNLOADS_ATIVOS.fetch_update(
-                    std::sync::atomic::Ordering::SeqCst,
-                    std::sync::atomic::Ordering::SeqCst,
-                    |n| Some(n.saturating_sub(1))).ok();
+                // item 20: so libera quem reservou (destino na
+                // lista); sem caminho, libera p/ nao vazar a vaga
+                let reservado = match &path {
+                    Some(caminho) => {
+                        let mut achou = false;
+                        if let Ok(mut destinos) =
+                            DOWNLOADS_DESTINOS.lock()
+                        {
+                            if let Some(pos) = destinos.iter()
+                                .position(|d| d == caminho)
+                            {
+                                destinos.remove(pos);
+                                achou = true;
+                            }
+                        }
+                        achou
+                    }
+                    None => true,
+                };
+                if reservado {
+                    liberar_download(&DOWNLOADS_ATIVOS);
+                }
                 log_diag(
                     &handle_dl,
                     &format!("download {}: {} -> {path:?}",
@@ -2303,13 +2444,31 @@ fn save_config_blocking(
         .collect::<Vec<_>>().join("; "))
 }
 
+/// Resposta HTTP e o /api/health do FST? Status 200 EXATO (linha
+/// de status inteira, nao prefixo "2000"/"200XYZ") e corpo exato
+/// sem espacos — 200 de qualquer servico nao basta (27/11).
+fn resposta_health_ok(texto: &str) -> bool {
+    let Some((cabecalho, corpo)) = texto.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let status_ok = cabecalho.lines().next().is_some_and(|linha| {
+        let mut partes = linha.split_whitespace();
+        matches!(partes.next(), Some("HTTP/1.0") | Some("HTTP/1.1"))
+            && partes.next() == Some("200")
+    });
+    let corpo_limpo: String = corpo.chars()
+        .filter(|c| !c.is_whitespace()).collect();
+    status_ok && corpo_limpo == "{\"status\":\"ok\"}"
+}
+
 /// O servidor responde neste endereço? (item 43: endereço morto não
-/// é salvo nem navegado.) http: GET /api/health esperando 200.
-/// https: a tela local já conferiu /api/health + ícones antes de
-/// chamar connect (TLS não dá p/ conferir com std); aqui prova só
-/// a conexão TCP com o host:porta. Por isso a abertura NÃO navega
-/// direto p/ https salvo (item 23): TCP aberto não prova que é o
-/// FST — quem prova e a tela local, antes do connect.
+/// é salvo nem navegado.) http: GET /api/health com corpo exato.
+/// https: aqui prova SO a conexao TCP com host:porta (TLS nao da
+/// p/ conferir com std) — quem prova que e o FST e a tela local
+/// ANTES do connect (servidorResponde: health exato legivel OU
+/// no-cors + os 3 icones com dimensao exata; nao os dois sempre).
+/// Por isso a abertura NAO navega direto p/ https salvo (23):
+/// TCP aberto nao prova que e o FST.
 fn servidor_responde_probe(url: &tauri::Url) -> bool {
     use std::io::{Read, Write};
     use std::net::ToSocketAddrs;
@@ -2343,8 +2502,12 @@ fn servidor_responde_probe(url: &tauri::Url) -> bool {
         if scheme == "https" {
             return true;
         }
-        let _ = fluxo.set_read_timeout(Some(resta()));
-        let _ = fluxo.set_write_timeout(Some(resta()));
+        // Timeout zero nunca vai p/ o socket (18): no Windows
+        // SO_RCVTIMEO=0 e espera infinita.
+        let timeout = resta();
+        if timeout.is_zero() { return false; }
+        let _ = fluxo.set_read_timeout(Some(timeout));
+        let _ = fluxo.set_write_timeout(Some(timeout));
         let host_header = if host.contains(':') {
             format!("[{host}]:{porta}")
         } else {
@@ -2359,8 +2522,9 @@ fn servidor_responde_probe(url: &tauri::Url) -> bool {
         let mut resposta = Vec::new();
         let mut buf = [0u8; 256];
         loop {
-            if resta().is_zero() { return false; }
-            let _ = fluxo.set_read_timeout(Some(resta()));
+            let timeout = resta();
+            if timeout.is_zero() { return false; }
+            let _ = fluxo.set_read_timeout(Some(timeout));
             match fluxo.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -2372,21 +2536,57 @@ fn servidor_responde_probe(url: &tauri::Url) -> bool {
                 Err(_) => break,
             }
         }
-        let texto = String::from_utf8_lossy(&resposta);
-        // 200 de qualquer servico nao basta (27/11): status 200 E
-        // corpo EXATO do /api/health do FST (sem espacos), nao
-        // substring em cabecalho/pagina de outro programa.
-        let corpo = texto.split("\r\n\r\n").nth(1).unwrap_or("");
-        let corpo_limpo: String = corpo.chars()
-            .filter(|c| !c.is_whitespace()).collect();
-        if (texto.starts_with("HTTP/1.1 200")
-            || texto.starts_with("HTTP/1.0 200"))
-            && corpo_limpo == "{\"status\":\"ok\"}"
-        {
+        if resposta_health_ok(&String::from_utf8_lossy(&resposta)) {
             return true;
         }
     }
     false
+}
+
+/// Guarda single-flight (18): um probe por vez no app inteiro.
+/// Sem ela, cada connect/reprova com DNS morto spawnava outra
+/// thread presa no to_socket_addrs (sem prazo no std) e as
+/// threads acumulavam; dois connect simultaneos tambem
+/// disputavam salvar/navegar. A guarda do probe so solta quando
+/// a thread do probe termina (mesmo se quem chamou desistiu pelo
+/// teto) — e isso que impede o acumulo.
+static PROBE_EM_ANDAMENTO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static CONNECT_EM_ANDAMENTO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct GuardaAtomica(&'static std::sync::atomic::AtomicBool);
+impl Drop for GuardaAtomica {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Probe com teto total (DNS incluso) e serializado pela guarda:
+/// espera a vez dentro do mesmo teto; teto estourado = false.
+fn servidor_responde_com_guarda(url: &tauri::Url, teto_secs: u64) -> bool {
+    let prazo = std::time::Instant::now()
+        + std::time::Duration::from_secs(teto_secs);
+    loop {
+        if !PROBE_EM_ANDAMENTO.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        if std::time::Instant::now() >= prazo {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let url_probe = url.clone();
+    // Guarda criada ANTES do spawn e movida p/ a thread: se o
+    // spawn falhar, o Drop aqui solta em vez de travar p/ sempre.
+    let guarda = GuardaAtomica(&PROBE_EM_ANDAMENTO);
+    std::thread::spawn(move || {
+        let _guarda = guarda;
+        let _ = tx.send(servidor_responde_probe(&url_probe));
+    });
+    let resta = prazo.saturating_duration_since(std::time::Instant::now());
+    rx.recv_timeout(resta).unwrap_or(false)
 }
 
 #[tauri::command]
@@ -2397,6 +2597,12 @@ async fn connect(
     url: String,
 ) -> Result<(), String> {
     somente_tela_local(&window)?;
+    // Um connect por vez (18): busca automatica + clique manual
+    // simultaneos nao disputam probe/salvar/navegar.
+    if CONNECT_EM_ANDAMENTO.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err("Já estou conferindo/conectando em um endereço; aguarde um instante.".into());
+    }
+    let _guarda_connect = GuardaAtomica(&CONNECT_EM_ANDAMENTO);
     let url = validar_server_url(&url)?;
     if url.is_empty() {
         return Err("Digite o endereço do servidor.".into());
@@ -2405,17 +2611,12 @@ async fn connect(
         .parse()
         .map_err(|_| format!("Endereço inválido: \"{url}\""))?;
     // Item 43: so salva/navega depois de provar que responde.
+    // Teto total com DNS incluso (6) + guarda single-flight (18):
+    // a thread pode ficar presa no DNS, mas o comando responde e
+    // nenhum outro probe empilha atras dela.
     let parsed_probe = parsed.clone();
-    // Teto total com DNS incluso (item 6): to_socket_addrs nao tem
-    // prazo no std e pendurava o conectar p/ sempre num DNS morto.
-    // A thread pode ficar presa no DNS, mas o comando responde.
     let responde = tauri::async_runtime::spawn_blocking(move || {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(servidor_responde_probe(&parsed_probe));
-        });
-        rx.recv_timeout(std::time::Duration::from_secs(8))
-            .unwrap_or(false)
+        servidor_responde_com_guarda(&parsed_probe, 8)
     }).await.unwrap_or(false);
     if !responde {
         return Err(format!(
@@ -3962,15 +4163,8 @@ fn main() {
                         // abre na tela local e navega quando provar.
                         let handle_probe = handle.clone();
                         std::thread::spawn(move || {
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            let url_probe = url.clone();
-                            std::thread::spawn(move || {
-                                let _ = tx.send(
-                                    servidor_responde_probe(&url_probe));
-                            });
-                            let responde = rx.recv_timeout(
-                                std::time::Duration::from_secs(3))
-                                .unwrap_or(false);
+                            let responde =
+                                servidor_responde_com_guarda(&url, 3);
                             if responde {
                                 if let Some(main) =
                                     handle_probe.get_webview_window("main")
@@ -4330,6 +4524,69 @@ mod testes {
     }
 
     #[test]
+    fn janela_posicao_cabe_na_area_visivel_19() {
+        // area visivel 1920x1040 (monitor 1920x1080 sem barra)
+        let areas = [(0.0, 0.0, 1920.0, 1040.0)];
+        // dentro: nao mexe
+        assert_eq!(
+            posicao_janela_visivel(100.0, 50.0, 1280.0, 800.0, &areas),
+            Some((100.0, 50.0)));
+        // canto dentro mas janela vazando direita/baixo: clamp
+        assert_eq!(
+            posicao_janela_visivel(1700.0, 900.0, 1280.0, 800.0, &areas),
+            Some((640.0, 240.0)));
+        // vazando esquerda/cima: clamp p/ a borda da area
+        assert_eq!(
+            posicao_janela_visivel(-900.0, -600.0, 1280.0, 800.0, &areas),
+            Some((0.0, 0.0)));
+        // monitor que saiu: intersecao pequena = posicao padrao
+        assert_eq!(
+            posicao_janela_visivel(3000.0, 100.0, 1280.0, 800.0, &areas),
+            None);
+        assert_eq!(
+            posicao_janela_visivel(1900.0, 100.0, 1280.0, 800.0, &areas),
+            None);
+        // janela maior que a area: ancora no canto da area
+        assert_eq!(
+            posicao_janela_visivel(10.0, 10.0, 2560.0, 1200.0, &areas),
+            Some((0.0, 0.0)));
+        // segundo monitor a esquerda (coordenada negativa)
+        let duas = [(-1920.0, 0.0, 1920.0, 1040.0),
+                    (0.0, 0.0, 1920.0, 1040.0)];
+        assert_eq!(
+            posicao_janela_visivel(-1800.0, 20.0, 1280.0, 800.0, &duas),
+            Some((-1800.0, 20.0)));
+        // lixo nao vira posicao
+        assert_eq!(
+            posicao_janela_visivel(f64::NAN, 0.0, 1280.0, 800.0, &areas),
+            None);
+        assert_eq!(
+            posicao_janela_visivel(0.0, 0.0, 1280.0, 800.0, &[]),
+            None);
+    }
+
+    #[test]
+    fn probe_health_exato_18() {
+        assert!(resposta_health_ok(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\":\"ok\"}"));
+        assert!(resposta_health_ok(
+            "HTTP/1.0 200 OK\r\n\r\n{ \"status\" : \"ok\" }\n"));
+        // status parecido nao e 200
+        assert!(!resposta_health_ok(
+            "HTTP/1.1 2000 OK\r\n\r\n{\"status\":\"ok\"}"));
+        assert!(!resposta_health_ok(
+            "HTTP/1.1 404 Not Found\r\n\r\n{\"status\":\"ok\"}"));
+        // corpo de outro servico / substring nao prova
+        assert!(!resposta_health_ok(
+            "HTTP/1.1 200 OK\r\n\r\n{\"status\":\"ok\",\"x\":1}"));
+        assert!(!resposta_health_ok(
+            "HTTP/1.1 200 OK\r\nX-Status: ok\r\n\r\n<html>status ok</html>"));
+        assert!(!resposta_health_ok(""));
+        assert!(!resposta_health_ok(
+            "HTTP/1.1 200 OK\r\n{\"status\":\"ok\"}"));
+    }
+
+    #[test]
     fn etapa_d_origem_url_e_download() {
         // mesma origem: exata, loopback equivalente, porta/esquema nao
         let a: tauri::Url = "https://abc-def-ghi.trycloudflare.com".parse().unwrap();
@@ -4460,4 +4717,22 @@ mod testes {
                    "fotognp.exe");
         assert!(extensao_perigosa_download("foto\u{202e}gnp.exe"));
     }
+    #[test]
+    fn contador_downloads_reserva_atomica() {
+        // item 20 (pos-2.27.0): teto conferido e vaga ocupada no
+        // mesmo passo; liberar devolve uma vaga, sem ficar negativo
+        let contador = std::sync::atomic::AtomicU32::new(0);
+        for _ in 0..DOWNLOADS_TETO_SIMULTANEOS {
+            assert!(reservar_download(&contador));
+        }
+        assert!(!reservar_download(&contador));
+        liberar_download(&contador);
+        assert!(reservar_download(&contador));
+        assert!(!reservar_download(&contador));
+        for _ in 0..DOWNLOADS_TETO_SIMULTANEOS + 2 {
+            liberar_download(&contador);
+        }
+        assert_eq!(contador.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
 }

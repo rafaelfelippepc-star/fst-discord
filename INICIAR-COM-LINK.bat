@@ -288,7 +288,15 @@ rem processo chamado fst", que podia ser outro e ser morto no lugar.
 set "SERVIDOR_OK=0"
 for /L %%i in (1,1,30) do (
   if "!SERVIDOR_OK!"=="0" (
-    curl -q -fs --max-time 2 "http://127.0.0.1:%PORTA%/api/health" | findstr /R "status.:.ok" >nul && set "SERVIDOR_OK=1"
+    rem Health EXATO (32): corpo inteiro {"status":"ok"}, nao
+    rem substring; --noproxy: loopback nunca pelo proxy herdado.
+    set "HEALTH_TMP="
+    for /f "delims=" %%H in ('curl -q -fs --noproxy "*" --max-time 2 "http://127.0.0.1:%PORTA%/api/health" 2^>nul') do set "HEALTH_TMP=%%H"
+    if defined HEALTH_TMP (
+      powershell -NoProfile -Command "if ($env:HEALTH_TMP.Trim() -ceq '{\"status\":\"ok\"}') { exit 0 } else { exit 1 }"
+      if not errorlevel 1 set "SERVIDOR_OK=1"
+    )
+    set "HEALTH_TMP="
     if "!SERVIDOR_OK!"=="0" timeout /t 1 /nobreak >nul
   )
 )
@@ -400,7 +408,15 @@ if defined LINK (
   set "LINK_OK=0"
   for /L %%i in (1,1,15) do (
     if "!LINK_OK!"=="0" (
-      curl -q -fs --max-time 3 "!LINK!/api/health" | findstr /R "status.:.ok" >nul && set "LINK_OK=1"
+      rem Health EXATO + sem proxy (32): o link nao vaza p/ proxy
+      rem do ambiente nem confirma por corpo parecido.
+      set "HEALTH_TMP="
+      for /f "delims=" %%H in ('curl -q -fs --noproxy "*" --max-time 3 "!LINK!/api/health" 2^>nul') do set "HEALTH_TMP=%%H"
+      if defined HEALTH_TMP (
+        powershell -NoProfile -Command "if ($env:HEALTH_TMP.Trim() -ceq '{\"status\":\"ok\"}') { exit 0 } else { exit 1 }"
+        if not errorlevel 1 set "LINK_OK=1"
+      )
+      set "HEALTH_TMP="
       if "!LINK_OK!"=="0" timeout /t 1 /nobreak >nul
     )
   )

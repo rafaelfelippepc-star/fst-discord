@@ -112,7 +112,10 @@ sha256_esperado_cloudflared() {
 
 # Health de verdade (item 35): corpo do FST, nao qualquer 200.
 saude_fst() {
-  curl -q -fsS --max-time "$2" "$1" 2>/dev/null \
+  # --noproxy: health local/link nunca vai pelo proxy do ambiente
+  # (http_proxy herdado mandava 127.0.0.1 p/ fora e a conferencia
+  # falhava/confirmava pelo caminho errado).
+  curl -q -fsS --noproxy '*' --max-time "$2" "$1" 2>/dev/null \
     | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'
 }
 
@@ -423,10 +426,13 @@ EOF
 # vigia escondido, entao a espera e nesta janela: Ctrl+C de novo
 # desiste da limpeza (servidor/tunel ja encerrados neste ponto).
 limpar_link_com_retry() {
-  local esperado="${1:-}" espera=20 prazo restante dormir
+  local esperado="${1:-}" espera=20 prazo restante dormir pid_dormir
   local interrompida=0
   prazo=$(( $(date +%s) + 900 ))
-  trap 'interrompida=1' INT
+  # INT/TERM/HUP desistem da limpeza (servidor/tunel ja encerrados);
+  # sem isto, TERM/HUP herdados do encerrar (trap '') prendiam o
+  # terminal fechado por ate 15 min de retry.
+  trap 'interrompida=1' INT TERM HUP
   while true; do
     if publicar_link "" "$esperado"; then break; fi
     [ "$interrompida" = "1" ] && break
@@ -436,7 +442,14 @@ limpar_link_com_retry() {
     [ "$dormir" -gt "$restante" ] && dormir="$restante"
     echo "[AVISO] Limpeza do link falhou; tentando de novo em ${dormir}s"
     echo "        (ate ~15 min no total; Ctrl+C de novo desiste)."
-    sleep "$dormir"
+    # sleep em segundo plano + wait: sinal so p/ este script
+    # (kill, fechar terminal) interrompe a espera NA HORA; com
+    # sleep em primeiro plano o bash so rodava o trap depois de
+    # a espera inteira (ate 5 min) acabar.
+    sleep "$dormir" &
+    pid_dormir=$!
+    wait "$pid_dormir" 2>/dev/null
+    kill "$pid_dormir" 2>/dev/null
     [ "$interrompida" = "1" ] && break
     espera=$(( espera * 2 ))
     [ "$espera" -gt 300 ] && espera=300
@@ -603,7 +616,9 @@ main() {
     if ! kill -0 "$pid_servidor" 2>/dev/null; then
       echo "[ERRO] O servidor fechou ao iniciar (porta $PORTA ocupada?)."
       echo "       Feche o outro programa ou use FST_PORT=3001."
-      [ -n "$link_anterior" ] && publicar_link "" "$link_anterior" || true
+      # Limpeza com retry (11): tentativa unica com a rede fora
+      # deixava o link anterior morto publicado.
+      [ -n "$link_anterior" ] && limpar_link_com_retry "$link_anterior"
       exit 1
     fi
     if saude_fst "http://127.0.0.1:$PORTA/api/health" 2; then
@@ -616,7 +631,7 @@ main() {
     echo "[ERRO] O servidor nao respondeu em http://127.0.0.1:$PORTA em 60s."
     kill "$pid_servidor" 2>/dev/null
     wait "$pid_servidor" 2>/dev/null
-    [ -n "$link_anterior" ] && publicar_link "" "$link_anterior" || true
+    [ -n "$link_anterior" ] && limpar_link_com_retry "$link_anterior"
     exit 1
   fi
   echo "Servidor no ar em http://localhost:$PORTA (para você, confirmado)."
@@ -736,8 +751,13 @@ main() {
   [ -n "$pid_tunel" ] && kill "$pid_tunel" 2>/dev/null
   [ -n "$pid_tunel" ] && wait "$pid_tunel" 2>/dev/null
   # Servidor morto nao deixa link velho publicado (9), com o
-  # mesmo retry do vigia do .bat (~15 min, backoff).
-  limpar_link_com_retry "$link"
+  # mesmo retry do vigia do .bat (~15 min, backoff). Esperado e
+  # o link desta ligacao ou, se o tunel ja caiu e a limpeza do
+  # anterior ainda nao valeu, o anterior (11): esperado vazio
+  # nao limpa nada e o link morto ficava publicado.
+  if [ -n "$link" ] || [ -n "$link_anterior" ]; then
+    limpar_link_com_retry "${link:-$link_anterior}"
+  fi
   [ -n "$PASTA_CLOUDFLARED_TMP" ] && rm -rf "$PASTA_CLOUDFLARED_TMP"
   exit 1
 }

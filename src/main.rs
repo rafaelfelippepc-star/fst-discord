@@ -1026,6 +1026,14 @@ struct PushSub {
     auth: String,   // segredo de autenticação (base64url, 16 bytes)
     #[serde(default)]
     created_at: i64,
+    /// item 15 (pos-2.27.0): inscricao feita numa sessao de DONO
+    /// provada (senha de dono). So ela recebe push de canal privado
+    /// pelo privilegio de dono — apelido de dono sozinho nao prova
+    /// nada (quem entra com o nome dele sem a senha nao herda a
+    /// previa do canal privado no celular). Inscricao antiga abre
+    /// false e volta a valer na proxima inscricao como dono.
+    #[serde(default, skip_serializing_if = "is_false")]
+    owner_proven: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1635,7 +1643,7 @@ struct AppState {
     automod_flood: std::sync::Mutex<HashMap<String, (Vec<i64>, i64)>>,
     /// item 32 (pos-2.26.0): automod em Arc cacheado por geracao
     /// de dados — mensagem nao clona as 200 palavras toda vez
-    automod_cache: std::sync::Mutex<Option<(u64, Arc<AutomodSettings>)>>,
+    automod_cache: std::sync::Mutex<Option<(u64, Arc<AutomodBundle>)>>,
     /// Etapa C (20/53): última poda global dos mapas em memória.
     last_runtime_prune_ms: std::sync::Mutex<i64>,
     /// Etapa C (21): teto de pedidos HTTP simultâneos (slowloris/
@@ -4510,36 +4518,66 @@ fn find_ban<'a>(data: &'a PersistedData, name: &str, user_id: &str) -> Option<&'
     // apelido), pelo par apelido+user_id, ou só pelo apelido quando
     // o registro antigo não tem user_id. Aparelho+apelido novos
     // continuam fora do alcance — limite honesto do modelo.
+    // Item 37: profile_key do apelido uma vez so, e so p/ registro
+    // legado sem user_id (antes: por registro, a cada download/
+    // upload/hello, com ate 2000 banidos guardados).
+    let mut key: Option<String> = None;
     data.bans.iter().find(|b| {
-        (!b.user_id.is_empty() && b.user_id == user_id)
-            || identity_matches(&b.name, &b.user_id, name, user_id)
-            || (b.user_id.is_empty()
-                && profile_key(&b.name) == profile_key(name))
+        if !b.user_id.is_empty() {
+            return b.user_id == user_id;
+        }
+        let key = key.get_or_insert_with(|| profile_key(name));
+        profile_key(&b.name) == *key
     })
 }
 
-/// Insere ou atualiza o banimento do par (nunca duplica).
-/// Devolve true se era um banimento novo.
-fn upsert_ban(data: &mut PersistedData, record: BanRecord) -> bool {
-    if let Some(existing) = data
-        .bans
-        .iter_mut()
-        .find(|b| identity_matches(&b.name, &b.user_id, &record.name, &record.user_id))
-    {
-        *existing = record;
-        false
-    } else {
-        data.bans.push(record);
-        true
+/// Este registro de ban casa com a identidade (nome, user_id) nas
+/// mesmas regras do find_ban, ou e do mesmo aparelho (user_id)?
+fn ban_record_matches(b: &BanRecord, name: &str, user_id: &str) -> bool {
+    if !b.user_id.is_empty() {
+        return b.user_id == user_id;
     }
+    profile_key(&b.name) == profile_key(name)
 }
 
+/// Insere ou atualiza o banimento (nunca duplica). Item 16
+/// (pos-2.27.0): duplicado residual — banir o mesmo aparelho com
+/// outro apelido (ou registro antigo so com apelido) criava um
+/// segundo registro, e desbanir um deixava o outro valendo.
+/// Ban novo funde todos os que casam; aparelho diferente com o
+/// mesmo apelido continua registro separado. Devolve true se era
+/// um banimento novo.
+fn upsert_ban(data: &mut PersistedData, record: BanRecord) -> bool {
+    let before = data.bans.len();
+    data.bans.retain(|b| {
+        !ban_record_matches(b, &record.name, &record.user_id)
+    });
+    let is_new = data.bans.len() == before;
+    data.bans.push(record);
+    is_new
+}
+
+/// Remove TODOS os registros que casam com a identidade/aparelho
+/// (item 16: desbanir nao deixa duplicado residual valendo).
+/// Devolve o registro do par exato, se havia, senao o primeiro.
 fn remove_ban(data: &mut PersistedData, name: &str, user_id: &str) -> Option<BanRecord> {
-    let pos = data
-        .bans
-        .iter()
-        .position(|b| identity_matches(&b.name, &b.user_id, name, user_id))?;
-    Some(data.bans.remove(pos))
+    let mut removed: Vec<BanRecord> = Vec::new();
+    let mut kept: Vec<BanRecord> = Vec::new();
+    for b in data.bans.drain(..) {
+        if ban_record_matches(&b, name, user_id) {
+            removed.push(b);
+        } else {
+            kept.push(b);
+        }
+    }
+    data.bans = kept;
+    if removed.is_empty() {
+        return None;
+    }
+    let pos = removed.iter()
+        .position(|b| identity_matches(&b.name, &b.user_id, name, user_id))
+        .unwrap_or(0);
+    Some(removed.swap_remove(pos))
 }
 
 /// Acrescenta ao registro do dono, respeitando o teto (sai o mais velho).
@@ -4945,8 +4983,12 @@ fn nickname_already_known(data: &PersistedData, name: &str) -> bool {
     // item 8 (2.20.0): autores distintos são poucos — cache por
     // autor em vez de profile_key (aloca) por mensagem do histórico.
     let key = profile_key(name);
-    if data.known_users.values().any(|u| profile_key(&u.name) == key)
-        || data.profiles.contains_key(&key)
+    // item 37: chave canonica e "apelido\nuser_id" — prefixo sem
+    // profile_key/alocacao por conhecido (ate 2000)
+    if data.known_users.keys().any(|k| {
+        k.strip_prefix(&key)
+            .map(|rest| rest.starts_with('\n')).unwrap_or(false)
+    }) || data.profiles.contains_key(&key)
     {
         return true;
     }
@@ -5620,6 +5662,12 @@ fn fold_simple(s: &str) -> String {
                 'ţ'|'ť'|'ŧ' => 't',
                 'ď'|'đ' => 'd',
                 'æ' => 'a', 'œ' => 'o', 'ß' => 's',
+                // item 13 (pos-2.27.0): ponto/barra/dois-pontos
+                // fullwidth e ideografico sao o mesmo separador
+                '\u{3002}' | '\u{ff0e}' | '\u{2024}' | '\u{ff61}' => '.',
+                '\u{ff0f}' | '\u{29f8}' => '/',
+                '\u{ff3c}' | '\u{29f5}' => '\\',
+                '\u{ff1a}' => ':',
                 other => other,
             });
         }
@@ -5627,29 +5675,40 @@ fn fold_simple(s: &str) -> String {
     out
 }
 
-/// Versão "espremida" para o automod: só letras/números, com letras
-/// repetidas colapsadas e leetspeak comum dobrado. Pega contorno por
-/// separador ("p.a.l.a.v.r.a.o", "p a l a v r a o"), repetição
-/// ("palaaavrao") e troca de dígito ("p4lavr40"). Usada como segunda
+/// Versao "espremida" para o automod: so letras/numeros, leetspeak
+/// comum dobrado e repeticao colapsada. Pega contorno por separador
+/// ("p.a.l.a.v.r.a.o", "p a l a v r a o"), repeticao ("palaaavrao",
+/// "palaavra") e troca de digito ("p4lavr40"). Usada como segunda
 /// passada — a primeira continua sendo palavra inteira (sem falso
-/// positivo em palavra maior que contém a proibida).
+/// positivo em palavra maior que contem a proibida).
+/// Item 17 (pos-2.27.0): "rr"/"ss" de exatamente 2 NAO colapsam —
+/// sao letras distintas em portugues (carro != caro, massa != masa,
+/// terra != tera, pressa != presa, porra != pora). Colapsar tudo
+/// barrava palavra inocente (e deixava "caro" barrar "carro").
+/// Sequencia de 3+ de r/s volta p/ 2 ("carrrro" -> "carro",
+/// "porrrra" -> "porra"); das outras letras, 2+ volta p/ 1.
 fn fold_squeezed(s: &str) -> String {
-    let mut out = String::new();
-    let mut last: Option<char> = None;
-    for c in fold_simple(s).chars() {
-        let c = match c {
+    let mapped: Vec<char> = fold_simple(s).chars()
+        .map(|c| match c {
             '0' => 'o', '1' | '!' | '|' => 'i', '3' => 'e',
             '4' | '@' => 'a', '5' | '$' => 's', '7' => 't',
             other => other,
-        };
-        if !c.is_alphanumeric() {
-            continue;
+        })
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    let mut out = String::with_capacity(mapped.len());
+    let mut i = 0usize;
+    while i < mapped.len() {
+        let c = mapped[i];
+        let mut run = 1usize;
+        while i + run < mapped.len() && mapped[i + run] == c {
+            run += 1;
         }
-        if last == Some(c) {
-            continue;
-        }
-        last = Some(c);
         out.push(c);
+        if (c == 'r' || c == 's') && run >= 2 {
+            out.push(c);
+        }
+        i += run;
     }
     out
 }
@@ -5675,22 +5734,66 @@ fn content_has_link(content: &str) -> bool {
     content_has_link_folded(&fold_simple(content))
 }
 fn content_has_link_folded(raw_folded: &str) -> bool {
-    // item 15 (pos-2.26.0): "exemplo . com", "exemplo[.]com",
-    // "http ://" e "www . exemplo . com" sao o mesmo link
-    let mut folded_owned = raw_folded
+    // item 15 (pos-2.26.0) + item 13 (pos-2.27.0): "exemplo . com",
+    // "exemplo[.]com", "exemplo(dot)com", "exemplo dot com",
+    // "exemplo%2ecom", "exemplo&#46;com", "http ://", tab/quebra de
+    // linha em volta do ponto e barra invertida sao o mesmo link.
+    // item 37: sem ponto nem dois-pontos nao ha link (dominio, IP,
+    // esquema e www. precisam de um dos dois) — conversa comum
+    // sai sem nenhuma alocacao das normalizacoes abaixo
+    if !raw_folded.contains('.') && !raw_folded.contains(':')
+        && !raw_folded.contains("[dot]") && !raw_folded.contains("(dot)")
+        && !raw_folded.contains("[ponto]")
+        && !raw_folded.contains("(ponto)")
+        && !raw_folded.contains(" dot ") && !raw_folded.contains(" ponto ")
+        && !raw_folded.contains('%') && !raw_folded.contains("&#")
+        && !raw_folded.contains("&period;")
+        && !raw_folded.contains('\u{00b7}')
+        && !raw_folded.contains('\u{2022}')
+    {
+        return false;
+    }
+    let mut folded_owned = raw_folded.to_string();
+    // %252e -> %2e -> "." (dupla codificacao nao esconde o ponto;
+    // so na copia de deteccao, o texto original nao muda)
+    for _ in 0..3 {
+        folded_owned = folded_owned.replace("%25", "%");
+    }
+    folded_owned = folded_owned.replace("%2e", ".");
+    folded_owned = folded_owned
         .replace("[.]", ".").replace("(.)", ".").replace("{.}", ".")
+        .replace("[dot]", ".").replace("(dot)", ".").replace("{dot}", ".")
+        .replace("[ponto]", ".").replace("(ponto)", ".")
+        .replace("&#46;", ".").replace("&#x2e;", ".")
+        .replace("&period;", ".").replace("&dot;", ".")
         .replace("http ://", "http://")
         .replace("https ://", "https://")
-        .replace("hxxp ://", "hxxp://");
-    {
+        .replace("hxxp ://", "hxxp://")
+        .replace('\\', "/")
+        .replace('\u{00b7}', ".").replace('\u{2022}', ".")
+        .replace(" dot ", ".").replace(" ponto ", ".");
+    // item 37: a passada de espacos em volta do ponto so roda se
+    // ha espaco colado num ponto (o caso comum nao aloca Vec<char>)
+    let ws_around_dot = {
+        let mut prev: Option<char> = None;
+        folded_owned.chars().any(|c| {
+            let hit = (prev == Some('.') && c.is_whitespace())
+                || (prev.map(|p| p.is_whitespace()).unwrap_or(false)
+                    && c == '.');
+            prev = Some(c);
+            hit
+        })
+    };
+    if ws_around_dot {
+        // espaco/tab/quebra em volta do ponto nao separa dominio
         let chars: Vec<char> = folded_owned.chars().collect();
         let mut out = String::with_capacity(folded_owned.len());
         for (i, c) in chars.iter().enumerate() {
-            if *c == ' ' {
+            if c.is_whitespace() {
                 let prev = chars[..i].iter().rev()
-                    .find(|p| **p != ' ');
+                    .find(|p| !p.is_whitespace());
                 let next = chars[i + 1..].iter()
-                    .find(|p| **p != ' ');
+                    .find(|p| !p.is_whitespace());
                 if prev == Some(&'.') || next == Some(&'.') {
                     continue;
                 }
@@ -5700,16 +5803,32 @@ fn content_has_link_folded(raw_folded: &str) -> bool {
         folded_owned = out;
     }
     let folded = folded_owned.as_str();
-    // Etapa C (51): link não é só http(s):// e www. — domínio pelado
+    // Etapa C (51): link nao e so http(s):// e www. — dominio pelado
     // ("exemplo.com", "discord.gg/abc", "bit.ly/x"), esquema com
-    // espaço/zero-width e "hxxp" também contam. A dobra tira
-    // invisíveis; o domínio pelado exige TLD conhecido para não
+    // espaco/zero-width e "hxxp" tambem contam. A dobra tira
+    // invisiveis; o dominio pelado exige TLD conhecido para nao
     // barrar "versao 2.18.0" nem "arquivo.txt" em conversa normal.
     if folded.contains("http://") || folded.contains("https://")
         || folded.contains("hxxp") || folded.contains("www.")
         || folded.contains("://")
     {
         return true;
+    }
+    // item 13: esquema soletrado com espacos ("h t t p : / / x",
+    // "w w w . x") — a copia sem espacos so decide esquema/www,
+    // nunca dominio pelado (juntar palavras da frase criaria dominio)
+    // item 37: copia compacta so quando pode haver esquema
+    // soletrado ("h t t p", "w w w")
+    if folded.contains("h ") || folded.contains("h\t")
+        || folded.contains("w ") || folded.contains("w\t")
+    {
+        let compact: String = folded.chars()
+            .filter(|c| !c.is_whitespace()).collect();
+        if compact.contains("http://") || compact.contains("https://")
+            || compact.contains("hxxp://") || compact.contains("www.")
+        {
+            return true;
+        }
     }
     const TLDS: &[&str] = &[
         "com", "com.br", "net", "org", "io", "gg", "me", "co", "br",
@@ -5722,27 +5841,81 @@ fn content_has_link_folded(raw_folded: &str) -> bool {
         "art", "games", "stream", "chat", "social", "red", "money",
         "cash", "finance", "market", "trade", "download", "free",
         "win", "gift", "promo", "icu", "rest", "bar", "mom", "lol",
+        // item 13: ccTLD e gTLD comuns que faltavam ("exemplo.pt",
+        // "bbc.co.uk", "exemplo.ai", "exemplo.blog" passavam)
+        "ai", "uk", "pt", "de", "fr", "es", "it", "nl", "se", "no",
+        "fi", "dk", "pl", "jp", "cn", "in", "au", "ca", "mx", "ar",
+        "cl", "pe", "uy", "py", "bo", "ec", "ve", "us", "eu", "sg",
+        "hk", "tw", "kr", "nz", "za", "il", "ae", "tr", "gr", "cz",
+        "hu", "ro", "ie", "ch", "at", "is", "gov", "edu", "mil",
+        "int", "onion", "asia", "museum", "travel", "jobs", "name",
+        "mobi", "tel", "xxx", "post", "aero", "coop", "blog",
+        "news", "tech", "cloud", "design", "studio", "agency",
+        "business", "solutions", "services", "support", "center",
+        "health", "care", "video", "audio", "music", "radio",
+        "show", "movie", "film", "book", "books", "review",
+        "reviews", "guide", "wiki", "forum", "community", "dating",
+        "love", "wedding", "baby", "kids", "toys", "play", "sport",
+        "sports", "fitness", "tours", "flights", "hotels",
+        "vacation", "rentals", "homes", "house", "land", "property",
+        "mortgage", "loans", "credit", "insurance", "tax", "legal",
+        "law", "marketing", "consulting", "photography", "photos",
+        "gallery", "fm", "so", "sh", "ac", "id", "my",
     ];
-    for token in folded.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}')) {
-        let token = token.trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '|' | '*'));
+    // item 13: esquema sem barras ("http:exemplo.com",
+    // "javascript:...", "data:text/html,...", "file:/etc/passwd")
+    const SCHEMES: &[&str] = &[
+        "http:", "https:", "hxxp:", "ftp:", "file:", "data:",
+        "javascript:", "vbscript:", "mailto:", "tel:", "sms:",
+        "ws:", "wss:", "blob:",
+    ];
+    for token in folded.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '`')) {
+        let token = token.trim_matches(|c: char| matches!(c, '.' | ',' | ';' | '!' | '?' | '|' | '*'));
+        if token.is_empty() {
+            continue;
+        }
+        if SCHEMES.iter().any(|sc| {
+            token.strip_prefix(sc)
+                .map(|rest| !rest.is_empty()).unwrap_or(false)
+        }) {
+            return true;
+        }
+        // IPv6 literal pelado ("[::1]" ja perdeu os colchetes no
+        // split; "2001:db8::1" idem): "::" com hex dos dois lados
+        if let Some((left, right)) = token.split_once("::") {
+            let hexish = |part: &str| !part.is_empty()
+                && part.chars().all(|c| c.is_ascii_hexdigit() || c == ':');
+            if hexish(left) && hexish(right) {
+                return true;
+            }
+        }
         let has_path = token.contains('/');
-        let host = token.split('/').next().unwrap_or("");
+        // item 13: "//exemplo.com" (sem esquema) e "http:/exemplo.com"
+        // (uma barra so) — o host e o que vem depois das barras
+        let host_part = token.trim_start_matches('/');
+        let host = host_part.split('/').next().unwrap_or("");
         let host = host.rsplit('@').next().unwrap_or(host);
         let host = host.split(':').next().unwrap_or(host);
-        // IP pelado com caminho/porta tambem e link
-        if has_path && host.parse::<std::net::Ipv4Addr>().is_ok() {
+        // IP pelado, com porta ou com caminho, e link
+        if host.parse::<std::net::Ipv4Addr>().is_ok() {
             return true;
         }
         if let Some((label, tld)) = host.rsplit_once('.') {
+            // item 13: TLD em leet ("exemplo.c0m") dobra antes de
+            // conferir; rotulo aceita "_" e letra unicode (dominio
+            // internacional / subdominio com underscore passava)
+            let tld_folded: String = tld.chars().map(|c| match c {
+                '0' => 'o', '1' => 'i', other => other,
+            }).collect();
             // com caminho, qualquer TLD alfabetico vale
             // ("exemplo.qualquercoisa/abc"); sem caminho, lista
             // conhecida p/ nao barrar "arquivo.txt" da conversa
-            let tld_ok = TLDS.contains(&tld)
+            let tld_ok = TLDS.contains(&tld_folded.as_str())
                 || (has_path && tld.len() >= 2 && tld.len() <= 24
                     && tld.chars().all(|c| c.is_ascii_alphabetic()));
             if !label.is_empty()
-                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-                && label.chars().any(|c| c.is_ascii_alphabetic())
+                && label.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '.' || c == '_')
+                && label.chars().any(|c| c.is_alphabetic())
                 && tld_ok
             {
                 return true;
@@ -5771,82 +5944,173 @@ fn contains_whole_word(folded: &str, folded_word: &str) -> bool {
     }
     false
 }
+/// Palavra do automod ja dobrada (item 2, pos-2.27.0): forma
+/// inteira, forma espremida e tokens da frase sao calculados UMA
+/// vez quando a configuracao muda e ficam no cache junto dela —
+/// antes cada mensagem redobrava as ate 200 palavras (fold_simple
+/// + fold_squeezed por palavra, por mensagem).
+#[derive(Debug, Clone)]
+struct PreparedAutomodWord {
+    display: String,
+    folded: String,
+    squeezed: String,
+    /// tokens da frase (vazio p/ palavra simples)
+    phrase: Vec<String>,
+    first_token: String,
+    simple: bool,
+}
+fn prepare_automod_words(words: &[String]) -> Vec<PreparedAutomodWord> {
+    let is_word_char = |c: char| c.is_alphanumeric() || c == '_';
+    words.iter().filter_map(|w| {
+        let display = w.trim().to_string();
+        let folded = fold_simple(&display);
+        if folded.is_empty() {
+            return None;
+        }
+        let simple = folded.chars().all(is_word_char);
+        let phrase: Vec<String> = if simple {
+            Vec::new()
+        } else {
+            folded.split(|c: char| !is_word_char(c))
+                .filter(|t| !t.is_empty())
+                .map(|t| t.to_string()).collect()
+        };
+        let first_token = if simple {
+            String::new()
+        } else {
+            folded.split(|c: char| !is_word_char(c))
+                .find(|t| !t.is_empty()).unwrap_or("").to_string()
+        };
+        Some(PreparedAutomodWord {
+            squeezed: fold_squeezed(&display),
+            display,
+            folded,
+            phrase,
+            first_token,
+            simple,
+        })
+    }).collect()
+}
+
+/// Configuracao do automod + palavras preparadas, num Arc so:
+/// quem le a configuracao ja recebe as formas dobradas do cache.
+#[derive(Debug)]
+struct AutomodBundle {
+    settings: AutomodSettings,
+    words: Vec<PreparedAutomodWord>,
+}
+impl std::ops::Deref for AutomodBundle {
+    type Target = AutomodSettings;
+    fn deref(&self) -> &AutomodSettings { &self.settings }
+}
+fn automod_bundle(settings: AutomodSettings) -> AutomodBundle {
+    let words = prepare_automod_words(&settings.words);
+    AutomodBundle { settings, words }
+}
+
 /// Devolve o motivo se o automod barra esta mensagem (palavra inteira
-/// ou link de quem não tem cargo). Quem chama decide apagar ou só registrar.
-fn automod_violation(settings: &AutomodSettings, content: &str, has_role: bool) -> Option<String> {
-    // item 76 (2.20.0): custo por mensagem ~linear no texto, não
-    // palavras x tokens. Tokens dobrados/espremidos são calculados
-    // UMA vez; palavra simples é consulta em conjunto, frase só
+/// ou link de quem nao tem cargo). Quem chama decide apagar ou so
+/// registrar. As palavras ja vem dobradas do cache (item 2).
+fn automod_violation_prepared(
+    bundle: &AutomodBundle,
+    content: &str,
+    has_role: bool,
+) -> Option<String> {
+    let settings = &bundle.settings;
+    // item 37: nada p/ conferir = nao dobra o texto a toa
+    if bundle.words.is_empty()
+        && (!settings.block_links_no_role || has_role)
+    {
+        return None;
+    }
+    // item 76 (2.20.0): custo por mensagem ~linear no texto, nao
+    // palavras x tokens. Tokens dobrados/espremidos sao calculados
+    // UMA vez; palavra simples e consulta em conjunto, frase so
     // varre se a primeira palavra dela aparece.
     let folded = fold_simple(content);
-    if !settings.words.is_empty() {
+    if !bundle.words.is_empty() {
         let is_word_char = |c: char| c.is_alphanumeric() || c == '_';
-        let tokens: HashSet<&str> = folded
-            .split(|c: char| !is_word_char(c))
-            .filter(|t| !t.is_empty())
-            .collect();
         let token_list: Vec<&str> = folded
             .split(|c: char| !is_word_char(c))
             .filter(|t| !t.is_empty())
             .collect();
-        let squeezed_tokens: Vec<String> = content.split_whitespace()
-            .map(fold_squeezed)
-            .filter(|t| !t.is_empty())
-            .collect();
-        let squeezed: HashSet<String> = squeezed_tokens.iter()
+        let tokens: HashSet<&str> = token_list.iter().copied().collect();
+        // item 37: forma espremida so se alguma palavra proibida
+        // pode casar nela (4+ letras espremidas)
+        let squeezed_tokens: Vec<String> = if bundle.words.iter()
+            .any(|w| w.squeezed.chars().count() >= 4)
+        {
+            content.split_whitespace()
+                .map(fold_squeezed)
+                .filter(|t| !t.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let squeezed: HashSet<&str> = squeezed_tokens.iter()
             .filter(|t| t.chars().count() >= 4)
-            .cloned().collect();
-        for w in &settings.words {
-            let fw = fold_simple(w.trim());
-            if fw.is_empty() {
-                continue;
+            .map(|t| t.as_str()).collect();
+        // item 15 + item 2/17: palavra repartida entre tokens
+        // vizinhos ("p a l a v r a o", "pala vrao") — concatenacoes
+        // calculadas UMA vez (antes: por palavra x janela, montando
+        // String a cada passo). Item 17: janela de 2 tokens so vale
+        // se os dois pedacos tem 3+ letras — "via do" nao vira
+        // "viado", "por no" nao vira "porno"; soletrado em 3+
+        // pedacos continua barrando.
+        let max_squeezed = bundle.words.iter()
+            .map(|w| w.squeezed.len()).max().unwrap_or(0);
+        let mut joined: HashSet<String> = HashSet::new();
+        if max_squeezed >= 4 {
+            for start in 0..squeezed_tokens.len() {
+                let mut acc = String::new();
+                let mut min_chunk = usize::MAX;
+                for (count, token) in
+                    squeezed_tokens[start..].iter().enumerate()
+                {
+                    acc.push_str(token);
+                    min_chunk = min_chunk.min(token.chars().count());
+                    if acc.len() > max_squeezed {
+                        break;
+                    }
+                    let pieces = count + 1;
+                    if pieces >= 2 && acc.chars().count() >= 4
+                        && (pieces >= 3 || min_chunk >= 3)
+                    {
+                        joined.insert(acc.clone());
+                    }
+                }
             }
-            let whole = if fw.chars().all(is_word_char) {
-                tokens.contains(fw.as_str())
+        }
+        for w in &bundle.words {
+            let whole = if w.simple {
+                tokens.contains(w.folded.as_str())
             } else {
-                // frase/pontuação: só varre com a 1ª palavra presente
-                let first = fw.split(|c: char| !is_word_char(c))
-                    .find(|t| !t.is_empty()).unwrap_or("");
                 // item 15: frase casa com espacamento/pontuacao
                 // variavel entre as palavras ("frase  proibida",
                 // "frase, proibida") pela sequencia de tokens
-                let phrase: Vec<&str> = fw
-                    .split(|c: char| !is_word_char(c))
-                    .filter(|t| !t.is_empty()).collect();
-                let phrase_hit = phrase.len() > 1
-                    && token_list.windows(phrase.len())
-                        .any(|w| w == phrase.as_slice());
+                let phrase_hit = w.phrase.len() > 1
+                    && token_list.windows(w.phrase.len()).any(|win| {
+                        win.iter().zip(w.phrase.iter())
+                            .all(|(a, b)| *a == b.as_str())
+                    });
                 phrase_hit
-                    || ((first.is_empty() || tokens.contains(first))
-                        && contains_whole_word(&folded, &fw))
+                    || ((w.first_token.is_empty()
+                            || tokens.contains(w.first_token.as_str()))
+                        && contains_whole_word(&folded, &w.folded))
             };
             if whole {
-                return Some(format!("palavra proibida \"{}\"", w.trim()));
+                return Some(format!(
+                    "palavra proibida \"{}\"", w.display));
             }
             // segunda passada anti-contorno (51): separadores/
-            // repetição/leet, por token espremido já calculado.
-            // "palavrãozinho" (token maior) não é falso positivo.
-            let sw = fold_squeezed(w.trim());
-            if sw.chars().count() >= 4 && squeezed.contains(&sw) {
-                return Some(format!("palavra proibida \"{}\"", w.trim()));
-            }
-            // item 15: palavra repartida entre tokens vizinhos
-            // ("p a l a v r a o", "pala vrao") — concatenacao de
-            // tokens espremidos consecutivos igual a proibida
-            if sw.chars().count() >= 4 {
-                for start in 0..squeezed_tokens.len() {
-                    let mut joined = String::new();
-                    for token in &squeezed_tokens[start..] {
-                        joined.push_str(token);
-                        if joined.len() >= sw.len() {
-                            break;
-                        }
-                    }
-                    if joined == sw {
-                        return Some(format!(
-                            "palavra proibida \"{}\"", w.trim()));
-                    }
-                }
+            // repeticao/leet, por token espremido ja calculado.
+            // "palavraozinho" (token maior) nao e falso positivo.
+            if w.squeezed.chars().count() >= 4
+                && (squeezed.contains(w.squeezed.as_str())
+                    || joined.contains(&w.squeezed))
+            {
+                return Some(format!(
+                    "palavra proibida \"{}\"", w.display));
             }
         }
     }
@@ -5856,6 +6120,12 @@ fn automod_violation(settings: &AutomodSettings, content: &str, has_role: bool) 
         return Some("link de quem não tem cargo".to_string());
     }
     None
+}
+/// Atalho p/ teste: prepara na hora (producao usa o cache).
+#[cfg(test)]
+fn automod_violation(settings: &AutomodSettings, content: &str, has_role: bool) -> Option<String> {
+    automod_violation_prepared(
+        &automod_bundle(settings.clone()), content, has_role)
 }
 /// Permissão exigida por ação do owner_action. None = só dono.
 /// Some("") = dono ou qualquer moderador (snapshot do painel).
@@ -6874,6 +7144,24 @@ fn sane_timestamp(ts: i64, now: i64) -> i64 {
     if ts < 0 { 0 } else { ts.min(now.saturating_add(7 * 24 * 3600 * 1000)) }
 }
 
+/// Item 1 (pos-2.27.0): validade de convite NAO e carimbo comum —
+/// ela pode legitimamente ficar ate MAX_INVITE_EXPIRES_HOURS (1 ano)
+/// no futuro, e o teto generico de agora+7d cortava convite de
+/// 30 dias/1 ano na primeira normalizacao (reinicio). Teto proprio:
+/// criado+1 ano quando ha criacao sa, e nunca alem de agora+1 ano
+/// (data adulterada gigante continua limitada). 0 = nunca expira.
+fn sane_invite_expires_at(ts: i64, created_at: i64, now: i64) -> i64 {
+    if ts <= 0 {
+        return 0;
+    }
+    let span_ms = MAX_INVITE_EXPIRES_HOURS.saturating_mul(3_600_000);
+    let mut cap = now.saturating_add(span_ms);
+    if created_at > 0 {
+        cap = cap.min(created_at.saturating_add(span_ms));
+    }
+    ts.min(cap)
+}
+
 /// Etapa C (82/48/52): normaliza estados estranhos de data antigo —
 /// tipo de canal desconhecido, ids duplicados, timestamps absurdos,
 /// listas de cargos mortas/duplicadas, chaves de apelido fora da
@@ -7358,18 +7646,23 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
     // conhecidos: chave canônica nome+user_id, carimbos sãos
     {
         let old = std::mem::take(&mut data.known_users);
-        for (_, mut u) in old {
+        for (old_key, mut u) in old {
             if u.user_id.is_empty() || u.name.trim().is_empty() {
                 changed = true;
                 continue;
             }
+            let stamps = (u.first_seen_at, u.last_seen_at);
             u.first_seen_at = sane_timestamp(u.first_seen_at, now);
             u.last_seen_at = sane_timestamp(u.last_seen_at, now);
             if u.first_seen_at > u.last_seen_at && u.last_seen_at != 0 {
                 u.first_seen_at = u.last_seen_at;
-                changed = true;
             }
+            changed |= stamps != (u.first_seen_at, u.last_seen_at);
             let key = known_user_key(&u.name, &u.user_id);
+            changed |= key != old_key;
+            if data.known_users.contains_key(&key) {
+                changed = true; // duplicado fundido
+            }
             data.known_users.entry(key).or_insert(u);
         }
     }
@@ -7638,6 +7931,11 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
         data.invites.retain(|i| !i.id.is_empty() && seen.insert(i.id.clone()));
         changed |= data.invites.len() != before;
         for inv in data.invites.iter_mut() {
+            // item 1: qualquer ajuste aqui marca changed — antes
+            // uses/max_uses/bound/carimbos mexiam sem marcar e a
+            // normalizacao nunca era gravada (repetia a cada subida)
+            let before = (inv.uses, inv.max_uses, inv.created_at,
+                          inv.expires_at, inv.bound_user_ids.len());
             let mut useen: HashSet<String> = HashSet::new();
             inv.bound_user_ids.retain(|u| u.len() <= 128 && useen.insert(u.clone()));
             inv.bound_user_ids.truncate(MAX_INVITE_BOUND);
@@ -7646,9 +7944,10 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
             changed |= truncate_chars(&mut inv.label, MAX_INVITE_LABEL);
             changed |= truncate_chars(&mut inv.created_by, 64);
             inv.created_at = sane_timestamp(inv.created_at, now);
-            if inv.expires_at != 0 {
-                inv.expires_at = sane_timestamp(inv.expires_at, now);
-            }
+            inv.expires_at = sane_invite_expires_at(
+                inv.expires_at, inv.created_at, now);
+            changed |= before != (inv.uses, inv.max_uses, inv.created_at,
+                                  inv.expires_at, inv.bound_user_ids.len());
         }
         if data.invites.len() > MAX_INVITES_STORED {
             // ativos primeiro, depois os mais recentes
@@ -13105,13 +13404,29 @@ async fn disconnect_identity(
 ) -> usize {
     let notice: Arc<String> = Arc::new(notice);
     let mut targets: Vec<(String, SenderParts)> = Vec::new();
+    let mut target_names: Vec<String> = vec![name.to_string()];
     {
         let mut clients = state.clients.lock().await;
         for (id, c) in clients.iter_mut() {
+            // item 16: ban/kick e do APARELHO (find_ban/active_kick
+            // casam pelo user_id com qualquer apelido) — sessao
+            // online com outro apelido no mesmo aparelho tambem cai,
+            // senao o banido continuava dentro. Sessao de dono
+            // provada nunca cai aqui (dono nao se tranca fora).
             if !c.presence.name.is_empty()
-                && identity_matches(&c.presence.name, &c.presence.user_id, name, user_id)
+                && !c.presence.is_owner
+                && ((!user_id.is_empty()
+                        && c.presence.user_id == user_id)
+                    || identity_matches(
+                        &c.presence.name, &c.presence.user_id,
+                        name, user_id))
             {
                 targets.push((id.clone(), c.sender()));
+                if !target_names.iter().any(|n| {
+                    profile_key(n) == profile_key(&c.presence.name)
+                }) {
+                    target_names.push(c.presence.name.clone());
+                }
                 clear_voice_presence(c);
                 c.presence.name = String::new();
             }
@@ -13130,7 +13445,9 @@ async fn disconnect_identity(
     // item 1: hello em andamento da mesma identidade cai junto
     state.revoke_epoch.fetch_add(1, Ordering::Relaxed);
     let pending_dropped = disconnect_pending_where(state, "", &notice, |p| {
-        !p.name.is_empty() && identity_matches(&p.name, &p.user_id, name, user_id)
+        !p.name.is_empty() && !p.is_owner_candidate
+            && ((!user_id.is_empty() && p.user_id == user_id)
+                || identity_matches(&p.name, &p.user_id, name, user_id))
     });
     if targets.is_empty() && pending_dropped == 0 {
         return 0;
@@ -13141,7 +13458,7 @@ async fn disconnect_identity(
     let closers: Vec<SenderParts> =
         targets.iter().map(|(_, sender)| sender.clone()).collect();
     spawn_close_after_notice(closers);
-    end_dm_calls_for_names(state, &[name.to_string()], "encerrada").await;
+    end_dm_calls_for_names(state, &target_names, "encerrada").await;
     broadcast_presence(state).await;
     targets.len() + pending_dropped
 }
@@ -14455,10 +14772,28 @@ async fn send_push_to_name(
     tag: &str,
     url: &str,
 ) -> usize {
+    send_push_to_name_filtered(state, name, title, body_text, tag, url, false)
+        .await
+}
+/// owner_only=true: so aparelhos inscritos em sessao de dono
+/// provada recebem (item 15: previa de canal privado pelo
+/// privilegio de dono nao vai p/ inscricao comum do mesmo apelido).
+async fn send_push_to_name_filtered(
+    state: &SharedState,
+    name: &str,
+    title: &str,
+    body_text: &str,
+    tag: &str,
+    url: &str,
+    owner_only: bool,
+) -> usize {
     let key = profile_key(name);
     let subs: Vec<PushSub> = {
         let data = state.data.lock().await;
         data.push_subs.get(&key).cloned().unwrap_or_default()
+            .into_iter()
+            .filter(|sub| !owner_only || sub.owner_proven)
+            .collect()
     };
     if subs.is_empty() {
         return 0;
@@ -14718,7 +15053,7 @@ fn maybe_push(
 /// antes do spawn. Alvos já vêm com teto de push_mention_targets.
 fn maybe_push_many(
     state: &SharedState,
-    targets: Vec<(String, String, String)>, // (apelido, título, corpo)
+    targets: Vec<(String, String, String, bool)>, // (apelido, título, corpo, só dono provado)
     tag: &str,
     author: &str,
     channel_id: &str,
@@ -14727,13 +15062,14 @@ fn maybe_push_many(
         return; // item 23
     }
     let reserved_at = now_ms();
-    let mut reserved: Vec<(String, String, String, String)> = Vec::new();
+    let mut reserved: Vec<(String, String, String, bool, String)> =
+        Vec::new();
     {
         let mut last = lock_std(&state.push_last);
-        for (name, title, body) in targets {
+        for (name, title, body, owner_only) in targets {
             let key = format!("{}|{}", profile_key(&name), tag);
             if push_group_reserve(&mut last, &key, reserved_at) {
-                reserved.push((name, title, body, key));
+                reserved.push((name, title, body, owner_only, key));
             }
         }
     }
@@ -14747,8 +15083,8 @@ fn maybe_push_many(
     tokio::spawn(async move {
         let prefs: HashMap<String, NotifyPrefs> = {
             let data = state.data.lock().await;
-            reserved.iter()
-                .filter_map(|(name, _, _, _)| {
+                reserved.iter()
+                .filter_map(|(name, _, _, _, _)| {
                     data.notify_prefs.get(&profile_key(name))
                         .map(|p| (profile_key(name), p.clone()))
                 })
@@ -14762,14 +15098,15 @@ fn maybe_push_many(
                 .collect()
         };
         let url = push_dest_url_channel(&channel_id);
-        for (name, title, body, key) in reserved {
+        for (name, title, body, owner_only, key) in reserved {
             let mut delivered = 0usize;
             if push_allowed(prefs.get(&profile_key(&name)),
                             Some(&channel_id), &author, true)
                 && !online.contains(&profile_key(&name))
             {
-                delivered = send_push_to_name(
-                    &state, &name, &title, &body, &tag, &url).await;
+                delivered = send_push_to_name_filtered(
+                    &state, &name, &title, &body, &tag, &url,
+                    owner_only).await;
             }
             let mut last = lock_std(&state.push_last);
             push_group_finish(&mut last, &key, reserved_at, delivered);
@@ -14997,6 +15334,120 @@ fn json_error(status: StatusCode, msg: &str) -> (StatusCode, Json<serde_json::Va
     (status, Json(serde_json::json!({ "error": msg })))
 }
 
+/// Identidade provada no inicio do upload + o estado das
+/// credenciais naquele instante (item 3, pos-2.27.0): o corpo pode
+/// levar minutos p/ chegar, e revogacao no meio (ban/expulsao/
+/// castigo, troca de senha/codigo/segredo, convite revogado, canal
+/// que fechou) nao pode commitar arquivo atras dela. O commit
+/// reconfere tudo isto sob a trava de dados, junto do registro.
+#[derive(Debug, Clone)]
+struct UploadIdentity {
+    name: String,
+    user_id: String,
+    senha_epoch: u64,
+    dono_epoch: u64,
+    /// so o icone do servidor prova a senha de dono
+    dono_proven: bool,
+    pin_fingerprint: String,
+    device_fingerprint: String,
+    /// hash do convite usado como senha ("" = senha/sem senha)
+    invite_hash: String,
+}
+
+/// Recusa do commit do upload, se algo revogou desde a identidade.
+/// None = pode registrar. Chamado com a trava de dados segurada,
+/// no mesmo instante do registro (sem janela entre conferir e
+/// commitar). proven_owner/known_online vem da presenca lida logo
+/// antes da trava (excecao do dono e identidade conhecida).
+fn upload_commit_refusal(
+    state: &SharedState,
+    data: &PersistedData,
+    identity: &UploadIdentity,
+    proven_owner: bool,
+    known_online: bool,
+    require_known: bool,
+    context_kind: &str,
+    context_id: &str,
+    now: i64,
+) -> Option<(StatusCode, &'static str)> {
+    if identity.senha_epoch != state.senha_epoch.load(Ordering::Relaxed) {
+        return Some((StatusCode::UNAUTHORIZED,
+            "A senha de entrada mudou durante o envio. Entre de novo pelo app e tente outra vez."));
+    }
+    if identity.dono_proven
+        && identity.dono_epoch != state.dono_epoch.load(Ordering::Relaxed)
+    {
+        return Some((StatusCode::UNAUTHORIZED,
+            "A senha de dono mudou durante o envio. Entre de novo pelo app e tente outra vez."));
+    }
+    let (pin, device) = upload_session_fingerprints(
+        data, &identity.name, &identity.user_id);
+    if pin != identity.pin_fingerprint
+        || device != identity.device_fingerprint
+    {
+        return Some((StatusCode::UNAUTHORIZED,
+            "Sua credencial mudou durante o envio. Entre de novo pelo app e tente outra vez."));
+    }
+    if !identity.invite_hash.is_empty() {
+        let invite_ok = data.invites.iter().any(|i| {
+            const_time_eq(&i.code_hash, &identity.invite_hash)
+                && !i.revoked
+                && (i.expires_at == 0 || i.expires_at > now)
+                && i.bound_user_ids.iter().any(|id| id == &identity.user_id)
+        });
+        if !invite_ok {
+            return Some((StatusCode::FORBIDDEN,
+                "Este convite foi revogado ou expirou durante o envio."));
+        }
+    }
+    if require_known && !known_online
+        && !data.known_users.contains_key(
+            &known_user_key(&identity.name, &identity.user_id))
+    {
+        return Some((StatusCode::FORBIDDEN,
+            "Entre no servidor com esse apelido antes de enviar arquivo."));
+    }
+    if !proven_owner {
+        if find_ban(data, &identity.name, &identity.user_id).is_some() {
+            return Some((StatusCode::FORBIDDEN,
+                "Você foi banido deste servidor pelo dono."));
+        }
+        if timeout_of_identity(data, &identity.name, &identity.user_id, now)
+            .is_some()
+        {
+            return Some((StatusCode::FORBIDDEN,
+                "Você está de castigo e não pode enviar arquivos agora."));
+        }
+        if rules_required(data, &identity.name, false) {
+            return Some((StatusCode::FORBIDDEN,
+                "Aceite as regras do servidor para enviar arquivos."));
+        }
+        let kicked = {
+            let mut kicked = lock_std(&state.kicked);
+            active_kick(&mut kicked, &identity.name, &identity.user_id, now)
+        };
+        if kicked.is_some() {
+            return Some((StatusCode::FORBIDDEN,
+                "Você foi expulso pelo dono e ainda não pode voltar."));
+        }
+    }
+    if context_kind == "channel" {
+        let allowed = data.channels.iter()
+            .find(|c| c.id == context_id)
+            .map(|chan| {
+                can_view_channel(data, chan, &identity.name, proven_owner)
+                    && can_attach_channel(
+                        data, chan, &identity.name, proven_owner)
+            })
+            .unwrap_or(false);
+        if !allowed {
+            return Some((StatusCode::FORBIDDEN,
+                "Você não tem mais acesso a este canal."));
+        }
+    }
+    None
+}
+
 /// Identidade do upload: apelido válido + senha do servidor (se houver).
 /// (Identidade continua sendo por apelido, como no resto do FST.)
 /// A senha aqui passa pelo mesmo limite de tentativas do hello — sem
@@ -15006,7 +15457,14 @@ async fn upload_identity(
     state: &SharedState,
     headers: &HeaderMap,
     ip: &str,
-) -> Result<(String, String), (StatusCode, Json<serde_json::Value>)> {
+) -> Result<UploadIdentity, (StatusCode, Json<serde_json::Value>)> {
+    // item 3: geracoes capturadas ANTES de conferir — troca de
+    // senha durante a conferencia/leitura do corpo invalida o commit
+    let senha_epoch = state.senha_epoch.load(Ordering::Relaxed);
+    let dono_epoch = state.dono_epoch.load(Ordering::Relaxed);
+    let mut invite_hash = String::new();
+    let mut proven_pin_hash = String::new();
+    let mut proven_device_hash = String::new();
     let name = sanitize_name(&pct_decode(&header_str(headers, "x-fst-name")))
         .ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "Apelido inválido."))?;
     let user_id = header_str(headers, "x-fst-user-id");
@@ -15032,6 +15490,7 @@ async fn upload_identity(
         };
         if let Some(hash) = stored {
             let given = header_str(headers, "x-fst-device-secret");
+            proven_device_hash = hash.clone();
             if !verify_device_secret(&hash, &given) {
                 return Err(json_error(
                     StatusCode::UNAUTHORIZED,
@@ -15073,6 +15532,9 @@ async fn upload_identity(
             let data = state.data.lock().await;
             invite_bound_ok(&data, &given, &user_id, now_ms())
         };
+        if invite_ok {
+            invite_hash = invite_code_hash(&given);
+        }
         if !senha_ok && !invite_ok {
             let msg = match reservation.fail(now_ms()) {
                 Some(secs) => format!(
@@ -15131,7 +15593,10 @@ async fn upload_identity(
             return Err(json_error(StatusCode::UNAUTHORIZED, &msg));
         }
         reservation.succeed();
-        let _ = upgrade_pin_hash(state, ip, &name, &given, &stored).await;
+        // migracao de formato nao e troca de codigo: o fingerprint
+        // do commit e o do hash que ficou gravado
+        proven_pin_hash = upgrade_pin_hash(state, ip, &name, &given, &stored)
+            .await.unwrap_or_else(|| stored.clone());
     }
     // item 9 (pos-2.26.0): isencao de ban/expulsao/castigo/regras
     // so p/ dono PROVADO (sessao de dono online com este apelido+
@@ -15181,7 +15646,17 @@ async fn upload_identity(
             ));
         }
     }
-    Ok((name, user_id))
+    Ok(UploadIdentity {
+        name,
+        user_id,
+        senha_epoch,
+        dono_epoch,
+        dono_proven: false,
+        pin_fingerprint: hex_encode(&sha256(proven_pin_hash.as_bytes())),
+        device_fingerprint: hex_encode(
+            &sha256(proven_device_hash.as_bytes())),
+        invite_hash,
+    })
 }
 
 
@@ -15496,10 +15971,12 @@ async fn handle_upload_kind(
         return json_error(StatusCode::FORBIDDEN, "Origem não permitida.");
     }
     // autentica ANTES de ler o corpo (item 42)
-    let (name, user_id) = match upload_identity(state, headers, ip).await {
+    let identity = match upload_identity(state, headers, ip).await {
         Ok(x) => x,
         Err(e) => return e,
     };
+    let name = identity.name.clone();
+    let user_id = identity.user_id.clone();
     // item 9 (2.20.0 + pos-2.26.0): TODO upload só de identidade
     // conhecida (sessão online ou aparelho que já entrou com esse
     // apelido). Apelido inventado não cria perfil/arquivo em massa
@@ -15513,11 +15990,10 @@ async fn handle_upload_kind(
             })
         };
         let known = online || {
+            // item 37: chave canonica direta, sem varrer conhecidos
+            // (ate 2000) com profile_key por entrada a cada upload
             let data = state.data.lock().await;
-            data.known_users.values().any(|u| {
-                profile_key(&u.name) == profile_key(&name)
-                    && u.user_id == user_id
-            })
+            data.known_users.contains_key(&known_user_key(&name, &user_id))
         };
         if !known {
             return json_error(StatusCode::FORBIDDEN,
@@ -15658,9 +16134,27 @@ async fn handle_upload_kind(
     };
     let url = format!("/uploads/{}", id);
     // registro ANTES de gravar o arquivo (item 55): limpeza de
-    // órfãos nunca enxerga arquivo sem registro no meio do upload
+    // órfãos nunca enxerga arquivo sem registro no meio do upload.
+    // Item 3: revogacao durante a leitura do corpo barra aqui, sob
+    // a mesma trava do registro — nada commita atras de ban/troca
+    // de senha/codigo/convite revogado/canal que fechou.
     {
+        let (proven_owner, known_online) = {
+            let clients = state.clients.lock().await;
+            let mine = |c: &ClientHandle| {
+                profile_key(&c.presence.name) == profile_key(&name)
+                    && c.presence.user_id == user_id
+            };
+            (clients.values().any(|c| c.presence.is_owner && mine(c)),
+             clients.values().any(mine))
+        };
         let mut data = state.data.lock().await;
+        if let Some((status, msg)) = upload_commit_refusal(
+            state, &data, &identity, proven_owner, known_online, true,
+            &meta.context_kind, &meta.context_id, now_ms(),
+        ) {
+            return json_error(status, msg);
+        }
         reservation.commit(&mut data);
         data.uploads.insert(id.clone(), meta);
         mark_dirty(state);
@@ -15684,9 +16178,30 @@ async fn handle_upload_kind(
         refund_upload_rate(state, &name, ip, rate_token).await;
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Não consegui guardar o arquivo no servidor.");
     }
-    if avatar || banner {
-        let old_url = {
-            let mut data = state.data.lock().await;
+    // item 3: revogacao durante a escrita tambem nao aplica —
+    // registro sai e o arquivo vira orfao removivel. A troca da
+    // foto/banner acontece sob a MESMA trava da reconferencia
+    // (sem janela entre conferir e aplicar).
+    let old_url = {
+        let (proven_owner, known_online) = {
+            let clients = state.clients.lock().await;
+            let mine = |c: &ClientHandle| {
+                profile_key(&c.presence.name) == profile_key(&name)
+                    && c.presence.user_id == user_id
+            };
+            (clients.values().any(|c| c.presence.is_owner && mine(c)),
+             clients.values().any(mine))
+        };
+        let mut data = state.data.lock().await;
+        if let Some((status, msg)) = upload_commit_refusal(
+            state, &data, &identity, proven_owner, known_online,
+            true, "", "", now_ms())
+        {
+            drop(data);
+            remove_upload_if_unreferenced(state, &id).await;
+            return json_error(status, msg);
+        }
+        if avatar || banner {
             let profile = data.profiles.entry(profile_key(&name)).or_default();
             let old = if avatar {
                 profile.avatar.replace(url.clone())
@@ -15695,7 +16210,11 @@ async fn handle_upload_kind(
             };
             mark_dirty(state);
             old
-        };
+        } else {
+            None
+        }
+    };
+    if avatar || banner {
         // Etapa C (49): a antiga sai já (registro+arquivo+cota),
         // sem esperar limpeza manual de órfãos
         if let Some(old_id) = old_url.as_deref().and_then(upload_id_from_url) {
@@ -15780,10 +16299,11 @@ async fn upload_server_icon(
     if !request_origin_ok(&headers) {
         return json_error(StatusCode::FORBIDDEN, "Origem não permitida.");
     }
-    let (name, _user_id) = match upload_identity(&state, &headers, &ip).await {
+    let mut identity = match upload_identity(&state, &headers, &ip).await {
         Ok(x) => x,
         Err(e) => return e,
     };
+    let name = identity.name.clone();
     let dono_cred = match current_dono_senha(&state).await {
         Some(c) => c,
         None => return json_error(StatusCode::FORBIDDEN,
@@ -15814,6 +16334,7 @@ async fn upload_server_icon(
         return json_error(StatusCode::UNAUTHORIZED, &msg);
     }
     reservation.succeed();
+    identity.dono_proven = true;
     upgrade_panel_credential(&state, &ip, true, &given, &dono_cred).await;
     let rate_token = match reserve_upload_rate(&state, &name, &ip).await {
         Some(token) => token,
@@ -15851,9 +16372,16 @@ async fn upload_server_icon(
     let disk_name = format!("server-icon/{}.{}", id, ext);
     let path = state.uploads_dir.join(&disk_name);
     let url = format!("/uploads/{}", id);
-    // registro antes da escrita (item 55), contador junto (item 43)
+    // registro antes da escrita (item 55), contador junto (item 43).
+    // Item 3: senha de dono/entrada trocada ou ban durante a
+    // leitura barra o commit do icone igual ao upload comum.
     {
         let mut data = state.data.lock().await;
+        if let Some((status, msg)) = upload_commit_refusal(
+            &state, &data, &identity, true, true, false, "", "", now_ms(),
+        ) {
+            return json_error(status, msg);
+        }
         reservation.commit(&mut data);
         data.uploads.insert(id.clone(), UploadMeta {
             id: id.clone(),
@@ -15889,6 +16417,19 @@ async fn upload_server_icon(
         refund_upload_rate(&state, &name, &ip, rate_token).await;
         return json_error(StatusCode::INTERNAL_SERVER_ERROR,
             "Não consegui guardar o ícone no servidor.");
+    }
+    // item 3: revogacao durante a escrita nao troca o icone
+    {
+        let refusal = {
+            let data = state.data.lock().await;
+            upload_commit_refusal(
+                &state, &data, &identity, true, true, false, "", "",
+                now_ms())
+        };
+        if let Some((status, msg)) = refusal {
+            remove_upload_if_unreferenced(&state, &id).await;
+            return json_error(status, msg);
+        }
     }
     let old_icon_url = {
         let mut data = state.data.lock().await;
@@ -16202,9 +16743,45 @@ async fn upload_session_exchange(
 }
 
 fn upload_uploader_matches(meta: &UploadMeta, session: &UploadSession) -> bool {
-    (!meta.uploader_id.is_empty() && meta.uploader_id == session.user_id)
-        || (!meta.uploader.is_empty()
-            && profile_key(&meta.uploader) == profile_key(&session.name))
+    // item 14 (pos-2.27.0): "meu arquivo" e do APARELHO que subiu
+    // (user_id), nao do apelido — entrar com o apelido de outra
+    // pessoa em outro aparelho nao baixa o anexo nao referenciado
+    // dela. Registro antigo sem uploader_id cai no apelido, como
+    // era (nao ha aparelho gravado p/ conferir).
+    if !meta.uploader_id.is_empty() {
+        return meta.uploader_id == session.user_id;
+    }
+    !meta.uploader.is_empty()
+        && profile_key(&meta.uploader) == profile_key(&session.name)
+}
+
+/// Content-Disposition do download (item 14): imagem mostra inline;
+/// o resto baixa com o nome original. Nome so com caracteres nao
+/// ASCII nao vira filename="" (aparelho salvava sem nome/extensao):
+/// o fallback ASCII ganha "arquivo" + a extensao do registro.
+fn download_disposition(meta: &UploadMeta) -> String {
+    if matches!(meta.kind.as_str(),
+        "image" | "avatar" | "banner" | "server_icon")
+    {
+        return "inline".to_string();
+    }
+    let safe: String = meta.original_name.chars()
+        .filter(|c| !c.is_control() && *c != '"' && *c != '\\')
+        .collect();
+    let mut ascii: String = safe.chars()
+        .filter(|c| c.is_ascii()).collect();
+    if ascii.trim_matches(|c| c == '.' || c == ' ').is_empty()
+        || ascii.starts_with('.')
+    {
+        let ext = meta.disk_name.rsplit('.').next()
+            .filter(|e| !e.is_empty() && e.len() <= 10
+                && e.chars().all(|c| c.is_ascii_alphanumeric()))
+            .unwrap_or("bin");
+        ascii = format!("arquivo.{}", ext);
+    }
+    format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        ascii, pct_encode(&safe))
 }
 
 /// Quem pode baixar este arquivo? Ícone atual é público (tela de
@@ -16338,7 +16915,7 @@ async fn serve_upload(
     if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return not_found();
     }
-    let meta = {
+    let (meta, session) = {
         let data = state.data.lock().await;
         match data.uploads.get(&id).cloned() {
             Some(m) => {
@@ -16348,12 +16925,12 @@ async fn serve_upload(
                 let session =
                     upload_session_from_cookie(&state, &data, &headers);
                 if upload_authorized(&data, &m, session.as_ref()) {
-                    Some(m)
+                    (Some(m), session)
                 } else {
-                    None
+                    (None, None)
                 }
             }
-            None => None,
+            None => (None, None),
         }
     };
     let meta = match meta {
@@ -16432,41 +17009,69 @@ async fn serve_upload(
     }
     let deadline = tokio::time::Instant::now()
         + Duration::from_secs(DOWNLOAD_TIMEOUT_SECS);
+    // item 14/3: revogacao durante o download corta o stream —
+    // ban/expulsao/castigo/troca de credencial/canal que fechou ou
+    // arquivo removido nao continuam entregando ate o fim so porque
+    // a conferencia inicial passou. Reconferencia a cada ~1 MiB
+    // (16 blocos), nao por bloco.
+    let stream_state = state.clone();
+    let stream_id = meta.id.clone();
     let stream = futures_util::stream::unfold(
-        (file, 0u64),
-        move |(mut file, sent)| async move {
-            use tokio::io::AsyncReadExt;
-            if sent >= range_len {
-                return None;
-            }
-            let mut buf = vec![0u8; 64 * 1024];
-            match tokio::time::timeout_at(deadline, file.read(&mut buf)).await {
-                Ok(Ok(0)) => None,
-                Ok(Ok(n)) => {
-                    let n = n.min((range_len - sent) as usize);
-                    buf.truncate(n);
-                    Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
-                          (file, sent + n as u64)))
+        (file, 0u64, 0u32),
+        move |(mut file, sent, since_check)| {
+            let stream_state = stream_state.clone();
+            let stream_id = stream_id.clone();
+            let session = session.clone();
+            async move {
+                use tokio::io::AsyncReadExt;
+                if sent >= range_len {
+                    return None;
                 }
-                Ok(Err(e)) => Some((Err(e), (file, sent))),
-                Err(_) => None, // prazo total do download estourou
+                if since_check >= 16 {
+                    let still_ok = {
+                        let data = stream_state.data.lock().await;
+                        match data.uploads.get(&stream_id) {
+                            Some(current) => {
+                                let session_ok = session.as_ref()
+                                    .map(|sess| upload_session_still_valid(
+                                        &stream_state, &data, sess,
+                                        now_ms()))
+                                    .unwrap_or(true);
+                                session_ok && upload_authorized(
+                                    &data, current, session.as_ref())
+                            }
+                            None => false,
+                        }
+                    };
+                    if !still_ok {
+                        return None;
+                    }
+                }
+                let mut buf = vec![0u8; 64 * 1024];
+                match tokio::time::timeout_at(
+                    deadline, file.read(&mut buf)).await
+                {
+                    Ok(Ok(0)) => None,
+                    Ok(Ok(n)) => {
+                        let n = n.min((range_len - sent) as usize);
+                        buf.truncate(n);
+                        let next_check = if since_check >= 16 {
+                            1
+                        } else {
+                            since_check + 1
+                        };
+                        Some((Ok::<Bytes, std::io::Error>(
+                                  Bytes::from(buf)),
+                              (file, sent + n as u64, next_check)))
+                    }
+                    Ok(Err(e)) => {
+                        Some((Err(e), (file, sent, since_check)))
+                    }
+                    Err(_) => None, // prazo total do download estourou
+                }
             }
         });
-    // imagem/foto mostra inline; o resto baixa com o nome original
-    let disposition = if meta.kind == "image" || meta.kind == "avatar" || meta.kind == "banner" || meta.kind == "server_icon" {
-        "inline".to_string()
-    } else {
-        let safe: String = meta
-            .original_name
-            .chars()
-            .filter(|c| !c.is_control() && *c != '"' && *c != '\\')
-            .collect();
-        format!(
-            "attachment; filename=\"{}\"; filename*=UTF-8''{}",
-            safe.chars().filter(|c| c.is_ascii()).collect::<String>(),
-            pct_encode(&safe)
-        )
-    };
+    let disposition = download_disposition(&meta);
     let mut response = (
         status,
         [
@@ -17472,20 +18077,23 @@ fn flood_record_accepted(
 
 /// Depois de postar (canal ou DM): registra no anti-flood e, se
 /// disparou, liga a pausa e registra no log. Só o dono é isento.
-async fn automod_settings(state: &SharedState) -> Arc<AutomodSettings> {
+async fn automod_settings(state: &SharedState) -> Arc<AutomodBundle> {
     let generation = data_generation(state);
-    if let Some((gen, settings)) = &*lock_std(&state.automod_cache) {
+    if let Some((gen, bundle)) = &*lock_std(&state.automod_cache) {
         if *gen == generation {
-            return settings.clone();
+            return bundle.clone();
         }
     }
-    let (settings, generation) = {
+    let (bundle, generation) = {
         let data = state.data.lock().await;
-        (Arc::new(data.automod.clone()), data_generation(state))
+        // item 2: palavras dobradas preparadas aqui, uma vez por
+        // geracao da configuracao, nao por mensagem
+        (Arc::new(automod_bundle(data.automod.clone())),
+         data_generation(state))
     };
     *lock_std(&state.automod_cache) =
-        Some((generation, settings.clone()));
-    settings
+        Some((generation, bundle.clone()));
+    bundle
 }
 async fn flood_after_accepted(state: &SharedState, s: &mut Session) {
     let now = now_ms();
@@ -17605,7 +18213,7 @@ async fn moderation_block_excerpt(
             ((flood_pause - now) + 999) / 1000
         ));
     }
-    if let Some(reason) = automod_violation(&automod, content, has_role) {
+    if let Some(reason) = automod_violation_prepared(&automod, content, has_role) {
         // Etapa C (51): trecho de DM bloqueada NÃO vai para o log
         // do dono (privacidade) — só o motivo. Canal público mantém
         // o trecho, que todo mundo já veria.
@@ -19731,13 +20339,37 @@ async fn handle_event(
                 let (mentioned, channel_name) = {
                     let data = state.data.lock().await;
                     let chan = data.channels.iter().find(|c| c.id == channel_id);
+                    // item 15: dono OFFLINE tambem recebe mencao de
+                    // canal privado (ele ve todos) — mas so no
+                    // aparelho inscrito como dono provado; apelido
+                    // de dono sem prova nao recebe a previa. Quem ja
+                    // ve pelo cargo recebe em todos os aparelhos.
                     let names = push_mention_targets(
                         &data, &msg_content, &s.name, msg_reply_to.as_ref(),
                         msg_mention_everyone, &msg_mention_role_ids)
                         .into_iter()
-                        .filter(|(key, _kind)| chan
-                            .map(|c| can_view_channel(&data, c, key, false))
-                            .unwrap_or(false))
+                        .filter_map(|(key, kind)| {
+                            let by_role = chan
+                                .map(|c| can_view_channel(
+                                    &data, c, &key, false))
+                                .unwrap_or(false);
+                            if by_role {
+                                return Some((key, kind, false));
+                            }
+                            let owner_device = chan
+                                .map(|c| c.private)
+                                .unwrap_or(false)
+                                && is_known_owner_name(&data, &key)
+                                && data.push_subs.get(&key)
+                                    .map(|subs| subs.iter()
+                                        .any(|sub| sub.owner_proven))
+                                    .unwrap_or(false);
+                            if owner_device {
+                                Some((key, kind, true))
+                            } else {
+                                None
+                            }
+                        })
                         .collect::<Vec<_>>();
                     (names, chan.map(|c| c.name.clone()).unwrap_or_default())
                 };
@@ -19746,16 +20378,16 @@ async fn handle_event(
                 } else {
                     msg_content.chars().take(120).collect()
                 };
-                let targets: Vec<(String, String, String)> = mentioned
+                let targets: Vec<(String, String, String, bool)> = mentioned
                     .into_iter()
-                    .map(|(key, kind)| {
+                    .map(|(key, kind, owner_only)| {
                         let title = match kind {
                             "reply" => format!("{} respondeu você no #{}", s.name, channel_name),
                             "everyone" => format!("{} mencionou @todos no #{}", s.name, channel_name),
                             "role" => format!("{} mencionou seu cargo no #{}", s.name, channel_name),
                             _ => format!("{} mencionou você no #{}", s.name, channel_name),
                         };
-                        (key, title, preview.clone())
+                        (key, title, preview.clone(), owner_only)
                     })
                     .collect();
                 maybe_push_many(state, targets, "mention", &s.name, channel_id);
@@ -22257,6 +22889,7 @@ async fn handle_event(
                 let mut data = state.data.lock().await;
                 let count = upsert_push_sub(&mut data, &s.name, PushSub {
                     endpoint, p256dh, auth, created_at: now_ms(),
+                    owner_proven: s.is_owner,
                 });
                 mark_dirty(state);
                 count
@@ -23502,14 +24135,45 @@ async fn handle_event(
                                 reason: reason.clone(),
                             },
                         );
+                        // item 16: push nao continua entregando previa
+                        // de DM/mencao no aparelho banido — inscricoes
+                        // do apelido e dos apelidos conhecidos deste
+                        // aparelho saem (voltar/desbanir reinscreve)
+                        let mut push_names: Vec<String> =
+                            vec![profile_key(&target_name)];
+                        for u in data.known_users.values() {
+                            if u.user_id == target_user_id {
+                                let key = profile_key(&u.name);
+                                if !push_names.contains(&key) {
+                                    push_names.push(key);
+                                }
+                            }
+                        }
+                        for key in &push_names {
+                            data.push_subs.remove(key);
+                        }
                         push_owner_log(
                             &mut data,
                             owner_log_entry(s, "ban", &target_name, &target_user_id, &reason),
                         );
                         mark_dirty_now(state);
                     }
-                    // banimento substitui uma expulsão temporária vigente
-                    lock_std(&state.kicked).remove(&kick_key(&target_name, &target_user_id));
+                    // item 16: cookie/token de anexo do aparelho sai
+                    // ja (a reconferencia por download ja barraria,
+                    // mas o residual nao fica guardado)
+                    for map in [&state.upload_sessions,
+                                &state.upload_session_tokens] {
+                        lock_std(map).retain(|_, sess| {
+                            sess.user_id != target_user_id
+                                && profile_key(&sess.name)
+                                    != profile_key(&target_name)
+                        });
+                    }
+                    // banimento substitui uma expulsão temporária
+                    // vigente (qualquer apelido do aparelho)
+                    lock_std(&state.kicked).retain(|_, k| {
+                        k.user_id != target_user_id
+                    });
                     let notice = serde_json::json!({
                         "event": "owner_notice",
                         "action": "ban",
@@ -27900,7 +28564,7 @@ mod tests {
             endpoint: "https://fcm.googleapis.com/fcm/send/x".into(),
             p256dh: b64url_encode(&ua_public),
             auth: b64url_encode(&auth),
-            created_at: 0,
+            created_at: 0, owner_proven: false,
         };
         let payload = br#"{"title":"oi","body":"teste"}"#;
         let body = push_encrypt(&sub, payload).unwrap();
@@ -27937,11 +28601,11 @@ mod tests {
         data.vapid_private = Some("segredo-vapid".into());
         data.push_subs.insert("bia".into(), vec![PushSub {
             endpoint: "https://fcm.googleapis.com/x".into(),
-            p256dh: "chave".into(), auth: "auth".into(), created_at: 0,
+            p256dh: "chave".into(), auth: "auth".into(), created_at: 0, owner_proven: false,
         }]);
         data.push_subs.insert("rafa".into(), vec![PushSub {
             endpoint: "https://fcm.googleapis.com/y".into(),
-            p256dh: "chave".into(), auth: "auth".into(), created_at: 0,
+            p256dh: "chave".into(), auth: "auth".into(), created_at: 0, owner_proven: false,
         }]);
         let backup = sanitized_backup(&data).to_string();
         assert!(!backup.contains("segredo-vapid"));
@@ -28141,7 +28805,7 @@ mod tests {
         let mut data = default_data();
         let sub = |endpoint: &str| PushSub {
             endpoint: endpoint.into(), p256dh: "x".into(),
-            auth: "y".into(), created_at: 0,
+            auth: "y".into(), created_at: 0, owner_proven: false,
         };
         upsert_push_sub(&mut data, "Bia", sub("https://push.example/1"));
         upsert_push_sub(&mut data, "Ze", sub("https://push.example/2"));
@@ -28888,7 +29552,7 @@ mod tests {
         for key in ["rafael", "bia"] {
             data.push_subs.insert(key.into(), vec![PushSub {
                 endpoint: "https://fcm.googleapis.com/x".into(),
-                p256dh: "chave".into(), auth: "auth".into(), created_at: 0,
+                p256dh: "chave".into(), auth: "auth".into(), created_at: 0, owner_proven: false,
             }]);
         }
         let reply_rafael = ReplyRef {
@@ -30256,7 +30920,7 @@ mod tests {
         let mut data = default_data();
         let sub = |auth: &str| PushSub {
             endpoint: "https://push.exemplo.com/abc".into(),
-            p256dh: "chave".into(), auth: auth.into(), created_at: 1,
+            p256dh: "chave".into(), auth: auth.into(), created_at: 1, owner_proven: false,
         };
         assert_eq!(upsert_push_sub(&mut data, "Bia", sub("a1")), 1);
         assert_eq!(upsert_push_sub(&mut data, "Leo", sub("a2")), 0);
@@ -30495,7 +31159,7 @@ mod tests {
                 vec![PushSub {
                     endpoint: format!("https://push.exemplo/{}", i),
                     p256dh: "k".into(), auth: "a".into(),
-                    created_at: 0,
+                    created_at: 0, owner_proven: false,
                 }]);
         }
         let targets = push_mention_targets(
@@ -31608,6 +32272,326 @@ mod tests {
         assert_eq!(view.len(), 1);
         assert_eq!(view[0].action, "kick");
         assert_eq!(owner_log_for_viewer(&entries, true, "Rafa").len(), 3);
+    }
+
+    // --- auditoria pos-2.27.0 (servidor) -------------------------------
+
+    #[test]
+    fn convite_validade_longa_sobrevive_normalizacao() {
+        // item 1: teto generico de 7d nao corta convite de 30d/1 ano
+        let now = 1_800_000_000_000i64;
+        let day = 24 * 3600 * 1000i64;
+        assert_eq!(sane_invite_expires_at(now + 30 * day, now, now),
+                   now + 30 * day);
+        assert_eq!(sane_invite_expires_at(now + 365 * day, now, now),
+                   now + 365 * day);
+        // adulterado gigante: teto criado+1 ano
+        assert_eq!(sane_invite_expires_at(now + 10 * 365 * day, now, now),
+                   now + MAX_INVITE_EXPIRES_HOURS * 3_600_000);
+        assert_eq!(sane_invite_expires_at(0, now, now), 0);
+        assert_eq!(sane_invite_expires_at(-5, now, now), 0);
+        let mut data = default_data();
+        data.invites.push(Invite {
+            id: "conv1".into(), label: "Amigos".into(),
+            code_hash: "hash".into(), created_by: "Rafa".into(),
+            created_at: now, expires_at: now + 30 * day,
+            max_uses: 0, uses: 0, revoked: false,
+            bound_user_ids: vec![],
+        });
+        normalize_data(&mut data, now);
+        assert_eq!(data.invites[0].expires_at, now + 30 * day);
+        // idempotente: segunda passada nao mexe no convite
+        normalize_data(&mut data, now);
+        assert_eq!(data.invites[0].expires_at, now + 30 * day);
+    }
+
+    #[test]
+    fn automod_cache_e_falso_positivo_rr_ss() {
+        // item 2: formas dobradas preparadas uma vez
+        let bundle = automod_bundle(AutomodSettings {
+            words: vec!["Palavrão".into(), "frase proibida".into()],
+            ..Default::default()
+        });
+        assert_eq!(bundle.words[0].folded, "palavrao");
+        assert_eq!(bundle.words[0].squeezed, "palavrao");
+        assert_eq!(bundle.words[1].phrase,
+                   vec!["frase".to_string(), "proibida".to_string()]);
+        assert!(automod_violation_prepared(
+            &bundle, "que palavrão feio", true).is_some());
+        // item 17: rr/ss sao letras distintas
+        let settings = |w: &str| AutomodSettings {
+            words: vec![w.into()], ..Default::default()
+        };
+        assert!(automod_violation(&settings("carro"), "que caro", true)
+            .is_none());
+        assert!(automod_violation(&settings("carro"), "meu carro", true)
+            .is_some());
+        assert!(automod_violation(&settings("carro"), "carrrro", true)
+            .is_some());
+        assert!(automod_violation(&settings("caro"), "meu carro", true)
+            .is_none());
+        assert!(automod_violation(&settings("caro"), "caaaaro", true)
+            .is_some());
+        assert!(automod_violation(&settings("massa"), "masa", true)
+            .is_none());
+        assert!(automod_violation(&settings("pressa"), "a presa", true)
+            .is_none());
+        assert!(automod_violation(&settings("presa"), "sem pressa", true)
+            .is_none());
+        assert!(automod_violation(&settings("terra"), "tera", true)
+            .is_none());
+        // repeticao das outras letras continua contorno
+        assert!(automod_violation(&settings("palavra"), "palaavra", true)
+            .is_some());
+        assert!(automod_violation(&settings("casa"), "caaaasa", true)
+            .is_some());
+        // item 17: janela de 2 tokens nao junta palavra inocente
+        assert!(automod_violation(&settings("viado"), "na via do bairro", true)
+            .is_none());
+        assert!(automod_violation(&settings("porno"), "passou por noites", true)
+            .is_none());
+        assert!(automod_violation(&settings("porra"), "optou por a segunda", true)
+            .is_none());
+        assert!(automod_violation(&settings("palavrão"), "pala vrao", true)
+            .is_some());
+        assert!(automod_violation(&settings("palavrão"), "p a l a v r a o", true)
+            .is_some());
+    }
+
+    #[test]
+    fn automod_links_bypass() {
+        // item 13
+        for link in [
+            "ve exemplo.pt", "ve bbc.co.uk", "ve exemplo.ai",
+            "ve exemplo.blog", "entra //exemplo.com/abc",
+            "entra http:/exemplo.com", "entra http:exemplo.com",
+            "clica javascript:alert(1)", "ve exemplo(dot)com",
+            "ve exemplo[dot]com", "ve exemplo dot com",
+            "ve exemplo%2ecom", "ve exemplo%252ecom",
+            "ve exemplo&#46;com", "ve exemplo&period;com",
+            "ve exemplo\u{3002}com", "ve exemplo\u{ff0e}com",
+            "ve exemplo.com\\caminho", "ve https:\\\\exemplo.com",
+            "ve h t t p : / / exemplo.com", "ve w w w . exemplo.com",
+            "ve exemplo.c0m", "entra 1.2.3.4", "entra 1.2.3.4:8080",
+            "entra [2001:db8::1]", "ve meu_site.com",
+            "ve exemplo\t.\tcom", "ve exemplo\u{a0}.com",
+            "ve exemplo.\u{a0}com", "ve exemplo\u{b7}com",
+            "ve exemplo.com.", "ve ftp:exemplo.com",
+        ] {
+            assert!(content_has_link(link), "deveria barrar: {link}");
+        }
+        for ok in [
+            "arquivo.txt na pasta", "versao 2.18.0 saiu",
+            "fui ao mercado.comprei pao", "conversa normal sem nada",
+            "nota: exemplo de frase", "reuniao as 12:30 amanha",
+            "oi :: tudo bem", "custa 1.2 reais",
+        ] {
+            assert!(!content_has_link(ok), "nao deveria barrar: {ok}");
+        }
+    }
+
+    #[test]
+    fn upload_commit_revogacao_no_meio() {
+        // item 3: ban/senha/convite/canal revogados durante a
+        // leitura do corpo barram o commit
+        let mut data = default_data();
+        data.known_users.insert(
+            known_user_key("Bia", "u-bia"),
+            KnownUser { name: "Bia".into(), user_id: "u-bia".into(),
+                        ..Default::default() });
+        let state = test_state(data, "data.json".into());
+        let empty_fp = hex_encode(&sha256(b""));
+        let identity = UploadIdentity {
+            name: "Bia".into(), user_id: "u-bia".into(),
+            senha_epoch: 0, dono_epoch: 0, dono_proven: false,
+            pin_fingerprint: empty_fp.clone(),
+            device_fingerprint: empty_fp,
+            invite_hash: String::new(),
+        };
+        let now = now_ms();
+        {
+            let data = state.data.blocking_lock();
+            assert!(upload_commit_refusal(
+                &state, &data, &identity, false, false, true,
+                "", "", now).is_none());
+            assert!(upload_commit_refusal(
+                &state, &data, &identity, false, false, true,
+                "channel", "canal-que-nao-existe", now).is_some());
+        }
+        // ban durante o envio
+        {
+            let mut data = state.data.blocking_lock();
+            upsert_ban(&mut data, BanRecord {
+                name: "Bia".into(), user_id: "u-bia".into(),
+                ..Default::default() });
+            assert!(upload_commit_refusal(
+                &state, &data, &identity, false, false, true,
+                "", "", now).is_some());
+            data.bans.clear();
+        }
+        // senha trocada durante o envio (epoch subiu)
+        state.senha_epoch.fetch_add(1, Ordering::Relaxed);
+        {
+            let data = state.data.blocking_lock();
+            assert!(upload_commit_refusal(
+                &state, &data, &identity, false, false, true,
+                "", "", now).is_some());
+        }
+        state.senha_epoch.fetch_sub(1, Ordering::Relaxed);
+        // convite revogado durante o envio
+        let mut identity_invite = identity.clone();
+        identity_invite.invite_hash = invite_code_hash("FST-XXXX");
+        {
+            let mut data = state.data.blocking_lock();
+            data.invites.push(Invite {
+                id: "c1".into(),
+                code_hash: identity_invite.invite_hash.clone(),
+                revoked: true,
+                bound_user_ids: vec!["u-bia".into()],
+                ..Default::default()
+            });
+            assert!(upload_commit_refusal(
+                &state, &data, &identity_invite, false, false, true,
+                "", "", now).is_some());
+            data.invites[0].revoked = false;
+            assert!(upload_commit_refusal(
+                &state, &data, &identity_invite, false, false, true,
+                "", "", now).is_none());
+        }
+        // codigo pessoal definido durante o envio muda o fingerprint
+        {
+            let mut data = state.data.blocking_lock();
+            data.profiles.entry(profile_key("Bia")).or_default()
+                .pin_hash = Some("hash-novo".into());
+            assert!(upload_commit_refusal(
+                &state, &data, &identity, false, false, true,
+                "", "", now).is_some());
+        }
+    }
+
+    #[test]
+    fn download_meu_arquivo_e_do_aparelho() {
+        // item 14
+        let meta = UploadMeta {
+            id: "a1".into(), disk_name: "a1.zip".into(),
+            original_name: "arquivo.zip".into(), size: 1,
+            mime: "application/zip".into(), kind: "file".into(),
+            uploader: "Bia".into(), created_at: 0,
+            context_kind: String::new(), context_id: String::new(),
+            uploader_id: "u-bia".into(),
+        };
+        let session = |name: &str, user_id: &str| UploadSession {
+            name: name.into(), user_id: user_id.into(),
+            is_owner: false, invite_hash: String::new(),
+            expires_at_ms: i64::MAX, senha_epoch: 0, dono_epoch: 0,
+            pin_fingerprint: String::new(),
+            device_fingerprint: String::new(),
+        };
+        assert!(upload_uploader_matches(&meta, &session("Bia", "u-bia")));
+        // mesmo apelido, outro aparelho: nao e "meu arquivo"
+        assert!(!upload_uploader_matches(
+            &meta, &session("Bia", "u-outro")));
+        // legado sem uploader_id cai no apelido
+        let mut legacy = meta.clone();
+        legacy.uploader_id = String::new();
+        assert!(upload_uploader_matches(
+            &legacy, &session("Bia", "u-outro")));
+        // nome so nao-ASCII nao vira filename vazio/sem extensao
+        let mut jp = meta.clone();
+        jp.original_name = "日本語".into();
+        let disp = download_disposition(&jp);
+        assert!(disp.contains("filename=\"arquivo.zip\""), "{disp}");
+        jp.original_name = "日本語.pdf".into();
+        jp.disk_name = "a1.pdf".into();
+        let disp = download_disposition(&jp);
+        assert!(disp.contains("filename=\"arquivo.pdf\""), "{disp}");
+        assert!(disp.contains("filename*=UTF-8''"), "{disp}");
+        let mut img = meta.clone();
+        img.kind = "image".into();
+        assert_eq!(download_disposition(&img), "inline");
+    }
+
+    #[test]
+    fn push_inscricao_dono_provado() {
+        // item 15: inscricao antiga abre sem prova de dono; a nova
+        // guarda a marca e ela sobrevive a serializacao
+        let old: PushSub = serde_json::from_value(serde_json::json!({
+            "endpoint": "https://fcm.googleapis.com/x",
+            "p256dh": "chave", "auth": "auth", "created_at": 0
+        })).unwrap();
+        assert!(!old.owner_proven);
+        let mut data = default_data();
+        let count = upsert_push_sub(&mut data, "Rafa", PushSub {
+            endpoint: "https://fcm.googleapis.com/x".into(),
+            p256dh: "chave".into(), auth: "auth".into(),
+            created_at: 0, owner_proven: true,
+        });
+        assert_eq!(count, 1);
+        assert!(data.push_subs["rafa"][0].owner_proven);
+        // reinscrever sem ser dono rebaixa a mesma inscricao
+        upsert_push_sub(&mut data, "Rafa", PushSub {
+            endpoint: "https://fcm.googleapis.com/x".into(),
+            p256dh: "chave".into(), auth: "auth".into(),
+            created_at: 0, owner_proven: false,
+        });
+        assert!(!data.push_subs["rafa"][0].owner_proven);
+    }
+
+    #[test]
+    fn ban_sem_residuo_duplicado() {
+        // item 16
+        let mut data = default_data();
+        let rec = |name: &str, user_id: &str| BanRecord {
+            name: name.into(), user_id: user_id.into(),
+            ..Default::default()
+        };
+        assert!(upsert_ban(&mut data, rec("Chato", "u-1")));
+        // mesmo aparelho, outro apelido: funde, nao duplica
+        assert!(!upsert_ban(&mut data, rec("Outro", "u-1")));
+        assert_eq!(data.bans.len(), 1);
+        // aparelho diferente, mesmo apelido: registro separado
+        assert!(upsert_ban(&mut data, rec("Outro", "u-2")));
+        assert_eq!(data.bans.len(), 2);
+        // desbanir o aparelho tira o registro dele e so ele
+        assert!(remove_ban(&mut data, "Outro", "u-1").is_some());
+        assert_eq!(data.bans.len(), 1);
+        assert!(find_ban(&data, "Qualquer", "u-1").is_none());
+        assert!(find_ban(&data, "Outro", "u-2").is_some());
+        // legado so-apelido funde com o ban novo do mesmo apelido
+        let mut data2 = default_data();
+        data2.bans.push(rec("Chato", ""));
+        upsert_ban(&mut data2, rec("Chato", "u-9"));
+        assert_eq!(data2.bans.len(), 1);
+        assert!(remove_ban(&mut data2, "Chato", "u-9").is_some());
+        assert!(data2.bans.is_empty());
+        assert!(find_ban(&data2, "Chato", "u-9").is_none());
+    }
+
+    #[tokio::test]
+    async fn ban_desconecta_outro_apelido_do_aparelho() {
+        // item 16: sessao com outro apelido no mesmo aparelho cai;
+        // dono provado e outro aparelho ficam
+        let state = test_state(default_data(), "data.json".into());
+        {
+            let mut clients = state.clients.lock().await;
+            let mut alvo = test_client("c1", "OutroNome", None);
+            alvo.presence.user_id = "u-banido".into();
+            clients.insert("c1".into(), alvo);
+            let mut dono = test_client("c2", "Rafa", None);
+            dono.presence.user_id = "u-banido".into();
+            dono.presence.is_owner = true;
+            clients.insert("c2".into(), dono);
+            let mut outro = test_client("c3", "Bia", None);
+            outro.presence.user_id = "u-bia".into();
+            clients.insert("c3".into(), outro);
+        }
+        let dropped = disconnect_identity(
+            &state, "Chato", "u-banido", "banido".into()).await;
+        assert_eq!(dropped, 1);
+        let clients = state.clients.lock().await;
+        assert!(clients["c1"].presence.name.is_empty());
+        assert_eq!(clients["c2"].presence.name, "Rafa");
+        assert_eq!(clients["c3"].presence.name, "Bia");
     }
 
 }

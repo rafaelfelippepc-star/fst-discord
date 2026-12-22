@@ -27,6 +27,9 @@ echo MESMA versao de novo: ela retoma de onde parou, sem duplicar.
 echo Se o push ja chegou ^(tag ja existe no GitHub^), rodar de novo
 echo NAO retoma: release falhada se retoma na aba Actions ^(Re-run
 echo jobs ou Run workflow com a tag^); codigo novo = numero maior.
+rem Limpa antes do set /p (22): Enter sozinho mantem o valor
+rem herdado do ambiente e publicava a versao errada em silencio.
+set "VERSAO="
 set /p "VERSAO=Nova versao (ex.: 2.19.3): "
 if not defined VERSAO ( echo Sem versao, cancelando. & pause & exit /b 1 )
 

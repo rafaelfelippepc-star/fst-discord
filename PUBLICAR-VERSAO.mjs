@@ -419,7 +419,14 @@ function preparar(modo, versao) {
     const pkg = parseJson(ler("desktop/package.json"), "desktop/package.json");
     pkg.version = versao;
     mudancas.set("desktop/package.json", JSON.stringify(pkg, null, 2) + "\n");
-    if (fs.existsSync(path.join(raiz, "desktop/package-lock.json"))) {
+    // Lockfile obrigatorio (12): ausente, a publicacao commitava
+    // sem ele e o npm ci do CI quebrava longe da causa. Nada e
+    // gravado se faltar (preparar so monta o mapa).
+    if (!fs.existsSync(path.join(raiz, "desktop/package-lock.json"))) {
+      throw new Error("desktop/package-lock.json nao encontrado; " +
+        "restaure o arquivo do pacote antes de publicar.");
+    }
+    {
       const lock = parseJson(ler("desktop/package-lock.json"), "desktop/package-lock.json");
       lock.version = versao;
       if (lock.packages && lock.packages[""]) lock.packages[""].version = versao;
@@ -844,7 +851,30 @@ function versoesArquivos() {
   const cargo = (ler("Cargo.toml").match(/^version = "(.+)"/m) || [])[1];
   const cargoApp = (ler("desktop/src-tauri/Cargo.toml")
     .match(/^version = "(.+)"/m) || [])[1];
-  return { conf, atual: conf.version, pkg: pkg.version, cargo, cargoApp };
+  // Lockfiles tambem (12): retomada apos queda no meio do gravar
+  // pode ter conf/package/Cargo na versao nova e lock velho.
+  const versaoLockArquivo = (rel, nome) =>
+    (ler(rel).match(new RegExp(
+      `name = "${nome}"\\r?\\nversion = "(.+?)"`)) || [])[1];
+  let pkgLock, pkgLockRaiz;
+  if (fs.existsSync(path.join(raiz, "desktop/package-lock.json"))) {
+    const lock = parseJson(ler("desktop/package-lock.json"),
+      "desktop/package-lock.json");
+    pkgLock = lock.version;
+    pkgLockRaiz = lock.packages && lock.packages[""]
+      ? lock.packages[""].version : undefined;
+  }
+  return { conf, atual: conf.version, pkg: pkg.version, cargo, cargoApp,
+    pkgLock, pkgLockRaiz,
+    cargoLock: versaoLockArquivo("Cargo.lock", "fst"),
+    cargoAppLock: versaoLockArquivo(
+      "desktop/src-tauri/Cargo.lock", "fst-desktop") };
+}
+function versoesCompletas(v, versao) {
+  return v.atual === versao && v.pkg === versao &&
+    v.cargo === versao && v.cargoApp === versao &&
+    v.pkgLock === versao && v.pkgLockRaiz === versao &&
+    v.cargoLock === versao && v.cargoAppLock === versao;
 }
 function donoRepoDoRemote(url) {
   const m = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/
@@ -852,7 +882,7 @@ function donoRepoDoRemote(url) {
   return m ? { dono: m[1], repo: m[2] } : null;
 }
 
-function estadoPublicacao(versao, { remoteLocalTeste = false } = {}) {
+function estadoPublicacao(versao) {
   if (!/^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$/.test(versao)) {
     throw new Error(`Versao invalida: ${versao}. Use X.Y.Z numerico.`);
   }
@@ -873,7 +903,9 @@ function estadoPublicacao(versao, { remoteLocalTeste = false } = {}) {
   if (!remoteUrl || !remoteUrl.trim()) {
     throw new Error("Remote origin nao configurado. Rode o PREPARAR-GITHUB.bat.");
   }
-  if (!remoteLocalTeste) {
+  {
+    // Sem flag de teste p/ pular esta conferencia (32): bypass
+    // no script de producao publicava p/ remote errado.
     // Pushurl tambem (item 31) e TODAS elas (item 7): com varias
     // pushurls o git empurra p/ todas — conferir so a primeira
     // deixava a segunda (errada) receber a release. Fetch idem.
@@ -947,14 +979,19 @@ function estadoPublicacao(versao, { remoteLocalTeste = false } = {}) {
   return { atual, destino, retomar: rel === 0, atras, frente, sujos };
 }
 
-function conferirPublicacao(versao, opcoes) {
-  const e = estadoPublicacao(versao, opcoes);
+function conferirPublicacao(versao) {
+  const e = estadoPublicacao(versao);
   guardas();
   console.log(`Versao atual nos arquivos: ${e.atual}`);
   if (e.retomar) {
     console.log(`Retomando a publicacao da v${versao} (versao ja gravada ` +
       "nos arquivos e a tag ainda NAO existe no GitHub; commit/tag/" +
       "push que faltarem sao completados, sem duplicar).");
+    if (!versoesCompletas(versoesArquivos(), versao)) {
+      console.log("Arquivos de versao/lockfiles divergentes (queda " +
+        "no meio da gravacao anterior): serao regravados na " +
+        "publicacao antes do commit.");
+    }
   } else {
     console.log(`Nova versao: ${versao} (maior que a atual).`);
   }
@@ -1017,17 +1054,17 @@ function sincronizarComOrigin() {
   guardas();
 }
 
-function publicar(versao, opcoes) {
-  let e = estadoPublicacao(versao, opcoes);
+function publicar(versao) {
+  let e = estadoPublicacao(versao);
   sincronizarComOrigin();
-  e = estadoPublicacao(versao, opcoes);
+  e = estadoPublicacao(versao);
   if (!e.retomar) {
     gravar(preparar("versao", versao), { backupTauri: true });
-  } else {
-    const v = versoesArquivos();
-    if (v.pkg !== versao || v.cargo !== versao || v.cargoApp !== versao) {
-      gravar(preparar("versao", versao), { backupTauri: true });
-    }
+  } else if (!versoesCompletas(versoesArquivos(), versao)) {
+    // Retomada com lockfile velho (12): regrava TODOS os arquivos
+    // de versao, nao so package/Cargo — commit com lock divergente
+    // quebrava o CI (--locked/npm ci) depois do push.
+    gravar(preparar("versao", versao), { backupTauri: true });
   }
   adicionarPublicaveis();
   const staged = git(["diff", "--cached", "--name-only"]).trim();
@@ -1158,7 +1195,11 @@ function conferirLinkRepo(dono, repo) {
         `${rel} sem endereco do repositorio (link atual/releases); ` +
         "nao consigo conferir o repo. Restaure o arquivo do pacote.");
     }
-    if (!achados.every((a) => a === esperado(dono, repo))) {
+    // Caixa nao diferencia repo no GitHub (32): dono/repo com
+    // maiusculas diferentes e o MESMO repo; comparar exato
+    // barrava publicacao valida apos renomear so a caixa.
+    if (!achados.every((a) =>
+        a.toLowerCase() === esperado(dono, repo).toLowerCase())) {
       throw new Error(
         `${rel} aponta p/ outro repositorio (${achados[0]}), nao ` +
         `${dono}/${repo}. Rode o PREPARAR-GITHUB.bat com a URL certa.`);
@@ -1309,7 +1350,10 @@ function gerarLatestJson(versao, instalador, caminhoSig, donoRepo, saida) {
   // bytes do instalador (ao lado do .sig). Sem isto, segredo
   // trocado promovia latest que todo app rejeitava.
   const conf = parseJson(ler(TAURI), TAURI);
-  validarUpdaterConf(conf, donoRepo);
+  // URL na caixa do ENDPOINT (32): github.repository pode vir
+  // com caixa canonica diferente da gravada; o app busca no
+  // endpoint, entao latest.json segue a mesma caixa dele.
+  const destino = validarUpdaterConf(conf, donoRepo);
   const caminhoInstalador = path.join(path.dirname(caminhoSig), instalador);
   if (!fs.existsSync(caminhoInstalador)) {
     throw new Error(
@@ -1325,7 +1369,7 @@ function gerarLatestJson(versao, instalador, caminhoSig, donoRepo, saida) {
     platforms: {
       "windows-x86_64": {
         signature: assinatura,
-        url: `https://github.com/${donoRepo}/releases/download/v${versao}/${encodeURIComponent(instalador)}`,
+        url: `https://github.com/${destino.dono}/${destino.repo}/releases/download/v${versao}/${encodeURIComponent(instalador)}`,
       },
     },
   };
@@ -1346,7 +1390,7 @@ function conferirRelease(versao, donoRepo, pasta) {
   }
   const instalador = `FST_${versao}_x64-setup.exe`;
   const conf = parseJson(ler(TAURI), TAURI);
-  validarUpdaterConf(conf, donoRepo);
+  const destino = validarUpdaterConf(conf, donoRepo);
   if (conf.version !== versao) {
     throw new Error(
       `Versao do tauri.conf.json e ${conf.version}, nao ${versao}; ` +
@@ -1363,9 +1407,13 @@ function conferirRelease(versao, donoRepo, pasta) {
     fs.readFileSync(caminho("latest.json"), "utf8"), "latest.json");
   const plataforma = latest.platforms &&
     latest.platforms["windows-x86_64"];
-  const urlEsperada =
-    `https://github.com/${donoRepo}/releases/download/v${versao}/` +
-    encodeURIComponent(instalador);
+  // Caixa do dono/repo nao diferencia (32): aceita a do endpoint
+  // (a que gerarLatestJson grava) e a do argumento (canonica do
+  // GitHub); nome do instalador/versao seguem exatos.
+  const urlsEsperadas = [
+    `https://github.com/${destino.dono}/${destino.repo}/releases/download/v${versao}/`,
+    `https://github.com/${donoRepo}/releases/download/v${versao}/`,
+  ].map((base) => base + encodeURIComponent(instalador));
   // item 27: pub_date valida e plausivel; so a plataforma
   // windows; notes texto (latest adulterado nao promove)
   const pubDate = Date.parse(latest.pub_date || "");
@@ -1380,7 +1428,7 @@ function conferirRelease(versao, donoRepo, pasta) {
       "nao promovo. Refaça a assinatura/latest.json.");
   }
   if (latest.version !== versao || !plataforma ||
-      plataforma.url !== urlEsperada ||
+      !urlsEsperadas.includes(plataforma.url) ||
       plataforma.signature !== assinatura) {
     throw new Error(
       "latest.json nao confere (versao/url/assinatura divergem da " +
@@ -1396,7 +1444,6 @@ function conferirRelease(versao, donoRepo, pasta) {
 try {
   const [modo, a1 = "", a2 = "", a3 = "", a4 = "", a5 = ""] =
     process.argv.slice(2);
-  const remoteLocalTeste = process.argv.includes("--remote-local-teste");
   if (modo === "reparar") {
     const gravados = gravar(preparar("reparar", ""), { backupTauri: true });
     if (gravados.length) console.log("tauri.conf.json ok: windows vazio (janela nasce em codigo), chave do updater preservada.");
@@ -1420,9 +1467,9 @@ try {
     adicionarPublicaveis();
     console.log("Arquivos publicaveis adicionados ao commit (allowlist).");
   } else if (modo === "conferir-publicacao") {
-    conferirPublicacao(a1, { remoteLocalTeste });
+    conferirPublicacao(a1);
   } else if (modo === "publicar") {
-    publicar(a1, { remoteLocalTeste });
+    publicar(a1);
   } else if (modo === "latest-json") {
     gerarLatestJson(a1, a2, a3, a4, a5);
   } else if (modo === "conferir-release") {

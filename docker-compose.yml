@@ -88,7 +88,7 @@ services:
       # $${FST_PORT:-3000}: $$ escapa a interpolacao do compose e
       # quem expande e o shell DENTRO do container, na porta em
       # que o servidor realmente esta escutando.
-      test: ["CMD", "sh", "-c", "curl -q -fsS http://127.0.0.1:$${FST_PORT:-3000}/api/health | grep -q '\"status\":\"ok\"'"]
+      test: ["CMD", "sh", "-c", "curl -q -fsS --noproxy '*' http://127.0.0.1:$${FST_PORT:-3000}/api/health | grep -q '\"status\":\"ok\"'"]
       interval: 30s
       timeout: 5s
       start_period: 20s

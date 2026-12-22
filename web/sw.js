@@ -61,7 +61,9 @@ self.addEventListener("activate", (event) => {
   event.waitUntil((async () => {
     try {
       const keys = await caches.keys();
-      await Promise.all(keys.map((k) => caches.delete(k)));
+      await Promise.all(keys
+        .filter((k) => k.startsWith("fst-"))
+        .map((k) => caches.delete(k)));
     } catch { /* sem Cache Storage: segue */ }
     await self.clients.claim();
   })());
@@ -70,18 +72,22 @@ self.addEventListener("activate", (event) => {
 function offlinePage() {
   const html = `<!DOCTYPE html>
 <html lang="pt-BR"><head><meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="theme-color" content="#000000">
 <title>FST — servidor indisponível</title>
 <style>
   body{background:#000;color:#eee;font-family:system-ui,sans-serif;
-       display:flex;min-height:100vh;margin:0;align-items:center;justify-content:center}
+       display:flex;min-height:100vh;min-height:100dvh;margin:0;
+       align-items:center;justify-content:center;box-sizing:border-box;
+       padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px)
+         env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)}
   main{text-align:center;padding:24px;max-width:340px}
   .logo{width:96px;height:96px;border-radius:50%;background:#fff;color:#000;
        display:flex;align-items:center;justify-content:center;
        font-size:44px;font-weight:800;margin:0 auto}
   button{background:#fff;color:#000;border:0;border-radius:8px;
-         padding:12px 20px;font-size:16px;font-weight:700;cursor:pointer}
+         padding:12px 20px;min-height:48px;font-size:16px;
+         font-weight:700;cursor:pointer}
   p{color:#bbb;line-height:1.5}
 </style></head><body><main>
 <div class="logo" role="img" aria-label="FST">F</div>
