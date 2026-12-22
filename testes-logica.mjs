@@ -6140,5 +6140,47 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     sw229.includes("navigationPreload.enable()"));
 }
 
+
+// Correcao 2.30.1 (tag 2.30.0 falhou + LIGAR-FST fechando):
+// 1) lint shell SC1087 em iniciar.sh ($PORTA[..] sem chaves);
+// 2) desktop: WNDCLASSW/RegisterClassW exigem a feature
+//    Win32_Graphics_Gdi do windows-sys;
+// 3) INICIAR-COM-LINK: corpo de :sobe_vigia caiu dentro do
+//    bloco de erro sem o rotulo e com :publica_link duplicado
+//    - call p/ rotulo inexistente encerra o .bat na hora e a
+//    janela fechava sem mensagem. Todo .bat: rotulos unicos e
+//    todo call/goto com destino existente.
+{
+  const norm301 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const bats301 = ["INICIAR.bat", "INICIAR-COM-LINK.bat",
+    "PREPARAR-GITHUB.bat", "PUBLICAR-ATUALIZACAO.bat",
+    "desktop/COMPILAR-APP.bat"];
+  const rotulosOk301 = bats301.every((f) => {
+    const texto = norm301(f);
+    const rotulos = [...texto.matchAll(/^:([A-Za-z0-9_]+)\s*$/gm)]
+      .map((m) => m[1].toLowerCase());
+    const destinos = [
+      ...texto.matchAll(/\bcall\s+:([A-Za-z0-9_]+)/gi),
+      ...texto.matchAll(/\bgoto\s+:?([A-Za-z0-9_]+)/gi),
+    ].map((m) => m[1].toLowerCase());
+    return new Set(rotulos).size === rotulos.length &&
+      destinos.every((d) => d === "eof" || rotulos.includes(d));
+  });
+  const link301 = norm301("INICIAR-COM-LINK.bat");
+  check("correcao-2.30.1 rotulos bat unicos, call/goto com destino",
+    rotulosOk301 &&
+    (link301.match(/^:sobe_vigia\s*$/gm) || []).length === 1 &&
+    (link301.match(/^:publica_link\s*$/gm) || []).length === 1 &&
+    link301.indexOf("\n:sobe_vigia\n") >
+      link301.indexOf(":servidor_caiu") &&
+    link301.includes("if defined LINK_ANTERIOR call :publica_link\n  pause"));
+  check("correcao-2.30.1 shellcheck SC1087 e feature Gdi do desktop",
+    norm301("iniciar.sh").includes("[:.]${PORTA}[[:space:]]") &&
+    !norm301("iniciar.sh").includes("[:.]$PORTA[") &&
+    norm301("desktop/src-tauri/Cargo.toml")
+      .includes('"Win32_Graphics_Gdi"'));
+}
+
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);

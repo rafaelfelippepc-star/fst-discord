@@ -172,7 +172,7 @@ fi
 # existe) pega tambem IPv6-only.
 if (exec 3<>"/dev/tcp/127.0.0.1/$PORTA") 2>/dev/null \
    || { command -v ss >/dev/null 2>&1 \
-        && ss -ltn 2>/dev/null | grep -Eq "[:.]$PORTA[[:space:]]"; }; then
+        && ss -ltn 2>/dev/null | grep -Eq "[:.]${PORTA}[[:space:]]"; }; then
   echo "[ERRO] A porta $PORTA ja esta ocupada — provavelmente ja tem um FST"
   echo "       (ou outro programa) aberto. Feche o outro e rode de novo,"
   echo "       ou use outra porta:  FST_PORT=3001 ./iniciar.sh"

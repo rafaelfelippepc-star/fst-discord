@@ -353,17 +353,7 @@ if "!SERVIDOR_OK!"=="0" (
   call :mata_fst_novos
   set "LINK="
   set "LINK_ESPERADO=!LINK_ANTERIOR!"
-  if defined LINK_ANTERIOR call :sobe_vigia
-set "VIGIA_PID="
-for /f "delims=" %%P in ('powershell -NoProfile -Command "$p=Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','\"%~dp0PUBLICAR-LINK.ps1\"','-Modo','vigia','-PaiPid','!PAI_PID_ARG!','-PaiCriado','\"!PAI_CRIADO!\"','-ServidorPid','!SERVIDOR_PID!','-TunelPid','!TUNEL_PID_ARG!','-ServidorCriado','\"!SERVIDOR_CRIADO!\"','-TunelCriado','\"!TUNEL_CRIADO!\"','-LinkEsperado','\"!LINK_VIGIA!\"','-Heartbeat','\"%~dp0!HEARTBEAT!\"','-Porta','%PORTA%' -WindowStyle Hidden -PassThru; $p.Id"') do set "VIGIA_PID=%%P"
-goto :eof
-
-:pid_vivo
-if "%~1"=="" exit /b 1
-powershell -NoProfile -Command "if (Get-Process -Id %~1 -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"
-goto :eof
-
-:publica_link
+  if defined LINK_ANTERIOR call :publica_link
   pause
   exit /b 1
 )
@@ -637,6 +627,22 @@ call :publica_link
 echo FST encerrado. O link parou de funcionar.
 pause
 exit /b 1
+
+rem --- sub-rotina: sobe o vigia principal e captura o PID ---
+rem (2.30.1: na 2.30.0 este corpo caiu DENTRO do bloco de erro
+rem da subida, sem o rotulo :sobe_vigia e com :publica_link
+rem duplicado - call p/ rotulo inexistente encerra o .bat na
+rem hora e a janela fechava sem mensagem, derrubando o FST.)
+:sobe_vigia
+set "VIGIA_PID="
+for /f "delims=" %%P in ('powershell -NoProfile -Command "$p=Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','\"%~dp0PUBLICAR-LINK.ps1\"','-Modo','vigia','-PaiPid','!PAI_PID_ARG!','-PaiCriado','\"!PAI_CRIADO!\"','-ServidorPid','!SERVIDOR_PID!','-TunelPid','!TUNEL_PID_ARG!','-ServidorCriado','\"!SERVIDOR_CRIADO!\"','-TunelCriado','\"!TUNEL_CRIADO!\"','-LinkEsperado','\"!LINK_VIGIA!\"','-Heartbeat','\"%~dp0!HEARTBEAT!\"','-Porta','%PORTA%' -WindowStyle Hidden -PassThru; $p.Id"') do set "VIGIA_PID=%%P"
+goto :eof
+
+rem --- sub-rotina: PID %1 ainda vivo? ---
+:pid_vivo
+if "%~1"=="" exit /b 1
+powershell -NoProfile -Command "if (Get-Process -Id %~1 -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"
+goto :eof
 
 rem --- sub-rotina: publica/limpa o link (commit isolado, item 8) ---
 rem A logica e do PUBLICAR-LINK.ps1: nao toca HEAD/indice/arquivos,
