@@ -17,20 +17,40 @@ const LINK_ATUAL_URL =
 
 // Item 37 (irmão): fetch do worker também tem prazo — túnel que
 // congela não deixa a navegação em branco para sempre.
+// 2.16.0 (item 13): o prazo vale só até os CABEÇALHOS chegarem.
+// Antes o timer continuava armado durante o corpo e cortava o
+// download de um anexo de 10 MB por túnel lento aos 30s (e a
+// abertura lenta caía na tela de "fora do ar" aos 15s). Chegou a
+// resposta, o corpo baixa no ritmo da conexão, sem corte. A
+// reconstrução também preserva mode/redirect/referrer/credentials
+// do pedido original (antes virava tudo same-origin/follow).
 function fetchComPrazo(req, ms) {
   const controller = new AbortController();
-  const timer = setTimeout(() => {
+  const timer = ms > 0 ? setTimeout(() => {
     try { controller.abort(); } catch {}
-  }, ms);
+  }, ms) : null;
   // monta de url+cabeçalhos (fetch(req,{signal}) com mode navigate
-  // pode lançar em alguns navegadores); Range de /uploads/ vai junto
-  return fetch(req.url, {
+  // pode lançar em alguns navegadores); Range de /uploads/ vai junto.
+  // mode "navigate" não pode ser reconstruído: omite (vira cors
+  // same-origin, que é o que a navegação p/ a própria origem faz).
+  const init = {
     method: req.method,
     headers: req.headers,
-    credentials: "same-origin",
+    credentials: req.credentials || "same-origin",
     cache: req.cache,
+    // navegação: segue redirect (manual devolveria opaqueredirect
+    // e a página cairia no offline sem o servidor estar fora)
+    redirect: req.mode === "navigate" ? "follow" : (req.redirect || "follow"),
+    referrer: req.referrer || undefined,
+    referrerPolicy: req.referrerPolicy || undefined,
+    integrity: req.integrity || undefined,
     signal: controller.signal,
-  }).finally(() => clearTimeout(timer));
+  };
+  if (req.mode && req.mode !== "navigate") init.mode = req.mode;
+  return fetch(req.url, init).then(
+    (resp) => { if (timer) clearTimeout(timer); return resp; },
+    (err) => { if (timer) clearTimeout(timer); throw err; },
+  );
 }
 
 self.addEventListener("install", () => {
@@ -77,7 +97,7 @@ function offlinePage() {
       .then(function (r) { return r.ok ? r.text() : ""; })
       .then(function (texto) {
         var link = (texto || "").trim();
-        if (/^https:\\/\\/[a-z0-9-]+\\.trycloudflare\\.com\\/?$/i.test(link) &&
+        if (/^https:\\/\\/[a-z0-9-]+\\.(trycloudflare\\.com|ngrok-free\\.app|ngrok\\.app|ngrok\\.io)\\/?$/i.test(link) &&
             link.replace(/\\/$/, "") !== location.origin) {
           msg.textContent = "Achei o link novo. Abrindo…";
           location.replace(link);
@@ -108,7 +128,13 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return; // YouTube/GitHub: direto
   // API, uploads e o próprio worker: rede pura, nunca cache.
-  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/uploads/") ||
+  // Anexo (download/vídeo): prazo longo só p/ os cabeçalhos; o
+  // corpo de 10 MB por túnel lento não é cortado (item 13).
+  if (url.pathname.startsWith("/uploads/")) {
+    event.respondWith(fetchComPrazo(req, 120000));
+    return;
+  }
+  if (url.pathname.startsWith("/api/") ||
       url.pathname === "/ws" || url.pathname === "/sw.js") {
     event.respondWith(fetchComPrazo(req, 30000));
     return;
@@ -116,7 +142,9 @@ self.addEventListener("fetch", (event) => {
   if (req.mode === "navigate") {
     event.respondWith((async () => {
       try {
-        const resp = await fetchComPrazo(req, 15000);
+        // abertura lenta por túnel não é "fora do ar" (item 13):
+        // 45s até os cabeçalhos antes de mostrar a tela offline
+        const resp = await fetchComPrazo(req, 45000);
         // Túnel morto costuma responder erro (ex.: 530 do Cloudflare):
         // trata como fora do ar em vez de mostrar a página de erro dele.
         if (!resp.ok) return offlinePage();

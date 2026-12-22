@@ -1,37 +1,70 @@
-FST 2.13.1 - correcao das regressoes da 2.13.0 (delta sobre a 2.13.0)
-Só cliente web + testes + README. Servidor nao mudou.
+FST 2.18.0 - TODAS as correcoes pos-auditoria num pacote so
+(delta cumulativo sobre a 2.13.1)
 
-O que corrige (prints do Rafael, 2026-12-21 21:22):
-1. Erro ao entrar na voz: "isAfkRoom is not defined". A funcao
-   faltava; agora existe (sala marcada AFK ou a configurada) e um
-   teste novo varre o app.js inteiro atras de chamada sem definicao.
-2. Palco com 1 pessoa: o quadro ficava pequeno no canto (a dica de
-   "sozinho na voz" ocupava uma coluna da grade). A dica agora flutua
-   sobre o palco e o quadro unico volta a ser grande e centrado;
-   2/4/9 pessoas dividem a area como antes, live focada igual.
-3. Controles da voz desalinhados: "Tela: 1080p" e "audio da tela"
-   empilhados a esquerda e o botao Sair cortado. Barra volta a ser
-   uma fileira centrada no desktop (qualidade/audio na mesma barra;
-   menu ... so no celular) e o Sair inteiro.
-4. Tooltip do botao Chat virava coluna de letras (C/h/a/t). Agora e
-   pilula horizontal; tooltips nas bordas ancoram para dentro
-   (cabecalho, palco e painel do usuario conferidos).
-5. Cabecalho do YouTube juntos cortado dos dois lados ("uTube
-   juntos", volume cortado). Sem margem negativa; titulo e volume
-   encolhem sem cortar. Cabecalhos de voz e chat conferidos igual.
+Este zip junta os 5 pacotes de correcao (2.14.0 a 2.18.0) num
+pacote unico: todos os arquivos alterados desde a 2.13.1 ate a
+2.18.0, ja na versao final de cada um. Nao precisa instalar nem
+publicar as versoes do meio (2.14.0, 2.15.0, 2.16.0, 2.17.0):
+extraia este por cima da 2.13.1 e publique so a 2.18.0.
+Nada novo, so correcoes (itens 1-45 da auditoria + os 2 pedidos
+do print). Onix continua o tema padrao.
+
+O que corrige, em resumo:
+- Visual/palco: membros volta a ser coluna no desktop (sobreposto
+  so em janela estreita, com veu e fechar); menu ... do palco e
+  da pessoa certos no celular e no desktop; cabecalho do YouTube
+  juntos cabe em tela estreita; temas degrade escuros legiveis;
+  YouTube sem video recolhe compacto e a transmissao fica com a
+  altura toda; bolinha dos sliders nao some no maximo; janela de
+  761-900px com palco utilizavel; sobreposicoes em pilha coerente
+  (menu/tooltip nao flutuam sobre modal, emoji clicavel).
+- Voz/chamada/regras: editar o texto das regras nao derruba
+  ninguem da voz; entrada recusada na voz nao vira voz fantasma;
+  chamada DM recusada nao fica presa em "Ligando...".
+- Servidor: ngrok aceito; trava de instancia segura apos crash
+  (com orientacao); fila de envio cheia ressincroniza em vez de
+  descartar em silencio; mensagem nao some na janela do login;
+  limites so contam sucesso; Argon2 uma vez so; hash e
+  serializacao fora da trava de dados; primeiro codigo ambiguo so
+  com liberacao do dono; previa de link espera/retenta em vez de
+  sumir; cota de uploads sem dupla contagem; convite revogado
+  limpa o codigo salvo; digitando no chat da voz sem exigir
+  permissao de falar.
+- Chat/cliente: texto recusado volta para a caixa; download lento
+  de anexo sem corte; tooltips/modais/sidebar/quadro "quer
+  assistir" corrigidos; compositor e cabecalho da mensagem sem
+  estourar em chat estreito; estados vazios como na previa;
+  paineis sem perder foco/rolagem; controles invisiveis nao
+  clicam; push com chave antiga se refaz; excecao no cliente
+  avisa; armazenamento bloqueado nao mata o app; busca no celular,
+  cabecalho das Configuracoes, acoes da 1a mensagem e cores no
+  tema claro corrigidos; Tab segue o modal do topo; gaveta
+  fechada fora do Tab; limpeza de canal apagado; qualidade de
+  tela invalida normaliza; Configuracoes remontam apos falha.
+- App de PC: atalho global ocupado mantem o antigo funcionando,
+  com aviso dizendo qual foi mantido.
 
 Como instalar:
 1. Feche o servidor.
-2. Extraia este zip por cima da pasta do FST. NAO apague target,
-   data.json, uploads nem o LIGAR-FST.bat.
-3. Abra pelo LIGAR-FST.bat e publique a versao 2.13.1 pelo
-   PUBLICAR-ATUALIZACAO.bat.
-4. Confira no app: Configuracoes -> Sobre, v2.13.1 dos dois lados.
-5. Teste rapido: entrar na voz sozinho (quadro grande, sem erro),
-   passar o mouse nos botoes do cabecalho (tooltip horizontal),
-   abrir o YouTube juntos (titulo e volume inteiros) e olhar a
-   barra de controles (uma fileira centrada, Sair inteiro).
+2. Extraia este zip por cima da pasta do FST (a que esta na
+   2.13.1). NAO apague target, data.json, uploads nem o
+   LIGAR-FST.bat.
+3. Abra pelo LIGAR-FST.bat e publique a versao 2.18.0 pelo
+   PUBLICAR-ATUALIZACAO.bat (uma publicacao so; o app de PC
+   recompila no Actions).
+4. Confira no app: Configuracoes -> Sobre, v2.18.0 dos dois lados.
+5. Teste rapido: Membros no desktop (coluna) e em janela estreita
+   (sobreposto, fecha no X/Esc/clique fora); entrar na voz sem
+   video no YouTube (recolhido, transmissao grande) e slider de
+   volume no maximo (bolinha inteira); editar o texto das regras
+   com alguem na voz (ninguem cai); mandar o mesmo link 2x
+   seguidas (os dois ganham previa); trocar o atalho de mutar
+   para uma tecla ocupada por outro programa (aviso diz que
+   manteve o antigo e ele continua funcionando fora do app).
 
-Testes: cargo 114/114, logica 442/442 (6 novos, incluindo a varredura
-de funcoes nao definidas), simulacao de checkout CRLF do Windows
-442/442, integracao 245/245.
+Testes (estado final 2.18.0): cargo 120/120, logica 498/498
+(tambem com CRLF), integracao 279/279, node --check nos JS.
+Limites: app de PC so compila no Actions; visual/toque/Tab/push
+de verdade so no aparelho do Rafael. Primeiro codigo ambiguo
+(legado sem relogio) exige liberacao do dono no painel - e a
+protecao, nao um erro.

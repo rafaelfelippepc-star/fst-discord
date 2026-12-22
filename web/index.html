@@ -77,9 +77,9 @@ try {
       <button class="head-btn neutral" id="btn-mentions" title="Caixa de menções: quem chamou você" data-tip="Menções" aria-label="Menções"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M16 12v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1"/></svg><span id="mentions-count" class="chat-badge hidden">0</span></button>
       <button class="head-btn neutral" id="btn-pins" title="Mensagens fixadas deste canal" data-tip="Mensagens fixadas" aria-label="Mensagens fixadas"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 3h6l-1 7 3 3H7l3-3z"/></svg><span id="pins-count" class="chat-badge hidden">0</span></button>
       <button class="head-btn neutral" id="btn-search-mobile" title="Buscar neste canal" data-tip="Buscar" aria-label="Buscar neste canal" aria-expanded="false" aria-controls="search-input"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg></button>
-      <input id="search-input" class="search-input" type="text" placeholder="Buscar neste canal" autocomplete="off"
+      <input id="search-input" type="text" placeholder="Buscar neste canal" autocomplete="off"
         aria-label="Buscar neste canal" title="Busca nas mensagens guardadas deste canal">
-      <span id="conn-status" class="conn-status conn-off" role="status" title="Conexão: conectando…" aria-label="Conexão: conectando…">conectando…</span>
+      <span id="conn-status" class="conn-off" role="status" title="Conexão: conectando…" aria-label="Conexão: conectando…">conectando…</span>
       <div id="mentions-panel" class="head-panel hidden"></div>
       <div id="pins-panel" class="head-panel hidden"></div>
       <div id="search-panel" class="head-panel hidden"></div>
@@ -109,11 +109,7 @@ try {
               <button class="vc-btn hidden" id="btn-unfocus" title="Voltar para a grade (Esc)" data-tip="Voltar à grade" aria-label="Voltar à grade"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg></button>
             </div>
             <div id="voice-grid"></div>
-            <div id="voice-alone-empty" class="empty-state voice-alone-empty hidden" role="status">
-              <span class="empty-state-icon" aria-hidden="true">🔊</span>
-              <b class="empty-state-title">Você está sozinho(a) na voz por enquanto</b>
-              <span class="empty-state-text">Quando alguém entrar nesta sala, aparece aqui do seu lado.</span>
-            </div>
+            <!-- 2.17.0 (item 23): #voice-alone-empty era morto (nunca exibido); quem avisa é a pílula .voice-alone-hint do app.js -->
           </section>
 
           <!-- YouTube fechado localmente (player destruído): placeholder para reabrir -->
@@ -130,7 +126,7 @@ try {
               <span id="yt-now" class="yt-now"></span>
               <span class="spacer"></span>
               <label class="quality-label" title="Este volume é só seu, não muda para os outros">
-                Meu volume <input id="yt-volume" type="range" min="0" max="100" value="80">
+                <span class="yt-vol-label">Meu volume</span> <input id="yt-volume" type="range" min="0" max="100" value="80" aria-label="Meu volume do YouTube (só para você)">
               </label>
               <button class="vc-btn" id="yt-focus" title="Focar o YouTube no centro / voltar à grade" data-tip="Focar" aria-label="Focar"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg></button>
               <button class="vc-btn" id="yt-fs" title="Tela cheia" data-tip="Tela cheia" aria-label="Tela cheia"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/></svg></button>
@@ -183,22 +179,22 @@ try {
           <button class="vc-btn big danger leave-pill" id="vc-leave" title="Desconectar da voz" data-tip="Desconectar da voz"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h4l1.5 4.5L8 10a12 12 0 0 0 6 6l1.5-2.5L20 15v4a2 2 0 0 1-2.2 2A17.5 17.5 0 0 1 3 6.2 2 2 0 0 1 5 4z"/></svg><span>Sair</span></button>
           <span class="spacer"></span>
           <span class="stage-hint">clique num quadro p/ focar · Esc volta</span>
-          <div id="stage-more-menu" class="stage-more-menu hidden" role="menu" aria-label="Mais opções do palco">
-            <label class="quality-label stage-more-item" title="Qualidade da transmissão de tela">
-              Tela:
-              <select id="screen-quality">
-                <option value="480p30">480p · 30fps</option>
-                <option value="720p30" selected>720p · 30fps</option>
-                <option value="720p60">720p · 60fps</option>
-                <option value="1080p30">1080p · 30fps</option>
-                <option value="1080p60">1080p · 60fps</option>
-              </select>
-            </label>
-            <label class="quality-label stage-more-item" title="Enviar também o áudio da tela/aba. Atenção ao eco: se a tela compartilhada tiver a voz da sala (ou o som sair na caixinha), a transmissão pode capturar a voz da galera e devolver eco — use fone ou compartilhe só a janela do jogo/vídeo.">
-              <input type="checkbox" id="screen-audio" checked> áudio da tela
-            </label>
-            <button class="vc-btn big stage-more-item stage-more-settings" id="vc-settings" data-tip="Configurações" aria-label="Configurações" title="Configurações de voz e vídeo"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.51 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.24.6.86 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg><span class="stage-more-settings-label">Configurações</span></button>
-          </div>
+        </div>
+      <div id="stage-more-menu" class="stage-more-menu hidden" role="menu" aria-label="Mais opções do palco">
+          <label class="quality-label stage-more-item" title="Qualidade da transmissão de tela">
+            Tela:
+            <select id="screen-quality">
+              <option value="480p30">480p · 30fps</option>
+              <option value="720p30" selected>720p · 30fps</option>
+              <option value="720p60">720p · 60fps</option>
+              <option value="1080p30">1080p · 30fps</option>
+              <option value="1080p60">1080p · 60fps</option>
+            </select>
+          </label>
+          <label class="quality-label stage-more-item" title="Enviar também o áudio da tela/aba. Atenção ao eco: se a tela compartilhada tiver a voz da sala (ou o som sair na caixinha), a transmissão pode capturar a voz da galera e devolver eco — use fone ou compartilhe só a janela do jogo/vídeo.">
+            <input type="checkbox" id="screen-audio" checked> áudio da tela
+          </label>
+          <button class="vc-btn big stage-more-item stage-more-settings" id="vc-settings" data-tip="Configurações" aria-label="Configurações" title="Configurações de voz e vídeo"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.51 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.24.6.86 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg><span class="stage-more-settings-label">Configurações</span></button>
         </div>
       </div>
 
@@ -210,14 +206,14 @@ try {
             <button id="new-messages-btn" class="hidden" title="Ir para as mensagens novas">Novas mensagens ↓</button>
           </div>
           <div id="typing-bar"></div>
-          <div id="input-area" class="composer-wrap">
-            <div id="reply-bar" class="composer-reply hidden">
+          <div id="input-area">
+            <div id="reply-bar" class="hidden">
               <span id="reply-bar-text"></span>
               <button id="reply-cancel" title="Cancelar a resposta (Esc)">✕</button>
             </div>
-            <div id="attach-bar" class="composer-attach hidden"></div>
-            <div id="autocomplete-box" class="composer-autocomplete hidden" role="listbox" aria-label="Sugestões"></div>
-            <div id="input-box" class="composer-box">
+            <div id="attach-bar" class="hidden"></div>
+            <div id="autocomplete-box" class="hidden" role="listbox" aria-label="Sugestões"></div>
+            <div id="input-box">
               <button id="attach-btn" title="Enviar imagem ou arquivo (ou cole com Ctrl+V, ou arraste para o chat)" data-tip="Enviar imagem ou arquivo" aria-label="Enviar imagem ou arquivo"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 12.5-8.5 8.5a5.5 5.5 0 0 1-7.8-7.8L13 5a3.7 3.7 0 0 1 5.2 5.2l-8.2 8.2a1.85 1.85 0 0 1-2.6-2.6L14 9.2"/></svg></button>
               <textarea id="msg-input" rows="1" placeholder="Conversar em #geral — @pessoa, #canal, :emoji, /ajuda" autocomplete="off" aria-label="Mensagem (Enter envia, Shift+Enter quebra linha)" title="Enter envia · Shift+Enter quebra linha"></textarea>
               <span id="char-counter" class="hidden" aria-live="polite"></span>
@@ -231,7 +227,10 @@ try {
         </div>
       </section>
       <div id="members-veil" class="members-veil hidden" aria-hidden="true"></div>
-      <aside id="member-list" class="members-overlay" aria-label="Membros"></aside>
+      <aside id="member-list" aria-label="Membros">
+        <div class="members-overlay-head"><span>Membros</span><span class="spacer"></span><button type="button" class="members-overlay-close" id="members-close" aria-label="Fechar lista de membros" title="Fechar (Esc)">✕</button></div>
+        <div id="member-rows"></div>
+      </aside>
     </div>
   </main>
   <div id="drawer-veil" aria-hidden="true"></div>
@@ -281,7 +280,7 @@ try {
 <!-- Modal: configurações -->
 <div class="modal-backdrop hidden" id="settings-modal">
   <div class="modal wide">
-    <div class="settings-head"><button class="settings-back hidden" id="settings-back" title="Voltar para a lista" aria-label="Voltar para a lista de configurações"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></svg></button><h3 id="settings-title">Configurações</h3><span class="set-sub">Mudou, valeu — sem botão de salvar.</span><span class="spacer"></span><span id="settings-applied" class="settings-applied hidden">Aplicado ✓</span><button class="settings-close-x" id="settings-close-x" title="Fechar (Esc)" aria-label="Fechar configurações"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/></svg></button></div>
+    <div class="settings-head"><button class="settings-back hidden" id="settings-back" title="Voltar para a lista" aria-label="Voltar para a lista de configurações"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></svg></button><h3 id="settings-title">Configurações</h3><span class="set-sub">Mudou, valeu — sem botão de salvar.</span><span class="spacer"></span><span id="settings-applied" class="settings-applied" aria-hidden="true">Aplicado ✓</span><button class="settings-close-x" id="settings-close-x" title="Fechar (Esc)" aria-label="Fechar configurações"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/></svg></button></div>
     <div class="settings-scroll">
       <h4>Meu perfil</h4>
       <div class="profile-row">
@@ -686,7 +685,7 @@ try {
             <textarea id="admin-rules-text" maxlength="4000" rows="6" placeholder="Ex.:&#10;1. Sem spam.&#10;2. Respeita a galera."></textarea>
           </label>
           <label class="set-check"><input id="admin-rules-ask-again" type="checkbox"> Pedir aceite de novo para todo mundo (as regras mudaram)</label>
-          <p class="set-sub">Quem não aceitou a versão atual vê a tela ao entrar — e, se já estiver dentro, na hora em que você salvar — e só conversa/entra na voz depois de aceitar. Mudar o texto já pede aceite novo de todo mundo; a caixinha acima força o aceite de novo mesmo sem mudar o texto. Você, como dono, nunca fica travado. O aceite fica registrado por apelido no servidor.</p>
+          <p class="set-sub">Quem não aceitou a versão atual vê a tela ao entrar e só conversa/entra na voz depois de aceitar. <b>Editar o texto sozinho não pede aceite novo de ninguém</b> (quem já aceitou continua dentro, inclusive na voz/chamada); para exigir de todo mundo, marque a caixinha acima — e quem estiver na voz/chamada continua lá e aceita ao sair. Religar as regras depois de desligadas também pede aceite novo. Você, como dono, nunca fica travado. O aceite fica registrado por apelido no servidor.</p>
           <div class="set-test">
             <button class="btn-small" id="admin-rules-save">Salvar regras</button>
           </div>
@@ -795,7 +794,7 @@ try {
   <div class="modal rules-modal" role="dialog" aria-label="Regras do servidor">
     <h3 id="rules-title">📜 Regras do servidor</h3>
     <div id="rules-text" class="rules-text"></div>
-    <p id="rules-version" class="set-sub rules-version hidden"></p>
+    <p id="rules-version" class="set-sub hidden"></p>
     <p class="set-sub">Para conversar e entrar na voz, aceite as regras. O aceite fica registrado pelo seu apelido.</p>
     <button class="btn-primary" id="rules-accept">Entendi e aceito</button>
   </div>
@@ -810,15 +809,7 @@ try {
     <div id="msg-sheet-actions"></div>
   </div>
 </div>
-<!-- Item 24: molde dos estados vazios (começo de canal/DM, fixadas,
-     busca sem resultado). O JS clona e preenche ícone/título/texto. -->
-<template id="empty-state-template">
-  <div class="empty-state" role="status">
-    <span class="empty-state-icon" aria-hidden="true">#</span>
-    <b class="empty-state-title"></b>
-    <span class="empty-state-text"></span>
-  </div>
-</template>
+<!-- 2.17.0 (item 23): molde empty-state-template removido — era morto, o JS monta os estados vazios direto -->
 <div id="emoji-panel" class="hidden"></div>
 <div id="context-menu" class="hidden"></div>
 <div id="lightbox" class="hidden"><img id="lightbox-img" alt="Imagem ampliada"></div>

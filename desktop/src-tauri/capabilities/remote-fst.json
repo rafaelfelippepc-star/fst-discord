@@ -10,7 +10,10 @@
       "http://localhost:3000/*",
       "http://127.0.0.1:3000/*",
       "https://*.trycloudflare.com/*",
-      "https://*.duckdns.org/*"
+      "https://*.duckdns.org/*",
+      "https://*.ngrok-free.app/*",
+      "https://*.ngrok.app/*",
+      "https://*.ngrok.io/*"
     ]
   },
   "permissions": [

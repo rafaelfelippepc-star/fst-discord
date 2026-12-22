@@ -64,6 +64,7 @@ const api = new Function(
   " peerRecreateDelayMs, PEER_RECREATE_MAX, deviceGonePlan," +
   " FETCH_TIMEOUTS_MS, fetchTimeoutFor, fetchErrorText," +
   " normalizePushConfirmed, pushConfirmedMatches, pushStatusPlan," +
+  " pushKeyState, clientErrorPlan," +
   " historyRetryDelayMs, HISTORY_RESPONSE_TIMEOUT_MS," +
   " loginPersistPlan, ownerKeyOf, normalizeDraftsByOwner," +
   " draftsForOwner, withOwnerDrafts, normalizeReadStateByOwner," +
@@ -77,7 +78,11 @@ const api = new Function(
   " ytApiLoadPlan, YT_SUBMIT_DEDUP_MS, ytSubmitPlan," +
   " appVoiceNotifyPlan, SHORTCUT_MODIFIER_CODES," +
   " globalShortcutSupportedCode, shortcutCapturePlan," +
-  " shortcutMouseCapturePlan, savedShortcutProblem };"
+  " shortcutMouseCapturePlan, savedShortcutProblem," +
+  " membersLayoutPlan, ytPanelCompact, floatingPosition," +
+  " rulesLiveDecision, voiceJoinRefusal, dmCallRefusal," +
+  " restoreDestPlan, tooltipPlacement, pickTopModal," +
+  " removedChannelIds, normalizeScreenQuality };"
 )();
 
 let passed = 0, failed = 0;
@@ -135,7 +140,8 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   voiceEvictionPlan, entryRefusalPlan, presenceVoiceReconcile,
   fileDropPlan, deviceOptionsPlan, settingsTabNeedsDevices,
   fetchTimeoutFor, fetchErrorText, normalizePushConfirmed,
-  pushConfirmedMatches, pushStatusPlan, historyRetryDelayMs,
+  pushConfirmedMatches, pushStatusPlan, pushKeyState, clientErrorPlan,
+  historyRetryDelayMs,
   loginPersistPlan, normalizeDraftsByOwner, draftsForOwner,
   withOwnerDrafts, normalizeReadStateByOwner, readStateForOwner,
   withOwnerReadState, deleteUnreadPlan, dmSearchRetryPlan,
@@ -147,7 +153,11 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   YT_API_TIMEOUT_MS, YT_API_MAX_ATTEMPTS, ytApiRetryDelayMs,
   ytApiLoadPlan, YT_SUBMIT_DEDUP_MS, ytSubmitPlan, appVoiceNotifyPlan,
   globalShortcutSupportedCode, shortcutCapturePlan,
-  shortcutMouseCapturePlan, savedShortcutProblem } = api;
+  shortcutMouseCapturePlan, savedShortcutProblem,
+  membersLayoutPlan, ytPanelCompact, floatingPosition,
+  rulesLiveDecision, voiceJoinRefusal, dmCallRefusal,
+  restoreDestPlan, tooltipPlacement, pickTopModal,
+  removedChannelIds, normalizeScreenQuality } = api;
 
 // --- qualidade da conexão ---
 check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
@@ -379,7 +389,7 @@ check("bandeja: só oculta ou sem foco",
   trayShouldNotify(false, true) === false);
 check("cliente: protocolos novos presentes no app.js",
   ['ownerAction("kick"', 'ownerAction("ban"', 'action: "unban"',
-   'action: "list_bans"', 'action: "owner_log"', '"bans_list"', '"owner_log"',
+   'action: "list_bans"', 'action: "owner_log"', '"owner_bans"', '"owner_log"',
    '"avisar_bandeja"', '"devicechange"', "video.srcObject !== c.stream"]
     .every((n) => app.includes(n)));
 
@@ -1765,7 +1775,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     gitignore.includes("*.tmp") &&
     publicarBat.includes("Arquivo perigoso"));
   check("2.9.3 seguranca: upload autentica antes do corpo, limite apelido+IP",
-    ["read_body_after_auth", "upload_rate_key(&name, ip)",
+    ["read_body_after_auth", "upload_rate_key(name, ip)",
      "body: Body"].every((n) => main293.includes(n)) &&
     !main293.includes("log.entry(user_id.clone())"));
   check("2.9.3 seguranca: dono protegido, digitando, convite, 1o codigo",
@@ -1792,7 +1802,9 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     mobileStageChatView(360, true, false) === "stage" &&
     mobileStageChatView(360, true, true) === "chat" &&
     mobileStageChatView(760, true, false) === "stage" &&
-    mobileStageChatView(761, true, false) === "both" &&
+    mobileStageChatView(761, true, false) === "stage" &&
+    mobileStageChatView(900, true, true) === "chat" &&
+    mobileStageChatView(901, true, false) === "both" &&
     mobileStageChatView(1440, true, true) === "both" &&
     mobileStageChatView(360, false, false) === "chat");
   check("2.10.0 palco/chat: abas com selo que limpa ao abrir, sem desmontar palco",
@@ -2099,7 +2111,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     appB.includes("rnnoiseWasmPromise = null; // falha não fica guardada"));
   check("37 sw: navegacao/assets/api com prazo, pagina offline idem",
     swB.includes("function fetchComPrazo(req, ms)") &&
-    swB.includes("fetchComPrazo(req, 15000)") &&
+    swB.includes("fetchComPrazo(req, 45000)") &&
     swB.includes("fetchComPrazo(req, 30000)") &&
     !swB.includes("event.respondWith(fetch(req))"));
 
@@ -2167,7 +2179,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     appB.includes("const plan = loginPersistPlan(pendingLogin,") &&
     // irmao: senha de dono nas configuracoes so grava apos owner_ok
     appB.includes("pendingOwnerLogin = senha;") &&
-    appB.includes('sessionStorage.setItem("fst-dono-senha", pendingOwnerLogin)'));
+    appB.includes('fstSessionStorage.setItem("fst-dono-senha", pendingOwnerLogin)'));
 
   // item 64: rascunho/leitura por apelido + migracao
   check("64 rascunho: separado por apelido, antigo migra p/ salvo",
@@ -2215,8 +2227,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     })());
   check("64 cliente: chaves v2 por dono, antiga removida, troca no hello/welcome",
     appB.includes('"fst-drafts-v2"') && appB.includes('"fst-read-state-v2"') &&
-    appB.includes('localStorage.removeItem("fst-drafts-v1")') &&
-    appB.includes('localStorage.removeItem("fst-read-state-v1")') &&
+    appB.includes('fstStorage.removeItem("fst-drafts-v1")') &&
+    appB.includes('fstStorage.removeItem("fst-read-state-v1")') &&
     appB.includes("function ensureOwnerState(nick)") &&
     appB.includes("ensureOwnerState(state.name); // read_state do hello"));
 
@@ -2550,7 +2562,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     app213.includes("function positionFloating(") &&
     app213.includes('pointerEvents = "none"') && css213.includes("pointer-events: none"));
   check("2.13.0 membros sobreposto, busca lupa, status (9)",
-    html213.includes("members-overlay") && html213.includes('id="members-veil"') &&
+    app213.includes('classList.toggle("members-overlay"') && html213.includes('id="members-veil"') &&
     app213.includes("isMembersOverlayWidth()") && css213.includes(".members-overlay"));
   check("2.13.0 palco celular menu mais (10)",
     html213.includes('id="vc-more"') && html213.includes('id="stage-more-menu"') &&
@@ -2562,8 +2574,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     css213.includes("pointer: coarse") && css213.includes("safe-area-inset") &&
     html213.includes("viewport-fit=cover") && css213.includes("text-overflow: ellipsis"));
   check("2.13.0 sem roxo, admin, chamada, vazios, anexo (21-25)",
-    css213.includes(".empty-state") && html213.includes('id="empty-state-template"') &&
-    html213.includes('id="voice-alone-empty"') && app213.includes("empty-state"));
+    css213.includes(".empty-state") && app213.includes("empty-state") &&
+    // 2.17.0 (item 23): molde e #voice-alone-empty eram mortos, saíram
+    !html213.includes('id="empty-state-template"') &&
+    !html213.includes('id="voice-alone-empty"'));
   check("2.13.0 acabamento 26-29",
     html213.includes('id="dono-label"') && html213.includes('id="drawer-badge"') &&
     css213.includes("prefers-reduced-motion"));
@@ -2663,6 +2677,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     for (const id of m[1].matchAll(/[A-Za-z_$][\w$]*/g)) declared2131.add(id[0]);
   for (const m of code2131.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*=>/g)) declared2131.add(m[1]);
   for (const m of code2131.matchAll(/\bcatch\s*\(\s*([A-Za-z_$][\w$]*)/g)) declared2131.add(m[1]);
+  // 2.17.0: método de objeto (getItem(k) { ... }) é definição, não chamada
+  for (const m of code2131.matchAll(/^\s{2,}([A-Za-z_$][\w$]*)\([^)]*\)\s*\{/gm)) declared2131.add(m[1]);
   const builtins2131 = new Set(("if for while switch catch return typeof instanceof in of new delete void await yield async " +
     "console Math JSON Object Array String Number Boolean Promise Set Map WeakMap WeakSet Symbol BigInt Date RegExp Error TypeError RangeError SyntaxError " +
     "parseInt parseFloat isNaN isFinite encodeURIComponent decodeURIComponent encodeURI decodeURI setTimeout clearTimeout setInterval clearInterval " +
@@ -2679,6 +2695,489 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("2.13.1 app.js sem chamada a funcao nao definida" +
       (missing2131.length ? " (faltam: " + missing2131.join(", ") + ")" : ""),
     missing2131.length === 0);
+}
+
+// --- correcao 2.14.0: pacote 1 pos-auditoria (1,2,6,8,10,Novo A/B) ---
+{
+  const app214 = fs.readFileSync(path.join(dir, "web", "app.js"), "utf8").replace(/\r\n/g, "\n");
+  const css214 = fs.readFileSync(path.join(dir, "web", "style.css"), "utf8").replace(/\r\n/g, "\n");
+  const html214 = fs.readFileSync(path.join(dir, "web", "index.html"), "utf8").replace(/\r\n/g, "\n");
+  check("2.14.0 membros: coluna >1100, overlay+veu so <=1100 aberto (1)",
+    membersLayoutPlan({ overlayWidth: false, membersOpen: true, membersMobileOpen: true }).overlay === false &&
+    membersLayoutPlan({ overlayWidth: false, membersOpen: true }).visible === true &&
+    membersLayoutPlan({ overlayWidth: false, membersOpen: false }).visible === false &&
+    membersLayoutPlan({ overlayWidth: true, membersOpen: true, membersMobileOpen: false }).visible === false &&
+    membersLayoutPlan({ overlayWidth: true, membersMobileOpen: true }).veil === true);
+  check("2.14.0 membros: HTML sem overlay fixo, com veu/fechar/linhas (1)",
+    html214.includes('<aside id="member-list" aria-label="Membros">') &&
+    !html214.includes('id="member-list" class="members-overlay"') &&
+    html214.includes('id="members-close"') && html214.includes('id="member-rows"') &&
+    app214.includes('$("members-veil")?.addEventListener("click", closeMembersOverlay)') &&
+    css214.includes("@media (min-width: 1101px)") &&
+    css214.includes("body.members-overlay-open #member-list,"));
+  check("2.14.0 menu palco: fora da barra, configuracoes vai e volta (2)",
+    html214.indexOf('id="stage-more-menu"') > html214.indexOf('id="vc-leave"') &&
+    app214.includes('const settingsBtn = $("vc-settings");') &&
+    app214.includes("menu.appendChild(settingsBtn)") &&
+    app214.includes("controls.insertBefore(settingsBtn, leave)") &&
+    css214.includes("#stage-more-menu .stage-more-settings {") &&
+    css214.includes("#stage-controls > #vc-settings .stage-more-settings-label { display: none; }") &&
+    css214.includes("#vc-more { display: none !important; }"));
+  check("2.14.0 menus flutuantes: altura pelo conteudo, sem esticar (2,6)",
+    app214.includes('el.style.bottom = "auto";') &&
+    app214.includes('el.style.right = "auto";') &&
+    app214.includes('el.style.height = "auto";') &&
+    css214.includes(".stage-more-menu { height: auto; bottom: auto; right: auto; }"));
+  check("2.14.0 menu da pessoa: botao com estilo, menu dentro da tela (6)",
+    app214.includes('class="tile-more-btn tile-menu-btn"') &&
+    css214.includes(".tile-more-btn {") &&
+    css214.includes("#context-menu.tile-menu {"));
+  check("2.14.0 cabecalho YouTube cabe em 360/390 e palco estreito (8)",
+    html214.includes('class="yt-vol-label"') &&
+    css214.includes("@container (max-width: 620px)") &&
+    css214.includes("@container (max-width: 400px)") &&
+    css214.includes("#yt-head .vc-btn { width: 33px; }") &&
+    css214.includes(".yt-vol-label { display: none; }"));
+  check("2.14.0 contraste degrade escuro + dono na pilula escura (10)",
+    css214.includes("--bg-3: rgba(8,8,12,.72);") &&
+    css214.includes(".tile-foot .owner-name {") &&
+    css214.includes("color: #f0b232 !important;"));
+  check("2.14.0 YouTube compacto sem video na voz (Novo A)",
+    ytPanelCompact({ panelOpen: true, inVoice: true, hasCurrent: false }) === true &&
+    ytPanelCompact({ panelOpen: true, inVoice: true, hasCurrent: true }) === false &&
+    ytPanelCompact({ panelOpen: true, inVoice: false, hasCurrent: false }) === false &&
+    ytPanelCompact({ panelOpen: false, inVoice: true, hasCurrent: false }) === false &&
+    app214.includes('classList.toggle("yt-compact"') &&
+    css214.includes("#yt-panel.yt-compact { flex: 0 0 auto; }") &&
+    css214.includes("#stage-body.focus-yt:has(> #yt-panel.yt-compact) #voice-stage"));
+  check("2.14.0 sliders com respiro, bolinha sem corte (Novo B)",
+    css214.includes('input[type="range"] {') &&
+    css214.includes("#yt-volume { margin-inline: 5px; }") &&
+    css214.includes(".set-label input[type=\"range\"] { width: calc(100% - 8px); }") &&
+    css214.includes(".ctx-slider input[type=\"range\"],"));
+  check("2.14.0 Onix continua padrao e intacto",
+    html214.includes('|| "onix"') &&
+    css214.includes("--bg-2: #000; --bg-3: #171717;"));
+}
+
+
+// --- correcoes pos-auditoria pacote 2 (2.15.0, itens 3,4,5,7,9,11,12) ---
+{
+  const norm = (f) => fs.readFileSync(path.join(dir, f), "utf8").replace(/\r\n/g, "\n");
+  const css215 = norm("web/style.css");
+  const app215 = norm("web/app.js");
+  const html215 = norm("web/index.html");
+  const main215 = norm("src/main.rs");
+  const readme215 = norm("README.md");
+  const cap215 = norm("desktop/src-tauri/capabilities/remote-fst.json");
+
+  // item 3: editar texto nao pede aceite novo; versao acima, sim
+  const rulesPrev = { rules_enabled: true, rules_text: "Sem spam.", rules_version: 2 };
+  check("2.15.0 regras: texto editado sem versao nova nao trava quem aceitou (3)",
+    rulesLiveDecision({ prev: rulesPrev,
+      next: { ...rulesPrev, rules_text: "Sem spam nem flood." },
+      acceptedVersion: 2 }).pending === false &&
+    rulesLiveDecision({ prev: rulesPrev,
+      next: { ...rulesPrev, rules_version: 3 },
+      acceptedVersion: 2 }).pending === true &&
+    rulesLiveDecision({ prev: rulesPrev,
+      next: { ...rulesPrev, rules_version: 3 },
+      acceptedVersion: 3 }).pending === false &&
+    rulesLiveDecision({ prev: rulesPrev,
+      next: { ...rulesPrev, rules_enabled: false },
+      acceptedVersion: 0 }).pending === false &&
+    rulesLiveDecision({ prev: rulesPrev, next: rulesPrev,
+      acceptedVersion: 0, explicitPending: false }).pending === false);
+  check("2.15.0 regras: servidor so sobe versao com pedir-de-novo/religar, sem derrubar voz (3)",
+    main215.includes("let turned_back_on = !old_enabled && has_accepters;") &&
+    main215.includes('"kept_in_voice": kept_in_voice,') &&
+    !main215.includes("voice_kicked") &&
+    app215.includes("Você continua na voz/chamada; ao sair, aceite as regras") &&
+    app215.includes("const inVoiceOrCall = !!voice.channelId ||") &&
+    html215.includes("Editar o texto sozinho não pede aceite novo de ninguém"));
+
+  // item 4: toda recusa de entrada desfaz o otimismo
+  check("2.15.0 voz recusada: codigo manda, texto e reserva, outro codigo nao (4)",
+    voiceJoinRefusal({ code: "voice_join_refused", message: "x" }) === true &&
+    voiceJoinRefusal({ message: "Aceite as regras do servidor para entrar na voz." }) === true &&
+    voiceJoinRefusal({ message: "Calma aí! Muitos pedidos seguidos" }) === true &&
+    voiceJoinRefusal({ message: "Sala cheia: 2/2 pessoas." }) === true &&
+    voiceJoinRefusal({ message: "Essa sala de voz não existe mais." }) === true &&
+    voiceJoinRefusal({ code: "dm_call_refused", message: "Sala cheia" }) === false &&
+    voiceJoinRefusal({ message: "Mensagem recusada pelo automod." }) === false);
+  check("2.15.0 voz recusada: rollback completo + timeout de confirmacao (4)",
+    app215.includes("function rollbackPendingVoiceJoin(message, opts = {})") &&
+    app215.includes("A entrada na voz não foi confirmada pelo servidor. Tente de novo.") &&
+    app215.includes("confirmPendingVoiceJoin(); // servidor confirmou a entrada") &&
+    (main215.match(/"voice_join_refused"/g) || []).length >= 4);
+
+  // item 5: chamada recusada encerra a fase; timeout local por fase
+  check("2.15.0 chamada recusada: codigo manda, texto e reserva (5)",
+    dmCallRefusal({ code: "dm_call_refused", message: "x" }) === true &&
+    dmCallRefusal({ message: "📞 Linha ocupada: você ou a outra pessoa já está numa chamada." }) === true &&
+    dmCallRefusal({ message: "📞 Essa chamada já acabou ou expirou." }) === true &&
+    dmCallRefusal({ code: "voice_join_refused", message: "Linha ocupada" }) === false &&
+    dmCallRefusal({ message: "Erro qualquer." }) === false);
+  check("2.15.0 chamada: timeout local 35s/15s e aceita-sem-entrar encerra (5)",
+    app215.includes('armDmCallTimeout("ringing-out", 35000)') &&
+    app215.includes('armDmCallTimeout("accepting", 15000)') &&
+    app215.includes("function dmCallExpiryMs(msg)") &&
+    app215.includes("Não deu para entrar na chamada. Tente de novo.") &&
+    (main215.match(/"dm_call_refused"/g) || []).length >= 6);
+
+  // item 7: faixa 761-900 alternada
+  check("2.15.0 palco 761-900: alternado, menu ⋯, acima de 900 lado a lado (7)",
+    mobileStageChatView(761, true, false) === "stage" &&
+    mobileStageChatView(800, true, true) === "chat" &&
+    mobileStageChatView(900, true, false) === "stage" &&
+    mobileStageChatView(901, true, true) === "both" &&
+    css215.includes("@media (min-width: 761px) and (max-width: 900px)") &&
+    css215.includes("body.mobile-chat-view #chat-panel {\n    width: 100%; flex: 1;") &&
+    app215.includes('const STAGE_CHAT_MQ = "(max-width: 900px)";') &&
+    app215.includes("if (isStageChatAlternateWidth()) {") &&
+    !css215.includes("@media (min-width: 761px) {\n  #vc-more"));
+
+  // item 9: pilha coerente, sem 320 inline, transitorios fecham, safe-area
+  check("2.15.0 sobreposicoes: pilha documentada e sem z-index inline 320 (9)",
+    css215.includes("pilha de sobreposição (única, documentada)") &&
+    css215.includes(".stage-more-menu { z-index: 40; }") &&
+    css215.includes("[data-tip]::after { z-index: 30; }") &&
+    css215.includes("#call-modal { z-index: 170; }") &&
+    !app215.includes('menu.style.zIndex = "320"') &&
+    app215.includes('menu.style.zIndex = "";'));
+  check("2.15.0 sobreposicoes: modal/gaveta/membros fecham transitorios (9)",
+    app215.includes("function closeTransientPanels()") &&
+    app215.includes("closeTransientPanels();\n        // abriu: guarda de onde veio") &&
+    app215.includes("a gaveta fecha membros E soundboard") &&
+    app215.includes("membros abrindo fecha soundboard/menu/"));
+  const fpSafe = floatingPosition({ x: 390, y: 800, width: 280, height: 200,
+    viewportW: 390, viewportH: 844, alignRight: true, preferAbove: true,
+    insets: { top: 47, right: 0, bottom: 34, left: 0 } });
+  const fpTop = floatingPosition({ x: 10, y: 60, width: 200, height: 300,
+    viewportW: 390, viewportH: 844, insets: { top: 47, bottom: 34 } });
+  check("2.15.0 menus flutuantes respeitam safe-area (9)",
+    fpSafe.top >= 55 && fpSafe.top + 200 <= 844 - 42 &&
+    fpSafe.maxHeight === 844 - 55 - 42 &&
+    fpTop.top >= 55 &&
+    app215.includes("function safeAreaInsets()") &&
+    css215.includes("right: max(14px, var(--safe-right));"));
+
+  // item 11: ngrok servidor + app + README
+  check("2.15.0 ngrok aceito no servidor, no app e no README (11)",
+    main215.includes('host.ends_with(".ngrok-free.app")') &&
+    main215.includes('host.ends_with(".ngrok.app")') &&
+    main215.includes('host.ends_with(".ngrok.io")') &&
+    cap215.includes("https://*.ngrok-free.app/*") &&
+    cap215.includes("https://*.ngrok.app/*") &&
+    cap215.includes("https://*.ngrok.io/*") &&
+    readme215.includes("domínios `ngrok-free.app`, `ngrok.app` e `ngrok.io` são"));
+
+  // item 12: trava atomica/paciente + orientacao
+  check("2.15.0 trava de instancia atomica, paciente e orientando apagar .lock (12)",
+    main215.includes("fn create_lock_file(lock_path: &str)") &&
+    main215.includes("std::fs::hard_link(&tmp_path, lock_path)") &&
+    main215.includes("fn read_lock_content_patient(lock_path: &str)") &&
+    main215.includes("fn release_instance_lock(lock_path: &str)") &&
+    main215.includes("apague o arquivo {}.lock (ao lado do"));
+}
+
+// --- correcoes pos-auditoria pacote 3 (2.16.0, itens 13-22) ---
+{
+  const norm = (f) => fs.readFileSync(path.join(dir, f), "utf8").replace(/\r\n/g, "\n");
+  const css216 = norm("web/style.css");
+  const app216 = norm("web/app.js");
+  const sw216 = norm("web/sw.js");
+  const main216 = norm("src/main.rs");
+
+  // item 13: prazo so ate os cabecalhos; corpo nao corta; fetch fiel
+  check("2.16.0 sw: prazo ate cabecalhos, anexo 120s, navegacao 45s (13)",
+    sw216.includes("o prazo vale só até os CABEÇALHOS") &&
+    sw216.includes("fetchComPrazo(req, 120000)") &&
+    sw216.includes("fetchComPrazo(req, 45000)") &&
+    !sw216.includes("fetchComPrazo(req, 15000)") &&
+    sw216.includes("clearTimeout(timer); return resp;"));
+  check("2.16.0 sw: reconstrucao preserva mode/redirect/referrer/credentials (13)",
+    sw216.includes("credentials: req.credentials") &&
+    sw216.includes('req.mode === "navigate" ? "follow"') &&
+    sw216.includes("referrer: req.referrer") &&
+    sw216.includes('req.mode !== "navigate"') &&
+    sw216.includes("ngrok-free"));
+  // item 14: fila cheia fecha p/ ressincronizar, descartavel cai
+  check("2.16.0 fila: critico fecha, descartavel cai, sem try_send solto (14)",
+    main216.includes("fn event_is_disposable") &&
+    main216.includes("crítico sem lugar: fechar e ressincronizar") &&
+    main216.includes("send_or_close!") &&
+    (main216.match(/\.try_send\(/g) || []).length === 3 &&
+    main216.includes("fn send_direct(state: &SharedState, client_id: &str, text: String)"));
+  // item 15: recusas devolvem texto; canal morto volta p/ caixa
+  check("2.16.0 restore: rate-limit/canal apagado-privado/longo respondem (15)",
+    main216.includes("mensagem barrada pelo rate-limit") &&
+    main216.includes("Este canal não está mais disponível para você") &&
+    main216.includes("Este canal não está mais disponível — a mensagem não foi enviada.") &&
+    main216.includes("passa do limite de 2000 caracteres") &&
+    restoreDestPlan({ kind: "channel", channelKnown: false,
+      currentKey: "chan:geral", restoreKey: "chan:morto" }).key === "chan:geral" &&
+    restoreDestPlan({ kind: "channel", channelKnown: true,
+      currentKey: "chan:geral", restoreKey: "chan:voz" }).key === "chan:voz" &&
+    restoreDestPlan({ kind: "dm", channelKnown: false,
+      currentKey: "chan:geral", restoreKey: "dm:bia" }).key === "dm:bia" &&
+    app216.includes("O anexo não voltou junto") &&
+    app216.includes("compondo num canal que foi apagado"));
+  // item 16: destinatario registrado antes do snapshot, com espera
+  check("2.16.0 welcome: registro antes do snapshot + fila de espera (16)",
+    main216.includes("registra o destinatário ANTES do snapshot") &&
+    main216.includes("*lock_std(&c.hold) = Some(Vec::new());") &&
+    main216.includes("welcome primeiro, depois o que chegou") &&
+    main216.indexOf("registra o destinatário ANTES") <
+      main216.indexOf("let (channels, messages, pins"));
+  // item 17: tooltip acima no compositor, suprimido com CSS, 44px
+  const tipBottom = tooltipPlacement({ left: 200, right: 232, top: 700,
+    bottom: 732, viewWidth: 800, viewHeight: 760 });
+  const tipList = tooltipPlacement({ left: 200, right: 232, top: 500,
+    bottom: 532, viewWidth: 800, viewHeight: 900,
+    clipTop: 100, clipBottom: 540 });
+  const tipOk = tooltipPlacement({ left: 200, right: 232, top: 100,
+    bottom: 132, viewWidth: 800, viewHeight: 900 });
+  const tipEdge = tooltipPlacement({ left: 760, right: 792, top: 100,
+    bottom: 132, viewWidth: 800, viewHeight: 900 });
+  check("2.16.0 tooltip: acima no fundo/lista, ancoras nas bordas (17)",
+    tipBottom.above === true && tipList.above === true &&
+    tipOk.above === false && tipEdge.right === true &&
+    css216.includes("#attach-btn[data-tip]::after, #emoji-btn[data-tip]::after") &&
+    css216.includes("[data-tip].tooltip-suppressed::after") &&
+    css216.includes(".head-btn::before, .chan-menu-btn::before") &&
+    css216.includes("content: attr(data-tip);\n    width: max-content;") &&
+    app216.includes("tooltipPlacement({") &&
+    app216.includes('document.querySelector("[data-tip]:hover")'));
+  // item 18: variantes de modal com especificidade que vence
+  check("2.16.0 modais: perfil sem moldura, regras/diag 520, chamada quebra (18)",
+    css216.includes(".modal.profile-card-modal {\n  padding: 0;") &&
+    css216.includes(".modal.rules-modal, .modal.diag-modal") &&
+    css216.includes("width: min(520px, 100%)") &&
+    css216.includes(".modal.call-modal") &&
+    css216.includes("flex: 1 1 140px") &&
+    css216.includes("white-space: normal; overflow: visible;"));
+  // item 19: avatar do ocupante nao estica; ICE encolhe
+  check("2.16.0 ocupante: avatar-wrap fora do flex:1, ICE com ellipsis (19)",
+    css216.includes(".occupant > span:not(.occ-icons):not(.occ-ice-warn):not(.avatar-wrap)") &&
+    css216.includes(".occupant .avatar-wrap { flex: none; }") &&
+    css216.includes(".occupant .occ-ice-warn {"));
+  // item 20: quadro baixo sem previa/avatar, ICE acima da pilula
+  check("2.16.0 quadro baixo: container query, botao clicavel, ICE sobe (20)",
+    css216.includes("@container (max-height: 170px)") &&
+    css216.includes(".tile.not-watching .tile-preview,") &&
+    css216.includes(".tile .ice-warn { bottom: 54px; }") &&
+    css216.includes("padding: 10px 10px 56px"));
+  // item 21: solte para enviar e faixa, nao cobre o chat
+  check("2.16.0 drop-hint faixa acima do compositor (21)",
+    css216.includes("#drop-hint {\n  inset: auto;") &&
+    css216.includes("bottom: calc(100% + 8px); height: 48px;"));
+  // item 22: compositor e cabecalho encolhem sem rolagem horizontal
+  check("2.16.0 chat estreito: textarea min-width 0, autor ellipsis (22)",
+    css216.includes("#msg-input { flex: 1 1 auto; min-width: 0;") &&
+    css216.includes("#messages { overflow-x: hidden; }") &&
+    css216.includes(".msg-author {\n  flex: 0 1 auto; min-width: 0;") &&
+    css216.includes(".msg-time, .msg-pin-mark, .msg-dots { flex: none;"));
+}
+
+// --- correcoes pos-auditoria pacote 4 (2.17.0, itens 23-32) ---
+{
+  const norm = (f) => fs.readFileSync(path.join(dir, f), "utf8").replace(/\r\n/g, "\n");
+  const css217 = norm("web/style.css");
+  const app217 = norm("web/app.js");
+  const html217 = norm("web/index.html");
+  const main217 = norm("src/main.rs");
+
+  // item 23: comeco a esquerda, fixadas compactas, mortos removidos
+  check("2.17.0 vazios: channel-start no comeco, compact nas fixadas, sem mortos (23)",
+    (app217.match(/empty-state channel-start msg-placeholder/g) || []).length === 2 &&
+    app217.includes('class="empty-state compact panel-empty-state"') &&
+    !html217.includes('id="voice-alone-empty"') &&
+    !html217.includes('id="empty-state-template"') &&
+    css217.includes(".head-panel .empty-state.compact"));
+  // item 24: paineis preservam rolagem/foco; menu nao muda sob o cursor
+  check("2.17.0 paineis/menu: captura-restaura e menu adia com cursor/foco dentro (24)",
+    app217.includes("function capturePanelState(panel)") &&
+    app217.includes("function restorePanelState(panel, cap)") &&
+    (app217.match(/capturePanelState\(panel\)/g) || []).length >= 3 &&
+    (app217.match(/restorePanelState\(panel, cap\)/g) || []).length >= 5 &&
+    app217.includes('menu.matches(":hover") || (ae && menu.contains(ae))') &&
+    app217.includes("contextMenuRefreshPending = true") &&
+    app217.includes('menu.addEventListener("mouseleave", maybeRefresh)'));
+  // item 25: invisivel nao clica; reserva constante sem salto
+  check("2.17.0 palco: filho so clica visivel, reserva constante, dm-row-btn idem (25)",
+    css217.includes("#stage-controls > * { pointer-events: none; }") &&
+    css217.includes("#stage-wrap:hover #stage-controls > *,") &&
+    css217.includes("padding-bottom: var(--stage-controls-h);\n    transition: none;") &&
+    css217.includes(".dm-row-btn { pointer-events: none; }"));
+  // item 26: chave VAPID trocada refaz inscricao; servidor nao confirma velha
+  const vapidKey = Buffer.alloc(65, 7); vapidKey[0] = 4;
+  const vapidB64 = vapidKey.toString("base64url");
+  const otherKey = Buffer.alloc(65, 9); otherKey[0] = 4;
+  check("2.17.0 push: chave antiga detectada/refeita, servidor recusa mismatch (26)",
+    pushKeyState(vapidKey, vapidB64) === "match" &&
+    pushKeyState(otherKey, vapidB64) === "mismatch" &&
+    pushKeyState(null, vapidB64) === "unknown" &&
+    pushKeyState(vapidKey, "") === "unknown" &&
+    app217.includes("async function freshPushSubscription(reg)") &&
+    app217.includes('pushSubKeyState(sub) === "mismatch"') &&
+    app217.includes("vapid_public_key: state.vapidPublicKey") &&
+    main217.includes('"reason": "vapid_key_mismatch"') &&
+    main217.includes("401 | 403 | 404 | 410 => dead.push"));
+  // item 27: rede de excecao com aviso e ressincronizacao limitada
+  check("2.17.0 excecao: aviso, ressincroniza no maximo 2x/min, settings sem Aplicado (27)",
+    clientErrorPlan(0, true).resync === true &&
+    clientErrorPlan(2, true).resync === false &&
+    clientErrorPlan(0, false).warn === true &&
+    clientErrorPlan(3, false).warn === false &&
+    app217.includes("function reportClientError(where, err, opts = {})") &&
+    app217.includes('reportClientError("evento do servidor ("') &&
+    app217.includes('reportClientError("aplicar configurações", e)') &&
+    app217.includes('window.addEventListener("unhandledrejection"'));
+  // item 28: storage bloqueado nao mata o app e avisa
+  check("2.17.0 storage: involucro seguro em tudo, aviso no init (28)",
+    app217.includes("function makeSafeStorage(kind)") &&
+    app217.includes('const fstStorage = makeSafeStorage("localStorage")') &&
+    !/(?<![\w$])localStorage\./.test(app217) &&
+    !/(?<![\w$])sessionStorage\./.test(app217) &&
+    app217.includes("if (storageBlocked)"));
+  // item 29: busca sem gaveta/bolinha; titulo com minimo garantido
+  check("2.17.0 celular: busca so voltar+campo, titulo nao some com admin/chamada (29)",
+    css217.includes("body.mobile-search-open #btn-drawer") &&
+    css217.includes("body.mobile-search-open #conn-status") &&
+    css217.includes("flex: 1 1 52px; min-width: 44px;") &&
+    css217.includes("#chat-header .hash { display: none; }"));
+  // item 30: Aplicado reserva espaco; abas admin com pista
+  check("2.17.0 config/admin: pilula visibility, titulo ellipsis, degrade nas abas (30)",
+    css217.includes("#settings-applied {\n  display: inline-flex; flex: none; white-space: nowrap;\n  visibility: hidden;") &&
+    !html217.includes('class="settings-applied hidden"') &&
+    app217.includes("function updateAdminTabsHint()") &&
+    css217.includes(".admin-nav.has-more-right") &&
+    css217.includes("mask-image: linear-gradient(to right"));
+  // item 31: 1a mensagem com acoes dentro; 44px nao rouba vizinho
+  check("2.17.0 mensagem/toque: msg-first, padding-top, ::before z-index -1 (31)",
+    app217.includes('el.classList.add("msg-first")') &&
+    css217.includes(".msg.msg-first .msg-actions { top: 2px; }") &&
+    css217.includes("#messages { padding-top: 18px; }") &&
+    css217.includes(".settings-close-x::before, .hit44::before { z-index: -1; }"));
+  // item 32: cores semanticas por variavel (claras nos temas claros)
+  check("2.17.0 cores: amarelo/verde/vermelho por variavel do tema (32)",
+    css217.includes(".quality-dot.warn { background: var(--yellow); }") &&
+    css217.includes(".ping-indicator.good .ping-bar.on { background: var(--green); }") &&
+    css217.includes(".owner-name { color: var(--yellow) !important; }") &&
+    css217.includes(".tile-foot .owner-name { color: #f0b232 !important; }") &&
+    css217.includes(".settings-applied, .theme-default-badge {\n  color: var(--green);") &&
+    css217.includes(".occ-ice-warn { color: var(--yellow); }"));
+}
+
+// --- correcoes pos-auditoria pacote 5 FINAL (2.18.0, itens 33-45) ---
+{
+  const norm = (f) => fs.readFileSync(path.join(dir, f), "utf8").replace(/\r\n/g, "\n");
+  const css218 = norm("web/style.css");
+  const app218 = norm("web/app.js");
+  const html218 = norm("web/index.html");
+  const main218 = norm("src/main.rs");
+  const desk218 = norm("desktop/src-tauri/src/main.rs");
+
+  // item 33: previa espera dedup e retenta vaga, sem perder o cartao
+  check("2.18.0 previa: espera busca da mesma URL e retenta concorrencia (33)",
+    main218.includes("let sou_buscador = {") &&
+    main218.includes("if !sou_buscador {") &&
+    main218.includes("let permit = loop {") &&
+    main218.includes("carimbo da chegada, não do pedido") &&
+    !main218.includes("excesso é descartado (sem fila infinita)"));
+  // item 34: trava de Tab no modal do topo visual (chamada > regras)
+  check("2.18.0 modal: topo por z-index, chamada sobre regras alcancavel (34)",
+    pickTopModal([{ id: "call-modal", z: 170, dom: 4 },
+                  { id: "rules-modal", z: 140, dom: 7 }]).id === "call-modal" &&
+    pickTopModal([{ id: "a", z: 140, dom: 1 },
+                  { id: "b", z: 140, dom: 2 }]).id === "b" &&
+    pickTopModal([]) === null &&
+    app218.includes("parseInt(getComputedStyle(el).zIndex, 10)") &&
+    app218.includes("topOpenModal() === modal") &&
+    app218.includes("focusModalInitial(top)"));
+  // item 35: gaveta fechada fora do Tab/leitor, foco nao fica invisivel
+  check("2.18.0 gaveta: inert/aria/visibility fechada, foco volta ao botao (35)",
+    app218.includes("function syncDrawerA11y()") &&
+    app218.includes("sidebar.inert = hiddenMobile") &&
+    app218.includes('btn.setAttribute("aria-expanded"') &&
+    css218.includes("visibility: hidden;\n    transition: transform .28s ease, visibility 0s linear .28s;") &&
+    css218.includes("body.drawer-open #sidebar {\n    visibility: visible;"));
+  // item 36: limites so contam sucesso; Argon2 1x; socket inicial 10min
+  check("2.18.0 limites: canal/upload so sucesso, Argon2 1x, login 10min (36)",
+    main218.includes("conta SÓ agora, com tudo validado") &&
+    main218.includes("async fn reserve_upload_rate") &&
+    (main218.match(/refund_upload_rate\(/g) || []).length >= 8 &&
+    main218.includes("let senha_ok = senha.verify(&given);") &&
+    (main218.match(/senha\.verify\(&given\)/g) || []).length === 1 &&
+    main218.includes("const LOGIN_DEADLINE_MS: i64 = 600_000;"));
+  // item 37: atalho ocupado mantem o antigo (desktop)
+  check("2.18.0 atalho: ocupado/invalido mantem antigo valendo (37)",
+    desk218.includes("fn fallback_atalho(") &&
+    desk218.includes("mantido o atalho antigo") &&
+    desk218.includes("fn atalhos_diferem(") &&
+    desk218.includes("register_shortcuts(&app, &config, Some(&antigo))") &&
+    desk218.includes("register_shortcuts(&app, &cfg, Some(&antigo))") &&
+    desk218.includes("register_shortcuts(&handle, &cfg, None)"));
+  // item 38: serializacao e migracao de hash fora da trava de dados
+  check("2.18.0 trava: clone+JSON fora, Argon2 da migracao fora (38)",
+    main218.includes("clona sob a trava e serializa FORA dela") &&
+    main218.includes("let text = serde_json::to_string(&snapshot)") &&
+    main218.includes("verified: &Credential") &&
+    main218.includes("verified_stored: &str") &&
+    !main218.includes("confere de novo p/ nunca migrar errado"));
+  // item 39: primeiro codigo sem escolha arbitraria no legado
+  check("2.18.0 primeiro codigo: ambiguo/legado nao libera arbitrario (39)",
+    main218.includes("fn oldest_device_user_id") &&
+    main218.includes("legado sem relogio pode ser o mais antigo") &&
+    main218.includes("primeiro_codigo_aparelho_ambiguo_nao_escolhe_arbitrario"));
+  // item 40: cases mortos fora, limpeza no channels_updated
+  check("2.18.0 canal apagado: limpeza no diff, sem cases mortos (40)",
+    JSON.stringify(removedChannelIds(
+      [{ id: "geral" }, { id: "voz-afk" }], [{ id: "geral" }])) === '["voz-afk"]' &&
+    removedChannelIds(null, [{ id: "x" }]).length === 0 &&
+    !app218.includes('case "channel_deleted"') &&
+    !app218.includes('case "bans_list"') &&
+    app218.includes("removedChannelIds(state.channels, msg.channels)") &&
+    app218.includes('deleteDraft("voice:" + id)'));
+  // item 41: qualidade invalida normaliza, toast honesto
+  check("2.18.0 qualidade: invalida cai p/ 720p30, toast so se aplicou (41)",
+    normalizeScreenQuality("1080p60") === "1080p60" &&
+    normalizeScreenQuality("1440p60") === "720p30" &&
+    normalizeScreenQuality("") === "720p30" &&
+    normalizeScreenQuality(undefined) === "720p30" &&
+    app218.includes("settings.screenQuality = normalizeScreenQuality(settings.screenQuality)") &&
+    app218.includes("Não consegui aplicar "));
+  // item 42: .hint e .occ-name com CSS, marcadores mortos fora
+  check("2.18.0 classes: hint/occ-name estilizados, marcadores mortos fora (42)",
+    css218.includes("#diag-body .hint {") &&
+    css218.includes(".occupant .occ-name {") &&
+    css218.includes(".occupant > .quality-dot { flex: none; }") &&
+    !app218.includes("toast-pass-through") &&
+    !app218.includes("controls-visible") &&
+    !app218.includes("composer-focused") &&
+    !html218.includes("composer-wrap") &&
+    !html218.includes('class="conn-status'));
+  // item 43: codigo morto removido
+  check("2.18.0 mortos: settings-close/blurComposer/addScreenTracks fora (43)",
+    !app218.includes("blurComposerOnMobile") &&
+    !app218.includes("addScreenTracksToPeer") &&
+    !app218.includes('$("settings-close")') &&
+    !css218.includes("#settings-close"));
+  // item 44: flag da nav so depois de montar, falha tenta de novo
+  check("2.18.0 config: flag apos montar, falha restaura e remonta (44)",
+    app218.includes("function montarNavConfiguracoesInner(scroll)") &&
+    app218.includes("settingsNavPronta = true; // so depois de montar de verdade (44)") &&
+    app218.includes("scroll.replaceChildren(...originalChildren)") &&
+    !app218.includes("settingsNavPronta = true;\n  const scroll"));
+  // item 45: convite revogado limpa codigo, cota sem dupla, typing voz
+  check("2.18.0 miudezas: convite limpo, cota 1x, typing sem speak na voz (45)",
+    sessionRevokedPlan("invite_revoked").clearInviteSenha === true &&
+    sessionRevokedPlan("password_changed").clearInviteSenha === false &&
+    app218.includes("plan.clearInviteSenha") &&
+    main218.includes("fn commit_upload_reservation") &&
+    main218.includes("commit_upload_reservation(state, &mut data, body.len())") &&
+    main218.includes("falar na voz não é requisito p/ digitar"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

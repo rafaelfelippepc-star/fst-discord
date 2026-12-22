@@ -1990,8 +1990,7 @@ body.yt-playing #btn-yt:hover, body.yt-playing #btn-yt-bar:hover {
 .settings-pane-title { font-size: 20px; color: var(--text-strong); margin-bottom: 18px; }
 #settings-modal .set-label { font-size: 14.5px; font-weight: 700; color: var(--text); }
 #settings-modal .set-sub { font-size: 12.5px; color: var(--text-faint); }
-#settings-save, #settings-close { margin: 10px 24px; }
-#settings-close { margin-top: 0; margin-bottom: 18px; }
+#settings-save { margin: 10px 24px; }
 /* checkbox vira interruptor nas configurações */
 #settings-modal input[type="checkbox"] {
   appearance: none; -webkit-appearance: none;
@@ -3644,3 +3643,798 @@ body.members-overlay-open #member-list { /* idem members-mobile-open */ }
   #stage-controls .vc-btn.big.leave-pill { min-width: 92px; padding: 0 16px; }
   #stage-controls > .quality-label select { max-width: 118px; }
 }
+
+/* =====================================================================
+   Correção 2.14.0 — pacote 1 pós-auditoria (só correções, nada novo).
+   1 membros overlay permanente · 2 menu ⋯ do palco · 6 menu da
+   pessoa · 8 cabeçalho do YouTube em 360/390px · 10 contraste dos
+   degradês escuros + nome do dono · Novo A YouTube compacto sem
+   vídeo · Novo B bolinha dos sliders cortada na borda.
+   ===================================================================== */
+
+/* --- 1: membros — coluna normal no desktop, overlay só estreito ---
+   Causa: a classe members-overlay vinha fixa no HTML e a regra dela
+   (display:block !important, position:fixed) vencia o .hidden em
+   qualquer largura: painel de 300px permanente sobre chat/palco/
+   compositor e sobre o próprio botão Membros, e a coluna sumia.
+   Agora a classe só existe com o overlay aberto (app.js) e, mesmo
+   assim, só vale até 1100px. Véu e painel começam ABAIXO do
+   cabeçalho: o botão Membros fica sempre alcançável p/ fechar. */
+.members-overlay-head { display: none; }
+@media (min-width: 1101px) {
+  #member-list, #member-list.members-overlay {
+    position: static; width: 220px; height: auto; z-index: auto;
+    background: var(--bg-1); color: var(--text);
+    border-left: none; box-shadow: none;
+    padding: 14px 8px; overflow-y: auto;
+  }
+  .members-veil { display: none !important; }
+}
+@media (max-width: 1100px) {
+  body.members-overlay-open #member-list,
+  #member-list.members-overlay {
+    display: block; position: fixed; top: 52px; right: 0; bottom: 0;
+    z-index: 118; width: min(300px, calc(100vw - 48px));
+    background: var(--modal-bg); color: var(--text);
+    border-left: 1px solid var(--border);
+    box-shadow: -18px 0 44px rgba(0,0,0,.6);
+    padding: 0 max(10px, var(--safe-right))
+      calc(16px + var(--safe-bottom)) 10px;
+    overflow-y: auto; overscroll-behavior: contain;
+  }
+  .members-veil {
+    position: fixed; left: 0; right: 0; top: 52px; bottom: 0;
+    z-index: 117; background: rgba(0,0,0,.5);
+    border: 0; padding: 0; cursor: pointer;
+  }
+  .members-veil.hidden { display: none !important; }
+  body.members-overlay-open .members-overlay-head {
+    display: flex; position: sticky; top: 0; z-index: 1;
+    background: var(--modal-bg);
+    padding: 12px 4px 10px; margin: 0 -2px;
+  }
+}
+@media (max-width: 760px) {
+  body.members-overlay-open #member-list,
+  #member-list.members-overlay, .members-veil { top: 54px; }
+}
+@media (max-width: 760px) and (max-height: 500px) {
+  body.members-overlay-open #member-list,
+  #member-list.members-overlay, .members-veil { top: 46px; }
+}
+
+/* --- 2: menu ⋯ do palco ---
+   Causas: o menu morava DENTRO da barra, então a regra mobile que
+   esconde .quality-label na barra alcançava qualidade/áudio dentro
+   do menu; Configurações era .vc-btn.big (círculo de 52px) com o
+   texto vazando; top (JS) + bottom (CSS) esticavam o menu vazio
+   até 62dvh; e no desktop Configurações ficava preso no menu
+   oculto. Menu fora da barra (HTML), altura pelo conteúdo
+   (positionFloating zera bottom/right), Configurações como linha
+   no menu e círculo na fileira do desktop (app.js move o mesmo
+   botão). */
+.stage-more-menu { height: auto; bottom: auto; right: auto; }
+.stage-more-menu .quality-label { display: flex; }
+#stage-more-menu .stage-more-settings {
+  width: 100%; height: auto; min-height: 48px; border-radius: 8px;
+  display: flex; align-items: center; justify-content: flex-start;
+  gap: 10px; padding: 10px 8px;
+  background: transparent; color: var(--text);
+  font-size: 14px; font-weight: 600;
+}
+#stage-more-menu .stage-more-settings:hover { background: var(--bg-hover); }
+#stage-more-menu .stage-more-settings-label {
+  display: inline; white-space: nowrap;
+}
+#stage-controls > #vc-settings .stage-more-settings-label { display: none; }
+@media (min-width: 901px) {
+  #vc-more { display: none !important; }
+}
+
+/* --- 6: menu da pessoa (pílula do quadro) ---
+   Causas: o JS criava .tile-more-btn e o CSS só tinha
+   .tile-menu-btn (botão ⋯ sem estilo); e .tile-menu trazia
+   bottom:54px/right:10px do desenho embutido no quadro, que
+   somados ao top/left do posicionamento esticavam o menu alto e
+   vazio. Botão com as duas classes (app.js) + estilo aqui também;
+   menu de contexto em altura pelo conteúdo, dentro da tela. */
+.tile-more-btn {
+  flex: none; width: 32px; height: 32px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: rgba(255,255,255,.14); color: #fff; border: none;
+  border-radius: 999px; font-size: 16px; line-height: 1; cursor: pointer;
+}
+.tile-more-btn:hover { background: rgba(255,255,255,.28); }
+#context-menu.tile-menu {
+  right: auto; bottom: auto; height: auto;
+  width: min(280px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
+  max-height: calc(100dvh - 16px);
+}
+
+/* --- 8: cabeçalho do YouTube em 360/390px (e palco estreito) ---
+   Mínimo era ~480px: título + "Meu volume" + slider + 5 botões
+   estouravam e focar/tela cheia/pular/parar/fechar saíam da tela.
+   Título encolhe com reticências, o texto "Meu volume" some no
+   estreito (slider fica, com aria-label), botões compactos.
+   Container query: vale também p/ palco estreito no desktop
+   (chat+membros abertos), não só p/ a janela. */
+#yt-panel { container-type: inline-size; }
+#yt-head { min-width: 0; }
+#yt-head > b {
+  flex: 0 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+@container (max-width: 620px) {
+  #yt-head { gap: 4px; }
+  #yt-head > b { font-size: 13.5px; max-width: 84px; }
+  .yt-vol-label { display: none; }
+  #yt-head .quality-label { gap: 2px; }
+  #yt-head .quality-label input[type="range"] { width: 56px; min-width: 44px; }
+  #yt-head .vc-btn {
+    width: 36px; height: 40px; padding: 0; flex: none;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+}
+@container (max-width: 400px) {
+  #yt-head > b { font-size: 13px; max-width: 64px; }
+  #yt-head .quality-label input[type="range"] { width: 48px; min-width: 40px; }
+  #yt-head .vc-btn { width: 33px; }
+}
+@media (max-width: 760px) {
+  /* reserva p/ navegador sem container query */
+  #yt-head { gap: 4px; }
+  #yt-head > b { font-size: 13.5px; max-width: 84px; }
+  .yt-vol-label { display: none; }
+  #yt-head .quality-label { gap: 2px; }
+  #yt-head .quality-label input[type="range"] { width: 56px; min-width: 44px; }
+  #yt-head .vc-btn {
+    width: 36px; height: 40px; padding: 0; flex: none;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+}
+@media (max-width: 430px) {
+  #yt-panel { padding-inline: 10px; }
+  #yt-head > b { font-size: 13px; max-width: 64px; }
+  #yt-head .quality-label input[type="range"] { width: 48px; min-width: 40px; }
+  #yt-head .vc-btn { width: 33px; }
+  #voice-stage-head { gap: 6px; }
+  #voice-count { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+
+/* --- 10: contraste nos degradês escuros + nome do dono ---
+   O --bg-3 dos degradês escuros (caixa de mensagem, busca,
+   soundboard, chips de reação) era translúcido claro demais sobre
+   o trecho vivo do degradê (laranja/rosa): texto claro sumia.
+   Superfície de leitura escura de verdade, em qualquer trecho.
+   E o nome do dono marrom (temas claros) sobre a pílula do quadro,
+   que é sempre escura, vira dourado legível. */
+[data-theme="crepusculo"], [data-theme="neon"], [data-theme="floresta"],
+[data-theme="vinho"], [data-theme="oceano"], [data-theme="ametista"],
+[data-theme="terra"], [data-theme="azul-royal"] {
+  --bg-3: rgba(8,8,12,.72);
+}
+[data-theme="crepusculo"] .head-btn.neutral:hover,
+[data-theme="neon"] .head-btn.neutral:hover,
+[data-theme="floresta"] .head-btn.neutral:hover,
+[data-theme="vinho"] .head-btn.neutral:hover,
+[data-theme="oceano"] .head-btn.neutral:hover,
+[data-theme="ametista"] .head-btn.neutral:hover,
+[data-theme="terra"] .head-btn.neutral:hover,
+[data-theme="azul-royal"] .head-btn.neutral:hover,
+[data-theme="crepusculo"] #soundboard-grid button:hover,
+[data-theme="neon"] #soundboard-grid button:hover,
+[data-theme="floresta"] #soundboard-grid button:hover,
+[data-theme="vinho"] #soundboard-grid button:hover,
+[data-theme="oceano"] #soundboard-grid button:hover,
+[data-theme="ametista"] #soundboard-grid button:hover,
+[data-theme="terra"] #soundboard-grid button:hover,
+[data-theme="azul-royal"] #soundboard-grid button:hover {
+  background: rgba(8,8,12,.6);
+}
+.tile-foot .owner-name {
+  color: #f0b232 !important;
+  text-shadow: 0 1px 2px rgba(0,0,0,.6);
+}
+
+/* --- Novo A: YouTube compacto sem vídeo tocando ---
+   Sem vídeo (e na voz), o painel recolhe p/ cabeçalho + campo +
+   botões (+ fila curta se houver) e a transmissão fica com a
+   altura toda. Tocando, divisão igual de sempre. Erro de API
+   visível desfaz o recolhimento (o tentar de novo fica alcançável).
+   Sincronização, volume individual e fechar local ✕ não mudam. */
+#yt-panel.yt-compact { flex: 0 0 auto; }
+#yt-panel.yt-compact:has(#yt-api-error:not(.hidden)) { flex: 1 1 auto; }
+#yt-panel.yt-compact:not(:has(#yt-api-error:not(.hidden))) #yt-player-wrap {
+  display: none;
+}
+#yt-panel.yt-compact #yt-body { flex: none; display: block; }
+#yt-panel.yt-compact #yt-side {
+  width: auto; max-height: none; overflow: visible;
+  border-top: none; padding-top: 0;
+}
+#yt-panel.yt-compact #yt-add {
+  display: flex; gap: 8px; align-items: stretch;
+  position: static; background: transparent; padding-bottom: 0;
+}
+#yt-panel.yt-compact #yt-url { flex: 1; min-width: 0; width: auto; }
+#yt-panel.yt-compact .yt-add-btns { margin-top: 0; flex: none; }
+#yt-panel.yt-compact .yt-add-btns button {
+  white-space: nowrap; padding-inline: 14px;
+}
+#yt-panel.yt-compact #yt-side h4 { margin: 8px 0 4px; }
+#yt-panel.yt-compact #yt-queue { max-height: 132px; overflow-y: auto; }
+#yt-panel.yt-compact:has(#yt-queue > .muted) #yt-side h4,
+#yt-panel.yt-compact:has(#yt-queue > .muted) #yt-queue { display: none; }
+#stage-body.focus-yt:has(> #yt-panel.yt-compact) #voice-stage {
+  flex: 1 1 auto;
+}
+#stage-body.focus-tile #yt-panel.yt-compact { flex: 0 0 auto; }
+@media (max-width: 900px) {
+  #yt-panel.yt-compact #yt-side { max-height: none; }
+  #stage-body.focus-tile #yt-panel.yt-compact { flex: 0 0 auto; }
+}
+@media (max-width: 560px) {
+  #yt-panel.yt-compact .yt-add-btns button { padding-inline: 10px; }
+}
+
+/* --- Novo B: bolinha dos sliders sem corte na borda ---
+   Respiro lateral em todos os sliders (volume do YouTube, da
+   pessoa/transmissão no menu, configurações, mic/saída/sons…):
+   no máximo/mínimo a bolinha não encosta nem some na borda do
+   trilho nem do recipiente. */
+input[type="range"] {
+  accent-color: var(--accent);
+  margin-inline: 4px; box-sizing: border-box;
+}
+#yt-head .quality-label { overflow: visible; padding-inline: 2px; }
+#yt-volume { margin-inline: 5px; }
+.quality-label input[type="range"],
+.ctx-slider input[type="range"],
+.tile-menu input[type="range"],
+.tile-foot input[type="range"] { margin-inline: 4px; }
+.set-label input[type="range"] { width: calc(100% - 8px); }
+
+/* =====================================================================
+   Correção 2.15.0 — pacote 2 pós-auditoria (só correções).
+   3 regras sem derrubar voz/chamada · 4 entrada recusada sem voz
+   fantasma · 5 chamada DM sem fase presa · 7 palco 761–900px ·
+   9 pilha de sobreposição · 11 ngrok · 12 trava de instância.
+   (3/4/5/11/12 são servidor+app.js; aqui ficam 7 e 9.)
+   ===================================================================== */
+
+/* --- 9: pilha de sobreposição (única, documentada) ---
+   De baixo p/ cima. Transitórios (menu/emoji/⋯/soundboard) fecham
+   quando uma camada maior abre (app.js: closeTransientPanels) —
+   o z-index é a segunda trava, não a única.
+     20 controles do palco        35 soundboard
+     40 menu ⋯ do palco           60 autocompletar
+    110 véu da gaveta            117 véu de membros
+    118 membros sobreposto       120 gaveta (celular)
+    125 painéis do cabeçalho     140 modais (regras/login/perfil…)
+    145 folha de ações           150 admin
+    155 lightbox                 160 menu de contexto
+    165 emoji                    170 chamada DM
+    200 toast (não clicável, só aviso)
+   Tooltip é LOCAL (30 dentro do seu contexto): nunca flutua sobre
+   modal/admin/chamada — antes era 300 global e o menu ⋯ ganhava
+   320 inline no JS, por cima de tudo. */
+#stage-controls { z-index: 20; }
+#soundboard-panel { z-index: 35; }
+.stage-more-menu { z-index: 40; }
+#autocomplete-box { z-index: 60; }
+#drawer-veil { z-index: 110; }
+.members-veil { z-index: 117; }
+body.members-overlay-open #member-list,
+#member-list.members-overlay { z-index: 118; }
+.head-panel { z-index: 125; }
+.modal-backdrop { z-index: 140; }
+#msg-sheet-wrap { z-index: 145; }
+#admin-modal { z-index: 150; }
+#lightbox { z-index: 155; }
+#context-menu { z-index: 160; }
+#emoji-panel { z-index: 165; }
+#call-modal { z-index: 170; }
+#toast { z-index: 200; }
+[data-tip]::after { z-index: 30; }
+@media (max-width: 760px) {
+  #sidebar { z-index: 120; }
+}
+
+/* --- 9: menus/painéis respeitam a safe-area ---
+   (menu/emoji flutuantes já entram na conta no positionFloating;
+   aqui os ancorados por CSS) */
+.head-panel {
+  right: max(14px, var(--safe-right));
+  max-height: min(62vh,
+    calc(100dvh - 72px - var(--safe-top) - var(--safe-bottom)));
+}
+#autocomplete-box {
+  left: max(var(--composer-inset), var(--safe-left));
+  right: max(var(--composer-inset), var(--safe-right));
+  max-height: min(280px,
+    calc(100dvh - 140px - var(--safe-top) - var(--safe-bottom)));
+}
+#soundboard-panel {
+  bottom: calc(var(--stage-controls-h) + 14px + var(--safe-bottom));
+  width: min(680px,
+    calc(100% - 28px - var(--safe-left) - var(--safe-right)));
+  max-height: min(52dvh,
+    calc(100% - var(--stage-controls-h) - 40px - var(--safe-bottom)));
+}
+#toast {
+  pointer-events: none; /* aviso não bloqueia botão da chamada */
+  bottom: calc(24px + var(--safe-bottom));
+  max-width: calc(100vw - 24px - var(--safe-left) - var(--safe-right));
+}
+#msg-sheet {
+  padding-left: max(10px, var(--safe-left));
+  padding-right: max(10px, var(--safe-right));
+}
+@media (max-width: 760px) {
+  #sidebar {
+    padding-top: var(--safe-top);
+    padding-bottom: var(--safe-bottom);
+  }
+  .head-panel {
+    left: max(8px, var(--safe-left));
+    right: max(8px, var(--safe-right));
+  }
+}
+
+/* --- 7: faixa 761–900px — Palco | Chat alternados ---
+   Causa: barra de servidores (72) + canais (240) + chat (320)
+   deixavam ~150px de palco em 800px. Agora, igual ao celular, o
+   palco e o chat alternam ocupando a área toda (aba Palco | Chat,
+   selo de não-lidas no Chat), a barra/canals encolhem um pouco e
+   qualidade/áudio/configurações moram no menu ⋯ (app.js). Acima
+   de 900px nada muda: lado a lado como sempre. */
+@media (min-width: 761px) and (max-width: 900px) {
+  #server-bar { width: 60px; }
+  .server-icon { width: 44px; height: 44px; }
+  #sidebar { width: 212px; }
+  #content { position: relative; }
+  #mobile-stage-chat-seg:not(.hidden) { display: flex; }
+  body.mobile-chat-view #stage-wrap {
+    position: absolute; inset: 0; visibility: hidden;
+    pointer-events: none;
+  }
+  body.mobile-chat-view #chat-panel {
+    width: 100%; flex: 1; border-left: none;
+  }
+  /* a aba Palco | Chat substitui o botão de chat do cabeçalho */
+  body.mobile-stage-view #btn-chat,
+  body.mobile-chat-view #btn-chat { display: none; }
+  #stage-controls { gap: 8px; }
+}
+@media (min-width: 901px) {
+  #vc-more { display: none !important; }
+}
+
+/* =====================================================================
+   Correção 2.16.0 — pacote 3 pós-auditoria (só correções).
+   13 SW (sw.js) · 14 fila de envio · 15 texto recusado · 16 welcome
+   (servidor) · 17 tooltips · 18 modais · 19 ocupante da sidebar ·
+   20 quadro "quer assistir" baixo · 21 "solte para enviar" ·
+   22 compositor/cabeçalho da mensagem em chat estreito.
+   ===================================================================== */
+
+/* --- 17: tooltips cortados/grudados/apagados ---
+   Causas: (a) anexar/emoji/enviar no rodapé abriam o tooltip p/
+   baixo, fora da tela; (b) .tooltip-suppressed (toque/rolagem) não
+   tinha CSS nenhum — o JS punha a classe e nada acontecia;
+   (c) a área de toque de 44px usava ::after, o MESMO pseudo do
+   tooltip: em aparelho toque+mouse (pointer:coarse com mouse) ela
+   apagava o texto do tooltip. Área de toque vira ::before e o
+   ::after volta a ser só tooltip. */
+[data-tip].tooltip-suppressed::after,
+[data-tip].tooltip-suppressed:hover::after,
+[data-tip].tooltip-suppressed:focus-visible::after {
+  opacity: 0 !important;
+}
+#attach-btn[data-tip]::after, #emoji-btn[data-tip]::after,
+#send-btn[data-tip]::after {
+  top: auto; bottom: calc(100% + 8px);
+}
+#attach-btn[data-tip]::after {
+  left: 0; right: auto; transform: translate(0, -3px);
+}
+#emoji-btn[data-tip]::after, #send-btn[data-tip]::after {
+  left: auto; right: 0; transform: translate(0, -3px);
+}
+#attach-btn[data-tip]:hover::after, #attach-btn[data-tip]:focus-visible::after,
+#emoji-btn[data-tip]:hover::after, #emoji-btn[data-tip]:focus-visible::after,
+#send-btn[data-tip]:hover::after, #send-btn[data-tip]:focus-visible::after {
+  transform: translate(0, 0);
+}
+/* botões no fim das listas roláveis ancoram p/ dentro; p/ cima
+   quando falta espaço embaixo quem decide é o JS (tip-above) */
+.chan-menu-btn[data-tip]::after, .dm-row-btn[data-tip]::after {
+  left: auto; right: 0; transform: translate(0, -3px);
+}
+.chan-menu-btn[data-tip]:hover::after,
+.chan-menu-btn[data-tip]:focus-visible::after,
+.dm-row-btn[data-tip]:hover::after,
+.dm-row-btn[data-tip]:focus-visible::after {
+  transform: translate(0, 0);
+}
+@media (pointer: coarse) {
+  .head-btn::before, .chan-menu-btn::before, .dm-row-btn::before,
+  .queue-item button::before, .panel-item .p-unpin::before,
+  #reply-cancel::before, .msg-dots::before, .chan-group button::before,
+  .tile-menu-btn::before, .members-overlay-close::before,
+  .settings-close-x::before, .hit44::before {
+    content: ""; position: absolute; display: block;
+    left: 50%; top: 50%; transform: translate(-50%, -50%);
+    width: max(100%, 44px); height: max(100%, 44px);
+    background: transparent;
+  }
+  /* desfaz o ::after de 44px onde ele apagava o tooltip */
+  [data-tip]::after {
+    content: attr(data-tip);
+    width: max-content; height: auto;
+    left: 50%; top: calc(100% + 8px);
+    transform: translate(-50%, -3px);
+    background: #111214;
+  }
+  [data-tip]:hover::after, [data-tip]:focus-visible::after {
+    transform: translate(-50%, 0);
+  }
+  [data-tip].tip-left::after { left: 0; right: auto; transform: translate(0, -3px); }
+  [data-tip].tip-right::after { left: auto; right: 0; transform: translate(0, -3px); }
+  [data-tip].tip-left:hover::after, [data-tip].tip-left:focus-visible::after,
+  [data-tip].tip-right:hover::after, [data-tip].tip-right:focus-visible::after {
+    transform: translate(0, 0);
+  }
+  [data-tip].tip-above::after { top: auto; bottom: calc(100% + 8px); }
+  #stage-controls [data-tip]::after, #user-panel [data-tip]::after,
+  #attach-btn[data-tip]::after, #emoji-btn[data-tip]::after,
+  #send-btn[data-tip]::after {
+    top: auto; bottom: calc(100% + 8px);
+  }
+  #attach-btn[data-tip]::after { left: 0; right: auto; transform: translate(0, -3px); }
+  #emoji-btn[data-tip]::after, #send-btn[data-tip]::after,
+  .chan-menu-btn[data-tip]::after, .dm-row-btn[data-tip]::after {
+    left: auto; right: 0; transform: translate(0, -3px);
+  }
+  #attach-btn[data-tip]:hover::after, #emoji-btn[data-tip]:hover::after,
+  #send-btn[data-tip]:hover::after, .chan-menu-btn[data-tip]:hover::after,
+  .dm-row-btn[data-tip]:hover::after {
+    transform: translate(0, 0);
+  }
+}
+
+/* --- 18: modais variantes deformados ---
+   Causa: .modal (width min(420px,100%), padding 28px) vem DEPOIS
+   das variantes com a mesma especificidade e vencia: perfil com
+   moldura de 28px em volta do banner, regras/diagnóstico
+   encolhidos p/ 420px, chamada larga demais com botões em grade
+   nowrap cortando "Atender com câmera" com reticências. */
+.modal.profile-card-modal {
+  padding: 0; width: min(380px, 100%); max-width: 380px;
+  overflow-x: hidden; overflow-y: auto; text-align: left;
+}
+.modal.rules-modal, .modal.diag-modal {
+  width: min(520px, 100%); max-width: 520px; text-align: left;
+}
+.modal.call-modal {
+  width: min(380px, 100%); max-width: 380px; text-align: center;
+}
+.call-actions {
+  display: flex; flex-wrap: wrap; gap: 8px; width: 100%;
+}
+.call-actions .btn-primary, .call-actions .btn-secondary,
+.call-actions .btn-small, #call-hangup {
+  flex: 1 1 140px; min-width: 0; min-height: 48px; margin: 0;
+  padding: 12px 10px; font-size: 15px; line-height: 1.25;
+  white-space: normal; overflow: visible; text-overflow: clip;
+}
+.diag-row { min-width: 0; }
+.diag-row span { flex: 0 1 auto; min-width: 0; }
+.diag-row b { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+
+/* --- 19: ocupante da sidebar ---
+   Causa: ".occupant > span" flex:1 pegava também o .avatar-wrap
+   (é um span): avatar esticava e o nome desalinhava. O aviso ICE
+   nowrap + ícones estouravam a largura da sidebar. */
+.occupant { min-width: 0; max-width: 100%; }
+.occupant .avatar-wrap { flex: none; }
+.occupant .avatar { flex: none; width: 20px; height: 20px; }
+.occupant > span:not(.occ-icons):not(.occ-ice-warn):not(.avatar-wrap) {
+  flex: 1 1 auto; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.occupant .occ-ice-warn {
+  flex: 0 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.occupant .occ-icons {
+  flex: 0 1 auto; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+/* --- 20: quadro "quer assistir" em quadro baixo (faixa de 108px
+   do focado) e aviso ICE sobre a pílula ---
+   Causa: prévia 16/9 + avatar + texto + botão numa coluna com
+   overflow hidden: o botão saía cortado/atrás da pílula do nome,
+   inclicável. Quadro baixo: sem prévia/avatar, texto curto e
+   botão compacto acima da pílula. ICE sobe p/ cima da pílula. */
+.tile .ice-warn { bottom: 54px; }
+.tile-foot { z-index: 4; }
+.tile.not-watching { gap: 8px; padding: 10px 10px 56px; min-height: 0; }
+.tile.not-watching .tile-preview {
+  flex: 0 1 auto; min-height: 0; max-height: 52%;
+}
+.tile .watch-again {
+  position: relative; z-index: 2; flex: none;
+  max-width: 100%; white-space: normal; line-height: 1.3;
+}
+@container (max-height: 170px) {
+  /* o .tile é o container: a query alcança os filhos, não ele —
+     gap/padding do quadro baixo já estão na regra base acima */
+  .tile.not-watching .tile-preview,
+  .tile.not-watching .tile-avatar-slot { display: none; }
+  .tile .not-watching-label {
+    font-size: 12px; line-height: 1.3; padding: 0 4px;
+    display: -webkit-box; -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .tile .watch-again { padding: 7px 12px; font-size: 13px; }
+  .tile.not-watching .ice-warn {
+    position: absolute; top: 8px; left: 8px; right: 8px;
+    bottom: auto; margin: 0; padding: 6px 8px; font-size: 11.5px;
+  }
+  .tile.not-watching:has(.ice-warn:not(.hidden)) .not-watching-label {
+    display: none;
+  }
+}
+
+/* --- 21: "Solte para enviar" cobria o chat inteiro ---
+   Vira faixa compacta logo acima do compositor: o chat continua
+   visível durante o arrasto. */
+#drop-hint {
+  inset: auto;
+  left: var(--composer-inset); right: var(--composer-inset);
+  bottom: calc(100% + 8px); height: 48px;
+  font-size: 15px; padding: 0 14px; text-align: center;
+  background: var(--modal-bg);
+  border: 2px dashed var(--accent); border-radius: 12px;
+  box-shadow: 0 10px 30px rgba(0,0,0,.45);
+  pointer-events: none;
+}
+
+/* --- 22: compositor/cabeçalho da mensagem em chat estreito ---
+   Causas: textarea sem min-width:0 (largura intrínseca empurrava
+   emoji/enviar p/ fora), apelido+cargo+hora nowrap empurrando o
+   ⋯ e gerando rolagem horizontal das mensagens. */
+#chat-panel, #input-area, #input-box { min-width: 0; max-width: 100%; }
+#msg-input { flex: 1 1 auto; min-width: 0; width: 100%; }
+#attach-btn, #emoji-btn, #send-btn, #char-counter { flex: none; }
+#messages { overflow-x: hidden; }
+.msg { min-width: 0; max-width: 100%; }
+.msg-head { min-width: 0; max-width: 100%; }
+.msg-author {
+  flex: 0 1 auto; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.msg-author .owner-name, .msg-author .role-name,
+.msg-author .plain-name {
+  display: inline-block; max-width: 100%;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+.msg-head .role-badge {
+  flex: 0 1 auto; min-width: 0; max-width: 45%;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.msg-time, .msg-pin-mark, .msg-dots { flex: none; white-space: nowrap; }
+.msg-content { overflow-wrap: anywhere; }
+.att-card { max-width: min(420px, 100%); }
+
+/* =====================================================================
+   Correção 2.17.0 — pacote 4 pós-auditoria (só correções).
+   23 estados vazios · 24 painéis/menu (app.js) · 25 controles do
+   palco · 26 push VAPID (app.js/servidor) · 27 rede de exceção
+   (app.js) · 28 storage bloqueado (app.js) · 29 busca/título no
+   celular · 30 cabeçalho Configurações/abas admin · 31 ações da
+   1ª mensagem + alvos 44px · 32 amarelos/verdes no tema claro.
+   ===================================================================== */
+
+/* --- 23: estados vazios como na prévia ---
+   Começo de canal/DM é cabeçalho grande à esquerda (.channel-start,
+   que existia mas o JS não usava); fixadas vazias são compactas. */
+.empty-state.channel-start .empty-state-icon { width: 64px; height: 64px; }
+.empty-state.channel-start .empty-state-avatar {
+  width: 64px; height: 64px; font-size: 28px;
+}
+.empty-state.channel-start .empty-state-text { max-width: 56ch; }
+.head-panel .empty-state.compact { padding: 14px 10px; }
+.head-panel .empty-state.compact .empty-state-title { font-size: 14.5px; }
+
+/* --- 25: controle invisível não clica; reserva sem salto ---
+   Causa: "#stage-controls > * { pointer-events:auto }" valia sempre,
+   então botão invisível (opacity:0) recebia clique. Filho só clica
+   com a barra visível (hover/foco/soundboard/toque). E a reserva do
+   rodapé só existia no hover (desktop): o palco saltava 104px ao
+   passar o mouse — agora a reserva é constante. */
+#stage-controls > * { pointer-events: none; }
+#stage-wrap:hover #stage-controls > *,
+#stage-controls:focus-within > *,
+#stage-wrap:has(> #soundboard-panel:not(.hidden)) #stage-controls > *,
+#stage-wrap:has(> .stage-more-menu:not(.hidden)) #stage-controls > * {
+  pointer-events: auto;
+}
+@media (hover: none) {
+  #stage-controls > * { pointer-events: auto; }
+}
+@media (hover: hover) and (min-width: 761px) {
+  #stage-wrap:has(> #stage-controls:not(.hidden)) #stage-body {
+    padding-bottom: var(--stage-controls-h);
+    transition: none;
+  }
+}
+/* irmão: fechar DM invisível também clicava; no toque ele aparece */
+.dm-row-btn { pointer-events: none; }
+.dm-row:hover .dm-row-btn, .dm-row:focus-within .dm-row-btn {
+  pointer-events: auto;
+}
+@media (hover: none) {
+  .dm-row-btn { opacity: .85; pointer-events: auto; }
+}
+
+/* --- 29: busca no celular sem gaveta/bolinha espremendo; título fica ---
+   Causa: .only-mobile e #conn-status têm display !important e
+   venciam a regra que esconde tudo com a busca aberta — sobravam
+   gaveta + voltar + bolinha apertando o campo. E com admin+chamada
+   visíveis os botões (flex:none) comiam o título até sumir. */
+@media (max-width: 900px) {
+  body.mobile-search-open #btn-drawer, body.search-open #btn-drawer,
+  body.mobile-search-open #conn-status, body.search-open #conn-status {
+    display: none !important;
+  }
+}
+@media (max-width: 760px) {
+  #chat-header .hash { display: none; }
+  #chat-header .spacer { display: none; }
+  #channel-title {
+    flex: 1 1 52px; min-width: 44px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #chat-header .head-btn { width: 36px; height: 36px; }
+}
+@media (max-width: 430px) {
+  #chat-header .head-btn { width: 33px; height: 33px; }
+}
+@media (max-width: 380px) {
+  #chat-header .head-btn { width: 31px; height: 31px; }
+  #channel-title { min-width: 40px; }
+}
+@media (max-width: 340px) {
+  #chat-header .head-btn { width: 29px; height: 29px; }
+}
+
+/* --- 30: cabeçalho das Configurações não estoura; abas com pista ---
+   A pílula "Aplicado ✓" entrava/saía do layout (display) empurrando
+   título e ✕; agora o espaço é reservado (visibility) e o título
+   encolhe com reticências. Abas do admin em fileira: degradê na
+   borda + barra fina enquanto houver aba escondida (app.js marca
+   .has-more-right/left). */
+.settings-head { min-width: 0; }
+.settings-head h3 {
+  flex: 0 1 auto; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.settings-head .set-sub { flex: 0 1 auto; min-width: 0; }
+#settings-applied {
+  display: inline-flex; flex: none; white-space: nowrap;
+  visibility: hidden; opacity: 0; pointer-events: none;
+}
+#settings-applied.show { visibility: visible; opacity: 1; }
+.settings-close-x, .settings-back { flex: none; }
+@media (max-width: 760px) {
+  .settings-head { gap: 8px; padding-inline: 12px; }
+  .settings-head h3 { font-size: 17px; }
+  #settings-applied { font-size: 11px; padding: 3px 8px; }
+}
+@media (max-width: 720px) {
+  .admin-nav {
+    scrollbar-width: thin;
+    padding-bottom: 10px;
+  }
+  .admin-nav.has-more-right {
+    mask-image: linear-gradient(to right, #000 calc(100% - 34px), transparent);
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 34px), transparent);
+  }
+  .admin-nav.has-more-left:not(.has-more-right) {
+    mask-image: linear-gradient(to left, #000 calc(100% - 34px), transparent);
+    -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 34px), transparent);
+  }
+  .admin-nav.has-more-left.has-more-right {
+    mask-image: linear-gradient(to right, transparent, #000 34px,
+      #000 calc(100% - 34px), transparent);
+    -webkit-mask-image: linear-gradient(to right, transparent, #000 34px,
+      #000 calc(100% - 34px), transparent);
+  }
+}
+
+/* --- 31: ações da 1ª mensagem; alvo 44px não rouba do vizinho ---
+   1ª mensagem ao vivo nasce sem divisor: ações em top:-12px cortavam
+   no topo da rolagem — nela as ações abrem dentro da mensagem.
+   A área de 44px (::before) de botões vizinhos se sobrepunha e o
+   último no DOM roubava o toque da caixa do vizinho: com z-index:-1
+   dentro do contexto do botão, a caixa real do vizinho vence a área
+   expandida alheia; a expansão só vale onde não há botão. */
+#messages { padding-top: 18px; }
+.msg-actions { z-index: 5; }
+.msg.msg-first .msg-actions { top: 2px; }
+@media (pointer: coarse) {
+  .head-btn, .chan-menu-btn, .dm-row-btn, .queue-item button,
+  .panel-item .p-unpin, #reply-cancel, .msg-dots,
+  .chan-group button, .tile-menu-btn, .members-overlay-close,
+  .settings-close-x, .hit44 { z-index: 0; }
+  .head-btn::before, .chan-menu-btn::before, .dm-row-btn::before,
+  .queue-item button::before, .panel-item .p-unpin::before,
+  #reply-cancel::before, .msg-dots::before, .chan-group button::before,
+  .tile-menu-btn::before, .members-overlay-close::before,
+  .settings-close-x::before, .hit44::before { z-index: -1; }
+}
+
+/* --- 32: amarelo/verde fixos ilegíveis no tema claro ---
+   As variáveis --yellow/--green/--red já são escuras nos temas
+   claros; o problema era cor fixa (#f0b232/#3dd68c) fora delas.
+   Sobre vídeo (rodapé do quadro, degradê escuro sempre) o amarelo
+   claro continua — lá o fundo não é claro. */
+.quality-dot.good { background: var(--green); }
+.quality-dot.warn { background: var(--yellow); }
+.quality-dot.bad { background: var(--red); }
+.ping-indicator.good .ping-bar.on { background: var(--green); }
+.ping-indicator.warn .ping-bar.on { background: var(--yellow); }
+.ping-indicator.bad .ping-bar.on { background: var(--red); }
+.owner-name { color: var(--yellow) !important; }
+.tile-foot .owner-name { color: #f0b232 !important; }
+.occ-ice-warn { color: var(--yellow); }
+.occ-live, .timeout-tag, .voice-limit-tag.full { color: var(--red); }
+.admin-row.login-new-device { border-left-color: var(--yellow); }
+.admin-tag.danger-tag { color: var(--yellow); border-color: var(--yellow); }
+.invite-warn, .invite-code-box { border-color: var(--yellow); }
+.settings-applied, .theme-default-badge {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 16%, transparent);
+  border-color: color-mix(in srgb, var(--green) 45%, transparent);
+}
+@media (pointer: coarse) {
+  /* tooltip do botão em uso acima do vizinho (contexto z-index:0) */
+  .head-btn:hover, .head-btn:focus-visible,
+  .chan-menu-btn:hover, .chan-menu-btn:focus-visible { z-index: 2; }
+}
+
+/* --- correcoes pacote 5 (2.18.0, itens 35/42) --- */
+/* 35: gaveta fechada no celular invisivel de verdade (fora do Tab e
+   do leitor de tela, junto do inert no JS); a transicao de fechar
+   continua, a visibilidade so some no fim dela. */
+@media (max-width: 760px) {
+  #sidebar {
+    visibility: hidden;
+    transition: transform .28s ease, visibility 0s linear .28s;
+  }
+  body.drawer-open #sidebar {
+    visibility: visible;
+    transition: transform .28s ease, visibility 0s;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #sidebar { transition: none; }
+}
+body.reduce-motion #sidebar { transition: none; }
+/* 42: .hint do diagnostico nao tinha estilo nenhum */
+.diag-modal .hint, #diag-body .hint {
+  color: var(--text-dim); font-size: 13px; line-height: 1.5;
+  margin: 8px 0;
+}
+/* 42: nome do ocupante com reticencias explicitas (antes dependia do
+   seletor generico de span, que tambem esticava o ponto de qualidade) */
+.occupant .occ-name {
+  flex: 1 1 auto; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.occupant > .quality-dot { flex: none; }

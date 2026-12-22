@@ -332,8 +332,12 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   formatação), liga/desliga. Ligadas, quem nunca aceitou a versão
   atual vê a tela de regras ao entrar e só conversa/entra na voz
   depois de clicar em **Entendi e aceito** — o aceite fica registrado
-  por apelido. Ao editar, dá para marcar **pedir aceite de novo** para
-  todo mundo. O dono nunca fica travado. Desligadas por padrão:
+  por apelido. **Editar o texto sozinho não pede aceite novo de
+  ninguém** — para exigir de todo mundo, marque **pedir aceite de
+  novo** ao salvar (religar as regras depois de desligadas também
+  pede). Quem estiver na voz/chamada quando o aceite novo for
+  pedido **continua lá** e aceita ao sair. O dono nunca fica
+  travado. Desligadas por padrão:
   atualizar o FST não trava ninguém
 - **Sala AFK automática** (aba Servidor): existe uma sala de voz
   **💤 AFK** (criada sozinha se não houver; dá para marcar outra sala
@@ -494,7 +498,12 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   - Tudo depende do **PC do servidor ligado**; a inscrição é por
     endereço/origem — se o link do túnel mudar, pode precisar ativar
     de novo no aparelho. Chave privada VAPID e inscrições ficam só no
-    `data.json` do servidor e **não vão no backup** do painel
+    `data.json` do servidor e **não vão no backup** do painel — por
+    isso, ao restaurar um backup (chave nova no servidor), a inscrição
+    antiga do aparelho é detectada e **refeita sozinha** ao abrir o
+    FST, em vez de parecer ativada e nunca receber (2.17.0). Se o
+    navegador bloquear o armazenamento local, o FST abre mesmo assim
+    e avisa que apelido/configurações não ficam salvos no aparelho.
 
 ### 🪶 Segurança e leveza (2.4.0)
 
@@ -1036,9 +1045,9 @@ tela cheia e a correção desse teste.
 - **Interno** — vazamentos/timers limpos (75), listas reconciliadas
   sem derrubar foco/arrasto (76), categoria dobrada com selo de
   não-lidas (77), marcar como lido sem agressividade (78), painéis
-  sempre atualizados (79) e **regras valendo ao vivo**: mudar o
-  texto pede aceite novo de quem já está dentro, sem reconectar
-  (80).
+  sempre atualizados (79) e **regras valendo ao vivo** sem
+  reconectar (80; desde a 2.15.0, editar o texto não pede aceite
+  novo — só marcar "pedir de novo" ou religar).
 
 ### 🩹 Correção do palco (2.13.1)
 
@@ -1054,6 +1063,193 @@ uma fileira centrada no desktop, ⋯ só no celular); tooltip do botão
 Chat virava coluna de letras (agora pílula horizontal, ancorada nas
 bordas); cabeçalho do YouTube juntos cortado dos dois lados (margem
 negativa removida; título e volume encolhem sem cortar).
+
+
+### 🩹 Correções pós-auditoria — pacote 1 (2.14.0)
+
+Só correções, nada novo (delta sobre a 2.13.1; servidor não mudou):
+
+- **Membros** — a lista virou painel sobreposto permanente de 300px
+  em qualquer largura (a classe do overlay vinha fixa no HTML e
+  vencia o "oculto"), cobrindo chat, palco, compositor e o próprio
+  botão Membros. Agora: coluna normal acima de 1100px; sobreposto
+  só até 1100px, com véu, botão ✕, Esc e clique fora — e o botão
+  Membros sempre alcançável (o painel começa abaixo do cabeçalho).
+- **Menu ⋯ do palco** — no celular qualidade/áudio da tela sumiam
+  dentro do menu (a regra que esconde os rótulos na barra alcançava
+  o menu, que morava dentro dela), Configurações virava um círculo
+  cortado com o texto vazando e o menu esticava vazio até 62dvh;
+  no desktop o botão Configurações sumia preso no menu oculto.
+  Menu fora da barra, altura pelo conteúdo, Configurações como
+  linha no menu do celular e círculo na fileira do desktop.
+- **Menu da pessoa** — o botão ⋯ da pílula estava sem estilo
+  (classe do JS diferente da do CSS) e o menu esticava alto e
+  vazio; estilo correto e altura pelo conteúdo, dentro da tela.
+- **Cabeçalho do YouTube juntos** — estourava em 360/390px e
+  focar/tela cheia/pular/parar/fechar saíam da tela. Título
+  encolhe, o texto "Meu volume" some no estreito (o slider fica)
+  e os botões compactam; vale também p/ palco estreito no desktop.
+- **Contraste** — nos temas degradê escuros a caixa de mensagem,
+  a busca, o soundboard e os chips ficaram claros demais sobre o
+  trecho vivo do degradê (texto claro sumia); superfície escura de
+  verdade. Nome do dono marrom sobre a pílula do quadro (sempre
+  escura) em tema claro vira dourado legível.
+- **YouTube sem vídeo** — com transmissão no palco e nenhum vídeo
+  tocando, o YouTube dividia a tela com uma área vazia gigante.
+  Agora recolhe compacto (cabeçalho + campo + botões, fila curta
+  se houver) e a transmissão fica com a altura toda; tocando, a
+  divisão é a de sempre. Sincronização, volume individual e o
+  fechar local ✕ não mudam.
+- **Sliders** — a bolinha do "Meu volume" sumia cortada no máximo;
+  respiro lateral em todos os sliders (pessoa, transmissão,
+  configurações, microfone etc.).
+
+### 🩹 Correções pós-auditoria — pacote 2 (2.15.0)
+
+Só correções, nada novo (delta sobre a 2.14.0):
+
+- **Regras** — editar o texto derrubava a turma da voz (a versão
+  subia sozinha e quem ficou pendente era tirado da sala, com
+  chamada DM órfã). Agora editar o texto **não** pede aceite novo;
+  só marcar "pedir aceite de novo" ou religar as regras pede — e
+  quem está na voz/chamada continua lá, avisado, aceitando ao sair.
+- **Entrada na voz recusada** — regras, rate-limit, lotação e
+  permissão viravam "voz fantasma" (palco aberto, servidor sem ver
+  a pessoa na sala): só "sala cheia/privada" desfaziam a entrada
+  otimista. Toda recusa agora responde com código, desfaz a
+  entrada, volta p/ sala anterior e avisa claro; sem confirmação
+  em 6s, desfaz também.
+- **Chamada DM recusada** — ocupada/regras/castigo/expirada caíam
+  no aviso genérico e a tela ficava presa em "Ligando…/
+  Conectando…". Recusa encerra a fase na hora, e cada fase tem
+  timeout local (35s tocando, 15s conectando) como rede de
+  segurança.
+- **Janela 761–900px** — o palco era esmagado p/ ~150px entre
+  canais e chat. Nessa faixa palco e chat alternam (aba
+  **Palco | Chat**, igual ao celular), canais encolhem um pouco e
+  qualidade/áudio/configurações moram no menu ⋯. Acima de 900px,
+  lado a lado como sempre.
+- **Sobreposições** — o menu ⋯ do palco ganhava z-index 320 no
+  código e flutuava sobre modal/admin/chamada; o tooltip era 300
+  global; emoji/menu ficavam presos atrás da chamada; a gaveta
+  não fechava membros/soundboard de verdade. Pilha única
+  documentada no `style.css`, transitórios fecham quando uma
+  camada maior abre, e menus respeitam a safe-area do aparelho.
+- **ngrok** — o README indicava, mas a lista de hosts recusava o
+  link (`ngrok-free.app`/`ngrok.app`/`ngrok.io`) no WebSocket,
+  nos uploads e nos atalhos globais do aplicativo. Aceitos agora,
+  com a mesma conferência de origem de sempre.
+- **Trava de instância** — após um crash, PID reutilizado por
+  outro programa recusava a subida sem orientar; e dois FST
+  abrindo juntos podiam ler a trava vazia um do outro e subir os
+  dois. Escrita atômica da trava, leitura paciente, remoção sem
+  corrida — e a recusa agora orienta apagar o `data.json.lock`
+  se nenhum FST estiver aberto.
+
+### 🩹 Correções pós-auditoria — pacote 3 (2.16.0)
+
+Só correções, nada novo (delta sobre a 2.15.0):
+
+- **Service worker** — o prazo de 30s cortava o download de anexo
+  de 10 MB por túnel lento e a abertura lenta caía na tela de
+  "fora do ar" aos 15s. O prazo agora vale só até os cabeçalhos
+  (anexo 120s, navegação 45s); o corpo baixa sem corte, e o fetch
+  reconstruído preserva mode/redirect/referrer/credentials.
+- **Fila de envio cheia** — evento crítico (mensagem, presença,
+  YouTube, sinalização) que não cabia na fila sumia em silêncio e
+  a tela divergia do servidor para sempre. Agora a sessão fecha e
+  o cliente reconecta e ressincroniza pelo welcome; só descartável
+  (digitando, prévia, pong, soundboard) cai. O fechamento
+  interrompe até envio bloqueado no TCP, e o `send_direct` virou
+  síncrono e na ordem (sem spawn trocando respostas de lugar).
+- **Texto recusado não some** — mensagem barrada pelo rate-limit,
+  canal apagado ou que virou privado no meio da composição, texto
+  acima do limite e DM inválida devolviam silêncio e a caixa já
+  estava limpa. Toda recusa devolve o texto (restore) com aviso;
+  canal morto volta para a caixa atual em vez de rascunho de um
+  destino que não existe mais, e compondo num canal que some o
+  texto vem junto para o novo destino.
+- **Mensagem na janela do welcome** — quem entrava/reconectava
+  perdia a mensagem ao vivo que chegava enquanto o snapshot era
+  montado (não estava no snapshot e a difusão pulava quem ainda
+  não tinha nome na presença). O destinatário é registrado antes
+  do snapshot, os eventos da janela esperam numa fila e saem logo
+  depois do welcome, na ordem.
+- **Tooltips** — anexar/emoji/enviar abriam para baixo, fora da
+  tela; a classe de supressão (toque/rolagem) não tinha CSS; a
+  área de toque de 44px usava o mesmo `::after` do tooltip e
+  apagava o texto em aparelho toque+mouse; botão no fim de lista
+  rolável cortava. Tooltip do compositor abre para cima, supressão
+  funciona, área de 44px virou `::before` e o posicionamento
+  considera o fundo da lista.
+- **Modais** — a regra genérica `.modal` vencia as variantes:
+  perfil com moldura de 28px em volta do banner, regras e
+  diagnóstico encolhidos, "Atender com câmera" cortado com
+  reticências. Variantes com largura/padding próprios e botões da
+  chamada quebrando em linhas sem cortar texto.
+- **Sidebar/palco/chat estreito** — avatar do ocupante esticava
+  (o `flex:1` pegava o invólucro do avatar) e o aviso ICE
+  estourava; quadro "quer assistir" baixo (faixa de 108px) cortava
+  o botão atrás da pílula e o aviso ICE sobrepunha a pílula;
+  "Solte para enviar" cobria o chat inteiro (virou faixa acima do
+  compositor); textarea sem `min-width:0` e apelido+cargo+hora
+  empurravam o ⋯ gerando rolagem horizontal em chat estreito.
+
+---
+
+### 🩹 Correções pós-auditoria — pacote 5 FINAL (2.18.0)
+
+Só correções, nada novo (delta sobre a 2.17.0, itens 33–45):
+
+- **Prévia de link** — segunda mensagem com a mesma URL durante a
+  busca (ou busca acima do teto simultâneo) ficava sem cartão para
+  sempre. Agora espera a busca terminar e usa o cache; sem vaga de
+  concorrência, retenta por até 30s em vez de descartar.
+- **Teclado/modais/gaveta** — a trava de Tab seguia a ordem do DOM,
+  não o modal do topo: chamada sobre as regras era inalcançável pelo
+  teclado. Agora manda o z-index, o foco inicial/retorno respeita o
+  topo, e a gaveta fechada no celular sai do Tab e do leitor de tela
+  (inert + visibility), sem foco preso em canal invisível.
+- **Limites só contam sucesso** — 5 criações de canal falhas
+  bloqueavam por 1h e upload inválido consumia vaga do teto/minuto;
+  agora só o que deu certo conta (a vaga do upload é devolvida na
+  falha). Argon2 conferia até 3× no mesmo upload: uma vez só. O
+  socket da tela de entrada fechava em 30s no meio do preenchimento:
+  prazo de 10 min (teto de não-autenticados continua).
+- **Atalho global ocupado** — trocar para uma tecla ocupada por outro
+  programa desregistrava também o atalho antigo e a função ficava
+  sem nenhum. Agora o antigo continua valendo (a configuração que
+  fica gravada é a efetiva) e o aviso diz qual foi mantido; código
+  que não vira atalho global idem. Limpar o atalho continua limpando.
+- **Trava de dados** — serializar o `data.json` inteiro e migrar hash
+  antigo (Argon2) seguravam a trava e atrasavam a rajada de
+  mensagens. Clone sob a trava e JSON fora; hash calculado fora e
+  trocado só se ainda for o que foi conferido.
+- **Primeiro código pessoal** — aparelho legado sem relógio
+  (`first_seen_at=0`) empatava com os outros e um arbitrário podia
+  definir o primeiro código do apelido. Ambíguo agora só com
+  liberação do dono; aparelho único ou mais antigo inequívoco segue
+  podendo.
+- **Canal apagado** — os eventos `channel_deleted`/`bans_list` eram
+  mortos (o servidor manda a lista filtrada) e a limpeza nunca
+  rodava: rascunho órfão ressuscitava se o id fosse reusado (sala
+  AFK recriada). Limpeza no diff da lista nova e cases mortos fora.
+- **Qualidade de tela** — valor salvo inválido virava select em
+  branco e toast de "alterada" sem alterar (fallback silencioso).
+  Normaliza para 720p30 e o toast só diz "alterada" se aplicou.
+- **Classes/código mortos** — `.hint` do diagnóstico e `.occ-name`
+  ganharam CSS de verdade (o ponto de qualidade não estica mais);
+  marcadores sem CSS/leitor e funções mortas
+  (`blurComposerOnMobile`, `addScreenTracksToPeer`, lookup do
+  `#settings-close`) removidos.
+- **Configurações** — a flag da navegação era marcada antes de
+  montar: se a primeira abertura falhasse, nunca montava sem
+  recarregar. Flag só depois de montar; falha restaura a lista
+  simples e a próxima abertura tenta de novo.
+- **Miudezas** — convite revogado limpa o código salvo no aparelho;
+  a cota de uploads contava o arquivo duas vezes por um instante
+  (reserva + contador) e recusava perto do limite; digitando no
+  chat da sala de voz não exige mais permissão de falar na voz.
 
 ---
 
@@ -1198,7 +1394,13 @@ release oficial em <https://github.com/cloudflare/cloudflared/releases>.
 
 1. Crie conta grátis em <https://ngrok.com> e instale o ngrok.
 2. Com o FST rodando: `ngrok http 3000`
-3. Passe o link `https://...ngrok-free.app` que ele mostrar.
+3. Passe o link `https://...ngrok-free.app` que ele mostrar
+   (domínios `ngrok-free.app`, `ngrok.app` e `ngrok.io` são
+   aceitos pelo servidor e pelo aplicativo de PC, com a mesma
+   conferência de origem do link do Cloudflare). Na primeira
+   visita o ngrok grátis pode mostrar uma página dele antes do
+   FST — é só clicar para continuar. Defina `FST_SENHA` no
+   servidor, igual ao outro túnel.
 
 ---
 

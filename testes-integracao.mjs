@@ -1659,5 +1659,411 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   fs.rmSync("/tmp/fst-uploads-212", { recursive: true, force: true });
 }
 
+
+// ---------- correcoes pacote 2 (2.15.0, itens 3/4/5/11) ----------
+{
+  const s215 = startServer(3216, { FST_DONO_SENHA: "dono215" });
+  check("2.15.0 servidor sobe", await waitHealth(3216));
+  const DONO = new Client(3216, "Rafa", "user-rafa215"); await DONO.open();
+  const BIA = new Client(3216, "Bia", "user-bia215"); await BIA.open();
+  const CAIO = new Client(3216, "Caio", "user-caio215"); await CAIO.open();
+  DONO.send({ event: "hello", name: "Rafa", user_id: "user-rafa215" });
+  BIA.send({ event: "hello", name: "Bia", user_id: "user-bia215" });
+  CAIO.send({ event: "hello", name: "Caio", user_id: "user-caio215" });
+  await DONO.waitFor(m => m.event === "welcome");
+  const wBia215 = await BIA.waitFor(m => m.event === "welcome");
+  await CAIO.waitFor(m => m.event === "welcome");
+  DONO.send({ event: "owner_login", senha: "dono215" });
+  await DONO.waitFor(m => m.event === "owner_ok");
+
+  // Bia na voz; dono liga as regras: pendente, mas NAO cai da voz (3)
+  BIA.send({ event: "voice_join", channel_id: "voz-geral" });
+  await BIA.waitFor(m => m.event === "presence" &&
+    m.users.some(u => u.id === wBia215.client_id &&
+      u.voice_channel === "voz-geral"));
+  BIA.clear(); DONO.clear();
+  DONO.send({ event: "owner_action", action: "set_rules",
+    enabled: true, text: "Sem spam.", ask_again: false });
+  const ru1 = await BIA.waitFor(m => m.event === "rules_updated");
+  check("2.15.0 regras ligadas: pendente na voz, sem cair dela (3)",
+    !!ru1 && ru1.rules_pending === true &&
+    ru1.kept_in_voice === true && ru1.voice_disconnected === false,
+    JSON.stringify(ru1));
+  DONO.send({ event: "voice_join", channel_id: "voz-geral" });
+  const pres215 = await DONO.waitFor(m => m.event === "presence" &&
+    m.users.some(u => u.id === wBia215.client_id));
+  check("2.15.0 presenca confirma: Bia continua na sala (3)",
+    pres215?.users.find(u => u.id === wBia215.client_id)
+      ?.voice_channel === "voz-geral");
+  DONO.send({ event: "voice_leave" });
+
+  // entrada nova/ligacao nova barradas com codigo (4/5)
+  BIA.clear();
+  BIA.send({ event: "voice_join", channel_id: "voz-jogos" });
+  const vErr = await BIA.waitFor(m => m.event === "error");
+  check("2.15.0 voice_join pendente p/ outra sala recusado com codigo (4)",
+    vErr?.code === "voice_join_refused", JSON.stringify(vErr));
+  BIA.clear();
+  BIA.send({ event: "voice_join", channel_id: "voz-geral" });
+  const contErr = await BIA.waitFor(m => m.event === "error", 800);
+  check("2.15.0 rejoin na mesma sala e continuacao, sem recusa (3)",
+    !contErr, JSON.stringify(contErr));
+  BIA.clear();
+  BIA.send({ event: "dm_call", to: "Caio" });
+  const cErr = await BIA.waitFor(m => m.event === "error");
+  check("2.15.0 dm_call pendente recusada com codigo (5)",
+    cErr?.code === "dm_call_refused", JSON.stringify(cErr));
+  // aceita; editar o texto NAO pede de novo (3)
+  BIA.send({ event: "rules_accept" });
+  await BIA.waitFor(m => m.event === "rules_accepted");
+  BIA.clear();
+  BIA.send({ event: "voice_join", channel_id: "sala-que-nao-existe" });
+  const vErr2 = await BIA.waitFor(m => m.event === "error");
+  check("2.15.0 voice_join sala sumida recusado com codigo (4)",
+    vErr2?.code === "voice_join_refused" &&
+    /não existe mais/.test(vErr2.message || ""), JSON.stringify(vErr2));
+  BIA.clear();
+  DONO.send({ event: "owner_action", action: "set_rules",
+    enabled: true, text: "Sem spam nem flood.", ask_again: false });
+  const ru2 = await BIA.waitFor(m => m.event === "rules_updated");
+  check("2.15.0 editar texto nao pede aceite novo (3)",
+    !!ru2 && ru2.rules_pending === false &&
+    ru2.rules_version === ru1.rules_version, JSON.stringify(ru2));
+
+  // pedir de novo pede — e mesmo assim ninguem cai da voz (3)
+  BIA.clear();
+  DONO.send({ event: "owner_action", action: "set_rules",
+    enabled: true, text: "Sem spam nem flood.", ask_again: true });
+  const ru3 = await BIA.waitFor(m => m.event === "rules_updated");
+  check("2.15.0 pedir de novo sobe versao e mantem na voz (3)",
+    !!ru3 && ru3.rules_pending === true &&
+    ru3.rules_version === ru1.rules_version + 1 &&
+    ru3.kept_in_voice === true, JSON.stringify(ru3));
+  BIA.send({ event: "rules_accept" });
+  await BIA.waitFor(m => m.event === "rules_accepted");
+  CAIO.send({ event: "rules_accept" });
+  await CAIO.waitFor(m => m.event === "rules_accepted");
+  BIA.send({ event: "voice_leave" });
+  await sleep(200);
+
+  // chamada DM: recusada encerra; aceita entra; regras no meio nao orfa (3/5)
+  CAIO.clear(); BIA.clear();
+  CAIO.send({ event: "dm_call", to: "Bia" });
+  const incoming = await BIA.waitFor(m => m.event === "dm_call_incoming");
+  check("2.15.0 chamada toca com expires_ms (5)",
+    !!incoming && incoming.expires_ms > Date.now());
+  BIA.send({ event: "dm_call_decline", call_id: incoming.call_id });
+  const ended = await CAIO.waitFor(m => m.event === "dm_call_ended");
+  check("2.15.0 chamada recusada avisa quem ligou (5)",
+    ended?.reason === "recusada", JSON.stringify(ended));
+  CAIO.clear(); BIA.clear();
+  CAIO.send({ event: "dm_call", to: "Bia" });
+  const incoming2 = await BIA.waitFor(m => m.event === "dm_call_incoming");
+  BIA.send({ event: "dm_call_accept", call_id: incoming2.call_id });
+  const accB = await BIA.waitFor(m => m.event === "dm_call_accepted");
+  const accC = await CAIO.waitFor(m => m.event === "dm_call_accepted");
+  check("2.15.0 chamada aceita dos dois lados (5)", !!accB && !!accC);
+  BIA.send({ event: "voice_join", channel_id: accB.room });
+  CAIO.send({ event: "voice_join", channel_id: accC.room });
+  await sleep(300);
+  BIA.clear();
+  DONO.send({ event: "owner_action", action: "set_rules",
+    enabled: true, text: "Sem spam nem flood.", ask_again: true });
+  const ru4 = await BIA.waitFor(m => m.event === "rules_updated");
+  check("2.15.0 regras no meio da chamada nao derrubam a chamada (3)",
+    !!ru4 && ru4.rules_pending === true && ru4.kept_in_voice === true,
+    JSON.stringify(ru4));
+  // reentrar na sala da chamada continua valendo pendente (3)
+  BIA.clear();
+  BIA.send({ event: "voice_join", channel_id: accB.room });
+  const callErr = await BIA.waitFor(m => m.event === "error", 800);
+  check("2.15.0 sala da chamada aceita pendente (continuacao) (3)",
+    !callErr, JSON.stringify(callErr));
+  CAIO.send({ event: "dm_call_end", call_id: incoming2.call_id });
+  await BIA.waitFor(m => m.event === "dm_call_ended");
+
+  // ngrok: Origin/Host do tunel entra; origem estranha nao (11)
+  const upgradeStatus = (origin, host) => new Promise((resolve) => {
+    const req = http.request({ host: "127.0.0.1", port: 3216,
+      path: "/ws", headers: { Origin: origin, Host: host,
+        Connection: "Upgrade", Upgrade: "websocket",
+        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version": "13" } });
+    req.on("upgrade", (res, socket) => { socket.destroy(); resolve(res.statusCode); });
+    req.on("response", (res) => { res.resume(); resolve(res.statusCode); });
+    req.on("error", () => resolve(0));
+    req.end();
+  });
+  check("2.15.0 ngrok-free.app passa na origem do WebSocket (11)",
+    await upgradeStatus("https://abc123.ngrok-free.app",
+      "abc123.ngrok-free.app") === 101);
+  check("2.15.0 ngrok.app/ngrok.io passam; origem estranha nao (11)",
+    await upgradeStatus("https://abc123.ngrok.app",
+      "abc123.ngrok.app") === 101 &&
+    await upgradeStatus("https://abc123.ngrok.io",
+      "abc123.ngrok.io") === 101 &&
+    await upgradeStatus("https://evil.example",
+      "abc123.ngrok-free.app") === 403);
+
+  DONO.close(); BIA.close(); CAIO.close();
+  s215.proc.kill();
+  await sleep(300);
+  try { fs.unlinkSync(s215.dataFile); } catch {}
+  try { fs.unlinkSync(s215.dataFile + ".lock"); } catch {}
+}
+
+// ---------- correcoes pacote 3 (2.16.0, itens 14/15/16) ----------
+{
+  const s216 = startServer(3217, { FST_DONO_SENHA: "dono216" });
+  check("2.16.0 servidor sobe", await waitHealth(3217));
+  const DONO = new Client(3217, "Rafa", "user-rafa216"); await DONO.open();
+  const BIA = new Client(3217, "Bia", "user-bia216"); await BIA.open();
+  DONO.send({ event: "hello", name: "Rafa", user_id: "user-rafa216" });
+  BIA.send({ event: "hello", name: "Bia", user_id: "user-bia216" });
+  await DONO.waitFor(m => m.event === "welcome");
+  await BIA.waitFor(m => m.event === "welcome");
+  DONO.send({ event: "owner_login", senha: "dono216" });
+  await DONO.waitFor(m => m.event === "owner_ok");
+
+  // canal apagado/inexistente: texto volta no restore (15)
+  BIA.clear();
+  BIA.send({ event: "message", channel_id: "canal-que-sumiu",
+    content: "texto que nao pode sumir", client_msg_id: "cmid216a" });
+  const e1 = await BIA.waitFor(m => m.event === "error");
+  check("2.16.0 canal apagado devolve texto no restore (15)",
+    e1?.restore?.content === "texto que nao pode sumir" &&
+    e1.restore.channel_id === "canal-que-sumiu" &&
+    e1.restore.client_msg_id === "cmid216a" &&
+    /não está mais disponível/.test(e1.message || ""),
+    JSON.stringify(e1));
+
+  // canal privado sem acesso: idem, sem confirmar que existe (15)
+  DONO.send({ event: "owner_action", action: "create_channel",
+    name: "segredo216", type: "text", private: true, allowed_role_ids: [] });
+  const priv = await DONO.waitFor(m =>
+    m.event === "channel_created" && m.channel.name === "segredo216");
+  DONO.send({ event: "owner_action", action: "set_channel_privacy",
+    channel_id: priv.channel.id, private: true, allowed_role_ids: [] });
+  await sleep(300);
+  BIA.clear();
+  BIA.send({ event: "message", channel_id: priv.channel.id,
+    content: "compondo no privado", client_msg_id: "cmid216b" });
+  const e2 = await BIA.waitFor(m => m.event === "error");
+  check("2.16.0 canal privado devolve texto no restore (15)",
+    e2?.restore?.content === "compondo no privado" &&
+    /não está mais disponível/.test(e2.message || ""),
+    JSON.stringify(e2));
+
+  // texto acima do limite: canal e DM devolvem (15)
+  BIA.clear();
+  BIA.send({ event: "message", channel_id: "geral",
+    content: "x".repeat(2001), client_msg_id: "cmid216c" });
+  const e3 = await BIA.waitFor(m => m.event === "error");
+  check("2.16.0 mensagem longa devolve texto no restore (15)",
+    e3?.restore?.content?.length === 2001 &&
+    /limite de 2000/.test(e3.message || ""), JSON.stringify(e3?.message));
+  BIA.clear();
+  BIA.send({ event: "dm_message", to: "Rafa",
+    content: "y".repeat(2001), client_msg_id: "cmid216d" });
+  const e4 = await BIA.waitFor(m => m.event === "error");
+  check("2.16.0 DM longa devolve texto no restore (15)",
+    e4?.restore?.kind === "dm" && e4.restore.content.length === 2001,
+    JSON.stringify(e4?.message));
+  BIA.clear();
+  BIA.send({ event: "dm_message", to: "Bia",
+    content: "dm pra mim mesma", client_msg_id: "cmid216e" });
+  const e5 = await BIA.waitFor(m => m.event === "error");
+  check("2.16.0 DM invalida devolve texto no restore (15)",
+    e5?.restore?.content === "dm pra mim mesma", JSON.stringify(e5));
+
+  // edicao longa: erro com message_id destrava o editor (15)
+  BIA.clear();
+  BIA.send({ event: "edit_message", channel_id: "geral",
+    message_id: "msg-qualquer", content: "z".repeat(2001) });
+  const e6 = await BIA.waitFor(m => m.event === "error");
+  check("2.16.0 edicao longa avisa com message_id (15)",
+    e6?.message_id === "msg-qualquer" &&
+    /limite de 2000/.test(e6.message || ""), JSON.stringify(e6));
+
+  // rate-limit da categoria chat: a recusa tambem devolve (15)
+  const RL = new Client(3217, "Caio", "user-caio216"); await RL.open();
+  RL.send({ event: "hello", name: "Caio", user_id: "user-caio216" });
+  await RL.waitFor(m => m.event === "welcome");
+  RL.clear();
+  for (let i = 0; i < 125; i++)
+    RL.send({ event: "edit_message", channel_id: "geral",
+      message_id: "m" + i, content: "w".repeat(2001) });
+  const e7 = await RL.waitFor(m => m.event === "error" &&
+    /Muitos pedidos/.test(m.message || ""), 6000);
+  check("2.16.0 edicao barrada por rate-limit responde (15)",
+    !!e7 && !!e7.message_id, JSON.stringify(e7));
+  await sleep(800); // drena os erros de edicao ainda em voo
+  RL.clear();
+  RL.send({ event: "message", channel_id: "geral",
+    content: "barrada pelo rate-limit", client_msg_id: "cmid216f" });
+  const e8 = await RL.waitFor(m => m.event === "error" &&
+    m.restore?.content === "barrada pelo rate-limit", 6000);
+  check("2.16.0 mensagem barrada por rate-limit devolve texto (15)",
+    e8?.restore?.content === "barrada pelo rate-limit" &&
+    e8.restore.client_msg_id === "cmid216f", JSON.stringify(e8));
+  RL.close();
+
+  // welcome primeiro: entrando no meio do spam, nenhum evento ao
+  // vivo chega antes do welcome e a mensagem nao se perde (16)
+  const NOVO = new Client(3217, "Duda", "user-duda216"); await NOVO.open();
+  NOVO.send({ event: "hello", name: "Duda", user_id: "user-duda216" });
+  for (let i = 0; i < 5; i++)
+    DONO.send({ event: "message", channel_id: "geral",
+      content: "spam216-" + i });
+  const wNovo = await NOVO.waitFor(m => m.event === "welcome");
+  await sleep(600);
+  const idxWelcome = NOVO.msgs.findIndex(m => m.event === "welcome");
+  const antes = NOVO.msgs.slice(0, idxWelcome)
+    .filter(m => m.event === "message" || m.event === "presence");
+  const noSnapshot = (wNovo?.messages?.geral || [])
+    .some(m => m.content.startsWith("spam216-"));
+  const aoVivo = NOVO.msgs.slice(idxWelcome + 1)
+    .some(m => m.event === "message" &&
+      m.message.content.startsWith("spam216-"));
+  check("2.16.0 welcome primeiro e mensagem da janela nao some (16)",
+    idxWelcome >= 0 && antes.length === 0 && (noSnapshot || aoVivo),
+    JSON.stringify({ idxWelcome, antes: antes.length, noSnapshot, aoVivo }));
+  NOVO.close();
+
+  DONO.close(); BIA.close();
+  s216.proc.kill();
+  await sleep(300);
+  try { fs.unlinkSync(s216.dataFile); } catch {}
+  try { fs.unlinkSync(s216.dataFile + ".lock"); } catch {}
+}
+
+
+// --- correcoes pacote 4 (2.17.0, item 26): push de chave antiga ---
+{
+  const s217 = startServer(3218, {});
+  check("2.17.0 servidor sobe", await waitHealth(3218));
+  const P = new Client(3218, "Rafa", "user-rafa217"); await P.open();
+  P.send({ event: "hello", name: "Rafa", user_id: "user-rafa217" });
+  const wP = await P.waitFor(m => m.event === "welcome");
+  const vapid = wP?.vapid_public_key || "";
+  const p256 = Buffer.alloc(65, 7); p256[0] = 4;
+  const sub = {
+    event: "push_subscribe",
+    endpoint: "https://fcm.googleapis.com/fcm/send/teste217",
+    p256dh: p256.toString("base64url"),
+    auth: Buffer.alloc(16, 3).toString("base64url"),
+  };
+  // chave antiga (backup restaurado): nao confirma como ativa
+  P.clear();
+  P.send({ ...sub, vapid_public_key: "chave-antiga-de-outro-backup" });
+  const st1 = await P.waitFor(m => m.event === "push_status");
+  check("2.17.0 push com chave VAPID antiga nao confirma (26)",
+    !!vapid && st1?.subscribed === false &&
+    st1?.reason === "vapid_key_mismatch", JSON.stringify(st1));
+  // chave atual: confirma
+  P.clear();
+  P.send({ ...sub, vapid_public_key: vapid });
+  const st2 = await P.waitFor(m => m.event === "push_status");
+  check("2.17.0 push com chave VAPID atual confirma (26)",
+    st2?.subscribed === true && st2?.count === 1, JSON.stringify(st2));
+  // cliente antigo sem o campo: comportamento de antes
+  P.clear();
+  P.send({ ...sub, endpoint: "https://fcm.googleapis.com/fcm/send/teste217b" });
+  const st3 = await P.waitFor(m => m.event === "push_status");
+  check("2.17.0 push sem campo de chave segue aceito (26)",
+    st3?.subscribed === true, JSON.stringify(st3));
+  P.close();
+  s217.proc.kill();
+  await sleep(300);
+  try { fs.unlinkSync(s217.dataFile); } catch {}
+  try { fs.unlinkSync(s217.dataFile + ".lock"); } catch {}
+}
+
+// --- correcoes pacote 5 FINAL (2.18.0, itens 36/45) ---
+{
+  const uploads218 = "/tmp/fst-test-uploads-3219";
+  fs.rmSync(uploads218, { recursive: true, force: true });
+  const s218 = startServer(3219, { FST_DONO_SENHA: "dono218",
+    FST_UPLOADS_DIR: uploads218 });
+  check("2.18.0 servidor sobe", await waitHealth(3219));
+  const mk218 = async (name, uid, extra = {}) => {
+    const c = new Client(3219, name, uid); await c.open();
+    c.send({ event: "hello", name, user_id: uid, ...extra });
+    c.welcome = await c.waitFor(m => m.event === "welcome");
+    return c;
+  };
+  const DONO218 = await mk218("Rafa", "user-rafa218", { dono_senha: "dono218" });
+  const ZE218 = await mk218("Ze", "user-ze218");
+
+  // item 36: 6 criacoes falhas (nome repetido) nao bloqueiam a valida
+  for (let i = 0; i < 6; i++) {
+    ZE218.clear();
+    ZE218.send({ event: "create_channel", name: "geral", type: "text" });
+    await ZE218.waitFor(m => m.event === "error");
+  }
+  ZE218.clear();
+  ZE218.send({ event: "create_channel", name: "canal-do-ze218", type: "text" });
+  const criado218 = await ZE218.waitFor(m => m.event === "channel_created");
+  check("2.18.0 criacao falha nao conta no limite de canais (36)",
+    criado218?.channel?.name === "canal-do-ze218", JSON.stringify(criado218));
+
+  // item 36: upload invalido devolve a vaga (21 invalidos + 1 valido)
+  const PNG218 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+  const up218 = async (filename, type, body) => {
+    const r = await fetch("http://127.0.0.1:3219/api/upload", {
+      method: "POST",
+      headers: {
+        "X-FST-Name": encodeURIComponent("Ze"),
+        "X-FST-User-Id": "user-ze218",
+        "X-FST-Device-Secret": ZE218.welcome?.device_secret || "",
+        "X-FST-Filename": encodeURIComponent(filename),
+        "Content-Type": type,
+      },
+      body,
+    });
+    return r.status;
+  };
+  let invalidos218 = 0;
+  for (let i = 0; i < 21; i++)
+    if (await up218("x.exe", "application/octet-stream",
+        Buffer.from("MZ....")) === 400) invalidos218++;
+  const valido218 = await up218("ok.png", "image/png", PNG218);
+  check("2.18.0 upload invalido nao consome vaga do teto (36)",
+    invalidos218 === 21 && valido218 === 200,
+    JSON.stringify({ invalidos218, valido218 }));
+
+  // item 45: digitando no chat da voz sem permissao de falar na voz
+  DONO218.clear();
+  DONO218.send({ event: "owner_action", action: "create_role",
+    name: "Vet218", color: "#57f287", position: 1, permissions: [] });
+  await DONO218.waitFor(m => m.event === "owner_action_ok" &&
+    m.action === "create_role");
+  DONO218.clear();
+  DONO218.send({ event: "owner_action", action: "admin_snapshot" });
+  const snap218 = await DONO218.waitFor(m => m.event === "admin_snapshot");
+  const vet218 = snap218?.roles?.find(r => r.name === "Vet218")?.id;
+  DONO218.clear();
+  DONO218.send({ event: "owner_action", action: "create_channel",
+    name: "Palco218", type: "voice", speak_role_ids: [vet218] });
+  const palco218 = (await DONO218.waitFor(
+    m => m.event === "channel_created"))?.channel;
+  DONO218.send({ event: "voice_join", channel_id: palco218.id });
+  ZE218.send({ event: "voice_join", channel_id: palco218.id });
+  await sleep(400);
+  DONO218.clear();
+  ZE218.send({ event: "typing", channel_id: palco218.id });
+  const typing218 = await DONO218.waitFor(m => m.event === "typing" &&
+    m.channel_id === palco218.id && m.name === "Ze");
+  check("2.18.0 digitando no chat da voz sem speak_role (45)",
+    !!vet218 && !!palco218 && !!typing218, JSON.stringify(typing218));
+
+  DONO218.close(); ZE218.close();
+  s218.proc.kill();
+  await sleep(300);
+  try { fs.unlinkSync(s218.dataFile); } catch {}
+  try { fs.unlinkSync(s218.dataFile + ".lock"); } catch {}
+  fs.rmSync(uploads218, { recursive: true, force: true });
+}
+
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);

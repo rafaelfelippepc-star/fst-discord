@@ -309,20 +309,52 @@ fn save_config_file(app: &AppHandle, cfg: &Config) -> Result<(), String> {
 /// registro duplicado, o que pareceria "tecla ocupada" sem ser).
 static ATALHOS_REGISTRADOS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// 2.18.0 (item 37): atalho novo que falha (ocupado/inválido/repetido)
+/// mantém o ANTIGO da mesma função valendo, se ele estava registrado
+/// e nenhuma outra função já pegou aquela tecla. Antes o antigo era
+/// desregistrado junto e a função ficava sem atalho nenhum.
+fn fallback_atalho(
+    antigo_texto: &str,
+    antigo_id: Option<u32>,
+    registrados_ids: &[u32],
+    valendo_ids: &[u32],
+) -> Option<String> {
+    let texto = antigo_texto.trim();
+    let id = antigo_id?;
+    if texto.is_empty()
+        || !registrados_ids.contains(&id)
+        || valendo_ids.contains(&id)
+    {
+        return None;
+    }
+    Some(texto.to_string())
+}
+
 /// Registra os atalhos globais da configuração de forma robusta:
 /// - os novos são registrados ANTES de soltar os antigos que saíram;
 /// - se um falhar (tecla ocupada por outro programa, inválida ou repetida
 ///   entre duas funções), os demais continuam valendo — nada de perder
 ///   todos por causa de um;
-/// - devolve Err com mensagem legível listando o que falhou (quem chama
-///   decide como avisar; a página recebe a rejeição do invoke e mostra).
+/// - 2.18.0 (item 37): a função cujo atalho novo falhou MANTÉM o
+///   antigo registrado (config efetiva volta p/ ele e quem chama
+///   grava a efetiva), em vez de ficar sem atalho;
+/// - devolve (config efetiva, Err com mensagem legível do que falhou).
 /// Atenção: mesmo com Err, os atalhos que funcionaram JÁ estão valendo.
-fn register_shortcuts(app: &AppHandle, cfg: &Config) -> Result<(), String> {
+/// Na abertura `antigo` é None: nada estava registrado, a config fica
+/// como está e a próxima abertura tenta de novo.
+fn register_shortcuts(
+    app: &AppHandle,
+    cfg: &Config,
+    antigo: Option<&Config>,
+) -> (Config, Result<(), String>) {
     let gs = app.global_shortcut();
-    let desejados: [(&str, &str); 3] = [
-        ("apertar para falar", cfg.ptt_shortcut.trim()),
-        ("mutar", cfg.mute_shortcut.trim()),
-        ("ensurdecer", cfg.deafen_shortcut.trim()),
+    let desejados: [(&str, &str, &str); 3] = [
+        ("apertar para falar", cfg.ptt_shortcut.trim(),
+         antigo.map(|c| c.ptt_shortcut.trim()).unwrap_or("")),
+        ("mutar", cfg.mute_shortcut.trim(),
+         antigo.map(|c| c.mute_shortcut.trim()).unwrap_or("")),
+        ("ensurdecer", cfg.deafen_shortcut.trim(),
+         antigo.map(|c| c.deafen_shortcut.trim()).unwrap_or("")),
     ];
     let antigos = ATALHOS_REGISTRADOS
         .lock()
@@ -333,56 +365,69 @@ fn register_shortcuts(app: &AppHandle, cfg: &Config) -> Result<(), String> {
         .filter_map(|t| Shortcut::from_str(t).ok().map(|s| s.id()))
         .collect();
 
+    let mut efetiva = cfg.clone();
     let mut falhas: Vec<String> = Vec::new();
     let mut valendo: Vec<String> = Vec::new();
     let mut valendo_ids: Vec<u32> = Vec::new();
-    for (nome, texto) in desejados {
+    for (i, (nome, texto, texto_antigo)) in desejados.iter().enumerate() {
         if texto.is_empty() {
-            continue;
+            continue; // limpar o atalho é escolha: antigo sai mesmo
         }
-        let shortcut = match Shortcut::from_str(texto) {
-            Ok(s) => s,
-            Err(_) => {
-                log_diag(app, &format!("FALHA: atalho de {nome} inválido: {texto:?}"));
-                falhas.push(format!("{nome} (\"{texto}\") é um atalho inválido"));
-                continue;
-            }
-        };
-        if valendo_ids.contains(&shortcut.id()) {
-            log_diag(
-                app,
-                &format!("FALHA: {nome} = {texto} repete a tecla de outra função"),
-            );
-            falhas.push(format!(
+        let resultado: Result<Shortcut, String> = match Shortcut::from_str(texto) {
+            Err(_) => Err(format!("{nome} (\"{texto}\") é um atalho inválido")),
+            Ok(shortcut) if valendo_ids.contains(&shortcut.id()) => Err(format!(
                 "{nome} (\"{texto}\") usa a mesma tecla de outra função"
-            ));
-            continue;
-        }
-        if antigos_ids.contains(&shortcut.id()) {
-            // Já registrado por nós e continua desejado: mantém como está.
-            valendo.push(texto.to_string());
-            valendo_ids.push(shortcut.id());
-            continue;
-        }
-        match gs.register(shortcut) {
-            Ok(()) => {
-                log_diag(app, &format!("atalho registrado: {nome} = {texto}"));
+            )),
+            Ok(shortcut) if antigos_ids.contains(&shortcut.id()) => {
+                // Já registrado por nós e continua desejado: mantém.
+                Ok(shortcut)
+            }
+            Ok(shortcut) => match gs.register(shortcut) {
+                Ok(()) => {
+                    log_diag(app, &format!("atalho registrado: {nome} = {texto}"));
+                    Ok(shortcut)
+                }
+                Err(e) => {
+                    log_diag(app, &format!("FALHA ao registrar {nome} = {texto}: {e}"));
+                    Err(format!(
+                        "{nome} (\"{texto}\") — tecla provavelmente ocupada por outro programa"
+                    ))
+                }
+            },
+        };
+        match resultado {
+            Ok(shortcut) => {
                 valendo.push(texto.to_string());
                 valendo_ids.push(shortcut.id());
             }
-            Err(e) => {
-                log_diag(app, &format!("FALHA ao registrar {nome} = {texto}: {e}"));
-                falhas.push(format!(
-                    "{nome} (\"{texto}\") — tecla provavelmente ocupada por outro programa"
-                ));
+            Err(falha) => {
+                // item 37: mantém o antigo desta função valendo
+                let antigo_id = Shortcut::from_str(texto_antigo)
+                    .ok().map(|s| s.id());
+                match fallback_atalho(
+                    texto_antigo, antigo_id, &antigos_ids, &valendo_ids,
+                ) {
+                    Some(mantido) => {
+                        log_diag(app, &format!(
+                            "atalho novo de {nome} falhou; mantido o antigo {mantido}"));
+                        valendo_ids.push(antigo_id.unwrap());
+                        valendo.push(mantido.clone());
+                        match i {
+                            0 => efetiva.ptt_shortcut = mantido.clone(),
+                            1 => efetiva.mute_shortcut = mantido.clone(),
+                            _ => efetiva.deafen_shortcut = mantido.clone(),
+                        }
+                        falhas.push(format!(
+                            "{falha}; mantido o atalho antigo \"{mantido}\""));
+                    }
+                    None => falhas.push(falha),
+                }
             }
         }
     }
 
-    // Só agora solta os antigos que não estão mais na configuração (os
-    // novos já valem; sem janela sem atalho nenhum). Atalho antigo cuja
-    // função mudou de tecla não fica preso: o handler só age nas teclas
-    // da configuração atual, então mantê-lo só bloquearia a tecla.
+    // Só agora solta os antigos que não estão mais valendo (os novos
+    // e os mantidos já valem; sem janela sem atalho nenhum).
     for texto in &antigos {
         if let Ok(shortcut) = Shortcut::from_str(texto) {
             if !valendo_ids.contains(&shortcut.id()) {
@@ -399,14 +444,22 @@ fn register_shortcuts(app: &AppHandle, cfg: &Config) -> Result<(), String> {
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = valendo;
 
-    if falhas.is_empty() {
+    let resultado = if falhas.is_empty() {
         Ok(())
     } else {
         Err(format!(
             "atalho(s) não registrado(s): {}. Os demais atalhos foram mantidos.",
             falhas.join("; ")
         ))
-    }
+    };
+    (efetiva, resultado)
+}
+
+/// Atalhos da config efetiva diferem dos pedidos? (fallback do item 37)
+fn atalhos_diferem(a: &Config, b: &Config) -> bool {
+    a.ptt_shortcut != b.ptt_shortcut
+        || a.mute_shortcut != b.mute_shortcut
+        || a.deafen_shortcut != b.deafen_shortcut
 }
 
 /// Injeta um evento na página do FST (janela principal).
@@ -913,7 +966,19 @@ fn save_config(
     // continua o antigo (antes os atalhos mudavam e o arquivo não).
     save_config_file(&app, &config)?;
     guardar_config(&state, config.clone());
-    let aviso_atalhos = register_shortcuts(&app, &config).err().unwrap_or_default();
+    let (efetiva, resultado) = register_shortcuts(&app, &config, Some(&antigo));
+    let aviso_atalhos = resultado.err().unwrap_or_default();
+    // item 37: atalho novo ocupado manteve o antigo — a config que
+    // vale (e fica gravada) e a efetiva, nao a pedida
+    let config = if atalhos_diferem(&efetiva, &config) {
+        if let Err(e) = save_config_file(&app, &efetiva) {
+            log_diag(&app, &format!("config efetiva nao gravada: {e}"));
+        }
+        guardar_config(&state, efetiva.clone());
+        efetiva
+    } else {
+        config
+    };
     aplicar_autostart(&app, &config);
     aplicar_ptt_mouse(&config.ptt_mouse);
     log_diag(
@@ -1045,7 +1110,9 @@ fn set_global_shortcuts(
     // silêncio: entra na lista de falhas devolvida p/ a página avisar.
     // Os demais atalhos valem normalmente.
     let mut invalidos: Vec<String> = Vec::new();
-    let mut converter = |nome: &str, code: &str| -> String {
+    // 2.18.0 (item 37, irmão): código que não vira global mantém o
+    // atalho antigo da função valendo fora do app, em vez de apagar
+    let mut converter = |nome: &str, code: &str, antigo_texto: &str| -> String {
         let code = code.trim();
         if code.is_empty() {
             return String::new();
@@ -1053,22 +1120,35 @@ fn set_global_shortcuts(
         match acelerador_de_codigo(code) {
             Some(a) => a,
             None => {
+                let mantido = if antigo_texto.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("; mantido o atalho antigo \"{}\" fora do aplicativo",
+                        antigo_texto.trim())
+                };
                 invalidos.push(format!(
-                    "{nome} (\"{code}\") não funciona fora do aplicativo — escolha uma tecla só"
+                    "{nome} (\"{code}\") não funciona fora do aplicativo — escolha uma tecla só{mantido}"
                 ));
-                String::new()
+                antigo_texto.to_string()
             }
         }
     };
     if ptt.starts_with("Mouse") {
         cfg.ptt_mouse = ptt.clone();
         cfg.ptt_shortcut = String::new();
-    } else {
+    } else if ptt.trim().is_empty() {
         cfg.ptt_mouse = String::new();
-        cfg.ptt_shortcut = converter("apertar para falar", &ptt);
+        cfg.ptt_shortcut = String::new();
+    } else if acelerador_de_codigo(ptt.trim()).is_some() {
+        cfg.ptt_mouse = String::new();
+        cfg.ptt_shortcut = converter("apertar para falar", &ptt, &antigo.ptt_shortcut);
+    } else {
+        // inválido: mantém tecla E botão antigos do PTT
+        cfg.ptt_shortcut = converter("apertar para falar", &ptt, &antigo.ptt_shortcut);
+        cfg.ptt_mouse = antigo.ptt_mouse.clone();
     }
-    cfg.mute_shortcut = converter("mutar", &mute);
-    cfg.deafen_shortcut = converter("ensurdecer", &deafen);
+    cfg.mute_shortcut = converter("mutar", &mute, &antigo.mute_shortcut);
+    cfg.deafen_shortcut = converter("ensurdecer", &deafen, &antigo.deafen_shortcut);
     // Trocou a tecla/botão do PTT (talvez com ele apertado): solta na
     // página antes de aplicar, para não ficar preso falando.
     if antigo.ptt_shortcut.trim() != cfg.ptt_shortcut.trim()
@@ -1082,7 +1162,17 @@ fn set_global_shortcuts(
     // lista do que falhou — o invoke rejeita e a página mostra o aviso.
     save_config_file(&app, &cfg)?;
     guardar_config(&state, cfg.clone());
-    let resultado_atalhos = register_shortcuts(&app, &cfg);
+    let (efetiva, resultado_atalhos) = register_shortcuts(&app, &cfg, Some(&antigo));
+    // item 37: grava a config efetiva (antigo mantido) se diferir
+    let cfg = if atalhos_diferem(&efetiva, &cfg) {
+        if let Err(e) = save_config_file(&app, &efetiva) {
+            log_diag(&app, &format!("config efetiva nao gravada: {e}"));
+        }
+        guardar_config(&state, efetiva.clone());
+        efetiva
+    } else {
+        cfg
+    };
     aplicar_ptt_mouse(&cfg.ptt_mouse);
     log_diag(
         &app,
@@ -1784,7 +1874,7 @@ fn main() {
             app.manage(AppState {
                 config: Mutex::new(cfg.clone()),
             });
-            if let Err(e) = register_shortcuts(&handle, &cfg) {
+            if let Err(e) = register_shortcuts(&handle, &cfg, None).1 {
                 log_diag(&handle, &format!("registro de atalhos no início falhou: {e}"));
                 eprintln!("FST desktop: {e}");
             }
@@ -2097,5 +2187,26 @@ mod testes {
         assert!(cfg.autostart_minimized);
         assert!(cfg.update_defer_voice);
         assert!(!cfg.game_presence);
+    }
+
+    #[test]
+    fn atalho_ocupado_mantem_antigo_2180() {
+        // antigo registrado e livre: mantem
+        assert_eq!(
+            fallback_atalho("F9", Some(9), &[9, 10], &[10]).as_deref(),
+            Some("F9"));
+        // antigo nao estava registrado: nada a manter
+        assert_eq!(fallback_atalho("F9", Some(9), &[10], &[10]), None);
+        // outra funcao ja pegou a tecla antiga: nao duplica
+        assert_eq!(fallback_atalho("F9", Some(9), &[9], &[9]), None);
+        // sem antigo / texto vazio / id invalido
+        assert_eq!(fallback_atalho("", None, &[9], &[]), None);
+        assert_eq!(fallback_atalho("  ", Some(9), &[9], &[]), None);
+        assert_eq!(fallback_atalho("lixo", None, &[9], &[]), None);
+        // config efetiva difere so nos atalhos
+        let a = Config { ptt_shortcut: "F9".into(), ..Default::default() };
+        let b = Config { ptt_shortcut: "F10".into(), ..Default::default() };
+        assert!(atalhos_diferem(&a, &b));
+        assert!(!atalhos_diferem(&a, &a.clone()));
     }
 }
