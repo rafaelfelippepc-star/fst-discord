@@ -4200,6 +4200,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     compose.includes("::ffff:0:0-::ffff:ffff:ffff") &&
     caddy.includes("admin localhost:2019") &&
     dockerfile.includes("${FST_PORT:-3000}") &&
+    // 2.21.1: HEALTHCHECK de Dockerfile so aceita CMD (CMD-SHELL e
+    // sintaxe do compose e derrubou o docker build no CI em 4s).
+    !dockerfile.includes("CMD-SHELL") &&
+    dockerfile.includes("CMD curl -fsS") &&
     cloudSh.includes("docker-compose-plugin") &&
     cloudSh.includes("grep -v '^TURN_EXTERNAL_IP='"));
   // 78-81 baixos

@@ -24,5 +24,5 @@ VOLUME /dados
 EXPOSE 3000
 # Healthcheck da imagem (o compose tambem define o dele)
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD-SHELL curl -fsS "http://127.0.0.1:${FST_PORT:-3000}/api/health" || exit 1
+  CMD curl -fsS "http://127.0.0.1:\${FST_PORT:-3000}/api/health" || exit 1
 CMD ["fst"]
