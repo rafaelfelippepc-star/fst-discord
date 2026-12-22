@@ -6182,5 +6182,27 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
       .includes('"Win32_Graphics_Gdi"'));
 }
 
+// Correcao 2.30.2 (tag 2.30.1 falhou no cargo test do desktop):
+// os campos window_phys_* (DPI misto, 2.30.0) entraram na
+// struct Config e no Default, mas o config_base() dos testes
+// montava Config campo a campo sem eles - E0063, o binario de
+// teste nao compilava no Windows. Trava generica: todo campo
+// declarado na struct tem que aparecer no config_base().
+{
+  const main302 = fs.readFileSync(
+    path.join(dir, "desktop/src-tauri/src/main.rs"), "utf8")
+    .replace(/\r\n/g, "\n");
+  const struct302 = main302.match(/struct Config \{([\s\S]*?)\n\}/);
+  const base302 = main302.match(
+    /fn config_base\(\) -> Config \{\s*Config \{([\s\S]*?)\n        \}/);
+  const campos302 = struct302
+    ? [...struct302[1].matchAll(/^\s{4}(\w+):/gm)].map((m) => m[1])
+    : [];
+  check("correcao-2.30.2 config_base cobre todos os campos de Config",
+    campos302.length >= 20 && !!base302 &&
+    campos302.every((c) =>
+      new RegExp(`^\\s+${c}:`, "m").test(base302[1])));
+}
+
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);

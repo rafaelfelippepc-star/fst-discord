@@ -4966,6 +4966,10 @@ mod testes {
             window_x: None,
             window_y: None,
             window_maximized: false,
+            window_phys_x: None,
+            window_phys_y: None,
+            window_phys_w: None,
+            window_phys_h: None,
         }
     }
 
