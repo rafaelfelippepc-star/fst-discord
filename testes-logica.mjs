@@ -3938,7 +3938,11 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     vE("Cargo.lock", /name = "fst"\nversion = "(.+)"/) === versaoE &&
     vE("desktop/src-tauri/Cargo.lock", /name = "fst-desktop"\nversion = "(.+)"/) === versaoE &&
     (normE("desktop/package-lock.json").match(new RegExp(`"version": "${versaoE.replace(/\./g, "\\.")}"`, "g")) || []).length >= 2 &&
-    normE("PUBLICAR-VERSAO.mjs").includes("package-lock.json"));
+    normE("PUBLICAR-VERSAO.mjs").includes("package-lock.json") &&
+    // package-lock tem chave vazia packages."": ConvertFrom-Json
+    // sem -AsHashtable recusa o JSON (derrubou a tag v2.24.0)
+    normE(".github/workflows/publicar-app.yml")
+      .includes("package-lock.json | ConvertFrom-Json -AsHashtable"));
   // campo morto do automod por sessao removido (flood e por identidade)
   check("Etapa E sem automod_msgs morto no servidor",
     !srvE.includes("automod_msgs"));

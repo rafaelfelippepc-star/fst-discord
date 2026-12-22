@@ -122,13 +122,17 @@ jobs:
           $cargoApp = (Select-String -Path desktop/src-tauri/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           # Lockfiles tambem (34): lock com versao velha passava
           # aqui e so quebrava no --locked/npm ci, longe da causa.
-          $lock = Get-Content -Raw desktop/package-lock.json | ConvertFrom-Json
-          $lockRaiz = $lock.packages.PSObject.Properties[''].Value.version
+          # -AsHashtable obrigatorio: packages tem chave vazia ("")
+          # e o ConvertFrom-Json comum recusa JSON com chave vazia
+          # (derrubou a tag v2.24.0 neste passo).
+          $lock = Get-Content -Raw desktop/package-lock.json | ConvertFrom-Json -AsHashtable
+          $lockVersao = $lock['version']
+          $lockRaiz = $lock['packages']['']['version']
           $cargoLock = [regex]::Match((Get-Content -Raw Cargo.lock), 'name = "fst"\r?\nversion = "(.+?)"').Groups[1].Value
           $cargoAppLock = [regex]::Match((Get-Content -Raw desktop/src-tauri/Cargo.lock), 'name = "fst-desktop"\r?\nversion = "(.+?)"').Groups[1].Value
-          Write-Host "tauri.conf=$conf package.json=$pkg Cargo.toml=$cargo desktop/Cargo.toml=$cargoApp package-lock=$($lock.version)/$lockRaiz Cargo.lock=$cargoLock desktop/Cargo.lock=$cargoAppLock"
+          Write-Host "tauri.conf=$conf package.json=$pkg Cargo.toml=$cargo desktop/Cargo.toml=$cargoApp package-lock=$lockVersao/$lockRaiz Cargo.lock=$cargoLock desktop/Cargo.lock=$cargoAppLock"
           if ($conf -ne $pkg -or $conf -ne $cargo -or $conf -ne $cargoApp -or
-              $conf -ne $lock.version -or $conf -ne $lockRaiz -or
+              $conf -ne $lockVersao -or $conf -ne $lockRaiz -or
               $conf -ne $cargoLock -or $conf -ne $cargoAppLock) {
             throw "Versoes divergentes entre os arquivos (incl. lockfiles)"
           }
