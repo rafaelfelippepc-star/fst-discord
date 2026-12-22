@@ -345,6 +345,35 @@ jobs:
           command -v shellcheck
           shellcheck --version | head -n 2
           shellcheck -S warning iniciar.sh iniciar-com-link.sh instalar-na-nuvem.sh
+      # Pos-2.28.0 item 29: piso Node 20 declarado (engines/.nvmrc)
+      # testado de verdade, leve: os outros jobs usam Node 24 e
+      # sintaxe/API nova passava aqui e quebrava no PC com Node
+      # 20/22. Sem duplicar a suite: --check de todos os JS +
+      # caminho real do publicador (validar-updater le conf/link).
+      # Mesmo job testes-linux = mesmo dedupe (preparar) e mesmos
+      # paths-ignore; compilar ja depende dele, entao piso quebrado
+      # segura a release como o lint shell.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        timeout-minutes: 5
+        with:
+          node-version: 20
+          package-manager-cache: false
+      - name: Piso Node 20 (sintaxe e publicador)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          node --version
+          node -e 'const m=Number(process.versions.node.split(".")[0]); if (m!==20) { console.error("esperado Node 20, veio "+process.version); process.exit(1); }'
+          for js in PUBLICAR-VERSAO.mjs testes-logica.mjs \
+              testes-integracao.mjs desktop/src/main.js \
+              web/app.js web/sw.js web/rnnoise-worklet.js; do
+            node --check "$js"
+          done
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            node PUBLICAR-VERSAO.mjs validar-updater
+          else
+            node PUBLICAR-VERSAO.mjs validar-updater "$GITHUB_REPOSITORY"
+          fi
 
   # Kit de nuvem OPCIONAL (34): continua testado a cada push/tag,
   # mas NAO bloqueia a release do app — docker/compose quebrado
@@ -435,60 +464,165 @@ jobs:
       # pinada. Quem for usar a nuvem testa a pilha na maquina
       # dele com instalar-na-nuvem.sh (que confere saude/TURN).
   # Flags do coturn x imagem pinada (item 9): SEM compose-up
-  # (derrubou 2.22.0-2 e foi removido de proposito). Job
-  # NAO-BLOQUEANTE: flag renomeada/removida numa troca de digest
-  # aparece vermelha aqui sem segurar a release do app (kit
-  # nuvem opcional). So roda quando o kit muda/tag (docker).
+  # (derrubou 2.22.0-2 e foi removido de proposito; pos-2.28.0
+  # item 30 mantem a proibicao). Conferencia COMPLETA do comando
+  # RENDERIZADO (compose config --format json, nao sed no texto):
+  # toda flag existe no --help da imagem pinada, valores/faixas
+  # valem (portas do relay = faixa do firewall, quotas/banda
+  # coerentes, denied-peer cobre privado/loopback/metadata nas
+  # duas familias) e o coturn.conf gerado (formato/permissao/
+  # chave conhecida) confere. SEM continue-on-error: falha fica
+  # VERMELHA de verdade; quem nao segura a release do app e a
+  # ausencia deste job nos needs do compilar (kit nuvem opcional),
+  # nao uma falha mascarada de verde. So roda quando o kit muda.
   coturn-flags:
     needs: preparar
     if: needs.preparar.outputs.rodar == 'true' && needs.preparar.outputs.docker == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
           persist-credentials: false
-      - name: Conferir flags do compose contra o --help da imagem pinada
+      - name: Conferir coturn renderizado (flags, valores, faixas, conf)
         timeout-minutes: 12
+        env:
+          DOMAIN: fst.exemplo.invalid
+          FST_SENHA: senha-de-teste-ci
+          FST_DONO_SENHA: ""
+          TURN_PASS: "0000000000000000000000000000000000000000000000000000000000000000"
+          TURN_EXTERNAL_IP: 203.0.113.10
         run: |
-          set -uo pipefail
-          imagem="$(sed -n 's/^[[:space:]]*image:[[:space:]]*\(coturn\/coturn[^[:space:]]*\).*/\1/p' docker-compose.yml | head -n 1)"
-          if [ -z "$imagem" ]; then
-            echo "Imagem do coturn nao encontrada no docker-compose.yml"
-            exit 1
-          fi
+          set -euo pipefail
+          docker compose config --format json > "$RUNNER_TEMP/compose.json"
+          imagem="$(python3 -c 'import json,os; print(json.load(open(os.environ["RUNNER_TEMP"]+"/compose.json"))["services"]["coturn"]["image"])')"
+          case "$imagem" in
+            coturn/coturn:*@sha256:*) ;;
+            *) echo "Imagem do coturn sem digest pinado: $imagem"; exit 1 ;;
+          esac
           echo "Imagem pinada: $imagem"
           timeout 300 docker pull -q "$imagem"
           # --help pode sair != 0; o que importa e o texto.
-          ajuda="$(docker run --rm --entrypoint turnserver "$imagem" --help 2>&1 || true)"
-          if [ -z "$ajuda" ]; then
-            echo "turnserver --help nao devolveu texto"
-            exit 1
-          fi
-          faltando=0
-          # So as flags da lista command do coturn (32): grep no
-          # arquivo inteiro pegava flag citada em comentario e
-          # substring casava prefixo de outra flag (--no-tls
-          # passava por --no-tls-alguma-coisa no help).
-          flags="$(sed -n 's/^[[:space:]]*-[[:space:]]*"\(--[a-z][a-z0-9-]*\).*/\1/p' docker-compose.yml | sort -u)"
-          if [ -z "$flags" ]; then
-            echo "Nenhuma flag do coturn encontrada no command do compose"
-            exit 1
-          fi
-          for flag in $flags; do
-            if ! printf '%s' "$ajuda" | grep -Eq -- "(^|[^a-z0-9-])$flag([^a-z0-9-]|$)"; then
-              echo "Flag do compose fora do --help da imagem: $flag"
-              faltando=1
-            fi
-          done
-          if [ "$faltando" != "0" ]; then
-            echo "Confira as flags contra a imagem pinada antes de usar o kit nuvem."
-            exit 1
-          fi
-          echo "Todas as flags do coturn existem na imagem pinada."
+          docker run --rm --entrypoint turnserver "$imagem" --help \
+            > "$RUNNER_TEMP/coturn-help.txt" 2>&1 || true
+          test -s "$RUNNER_TEMP/coturn-help.txt"
+          # coturn.conf como o instalar-na-nuvem.sh gera (segredo
+          # dummy de zeros, so p/ conferir formato/chave/permissao).
+          python3 -c 'import os; open(os.environ["RUNNER_TEMP"]+"/coturn.conf","w").write("static-auth-secret="+"0"*64+"\n")'
+          chmod 600 "$RUNNER_TEMP/coturn.conf"
+          python3 - <<'PYEOF'
+          import ipaddress, json, os, re, stat, sys
+          erros = []
+          def confere(cond, msg):
+              if not cond: erros.append(msg)
+          compose = json.load(open(os.environ["RUNNER_TEMP"] + "/compose.json"))
+          coturn = compose["services"]["coturn"]
+          comando = coturn.get("command") or []
+          confere(isinstance(comando, list) and comando and
+                  all(isinstance(a, str) for a in comando),
+                  "command do coturn nao e lista de texto renderizada")
+          ajuda = open(os.environ["RUNNER_TEMP"] + "/coturn-help.txt").read()
+          flags = {}
+          for arg in comando:
+              if arg.startswith("--"):
+                  nome, _, valor = arg[2:].partition("=")
+                  flags.setdefault(nome, []).append(valor)
+                  # Fronteira exata: --no-tls nao passa por prefixo
+                  # de outra flag do help.
+                  confere(re.search(r"(?<![a-z0-9-])--" + re.escape(nome) +
+                          r"(?![a-z0-9-])", ajuda) is not None,
+                          f"flag fora do --help da imagem: --{nome}")
+              elif arg.startswith("-") and arg != "-":
+                  confere(re.search(r"(?<![a-z0-9-])" + re.escape(arg) +
+                          r"(?![a-z0-9-])", ajuda) is not None,
+                          f"opcao fora do --help da imagem: {arg}")
+          obrigatorias = ["realm", "external-ip", "use-auth-secret",
+              "lt-cred-mech", "fingerprint", "no-tls", "min-port",
+              "max-port", "user-quota", "total-quota", "max-bps",
+              "bps-capacity", "denied-peer-ip", "no-multicast-peers",
+              "log-file"]
+          for nome in obrigatorias:
+              confere(nome in flags, f"flag obrigatoria ausente: --{nome}")
+          def inteiro(nome):
+              try: return int(flags[nome][0])
+              except Exception:
+                  erros.append(f"--{nome} nao e inteiro: {flags.get(nome)}")
+                  return -1
+          # Faixa do relay = faixa aberta no firewall/instalador.
+          confere(inteiro("min-port") == 49152, "--min-port != 49152")
+          confere(inteiro("max-port") == 65535, "--max-port != 65535")
+          confere(0 < inteiro("user-quota") <= inteiro("total-quota"),
+                  "quotas incoerentes (user > total ou zero)")
+          confere(0 < inteiro("max-bps") <= inteiro("bps-capacity"),
+                  "banda incoerente (max-bps > bps-capacity ou zero)")
+          confere(flags.get("realm") == [os.environ["DOMAIN"]],
+                  "--realm nao e o DOMAIN renderizado")
+          confere(flags.get("log-file") == ["stdout"], "--log-file != stdout")
+          try:
+              ip = ipaddress.ip_address(flags["external-ip"][0])
+              confere(ip.version == 4, "--external-ip nao e IPv4")
+          except Exception:
+              erros.append("--external-ip invalido: " +
+                           str(flags.get("external-ip")))
+          # Faixas negadas: parse, ordem e cobertura do que nao
+          # pode virar peer (privado, loopback, CGNAT, metadata,
+          # documentacao, reservado; v4 e v6).
+          faixas = []
+          for valor in flags.get("denied-peer-ip", []):
+              if "-" in valor and not valor.startswith("-"):
+                  ini, _, fim = valor.partition("-")
+                  # IPv6 tem hifen so no separador da faixa.
+                  partes = valor.rsplit("-", 1)
+                  ini, fim = partes[0], partes[1]
+              else:
+                  ini = fim = valor
+              try:
+                  a = ipaddress.ip_address(ini)
+                  b = ipaddress.ip_address(fim)
+                  confere(a.version == b.version and a <= b,
+                          f"faixa denied-peer-ip torta: {valor}")
+                  faixas.append((a, b))
+              except Exception:
+                  erros.append(f"denied-peer-ip invalido: {valor}")
+          exigidas = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10",
+              "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+              "192.168.0.0/16", "198.18.0.0/15", "240.0.0.0/4",
+              "::1/128", "fc00::/7", "fe80::/10", "2001:db8::/32",
+              "100::/64", "64:ff9b::/96"]
+          for rede_txt in exigidas:
+              rede = ipaddress.ip_network(rede_txt)
+              confere(any(a.version == rede.version and
+                          a <= rede.network_address and
+                          rede.broadcast_address <= b
+                          for a, b in faixas),
+                      f"denied-peer-ip nao cobre {rede_txt}")
+          confere(coturn.get("network_mode") == "host",
+                  "coturn sem network_mode host (relay UDP)")
+          volumes = coturn.get("volumes") or []
+          confere(any(v.get("target") == "/etc/coturn/turnserver.conf"
+                      and v.get("read_only") for v in volumes
+                      if isinstance(v, dict)),
+                  "coturn.conf nao montado somente-leitura")
+          # Conf gerado: uma linha, segredo 64 hex, permissao 600 e
+          # chave conhecida do turnserver (static-auth-secret).
+          caminho_conf = os.environ["RUNNER_TEMP"] + "/coturn.conf"
+          linhas = open(caminho_conf).read().splitlines()
+          confere(len(linhas) == 1 and re.fullmatch(
+                  r"static-auth-secret=[0-9a-f]{64}", linhas[0]) is not None,
+                  "coturn.conf fora do formato static-auth-secret=<64 hex>")
+          confere(stat.S_IMODE(os.stat(caminho_conf).st_mode) == 0o600,
+                  "coturn.conf sem permissao 600")
+          confere(re.search(r"(?<![a-z0-9-])--static-auth-secret"
+                  r"(?![a-z0-9-])", ajuda) is not None,
+                  "static-auth-secret fora do --help da imagem")
+          if erros:
+              print("Coturn NAO confere:")
+              for e in erros: print(" -", e)
+              sys.exit(1)
+          print("Coturn renderizado confere: flags, valores, faixas e conf.")
+          PYEOF
   compilar:
     # Build da release: SEM segredo de assinatura neste job.
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
@@ -828,11 +962,20 @@ jobs:
             gh release edit $env:TAG_RELEASE --draft=false --latest
             if ($LASTEXITCODE -ne 0) { throw "Promocao a latest falhou" }
           } elseif ($rel.isDraft) {
-            gh release edit $env:TAG_RELEASE --draft=false
+            # Pos-2.28.0 item 3: --latest=false EXPLICITO. Sem ele,
+            # sair do draft faz a API do GitHub marcar ESTA (antiga)
+            # como latest sozinha e rebaixar a mais nova de verdade.
+            gh release edit $env:TAG_RELEASE --draft=false --latest=false
             if ($LASTEXITCODE -ne 0) { throw "Saida do draft falhou" }
             Write-Host "Latest atual ($latestAtual) e mais nova; nao rebaixo."
           } elseif ($promover -and $latestAtual -ne $env:TAG_RELEASE) {
             gh release edit $env:TAG_RELEASE --latest
             if ($LASTEXITCODE -ne 0) { throw "Promocao a latest falhou" }
+          } elseif (-not $promover) {
+            # Ja publicada e antiga: reafirma que NAO e latest
+            # (corrida/estado torto nao rebaixa a mais nova).
+            gh release edit $env:TAG_RELEASE --latest=false
+            if ($LASTEXITCODE -ne 0) { throw "Confirmacao de nao-latest falhou" }
+            Write-Host "Latest atual ($latestAtual) e mais nova; nao rebaixo."
           }
           Write-Host "Release $env:TAG_RELEASE completa."

@@ -55,7 +55,27 @@ set "FST_TRUST_PROXY="
 rem Rede local explicita (2.9.3): este atalho e o modo casa/LAN.
 rem HTTP puro na rede local - so em rede de confianca e com senha.
 if not defined FST_LAN set "FST_LAN=1"
-if not defined FST_BIND if not "!FST_LAN!"=="0" echo [AVISO] Rede local ABERTA neste modo ^(amigos no Wi-Fi/cabo entram pelo IP local, HTTP puro^). Para amigos de fora, use o INICIAR-COM-LINK.bat ^(HTTPS, rede local fechada^).
+rem Pos-2.28.0 item 25: quem manda no bind e FST_BIND herdado
+rem (o servidor prefere ele ao FST_LAN). Anunciar LAN aberta com
+rem FST_BIND=127.0.0.1 herdado mandava amigo tentar IP que nao
+rem escuta; FST_BIND=0.0.0.0 com FST_LAN=0 escondia LAN aberta.
+set "LAN_ABERTA=0"
+set "LAN_ENDERECO=SEU-IP-LOCAL"
+if defined FST_BIND (
+  if "!FST_BIND!"=="0.0.0.0" set "LAN_ABERTA=1"
+  if "!FST_BIND!"=="::" set "LAN_ABERTA=1"
+  if "!LAN_ABERTA!"=="0" if not "!FST_BIND!"=="127.0.0.1" if not "!FST_BIND!"=="::1" (
+    set "LAN_ABERTA=1"
+    set "LAN_ENDERECO=!FST_BIND!"
+  )
+) else (
+  if /i "!FST_LAN!"=="1" set "LAN_ABERTA=1"
+  if /i "!FST_LAN!"=="true" set "LAN_ABERTA=1"
+  if /i "!FST_LAN!"=="sim" set "LAN_ABERTA=1"
+  if /i "!FST_LAN!"=="yes" set "LAN_ABERTA=1"
+)
+if "!LAN_ABERTA!"=="1" echo [AVISO] Rede local ABERTA neste modo ^(amigos no Wi-Fi/cabo entram pelo IP local, HTTP puro^). Para amigos de fora, use o INICIAR-COM-LINK.bat ^(HTTPS, rede local fechada^).
+if defined FST_BIND if "!LAN_ABERTA!"=="0" echo [AVISO] FST_BIND=!FST_BIND! herdado do ambiente: rede local FECHADA ^(so este PC^), mesmo neste modo. Apague FST_BIND p/ abrir a LAN.
 rem Senha da LAN (64): sem FST_SENHA, qualquer um no Wi-Fi entra so
 rem com apelido. Oferece definir OCULTA; Enter pula com aviso.
 if not defined FST_SENHA (
@@ -97,7 +117,7 @@ echo Compilando e iniciando o servidor na porta %FST_PORT%...
 echo Na primeira vez demora alguns minutos. Nas proximas, abre rapido.
 echo.
 echo   Voce:           http://localhost:%FST_PORT%
-if not "!FST_LAN!"=="0" echo   Amigos na rede: http://SEU-IP-LOCAL:%FST_PORT%
+if "!LAN_ABERTA!"=="1" echo   Amigos na rede: http://!LAN_ENDERECO!:%FST_PORT%
 echo.
 echo Deixe esta janela ABERTA enquanto estiver usando.
 echo Para encerrar o servidor: feche esta janela ou aperte Ctrl+C.

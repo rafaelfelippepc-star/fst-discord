@@ -89,9 +89,24 @@ for /f "delims=" %%H in ('powershell -NoProfile -Command "(Get-FileHash 'package
 set "LOCK_CACHE="
 if exist "node_modules\.fst-lock-hash" for /f "delims=" %%H in (node_modules\.fst-lock-hash) do set "LOCK_CACHE=%%H"
 set "REUSA_DEPS=0"
+rem Pos-2.28.0 item 32: carimbo + "tauri --version responde" era
+rem prova fraca (copia parcial com carimbo plantado reusava deps
+rem quebradas/trocadas). Reuso agora exige TUDO: carimbo do lock,
+rem versao instalada da CLI = versao do lock/package.json, pacote
+rem da plataforma presente na mesma versao, shim .bin apontando
+rem p/ @tauri-apps/cli, arvore valida no npm ls e --version
+rem dizendo a versao esperada. Qualquer duvida = npm ci de novo.
 if defined LOCK_HASH if "!LOCK_HASH!"=="!LOCK_CACHE!" if exist "node_modules\.bin\tauri.cmd" if exist "node_modules\@tauri-apps\cli\package.json" (
-  call "node_modules\.bin\tauri.cmd" --version >nul 2>nul
-  if not errorlevel 1 set "REUSA_DEPS=1"
+  node -e "const fs=require('fs');const lock=require('./package-lock.json');const pkg=require('./package.json');const cli=require('./node_modules/@tauri-apps/cli/package.json');const esperada=lock.packages['node_modules/@tauri-apps/cli'].version;const plat='cli-win32-'+process.arch+'-msvc';let platV='';try{platV=require('./node_modules/@tauri-apps/'+plat+'/package.json').version}catch{}const shim=fs.readFileSync('node_modules/.bin/tauri.cmd','utf8');process.exit(cli.version===esperada&&pkg.devDependencies['@tauri-apps/cli']===esperada&&platV===esperada&&shim.includes('@tauri-apps')?0:1)"
+  if not errorlevel 1 (
+    call npm ls --depth=0 --ignore-scripts >nul 2>nul
+    if not errorlevel 1 (
+      set "CLI_VERSAO="
+      for /f "delims=" %%V in ('node -p "require('./package-lock.json').packages['node_modules/@tauri-apps/cli'].version"') do set "CLI_VERSAO=%%V"
+      call "node_modules\.bin\tauri.cmd" --version 2>nul | findstr /C:"!CLI_VERSAO!" >nul
+      if not errorlevel 1 set "REUSA_DEPS=1"
+    )
+  )
 )
 if "!REUSA_DEPS!"=="1" (
   echo Dependencias ja instaladas e conferidas p/ este package-lock ^(cache^): pulando npm ci.
@@ -137,10 +152,26 @@ rem Marca de tempo + instalador ESPERADO da versao (31): exe de
 rem versao velha sobrando na pasta nao prova build novo.
 rem Marcador unico desta compilacao (item 40): nome fixo no TEMP
 rem era disputado por compilacao concorrente/outro usuario.
-set "MARCA_INICIO=%TEMP%\fst-compilar-inicio-!RANDOM!-!RANDOM!.tmp"
-powershell -NoProfile -Command "New-Item -ItemType File -Force -Path $env:MARCA_INICIO | Out-Null"
+rem Pos-2.28.0 item 32: !RANDOM! tem 15 bits e New-Item -Force
+rem aceitava arquivo/link pre-plantado (timestamp forjado fazia
+rem instalador velho parecer novo). Agora: nome com GUID,
+rem criacao EXCLUSIVA (CreateNew, sem seguir pre-plantado) e o
+rem caminho volta do PowerShell; falha = nao compila no escuro.
+set "MARCA_INICIO="
+for /f "delims=" %%M in ('powershell -NoProfile -Command "$p=Join-Path $env:TEMP ('fst-compilar-inicio-'+[Guid]::NewGuid().ToString('N')+'.tmp'); $f=[IO.File]::Open($p,[IO.FileMode]::CreateNew); $f.Close(); $p"') do set "MARCA_INICIO=%%M"
+if not defined MARCA_INICIO (
+  echo [ERRO] Nao consegui criar o marcador temporario da compilacao.
+  pause
+  exit /b 1
+)
+if not exist "!MARCA_INICIO!" (
+  echo [ERRO] Marcador temporario da compilacao nao apareceu.
+  pause
+  exit /b 1
+)
 call npm run build -- --no-sign --bundles nsis -- --locked
 if errorlevel 1 (
+  del "!MARCA_INICIO!" >nul 2>nul
   echo.
   echo [ERRO] A compilacao falhou. Copie a mensagem de erro inteira
   echo e mande para corrigirmos.
@@ -159,7 +190,9 @@ if not exist "!INSTALADOR!" (
   pause
   exit /b 1
 )
-powershell -NoProfile -Command "if ((Get-Item '!INSTALADOR!').LastWriteTime -lt (Get-Item $env:MARCA_INICIO).LastWriteTime) { exit 1 }"
+set "FST_INSTALADOR=!INSTALADOR!"
+powershell -NoProfile -Command "if ((Get-Item -LiteralPath $env:FST_INSTALADOR).LastWriteTime -lt (Get-Item -LiteralPath $env:MARCA_INICIO).LastWriteTime) { exit 1 }"
+set "FST_INSTALADOR="
 if errorlevel 1 (
   del "!MARCA_INICIO!" >nul 2>nul
   echo [ERRO] O instalador !INSTALADOR! e anterior a esta compilacao

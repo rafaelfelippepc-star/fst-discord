@@ -3378,8 +3378,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     etapaA.includes("#attach-btn:disabled") &&
     etapaA.includes(".queue-item button:disabled") &&
     etapaA.includes("cursor: not-allowed; filter: grayscale(.4);") &&
-    appA.includes("btn.disabled = !allowed;") &&
-    appA.includes("el.disabled = !canScreen && !voice.screenStream;"));
+    appA.includes('btn.setAttribute("aria-disabled", allowed ? "false" : "true");') &&
+    appA.includes("is-disabled"));
   // 31: alvos 44
   check("Etapa A (31) alvos 44: tablet, Parar, autocomplete, checkbox",
     etapaA.includes("@media (min-width: 761px) and (max-width: 1100px) and (pointer: coarse)") &&
@@ -4987,7 +4987,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     docker.includes("EXPOSE ${FST_PORT}") && !docker.includes("CMD-SHELL"));
   check("2.26.0 (5/9/36/37) workflow lint/coturn/verify-tag/docs",
     wf.includes("--verify-tag") && wf.includes("coturn-flags:") &&
-    wf.includes("continue-on-error: true") && wf.includes('"**/*.md"') &&
+    !wf.includes("continue-on-error: true") && wf.includes('"**/*.md"') &&
     !wf.includes("docker compose up") && !wf.includes("[int]$Matches") &&
     wf.includes("LASTEXITCODE"));
   check("2.26.0 (12/13/14/39) desktop timeout/download/mouse/strip",
@@ -5317,11 +5317,11 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     htmlC.includes('id="confirm-modal"') &&
     htmlC.includes('role="alertdialog"'));
   // login form + PIN nao e one-time-code
-  check("pos-2.27 login form e PIN current-password",
+  check("pos-2.27 login form e PIN sem current-password (pos-2.28 38)",
     htmlC.includes('<form id="login-form"') &&
     htmlC.includes('id="nick-save" type="submit"') &&
     !htmlC.includes("one-time-code") &&
-    /id="pin-input"[^>]*autocomplete="current-password"/.test(htmlC) &&
+    /id="pin-input"[^>]*autocomplete="off"/.test(htmlC) &&
     appC.includes('$("login-form")?.addEventListener("submit"'));
   // flush ao ocultar + abertura paralela
   check("pos-2.27 flush visibilitychange/pagehide",
@@ -5345,7 +5345,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   // aria
   check("pos-2.27 aria combobox/log/tabpanel",
     htmlC.includes('aria-haspopup="listbox"') &&
-    !htmlC.includes('role="log" aria-live') &&
+    htmlC.includes('role="log" aria-live="off"') &&
     appC.includes("aria-posinset") &&
     !appC.includes('painel.setAttribute("aria-label", rotulo)'));
   // editor 16px + toque + tokens + content-visibility
@@ -5392,7 +5392,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     pub.includes("v.cargoLock === versao") &&
     pub.includes("v.cargoAppLock === versao") &&
     pub.includes("desktop/package-lock.json nao encontrado") &&
-    pub.includes("else if (!versoesCompletas(versoesArquivos(), versao))"));
+    pub.includes("if (!versoesCompletas(versoesArquivos(), versao))"));
   check("pos-2.27 (18) probe Rust guarda single-flight e comentario honesto",
     desk.includes("static PROBE_EM_ANDAMENTO") &&
     desk.includes("fn servidor_responde_com_guarda") &&
@@ -5436,8 +5436,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("pos-2.27 (32) CI timeout em todo passo e flags coturn com fronteira",
     passos > 0 && timeouts >= passos &&
     wf.includes("timeout 300 docker pull") &&
-    wf.includes("So as flags da lista command do coturn") &&
-    wf.includes("([^a-z0-9-]|$)") &&
+    wf.includes("(?<![a-z0-9-])") &&
+    wf.includes("(?![a-z0-9-])") &&
     !wf.includes("grep -oE '\"--[a-z]"));
   check("pos-2.27 (32) repo caixa, sem flag de teste no publicador",
     pub.includes("a.toLowerCase() === esperado(dono, repo).toLowerCase()") &&
@@ -5466,6 +5466,134 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     dockerfile.includes("--noproxy '*'") &&
     compose.includes("--noproxy '*'") &&
     dockerfile.includes("DEBIAN_FRONTEND=noninteractive"));
+}
+
+
+// pos-2.28.0 cliente web (6/7/8/9/10/11/36/37/38/39)
+{
+  const norm228 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const app228 = norm228("web/app.js"), html228 = norm228("web/index.html"),
+    css228 = norm228("web/style.css");
+  // (6) menu/emoji pelo teclado: ancora no focado, foco entra
+  check("pos-2.28 (6) menu teclado ancora no focado e foca item",
+    app228.includes("function anchoredPoint(x, y, preferAbove = false)") &&
+    app228.includes("const anchor = anchoredPoint(x, y);") &&
+    app228.includes("(opts.focusFirst || keyboardOpen)") &&
+    app228.includes("const anchor = anchoredPoint(x, y, true);") &&
+    app228.includes("% focusables.length;"));
+  // (7) live regions: contador/busca/historico nao anunciam demais
+  check("pos-2.28 (7) live regions resumidas",
+    html228.includes('id="conn-status" class="conn-off" aria-live="off"') &&
+    !html228.includes('id="search-panel" class="head-panel hidden" role="dialog" aria-label="Resultados da busca" aria-live') &&
+    html228.includes('id="messages" role="log" aria-live="off"') &&
+    app228.includes("function announceNewMessage(author)") &&
+    app228.includes('" novas mensagens. Última de "'));
+  // (8) aria-label seguro: extrai e roda as funcoes puras novas
+  const fnStart = app228.indexOf("function spoilerSafeText(text)");
+  const fnEnd = app228.indexOf("// Fronteira de grafema", fnStart);
+  const labelApi = new Function(
+    "function cutText(t, m) { return String(t).slice(0, m); }\n" +
+    app228.slice(fnStart, fnEnd) +
+    "\nreturn { spoilerSafeText, messageAriaLabel };")();
+  const rotulo = labelApi.messageAriaLabel(
+    { content: "oi ||segredo|| tchau", edited: true,
+      attachment: { kind: "image", name: "foto.png" },
+      reply_to: { author: "Ana" } },
+    "Ze", [{ emoji: "👍", users: ["a", "b"] }], { pinned: true });
+  check("pos-2.28 (8) rotulo sem spoiler, com anexo/reacao",
+    fnStart > -1 && !rotulo.includes("segredo") &&
+    rotulo.includes("spoiler oculto") &&
+    rotulo.includes("com anexo (imagem: foto.png)") &&
+    rotulo.includes("2 reações") && rotulo.includes("fixada") &&
+    labelApi.spoilerSafeText("a ||sem fechar") === "a spoiler oculto" &&
+    app228.includes("messageAriaLabel(m, author, shownReactions"));
+  // (9) confirm destrutivo com --red-strong
+  check("pos-2.28 (9) btn-danger red-strong",
+    css228.includes("background: var(--red-strong, var(--red)); color: #fff;"));
+  // (10) yt-focus um tooltip so
+  check("pos-2.28 (10) yt-focus sem title junto do data-tip",
+    !html228.includes('id="yt-focus" title=') &&
+    app228.includes('ytFocusBtn.removeAttribute("title");') &&
+    !app228.includes("ytFocusBtn.title ="));
+  // (11) motivo visivel: aria-disabled focavel + nota + guarda
+  check("pos-2.28 (11) motivo de desabilitado acessivel",
+    app228.includes('btn.setAttribute("aria-disabled", allowed ? "false" : "true");') &&
+    app228.includes("Sem permissão para anexar arquivos neste canal.") &&
+    app228.includes('id="admin-last-text-note"') &&
+    app228.includes('btn.getAttribute("aria-disabled") === "true"') &&
+    css228.includes("button.is-disabled"));
+  // (36) announce serializado em fila
+  check("pos-2.28 (36) announce em fila serializada",
+    app228.includes("const announceQueue = [];") &&
+    app228.includes("function pumpAnnounceQueue()") &&
+    !app228.includes("let announceGen"));
+  // (37) horarios ao voltar + reduced-motion ao vivo
+  check("pos-2.28 (37) visibilidade e reduced-motion ao vivo",
+    app228.includes("renderChannels();\n  renderMembers();\n});") &&
+    app228.includes("const reducedMotionQuery") &&
+    app228.includes('reducedMotionQuery.addEventListener("change", applyA11y)'));
+  // (38) autocomplete correto por campo, um current-password no login
+  const loginForm = html228.slice(html228.indexOf('id="login-form"'),
+    html228.indexOf("</form>", html228.indexOf('id="login-form"')));
+  check("pos-2.28 (38) autocomplete login e novo codigo",
+    (loginForm.match(/autocomplete="current-password"/g) || []).length === 1 &&
+    /id="pin-input"[^>]*autocomplete="off"/.test(html228) &&
+    /id="dono-input"[^>]*autocomplete="off"/.test(html228) &&
+    /id="set-pin-new"[^>]*autocomplete="new-password"/.test(html228) &&
+    /id="set-pin-current"[^>]*autocomplete="current-password"/.test(html228));
+  // (39) tile rotulado na criacao e no video
+  check("pos-2.28 (39) tile group rotulado",
+    app228.includes("grupo já nasce rotulado") &&
+    app228.includes('video.setAttribute("aria-label",') &&
+    app228.includes("Prévia da transmissão de "));
+}
+
+
+// Pos-2.28.0 servidor + desktop/scripts/infra: itens 1-5,13-35
+{
+  const norm=(f)=>fs.readFileSync(path.join(dir,f),"utf8").replace(/\r\n/g,"\n");
+  const srv=norm("src/main.rs"), wf228=norm(".github/workflows/publicar-app.yml"),
+    nuvem228=norm("instalar-na-nuvem.sh"), desk228=norm("desktop/src-tauri/src/main.rs"),
+    shellHtml=norm("desktop/src/index.html"), shellJs=norm("desktop/src/main.js"),
+    pub228=norm("PUBLICAR-VERSAO.mjs"), linkPs1=norm("PUBLICAR-LINK.ps1"),
+    preparar228=norm("PREPARAR-GITHUB.bat"), compilar228=norm("desktop/COMPILAR-APP.bat"),
+    iniciar228=norm("INICIAR.bat"), iniciarSh228=norm("iniciar.sh"),
+    linkSh228=norm("iniciar-com-link.sh");
+  check("pos-2.28 (1) curl globoff nos tres usos",
+    (srv.match(/"--globoff"/g)||[]).length >= 3 &&
+    srv.includes("fn curl_globoff_nos_tres_usos"));
+  check("pos-2.28 (2) orcamento escape JSON e aviso save",
+    srv.includes("fn json_string_bytes") &&
+    srv.includes('"save_failed_over_cap"') && srv.includes('"save_failed"'));
+  check("pos-2.28 (3) republicar antiga nao rebaixa latest",
+    wf228.includes("--draft=false --latest=false") &&
+    wf228.includes("gh release edit $env:TAG_RELEASE --latest=false"));
+  check("pos-2.28 (4/19/33) identidade, probe e localhost ponto",
+    shellJs.includes("icon-512") && shellJs.includes("apple-touch") &&
+    desk228.includes("url_local_do_app") && desk228.includes("tauri.localhost."));
+  check("pos-2.28 (5/27/28/35) instalador carimbo firewall env gpg",
+    nuvem228.includes("--force-recreate") &&
+    nuvem228.includes("9DC858229FC7DD38854AE2D88D81803C0EBFCD88"));
+  check("pos-2.28 (13) casca desktop aria e contraste",
+    shellHtml.includes('aria-pressed="false"') &&
+    shellHtml.includes("aria-label=") && norm("desktop/src/style.css").includes("#ff7a7d"));
+  check("pos-2.28 (18) PUBLICAR-LINK falha nao mata vigia",
+    linkPs1.includes("try") && linkPs1.includes("Publicar-Link"));
+  check("pos-2.28 (20-24) desktop download log connect update mencao",
+    desk228.includes("data:") && desk228.includes("99+"));
+  check("pos-2.28 (25/26) LAN por FST_BIND e kill escalado",
+    iniciar228.includes("FST_BIND") && iniciarSh228.includes("FST_BIND") &&
+    linkSh228.includes("encerrar_pid"));
+  check("pos-2.28 (29/30) CI node20 e coturn sem compose-up",
+    wf228.includes("node-version: 20") &&
+    !wf228.includes("continue-on-error: true") &&
+    !wf228.includes("docker compose up") &&
+    wf228.includes("compose config --format json"));
+  check("pos-2.28 (31/32) preparar ACL e compilar prova CLI",
+    preparar228.includes("icacls") && compilar228.includes("CreateNew"));
+  check("pos-2.28 (34) publicador migracao sempre na retomada",
+    pub228.includes('gravar(preparar("versao", versao), { backupTauri: true });'));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

@@ -163,7 +163,7 @@ const LINK_PREVIEW_MAX_BYTES: usize = 256 * 1024;
 const LINK_PREVIEW_MAX_REDIRECTS: usize = 3;
 const LINK_PREVIEW_CACHE_MAX: usize = 200;
 const LINK_PREVIEW_CACHE_TTL_MS: i64 = 6 * 60 * 60 * 1000; // 6h
-const LINK_PREVIEW_FAIL_TTL_MS: i64 = 10 * 60 * 1000; // falha: 10min
+const LINK_PREVIEW_FAIL_TTL_MS: i64 = 60 * 1000; // falha: 1min (transitória não envenena 10min)
 const MAX_AUTOMOD_WORD_LEN: usize = 80;
 /// Pacote 2.6.0: segredo de aparelho (o user_id é público na presença;
 /// quem prova ser aquele aparelho é o segredo, guardado só como hash).
@@ -1746,6 +1746,9 @@ struct SaveState {
     /// terminar depois (thread bloqueante destacada) não renomeia
     /// por cima de uma mais nova, com ou sem shutdown.
     renamed_attempt: u64,
+    /// último aviso de falha de salvamento mostrado ao dono
+    /// (throttle: save que recusa a cada 5s não vira spam na tela)
+    last_save_warning_ms: i64,
 }
 
 /// Decide se já é hora de gravar: pedido crítico grava na hora; mudança
@@ -2403,6 +2406,7 @@ fn validate_gif_structure(b: &[u8], avatar: bool) -> Result<(), String> {
         }
     };
     let mut images = 0usize;
+    let mut total_frame_pixels: u64 = 0;
     loop {
         let Some(&block) = b.get(pos) else {
             return bad("GIF incompleto (sem trailer).");
@@ -2429,6 +2433,14 @@ fn validate_gif_structure(b: &[u8], avatar: bool) -> Result<(), String> {
                 let iw = u16::from_le_bytes([b[pos + 5], b[pos + 6]]) as u32;
                 let ih = u16::from_le_bytes([b[pos + 7], b[pos + 8]]) as u32;
                 check_image_dimensions(iw, ih, avatar)?;
+                // bomba de quadros: milhares de frames grandes num
+                // arquivo de 10 MB travam o decodificador de quem
+                // abre; teto de quadros e de pixels somados
+                total_frame_pixels = total_frame_pixels
+                    .saturating_add(iw as u64 * ih as u64);
+                if images >= 2_000 || total_frame_pixels > 250_000_000 {
+                    return bad("GIF com quadros demais foi recusado.");
+                }
                 let ipacked = b[pos + 9];
                 let mut p = pos + 10;
                 if ipacked & 0x80 != 0 {
@@ -2619,6 +2631,10 @@ fn validate_webp_structure(b: &[u8], avatar: bool) -> Result<(), String> {
     let mut first = true;
     let mut dims: Option<(u32, u32)> = None;
     let mut seen_image = false;
+    let mut still_chunks = 0usize;
+    let mut anim_flag = false;
+    let mut seen_anim = false;
+    let mut anim_frames = 0usize;
     while pos < b.len() {
         if pos + 8 > b.len() {
             return bad("WebP corrompido.");
@@ -2638,9 +2654,14 @@ fn validate_webp_structure(b: &[u8], avatar: bool) -> Result<(), String> {
         }
         match kind {
             b"VP8X" => {
-                if !first || data.len() < 10 || data[0] & 0xC1 != 0 {
+                // tamanho exato, flags reservadas zeradas e os 3
+                // bytes reservados também (antes passavam)
+                if !first || data.len() != 10 || data[0] & 0xC1 != 0
+                    || data[1] != 0 || data[2] != 0 || data[3] != 0
+                {
                     return bad("WebP estendido corrompido.");
                 }
+                anim_flag = data[0] & 0x02 != 0;
                 let w = 1 + (data[4] as u32 | (data[5] as u32) << 8
                     | (data[6] as u32) << 16);
                 let h = 1 + (data[7] as u32 | (data[8] as u32) << 8
@@ -2648,16 +2669,54 @@ fn validate_webp_structure(b: &[u8], avatar: bool) -> Result<(), String> {
                 dims = Some((w, h));
             }
             b"VP8 " | b"VP8L" => {
+                // imagem parada dentro de WebP animado (ou segunda
+                // imagem parada) é incoerente: decodificador lê
+                // uma, validador via outra
+                if anim_flag || still_chunks > 0 {
+                    return bad("WebP com imagens incoerentes foi recusado.");
+                }
                 let d = image_chunk(kind, data)?;
+                if let Some((w, h)) = d {
+                    check_image_dimensions(w, h, avatar)?;
+                    if let Some((cw, ch)) = dims {
+                        if w > cw || h > ch {
+                            return bad("WebP com imagem maior que a tela foi recusado.");
+                        }
+                    }
+                }
                 if first {
                     dims = d;
                 }
+                still_chunks += 1;
                 seen_image = true;
             }
-            b"ANMF" => {
-                // quadro de animação: cabeçalho 16 + sub-chunks
-                if data.len() < 16 {
+            b"ANIM" => {
+                if !anim_flag || seen_anim || data.len() != 6 {
                     return bad("WebP animado corrompido.");
+                }
+                seen_anim = true;
+            }
+            b"ANMF" => {
+                // quadro de animação: cabeçalho 16 + sub-chunks.
+                // Exige flag de animação + ANIM antes, e o quadro
+                // cabe na tela declarada (x/y vêm divididos por 2).
+                if !anim_flag || !seen_anim || data.len() < 16 {
+                    return bad("WebP animado corrompido.");
+                }
+                let rd24 = |o: usize| data[o] as u32
+                    | (data[o + 1] as u32) << 8
+                    | (data[o + 2] as u32) << 16;
+                let (fx, fy) = (rd24(0) * 2, rd24(3) * 2);
+                let (fw, fh) = (rd24(6) + 1, rd24(9) + 1);
+                check_image_dimensions(fw, fh, avatar)?;
+                if let Some((cw, ch)) = dims {
+                    if fx + fw > cw || fy + fh > ch {
+                        return bad("WebP com quadro fora da tela foi recusado.");
+                    }
+                }
+                anim_frames += 1;
+                if anim_frames > 2_000 {
+                    return bad("WebP com quadros demais foi recusado.");
                 }
                 let mut p = 16usize;
                 let mut frame_image = false;
@@ -2672,7 +2731,17 @@ fn validate_webp_structure(b: &[u8], avatar: bool) -> Result<(), String> {
                         .filter(|e| *e <= data.len())
                         .ok_or_else(|| "WebP animado corrompido.".to_string())?;
                     if matches!(sub_kind, b"VP8 " | b"VP8L") {
-                        image_chunk(sub_kind, &data[p + 8..sub_end])?;
+                        if frame_image {
+                            return bad("WebP animado corrompido.");
+                        }
+                        if let Some((w, h)) = image_chunk(
+                            sub_kind, &data[p + 8..sub_end])?
+                        {
+                            check_image_dimensions(w, h, avatar)?;
+                            if w > fw || h > fh {
+                                return bad("WebP com quadro incoerente foi recusado.");
+                            }
+                        }
                         frame_image = true;
                     }
                     p = sub_end + (sub_size % 2);
@@ -2693,7 +2762,10 @@ fn validate_webp_structure(b: &[u8], avatar: bool) -> Result<(), String> {
             return bad("WebP corrompido.");
         }
     }
-    if pos != b.len() || !seen_image {
+    if pos != b.len() || !seen_image
+        || (anim_flag && (!seen_anim || anim_frames == 0))
+        || (!anim_flag && still_chunks != 1)
+    {
         return bad("WebP sem imagem ou com conteúdo colado depois do fim.");
     }
     match dims {
@@ -3205,7 +3277,7 @@ fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), St
                 if pos + 46 > cd_end || &b[pos..pos + 4] != b"PK\x01\x02" {
                     return bad("ZIP corrompido.");
                 }
-                let host = b[pos + 5]; // versão "made by": sistema
+                let _host = b[pos + 5]; // versão "made by": sistema
                 let flags = rd16(pos + 8);
                 let method = rd16(pos + 10);
                 let mut compressed = rd32(pos + 20) as u64;
@@ -3281,9 +3353,29 @@ fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), St
                 {
                     return bad("ZIP corrompido (entrada sem compressão com tamanhos diferentes).");
                 }
+                // método desconhecido/AES (99): extrator comum não
+                // abre e o tamanho declarado não é conferível aqui
+                if !matches!(method, 0 | 8 | 9 | 12 | 14 | 93 | 95
+                             | 96 | 97 | 98)
+                {
+                    return bad("ZIP com método de compressão desconhecido foi recusado.");
+                }
                 let raw_name = &b[name_start..name_end];
                 if raw_name.is_empty() || raw_name.contains(&0) {
                     return bad("ZIP com entrada sem nome foi recusado.");
+                }
+                // flag UTF-8 com nome que não é UTF-8: a leitura
+                // lossy escondia duplicado/reservado de verdade
+                if flags & 0x800 != 0
+                    && std::str::from_utf8(raw_name).is_err()
+                {
+                    return bad("ZIP com nome de entrada inválido foi recusado.");
+                }
+                // pasta com dados dentro é incoerente
+                if raw_name.ends_with(b"/")
+                    && (compressed > 0 || uncompressed > 0)
+                {
+                    return bad("ZIP corrompido (pasta com dados).");
                 }
                 let name = String::from_utf8_lossy(raw_name)
                     .replace('\\', "/");
@@ -3329,7 +3421,10 @@ fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), St
                 // atributos externos (host 3 = Unix). Arquivo comum,
                 // pasta e modo sem tipo (0, ex.: Python writestr)
                 // passam; symlink/fifo/dispositivo/socket, não.
-                if host == 3 {
+                {
+                    // vale p/ qualquer host declarado: extrator que
+                    // lê o modo Unix dos atributos altos criaria o
+                    // symlink mesmo com host != 3 no registro
                     let mode = ext_attrs >> 16;
                     let kind = mode & 0o170_000;
                     if mode != 0 && !matches!(kind, 0 | 0o100_000 | 0o040_000) {
@@ -4088,45 +4183,62 @@ struct AuthAttempts {
 }
 
 fn auth_key(scope: &str, ip: &str, name: &str) -> String {
-    // Item 6 (2.20.0): senha do servidor e senha de dono têm balde
-    // IP+escopo — variar o apelido a cada tentativa NÃO contorna o
-    // limite (antes cada apelido inventado ganhava 5 tentativas
-    // novas). O código pessoal continua por apelido+IP: ele protege
-    // UM apelido, e balde só-IP trancaria todo mundo atrás do mesmo
-    // NAT por erro de uma pessoa.
+    format!("{}|{}|{}", scope, ip, profile_key(name))
+}
+
+/// Baldes de uma tentativa (chave, erros livres antes do bloqueio):
+/// - primário escopo|IP|apelido: 5 erros bloqueiam (como sempre);
+/// - senha do servidor/dono ganha TAMBÉM o agregado escopo|IP com
+///   20: variar o apelido não contorna (o agregado bloqueia), mas
+///   atrás de NAT/túnel — todo mundo no mesmo IP — o erro de uma
+///   pessoa não tranca o grupo inteiro no 5º erro dela (era o
+///   balde só-IP do item 6). Código pessoal: só o primário, ele
+///   protege um apelido.
+fn auth_buckets(key: &str) -> Vec<(String, u32)> {
+    let mut buckets = vec![(key.to_string(), 5u32)];
+    let scope = key.split('|').next().unwrap_or("");
     if scope == "servidor" || scope == "dono" {
-        format!("{}|{}", scope, ip)
+        if let Some(pos) = key.rfind('|') {
+            buckets.push((key[..pos].to_string(), 20));
+        }
+    }
+    buckets
+}
+
+/// Espera após o erro que cruza o limite do balde (teto de 60s,
+/// nunca permanente): no limite = 5s, um depois = 15s, resto 60s.
+fn auth_block_delay_secs(failures: u32, free: u32) -> i64 {
+    if failures < free {
+        0
+    } else if failures == free {
+        5
+    } else if failures == free + 1 {
+        15
     } else {
-        format!("{}|{}|{}", scope, ip, profile_key(name))
+        60
     }
 }
 
-/// Espera após o n-ésimo erro seguido (teto de 60s, nunca permanente).
-fn auth_block_delay_secs(failures: u32) -> i64 {
-    match failures {
-        0..=4 => 0,
-        5 => 5,
-        6 => 15,
-        _ => 60,
-    }
-}
-
-/// Segundos que ainda faltam de bloqueio para a chave (None = livre).
+/// Segundos que ainda faltam de bloqueio (None = livre): vale o
+/// maior bloqueio entre os baldes da tentativa.
 fn auth_retry_after(
     map: &HashMap<String, AuthAttempts>,
     key: &str,
     now: i64,
 ) -> Option<i64> {
-    map.get(key).and_then(|a| {
-        if a.blocked_until_ms > now {
-            Some((a.blocked_until_ms - now + 999) / 1000)
-        } else {
-            None
-        }
-    })
+    auth_buckets(key).iter().filter_map(|(bucket, _)| {
+        map.get(bucket).and_then(|a| {
+            if a.blocked_until_ms > now {
+                Some((a.blocked_until_ms - now + 999) / 1000)
+            } else {
+                None
+            }
+        })
+    }).max()
 }
 
-/// Registra um erro e devolve a espera que ele disparou, se disparou.
+/// Registra um erro em TODOS os baldes e devolve a maior espera
+/// que ele disparou, se disparou.
 fn register_auth_failure(
     map: &mut HashMap<String, AuthAttempts>,
     key: &str,
@@ -4140,36 +4252,42 @@ fn register_auth_failure(
         map.retain(|_, a| now - a.last_failure_ms < AUTH_WINDOW_MS
             || a.blocked_until_ms > now || a.in_flight > 0);
     }
-    if !map.contains_key(key) && map.len() >= 4096 {
-        // teto duro: sai o erro mais antigo sem bloqueio vigente
-        if let Some(oldest) = map.iter()
-            .filter(|(_, a)| a.blocked_until_ms <= now && a.in_flight == 0)
-            .min_by_key(|(_, a)| a.last_failure_ms)
-            .map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest);
+    let mut worst: Option<i64> = None;
+    for (bucket, free) in auth_buckets(key) {
+        if !map.contains_key(&bucket) && map.len() >= 4096 {
+            // teto duro: sai o erro mais antigo sem bloqueio vigente
+            if let Some(oldest) = map.iter()
+                .filter(|(_, a)| a.blocked_until_ms <= now && a.in_flight == 0)
+                .min_by_key(|(_, a)| a.last_failure_ms)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        let entry = map.entry(bucket).or_default();
+        if now - entry.last_failure_ms >= AUTH_WINDOW_MS {
+            entry.failures = 0;
+            entry.blocked_until_ms = 0;
+        }
+        entry.failures += 1;
+        entry.last_failure_ms = now;
+        let delay = auth_block_delay_secs(entry.failures, free);
+        if delay > 0 {
+            entry.blocked_until_ms = now + delay * 1000;
+            worst = Some(worst.map_or(delay, |w: i64| w.max(delay)));
+        } else {
+            entry.blocked_until_ms = 0;
         }
     }
-    let entry = map.entry(key.to_string()).or_default();
-    if now - entry.last_failure_ms >= AUTH_WINDOW_MS {
-        entry.failures = 0;
-        entry.blocked_until_ms = 0;
-    }
-    entry.failures += 1;
-    entry.last_failure_ms = now;
-    let delay = auth_block_delay_secs(entry.failures);
-    if delay > 0 {
-        entry.blocked_until_ms = now + delay * 1000;
-        Some(delay)
-    } else {
-        entry.blocked_until_ms = 0;
-        None
-    }
+    worst
 }
 
 fn clear_auth_failures(map: &mut HashMap<String, AuthAttempts>, key: &str) {
-    // acerto limpa os erros, mas NÃO apaga reservas paralelas ainda
-    // conferindo: o erro delas conta quando resolverem (item 3).
+    // acerto limpa o balde primário (IP+apelido), mas NÃO o
+    // agregado do IP: sucesso de um não apaga a força bruta de
+    // outro atrás do mesmo NAT; o agregado decai pela janela.
+    // Também não apaga reservas paralelas ainda conferindo: o
+    // erro delas conta quando resolverem (item 3).
     if let Some(entry) = map.get_mut(key) {
         if entry.in_flight == 0 {
             map.remove(key);
@@ -4180,11 +4298,12 @@ fn clear_auth_failures(map: &mut HashMap<String, AuthAttempts>, key: &str) {
     }
 }
 
-/// Reserva uma tentativa ANTES de conferir (item 3). Sem reserva,
-/// lote paralelo passava inteiro pela checagem de bloqueio antes de
-/// qualquer erro ser registrado. Regra: erros + reservas nunca
-/// passam de 5; depois do bloqueio vencer, só 1 por vez (a próxima
-/// que errar prorroga a espera, como no sequencial).
+/// Reserva uma tentativa ANTES de conferir (item 3), em todos os
+/// baldes de uma vez. Sem reserva, lote paralelo passava inteiro
+/// pela checagem de bloqueio antes de qualquer erro ser
+/// registrado. Regra por balde: erros + reservas nunca passam do
+/// limite do balde; depois do bloqueio vencer, só 1 por vez (a
+/// próxima que errar prorroga a espera, como no sequencial).
 /// Err(segundos) = bloqueado ou lote cheio; nem confere a senha.
 fn reserve_auth_attempt(
     map: &mut HashMap<String, AuthAttempts>,
@@ -4194,38 +4313,49 @@ fn reserve_auth_attempt(
     if let Some(retry) = auth_retry_after(map, key, now) {
         return Err(retry);
     }
-    if !map.contains_key(key) && map.len() >= 4096 {
-        if let Some(oldest) = map.iter()
-            .filter(|(_, a)| a.blocked_until_ms <= now && a.in_flight == 0)
-            .min_by_key(|(_, a)| a.last_failure_ms)
-            .map(|(k, _)| k.clone())
+    let buckets = auth_buckets(key);
+    let mut reserved: Vec<String> = Vec::new();
+    for (bucket, free) in &buckets {
+        if !map.contains_key(bucket) && map.len() >= 4096 {
+            if let Some(oldest) = map.iter()
+                .filter(|(_, a)| a.blocked_until_ms <= now && a.in_flight == 0)
+                .min_by_key(|(_, a)| a.last_failure_ms)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            } else {
+                for done in reserved {
+                    release_auth_bucket(map, &done);
+                }
+                return Err(1);
+            }
+        }
+        let entry = map.entry(bucket.clone()).or_default();
+        if entry.last_failure_ms > 0
+            && now - entry.last_failure_ms >= AUTH_WINDOW_MS
+            && entry.blocked_until_ms <= now
         {
-            map.remove(&oldest);
+            entry.failures = 0;
+            entry.blocked_until_ms = 0;
+        }
+        let allowed = if entry.failures < *free {
+            free - entry.failures
         } else {
+            1
+        };
+        if entry.in_flight >= allowed {
+            for done in reserved {
+                release_auth_bucket(map, &done);
+            }
             return Err(1);
         }
+        entry.in_flight += 1;
+        reserved.push(bucket.clone());
     }
-    let entry = map.entry(key.to_string()).or_default();
-    if entry.last_failure_ms > 0
-        && now - entry.last_failure_ms >= AUTH_WINDOW_MS
-        && entry.blocked_until_ms <= now
-    {
-        entry.failures = 0;
-        entry.blocked_until_ms = 0;
-    }
-    let allowed = if entry.failures < 5 {
-        5 - entry.failures
-    } else {
-        1
-    };
-    if entry.in_flight >= allowed {
-        return Err(1);
-    }
-    entry.in_flight += 1;
     Ok(())
 }
 
-fn release_auth_attempt(map: &mut HashMap<String, AuthAttempts>, key: &str) {
+fn release_auth_bucket(map: &mut HashMap<String, AuthAttempts>, key: &str) {
     if let Some(entry) = map.get_mut(key) {
         entry.in_flight = entry.in_flight.saturating_sub(1);
         if entry.in_flight == 0 && entry.failures == 0
@@ -4233,6 +4363,11 @@ fn release_auth_attempt(map: &mut HashMap<String, AuthAttempts>, key: &str) {
         {
             map.remove(key);
         }
+    }
+}
+fn release_auth_attempt(map: &mut HashMap<String, AuthAttempts>, key: &str) {
+    for (bucket, _) in auth_buckets(key) {
+        release_auth_bucket(map, &bucket);
     }
 }
 
@@ -4248,16 +4383,20 @@ impl AuthReservation {
     fn fail(mut self, now: i64) -> Option<i64> {
         self.active = false;
         let mut map = lock_std(&self.state.auth_attempts);
-        if let Some(entry) = map.get_mut(&self.key) {
-            entry.in_flight = entry.in_flight.saturating_sub(1);
+        for (bucket, _) in auth_buckets(&self.key) {
+            if let Some(entry) = map.get_mut(&bucket) {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
+            }
         }
         register_auth_failure(&mut map, &self.key, now)
     }
     fn succeed(mut self) {
         self.active = false;
         let mut map = lock_std(&self.state.auth_attempts);
-        if let Some(entry) = map.get_mut(&self.key) {
-            entry.in_flight = entry.in_flight.saturating_sub(1);
+        for (bucket, _) in auth_buckets(&self.key) {
+            if let Some(entry) = map.get_mut(&bucket) {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
+            }
         }
         clear_auth_failures(&mut map, &self.key);
     }
@@ -5770,7 +5909,7 @@ fn content_has_link_folded(raw_folded: &str) -> bool {
         .replace("https ://", "https://")
         .replace("hxxp ://", "hxxp://")
         .replace('\\', "/")
-        .replace('\u{00b7}', ".").replace('\u{2022}', ".")
+        .replace(['\u{00b7}', '\u{2022}'], ".")
         .replace(" dot ", ".").replace(" ponto ", ".");
     // item 37: a passada de espacos em volta do ponto so roda se
     // ha espaco colado num ponto (o caso comum nao aloca Vec<char>)
@@ -6191,26 +6330,38 @@ fn referenced_upload_id_refs<'a>(
     }
     out
 }
-fn referenced_upload_ids(data: &PersistedData) -> HashSet<String> {
-    let mut out = HashSet::new();
-    for list in data.messages.values() {
-        for m in list {
-            if let Some(a) = &m.attachment { out.insert(a.id.clone()); }
+/// Este upload ainda é referenciado em algum lugar? Consulta
+/// pontual com saída antecipada e ZERO alocação — apagar uma
+/// mensagem / trocar avatar não monta mais o HashSet com clone
+/// de TODOS os ids de anexo sob a trava global só p/ testar um
+/// id. Pior caso continua varrer o histórico (provar ausência
+/// exige olhar tudo sem um índice mantido em toda mutação),
+/// mas sem clonar string nenhuma e parando no primeiro achado.
+fn upload_is_referenced(data: &PersistedData, id: &str) -> bool {
+    if data.messages.values().any(|list| list.iter().any(|m| {
+        m.attachment.as_ref().map(|a| a.id == id).unwrap_or(false)
+    })) {
+        return true;
+    }
+    if data.dms.values().any(|conv| conv.messages.iter().any(|m| {
+        m.attachment.as_ref().map(|a| a.id == id).unwrap_or(false)
+    })) {
+        return true;
+    }
+    // perfil/ícone guardam a URL; mesmo teto de id do conjunto
+    if id.len() <= 64 {
+        let url = format!("/uploads/{}", id);
+        if data.server.icon.as_deref() == Some(url.as_str()) {
+            return true;
+        }
+        if data.profiles.values().any(|p| {
+            p.avatar.as_deref() == Some(url.as_str())
+                || p.banner.as_deref() == Some(url.as_str())
+        }) {
+            return true;
         }
     }
-    for conv in data.dms.values() {
-        for m in &conv.messages {
-            if let Some(a) = &m.attachment { out.insert(a.id.clone()); }
-        }
-    }
-    for p in data.profiles.values() {
-        if let Some(id) = p.avatar.as_deref().and_then(upload_id_from_url) { out.insert(id); }
-        if let Some(id) = p.banner.as_deref().and_then(upload_id_from_url) { out.insert(id); }
-    }
-    if let Some(id) = data.server.icon.as_deref().and_then(upload_id_from_url) {
-        out.insert(id);
-    }
-    out
+    false
 }
 /// Etapa C (49): caminho de um upload SÓ se o disk_name for do
 /// formato gerado pelo servidor e o resultado ficar dentro da pasta
@@ -6252,11 +6403,19 @@ fn take_unreferenced_uploads(
     if ids.is_empty() {
         return Vec::new();
     }
-    let referenced = referenced_upload_ids(data);
+    // poucos ids (apagar/trocar um arquivo): consulta pontual por
+    // id. Muitos (poda em massa): conjunto de referências uma vez
+    // só, sem clonar os ids referenciados.
+    let still_used: Vec<bool> = if ids.len() > 8 {
+        let referenced = referenced_upload_id_refs(data);
+        ids.iter().map(|id| referenced.contains(id.as_str())).collect()
+    } else {
+        ids.iter().map(|id| upload_is_referenced(data, id)).collect()
+    };
     let mut out = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for id in ids {
-        if referenced.contains(id) || !seen.insert(id.clone()) {
+    for (id, still_used) in ids.iter().zip(still_used) {
+        if still_used || !seen.insert(id.clone()) {
             continue;
         }
         if let Some(meta) = data.uploads.remove(id) {
@@ -6290,9 +6449,9 @@ async fn remove_upload_if_unreferenced(state: &SharedState, upload_id: &str) {
 }
 
 fn orphan_uploads(data: &PersistedData) -> Vec<UploadMeta> {
-    let referenced = referenced_upload_ids(data);
+    let referenced = referenced_upload_id_refs(data);
     data.uploads.values()
-        .filter(|m| !referenced.contains(&m.id)).cloned().collect()
+        .filter(|m| !referenced.contains(m.id.as_str())).cloned().collect()
 }
 /// Órfão que a limpeza pode apagar (2.12.0, item 55): sem referência
 /// E velho o bastante — upload recém-gravado (mensagem ainda não
@@ -6854,7 +7013,7 @@ fn salvage_struct_value<T: serde::de::DeserializeOwned>(
     v: &serde_json::Value,
     base: serde_json::Value,
 ) -> Option<(serde_json::Value, usize)> {
-    if serde_json::from_value::<T>(v.clone()).is_ok() {
+    if T::deserialize(v).is_ok() {
         return Some((v.clone(), 0));
     }
     let obj = v.as_object()?;
@@ -6886,21 +7045,26 @@ fn salvage_base<T: Serialize + Default>() -> serde_json::Value {
 /// preservado por load_data quando algo cai — nunca sobrescreve no
 /// escuro. Devolve (dados, campos_descartados).
 fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    let obj = value.as_object()?.clone();
-    if let Ok(data) = serde_json::from_value::<PersistedData>(
-        serde_json::Value::Object(obj.clone()))
-    {
+    // Caminho válido (o normal): direto do texto p/ a struct, sem
+    // montar a árvore Value nem cloná-la 2-3x (antes: Value +
+    // clone do objeto + clone p/ from_value, mesmo com o arquivo
+    // perfeito). Só arquivo com campo incompatível paga o salvage.
+    if let Ok(data) = serde_json::from_str::<PersistedData>(text) {
         return Some((data, Vec::new()));
     }
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let mut obj = match value {
+        serde_json::Value::Object(map) => map,
+        _ => return None,
+    };
     let mut cleaned = serde_json::Map::new();
     let mut dropped: Vec<String> = Vec::new();
     // lista de structs: item a item, campo a campo
     macro_rules! salvage_vec_struct {
         ($name:literal, $ty:ty) => {
-            if let Some(v) = obj.get($name) {
-                if serde_json::from_value::<Vec<$ty>>(v.clone()).is_ok() {
-                    cleaned.insert($name.to_string(), v.clone());
+            if let Some(v) = obj.remove($name) {
+                if <Vec<$ty>>::deserialize(&v).is_ok() {
+                    cleaned.insert($name.to_string(), v);
                 } else if let Some(arr) = v.as_array() {
                     let mut kept = Vec::new();
                     let mut lost = 0usize;
@@ -6921,9 +7085,9 @@ fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
     // mapa de structs: entrada a entrada, campo a campo
     macro_rules! salvage_map_struct {
         ($name:literal, $ty:ty) => {
-            if let Some(v) = obj.get($name) {
-                if serde_json::from_value::<HashMap<String, $ty>>(v.clone()).is_ok() {
-                    cleaned.insert($name.to_string(), v.clone());
+            if let Some(v) = obj.remove($name) {
+                if <HashMap<String, $ty>>::deserialize(&v).is_ok() {
+                    cleaned.insert($name.to_string(), v);
                 } else if let Some(map) = v.as_object() {
                     let mut kept = serde_json::Map::new();
                     let mut lost = 0usize;
@@ -6945,9 +7109,9 @@ fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
     // mensagem ruim não derruba o canal/conversa inteiro)
     macro_rules! salvage_map_vec {
         ($name:literal, $ty:ty, $base:expr) => {
-            if let Some(v) = obj.get($name) {
-                if serde_json::from_value::<HashMap<String, Vec<$ty>>>(v.clone()).is_ok() {
-                    cleaned.insert($name.to_string(), v.clone());
+            if let Some(v) = obj.remove($name) {
+                if <HashMap<String, Vec<$ty>>>::deserialize(&v).is_ok() {
+                    cleaned.insert($name.to_string(), v);
                 } else if let Some(map) = v.as_object() {
                     let mut kept = serde_json::Map::new();
                     let mut lost = 0usize;
@@ -6986,9 +7150,9 @@ fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
     }
     macro_rules! salvage_plain {
         ($name:literal, $ty:ty) => {
-            if let Some(v) = obj.get($name) {
-                if serde_json::from_value::<$ty>(v.clone()).is_ok() {
-                    cleaned.insert($name.to_string(), v.clone());
+            if let Some(v) = obj.remove($name) {
+                if <$ty>::deserialize(&v).is_ok() {
+                    cleaned.insert($name.to_string(), v);
                 } else if let Some(arr) = v.as_array() {
                     let kept: Vec<serde_json::Value> = arr.iter()
                         .filter(|item| serde_json::from_value::<$ty>(
@@ -7022,14 +7186,13 @@ fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
     salvage_plain!("pins", HashMap<String, Vec<String>>);
     salvage_map_struct!("profiles", Profile);
     // DMs: conversa a conversa, mensagem a mensagem dentro dela
-    if let Some(v) = obj.get("dms") {
-        if serde_json::from_value::<HashMap<String, DmConversation>>(v.clone()).is_ok() {
-            cleaned.insert("dms".to_string(), v.clone());
-        } else if let Some(map) = v.as_object() {
+    if let Some(v) = obj.remove("dms") {
+        if <HashMap<String, DmConversation>>::deserialize(&v).is_ok() {
+            cleaned.insert("dms".to_string(), v);
+        } else if let serde_json::Value::Object(map) = v {
             let mut kept = serde_json::Map::new();
             let mut lost = 0usize;
-            for (k, conv) in map {
-                let mut conv = conv.clone();
+            for (k, mut conv) in map {
                 if let Some(msgs) = conv.get_mut("messages")
                     .and_then(|m| m.as_array_mut())
                 {
@@ -7064,14 +7227,14 @@ fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
         }
     }
     // uploads: UploadMeta sem Default — base manual, essencial exigido
-    if let Some(v) = obj.get("uploads") {
-        if serde_json::from_value::<HashMap<String, UploadMeta>>(v.clone()).is_ok() {
-            cleaned.insert("uploads".to_string(), v.clone());
-        } else if let Some(map) = v.as_object() {
+    if let Some(v) = obj.remove("uploads") {
+        if <HashMap<String, UploadMeta>>::deserialize(&v).is_ok() {
+            cleaned.insert("uploads".to_string(), v);
+        } else if let serde_json::Value::Object(map) = v {
             let mut kept = serde_json::Map::new();
             let mut lost = 0usize;
             for (k, item) in map {
-                match salvage_struct_value::<UploadMeta>(item,
+                match salvage_struct_value::<UploadMeta>(&item,
                     serde_json::json!({"id":"","disk_name":"","original_name":"",
                                        "size":0,"mime":"","kind":"file"}))
                 {
@@ -7099,8 +7262,8 @@ fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
     salvage_vec_struct!("roles", Role);
     salvage_plain!("user_roles", HashMap<String, String>);
     // server/automod: campo a campo (um campo ruim não reseta tudo)
-    if let Some(v) = obj.get("server") {
-        match salvage_struct_value::<ServerSettings>(v, salvage_base::<ServerSettings>()) {
+    if let Some(v) = obj.remove("server") {
+        match salvage_struct_value::<ServerSettings>(&v, salvage_base::<ServerSettings>()) {
             Some((val, fields)) => {
                 if fields > 0 { dropped.push(format!("server ({} campos)", fields)); }
                 cleaned.insert("server".to_string(), val);
@@ -7111,8 +7274,8 @@ fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
     salvage_vec_struct!("categories", ChannelCategory);
     salvage_plain!("rules_accepted", HashMap<String, i64>);
     salvage_map_struct!("timeouts", TimeoutRecord);
-    if let Some(v) = obj.get("automod") {
-        match salvage_struct_value::<AutomodSettings>(v, salvage_base::<AutomodSettings>()) {
+    if let Some(v) = obj.remove("automod") {
+        match salvage_struct_value::<AutomodSettings>(&v, salvage_base::<AutomodSettings>()) {
             Some((val, fields)) => {
                 if fields > 0 { dropped.push(format!("automod ({} campos)", fields)); }
                 cleaned.insert("automod".to_string(), val);
@@ -7241,59 +7404,238 @@ fn normalize_preview(p: &mut LinkPreview, changed: &mut bool) {
         *changed |= truncate_chars(image, 2048);
     }
 }
-fn estimated_message_bytes(
-    content: &str,
-    reactions: &[Reaction],
-    extra_lens: usize,
-) -> usize {
-    320 + content.len() + extra_lens
-        + reactions.iter().map(|r| {
-            48 + r.emoji.len()
-                + r.users.iter().map(|u| u.len() + 4).sum::<usize>()
-                + r.names.iter().map(|n| n.len() + 4).sum::<usize>()
-        }).sum::<usize>()
+/// Bytes que uma string ocupa serializada em JSON (com as aspas):
+/// controle vira \u00XX (6 bytes), aspas/barra e \n\r\t\b\f viram
+/// 2, o resto é o byte UTF-8 cru (serde_json não escapa não-ASCII).
+/// A estimativa antiga contava content.len(): mensagem cheia de
+/// controles estimava ~2.320 e gravava ~12.000 — o abuso cruzava
+/// o teto de 512 MiB, o save recusava em silêncio e o restart
+/// perdia tudo. Agora a estimativa é >= o serializado real.
+fn json_string_bytes(s: &str) -> usize {
+    let mut total = 2usize; // aspas
+    for b in s.bytes() {
+        total += match b {
+            b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1F => 6,
+            _ => 1,
+        };
+    }
+    total
 }
+fn json_opt_string_bytes(s: &Option<String>) -> usize {
+    s.as_ref().map(|v| json_string_bytes(v)).unwrap_or(4) // null
+}
+fn json_string_list_bytes(list: &[String]) -> usize {
+    2 + list.iter().map(|v| json_string_bytes(v) + 1).sum::<usize>()
+}
+fn estimated_reactions_bytes(reactions: &[Reaction]) -> usize {
+    2 + reactions.iter().map(|r| {
+        48 + json_string_bytes(&r.emoji)
+            + json_string_list_bytes(&r.users)
+            + json_string_list_bytes(&r.names)
+    }).sum::<usize>()
+}
+fn estimated_reply_bytes(reply: &Option<ReplyRef>) -> usize {
+    reply.as_ref().map(|r| {
+        96 + json_string_bytes(&r.id) + json_string_bytes(&r.author)
+            + json_string_bytes(&r.content)
+            + json_string_bytes(&r.author_id)
+    }).unwrap_or(4)
+}
+fn estimated_attachment_bytes(att: &Option<Attachment>) -> usize {
+    att.as_ref().map(|a| {
+        128 + json_string_bytes(&a.id) + json_string_bytes(&a.name)
+            + json_string_bytes(&a.mime) + json_string_bytes(&a.kind)
+            + json_string_bytes(&a.url)
+    }).unwrap_or(4)
+}
+fn estimated_preview_bytes(preview: &Option<LinkPreview>) -> usize {
+    preview.as_ref().map(|p| {
+        96 + json_string_bytes(&p.url) + json_string_bytes(&p.title)
+            + json_string_bytes(&p.description)
+            + json_opt_string_bytes(&p.image)
+            + json_string_bytes(&p.domain)
+    }).unwrap_or(4)
+}
+/// Estimativa de UMA mensagem de canal (chaves de campo + valores
+/// escapados + folga p/ números/booleanos). É a MESMA conta na
+/// estimativa total e na poda — antes a poda usava +480 fixo e a
+/// estimativa outra conta, e a poda parava cedo/tarde demais.
+fn estimated_chat_message_bytes(m: &ChatMessage) -> usize {
+    384 + json_string_bytes(&m.id) + json_string_bytes(&m.channel_id)
+        + json_string_bytes(&m.author) + json_string_bytes(&m.author_id)
+        + json_string_bytes(&m.content)
+        + estimated_reactions_bytes(&m.reactions)
+        + estimated_reply_bytes(&m.reply_to)
+        + estimated_attachment_bytes(&m.attachment)
+        + estimated_preview_bytes(&m.link_preview)
+        + json_string_list_bytes(&m.mention_role_ids)
+}
+fn estimated_dm_message_bytes(m: &DmMessage) -> usize {
+    384 + json_string_bytes(&m.id) + json_string_bytes(&m.from)
+        + json_string_bytes(&m.from_id) + json_string_bytes(&m.to)
+        + json_string_bytes(&m.content)
+        + estimated_reactions_bytes(&m.reactions)
+        + estimated_reply_bytes(&m.reply_to)
+        + estimated_attachment_bytes(&m.attachment)
+        + estimated_preview_bytes(&m.link_preview)
+}
+fn estimated_upload_bytes(m: &UploadMeta) -> usize {
+    320 + json_string_bytes(&m.id) + json_string_bytes(&m.disk_name)
+        + json_string_bytes(&m.original_name)
+        + json_string_bytes(&m.mime) + json_string_bytes(&m.kind)
+        + json_string_bytes(&m.uploader)
+        + json_string_bytes(&m.context_kind)
+        + json_string_bytes(&m.context_id)
+        + json_string_bytes(&m.uploader_id)
+}
+/// Estimativa conservadora do data.json inteiro: TODAS as
+/// coleções (antes push_subs/notify/timeouts/login/owner_log/
+/// pins/categorias/server/automod nem entravam e perfis/uploads
+/// eram contados por cabeça sem o conteúdo das strings).
 fn estimated_data_bytes(data: &PersistedData) -> usize {
-    let mut total = 1024 * 1024usize;
-    for list in data.messages.values() {
+    let mut total = 64 * 1024usize; // estrutura + folga
+    for (key, list) in &data.messages {
+        total = total.saturating_add(json_string_bytes(key) + 8);
         for m in list {
-            total = total.saturating_add(estimated_message_bytes(
-                &m.content, &m.reactions,
-                m.author.len() + m.author_id.len()
-                    + m.reply_to.as_ref()
-                        .map(|r| r.content.len() + 160).unwrap_or(0)
-                    + m.attachment.as_ref()
-                        .map(|_| 320).unwrap_or(0)
-                    + m.link_preview.as_ref()
-                        .map(|p| p.url.len() + p.title.len()
-                            + p.description.len() + 160)
-                        .unwrap_or(0)));
+            total = total.saturating_add(estimated_chat_message_bytes(m));
         }
     }
-    for conv in data.dms.values() {
+    for (key, conv) in &data.dms {
+        total = total.saturating_add(
+            json_string_bytes(key) + 128
+                + json_string_list_bytes(&conv.participants)
+                + json_string_list_bytes(&conv.pins));
         for m in &conv.messages {
-            total = total.saturating_add(estimated_message_bytes(
-                &m.content, &m.reactions,
-                m.from.len() + m.from_id.len() + m.to.len()
-                    + m.reply_to.as_ref()
-                        .map(|r| r.content.len() + 160).unwrap_or(0)
-                    + m.attachment.as_ref()
-                        .map(|_| 320).unwrap_or(0)
-                    + m.link_preview.as_ref()
-                        .map(|p| p.url.len() + p.title.len()
-                            + p.description.len() + 160)
-                        .unwrap_or(0)));
+            total = total.saturating_add(estimated_dm_message_bytes(m));
         }
     }
-    total = total.saturating_add(data.uploads.len() * 640);
-    total = total.saturating_add(data.profiles.len() * 1024);
-    total = total.saturating_add(data.known_users.len() * 320);
-    total = total.saturating_add(data.bans.len() * 384);
-    total = total.saturating_add(data.invites.len() * 1024);
-    total = total.saturating_add(data.device_secrets.len() * 320);
-    total = total.saturating_add(data.device_secret_tombstones.len() * 80);
-    total = total.saturating_add(data.channels.len() * 1024);
-    total = total.saturating_add(data.roles.len() * 512);
+    for (key, pins) in &data.pins {
+        total = total.saturating_add(
+            json_string_bytes(key) + json_string_list_bytes(pins) + 8);
+    }
+    for (key, m) in &data.uploads {
+        total = total.saturating_add(
+            json_string_bytes(key) + estimated_upload_bytes(m));
+    }
+    for (key, p) in &data.profiles {
+        total = total.saturating_add(
+            json_string_bytes(key) + 256
+                + json_opt_string_bytes(&p.avatar)
+                + json_string_bytes(&p.status)
+                + json_string_bytes(&p.activity)
+                + json_opt_string_bytes(&p.pin_hash)
+                + json_opt_string_bytes(&p.banner)
+                + json_string_bytes(&p.bio));
+    }
+    for (key, u) in &data.known_users {
+        total = total.saturating_add(
+            json_string_bytes(key) + 160 + json_string_bytes(&u.name)
+                + json_string_bytes(&u.user_id));
+    }
+    for b in &data.bans {
+        total = total.saturating_add(
+            256 + json_string_bytes(&b.name)
+                + json_string_bytes(&b.user_id)
+                + json_string_bytes(&b.banned_by)
+                + json_string_bytes(&b.reason));
+    }
+    for e in &data.owner_log {
+        total = total.saturating_add(
+            256 + json_string_bytes(&e.id) + json_string_bytes(&e.actor)
+                + json_string_bytes(&e.actor_user_id)
+                + json_string_bytes(&e.action)
+                + json_string_bytes(&e.target_name)
+                + json_string_bytes(&e.target_user_id)
+                + json_string_bytes(&e.detail));
+    }
+    for c in &data.channels {
+        total = total.saturating_add(
+            512 + json_string_bytes(&c.id) + json_string_bytes(&c.name)
+                + json_string_bytes(&c.kind) + json_string_bytes(&c.topic)
+                + json_opt_string_bytes(&c.category_id)
+                + json_string_list_bytes(&c.allowed_role_ids)
+                + json_string_list_bytes(&c.speak_role_ids)
+                + json_string_list_bytes(&c.attach_role_ids)
+                + json_string_list_bytes(&c.screen_role_ids));
+    }
+    for c in &data.categories {
+        total = total.saturating_add(
+            128 + json_string_bytes(&c.id) + json_string_bytes(&c.name));
+    }
+    for r in &data.roles {
+        total = total.saturating_add(
+            256 + json_string_bytes(&r.id) + json_string_bytes(&r.name)
+                + json_string_bytes(&r.color)
+                + json_string_list_bytes(&r.permissions));
+    }
+    for (key, value) in &data.user_roles {
+        total = total.saturating_add(
+            json_string_bytes(key) + json_string_bytes(value) + 8);
+    }
+    for key in data.rules_accepted.keys() {
+        total = total.saturating_add(json_string_bytes(key) + 32);
+    }
+    for (key, t) in &data.timeouts {
+        total = total.saturating_add(
+            json_string_bytes(key) + 256 + json_string_bytes(&t.name)
+                + json_string_bytes(&t.user_id)
+                + json_string_bytes(&t.reason) + json_string_bytes(&t.by));
+    }
+    for inv in &data.invites {
+        total = total.saturating_add(
+            384 + json_string_bytes(&inv.id)
+                + json_string_bytes(&inv.label)
+                + json_string_bytes(&inv.code_hash)
+                + json_string_bytes(&inv.created_by)
+                + json_string_list_bytes(&inv.bound_user_ids));
+    }
+    for (key, list) in &data.push_subs {
+        total = total.saturating_add(json_string_bytes(key) + 8);
+        for sub in list {
+            total = total.saturating_add(
+                192 + json_string_bytes(&sub.endpoint)
+                    + json_string_bytes(&sub.p256dh)
+                    + json_string_bytes(&sub.auth));
+        }
+    }
+    for e in &data.login_history {
+        total = total.saturating_add(
+            192 + json_string_bytes(&e.name)
+                + json_string_bytes(&e.device)
+                + json_string_bytes(&e.ip_masked));
+    }
+    for (key, list) in &data.known_devices {
+        total = total.saturating_add(
+            json_string_bytes(key) + json_string_list_bytes(list) + 8);
+    }
+    for (key, d) in &data.device_secrets {
+        total = total.saturating_add(
+            json_string_bytes(key) + 160 + json_string_bytes(&d.hash));
+    }
+    total = total.saturating_add(
+        json_string_list_bytes(&data.device_secret_tombstones));
+    for (key, p) in &data.notify_prefs {
+        total = total.saturating_add(
+            json_string_bytes(key) + 128
+                + json_string_list_bytes(&p.muted_channels)
+                + json_string_list_bytes(&p.mentions_only_channels)
+                + json_string_list_bytes(&p.muted_users));
+    }
+    total = total.saturating_add(json_string_list_bytes(&data.owner_names));
+    total = total.saturating_add(
+        1024 + json_string_bytes(&data.server.name)
+            + json_string_bytes(&data.server.subtitle)
+            + json_opt_string_bytes(&data.server.icon)
+            + json_string_bytes(&data.server.welcome_message)
+            + json_opt_string_bytes(&data.server.welcome_channel_id)
+            + json_opt_string_bytes(&data.server.afk_channel_id)
+            + json_string_bytes(&data.server.rules_text)
+            + json_string_list_bytes(&data.automod.words)
+            + json_string_bytes(&data.automod.action)
+            + json_opt_string_bytes(&data.server_password_hash)
+            + json_opt_string_bytes(&data.owner_password_hash)
+            + json_opt_string_bytes(&data.vapid_private));
     total
 }
 /// Poda mensagens (canal e DM) mais antigas ate a estimativa
@@ -7308,77 +7650,89 @@ fn prune_data_to_budget(
     if estimate <= budget {
         return (false, pruned_attachments);
     }
-    // (timestamp, eh_dm, chave, bytes estimados)
-    let mut entries: Vec<(i64, bool, String, usize)> = Vec::new();
+    // (timestamp, eh_dm, chave, posição na lista, bytes estimados)
+    // A posição importa: lista fora de ordem (data adulterado) não
+    // pode fazer a poda drenar a frente da lista contando o byte
+    // de outra mensagem — sai exatamente quem foi escolhido.
+    let mut entries: Vec<(i64, bool, String, usize, usize)> = Vec::new();
     for (key, list) in &data.messages {
-        for m in list {
-            entries.push((m.timestamp, false, key.clone(),
-                estimated_message_bytes(&m.content, &m.reactions,
-                    m.author.len() + m.author_id.len() + 480)));
+        for (i, m) in list.iter().enumerate() {
+            entries.push((m.timestamp, false, key.clone(), i,
+                estimated_chat_message_bytes(m)));
         }
     }
     for (key, conv) in &data.dms {
-        for m in &conv.messages {
-            entries.push((m.timestamp, true, key.clone(),
-                estimated_message_bytes(&m.content, &m.reactions,
-                    m.from.len() + m.from_id.len() + 480)));
+        for (i, m) in conv.messages.iter().enumerate() {
+            entries.push((m.timestamp, true, key.clone(), i,
+                estimated_dm_message_bytes(m)));
         }
     }
-    entries.sort_by_key(|(ts, _, _, _)| *ts);
+    entries.sort_by_key(|(ts, _, _, _, _)| *ts);
     let mut remaining = estimate;
-    let mut drop_counts: HashMap<(bool, String), usize> =
-        HashMap::new();
-    for (_, is_dm, key, bytes) in entries {
+    let mut drop_at: HashSet<(bool, String, usize)> = HashSet::new();
+    for (_, is_dm, key, index, bytes) in entries {
         if remaining <= budget {
             break;
         }
         remaining = remaining.saturating_sub(bytes);
-        *drop_counts.entry((is_dm, key)).or_insert(0) += 1;
+        drop_at.insert((is_dm, key, index));
     }
-    for ((is_dm, key), count) in drop_counts {
-        if is_dm {
-            if let Some(conv) = data.dms.get_mut(&key) {
-                let count = count.min(conv.messages.len());
-                for m in conv.messages.drain(0..count) {
-                    if let Some(a) = m.attachment {
-                        pruned_attachments.push(a.id);
+    if !drop_at.is_empty() {
+        for (key, list) in data.messages.iter_mut() {
+            let mut index = 0usize;
+            list.retain(|m| {
+                let keep = !drop_at.contains(&(false, key.clone(), index));
+                index += 1;
+                if !keep {
+                    if let Some(a) = &m.attachment {
+                        pruned_attachments.push(a.id.clone());
                     }
                 }
-                let existing: HashSet<&str> = conv.messages.iter()
-                    .map(|m| m.id.as_str()).collect();
-                conv.pins.retain(|id| existing.contains(id.as_str()));
-            }
-        } else if let Some(list) = data.messages.get_mut(&key) {
-            let count = count.min(list.len());
-            for m in list.drain(0..count) {
-                if let Some(a) = m.attachment {
-                    pruned_attachments.push(a.id);
-                }
-            }
+                keep
+            });
             let existing: HashSet<&str> =
                 list.iter().map(|m| m.id.as_str()).collect();
-            if let Some(pins) = data.pins.get_mut(&key) {
+            if let Some(pins) = data.pins.get_mut(key) {
                 pins.retain(|id| existing.contains(id.as_str()));
             }
         }
+        for (key, conv) in data.dms.iter_mut() {
+            let mut index = 0usize;
+            conv.messages.retain(|m| {
+                let keep = !drop_at.contains(&(true, key.clone(), index));
+                index += 1;
+                if !keep {
+                    if let Some(a) = &m.attachment {
+                        pruned_attachments.push(a.id.clone());
+                    }
+                }
+                keep
+            });
+            let existing: HashSet<&str> = conv.messages.iter()
+                .map(|m| m.id.as_str()).collect();
+            conv.pins.retain(|id| existing.contains(id.as_str()));
+        }
     }
     // ainda acima (metadado de upload dominando): orfaos mais
-    // antigos saem — referenciado nunca sai por orcamento
-    if estimated_data_bytes(data) > budget
-        && data.uploads.len() > 1_000
-    {
-        let referenced = referenced_upload_ids(data);
-        let mut orphans: Vec<(String, i64)> = data.uploads.iter()
-            .filter(|(id, _)| !referenced.contains(*id))
-            .map(|(id, m)| (id.clone(), m.created_at)).collect();
-        orphans.sort_by_key(|(_, ts)| *ts);
+    // antigos saem — referenciado nunca sai por orcamento.
+    // A conta de cada órfão é a estimativa real dele (antes: 640
+    // fixo, que subestimava registro com strings longas).
+    if estimated_data_bytes(data) > budget && !data.uploads.is_empty() {
+        let referenced = referenced_upload_id_refs(data);
+        let mut orphans: Vec<(String, i64, usize)> = data.uploads.iter()
+            .filter(|(id, _)| !referenced.contains(id.as_str()))
+            .map(|(id, m)| (id.clone(), m.created_at,
+                            estimated_upload_bytes(m)
+                                + json_string_bytes(id)))
+            .collect();
+        orphans.sort_by_key(|(_, ts, _)| *ts);
         let mut estimate = estimated_data_bytes(data);
-        for (id, _) in orphans {
+        for (id, _, bytes) in orphans {
             if estimate <= budget {
                 break;
             }
             data.uploads.remove(&id);
-            estimate = estimate.saturating_sub(640);
+            estimate = estimate.saturating_sub(bytes);
         }
     }
     (true, pruned_attachments)
@@ -8376,21 +8730,30 @@ async fn flush_save_inner(state: &SharedState, final_flush: bool) {
     // passada, com alocação por string) — CPU/memória totais
     // caem; a escrita continua fora da trava. Mudança que chega
     // durante a escrita mantém o "sujo" pela geração, como antes.
+    // Resultado distinguível: recusar pelo teto de tamanho NÃO é
+    // falha de disco comum — o dono precisa saber na tela (antes
+    // era só eprintln, o servidor seguia sem gravar e o restart
+    // perdia tudo sem aviso nenhum na interface).
+    #[derive(Clone, Copy, PartialEq)]
+    enum SaveOutcome { Saved, Failed, OverCap(usize) }
     let state_blocking = state.clone();
-    let saved = tokio::task::spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || {
         let text = {
             let data = state_blocking.data.blocking_lock();
             match serde_json::to_string(&*data) {
                 Ok(text) if !text.is_empty() => text,
-                _ => return false,
+                _ => return SaveOutcome::Failed,
             }
         };
+        if text.len() as u64 > MAX_DATA_FILE_BYTES {
+            return SaveOutcome::OverCap(text.len());
+        }
         // rename guardado: sob a trava do save_state, só renomeia
         // se esta tentativa não for mais velha que o selo final.
         // A trava é segurada DURANTE o rename p/ não haver janela
         // entre conferir e renomear.
         let guard_state = state_blocking.clone();
-        save_data_text_guarded(
+        let saved = save_data_text_guarded(
             &state_blocking.data_file, &text,
             &move |tmp: &std::path::Path, path: &str| {
                 let mut s = lock_std(&guard_state.save_state);
@@ -8403,9 +8766,10 @@ async fn flush_save_inner(state: &SharedState, final_flush: bool) {
                 std::fs::rename(tmp, path)?;
                 s.renamed_attempt = attempt;
                 Ok(true)
-            })
-    }).await.unwrap_or(false);
-    if saved {
+            });
+        if saved { SaveOutcome::Saved } else { SaveOutcome::Failed }
+    }).await.unwrap_or(SaveOutcome::Failed);
+    if outcome == SaveOutcome::Saved {
         let mut s = lock_std(&state.save_state);
         s.written_generation = s.written_generation.max(generation);
         s.writes += 1;
@@ -8417,12 +8781,45 @@ async fn flush_save_inner(state: &SharedState, final_flush: bool) {
         // geração mudou: chegou mudança durante a escrita; continua
         // sujo e o próximo ciclo grava de novo (nada se perde)
     } else if !final_flush {
-        let mut s = lock_std(&state.save_state);
-        // tentativa barrada pelo selo não é falha de disco: o flush
-        // final já gravou (ou está gravando) por cima
-        if s.sealed_attempt == 0 || attempt >= s.sealed_attempt {
-            s.next_retry_ms = now_ms() + 5_000;
-            eprintln!("AVISO: não consegui gravar {}. Tentando de novo em 5s.", state.data_file);
+        let warn = {
+            let mut s = lock_std(&state.save_state);
+            // tentativa barrada pelo selo não é falha de disco: o flush
+            // final já gravou (ou está gravando) por cima
+            if s.sealed_attempt == 0 || attempt >= s.sealed_attempt {
+                s.next_retry_ms = now_ms() + 5_000;
+                eprintln!("AVISO: não consegui gravar {}. Tentando de novo em 5s.", state.data_file);
+                // aviso na tela do dono no máximo 1x/min: o evento
+                // é o "error" que o cliente já mostra; o code
+                // estável distingue o caso p/ a interface.
+                let now = now_ms();
+                if now - s.last_save_warning_ms >= 60_000 {
+                    s.last_save_warning_ms = now;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if warn {
+            let (code, message) = match outcome {
+                SaveOutcome::OverCap(bytes) => (
+                    "save_failed_over_cap",
+                    format!(
+                        "⚠️ O servidor NÃO está conseguindo salvar: os dados passariam do teto de segurança ({} bytes). Nada novo está sendo gravado — reiniciar agora perde o que mudou. Apague mensagens/anexos antigos ou peça ajuda.",
+                        bytes)),
+                _ => (
+                    "save_failed",
+                    "⚠️ O servidor NÃO está conseguindo salvar os dados no disco. Nada novo está sendo gravado — reiniciar agora perde o que mudou. Confira espaço/permissão da pasta.".to_string()),
+            };
+            let payload = err_json_code(&message, code, None);
+            let clients = state.clients.lock().await;
+            for c in clients.values() {
+                if c.presence.is_owner && !c.presence.name.is_empty() {
+                    let _ = c.sender().enqueue(payload.clone());
+                }
+            }
         }
     } else {
         eprintln!("AVISO: não consegui gravar {} no encerramento.", state.data_file);
@@ -8967,9 +9364,12 @@ fn purge_watching(clients: &mut HashMap<String, ClientHandle>, gone: &[String]) 
     if gone.is_empty() {
         return;
     }
+    // conjunto uma vez: contains em Vec era O(clientes x gone)
+    let gone: HashSet<&str> = gone.iter().map(|g| g.as_str()).collect();
     for c in clients.values_mut() {
-        c.presence.watching.retain(|w| !gone.contains(w));
-        c.presence.watching_cameras.retain(|w| !gone.contains(w));
+        c.presence.watching.retain(|w| !gone.contains(w.as_str()));
+        c.presence.watching_cameras
+            .retain(|w| !gone.contains(w.as_str()));
     }
 }
 
@@ -9025,6 +9425,9 @@ fn presence_for(users: &[Presence], viewer_id: &str) -> Vec<Presence> {
 struct PresenceIndex<'a> {
     channel_by_id: HashMap<&'a str, &'a Channel>,
     room_by_id: HashMap<&'a str, Option<&'a str>>,
+    /// client_id -> posição em users (espectador sem varredura
+    /// O(n) por destinatário da difusão)
+    position_by_id: HashMap<&'a str, usize>,
     /// client_id -> (afk_muted, speak_blocked)
     derived: HashMap<&'a str, (bool, bool)>,
 }
@@ -9039,6 +9442,8 @@ fn presence_index<'a>(
     };
     let room_by_id: HashMap<&'a str, Option<&'a str>> = users.iter()
         .map(|u| (u.id.as_str(), u.voice_channel.as_deref())).collect();
+    let position_by_id: HashMap<&'a str, usize> = users.iter()
+        .enumerate().map(|(i, u)| (u.id.as_str(), i)).collect();
     let mut speak_cache: HashMap<(&str, String, bool), bool> =
         HashMap::new();
     let mut derived: HashMap<&'a str, (bool, bool)> = HashMap::new();
@@ -9069,7 +9474,7 @@ fn presence_index<'a>(
         };
         derived.insert(original.id.as_str(), (afk_muted, speak_blocked));
     }
-    PresenceIndex { channel_by_id, room_by_id, derived }
+    PresenceIndex { channel_by_id, room_by_id, position_by_id, derived }
 }
 fn presence_for_data<'a>(
     users: &'a [Presence],
@@ -9086,7 +9491,8 @@ fn presence_for_indexed<'a>(
 ) -> Vec<Presence> {
     // Item 20 (pós-2.22.0): índices e caches por chamada; item 27:
     // o índice é da difusão inteira, não de cada espectador.
-    let viewer = users.iter().find(|u| u.id == viewer_id);
+    let viewer = index.position_by_id.get(viewer_id)
+        .and_then(|i| users.get(*i));
     let viewer_room = viewer.and_then(|v| v.voice_channel.as_deref());
     let room_by_id = &index.room_by_id;
     let channel_by_id = &index.channel_by_id;
@@ -11512,8 +11918,7 @@ fn first_preview_url(content: &str) -> Option<String> {
         // pontuacao de frase sai; ')' que fecha '(' do proprio
         // link (Wikipedia) fica
         let mut raw = &token[start..];
-        loop {
-            let Some(last) = raw.chars().last() else { break };
+        while let Some(last) = raw.chars().last() {
             let trim = match last {
                 ']' | '}' | '.' | ',' | '!' | '?' | ';' | ':'
                 | '"' | '\'' | '>' => true,
@@ -11791,13 +12196,14 @@ fn resolve_redirect(base: &PreviewUrl, location: &str) -> Option<PreviewUrl> {
 /// com --resolve (o nome continua valendo p/ SNI/certificado), sem
 /// proxy, sem seguir redirecionamento (quem segue somos nós,
 /// revalidando cada salto), teto de bytes lendo a saída.
-fn preview_fetch_once(url: &PreviewUrl, ip: IpAddr) -> Option<PreviewFetch> {
-    use std::io::Read;
-    let mut cmd = std::process::Command::new("curl");
-    cmd.args([
-        // -q primeiro (item 25): ~/.curlrc do usuário não injeta
-        // opção (proxy/insecure/output) nestas buscas do servidor
-        "-q", "-sS",
+/// Argumentos do curl da prévia (função pura, testável).
+/// --globoff é OBRIGATÓRIO: sem ele o curl expande [1-100]/[1-100]
+/// na URL em até 10 mil GETs (amplificação a partir de um link
+/// postado). -q primeiro: ~/.curlrc não injeta opção. "--" antes
+/// da URL: ela nunca vira opção do curl.
+fn preview_curl_args(url: &PreviewUrl, ip: IpAddr) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-q", "--globoff", "-sS",
         "--max-time", &LINK_PREVIEW_TIMEOUT_SECS.to_string(),
         "--connect-timeout", "3",
         "--noproxy", "*",
@@ -11808,14 +12214,20 @@ fn preview_fetch_once(url: &PreviewUrl, ip: IpAddr) -> Option<PreviewFetch> {
         "-H", "Accept: text/html,application/xhtml+xml",
         "-H", "Accept-Language: pt-BR,pt;q=0.9,en;q=0.5",
         "-D", "-", // cabeçalhos na frente do corpo, separados por linha vazia
-    ]);
+    ].iter().map(|a| a.to_string()).collect();
     if url.host.parse::<IpAddr>().is_err() {
         // fixa o IP já validado: DNS não muda entre conferir e buscar
-        cmd.arg("--resolve")
-            .arg(format!("{}:{}:{}", url.host, url.port, ip));
+        args.push("--resolve".to_string());
+        args.push(format!("{}:{}:{}", url.host, url.port, ip));
     }
-    // item 44: "--" antes da URL — ela nunca vira opcao do curl
-    cmd.arg("--").arg(url.full());
+    args.push("--".to_string());
+    args.push(url.full());
+    args
+}
+fn preview_fetch_once(url: &PreviewUrl, ip: IpAddr) -> Option<PreviewFetch> {
+    use std::io::Read;
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(preview_curl_args(url, ip));
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::null());
@@ -11907,7 +12319,7 @@ fn fetch_link_preview_blocking(start: &str) -> Option<LinkPreview> {
         if !ctype.contains("text/html") && !ctype.contains("application/xhtml") {
             return None;
         }
-        let html = String::from_utf8_lossy(&body).to_string();
+        let html = decode_preview_body(&body, &ctype);
         let mut preview = parse_link_preview_html(&html, &url)?;
         // item 51: a imagem é carregada pelo navegador de quem lê —
         // domínio que resolve p/ LAN/localhost viraria ataque à rede
@@ -11927,6 +12339,92 @@ fn fetch_link_preview_blocking(start: &str) -> Option<LinkPreview> {
             }
         }
         return Some(preview);
+    }
+    None
+}
+
+/// Corpo da prévia -> texto respeitando o charset declarado
+/// (Content-Type; sem ele, <meta charset> nos primeiros 1 KiB).
+/// Antes era sempre UTF-8 lossy: página windows-1252/iso-8859-1
+/// (comum em site brasileiro antigo) virava título com �.
+/// Suporta utf-8, windows-1252/iso-8859-1/latin1 (tabela cp1252,
+/// que é o que o navegador faz com esses rótulos) e utf-16 com
+/// BOM. Charset desconhecido cai no UTF-8 lossy de antes.
+fn decode_preview_body(body: &[u8], content_type: &str) -> String {
+    let charset = content_type.split(';').skip(1)
+        .filter_map(|part| part.trim().strip_prefix("charset="))
+        .map(|v| v.trim().trim_matches('"').to_ascii_lowercase())
+        .next()
+        .or_else(|| {
+            let head = String::from_utf8_lossy(
+                &body[..body.len().min(1024)]).to_ascii_lowercase();
+            let pos = head.find("charset")?;
+            let rest = head[pos + 7..].trim_start()
+                .strip_prefix('=')?.trim_start()
+                .trim_start_matches(['"', '\'']);
+            let name: String = rest.chars()
+                .take_while(|c| c.is_ascii_alphanumeric()
+                    || matches!(c, '-' | '_' | '.'))
+                .collect();
+            (!name.is_empty()).then_some(name)
+        })
+        .unwrap_or_default();
+    match charset.as_str() {
+        "windows-1252" | "iso-8859-1" | "iso8859-1" | "latin1"
+        | "us-ascii" | "ascii" => {
+            // cp1252: 0x80..=0x9F têm glifo próprio (aspas curvas,
+            // travessão...); o resto é o próprio codepoint latin1.
+            const CP1252_HIGH: [char; 32] = [
+                '\u{20ac}', '\u{0081}', '\u{201a}', '\u{0192}',
+                '\u{201e}', '\u{2026}', '\u{2020}', '\u{2021}',
+                '\u{02c6}', '\u{2030}', '\u{0160}', '\u{2039}',
+                '\u{0152}', '\u{008d}', '\u{017d}', '\u{008f}',
+                '\u{0090}', '\u{2018}', '\u{2019}', '\u{201c}',
+                '\u{201d}', '\u{2022}', '\u{2013}', '\u{2014}',
+                '\u{02dc}', '\u{2122}', '\u{0161}', '\u{203a}',
+                '\u{0153}', '\u{009d}', '\u{017e}', '\u{0178}',
+            ];
+            body.iter().map(|b| match b {
+                0x80..=0x9F => CP1252_HIGH[(b - 0x80) as usize],
+                _ => *b as char,
+            }).collect()
+        }
+        "utf-16" | "utf-16le" | "utf-16be" => {
+            let (bytes, big_endian) = if body.starts_with(&[0xFF, 0xFE]) {
+                (&body[2..], false)
+            } else if body.starts_with(&[0xFE, 0xFF]) {
+                (&body[2..], true)
+            } else {
+                (body, charset == "utf-16be")
+            };
+            let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| {
+                if big_endian {
+                    u16::from_be_bytes([c[0], c[1]])
+                } else {
+                    u16::from_le_bytes([c[0], c[1]])
+                }
+            }).collect();
+            String::from_utf16_lossy(&units)
+        }
+        _ => String::from_utf8_lossy(body).to_string(),
+    }
+}
+
+/// Fim de uma tag HTML respeitando aspas: '>' dentro de atributo
+/// entre aspas NÃO fecha a tag (parser manual antigo cortava aí e
+/// perdia/confundia o content da meta). Devolve o índice do '>'.
+fn html_tag_end(html: &str, start: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = start;
+    while i < bytes.len() {
+        match (quote, bytes[i]) {
+            (Some(q), b) if b == q => quote = None,
+            (None, b'"' | b'\'') => quote = Some(bytes[i]),
+            (None, b'>') => return Some(i),
+            _ => {}
+        }
+        i += 1;
     }
     None
 }
@@ -12044,9 +12542,9 @@ fn parse_link_preview_html(html: &str, url: &PreviewUrl) -> Option<LinkPreview> 
                 continue;
             }
         }
-        let Some(end) = lower[start..].find('>') else { break };
-        let tag = &html[start..start + end + 1];
-        search = start + end + 1;
+        let Some(end) = html_tag_end(html, start) else { break };
+        let tag = &html[start..=end];
+        search = end + 1;
         let key = html_attr(tag, "property")
             .or_else(|| html_attr(tag, "name"))
             .unwrap_or_default()
@@ -12076,7 +12574,7 @@ fn parse_link_preview_html(html: &str, url: &PreviewUrl) -> Option<LinkPreview> 
         })
         .map(|(start, _)| start)
         .and_then(|start| {
-        let open_end = lower[start..].find('>')? + start + 1;
+        let open_end = html_tag_end(html, start)? + 1;
         let close = lower[open_end..].find("</title>")? + open_end;
         Some(html[open_end..close].to_string())
     });
@@ -12420,16 +12918,11 @@ fn parse_yt_oembed_title(body: &[u8]) -> Option<String> {
     let title = title.trim().to_string();
     if title.is_empty() { None } else { Some(title) }
 }
-fn fetch_yt_title_blocking(video_id: &str) -> Option<String> {
-    use std::io::Read;
-    if !valid_video_id(video_id) {
-        return None;
-    }
-    let mut cmd = std::process::Command::new("curl");
-    cmd.args([
-        // -q primeiro (item 25): ~/.curlrc do usuário não injeta
-        // opção (proxy/insecure/output) nestas buscas do servidor
-        "-q", "-sS",
+/// Argumentos do curl do título do YouTube (função pura).
+/// --globoff idem prévia/push: URL nunca expande em várias.
+fn yt_curl_args(video_id: &str) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-q", "--globoff", "-sS",
         "--max-time", &YT_TITLE_TIMEOUT_SECS.to_string(),
         "--connect-timeout", "3",
         "--noproxy", "*",
@@ -12438,9 +12931,18 @@ fn fetch_yt_title_blocking(video_id: &str) -> Option<String> {
         "-A", "FST-YouTubeTitle/2.8 (Discord caseiro; busca titulo p/ fila)",
         "-H", "Accept: application/json",
         "-D", "-", // cabeçalhos na frente do corpo
-    ]);
-    // item 44: "--" antes da URL, igual a previa/push
-    cmd.arg("--").arg(yt_oembed_url(video_id));
+    ].iter().map(|a| a.to_string()).collect();
+    args.push("--".to_string());
+    args.push(yt_oembed_url(video_id));
+    args
+}
+fn fetch_yt_title_blocking(video_id: &str) -> Option<String> {
+    use std::io::Read;
+    if !valid_video_id(video_id) {
+        return None;
+    }
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(yt_curl_args(video_id));
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::null());
@@ -14194,34 +14696,41 @@ fn asset_gzip_cached(bytes: &'static [u8]) -> Option<Arc<[u8]>> {
     // em paralelo ou bloquear o worker esperando.
     // Célula: None = ainda não calculado; Some(None) = não vale
     // comprimir; Some(Some(gz)) = pronto.
-    type Cell = Arc<std::sync::Mutex<Option<Option<Arc<[u8]>>>>>;
+    // Estado da célula: vazio -> calculando (um só) -> pronto.
+    // A compressão roda SEM segurar o mutex da célula (antes
+    // segurava durante o gzip inteiro do asset).
+    #[derive(Clone)]
+    enum GzipCell { Empty, Computing, Ready(Option<Arc<[u8]>>) }
+    type Cell = Arc<std::sync::Mutex<GzipCell>>;
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<HashMap<(usize, usize), Cell>>,
     > = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let key = (bytes.as_ptr() as usize, bytes.len());
     let cell = lock_std(cache).entry(key)
-        .or_insert_with(|| Arc::new(std::sync::Mutex::new(None)))
+        .or_insert_with(|| Arc::new(std::sync::Mutex::new(GzipCell::Empty)))
         .clone();
-    let mut slot = match cell.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return None,
-    };
-    if slot.is_none() {
-        *slot = Some(if bytes.len() < 1024 {
-            None
-        } else {
-            use std::io::Write;
-            let mut encoder = flate2::write::GzEncoder::new(
-                Vec::new(), flate2::Compression::best());
-            let done = encoder.write_all(bytes).ok()
-                .and_then(|()| encoder.finish().ok())
-                .filter(|gz| gz.len() * 10 < bytes.len() * 9);
-            done.map(Arc::<[u8]>::from)
-        });
+    {
+        let mut slot = lock_std(&cell);
+        match &*slot {
+            GzipCell::Ready(done) => return done.clone(),
+            GzipCell::Computing => return None,
+            GzipCell::Empty => *slot = GzipCell::Computing,
+        }
     }
-    slot.clone().flatten()
+    let done = if bytes.len() < 1024 {
+        None
+    } else {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(
+            Vec::new(), flate2::Compression::best());
+        encoder.write_all(bytes).ok()
+            .and_then(|()| encoder.finish().ok())
+            .filter(|gz| gz.len() * 10 < bytes.len() * 9)
+            .map(Arc::<[u8]>::from)
+    };
+    *lock_std(&cell) = GzipCell::Ready(done.clone());
+    done
 }
 
 fn asset_response(
@@ -14719,7 +15228,9 @@ fn push_encrypt(sub: &PushSub, payload: &[u8]) -> Option<Vec<u8>> {
 fn push_curl_args(endpoint: &str, headers: &[(String, String)]) -> Vec<String> {
     let mut args: Vec<String> = [
         // -q primeiro (item 25): sem ~/.curlrc injetando opção
-        "-q", "-sS", "-m", "15", "--max-redirs", "0",
+        // --globoff: endpoint com [1-100] não multiplica o POST
+        // assinado (status concatenado ainda liberava a rajada)
+        "-q", "--globoff", "-sS", "-m", "15", "--max-redirs", "0",
         "--proto", "=https", "--noproxy", "*",
         "-o", if cfg!(windows) { "NUL" } else { "/dev/null" },
         "-w", "%{http_code}",
@@ -14827,6 +15338,13 @@ async fn send_push_to_name_filtered(
         while index < subs.len() && jobs.len() < PUSH_MAX_CONCURRENT {
             let sub = &subs[index];
             index += 1;
+            // valida ANTES de consumir vaga/orçamento: inscrição
+            // morta/inválida não queima o teto por minuto de quem
+            // tem aparelho válido esperando no mesmo lote
+            if !valid_push_endpoint(&sub.endpoint) {
+                dead.push(sub.endpoint.clone());
+                continue;
+            }
             // item 26: teto global — simultâneos (semáforo) e por
             // minuto (janela); excesso é descartado, não enfileira
             // curl sem fim atrás de rajada de menções
@@ -14845,10 +15363,6 @@ async fn send_push_to_name_filtered(
                     break;
                 }
                 log.push(now);
-            }
-            if !valid_push_endpoint(&sub.endpoint) {
-                dead.push(sub.endpoint.clone());
-                continue;
             }
             let (Some(jwt), Some(body)) = (
                 vapid_jwt(&priv_b64, &sub.endpoint, now_s),
@@ -15359,17 +15873,26 @@ struct UploadIdentity {
 /// no mesmo instante do registro (sem janela entre conferir e
 /// commitar). proven_owner/known_online vem da presenca lida logo
 /// antes da trava (excecao do dono e identidade conhecida).
+/// Contexto do commit além da identidade (presença lida logo
+/// antes da trava + destino do anexo).
+struct UploadCommitContext<'a> {
+    proven_owner: bool,
+    known_online: bool,
+    require_known: bool,
+    context_kind: &'a str,
+    context_id: &'a str,
+}
 fn upload_commit_refusal(
     state: &SharedState,
     data: &PersistedData,
     identity: &UploadIdentity,
-    proven_owner: bool,
-    known_online: bool,
-    require_known: bool,
-    context_kind: &str,
-    context_id: &str,
+    ctx: UploadCommitContext<'_>,
     now: i64,
 ) -> Option<(StatusCode, &'static str)> {
+    let UploadCommitContext {
+        proven_owner, known_online, require_known,
+        context_kind, context_id,
+    } = ctx;
     if identity.senha_epoch != state.senha_epoch.load(Ordering::Relaxed) {
         return Some((StatusCode::UNAUTHORIZED,
             "A senha de entrada mudou durante o envio. Entre de novo pelo app e tente outra vez."));
@@ -16150,8 +16673,12 @@ async fn handle_upload_kind(
         };
         let mut data = state.data.lock().await;
         if let Some((status, msg)) = upload_commit_refusal(
-            state, &data, &identity, proven_owner, known_online, true,
-            &meta.context_kind, &meta.context_id, now_ms(),
+            state, &data, &identity,
+            UploadCommitContext {
+                proven_owner, known_online, require_known: true,
+                context_kind: &meta.context_kind,
+                context_id: &meta.context_id,
+            }, now_ms(),
         ) {
             return json_error(status, msg);
         }
@@ -16194,8 +16721,11 @@ async fn handle_upload_kind(
         };
         let mut data = state.data.lock().await;
         if let Some((status, msg)) = upload_commit_refusal(
-            state, &data, &identity, proven_owner, known_online,
-            true, "", "", now_ms())
+            state, &data, &identity,
+            UploadCommitContext {
+                proven_owner, known_online, require_known: true,
+                context_kind: "", context_id: "",
+            }, now_ms())
         {
             drop(data);
             remove_upload_if_unreferenced(state, &id).await;
@@ -16378,7 +16908,11 @@ async fn upload_server_icon(
     {
         let mut data = state.data.lock().await;
         if let Some((status, msg)) = upload_commit_refusal(
-            &state, &data, &identity, true, true, false, "", "", now_ms(),
+            &state, &data, &identity,
+            UploadCommitContext {
+                proven_owner: true, known_online: true,
+                require_known: false, context_kind: "", context_id: "",
+            }, now_ms(),
         ) {
             return json_error(status, msg);
         }
@@ -16418,21 +16952,30 @@ async fn upload_server_icon(
         return json_error(StatusCode::INTERNAL_SERVER_ERROR,
             "Não consegui guardar o ícone no servidor.");
     }
-    // item 3: revogacao durante a escrita nao troca o icone
-    {
-        let refusal = {
-            let data = state.data.lock().await;
-            upload_commit_refusal(
-                &state, &data, &identity, true, true, false, "", "",
-                now_ms())
-        };
-        if let Some((status, msg)) = refusal {
+    // item 3/14: revogação durante a escrita não troca o ícone —
+    // reconferência e aplicação sob a MESMA trava (antes eram
+    // duas travas com janela entre conferir e aplicar, ao
+    // contrário do avatar/banner que já fazia certo).
+    let old_icon_url = {
+        let mut data = state.data.lock().await;
+        if let Some((status, msg)) = upload_commit_refusal(
+            &state, &data, &identity,
+            UploadCommitContext {
+                proven_owner: true, known_online: true,
+                require_known: false, context_kind: "", context_id: "",
+            }, now_ms())
+        {
+            drop(data);
             remove_upload_if_unreferenced(&state, &id).await;
             return json_error(status, msg);
         }
-    }
-    let old_icon_url = {
-        let mut data = state.data.lock().await;
+        if !data.uploads.contains_key(&id) {
+            // registro sumiu durante a escrita (limpeza de órfãos):
+            // não aponta o ícone p/ arquivo que não existe mais
+            drop(data);
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR,
+                "Não consegui guardar o ícone no servidor.");
+        }
         let old_icon_url = data.server.icon.replace(url.clone());
         push_owner_log(&mut data, OwnerLogEntry {
             id: Uuid::new_v4().to_string(),
@@ -16858,9 +17401,14 @@ fn upload_authorized(
             });
             referenced || mine
         }
-        // legado sem contexto: vale a referência atual, se houver
+        // legado sem contexto: vale a referência atual, se houver.
+        // Varredura de perfis só p/ kind de perfil: anexo de
+        // chat/DM legado não paga O(perfis) a cada download (e
+        // perfil apontando p/ anexo de chat não libera o anexo).
         _ => {
-            if profile_referenced() {
+            if matches!(meta.kind.as_str(), "avatar" | "banner")
+                && profile_referenced()
+            {
                 return true;
             }
             for (channel_id, list) in &data.messages {
@@ -16963,8 +17511,10 @@ async fn serve_upload(
         .min(if meta.size > 0 { meta.size } else { file_len });
     // Item 20 (pós-2.23.0): ETag + revalidação. A autorização já
     // foi conferida acima (sem sessão/contexto é 404, nem 304
-    // vaza existência); cache privado de 1 dia revalida com
-    // If-None-Match e recebe 304 sem corpo se nada mudou.
+    // vaza existência). Cache é "no-cache": o navegador revalida
+    // TODA vez (304 sem corpo se nada mudou) e cada revalidação
+    // reautoriza — antes max-age=86400 servia 1 dia sem conferir
+    // de novo, mesmo após ban/revogação/canal privatizado.
     let etag = upload_etag(&meta.id, byte_cap, mtime_ms);
     if headers.get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
@@ -16976,7 +17526,7 @@ async fn serve_upload(
             [
                 (header::ETAG, etag),
                 (header::CACHE_CONTROL,
-                 "private, max-age=86400, must-revalidate".to_string()),
+                 "private, no-cache, must-revalidate".to_string()),
             ],
             Body::empty(),
         ).into_response();
@@ -17079,7 +17629,7 @@ async fn serve_upload(
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (header::CONTENT_DISPOSITION, disposition),
             (header::CACHE_CONTROL,
-             "private, max-age=86400, must-revalidate".to_string()),
+             "private, no-cache, must-revalidate".to_string()),
             (header::ETAG, etag),
             (header::CONTENT_LENGTH, range_len.to_string()),
             (header::ACCEPT_RANGES, "bytes".to_string()),
@@ -20552,7 +21102,7 @@ async fn handle_event(
                     // anexo da mensagem apagada: se ninguém mais
                     // referencia, o arquivo sai do disco junto
                     if let Some(att) = &msg.attachment {
-                        if !referenced_upload_ids(&data).contains(&att.id) {
+                        if !upload_is_referenced(&data, &att.id) {
                             attachment_to_delete = data.uploads.remove(&att.id);
                             if let Some(meta) = &attachment_to_delete {
                                 uploads_counter_sub(&mut data, meta.size);
@@ -22637,7 +23187,7 @@ async fn handle_event(
                 if let Some((_mine, _other, msg)) = &removed {
                     // anexo órfão sai do disco/registro, igual ao canal
                     if let Some(att) = &msg.attachment {
-                        if !referenced_upload_ids(&data).contains(&att.id) {
+                        if !upload_is_referenced(&data, &att.id) {
                             attachment_to_delete = data.uploads.remove(&att.id);
                             if let Some(meta) = &attachment_to_delete {
                                 uploads_counter_sub(&mut data, meta.size);
@@ -27603,12 +28153,13 @@ mod tests {
         assert_eq!(register_auth_failure(&mut map, &key, t0 + 4), Some(5));
         assert_eq!(auth_retry_after(&map, &key, t0 + 4), Some(5));
         assert_eq!(auth_retry_after(&map, &key, t0 + 4 + 4000), Some(1));
-        // item 6 (2.20.0): variar o apelido NÃO contorna o balde da
-        // senha do servidor/dono (IP+escopo). Outro IP: livre.
-        // Escopo dono: separado. Código pessoal: por apelido.
+        // balde duplo: o primário é IP+apelido — atrás de NAT o
+        // erro do Rafa não tranca a Bia no mesmo IP; o agregado
+        // escopo|IP (20) é quem barra variar o apelido (teste
+        // próprio abaixo). Outro IP: livre. Dono: separado.
         assert_eq!(
             auth_retry_after(&map, &auth_key("servidor", "203.0.113.7", "Bia"), t0 + 4),
-            Some(5)
+            None
         );
         assert_eq!(
             auth_retry_after(&map, &auth_key("codigo", "203.0.113.7", "Bia"), t0 + 4),
@@ -32411,12 +32962,8 @@ mod tests {
         let now = now_ms();
         {
             let data = state.data.blocking_lock();
-            assert!(upload_commit_refusal(
-                &state, &data, &identity, false, false, true,
-                "", "", now).is_none());
-            assert!(upload_commit_refusal(
-                &state, &data, &identity, false, false, true,
-                "channel", "canal-que-nao-existe", now).is_some());
+            assert!(upload_commit_refusal(&state, &data, &identity, UploadCommitContext { proven_owner: false, known_online: false, require_known: true, context_kind: "", context_id: "" }, now).is_none());
+            assert!(upload_commit_refusal(&state, &data, &identity, UploadCommitContext { proven_owner: false, known_online: false, require_known: true, context_kind: "channel", context_id: "canal-que-nao-existe" }, now).is_some());
         }
         // ban durante o envio
         {
@@ -32424,18 +32971,14 @@ mod tests {
             upsert_ban(&mut data, BanRecord {
                 name: "Bia".into(), user_id: "u-bia".into(),
                 ..Default::default() });
-            assert!(upload_commit_refusal(
-                &state, &data, &identity, false, false, true,
-                "", "", now).is_some());
+            assert!(upload_commit_refusal(&state, &data, &identity, UploadCommitContext { proven_owner: false, known_online: false, require_known: true, context_kind: "", context_id: "" }, now).is_some());
             data.bans.clear();
         }
         // senha trocada durante o envio (epoch subiu)
         state.senha_epoch.fetch_add(1, Ordering::Relaxed);
         {
             let data = state.data.blocking_lock();
-            assert!(upload_commit_refusal(
-                &state, &data, &identity, false, false, true,
-                "", "", now).is_some());
+            assert!(upload_commit_refusal(&state, &data, &identity, UploadCommitContext { proven_owner: false, known_online: false, require_known: true, context_kind: "", context_id: "" }, now).is_some());
         }
         state.senha_epoch.fetch_sub(1, Ordering::Relaxed);
         // convite revogado durante o envio
@@ -32450,22 +32993,16 @@ mod tests {
                 bound_user_ids: vec!["u-bia".into()],
                 ..Default::default()
             });
-            assert!(upload_commit_refusal(
-                &state, &data, &identity_invite, false, false, true,
-                "", "", now).is_some());
+            assert!(upload_commit_refusal(&state, &data, &identity_invite, UploadCommitContext { proven_owner: false, known_online: false, require_known: true, context_kind: "", context_id: "" }, now).is_some());
             data.invites[0].revoked = false;
-            assert!(upload_commit_refusal(
-                &state, &data, &identity_invite, false, false, true,
-                "", "", now).is_none());
+            assert!(upload_commit_refusal(&state, &data, &identity_invite, UploadCommitContext { proven_owner: false, known_online: false, require_known: true, context_kind: "", context_id: "" }, now).is_none());
         }
         // codigo pessoal definido durante o envio muda o fingerprint
         {
             let mut data = state.data.blocking_lock();
             data.profiles.entry(profile_key("Bia")).or_default()
                 .pin_hash = Some("hash-novo".into());
-            assert!(upload_commit_refusal(
-                &state, &data, &identity, false, false, true,
-                "", "", now).is_some());
+            assert!(upload_commit_refusal(&state, &data, &identity, UploadCommitContext { proven_owner: false, known_online: false, require_known: true, context_kind: "", context_id: "" }, now).is_some());
         }
     }
 
@@ -32594,4 +33131,138 @@ mod tests {
         assert_eq!(clients["c3"].presence.name, "Bia");
     }
 
+
+    #[test]
+    fn curl_globoff_nos_tres_usos() {
+        // item 1: sem --globoff, [1-100]/[1-100] vira até 10 mil
+        // requisições; os três curl do servidor levam a flag,
+        // com -q primeiro e "--" imediatamente antes da URL
+        let url = parse_preview_url(
+            "https://example.com/[1-100]/[1-100]").unwrap();
+        let args = preview_curl_args(
+            &url, "203.0.113.7".parse().unwrap());
+        assert_eq!(args[0], "-q");
+        assert!(args.contains(&"--globoff".to_string()), "{:?}", args);
+        assert_eq!(args[args.len() - 2], "--");
+        assert!(args[args.len() - 1].contains("[1-100]"));
+        let args = yt_curl_args("dQw4w9WgXcQ");
+        assert_eq!(args[0], "-q");
+        assert!(args.contains(&"--globoff".to_string()), "{:?}", args);
+        assert_eq!(args[args.len() - 2], "--");
+        let args = push_curl_args(
+            "https://fcm.googleapis.com/[1-100]", &[]);
+        assert_eq!(args[0], "-q");
+        assert!(args.contains(&"--globoff".to_string()), "{:?}", args);
+        assert_eq!(args[args.len() - 2], "--");
+        assert_eq!(args[args.len() - 1],
+                   "https://fcm.googleapis.com/[1-100]");
+    }
+
+    #[test]
+    fn estimativa_conta_escape_json_real() {
+        // item 2: controle = \u00XX (6 bytes), aspas/barra = 2
+        let nasty = "\u{1}\u{2}\n\"\\ç";
+        assert_eq!(json_string_bytes(nasty),
+                   serde_json::to_string(nasty).unwrap().len());
+        assert_eq!(json_string_bytes(&"\u{1}".repeat(2_000)),
+                   2 + 12_000);
+        // mensagem de controles: estimativa cobre o serializado
+        let mut data = default_data();
+        let msg = ChatMessage {
+            id: "m1".into(), channel_id: "geral".into(),
+            author: "Ze".into(), author_id: "u-ze".into(),
+            content: "\u{1}".repeat(2_000), timestamp: 1,
+            edited: false, reactions: vec![], reply_to: None,
+            attachment: None, system: false, link_preview: None,
+            mention_everyone: false, mention_role_ids: vec![],
+        };
+        assert!(estimated_chat_message_bytes(&msg)
+            >= serde_json::to_string(&msg).unwrap().len());
+        data.messages.insert("geral".into(), vec![msg]);
+        assert!(estimated_data_bytes(&data)
+            >= serde_json::to_string(&data).unwrap().len());
+    }
+
+    #[test]
+    fn previa_charset_e_tag_com_aspas() {
+        // charset windows-1252 declarado: ç/ã/aspas curvas certos
+        let body = b"<title>Promo\xe7\xe3o \x93imperd\xedvel\x94</title>";
+        let html = decode_preview_body(
+            body, "text/html; charset=windows-1252");
+        assert!(html.contains("Promoção “imperdível”"), "{}", html);
+        // sem charset no header, <meta charset> manda
+        let body = b"<meta charset=iso-8859-1><title>A\xe7\xe3o</title>";
+        assert!(decode_preview_body(body, "text/html")
+            .contains("Ação"));
+        // utf-8 continua utf-8
+        assert!(decode_preview_body(
+            "Ação".as_bytes(), "text/html; charset=utf-8")
+            .contains("Ação"));
+        // '>' dentro de atributo entre aspas não corta a meta
+        let url = parse_preview_url("https://example.com/p").unwrap();
+        let html = "<meta property=\"og:title\" \
+                    content=\"a > b: título\">";
+        let preview = parse_link_preview_html(html, &url).unwrap();
+        assert_eq!(preview.title, "a > b: título");
+    }
+
+    #[test]
+    fn balde_senha_nat_agregado_barra_variar_apelido() {
+        // primário por apelido não tranca o NAT; agregado do IP
+        // bloqueia no 20º erro mesmo variando o apelido
+        let mut map: HashMap<String, AuthAttempts> = HashMap::new();
+        let t0 = 2_000_000;
+        for i in 0..19 {
+            let key = auth_key(
+                "servidor", "203.0.113.7", &format!("nome{}", i));
+            assert_eq!(register_auth_failure(&mut map, &key, t0 + i),
+                       None);
+        }
+        let key = auth_key("servidor", "203.0.113.7", "nome19");
+        assert_eq!(register_auth_failure(&mut map, &key, t0 + 19),
+                   Some(5));
+        // agora qualquer apelido nesse IP espera; outro IP, livre
+        assert_eq!(auth_retry_after(
+            &map, &auth_key("servidor", "203.0.113.7", "Bia"), t0 + 19),
+            Some(5));
+        assert_eq!(auth_retry_after(
+            &map, &auth_key("servidor", "198.51.100.9", "Bia"), t0 + 19),
+            None);
+    }
+
+    #[test]
+    fn referencia_upload_consulta_pontual() {
+        let mut data = default_data();
+        assert!(!upload_is_referenced(&data, "anexo1"));
+        data.server.icon = Some("/uploads/anexo1".into());
+        assert!(upload_is_referenced(&data, "anexo1"));
+        data.server.icon = None;
+        let profile = data.profiles.entry("bia".into()).or_default();
+        profile.avatar = Some("/uploads/anexo2".into());
+        assert!(upload_is_referenced(&data, "anexo2"));
+        assert!(!upload_is_referenced(&data, "anexo3"));
+    }
+
+    #[test]
+    fn frame_guard_fronteiras_exatas() {
+        // MAX_*_PER_WINDOW = quadros ACEITOS na janela (fecha no
+        // seguinte); strikes fecham NO N-ésimo. Bytes: exatamente
+        // o orçamento cabe, um byte além fecha.
+        let mut guard = FrameGuard::default();
+        for _ in 0..MAX_CONTROL_FRAMES_PER_WINDOW {
+            assert_eq!(
+                guard.check_control(true, "ping", 0, 1_000),
+                FrameDecision::Accept { renew: false });
+        }
+        assert_eq!(guard.check_control(true, "ping", 0, 1_000),
+                   FrameDecision::Close);
+        let mut guard = FrameGuard::default();
+        for _ in 0..MAX_OVERSIZED_STRIKES - 1 {
+            assert_eq!(
+                guard.check_control(true, "binary", 10, 1_000),
+                FrameDecision::Accept { renew: false });
+        }
+        assert_eq!(guard.check_control(true, "binary", 10, 1_000),
+                   FrameDecision::Close);
+    }
 }

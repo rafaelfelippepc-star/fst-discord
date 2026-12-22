@@ -992,6 +992,8 @@ function conferirPublicacao(versao) {
         "no meio da gravacao anterior): serao regravados na " +
         "publicacao antes do commit.");
     }
+    console.log("A migracao de seguranca do tauri.conf.json roda " +
+      "tambem na retomada (pubkey real preservada).");
   } else {
     console.log(`Nova versao: ${versao} (maior que a atual).`);
   }
@@ -1058,14 +1060,16 @@ function publicar(versao) {
   let e = estadoPublicacao(versao);
   sincronizarComOrigin();
   e = estadoPublicacao(versao);
-  if (!e.retomar) {
-    gravar(preparar("versao", versao), { backupTauri: true });
-  } else if (!versoesCompletas(versoesArquivos(), versao)) {
-    // Retomada com lockfile velho (12): regrava TODOS os arquivos
-    // de versao, nao so package/Cargo — commit com lock divergente
-    // quebrava o CI (--locked/npm ci) depois do push.
-    gravar(preparar("versao", versao), { backupTauri: true });
-  }
+  // Pos-2.28.0 item 34: preparar SEMPRE, inclusive retomada com
+  // versao ja completa nos arquivos. Pular quando completo
+  // pulava tambem a MIGRACAO DE SEGURANCA do tauri.conf
+  // (tauriMigrado: withGlobalTauri/CSP/assetProtocol/NSIS) — conf
+  // antigo/inseguro com a versao certa publicava como estava.
+  // preparar e idempotente e gravar so escreve o que mudou,
+  // preservando a pubkey real (tauriMigrado confere e para se ela
+  // mudaria); lockfile velho de retomada (12) tambem se corrige
+  // aqui, como antes.
+  gravar(preparar("versao", versao), { backupTauri: true });
   adicionarPublicaveis();
   const staged = git(["diff", "--cached", "--name-only"]).trim();
   if (staged) {

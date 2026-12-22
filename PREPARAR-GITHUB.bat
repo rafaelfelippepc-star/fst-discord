@@ -68,6 +68,17 @@ if errorlevel 1 (
 rem --- chave de assinatura das atualizacoes (fora do repositorio) ---
 set "CHAVE_DIR=%USERPROFILE%\.fst"
 if not exist "%CHAVE_DIR%" mkdir "%CHAVE_DIR%"
+rem Pos-2.28.0 item 31: pasta da chave com ACL RESTRITA (so este
+rem usuario + SYSTEM, sem heranca). Pasta pre-criada com ACL larga
+rem (ou perfil compartilhado) deixava outro usuario local ler a
+rem chave privada. Falha aqui PARA antes de gerar/copiar chave.
+icacls "%CHAVE_DIR%" /inheritance:r /grant:r "%USERDOMAIN%\%USERNAME%:(OI)(CI)F" /grant:r "SYSTEM:(OI)(CI)F" >nul
+if errorlevel 1 (
+  echo [ERRO] Nao consegui restringir as permissoes de %CHAVE_DIR%
+  echo        ^(so o seu usuario deveria ler a chave^). Nada foi gerado
+  echo        nem copiado. Confira a pasta e rode de novo.
+  pause & exit /b 1
+)
 if not exist "%CHAVE_DIR%\updater.key" (
   echo.
   echo Gerando a chave de assinatura das atualizacoes...
@@ -106,6 +117,16 @@ if not exist "%CHAVE_DIR%\updater.key" (
   echo Chave de assinatura ja existe em %CHAVE_DIR%\updater.key - reusando.
 )
 
+rem Arquivos da chave tambem restritos (item 31), gerados agora ou
+rem reusados de rodada antiga com ACL larga.
+icacls "%CHAVE_DIR%\updater.key" /inheritance:r /grant:r "%USERDOMAIN%\%USERNAME%:F" /grant:r "SYSTEM:F" >nul
+if errorlevel 1 (
+  echo [ERRO] Nao consegui restringir as permissoes da chave privada.
+  echo        Nada foi enviado nem copiado. Confira %CHAVE_DIR% e rode de novo.
+  pause & exit /b 1
+)
+if exist "%CHAVE_DIR%\updater.key.pub" icacls "%CHAVE_DIR%\updater.key.pub" /inheritance:r /grant:r "%USERDOMAIN%\%USERNAME%:F" /grant:r "SYSTEM:F" >nul
+
 rem --- grava chave publica + endereco do GitHub no app ---
 rem Item 5: SEMPRE atualiza (repo/chave trocados nao ficam velhos),
 rem valida a chave antes e so diz sucesso depois de reler o arquivo
@@ -127,7 +148,26 @@ if errorlevel 1 (
 
 rem --- primeiro envio do codigo ---
 if not exist .git git init -b main
-git config user.name >nul 2>nul || git config user.name "Rafael"
+rem Pos-2.28.0 item 31: user.name nao e fixo no script (commit
+rem saia com nome de outra pessoa p/ quem reusasse o pacote).
+rem Sem config, pergunta; Enter usa o dono do repositorio.
+git config user.name >nul 2>nul
+if errorlevel 1 (
+  set "DONO_REPO="
+  for /f "tokens=3 delims=/" %%O in ("!REPO_URL!") do set "DONO_REPO=%%O"
+  set "NOME_GIT="
+  set /p "NOME_GIT=Seu nome p/ os commits (Enter = !DONO_REPO!): "
+  if not defined NOME_GIT set "NOME_GIT=!DONO_REPO!"
+  if not defined NOME_GIT (
+    echo [ERRO] Sem nome p/ commit. Configure: git config user.name "Seu Nome"
+    pause & exit /b 1
+  )
+  git config user.name "!NOME_GIT!"
+  if errorlevel 1 (
+    echo [ERRO] Nao consegui gravar o user.name. Nada foi enviado.
+    pause & exit /b 1
+  )
+)
 rem EMAIL limpo antes (22): herdado do ambiente, ele sobrescrevia
 rem o user.email ja configurado mesmo sem o set /p rodar.
 set "EMAIL="

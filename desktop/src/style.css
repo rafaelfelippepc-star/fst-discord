@@ -39,7 +39,7 @@ button.capture.capturing { background: #5865f2; }
 label.check { display: flex; gap: 8px; align-items: center; padding: 6px 0; cursor: pointer; }
 #status { min-height: 20px; font-size: 14px; }
 #status.ok { color: #57f287; }
-#status.erro { color: #ed4245; }
+#status.erro { color: #ff7a7d; } /* 5,47:1 na secao, 6,54:1 no fundo (item 13) */
 
 /* Tela de carregando (janela principal procurando/conectando):
    propria, sem os campos de configuracao. */
@@ -66,7 +66,7 @@ label.check { display: flex; gap: 8px; align-items: center; padding: 6px 0; curs
   margin: 0; max-width: 440px; color: #b5bac1;
   font-size: 14px; line-height: 1.5;
 }
-#carregando-detalhe.erro { color: #ed4245; }
+#carregando-detalhe.erro { color: #ff7a7d; }
 button.link-discreto {
   background: none; color: #b5bac1; padding: 6px 10px;
   font-size: 13px; text-decoration: underline; text-underline-offset: 3px;

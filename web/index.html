@@ -105,10 +105,11 @@ try {
       <button class="head-btn neutral" id="btn-search-mobile" title="Buscar nas mensagens carregadas deste canal" data-tip="Buscar" aria-label="Buscar nas mensagens carregadas deste canal" aria-expanded="false" aria-controls="search-input"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg></button>
       <input id="search-input" type="search" enterkeyhint="search" placeholder="Buscar nas mensagens carregadas" autocomplete="off"
         aria-label="Buscar nas mensagens já carregadas deste canal" aria-controls="search-panel" aria-expanded="false" title="Busca só nas mensagens já carregadas deste canal (role para cima para carregar as antigas)">
-      <span id="conn-status" class="conn-off" role="status" title="Conexão: conectando…" aria-label="Conexão: conectando…">conectando…</span>
+      <!-- pós-2.28.0 (7): sem role=status — o contador de reconexão anunciava a cada segundo; conectar/desconectar anuncia via announce() -->
+      <span id="conn-status" class="conn-off" aria-live="off" title="Conexão: conectando…" aria-label="Conexão: conectando…">conectando…</span>
       <div id="mentions-panel" class="head-panel hidden" role="dialog" aria-label="Menções"></div>
       <div id="pins-panel" class="head-panel hidden" role="dialog" aria-label="Mensagens fixadas"></div>
-      <div id="search-panel" class="head-panel hidden" role="dialog" aria-label="Resultados da busca" aria-live="polite" aria-busy="false"></div>
+      <div id="search-panel" class="head-panel hidden" role="dialog" aria-label="Resultados da busca" aria-busy="false"></div>
     </header>
 
     <div id="mobile-stage-chat-seg" class="hidden" role="tablist" aria-label="Palco ou chat">
@@ -155,7 +156,7 @@ try {
                 <span class="yt-vol-label">Meu volume</span> <input id="yt-volume" type="range" min="0" max="100" value="80" aria-label="Meu volume do YouTube (só para você)" data-unit="%">
               </label>
               <button class="vc-btn hidden" id="yt-playpause" type="button" title="Pausar para todos" data-tip="Pausar para todos" aria-label="Pausar para todos">⏸</button>
-              <button class="vc-btn" id="yt-focus" title="Focar o YouTube no centro (Esc volta)" data-tip="Focar YouTube" aria-label="Focar o YouTube no centro" aria-pressed="false"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg></button>
+              <button class="vc-btn" id="yt-focus" data-tip="Focar YouTube" aria-label="Focar o YouTube no centro" aria-pressed="false"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg></button>
               <button class="vc-btn" id="yt-fs" title="Tela cheia" data-tip="Tela cheia" aria-label="Tela cheia"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/></svg></button>
               <button class="vc-btn" id="yt-skip" title="Pular para o próximo da fila" data-tip="Pular" aria-label="Pular"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 5.5v13l8-6.5z"/><line x1="17" y1="5" x2="17" y2="19"/></svg></button>
               <button class="vc-btn danger" id="yt-stop" title="Parar e limpar a fila para todos" data-tip="Parar" aria-label="Parar"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg></button>
@@ -229,7 +230,7 @@ try {
       <section id="chat-panel">
         <div id="messages-wrap">
           <div id="messages-scroll-wrap">
-            <div id="messages" role="log" aria-label="Mensagens"></div>
+            <div id="messages" role="log" aria-live="off" aria-label="Mensagens"></div>
             <button id="new-messages-btn" class="hidden" title="Ir para as mensagens novas">Novas mensagens ↓</button>
           </div>
           <div id="typing-bar" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -277,12 +278,12 @@ try {
     <input id="senha-input" name="password" type="password" placeholder="Senha do servidor ou código de convite" class="hidden" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go">
     <small class="set-sub hidden" id="senha-hint">Recebeu um código de convite (começa com FST-)? Cole ele aqui, no lugar da senha. Ele fica lembrado neste aparelho.</small>
     <label class="field-label hidden" id="pin-label" for="pin-input">Código pessoal</label>
-    <input id="pin-input" name="pin" type="password" placeholder="Seu código pessoal (se seu apelido tiver um)" class="hidden" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go">
+    <input id="pin-input" name="pin" type="password" placeholder="Seu código pessoal (se seu apelido tiver um)" class="hidden" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go">
     <small class="set-sub hidden" id="pin-hint">Este apelido tem código pessoal. Digite o código que você definiu em Configurações → Meu perfil. Esqueceu? Peça para o dono remover em Configurações → Dono do servidor.</small>
     <details id="owner-login-box">
       <summary>Entrar como dono (opcional)</summary>
       <label class="field-label" id="dono-label" for="dono-input">Senha de dono (opcional)</label>
-      <input id="dono-input" name="owner-password" type="password" placeholder="Senha de dono" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go">
+      <input id="dono-input" name="owner-password" type="password" placeholder="Senha de dono" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go">
       <small class="set-sub">Só funciona se o servidor foi iniciado com FST_DONO_SENHA. A senha fica só nesta aba (sessionStorage), nunca salva de forma permanente.</small>
     </details>
     <p id="login-error" class="login-error hidden" role="alert"></p>
@@ -346,10 +347,10 @@ try {
       </label>
       <p class="set-sub" id="pin-status">🔓 Seu apelido não tem código pessoal: quem tiver a senha do servidor pode entrar com ele e ler suas mensagens diretas.</p>
       <label class="set-label hidden" id="pin-current-row">Código pessoal atual
-        <input id="set-pin-current" type="password" maxlength="64" placeholder="Código atual" autocomplete="off">
+        <input id="set-pin-current" type="password" maxlength="64" placeholder="Código atual" autocomplete="current-password">
       </label>
       <label class="set-label">Novo código pessoal (4 a 64 caracteres)
-        <input id="set-pin-new" type="password" maxlength="64" placeholder="Ex.: uma frase só sua" autocomplete="off">
+        <input id="set-pin-new" type="password" maxlength="64" placeholder="Ex.: uma frase só sua" autocomplete="new-password">
       </label>
       <div class="set-test">
         <button class="btn-small" id="set-pin-save">Definir código pessoal</button>

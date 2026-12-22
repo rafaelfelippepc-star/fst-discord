@@ -258,23 +258,49 @@ validar_env_existente() {
         esac
         ;;
       '"'*'"')
-        # Duplas: tira os escapes validos (\\, \", \$, \t, \r,
-        # \n); $ que sobrar esta sem escape e interpolaria.
+        # Duplas (pos-2.28.0 item 28): SO os escapes que o
+        # env_quote grava e o env_get decodifica igual ao Compose
+        # (\\, \", \$, \t, \r). Escape fora disso (\n, \a, \x41,
+        # barra solta no fim) o Compose decodifica de um jeito e
+        # este parser de outro: validar uma senha e subir com
+        # outra. Recusa o ambiguo em vez de adivinhar. $ sem
+        # escape interpolaria; aspa crua fecharia antes.
         resto_senha="${valor_senha:1:${#valor_senha}-2}"
-        resto_senha="${resto_senha//\\\\/}"
-        resto_senha="${resto_senha//\\\"/}"
-        resto_senha="${resto_senha//\\\$/}"
-        resto_senha="${resto_senha//\\t/}"
-        resto_senha="${resto_senha//\\r/}"
-        resto_senha="${resto_senha//\\n/}"
-        case "$resto_senha" in
-          *'$'*|*'"'*)
-            echo "ERRO: $chave_senha em aspas duplas com \$ sem escape"
-            echo "(ou aspa solta) no .env: o Compose mudaria o valor."
-            echo "Escape o $ com barra invertida (ou apague o .env e rode de novo)."
-            exit 1
-            ;;
-        esac
+        local i_senha=0 c_senha prox_senha
+        while [ "$i_senha" -lt "${#resto_senha}" ]; do
+          c_senha="${resto_senha:i_senha:1}"
+          case "$c_senha" in
+            '\')
+              prox_senha="${resto_senha:i_senha+1:1}"
+              case "$prox_senha" in
+                '\'|'"'|'$'|'t'|'r') i_senha=$((i_senha + 2)) ;;
+                *)
+                  echo "ERRO: $chave_senha em aspas duplas com escape"
+                  echo "ambiguo no .env: o Compose e este script"
+                  echo "decodificariam diferente. Use aspas simples ao"
+                  echo "redor da senha (ou apague o .env e rode de novo)."
+                  exit 1
+                  ;;
+              esac
+              ;;
+            '$'|'"')
+              echo "ERRO: $chave_senha em aspas duplas com \$ sem escape"
+              echo "(ou aspa solta) no .env: o Compose mudaria o valor."
+              echo "Escape o $ com barra invertida (ou apague o .env e rode de novo)."
+              exit 1
+              ;;
+            *)
+              # Controle cru (ex.: o placeholder interno do
+              # env_get) tambem diverge entre parsers.
+              if [[ "$c_senha" < " " ]]; then
+                echo "ERRO: $chave_senha com caractere de controle cru"
+                echo "no .env. Use aspas simples (ou apague o .env e rode de novo)."
+                exit 1
+              fi
+              i_senha=$((i_senha + 1))
+              ;;
+          esac
+        done
         ;;
       "'"*|'"'*|*'$'*|*'#'*)
         echo "ERRO: $chave_senha com \$, # ou aspa nao fechada sem"
@@ -365,6 +391,14 @@ gerar_coturn_conf() {
     echo "Sem isso o coturn nao le o segredo e a voz morre."
     exit 1
   fi
+  # Formato conferido (pos-2.28.0 item 30): uma linha so,
+  # static-auth-secret=<64 hex> igual ao TURN_PASS do .env.
+  # grep -qxF com o valor esperado, sem ecoar segredo nenhum.
+  if ! sudo grep -qxF "static-auth-secret=$turn" coturn.conf; then
+    echo "ERRO: coturn.conf gerado nao confere o formato esperado"
+    echo "(static-auth-secret do TURN_PASS). Voz nao subiria certa."
+    exit 1
+  fi
 }
 
 # Versao candidata exata de um pacote (item 30: nada de pacote
@@ -412,12 +446,40 @@ if ! command -v docker >/dev/null 2>&1; then
     "curl=$(versao_candidata curl)" \
     "gnupg=$(versao_candidata gnupg)"
   sudo install -m 0755 -d /etc/apt/keyrings
-  # Chave GPG baixada por HTTPS do dominio oficial (TOFU na
-  # primeira instalacao, 29); depois dela o apt confere a
-  # assinatura de cada pacote do repo.
-  curl -q -fsSL --connect-timeout 10 --max-time 60 --retry 3 \
-    https://download.docker.com/linux/ubuntu/gpg \
-    | sudo gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
+  # Chave GPG baixada por HTTPS do dominio oficial E conferida
+  # contra o fingerprint pinado (pos-2.28.0 item 35): TOFU puro
+  # aceitava qualquer chave que o caminho de rede entregasse na
+  # primeira instalacao, e depois o apt confiava nela p/ sempre.
+  # Fingerprint oficial da chave "Docker Release (CE deb)":
+  # 9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88.
+  # Divergiu (rede adulterada ou Docker trocou a chave) = PARA
+  # sem instalar chave/repo nenhum; atualizar o pin e decisao
+  # consciente de quem mantem o script, nao aceite automatico.
+  DOCKER_GPG_FINGERPRINT="9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
+  chave_tmp="$(mktemp)"
+  if ! curl -q -fsSL --connect-timeout 10 --max-time 60 --retry 3 \
+      https://download.docker.com/linux/ubuntu/gpg -o "$chave_tmp"; then
+    rm -f "$chave_tmp"
+    echo "ERRO: nao consegui baixar a chave GPG do Docker."
+    exit 1
+  fi
+  # Uma chave primaria so, fingerprint exato (fpr do pub; subchave
+  # tem fpr proprio e nao conta).
+  fingerprint_lido="$(gpg --batch --show-keys --with-colons \
+    --with-fingerprint "$chave_tmp" 2>/dev/null \
+    | awk -F: '$1 == "pub" { pubs++ } $1 == "fpr" && !fpr { fpr = $10 }
+               END { if (pubs == 1) print fpr }')"
+  if [ "$fingerprint_lido" != "$DOCKER_GPG_FINGERPRINT" ]; then
+    rm -f "$chave_tmp"
+    echo "ERRO: a chave GPG baixada nao confere o fingerprint"
+    echo "oficial do Docker (esperado $DOCKER_GPG_FINGERPRINT,"
+    echo "veio ${fingerprint_lido:-ilegivel}). Nao instalei chave"
+    echo "nem repositorio nenhum. Confira a rede e, se o Docker"
+    echo "trocou a chave, atualize o pin neste script de proposito."
+    exit 1
+  fi
+  sudo gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg < "$chave_tmp"
+  rm -f "$chave_tmp"
   sudo chmod a+r /etc/apt/keyrings/docker.gpg
   # shellcheck disable=SC1091
   . /etc/os-release
@@ -713,20 +775,80 @@ persistir_regras_fst() {
     printf '*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n' \
       | sudo tee "$arquivo" >/dev/null
   fi
+  # Pos-2.28.0 item 27: a regra tem que cair na tabela *filter,
+  # como PRIMEIRA regra INPUT (antes de REJECT/DROP existente).
+  # O awk antigo ligava "na_filter" no *filter e nunca desligava:
+  # com *filter sem :INPUT (ou tabelas em outra ordem) a regra
+  # podia nascer na tabela seguinte, e copia antiga na tabela
+  # errada fazia o grep pular a insercao certa. Agora: buffer do
+  # arquivo inteiro, remove TODA copia da nossa linha (qualquer
+  # tabela/posicao) e reinsere uma so, no lugar certo; *filter
+  # sem :INPUT ganha a declaracao; sem *filter, cria no fim.
+  # Temporario imprevisivel no mesmo diretorio (nome fixo em
+  # /etc/iptables era previsivel p/ symlink de outro processo).
+  local perm_antes
+  perm_antes="$(sudo stat -c '%a' "$arquivo" 2>/dev/null || echo 644)"
   for regra in "${regras_fst[@]}"; do
     local linha="-A INPUT $regra -j ACCEPT"
-    if ! sudo grep -qxF "$linha" "$arquivo"; then
-      # Insere como PRIMEIRA regra INPUT da tabela *filter (29):
-      # antes do COMMIT podia ficar depois de um REJECT/DROP ja
-      # existente (padrao Oracle) e a regra morria no reboot.
-      sudo awk -v linha="$linha" '
-        /^\*filter$/ { na_filter=1; print; next }
-        na_filter && /^:INPUT / && !feito { print; print linha; feito=1; next }
-        na_filter && /^COMMIT$/ && !feito { print linha; feito=1 }
-        { print }
-        END { if (!feito) { print "*filter"; print ":INPUT ACCEPT [0:0]"; print linha; print "COMMIT" } }
-      ' "$arquivo" | sudo tee "$arquivo.tmp-fst" >/dev/null
-      sudo mv "$arquivo.tmp-fst" "$arquivo"
+    local tmp_regras
+    tmp_regras="$(sudo mktemp "$arquivo.tmp-fst.XXXXXX")"
+    sudo awk -v linha="$linha" '
+      { linhas[++n] = $0 }
+      END {
+        # Localiza a tabela *filter e a declaracao :INPUT dela.
+        tabela = ""; ini_filter = 0; fim_filter = 0; decl_input = 0
+        for (i = 1; i <= n; i++) {
+          l = linhas[i]
+          sub(/\r$/, "", l)
+          if (l ~ /^\*[a-z]+[ \t]*$/) {
+            tabela = substr(l, 2)
+            sub(/[ \t]*$/, "", tabela)
+            if (tabela == "filter" && !ini_filter) ini_filter = i
+            continue
+          }
+          if (tabela == "filter" && l == "COMMIT" && ini_filter && !fim_filter)
+            fim_filter = i
+          if (tabela == "filter" && ini_filter && !fim_filter &&
+              l ~ /^:INPUT[ \t]/ && !decl_input)
+            decl_input = i
+        }
+        inserida = 0
+        for (i = 1; i <= n; i++) {
+          l = linhas[i]
+          sub(/\r$/, "", l)
+          if (l == linha) continue
+          print linhas[i]
+          if (!inserida && decl_input && i == decl_input) {
+            print linha; inserida = 1
+          } else if (!inserida && ini_filter && !decl_input &&
+                     i == ini_filter) {
+            print ":INPUT ACCEPT [0:0]"
+            print linha; inserida = 1
+          }
+        }
+        if (!inserida) {
+          print "*filter"
+          print ":INPUT ACCEPT [0:0]"
+          print ":FORWARD ACCEPT [0:0]"
+          print ":OUTPUT ACCEPT [0:0]"
+          print linha
+          print "COMMIT"
+        }
+      }
+    ' "$arquivo" | sudo tee "$tmp_regras" >/dev/null
+    sudo chmod "$perm_antes" "$tmp_regras"
+    sudo mv "$tmp_regras" "$arquivo"
+    # Confere o resultado: exatamente uma copia, dentro da
+    # *filter e antes do COMMIT dela. Nao conferiu = erro alto,
+    # nao sucesso silencioso com regra morta no reboot.
+    if ! sudo awk -v linha="$linha" '
+      /^\*[a-z]+[ \t]*$/ { tabela = substr($0, 2); sub(/[ \t]*$/, "", tabela); next }
+      $0 == linha { total++; if (tabela == "filter") na_filter++ }
+      END { exit !(total == 1 && na_filter == 1) }
+    ' "$arquivo"; then
+      echo "ERRO: nao consegui persistir a regra '$linha' na"
+      echo "tabela *filter de $arquivo. Confira o arquivo e rode de novo."
+      exit 1
     fi
   done
 }
@@ -775,6 +897,15 @@ if hash_valido "$build_hash" && [ -f "$carimbo_build" ] \
         || [ -n "$(sudo docker compose images -q fst 2>/dev/null)" ]; }; then
   precisa_build=0
 fi
+# Containers que JA existiam antes do up (pos-2.28.0 item 5):
+# sem carimbo, so da p/ assumir "o up criou com a config atual"
+# se nao havia container antes. Container pre-existente +
+# carimbo ausente (apagado, versao antiga, restaurado) com
+# TURN_PASS rotacionado: o up comum NAO recria o coturn (so o
+# conteudo do conf montado mudou), o health passa com o segredo
+# velho em memoria e o carimbo gravava sucesso p/ sempre.
+caddy_id_pre="$(sudo docker compose ps -aq caddy 2>/dev/null || true)"
+coturn_id_pre="$(sudo docker compose ps -aq coturn 2>/dev/null || true)"
 if [ "$precisa_build" = "1" ]; then
   echo "Compilando e subindo (primeira vez demora alguns minutos)..."
   sudo docker compose up -d --build
@@ -787,16 +918,29 @@ fi
 # mudou de verdade. Volumes (certificados/dados) ficam intactos;
 # imagens pinadas por digest nao flutuam sozinhas — atualizar e
 # deliberado, trocando o digest no docker-compose.yml.
-# Carimbo do que esta valendo: sem ele (primeira rodada), o up
-# acima ja criou os containers com a config atual. O carimbo so
-# e gravado DEPOIS das conferencias de saude/TURN/HTTPS abaixo:
-# gravar antes marcava config como aplicada mesmo com a subida
-# falhando, e a rodada seguinte nao recriava mais nada.
+# Carimbo do que esta valendo: sem ele E sem container anterior,
+# o up acima ja criou com a config atual. Sem carimbo MAS com
+# container pre-existente que o up nao recriou, a config em
+# memoria e desconhecida: recria p/ valer a atual (item 5).
+# O carimbo so e gravado DEPOIS das conferencias de
+# saude/TURN/HTTPS abaixo: gravar antes marcava config como
+# aplicada mesmo com a subida falhando, e a rodada seguinte nao
+# recriava mais nada.
 recriar_se_mudou() {
-  local servico="$1" hash="$2" id_antes id_depois
-  [ -f "$carimbo" ] || return 0
-  grep -qx "$servico $hash" "$carimbo" && return 0
-  echo "$servico: config mudou, recriando p/ valer."
+  local servico="$1" hash="$2" id_pre="${3:-}" id_antes id_depois
+  if [ -f "$carimbo" ]; then
+    grep -qx "$servico $hash" "$carimbo" && return 0
+    echo "$servico: config mudou, recriando p/ valer."
+  else
+    [ -n "$id_pre" ] || return 0
+    id_antes="$(sudo docker compose ps -q "$servico" 2>/dev/null || true)"
+    # O up ja recriou (ID trocou): config atual ja esta valendo.
+    if [ -n "$id_antes" ] && [ "$id_antes" != "$id_pre" ]; then
+      return 0
+    fi
+    echo "$servico: sem carimbo e container anterior nao recriado"
+    echo "pelo up; recriando p/ a config atual valer de verdade."
+  fi
   id_antes="$(sudo docker compose ps -q "$servico" 2>/dev/null || true)"
   sudo docker compose up -d --no-deps --force-recreate "$servico"
   id_depois="$(sudo docker compose ps -q "$servico" 2>/dev/null || true)"
@@ -811,8 +955,8 @@ recriar_se_mudou() {
     exit 1
   fi
 }
-recriar_se_mudou caddy "$caddy_hash"
-recriar_se_mudou coturn "$coturn_hash"
+recriar_se_mudou caddy "$caddy_hash" "$caddy_id_pre"
+recriar_se_mudou coturn "$coturn_hash" "$coturn_id_pre"
 
 # Healthcheck de verdade (Etapa D item 59): so anuncia "no ar"
 # depois que o servidor responde dentro do container; se nao

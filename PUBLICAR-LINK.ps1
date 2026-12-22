@@ -94,39 +94,51 @@ function Publicar-Link([string]$NovoLink, [string]$Esperado = '') {
   # esta publicado. Zerar antes apagava o link local de outra
   # ligacao quando a limpeza era recusada pelo compare-e-limpa.
   # Limpar so zera o local se ele for o link desta ligacao.
+  # Pos-2.28.0 item 18: gravar o link LOCAL nunca lanca excecao.
+  # Arquivo travado/somente-leitura com ErrorActionPreference
+  # Stop matava o VIGIA inteiro (sem limpar link nem encerrar
+  # orfaos) em vez de so falhar esta publicacao. Devolve $true/
+  # $false e quem chama propaga: sucesso remoto com falha local
+  # vira publicacao falhada (o retry do vigia tenta de novo).
   $gravarLocal = {
-    $caminhoLocal = Join-Path $PSScriptRoot 'link-atual.txt'
-    if ($NovoLink) {
-      [IO.File]::WriteAllText($caminhoLocal,
-        $NovoLink + "`n", (New-Object Text.UTF8Encoding $false))
-    } else {
-      $localAtual = ''
-      if (Test-Path $caminhoLocal) {
-        # PS 5.1: Get-Content -Raw de arquivo VAZIO devolve $null
-        # e .Trim() em $null derrubava a limpeza (link-atual.txt
-        # vazio e o estado normal sem link).
-        $conteudoLocal = Get-Content -Raw $caminhoLocal
-        if ($conteudoLocal) { $localAtual = $conteudoLocal.Trim() }
-      }
-      if (-not $localAtual -or
-          ($Esperado -and $localAtual -eq $Esperado.Trim())) {
+    try {
+      $caminhoLocal = Join-Path $PSScriptRoot 'link-atual.txt'
+      if ($NovoLink) {
         [IO.File]::WriteAllText($caminhoLocal,
-          '', (New-Object Text.UTF8Encoding $false))
+          $NovoLink + "`n", (New-Object Text.UTF8Encoding $false))
+      } else {
+        $localAtual = ''
+        if (Test-Path $caminhoLocal) {
+          # PS 5.1: Get-Content -Raw de arquivo VAZIO devolve $null
+          # e .Trim() em $null derrubava a limpeza (link-atual.txt
+          # vazio e o estado normal sem link).
+          $conteudoLocal = Get-Content -Raw $caminhoLocal
+          if ($conteudoLocal) { $localAtual = $conteudoLocal.Trim() }
+        }
+        if (-not $localAtual -or
+            ($Esperado -and $localAtual -eq $Esperado.Trim())) {
+          [IO.File]::WriteAllText($caminhoLocal,
+            '', (New-Object Text.UTF8Encoding $false))
+        }
       }
+      return $true
+    } catch {
+      Write-Host "[AVISO] Nao consegui gravar o link-atual.txt local ($($_.Exception.Message)); publicacao marcada como falhada, vigia segue vivo."
+      return $false
     }
   }
   if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-    & $gravarLocal; return $false
+    $null = & $gravarLocal; return $false
   }
   if (-not (Test-Path (Join-Path $PSScriptRoot '.git'))) {
-    & $gravarLocal; return $false
+    $null = & $gravarLocal; return $false
   }
-  if (-not (Repo-Confere)) { & $gravarLocal; return $false }
+  if (-not (Repo-Confere)) { $null = & $gravarLocal; return $false }
   try {
   foreach ($tentativa in 1..2) {
     $env:GIT_HTTP_LOW_SPEED_LIMIT='1'; $env:GIT_HTTP_LOW_SPEED_TIME='20'; git fetch -q origin main 2>$null
     if ($LASTEXITCODE -ne 0) {
-      & $gravarLocal
+      $null = & $gravarLocal
       Write-Host '[AVISO] Sem contato com o GitHub: link gravado local, nao publicado.'
       return $false
     }
@@ -135,15 +147,14 @@ function Publicar-Link([string]$NovoLink, [string]$Esperado = '') {
     if ($LASTEXITCODE -eq 0) {
       $atual = (git show 'origin/main:link-atual.txt' 2>$null | Out-String).Trim()
     }
-    if ($atual -eq $NovoLink.Trim()) { & $gravarLocal; return $true }
+    if ($atual -eq $NovoLink.Trim()) { return (& $gravarLocal) }
     # Limpar so o link DESTA ligacao (5/8): esperado VAZIO nao
     # apaga link de outra ligacao, e esperado diferente tambem
     # nao. Quem limpa tem que dizer qual link e o seu.
     if (-not $NovoLink -and $atual -and
         (-not $Esperado -or $atual -ne $Esperado.Trim())) {
       Write-Host 'Link publicado e de outra ligacao; nao limpo.'
-      & $gravarLocal
-      return $true
+      return (& $gravarLocal)
     }
     $indiceTmp = Join-Path ([IO.Path]::GetTempPath()) `
       ('fst-link-index-' + [Guid]::NewGuid().ToString('N'))
@@ -189,30 +200,30 @@ function Publicar-Link([string]$NovoLink, [string]$Esperado = '') {
     }
     $commit = (git commit-tree $arvore -p origin/main -m 'link atual do servidor').Trim()
     if ($LASTEXITCODE -ne 0 -or -not $commit) {
-      & $gravarLocal
+      $null = & $gravarLocal
       Write-Host '[AVISO] Nao consegui commitar o link; amigos colam o link na mao.'
       return $false
     }
     git push -q origin "${commit}:main" 2>$null
     if ($LASTEXITCODE -eq 0) {
-      & $gravarLocal
+      $localOk = & $gravarLocal
       if ($NovoLink) {
         Write-Host 'Link publicado no GitHub: quem tem o app detecta sozinho.'
       } else {
         Write-Host 'Link antigo limpo no GitHub (app dos amigos para de tentar o morto).'
       }
-      return $true
+      return $localOk
     }
     # Corrida: origin avancou entre fetch e push; refaz uma vez.
     if ($tentativa -eq 2) {
-      & $gravarLocal
+      $null = & $gravarLocal
       Write-Host '[AVISO] Nao consegui publicar o link no GitHub - os amigos'
       Write-Host '        com o app vao precisar colar o link na mao desta vez.'
       return $false
     }
   }
   } catch {
-    & $gravarLocal
+    $null = & $gravarLocal
     Write-Host "[AVISO] Falha ao publicar o link ($($_.Exception.Message)); link local preservado."
     return $false
   }
@@ -286,7 +297,11 @@ function Limpar-Link-ComRetry {
   $espera = 20
   $prazo = (Get-Date).AddMinutes(15)
   while ($true) {
-    if (Publicar-Link '' $LinkEsperado) { return }
+    $limpou = $false
+    try { $limpou = Publicar-Link '' $LinkEsperado } catch {
+      Write-Host "[AVISO] Limpeza do link falhou ($($_.Exception.Message)); vigia segue tentando."
+    }
+    if ($limpou) { return }
     $restante = ($prazo - (Get-Date)).TotalSeconds
     if ($restante -le 0) { return }
     Start-Sleep -Seconds ([Math]::Min($espera, [Math]::Ceiling($restante)))
@@ -379,7 +394,11 @@ while ($true) {
     # So marca avisado quando limpar de verdade; falhou, tenta de
     # novo com backoff (item 30: git fetch a cada 2s com o tunel
     # caido martelava o GitHub e a rede a noite toda).
-    if (Publicar-Link '' $LinkEsperado) {
+    $limpouTunel = $false
+    try { $limpouTunel = Publicar-Link '' $LinkEsperado } catch {
+      Write-Host "[AVISO] Limpeza do link do tunel falhou ($($_.Exception.Message)); vigia segue vivo."
+    }
+    if ($limpouTunel) {
       $tunelAvisado = $true
     } else {
       $proximaLimpeza = (Get-Date).AddSeconds($esperaLimpeza)

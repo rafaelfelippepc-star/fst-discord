@@ -31,6 +31,34 @@ PASTA_FERRAMENTAS="ferramentas"
 LOG_TUNEL="$PASTA_FERRAMENTAS/cloudflared-$$.log"
 
 # --- funções puras (testáveis: source neste arquivo não roda o main) --------
+
+# Encerra um filho com escalada e PRAZO (pos-2.28.0 item 26):
+# TERM, espera ate 5s, KILL, espera ate 2s e so entao wait — e
+# so se ele morreu mesmo. Processo teimoso (ignora TERM, preso
+# em D) nao trava a limpeza do link p/ sempre num wait infinito:
+# avisa e quem chama segue p/ limpar o link.
+encerrar_pid() {
+  local pid="${1:-}" i
+  [ -n "$pid" ] || return 0
+  kill "$pid" 2>/dev/null
+  for i in 1 2 3 4 5; do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 1
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -9 "$pid" 2>/dev/null
+    for i in 1 2; do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 1
+    done
+  fi
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "[AVISO] Processo $pid nao encerrou nem com kill -9; seguindo p/ limpar o link (ele pode precisar de kill manual)."
+    return 0
+  fi
+  wait "$pid" 2>/dev/null
+  return 0
+}
 gerar_senha() {
   # 6 palavras de uma lista de 128 + número de 4 dígitos:
   # 128^6 x 9000 ≈ 55 bits, legível para ditar/colar (item 15).
@@ -586,8 +614,21 @@ main() {
     done
     [ -n "$pid_tunel" ] && kill -9 "$pid_tunel" 2>/dev/null
     [ -n "$pid_servidor" ] && kill -9 "$pid_servidor" 2>/dev/null
-    [ -n "$pid_tunel" ] && wait "$pid_tunel" 2>/dev/null
-    [ -n "$pid_servidor" ] && wait "$pid_servidor" 2>/dev/null
+    # Wait com prazo (item 26): nem apos kill -9 um processo preso
+    # pode segurar a limpeza do link abaixo.
+    local _pid
+    for _pid in "$pid_tunel" "$pid_servidor"; do
+      [ -n "$_pid" ] || continue
+      for _espera in 1 2; do
+        kill -0 "$_pid" 2>/dev/null || break
+        sleep 1
+      done
+      if kill -0 "$_pid" 2>/dev/null; then
+        echo "[AVISO] Processo $_pid nao encerrou nem com kill -9; seguindo p/ limpar o link."
+      else
+        wait "$_pid" 2>/dev/null
+      fi
+    done
     if [ "$link_publicado" = "1" ] || [ -n "$link" ] \
        || [ -n "$link_anterior" ]; then
       # Limpar com o retry do vigia do .bat (~15 min, backoff):
@@ -629,8 +670,7 @@ main() {
   done
   if [ "$saude_ok" != "1" ]; then
     echo "[ERRO] O servidor nao respondeu em http://127.0.0.1:$PORTA em 60s."
-    kill "$pid_servidor" 2>/dev/null
-    wait "$pid_servidor" 2>/dev/null
+    encerrar_pid "$pid_servidor"
     [ -n "$link_anterior" ] && limpar_link_com_retry "$link_anterior"
     exit 1
   fi
@@ -748,8 +788,7 @@ main() {
   done
   echo "[ERRO] O servidor encerrou. Fechando o túnel também."
   trap '' INT TERM HUP
-  [ -n "$pid_tunel" ] && kill "$pid_tunel" 2>/dev/null
-  [ -n "$pid_tunel" ] && wait "$pid_tunel" 2>/dev/null
+  encerrar_pid "$pid_tunel"
   # Servidor morto nao deixa link velho publicado (9), com o
   # mesmo retry do vigia do .bat (~15 min, backoff). Esperado e
   # o link desta ligacao ou, se o tunel ja caiu e a limpeza do

@@ -5440,12 +5440,25 @@ body.reduce-motion .msg.highlight { background: var(--mentioned-bg); }
   box-shadow: 0 8px 24px var(--shadow), 0 0 0 1px var(--yellow);
 }
 #toast { z-index: var(--z-toast); }
+/* pós-2.28.0 (11): botão com motivo (aria-disabled) parece
+   desabilitado, mas recebe hover/foco p/ o tooltip explicar */
+button.is-disabled, button[aria-disabled="true"].is-disabled {
+  opacity: .45; cursor: not-allowed; filter: grayscale(.4);
+}
+.admin-note { color: var(--text-dim); }
+/* pós-2.28.0 (9): branco sobre --red cru era 3,77:1 no Ônix;
+   --red-strong (vermelho escurecido) fica >=4,5:1 em todos os
+   temas, igual aos demais botões destrutivos. Ônix padrão não
+   muda além deste botão. */
 .btn-danger {
-  background: var(--red); color: var(--on-accent); border: none;
+  background: var(--red-strong, var(--red)); color: #fff; border: none;
   border-radius: var(--radius-md); padding: 10px 16px;
   font-weight: 700; cursor: pointer;
 }
-.btn-danger:hover { background: var(--red-hover); }
+.btn-danger:hover {
+  background: var(--red-hover);
+  background: color-mix(in srgb, var(--red) 64%, #000);
+}
 .confirm-modal p { line-height: 1.5; }
 /* teclado do celular: app e modais encolhem pela altura do teclado */
 #app { height: calc(100dvh - var(--kb-inset)); }

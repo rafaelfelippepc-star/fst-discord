@@ -37,10 +37,28 @@ unset FST_TRUST_PROXY
 # Rede local explícita (2.9.3): modo casa/LAN, HTTP puro na rede.
 export FST_LAN="${FST_LAN:-1}"
 export FST_PORT="$PORTA"
-# Aviso so quando a LAN esta mesmo aberta (item 42: FST_LAN=0
-# nao pode anunciar rede aberta).
-if [ "$FST_LAN" != "0" ]; then
+# Pos-2.28.0 item 25: quem manda no bind e FST_BIND herdado (o
+# servidor prefere ele ao FST_LAN). Anunciar LAN aberta com
+# FST_BIND=127.0.0.1 herdado mandava amigo tentar IP que nao
+# escuta; FST_BIND=0.0.0.0 com FST_LAN=0 escondia LAN aberta.
+LAN_ABERTA=0
+LAN_ENDERECO="SEU-IP-LOCAL"
+if [ -n "${FST_BIND:-}" ]; then
+  case "$FST_BIND" in
+    0.0.0.0|::) LAN_ABERTA=1 ;;
+    127.0.0.1|::1) LAN_ABERTA=0 ;;
+    *) LAN_ABERTA=1; LAN_ENDERECO="$FST_BIND" ;;
+  esac
+else
+  case "$(printf '%s' "$FST_LAN" | tr '[:upper:]' '[:lower:]')" in
+    1|true|sim|yes) LAN_ABERTA=1 ;;
+  esac
+fi
+# Aviso so quando a LAN esta mesmo aberta (item 42).
+if [ "$LAN_ABERTA" = "1" ]; then
   echo "[AVISO] Rede local ABERTA neste modo (HTTP puro). Para amigos de fora, use ./iniciar-com-link.sh (HTTPS, rede local fechada)."
+elif [ -n "${FST_BIND:-}" ]; then
+  echo "[AVISO] FST_BIND=$FST_BIND herdado do ambiente: rede local FECHADA (so este PC), mesmo neste modo. Apague FST_BIND p/ abrir a LAN."
 fi
 # Health de verdade (item 35): corpo do FST, nao qualquer 200.
 saude_fst() {
@@ -87,8 +105,21 @@ fi
 pid_servidor=$!
 encerrar() {
   trap '' INT TERM HUP
+  # Escalada com prazo (pos-2.28.0 item 26, irmao do
+  # iniciar-com-link.sh): TERM, 5s, KILL, 2s; wait so se morreu.
   kill "$pid_servidor" 2>/dev/null
-  wait "$pid_servidor" 2>/dev/null
+  for _ in 1 2 3 4 5; do
+    kill -0 "$pid_servidor" 2>/dev/null || break
+    sleep 1
+  done
+  if kill -0 "$pid_servidor" 2>/dev/null; then
+    kill -9 "$pid_servidor" 2>/dev/null
+    for _ in 1 2; do
+      kill -0 "$pid_servidor" 2>/dev/null || break
+      sleep 1
+    done
+  fi
+  kill -0 "$pid_servidor" 2>/dev/null || wait "$pid_servidor" 2>/dev/null
   exit 0
 }
 trap encerrar INT TERM HUP
@@ -122,7 +153,7 @@ fi
 echo "=================================================="
 echo "  FST — Discord caseiro v2 (no ar, confirmado)"
 echo "  Você:           http://localhost:$PORTA"
-[ "$FST_LAN" != "0" ] && echo "  Amigos na rede: http://SEU-IP-LOCAL:$PORTA"
+[ "$LAN_ABERTA" = "1" ] && echo "  Amigos na rede: http://$LAN_ENDERECO:$PORTA"
 echo "  Deixe este terminal aberto. Encerrar: Ctrl+C"
 echo "=================================================="
 if command -v xdg-open >/dev/null 2>&1; then

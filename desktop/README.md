@@ -29,6 +29,20 @@ automática** pelo GitHub Releases (adiável enquanto estiver em voz).
    um link de túnel (que muda a cada ligação), o app **detecta o link
    atual sozinho** e conecta quando o servidor ligar — pode deixar aberto
    procurando (nova tentativa a cada 20s, espaçando depois de ~5 min).
+   - **Limite honesto da prova de identidade**: antes de conectar, o
+     app exige o `/api/health` exato (quando legível) **e** os cinco
+     ícones do FST com as dimensões exatas. Isso barra serviço
+     qualquer e cópia parcial, mas health/ícones são públicos e
+     copiáveis — não é prova criptográfica de que o outro lado é o
+     servidor de vocês. Por isso o app só promove um link a servidor
+     salvo **sozinho** quando ele veio **publicado como atual** no
+     repositório; um link salvo de ligação anterior que responde sem
+     estar publicado como atual pede o clique em **Salvar e
+     conectar** (confirmação explícita) em vez de conectar em
+     silêncio — é o caso de um subdomínio de túnel morto reusado por
+     terceiro. Se mesmo assim uma página falsa copiar tudo e estiver
+     publicada como atual, digitar a senha nela continua sendo risco:
+     confira o endereço quando algo parecer fora do normal.
 3. **Atalhos globais — configuração única**: normalmente você **não**
    configura atalho no app. As teclas/botão escolhidos nas
    **configurações de voz dentro do FST** são sincronizados para o app e

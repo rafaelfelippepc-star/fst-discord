@@ -99,13 +99,29 @@ function ligarTelas() {
 }
 ligarTelas();
 
+// Nome acessivel de cada atalho (pos-2.28.0 item 13): o texto do
+// botao e so o valor ("F9"/"nenhum") e o rotulo da linha nao era
+// associado — leitor de tela ouvia botoes sem dizer de que funcao.
+const ROTULOS_ATALHO = {
+  ptt_shortcut: "Apertar para falar (segurar)",
+  ptt_mouse: "Apertar para falar (mouse, segurar)",
+  mute_shortcut: "Mutar ou desmutar",
+  deafen_shortcut: "Ensurdecer ou desensurdecer",
+};
 function renderShortcuts() {
   document.querySelectorAll(".capture").forEach((btn) => {
     const valor = config[btn.dataset.field];
-    btn.textContent = capturingField === btn.dataset.field
+    const capturando = capturingField === btn.dataset.field;
+    btn.textContent = capturando
       ? "aperte a tecla… (Esc cancela)"
       : (valor || "nenhum");
-    btn.classList.toggle("capturing", capturingField === btn.dataset.field);
+    btn.classList.toggle("capturing", capturando);
+    btn.setAttribute("aria-pressed", capturando ? "true" : "false");
+    const rotulo = ROTULOS_ATALHO[btn.dataset.field] || "Atalho";
+    btn.setAttribute("aria-label", capturando
+      ? rotulo + ": aperte a tecla agora, ou Esc para cancelar."
+      : rotulo + ": " + (valor || "nenhum") +
+        ". Clique para trocar o atalho.");
   });
 }
 
@@ -370,22 +386,45 @@ function imagemCarrega(url, ms, largura, altura) {
 }
 
 async function servidorResponde(link) {
+  // IDENTIDADE (pos-2.28.0 item 4) — limite honesto: health e
+  // icones sao PUBLICOS e copiaveis; nenhuma combinacao deles
+  // prova criptograficamente que o outro lado e o servidor do
+  // Rafael (um subdominio de tunel morto reusado por terceiro
+  // pode servir copias exatas). O que esta prova faz e exigir
+  // TODOS os sinais consistentes ao mesmo tempo — health exato
+  // quando legivel E os cinco icones com dimensao exata — em vez
+  // de aceitar o primeiro sinal fraco que aparecer. A protecao
+  // contra promover origem errada em silencio esta em quem chama:
+  // link so vira servidor salvo sozinho se veio publicado no
+  // repositorio (tentarLinkAutomatico); link velho salvo sem
+  // publicacao atual pede clique manual, e endereco digitado e
+  // escolha explicita do usuario. Senha digitada numa pagina
+  // falsa continua sendo o risco residual de qualquer tunel
+  // reusado que copie tudo E ainda esteja publicado como atual.
   // Prazo TOTAL da prova (item 6): resposta que goteja nao trava
   // a tela — cada camada recebe so o tempo que resta, e a leitura
   // do corpo tambem esta dentro do prazo (fetchTextoComTimeout
   // so desliga o timer depois de ler o corpo inteiro).
-  const prazo = Date.now() + 9000;
+  const prazo = Date.now() + 12000;
   const resta = () => Math.max(0, prazo - Date.now());
   const health = link.replace(/\/+$/, "") + "/api/health";
   try {
     const corpo = await fetchTextoComTimeout(health, Math.min(5000, resta()));
     // Corpo legivel tem que ser o health EXATO do FST (27/11):
-    // 200 vazio ou de outro servico nao prova nada. Status ja
-    // veio conferido (fetchTextoComTimeout recusa nao-2xx).
-    return corpo.replace(/\s+/g, "") === '{"status":"ok"}';
-  } catch {
-    // Sem CORS (caso atual), HTTP de erro ou rede fora: segue
-    // para as provas opacas abaixo, dentro do mesmo prazo.
+    // 200 vazio ou de outro servico nao prova nada. E health
+    // legivel certo NAO basta mais sozinho (item 4): segue p/
+    // conferir os icones tambem — antes, copiar so o health
+    // (com CORS liberado) passava sem nenhum icone.
+    if (corpo.replace(/\s+/g, "") !== '{"status":"ok"}') return false;
+  } catch (e) {
+    // Resposta LEGIVEL de erro (HTTP nao-2xx ou corpo gigante)
+    // e prova contra: o health do FST e 200 com corpo minimo.
+    // Antes caia nas provas opacas e um servico qualquer com os
+    // icones copiados passava mesmo com health quebrado.
+    if (e && /^HTTP \d+$/.test(e.message || "")) return false;
+    if (e && e.message === "resposta grande demais") return false;
+    // Sem CORS (caso atual) ou rede fora: ilegivel, segue para
+    // as provas opacas abaixo, dentro do mesmo prazo.
     if (!resta()) return false;
   }
   try {
@@ -395,20 +434,19 @@ async function servidorResponde(link) {
     return false;
   }
   if (!resta()) return false;
-  // Prova opaca forte (item 11): os TRES icones do FST com as
-  // dimensoes exatas. Um servico qualquer com logo.png nao
-  // passa; o FST de verdade serve os tres.
+  // Prova opaca (item 11 + 4): os CINCO icones que o FST serve,
+  // dimensoes exatas, todos ao mesmo tempo dentro do prazo. Um
+  // servico qualquer com logo.png nao passa; copia completa dos
+  // assets publicos ainda passa (limite acima, documentado).
   const base = link.replace(/\/+$/, "");
   const provas = [
     ["/logo.png", 256], ["/icon-192.png", 192], ["/icon-512.png", 512],
+    ["/icon-maskable-512.png", 512], ["/apple-touch-icon.png", 180],
   ];
-  for (const [caminho, tamanho] of provas) {
-    if (!resta()) return false;
-    const ok = await imagemCarrega(
-      base + caminho + "?t=" + Date.now(), resta(), tamanho, tamanho);
-    if (!ok) return false;
-  }
-  return true;
+  const resultados = await Promise.all(provas.map(([caminho, tamanho]) =>
+    imagemCarrega(base + caminho + "?t=" + Date.now(),
+      resta(), tamanho, tamanho)));
+  return resultados.every(Boolean);
 }
 
 // Busca insistente do link (só na janela main): repete a cada ~20s
@@ -429,6 +467,10 @@ let buscaLinkGeracao = 0;
 let buscaLinkTimer = null;
 let buscaLinkAtiva = false;
 let enderecoEditadoManual = false;
+// Confirmacao do link salvo (item 4) mostrada uma vez: a busca
+// continua atras, mas nao reabre a configuracao a cada tentativa
+// por cima de quem clicou em Voltar.
+let confirmacaoLinkSalvoMostrada = false;
 
 function pararBuscaLink() {
   buscaLinkAtiva = false;
@@ -464,6 +506,15 @@ async function tentarLinkAutomatico(geracao, tentativa) {
     "(ou abra Configurações para digitar um endereço manual).");
   let link = await detectarLinkAtual();
   if (geracao !== buscaLinkGeracao) return;
+  // Origem do link (pos-2.28.0 item 4): publicado AGORA no
+  // repositorio = canal que so quem hospeda escreve; conectar
+  // sozinho segue como sempre. Ja o link SALVO de uma ligacao
+  // anterior, sem publicacao atual confirmando, e o caso do
+  // subdominio morto reusado: a prova de identidade e copiavel
+  // (ver servidorResponde), entao ele NAO promove a origem
+  // sozinho — pede o clique em "Salvar e conectar" (confirmacao
+  // explicita) e continua procurando a publicacao atual atras.
+  const linkPublicado = !!link;
   if (!link && config.server_url && usaLinkDeTunel(config.server_url)) {
     link = config.server_url;
   }
@@ -471,7 +522,18 @@ async function tentarLinkAutomatico(geracao, tentativa) {
     if (!enderecoEditadoManual) $("server-url").value = link;
     if (await servidorResponde(link)) {
       if (geracao !== buscaLinkGeracao) return;
-      if (enderecoEditadoManual) {
+      if (!linkPublicado && !enderecoEditadoManual) {
+        if (!confirmacaoLinkSalvoMostrada) {
+          confirmacaoLinkSalvoMostrada = true;
+          mostrarConfig();
+        }
+        setStatus("Um servidor respondeu no link salvo da ligação " +
+          "anterior (" + link + "), mas esse link não está publicado " +
+          "como atual agora. Por segurança, não conecto sozinho nele: " +
+          "se é o servidor de vocês mesmo, clique em \"Salvar e " +
+          "conectar\"; senão, deixe aberto que conecto sozinho quando " +
+          "o link atual for publicado.", true);
+      } else if (enderecoEditadoManual) {
         setStatus("O servidor já ligou (" + link + "), mas você digitou " +
           "um endereço manual. Clique em \"Salvar e conectar\" para usar " +
           "o seu, ou apague o campo para eu conectar no automático.", true);

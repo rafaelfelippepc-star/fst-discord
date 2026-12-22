@@ -2417,16 +2417,28 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   try { fs.unlinkSync(s220.dataFile + ".lock"); } catch {}
 }
 {
-  // 6: variar o apelido nao contorna o balde da senha do servidor
+  // 6 + pos-2.28 (37): variar o apelido nao contorna o balde agregado
+  // escopo|IP (20 erros; o primario por apelido e 5, p/ nao trancar
+  // o grupo atras de NAT pelo erro de um so)
   const s220b = startServer(3223, { FST_SENHA: "senha220" });
   check("2.20.0 servidor com senha sobe", await waitHealth(3223, s220b.proc));
-  for (let i = 0; i < 5; i++) {
-    const c = new Client(3223, "Tentativa" + i, "user-tent" + i);
-    await c.open();
-    c.send({ event: "hello", name: "Tentativa" + i,
-      user_id: "user-tent" + i, senha: "errada" });
-    await c.waitFor(m => m.event === "error");
-    c.close();
+  // teto de 12 conexoes nao autenticadas por IP: tentativa sem
+  // resposta (recusada em silencio pelo teto) repete o MESMO apelido
+  // ate o servidor responder o erro — so erro respondido conta.
+  for (let i = 0; i < 20; i++) {
+    for (let tentativa = 0; tentativa < 40; tentativa++) {
+      const c = new Client(3223, "Tentativa" + i, "user-tent" + i);
+      await c.open();
+      c.send({ event: "hello", name: "Tentativa" + i,
+        user_id: "user-tent" + i, senha: "errada" });
+      const limite = Date.now() + 5000;
+      while (!c.msgs.some(m => m.event === "error") &&
+             Date.now() < limite) await sleep(100);
+      const respondeu = c.msgs.some(m => m.event === "error");
+      c.close();
+      if (respondeu) break;
+      await sleep(500);
+    }
   }
   const certo = new Client(3223, "OutroNome", "user-outro220");
   await certo.open();

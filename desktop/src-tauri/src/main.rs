@@ -372,6 +372,16 @@ fn log_diag(app: &AppHandle, msg: &str) {
         {
             // Titulo/URL vindos da pagina nao forjam linha nova no log.
             let msg = msg.replace(['\r', '\n'], " ");
+            // Teto por linha (pos-2.28.0 item 21): defesa em
+            // profundidade — nenhuma mensagem (URL data: que
+            // escapou de algum caminho, titulo gigante) grava
+            // MBs numa linha so do log.
+            let msg = if msg.chars().count() > 2000 {
+                let curto: String = msg.chars().take(2000).collect();
+                format!("{curto}... [truncado]")
+            } else {
+                msg
+            };
             // Timestamp em cada linha (item 39): sem ele nao da p/
             // correlacionar o log com o que aconteceu na tela.
             // Segundos desde a epoch (UTC), sem dependencia nova.
@@ -1522,7 +1532,13 @@ fn validar_server_url(bruto: &str) -> Result<String, String> {
     }
     // Item 29: tauri.localhost e a tela embutida do app, nunca um
     // servidor — salvar isso confundia pagina remota com tela local.
-    if parsed.host_str() == Some("tauri.localhost") {
+    // Pos-2.28.0 item 33: com ponto final (tauri.localhost.) tambem:
+    // origem_de apara o ponto e o endereco salvo virava exatamente
+    // o host da tela local, escapando da recusa.
+    if parsed.host_str()
+        .map(|h| h.trim_end_matches('.').eq_ignore_ascii_case("tauri.localhost"))
+        .unwrap_or(false)
+    {
         return Err("Esse endereço é a tela interna do aplicativo, não um servidor FST.".into());
     }
     // So a ORIGEM fica salva (item 27): caminho/query/fragmento
@@ -1743,7 +1759,22 @@ fn destino_download_unico(pasta: &std::path::Path, nome: &str)
 /// URL sem query/fragmento p/ log (item 28): link de anexo pode
 /// carregar token na query e o log nao e lugar de token.
 fn url_sem_token(url: &tauri::Url) -> String {
+    // Pos-2.28.0 item 21: data: carrega o CONTEUDO inteiro na URL
+    // (backup/anexo de MBs) e nao tem query p/ aparar — ia inteiro
+    // p/ o log. Mascara: so o tipo de midia e o tamanho.
+    if url.scheme() == "data" {
+        return format!(
+            "data:{};<{} bytes omitidos>",
+            data_mediatype(url),
+            url.as_str().len()
+        );
+    }
     let mut limpa = url.clone();
+    // Caminho gigante tambem nao enche a linha do log.
+    if limpa.path().len() > 512 {
+        let curto: String = limpa.path().chars().take(512).collect();
+        limpa.set_path(&format!("{curto}..."));
+    }
     limpa.set_query(None);
     limpa.set_fragment(None);
     // Userinfo tambem fora (item 29): https://user:senha@host
@@ -1762,7 +1793,42 @@ const DOWNLOADS_TETO_SIMULTANEOS: u32 = 4;
 /// Finished so libera a vaga se o caminho e um dos reservados —
 /// Finished de download recusado/estranho nao rouba a vaga de
 /// outro que esta baixando.
-static DOWNLOADS_DESTINOS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Pos-2.28.0 item 20: destino guardado COM o hash da URL, e
+/// recusa registrada a parte. Antes, Finished sem caminho (o do
+/// download RECUSADO no Requested) liberava vaga de outro e ainda
+/// notificava "download falhou" de um download que nunca comecou.
+static DOWNLOADS_DESTINOS: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
+static DOWNLOADS_RECUSADOS: Mutex<Vec<(u64, std::time::Instant)>> =
+    Mutex::new(Vec::new());
+
+/// Hash curto da URL p/ casar Requested x Finished sem guardar a
+/// URL (data: tem MBs): tamanho + comeco + fim.
+fn hash_url_download(url: &tauri::Url) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let texto = url.as_str();
+    let bytes = texto.as_bytes();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.len().hash(&mut h);
+    bytes[..bytes.len().min(4096)].hash(&mut h);
+    if bytes.len() > 4096 {
+        bytes[bytes.len() - 4096..].hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Registra recusa no Requested: o Finished que vier dela e
+/// reconhecido e ignorado (sem liberar vaga nem notificar).
+/// Entrada velha (>60s, Finished que nunca veio) expira.
+fn registrar_recusa_download(url: &tauri::Url) {
+    let agora = std::time::Instant::now();
+    let mut lista = DOWNLOADS_RECUSADOS
+        .lock().unwrap_or_else(|e| e.into_inner());
+    lista.retain(|(_, t)| agora.duration_since(*t)
+        < std::time::Duration::from_secs(60));
+    if lista.len() < 64 {
+        lista.push((hash_url_download(url), agora));
+    }
+}
 
 /// Reserva uma vaga de download atomicamente (item 20): conferir
 /// o teto e ocupar a vaga e UM passo — antes era load() p/
@@ -2104,11 +2170,13 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                 // item 20: vaga reservada atomicamente ja na
                 // entrada; toda recusa abaixo devolve a vaga
                 if !reservar_download(&DOWNLOADS_ATIVOS) {
+                    registrar_recusa_download(&url);
                     log_diag_limitado(&handle_dl, "download-rajada",
                         "download recusado: teto de simultaneos");
                     return false;
                 }
                 if !download_permitido(&handle_dl, &url) {
+                    registrar_recusa_download(&url);
                     liberar_download(&DOWNLOADS_ATIVOS);
                     log_diag_limitado(&handle_dl, "download-recusado",
                         &format!("download recusado (origem alheia): {}", url_sem_token(&url)));
@@ -2135,6 +2203,7 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                     || extensao_perigosa_download(
                         &nome_download_seguro(&nome_pedido))
                 {
+                    registrar_recusa_download(&url);
                     liberar_download(&DOWNLOADS_ATIVOS);
                     log_diag_limitado(&handle_dl, "download-executavel",
                         &format!("download de executavel bloqueado: {nome_pedido}"));
@@ -2159,6 +2228,7 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                 match destino_download_unico(&pasta, &nome_pedido) {
                     Some(destino) => *destination = destino,
                     None => {
+                        registrar_recusa_download(&url);
                         liberar_download(&DOWNLOADS_ATIVOS);
                         log_diag_limitado(&handle_dl, "download-sem-destino",
                             "download recusado: nao consegui reservar destino seguro");
@@ -2166,34 +2236,76 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                     }
                 }
                 if let Ok(mut destinos) = DOWNLOADS_DESTINOS.lock() {
-                    destinos.push(destination.clone());
+                    destinos.push((destination.clone(),
+                        hash_url_download(&url)));
                 }
                 log_diag(&handle_dl, &format!("download iniciado: {}", destination.display()));
                 true
             }
             DownloadEvent::Finished { url, path, success } => {
-                // item 20: so libera quem reservou (destino na
-                // lista); sem caminho, libera p/ nao vazar a vaga
-                let reservado = match &path {
-                    Some(caminho) => {
-                        let mut achou = false;
-                        if let Ok(mut destinos) =
-                            DOWNLOADS_DESTINOS.lock()
-                        {
-                            if let Some(pos) = destinos.iter()
-                                .position(|d| d == caminho)
+                // Pos-2.28.0 item 20: so libera/notifica quem
+                // reservou de verdade. Finished de download
+                // RECUSADO no Requested (registrado na recusa) ou
+                // estranho nao libera vaga de outro nem notifica
+                // falha de download que nunca comecou. Casamento:
+                // destino exato; ou mesmo hash de URL + mesmo nome
+                // de arquivo (caminho normalizado diferente); ou
+                // sem caminho mas hash de um reservado (falha antes
+                // de gravar) — recusa registrada tem prioridade
+                // sobre o casamento sem caminho.
+                let hash = hash_url_download(&url);
+                let reservado = {
+                    let mut achou = false;
+                    if let Ok(mut destinos) = DOWNLOADS_DESTINOS.lock() {
+                        let pos = destinos.iter().position(|(d, h)| {
+                            match &path {
+                                Some(caminho) => d == caminho
+                                    || (*h == hash
+                                        && d.file_name()
+                                            == caminho.file_name()),
+                                None => false,
+                            }
+                        });
+                        if let Some(pos) = pos {
+                            destinos.remove(pos);
+                            achou = true;
+                        }
+                    }
+                    if !achou && path.is_none() {
+                        let recusado = {
+                            let agora = std::time::Instant::now();
+                            let mut lista = DOWNLOADS_RECUSADOS
+                                .lock().unwrap_or_else(|e| e.into_inner());
+                            lista.retain(|(_, t)| {
+                                agora.duration_since(*t)
+                                    < std::time::Duration::from_secs(60)
+                            });
+                            match lista.iter().position(|(h, _)| *h == hash) {
+                                Some(pos) => { lista.remove(pos); true }
+                                None => false,
+                            }
+                        };
+                        if !recusado {
+                            if let Ok(mut destinos) =
+                                DOWNLOADS_DESTINOS.lock()
                             {
-                                destinos.remove(pos);
-                                achou = true;
+                                if let Some(pos) = destinos.iter()
+                                    .position(|(_, h)| *h == hash)
+                                {
+                                    destinos.remove(pos);
+                                    achou = true;
+                                }
                             }
                         }
-                        achou
                     }
-                    None => true,
+                    achou
                 };
-                if reservado {
-                    liberar_download(&DOWNLOADS_ATIVOS);
+                if !reservado {
+                    log_diag_limitado(&handle_dl, "download-finished-estranho",
+                        "finished de download recusado/estranho ignorado (sem liberar vaga nem notificar)");
+                    return true;
                 }
+                liberar_download(&DOWNLOADS_ATIVOS);
                 log_diag(
                     &handle_dl,
                     &format!("download {}: {} -> {path:?}",
@@ -2622,19 +2734,26 @@ async fn connect(
         return Err(format!(
             "O servidor não respondeu em {url}. Confira se ele está ligado e se o endereço está certo — nada foi salvo."));
     }
-    registrar_capability_servidor(&app, &parsed);
     // Guarda o endereço para a próxima abertura já conectar direto —
     // só o endereço muda; o resto da configuração fica como está
     // (mesma trava de escrita dos outros salvamentos).
+    // Pos-2.28.0 item 22: salvar falhou = NAO navega. Antes navegava
+    // com o servidor salvo ANTIGO valendo: a pagina nova abria mas
+    // todo comando dela (atalho/presenca/bandeja) era recusado por
+    // nao ser o servidor salvo, sem explicacao na tela. Erro claro
+    // aqui, antes de navegar, e nada muda de estado.
     {
         let _escrita = travar_escrita_config();
         let mut cfg = config_atual(&state);
         cfg.server_url = url.clone();
-        match save_config_file(&app, &cfg) {
-            Ok(()) => guardar_config(&state, cfg),
-            Err(e) => log_diag(&app, &format!("conectar: endereço não salvo: {e}")),
-        }
+        save_config_file(&app, &cfg).map_err(|e| {
+            log_diag(&app, &format!("conectar: endereço não salvo: {e}"));
+            format!(
+                "O servidor respondeu, mas não consegui salvar o endereço ({e}). Não conectei: confira a pasta de configuração do app e tente de novo.")
+        })?;
+        guardar_config(&state, cfg);
     }
+    registrar_capability_servidor(&app, &parsed);
     // Item 12: principal destruida e recriada, nao erro morto
     let main = match app.get_webview_window("main") {
         Some(w) => w,
@@ -3106,8 +3225,16 @@ fn sanitizar_jogos_extra(extra: Vec<GameDef>) -> Vec<GameDef> {
         .into_iter()
         .filter(|g| {
             let p = g.process.trim().to_lowercase();
+            // Pos-2.28.0 item 33: ".exe" sozinho passava e, sem
+            // nome, o jogo detectado virava nome VAZIO na presenca.
+            // Tronco de verdade: comeca alfanumerico e tem letra/
+            // numero antes da extensao ("..exe"/" .exe" fora).
+            let tronco = p.strip_suffix(".exe").unwrap_or("");
             p.ends_with(".exe")
                 && p.len() <= 80
+                && tronco.chars().next()
+                    .map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)
+                && tronco.chars().any(|c| c.is_ascii_alphanumeric())
                 && p.chars().all(|c| c.is_ascii_alphanumeric() || "._- ".contains(c))
         })
         .take(20)
@@ -3323,6 +3450,27 @@ fn avisar_bandeja_blocking(
     titulo: String,
     texto: String,
 ) -> Result<(), String> {
+    // Pos-2.28.0 item 24: foco conferido ANTES do rate limit.
+    // Mencao com a janela em foco e no-op e nao pode consumir a
+    // janela de 3s — consumindo, a mencao seguinte (ja sem foco,
+    // a que importa) caia no resumo suprimido. Idem o contador
+    // do tooltip: teto de 99, rajada nao infla "12345 mencoes".
+    let window = app
+        .get_webview_window("main")
+        .ok_or("janela principal não encontrada")?;
+    let visivel = window.is_visible().unwrap_or(false);
+    let minimizada = window.is_minimized().unwrap_or(false);
+    let em_foco = window.is_focused().unwrap_or(false);
+    if visivel && !minimizada && em_foco {
+        return Ok(()); // já está olhando: não avisa nem consome limite
+    }
+    let somar_com_teto = |contador: &std::sync::atomic::AtomicU32| {
+        contador.fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |n| Some((n + 1).min(99)),
+        ).map(|antes| (antes + 1).min(99)).unwrap_or(99)
+    };
     // Item 6/45: mencao em rajada nao vira spam, mas tambem nao
     // some: as suprimidas viram um resumo apos a janela do limite.
     if !comando_rate_ok("avisar_bandeja", 3000) {
@@ -3330,8 +3478,8 @@ fn avisar_bandeja_blocking(
             std::sync::atomic::AtomicU32::new(0);
         static RESUMO_AGENDADO: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
-        SUPRIMIDAS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        AVISOS_PENDENTES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        somar_com_teto(&SUPRIMIDAS);
+        somar_com_teto(&AVISOS_PENDENTES);
         if !RESUMO_AGENDADO.swap(true, std::sync::atomic::Ordering::SeqCst) {
             let app2 = app.clone();
             std::thread::spawn(move || {
@@ -3344,7 +3492,12 @@ fn avisar_bandeja_blocking(
                         && !w.is_minimized().unwrap_or(false)
                         && w.is_focused().unwrap_or(false))
                     .unwrap_or(false);
-                if focada { return; }
+                if focada {
+                    // Viu a janela: pendente nao fica inflando o
+                    // tooltip depois (item 24).
+                    limpar_aviso_bandeja(&app2);
+                    return;
+                }
                 use tauri_plugin_notification::NotificationExt;
                 let _ = app2.notification().builder()
                     .title("FST — menções novas")
@@ -3365,19 +3518,11 @@ fn avisar_bandeja_blocking(
         texto
     };
 
-    let window = app
-        .get_webview_window("main")
-        .ok_or("janela principal não encontrada")?;
-    let visivel = window.is_visible().unwrap_or(false);
-    let minimizada = window.is_minimized().unwrap_or(false);
-    let em_foco = window.is_focused().unwrap_or(false);
-    if visivel && !minimizada && em_foco {
-        return Ok(()); // já está olhando: não avisa nada
-    }
-
-    let pendentes = AVISOS_PENDENTES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let pendentes = somar_com_teto(&AVISOS_PENDENTES);
     if let Some(tray) = app.tray_by_id("fst-tray") {
-        let tooltip = if pendentes > 1 {
+        let tooltip = if pendentes >= 99 {
+            format!("{TOOLTIP_BANDEJA} — 99+ menções novas")
+        } else if pendentes > 1 {
             format!("{TOOLTIP_BANDEJA} — {pendentes} menções novas")
         } else {
             format!("{TOOLTIP_BANDEJA} — menção nova")
@@ -3801,7 +3946,15 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                 // hora; em voz, ele espera a saida da call.
                 match update.download(|_, _| {}, || {}).await {
                     Ok(bytes) => {
-                        if cfg.update_defer_voice
+                        // Pos-2.28.0 item 23: rele a preferencia
+                        // AGORA, nao a foto de antes do dialogo/
+                        // download — desligar o adiamento durante
+                        // o download instala ja; ligar durante
+                        // adia. A foto velha decidia o contrario
+                        // do que o usuario acabou de escolher.
+                        let adiar_agora =
+                            config_do_app(&app).update_defer_voice;
+                        if adiar_agora
                             && em_voz() == Some(true)
                         {
                             *INSTALACAO_PENDENTE
@@ -4174,9 +4327,16 @@ fn main() {
                                     // fora da tela local ou servidor
                                     // salvo trocado), a prova velha nao
                                     // navega por cima da escolha dele.
+                                    // Pos-2.28.0 item 19: no Windows a
+                                    // tela local e http://tauri.localhost
+                                    // (nao tauri://) — conferir so o
+                                    // esquema fazia esta prova NUNCA
+                                    // navegar e quem salvava era a
+                                    // reprova do JS. url_local_do_app
+                                    // conhece as duas formas estritas.
                                     let ainda_local = main.url()
                                         .map(|u| {
-                                            u.scheme() == "tauri"
+                                            url_local_do_app(&u)
                                                 || u.as_str() == "about:blank"
                                         })
                                         .unwrap_or(false);
@@ -4660,6 +4820,24 @@ mod testes {
             assert!(!url_local_do_app(&u), "{falsa}");
         }
         assert!(validar_server_url("http://tauri.localhost:3000").is_err());
+        // pos-2.28.0 item 33: ponto final nao escapa da recusa
+        assert!(validar_server_url("http://tauri.localhost.:3000").is_err());
+        assert!(validar_server_url("https://TAURI.LOCALHOST./").is_err());
+        // pos-2.28.0 item 21: data: mascarado no log, sem conteudo
+        let data_grande: tauri::Url = format!(
+            "data:application/json;base64,{}", "QUJD".repeat(1000))
+            .parse().unwrap();
+        let mascarado = url_sem_token(&data_grande);
+        assert!(mascarado.starts_with("data:application/json;<"));
+        assert!(mascarado.len() < 80, "{mascarado}");
+        // pos-2.28.0 item 33: ".exe" sozinho nao e jogo (nome vazio)
+        let extras = sanitizar_jogos_extra(vec![
+            GameDef { name: "".into(), process: ".exe".into() },
+            GameDef { name: "".into(), process: "..exe".into() },
+            GameDef { name: "Jogo".into(), process: "jogo.exe".into() },
+        ]);
+        assert_eq!(extras.len(), 1);
+        assert_eq!(extras[0].process, "jogo.exe");
         // item 5: padrao sem servidor = busca o link, nao localhost
         assert_eq!(Config::default().server_url, "");
         assert!(url_eh_tunel("https://abc-def-ghi.trycloudflare.com"));

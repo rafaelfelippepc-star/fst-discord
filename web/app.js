@@ -705,6 +705,43 @@ function cutText(text, max) {
   }
   return str.slice(0, end);
 }
+// Pós-2.28.0 (8): texto seguro p/ rótulo acessível — spoiler
+// ||...|| nunca vaza no aria-label (nem cortado no meio); sem
+// fechamento, o resto também fica oculto por segurança.
+function spoilerSafeText(text) {
+  return String(text ?? "")
+    .replace(/\|\|[\s\S]*?\|\|/g, "spoiler oculto")
+    .replace(/\|\|[\s\S]*$/, "spoiler oculto");
+}
+// Pós-2.28.0 (8): rótulo da mensagem focável sem vazar spoiler e
+// mencionando anexo/reação/edição/fixada/resposta (antes era só o
+// conteúdo cru cortado em 120, spoiler incluído).
+function messageAriaLabel(m, author, reactions, opts = {}) {
+  const msg = m || {};
+  const parts = ["Mensagem de " + (author || "?")];
+  const content = spoilerSafeText(msg.content).replace(/\s+/g, " ").trim();
+  if (content) parts.push(cutText(content, 120));
+  if (msg.reply_to && msg.reply_to.author)
+    parts.push("em resposta a " + msg.reply_to.author);
+  if (msg.attachment) {
+    const kind = msg.attachment.kind === "image" ? "imagem" : "arquivo";
+    parts.push("com anexo (" + kind +
+      (msg.attachment.name ? ": " + msg.attachment.name : "") + ")");
+  }
+  const reacts = (reactions || msg.reactions || [])
+    .filter((r) => r && r.users && r.users.length);
+  if (reacts.length) {
+    const total = reacts.reduce((acc, r) => acc + r.users.length, 0);
+    const detail = reacts.map((r) =>
+      (r.emoji === "fst-logo" ? "logo do FST" : r.emoji) +
+      " " + r.users.length).join(", ");
+    parts.push(total + (total === 1 ? " reação" : " reações") +
+      ": " + detail);
+  }
+  if (msg.edited) parts.push("editada");
+  if (opts.pinned) parts.push("fixada");
+  return parts.join(". ");
+}
 // Fronteira de grafema em/antes de um índice (janela do
 // destaque da busca não pode começar/terminar no meio do emoji).
 function graphemeBoundaryBefore(text, index) {
@@ -4394,14 +4431,23 @@ function selectTheme(id) {
 }
 // Acessibilidade local: fonte das mensagens, densidade e animações.
 // prefers-reduced-motion do sistema também é respeitado.
+// Pós-2.28.0 (37): trocar a preferência no sistema reaplica ao
+// vivo (antes só valia ao recarregar/reabrir configurações).
+const reducedMotionQuery = typeof matchMedia === "function"
+  ? matchMedia("(prefers-reduced-motion: reduce)") : null;
 function applyA11y() {
   const size = clamp(Number(settings.fontSize) || 15, 12, 20);
   document.documentElement.style.setProperty("--msg-font-size", size + "px");
   document.body.classList.toggle("density-compact", settings.density === "compacta");
-  const systemReduce = typeof matchMedia === "function" &&
-    matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const systemReduce = !!(reducedMotionQuery && reducedMotionQuery.matches);
   document.body.classList.toggle("reduce-motion", !!settings.reduceMotion || systemReduce);
   syncAnimatedImages(); // (21) GIF/WebP animado não obedece CSS
+}
+if (reducedMotionQuery) {
+  if (reducedMotionQuery.addEventListener)
+    reducedMotionQuery.addEventListener("change", applyA11y);
+  else if (reducedMotionQuery.addListener)
+    reducedMotionQuery.addListener(applyA11y); // Safari antigo
 }
 // Pós-2.26.0 (21): "reduzir animações" (ajuste ou sistema) congela
 // GIF/WebP animado num quadro parado (canvas -> PNG); desligar
@@ -4826,6 +4872,25 @@ function safeAreaInsets() {
   probe.remove();
   return safeInsetsCache;
 }
+// Pós-2.28.0 (6): abrir pelo teclado (Enter/Espaço/Menu) chega
+// com clientX/clientY = 0,0 e o menu/painel nascia no canto.
+// Sem coordenada útil, ancora no elemento focado (o gatilho) e
+// sinaliza abertura por teclado p/ o foco entrar no menu.
+function anchoredPoint(x, y, preferAbove = false) {
+  const nx = Number(x), ny = Number(y);
+  if (Number.isFinite(nx) && Number.isFinite(ny) && (nx > 0 || ny > 0))
+    return { x: nx, y: ny, keyboard: false };
+  const ae = document.activeElement;
+  if (ae && ae !== document.body && ae.getBoundingClientRect) {
+    const r = ae.getBoundingClientRect();
+    if (r.width > 0 || r.height > 0)
+      return preferAbove
+        ? { x: r.right, y: r.top, keyboard: true }
+        : { x: r.left, y: r.bottom, keyboard: true };
+  }
+  return { x: Math.max(8, nx || 8), y: Math.max(8, ny || 8),
+    keyboard: true };
+}
 function positionFloating(el, x, y, opts = {}) {
   if (!el) return;
   el.classList.remove("hidden");
@@ -4963,17 +5028,61 @@ function watchTooltips() {
 // abrem por evento do servidor: regras, chamada, sessão revogada).
 const modalFocusReturn = new Map(); // modalId -> elemento p/ voltar
 // 2.20.0 (56): anúncio p/ leitor de tela sem mover o foco.
-// Limpa e preenche no próximo frame (repetido também anuncia);
-// geração evita um anúncio velho sobrescrever o novo.
-let announceGen = 0;
-function announce(message, assertive = false) {
-  const el = $(assertive ? "live-assertive" : "live-polite");
-  if (!el || !message) return;
-  const gen = ++announceGen;
+// Pós-2.28.0 (36): fila curta serializada — polite e assertive
+// no mesmo frame se cancelavam (só o último era ouvido). Um por
+// vez, com pausa p/ o leitor falar; assertive passa na frente
+// dos polite pendentes; repetido na fila não duplica; teto 4.
+const announceQueue = [];
+let announceBusy = false;
+function pumpAnnounceQueue() {
+  if (announceBusy) return;
+  const item = announceQueue.shift();
+  if (!item) return;
+  const el = $(item.assertive ? "live-assertive" : "live-polite");
+  if (!el) { pumpAnnounceQueue(); return; }
+  announceBusy = true;
   el.textContent = "";
-  requestAnimationFrame(() => {
-    if (gen === announceGen) el.textContent = String(message);
-  });
+  setTimeout(() => {
+    el.textContent = item.message;
+    setTimeout(() => {
+      announceBusy = false;
+      pumpAnnounceQueue();
+    }, 900);
+  }, 60);
+}
+function announce(message, assertive = false) {
+  if (!message) return;
+  const item = { message: String(message), assertive: !!assertive };
+  if (announceQueue.some((q) => q.message === item.message &&
+      q.assertive === item.assertive)) return;
+  if (item.assertive) {
+    const idx = announceQueue.findIndex((q) => !q.assertive);
+    if (idx < 0) announceQueue.push(item);
+    else announceQueue.splice(idx, 0, item);
+  } else announceQueue.push(item);
+  while (announceQueue.length > 4) {
+    const idx = announceQueue.findIndex((q) => !q.assertive);
+    announceQueue.splice(idx < 0 ? 0 : idx, 1);
+  }
+  pumpAnnounceQueue();
+}
+// Pós-2.28.0 (7): mensagem nova na conversa aberta vira UM
+// anúncio resumido agrupado (o #messages não é mais live region:
+// o histórico de 200 nós enfileirava inteiro no leitor de tela).
+// Sem conteúdo no anúncio — spoiler não vaza por aqui também.
+let newMessageAnnounce = { count: 0, lastAuthor: "", timer: null };
+function announceNewMessage(author) {
+  if (document.hidden) return;
+  newMessageAnnounce.count++;
+  newMessageAnnounce.lastAuthor = String(author || "");
+  if (newMessageAnnounce.timer) return;
+  newMessageAnnounce.timer = setTimeout(() => {
+    const { count, lastAuthor } = newMessageAnnounce;
+    newMessageAnnounce = { count: 0, lastAuthor: "", timer: null };
+    announce(count === 1
+      ? "Nova mensagem de " + lastAuthor + "."
+      : count + " novas mensagens. Última de " + lastAuthor + ".");
+  }, 1200);
 }
 function isVisibleFocusable(el) {
   if (!el || el.disabled) return false;
@@ -5787,7 +5896,11 @@ document.addEventListener("visibilitychange", () => {
   // voltou para a aba: o que está aberto foi visto agora
   if (state.dmCurrent) { if (chatVisibleNow()) markDmRead(state.dmCurrent); }
   else if (chatVisibleNow()) markChannelRead(state.currentChannel);
+  // pós-2.28.0 (37): horários relativos ("há 5 min", visto por
+  // último, jogando há…) congelavam em aba parada — redesenha
+  // canais (DMs) e membros ao voltar, sem esperar evento novo
   renderChannels();
+  renderMembers();
 });
 
 function stageIsActive() {
@@ -5867,8 +5980,11 @@ function updateLayout() {
     ytFocusBtn.classList.toggle("on", ytFocused);
     ytFocusBtn.setAttribute("aria-pressed", ytFocused ? "true" : "false");
     ytFocusBtn.setAttribute("aria-label", ytFocusLabel);
-    ytFocusBtn.title = ytFocusLabel + " (Esc volta)";
-    ytFocusBtn.dataset.tip = ytFocused ? "Voltar à grade" : "Focar YouTube";
+    // pós-2.28.0 (10): um tooltip só (data-tip) — o title junto
+    // fazia o tooltip nativo aparecer sobre o do CSS
+    ytFocusBtn.removeAttribute("title");
+    ytFocusBtn.dataset.tip = ytFocused ? "Voltar à grade (Esc)"
+      : "Focar YouTube";
   }
   // chat: sem palco, sempre visível; com palco, painel recolhível
   // (no celular, a tela alternada escolhida na aba Palco | Chat)
@@ -7200,6 +7316,11 @@ function handleServerEvent(msg) {
         // appendMessageEl decide a rolagem: perto do fim ou minha
         // rola; lendo histórico, mostra o botão de novas mensagens
         appendMessageEl(m);
+        if (m.author_id !== myUserId && (mentionedMe ||
+            notifyDecision({ prefs: state.notifyPrefs,
+              channelId: m.channel_id, author: m.author,
+              direct: false }).alert))
+          announceNewMessage(m.author); // pós-2.28.0 (7) resumo
         if (stageIsActive() && !layout.chatOpen && m.author_id !== myUserId) {
           layout.chatUnread++;
           updateLayout();
@@ -7386,6 +7507,7 @@ function handleServerEvent(msg) {
         notifyTray("FST — mensagem direta", `${m.from}: ${cutText(m.content || "[anexo]", 120)}`);
       if (state.dmCurrent && state.dmCurrent.toLowerCase() === other.toLowerCase()) {
         appendMessageEl(m); // rolagem decidida lá (perto do fim/minha)
+        if (alert) announceNewMessage(m.from); // pós-2.28.0 (7)
         if (alert) playSound("message");
         if (chatVisibleNow()) markDmRead(other, m);
         else if (!mine) {
@@ -8754,7 +8876,12 @@ function updateAttachPermission() {
   if (!btn) return;
   const chan = currentTextChannel();
   const allowed = !chan || iCanInChannel(chan, "attach");
-  btn.disabled = !allowed;
+  // pós-2.28.0 (11): sem disabled — botão desabilitado não recebe
+  // hover/foco e o motivo (tooltip) nunca aparecia. aria-disabled
+  // mantém focável, o tooltip mostra o motivo e o clique explica.
+  btn.disabled = false;
+  btn.setAttribute("aria-disabled", allowed ? "false" : "true");
+  btn.classList.toggle("is-disabled", !allowed);
   setTip(btn, allowed
     ? "Enviar imagem ou arquivo (ou cole com Ctrl+V, ou arraste para a conversa)"
     : "Sem permissão para anexar arquivos neste canal");
@@ -9401,8 +9528,6 @@ function messageEl(m, opts = {}) {
   // item 14: uma mensagem por vez na ordem do Tab (roving); as ações
   // dela entram no Tab quando ela está focada, não as 11 de todas
   div.tabIndex = -1;
-  div.setAttribute("aria-label",
-    `Mensagem de ${author}${m.content ? ": " + cutText(String(m.content), 120) : ""}`);
   let shownReactions = m.reactions || [];
   for (const [key, pending] of pendingReactions.size ? pendingReactions : []) {
     const [mid, emoji] = key.split("\n");
@@ -9425,8 +9550,11 @@ function messageEl(m, opts = {}) {
     : isDm
     ? dmPinsFor(otherNick).includes(m.id)
     : (state.pins[m.channel_id] || []).includes(m.id);
+  // pós-2.28.0 (8): rótulo seguro (spoiler oculto, anexo/reação)
+  div.setAttribute("aria-label",
+    messageAriaLabel(m, author, shownReactions, { pinned: isPinned }));
   const quote = m.reply_to
-    ? `<div class="reply-quote" data-reply-target="${escapeHtml(m.reply_to.id)}" tabindex="-1" role="button" aria-label="Ir até a mensagem original de ${escapeHtml(m.reply_to.author)}" title="Ir até a mensagem original — @${escapeHtml(m.reply_to.author)}: ${escapeHtml(m.reply_to.content)}">↩ <b>@${escapeHtml(m.reply_to.author)}</b> ${escapeHtml(m.reply_to.content)}</div>`
+    ? `<div class="reply-quote" data-reply-target="${escapeHtml(m.reply_to.id)}" tabindex="-1" role="button" aria-label="Ir até a mensagem original de ${escapeHtml(m.reply_to.author)}" title="Ir até a mensagem original — @${escapeHtml(m.reply_to.author)}: ${escapeHtml(spoilerSafeText(m.reply_to.content))}">↩ <b>@${escapeHtml(m.reply_to.author)}</b> ${escapeHtml(spoilerSafeText(m.reply_to.content))}</div>`
     : "";
   // DM completa (2.7.0): mesmas ações do canal; apagar/editar só a
   // própria, fixar qualquer um dos dois (o servidor confere tudo) —
@@ -10486,15 +10614,24 @@ function closeHeadPanels() {
   $("search-panel")?.setAttribute("aria-busy", "false");
 }
 let lastSearchAnnounced = "";
+let searchAnnounceTimer = null;
 function syncSearchPanelA11y(busy, announcement) {
   const panel = $("search-panel");
   const input = $("search-input");
   const open = panel && !panel.classList.contains("hidden");
   if (panel) panel.setAttribute("aria-busy", busy ? "true" : "false");
   if (input) input.setAttribute("aria-expanded", open ? "true" : "false");
+  // pós-2.28.0 (7): um anúncio só, agrupado — digitar não
+  // enfileira "3 resultados", "2 resultados", "1 resultado"…
   if (announcement && announcement !== lastSearchAnnounced) {
-    lastSearchAnnounced = announcement;
-    announce(announcement);
+    clearTimeout(searchAnnounceTimer);
+    searchAnnounceTimer = setTimeout(() => {
+      searchAnnounceTimer = null;
+      if (!panel || panel.classList.contains("hidden")) return;
+      if (announcement === lastSearchAnnounced) return;
+      lastSearchAnnounced = announcement;
+      announce(announcement);
+    }, 600);
   }
 }
 // Caixa de menções (2.5.0): últimas menções a mim no histórico do
@@ -11407,6 +11544,10 @@ function buildEmojiPanelOnce(panel) {
   });
 }
 function openEmojiPanel(x, y, onPick) {
+  // pós-2.28.0 (6): pelo teclado (0,0) ancora no botão focado
+  const anchor = anchoredPoint(x, y, true);
+  x = anchor.keyboard ? anchor.x - 40 : x;
+  y = anchor.keyboard ? anchor.y : y;
   closeDrawerForOverlay("emoji");
   closeStageMoreMenu();
   closeSoundboardPanel();
@@ -11433,6 +11574,7 @@ function closeEmojiPanel(opts = {}) {
   panel.classList.add("hidden");
   if (opts.restoreFocus !== false && emojiReturnFocus &&
       document.contains(emojiReturnFocus) &&
+      emojiReturnFocus.offsetParent !== null &&
       panel.contains(document.activeElement))
     emojiReturnFocus.focus();
   emojiReturnFocus = null;
@@ -11757,6 +11899,12 @@ let contextMenuState = null; // {rebuild, x, y}
 let contextMenuReturnFocus = null;
 let contextMenuRefreshPending = false; // 2.17.0 (item 24)
 function openContextMenu(x, y, headHtml, items, opts = {}) {
+  // pós-2.28.0 (6): pelo teclado (Enter/Menu = 0,0) o menu nasce
+  // junto ao elemento focado e o foco entra nele (setas/Esc já
+  // funcionam com o foco dentro; fechar devolve ao gatilho)
+  const anchor = anchoredPoint(x, y);
+  if (anchor.keyboard && !opts.keepAnchor) { x = anchor.x; y = anchor.y; }
+  const keyboardOpen = anchor.keyboard;
   closeDrawerForOverlay("menu"); // menu de canal/DM/membro por cima (item 1)
   closeStageMoreMenu();
   closeSoundboardPanel();
@@ -11812,10 +11960,12 @@ function openContextMenu(x, y, headHtml, items, opts = {}) {
     if (!focusables.length) return;
     e.preventDefault();
     const idx = focusables.indexOf(document.activeElement);
+    // pós-2.28.0 (6): seta dá a volta nas pontas (padrão de menu)
     const next = e.key === "Home" ? 0
       : e.key === "End" ? focusables.length - 1
-      : clamp(idx + (e.key === "ArrowDown" ? 1 : -1),
-          0, focusables.length - 1);
+      : idx < 0 ? (e.key === "ArrowDown" ? 0 : focusables.length - 1)
+      : (idx + (e.key === "ArrowDown" ? 1 : -1) +
+          focusables.length) % focusables.length;
     focusables[next].focus();
   };
   // foco inicial no primeiro item quando abriu pelo teclado ou
@@ -11826,7 +11976,8 @@ function openContextMenu(x, y, headHtml, items, opts = {}) {
       (el) => el.textContent.trim() === focusedLabel);
     if (same) same.focus({ preventScroll: true });
     if (capMenu) menu.scrollTop = capMenu.scrollTop;
-  } else if (opts.focusFirst && focusables.length) focusables[0].focus();
+  } else if ((opts.focusFirst || keyboardOpen) && focusables.length)
+    focusables[0].focus();
   // atualização adiada (cursor/foco dentro) aplica ao sair do menu
   if (!menu.dataset.refreshWired) {
     menu.dataset.refreshWired = "1";
@@ -11853,7 +12004,10 @@ function closeContextMenu(opts = {}) {
   contextMenuRefreshPending = false;
   if (opts.restoreFocus !== false && contextMenuReturnFocus &&
       document.contains(contextMenuReturnFocus) &&
-      menu.contains(document.activeElement))
+      contextMenuReturnFocus.offsetParent !== null &&
+      (menu.contains(document.activeElement) ||
+       !document.activeElement ||
+       document.activeElement === document.body))
     contextMenuReturnFocus.focus();
   contextMenuReturnFocus = null;
 }
@@ -13283,8 +13437,8 @@ function renderAdminChannels(snap) {
       <div class="admin-main"><b>📁 ${escapeHtml(cat.name)}</b>
         <small>${snap.channels.filter((c) => c.category_id === cat.id).length} canal(is)</small></div>
       <div class="admin-actions">${manage ? `
-        <button class="btn-small" data-admin-cat="up" data-cat="${ci}" ${ci === 0 ? "disabled" : ""} title="Mover categoria para cima" aria-label="Mover categoria ${escapeHtml(cat.name)} para cima">⬆️</button>
-        <button class="btn-small" data-admin-cat="down" data-cat="${ci}" ${ci === cats.length - 1 ? "disabled" : ""} title="Mover categoria para baixo" aria-label="Mover categoria ${escapeHtml(cat.name)} para baixo">⬇️</button>
+        <button class="btn-small${ci === 0 ? " is-disabled" : ""}" data-admin-cat="up" data-cat="${ci}" ${ci === 0 ? 'aria-disabled="true" data-tip="Já é a primeira categoria"' : 'title="Mover categoria para cima"'} aria-label="Mover categoria ${escapeHtml(cat.name)} para cima${ci === 0 ? " (já é a primeira)" : ""}">⬆️</button>
+        <button class="btn-small${ci === cats.length - 1 ? " is-disabled" : ""}" data-admin-cat="down" data-cat="${ci}" ${ci === cats.length - 1 ? 'aria-disabled="true" data-tip="Já é a última categoria"' : 'title="Mover categoria para baixo"'} aria-label="Mover categoria ${escapeHtml(cat.name)} para baixo${ci === cats.length - 1 ? " (já é a última)" : ""}">⬇️</button>
         <button class="btn-small" data-admin-cat="rename" data-cat="${ci}">✏️ Renomear</button>
         <button class="btn-small danger" data-admin-cat="delete" data-cat="${ci}">🗑️ Apagar</button>` : ""}
       </div>
@@ -13305,11 +13459,12 @@ function renderAdminChannels(snap) {
       <div class="admin-main"><b>${c.private ? "🔒" : c.type === "voice" ? (c.afk ? "💤" : "🔊") : "#"} ${escapeHtml(c.name)}</b>
         <span class="admin-tag">${c.type === "voice" ? "voz" : "texto"}</span>${c.private ? `<span class="admin-tag">🔒 privado</span>` : ""}${c.slowmode_secs ? `<span class="admin-tag">🐌 ${c.slowmode_secs}s</span>` : ""}${c.afk ? `<span class="admin-tag on">sala AFK</span>` : ""}${c.category_id ? `<span class="admin-tag">📁 ${escapeHtml(catName(c.category_id))}</span>` : ""}${c.user_limit ? `<span class="admin-tag">👥 até ${c.user_limit}</span>` : ""}${c.bitrate_kbps ? `<span class="admin-tag">🎚️ ${c.bitrate_kbps} kbps</span>` : ""}${(c.speak_role_ids || []).length ? `<span class="admin-tag">🔇 falar restrito</span>` : ""}${(c.attach_role_ids || []).length ? `<span class="admin-tag">📎 anexo restrito</span>` : ""}${(c.screen_role_ids || []).length ? `<span class="admin-tag">🖥️ tela restrita</span>` : ""}
         <small>${info}</small>
+        ${lastText ? '<small class="admin-note" id="admin-last-text-note">Último canal de texto — não dá para apagar.</small>' : ""}
         ${manage ? channelPermEditorHtml(snap, c, index) : ""}
       </div>
       <div class="admin-actions">${manage ? `
-        <button class="btn-small" data-admin-chan="up" data-channel="${index}" ${gi <= 0 ? "disabled" : ""} title="Mover para cima" aria-label="Mover canal ${escapeHtml(c.name)} para cima">⬆️</button>
-        <button class="btn-small" data-admin-chan="down" data-channel="${index}" ${gi >= group.length - 1 ? "disabled" : ""} title="Mover para baixo" aria-label="Mover canal ${escapeHtml(c.name)} para baixo">⬇️</button>
+        <button class="btn-small${gi <= 0 ? " is-disabled" : ""}" data-admin-chan="up" data-channel="${index}" ${gi <= 0 ? 'aria-disabled="true" data-tip="Já é o primeiro do grupo"' : 'title="Mover para cima"'} aria-label="Mover canal ${escapeHtml(c.name)} para cima${gi <= 0 ? " (já é o primeiro do grupo)" : ""}">⬆️</button>
+        <button class="btn-small${gi >= group.length - 1 ? " is-disabled" : ""}" data-admin-chan="down" data-channel="${index}" ${gi >= group.length - 1 ? 'aria-disabled="true" data-tip="Já é o último do grupo"' : 'title="Mover para baixo"'} aria-label="Mover canal ${escapeHtml(c.name)} para baixo${gi >= group.length - 1 ? " (já é o último do grupo)" : ""}">⬇️</button>
         <select data-admin-chan-cat="${index}" title="Categoria do canal" aria-label="Categoria do canal ${escapeHtml(c.name)}">
           <option value="" ${!c.category_id ? "selected" : ""}>Sem categoria</option>
           ${cats.map((cat) => `<option value="${escapeHtml(cat.id)}" ${c.category_id === cat.id ? "selected" : ""}>📁 ${escapeHtml(cat.name)}</option>`).join("")}
@@ -13318,7 +13473,7 @@ function renderAdminChannels(snap) {
         <button class="btn-small" data-admin-chan="topic" data-channel="${index}">📝 Tópico</button>
         <button class="btn-small" data-admin-chan="privacy" data-channel="${index}">${c.private ? "🔓 Público" : "🔒 Privado…"}</button>
         <button class="btn-small" data-admin-chan="rename" data-channel="${index}">✏️ Renomear</button>
-        <button class="btn-small danger" data-admin-chan="delete" data-channel="${index}" ${lastText ? "disabled title=\"Não dá para apagar o último canal de texto\"" : ""}>🗑️ Apagar</button>` : ""}
+        <button class="btn-small danger${lastText ? " is-disabled" : ""}" data-admin-chan="delete" data-channel="${index}" ${lastText ? 'aria-disabled="true" data-tip="Não dá para apagar o último canal de texto" aria-describedby="admin-last-text-note"' : ""}>🗑️ Apagar</button>` : ""}
         ${c.type === "text" && can("timeout") ? `<button class="btn-small" data-admin-chan="slowmode" data-channel="${index}">🐌 Modo lento${c.slowmode_secs ? ` (${c.slowmode_secs}s)` : ""}…</button>` : ""}
       </div>
     </div>`;
@@ -13371,6 +13526,10 @@ function renderAdminChannels(snap) {
   });
   $("admin-channels").querySelectorAll("[data-admin-cat]").forEach((btn) =>
     btn.addEventListener("click", async () => {
+      if (btn.getAttribute("aria-disabled") === "true") {
+        toast(btn.dataset.tip || "Não dá para fazer isso agora.");
+        return;
+      }
       const cat = cats[Number(btn.dataset.cat)];
       if (!cat) return;
       const act = btn.dataset.adminCat;
@@ -13397,6 +13556,10 @@ function renderAdminChannels(snap) {
     }));
   $("admin-channels").querySelectorAll("[data-admin-chan]").forEach((btn) =>
     btn.addEventListener("click", async () => {
+      if (btn.getAttribute("aria-disabled") === "true") {
+        toast(btn.dataset.tip || "Não dá para fazer isso agora.");
+        return;
+      }
       const c = state.admin.channels[Number(btn.dataset.channel)];
       if (!c) return;
       const act = btn.dataset.adminChan;
@@ -14574,7 +14737,12 @@ function updateVoiceButtons() {
     const el = $(id);
     el.classList.toggle("on", !!voice.screenStream);
     el.setAttribute("aria-pressed", voice.screenStream ? "true" : "false");
-    el.disabled = !canScreen && !voice.screenStream;
+    // pós-2.28.0 (11): aria-disabled focável (motivo no tooltip/
+    // clique) em vez de disabled, que escondia o porquê
+    el.disabled = false;
+    el.setAttribute("aria-disabled",
+      !canScreen && !voice.screenStream ? "true" : "false");
+    el.classList.toggle("is-disabled", !canScreen && !voice.screenStream);
     // transmitindo, o mesmo botão é o parar (a barra do
     // Chrome/WebView2 não sai da tela; ver screenBarHint)
     setTip(el, screenButtonLabel(
@@ -16026,6 +16194,9 @@ function createTileEl(c, shape, shapeKey) {
   }
   el.tabIndex = -1;
   el.setAttribute("role", "group");
+  // pós-2.28.0 (39): grupo já nasce rotulado (não só no update)
+  el.setAttribute("aria-label",
+    `${c.name}${c.kind === "screen" ? " — transmissão de tela" : c.kind === "cam" ? " — câmera" : " — na voz"}`);
   el.addEventListener("keydown", (e) => {
     if (e.target !== el) return;
     if (e.key !== "Enter" && e.key !== " ") return;
@@ -16117,10 +16288,14 @@ function updateTileEl(el, c, shape) {
   el.className = "tile" + (shape === "not" || shape === "pending" ? " not-watching" : "") + (spot ? " spot" : "");
   el.title = shape === "not" || shape === "pending" ? "" : "Clique para focar no centro";
   el.setAttribute("aria-label",
-    `${c.name}${c.kind === "screen" ? " — transmissão de tela" : c.kind === "cam" ? " — câmera" : ""}` +
+    `${c.name}${c.kind === "screen" ? " — transmissão de tela" : c.kind === "cam" ? " — câmera" : " — na voz"}` +
+    (voiceStateLabel(c) ? ". " + voiceStateLabel(c) : "") +
+    (spot ? ". Focado no centro." : "") +
     (shape === "not" || shape === "pending" ? "" : ". Enter foca no centro."));
   // vídeo: só troca srcObject se o stream mudou de verdade
   const video = el.querySelector("video");
+  if (video) video.setAttribute("aria-label",
+    `Vídeo de ${c.name} — ${c.kind === "screen" ? "transmissão de tela" : "câmera"}`);
   if (video && c.stream) {
     if (video.srcObject !== c.stream) video.srcObject = c.stream;
     if (video.paused) video.play().catch(() => {});
@@ -16146,6 +16321,7 @@ function updateTileEl(el, c, shape) {
   if (previewImg) {
     const preview = layout.previews[c.peerId];
     const fresh = preview && Date.now() - preview.at < 12000;
+    previewImg.alt = "Prévia da transmissão de " + c.name;
     const previewUrl = safeMediaUrl(preview && preview.image, "image");
     if (fresh && previewUrl && previewImg.src !== previewUrl)
       previewImg.src = previewUrl;
@@ -19051,7 +19227,14 @@ function init() {
     const el = $(id);
     if (el) el.accept = AVATAR_ACCEPT;
   }
-  $("attach-btn").addEventListener("click", () => $("attach-input").click());
+  $("attach-btn").addEventListener("click", () => {
+    // pós-2.28.0 (11): clique no anexar sem permissão explica
+    if ($("attach-btn").getAttribute("aria-disabled") === "true") {
+      toast("📎 Sem permissão para anexar arquivos neste canal.");
+      return;
+    }
+    $("attach-input").click();
+  });
   $("attach-input").addEventListener("change", (e) => {
     sendFiles(e.target.files);
     e.target.value = "";
