@@ -1,47 +1,37 @@
-FST 2.12.0 — Robustez do servidor (Pacote 4 da auditoria)
-Delta sobre a 2.11.0: só os arquivos novos desta versão.
+FST 2.13.0 - Pacote 5 (acabamento visual) + Pacote 4 + correcoes
+================================================================
 
-O QUE MUDA
-- Inundação: teto de conexões, prazo de 30s para entrar, limite de
-  eventos por sessão, sinalização com teto, broadcasts sem clonar o
-  banco inteiro. Automod não amplifica disco/CPU em rajada.
-- Anexos: cota por contador persistido com reserva (rajada paralela
-  não estoura); anexo vinculado ao contexto (arquivo de DM não
-  republica em canal, nem por outra pessoa); limpeza de órfãos só
-  apaga órfão com mais de 1 hora.
-- Apelidos inventados têm teto/poda (turma com código/cargo/foto
-  nunca é podada); DM só para apelido conhecido/online/conversa
-  existente; criar canal limitado a 5/hora para não-moderador.
-- Durabilidade: data.json com fsync, encerramento gracioso também
-  no SIGTERM e trava de instância (dois FST com o mesmo data.json:
-  o segundo é recusado). Permissão restrita do data.json onde dá.
-- /api/config público reduzido; headers CSP/anti-iframe em tudo,
-  sem quebrar YouTube/RNNoise/prévia/anexos.
-- Kit nuvem: curl/certificados na imagem, proxy confiável atrás do
-  Caddy e TURN com credencial temporária por sessão (12h).
-- Release: actions pinadas por SHA, npm ci e testes de integração
-  no workflow antes de assinar. PREPARAR-GITHUB não abre a chave no
-  Bloco de Notas. Instalador da nuvem com senha oculta e quoting
-  seguro.
+IMPORTANTE: a 2.12.0 NAO publicou - o GitHub Actions falhou nos
+testes do servidor no Windows (o teste da trava de instancia
+assumia que o PID 1 esta vivo, o que nao vale no Windows). A tag
+v2.12.0 existe, mas nao virou release. Publique direto a 2.13.0.
 
-MUDANÇAS VISÍVEIS
-- DM para apelido que nunca entrou: recusada (texto volta p/ caixa).
-- Anexo não republica em outro canal/DM.
-- Limpeza de órfãos espera 1 hora.
-- Segundo FST com o mesmo data.json não abre (avisa o motivo).
+Este zip e CUMULATIVO desde a 2.11.0: contem tudo do Pacote 4
+(robustez do servidor, 2.12.0), a alternancia de tela cheia
+(expandir pelo botao/menu e clicar de novo volta ao normal), a
+correcao do teste da trava e o Pacote 5 inteiro (acabamento
+visual, itens 5, 6, 7, 9, 10, 12-29, 75-80). Nao precisa extrair
+a 2.12.0 antes; se ja extraiu, extrair esta por cima tambem vale.
 
-INSTALAÇÃO
-1. Feche o FST (janela do servidor) se estiver aberto.
-2. Extraia este zip POR CIMA da pasta do FST, substituindo os
-   arquivos. NÃO apague target, data.json nem uploads.
-3. Abra pelo LIGAR-FST.bat de sempre.
-4. Publique a atualização como 2.12.0 pelo PUBLICAR-ATUALIZACAO.bat.
-5. Confira em Configurações > Sobre: servidor e aplicativo v2.12.0.
+Como instalar:
+1. Feche o servidor (Ctrl+C na janela do LIGAR-FST.bat).
+2. Extraia este zip por cima da pasta do FST. NAO apague target,
+   data.json, uploads nem o seu LIGAR-FST.bat.
+3. Abra pelo LIGAR-FST.bat e confira que subiu.
+4. Rode o PUBLICAR-ATUALIZACAO.bat e publique a versao 2.13.0.
+5. Reabra o aplicativo e confira em Configuracoes > Sobre:
+   aplicativo e servidor em v2.13.0.
 
-Data.json antigo abre sem migração manual. O desktop só é provado
-no GitHub Actions (Windows) ao publicar.
-
-Tambem nesta versao (pedido do Rafael): o botao de expandir (tela
-cheia) do compartilhamento de tela agora alterna - clicar expande,
-clicar de novo no mesmo botao ou no quadro expandido volta ao
-normal. Esc continua saindo. Vale para camera e YouTube tambem.
+O que muda (resumo):
+- Pilula do quadro so com nome, parar e menu (volumes, diagnostico
+  e tela cheia no menu da pessoa); menu/emoji dentro da tela;
+  aviso nao rouba clique.
+- Membros sobreposto em janela estreita, busca em lupa, bolinha de
+  conexao sempre visivel; controles do palco no celular em uma
+  fileira com menu de qualidade/audio.
+- Caixa de mensagem alinhada com foco visivel, teclado nos
+  clicaveis, contraste melhor, reticencias, estados vazios,
+  anexo em tamanho natural, safe-area do iPhone.
+- Regras valem ao vivo: mudar o texto pede aceite novo de quem ja
+  esta dentro, sem reconectar (dono nunca trava).
+- Robustez do servidor do Pacote 4 e tela cheia que alterna.

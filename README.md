@@ -1009,6 +1009,37 @@ Mudanças visíveis: DM para apelido que nunca entrou é recusada;
 anexo não republica em outro contexto; limpeza de órfãos espera 1h;
 abrir um segundo FST com o mesmo `data.json` é recusado.
 
+### ✨ Acabamento visual (2.13.0)
+
+Último pacote da auditoria (itens 5, 6, 7, 9, 10, 12–29 e 75–80),
+com prévia aprovada. A 2.12.0 não chegou a publicar (o teste da
+trava de instância assumia PID 1 vivo, o que não vale no Windows);
+a 2.13.0 inclui a robustez do servidor da 2.12.0, a alternância de
+tela cheia e a correção desse teste.
+
+- **Palco** — pílula do quadro só com nome, parar e ⋯; volumes,
+  diagnóstico e tela cheia moram no menu da pessoa (5). Menu de
+  contexto e emoji nascem dentro da tela, com rolagem (6). Aviso
+  (toast) não rouba clique (7). No celular, qualidade/áudio da tela
+  vão pro menu ⋯ e sobra uma fileira de controles (10). Avatar
+  proporcional ao quadro (19) e aviso de sozinho na voz (24).
+- **Janela estreita/celular** — membros como painel sobreposto,
+  busca em lupa e bolinha de conexão sempre visível (9); alvos de
+  toque de 44px (15); safe-area do iPhone (20); login em paisagem
+  com Entrar visível e rótulo no campo de dono (28); selo de
+  não-lidas no botão da gaveta e Esc fechando menções/gaveta (29).
+- **Chat** — caixa de mensagem alinhada com anel de foco (13),
+  foco de teclado nos clicáveis e Tab preso no modal (14),
+  contraste de texto miúdo e nos degradês (16, 17), reticências
+  em vez de estouro (18), estados vazios com cabeçalho do canal
+  (24), anexo em tamanho natural (25), agrupada sem degrau (26).
+- **Interno** — vazamentos/timers limpos (75), listas reconciliadas
+  sem derrubar foco/arrasto (76), categoria dobrada com selo de
+  não-lidas (77), marcar como lido sem agressividade (78), painéis
+  sempre atualizados (79) e **regras valendo ao vivo**: mudar o
+  texto pede aceite novo de quem já está dentro, sem reconectar
+  (80).
+
 ---
 
 ## ⚠️ Limites honestos (importante)

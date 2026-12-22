@@ -39,7 +39,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     sync::{
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         Arc,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -1050,6 +1050,11 @@ struct ClientHandle {
     speak_blocked_room: Option<String>,
     /// o dono expulsa/bane: a tarefa de envio acorda aqui e fecha o socket
     force_close: Arc<Notify>,
+    /// regras pendentes de aceite NESTA sessão (2.13.0, item 80):
+    /// compartilhada com a Session (mesmo Arc) para o dono salvar
+    /// regras novas e a trava valer na hora p/ quem já está dentro,
+    /// sem reconectar. Dono nunca fica pendente.
+    rules_pending: Arc<AtomicBool>,
 }
 
 /// Credencial vigente (senha de entrada ou de dono). A origem importa:
@@ -3457,11 +3462,38 @@ fn reorder_categories(data: &mut PersistedData, ids: &[String]) -> bool {
 /// A pessoa precisa aceitar as regras atuais? Dono nunca é travado;
 /// regras desligadas ou sem texto não travam ninguém.
 fn rules_required(data: &PersistedData, name: &str, is_owner: bool) -> bool {
-    if is_owner || !data.server.rules_enabled || data.server.rules_text.trim().is_empty() {
+    rules_required_parts(
+        data.server.rules_enabled, &data.server.rules_text,
+        data.server.rules_version, &data.rules_accepted, name, is_owner)
+}
+/// Idem, a partir de um retrato (broadcast p/ sessões conectadas sem
+/// segurar o lock dos dados enquanto fala com cada cliente).
+fn rules_required_parts(
+    enabled: bool, text: &str, version: i64,
+    accepted: &HashMap<String, i64>, name: &str, is_owner: bool,
+) -> bool {
+    if is_owner || !enabled || text.trim().is_empty() {
         return false;
     }
-    data.rules_accepted.get(&profile_key(name)).copied().unwrap_or(0)
-        < data.server.rules_version
+    accepted.get(&profile_key(name)).copied().unwrap_or(0) < version
+}
+/// Versão das regras depois de salvar no painel (item 80): mudar o
+/// texto sobe a versão sozinho (quem aceitou a anterior aceita a nova,
+/// mesmo sem marcar "pedir de novo"); a caixinha força subida mesmo
+/// com o mesmo texto. Salvar idêntico (só ligar/desligar) não sobe.
+/// Primeira vez (sem texto anterior e ninguém aceitou ainda) fica na
+/// versão atual — quem nunca aceitou já está pendente de qualquer
+/// jeito. Data antigo sem rules_version abre no padrão 1 (serde);
+/// versão gravada <= 0 é normalizada p/ 1 sem migração manual.
+fn rules_version_after_save(
+    old_text: &str, old_version: i64, new_text: &str,
+    ask_again: bool, has_accepters: bool,
+) -> i64 {
+    let base = old_version.max(1);
+    let text_changed = new_text.trim() != old_text.trim()
+        && (!old_text.trim().is_empty() || has_accepters);
+    let forced = ask_again && !new_text.trim().is_empty();
+    if text_changed || forced { base + 1 } else { base }
 }
 /// Primeira entrada conhecida por apelido (minúsculas -> epoch ms),
 /// para o "no servidor desde" do cartão de perfil.
@@ -3802,17 +3834,32 @@ fn acquire_instance_lock(data_file: &str) -> Result<String, u32> {
     Ok(String::new())
 }
 fn process_alive(pid: u32) -> bool {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         std::path::Path::new(&format!("/proc/{}", pid)).exists()
     }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // sem /proc (macOS etc.): kill -0 só confere existência
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|st| st.success())
+            .unwrap_or(false)
+    }
     #[cfg(windows)]
     {
+        // CSV sem cabeçalho e parse do campo PID exato (2ª coluna):
+        // substring casaria PID dentro de outro número/nome, e o
+        // "INFO: nenhuma tarefa..." também não vira falso positivo.
         std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {}", pid), "/NH"])
+            .args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"])
             .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout)
-                .contains(&pid.to_string()))
+            .map(|o| o.status.success()
+                && tasklist_csv_has_pid(
+                    &String::from_utf8_lossy(&o.stdout), pid))
             .unwrap_or(false)
     }
     #[cfg(not(any(unix, windows)))]
@@ -3820,6 +3867,37 @@ fn process_alive(pid: u32) -> bool {
         let _ = pid;
         false
     }
+}
+/// Saída `tasklist /FO CSV /NH` tem uma linha com ESTE pid?
+/// Formato: "imagem.exe","1234","Console","1","10.000 K" — o nome
+/// pode ter vírgula/aspas, então o parse respeita aspas CSV e
+/// compara só o 2º campo, inteiro e exato. Função pura (testável
+/// em qualquer sistema, mesmo a chamada sendo só do Windows).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn tasklist_csv_has_pid(output: &str, pid: u32) -> bool {
+    output.lines().any(|line| {
+        let mut fields: Vec<String> = Vec::new();
+        let mut field = String::new();
+        let mut chars = line.chars().peekable();
+        let mut quoted = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' if quoted && chars.peek() == Some(&'"') => {
+                    field.push('"');
+                    chars.next();
+                }
+                '"' => quoted = !quoted,
+                ',' if !quoted => {
+                    fields.push(std::mem::take(&mut field));
+                }
+                _ => field.push(ch),
+            }
+        }
+        fields.push(field);
+        fields.get(1)
+            .and_then(|f| f.trim().parse::<u32>().ok())
+            == Some(pid)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3996,8 +4074,18 @@ async fn broadcast_presence(state: &SharedState) {
             continue;
         }
         let visible = presence_for_data(&users, id, Some(&data));
+        // item 79: além da lista, a permissão/cargo DE QUEM RECEBE vai
+        // explícita (já refrescada acima) p/ perfil/menu/busca/painel
+        // refletirem a mudança sem depender de derivar do cargo.
+        // Dono: my_permissions vazia + my_is_owner true (pode tudo).
         let _ = c.tx.try_send(
-            serde_json::json!({ "event": "presence", "users": visible }).to_string(),
+            serde_json::json!({
+                "event": "presence", "users": visible,
+                "my_permissions": c.presence.permissions,
+                "my_role_id": c.presence.role_id,
+                "my_is_owner": c.presence.is_owner,
+                "my_timeout_until_ms": c.presence.timeout_until_ms,
+            }).to_string(),
         );
     }
 }
@@ -4281,9 +4369,26 @@ async fn broadcast_roles(state: &SharedState) {
             }
         }
     }
-    send_to_authed(state, &serde_json::json!({
-        "event": "roles_updated", "roles": roles, "user_roles": user_roles,
-    }).to_string()).await;
+    {
+        // item 79: cada sessão recebe também a própria permissão já
+        // resolvida pelo servidor (cargo atribuído/editado/apagado).
+        let clients = state.clients.lock().await;
+        for c in clients.values() {
+            if c.presence.name.is_empty() { continue; }
+            let my_permissions: Vec<String> = user_roles
+                .get(&profile_key(&c.presence.name))
+                .and_then(|id| roles.iter().find(|r| &r.id == id))
+                .map(|r| sanitize_permissions(&r.permissions))
+                .unwrap_or_default();
+            let _ = c.tx.try_send(serde_json::json!({
+                "event": "roles_updated", "roles": roles,
+                "user_roles": user_roles,
+                "my_permissions": my_permissions,
+                "my_role_id": user_roles.get(&profile_key(&c.presence.name)),
+                "my_is_owner": c.presence.is_owner,
+            }).to_string());
+        }
+    }
     // acesso a canal privado pode ter mudado com o cargo
     broadcast_channels_filtered(state).await;
     enforce_voice_access(state).await;
@@ -4293,22 +4398,92 @@ async fn broadcast_roles(state: &SharedState) {
 /// Identidade do servidor para todo mundo (nome/subtítulo/ícone/AFK),
 /// com a lista de canais filtrada por pessoa (privado não vaza).
 async fn broadcast_server(state: &SharedState) {
-    let (data, server, categories) = {
+    let (data, server, categories, rules) = {
         let data = state.data.lock().await;
         (ChannelAccess::from_data(&data), server_public_json(&data),
-         sorted_categories(&data))
+         sorted_categories(&data),
+         (data.server.rules_enabled, data.server.rules_text.clone(),
+          data.server.rules_version, data.rules_accepted.clone()))
     };
     let clients = state.clients.lock().await;
     for c in clients.values() {
         if c.presence.name.is_empty() { continue; }
+        // item 80: a trava da sessão acompanha as regras vigentes em
+        // todo server_updated (ligar/desligar/editar vale ao vivo) e
+        // o cliente recebe o próprio rules_pending p/ abrir/fechar
+        // a tela de aceite sem reconectar.
+        let pending = rules_required_parts(
+            rules.0, &rules.1, rules.2, &rules.3,
+            &c.presence.name, c.presence.is_owner);
+        c.rules_pending.store(pending, Ordering::Relaxed);
         let payload = serde_json::json!({
             "event": "server_updated",
             "server": server,
             "channels": data.visible(&c.presence.name, c.presence.is_owner),
             "categories": categories,
+            "rules_pending": pending,
+            "rules_version": rules.2,
         }).to_string();
         let _ = c.tx.try_send(payload);
     }
+}
+
+/// Item 80: depois de o dono salvar as regras, exige o aceite de quem
+/// já está conectado e não aceitou a versão vigente — na hora, sem
+/// reconectar. Sincroniza a flag de cada sessão (a trava de
+/// mensagem/voz/DM/chamada lê a mesma flag), manda `rules_updated`
+/// por sessão com o próprio `rules_pending` e tira da voz quem ficou
+/// pendente estando dentro (aceita e entra de novo; dono nunca).
+/// Devolve quantas PESSOAS (apelidos) ficaram pendentes agora.
+async fn broadcast_rules(state: &SharedState) -> usize {
+    let (server, enabled, text, version, accepted) = {
+        let data = state.data.lock().await;
+        (server_public_json(&data), data.server.rules_enabled,
+         data.server.rules_text.clone(), data.server.rules_version,
+         data.rules_accepted.clone())
+    };
+    let mut pending_people: HashSet<String> = HashSet::new();
+    let mut voice_kicked: Vec<String> = Vec::new();
+    {
+        let mut clients = state.clients.lock().await;
+        for (id, c) in clients.iter_mut() {
+            if c.presence.name.is_empty() { continue; }
+            let pending = rules_required_parts(
+                enabled, &text, version, &accepted,
+                &c.presence.name, c.presence.is_owner);
+            c.rules_pending.store(pending, Ordering::Relaxed);
+            if pending {
+                pending_people.insert(profile_key(&c.presence.name));
+            }
+            let mut voice_disconnected = false;
+            if pending && c.presence.voice_channel.is_some() {
+                clear_voice_presence(c);
+                voice_disconnected = true;
+                voice_kicked.push(id.clone());
+            }
+            let _ = c.tx.try_send(serde_json::json!({
+                "event": "rules_updated",
+                "server": server,
+                "rules_pending": pending,
+                "rules_version": version,
+                "voice_disconnected": voice_disconnected,
+            }).to_string());
+        }
+        if !voice_kicked.is_empty() {
+            purge_watching(&mut clients, &voice_kicked);
+        }
+    }
+    for id in &voice_kicked {
+        send_direct(state, id, serde_json::json!({
+            "event": "owner_notice",
+            "action": "disconnect_voice",
+            "message": "As regras do servidor mudaram: aceite as regras para voltar a conversar e entrar na voz.",
+        }).to_string());
+    }
+    if !voice_kicked.is_empty() {
+        broadcast_presence(state).await;
+    }
+    pending_people.len()
 }
 
 /// Categorias/ordem/tópicos/privacidade para todo mundo, filtrado.
@@ -8615,8 +8790,10 @@ struct Session {
     /// pedidos ao painel do admin / avisos gerais (limite por sessão)
     recent_admin: Vec<i64>,
     recent_announcements: Vec<i64>,
-    /// regras pendentes de aceite: não fala/entra em voz até aceitar
-    rules_pending: bool,
+    /// regras pendentes de aceite: não fala/entra em voz até aceitar.
+    /// Arc compartilhado com o ClientHandle (item 80): salvar regras
+    /// novas trava/libera esta sessão ao vivo, sem reconectar.
+    rules_pending: Arc<AtomicBool>,
     /// última miniatura de prévia enviada (limite de frequência)
     last_preview_ms: i64,
     /// automod anti-flood: instantes recentes + pausa vigente
@@ -8692,6 +8869,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
     // mesmo parado na tela de entrada — nunca fica 75s em silêncio.
     let last_seen = Arc::new(AtomicI64::new(now_ms()));
     let (direct_tx, mut direct_rx) = mpsc::channel::<String>(1024); // fila com teto (item 33)
+    let rules_pending_flag = Arc::new(AtomicBool::new(false));
     {
         let mut clients = state.clients.lock().await;
         clients.insert(
@@ -8708,6 +8886,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
                 muted_since_ms: None,
                 speak_blocked_room: None,
                 force_close: force_close.clone(),
+                rules_pending: rules_pending_flag.clone(),
             },
         );
     }
@@ -8755,6 +8934,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
     let state2 = state.clone();
     let cid2 = client_id.clone();
     let authed_recv = authed_flag.clone();
+    let rules_pending_recv = rules_pending_flag.clone();
     let mut recv_task = tokio::spawn(async move {
         let mut session = Session {
             client_id: cid2.clone(),
@@ -8768,7 +8948,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
             recent_msgs: Vec::new(),
             recent_admin: Vec::new(),
             recent_announcements: Vec::new(),
-            rules_pending: false,
+            rules_pending: rules_pending_recv,
             last_preview_ms: 0,
             automod_msgs: Vec::new(),
             flood_pause_until_ms: 0,
@@ -9564,7 +9744,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         s.authed = true;
         s.is_owner = is_owner;
         s.device_verified = true;
-        s.rules_pending = false; // recalculado abaixo, já com o apelido
+        s.rules_pending.store(false, Ordering::Relaxed); // recalculado abaixo, já com o apelido
         // primeira vez deste apelido? (antes de registrar como conhecido;
         // quem já usava o FST não recebe boas-vindas retroativas)
         let first_time = {
@@ -9794,7 +9974,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 unread_json,
             )
         };
-        s.rules_pending = rules_pending;
+        s.rules_pending.store(rules_pending, Ordering::Relaxed);
         {
             let mut clients = state.clients.lock().await;
             if let Some(c) = clients.get_mut(&s.client_id) {
@@ -10000,7 +10180,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     "Calma aí! Muitas mensagens seguidas.", restore()));
                 return true;
             }
-            if s.rules_pending {
+            if s.rules_pending.load(Ordering::Relaxed) {
                 send_direct(state, &s.client_id, err_json_restore(
                     "Aceite as regras do servidor para conversar.", restore()));
                 return true;
@@ -10656,7 +10836,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
 
         // --- voz / presença --------------------------------------------------
         "voice_join" => {
-            if s.rules_pending {
+            if s.rules_pending.load(Ordering::Relaxed) {
                 send_direct(state, &s.client_id,
                     err_json("Aceite as regras do servidor para entrar na voz."));
                 return true;
@@ -10953,10 +11133,21 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 mark_dirty(state);
                 version
             };
-            s.rules_pending = false;
-            send_direct(state, &s.client_id, serde_json::json!({
-                "event": "rules_accepted", "version": version,
-            }).to_string());
+            // item 80: aceitar numa aba libera as outras sessões do
+            // mesmo apelido (flag + tela de aceite) na hora.
+            let key = profile_key(&s.name);
+            let clients = state.clients.lock().await;
+            for c in clients.values() {
+                if !c.presence.name.is_empty()
+                    && profile_key(&c.presence.name) == key {
+                    c.rules_pending.store(false, Ordering::Relaxed);
+                    let _ = c.tx.try_send(serde_json::json!({
+                        "event": "rules_accepted", "version": version,
+                        "rules_pending": false,
+                    }).to_string());
+                }
+            }
+            s.rules_pending.store(false, Ordering::Relaxed);
         }
 
         // Prévia da transmissão: miniatura JPEG pequena do transmissor,
@@ -11395,6 +11586,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         auth_succeeded(state, &key);
                         upgrade_panel_credential(state, true, given).await;
                         s.is_owner = true;
+                        s.rules_pending.store(false, Ordering::Relaxed);
                         {
                             let mut data = state.data.lock().await;
                             if remember_owner_name(&mut data, &s.name) {
@@ -11405,6 +11597,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             let mut clients = state.clients.lock().await;
                             if let Some(c) = clients.get_mut(&s.client_id) {
                                 c.presence.is_owner = true;
+                                c.rules_pending.store(false, Ordering::Relaxed);
                             }
                         }
                         let (bans, owner_log, owner_pins) = {
@@ -11421,6 +11614,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             serde_json::json!({
                                 "event": "owner_ok",
                                 "is_owner": true,
+                                "rules_pending": false,
                                 "bans": bans,
                                 "owner_log": owner_log,
                                 "owner_pins": owner_pins,
@@ -11476,7 +11670,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 Some(t) if profile_key(&t) != profile_key(&s.name) => t,
                 _ => return true,
             };
-            if s.rules_pending {
+            if s.rules_pending.load(Ordering::Relaxed) {
                 send_direct(state, &s.client_id, err_json_restore(
                     "Aceite as regras do servidor para conversar.", restore()));
                 return true;
@@ -12069,7 +12263,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 Some(t) if profile_key(&t) != profile_key(&s.name) => t,
                 _ => return true,
             };
-            if s.rules_pending {
+            if s.rules_pending.load(Ordering::Relaxed) {
                 send_direct(state, &s.client_id,
                     err_json("Aceite as regras do servidor para ligar."));
                 return true;
@@ -14103,28 +14297,36 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     }
                     let version = {
                         let mut data = state.data.lock().await;
+                        // item 80: texto novo sobe a versão sozinho;
+                        // "pedir de novo" força mesmo com texto igual.
+                        let version = rules_version_after_save(
+                            &data.server.rules_text, data.server.rules_version,
+                            &text, ask_again, !data.rules_accepted.is_empty());
+                        let bumped = version > data.server.rules_version.max(1);
                         data.server.rules_enabled = enabled;
                         data.server.rules_text = text;
-                        if ask_again {
-                            data.server.rules_version += 1;
-                        }
-                        let version = data.server.rules_version;
+                        data.server.rules_version = version;
                         push_owner_log(&mut data, owner_log_entry(
                             s, action, "", "",
                             &format!("regras {} (versão {}){}",
                                 if enabled { "ligadas" } else { "desligadas" },
                                 version,
-                                if ask_again { " · pedir aceite de novo" } else { "" })));
+                                if bumped { " · aceite novo pedido (vale ao vivo)" } else { "" })));
                         mark_dirty_now(state);
                         version
                     };
+                    // vale ao vivo: server_updated atualiza o texto e
+                    // rules_updated exige o aceite de quem já está
+                    // dentro (dono nunca trava).
                     broadcast_server(state).await;
+                    let pending_now = broadcast_rules(state).await;
                     broadcast_owner_log(state).await;
                     send_direct(state, &s.client_id, serde_json::json!({
                         "event": "owner_action_ok", "action": action,
                         "message": if enabled {
-                            format!("Regras ligadas (versão {}). Quem não aceitou vê a tela ao entrar.", version)
-                        } else { "Regras desligadas.".to_string() },
+                            format!("Regras ligadas (versão {}). {} pessoa(s) conectada(s) precisam aceitar agora — a tela aparece na hora, sem reconectar.",
+                                version, pending_now)
+                        } else { "Regras desligadas. Quem estava na tela de aceite foi liberado.".to_string() },
                     }).to_string());
                 }
 
@@ -16000,6 +16202,7 @@ mod tests {
             muted_since_ms: None,
             speak_blocked_room: None,
             force_close: Arc::new(Notify::new()),
+            rules_pending: Arc::new(AtomicBool::new(false)),
             connected_at_ms: 0,
             ip: String::new(),
             user_agent: String::new(),
@@ -16527,6 +16730,7 @@ mod tests {
             muted_since_ms: None,
             speak_blocked_room: None,
             force_close: Arc::new(Notify::new()),
+            rules_pending: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -18071,14 +18275,59 @@ mod tests {
         let data_file = dir.join("data.json").to_string_lossy().to_string();
         let lock = acquire_instance_lock(&data_file).unwrap();
         std::fs::remove_file(&lock).unwrap();
-        // trava de processo vivo (pid 1) recusa a segunda instância
-        std::fs::write(format!("{}.lock", data_file), "1").unwrap();
-        assert!(acquire_instance_lock(&data_file).is_err());
-        std::fs::remove_file(format!("{}.lock", data_file)).unwrap();
-        // trava de processo morto é reaproveitada
-        std::fs::write(format!("{}.lock", data_file), "999999999").unwrap();
+        // trava de processo vivo recusa a segunda instância: filho
+        // real multiplataforma (PID 1 não existe no Windows e o
+        // tasklist não o confirma — foi o que quebrou o CI de lá).
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        #[cfg(windows)]
+        let child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn ping p/ processo vivo do teste");
+        #[cfg(not(windows))]
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep p/ processo vivo do teste");
+        let mut child = KillOnDrop(child);
+        let child_pid = child.0.id();
+        assert!(process_alive(child_pid),
+            "processo filho vivo tem que ser detectado (pid {})", child_pid);
+        std::fs::write(format!("{}.lock", data_file),
+            child_pid.to_string()).unwrap();
+        assert_eq!(acquire_instance_lock(&data_file), Err(child_pid));
+        // filho morto: a mesma trava vira velha e é reaproveitada
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        assert!(!process_alive(child_pid),
+            "processo filho morto não pode parecer vivo (pid {})", child_pid);
         let lock2 = acquire_instance_lock(&data_file).unwrap();
         std::fs::remove_file(&lock2).unwrap();
+        // PID absurdo/inexistente também é trava velha (parse exato:
+        // nada de substring casando dentro de outro número)
+        std::fs::write(format!("{}.lock", data_file), "999999999").unwrap();
+        let lock3 = acquire_instance_lock(&data_file).unwrap();
+        std::fs::remove_file(&lock3).unwrap();
+        // parse CSV do tasklist (Windows): campo PID exato, nome com
+        // vírgula/aspas não desloca a coluna, INFO não é processo
+        assert!(tasklist_csv_has_pid(
+            "\"fst.exe\",\"1234\",\"Console\",\"1\",\"10.000 K\"", 1234));
+        assert!(!tasklist_csv_has_pid(
+            "\"fst.exe\",\"12345\",\"Console\",\"1\",\"10.000 K\"", 1234));
+        assert!(tasklist_csv_has_pid(
+            "\"meu,app \"\"x\"\".exe\",\"77\",\"Console\",\"1\",\"1 K\"", 77));
+        assert!(!tasklist_csv_has_pid(
+            "INFO: Nenhuma tarefa em execução correspondente.", 1234));
         let _ = std::fs::remove_dir_all(&dir);
         // contador sobe/desce sem ficar negativo
         let mut data = default_data();

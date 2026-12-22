@@ -478,7 +478,8 @@ check("formatacao: bloco de codigo literal",
   formatContent("```js\nconst a = \"<b>\";\n```")
     .includes('<pre class="md-code"><code>const a = &quot;&lt;b&gt;&quot;;</code></pre>'));
 check("formatacao: spoiler literal e clicavel",
-  formatContent("||segredo **x**||").includes('data-spoiler>segredo **x**</span>'));
+  formatContent("||segredo **x**||").includes('data-spoiler tabindex="0"') &&
+  formatContent("||segredo **x**||").includes('>segredo **x**</span>'));
 check("formatacao: citacao formata dentro",
   formatContent("> oi **forte**").includes(
     '<blockquote class="md-quote">oi <b>forte</b></blockquote>'));
@@ -1584,7 +1585,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
      '"@todos"', "detectMassMentionsClient("]
       .every((n) => app280.includes(n)));
   check("cliente 2.8.0 ducking/volume tela: slider, config, padrao ligado suave",
-    ["data-screen-vol", "screenVolumes", "duckingEnabled: true",
+    ["tile-menu", "screenVolumes", "duckingEnabled: true",
      "duckingIntensity: 50", "setScreenVolume(", "updateDucking()"]
       .every((n) => app280.includes(n)) &&
     html280.includes('id="set-ducking"') &&
@@ -1611,7 +1612,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     html280.includes("Posição (hierarquia)"));
   check("cliente 2.8.0 diagnostico: modal, botao, atualizar, Esc",
     ["openVoiceDiag(u)", "renderVoiceDiag", "summarizePeerDiag(reports)",
-     "diagReason(d)", "data-diag", "closeVoiceDiag"]
+     "diagReason(d)", "tile-menu", "closeVoiceDiag"]
       .every((n) => app280.includes(n)) &&
     html280.includes('id="diag-modal"') &&
     html280.includes('id="diag-refresh"'));
@@ -1734,7 +1735,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("2.9.3 cliente: mede a barra, aria-expanded, clique fora e sair da voz fecha",
     ["function setSoundboardOpen(open)",
      "new ResizeObserver(syncStageControlsHeight).observe(stageControlsEl)",
-     'setProperty("--stage-controls-h", h + "px")',
+     'setProperty("--stage-controls-h", (visible ? h : 0) + "px")',
      'if (!e.target.closest("#soundboard-panel, #vc-soundboard"))',
      '$("vc-soundboard").setAttribute("aria-expanded", "false");']
       .every((n) => app293.includes(n)) &&
@@ -1867,7 +1868,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("2.10.0 folha: dots unico, segurar, alvos >=40px, hover desktop intacto",
     html210.includes('id="msg-sheet-wrap"') &&
     app210.includes("function openMsgSheet(m, ctx)") &&
-    app210.includes('data-msg-dots aria-label="Ações da mensagem"') &&
+    app210.includes('data-msg-dots tabindex="-1" aria-label="Ações da mensagem"') &&
     app210.includes('if (e.pointerType === "mouse") return; // desktop: hover de sempre') &&
     css210.includes(".msg-actions { display: none !important; }") &&
     css210.includes(".msg-dots { display: inline-flex; opacity: .75; }") &&
@@ -2527,7 +2528,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("2.12.0 tela cheia alterna no botão e no quadro (tela/câmera/YT)",
     appFs.includes("function toggleFullscreen(el)") &&
     appFs.includes("if (document.fullscreenElement === el)") &&
-    appFs.includes('fsBtn.addEventListener("click", () => toggleFullscreen(el))') &&
+    appFs.includes('fn: () => toggleFullscreen(tileEl)') &&
     appFs.includes('toggleFullscreen($("yt-player-wrap"))') &&
     appFs.includes("if (document.fullscreenElement === el) { toggleFullscreen(el); return; }") &&
     appFs.includes('document.addEventListener("fullscreenchange", syncFullscreenButtons)') &&
@@ -2535,6 +2536,41 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("2.12.0 sair da voz sai da tela cheia; rodapé alcançável em tela cheia",
     appFs.includes('document.fullscreenElement.classList.contains("tile")') &&
     cssFs.includes(".tile:fullscreen .tile-foot { opacity: 1; }"));
+}
+
+// --- pacote 5 acabamento 2.13.0 (itens 5,6,7,9,10,12-29,75-80) ---
+{
+  const app213 = fs.readFileSync(path.join(dir, "web", "app.js"), "utf8").replace(/\r\n/g, "\n");
+  const css213 = fs.readFileSync(path.join(dir, "web", "style.css"), "utf8").replace(/\r\n/g, "\n");
+  const html213 = fs.readFileSync(path.join(dir, "web", "index.html"), "utf8").replace(/\r\n/g, "\n");
+  check("2.13.0 pilula enxuta + menu da pessoa (5)",
+    app213.includes("tile-more-btn") && app213.includes('className: "tile-menu"') &&
+    css213.includes(".tile-menu") && css213.includes(".tile-foot .vol-group"));
+  check("2.13.0 menu/emoji dentro da tela, toast atravessa (6,7)",
+    app213.includes("function positionFloating(") &&
+    app213.includes('pointerEvents = "none"') && css213.includes("pointer-events: none"));
+  check("2.13.0 membros sobreposto, busca lupa, status (9)",
+    html213.includes("members-overlay") && html213.includes('id="members-veil"') &&
+    app213.includes("isMembersOverlayWidth()") && css213.includes(".members-overlay"));
+  check("2.13.0 palco celular menu mais (10)",
+    html213.includes('id="vc-more"') && html213.includes('id="stage-more-menu"') &&
+    app213.includes("syncStageControlsReserve") && css213.includes(".stage-more-menu"));
+  check("2.13.0 tooltip unico, composer, foco teclado (12,13,14)",
+    app213.includes("function watchTooltips()") && app213.includes("function setTip(") &&
+    css213.includes("--composer-inset") && css213.includes(":focus-visible"));
+  check("2.13.0 alvos/contraste/degrade/reticencias/avatar/safe-area (15-20)",
+    css213.includes("pointer: coarse") && css213.includes("safe-area-inset") &&
+    html213.includes("viewport-fit=cover") && css213.includes("text-overflow: ellipsis"));
+  check("2.13.0 sem roxo, admin, chamada, vazios, anexo (21-25)",
+    css213.includes(".empty-state") && html213.includes('id="empty-state-template"') &&
+    html213.includes('id="voice-alone-empty"') && app213.includes("empty-state"));
+  check("2.13.0 acabamento 26-29",
+    html213.includes('id="dono-label"') && html213.includes('id="drawer-badge"') &&
+    css213.includes("prefers-reduced-motion"));
+  check("2.13.0 vazamentos/reconciliacao/categoria/lido/paineis/regras (75-80)",
+    app213.includes("reconcileKeyedChildren") && app213.includes("cat-unread-badge") &&
+    app213.includes("refreshOpenPanels()") && app213.includes("rules_updated") &&
+    app213.includes("focusComposer()"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

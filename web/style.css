@@ -2675,3 +2675,874 @@ body.reduce-motion #msg-sheet { animation: none; }
 .tile:fullscreen video { width: 100%; height: 100%; object-fit: contain; }
 .tile:fullscreen .tile-foot { opacity: 1; }
 #yt-player-wrap:fullscreen { background: #000; }
+
+/* =====================================================================
+   Pacote 5 (2.13.0) — acabamento visual, prévia aprovada em
+   fst-previa-visual-pacote5-acabamento.html (auditoria 2026-12-21:
+   itens 5, 6, 7, 9, 10, 12–29 e 77). Só CSS: os itens que dependem
+   de DOM novo usam as classes novas daqui (.tile-menu, .stage-more-menu,
+   .members-overlay, .empty-state, .cat-badge, .drawer-badge) para a
+   frente JS montar. Ônix continua o padrão; configurações/admin/
+   popovers continuam opacos (--modal-bg) e a coluna de 760px, o
+   soundboard flutuante e a gaveta do celular não mudam.
+   ===================================================================== */
+
+/* ---------- base: safe-area (20) e utilidades ---------- */
+:root {
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --composer-inset: 14px;
+}
+.ellipsis {
+  min-width: 0; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---------- 16: contraste de texto miúdo ----------
+   --text-faint era o gargalo (horário, placeholder, grupo de canais,
+   prévia de DM): sobe em todos os temas sem mexer no desenho. */
+:root, [data-theme="onix"] { --text-faint: #9aa0aa; }
+[data-theme="escuro"] { --text-faint: #a8adb5; }
+[data-theme="cinza"] { --text-faint: #c9ccd1; }
+[data-theme="claro"] { --text-faint: #64676f; }
+[data-theme="menta"], [data-theme="por-do-sol"], [data-theme="lavanda"],
+[data-theme="algodao-doce"], [data-theme="limao"], [data-theme="ceu"],
+[data-theme="areia"], [data-theme="rosa-pastel"] { --text-faint: #4c5263; }
+[data-theme="crepusculo"], [data-theme="neon"], [data-theme="floresta"],
+[data-theme="vinho"], [data-theme="oceano"], [data-theme="ametista"],
+[data-theme="terra"], [data-theme="azul-royal"] { --text-faint: #c3c8d1; }
+::placeholder { color: var(--text-faint); opacity: 1; }
+#msg-input::placeholder { color: var(--text-faint); }
+.chan-group { color: var(--text-dim); }
+.msg-time, .msg-grouped-time, .dm-time, .dm-preview,
+.member .m-activity, #my-status, .link-preview-domain,
+.msg-edit-hint, #char-counter, .queue-item .q-info small {
+  color: var(--text-faint);
+}
+.dm-row.unread .dm-preview, .dm-row.active .dm-preview {
+  color: var(--text-dim);
+}
+/* nome sem cargo em cor forte (cargo continua com a cor inline do JS;
+   dono continua dourado/marrom via .owner-name) */
+.msg-author, .member .m-info b, .dm-name, .pc-name {
+  color: var(--text-strong);
+}
+.occupant { color: var(--text); }
+.occupant .occ-icons { color: var(--text-dim); }
+.owner-name { text-shadow: 0 1px 2px rgba(0,0,0,.45); }
+[data-theme="claro"] .owner-name, [data-theme="menta"] .owner-name,
+[data-theme="por-do-sol"] .owner-name, [data-theme="lavanda"] .owner-name,
+[data-theme="algodao-doce"] .owner-name, [data-theme="limao"] .owner-name,
+[data-theme="ceu"] .owner-name, [data-theme="areia"] .owner-name,
+[data-theme="rosa-pastel"] .owner-name { text-shadow: none; }
+
+/* ---------- 17: vidro mais opaco nos temas degradê ----------
+   O trecho claro do degradê (laranja/rosa vivo) lavava o texto sobre
+   o vidro translúcido. Sobe a opacidade das superfícies; o degradê
+   continua visível atrás, só não compete com o texto. Modal/admin/
+   configurações já eram opacos e não mudam. */
+[data-theme="menta"], [data-theme="por-do-sol"], [data-theme="lavanda"],
+[data-theme="algodao-doce"], [data-theme="limao"], [data-theme="ceu"],
+[data-theme="areia"], [data-theme="rosa-pastel"] {
+  --bg-0: rgba(255,255,255,.72); --bg-1: rgba(255,255,255,.62);
+  --bg-2: rgba(255,255,255,.55); --bg-3: rgba(255,255,255,.78);
+  --bg-hover: rgba(255,255,255,.85); --bg-active: rgba(255,255,255,.95);
+  --overlay: rgba(255,255,255,.5); --overlay-strong: rgba(255,255,255,.6);
+  --mention-bg: rgba(255,255,255,.8);
+  --stage-bg: rgba(255,255,255,.45);
+}
+[data-theme="crepusculo"], [data-theme="neon"], [data-theme="floresta"],
+[data-theme="vinho"], [data-theme="oceano"], [data-theme="ametista"],
+[data-theme="terra"], [data-theme="azul-royal"] {
+  --bg-0: rgba(0,0,0,.68); --bg-1: rgba(0,0,0,.58);
+  --bg-2: rgba(0,0,0,.48); --bg-3: rgba(0,0,0,.45);
+  --bg-hover: rgba(255,255,255,.17); --bg-active: rgba(255,255,255,.25);
+  --overlay: rgba(255,255,255,.1); --overlay-strong: rgba(0,0,0,.42);
+  --mention-bg: rgba(255,255,255,.26);
+  --stage-bg: rgba(0,0,0,.5);
+}
+/* quadro parado padronizado com os demais quadros (fundo escuro fixo
+   em todo tema, como o quadro com vídeo/avatar) */
+.tile, .tile.not-watching { background: #101012; }
+.tile .not-watching-label { color: #e3e5e8; }
+/* superfícies de leitura sobre o degradê: cartão de link, anexo e
+   barra de resposta opacos como os popovers */
+.link-preview, .att-card, #reply-bar {
+  background: var(--modal-bg);
+  background: color-mix(in srgb, var(--modal-bg) 94%, var(--text-strong));
+}
+.link-preview:hover, .att-card:hover {
+  background: color-mix(in srgb, var(--modal-bg) 86%, var(--text-strong));
+}
+
+/* ---------- 7: aviso (toast) sem roubar clique ---------- */
+#toast {
+  pointer-events: none;
+  bottom: calc(24px + var(--safe-bottom));
+  max-width: calc(100vw - 24px - var(--safe-left) - var(--safe-right));
+  overflow-wrap: anywhere;
+}
+
+/* ---------- 6: menu de contexto / emoji / painéis dentro da tela ---------- */
+#context-menu {
+  max-width: min(300px, calc(100vw - 16px - var(--safe-left) - var(--safe-right)));
+  max-height: calc(100dvh - 16px - var(--safe-top) - var(--safe-bottom));
+  overflow-y: auto; overscroll-behavior: contain;
+}
+#emoji-panel {
+  max-width: calc(100vw - 16px - var(--safe-left) - var(--safe-right));
+  max-height: min(380px, calc(100dvh - 16px - var(--safe-top) - var(--safe-bottom)));
+  overflow-y: auto; overscroll-behavior: contain;
+}
+.head-panel {
+  right: max(14px, var(--safe-right));
+  max-height: min(62dvh, calc(100dvh - 64px - var(--safe-top) - var(--safe-bottom)));
+  overscroll-behavior: contain;
+}
+#autocomplete-box {
+  max-height: min(280px, 50dvh); overscroll-behavior: contain;
+}
+#context-menu .ctx-head, #context-menu .ctx-sub {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+/* ---------- 12: tooltip único, limitado, sem grudar no toque ----------
+   Um só (data-tip), com largura máxima e quebra de linha; nas bordas
+   a frente JS pode somar .tip-left/.tip-right/.tip-above. No toque
+   não aparece (nem fica grudado depois do toque). */
+[data-tip]::after {
+  max-width: min(240px, calc(100vw - 16px));
+  white-space: normal; text-align: center; overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+[data-tip].tip-left::after {
+  left: 0; transform: translate(0, -3px);
+}
+[data-tip].tip-left:hover::after,
+[data-tip].tip-left:focus-visible::after { transform: translate(0, 0); }
+[data-tip].tip-right::after {
+  left: auto; right: 0; transform: translate(0, -3px);
+}
+[data-tip].tip-right:hover::after,
+[data-tip].tip-right:focus-visible::after { transform: translate(0, 0); }
+[data-tip].tip-above::after { top: auto; bottom: calc(100% + 8px); }
+@media (hover: none) {
+  [data-tip]::after { display: none; }
+}
+
+/* ---------- 14: foco de teclado nos clicáveis ---------- */
+.tile:focus-visible, .channel:focus-visible, .chan-cat:focus-visible,
+.member:focus-visible, .occupant:focus-visible, .dm-row:focus-visible,
+.panel-item:focus-visible, .queue-item:focus-visible,
+.clickable-profile:focus-visible, .md-spoiler:focus-visible,
+.reply-quote:focus-visible, .theme-swatch:focus-visible,
+.settings-nav-item:focus-visible, .admin-nav-item:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--link); outline-offset: -2px;
+}
+.tile:focus-visible { outline-offset: -3px; }
+.md-spoiler:focus-visible, .clickable-profile:focus-visible {
+  outline-offset: 1px; border-radius: 4px;
+}
+
+/* ---------- 5: pílula do quadro enxuta + menu da pessoa ----------
+   Pílula só com nome + parar + ⋯ (.tile-menu-btn). Volumes,
+   diagnóstico e tela cheia moram no .tile-menu (popover dentro do
+   quadro, opaco, com rolagem própria). Se algum slider antigo ainda
+   estiver na pílula, ele não aparece aqui — o lugar dele é o menu. */
+.tile-foot {
+  max-width: calc(100% - 20px); min-height: 36px;
+}
+.tile-foot .tname {
+  flex: 1 1 auto; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  background: none; border: none; color: inherit; font: inherit;
+  text-align: left; padding: 0; cursor: pointer;
+}
+.tile-foot .vol-group, .tile-foot .diag-btn, .tile-foot .fs-btn {
+  display: none;
+}
+.tile-foot .watch-btn, .tile-foot .tile-stop-btn {
+  flex: none; white-space: nowrap;
+}
+.tile-menu-btn {
+  flex: none; width: 32px; height: 32px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: rgba(255,255,255,.14); color: #fff; border: none;
+  border-radius: 999px; font-size: 16px; line-height: 1;
+}
+.tile-menu-btn:hover { background: rgba(255,255,255,.28); }
+.tile-menu-btn[aria-expanded="true"] { background: var(--accent); }
+.tile-menu {
+  position: absolute; right: 10px; bottom: 54px; z-index: 6;
+  width: min(248px, calc(100% - 20px));
+  max-height: calc(100% - 66px); overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--modal-bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: 12px;
+  padding: 6px; box-shadow: 0 14px 36px rgba(0,0,0,.55);
+  font-size: 13.5px; text-align: left;
+}
+.tile-menu.hidden { display: none; }
+.tile-menu-head {
+  font-weight: 700; color: var(--text-strong); padding: 6px 8px 4px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.tile-menu-row, .tile-menu .ctx-slider {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 8px; min-height: 40px;
+}
+.tile-menu-label { flex: none; white-space: nowrap; }
+.tile-menu-value {
+  flex: none; min-width: 3em; text-align: right;
+  font-weight: 700; color: var(--text-strong);
+}
+.tile-menu input[type="range"] {
+  flex: 1; min-width: 70px; accent-color: var(--accent);
+}
+.tile-menu-item {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  background: none; border: none; color: var(--text);
+  font: inherit; text-align: left; padding: 8px; border-radius: 7px;
+  min-height: 40px; cursor: pointer;
+}
+.tile-menu-item:hover { background: var(--accent); color: var(--on-accent); }
+.tile-menu-item.danger { color: var(--red); }
+.tile-menu-item.danger:hover { background: var(--red); color: #fff; }
+.tile-menu-sep { height: 1px; background: var(--border); margin: 5px 4px; }
+
+/* ---------- 19: avatar proporcional ao quadro ----------
+   Escala pelo quadro (container), não pela janela: quadro estreito
+   ou faixa do focado não corta o anel de quem está falando. */
+.tile { container-type: size; }
+.tile .tile-avatar {
+  width: max(40px, min(42cqmin, calc(100cqw - 24px), calc(100cqh - 64px), 144px)) !important;
+  height: max(40px, min(42cqmin, calc(100cqw - 24px), calc(100cqh - 64px), 144px)) !important;
+  font-size: clamp(17px, 16cqmin, 56px);
+  aspect-ratio: 1; flex: none;
+}
+#voice-grid.focused .tile:not(.spot) .tile-avatar {
+  width: max(36px, min(40cqmin, calc(100cqw - 20px), calc(100cqh - 52px), 64px)) !important;
+  height: max(36px, min(40cqmin, calc(100cqw - 20px), calc(100cqh - 52px), 64px)) !important;
+  font-size: clamp(15px, 15cqmin, 26px);
+}
+.tile:fullscreen .tile-avatar {
+  width: min(34vmin, 220px) !important;
+  height: min(34vmin, 220px) !important;
+  font-size: clamp(40px, 13vmin, 88px);
+}
+
+/* ---------- 10: controles do palco — uma fileira + menu ⋯ ----------
+   Qualidade/áudio da tela saem da fileira no celular e vão para o
+   .stage-more-menu (a frente JS move os rótulos ou monta linhas
+   .stage-more-row). No desktop a faixa reservada só existe com os
+   controles visíveis (hover/foco/soundboard aberto). */
+.stage-more-btn[aria-expanded="true"] {
+  background: var(--accent) !important; color: var(--on-accent) !important;
+}
+.stage-more-menu {
+  position: fixed; z-index: 40;
+  right: max(12px, var(--safe-right));
+  bottom: calc(var(--stage-controls-h, 104px) + 12px + var(--safe-bottom));
+  width: min(288px, calc(100vw - 24px - var(--safe-left) - var(--safe-right)));
+  max-height: min(62dvh, calc(100dvh - var(--stage-controls-h, 104px) - 32px));
+  overflow-y: auto; overscroll-behavior: contain;
+  background: var(--modal-bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: 14px;
+  padding: 8px; box-shadow: 0 18px 48px rgba(0,0,0,.55);
+  font-size: 14px; text-align: left;
+}
+.stage-more-menu.hidden { display: none; }
+.stage-more-head {
+  font-weight: 700; color: var(--text-strong); padding: 6px 8px 4px;
+}
+.stage-more-row {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px; min-height: 44px;
+}
+.stage-more-label { flex: 1; min-width: 0; }
+.stage-more-value { flex: none; font-weight: 700; color: var(--text-strong); }
+.stage-more-row select {
+  width: auto; max-width: 100%; margin: 0; min-height: 40px;
+  background: var(--modal-bg);
+  background: color-mix(in srgb, var(--modal-bg) 92%, var(--text-strong));
+  color: var(--text); border: 1px solid var(--border);
+  border-radius: 8px; padding: 6px 8px; font-size: 14px;
+}
+.stage-more-row input[type="checkbox"] {
+  width: 20px; height: 20px; flex: none; accent-color: var(--accent);
+}
+.stage-more-item {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  background: none; border: none; color: var(--text); font: inherit;
+  text-align: left; padding: 10px 8px; border-radius: 8px;
+  min-height: 44px; cursor: pointer;
+}
+.stage-more-item:hover { background: var(--bg-hover); }
+.stage-more-sep { height: 1px; background: var(--border); margin: 5px 4px; }
+@media (hover: hover) and (min-width: 761px) {
+  /* faixa do palco só com os controles visíveis */
+  #stage-wrap:has(> #stage-controls:not(.hidden)) #stage-body {
+    padding-bottom: 0; transition: padding-bottom .18s;
+  }
+  #stage-wrap:hover:has(> #stage-controls:not(.hidden)) #stage-body,
+  #stage-wrap:has(> #stage-controls:focus-within) #stage-body,
+  #stage-wrap:has(> #soundboard-panel:not(.hidden)) #stage-body,
+  #stage-wrap:has(> .stage-more-menu:not(.hidden)) #stage-body {
+    padding-bottom: var(--stage-controls-h);
+  }
+}
+@media (max-width: 760px) {
+  /* uma fileira só: qualidade/áudio moram no ⋯; se faltar largura,
+     a fileira rola de lado em vez de quebrar em duas */
+  #stage-controls {
+    flex-wrap: nowrap; justify-content: flex-start;
+    overflow-x: auto; scrollbar-width: none;
+    gap: 6px;
+    padding: 26px max(10px, var(--safe-right))
+      calc(12px + var(--safe-bottom)) max(10px, var(--safe-left));
+  }
+  #stage-controls::-webkit-scrollbar { display: none; }
+  #stage-controls .quality-label { display: none; }
+  #stage-controls .spacer { display: none; }
+  #stage-controls .vc-btn.big { flex: none; }
+  #stage-controls .leave-pill { flex: none; padding: 0 16px; }
+  .stage-more-menu {
+    right: max(10px, var(--safe-right));
+    bottom: calc(var(--stage-controls-h, 92px) + 10px + var(--safe-bottom));
+  }
+}
+
+/* ---------- 9: membros sobreposto, busca por ícone, status visível ----------
+   .members-overlay (classe nova) ou body.members-open transformam a
+   lista de membros em painel sobreposto em qualquer largura; a
+   coluna fixa continua como era no desktop largo. */
+.members-overlay, #member-list.members-overlay {
+  display: block !important;
+  position: fixed; top: 0; right: 0; bottom: 0; z-index: 118;
+  width: min(300px, calc(100vw - 48px));
+  background: var(--modal-bg); color: var(--text);
+  border-left: 1px solid var(--border);
+  box-shadow: -18px 0 44px rgba(0,0,0,.6);
+  padding: calc(14px + var(--safe-top)) max(10px, var(--safe-right))
+    calc(16px + var(--safe-bottom)) 10px;
+  overflow-y: auto; overscroll-behavior: contain;
+}
+.members-scrim, .members-veil {
+  position: fixed; inset: 0; z-index: 117;
+  background: rgba(0,0,0,.5); border: 0; padding: 0; cursor: pointer;
+}
+.members-overlay-head {
+  display: flex; align-items: center; gap: 8px;
+  padding: 2px 4px 10px; color: var(--text-strong); font-weight: 700;
+}
+.members-overlay-head .spacer { flex: 1; }
+.members-overlay-close {
+  width: 36px; height: 36px; flex: none; border: 0; border-radius: 8px;
+  background: transparent; color: var(--text-dim);
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.members-overlay-close:hover { background: var(--bg-hover); color: var(--text); }
+@media (max-width: 1100px) {
+  /* janela estreita: Membros abre sobreposto (não some, não esmaga) */
+  body.members-open #member-list, body.members-mobile-open #member-list, body.members-overlay-open #member-list {
+    display: block; position: fixed; top: 0; right: 0; bottom: 0;
+    z-index: 118; width: min(300px, calc(100vw - 48px));
+    background: var(--modal-bg); color: var(--text);
+    border-left: 1px solid var(--border);
+    box-shadow: -18px 0 44px rgba(0,0,0,.6);
+    padding: calc(14px + var(--safe-top)) max(10px, var(--safe-right))
+      calc(16px + var(--safe-bottom)) 10px;
+    overflow-y: auto; overscroll-behavior: contain;
+  }
+}
+/* bolinha de conexão sempre visível (nunca some sem substituto) */
+#conn-status { display: inline-flex !important; flex: none; }
+#conn-status.conn-off::before { background: var(--yellow); }
+#conn-status.conn-on { color: var(--green); }
+#conn-status.conn-off { color: var(--yellow); }
+@media (max-width: 900px) {
+  /* busca vira lupa que expande; status vira só a bolinha */
+  #btn-search-mobile { display: inline-flex; }
+  #search-input { display: none; }
+  #conn-status { font-size: 0; margin-left: 2px; }
+  #conn-status::before { width: 9px; height: 9px; }
+  body.mobile-search-open #chat-header > *:not(#btn-search-back):not(#search-input):not(.head-panel),
+  body.search-open #chat-header > *:not(#btn-search-back):not(#search-input):not(.head-panel) {
+    display: none;
+  }
+  body.mobile-search-open #btn-search-back,
+  body.search-open #btn-search-back {
+    display: inline-flex; width: 40px; height: 40px;
+  }
+  body.mobile-search-open #search-input, body.search-open #search-input {
+    display: block; flex: 1; min-width: 0; width: auto;
+    height: 40px; font-size: 16px; padding: 0 12px;
+  }
+  #btn-search-mobile[aria-expanded="true"] { color: var(--text-strong); }
+}
+
+/* ---------- 21: Chat/Membros sem roxo fixo ----------
+   Ligado muda só a cor do ícone (como na prévia), sem quadrado roxo. */
+.head-btn.on, .head-btn.neutral.on,
+#btn-chat.on, #btn-members.on,
+.head-btn[aria-pressed="true"] {
+  background: transparent; color: var(--text-strong);
+}
+.head-btn.on:hover, .head-btn.neutral.on:hover,
+#btn-chat.on:hover, #btn-members.on:hover {
+  background: var(--bg-hover); color: var(--text-strong);
+}
+
+/* ---------- 29 (busca): focar não empurra os botões ----------
+   Largura fixa; o foco só acende a borda. No celular a busca aberta
+   continua ocupando a fileira (regra do item 9 acima). */
+#search-input { width: 170px; flex: none; transition: none; }
+#search-input:focus {
+  width: 170px; border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+@media (max-width: 900px) {
+  body.mobile-search-open #search-input:focus,
+  body.search-open #search-input:focus { width: auto; }
+}
+
+/* ---------- 18: reticências nos cinco pontos ----------
+   Nome da sala, "tocando agora", apelido+cargo, título da fila e
+   afins cortam com … em vez de estourar/empurrar o resto. */
+.voice-head-name { flex: 1 1 auto; min-width: 0; }
+#voice-channel-name {
+  min-width: 0; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis;
+}
+#voice-count, #btn-voice-chat, #btn-unfocus { flex: none; }
+#yt-head > b { flex: none; }
+.yt-now {
+  flex: 1 1 auto; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#yt-head .quality-label, #yt-focus, #yt-fs, #yt-skip, #yt-stop,
+#yt-close { flex: none; }
+#yt-head .quality-label input[type="range"] { width: 84px; }
+.member .m-info { min-width: 0; }
+.member .m-info b {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.dm-name > :first-child, .dm-name .role-name, .dm-name .owner-name {
+  min-width: 0; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis;
+}
+#my-name {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.occupant > span:not(.occ-icons):not(.occ-ice-warn) {
+  flex: 1 1 auto; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.occupant .occ-icons, .occupant .quality-dot { flex: none; }
+.queue-item .q-info b, .queue-item .q-info small {
+  display: block; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis;
+}
+.queue-item img, .queue-item button { flex: none; }
+#yt-placeholder-title {
+  min-width: 0; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pc-name, .pc-sub {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.sb-head > b, .sb-head .muted {
+  min-width: 0; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis;
+}
+.admin-row .admin-main b, .settings-nav-label {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#call-title {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+/* ---------- 77: categoria dobrada mostra não-lidas ----------
+   .cat-badge (classe nova) é o selo somado no cabeçalho da
+   categoria; .has-unread/.has-mention/.collapsed são estados que a
+   frente JS alterna no .chan-cat. */
+.chan-cat { position: relative; gap: 6px; }
+.chan-cat > span:first-child, .chan-cat-name {
+  flex: 1 1 auto; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.cat-badge, .cat-unread-badge, .chan-cat .badge.cat-badge, .chan-cat .badge.cat-unread-badge {
+  margin-left: auto; flex: none;
+  background: var(--red); color: #fff;
+  font-size: 10px; font-weight: 800; line-height: 1;
+  min-width: 17px; height: 17px; border-radius: 9px; padding: 0 4px;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.cat-badge.muted, .cat-unread-badge.muted { background: var(--bg-active); color: var(--text-dim); }
+.cat-badge.mention-badge, .cat-unread-badge.mention-badge, .chan-cat.has-mention .cat-badge, .chan-cat.has-mention .cat-unread-badge {
+  background: var(--accent);
+}
+.chan-cat.has-unread { color: var(--text-strong); }
+.chan-cat button { flex: none; }
+
+/* ---------- 13: caixa de mensagem alinhada ----------
+   Um recuo só (--composer-inset) para caixa, barra de resposta,
+   barra de anexo, autocompletar e "digitando"; botões ancorados
+   embaixo quando a caixa cresce; anel de foco na caixa inteira. */
+#input-area {
+  padding: 0 var(--composer-inset) calc(14px + var(--safe-bottom));
+}
+#input-box {
+  margin: 4px 0 0; align-items: flex-end;
+  border: 1px solid transparent;
+}
+#reply-bar { margin: 0; border-radius: 9px 9px 0 0; }
+#input-area:has(#reply-bar:not(.hidden)) #input-box {
+  margin-top: 0; border-radius: 0 0 9px 9px;
+}
+#attach-bar { margin: 0; padding-inline: 2px; }
+#autocomplete-box {
+  left: var(--composer-inset); right: var(--composer-inset);
+  bottom: calc(100% - 2px);
+}
+#typing-bar { padding-inline: var(--composer-inset); }
+#attach-btn, #emoji-btn, #send-btn { align-self: flex-end; margin-bottom: 2px; }
+#char-counter { align-self: flex-end; }
+#msg-input:focus-visible { outline: none; }
+#input-box:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+#input-box:has(#msg-input:focus-visible) {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+@media (max-width: 760px) {
+  :root { --composer-inset: 10px; }
+  #input-area { padding-bottom: calc(10px + var(--safe-bottom)); }
+  #input-box { margin: 4px 0 0; }
+  #reply-bar { border-radius: 22px 22px 0 0; }
+  #input-area:has(#reply-bar:not(.hidden)) #input-box {
+    border-radius: 0 0 22px 22px;
+  }
+}
+
+/* ---------- 26: mensagem agrupada sem degrau ----------
+   Conteúdo da primeira mensagem começa em 6 (padding) + 38 (avatar)
+   + 12 (gap) = 56px; a agrupada acompanha em qualquer largura
+   (no celular estava 50px: degrau de 6px). Compacto: gap 10 → 54px. */
+.msg.grouped { padding-left: 56px; }
+body.density-compact .msg.grouped { padding-left: 54px; }
+@media (max-width: 760px) {
+  .msg.grouped { padding-left: 56px; }
+  body.density-compact .msg.grouped { padding-left: 54px; }
+}
+
+/* ---------- 27: cabeçalhos do palco na mesma altura ----------
+   Voz, YouTube e chat começam na mesma linha: 48px no desktop,
+   54px no celular, 46px em paisagem baixa (igual ao #chat-header). */
+#voice-stage { padding-top: 0; }
+#yt-panel { padding-top: 0; }
+#voice-stage-head, #yt-head {
+  height: 48px; min-height: 48px; flex: none;
+  display: flex; align-items: center; gap: 8px; flex-wrap: nowrap;
+  margin: 0 -14px 8px; padding: 0 14px;
+  border-bottom: 1px solid var(--border);
+}
+#yt-placeholder { min-height: 48px; }
+@media (max-width: 760px) {
+  #voice-stage-head, #yt-head { height: 54px; min-height: 54px; }
+  #yt-placeholder { min-height: 54px; }
+  #yt-head .quality-label input[type="range"] { width: 60px; }
+}
+@media (max-width: 760px) and (max-height: 500px) {
+  #voice-stage-head, #yt-head { height: 46px; min-height: 46px; }
+  #yt-placeholder { min-height: 46px; }
+}
+
+/* ---------- 24: estados vazios ----------
+   .empty-state (classe nova) para começo de conversa, fixadas,
+   DMs e sozinho na voz. .channel-start alinha à esquerda como o
+   cabeçalho grande do canal; .compact cabe em painel. */
+.empty-state {
+  display: flex; flex-direction: column; align-items: center;
+  gap: 8px; text-align: center;
+  padding: 28px 18px; color: var(--text-dim); font-size: 14px;
+  line-height: 1.5;
+}
+.empty-state-icon, .empty-icon {
+  width: 56px; height: 56px; border-radius: 50%; flex: none;
+  background: var(--bg-3); color: var(--text-strong);
+  display: grid; place-items: center;
+  font-size: 26px; font-weight: 800;
+}
+.empty-state-title, .empty-state b {
+  color: var(--text-strong); font-size: 16px; font-weight: 800;
+  line-height: 1.3;
+}
+.empty-state-text, .empty-state p {
+  max-width: 44ch; color: var(--text-dim); margin: 0;
+}
+.empty-state-action { margin-top: 6px; }
+.empty-state.compact { padding: 16px 12px; font-size: 13.5px; }
+.empty-state.compact .empty-state-icon,
+.empty-state.compact .empty-icon {
+  width: 44px; height: 44px; font-size: 20px;
+}
+.empty-state.channel-start, .empty-state.align-start {
+  align-items: flex-start; text-align: left; padding: 36px 6px 20px;
+}
+.empty-state.channel-start .empty-state-title { font-size: 22px; }
+.voice-grid-empty, .stage-empty {
+  grid-column: 1 / -1; display: grid; place-items: center;
+  min-height: 0; padding: 16px;
+}
+.head-panel .panel-empty {
+  text-align: center; padding: 18px 12px; color: var(--text-dim);
+  line-height: 1.5;
+}
+#yt-queue .muted { text-align: center; padding: 14px 8px; }
+.msg-placeholder { color: var(--text-dim); line-height: 1.5; }
+
+/* ---------- 25: anexo em tamanho natural + cartão compacto ----------
+   Imagem pequena não estica mais para a caixa 4/3: fica no tamanho
+   dela (teto 420×340). Cartão de link sem imagem/descrição encolhe. */
+.msg-attachment img.att-img {
+  width: auto; height: auto;
+  max-width: min(420px, 100%); max-height: 340px; min-height: 0;
+  aspect-ratio: auto; object-fit: contain; background: transparent;
+}
+.link-preview { min-height: 0; }
+.link-preview.compact, .link-preview.no-img,
+.link-preview:not(:has(.link-preview-img)) {
+  min-height: 0; padding: 8px 10px;
+}
+.link-preview-desc:empty, .link-preview-title:empty { display: none; }
+.link-preview-title {
+  display: -webkit-box; -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical; overflow: hidden;
+}
+.link-preview-domain {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.att-card { max-width: min(420px, 100%); }
+.att-card > * { min-width: 0; }
+.att-card .att-icon, .att-card .att-dl { flex: none; }
+.att-card .att-name {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  word-break: normal;
+}
+.att-card .att-size { white-space: nowrap; }
+@media (max-width: 640px) {
+  .link-preview { min-height: 0; }
+}
+
+/* ---------- 15: alvos de toque de 44px ----------
+   Só no toque (pointer: coarse): a área clicável cresce sem mudar
+   o desenho no desktop. Botões pequenos ganham área invisível ao
+   redor (::after); onde o ::after já tem outro papel, a caixa cresce. */
+.hit44 { position: relative; }
+@media (pointer: coarse) {
+  .head-btn, .chan-menu-btn, .dm-row-btn, .queue-item button,
+  .panel-item .p-unpin, #reply-cancel, .msg-dots,
+  .chan-group button, .tile-menu-btn, .members-overlay-close,
+  .settings-close-x, .hit44 { position: relative; }
+  .head-btn::after, .chan-menu-btn::after, .dm-row-btn::after,
+  .queue-item button::after, .panel-item .p-unpin::after,
+  #reply-cancel::after, .msg-dots::after, .chan-group button::after,
+  .tile-menu-btn::after, .members-overlay-close::after,
+  .settings-close-x::after, .hit44::after {
+    content: ""; position: absolute; display: block;
+    left: 50%; top: 50%; transform: translate(-50%, -50%);
+    width: max(100%, 44px); height: max(100%, 44px);
+    background: transparent;
+  }
+  .emoji-grid {
+    grid-template-columns: repeat(auto-fill, minmax(44px, 1fr));
+  }
+  .emoji-grid button { min-height: 44px; }
+  .reaction {
+    min-height: 44px; display: inline-flex; align-items: center;
+  }
+  .icon-btn, .vc-btn, #btn-voice-chat, #btn-unfocus,
+  .settings-back, .btn-small, .admin-nav-item, .settings-nav-item {
+    min-height: 44px;
+  }
+  .icon-btn { min-width: 44px; }
+  .set-check { min-height: 44px; }
+  .tile-menu-row, .tile-menu-item, .stage-more-item { min-height: 48px; }
+  .tile-menu input[type="range"], .ctx-slider input[type="range"] {
+    min-height: 44px;
+  }
+  .member, .occupant, .dm-row { min-height: 44px; }
+  .channel { min-height: 44px; }
+}
+
+/* ---------- 20: safe-area (notch / home indicator) ---------- */
+#server-bar {
+  padding-top: calc(12px + var(--safe-top));
+  padding-bottom: calc(12px + var(--safe-bottom));
+  padding-left: var(--safe-left);
+}
+#chat-header {
+  padding-left: max(10px, var(--safe-left));
+  padding-right: max(10px, var(--safe-right));
+}
+#user-panel { padding-bottom: calc(8px + var(--safe-bottom)); }
+#voice-status { padding-bottom: calc(10px + var(--safe-bottom)); }
+#stage-controls {
+  padding-bottom: calc(14px + var(--safe-bottom));
+  padding-left: max(14px, var(--safe-left));
+  padding-right: max(14px, var(--safe-right));
+}
+.modal-backdrop {
+  padding: calc(16px + var(--safe-top)) calc(16px + var(--safe-right))
+    calc(16px + var(--safe-bottom)) calc(16px + var(--safe-left));
+}
+.settings-head { padding-top: calc(18px + var(--safe-top)); }
+.settings-nav { padding-bottom: calc(14px + var(--safe-bottom)); }
+#new-messages-btn { bottom: calc(14px + var(--safe-bottom)); }
+@media (max-width: 760px) {
+  #chat-header {
+    padding-left: max(6px, var(--safe-left));
+    padding-right: max(6px, var(--safe-right));
+  }
+  #sidebar { padding-left: var(--safe-left); }
+  #mobile-stage-chat-seg {
+    margin-left: max(14px, var(--safe-left));
+    margin-right: max(14px, var(--safe-right));
+  }
+  .head-panel {
+    left: max(8px, var(--safe-left));
+    right: max(8px, var(--safe-right));
+  }
+  .settings-head { padding-top: calc(12px + var(--safe-top)); }
+  #stage-controls {
+    padding-left: max(10px, var(--safe-left));
+    padding-right: max(10px, var(--safe-right));
+    padding-bottom: calc(12px + var(--safe-bottom));
+  }
+}
+
+/* ---------- 22: campos do admin no padrão ----------
+   Numérico com o mesmo estilo dos outros campos (sem virar faixa);
+   select do admin em largura automática, não 100%. */
+.modal input[type="number"], .admin-pane input[type="number"],
+.set-label input[type="number"] {
+  width: 120px; max-width: 100%; min-height: 44px;
+  background: var(--modal-bg);
+  background: color-mix(in srgb, var(--modal-bg) 92%, var(--text-strong));
+  color: var(--text-strong); border: 1px solid var(--border);
+  border-radius: 8px; padding: 10px 12px; font-size: 15px;
+  margin-bottom: 6px;
+}
+.admin-row-form input[type="number"],
+.admin-create-channel input[type="number"] {
+  flex: 0 1 120px; min-width: 96px; margin: 0;
+}
+.admin-pane select, .modal.admin-modal select,
+.admin-row-form select, .admin-create-channel select {
+  width: auto; max-width: 100%; min-height: 40px; margin: 0;
+}
+.admin-pane .set-label select { width: auto; min-width: min(220px, 100%); }
+.quality-label select { width: auto; }
+
+/* ---------- 23: botões da chamada dividindo por igual ---------- */
+.call-actions {
+  display: grid; width: 100%;
+  grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+  gap: 8px; margin-top: 14px;
+}
+.call-actions .btn-primary, .call-actions .btn-secondary,
+.call-actions .btn-small, #call-hangup {
+  width: auto; min-width: 0; min-height: 48px; margin: 0;
+  padding: 12px 6px; font-size: clamp(13px, 3.6vw, 15px);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+/* ---------- 28: login em paisagem — Entrar sempre visível ----------
+   Em tela baixa o cartão rola e o botão Entrar fica fixo no rodapé
+   do cartão; o campo de dono usa o mesmo rótulo dos outros campos
+   (.field-label / .login-owner-label). */
+.login-owner-label {
+  display: block; font-size: 12px; font-weight: 800;
+  letter-spacing: .05em; text-transform: uppercase;
+  color: var(--text-dim); margin: 14px 0 7px;
+}
+#owner-login-box summary {
+  min-height: 44px; display: flex; align-items: center;
+  cursor: pointer; color: var(--text-dim); font-weight: 600;
+}
+@media (max-height: 500px) and (orientation: landscape) {
+  #nick-modal .modal {
+    max-height: calc(100dvh - 20px - var(--safe-top) - var(--safe-bottom));
+    overflow-y: auto; padding: 18px 22px;
+  }
+  #nick-modal .login-logo { width: 40px; height: 40px; margin-bottom: 8px; }
+  #login-title { font-size: 18px; }
+  #nick-modal .field-label, #nick-modal .login-owner-label {
+    margin: 8px 0 5px;
+  }
+  #nick-modal .modal input[type="text"],
+  #nick-modal .modal input[type="password"] { min-height: 44px; }
+  #nick-save {
+    position: sticky; bottom: 0; z-index: 2;
+    box-shadow: 0 -10px 24px rgba(0,0,0,.45);
+  }
+}
+
+/* ---------- 29: halo do perfil, selo da gaveta, reduzir animações ---------- */
+/* halo: anel + brilho suave atrás do avatar do cartão de perfil */
+.pc-avatar { isolation: isolate; }
+.pc-avatar::before {
+  content: ""; position: absolute; inset: -14px; z-index: -1;
+  border-radius: 50%;
+  background: radial-gradient(circle, var(--accent-soft), transparent 70%);
+}
+.pc-avatar-img {
+  box-shadow: 0 0 0 5px var(--modal-bg), 0 10px 28px rgba(0,0,0,.45);
+}
+.big-avatar, .call-avatar {
+  box-shadow: 0 0 0 4px var(--modal-bg),
+    0 0 0 6px var(--accent-soft), 0 10px 28px rgba(0,0,0,.4);
+}
+/* selo de não-lidas na gaveta (.drawer-badge é classe nova; o JS
+   põe o número dentro, ou usa .drawer-unread-dot só com a bolinha) */
+#btn-drawer { position: relative; }
+.drawer-badge, #btn-drawer .badge, #btn-drawer .chat-badge {
+  position: absolute; top: 1px; right: 1px; margin: 0; z-index: 1;
+  background: var(--red); color: #fff;
+  font-size: 10px; font-weight: 800; line-height: 1;
+  min-width: 17px; height: 17px; border-radius: 9px; padding: 0 4px;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.drawer-unread-dot {
+  position: absolute; top: 4px; right: 4px; z-index: 1;
+  width: 10px; height: 10px; border-radius: 50%;
+  background: var(--red); border: 2px solid var(--bg-2);
+}
+/* reduzir animações completo: vale para o ajuste do app e para o
+   sistema, incluindo gaveta, controles, folha, destaques e rolagem */
+body.reduce-motion *, body.reduce-motion *::before,
+body.reduce-motion *::after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* integração Pacote 5: classes criadas pelo JS */
+.voice-alone-hint {
+  grid-column: 1 / -1; text-align: center; color: var(--text-dim);
+  padding: 14px 18px; font-size: 14px;
+}
+.plain-name { color: inherit; }
+body.members-overlay-open #member-list { /* idem members-mobile-open */ }
