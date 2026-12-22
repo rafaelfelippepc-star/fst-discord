@@ -5057,10 +5057,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("2.26.0 (15/16) lancador vigia e instalador ip/firewall",
     inst.includes("ipv4_publico_valido") && inst.includes("DOCKER-USER") &&
     link.includes("fst-vigia-heartbeat-!LOG_SUFIXO!.txt") &&
-    // pos-2.29 (18/29): argumento quotado na lista do
-    // Start-Process, vigia de subida e o definitivo
-    (link.match(/'-Porta','%PORTA%'/g) || []).length >= 2 &&
-    link.includes("'-Modo','vigia','-Subida'"));
+    // 2.31.1: lancamento direto -IniciarVigia (sem
+    // Start-Process -ArgumentList), subida e definitivo
+    (link.match(/-Porta %PORTA%/g) || []).length >= 2 &&
+    link.includes("-Modo vigia -IniciarVigia -Subida"));
 }
 
 // Pós-2.26.0 cliente: itens 3,4,5,16,17,18,19,20,21,28,29,30
@@ -5957,7 +5957,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   // (18) vigia de subida: sobe antes de senha/build/tunel, limpa
   // orfao+link se a janela fechar no meio; principal assume depois.
   check("pos-2.29 (18) vigia de subida nao deixa orfao nem link",
-    linkBat229.includes("'-Modo','vigia','-Subida'") &&
+    linkBat229.includes("-Modo vigia -IniciarVigia -Subida") &&
     linkBat229.indexOf("VIGIA_SUBIDA_PID") <
       linkBat229.indexOf("Senha do servidor: exigida") &&
     linkBat229.includes("Vigia de subida cumprido: encerra") &&
@@ -6304,6 +6304,38 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("pos-2.30 (23) preparar nao cai na sub-rotina, carimbo aplicado",
     preparar230.includes("Fim do fluxo principal (pos-2.30.1 item 23)") &&
     cloud230.includes("Carimbo = config APLICADA (pos-2.30.1 item 23)"));
+}
+
+// Correcao 2.31.1: vigia do link nao subia + linha PowerShell
+// vazava como comando do cmd. Causas: Start-Process
+// -ArgumentList com aspas escapadas dentro de -Command/for /f
+// (argumento com aspas literais, erro escondido) e o kill do
+// vigia de subida dentro de if (...) com aspa escapada - o
+// cmd desligava as aspas e o ")" dos Ticks fechava o bloco.
+{
+  const norm311 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const bat311 = norm311("INICIAR-COM-LINK.bat");
+  const ps311 = norm311("PUBLICAR-LINK.ps1");
+  check("correcao-2.31.1 vigia sobe via -IniciarVigia sem ArgumentList",
+    (bat311.match(/-Modo vigia -IniciarVigia/g) || []).length === 2 &&
+    !bat311.includes("Start-Process powershell -ArgumentList") &&
+    ps311.includes("[switch]$IniciarVigia") &&
+    ps311.includes("System.Diagnostics.ProcessStartInfo") &&
+    ps311.includes("function Citar-Arg"));
+  check("correcao-2.31.1 kill vigia subida fora de bloco sem aspa escapada",
+    bat311.includes("if defined VIGIA_SUBIDA_PID call :mata_vigia_subida") &&
+    bat311.includes("\n:mata_vigia_subida\n") &&
+    !bat311.includes('$ticks=\\"') &&
+    !bat311.includes("'{\\\"status\\\"") &&
+    bat311.includes("[char]34 + 'status'"));
+  check("correcao-2.31.1 vigia loga motivo e nao mata por divergencia",
+    ps311.includes("function Log-Vigia") &&
+    ps311.includes("primeiro ciclo: paiVivo=") &&
+    ps311.includes("ciclo morto {0}/3") &&
+    ps311.includes("servidor existe mas nao confirmou") &&
+    ps311.includes("Heartbeat fresco prova a janela viva mesmo com ticks") &&
+    bat311.includes("Ultimas linhas do log do vigia"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

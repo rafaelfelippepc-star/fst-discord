@@ -24,6 +24,15 @@ param(
   [string]$LinkEsperado = '',
   [string]$Heartbeat = '',
   [int]$Porta = 0,
+  # Lancamento do vigia (2.31.1): o .bat chama este script com
+  # -IniciarVigia; ele se relanca escondido (sem o switch),
+  # imprime o PID do filho e sai. Substitui o Start-Process
+  # -ArgumentList com aspas escapadas dentro de -Command/for /f
+  # do .bat, que fazia o vigia nao subir sem mostrar o erro.
+  [switch]$IniciarVigia,
+  # Log do vigia (2.31.1): janela escondida nao pode engolir o
+  # motivo de sair/morrer. Sem senha e sem link no log.
+  [string]$Log = '',
   # Vigia de SUBIDA (pos-2.29.0 item 18): sobe cedo, antes de
   # compilar/baixar; so observa pai/heartbeat. Fechar a janela
   # durante a subida encerra tunel/servidor orfaos e limpa o
@@ -53,6 +62,52 @@ Get-ChildItem Env: | Where-Object {
   ForEach-Object { Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue }
 $env:GIT_EDITOR = 'true'
 $env:GIT_SEQUENCE_EDITOR = 'true'
+
+function Log-Vigia([string]$Mensagem) {
+  if (-not $Log) { return }
+  try {
+    $linha = '[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Mensagem
+    Add-Content -LiteralPath $Log -Value $linha -Encoding utf8 -ErrorAction Stop
+  } catch { }
+}
+function Citar-Arg([string]$Valor) {
+  # Citacao padrao do Windows p/ a linha de comando do filho:
+  # sempre entre aspas, aspas internas e barras finais escapadas.
+  if ($null -eq $Valor) { $Valor = '' }
+  $v = $Valor -replace '(\\*)"', '$1$1\"'
+  $v = $v -replace '(\\+)$', '$1$1'
+  return '"' + $v + '"'
+}
+if ($IniciarVigia) {
+  try {
+    $partes = @('-NoProfile', '-ExecutionPolicy', 'Bypass',
+      '-WindowStyle', 'Hidden', '-File', (Citar-Arg $PSCommandPath),
+      '-Modo', 'vigia',
+      '-PaiPid', "$PaiPid", '-PaiCriado', (Citar-Arg $PaiCriado),
+      '-ServidorPid', "$ServidorPid", '-TunelPid', "$TunelPid",
+      '-ServidorCriado', (Citar-Arg $ServidorCriado),
+      '-TunelCriado', (Citar-Arg $TunelCriado),
+      '-LinkEsperado', (Citar-Arg $LinkEsperado),
+      '-Heartbeat', (Citar-Arg $Heartbeat),
+      '-Log', (Citar-Arg $Log),
+      '-Porta', "$Porta")
+    if ($Subida) { $partes += '-Subida' }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'powershell.exe'
+    $psi.Arguments = ($partes -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.WorkingDirectory = $PSScriptRoot
+    $filho = [System.Diagnostics.Process]::Start($psi)
+    Log-Vigia ("iniciar-vigia: filho pid={0} subida={1}" -f $filho.Id, [bool]$Subida)
+    Write-Output $filho.Id
+    exit 0
+  } catch {
+    Log-Vigia ("iniciar-vigia FALHOU: {0}" -f $_.Exception.Message)
+    Write-Host ("[AVISO] Nao consegui iniciar o vigia do link: {0}" -f $_.Exception.Message)
+    exit 1
+  }
+}
 
 function Mascarar-Url([string]$Texto) {
   # URL sem credencial p/ tela/log (pos-2.29.0 item 14).
@@ -414,6 +469,16 @@ function PaiVivo {
   # Ticks ilegivel nao condena sozinho (heartbeat e a outra prova).
   $ticks = CriadoTicks $proc
   if ($PaiCriado -and $ticks -and $ticks -ne $PaiCriado) {
+    # Heartbeat fresco prova a janela viva mesmo com ticks
+    # divergente (2.31.1): valor capturado/relancado com
+    # formato diferente nao pode declarar a janela morta e
+    # limpar link/servidor vivos. Sem heartbeat fresco, o
+    # ticks divergente continua condenando (PID reutilizado).
+    if ($Heartbeat -and (Test-Path $Heartbeat)) {
+      $idadeHb2 = (Get-Date) - (Get-Item $Heartbeat).LastWriteTime
+      $limiarHb2 = if ($Subida) { 1800 } else { 180 }
+      if ($idadeHb2.TotalSeconds -le $limiarHb2) { return $true }
+    }
     return $false
   }
   return $true
@@ -426,6 +491,9 @@ $proximaLimpeza = [DateTime]::MinValue
 $esperaLimpeza = 20
 $ultimoCiclo = Get-Date
 $gracaAte = [DateTime]::MinValue
+$mortosSeguidos = 0
+$primeiroCiclo = $true
+Log-Vigia ("vigia comecou: pid={0} subida={1} paiPid={2} servidorPid={3} tunelPid={4} porta={5} heartbeatExiste={6}" -f $PID, [bool]$Subida, $PaiPid, $ServidorPid, $TunelPid, $Porta, [bool]($Heartbeat -and (Test-Path $Heartbeat)))
 while ($true) {
   Start-Sleep -Seconds 2
   $agora = Get-Date
@@ -471,6 +539,28 @@ while ($true) {
   # Servidor/tunel vivos = PID ainda e o NOSSO executavel (PID
   # reutilizado por outro programa nao segura o link no ar).
   $servidorVivo = ProcessoNosso $ServidorPid 'target\release\fst.exe' $ServidorCriado
+  if ($primeiroCiclo) {
+    $primeiroCiclo = $false
+    Log-Vigia ("primeiro ciclo: paiVivo={0} servidorVivo={1}" -f $paiVivo, $servidorVivo)
+  }
+  # Servidor existe mas nao confirmou caminho/ticks (2.31.1):
+  # nao e prova de morte - nao limpa link nem mata tunel por
+  # divergencia de formato. So PID sumido e morte de verdade.
+  if (-not $Subida -and -not $servidorVivo -and $ServidorPid -gt 0 -and
+      (Get-Process -Id $ServidorPid -ErrorAction SilentlyContinue)) {
+    Log-Vigia 'servidor existe mas nao confirmou caminho/ticks; nao vou limpar o link por isso'
+    $servidorVivo = $true
+  }
+  # Morte precisa persistir 3 ciclos seguidos (~6s) antes de
+  # limpar/matar (2.31.1): falha transitoria de leitura nao
+  # derruba link/servidor vivos; o motivo fica no log.
+  if (-not $paiVivo -or (-not $Subida -and -not $servidorVivo)) {
+    $mortosSeguidos++
+    Log-Vigia ("ciclo morto {0}/3: paiVivo={1} servidorVivo={2} subida={3}" -f $mortosSeguidos, $paiVivo, $servidorVivo, [bool]$Subida)
+    if ($mortosSeguidos -lt 3) { continue }
+  } else {
+    $mortosSeguidos = 0
+  }
   if ($Subida -and -not $paiVivo) {
     # Janela fechada DURANTE a subida (item 18): tunel/servidor
     # orfaos encerrados pelo executavel+porta (ainda nao ha PID
@@ -487,6 +577,7 @@ while ($true) {
         $script:LinkEsperado = $localSubida.Trim()
       }
     } catch { }
+    Log-Vigia 'saindo: janela fechou durante a subida; limpando orfaos/link'
     Limpar-Link-ComRetry
     if ($Heartbeat) {
       Remove-Item $Heartbeat -Force -ErrorAction SilentlyContinue
@@ -496,6 +587,7 @@ while ($true) {
   if (-not $paiVivo) {
     # Janela fechada / Ctrl+C matou o .bat: encerra orfaos e limpa
     # o link publicado (antes ele ficava no ar apontando p/ nada).
+    Log-Vigia 'saindo: janela fechou; encerrando orfaos e limpando o link'
     Encerrar-Orfao $TunelPid 'ferramentas\cloudflared.exe' $TunelCriado
     Encerrar-Orfao $ServidorPid 'target\release\fst.exe' $ServidorCriado
     Limpar-Link-ComRetry
@@ -505,6 +597,7 @@ while ($true) {
     exit 0
   }
   if (-not $Subida -and -not $servidorVivo) {
+    Log-Vigia 'saindo: servidor morreu; encerrando tunel e limpando o link'
     Encerrar-Orfao $TunelPid 'ferramentas\cloudflared.exe' $TunelCriado
     Limpar-Link-ComRetry
     if ($Heartbeat) {

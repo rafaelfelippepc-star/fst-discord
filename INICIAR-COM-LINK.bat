@@ -167,7 +167,13 @@ if errorlevel 1 echo [AVISO] Nao consegui gravar o heartbeat do vigia em !HEARTB
 set "PAI_PID_ARG=0"
 if defined PAI_PID set "PAI_PID_ARG=!PAI_PID!"
 set "VIGIA_SUBIDA_PID="
-for /f "delims=" %%P in ('powershell -NoProfile -Command "$p=Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','\"%~dp0PUBLICAR-LINK.ps1\"','-Modo','vigia','-Subida','-PaiPid','!PAI_PID_ARG!','-PaiCriado','\"!PAI_CRIADO!\"','-LinkEsperado','\"!LINK_ANTERIOR!\"','-Heartbeat','\"%~dp0!HEARTBEAT!\"','-Porta','%PORTA%' -WindowStyle Hidden -PassThru; $p.Id"') do set "VIGIA_SUBIDA_PID=%%P"
+rem Lancamento do vigia (2.31.1): o .bat chama o PUBLICAR-LINK.ps1
+rem direto com -IniciarVigia e ele se relanca escondido e imprime
+rem o PID. Antes era Start-Process -ArgumentList com aspas
+rem escapadas dentro de -Command dentro de for /f: o vigia
+rem nao subia (argumento chegava com aspas literais / -File nao
+rem achava o script) e o erro ficava escondido na janela oculta.
+for /f "delims=" %%P in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -IniciarVigia -Subida -PaiPid !PAI_PID_ARG! -PaiCriado "!PAI_CRIADO!" -LinkEsperado "!LINK_ANTERIOR!" -Heartbeat "%~dp0!HEARTBEAT!" -Log "%~dp0ferramentas\vigia-!LOG_SUFIXO!.log" -Porta %PORTA%') do set "VIGIA_SUBIDA_PID=%%P"
 if defined VIGIA_SUBIDA_PID for /f "delims=" %%C in ('powershell -NoProfile -Command "try { (Get-Process -Id !VIGIA_SUBIDA_PID! -ErrorAction Stop).StartTime.Ticks } catch { }"') do set "VIGIA_SUBIDA_CRIADO=%%C"
 
 rem Senha do servidor: exigida neste modo; gera uma forte e legivel se nao
@@ -367,7 +373,7 @@ for /L %%i in (1,1,30) do (
     set "HEALTH_TMP="
     for /f "delims=" %%H in ('curl -q -fs --noproxy "*" --max-time 2 "http://127.0.0.1:%PORTA%/api/health" 2^>nul') do set "HEALTH_TMP=%%H"
     if defined HEALTH_TMP (
-      powershell -NoProfile -Command "if ($env:HEALTH_TMP.Trim() -ceq '{\"status\":\"ok\"}') { exit 0 } else { exit 1 }"
+      powershell -NoProfile -Command "$e='{' + [char]34 + 'status' + [char]34 + ':' + [char]34 + 'ok' + [char]34 + '}'; if ($env:HEALTH_TMP.Trim() -ceq $e) { exit 0 } else { exit 1 }"
       if not errorlevel 1 set "SERVIDOR_OK=1"
     )
     set "HEALTH_TMP="
@@ -495,7 +501,7 @@ if defined LINK (
       set "HEALTH_TMP="
       for /f "delims=" %%H in ('curl -q -fs --noproxy "*" --max-time 3 "!LINK!/api/health" 2^>nul') do set "HEALTH_TMP=%%H"
       if defined HEALTH_TMP (
-        powershell -NoProfile -Command "if ($env:HEALTH_TMP.Trim() -ceq '{\"status\":\"ok\"}') { exit 0 } else { exit 1 }"
+        powershell -NoProfile -Command "$e='{' + [char]34 + 'status' + [char]34 + ':' + [char]34 + 'ok' + [char]34 + '}'; if ($env:HEALTH_TMP.Trim() -ceq $e) { exit 0 } else { exit 1 }"
         if not errorlevel 1 set "LINK_OK=1"
       )
       set "HEALTH_TMP="
@@ -536,14 +542,22 @@ if errorlevel 1 (
   call :sobe_vigia
   timeout /t 2 /nobreak >nul
   call :pid_vivo !VIGIA_PID!
-  if errorlevel 1 echo [AVISO] Vigia do link nao subiu: fechar esta janela pode deixar o link publicado e processos orfaos. Encerre com Ctrl+C e confira o link.
+  if errorlevel 1 (
+    echo [AVISO] Vigia do link nao subiu: fechar esta janela pode deixar o link publicado e processos orfaos. Encerre com Ctrl+C e confira o link.
+    if exist "ferramentas\vigia-!LOG_SUFIXO!.log" (
+      echo Ultimas linhas do log do vigia ^(ferramentas\vigia-!LOG_SUFIXO!.log^):
+      powershell -NoProfile -Command "Get-Content 'ferramentas\vigia-!LOG_SUFIXO!.log' -Tail 10 -ErrorAction SilentlyContinue"
+    )
+  )
 )
 rem Vigia de subida cumprido: encerra (conferindo PID+criacao)
 rem p/ nao vazar e agir numa ligacao futura (item 18).
-if defined VIGIA_SUBIDA_PID (
-  powershell -NoProfile -Command "try { $p=Get-Process -Id !VIGIA_SUBIDA_PID! -ErrorAction Stop; $ticks=''; try { $ticks=\"$($p.StartTime.Ticks)\" } catch { }; if ($p.ProcessName -eq 'powershell' -and ('!VIGIA_SUBIDA_CRIADO!' -eq '' -or $ticks -eq '' -or $ticks -eq '!VIGIA_SUBIDA_CRIADO!')) { Stop-Process -Id !VIGIA_SUBIDA_PID! -Force -ErrorAction SilentlyContinue } } catch { }"
-  set "VIGIA_SUBIDA_PID="
-)
+rem Encerrar o vigia de subida e sub-rotina FORA de bloco (2.31.1):
+rem a linha PowerShell antiga ficava dentro do if (...) com aspas
+rem escapadas; o cmd desligava as aspas na aspa escapada e o
+rem fecha-parentese dos Ticks fechava o bloco no meio e o resto da
+rem linha vazava como comando do cmd ("foi inesperado").
+if defined VIGIA_SUBIDA_PID call :mata_vigia_subida
 
 start "" "http://localhost:%PORTA%"
 
@@ -657,7 +671,7 @@ if defined LINK (
     set "HEALTH_TMP="
     for /f "delims=" %%H in ('curl -q -fs --noproxy "*" --max-time 3 "!LINK!/api/health" 2^>nul') do set "HEALTH_TMP=%%H"
     if defined HEALTH_TMP (
-      powershell -NoProfile -Command "if ($env:HEALTH_TMP.Trim() -ceq '{\"status\":\"ok\"}') { exit 0 } else { exit 1 }"
+      powershell -NoProfile -Command "$e='{' + [char]34 + 'status' + [char]34 + ':' + [char]34 + 'ok' + [char]34 + '}'; if ($env:HEALTH_TMP.Trim() -ceq $e) { exit 0 } else { exit 1 }"
       if not errorlevel 1 set "LINK_VIVO=1"
     )
     set "HEALTH_TMP="
@@ -738,13 +752,20 @@ rem duplicado - call p/ rotulo inexistente encerra o .bat na
 rem hora e a janela fechava sem mensagem, derrubando o FST.)
 :sobe_vigia
 set "VIGIA_PID="
-for /f "delims=" %%P in ('powershell -NoProfile -Command "$p=Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','\"%~dp0PUBLICAR-LINK.ps1\"','-Modo','vigia','-PaiPid','!PAI_PID_ARG!','-PaiCriado','\"!PAI_CRIADO!\"','-ServidorPid','!SERVIDOR_PID!','-TunelPid','!TUNEL_PID_ARG!','-ServidorCriado','\"!SERVIDOR_CRIADO!\"','-TunelCriado','\"!TUNEL_CRIADO!\"','-LinkEsperado','\"!LINK_VIGIA!\"','-Heartbeat','\"%~dp0!HEARTBEAT!\"','-Porta','%PORTA%' -WindowStyle Hidden -PassThru; $p.Id"') do set "VIGIA_PID=%%P"
+for /f "delims=" %%P in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -IniciarVigia -PaiPid !PAI_PID_ARG! -PaiCriado "!PAI_CRIADO!" -ServidorPid !SERVIDOR_PID! -TunelPid !TUNEL_PID_ARG! -ServidorCriado "!SERVIDOR_CRIADO!" -TunelCriado "!TUNEL_CRIADO!" -LinkEsperado "!LINK_VIGIA!" -Heartbeat "%~dp0!HEARTBEAT!" -Log "%~dp0ferramentas\vigia-!LOG_SUFIXO!.log" -Porta %PORTA%') do set "VIGIA_PID=%%P"
 goto :eof
 
 rem --- sub-rotina: PID %1 ainda vivo? ---
 :pid_vivo
 if "%~1"=="" exit /b 1
 powershell -NoProfile -Command "if (Get-Process -Id %~1 -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"
+goto :eof
+
+rem --- sub-rotina: encerra o vigia de subida (PID+criacao) ---
+rem Sem aspas escapadas e fora de bloco (2.31.1, ver acima).
+:mata_vigia_subida
+powershell -NoProfile -Command "try { $p=Get-Process -Id !VIGIA_SUBIDA_PID! -ErrorAction Stop; $ticks=''; try { $ticks=$p.StartTime.Ticks.ToString() } catch { }; if ($p.ProcessName -eq 'powershell' -and ('!VIGIA_SUBIDA_CRIADO!' -eq '' -or $ticks -eq '' -or $ticks -eq '!VIGIA_SUBIDA_CRIADO!')) { Stop-Process -Id !VIGIA_SUBIDA_PID! -Force -ErrorAction SilentlyContinue } } catch { }"
+set "VIGIA_SUBIDA_PID="
 goto :eof
 
 rem --- sub-rotina: publica/limpa o link (commit isolado, item 8) ---
@@ -780,7 +801,7 @@ goto :eof
 rem PID ainda e o nosso processo? %1=PID %2=exe relativo
 rem %3=instante de criacao (Ticks, pode ser vazio).
 :pid_nosso
-powershell -NoProfile -Command "try { $exe=[IO.Path]::GetFullPath('%~2'); $p=Get-Process -Id %~1 -ErrorAction SilentlyContinue; $ticks=''; if ($p) { try { $ticks=\"$($p.StartTime.Ticks)\" } catch { } }; if ($p -and $p.Path -eq $exe -and ('%~3' -eq '' -or $ticks -eq '' -or $ticks -eq '%~3')) { exit 0 } else { exit 1 } } catch { exit 1 }"
+powershell -NoProfile -Command "try { $exe=[IO.Path]::GetFullPath('%~2'); $p=Get-Process -Id %~1 -ErrorAction SilentlyContinue; $ticks=''; if ($p) { try { $ticks=$p.StartTime.Ticks.ToString() } catch { } }; if ($p -and $p.Path -eq $exe -and ('%~3' -eq '' -or $ticks -eq '' -or $ticks -eq '%~3')) { exit 0 } else { exit 1 } } catch { exit 1 }"
 goto :eof
 
 rem Encerra fst.exe desta ligacao (nao estavam na foto inicial)
