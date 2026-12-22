@@ -42,7 +42,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     sync::{
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -130,7 +130,7 @@ const PERMISSIONS: [&str; 7] = [
     "pin_messages",    // fixar/desafixar (ver regra de transição)
     "move_voice",      // mover/desconectar da voz, mutar/ensurdecer forçado
     "kick",            // expulsar por 30 min
-    "timeout",         // castigo temporário + modo lento
+    "timeout",         // castigo temporário
     "manage_channels", // criar/renomear/apagar canais e categorias
 ];
 const MAX_SLOWMODE_SECS: i64 = 3600;
@@ -244,6 +244,29 @@ const YT_TITLE_CACHE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_SIGNALS_PER_TARGET_WINDOW: usize = 240;
 const MAX_SIGNAL_BYTES_PER_TARGET_WINDOW: usize = 4 * 1024 * 1024;
 const PREVIEW_MIN_INTERVAL_PER_ROOM_MS: i64 = 1_000;
+/// Auditoria pós-2.19.2 (servidor): tetos novos.
+/// Fila de envio por cliente em BYTES (item 23): mensagem contava,
+/// byte não — presença/welcome grandes enfileiravam sem teto real.
+const MAX_SEND_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+const DISPOSABLE_QUEUE_BYTES: usize = 2 * 1024 * 1024;
+/// Reação: teto de usuários por emoji numa mensagem (item 71).
+const MAX_REACTION_USERS: usize = 100;
+/// Push: teto global de envios simultâneos e por minuto (item 26).
+const PUSH_MAX_CONCURRENT: usize = 4;
+const PUSH_MAX_PER_MINUTE: usize = 180;
+/// Prévia de link: teto de tarefas vivas (item 25) — busca em si já
+/// tinha semáforo, mas quem esperava acumulava task sem fim.
+const LINK_PREVIEW_MAX_TASKS: usize = 32;
+/// Título do YouTube sem vaga: retry limitado (item 76).
+const YT_TITLE_MAX_RETRIES: u32 = 3;
+const YT_TITLE_RETRY_DELAY_MS: u64 = 15_000;
+/// Argon2 prioritário (item 78): vaga e orçamento reservados p/
+/// login de dono — flood de hello não tranca o dono fora.
+const HASH_PRIORITY_ATTEMPTS_PER_MINUTE: usize = 60;
+/// Download de anexo: prazo total do stream (item 24).
+const DOWNLOAD_TIMEOUT_SECS: u64 = 180;
+/// Presença: coalesce rajada de broadcast (item 23).
+const PRESENCE_COALESCE_MS: i64 = 150;
 
 // ---------------------------------------------------------------------------
 // Modelos persistidos (data.json)
@@ -1097,6 +1120,9 @@ type HoldQueue = Arc<std::sync::Mutex<Option<Vec<String>>>>;
 #[derive(Clone)]
 struct SenderParts {
     tx: mpsc::Sender<String>,
+    /// bytes enfileirados ainda não enviados (item 23): enqueue
+    /// soma, a tarefa de envio subtrai ao receber da fila
+    queued_bytes: Arc<AtomicUsize>,
     force_close: Arc<Notify>,
     /// fechamento pedido (expulsão/fila cheia): flag além do Notify
     /// porque o permit do notify_one pode ser consumido por um
@@ -1189,6 +1215,21 @@ impl SenderParts {
     /// p/ ressincronizar (crítico sem lugar na fila).
     fn enqueue(&self, payload: String) -> bool {
         let disposable = event_is_disposable(payload_event(&payload));
+        let bytes = payload.len();
+        // teto em bytes (item 23): descartável cai cedo; crítico que
+        // estoura fecha p/ ressincronizar (igual fila cheia). Payload
+        // único maior que o teto com fila vazia entra (welcome grande
+        // legítimo não pode fechar a sessão que acabou de entrar).
+        let queued = self.queued_bytes.load(Ordering::Relaxed);
+        if disposable && queued.saturating_add(bytes) > DISPOSABLE_QUEUE_BYTES {
+            return false;
+        }
+        if !disposable && queued > 0
+            && queued.saturating_add(bytes) > MAX_SEND_QUEUE_BYTES
+        {
+            self.close();
+            return false;
+        }
         {
             let mut hold = lock_std(&self.hold);
             if let Some(queue) = hold.as_mut() {
@@ -1200,13 +1241,17 @@ impl SenderParts {
                     self.close();
                     return false;
                 }
+                self.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
                 queue.push(payload);
                 return true;
             }
             // fora da janela: enfileira ainda sob a trava do hold p/
             // nenhum evento pular na frente dos guardados no drain
             match self.tx.try_send(payload) {
-                Ok(()) => return true,
+                Ok(()) => {
+                    self.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
+                    return true;
+                }
                 Err(_) if disposable => return false,
                 Err(_) => {}
             }
@@ -1219,6 +1264,7 @@ impl SenderParts {
 
 struct ClientHandle {
     tx: mpsc::Sender<String>,
+    queued_bytes: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     hold: HoldQueue,
     presence: Presence,
@@ -1245,6 +1291,7 @@ impl ClientHandle {
     fn sender(&self) -> SenderParts {
         SenderParts {
             tx: self.tx.clone(),
+            queued_bytes: self.queued_bytes.clone(),
             force_close: self.force_close.clone(),
             closed: self.closed.clone(),
             hold: self.hold.clone(),
@@ -1329,6 +1376,24 @@ fn sanitize_announcement(raw: &str) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
+/// Sessão pendente (auditoria item 1): registrada desde a conexão,
+/// identidade preenchida no início do hello — ban/kick/revogação/
+/// troca de senha enxergam quem ainda está no meio do hello (antes
+/// só sessão já nomeada na presença era derrubada, e o hello em
+/// andamento concluía depois da revogação).
+#[derive(Debug, Clone, Default)]
+struct PendingSession {
+    name: String,
+    user_id: String,
+    /// hash do código de convite apresentado no hello ("" = nenhum)
+    invite_hash: String,
+    /// já provou a senha de dono neste hello
+    is_owner_candidate: bool,
+    revoke_epoch: u64,
+    senha_epoch: u64,
+    dono_epoch: u64,
+}
+
 struct AppState {
     data: Mutex<PersistedData>,
     data_file: String,
@@ -1405,7 +1470,7 @@ struct AppState {
     /// MAX_CONCURRENT_HASHES ao mesmo tempo + teto global por minuto
     /// (reconectar não reseta: o orçamento é do servidor inteiro).
     hash_permits: Arc<tokio::sync::Semaphore>,
-    hash_attempts: std::sync::Mutex<Vec<i64>>,
+    hash_attempts: std::sync::Mutex<Vec<(i64, bool)>>,
     /// Etapa C (42): sinalização por (remetente -> alvo) na janela:
     /// "de\npara" -> (janela_inicio, sinais, bytes). Excesso é
     /// DESCARTADO, nunca fecha o alvo.
@@ -1424,6 +1489,33 @@ struct AppState {
     /// Etapa C (21): teto de pedidos HTTP simultâneos (slowloris/
     /// flood não seguram o servidor; WebSocket tem teto próprio).
     http_permits: Arc<tokio::sync::Semaphore>,
+    /// Auditoria item 1/2: sessões pendentes (hello em andamento) e
+    /// gerações de revogação/credencial. Ban/kick/revoke/troca de
+    /// senha sobem a geração e derrubam pendentes; hello/owner_login
+    /// conferem a geração na conclusão — credencial velha não vence.
+    pending_sessions: std::sync::Mutex<HashMap<String, PendingSession>>,
+    revoke_epoch: AtomicU64,
+    senha_epoch: AtomicU64,
+    dono_epoch: AtomicU64,
+    /// troca de senha serializada (item 2): duas trocas simultâneas
+    /// não gravam uma por cima da outra
+    password_change_lock: Mutex<()>,
+    /// Argon2 prioritário p/ dono (item 78): vaga própria além das
+    /// gerais — flood de hello não ocupa todas.
+    hash_priority_permits: Arc<tokio::sync::Semaphore>,
+    /// Push global (item 26): simultâneos + janela por minuto.
+    push_permits: Arc<tokio::sync::Semaphore>,
+    push_global_log: std::sync::Mutex<Vec<i64>>,
+    /// Prévia de link: tarefas vivas (item 25).
+    link_preview_tasks: AtomicUsize,
+    /// Presença coalescida (item 23): (último broadcast, trailing
+    /// já agendado)
+    presence_coalesce: std::sync::Mutex<(i64, bool)>,
+    /// Snapshot admin por pessoa: último pedido (item 23).
+    snapshot_last: std::sync::Mutex<HashMap<String, i64>>,
+    /// Serializa flush_save (item 19): save velho nunca sobrescreve
+    /// save novo, mesmo com flushes concorrentes.
+    save_flush_lock: Mutex<()>,
 }
 
 /// Estado do salvador em lote. `dirty_since_ms` = primeira mudança ainda
@@ -1438,6 +1530,9 @@ struct SaveState {
     generation: u64,
     /// escrita que falhou espera até aqui para tentar de novo
     next_retry_ms: i64,
+    /// maior geração já gravada (item 19): flush velho nunca
+    /// sobrescreve o novo
+    written_generation: u64,
 }
 
 /// Decide se já é hora de gravar: pedido crítico grava na hora; mudança
@@ -1839,11 +1934,14 @@ fn toggle_reaction(
             if let Some(pos) = r.users.iter().position(|u| u == user_id) {
                 r.users.remove(pos);
                 r.names.remove(pos);
+                true
+            } else if r.users.len() >= MAX_REACTION_USERS {
+                false // item 71: teto de usuários por emoji
             } else {
                 r.users.push(user_id.to_string());
                 r.names.push(name.to_string());
+                true
             }
-            true
         }
         None => {
             if reactions.len() >= MAX_REACTIONS_PER_MESSAGE {
@@ -3051,20 +3149,24 @@ fn auth_succeeded(state: &SharedState, key: &str) {
 ///   aqui: atrás de outro proxy ele é forjável pelo cliente (o
 ///   Cloudflare não está no caminho p/ sobrescrevê-lo) e preferi-lo
 ///   deixava fugir do limite de tentativas trocando o cabeçalho.
-/// - Peer loopback sem trust_proxy (cloudflared no mesmo PC, modo
-///   link): vale o Cf-Connecting-Ip que o túnel injeta; sem ele, o
-///   primeiro X-Forwarded-For (o cloudflared também o preenche).
-/// - Conexão direta (LAN/internet): cabeçalhos ignorados, vale o peer.
+/// - Peer loopback E Host = link publicado (cloudflared no mesmo
+///   PC, modo link): vale o Cf-Connecting-Ip que o túnel injeta.
+///   Item 79: loopback sozinho NÃO confia mais — processo/site local
+///   forjava Cf-Connecting-Ip/X-Forwarded-For e fugia do limite de
+///   tentativas; IP forjado só de proxy confiável (trust_proxy ou
+///   túnel do link publicado).
+/// - Conexão direta (LAN/internet/local): cabeçalhos ignorados.
 fn client_ip(
     peer: IpAddr,
     cf_connecting_ip: Option<&str>,
     x_forwarded_for: Option<&str>,
     trust_proxy: bool,
+    via_published_link: bool,
 ) -> String {
     let forwarded_first = x_forwarded_for.map(|x| x.split(',').next().unwrap_or(""));
     let candidatos: [Option<&str>; 2] = if trust_proxy {
         [forwarded_first, None]
-    } else if peer.is_loopback() {
+    } else if peer.is_loopback() && via_published_link {
         [cf_connecting_ip, forwarded_first]
     } else {
         [None, None]
@@ -3077,6 +3179,27 @@ fn client_ip(
         }
     }
     peer.to_string()
+}
+/// IP do pedido HTTP/WS: via_published_link só quando o Host é
+/// exatamente o host do link publicado (túnel Cloudflare do modo
+/// link) — é o que autoriza confiar no Cf-Connecting-Ip (item 79).
+fn request_ip(state: &SharedState, peer: IpAddr, headers: &HeaderMap) -> String {
+    let via_published_link = match (
+        headers.get(header::HOST).and_then(|v| v.to_str().ok())
+            .and_then(split_authority),
+        published_link_host(),
+    ) {
+        (Some((host, _)), Some(link_host)) =>
+            host.trim_end_matches('.') == link_host,
+        _ => false,
+    };
+    client_ip(
+        peer,
+        headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()),
+        headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
+        state.trust_proxy,
+        via_published_link,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3515,12 +3638,13 @@ fn sanitize_permissions(raw: &[String]) -> Vec<String> {
     }
     out
 }
-fn permissions_from_json(v: &serde_json::Value) -> Vec<String> {
-    let raw: Vec<String> = v.get("permissions")
-        .and_then(|x| x.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-        .unwrap_or_default();
-    sanitize_permissions(&raw)
+/// Item 81: None = campo ausente (update mantém as atuais);
+/// Some = lista enviada (pode ser vazia de propósito).
+fn permissions_from_json(v: &serde_json::Value) -> Option<Vec<String>> {
+    let arr = v.get("permissions")?.as_array()?;
+    let raw: Vec<String> = arr.iter()
+        .filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
+    Some(sanitize_permissions(&raw))
 }
 /// Cargo da pessoa (pelo apelido), se tiver um que ainda existe.
 fn role_of<'a>(data: &'a PersistedData, name: &str) -> Option<&'a Role> {
@@ -3890,6 +4014,27 @@ fn timeout_is_duplicate(
         None => false,
     }
 }
+/// Item 73: remove castigo por identidade — apelido atual, user_id
+/// e apelidos conhecidos do mesmo aparelho (castigo aplicado com
+/// apelido antigo não ficava preso quando a pessoa trocava de nome).
+fn remove_timeouts_for(data: &mut PersistedData, name: &str, user_id: &str) -> bool {
+    let mut alias_keys: HashSet<String> = HashSet::new();
+    alias_keys.insert(profile_key(name));
+    if !user_id.is_empty() {
+        for u in data.known_users.values() {
+            if u.user_id == user_id {
+                alias_keys.insert(profile_key(&u.name));
+            }
+        }
+    }
+    let before = data.timeouts.len();
+    data.timeouts.retain(|key, rec| {
+        !(alias_keys.contains(key)
+            || profile_key(&rec.name) == profile_key(name)
+            || (!user_id.is_empty() && rec.user_id == user_id))
+    });
+    data.timeouts.len() != before
+}
 fn timeout_label(until_ms: i64, now: i64) -> String {
     let secs = ((until_ms - now).max(0) + 999) / 1000;
     if secs >= 86400 {
@@ -4083,11 +4228,14 @@ fn permission_for_action(action: &str) -> Option<&'static str> {
         "server_mute" | "server_unmute" | "server_deafen" | "server_undeafen"
         | "disconnect_voice" | "move" => Some("move_voice"),
         "kick" => Some("kick"),
-        "timeout" | "untimeout" | "set_slowmode" => Some("timeout"),
+        "timeout" | "untimeout" => Some("timeout"),
+        // item 21: modo lento é configuração do canal, não castigo —
+        // permissão certa é manage_channels
         "create_channel" | "delete_channel" | "rename_channel"
         | "create_category" | "rename_category" | "delete_category"
         | "move_channel" | "reorder_categories" | "set_channel_topic"
-        | "set_channel_privacy" | "set_channel_permissions" => Some("manage_channels"),
+        | "set_channel_privacy" | "set_channel_permissions"
+        | "set_slowmode" => Some("manage_channels"),
         _ => None, // ban, senhas, backup, cargos, automod, sessões... só dono
     }
 }
@@ -4147,26 +4295,53 @@ fn safe_upload_path(
 /// Remove um upload (registro+contador+arquivo) se ninguém mais
 /// referencia — trocar avatar/banner/ícone não deixa órfão comendo
 /// cota até a limpeza manual (49).
-async fn remove_upload_if_unreferenced(state: &SharedState, upload_id: &str) {
-    let meta = {
-        let mut data = state.data.lock().await;
-        if referenced_upload_ids(&data).contains(upload_id) {
-            return;
+/// Item 17: tira do registro (e do contador) os uploads dados que
+/// ninguém mais referencia — anexo de canal apagado/mensagem podada
+/// não continua baixável pelo link. Referenciado em outro contexto
+/// fica. Chamado COM a trava de dados; devolve metas p/ apagar o
+/// arquivo fora da trava.
+fn take_unreferenced_uploads(
+    data: &mut PersistedData,
+    ids: &[String],
+) -> Vec<UploadMeta> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let referenced = referenced_upload_ids(data);
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for id in ids {
+        if referenced.contains(id) || !seen.insert(id.clone()) {
+            continue;
         }
-        match data.uploads.remove(upload_id) {
-            Some(meta) => {
-                uploads_counter_sub(&mut data, meta.size);
-                mark_dirty(state);
-                Some(meta)
-            }
-            None => None,
+        if let Some(meta) = data.uploads.remove(id) {
+            uploads_counter_sub(data, meta.size);
+            out.push(meta);
         }
-    };
-    if let Some(meta) = meta {
+    }
+    out
+}
+async fn delete_upload_files(state: &SharedState, metas: Vec<UploadMeta>) {
+    for meta in metas {
         if let Some(path) = safe_upload_path(&state.uploads_dir, &meta.disk_name) {
             let _ = tokio::fs::remove_file(path).await;
         }
     }
+}
+async fn remove_upload_if_unreferenced(state: &SharedState, upload_id: &str) {
+    // item 69: aceita id OU url (/uploads/<id>) — limpar avatar/
+    // banner/ícone passava a URL e o registro nunca saía
+    let upload_id = upload_id_from_url(upload_id)
+        .unwrap_or_else(|| upload_id.to_string());
+    let metas = {
+        let mut data = state.data.lock().await;
+        let metas = take_unreferenced_uploads(&mut data, &[upload_id]);
+        if !metas.is_empty() {
+            mark_dirty(state);
+        }
+        metas
+    };
+    delete_upload_files(state, metas).await;
 }
 
 fn orphan_uploads(data: &PersistedData) -> Vec<UploadMeta> {
@@ -4201,8 +4376,14 @@ fn attachment_context_ok(
     if matches!(meta.kind.as_str(), "avatar" | "banner" | "server_icon") {
         return false;
     }
-    let uploader_ok = (!meta.uploader_id.is_empty() && meta.uploader_id == sender_id)
-        || profile_key(&meta.uploader) == profile_key(sender_name);
+    // item 74: com uploader_id gravado, só o MESMO aparelho usa o
+    // anexo — mesmo apelido em aparelho diferente não basta (o
+    // apelido é público). Legado sem uploader_id: apelido, como antes.
+    let uploader_ok = if meta.uploader_id.is_empty() {
+        profile_key(&meta.uploader) == profile_key(sender_name)
+    } else {
+        meta.uploader_id == sender_id
+    };
     if !meta.context_kind.is_empty() {
         return meta.context_kind == kind
             && meta.context_id == context_id
@@ -4637,14 +4818,47 @@ fn corrupted_backup_path(path: &str, now: i64) -> String {
     format!("{}.corrompido-{}", path, now)
 }
 
-/// Etapa C (19): um campo incompatível não rejeita o data.json
-/// inteiro. Cada campo de topo é conferido sozinho; lista/mapa com
-/// item estragado perde só o item; campo irrecuperável volta ao
-/// padrão. Devolve (dados, campos_descartados).
+/// Item 20: salva um struct campo a campo — campo estragado volta
+/// ao padrão, o resto fica (antes um campo ruim derrubava o bloco
+/// inteiro: canal, DM, server...). Devolve (valor, campos caídos).
+fn salvage_struct_value<T: serde::de::DeserializeOwned>(
+    v: &serde_json::Value,
+    base: serde_json::Value,
+) -> Option<(serde_json::Value, usize)> {
+    if serde_json::from_value::<T>(v.clone()).is_ok() {
+        return Some((v.clone(), 0));
+    }
+    let obj = v.as_object()?;
+    let mut out = base.as_object()?.clone();
+    let mut dropped = 0usize;
+    for (k, field) in obj {
+        let mut trial = out.clone();
+        trial.insert(k.clone(), field.clone());
+        if serde_json::from_value::<T>(serde_json::Value::Object(trial)).is_ok() {
+            out.insert(k.clone(), field.clone());
+        } else {
+            dropped += 1;
+        }
+    }
+    if serde_json::from_value::<T>(serde_json::Value::Object(out.clone())).is_ok() {
+        Some((serde_json::Value::Object(out), dropped))
+    } else {
+        None
+    }
+}
+fn salvage_base<T: Serialize + Default>() -> serde_json::Value {
+    serde_json::to_value(T::default()).unwrap_or(serde_json::json!({}))
+}
+
+/// Etapa C (19) + auditoria item 20: um campo incompatível não
+/// rejeita o data.json inteiro nem o bloco inteiro. Recupera item a
+/// item (mensagem dentro do canal, mensagem dentro da DM, campo
+/// dentro do struct), descartando só o inválido. Original é
+/// preservado por load_data quando algo cai — nunca sobrescreve no
+/// escuro. Devolve (dados, campos_descartados).
 fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
     let obj = value.as_object()?.clone();
-    // caminho rápido: arquivo são abre direto, sem tocar em nada
     if let Ok(data) = serde_json::from_value::<PersistedData>(
         serde_json::Value::Object(obj.clone()))
     {
@@ -4652,26 +4866,108 @@ fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
     }
     let mut cleaned = serde_json::Map::new();
     let mut dropped: Vec<String> = Vec::new();
-    macro_rules! salvage {
+    // lista de structs: item a item, campo a campo
+    macro_rules! salvage_vec_struct {
+        ($name:literal, $ty:ty) => {
+            if let Some(v) = obj.get($name) {
+                if serde_json::from_value::<Vec<$ty>>(v.clone()).is_ok() {
+                    cleaned.insert($name.to_string(), v.clone());
+                } else if let Some(arr) = v.as_array() {
+                    let mut kept = Vec::new();
+                    let mut lost = 0usize;
+                    for item in arr {
+                        match salvage_struct_value::<$ty>(item, salvage_base::<$ty>()) {
+                            Some((val, fields)) => { lost += fields; kept.push(val); }
+                            None => lost += 1,
+                        }
+                    }
+                    dropped.push(format!("{} ({} itens/campos)", $name, lost));
+                    cleaned.insert($name.to_string(), serde_json::Value::Array(kept));
+                } else {
+                    dropped.push($name.to_string());
+                }
+            }
+        };
+    }
+    // mapa de structs: entrada a entrada, campo a campo
+    macro_rules! salvage_map_struct {
+        ($name:literal, $ty:ty) => {
+            if let Some(v) = obj.get($name) {
+                if serde_json::from_value::<HashMap<String, $ty>>(v.clone()).is_ok() {
+                    cleaned.insert($name.to_string(), v.clone());
+                } else if let Some(map) = v.as_object() {
+                    let mut kept = serde_json::Map::new();
+                    let mut lost = 0usize;
+                    for (k, item) in map {
+                        match salvage_struct_value::<$ty>(item, salvage_base::<$ty>()) {
+                            Some((val, fields)) => { lost += fields; kept.insert(k.clone(), val); }
+                            None => lost += 1,
+                        }
+                    }
+                    dropped.push(format!("{} ({} itens/campos)", $name, lost));
+                    cleaned.insert($name.to_string(), serde_json::Value::Object(kept));
+                } else {
+                    dropped.push($name.to_string());
+                }
+            }
+        };
+    }
+    // mapa de listas: item a item DENTRO de cada lista (uma
+    // mensagem ruim não derruba o canal/conversa inteiro)
+    macro_rules! salvage_map_vec {
+        ($name:literal, $ty:ty, $base:expr) => {
+            if let Some(v) = obj.get($name) {
+                if serde_json::from_value::<HashMap<String, Vec<$ty>>>(v.clone()).is_ok() {
+                    cleaned.insert($name.to_string(), v.clone());
+                } else if let Some(map) = v.as_object() {
+                    let mut kept = serde_json::Map::new();
+                    let mut lost = 0usize;
+                    for (k, item) in map {
+                        match item.as_array() {
+                            Some(arr) => {
+                                let mut list = Vec::new();
+                                for entry in arr {
+                                    match salvage_struct_value::<$ty>(entry, $base) {
+                                        Some((val, fields)) => {
+                                            // essencial vazio = item morto
+                                            if val.get("id").and_then(|x| x.as_str())
+                                                .map(|s| s.is_empty()).unwrap_or(false)
+                                            {
+                                                lost += 1;
+                                            } else {
+                                                lost += fields;
+                                                list.push(val);
+                                            }
+                                        }
+                                        None => lost += 1,
+                                    }
+                                }
+                                kept.insert(k.clone(), serde_json::Value::Array(list));
+                            }
+                            None => lost += 1,
+                        }
+                    }
+                    dropped.push(format!("{} ({} itens/campos)", $name, lost));
+                    cleaned.insert($name.to_string(), serde_json::Value::Object(kept));
+                } else {
+                    dropped.push($name.to_string());
+                }
+            }
+        };
+    }
+    macro_rules! salvage_plain {
         ($name:literal, $ty:ty) => {
             if let Some(v) = obj.get($name) {
                 if serde_json::from_value::<$ty>(v.clone()).is_ok() {
                     cleaned.insert($name.to_string(), v.clone());
                 } else if let Some(arr) = v.as_array() {
-                    // lista: fica quem desserializa como item
                     let kept: Vec<serde_json::Value> = arr.iter()
-                        .filter(|item| {
-                            // item de lista de escalares/structs: testa
-                            // embrulhado numa lista de um
-                            serde_json::from_value::<$ty>(
-                                serde_json::Value::Array(vec![(*item).clone()]))
-                                .is_ok()
-                        })
+                        .filter(|item| serde_json::from_value::<$ty>(
+                            serde_json::Value::Array(vec![(*item).clone()])).is_ok())
                         .cloned().collect();
                     dropped.push(format!("{} ({} de {} itens)",
                         $name, arr.len() - kept.len(), arr.len()));
-                    cleaned.insert($name.to_string(),
-                        serde_json::Value::Array(kept));
+                    cleaned.insert($name.to_string(), serde_json::Value::Array(kept));
                 } else if let Some(map) = v.as_object() {
                     let kept: serde_json::Map<String, serde_json::Value> = map.iter()
                         .filter(|(k, item)| {
@@ -4684,44 +4980,130 @@ fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
                         .collect();
                     dropped.push(format!("{} ({} de {} itens)",
                         $name, map.len() - kept.len(), map.len()));
-                    cleaned.insert($name.to_string(),
-                        serde_json::Value::Object(kept));
+                    cleaned.insert($name.to_string(), serde_json::Value::Object(kept));
                 } else {
                     dropped.push($name.to_string());
                 }
             }
         };
     }
-    salvage!("channels", Vec<Channel>);
-    salvage!("messages", HashMap<String, Vec<ChatMessage>>);
-    salvage!("pins", HashMap<String, Vec<String>>);
-    salvage!("profiles", HashMap<String, Profile>);
-    salvage!("dms", HashMap<String, DmConversation>);
-    salvage!("uploads", HashMap<String, UploadMeta>);
-    salvage!("bans", Vec<BanRecord>);
-    salvage!("owner_log", Vec<OwnerLogEntry>);
-    salvage!("known_users", HashMap<String, KnownUser>);
-    salvage!("server_password_hash", Option<String>);
-    salvage!("owner_password_hash", Option<String>);
-    salvage!("roles", Vec<Role>);
-    salvage!("user_roles", HashMap<String, String>);
-    salvage!("server", ServerSettings);
-    salvage!("categories", Vec<ChannelCategory>);
-    salvage!("rules_accepted", HashMap<String, i64>);
-    salvage!("timeouts", HashMap<String, TimeoutRecord>);
-    salvage!("automod", AutomodSettings);
-    salvage!("uploads_quota_bytes", u64);
-    salvage!("vapid_private", Option<String>);
-    salvage!("push_subs", HashMap<String, Vec<PushSub>>);
-    salvage!("login_history", Vec<LoginEntry>);
-    salvage!("known_devices", HashMap<String, Vec<String>>);
-    salvage!("device_secrets", HashMap<String, DeviceSecret>);
-    salvage!("notify_prefs", HashMap<String, NotifyPrefs>);
-    salvage!("invites", Vec<Invite>);
-    salvage!("owner_names", Vec<String>);
-    salvage!("uploads_total_bytes", u64);
-    salvage!("uploads_total_files", u64);
-    salvage!("device_secret_tombstones", Vec<String>);
+    salvage_vec_struct!("channels", Channel);
+    salvage_map_vec!("messages", ChatMessage,
+        serde_json::json!({"id":"","channel_id":"","author":"","content":"","timestamp":0}));
+    salvage_plain!("pins", HashMap<String, Vec<String>>);
+    salvage_map_struct!("profiles", Profile);
+    // DMs: conversa a conversa, mensagem a mensagem dentro dela
+    if let Some(v) = obj.get("dms") {
+        if serde_json::from_value::<HashMap<String, DmConversation>>(v.clone()).is_ok() {
+            cleaned.insert("dms".to_string(), v.clone());
+        } else if let Some(map) = v.as_object() {
+            let mut kept = serde_json::Map::new();
+            let mut lost = 0usize;
+            for (k, conv) in map {
+                let mut conv = conv.clone();
+                if let Some(msgs) = conv.get_mut("messages")
+                    .and_then(|m| m.as_array_mut())
+                {
+                    let mut list = Vec::new();
+                    for entry in msgs.iter() {
+                        match salvage_struct_value::<DmMessage>(entry,
+                            serde_json::json!({"id":"","from":"","to":"","content":"","timestamp":0}))
+                        {
+                            Some((val, fields))
+                                if !val.get("id").and_then(|x| x.as_str())
+                                    .unwrap_or("").is_empty() =>
+                            {
+                                lost += fields;
+                                list.push(val);
+                            }
+                            _ => lost += 1,
+                        }
+                    }
+                    *msgs = list;
+                }
+                match salvage_struct_value::<DmConversation>(
+                    &conv, salvage_base::<DmConversation>())
+                {
+                    Some((val, fields)) => { lost += fields; kept.insert(k.clone(), val); }
+                    None => lost += 1,
+                }
+            }
+            dropped.push(format!("dms ({} itens/campos)", lost));
+            cleaned.insert("dms".to_string(), serde_json::Value::Object(kept));
+        } else {
+            dropped.push("dms".to_string());
+        }
+    }
+    // uploads: UploadMeta sem Default — base manual, essencial exigido
+    if let Some(v) = obj.get("uploads") {
+        if serde_json::from_value::<HashMap<String, UploadMeta>>(v.clone()).is_ok() {
+            cleaned.insert("uploads".to_string(), v.clone());
+        } else if let Some(map) = v.as_object() {
+            let mut kept = serde_json::Map::new();
+            let mut lost = 0usize;
+            for (k, item) in map {
+                match salvage_struct_value::<UploadMeta>(item,
+                    serde_json::json!({"id":"","disk_name":"","original_name":"",
+                                       "size":0,"mime":"","kind":"file"}))
+                {
+                    Some((val, fields))
+                        if !val.get("disk_name").and_then(|x| x.as_str())
+                            .unwrap_or("").is_empty() =>
+                    {
+                        lost += fields;
+                        kept.insert(k.clone(), val);
+                    }
+                    _ => lost += 1,
+                }
+            }
+            dropped.push(format!("uploads ({} itens/campos)", lost));
+            cleaned.insert("uploads".to_string(), serde_json::Value::Object(kept));
+        } else {
+            dropped.push("uploads".to_string());
+        }
+    }
+    salvage_vec_struct!("bans", BanRecord);
+    salvage_vec_struct!("owner_log", OwnerLogEntry);
+    salvage_map_struct!("known_users", KnownUser);
+    salvage_plain!("server_password_hash", Option<String>);
+    salvage_plain!("owner_password_hash", Option<String>);
+    salvage_vec_struct!("roles", Role);
+    salvage_plain!("user_roles", HashMap<String, String>);
+    // server/automod: campo a campo (um campo ruim não reseta tudo)
+    if let Some(v) = obj.get("server") {
+        match salvage_struct_value::<ServerSettings>(v, salvage_base::<ServerSettings>()) {
+            Some((val, fields)) => {
+                if fields > 0 { dropped.push(format!("server ({} campos)", fields)); }
+                cleaned.insert("server".to_string(), val);
+            }
+            None => dropped.push("server".to_string()),
+        }
+    }
+    salvage_vec_struct!("categories", ChannelCategory);
+    salvage_plain!("rules_accepted", HashMap<String, i64>);
+    salvage_map_struct!("timeouts", TimeoutRecord);
+    if let Some(v) = obj.get("automod") {
+        match salvage_struct_value::<AutomodSettings>(v, salvage_base::<AutomodSettings>()) {
+            Some((val, fields)) => {
+                if fields > 0 { dropped.push(format!("automod ({} campos)", fields)); }
+                cleaned.insert("automod".to_string(), val);
+            }
+            None => dropped.push("automod".to_string()),
+        }
+    }
+    salvage_plain!("uploads_quota_bytes", u64);
+    salvage_plain!("vapid_private", Option<String>);
+    salvage_map_vec!("push_subs", PushSub,
+        serde_json::json!({"endpoint":"","p256dh":"","auth":""}));
+    salvage_vec_struct!("login_history", LoginEntry);
+    salvage_plain!("known_devices", HashMap<String, Vec<String>>);
+    salvage_map_struct!("device_secrets", DeviceSecret);
+    salvage_map_struct!("notify_prefs", NotifyPrefs);
+    salvage_vec_struct!("invites", Invite);
+    salvage_plain!("owner_names", Vec<String>);
+    salvage_plain!("uploads_total_bytes", u64);
+    salvage_plain!("uploads_total_files", u64);
+    salvage_plain!("device_secret_tombstones", Vec<String>);
     let data = serde_json::from_value::<PersistedData>(
         serde_json::Value::Object(cleaned)).ok()?;
     Some((data, dropped))
@@ -4739,8 +5121,43 @@ fn sane_timestamp(ts: i64, now: i64) -> i64 {
 /// forma canônica, DM com participante duplicado, reação inválida,
 /// disk_name de upload fora do padrão. Idempotente: rodar de novo
 /// não muda nada. Devolve true se mexeu (vale salvar).
+/// Item 71: reação normalizada — usuários únicos, teto por emoji,
+/// names paralelo a users (dedup/truncamento mantêm o par).
+fn normalize_reactions(reactions: &mut Vec<Reaction>, changed: &mut bool) {
+    let before = reactions.len();
+    reactions.retain(|r| valid_reaction(&r.emoji));
+    for r in reactions.iter_mut() {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut users: Vec<String> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        for (i, u) in r.users.iter().enumerate() {
+            if u.is_empty() || !seen.insert(u.clone()) {
+                continue;
+            }
+            users.push(u.clone());
+            names.push(r.names.get(i).cloned().unwrap_or_default());
+            if users.len() >= MAX_REACTION_USERS {
+                break;
+            }
+        }
+        if users != r.users || names != r.names {
+            *changed = true;
+        }
+        r.users = users;
+        r.names = names;
+    }
+    reactions.retain(|r| !r.users.is_empty());
+    if reactions.len() > MAX_REACTIONS_PER_MESSAGE {
+        reactions.truncate(MAX_REACTIONS_PER_MESSAGE);
+    }
+    if reactions.len() != before {
+        *changed = true;
+    }
+}
 fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
     let mut changed = false;
+    // item 17: anexos de mensagens podadas na normalização
+    let mut pruned_attachment_ids: Vec<String> = Vec::new();
     // cargos: id único, permissões válidas, posição/nome com teto
     {
         let mut seen: HashSet<String> = HashSet::new();
@@ -4844,22 +5261,15 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
                 }
                 let ts = sane_timestamp(m.timestamp, now);
                 if ts != m.timestamp { m.timestamp = ts; changed = true; }
-                let rn = m.reactions.len();
-                m.reactions.retain(|r| valid_reaction(&r.emoji));
-                for r in m.reactions.iter_mut() {
-                    let mut useen: HashSet<String> = HashSet::new();
-                    r.users.retain(|u| useen.insert(u.clone()));
-                }
-                m.reactions.retain(|r| !r.users.is_empty());
-                changed |= m.reactions.len() != rn;
-                if m.reactions.len() > MAX_REACTIONS_PER_MESSAGE {
-                    m.reactions.truncate(MAX_REACTIONS_PER_MESSAGE);
-                    changed = true;
-                }
+                normalize_reactions(&mut m.reactions, &mut changed);
             }
             if list.len() > MAX_HISTORY_PER_CHANNEL {
                 let excess = list.len() - MAX_HISTORY_PER_CHANNEL;
-                list.drain(0..excess);
+                for m in list.drain(0..excess) {
+                    if let Some(a) = m.attachment {
+                        pruned_attachment_ids.push(a.id);
+                    }
+                }
                 changed = true;
             }
         }
@@ -4999,7 +5409,7 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
             conv.messages.retain(|m| !m.id.is_empty() && seen.insert(m.id.clone()));
             for m in conv.messages.iter_mut() {
                 m.timestamp = sane_timestamp(m.timestamp, now);
-                m.reactions.retain(|r| valid_reaction(&r.emoji) && !r.users.is_empty());
+                normalize_reactions(&mut m.reactions, &mut changed);
             }
             match data.dms.get_mut(&nk) {
                 None => { data.dms.insert(nk, conv); }
@@ -5024,7 +5434,11 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
         for conv in data.dms.values_mut() {
             if conv.messages.len() > MAX_DM_PER_CONVERSATION {
                 let excess = conv.messages.len() - MAX_DM_PER_CONVERSATION;
-                conv.messages.drain(0..excess);
+                for m in conv.messages.drain(0..excess) {
+                    if let Some(a) = m.attachment {
+                        pruned_attachment_ids.push(a.id);
+                    }
+                }
                 changed = true;
             }
             let existing: HashSet<&str> =
@@ -5036,14 +5450,104 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
             changed |= conv.pins.len() != n;
         }
     }
-    // uploads: disk_name fora do padrão sai do registro (o arquivo
-    // no disco NÃO é tocado aqui — limpeza valida o caminho, 49)
+    // uploads (item 82): metadado consistente — chave é o id,
+    // extensão do disk_name manda em mime/kind, prefixo manda no
+    // contexto; registro incoerente sai (arquivo no disco NÃO é
+    // tocado aqui — limpeza valida o caminho, 49; link morre sem
+    // registro). Item 17: anexo podado sem referência também sai.
     {
         let before = data.uploads.len();
-        data.uploads.retain(|_, m| valid_disk_name(&m.disk_name));
+        data.uploads.retain(|id, m| {
+            !id.is_empty() && id.len() <= 128
+                && valid_disk_name(&m.disk_name)
+                && upload_type(&file_extension(&m.disk_name)).is_some()
+        });
         changed |= data.uploads.len() != before;
-        for m in data.uploads.values_mut() {
-            m.created_at = sane_timestamp(m.created_at, now);
+        for (id, m) in data.uploads.iter_mut() {
+            if m.id != *id {
+                m.id = id.clone();
+                changed = true;
+            }
+            let (mime, kind) = upload_type(&file_extension(&m.disk_name)).unwrap();
+            if m.mime != mime {
+                m.mime = mime.to_string();
+                changed = true;
+            }
+            let (want_kind, want_context): (&str, Option<&str>) =
+                if m.disk_name.starts_with("avatars/") {
+                    ("avatar", Some("avatar"))
+                } else if m.disk_name.starts_with("banners/") {
+                    ("banner", Some("banner"))
+                } else if m.disk_name.starts_with("server-icon/") {
+                    ("server_icon", Some("server_icon"))
+                } else {
+                    (kind, None)
+                };
+            if m.kind != want_kind {
+                m.kind = want_kind.to_string();
+                changed = true;
+            }
+            match want_context {
+                Some(ctx) => {
+                    if m.context_kind != ctx {
+                        m.context_kind = ctx.to_string();
+                        changed = true;
+                    }
+                    if m.context_id.len() > 128 {
+                        m.context_id = String::new();
+                        changed = true;
+                    }
+                }
+                None => {
+                    // anexo de mensagem/DM: contexto conhecido fica,
+                    // desconhecido limpa o vínculo (não inventa dono)
+                    match m.context_kind.as_str() {
+                        "channel" | "dm" => {
+                            if m.context_id.is_empty() || m.context_id.len() > 256 {
+                                m.context_kind = String::new();
+                                m.context_id = String::new();
+                                changed = true;
+                            }
+                        }
+                        "" => {}
+                        _ => {
+                            m.context_kind = String::new();
+                            m.context_id = String::new();
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if m.uploader_id.len() > 128 {
+                m.uploader_id = String::new();
+                changed = true;
+            }
+            if m.uploader.chars().count() > 64 {
+                m.uploader = m.uploader.chars().take(64).collect();
+                changed = true;
+            }
+            let clean_name = sanitize_original_name(&m.original_name);
+            if clean_name != m.original_name {
+                m.original_name = clean_name;
+                changed = true;
+            }
+            if m.size > MAX_UPLOAD_BYTES as u64 {
+                // tamanho impossível p/ upload aceito: não confia
+                // (download usa o teto de qualquer forma)
+                m.size = MAX_UPLOAD_BYTES as u64;
+                changed = true;
+            }
+            let ts = sane_timestamp(m.created_at, now);
+            if ts != m.created_at {
+                m.created_at = ts;
+                changed = true;
+            }
+        }
+        if !pruned_attachment_ids.is_empty() {
+            let removed = take_unreferenced_uploads(data, &pruned_attachment_ids);
+            if !removed.is_empty() {
+                changed = true;
+            }
         }
     }
     // bans/convites/logs: dedup + teto + carimbo são
@@ -5272,6 +5776,9 @@ fn mark_dirty_now(state: &SharedState) {
 /// pendente e o save_loop tenta de novo no ciclo seguinte (com uma
 /// pausa curta para não martelar um disco cheio).
 async fn flush_save(state: &SharedState) {
+    // item 19: flushes serializados — dois flushes concorrentes
+    // (save_loop + desligamento) não regredem o data.json
+    let _flush_guard = state.save_flush_lock.lock().await;
     let generation = {
         let s = lock_std(&state.save_state);
         if s.dirty_since_ms.is_none() {
@@ -5283,23 +5790,28 @@ async fn flush_save(state: &SharedState) {
     // serializar o data.json inteiro segurando a trava atrasava toda
     // a rajada de mensagens a cada salvamento. O clone e bem mais
     // barato que o JSON (sem escapar/formatar) e a escrita ja era fora.
+    {
+        let s = lock_std(&state.save_state);
+        if generation <= s.written_generation && s.dirty_since_ms.is_none() {
+            return;
+        }
+    }
     let snapshot = {
         let data = state.data.lock().await;
         data.clone()
     };
-    let text = serde_json::to_string(&snapshot).unwrap_or_default();
-    // Etapa C (38): escrita+fsync em spawn_blocking — disco lento
-    // não segura worker do Tokio (chat/voz não esperam o data.json).
-    let saved = if text.is_empty() {
-        false
-    } else {
-        let path = state.data_file.clone();
-        tokio::task::spawn_blocking(move || save_data_text(&path, &text))
-            .await
-            .unwrap_or(false)
-    };
+    // serializar + escrever + fsync em spawn_blocking (item 24):
+    // data.json grande não segura worker do Tokio
+    let path = state.data_file.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        match serde_json::to_string(&snapshot) {
+            Ok(text) if !text.is_empty() => save_data_text(&path, &text),
+            _ => false,
+        }
+    }).await.unwrap_or(false);
     if saved {
         let mut s = lock_std(&state.save_state);
+        s.written_generation = s.written_generation.max(generation);
         s.writes += 1;
         s.next_retry_ms = 0;
         if s.generation == generation {
@@ -5367,7 +5879,7 @@ async fn prune_runtime_maps(state: &SharedState) {
     lock_std(&state.automod_flood).retain(|_, (msgs, pause)| {
         *pause > now || msgs.iter().any(|t| now - *t < 300_000)
     });
-    lock_std(&state.hash_attempts).retain(|t| now - *t < 60_000);
+    lock_std(&state.hash_attempts).retain(|(t, _)| now - *t < 60_000);
     {
         let mut log = state.upload_log.lock().await;
         log.retain(|_, entries| {
@@ -5859,6 +6371,34 @@ fn presence_for_data(
 }
 
 async fn broadcast_presence(state: &SharedState) {
+    // item 23: rajada de broadcasts (voice_state/watch/typing de
+    // estado) coalesce em 1 a cada PRESENCE_COALESCE_MS, com
+    // trailing garantido — presença é O(n²) de serialização.
+    {
+        let now = now_ms();
+        let mut slot = lock_std(&state.presence_coalesce);
+        if now - slot.0 < PRESENCE_COALESCE_MS {
+            if !slot.1 {
+                slot.1 = true;
+                let wait = (PRESENCE_COALESCE_MS - (now - slot.0)).max(1) as u64;
+                let state = state.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    {
+                        let mut slot = lock_std(&state.presence_coalesce);
+                        slot.0 = now_ms();
+                        slot.1 = false;
+                    }
+                    broadcast_presence_now(&state).await;
+                });
+            }
+            return;
+        }
+        slot.0 = now;
+    }
+    broadcast_presence_now(state).await;
+}
+async fn broadcast_presence_now(state: &SharedState) {
     // permissões/timeout frescos na presença (cargo pode ter mudado)
     refresh_presence_permissions(state).await;
     let data = { ChannelAccess::from_data(&*state.data.lock().await) };
@@ -6298,6 +6838,7 @@ async fn afk_watch_loop(state: SharedState) {
         };
         if !enabled { continue; }
         let mut moved: Vec<(String, String, String)> = Vec::new(); // client, apelido, user_id
+        let mut moved_from_call: Vec<String> = Vec::new(); // apelidos (item 27)
         {
             let mut clients = state.clients.lock().await;
             for (id, c) in clients.iter_mut() {
@@ -6306,6 +6847,11 @@ async fn afk_watch_loop(state: SharedState) {
                 let in_voice = c.presence.voice_channel.is_some();
                 let in_afk = c.presence.voice_channel.as_deref() == Some(afk_id.as_str());
                 if in_voice && !in_afk && afk_due(c.muted_since_ms, now, minutes, enabled) {
+                    if c.presence.voice_channel.as_deref()
+                        .map(|r| r.starts_with("call:")).unwrap_or(false)
+                    {
+                        moved_from_call.push(c.presence.name.clone());
+                    }
                     c.presence.voice_channel = Some(afk_id.clone());
                     c.presence.camera = false;
                     c.presence.screen = false;
@@ -6320,6 +6866,9 @@ async fn afk_watch_loop(state: SharedState) {
             purge_watching(&mut clients, &moved_ids);
         }
         if moved.is_empty() { continue; }
+        // item 27: caiu p/ AFK no meio de chamada DM — encerra a
+        // chamada dos dois lados (quem caiu fica no AFK)
+        end_dm_calls_for_names(&state, &moved_from_call, "encerrada").await;
         for (client_id, name, user_id) in &moved {
             send_direct(&state, client_id, serde_json::json!({
                 "event": "owner_notice",
@@ -6483,12 +7032,26 @@ async fn upgrade_pin_hash(
 /// HASH_ATTEMPTS_PER_MINUTE conferências/gerações por minuto no
 /// servidor inteiro. Reconectar/trocar de apelido não reseta.
 fn hash_budget_ok(state: &SharedState, now: i64) -> bool {
+    hash_budget_ok_prio(state, now, false)
+}
+/// Item 78: orçamento com reserva prioritária. Tentativas comuns
+/// param em HASH_ATTEMPTS_PER_MINUTE; prioritárias (dono) têm
+/// reserva própria por cima — flood de hello esgota o comum, mas
+/// não a reserva do dono. Registro guarda (instante, prioritária).
+fn hash_budget_ok_prio(state: &SharedState, now: i64, priority: bool) -> bool {
     let mut attempts = lock_std(&state.hash_attempts);
-    attempts.retain(|t| now - *t < 60_000);
-    if attempts.len() >= HASH_ATTEMPTS_PER_MINUTE {
+    attempts.retain(|(t, _)| now - *t < 60_000);
+    let common = attempts.iter().filter(|(_, p)| !*p).count();
+    let prio = attempts.iter().filter(|(_, p)| *p).count();
+    let ok = if priority {
+        prio < HASH_PRIORITY_ATTEMPTS_PER_MINUTE
+    } else {
+        common < HASH_ATTEMPTS_PER_MINUTE
+    };
+    if !ok {
         return false;
     }
-    attempts.push(now);
+    attempts.push((now, priority));
     true
 }
 
@@ -6501,15 +7064,31 @@ async fn verify_pin_hash_async(
     stored: &str,
     given: &str,
 ) -> Option<bool> {
+    verify_pin_hash_async_prio(state, stored, given, false).await
+}
+/// Idem com prioridade (item 78): vaga reservada do dono + orçamento
+/// reservado; espera mais na fila em vez de desistir.
+async fn verify_pin_hash_async_prio(
+    state: &SharedState,
+    stored: &str,
+    given: &str,
+    priority: bool,
+) -> Option<bool> {
     if given.len() > MAX_HASH_CANDIDATE_BYTES {
         return Some(false);
     }
-    if !hash_budget_ok(state, now_ms()) {
+    if !hash_budget_ok_prio(state, now_ms(), priority) {
         return None;
     }
+    let permits = if priority {
+        state.hash_priority_permits.clone()
+    } else {
+        state.hash_permits.clone()
+    };
+    let wait_ms = if priority { HASH_QUEUE_TIMEOUT_MS * 4 } else { HASH_QUEUE_TIMEOUT_MS };
     let permit = tokio::time::timeout(
-        Duration::from_millis(HASH_QUEUE_TIMEOUT_MS),
-        state.hash_permits.clone().acquire_owned(),
+        Duration::from_millis(wait_ms),
+        permits.acquire_owned(),
     ).await.ok()?.ok()?;
     let stored = stored.to_string();
     let given = given.to_string();
@@ -6526,13 +7105,21 @@ async fn verify_credential_async(
     cred: &Credential,
     given: &str,
 ) -> Option<bool> {
+    verify_credential_async_prio(state, cred, given, false).await
+}
+async fn verify_credential_async_prio(
+    state: &SharedState,
+    cred: &Credential,
+    given: &str,
+    priority: bool,
+) -> Option<bool> {
     if given.len() > 4096 {
         return Some(false);
     }
     if cred.from_env {
         Some(const_time_eq(given, &cred.value))
     } else {
-        verify_pin_hash_async(state, &cred.value, given).await
+        verify_pin_hash_async_prio(state, &cred.value, given, priority).await
     }
 }
 
@@ -7522,14 +8109,30 @@ fn is_public_ip(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_public_ip(IpAddr::V4(v4));
             }
+            // item 25: ALLOWLIST — só unicast global 2000::/3, menos
+            // faixas especiais dentro dele. Fora disso (ULA, link-
+            // local, NAT64 64:ff9b::/96 que embute IPv4, discard,
+            // documentação 3fff::/20, SRv6 5f00::/16...) não entra,
+            // mesmo faixa nova que a blocklist antiga não conhecia.
             let seg = v6.segments();
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
-                || (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
-                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentação
-                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)) // discard 100::/64
+            if (seg[0] & 0xe000) != 0x2000 {
+                return false;
+            }
+            if seg[0] == 0x2001 && seg[1] == 0x0db8 { return false; } // documentação
+            if seg[0] == 0x2001 && seg[1] == 0x0000 { return false; } // Teredo /32
+            if seg[0] == 0x2001 && seg[1] == 0x0002 { return false; } // benchmark /48
+            if seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0010 { return false; } // ORCHID
+            if seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020 { return false; } // ORCHIDv2
+            if seg[0] == 0x2002 {
+                // 6to4 embute IPv4 nos próximos 32 bits: só se ele
+                // também for público
+                let v4 = std::net::Ipv4Addr::new(
+                    (seg[1] >> 8) as u8, (seg[1] & 0xff) as u8,
+                    (seg[2] >> 8) as u8, (seg[2] & 0xff) as u8);
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            if seg[0] == 0x3fff { return false; } // documentação 3fff::/20 (parte)
+            true
         }
     }
 }
@@ -7562,10 +8165,19 @@ fn resolve_public_ip_timeout(url: &PreviewUrl) -> Option<IpAddr> {
     if url.host.parse::<IpAddr>().is_ok() {
         return resolve_public_ip(url);
     }
+    // item 25: thread de DNS abandonada pelo timeout continua viva;
+    // teto global p/ não acumular thread sem fim com DNS hostil
+    static RESOLVE_THREADS: AtomicUsize = AtomicUsize::new(0);
+    if RESOLVE_THREADS.fetch_add(1, Ordering::Relaxed) >= 8 {
+        RESOLVE_THREADS.fetch_sub(1, Ordering::Relaxed);
+        return None;
+    }
     let owned = url.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(resolve_public_ip(&owned));
+        let result = resolve_public_ip(&owned);
+        RESOLVE_THREADS.fetch_sub(1, Ordering::Relaxed);
+        let _ = tx.send(result);
     });
     rx.recv_timeout(std::time::Duration::from_secs(3)).ok().flatten()
 }
@@ -8012,8 +8624,23 @@ async fn link_preview_cached(state: &SharedState, url: &str) -> Option<LinkPrevi
 /// fora (confere id + conteúdo antes de gravar).
 fn spawn_link_preview(state: &SharedState, channel_id: Option<String>, dm_key: Option<String>, message_id: String, content: String) {
     let Some(url) = first_preview_url(&content) else { return };
+    // item 25: teto de tarefas vivas — rajada de links não acumula
+    // task esperando vaga/cache sem fim; excesso só não tem cartão
+    if state.link_preview_tasks.fetch_add(1, Ordering::Relaxed)
+        >= LINK_PREVIEW_MAX_TASKS
+    {
+        state.link_preview_tasks.fetch_sub(1, Ordering::Relaxed);
+        return;
+    }
     let state = state.clone();
     tokio::spawn(async move {
+        struct TaskGuard(SharedState);
+        impl Drop for TaskGuard {
+            fn drop(&mut self) {
+                self.0.link_preview_tasks.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let _guard = TaskGuard(state.clone());
         {
             let data = state.data.lock().await;
             if !data.server.link_preview_enabled {
@@ -8173,6 +8800,9 @@ fn yt_apply_title(yt: &mut YtState, item_id: &str, title: &str) -> bool {
 /// Uma tentativa por item a cada YT_TITLE_RETRY_MS (enfileirar e
 /// tocar chamam; vídeo privado/apagado não vira martelo).
 fn spawn_yt_title(state: &SharedState, item_id: String, video_id: String) {
+    spawn_yt_title_retry(state, item_id, video_id, YT_TITLE_MAX_RETRIES);
+}
+fn spawn_yt_title_retry(state: &SharedState, item_id: String, video_id: String, retries_left: u32) {
     // Etapa C (43): cache por vídeo (24h) — o mesmo vídeo de novo
     // não busca de novo; e semáforo global de buscas.
     {
@@ -8206,10 +8836,16 @@ fn spawn_yt_title(state: &SharedState, item_id: String, video_id: String) {
     }
     let state = state.clone();
     tokio::spawn(async move {
-        // sem vaga agora: descarta (o próximo play/skip tenta de
-        // novo depois do retry) em vez de enfileirar curl sem fim
+        // item 76: sem vaga agora, retry limitado com espera — e a
+        // tentativa NÃO fica registrada queimando a janela de 10min
+        // (antes título sem vaga só voltava se algo chamasse de novo)
         let Ok(permit) = state.yt_title_permits.clone().try_acquire_owned()
         else {
+            lock_std(&state.yt_title_attempts).remove(&item_id);
+            if retries_left > 0 {
+                tokio::time::sleep(Duration::from_millis(YT_TITLE_RETRY_DELAY_MS)).await;
+                spawn_yt_title_retry(&state, item_id, video_id, retries_left - 1);
+            }
             return;
         };
         let video_for_fetch = video_id.clone();
@@ -8301,7 +8937,8 @@ async fn build_admin_snapshot(
     // inteiras) e monta o snapshot FORA dela — abrir o painel não
     // trava o chat, e nada aqui é quadrático (índices abaixo).
     let (data, upload_files, upload_bytes, message_counts,
-         total_dm_messages, message_authors, device_secret_ids) = {
+         total_dm_messages, message_authors, device_secret_ids,
+         orphan_files, orphan_bytes) = {
         let data = state.data.lock().await;
         let message_counts: HashMap<String, usize> = data.messages.iter()
             .map(|(id, list)| (id.clone(), list.len())).collect();
@@ -8363,8 +9000,14 @@ async fn build_admin_snapshot(
         };
         let device_secret_ids: HashSet<String> =
             data.device_secrets.keys().cloned().collect();
+        // item 28: órfãos contados nos dados REAIS (mensagens/DMs
+        // referenciam anexos) — no lite sem mensagens, anexo
+        // referenciado contava como órfão
+        let orphans = eligible_orphan_uploads(&data, now);
+        let orphan_files = orphans.len();
+        let orphan_bytes: u64 = orphans.iter().map(|m| m.size).sum();
         (lite, files, bytes, message_counts, total_dm_messages,
-         message_authors, device_secret_ids)
+         message_authors, device_secret_ids, orphan_files, orphan_bytes)
     };
     let access = ChannelAccess::from_data(&data);
 
@@ -8529,9 +9172,14 @@ async fn build_admin_snapshot(
             if row.status == "invisible"
                 && profile_key(&row.name) != profile_key(requester_name)
             {
-                // invisível aparece offline também no painel (2.6.0)
+                // item 28: invisível aparece OFFLINE p/ moderador —
+                // status, online, sessões e sala (antes online=true
+                // entregava que estava dentro)
                 row.status = "offline".to_string();
                 row.activity = String::new();
+                row.online = false;
+                row.sessions.clear();
+                row.voice_channels.clear();
             }
         }
     }
@@ -8674,7 +9322,13 @@ async fn build_admin_snapshot(
         .filter(|(id, _)| visible_ids.contains(*id))
         .map(|(_, n)| *n).sum();
     // total_dm_messages já veio contado da extração (item 53)
-    let online_people: HashSet<String> = presences
+    // item 28: contadores do moderador não contam invisível alheio
+    let counted_presences: Vec<&Presence> = presences.iter()
+        .filter(|u| requester_is_owner
+            || u.status != "invisible"
+            || profile_key(&u.name) == profile_key(requester_name))
+        .collect();
+    let online_people: HashSet<String> = counted_presences
         .iter()
         .map(|u| known_user_key(&u.name, &u.user_id))
         .collect();
@@ -8698,11 +9352,11 @@ async fn build_admin_snapshot(
             "uptime_ms": if requester_is_owner {
                 serde_json::json!((now - state.started_at_ms).max(0))
             } else { serde_json::Value::Null },
-            "online_sessions": presences.len(),
+            "online_sessions": counted_presences.len(),
             "online_people": online_people.len(),
-            "in_voice": presences.iter().filter(|u| in_visible_voice(u)).count(),
-            "streaming": presences.iter().filter(|u| u.screen && in_visible_voice(u)).count(),
-            "cameras": presences.iter().filter(|u| u.camera && in_visible_voice(u)).count(),
+            "in_voice": counted_presences.iter().filter(|u| in_visible_voice(u)).count(),
+            "streaming": counted_presences.iter().filter(|u| u.screen && in_visible_voice(u)).count(),
+            "cameras": counted_presences.iter().filter(|u| u.camera && in_visible_voice(u)).count(),
             "known_people": people_list.len(),
             "total_messages": total_messages,
             // total de DMs é só do dono (2.6.0): moderador recebe null
@@ -8800,14 +9454,13 @@ async fn build_admin_snapshot(
             })
         } else { serde_json::Value::Null },
         "uploads": if requester_is_owner {
-            let orphans = eligible_orphan_uploads(&data, now);
             serde_json::json!({
                 "files": upload_files,
                 "bytes": upload_bytes,
                 "quota_bytes": data.uploads_quota_bytes,
                 "by_kind": uploads_by_kind(&data),
-                "orphan_files": orphans.len(),
-                "orphan_bytes": orphans.iter().map(|m| m.size).sum::<u64>(),
+                "orphan_files": orphan_files,
+                "orphan_bytes": orphan_bytes,
             })
         } else { serde_json::Value::Null },
         // convites são só do dono (sem código/hash); moderador: []
@@ -8828,6 +9481,142 @@ async fn build_admin_snapshot(
 /// como revogadas (qualquer evento novo delas fecha a conexão) e fecha
 /// o socket ~300ms depois, tempo de o aviso chegar. Devolve quantas
 /// sessões foram desconectadas.
+
+/// Item 1: registra a sessão pendente desde a conexão (identidade
+/// ainda vazia; o hello preenche). Gerações capturadas aqui e
+/// refrescadas no início do hello.
+fn register_pending(state: &SharedState, client_id: &str) {
+    lock_std(&state.pending_sessions).insert(client_id.to_string(), PendingSession {
+        revoke_epoch: state.revoke_epoch.load(Ordering::Relaxed),
+        senha_epoch: state.senha_epoch.load(Ordering::Relaxed),
+        dono_epoch: state.dono_epoch.load(Ordering::Relaxed),
+        ..Default::default()
+    });
+}
+fn pending_epochs(state: &SharedState) -> (u64, u64, u64) {
+    (state.revoke_epoch.load(Ordering::Relaxed),
+     state.senha_epoch.load(Ordering::Relaxed),
+     state.dono_epoch.load(Ordering::Relaxed))
+}
+/// Hello começou: identidade + gerações atuais na pendente, p/
+/// ban/kick/revoke/troca de senha acharem esta sessão no meio.
+fn pending_begin_hello(state: &SharedState, client_id: &str, name: &str, user_id: &str) {
+    let (r, s, d) = pending_epochs(state);
+    let mut map = lock_std(&state.pending_sessions);
+    let p = map.entry(client_id.to_string()).or_default();
+    p.name = name.to_string();
+    p.user_id = user_id.to_string();
+    p.invite_hash = String::new();
+    p.is_owner_candidate = false;
+    p.revoke_epoch = r;
+    p.senha_epoch = s;
+    p.dono_epoch = d;
+}
+fn pending_update(state: &SharedState, client_id: &str, f: impl FnOnce(&mut PendingSession)) {
+    if let Some(p) = lock_std(&state.pending_sessions).get_mut(client_id) {
+        f(p);
+    }
+}
+fn clear_pending(state: &SharedState, client_id: &str) {
+    lock_std(&state.pending_sessions).remove(client_id);
+}
+/// Derruba sessões PENDENTES que casam o critério (item 1): revoga
+/// antes de qualquer efeito e fecha o socket — o hello em andamento
+/// não conclui (revoked_clients + geração conferida na conclusão).
+/// Devolve quantas caíram. Revogar de novo chama de novo: quem
+/// entrou depois da primeira revogação também cai.
+fn disconnect_pending_where<F>(
+    state: &SharedState,
+    except_client_id: &str,
+    notice: &str,
+    mut affected: F,
+) -> usize
+where
+    F: FnMut(&PendingSession) -> bool,
+{
+    let ids: Vec<String> = {
+        let map = lock_std(&state.pending_sessions);
+        map.iter()
+            .filter(|(id, p)| id.as_str() != except_client_id && affected(p))
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    if ids.is_empty() {
+        return 0;
+    }
+    {
+        let mut revoked = lock_std(&state.revoked_clients);
+        for id in &ids {
+            revoked.insert(id.clone());
+        }
+    }
+    let senders: Vec<SenderParts> = {
+        let map = lock_std(&state.senders);
+        ids.iter().filter_map(|id| map.get(id).cloned()).collect()
+    };
+    for sender in &senders {
+        let _ = sender.enqueue(notice.to_string());
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for sender in senders {
+            sender.close();
+        }
+    });
+    ids.len()
+}
+
+/// Item 27: encerra chamadas DM dos apelidos dados (mover/
+/// desconectar/AFK/ban/kick/troca de senha/timeout deixavam a
+/// chamada órfã e os dois "busy" p/ sempre). Limpa a presença de
+/// voz de quem estava na sala da chamada e avisa os dois lados.
+async fn end_dm_calls_for_names(state: &SharedState, names: &[String], reason: &str) {
+    if names.is_empty() {
+        return;
+    }
+    let keys: HashSet<String> = names.iter().map(|n| profile_key(n)).collect();
+    let ended: Vec<DmCall> = {
+        let mut calls = state.calls.lock().await;
+        let ids: Vec<String> = calls.values()
+            .filter(|c| keys.contains(&profile_key(&c.from))
+                || keys.contains(&profile_key(&c.to)))
+            .map(|c| c.id.clone()).collect();
+        ids.iter().filter_map(|id| calls.remove(id)).collect()
+    };
+    if ended.is_empty() {
+        return;
+    }
+    {
+        let mut clients = state.clients.lock().await;
+        let mut gone: Vec<String> = Vec::new();
+        for c in clients.values_mut() {
+            if ended.iter().any(|call| {
+                c.presence.voice_channel.as_deref() == Some(call.room.as_str())
+            }) {
+                gone.push(c.presence.id.clone());
+                clear_voice_presence(c);
+            }
+        }
+        purge_watching(&mut clients, &gone);
+    }
+    for call in &ended {
+        let payload = serde_json::json!({
+            "event": "dm_call_ended", "call_id": call.id, "reason": reason,
+        }).to_string();
+        send_to_name(state, &call.from, &payload).await;
+        send_to_name(state, &call.to, &payload).await;
+    }
+}
+/// Idem por sala da chamada (voice_leave/move/disconnect_voice).
+async fn end_dm_call_room(state: &SharedState, room: &str, reason: &str) {
+    let names: Vec<String> = {
+        let calls = state.calls.lock().await;
+        calls.values().filter(|c| c.room == room)
+            .flat_map(|c| [c.from.clone(), c.to.clone()]).collect()
+    };
+    end_dm_calls_for_names(state, &names, reason).await;
+}
+
 async fn disconnect_identity(
     state: &SharedState,
     name: &str,
@@ -8857,7 +9646,12 @@ async fn disconnect_identity(
         let ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
         purge_watching(&mut clients, &ids);
     }
-    if targets.is_empty() {
+    // item 1: hello em andamento da mesma identidade cai junto
+    state.revoke_epoch.fetch_add(1, Ordering::Relaxed);
+    let pending_dropped = disconnect_pending_where(state, "", &notice, |p| {
+        !p.name.is_empty() && identity_matches(&p.name, &p.user_id, name, user_id)
+    });
+    if targets.is_empty() && pending_dropped == 0 {
         return 0;
     }
     for (_, sender) in &targets {
@@ -8871,8 +9665,9 @@ async fn disconnect_identity(
             sender.close();
         }
     });
+    end_dm_calls_for_names(state, &[name.to_string()], "encerrada").await;
     broadcast_presence(state).await;
-    targets.len()
+    targets.len() + pending_dropped
 }
 
 /// Desconecta todas as sessões de um apelido (resgate do código pessoal
@@ -8905,7 +9700,11 @@ async fn disconnect_name(state: &SharedState, name: &str, notice: String) -> usi
         let ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
         purge_watching(&mut clients, &ids);
     }
-    if targets.is_empty() {
+    state.revoke_epoch.fetch_add(1, Ordering::Relaxed);
+    let pending_dropped = disconnect_pending_where(state, "", &notice, |p| {
+        !p.name.is_empty() && profile_key(&p.name) == key && !p.is_owner_candidate
+    });
+    if targets.is_empty() && pending_dropped == 0 {
         return 0;
     }
     for (_, sender) in &targets {
@@ -8919,8 +9718,9 @@ async fn disconnect_name(state: &SharedState, name: &str, notice: String) -> usi
             sender.close();
         }
     });
+    end_dm_calls_for_names(state, &[name.to_string()], "encerrada").await;
     broadcast_presence(state).await;
-    targets.len()
+    targets.len() + pending_dropped
 }
 
 /// Derruba sessões escolhidas por um critério (troca de senha/código,
@@ -8931,12 +9731,29 @@ async fn disconnect_sessions_where<F>(
     state: &SharedState,
     except_client_id: &str,
     notice: String,
-    mut affected: F,
+    affected: F,
 ) -> usize
 where
     F: FnMut(&Presence) -> bool,
 {
+    disconnect_sessions_where_pending(
+        state, except_client_id, notice, affected, |_| false).await
+}
+/// Idem derrubando também pendentes que casam `pending_affected`
+/// (item 1: troca de senha/convite revogado no meio do hello).
+async fn disconnect_sessions_where_pending<F, G>(
+    state: &SharedState,
+    except_client_id: &str,
+    notice: String,
+    mut affected: F,
+    pending_affected: G,
+) -> usize
+where
+    F: FnMut(&Presence) -> bool,
+    G: FnMut(&PendingSession) -> bool,
+{
     let mut targets: Vec<(String, SenderParts)> = Vec::new();
+    let mut target_names: Vec<String> = Vec::new();
     {
         let mut clients = state.clients.lock().await;
         for (id, c) in clients.iter_mut() {
@@ -8945,6 +9762,7 @@ where
             }
             if affected(&c.presence) {
                 targets.push((id.clone(), c.sender()));
+                target_names.push(c.presence.name.clone());
                 clear_voice_presence(c);
                 c.presence.name = String::new();
             }
@@ -8960,7 +9778,10 @@ where
         let ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
         purge_watching(&mut clients, &ids);
     }
-    if targets.is_empty() {
+    state.revoke_epoch.fetch_add(1, Ordering::Relaxed);
+    let pending_dropped = disconnect_pending_where(
+        state, except_client_id, &notice, pending_affected);
+    if targets.is_empty() && pending_dropped == 0 {
         return 0;
     }
     for (_, sender) in &targets {
@@ -8974,8 +9795,9 @@ where
             sender.close();
         }
     });
+    end_dm_calls_for_names(state, &target_names, "encerrada").await;
     broadcast_presence(state).await;
-    targets.len()
+    targets.len() + pending_dropped
 }
 
 /// Alvo de kick/ban/unban: target_id de uma sessão online (client_id da
@@ -9024,14 +9846,18 @@ async fn owner_target_refusal(
     {
         return Some("Não dá para fazer isso consigo mesmo.");
     }
-    if !s.is_owner {
-        // item 44: caminho só-apelido (castigo pelo painel) não pode
-        // atingir o dono — online (presença) ou offline (apelido já
-        // provou ser dono alguma vez)
+    // item 72: NINGUÉM age contra dono — nem outro dono (regra
+    // declarada; antes dono kickava/bania outro dono online).
+    // Alvo dono: sessão online de dono com esse apelido/identidade
+    // ou apelido que já provou ser dono. Si mesmo já saiu acima;
+    // mesmo apelido do ator não é "outro dono".
+    if profile_key(target_name) != profile_key(&s.name) {
         let clients = state.clients.lock().await;
         if clients.values().any(|c| {
             c.presence.is_owner
-                && profile_key(&c.presence.name) == profile_key(target_name)
+                && (profile_key(&c.presence.name) == profile_key(target_name)
+                    || (!target_user_id.is_empty()
+                        && c.presence.user_id == target_user_id))
         }) {
             return Some("Não dá para fazer isso com o dono do servidor.");
         }
@@ -9682,6 +10508,21 @@ async fn send_push_to_name(
     let mut delivered = 0usize;
     let mut dead: Vec<String> = Vec::new();
     for sub in &subs {
+        // item 26: teto global — simultâneos (semáforo) e por
+        // minuto (janela); excesso é descartado, não enfileira
+        // curl sem fim atrás de rajada de menções
+        let Ok(_permit) = state.push_permits.clone().try_acquire_owned() else {
+            break;
+        };
+        {
+            let now = now_ms();
+            let mut log = lock_std(&state.push_global_log);
+            log.retain(|t| now - *t < 60_000);
+            if log.len() >= PUSH_MAX_PER_MINUTE {
+                break;
+            }
+            log.push(now);
+        }
         if !valid_push_endpoint(&sub.endpoint) {
             dead.push(sub.endpoint.clone());
             continue;
@@ -9706,12 +10547,14 @@ async fn send_push_to_name(
             .unwrap_or(0);
         match status {
             200..=299 => delivered += 1,
-            // 404/410: inscrição morta. 401/403: serviço recusou a
-            // autenticação VAPID (chave trocou, ex.: backup
-            // restaurado) — essa inscrição nunca mais entrega com a
-            // chave atual; remove em vez de falhar em silêncio p/
-            // sempre (2.17.0, item 26). O cliente refaz ao abrir.
-            401 | 403 | 404 | 410 => dead.push(sub.endpoint.clone()),
+            // 404/410: inscrição morta, remove. 401/403 é erro de
+            // configuração/autenticação VAPID (auditoria item 26):
+            // NÃO apaga inscrição boa — mantém e registra, p/ voltar
+            // a entregar quando a chave/configuração se resolver.
+            404 | 410 => dead.push(sub.endpoint.clone()),
+            401 | 403 => {
+                eprintln!("AVISO: push recusado com {} (autenticação VAPID?) p/ {}; inscrição mantida.", status, name);
+            }
             _ => {}
         }
     }
@@ -10080,6 +10923,10 @@ async fn upload_identity(
             ));
         }
         let given = pct_decode(&header_str(headers, "x-fst-senha"));
+        if given.is_empty() {
+            return Err(json_error(StatusCode::UNAUTHORIZED,
+                "Este servidor tem senha de entrada. Entre de novo pelo app e tente outra vez."));
+        }
         // quem entrou por convite guarda o CÓDIGO como senha no
         // aparelho (2.8.0): upload aceita o código já vinculado a
         // este user_id, sem consumir uso de novo
@@ -10133,6 +10980,10 @@ async fn upload_identity(
             ));
         }
         let given = pct_decode(&header_str(headers, "x-fst-pin"));
+        if given.is_empty() {
+            return Err(json_error(StatusCode::UNAUTHORIZED,
+                "Seu apelido tem código pessoal. Entre de novo pelo app e tente outra vez."));
+        }
         let pin_ok = match verify_pin_hash_async(state, &stored, &given).await {
             Some(ok) => ok,
             None => return Err(json_error(
@@ -10159,6 +11010,16 @@ async fn upload_identity(
             return Err(json_error(
                 StatusCode::FORBIDDEN,
                 "Você foi banido deste servidor pelo dono.",
+            ));
+        }
+        // item 3: castigo não sobe arquivo (avatar/banner/anexo);
+        // dono conhecido é isento, igual na participação
+        if timeout_of_identity(&data, &name, &user_id, now_ms()).is_some()
+            && !is_known_owner_name(&data, &name)
+        {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                "Você está de castigo e não pode enviar arquivos agora.",
             ));
         }
     }
@@ -10478,10 +11339,17 @@ async fn handle_upload_kind(
         data.uploads.insert(id.clone(), meta);
         mark_dirty(state);
     }
-    let write_ok = path.parent()
-        .map(|parent| std::fs::create_dir_all(parent).is_ok())
-        .unwrap_or(true)
-        && std::fs::write(&path, &body).is_ok();
+    // item 24: escrita de até 10 MB fora do worker async
+    let write_ok = {
+        let path = path.clone();
+        let body = body.clone();
+        tokio::task::spawn_blocking(move || {
+            path.parent()
+                .map(|parent| std::fs::create_dir_all(parent).is_ok())
+                .unwrap_or(true)
+                && std::fs::write(&path, &body).is_ok()
+        }).await.unwrap_or(false)
+    };
     if !write_ok {
         {
             let mut data = state.data.lock().await;
@@ -10549,12 +11417,7 @@ async fn upload_file(
     headers: HeaderMap,
     body: Body,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let ip = client_ip(
-        peer.ip(),
-        headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()),
-        headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
-        state.trust_proxy,
-    );
+    let ip = request_ip(&state, peer.ip(), &headers);
     handle_upload(&state, &headers, &ip, body, false).await
 }
 
@@ -10564,12 +11427,7 @@ async fn upload_banner(
     headers: HeaderMap,
     body: Body,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let ip = client_ip(
-        peer.ip(),
-        headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()),
-        headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
-        state.trust_proxy,
-    );
+    let ip = request_ip(&state, peer.ip(), &headers);
     handle_upload_kind(&state, &headers, &ip, body, "banner").await
 }
 
@@ -10579,12 +11437,7 @@ async fn upload_avatar(
     headers: HeaderMap,
     body: Body,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let ip = client_ip(
-        peer.ip(),
-        headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()),
-        headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
-        state.trust_proxy,
-    );
+    let ip = request_ip(&state, peer.ip(), &headers);
     handle_upload(&state, &headers, &ip, body, true).await
 }
 
@@ -10599,12 +11452,7 @@ async fn upload_server_icon(
     headers: HeaderMap,
     body: Body,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let ip = client_ip(
-        peer.ip(),
-        headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()),
-        headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
-        state.trust_proxy,
-    );
+    let ip = request_ip(&state, peer.ip(), &headers);
     if !request_origin_ok(&headers) {
         return json_error(StatusCode::FORBIDDEN, "Origem não permitida.");
     }
@@ -10623,9 +11471,15 @@ async fn upload_server_icon(
             &format!("Muitas tentativas de senha de dono. Aguarde {}s.", retry));
     }
     let given = pct_decode(&header_str(&headers, "x-fst-dono-senha"));
-    let dono_ok = !given.is_empty()
-        && verify_credential_async(&state, &dono_cred, &given).await
-            .unwrap_or(false);
+    if given.is_empty() {
+        return json_error(StatusCode::UNAUTHORIZED, "Digite a senha de dono.");
+    }
+    let dono_check = verify_credential_async_prio(&state, &dono_cred, &given, true).await;
+    if dono_check.is_none() {
+        return json_error(StatusCode::TOO_MANY_REQUESTS,
+            "Servidor ocupado conferindo senhas. Aguarde um instante e tente de novo.");
+    }
+    let dono_ok = dono_check == Some(true);
     if !dono_ok {
         let msg = match auth_failed(&state, &key, now_ms()) {
             Some(secs) => format!(
@@ -10685,10 +11539,17 @@ async fn upload_server_icon(
         });
         mark_dirty(&state);
     }
-    let write_ok = path.parent()
-        .map(|parent| std::fs::create_dir_all(parent).is_ok())
-        .unwrap_or(true)
-        && std::fs::write(&path, &body).is_ok();
+    // item 24: escrita de até 10 MB fora do worker async
+    let write_ok = {
+        let path = path.clone();
+        let body = body.clone();
+        tokio::task::spawn_blocking(move || {
+            path.parent()
+                .map(|parent| std::fs::create_dir_all(parent).is_ok())
+                .unwrap_or(true)
+                && std::fs::write(&path, &body).is_ok()
+        }).await.unwrap_or(false)
+    };
     if !write_ok {
         {
             let mut data = state.data.lock().await;
@@ -10756,6 +11617,17 @@ async fn serve_upload(
     State(state): State<SharedState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    // item 24: download segura vaga do teto HTTP durante TODO o
+    // stream (antes o permit caía ao criar a resposta e o download
+    // escapava do teto e do prazo do http_guard)
+    let permit = match state.http_permits.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return (StatusCode::SERVICE_UNAVAILABLE,
+                    "Servidor ocupado no momento. Tente de novo em instantes.")
+                .into_response();
+        }
+    };
     let not_found = || {
         (
             StatusCode::NOT_FOUND,
@@ -10786,18 +11658,32 @@ async fn serve_upload(
         Err(_) => return not_found(),
     };
     let file_len = file.metadata().await.map(|m| m.len()).unwrap_or(meta.size);
-    let stream = futures_util::stream::unfold(file, |mut file| async move {
-        use tokio::io::AsyncReadExt;
-        let mut buf = vec![0u8; 64 * 1024];
-        match file.read(&mut buf).await {
-            Ok(0) => None,
-            Ok(n) => {
-                buf.truncate(n);
-                Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), file))
+    // teto de bytes do stream: nunca além do registrado/teto de
+    // upload, mesmo se o arquivo no disco cresceu por fora
+    let byte_cap = file_len.min(MAX_UPLOAD_BYTES as u64)
+        .min(if meta.size > 0 { meta.size } else { file_len });
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_secs(DOWNLOAD_TIMEOUT_SECS);
+    let stream = futures_util::stream::unfold(
+        (file, permit, 0u64),
+        move |(mut file, permit, sent)| async move {
+            use tokio::io::AsyncReadExt;
+            if sent >= byte_cap {
+                return None;
             }
-            Err(e) => Some((Err(e), file)),
-        }
-    });
+            let mut buf = vec![0u8; 64 * 1024];
+            match tokio::time::timeout_at(deadline, file.read(&mut buf)).await {
+                Ok(Ok(0)) => None,
+                Ok(Ok(n)) => {
+                    let n = n.min((byte_cap - sent) as usize);
+                    buf.truncate(n);
+                    Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
+                          (file, permit, sent + n as u64)))
+                }
+                Ok(Err(e)) => Some((Err(e), (file, permit, sent))),
+                Err(_) => None, // prazo total do download estourou
+            }
+        });
     // imagem/foto mostra inline; o resto baixa com o nome original
     let disposition = if meta.kind == "image" || meta.kind == "avatar" || meta.kind == "banner" || meta.kind == "server_icon" {
         "inline".to_string()
@@ -10820,7 +11706,7 @@ async fn serve_upload(
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (header::CONTENT_DISPOSITION, disposition),
             (header::CACHE_CONTROL, "private, max-age=86400".to_string()),
-            (header::CONTENT_LENGTH, file_len.to_string()),
+            (header::CONTENT_LENGTH, byte_cap.to_string()),
         ],
         Body::from_stream(stream),
     )
@@ -10854,9 +11740,12 @@ async fn admin_backup(
     // download legítimo do dono (token de uso único continua
     // exigido, e o teto geral de HTTP protege o pedido).
     let token = header_str(&headers, "x-fst-backup-token");
+    // item 80: confere sem consumir — token só queima depois que o
+    // corpo foi gerado com sucesso (falha no meio não queima)
     let valid = {
-        let mut map = lock_std(&state.backup_tokens);
-        !token.is_empty() && consume_backup_token(&mut map, &token, now_ms())
+        let map = lock_std(&state.backup_tokens);
+        !token.is_empty()
+            && map.get(&token).map(|exp| *exp > now_ms()).unwrap_or(false)
     };
     if !valid {
         return (
@@ -10872,8 +11761,26 @@ async fn admin_backup(
         let data = state.data.lock().await;
         data.clone()
     };
-    let body = serde_json::to_string_pretty(&sanitized_backup(&snapshot))
-        .unwrap_or_else(|_| "{}".to_string());
+    // item 24: serializar o backup inteiro fora do worker
+    let body = match tokio::task::spawn_blocking(move || {
+        serde_json::to_string_pretty(&sanitized_backup(&snapshot))
+    }).await {
+        Ok(Ok(body)) => body,
+        _ => {
+            return (StatusCode::INTERNAL_SERVER_ERROR,
+                    "Não consegui gerar o backup agora. Tente de novo.")
+                .into_response();
+        }
+    };
+    // corpo pronto: agora sim consome o token (uso único)
+    {
+        let mut map = lock_std(&state.backup_tokens);
+        if !consume_backup_token(&mut map, &token, now_ms()) {
+            return (StatusCode::UNAUTHORIZED,
+                    "Token de backup já usado ou vencido. Gere outro no painel do admin.")
+                .into_response();
+        }
+    }
     (
         StatusCode::OK,
         [
@@ -11016,7 +11923,13 @@ fn origin_allowed(
     host_header: Option<&str>,
     allowed_hosts: &[String],
 ) -> bool {
-    let Some(origin) = origin else { return true };
+    // item 79: sem Origin (cliente não-navegador) o Host continua
+    // conferido — rebinding sem Origin não passa mais
+    let Some(origin) = origin else {
+        return host_header.and_then(split_authority)
+            .map(|(host, _)| host_allowed(&host, allowed_hosts))
+            .unwrap_or(false);
+    };
     let origin = origin.trim();
     if origin.is_empty() || origin == "null" {
         return false;
@@ -11074,12 +11987,7 @@ async fn ws_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let ip = client_ip(
-        peer.ip(),
-        headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()),
-        headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
-        state.trust_proxy,
-    );
+    let ip = request_ip(&state, peer.ip(), &headers);
     if !request_origin_ok(&headers) {
         return (StatusCode::FORBIDDEN, "Origem não permitida.").into_response();
     }
@@ -11195,8 +12103,12 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
     let rules_pending_flag = Arc::new(AtomicBool::new(false));
     let hold: HoldQueue = Arc::new(std::sync::Mutex::new(None));
     let closed_flag = Arc::new(AtomicBool::new(false));
+    let queued_bytes = Arc::new(AtomicUsize::new(0));
+    // item 1: pendente desde a conexão, antes de qualquer hello
+    register_pending(&state, &client_id);
     lock_std(&state.senders).insert(client_id.clone(), SenderParts {
         tx: direct_tx.clone(),
+        queued_bytes: queued_bytes.clone(),
         force_close: force_close.clone(),
         closed: closed_flag.clone(),
         hold: hold.clone(),
@@ -11207,6 +12119,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
             client_id.clone(),
             ClientHandle {
                 tx: direct_tx.clone(),
+                queued_bytes: queued_bytes.clone(),
                 closed: closed_flag.clone(),
                 hold: hold.clone(),
                 connected_at_ms: now_ms(),
@@ -11230,6 +12143,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
     let last_seen_send = last_seen.clone();
     let authed_send = authed_flag.clone();
     let closed_send = closed_flag.clone();
+    let queued_send = queued_bytes.clone();
     let mut send_task = tokio::spawn(async move {
         let mut ping = tokio::time::interval(Duration::from_secs(30));
         ping.tick().await; // primeiro tick é imediato; pula
@@ -11253,7 +12167,13 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
             if closed_send.load(Ordering::Relaxed) { break; }
             tokio::select! {
                 maybe = direct_rx.recv() => match maybe {
-                    Some(text) => send_or_close!(WsMessage::Text(text.into())),
+                    Some(text) => {
+                        // item 23: saiu da fila, baixa os bytes
+                        let _ = queued_send.try_update(
+                            Ordering::Relaxed, Ordering::Relaxed,
+                            |q| Some(q.saturating_sub(text.len())));
+                        send_or_close!(WsMessage::Text(text.into()))
+                    }
                     None => break,
                 },
                 _ = ping.tick() => {
@@ -11354,6 +12274,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
         }
     };
     lock_std(&state.senders).remove(&client_id);
+    clear_pending(&state, &client_id);
     lock_std(&state.revoked_clients).remove(&client_id);
     {
         let mut total = lock_std(&state.conn_total);
@@ -11736,6 +12657,7 @@ async fn handle_invite_revoke(state: &SharedState, s: &Session, v: &serde_json::
                 let already = invite.revoked;
                 invite.revoked = true;
                 let bound = invite.bound_user_ids.clone();
+                let code_hash = invite.code_hash.clone();
                 let shown = invite_public_json(invite, now);
                 if !already {
                     push_owner_log(&mut data, owner_log_entry(
@@ -11743,25 +12665,33 @@ async fn handle_invite_revoke(state: &SharedState, s: &Session, v: &serde_json::
                         &format!("convite {} revogado", id)));
                     mark_dirty_now(state);
                 }
-                Some((shown, already, bound))
+                Some((shown, already, bound, code_hash))
             }
         }
     };
     match result {
         None => send_direct(state, &s.client_id, err_json("Convite não encontrado.")),
-        Some((invite, already, bound)) => {
-            // item 47: revogar derruba na hora as sessões dos
-            // aparelhos vinculados (menos dono e a própria sessão);
-            // para voltar, só com senha do servidor ou convite novo
-            if !already && !bound.is_empty() {
+        Some((invite, already, bound, code_hash)) => {
+            // item 47 + auditoria item 1: revogar derruba na hora as
+            // sessões dos aparelhos vinculados E hello em andamento
+            // com este convite (menos dono e a própria sessão).
+            // Revogar DE NOVO tenta de novo: quem entrou/reconectou
+            // depois da primeira revogação também cai (antes a
+            // segunda revogação era no-op e a sessão escapava).
+            {
                 let notice = serde_json::json!({
                     "event": "session_revoked",
                     "code": "invite_revoked",
                     "message": "O convite deste aparelho foi revogado pelo dono. Entre com a senha do servidor ou peça um convite novo.",
                 }).to_string();
-                disconnect_sessions_where(state, &s.client_id, notice, |p| {
-                    !p.is_owner && bound.iter().any(|id| id == &p.user_id)
-                }).await;
+                let bound2 = bound.clone();
+                disconnect_sessions_where_pending(
+                    state, &s.client_id, notice,
+                    |p| !p.is_owner && bound.iter().any(|id| id == &p.user_id),
+                    |p| !p.is_owner_candidate
+                        && ((!code_hash.is_empty() && p.invite_hash == code_hash)
+                            || bound2.iter().any(|id| id == &p.user_id)),
+                ).await;
             }
             send_direct(state, &s.client_id, serde_json::json!({
                 "event": "invite_revoked",
@@ -11908,6 +12838,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             Uuid::new_v4().to_string()
         };
         let now = now_ms();
+        // item 1: identidade na pendente ANTES de qualquer await de
+        // conferência — ban/kick/revoke/troca de senha no meio do
+        // hello acham esta sessão e derrubam; gerações capturadas
+        // aqui são conferidas na conclusão (item 2).
+        pending_begin_hello(state, &s.client_id, &name, &user_id);
+        let (hello_revoke_epoch, hello_senha_epoch, hello_dono_epoch) =
+            pending_epochs(state);
 
         // dono: só com FST_DONO_SENHA definida E a senha certa no hello.
         // Senha errada não derruba a entrada — só não vira dono — mas
@@ -11927,7 +12864,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         dono_blocked_until = Some(now + retry * 1000);
                         false
                     } else {
-                        match verify_credential_async(state, expected, given).await {
+                        match verify_credential_async_prio(state, expected, given, true).await {
                             Some(true) => {
                                 auth_succeeded(state, &key);
                                 upgrade_panel_credential(state, true, given, expected).await;
@@ -11952,6 +12889,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             None => false,
         };
 
+        if is_owner {
+            pending_update(state, &s.client_id, |p| p.is_owner_candidate = true);
+        }
         // senha do servidor: comparação em tempo constante e limite de
         // tentativas (chave servidor|IP|apelido). Quem provou ser dono
         // não fica trancado pelo bloqueio (mas a senha do servidor
@@ -11983,6 +12923,21 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
             }
             let given = v.get("senha").and_then(|x| x.as_str()).unwrap_or("");
+            if given.is_empty() {
+                // item 22: campo vazio não é tentativa errada — pede
+                // a senha sem contar no limite (não tranca o dono)
+                send_and_close(
+                    state,
+                    &s.client_id,
+                    err_json_code(
+                        "Este servidor tem senha de entrada. Digite a senha para entrar.",
+                        "wrong_password",
+                        None,
+                    ),
+                )
+                .await;
+                return false;
+            }
             let senha_check = verify_credential_async(state, &senha, given).await;
             if senha_check.is_none() && !looks_like_invite_code(given) {
                 send_and_close(
@@ -12002,6 +12957,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 upgrade_panel_credential(state, false, given, &senha).await;
             } else if looks_like_invite_code(given) {
                 invite_pending = Some(given.to_string());
+                pending_update(state, &s.client_id, |p| {
+                    p.invite_hash = invite_code_hash(given);
+                });
             } else {
                 let payload = match auth_failed(state, &key, now) {
                     Some(secs) => err_json_code(
@@ -12029,6 +12987,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             let given = v.get("senha").and_then(|x| x.as_str()).unwrap_or("");
             if looks_like_invite_code(given) {
                 invite_pending = Some(given.to_string());
+                pending_update(state, &s.client_id, |p| {
+                    p.invite_hash = invite_code_hash(given);
+                });
             }
         }
 
@@ -12285,6 +13246,51 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
             }
         }
+        // Itens 1/2: conclusão do hello confere revogação e
+        // gerações — ban/kick/revoke/troca de senha que aconteceram
+        // DURANTE as conferências invalidam este hello, mesmo se a
+        // derrubada da pendente perdeu a corrida por instantes.
+        {
+            let (revoke_now, senha_now, dono_now) = pending_epochs(state);
+            let cred_changed = (senha_now != hello_senha_epoch && !is_owner)
+                || (dono_now != hello_dono_epoch && is_owner);
+            let banned_or_kicked = if is_owner {
+                false
+            } else {
+                let ban = {
+                    let data = state.data.lock().await;
+                    find_ban(&data, &name, &user_id).is_some()
+                };
+                let kicked = {
+                    let mut kicked = lock_std(&state.kicked);
+                    active_kick(&mut kicked, &name, &user_id, now_ms()).is_some()
+                };
+                ban || kicked
+            };
+            if session_revoked(state, &s.client_id)
+                || revoke_now != hello_revoke_epoch
+                || cred_changed
+                || banned_or_kicked
+            {
+                // geração de revogação sobe também por ação contra
+                // OUTRA pessoa: nesse caso nada mudou p/ este hello
+                // e ele segue — só barra se foi revogado, a
+                // credencial que ele provou trocou, ou ban/kick
+                // agora vale p/ esta identidade.
+                if session_revoked(state, &s.client_id)
+                    || cred_changed
+                    || banned_or_kicked
+                {
+                    send_and_close(state, &s.client_id, serde_json::json!({
+                        "event": "session_revoked",
+                        "code": "revoked_during_hello",
+                        "message": "Sua entrada foi revogada pelo dono enquanto conectava. Tente entrar de novo.",
+                    }).to_string()).await;
+                    return false;
+                }
+            }
+        }
+        clear_pending(state, &s.client_id);
         s.user_id = user_id;
         s.name = name;
         s.authed = true;
@@ -12715,6 +13721,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 let mut ok = sender.tx.try_send(welcome.to_string()).is_ok();
                 if ok {
                     for payload in queued {
+                        // item 23: guardados na espera já contavam
+                        // bytes; ao entrar na fila de envio, a tarefa
+                        // de envio baixa ao receber — aqui não baixa
+                        // (senão contaria duas vezes a saída).
                         if sender.tx.try_send(payload).is_err() {
                             ok = false;
                             break;
@@ -13023,13 +14033,18 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             };
             let list = data.messages.entry(channel_id.to_string()).or_default();
             list.push(msg.clone());
+            let mut pruned_uploads: Vec<UploadMeta> = Vec::new();
             if list.len() > MAX_HISTORY_PER_CHANNEL {
                 let excess = list.len() - MAX_HISTORY_PER_CHANNEL;
-                list.drain(0..excess);
+                // item 17: anexo da mensagem podada morre junto
+                let drained_ids: Vec<String> = list.drain(0..excess)
+                    .filter_map(|m| m.attachment.map(|a| a.id)).collect();
+                pruned_uploads = take_unreferenced_uploads(&mut data, &drained_ids);
             }
             prune_pins(&mut data, channel_id);
             mark_dirty(state);
             drop(data);
+            delete_upload_files(state, pruned_uploads).await;
             s.recent_msgs.push(now);
             {
                 let key = format!("{}\n{}", channel_id, profile_key(&s.name));
@@ -13196,6 +14211,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "delete_message" => {
+            if let Some(msg) = participation_block(state, s, "apagar mensagens").await {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
             let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
             let message_id = v.get("message_id").and_then(|x| x.as_str()).unwrap_or("");
             let mut removed_msg: Option<ChatMessage> = None;
@@ -13391,6 +14410,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "typing" => {
+            // item 3: castigo/regras pendentes não digitam (silencioso)
+            if participation_block(state, s, "digitar").await.is_some() {
+                return true;
+            }
             let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
             // digitando só de quem pode ver o canal; em texto exige
             // poder enviar, no chat da sala de voz basta estar NA sala
@@ -13574,12 +14597,40 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     None => false,
                 }
             };
+            // item 3: castigo não entra na voz (sala AFK continua
+            // permitida — lá é totalmente mutado, só ouve/lê)
+            if !room_is_afk && !in_active_call {
+                if let Some(msg) = participation_block(state, s, "entrar na voz").await {
+                    // regras pendentes têm recusa própria abaixo
+                    if !s.rules_pending.load(Ordering::Relaxed) {
+                        send_direct(state, &s.client_id, err_json_code_fields(
+                            &msg,
+                            "voice_join_refused", serde_json::json!({
+                                "channel_id": channel_id, "join_id": join_id })));
+                        return true;
+                    }
+                }
+            }
             if s.rules_pending.load(Ordering::Relaxed) && !continuation {
                 send_direct(state, &s.client_id, err_json_code_fields(
                     "Aceite as regras do servidor para entrar na voz.",
                     "voice_join_refused", serde_json::json!({
                         "channel_id": channel_id, "join_id": join_id })));
                 return true;
+            }
+            // item 27: entrar em outra sala saindo da chamada DM
+            // encerra a chamada (não fica órfã/ocupada)
+            {
+                let prev_room = {
+                    let clients = state.clients.lock().await;
+                    clients.get(&s.client_id)
+                        .and_then(|c| c.presence.voice_channel.clone())
+                };
+                if let Some(prev) = prev_room {
+                    if prev.starts_with("call:") && prev != channel_id {
+                        end_dm_call_room(state, &prev, "encerrada").await;
+                    }
+                }
             }
             let is_voice = is_voice || in_active_call;
             if !is_voice {
@@ -13676,6 +14727,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "voice_state" => {
+            // item 3: castigo não anuncia câmera/tela (mutar/
+            // ensurdecer continua — ouvir é permitido)
+            let media_blocked = participation_block(state, s, "transmitir").await.is_some()
+                && !s.rules_pending.load(Ordering::Relaxed);
             let (afk_id, afk_rooms, roles, user_roles, channels, pins) = {
                 let data = state.data.lock().await;
                 let rooms: HashSet<String> = data.channels.iter()
@@ -13705,7 +14760,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     c.presence.watching_cameras.clear();
                 }
                 if let Some(x) = v.get("camera").and_then(|x| x.as_bool()) {
-                    c.presence.camera = x && !in_afk;
+                    // item 75: câmera fantasma fora da voz não anuncia
+                    c.presence.camera = x && !in_afk && !media_blocked
+                        && c.presence.voice_channel.is_some();
                 }
                 if let Some(x) = v.get("screen").and_then(|x| x.as_bool()) {
                     // tela por canal (2.8.0): sem o cargo na lista, o
@@ -13719,7 +14776,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     if x && !in_afk && !screen_ok {
                         screen_refused = true;
                     }
-                    c.presence.screen = x && !in_afk && screen_ok;
+                    c.presence.screen = x && !in_afk && screen_ok
+                        && !media_blocked
+                        && c.presence.voice_channel.is_some();
                 }
                 if let Some(x) = v.get("screen_preview").and_then(|x| x.as_bool()) {
                     c.presence.screen_preview = x;
@@ -13889,31 +14948,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             if now - s.last_preview_ms < PREVIEW_MIN_INTERVAL_MS {
                 return true;
             }
-            // Etapa C (42): teto por SALA também — vários
-            // transmissores floodando prévia não amplificam sem fim
-            // (cada quadro vira uma cópia p/ cada pessoa da sala).
-            {
-                let room = {
-                    let clients = state.clients.lock().await;
-                    clients.get(&s.client_id)
-                        .and_then(|c| c.presence.voice_channel.clone())
-                };
-                if let Some(room) = room {
-                    let mut last = lock_std(&state.preview_room_last);
-                    if last.len() > 256 {
-                        last.retain(|_, t| now - *t < 60_000);
-                    }
-                    let prev = last.get(&room).copied().unwrap_or(0);
-                    if now - prev < PREVIEW_MIN_INTERVAL_PER_ROOM_MS
-                        && prev != s.last_preview_ms
-                    {
-                        return true;
-                    }
-                    last.insert(room, now);
-                }
-            }
+            // item 70: valida imagem e transmissor ANTES de gastar o
+            // teto da sala — lixo de quem não transmite não bloqueia
+            // a prévia legítima de quem transmite.
             let image = v.get("image").and_then(|x| x.as_str()).unwrap_or("");
             if !valid_preview_image(image) {
+                return true;
+            }
+            if participation_block(state, s, "transmitir").await.is_some() {
                 return true;
             }
             let clients = state.clients.lock().await;
@@ -13927,6 +14969,21 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 return true;
             }
             let room = match room { Some(r) => r, None => return true };
+            // Etapa C (42): teto por SALA também — vários
+            // transmissores floodando prévia não amplificam sem fim
+            {
+                let mut last = lock_std(&state.preview_room_last);
+                if last.len() > 256 {
+                    last.retain(|_, t| now - *t < 60_000);
+                }
+                let prev = last.get(&room).copied().unwrap_or(0);
+                if now - prev < PREVIEW_MIN_INTERVAL_PER_ROOM_MS
+                    && prev != s.last_preview_ms
+                {
+                    return true;
+                }
+                last.insert(room.clone(), now);
+            }
             s.last_preview_ms = now;
             let payload = serde_json::json!({
                 "event": "screen_preview",
@@ -13946,6 +15003,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         // Sinalização WebRTC: só entre quem está no MESMO canal de voz,
         // entregue só ao destinatário, com o remetente carimbado pelo servidor.
         "signal" => {
+            // item 3: castigo não sinaliza mídia (cliente modificado
+            // em timeout não entra nem negocia WebRTC)
+            if participation_block(state, s, "usar a voz").await.is_some()
+                && !s.rules_pending.load(Ordering::Relaxed)
+            {
+                return true;
+            }
             let to = v.get("to").and_then(|x| x.as_str()).unwrap_or("");
             if to.is_empty() || to == s.client_id {
                 return true;
@@ -14134,6 +15198,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "yt_ended" => {
+            if participation_block(state, s, "controlar o YouTube juntos").await.is_some() {
+                return true;
+            }
             // vários clientes avisam o fim; só o primeiro avança,
             // porque depois disso o item atual já é outro. Cliente novo
             // manda item_id (mesmo vídeo repetido na fila não confunde);
@@ -14176,6 +15243,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
 
         // --- perfil: status / atividade / tirar a foto ---------------------
         "profile_update" => {
+            if let Some(msg) = participation_block(state, s, "mudar o perfil").await {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
             let (profile, cleared_urls) = {
                 let mut data = state.data.lock().await;
                 let profile = data.profiles.entry(profile_key(&s.name)).or_default();
@@ -14304,6 +15375,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     );
                     return true;
                 }
+                if current.is_empty() {
+                    // item 22: vazio não conta como código errado
+                    send_direct(state, &s.client_id, err_json_code(
+                        "Digite seu código pessoal atual para trocar/remover.",
+                        "pin_wrong", None));
+                    return true;
+                }
                 let pin_check =
                     verify_pin_hash_async(state, stored, current).await;
                 if pin_check.is_none() {
@@ -14430,7 +15508,25 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 Some(expected) => {
                     let key = auth_key("dono", &s.ip, &s.name);
                     let now = now_ms();
-                    if let Some(retry) = auth_blocked_for(state, &key, now) {
+                    // item 2: geração capturada antes de conferir;
+                    // troca de senha no meio invalida este login
+                    let dono_epoch_at_start =
+                        state.dono_epoch.load(Ordering::Relaxed);
+                    let blocked_retry = auth_blocked_for(state, &key, now);
+                    let check = if given.is_empty() || blocked_retry.is_some() {
+                        None // item 22: vazio não é tentativa errada
+                    } else {
+                        verify_credential_async_prio(state, expected, given, true).await
+                    };
+                    if given.is_empty() {
+                        send_direct(state, &s.client_id, err_json_code(
+                            "Digite a senha de dono.", "wrong_password", None));
+                    } else if blocked_retry.is_none() && check.is_none() {
+                        // item 22: hash ocupado não conta como erro
+                        send_direct(state, &s.client_id, err_json_code(
+                            "Servidor ocupado conferindo senhas. Aguarde um instante e tente de novo.",
+                            "rate_limited", Some(5)));
+                    } else if let Some(retry) = blocked_retry {
                         send_direct(
                             state,
                             &s.client_id,
@@ -14443,9 +15539,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 Some(retry),
                             ),
                         );
-                    } else if !given.is_empty()
-                        && verify_credential_async(state, expected, given)
-                            .await == Some(true)
+                    } else if check == Some(true)
+                        && state.dono_epoch.load(Ordering::Relaxed)
+                            == dono_epoch_at_start
+                        && !session_revoked(state, &s.client_id)
                     {
                         auth_succeeded(state, &key);
                         upgrade_panel_credential(state, true, given, expected).await;
@@ -14487,6 +15584,12 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         );
                         broadcast_channels_filtered(state).await;
                         broadcast_presence(state).await;
+                    } else if check == Some(true) {
+                        // senha era a antiga e trocou no meio (item 2):
+                        // não vira dono e não conta como erro
+                        send_direct(state, &s.client_id, err_json_code(
+                            "A senha de dono foi trocada enquanto conferia. Entre com a senha nova.",
+                            "wrong_password", None));
                     } else {
                         let payload = match auth_failed(state, &key, now) {
                             Some(secs) => err_json_code(
@@ -14648,14 +15751,20 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     reply_to,
                 };
                 conv.messages.push(msg.clone());
+                let mut pruned_uploads: Vec<UploadMeta> = Vec::new();
                 if conv.messages.len() > MAX_DM_PER_CONVERSATION {
                     let excess = conv.messages.len() - MAX_DM_PER_CONVERSATION;
-                    conv.messages.drain(0..excess);
+                    let drained_ids: Vec<String> = conv.messages.drain(0..excess)
+                        .filter_map(|m| m.attachment.map(|a| a.id)).collect();
                     prune_dm_pins(conv);
+                    // item 17: anexo podado da DM morre junto
+                    pruned_uploads = take_unreferenced_uploads(&mut data, &drained_ids);
                 }
                 mark_dirty(state);
-                msg
+                (msg, pruned_uploads)
             };
+            let (msg, pruned_uploads) = msg;
+            delete_upload_files(state, pruned_uploads).await;
             s.recent_msgs.push(now);
             // só os dois lados recebem (todas as sessões de cada apelido)
             let payload = serde_json::json!({ "event": "dm_message", "message": msg.clone() }).to_string();
@@ -14689,6 +15798,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "dm_typing" => {
+            if participation_block(state, s, "digitar").await.is_some() {
+                return true;
+            }
             if let Some(to) = v.get("to").and_then(|x| x.as_str()).and_then(sanitize_name) {
                 // item 45: só p/ apelido conhecido (não injeta
                 // "digitando" em qualquer nome inventado)
@@ -14847,6 +15959,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "dm_delete_message" => {
+            if let Some(msg) = participation_block(state, s, "apagar mensagens").await {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
             let to = match v.get("to").and_then(|x| x.as_str()).and_then(sanitize_name) {
                 Some(t) if profile_key(&t) != profile_key(&s.name) => t,
                 _ => return true,
@@ -15210,11 +16326,26 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         "client_call_id": client_call_id })));
                 return true;
             }
-            let (my_timeout, to_banned) = {
+            let (my_timeout, to_banned, to_known) = {
                 let data = state.data.lock().await;
                 (timeout_of_identity(&data, &s.name, &s.user_id, now_ms()).is_some(),
-                 data.bans.iter().any(|b| profile_key(&b.name) == profile_key(&to)))
+                 data.bans.iter().any(|b| profile_key(&b.name) == profile_key(&to)),
+                 nickname_already_known(&data, &to)
+                     || data.dms.contains_key(&dm_key(&s.name, &to)))
             };
+            let to_known = to_known || {
+                let clients = state.clients.lock().await;
+                clients.values().any(|c| profile_key(&c.presence.name) == profile_key(&to))
+            };
+            if !to_known {
+                // item 77: apelido inventado não recebe chamada nem
+                // push (antes criava chamada p/ ninguém e ocupava)
+                send_direct(state, &s.client_id, err_json_code_fields(
+                    "📞 Essa pessoa não é conhecida neste servidor.",
+                    "dm_call_refused", serde_json::json!({
+                        "client_call_id": client_call_id })));
+                return true;
+            }
             if my_timeout {
                 send_direct(state, &s.client_id, err_json_code_fields(
                     "⏱️ Você está de castigo temporário e não pode ligar agora.",
@@ -15307,6 +16438,12 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "dm_call_accept" => {
+            if let Some(msg) = participation_block(state, s, "atender a chamada").await {
+                send_direct(state, &s.client_id, err_json_code_fields(
+                    &msg, "dm_call_refused", serde_json::json!({
+                        "call_id": v.get("call_id").and_then(|x| x.as_str()).unwrap_or("") })));
+                return true;
+            }
             let call_id = v.get("call_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let accepted = {
                 let mut calls = state.calls.lock().await;
@@ -15386,6 +16523,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
 
         // --- soundboard: toca para toda a sala de voz ----------------------
         "soundboard" => {
+            if participation_block(state, s, "usar o soundboard").await.is_some() {
+                return true;
+            }
             let sound = v.get("sound").and_then(|x| x.as_str()).unwrap_or("");
             if !SOUNDBOARD_IDS.contains(&sound) {
                 return true;
@@ -15577,6 +16717,28 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         "Você não tem permissão para isso. Peça ao dono do servidor."));
                     return true;
                 }
+                // item 21: manage_channels não apaga/renomeia/mexe em
+                // canal privado que a pessoa nem pode ver (nem
+                // confirma que ele existe)
+                if matches!(action,
+                    "delete_channel" | "rename_channel" | "move_channel"
+                    | "set_channel_topic" | "set_channel_privacy"
+                    | "set_slowmode" | "set_channel_permissions")
+                {
+                    let channel_id = v.get("channel_id")
+                        .and_then(|x| x.as_str()).unwrap_or("");
+                    let visible = {
+                        let data = state.data.lock().await;
+                        data.channels.iter().find(|c| c.id == channel_id)
+                            .map(|c| can_view_channel(&data, c, &s.name, false))
+                            .unwrap_or(false)
+                    };
+                    if !visible {
+                        send_direct(state, &s.client_id,
+                            err_json("Canal não encontrado."));
+                        return true;
+                    }
+                }
             }
             match action {
                 "server_mute" | "server_unmute" | "server_deafen" | "server_undeafen"
@@ -15639,6 +16801,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     }
                     let afk_id = { state.data.lock().await.server.afk_channel_id.clone() };
                     let mut notice: Option<(String, String)> = None; // (client_id, json)
+                    let mut call_room_to_end: Option<String> = None; // item 27
                     let mut refusal: Option<String> = None;
                     let mut already = false; // clique duplo: já está no estado pedido
                     let mut log_target: Option<(String, String)> = None; // (apelido, user_id)
@@ -15697,6 +16860,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                         "Sala cheia: {}/{} pessoas.",
                                         move_occupants, dest_user_limit));
                                 } else if let Some(c) = clients.get_mut(target_id) {
+                                    if matches!(action, "move" | "disconnect_voice") {
+                                        if let Some(room) = &target_chan {
+                                            if room.starts_with("call:") {
+                                                call_room_to_end = Some(room.clone());
+                                            }
+                                        }
+                                    }
                                     let msg = match action {
                                         "server_mute" => {
                                             c.presence.server_muted = true;
@@ -15823,12 +16993,18 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         )
                         .await;
                     }
+                    // item 27: mover/desconectar quem estava em
+                    // chamada DM encerra a chamada dos dois lados
+                    if let Some(room) = call_room_to_end {
+                        end_dm_call_room(state, &room, "encerrada").await;
+                    }
                     broadcast_presence(state).await;
                 }
                 "delete_channel" => {
                     let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
                     let mut occupants: Vec<String> = Vec::new();
                     let mut recreated_afk: Option<Channel> = None;
+                    let channel_uploads: Vec<UploadMeta>;
                     {
                         let mut data = state.data.lock().await;
                         let chan = data.channels.iter().find(|c| c.id == channel_id).cloned();
@@ -15843,7 +17019,15 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             return true;
                         }
                         data.channels.retain(|c| c.id != channel_id);
-                        data.messages.remove(channel_id);
+                        // item 17: anexos do canal apagado morrem
+                        // junto (se ninguém mais referencia)
+                        let removed_msgs = data.messages.remove(channel_id)
+                            .unwrap_or_default();
+                        let att_ids: Vec<String> = removed_msgs.iter()
+                            .filter_map(|m| m.attachment.as_ref().map(|a| a.id.clone()))
+                            .collect();
+                        channel_uploads =
+                            take_unreferenced_uploads(&mut data, &att_ids);
                         data.pins.remove(channel_id);
                         if data.server.welcome_channel_id.as_deref() == Some(channel_id) {
                             data.server.welcome_channel_id = None;
@@ -15867,6 +17051,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         );
                         mark_dirty_now(state);
                     }
+                    delete_upload_files(state, channel_uploads).await;
                     {
                         let mut clients = state.clients.lock().await;
                         // duas passadas: primeiro coleta quem estava na
@@ -16375,6 +17560,27 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
                 // --- painel do admin: snapshot completo (só dono) --------
                 "admin_snapshot" => {
+                    // item 23: snapshot é pesado — no máx. 2/s por
+                    // pessoa; pedido dentro da janela ESPERA a vez
+                    // (descartar deixava o painel desatualizado)
+                    {
+                        let wait_ms = {
+                            let now = now_ms();
+                            let mut last = lock_std(&state.snapshot_last);
+                            if last.len() > 256 {
+                                last.retain(|_, t| now - *t < 60_000);
+                            }
+                            let key = profile_key(&s.name);
+                            let prev = last.get(&key).copied().unwrap_or(0);
+                            let wait = (500 - (now - prev)).clamp(0, 500);
+                            last.insert(key, now + wait);
+                            wait
+                        };
+                        if wait_ms > 0 {
+                            tokio::time::sleep(
+                                Duration::from_millis(wait_ms as u64)).await;
+                        }
+                    }
                     let now = now_ms();
                     s.recent_admin.retain(|x| now - *x < 60_000);
                     if s.recent_admin.len() >= 60 {
@@ -16590,6 +17796,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 // mandando; a senha da tela fica salva (hash) e passa a
                 // valer quando a variável sair e o servidor reiniciar.
                 "set_server_password" | "set_owner_password" => {
+                    // item 2: troca serializada — duas trocas ao mesmo
+                    // tempo não gravam uma por cima da outra; a segunda
+                    // confere a senha atual já contra a credencial nova
+                    let _pw_guard = state.password_change_lock.lock().await;
+                    let pw_epoch_at_start = (
+                        state.senha_epoch.load(Ordering::Relaxed),
+                        state.dono_epoch.load(Ordering::Relaxed),
+                    );
                     let is_owner_password = action == "set_owner_password";
                     let new_password = v
                         .get("new_password")
@@ -16620,11 +17834,15 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         );
                         return true;
                     }
-                    let dono_check = if current.is_empty() {
-                        Some(false)
-                    } else {
-                        verify_credential_async(state, &dono_cred, current).await
-                    };
+                    if current.is_empty() {
+                        // item 22: vazio não conta como senha errada
+                        send_direct(state, &s.client_id, err_json_code(
+                            "Digite a senha de dono atual para trocar a senha.",
+                            "wrong_password", None));
+                        return true;
+                    }
+                    let dono_check =
+                        verify_credential_async_prio(state, &dono_cred, current, true).await;
                     if dono_check.is_none() {
                         send_direct(state, &s.client_id, err_json_code(
                             "Servidor ocupado conferindo senhas. Aguarde um instante e tente de novo.",
@@ -16693,15 +17911,28 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             }
                         };
                         let mut same = false;
+                        let mut equality_busy = false;
                         if let Some(c) = &other {
-                            same = verify_credential_async(state, c, new_password)
-                                .await == Some(true);
-                        }
-                        if !same {
-                            if let Some(h) = other_saved.as_deref() {
-                                same = verify_pin_hash_async(state, h, new_password)
-                                    .await == Some(true);
+                            match verify_credential_async(state, c, new_password).await {
+                                Some(v) => same = v,
+                                // item 22: ocupado NÃO é "diferente" —
+                                // igualdade não conferida não passa
+                                None => equality_busy = true,
                             }
+                        }
+                        if !same && !equality_busy {
+                            if let Some(h) = other_saved.as_deref() {
+                                match verify_pin_hash_async(state, h, new_password).await {
+                                    Some(v) => same = v,
+                                    None => equality_busy = true,
+                                }
+                            }
+                        }
+                        if equality_busy {
+                            send_direct(state, &s.client_id, err_json_code(
+                                "Servidor ocupado conferindo senhas. Aguarde um instante e tente de novo.",
+                                "rate_limited", Some(5)));
+                            return true;
                         }
                         if same {
                             send_direct(
@@ -16725,6 +17956,17 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             }
                         }
                     };
+                    // item 2: geração mudou no meio (outra troca/
+                    // revogação venceu) — não grava por cima
+                    if (state.senha_epoch.load(Ordering::Relaxed),
+                        state.dono_epoch.load(Ordering::Relaxed))
+                        != pw_epoch_at_start
+                        || session_revoked(state, &s.client_id)
+                    {
+                        send_direct(state, &s.client_id, err_json(
+                            "A senha foi trocada em outra sessão enquanto você editava. Confira e tente de novo."));
+                        return true;
+                    }
                     {
                         let mut data = state.data.lock().await;
                         if is_owner_password {
@@ -16752,8 +17994,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         let new_cred = hash.map(Credential::from_panel_hash);
                         if is_owner_password {
                             *state.dono_senha.lock().await = new_cred;
+                            state.dono_epoch.fetch_add(1, Ordering::Relaxed);
                         } else {
                             *state.senha.lock().await = new_cred;
+                            state.senha_epoch.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     // Troca efetiva derruba as sessões afetadas (2.6.0):
@@ -16778,12 +18022,17 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 "A senha de entrada foi trocada pelo dono. Entre de novo com a senha nova."
                             },
                         }).to_string();
-                        dropped = disconnect_sessions_where(
+                        dropped = disconnect_sessions_where_pending(
                             state,
                             &s.client_id,
                             notice,
                             |p| session_affected_by_password_change(
                                 is_owner_password, p.is_owner, false),
+                            // item 1: hello em andamento com a senha
+                            // velha cai junto (dono pendente só na
+                            // troca da senha de dono)
+                            |p| session_affected_by_password_change(
+                                is_owner_password, p.is_owner_candidate, false),
                         ).await;
                     }
                     broadcast_owner_log(state).await;
@@ -16885,6 +18134,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             if data.roles.len() >= MAX_ROLES {
                                 Err("Limite de cargos atingido.".to_string())
                             } else {
+                                let permissions = permissions.clone().unwrap_or_default();
                                 let role = Role { id: Uuid::new_v4().to_string(), name: name.clone(), color, permissions: permissions.clone(), position: position.unwrap_or(0) };
                                 data.roles.push(role);
                                 push_owner_log(&mut data, owner_log_entry(
@@ -16900,7 +18150,11 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 Some(role) => {
                                     role.name = name.clone();
                                     role.color = color;
-                                    role.permissions = permissions.clone();
+                                    // item 81: ausência mantém
+                                    if let Some(perms) = &permissions {
+                                        role.permissions = perms.clone();
+                                    }
+                                    let permissions = role.permissions.clone();
                                     if let Some(position) = position {
                                         role.position = position;
                                     }
@@ -17579,8 +18833,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     if action == "untimeout" {
                         let removed = {
                             let mut data = state.data.lock().await;
-                            let removed = data.timeouts
-                                .remove(&profile_key(&target_name)).is_some();
+                            let removed = remove_timeouts_for(
+                                &mut data, &target_name, &target_user_id);
                             if removed {
                                 push_owner_log(&mut data, owner_log_entry(
                                     s, "untimeout", &target_name, &target_user_id,
@@ -17637,6 +18891,24 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 else { format!(": {}", reason) })));
                         mark_dirty_now(state);
                     }
+                    // item 3: castigo tira da voz na hora e encerra
+                    // chamada DM (não fica sinalizando mídia)
+                    {
+                        let mut clients = state.clients.lock().await;
+                        let mut gone: Vec<String> = Vec::new();
+                        for c in clients.values_mut() {
+                            if identity_matches(&c.presence.name, &c.presence.user_id,
+                                                &target_name, &target_user_id)
+                                && c.presence.voice_channel.is_some()
+                            {
+                                gone.push(c.presence.id.clone());
+                                clear_voice_presence(c);
+                            }
+                        }
+                        purge_watching(&mut clients, &gone);
+                    }
+                    end_dm_calls_for_names(
+                        state, &[target_name.clone()], "encerrada").await;
                     send_to_name(state, &target_name, &serde_json::json!({
                         "event": "owner_notice", "action": "timeout",
                         "message": format!(
@@ -17701,6 +18973,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             sender.close();
                         });
                     }
+                    end_dm_calls_for_names(
+                        state, &[target_name.clone()], "encerrada").await;
                     broadcast_presence(state).await;
                     record_owner_action(state, owner_log_entry(
                         s, "disconnect_session", &target_name, &target_user_id,
@@ -17774,106 +19048,136 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             err_json("Confirme a limpeza para apagar os arquivos órfãos."));
                         return true;
                     }
-                    // Etapa C (49): primeiro apaga os arquivos (só
-                    // caminho seguro dentro de uploads/), depois tira
-                    // registro/contador de quem realmente saiu.
+                    // Itens 18/24: reivindica os órfãos SOB a trava
+                    // (reconfere referência/idade e já tira registro+
+                    // contador) — anexo postado entre coleta e remoção
+                    // não some; arquivo apaga em spawn_blocking, sem
+                    // segurar worker. Se apagar falhar, registro e
+                    // contador voltam (cota consistente, sem dobrar).
                     // Registro com disk_name adulterado ("../../")
                     // perde o registro SEM tocar no caminho apontado.
-                    let orphans = {
-                        let data = state.data.lock().await;
-                        eligible_orphan_uploads(&data, now_ms())
+                    let claimed: Vec<UploadMeta> = {
+                        let mut data = state.data.lock().await;
+                        let now = now_ms();
+                        let ids: Vec<String> = eligible_orphan_uploads(&data, now)
+                            .iter().map(|m| m.id.clone()).collect();
+                        let claimed = take_unreferenced_uploads(&mut data, &ids);
+                        if !claimed.is_empty() {
+                            mark_dirty_now(state);
+                        }
+                        claimed
                     };
-                    let mut files = 0u64;
-                    let mut bytes = 0u64;
-                    let mut removed_ids: Vec<String> = Vec::new();
-                    for m in &orphans {
-                        match safe_upload_path(&state.uploads_dir, &m.disk_name) {
-                            Some(path) => {
-                                match std::fs::remove_file(&path) {
-                                    Ok(()) => {
-                                        files += 1;
-                                        bytes += m.size;
-                                        removed_ids.push(m.id.clone());
-                                    }
-                                    Err(e) if e.kind()
-                                        == std::io::ErrorKind::NotFound =>
-                                    {
-                                        removed_ids.push(m.id.clone());
-                                    }
-                                    Err(_) => {} // ficou: registro fica
+                    let uploads_dir = state.uploads_dir.clone();
+                    let (mut files, mut bytes, failed, stray) =
+                        tokio::task::spawn_blocking(move || {
+                            let mut files = 0u64;
+                            let mut bytes = 0u64;
+                            let mut failed: Vec<UploadMeta> = Vec::new();
+                            for m in claimed {
+                                match safe_upload_path(&uploads_dir, &m.disk_name) {
+                                    Some(path) => match std::fs::remove_file(&path) {
+                                        Ok(()) => { files += 1; bytes += m.size; }
+                                        Err(e) if e.kind()
+                                            == std::io::ErrorKind::NotFound => {}
+                                        Err(_) => failed.push(m),
+                                    },
+                                    None => {}
                                 }
                             }
-                            None => removed_ids.push(m.id.clone()),
-                        }
-                    }
-                    let stray = {
+                            (files, bytes, failed, uploads_dir)
+                        }).await.unwrap_or((0, 0, Vec::new(), state.uploads_dir.clone()));
+                    if !failed.is_empty() {
                         let mut data = state.data.lock().await;
-                        for id in &removed_ids {
-                            if let Some(meta) = data.uploads.remove(id) {
-                                uploads_counter_sub(&mut data, meta.size);
+                        for meta in failed {
+                            if !data.uploads.contains_key(&meta.id) {
+                                uploads_counter_add(&mut data, meta.size);
+                                data.uploads.insert(meta.id.clone(), meta);
                             }
                         }
                         mark_dirty_now(state);
+                    }
+                    // varre subpastas atrás de arquivo sem registro:
+                    // conhecido é relido DEPOIS da reivindicação; a
+                    // varredura em si roda em spawn_blocking (item 24)
+                    let known: HashSet<String> = {
+                        let data = state.data.lock().await;
                         data.uploads.values()
-                            .map(|m| m.disk_name.clone()).collect::<HashSet<String>>()
+                            .map(|m| m.disk_name.clone()).collect()
                     };
-                    // varre subpastas atrás de arquivo sem registro
-                    fn sweep(
-                        dir: &std::path::Path, base: &std::path::Path,
-                        known: &HashSet<String>, files: &mut u64, bytes: &mut u64,
-                        budget: &mut u32,
-                    ) {
-                        if *budget == 0 { return; }
-                        let entries = match std::fs::read_dir(dir) {
-                            Ok(e) => e, Err(_) => return,
-                        };
-                        for entry in entries.flatten() {
-                            if *budget == 0 { return; }
-                            *budget -= 1;
-                            let path = entry.path();
-                            match entry.file_type() {
-                                // symlink nunca é seguido/apagado aqui
-                                Ok(ft) if ft.is_symlink() => {}
-                                Ok(ft) if ft.is_dir() =>
-                                    sweep(&path, base, known, files, bytes, budget),
-                                Ok(ft) if ft.is_file() => {
-                                    let rel = path.strip_prefix(base)
-                                        .map(|p| p.to_string_lossy().replace('\\', "/"))
-                                        .unwrap_or_default();
-                                    if !known.contains(&rel) {
-                                        let old_enough = entry.metadata()
-                                            .and_then(|m| m.modified()).ok()
-                                            .and_then(|t| t.elapsed().ok())
-                                            .map(|age| age.as_millis() as i64
-                                                >= ORPHAN_MIN_AGE_MS)
-                                            .unwrap_or(false);
-                                        if old_enough {
-                                            let size = entry.metadata()
-                                                .map(|m| m.len()).unwrap_or(0);
-                                            if std::fs::remove_file(&path).is_ok() {
-                                                *files += 1;
-                                                *bytes += size;
+                    let (sweep_files, sweep_bytes) =
+                        tokio::task::spawn_blocking(move || {
+                            fn sweep(
+                                dir: &std::path::Path, base: &std::path::Path,
+                                known: &HashSet<String>, files: &mut u64,
+                                bytes: &mut u64, budget: &mut u32,
+                            ) {
+                                if *budget == 0 { return; }
+                                let entries = match std::fs::read_dir(dir) {
+                                    Ok(e) => e, Err(_) => return,
+                                };
+                                for entry in entries.flatten() {
+                                    if *budget == 0 { return; }
+                                    *budget -= 1;
+                                    let path = entry.path();
+                                    match entry.file_type() {
+                                        Ok(ft) if ft.is_symlink() => {}
+                                        Ok(ft) if ft.is_dir() =>
+                                            sweep(&path, base, known, files, bytes, budget),
+                                        Ok(ft) if ft.is_file() => {
+                                            let rel = path.strip_prefix(base)
+                                                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                                                .unwrap_or_default();
+                                            if !known.contains(&rel) {
+                                                let old_enough = entry.metadata()
+                                                    .and_then(|m| m.modified()).ok()
+                                                    .and_then(|t| t.elapsed().ok())
+                                                    .map(|age| age.as_millis() as i64
+                                                        >= ORPHAN_MIN_AGE_MS)
+                                                    .unwrap_or(false);
+                                                if old_enough {
+                                                    let size = entry.metadata()
+                                                        .map(|m| m.len()).unwrap_or(0);
+                                                    if std::fs::remove_file(&path).is_ok() {
+                                                        *files += 1;
+                                                        *bytes += size;
+                                                    }
+                                                }
                                             }
                                         }
+                                        _ => {}
                                     }
                                 }
-                                _ => {}
                             }
-                        }
-                    }
-                    let mut budget = 20_000u32;
-                    sweep(&state.uploads_dir.clone(), &state.uploads_dir.clone(),
-                          &stray, &mut files, &mut bytes, &mut budget);
-                    // reconcilia o contador com o disco (49): arquivo
-                    // solto removido e remoção que falhou não deixam
-                    // a cota mentindo. Com upload em andamento
-                    // (reserva), não reconcilia agora.
+                            let mut files = 0u64;
+                            let mut bytes = 0u64;
+                            let mut budget = 20_000u32;
+                            sweep(&stray.clone(), &stray, &known,
+                                  &mut files, &mut bytes, &mut budget);
+                            (files, bytes)
+                        }).await.unwrap_or((0, 0));
+                    files += sweep_files;
+                    bytes += sweep_bytes;
+                    // reconcilia o contador com o disco (49) sem race
+                    // (item 18): só grava se registro/reserva não
+                    // mudaram durante a medição — upload no meio não
+                    // é contado dobrado nem apagado da conta.
                     if *lock_std(&state.uploads_reserved_bytes) == 0 {
+                        let registry_before = {
+                            let data = state.data.lock().await;
+                            (data.uploads.len() as u64,
+                             data.uploads.values().map(|m| m.size).sum::<u64>())
+                        };
+                        let dir = state.uploads_dir.clone();
                         let (disk_files, disk_bytes) =
-                            dir_stats(&state.uploads_dir);
+                            tokio::task::spawn_blocking(move || dir_stats(&dir))
+                                .await.unwrap_or((0, 0));
                         let mut data = state.data.lock().await;
-                        if data.uploads_total_files != disk_files
-                            || data.uploads_total_bytes != disk_bytes
+                        let registry_now = (data.uploads.len() as u64,
+                            data.uploads.values().map(|m| m.size).sum::<u64>());
+                        if registry_now == registry_before
+                            && *lock_std(&state.uploads_reserved_bytes) == 0
+                            && (data.uploads_total_files != disk_files
+                                || data.uploads_total_bytes != disk_bytes)
                         {
                             data.uploads_total_files = disk_files;
                             data.uploads_total_bytes = disk_bytes;
@@ -18344,7 +19648,14 @@ async fn main() {
             .map(|p| p.join("uploads"))
             .unwrap_or_else(|| std::path::PathBuf::from("uploads")),
     };
-    let _ = std::fs::create_dir_all(uploads_dir.join("avatars"));
+    // item 82: falha aqui não é silenciosa — chat sobe, mas upload
+    // vai falhar; avisa claro onde conferir
+    if let Err(e) = std::fs::create_dir_all(uploads_dir.join("avatars")) {
+        eprintln!("AVISO: não consegui criar a pasta de uploads {} ({}).",
+            uploads_dir.display(), e);
+        eprintln!("O chat funciona, mas enviar arquivo/avatar vai falhar até");
+        eprintln!("a pasta existir e ser gravável.");
+    }
 
     // trava de instância (item 50): dois FST com o mesmo data.json
     // se sobrescreveriam; o segundo é recusado com explicação.
@@ -18393,14 +19704,21 @@ async fn main() {
         || loaded.uploads_total_bytes != disk_bytes;
     loaded.uploads_total_files = disk_files;
     loaded.uploads_total_bytes = disk_bytes;
-    if pruned || counter_changed || load_needs_save {
-        save_data(&data_file, &loaded);
-    }
     // sala AFK existe desde a subida (data antigo ganha a sala "AFK")
     // + ordem dos canais gravada (data antigo vira lista na ordem atual)
     let layout_changed = normalize_channel_layout(&mut loaded);
-    if ensure_afk_channel(&mut loaded).1 || layout_changed {
-        save_data(&data_file, &loaded);
+    let afk_changed = ensure_afk_channel(&mut loaded).1;
+    if pruned || counter_changed || load_needs_save || afk_changed || layout_changed {
+        // item 82: save da subida conferido — se não grava, NÃO sobe
+        // com estado que se perderia/corromperia no próximo save;
+        // erro claro, trava liberada, data.json original intacto
+        if !save_data(&data_file, &loaded) {
+            eprintln!("ERRO: não consegui gravar {} na subida.", data_file);
+            eprintln!("O servidor NÃO sobe p/ não perder/corromper dados.");
+            eprintln!("Confira espaço em disco e permissão de escrita na pasta.");
+            release_instance_lock(&instance_lock);
+            std::process::exit(1);
+        }
     }
     let senha_cred = resolve_credential(senha.clone(), loaded.server_password_hash.clone());
     let dono_cred = resolve_credential(dono_senha.clone(), loaded.owner_password_hash.clone());
@@ -18471,6 +19789,18 @@ async fn main() {
         automod_flood: std::sync::Mutex::new(HashMap::new()),
         last_runtime_prune_ms: std::sync::Mutex::new(0),
         http_permits: Arc::new(tokio::sync::Semaphore::new(MAX_HTTP_CONCURRENT)),
+        pending_sessions: std::sync::Mutex::new(HashMap::new()),
+        revoke_epoch: AtomicU64::new(0),
+        senha_epoch: AtomicU64::new(0),
+        dono_epoch: AtomicU64::new(0),
+        password_change_lock: Mutex::new(()),
+        hash_priority_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+        push_permits: Arc::new(tokio::sync::Semaphore::new(PUSH_MAX_CONCURRENT)),
+        push_global_log: std::sync::Mutex::new(Vec::new()),
+        link_preview_tasks: AtomicUsize::new(0),
+        presence_coalesce: std::sync::Mutex::new((0, false)),
+        snapshot_last: std::sync::Mutex::new(HashMap::new()),
+        save_flush_lock: Mutex::new(()),
     });
 
     // chave VAPID gerada na subida (item 81): /api/config público
@@ -18535,6 +19865,9 @@ async fn main() {
             eprintln!("ERRO: não consegui abrir a porta {} ({}).", port, e);
             eprintln!("Provavelmente já tem um FST aberto, ou outro programa usando a porta.");
             eprintln!("Feche o outro programa ou rode com outra porta: FST_PORT=3001");
+            // item 82: libera a trava — sem isso a próxima subida
+            // acusava "já tem FST aberto" com este processo morto
+            release_instance_lock(&instance_lock);
             std::process::exit(1);
         }
     };
@@ -19126,27 +20459,35 @@ mod tests {
     fn ip_real_atras_do_tunel() {
         let loopback: IpAddr = "127.0.0.1".parse().unwrap();
         let lan: IpAddr = "192.168.0.10".parse().unwrap();
-        // atrás do cloudflared (peer loopback): vale o Cf-Connecting-Ip
-        assert_eq!(client_ip(loopback, Some("203.0.113.7"), None, false), "203.0.113.7");
+        // atrás do cloudflared (peer loopback + Host do link
+        // publicado): vale o Cf-Connecting-Ip
+        assert_eq!(client_ip(loopback, Some("203.0.113.7"), None, false, true), "203.0.113.7");
         assert_eq!(
-            client_ip(loopback, None, Some("203.0.113.7, 10.0.0.1"), false),
+            client_ip(loopback, None, Some("203.0.113.7, 10.0.0.1"), false, true),
             "203.0.113.7"
         );
-        assert_eq!(client_ip(loopback, Some("lixo"), None, false), "127.0.0.1");
+        assert_eq!(client_ip(loopback, Some("lixo"), None, false, true), "127.0.0.1");
+        // item 79: loopback SEM link publicado não confia em
+        // cabeçalho forjado (processo/site local)
+        assert_eq!(client_ip(loopback, Some("203.0.113.7"), None, false, false), "127.0.0.1");
+        assert_eq!(
+            client_ip(loopback, None, Some("203.0.113.7"), false, false),
+            "127.0.0.1"
+        );
         // conexão direta: cabeçalho forjado é ignorado
         assert_eq!(
-            client_ip(lan, Some("203.0.113.7"), Some("203.0.113.7"), false),
+            client_ip(lan, Some("203.0.113.7"), Some("203.0.113.7"), false, false),
             "192.168.0.10"
         );
         // Etapa D (61): trust_proxy (Caddy) ignora Cf-Connecting-Ip
         // forjável e vale o X-Forwarded-For que o proxy sobrescreve
         let caddy: IpAddr = "172.18.0.3".parse().unwrap();
         assert_eq!(
-            client_ip(caddy, Some("198.51.100.9"), Some("203.0.113.7"), true),
+            client_ip(caddy, Some("198.51.100.9"), Some("203.0.113.7"), true, false),
             "203.0.113.7"
         );
         assert_eq!(
-            client_ip(caddy, Some("198.51.100.9"), None, true),
+            client_ip(caddy, Some("198.51.100.9"), None, true, false),
             "172.18.0.3"
         );
     }
@@ -19489,6 +20830,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(1024);
         let mut h = ClientHandle {
             tx,
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
             closed: Arc::new(AtomicBool::new(false)),
             hold: Arc::new(std::sync::Mutex::new(None)),
             presence: Presence {
@@ -20035,6 +21377,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(1024);
         ClientHandle {
             tx,
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
             closed: Arc::new(AtomicBool::new(false)),
             hold: Arc::new(std::sync::Mutex::new(None)),
             presence: Presence {
@@ -20099,6 +21442,18 @@ mod tests {
             automod_flood: std::sync::Mutex::new(HashMap::new()),
             last_runtime_prune_ms: std::sync::Mutex::new(0),
             http_permits: Arc::new(tokio::sync::Semaphore::new(MAX_HTTP_CONCURRENT)),
+        pending_sessions: std::sync::Mutex::new(HashMap::new()),
+        revoke_epoch: AtomicU64::new(0),
+        senha_epoch: AtomicU64::new(0),
+        dono_epoch: AtomicU64::new(0),
+        password_change_lock: Mutex::new(()),
+        hash_priority_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+        push_permits: Arc::new(tokio::sync::Semaphore::new(PUSH_MAX_CONCURRENT)),
+        push_global_log: std::sync::Mutex::new(Vec::new()),
+        link_preview_tasks: AtomicUsize::new(0),
+        presence_coalesce: std::sync::Mutex::new((0, false)),
+        snapshot_last: std::sync::Mutex::new(HashMap::new()),
+        save_flush_lock: Mutex::new(()),
         })
     }
 
@@ -20342,6 +21697,152 @@ mod tests {
         assert_eq!(snap["overview"]["private_channels"], 1);
         assert_eq!(snap["overview"]["in_voice"], 2);
         assert_eq!(snap["owner_log"][0]["detail"], "motivo secreto");
+    }
+
+
+    // --- auditoria pós-2.19.2 (servidor): regressões 1/2/3 + baratas ---
+    fn test_session(name: &str, user_id: &str, is_owner: bool) -> Session {
+        Session {
+            client_id: "c-teste".into(), user_id: user_id.into(),
+            name: name.into(), ip: String::new(), user_agent: String::new(),
+            authed: true, is_owner, device_verified: true,
+            recent_msgs: Vec::new(), recent_admin: Vec::new(),
+            recent_announcements: Vec::new(),
+            rules_pending: Arc::new(AtomicBool::new(false)),
+            last_preview_ms: 0, flood_pause_until_ms: 0,
+            event_rates: HashMap::new(), rate_warned_at_ms: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn hello_pendente_cai_com_ban_e_revogar_de_novo_tenta_de_novo() {
+        // item 1: hello em andamento (pendente nomeada) é derrubado
+        // pelo ban/kick mesmo sem sessão nomeada ainda
+        let state = test_state(default_data(), "data.json".into());
+        register_pending(&state, "pendente-1");
+        pending_begin_hello(&state, "pendente-1", "Ze", "uid-ze");
+        let dropped = disconnect_identity(&state, "Ze", "uid-ze",
+            "{\"event\":\"session_revoked\"}".into()).await;
+        assert_eq!(dropped, 1);
+        assert!(session_revoked(&state, "pendente-1"));
+        // segunda revogação de convite continua tentando: pendente
+        // nova com o mesmo convite cai na revogação repetida
+        register_pending(&state, "pendente-2");
+        pending_begin_hello(&state, "pendente-2", "Bia", "uid-bia");
+        pending_update(&state, "pendente-2", |p| {
+            p.invite_hash = "hash-convite".into();
+        });
+        let dropped = disconnect_pending_where(&state, "", "{}", |p| {
+            p.invite_hash == "hash-convite"
+        });
+        assert_eq!(dropped, 1);
+        assert!(session_revoked(&state, "pendente-2"));
+    }
+
+    #[tokio::test]
+    async fn troca_de_senha_invalida_geracao_do_hello_e_do_dono() {
+        // item 2: geração capturada no início difere depois da
+        // troca — conclusão do hello/owner_login recusa a antiga
+        let state = test_state(default_data(), "data.json".into());
+        register_pending(&state, "pendente-1");
+        pending_begin_hello(&state, "pendente-1", "Rafa", "uid-rafa");
+        let (_, senha0, dono0) = pending_epochs(&state);
+        state.dono_epoch.fetch_add(1, Ordering::Relaxed);
+        let (_, _, dono1) = pending_epochs(&state);
+        assert_ne!(dono0, dono1);
+        state.senha_epoch.fetch_add(1, Ordering::Relaxed);
+        let (_, senha1, _) = pending_epochs(&state);
+        assert_ne!(senha0, senha1);
+        // pendente guarda a geração do início do hello
+        let p = lock_std(&state.pending_sessions)
+            .get("pendente-1").cloned().unwrap();
+        assert_eq!(p.dono_epoch, dono0);
+        assert_eq!(p.senha_epoch, senha0);
+    }
+
+    #[tokio::test]
+    async fn castigo_barra_participacao_mas_nao_o_dono() {
+        // item 3: participation_block é a trava de voz/sinal/
+        // perfil/YouTube/typing/apagar; dono isento
+        let mut data = default_data();
+        data.timeouts.insert("ze".into(), TimeoutRecord {
+            name: "Ze".into(), user_id: "uid-ze".into(),
+            until_ms: now_ms() + 600_000, reason: String::new(), by: String::new(),
+        });
+        let state = test_state(data, "data.json".into());
+        let ze = test_session("Ze", "uid-ze", false);
+        assert!(participation_block(&state, &ze, "entrar na voz").await.is_some());
+        // apelido novo no mesmo aparelho continua de castigo
+        let ze2 = test_session("ZeNovo", "uid-ze", false);
+        assert!(participation_block(&state, &ze2, "digitar").await.is_some());
+        let dono = test_session("Rafa", "uid-rafa", true);
+        assert!(participation_block(&state, &dono, "entrar na voz").await.is_none());
+        let bia = test_session("Bia", "uid-bia", false);
+        assert!(participation_block(&state, &bia, "entrar na voz").await.is_none());
+    }
+
+    #[test]
+    fn auditoria_servidor_baratas() {
+        // 21: modo lento é manage_channels, não timeout
+        assert_eq!(permission_for_action("set_slowmode"), Some("manage_channels"));
+        assert_eq!(permission_for_action("timeout"), Some("timeout"));
+        // 81: ausência de permissions != lista vazia
+        assert!(permissions_from_json(&serde_json::json!({})).is_none());
+        assert_eq!(permissions_from_json(
+            &serde_json::json!({"permissions": []})), Some(Vec::new()));
+        // 25: IPv6 allowlist
+        assert!(is_public_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!is_public_ip("64:ff9b::a9fe:a9fe".parse().unwrap())); // NAT64
+        assert!(!is_public_ip("2001:db8::1".parse().unwrap())); // documentação
+        assert!(!is_public_ip("fe80::1".parse().unwrap()));
+        assert!(!is_public_ip("fd00::1".parse().unwrap()));
+        assert!(!is_public_ip("2002:7f00:1::1".parse().unwrap())); // 6to4 loopback
+        // 79: sem Origin, Host ruim não passa; localhost passa
+        assert!(!origin_allowed(None, Some("evil.example"), &[]));
+        assert!(origin_allowed(None, Some("localhost:3000"), &[]));
+        assert!(!origin_allowed(None, None, &[]));
+        // 71: teto de usuários por reação na normalização
+        let mut reactions = vec![Reaction {
+            emoji: "👍".into(),
+            users: (0..150).map(|i| format!("u{}", i)).collect(),
+            names: (0..150).map(|i| format!("N{}", i)).collect(),
+        }];
+        let mut changed = false;
+        normalize_reactions(&mut reactions, &mut changed);
+        assert_eq!(reactions[0].users.len(), MAX_REACTION_USERS);
+        assert_eq!(reactions[0].names.len(), MAX_REACTION_USERS);
+        assert_eq!(reactions[0].names[0], "N0");
+        // 73: untimeout remove castigo de apelido antigo
+        let mut data = default_data();
+        data.known_users.insert("zeantigo\nuid-ze".into(), KnownUser {
+            name: "ZeAntigo".into(), user_id: "uid-ze".into(),
+            first_seen_at: 0, last_seen_at: 0,
+        });
+        data.timeouts.insert("zeantigo".into(), TimeoutRecord {
+            name: "ZeAntigo".into(), user_id: "uid-ze".into(),
+            until_ms: now_ms() + 600_000, reason: String::new(), by: String::new(),
+        });
+        assert!(remove_timeouts_for(&mut data, "ZeNovo", "uid-ze"));
+        assert!(data.timeouts.is_empty());
+    }
+
+    #[test]
+    fn salvage_mensagem_ruim_nao_derruba_canal() {
+        // item 20: uma mensagem inválida no canal, resto fica
+        let mut data = default_data();
+        let chan = data.channels.iter()
+            .find(|c| c.kind == "text").unwrap().id.clone();
+        data.messages.insert(chan.clone(), vec![
+            msg250("m1", "Bia", "u2", "fica", 10),
+            msg250("m2", "Bia", "u2", "também fica", 20),
+        ]);
+        let mut value = serde_json::to_value(&data).unwrap();
+        value["messages"][&chan][0]["timestamp"] = serde_json::json!("lixo");
+        value["server"]["name"] = serde_json::json!(12345);
+        let (back, dropped) = parse_data_partial(&value.to_string()).unwrap();
+        assert!(!dropped.is_empty());
+        assert_eq!(back.messages[&chan].len(), 2);
+        assert_eq!(back.messages[&chan][1].content, "também fica");
     }
 
     #[tokio::test]
@@ -21746,6 +23247,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(cap);
         (SenderParts {
             tx,
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
             force_close: Arc::new(Notify::new()),
             closed: Arc::new(AtomicBool::new(false)),
             hold: Arc::new(std::sync::Mutex::new(None)),

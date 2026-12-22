@@ -1459,6 +1459,91 @@ infra; E: caça final a irmãos/regressões e este pacote.
 
 ---
 
+### 🩹 Auditoria pós-2.19.2 — tudo arrumado (2.20.0)
+
+Só correções, nada novo. Pacote **único e cumulativo sobre a
+2.19.3**: os 87 itens da auditoria feita depois da 2.19.2, em
+três etapas — servidor; cliente web; app de PC, scripts e infra.
+O `tauri.conf.json` continua **fora do pacote** (o seu tem a chave
+do updater): quem migra o seu arquivo é o publicar/compilar, que
+agora também deixa **um instalador só (NSIS)**.
+
+- **Servidor (itens 1–3, 17–28, 69–82)** — ban/kick/revogar
+  convite derruba também quem ainda está no meio do login, e
+  trocar a senha invalida login de dono/entrada começado antes;
+  **castigo barra de verdade** voz, upload, sinalização, perfil,
+  YouTube juntos, digitando e apagar (o dono continua isento), inclusive
+  trocando só o apelido no mesmo aparelho; **modo lento é
+  permissão de gerenciar canais**, não castigo — quem só pode
+  castigar não muda mais o modo lento; campo vazio de
+  senha/código não conta como tentativa errada; anexo de
+  mensagem podada morre junto (sem órfão no disco nem no
+  contador); salvamento serializado com geração (save velho
+  nunca sobrescreve o novo) e mensagem inválida no `data.json`
+  não derruba o canal inteiro; filas e presença com teto em
+  bytes e coalescência; download/upload/backup fora das threads
+  principais com prazo total; prévia de link só para IP público
+  de verdade (allowlist IPv6, NAT64/6to4/documentação fora) com
+  teto de tarefas; push com teto global de envios; mover para
+  AFK ou entrar em outra sala encerra a chamada DM; invisível
+  aparece offline também para moderador e fora dos contadores;
+  e os limites finos (teto de reação por emoji, retry do título
+  do YouTube, vaga prioritária de senha para o dono, Host
+  conferido mesmo sem Origin, regras pendentes acompanhando a
+  sessão, upload só do mesmo aparelho, subida que não grava não
+  sobe em silêncio).
+- **Cliente web (itens 16, 29–35, 55–68)** — permissão de
+  microfone/câmera que falha, rejeita ou já vem negada não trava
+  a tela; foco volta ao compositor depois do upload (sem roubar
+  de modal aberto); tela cheia com plano B (Safari antigo
+  inclusive — **login em Safari antigo voltou a funcionar**);
+  memória do chat com teto e janela de mensagens limitada sem
+  perder a mensagem citada; navegação por teclado (roving) em
+  reação/citação/anexo; estatísticas de conexão um ciclo por
+  vez; anexo que falhou reenvia sozinho quando é seguro e pede
+  confirmação quando não é; editar para vazio avisa em vez de
+  cancelar em silêncio; toast pausa em aba oculta; indicador de
+  falando sem vazar analisador; textos e rótulos corrigidos
+  (mouse só no apertar-para-falar); `accept` do upload igual à
+  validação do servidor; arrastar arquivo para a conversa
+  inteira, com modal bloqueando; Esc cancela edição/resposta de
+  qualquer foco; offline sem imagem externa; CSS com plano B
+  (`vh` antes de `dvh`, `color-mix`, `:has`); acessibilidade
+  (`aria-controls`/`labelledby`/`describedby` resolvendo).
+- **App de PC, scripts e infra (itens 4–15, 36–54, 83–87)** —
+  placeholder ou chave vazia do updater **não chega à
+  publicação** e o preparar valida o que gravou; página só manda
+  comando ao app se for o servidor salvo, com capability enxuta
+  na tela local; publicação só leva arquivo da **allowlist**,
+  com varredura de conteúdo suspeito (chave privada/senha
+  literal barra antes do commit, sem `git add -A`); link do
+  túnel isolado, com vigia e **limpeza ao fechar**; cloudflared
+  conferido por hash a cada uso; CI testa em todo push/PR só
+  com leitura, tag estrita conferida contra a versão dos
+  arquivos, release nasce rascunho e só vira "latest" completa,
+  segredo de assinatura isolado; senha de dono diferente da do
+  servidor, **senha gerada mais forte** e porta conferida antes
+  de subir; tela local do app com timeout que cobre o corpo,
+  salvar sem reverter o que a página sincronizou (nem edição
+  feita durante o salvar) e conectar manual que falha retoma a
+  busca automática sem salvar endereço morto; `.bat`/`.ps1` com
+  CRLF garantido no checkout; publicar retoma de onde parou
+  (commit/tag/push parcial) e o reparo do `tauri.conf.json`
+  confere a estrutura e grava com fsync; nuvem com HTTPS
+  externo, coturn e Caddy revisados; **instalador só NSIS**
+  (quem tinha o MSI desinstala uma vez — ver `desktop/README.md`),
+  toolchain do Rust e Node pinadas (`rust-toolchain.toml`,
+  `.nvmrc`) e `npm ci` no lugar de install solto.
+
+**Mudanças de comportamento para avisar a turma** — modo lento
+agora exige permissão de gerenciar canais; castigo vale também
+na voz, no upload e no YouTube juntos; instalador do app só
+NSIS (MSI antigo: desinstalar uma vez); senha gerada pelos
+scripts mais forte; link do túnel é limpo ao fechar o servidor;
+login em Safari antigo voltou.
+
+---
+
 ## ⚠️ Limites honestos (importante)
 
 1. **Microfone/câmera/tela exigem `localhost` ou HTTPS.** É regra do

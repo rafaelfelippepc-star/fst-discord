@@ -4,12 +4,30 @@
 # forjado. O servidor roda com FST_TRUST_PROXY=1 no compose (porta
 # 3000 nao publicada, so o Caddy alcanca) e nesse modo confia SO no
 # X-Forwarded-For daqui — Cf-Connecting-Ip e ignorado no client_ip.
+# Limites/timeouts (54): corpo um pouco acima do teto de upload do
+# servidor (10 MB), cabecalho nao pode pendurar, discagem/resposta
+# com prazo; WebSocket nao tem timeout de ociosidade aqui.
+{
+	servers {
+		timeouts {
+			read_header 10s
+		}
+	}
+}
 {$DOMAIN} {
+	request_body {
+		max_size 12MB
+	}
 	reverse_proxy fst:3000 {
 		header_up X-Forwarded-For {http.request.remote.host}
 		header_up X-Real-IP {http.request.remote.host}
 		header_up X-Forwarded-Proto {http.request.scheme}
 		header_up X-Forwarded-Host {http.request.host}
 		header_up -Cf-Connecting-Ip
+		flush_interval -1
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 30s
+		}
 	}
 }

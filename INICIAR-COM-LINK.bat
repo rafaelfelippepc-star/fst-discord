@@ -14,7 +14,8 @@ rem  prontos para mandar aos amigos. Ctrl+C ou fechar esta
 rem  janela encerra servidor e tunel juntos (mesma janela).
 rem  Senha: neste modo ela e EXIGIDA. Se FST_SENHA nao estiver
 rem  definida, uma senha forte e legivel (4 palavras de uma lista
-rem  de 128 + numero de 4 digitos, sorteados com o RNG
+rem  de 128 (6 palavras) + numero de 4 digitos (~55 bits),
+rem  sorteados com o RNG
 rem  criptografico do .NET) e gerada so para esta ligacao e
 rem  mostrada aqui. FST_DONO_SENHA e opcional e
 rem  nunca e gerada sozinha (o script oferece definir).
@@ -42,6 +43,18 @@ if errorlevel 1 (
 )
 
 if not defined FST_PORT set "FST_PORT=3000"
+rem Porta validada (47): so numero 1-65535, senao netstat/curl/
+rem cloudflared receberiam texto qualquer.
+echo !FST_PORT!| findstr /R "^[0-9][0-9]*$" >nul
+if errorlevel 1 (
+  echo [ERRO] FST_PORT invalida: "!FST_PORT!" ^(use um numero, ex.: 3000^).
+  pause
+  exit /b 1
+)
+set /a PORTA_NUM=!FST_PORT! 2>nul
+if !PORTA_NUM! LSS 1 ( echo [ERRO] FST_PORT fora da faixa 1-65535. & pause & exit /b 1 )
+if !PORTA_NUM! GTR 65535 ( echo [ERRO] FST_PORT fora da faixa 1-65535. & pause & exit /b 1 )
+set "FST_PORT=!PORTA_NUM!"
 rem Modo link: servidor SO em loopback (2.9.3, item 31) - a LAN nao
 rem alcanca por HTTP puro contornando o tunel HTTPS.
 set "FST_BIND=127.0.0.1"
@@ -59,12 +72,12 @@ if not errorlevel 1 (
 )
 
 rem Senha do servidor: exigida neste modo; gera uma forte e legivel se nao
-rem houver: 4 palavras de uma lista de 128 + numero de 4 digitos
-rem (128^4 x 9000 = 2,4 trilhoes de combinacoes), sorteados com o RNG
+rem houver: 6 palavras de uma lista de 128 + numero de 4 digitos
+rem (128^6 x 9000 = ~55 bits de entropia), sorteados com o RNG
 rem criptografico do .NET (RandomNumberGenerator), nao com Get-Random.
 set "SENHA_GERADA=0"
 if not defined FST_SENHA (
-  for /f "delims=" %%S in ('powershell -NoProfile -Command "$p=@('gato','lobo','raposa','coruja','tigre','panda','falcao','urso','cervo','lontra','zebra','girafa','macaco','coelho','tartaruga','pinguim','baleia','golfinho','polvo','caranguejo','borboleta','abelha','formiga','aranha','cavalo','vaca','porco','galinha','pato','cisne','aguia','corvo','rio','mar','lago','cachoeira','montanha','vale','floresta','deserto','praia','ilha','vulcao','geleira','nuvem','chuva','vento','trovao','relampago','estrela','lua','sol','cometa','planeta','galaxia','aurora','pedra','cristal','diamante','rubi','esmeralda','safira','perola','ouro','prata','cobre','ferro','madeira','bambu','palha','algodao','linho','cafe','cacau','canela','baunilha','limao','laranja','morango','banana','manga','abacaxi','uva','pera','maca','pessego','ameixa','kiwi','mel','acucar','sal','pimenta','alho','cebola','tomate','cenoura','barco','trem','aviao','bicicleta','foguete','balao','ponte','farol','castelo','cabana','torre','jardim','parque','praca','rua','avenida','livro','mapa','chave','sino','tambor','violao','piano','flauta','danca','festa','jogo','sonho','viagem','tesouro','magia','arco'); $b=New-Object byte[] 10; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); $w=0..3 | ForEach-Object { $p[[BitConverter]::ToUInt16($b,$_*2) %% $p.Count] }; '{0}-{1}' -f ($w -join '-'),(1000 + ([BitConverter]::ToUInt16($b,8) %% 9000))"') do set "FST_SENHA=%%S"
+  for /f "delims=" %%S in ('powershell -NoProfile -Command "$p=@('gato','lobo','raposa','coruja','tigre','panda','falcao','urso','cervo','lontra','zebra','girafa','macaco','coelho','tartaruga','pinguim','baleia','golfinho','polvo','caranguejo','borboleta','abelha','formiga','aranha','cavalo','vaca','porco','galinha','pato','cisne','aguia','corvo','rio','mar','lago','cachoeira','montanha','vale','floresta','deserto','praia','ilha','vulcao','geleira','nuvem','chuva','vento','trovao','relampago','estrela','lua','sol','cometa','planeta','galaxia','aurora','pedra','cristal','diamante','rubi','esmeralda','safira','perola','ouro','prata','cobre','ferro','madeira','bambu','palha','algodao','linho','cafe','cacau','canela','baunilha','limao','laranja','morango','banana','manga','abacaxi','uva','pera','maca','pessego','ameixa','kiwi','mel','acucar','sal','pimenta','alho','cebola','tomate','cenoura','barco','trem','aviao','bicicleta','foguete','balao','ponte','farol','castelo','cabana','torre','jardim','parque','praca','rua','avenida','livro','mapa','chave','sino','tambor','violao','piano','flauta','danca','festa','jogo','sonho','viagem','tesouro','magia','arco'); $rng=[Security.Cryptography.RandomNumberGenerator]::Create(); $w=1..6 | ForEach-Object { $b=New-Object byte[] 2; $rng.GetBytes($b); $p[[BitConverter]::ToUInt16($b,0) %% $p.Count] }; do { $b=New-Object byte[] 4; $rng.GetBytes($b); $n=[BitConverter]::ToUInt32($b,0) } while ($n -ge 4294950000); '{0}-{1}' -f ($w -join '-'),(1000 + ($n %% 9000))"') do set "FST_SENHA=%%S"
   if not defined FST_SENHA (
     echo [ERRO] Nao consegui gerar senha forte ^(PowerShell/RNG indisponivel^).
     echo        Nao vou expor o servidor na internet com senha fraca
@@ -82,7 +95,18 @@ if not defined FST_DONO_SENHA (
   rem Etapa D (57): leitura OCULTA via PowerShell SecureString -
   rem a senha de dono nao aparece na tela/print enquanto digita.
   set "DONO_TMP="
-  for /f "delims=" %%S in ('powershell -NoProfile -Command "$s=Read-Host 'Quer definir senha de dono agora? Digite (oculto) e Enter (ou so Enter para pular)' -AsSecureString; [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))"') do set "DONO_TMP=%%S"
+  rem Prefixo OK: + eol= : senha comecando com ; ou espaco nao some
+  rem na captura do for /f (47), e digitou-mas-perdeu vira erro,
+  rem nunca "segue sem dono" em silencio.
+  for /f "delims= eol=" %%S in ('powershell -NoProfile -Command "$s=Read-Host 'Quer definir senha de dono agora? Digite (oculto) e Enter (ou so Enter para pular)' -AsSecureString; 'OK:' + [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))"') do set "DONO_TMP=%%S"
+  if not defined DONO_TMP (
+    echo [ERRO] Nao consegui ler a senha de dono ^(PowerShell indisponivel^).
+    echo        Nao vou seguir sem dono em silencio: defina
+    echo        FST_DONO_SENHA no seu atalho ou rode de novo.
+    pause
+    exit /b 1
+  )
+  set "DONO_TMP=!DONO_TMP:~3!"
   if defined DONO_TMP (
     set "FST_DONO_SENHA=!DONO_TMP!"
     set "DONO_TMP="
@@ -92,6 +116,18 @@ if not defined FST_DONO_SENHA (
     echo no seu atalho FORA do repositorio ^(nunca commite a senha^).
   )
   echo.
+)
+
+rem Senha de dono igual a do servidor e barrada (14): quem tem a
+rem dos amigos viraria dono. Comparacao no PowerShell, sem ecoar.
+if defined FST_DONO_SENHA (
+  powershell -NoProfile -Command "if ($env:FST_DONO_SENHA -eq $env:FST_SENHA) { exit 1 } else { exit 0 }"
+  if errorlevel 1 (
+    echo [ERRO] A senha de dono nao pode ser igual a senha do servidor.
+    echo        Escolha uma senha de dono diferente e clique de novo.
+    pause
+    exit /b 1
+  )
 )
 
 echo Compilando o servidor ^(na primeira vez demora alguns minutos^)...
@@ -202,6 +238,22 @@ rem --- sobe o tunel HTTPS ---
 set "LINK="
 set "TUNEL_PID="
 if "!TUNEL_OK!"=="1" (
+  rem Re-hash IMEDIATAMENTE antes de rodar (10): binario trocado
+  rem depois da conferencia inicial nao roda.
+  set "CF_HASH_FINAL="
+  for /f "delims=" %%H in ('powershell -NoProfile -Command "(Get-FileHash 'ferramentas\cloudflared.exe' -Algorithm SHA256).Hash.ToLower()"') do set "CF_HASH_FINAL=%%H"
+  if not "!CF_HASH_FINAL!"=="!CF_SHA256!" (
+    echo [ERRO] O cloudflared mudou depois da conferencia ^(SHA-256 nao
+    echo        confere^): NAO vou rodar o tunel. Apague
+    echo        ferramentas\cloudflared.exe e clique de novo p/ baixar
+    echo        a versao fixada conferida.
+    set "TUNEL_OK=0"
+  )
+)
+if "!TUNEL_OK!"=="1" (
+  rem Tunel orfao de ligacao anterior (mesmo exe+porta) e encerrado
+  rem antes, p/ o PID novo nao ser confundido com o velho (46).
+  powershell -NoProfile -Command "$exe=(Resolve-Path 'ferramentas\cloudflared.exe').Path; Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.ExecutablePath -eq $exe -and $_.CommandLine -like '*tunnel --url http://127.0.0.1:%PORTA%*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
   if exist "ferramentas\cloudflared.log" del "ferramentas\cloudflared.log"
   if exist "ferramentas\cloudflared-erro.log" del "ferramentas\cloudflared-erro.log"
   start "FST tunel" /min /b ferramentas\cloudflared.exe tunnel --url http://127.0.0.1:%PORTA% --no-autoupdate > ferramentas\cloudflared.log 2> ferramentas\cloudflared-erro.log
@@ -242,13 +294,11 @@ if defined LINK (
   echo   Confira sua internet e clique de novo para o link.
   echo   Detalhes do tunel em: ferramentas\cloudflared-erro.log
 )
-rem --- publica o link atual (ou limpa o velho) com guardas (56) ---
+rem --- publica o link atual (ou limpa o velho) ---
 rem O arquivo local e sempre gravado: o servidor libera o host EXATO
-rem dele (item 7). Publicar exige branch main, nenhum commit local
-rem alheio na frente do origin/main (push nao leva commit anterior
-rem junto), commit SO do link-atual.txt e push HEAD:main.
+rem dele. Publicar e commit isolado sobre o origin/main (item 8):
+rem nao exige branch/atraso limpo e nunca leva commit alheio.
 if defined LINK (
-  > link-atual.txt echo !LINK!
   rem Confirma o link por fora antes de anunciar (64)
   set "LINK_OK=0"
   for /L %%i in (1,1,15) do (
@@ -260,13 +310,24 @@ if defined LINK (
   if "!LINK_OK!"=="0" echo [AVISO] Link gerado, mas ainda nao confirmou por fora; pode ser propagacao do tunel.
   call :publica_link
 ) else (
-  type nul > link-atual.txt
   call :publica_link
 )
 
 echo ==================================================
 echo Deixe esta janela ABERTA. Encerrar tudo: Ctrl+C ou fechar a janela.
 echo.
+
+rem Vigia (9/46): fechar esta janela/Ctrl+C ou o servidor morrer
+rem limpa o link publicado e encerra orfaos, mesmo que este .bat
+rem nao consiga rodar a limpeza.
+set "PAI_PID="
+rem O pai do PowerShell e o cmd /c do for; o avo e o cmd deste .bat.
+for /f "delims=" %%P in ('powershell -NoProfile -Command "$pai=(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId; (Get-CimInstance Win32_Process -Filter \"ProcessId=$pai\").ParentProcessId"') do set "PAI_PID=%%P"
+if defined PAI_PID (
+  set "TUNEL_PID_ARG=0"
+  if defined TUNEL_PID set "TUNEL_PID_ARG=!TUNEL_PID!"
+  start "" powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -PaiPid !PAI_PID! -ServidorPid !SERVIDOR_PID! -TunelPid !TUNEL_PID_ARG!
+)
 
 start "" "http://localhost:%PORTA%"
 
@@ -282,7 +343,7 @@ if defined TUNEL_PID (
       set "TUNEL_AVISADO=1"
       echo [AVISO] O tunel caiu - o link parou, mas o servidor local
       echo         continua em http://localhost:%PORTA%. Ctrl+C encerra.
-      type nul > link-atual.txt
+      set "LINK="
       call :publica_link
     )
   )
@@ -298,55 +359,19 @@ if defined TUNEL_PID (
   powershell -NoProfile -Command "$exe=(Resolve-Path 'ferramentas\cloudflared.exe').Path; $p=Get-Process -Id !TUNEL_PID! -ErrorAction SilentlyContinue; if ($p -and $p.Path -eq $exe) { exit 0 } else { exit 1 }"
   if not errorlevel 1 taskkill /PID !TUNEL_PID! /T /F >nul 2>nul
 )
-type nul > link-atual.txt
+set "LINK="
 call :publica_link
 echo FST encerrado. O link parou de funcionar.
 pause
 exit /b 1
 
-rem --- sub-rotina: publica link-atual.txt com guardas (56) ---
+rem --- sub-rotina: publica/limpa o link (commit isolado, item 8) ---
+rem A logica e do PUBLICAR-LINK.ps1: nao toca HEAD/indice/arquivos,
+rem funciona atras/divergido do origin e nunca leva commit alheio.
 :publica_link
-where git >nul 2>nul
-if errorlevel 1 goto :eof
-if not exist ".git" goto :eof
-set "BRANCH_ATUAL="
-for /f "delims=" %%B in ('git rev-parse --abbrev-ref HEAD 2^>nul') do set "BRANCH_ATUAL=%%B"
-if not "!BRANCH_ATUAL!"=="main" (
-  echo [AVISO] Branch atual e "!BRANCH_ATUAL!" ^(nao main^): link gravado local, nao publicado.
-  goto :eof
-)
-git fetch -q origin main >nul 2>nul
-if errorlevel 1 (
-  echo [AVISO] Sem contato com o GitHub: link gravado local, nao publicado.
-  goto :eof
-)
-set "NA_FRENTE="
-for /f "delims=" %%N in ('git rev-list --count origin/main..HEAD 2^>nul') do set "NA_FRENTE=%%N"
-if not "!NA_FRENTE!"=="0" (
-  echo [AVISO] Ha !NA_FRENTE! commit^(s^) local^(is^) nao publicado^(s^): NAO vou
-  echo         dar push ^(levaria commit alheio junto^). Publique voce
-  echo         ou passe o link na mao desta vez.
-  goto :eof
-)
-git add -- link-atual.txt >nul 2>nul
-git diff --cached --quiet -- link-atual.txt
-if not errorlevel 1 goto :eof
-git commit --only -q -m "link atual do servidor" -- link-atual.txt >nul 2>nul
-if errorlevel 1 (
-  echo [AVISO] Nao consegui commitar o link; amigos colam o link na mao.
-  goto :eof
-)
-set "ARQUIVOS_COMMIT="
-for /f "delims=" %%A in ('git diff-tree --no-commit-id --name-only -r HEAD') do set "ARQUIVOS_COMMIT=!ARQUIVOS_COMMIT! %%A"
-if not "!ARQUIVOS_COMMIT!"==" link-atual.txt" (
-  echo [AVISO] Commit do link veio com arquivo a mais^(!ARQUIVOS_COMMIT!^): nao publicado.
-  goto :eof
-)
-git push -q origin HEAD:main >nul 2>nul
-if errorlevel 1 (
-  echo [AVISO] Nao consegui publicar o link no GitHub - os amigos
-  echo         com o app vao precisar colar o link na mao desta vez.
+if defined LINK (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo publicar -Link "!LINK!"
 ) else (
-  echo Link publicado/limpo no GitHub: quem tem o app detecta sozinho.
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo publicar -Link ""
 )
 goto :eof

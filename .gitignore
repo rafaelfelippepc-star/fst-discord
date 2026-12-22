@@ -21,3 +21,20 @@ backup*.json
 *.bak
 .env.*
 uploads-*/
+
+# Segredos e copias perigosas (7/48/52): nunca p/ o repo publico
+id_rsa*
+id_ed25519*
+*.p12
+*.pfx
+.npmrc
+*.zip
+coturn.conf
+*.bak-fst
+tauri.conf.json.bak-fst
+*.sig
+release-tmp/
+
+# instrucoes locais dos pacotes e script de limpeza antigo: nao publicar
+LEIA-ME*.txt
+LIMPAR-LIGAR-DO-GITHUB.bat

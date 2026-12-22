@@ -1,14 +1,15 @@
-# Etapa D (60): imagens PINADAS (nada de tag flutuante) e build
+# Imagens pinadas por TAG+DIGEST (52: tag pode ser republicada;
+# digest nao) e build
 # --locked (Cargo.lock manda; lock desatualizado = erro, nao surpresa).
 # Atualizar = trocar as versoes aqui de proposito e testar.
-FROM rust:1.100.1-slim AS build
+FROM rust:1.100.1-slim@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS build
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY web ./web
 RUN cargo build --release --locked
 
-FROM debian:13-slim
+FROM debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 # curl + ca-certificates sao OBRIGATORIOS na imagem final: o servidor
 # chama o curl do sistema para push, previa de link e titulo do
 # YouTube. Sem eles essas funcoes falham em silencio (item 52).

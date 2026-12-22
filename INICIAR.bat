@@ -4,6 +4,12 @@ title FST - Fracos e sem talento (Discord caseiro)
 cd /d "%~dp0"
 setlocal EnableDelayedExpansion
 if not defined FST_PORT set "FST_PORT=3000"
+echo !FST_PORT!| findstr /R "^[0-9][0-9]*$" >nul
+if errorlevel 1 ( echo [ERRO] FST_PORT invalida: "!FST_PORT!" ^(numero 1-65535^). & pause & exit /b 1 )
+set /a PORTA_NUM=!FST_PORT! 2>nul
+if !PORTA_NUM! LSS 1 ( echo [ERRO] FST_PORT fora da faixa 1-65535. & pause & exit /b 1 )
+if !PORTA_NUM! GTR 65535 ( echo [ERRO] FST_PORT fora da faixa 1-65535. & pause & exit /b 1 )
+set "FST_PORT=!PORTA_NUM!"
 
 echo ==================================================
 echo   FST - Discord caseiro v2
@@ -36,7 +42,14 @@ rem Senha da LAN (64): sem FST_SENHA, qualquer um no Wi-Fi entra so
 rem com apelido. Oferece definir OCULTA; Enter pula com aviso.
 if not defined FST_SENHA (
   set "SENHA_TMP="
-  for /f "delims=" %%S in ('powershell -NoProfile -Command "$s=Read-Host 'Senha do servidor na rede local (oculto; Enter = sem senha)' -AsSecureString; [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))"') do set "SENHA_TMP=%%S"
+  rem Prefixo OK: + eol= : senha comecando com ;/espaco nao some (47)
+  for /f "delims= eol=" %%S in ('powershell -NoProfile -Command "$s=Read-Host 'Senha do servidor na rede local (oculto; Enter = sem senha)' -AsSecureString; 'OK:' + [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))"') do set "SENHA_TMP=%%S"
+  if not defined SENHA_TMP (
+    echo [ERRO] Nao consegui ler a senha ^(PowerShell indisponivel^).
+    pause
+    exit /b 1
+  )
+  set "SENHA_TMP=!SENHA_TMP:~3!"
   if defined SENHA_TMP (
     set "FST_SENHA=!SENHA_TMP!"
     set "SENHA_TMP="
@@ -67,8 +80,19 @@ echo.
 
 rem Abre o navegador so quando o /api/health responder (64)
 start "" /min cmd /c "for /L %%i in (1,1,240) do (curl -fs -o nul http://127.0.0.1:%FST_PORT%/api/health && (start http://localhost:%FST_PORT% & exit) || timeout /t 3 >nul)"
+rem Dono igual ao servidor e barrado (14), sem ecoar senhas
+if defined FST_DONO_SENHA if defined FST_SENHA (
+  powershell -NoProfile -Command "if ($env:FST_DONO_SENHA -eq $env:FST_SENHA) { exit 1 } else { exit 0 }"
+  if errorlevel 1 (
+    echo [ERRO] A senha de dono nao pode ser igual a senha do servidor.
+    pause
+    exit /b 1
+  )
+)
 cargo run --release --locked
+set "CODIGO_SAIDA=%ERRORLEVEL%"
 
 echo.
-echo O servidor foi encerrado.
+echo O servidor foi encerrado (codigo %CODIGO_SAIDA%).
 pause
+exit /b %CODIGO_SAIDA%

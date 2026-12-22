@@ -1,27 +1,10 @@
-# Etapa D (63): contexto do build NUNCA leva segredo/dado local.
-# A imagem so precisa de Cargo.toml/Cargo.lock/src/web; todo o resto
-# fica fora (defesa em profundidade alem do COPY seletivo).
-.git
-.github
-.env
-.env.*
-*.key
-*.key.pub
-*.pem
-data.json
-data.json.*
-*.corrompido-*
-fst-backup*.json
-backup*.json
-uploads
-uploads-*/
-ferramentas
-target
-desktop
-link-atual.txt
-LIGAR*.bat
-ligar*.bat
-*.log
-*.tmp
-*.bak
-testes-*.mjs
+# Contexto do build por ALLOWLIST (52): nada entra alem do que a
+# imagem precisa (Cargo + src + web). Segredo/dado local/chave/
+# backup/.env/coturn.conf nunca vao p/ o contexto, nem por engano.
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!src/main.rs
+!web
+!web/**

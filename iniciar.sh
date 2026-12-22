@@ -7,6 +7,11 @@ set -u
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 PORTA="${FST_PORT:-3000}"
+case "$PORTA" in ''|*[!0-9]*) echo "[ERRO] FST_PORT invalida: '$PORTA' (numero 1-65535)."; exit 1 ;; esac
+if [ "$PORTA" -lt 1 ] || [ "$PORTA" -gt 65535 ]; then
+  echo "[ERRO] FST_PORT fora da faixa 1-65535."
+  exit 1
+fi
 
 if ! command -v cargo >/dev/null 2>&1; then
   echo "[ERRO] O Rust (cargo) não foi encontrado."
@@ -23,7 +28,7 @@ echo "[AVISO] Rede local ABERTA neste modo (HTTP puro). Para amigos de fora, use
 # so com apelido. Oferece definir oculta; Enter pula com aviso.
 if [ -z "${FST_SENHA:-}" ] && [ -t 0 ]; then
   senha_tmp=""
-  read -rsp "Senha do servidor na rede local (oculta; Enter = sem senha): " senha_tmp || senha_tmp=""
+  IFS= read -rsp "Senha do servidor na rede local (oculta; Enter = sem senha): " senha_tmp || senha_tmp=""
   echo
   if [ -n "$senha_tmp" ]; then
     FST_SENHA="$senha_tmp"
@@ -35,6 +40,12 @@ if [ -z "${FST_SENHA:-}" ] && [ -t 0 ]; then
   unset senha_tmp
 fi
 
+if [ -n "${FST_DONO_SENHA:-}" ] && [ -n "${FST_SENHA:-}" ] \
+   && [ "$FST_DONO_SENHA" = "$FST_SENHA" ]; then
+  echo "[ERRO] A senha de dono nao pode ser igual a senha do servidor."
+  exit 1
+fi
+
 echo "Compilando o servidor (na primeira vez demora alguns minutos)..."
 if ! cargo build --release --locked; then
   echo "[ERRO] A compilação falhou. Veja as mensagens acima."
@@ -44,12 +55,12 @@ fi
 ./target/release/fst &
 pid_servidor=$!
 encerrar() {
-  trap - INT TERM EXIT
+  trap '' INT TERM HUP
   kill "$pid_servidor" 2>/dev/null
   wait "$pid_servidor" 2>/dev/null
   exit 0
 }
-trap encerrar INT TERM
+trap encerrar INT TERM HUP
 
 # So anuncia/abre depois de confirmar que responde (item 64).
 saude_ok=0
@@ -84,4 +95,6 @@ elif command -v open >/dev/null 2>&1; then
 fi
 
 wait "$pid_servidor"
-echo "O servidor foi encerrado."
+codigo=$?
+echo "O servidor foi encerrado (codigo $codigo)."
+exit "$codigo"

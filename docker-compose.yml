@@ -53,7 +53,7 @@ services:
       start_period: 20s
       retries: 3
   caddy:
-    image: caddy:2.11.9
+    image: caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
     restart: unless-stopped
     <<: *limites
     read_only: true
@@ -79,7 +79,7 @@ services:
       start_period: 15s
       retries: 3
   coturn:
-    image: coturn/coturn:4.19.2-r0
+    image: coturn/coturn:4.19.2-r0@sha256:ccdbc51e6f072130b0fc9eebda21f8d026d0a25581746c52557e887818011a3f
     restart: unless-stopped
     <<: *limites
     read_only: true
@@ -96,19 +96,25 @@ services:
     # interno e a voz nao conecta de fora), quotas por usuario/total
     # e teto de banda por sessao, e faixas privadas NEGADAS como
     # peer (relay nao vira ponte p/ rede interna/metadata da nuvem).
-    # Observacao: o segredo aparece no comando do container (docker
-    # inspect/ps no host o mostram); proteja o acesso ao host/.env.
+    # Segredo FORA do comando (53): vai no coturn.conf (chmod 600,
+    # gerado pelo instalar-na-nuvem.sh a partir do .env, montado
+    # somente-leitura). docker inspect/ps nao mostram mais o
+    # segredo. network_mode host continua (relay UDP 49152-65535
+    # nao cabe em mapeamento de portas); denied-peer + quotas
+    # limitam o estrago. TLS/DTLS de TURN nao configurado: a
+    # credencial e temporaria (HMAC 12h) e o relay e UDP/TCP 3478.
+    volumes:
+      - ./coturn.conf:/etc/coturn/turnserver.conf:ro
     command: >
-      -n --log-file=stdout
+      -c /etc/coturn/turnserver.conf --log-file=stdout
       --realm=${DOMAIN:?defina DOMAIN no .env}
       --external-ip=${TURN_EXTERNAL_IP:?defina TURN_EXTERNAL_IP no .env (rode instalar-na-nuvem.sh de novo)}
       --use-auth-secret
-      --static-auth-secret=${TURN_PASS:?defina TURN_PASS no .env}
       --lt-cred-mech
       --fingerprint
       --min-port=49152 --max-port=65535
-      --user-quota=20
-      --total-quota=200
+      --user-quota=10
+      --total-quota=100
       --max-bps=10000000
       --bps-capacity=100000000
       --denied-peer-ip=0.0.0.0-0.255.255.255

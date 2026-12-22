@@ -1,22 +1,38 @@
 name: FST — testes e publicar app (Windows)
-# Etapa D (62): CI em todo push/PR (job de testes, somente leitura)
-# e release so em tag, com contents:write APENAS no job que publica.
-# Toolchain/runner pinados; tag tem que bater com a versao gravada
-# nos arquivos (tauri.conf/Cargo.toml/package.json), senao para.
+# Auditoria pos-2.19.2 (4,11,12,13,87):
+# - CI em push/PR: testes servidor/logica/integracao, cargo
+#   check/test do desktop, bundle NSIS de teste sem publicar,
+#   Docker/compose e lint de scripts (job Linux).
+# - Release so em tag vX.Y.Z (ou workflow_dispatch p/ retomar):
+#   build SEM segredo de assinatura sobe o instalador numa release
+#   DRAFT; job separado assina (segredo so no passo de assinar),
+#   gera latest.json e so promove a latest com tudo completo.
+#   Rerun retoma sem duplicar; latest parcial nao existe.
+# - Placeholder/chave vazia do updater barra antes de compilar.
+# - Actions/toolchain/runner pinados; concorrencia por ref.
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag da release p/ retomar (ex.: v2.19.3)"
+        required: true
+        type: string
 permissions:
   contents: read
+concurrency:
+  group: fst-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
+env:
+  TAG_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 jobs:
   testes:
     runs-on: windows-2022
     timeout-minutes: 120
     steps:
-      # Actions pinadas por SHA completo (item 84): tag/branch pode
-      # ser reapontada. Versao legivel fica no comentario.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -27,12 +43,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10 (tag v1)
         with:
           toolchain: 1.100.1
-      # Tag x versao: v2.19.0 com arquivo dizendo 2.18.1 nao publica
-      # (updater compararia errado). Fora de tag, so confere que os
-      # arquivos concordam entre si.
       - name: Conferir versao (tag x arquivos)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $conf = (Get-Content -Raw desktop/src-tauri/tauri.conf.json | ConvertFrom-Json).version
           $pkg = (Get-Content -Raw desktop/package.json | ConvertFrom-Json).version
           $cargo = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
@@ -45,6 +59,22 @@ jobs:
             $tag = $env:GITHUB_REF_NAME.TrimStart('v')
             if ($tag -ne $conf) { throw "Tag v$tag nao bate com a versao $conf dos arquivos" }
           }
+      - name: Conferir updater (pubkey/endpoint, sem placeholder)
+        run: node PUBLICAR-VERSAO.mjs validar-updater
+      - name: Lint de scripts (Node e PowerShell)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node --check PUBLICAR-VERSAO.mjs
+          node --check testes-logica.mjs
+          node --check testes-integracao.mjs
+          node --check desktop/src/main.js
+          foreach ($f in 'PUBLICAR-VERSAO.ps1','PUBLICAR-LINK.ps1') {
+            $erros = $null
+            [void][System.Management.Automation.PSParser]::Tokenize(
+              (Get-Content -Raw $f), [ref]$erros)
+            if ($erros) { throw "$f com erro de sintaxe: $erros" }
+          }
       - name: Testes do servidor (cargo test --locked)
         run: cargo test --locked
       - name: Testes de logica do cliente
@@ -55,27 +85,58 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path "$env:SystemDrive\tmp" | Out-Null
           node testes-integracao.mjs
-      # Desktop compila no CI tambem fora de release (cargo check
-      # --locked): erro no app aparece no push, nao so na tag.
       - name: Instalar dependencias do app (npm ci)
         working-directory: desktop
         run: npm ci
-      - name: Conferir o app de PC (cargo check --locked)
+      - name: Conferir e testar o app de PC (cargo check/test --locked)
         working-directory: desktop/src-tauri
-        run: cargo check --locked
+        run: |
+          cargo check --locked
+          cargo test --locked
+      - name: Bundle de teste NSIS (sem assinar, sem publicar)
+        working-directory: desktop
+        run: npm run build -- --no-sign --bundles nsis
 
-  publicar:
-    # So em tag e so depois dos testes verdes. E o UNICO job com
-    # contents:write (criar a release) e com a chave de assinatura.
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: testes
+  testes-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint de scripts shell
+        run: |
+          bash -n iniciar.sh iniciar-com-link.sh instalar-na-nuvem.sh
+          if command -v shellcheck >/dev/null; then
+            shellcheck -S warning iniciar.sh iniciar-com-link.sh instalar-na-nuvem.sh
+          fi
+      - name: Validar Docker e compose
+        env:
+          DOMAIN: fst.exemplo.invalid
+          FST_SENHA: senha-de-teste-ci
+          FST_DONO_SENHA: ""
+          TURN_PASS: "0000000000000000000000000000000000000000000000000000000000000000"
+          TURN_EXTERNAL_IP: 203.0.113.10
+        run: |
+          docker compose config -q
+          docker build -t fst-ci .
+          docker run --rm --entrypoint sh fst-ci -c 'command -v curl && ls -l /usr/local/bin/fst'
+
+  compilar:
+    # Build da release: SEM segredo de assinatura neste job.
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: [testes, testes-linux]
     runs-on: windows-2022
     timeout-minutes: 120
     permissions:
       contents: write
+    outputs:
+      ja_publicada: ${{ steps.estado.outputs.ja_publicada }}
+      instalador: ${{ steps.bundle.outputs.instalador }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.TAG_RELEASE }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -84,20 +145,171 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10 (tag v1)
         with:
           toolchain: 1.100.1
+      - name: Validar tag, versao e updater antes de compilar
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:TAG_RELEASE -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "Tag invalida: $env:TAG_RELEASE"
+          }
+          $conf = (Get-Content -Raw desktop/src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          if ($env:TAG_RELEASE.TrimStart('v') -ne $conf) {
+            throw "Tag $env:TAG_RELEASE nao bate com a versao $conf dos arquivos"
+          }
+          node PUBLICAR-VERSAO.mjs validar-updater
+          if ($LASTEXITCODE -ne 0) { throw "Updater invalido; nada compilado" }
+      - name: Estado da release (retomada idempotente)
+        id: estado
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $versao = $env:TAG_RELEASE.TrimStart('v')
+          $instalador = "FST_${versao}_x64-setup.exe"
+          $json = gh release view $env:TAG_RELEASE --json isDraft,assets 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            "ja_publicada=false" >> $env:GITHUB_OUTPUT
+            Write-Host "Sem release ainda; sera criada como draft."
+            exit 0
+          }
+          $rel = $json | ConvertFrom-Json
+          $nomes = @($rel.assets | ForEach-Object { $_.name })
+          $completa = ($nomes -contains $instalador) -and
+            ($nomes -contains "$instalador.sig") -and
+            ($nomes -contains 'latest.json')
+          if (-not $rel.isDraft -and $completa) {
+            "ja_publicada=true" >> $env:GITHUB_OUTPUT
+            Write-Host "Release ja publicada e completa; nada a refazer."
+          } else {
+            if (-not $rel.isDraft) {
+              Write-Host "Release publicada incompleta: voltando p/ draft ate completar."
+              gh release edit $env:TAG_RELEASE --draft=true
+            }
+            "ja_publicada=false" >> $env:GITHUB_OUTPUT
+          }
       - name: Instalar dependencias do app (npm ci)
+        if: steps.estado.outputs.ja_publicada != 'true'
         working-directory: desktop
         run: npm ci
-      - name: Compilar, assinar e publicar a release
-        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
+      - name: Compilar instalador NSIS (sem assinar)
+        id: bundle
+        if: steps.estado.outputs.ja_publicada != 'true'
+        shell: pwsh
+        working-directory: desktop
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm run build -- --no-sign --bundles nsis
+          if ($LASTEXITCODE -ne 0) { throw "Bundle NSIS falhou" }
+          $exe = Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe |
+            Select-Object -First 1
+          if (-not $exe) { throw "Instalador NSIS nao gerado" }
+          "instalador=$($exe.Name)" >> $env:GITHUB_OUTPUT
+          "caminho=$($exe.FullName)" >> $env:GITHUB_OUTPUT
+          Write-Host "Instalador: $($exe.Name)"
+      - name: Subir instalador p/ release DRAFT (nunca latest parcial)
+        if: steps.estado.outputs.ja_publicada != 'true'
+        shell: pwsh
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release view $env:TAG_RELEASE >$null 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:TAG_RELEASE --draft `
+              --title "FST $env:TAG_RELEASE" `
+              --notes "Nova versao do aplicativo FST. Quem ja tem o app recebe a atualizacao automatica ao abrir."
+            if ($LASTEXITCODE -ne 0) { throw "Nao consegui criar a release draft" }
+          }
+          gh release upload $env:TAG_RELEASE `
+            "${{ steps.bundle.outputs.caminho }}" --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Upload do instalador falhou" }
+
+  assinar-e-publicar:
+    # Assinatura isolada: o segredo so existe no passo de assinar.
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: compilar
+    runs-on: windows-2022
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG_RELEASE }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.1
+          package-manager-cache: false
+      - name: Baixar instalador da draft
+        if: needs.compilar.outputs.ja_publicada != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force release-tmp | Out-Null
+          gh release download $env:TAG_RELEASE `
+            --pattern "${{ needs.compilar.outputs.instalador }}" `
+            --dir release-tmp --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Download do instalador da draft falhou" }
+      - name: Instalar dependencias do app (npm ci)
+        if: needs.compilar.outputs.ja_publicada != 'true'
+        working-directory: desktop
+        run: npm ci
+      - name: Assinar instalador (segredo so neste passo)
+        if: needs.compilar.outputs.ja_publicada != 'true'
+        shell: pwsh
+        working-directory: desktop
+        env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          projectPath: desktop
-          tagName: ${{ github.ref_name }}
-          releaseName: "FST ${{ github.ref_name }}"
-          releaseBody: "Nova versao do aplicativo FST. Quem ja tem o app recebe a atualizacao automatica ao abrir."
-          releaseDraft: false
-          prerelease: false
-          includeUpdaterJson: true
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) {
+            throw "Secret TAURI_SIGNING_PRIVATE_KEY vazio; release segue draft, nada vira latest"
+          }
+          npm run tauri -- signer sign "..\release-tmp\${{ needs.compilar.outputs.instalador }}"
+          if ($LASTEXITCODE -ne 0) { throw "Assinatura do instalador falhou" }
+          if (-not (Test-Path "..\release-tmp\${{ needs.compilar.outputs.instalador }}.sig")) {
+            throw "Arquivo .sig nao gerado"
+          }
+      - name: Gerar latest.json e subir assinatura
+        if: needs.compilar.outputs.ja_publicada != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $versao = $env:TAG_RELEASE.TrimStart('v')
+          node PUBLICAR-VERSAO.mjs latest-json $versao `
+            "${{ needs.compilar.outputs.instalador }}" `
+            "release-tmp/${{ needs.compilar.outputs.instalador }}.sig" `
+            "${{ github.repository }}" release-tmp/latest.json
+          if ($LASTEXITCODE -ne 0) { throw "latest.json nao gerado" }
+          gh release upload $env:TAG_RELEASE `
+            "release-tmp/${{ needs.compilar.outputs.instalador }}.sig" `
+            release-tmp/latest.json --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Upload de assinatura/latest.json falhou" }
+      - name: Conferir release completa e promover a latest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $versao = $env:TAG_RELEASE.TrimStart('v')
+          $instalador = "FST_${versao}_x64-setup.exe"
+          $rel = gh release view $env:TAG_RELEASE --json isDraft,assets |
+            ConvertFrom-Json
+          $nomes = @($rel.assets | ForEach-Object { $_.name })
+          foreach ($esperado in $instalador, "$instalador.sig", 'latest.json') {
+            if ($nomes -notcontains $esperado) {
+              throw "Release incompleta (falta $esperado); segue draft, nao vira latest"
+            }
+          }
+          if ($rel.isDraft) {
+            gh release edit $env:TAG_RELEASE --draft=false --latest
+            if ($LASTEXITCODE -ne 0) { throw "Promocao a latest falhou" }
+          }
+          Write-Host "Release $env:TAG_RELEASE completa e latest."

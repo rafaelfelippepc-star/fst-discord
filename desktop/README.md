@@ -149,13 +149,24 @@ Studio Build Tools), **WebView2** (já vem no Windows 10/11 atualizado) e
 Na pasta `desktop/`:
 
 ```powershell
-npm install
-npm run build
+npm ci
+npm run build -- --bundles nsis
 ```
 
-Isso gera o instalador em
-`desktop\src-tauri\target\release\bundle\nsis\` (`.exe` NSIS) e
-`...\bundle\msi\` (`.msi`). Para só testar sem instalar: `npm run dev`.
+Isso gera **um instalador só** (NSIS) em
+`desktop\src-tauri\target\release\bundle\nsis\` (`.exe`). Não há mais
+`.msi`: quem instalou uma versão antiga em MSI deve desinstalar o MSI
+uma vez (Configurações > Aplicativos) e instalar o NSIS, para não
+ficar com duas instalações. Toolchain pinada: Rust em
+`rust-toolchain.toml` e Node em `.nvmrc` (raiz); dependências sempre
+com `npm ci` (exatamente o `package-lock.json`). Para só testar sem
+instalar: `npm run dev`.
+
+Domínio próprio, servidor na rede local ou porta diferente do padrão
+funcionam: ao conectar/salvar, o app registra a origem exata do
+servidor salvo e só essa origem pode usar os comandos do app
+(atalhos, presença, bandeja). Endereço que não responde não é salvo.
+Download de executável/script é bloqueado com aviso.
 Alternativa sem Node: `cargo install tauri-cli --version "^2"` e depois
 `cargo tauri build` (ou `dev`), de dentro de `desktop\`.
 

@@ -1,13 +1,13 @@
 @echo off
 chcp 65001 >nul
-title FST - preparar GitHub (uma unica vez)
+title FST - preparar GitHub
 cd /d "%~dp0"
 setlocal EnableDelayedExpansion
 set "GIT_TERMINAL_PROMPT=0"
 
 echo ==================================================
 echo   FST no GitHub + atualizacao automatica do app
-echo   Rode UMA vez. Depois, publicar e so rodar o
+echo   Rode uma vez (rodar de novo atualiza repo/chave).
 echo   PUBLICAR-ATUALIZACAO.bat
 echo ==================================================
 echo.
@@ -50,7 +50,8 @@ if not exist "%CHAVE_DIR%\updater.key" (
   echo Sem essa chave/senha, ninguem recebe atualizacao depois.
   pushd desktop
   if not exist node_modules (
-    if exist package-lock.json (call npm ci) else (call npm install)
+    rem npm ci: exatamente o package-lock.json (item 84)
+    call npm ci
     if errorlevel 1 (
       echo [ERRO] Nao consegui instalar as dependencias do app.
       popd
@@ -68,18 +69,23 @@ if not exist "%CHAVE_DIR%\updater.key" (
 )
 
 rem --- grava chave publica + endereco do GitHub no app ---
-powershell -NoProfile -Command "$url='%REPO_URL%'.TrimEnd('/'); if($url -notmatch 'github\.com[/:]([^/]+)/([^/.]+)'){exit 1}; $pub=(Get-Content -Encoding utf8 '%CHAVE_DIR%\updater.key.pub' -Raw).Trim(); $f='desktop\src-tauri\tauri.conf.json'; $c=Get-Content -Encoding utf8 $f -Raw; $c=$c -replace '__CHAVE_PUBLICA__',$pub; $c=$c -replace '__USUARIO__',$Matches[1]; $c=$c -replace '__REPO__',$Matches[2]; [IO.File]::WriteAllText((Resolve-Path $f), $c, (New-Object Text.UTF8Encoding $false))"
+rem Item 5: SEMPRE atualiza (repo/chave trocados nao ficam velhos),
+rem valida a chave antes e so diz sucesso depois de reler o arquivo
+rem gravado. Logica no PUBLICAR-VERSAO.mjs (modo preparar-github).
+if not exist "%CHAVE_DIR%\updater.key.pub" (
+  echo [ERRO] A chave publica %CHAVE_DIR%\updater.key.pub nao existe
+  echo        ^(so a privada^). Sem o par, nao gravo nada: confira a
+  echo        pasta .fst ou gere um par novo apagando updater.key
+  echo        ^(so se tiver certeza: chave nova = apps antigos nao
+  echo        recebem mais atualizacao automatica^).
+  pause & exit /b 1
+)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-VERSAO.ps1" -Modo preparar-github -Versao "%REPO_URL%" -Argumento2 "%CHAVE_DIR%\updater.key.pub"
 if errorlevel 1 (
-  echo [ERRO] Nao consegui ler usuario/repo da URL ou gravar a chave.
+  echo [ERRO] Nao consegui gravar/conferir chave publica e endereco.
+  echo        Nada foi enviado ao GitHub.
   pause & exit /b 1
 )
-findstr /C:"__CHAVE_PUBLICA__" /C:"__USUARIO__" /C:"__REPO__" desktop\src-tauri\tauri.conf.json >nul 2>nul
-if not errorlevel 1 (
-  echo [ERRO] Sobrou placeholder no tauri.conf.json - a chave/URL nao
-  echo        foram gravadas. Confira %CHAVE_DIR%\updater.key.pub e a URL.
-  pause & exit /b 1
-)
-echo Chave publica e endereco do GitHub gravados no app.
 
 rem --- primeiro envio do codigo ---
 if not exist .git git init -b main
@@ -94,13 +100,10 @@ if not "!BRANCH_ATUAL!"=="main" (
   echo        ^(git checkout -b main^) e rode de novo.
   pause & exit /b 1
 )
-rem Trava de arquivo perigoso ANTES do git add -A (58): o primeiro
-rem envio e justamente onde LIGAR/data.json/chave vazariam.
-powershell -NoProfile -Command "$padrao='(?i)(^|/)(ligar[^/]*\.(bat|cmd)|data\.json.*|.*\.corrompido-.*|fst-backup.*\.json|backup.*\.json|.*\.key(\.pub)?|.*\.pem|\.env.*|.*\.tmp|uploads/.*|ferramentas/.*)$'; $bad=@(git ls-files --cached) + @(git ls-files --others --exclude-standard) | Where-Object { $_ -match $padrao }; if ($bad) { Write-Host '[ERRO] Arquivo perigoso seria enviado ao GitHub publico:'; $bad | ForEach-Object { Write-Host ('  ' + $_) }; Write-Host 'Tire do git/pasta (ou ajuste o .gitignore) e rode de novo.'; exit 1 }"
-if errorlevel 1 ( pause & exit /b 1 )
-git add -A
-if errorlevel 1 ( echo [ERRO] git add falhou. Nada foi enviado. & pause & exit /b 1 )
-powershell -NoProfile -Command "$bad = git diff --cached --name-only | Where-Object { $_ -match '(?i)(^|/)(ligar[^/]*\.(bat|cmd)|data\.json.*|.*\.corrompido-.*|fst-backup.*\.json|backup.*\.json|.*\.key(\.pub)?|.*\.pem|\.env.*|.*\.tmp|uploads/.*|ferramentas/.*)$' }; if ($bad) { Write-Host '[ERRO] Arquivo perigoso entrou no commit:'; $bad | ForEach-Object { Write-Host ('  ' + $_) }; git reset -q; exit 1 }"
+rem Guardas (item 7): allowlist de arquivos publicaveis +
+rem varredura de conteudo suspeito ANTES de adicionar; o add e
+rem explicito, nunca add geral levando o que estiver na pasta.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-VERSAO.ps1" -Modo adicionar-publicaveis
 if errorlevel 1 ( pause & exit /b 1 )
 git diff --cached --quiet
 if errorlevel 1 (
@@ -122,6 +125,13 @@ if defined REMOTE_ATUAL if /i not "!REMOTE_ATUAL!"=="%REPO_URL%" (
 git remote remove origin >nul 2>nul
 git remote add origin "%REPO_URL%"
 if errorlevel 1 ( echo [ERRO] Nao consegui configurar o remote origin. & pause & exit /b 1 )
+rem Repo ja tinha commits (ex.: link publicado)? Sincroniza sem
+rem perder nada antes do push, em vez de falhar para sempre.
+git ls-remote --exit-code origin refs/heads/main >nul 2>nul
+if not errorlevel 1 (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-VERSAO.ps1" -Modo sincronizar-origin
+  if errorlevel 1 ( pause & exit /b 1 )
+)
 echo.
 echo Enviando o codigo... o navegador pode abrir para voce
 echo entrar na sua conta do GitHub (login oficial, sem senha aqui).

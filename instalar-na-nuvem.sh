@@ -53,6 +53,73 @@ read_secret() {
   done
 }
 
+# Le valor do .env decodificando as aspas do env_quote, sem
+# "source" (51: .env editado na mao nao executa codigo aqui).
+env_get() {
+  local linha valor aspas_simples="'" aspas_duplas='"'
+  linha="$(grep -E "^$1=" .env | head -n 1 || true)"
+  valor="${linha#*=}"
+  if [[ "$valor" == "$aspas_simples"*"$aspas_simples" ]]; then
+    valor="${valor:1:${#valor}-2}"
+  elif [[ "$valor" == "$aspas_duplas"*"$aspas_duplas" ]]; then
+    valor="${valor:1:${#valor}-2}"
+    valor="${valor//\\\\/$'\x01'}"
+    valor="${valor//\\\"/\"}"
+    valor="${valor//\\\$/$}"
+    valor="${valor//$'\x01'/\\}"
+  fi
+  printf '%s' "$valor"
+}
+
+validar_env_existente() {
+  local domain senha dono turn ip perm
+  domain="$(env_get DOMAIN)"
+  if ! printf '%s' "$domain" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'; then
+    echo "ERRO: DOMAIN do .env invalido. Corrija o .env ou apague-o e rode de novo."
+    exit 1
+  fi
+  senha="$(env_get FST_SENHA)"
+  dono="$(env_get FST_DONO_SENHA)"
+  if [ -z "$senha" ]; then
+    echo "ERRO: FST_SENHA vazia no .env."
+    exit 1
+  fi
+  if [ -n "$dono" ] && [ "$dono" = "$senha" ]; then
+    echo "ERRO: a senha de dono do .env e igual a do servidor. Troque uma delas no .env."
+    exit 1
+  fi
+  turn="$(env_get TURN_PASS)"
+  if ! printf '%s' "$turn" | grep -Eq '^[0-9a-f]{64}$'; then
+    echo "ERRO: TURN_PASS do .env nao e o segredo de 64 hex esperado. Apague o .env e rode de novo p/ gerar outro."
+    exit 1
+  fi
+  ip="$(env_get TURN_EXTERNAL_IP)"
+  if [ -n "$ip" ] && ! printf '%s' "$ip" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+    echo "ERRO: TURN_EXTERNAL_IP do .env nao e um IPv4 valido."
+    exit 1
+  fi
+  perm="$(stat -c '%a' .env 2>/dev/null || echo '')"
+  if [ "$perm" != "600" ]; then
+    chmod 600 .env
+    echo "Permissao do .env ajustada p/ 600."
+  fi
+}
+
+# coturn.conf (53): segredo fora do comando do container.
+gerar_coturn_conf() {
+  local turn
+  turn="$(env_get TURN_PASS)"
+  if ! printf '%s' "$turn" | grep -Eq '^[0-9a-f]{64}$'; then
+    echo "ERRO: TURN_PASS invalido; coturn.conf nao gerado."
+    exit 1
+  fi
+  umask 077
+  printf 'static-auth-secret=%s\n' "$turn" > coturn.conf.tmp.$$
+  chmod 600 coturn.conf.tmp.$$
+  mv coturn.conf.tmp.$$ coturn.conf
+  chmod 600 coturn.conf
+}
+
 # Etapa D (59): nada de "curl | sudo sh" sem pin — Docker vem do
 # repositorio APT OFICIAL assinado (chave GPG em keyring proprio,
 # apt confere a assinatura de cada pacote). Versao: a estavel do
@@ -167,13 +234,15 @@ if [ ! -f .env ]; then
   unset FST_SENHA FST_DONO_SENHA TURN_PASS TURN_EXTERNAL_IP
   echo "Configuracao salva em .env (permissao 600, nao vai para o GitHub)."
 else
-  # .env ja existe: confere as chaves obrigatorias sem mostrar valores.
+  # .env ja existe: valida formato/igualdade/permissao (51) sem
+  # mostrar valores.
   for chave in DOMAIN FST_SENHA TURN_PASS; do
     if ! grep -Eq "^${chave}=.+" .env; then
       echo "ERRO: .env existente sem $chave. Corrija o .env ou apague-o e rode de novo."
       exit 1
     fi
   done
+  validar_env_existente
   if ! grep -Eq '^TURN_EXTERNAL_IP=.+' .env; then
     TURN_EXTERNAL_IP="$(detectar_ip_publico)"
     while ! printf '%s' "$TURN_EXTERNAL_IP" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; do
@@ -188,24 +257,49 @@ else
   echo "Usando o .env existente (apague-o e rode de novo para reconfigurar)."
 fi
 
-# Firewall local (Oracle Ubuntu vem com iptables restritivo).
-# Etapa D (59): regras PERSISTIDAS (iptables-persistent +
-# netfilter-persistent save) — antes sumiam no reboot e o FST
-# "parava sozinho" depois de reiniciar a maquina.
-for p in 80 443 3478; do
-  sudo iptables -C INPUT -p tcp --dport "$p" -j ACCEPT 2>/dev/null || sudo iptables -I INPUT -p tcp --dport "$p" -j ACCEPT
+# Firewall local (Oracle Ubuntu vem com iptables restritivo),
+# IPv4 e IPv6 (51). Persistencia grava SO as regras do FST nos
+# arquivos do iptables-persistent, sem salvar regra temporaria
+# alheia que esteja ativa agora.
+regras_fst=(
+  "-p tcp --dport 80" "-p tcp --dport 443" "-p tcp --dport 3478"
+  "-p udp --dport 443" "-p udp --dport 3478"
+  "-p udp --dport 49152:65535"
+)
+for regra in "${regras_fst[@]}"; do
+  # shellcheck disable=SC2086
+  sudo iptables -C INPUT $regra -j ACCEPT 2>/dev/null || sudo iptables -I INPUT $regra -j ACCEPT
+  if command -v ip6tables >/dev/null 2>&1; then
+    # shellcheck disable=SC2086
+    sudo ip6tables -C INPUT $regra -j ACCEPT 2>/dev/null || sudo ip6tables -I INPUT $regra -j ACCEPT || true
+  fi
 done
-sudo iptables -C INPUT -p udp --dport 443 -j ACCEPT 2>/dev/null || sudo iptables -I INPUT -p udp --dport 443 -j ACCEPT
-sudo iptables -C INPUT -p udp --dport 3478 -j ACCEPT 2>/dev/null || sudo iptables -I INPUT -p udp --dport 3478 -j ACCEPT
-sudo iptables -C INPUT -p udp --dport 49152:65535 -j ACCEPT 2>/dev/null || sudo iptables -I INPUT -p udp --dport 49152:65535 -j ACCEPT
 if ! command -v netfilter-persistent >/dev/null 2>&1; then
   echo "Instalando iptables-persistent (firewall sobrevive ao reboot)..."
-  echo "iptables-persistent iptables-persistent/autosave_v4 boolean true" | sudo debconf-set-selections
-  echo "iptables-persistent iptables-persistent/autosave_v6 boolean true" | sudo debconf-set-selections
+  echo "iptables-persistent iptables-persistent/autosave_v4 boolean false" | sudo debconf-set-selections
+  echo "iptables-persistent iptables-persistent/autosave_v6 boolean false" | sudo debconf-set-selections
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iptables-persistent
 fi
-sudo netfilter-persistent save
+persistir_regras_fst() {
+  local arquivo="$1"
+  sudo install -d -m 0755 /etc/iptables
+  if ! sudo test -f "$arquivo"; then
+    printf '*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n' \
+      | sudo tee "$arquivo" >/dev/null
+  fi
+  for regra in "${regras_fst[@]}"; do
+    local linha="-A INPUT $regra -j ACCEPT"
+    if ! sudo grep -qxF "$linha" "$arquivo"; then
+      sudo sed -i "0,/^COMMIT$/s|^COMMIT$|$linha\nCOMMIT|" "$arquivo"
+    fi
+  done
+}
+persistir_regras_fst /etc/iptables/rules.v4
+if command -v ip6tables >/dev/null 2>&1; then
+  persistir_regras_fst /etc/iptables/rules.v6
+fi
 
+gerar_coturn_conf
 echo "Conferindo o docker-compose.yml..."
 sudo docker compose config -q
 echo "Compilando e subindo (primeira vez demora alguns minutos)..."
@@ -231,7 +325,25 @@ if [ "$saude_ok" != "1" ]; then
   exit 1
 fi
 sudo docker compose ps
-DOMAIN="$(grep '^DOMAIN=' .env | head -n 1 | cut -d= -f2- | tr -d "'\"[:space:]")"
+DOMAIN="$(env_get DOMAIN)"
+# So anuncia HTTPS depois de conferir de FORA (51): health interno
+# nao prova DNS/certificado/Security List.
+echo "Conferindo o HTTPS de fora (https://$DOMAIN/api/health)..."
+https_ok=0
+for _ in $(seq 1 15); do
+  if curl -fsS --max-time 5 "https://$DOMAIN/api/health" >/dev/null 2>&1; then
+    https_ok=1
+    break
+  fi
+  sleep 4
+done
+if [ "$https_ok" != "1" ]; then
+  echo "ERRO: o servidor responde por dentro, mas https://$DOMAIN/api/health"
+  echo "nao respondeu de fora. Confira: DNS do dominio apontando p/ esta"
+  echo "maquina, Security List da Oracle (80/443 tcp, 443 udp) e aguarde o"
+  echo "certificado do Caddy. Logs: sudo docker compose logs caddy"
+  exit 1
+fi
 echo
 echo "=================================================="
 echo "  FST no ar: https://$DOMAIN"

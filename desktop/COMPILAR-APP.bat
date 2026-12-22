@@ -37,10 +37,15 @@ if errorlevel 1 ( pause & exit /b 1 )
 echo.
 echo Passo 1 de 2: baixando a ferramenta de build ^(so na primeira vez^)...
 rem npm ci: exatamente o package-lock.json (nada de versao flutuante)
-if exist package-lock.json (call npm ci) else (call npm install)
+if not exist package-lock.json (
+  echo [ERRO] package-lock.json nao encontrado. Baixe o pacote completo de novo.
+  pause
+  exit /b 1
+)
+call npm ci
 if errorlevel 1 (
   echo.
-  echo [ERRO] O npm ci/install falhou. Copie as mensagens acima e mande
+  echo [ERRO] O npm ci falhou. Copie as mensagens acima e mande
   echo para corrigirmos.
   pause
   exit /b 1
@@ -54,7 +59,7 @@ echo https://visualstudio.microsoft.com/pt-br/visual-cpp-build-tools/
 echo.
 rem --no-sign: instalador local nao precisa de assinatura; quem assina
 rem as atualizacoes e o GitHub, com a chave guardada nos secrets.
-call npm run build -- --no-sign
+call npm run build -- --no-sign --bundles nsis
 if errorlevel 1 (
   echo.
   echo [ERRO] A compilacao falhou. Copie a mensagem de erro inteira

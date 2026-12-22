@@ -99,7 +99,7 @@ function avatarUrlFor(name) {
   return (prof && prof.avatar) || null;
 }
 function avatarHtml(name, cls = "avatar", avatarUrl) {
-  const url = avatarUrl || avatarUrlFor(name);
+  const url = safeMediaUrl(avatarUrl || avatarUrlFor(name), "image");
   if (url) return `<div class="${cls}"><img src="${escapeHtml(url)}" alt=""></div>`;
   const initial = escapeHtml(String(name || "?").trim().charAt(0) || "?");
   return `<div class="${cls}" style="background:${colorFor(name)}">${initial}</div>`;
@@ -220,6 +220,36 @@ function themeIsLight() {
 }
 
 let toastTimer = null;
+let toastRemainingMs = 0;
+let toastStartedAt = 0;
+function armToastTimer() {
+  clearTimeout(toastTimer);
+  toastTimer = null;
+  if (toastRemainingMs <= 0) return;
+  // 61: aba oculta nao consome o prazo — pausa e retoma ao voltar,
+  // senao o aviso expirava sem ninguem ver
+  if (toastExpiryPlan(document.hidden, toastRemainingMs).action === "pause")
+    return;
+  toastStartedAt = Date.now();
+  toastTimer = setTimeout(() => {
+    toastTimer = null;
+    toastRemainingMs = 0;
+    $("toast").classList.add("hidden");
+  }, toastRemainingMs);
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    if (toastTimer) {
+      toastRemainingMs = Math.max(0,
+        toastRemainingMs - (Date.now() - toastStartedAt));
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+  } else if (toastRemainingMs > 0 &&
+      !$("toast").classList.contains("hidden")) {
+    armToastTimer(); // voltou: o aviso ainda esta la, prazo retoma
+  }
+});
 function toast(msg, ms = 4200) {
   const el = $("toast");
   // item 7: aviso nunca rouba o clique dos controles atrás dele
@@ -229,8 +259,8 @@ function toast(msg, ms = 4200) {
   el.textContent = "";
   el.classList.remove("hidden");
   requestAnimationFrame(() => { el.textContent = msg; });
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add("hidden"), ms);
+  toastRemainingMs = ms;
+  armToastTimer();
 }
 
 // Etapa B (29): pergunta de texto em modal próprio. O prompt nativo não
@@ -490,6 +520,11 @@ const UPLOAD_TYPES = {
 };
 // Validação no cliente (o servidor valida tudo de novo): devolve
 // {ok:true, kind} ou {ok:false, error} com mensagem pronta p/ o toast.
+// 57: o accept do seletor nasce da MESMA tabela da validacao —
+// antes image/* deixava escolher bmp/svg/heic que a validacao
+// recusava depois (e o avatar idem, sem gif).
+const UPLOAD_ACCEPT = Object.keys(UPLOAD_TYPES).map((e) => "." + e).join(",");
+const AVATAR_ACCEPT = ".png,.jpg,.jpeg,.webp";
 function validateUploadFile(file, avatar = false) {
   const name = String((file && file.name) || "");
   const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
@@ -515,12 +550,6 @@ function formatBytes(n) {
   if (u === 0) return Math.floor(v) + " B";
   const decimals = v < 10 ? 1 : 0;
   return v.toFixed(decimals).replace(".", ",") + " " + units[u];
-}
-// Chave da conversa DM no cliente (par ordenado, sem caixa).
-function dmKey(a, b) {
-  const x = String(a || "").trim().toLowerCase();
-  const y = String(b || "").trim().toLowerCase();
-  return x <= y ? x + "\n" + y : y + "\n" + x;
 }
 function statusLabel(status) {
   return { online: "Online", away: "Ausente", busy: "Ocupado",
@@ -1018,8 +1047,12 @@ function mergeHistory(existing, incoming) {
   for (const m of [...(incoming || []), ...(existing || [])]) {
     if (m && m.id) byId.set(m.id, m);
   }
-  return [...byId.values()].sort((a, b) =>
+  const sorted = [...byId.values()].sort((a, b) =>
     (a.timestamp || 0) - (b.timestamp || 0));
+  // 31: teto de memoria por conversa (igual ao historico do
+  // servidor); contadores de nao-lidas vivem fora da lista e o
+  // divisor NOVO se ancora no topo da janela se o marco saiu
+  return trimMessageList(sorted, MESSAGE_MEMORY_MAX);
 }
 // Tela adaptativa por espectador (leveza L6): fator sobre o bitrate
 // base conforme a conexão DAQUELA pessoa. Desce rápido quando está
@@ -2222,13 +2255,6 @@ function ytEmptyHint(width) {
     ? "Cole um link do YouTube abaixo e aperte Tocar agora"
     : "Cole um link do YouTube ao lado e aperte Tocar agora";
 }
-// Cabeçalho do celular: quantos botões de ícone cabem sem cortar,
-// reservando título com reticências + bolinha de conexão.
-function headerIconButtonsFit(width, btnPx) {
-  const reserved = 16 + 24 + 9 + 12; // hash + título mínimo (reticências) + bolinha + respiros
-  return Math.max(0, Math.floor((width - reserved) / (btnPx + 2)));
-}
-
 // --- travamentos pacote 3 frente A (36/38/39/40/59/60/74) ---
 // Item 36: aviso do dono que me derruba da voz (banir/expulsar/
 // desconectar) NÃO pode guardar "quero voltar": sai da voz local na
@@ -2272,9 +2298,11 @@ function presenceVoiceReconcile(opts = {}) {
 // página (derrubava a call). Só arquivo é bloqueado no documento:
 // arrastar texto p/ dentro de um campo continua funcionando e o
 // arrastar de canais do dono (text/plain) não é afetado.
-function fileDropPlan(types, insideChat) {
+function fileDropPlan(types, insideChat, modalOpen) {
   const list = Array.isArray(types) ? types : [];
   if (!list.includes("Files")) return "ignore";
+  // 59: com modal aberto o arquivo nao entra por tras dele
+  if (modalOpen) return "block";
   return insideChat ? "allow-chat" : "block";
 }
 // Item 39: opções dos seletores de dispositivo SEM pedir permissão.
@@ -2600,10 +2628,6 @@ function restorePostedPlan(opts = {}) {
   if ((opts.identicalRecentSends || 0) >= 2) return false;
   return !!opts.foundByText;
 }
-function validClientMsgId(id) {
-  return typeof id === "string" && id.length >= 8 && id.length <= 64 &&
-    /^[A-Za-z0-9-]+$/.test(id);
-}
 // Item 69: contador perto do limite e bloqueio claro acima dele —
 // colar texto longo não corta mais em silêncio. Conta como o servidor:
 // caracteres (code points) do texto sem espaços das pontas.
@@ -2770,9 +2794,11 @@ function shortcutCapturePlan(opts = {}) {
   if (opts.ctrlKey || opts.altKey || opts.shiftKey || opts.metaKey)
     return { ok: false, keepCapturing: true, reason: "combo",
       message: "Combinação com Ctrl/Alt/Shift/Win não vale: o atalho " +
-        "é uma tecla só (ou botão do mouse), para funcionar igual " +
-        "dentro e fora do aplicativo. Solte o modificador e aperte " +
-        "só a tecla — ou Esc para cancelar." };
+        (kind === "ptt"
+          ? "é uma tecla só (ou botão do mouse), "
+          : "é uma tecla só do teclado, ") +
+        "para funcionar igual dentro e fora do aplicativo. Solte o " +
+        "modificador e aperte só a tecla — ou Esc para cancelar." };
   if ((code === "Delete" || code === "Backspace") && kind === "ptt")
     return { ok: false, keepCapturing: true, reason: "delete-ptt",
       message: "O apertar-para-falar precisa de uma tecla: Delete/" +
@@ -2781,8 +2807,9 @@ function shortcutCapturePlan(opts = {}) {
   if (!globalShortcutSupportedCode(code))
     return { ok: false, keepCapturing: true, reason: "unsupported",
       message: "Essa tecla não funciona como atalho fora do " +
-        "aplicativo. Escolha uma letra, número, F1–F24 ou botão do " +
-        "mouse — ou Esc para cancelar." };
+        "aplicativo. Escolha uma letra, número ou F1–F24" +
+        (kind === "ptt" ? " (ou botão do mouse)" : "") +
+        " — ou Esc para cancelar." };
   const key = String(opts.key || "");
   return { ok: true, keepCapturing: false, reason: "", code,
     label: key.length === 1 ? key.toUpperCase() : (key || code) };
@@ -3135,6 +3162,180 @@ function enterAttemptAllowed(pending, nowMs) {
   if (!pending) return true;
   const at = Number(pending.at) || 0;
   return !at || (Number(nowMs) || 0) - at >= 10000;
+}
+
+// --- auditoria pos-2.19.2: cliente web (16, 29-35, 55-68) ---
+// 16: Safari antigo: requestPermission() devolve undefined (forma
+// com callback) — .catch lancava e o login nunca saia. Esta versao
+// aceita Promise, callback e retorno seco, e NUNCA rejeita/lanca:
+// permissao e conforto, nao pode travar a entrada.
+function requestNotificationPermissionSafe(ctor) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => {
+      if (!done) { done = true; resolve(typeof v === "string" ? v : null); }
+    };
+    try {
+      if (!ctor || typeof ctor.requestPermission !== "function") {
+        finish(null); return;
+      }
+      if (ctor.permission && ctor.permission !== "default") {
+        finish(ctor.permission); return;
+      }
+      const r = ctor.requestPermission(finish);
+      if (r && typeof r.then === "function") r.then(finish, () => finish(null));
+      else if (r !== undefined) finish(r);
+      // undefined sem callback ainda: Safari antigo chama o callback
+    } catch { finish(null); }
+  });
+}
+// 34: URL de anexo/avatar/banner/icone so vira href/src com esquema
+// seguro. Relativa (uploads/logo) e http/https sempre; blob: idem;
+// data: so imagem raster (nunca data:text/html nem svg com script).
+// javascript:/vbscript:/file:/protocol-relative/controle = "".
+function safeMediaUrl(url, kind) {
+  let u = String(url ?? "").replace(/^[\u0000-\u0020]+/, "").trim();
+  if (!u || /[\u0000-\u001f\u007f\\]/.test(u)) return "";
+  if (/^\/\//.test(u)) return ""; // protocol-relative p/ fora
+  const scheme = u.match(/^([a-z][a-z0-9+.-]*):/i);
+  if (!scheme) return u; // relativa: /uploads/..., logo.png
+  const s = scheme[1].toLowerCase();
+  if (s === "http" || s === "https" || s === "blob") return u;
+  if (s === "data" &&
+      /^data:image\/(png|jpeg|gif|webp);base64,[a-z0-9+/=]+$/i.test(u))
+    return u;
+  if (s === "data" && kind === "file" &&
+      /^data:application\/pdf;base64,[a-z0-9+/=]+$/i.test(u))
+    return u;
+  return "";
+}
+// 30: tela cheia — plano puro conforme o que o aparelho oferece.
+// iPhone Safari nao tem requestFullscreen em elemento (so video);
+// sem nada, quem chama avisa em vez de falhar em silencio.
+function fullscreenPlan(opts = {}) {
+  if (opts.isFullscreen) return opts.hasExit ? "exit" : "unsupported";
+  if (opts.hasRequest) return "request";
+  if (opts.hasWebkitRequest) return "webkit";
+  if (opts.hasVideoEnter) return "video";
+  return "unsupported";
+}
+// 31: tetos de mensagens por conversa. Memoria = o que o servidor
+// guarda por canal (500); DOM bem menor, com janela que revela o
+// historico ao rolar p/ cima (sem apagar da memoria).
+const MESSAGE_MEMORY_MAX = 500;
+const MESSAGE_DOM_MAX = 300;
+const MESSAGE_DOM_INITIAL = 200;
+const MESSAGE_DOM_CHUNK = 100;
+function trimMessageList(list, max, keepIds) {
+  const arr = Array.isArray(list) ? list : [];
+  const cap = Math.max(1, Math.floor(Number(max) || MESSAGE_MEMORY_MAX));
+  if (arr.length <= cap) return arr;
+  const keep = new Set(keepIds || []);
+  const cut = arr.length - cap;
+  return arr.filter((m, i) => i >= cut || (m && keep.has(m.id)));
+}
+// Janela do DOM (deslizante, teto MESSAGE_DOM_MAX): move =
+// "initial" | "older" | "newer" | "end" | {around: indice} | null
+// (null = so limita a janela atual ao total/teto).
+function messageWindowPlan(total, start, shown, move) {
+  const t = Math.max(0, Math.floor(Number(total) || 0));
+  let st = Math.max(0, Math.floor(Number(start) || 0));
+  let sh = Math.floor(Number(shown) || 0);
+  if (move === "initial" || move === "end" ||
+      (sh <= 0 && move !== "older" && move !== "newer" &&
+       !(move && typeof move === "object"))) {
+    sh = Math.min(t, MESSAGE_DOM_INITIAL);
+    st = t - sh;
+  } else if (move === "older") {
+    const novo = Math.max(0, st - MESSAGE_DOM_CHUNK);
+    sh += st - novo;
+    st = novo;
+  } else if (move === "newer") {
+    const fim = Math.min(t, st + sh + MESSAGE_DOM_CHUNK);
+    st = Math.max(0, fim - Math.max(sh, MESSAGE_DOM_INITIAL));
+    sh = fim - st;
+  } else if (move && typeof move === "object" &&
+      Number.isFinite(move.around)) {
+    const idx = Math.min(t - 1, Math.max(0, Math.floor(move.around)));
+    st = Math.max(0, idx - 50);
+    sh = Math.min(MESSAGE_DOM_MAX, t - st);
+    if (st + sh <= idx) { st = Math.max(0, idx - MESSAGE_DOM_MAX + 1); sh = t - st; }
+  }
+  sh = Math.min(sh, MESSAGE_DOM_MAX, t);
+  st = Math.min(st, Math.max(0, t - sh));
+  // janela que encosta no fim mostra o fim (mensagem nova entra)
+  if (st + sh > t) sh = t - st;
+  return { start: st, shown: sh, end: st + sh,
+    hiddenOlder: st, hiddenNewer: t - (st + sh) };
+}
+// 29: fim de upload so devolve o foco ao compositor se nenhum modal
+// esta aberto e o compositor esta visivel (Enter atras de modal
+// enviava sem ver).
+function uploadFocusPlan(opts = {}) {
+  return !opts.modalOpen && !!opts.composerVisible;
+}
+// 33: trava de execucao unica do ciclo de estatisticas WebRTC —
+// ciclo lento (getStats demorando) nao roda em paralelo consigo
+// mesmo; geracao invalida resultado de ciclo cancelado/fechado.
+function createStatsGate() {
+  let running = false, generation = 0;
+  return {
+    tryBegin() {
+      if (running) return 0;
+      running = true;
+      return ++generation;
+    },
+    isCurrent(gen) { return running && gen === generation; },
+    end(gen) { if (gen === generation) running = false; },
+    cancel() { generation++; running = false; },
+    get running() { return running; },
+  };
+}
+// 66: RMS do "falando" sem alocar (quem chama reusa o buffer).
+function speakingRms(data) {
+  if (!data || !data.length) return 0;
+  let sum = 0;
+  for (let i = 0; i < data.length; i++) {
+    const x = (data[i] - 128) / 128;
+    sum += x * x;
+  }
+  return Math.sqrt(sum / data.length);
+}
+// 35: anexo ja subiu, falta entregar a mensagem. "queued" = nunca
+// saiu pelo WebSocket (seguro reenviar sozinho ao reconectar);
+// "uncertain" = saiu sem ack e a conexao caiu (pode ter postado:
+// nao reenvia sozinho, oferece reenvio manual sem re-upload).
+function attachmentFlushPlan(entries, authed) {
+  const list = Array.isArray(entries) ? entries : [];
+  if (!authed) return { send: [], prompt: [] };
+  return {
+    send: list.filter((e) => e && e.state === "queued").map((e) => e.id),
+    prompt: list.filter((e) => e && e.state === "uncertain").map((e) => e.id),
+  };
+}
+// 58: editar apagando tudo nao cancela em silencio.
+function editSavePlan(content, original) {
+  const c = String(content ?? "").trim();
+  if (!c) return "empty";
+  return c === String(original ?? "") ? "unchanged" : "save";
+}
+// 56: texto honesto do atalho — mouse so no apertar-para-falar.
+function shortcutButtonLabel(kind, label) {
+  const cur = label || "nenhum";
+  return kind === "ptt"
+    ? `${cur} — clique e aperte uma tecla ou botão do mouse`
+    : `${cur} — clique e aperte uma tecla (mouse só no apertar para falar)`;
+}
+function shortcutCaptureLabel(kind) {
+  return kind === "ptt"
+    ? "Aperte uma tecla ou botão do mouse (Mouse 2/3/4/5)… (Esc cancela)"
+    : "Aperte uma tecla do teclado… (Esc cancela · Delete apaga o atalho)";
+}
+// 61: toast nao expira em aba oculta sem ninguem ver.
+function toastExpiryPlan(hidden, remainingMs) {
+  const ms = Math.max(0, Number(remainingMs) || 0);
+  return hidden ? { action: "pause", remainingMs: ms }
+    : { action: "run", remainingMs: ms };
 }
 
 /* === lógica pura (testável) — fim === */
@@ -4423,14 +4624,41 @@ function setFocused(key) {
 // ao normal. Esc continua saindo (navegador). Vale p/ tela, câmera e YT.
 function toggleFullscreen(el) {
   if (!el) return;
-  if (document.fullscreenElement === el) {
-    if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
-  } else if (el.requestFullscreen) {
-    el.requestFullscreen().catch(() => {});
-  }
+  const video = el.querySelector ? el.querySelector("video") : null;
+  const plan = fullscreenPlan({
+    isFullscreen: document.fullscreenElement === el ||
+      document.webkitFullscreenElement === el,
+    hasExit: !!(document.exitFullscreen || document.webkitExitFullscreen),
+    hasRequest: !!el.requestFullscreen,
+    hasWebkitRequest: !!el.webkitRequestFullscreen,
+    hasVideoEnter: !!(video && video.webkitEnterFullscreen),
+  });
+  const fail = () => {
+    syncFullscreenButtons(); // estado nao fica preso no botao
+    toast("⛶ Tela cheia não disponível neste aparelho/navegador " +
+      "(no iPhone, o Safari só amplia vídeo). Gire o aparelho ou " +
+      "use o foco no quadro para ver maior.", 7000);
+  };
+  try {
+    if (plan === "exit") {
+      const r = document.exitFullscreen
+        ? document.exitFullscreen() : document.webkitExitFullscreen();
+      if (r && r.catch) r.catch(fail);
+    } else if (plan === "request") {
+      const r = el.requestFullscreen();
+      if (r && r.catch) r.catch(fail);
+    } else if (plan === "webkit") {
+      el.webkitRequestFullscreen();
+    } else if (plan === "video") {
+      video.webkitEnterFullscreen(); // iPhone: so o video amplia
+    } else {
+      fail();
+    }
+  } catch { fail(); }
 }
 function syncFullscreenButtons() {
-  const fsEl = document.fullscreenElement || null;
+  const fsEl = document.fullscreenElement ||
+    document.webkitFullscreenElement || null;
   document.querySelectorAll("[data-fs]").forEach((btn) => {
     const on = !!fsEl && btn.closest(".tile") === fsEl;
     btn.textContent = on ? "🗗" : "⛶";
@@ -4452,6 +4680,7 @@ function syncFullscreenButtons() {
   }
 }
 document.addEventListener("fullscreenchange", syncFullscreenButtons);
+document.addEventListener("webkitfullscreenchange", syncFullscreenButtons);
 
 // ---------------------------------------------------------------------------
 // Sons sintetizados (WebAudio, sem arquivos). O AudioContext só nasce após
@@ -4700,6 +4929,9 @@ function connect() {
     state.helloSent = false;
     unlockOpenEditor(null,
       "A conexão caiu — sua edição ficou aberta com o texto, tente salvar ao reconectar.");
+    // 35: anexo enviado sem ack pode ou nao ter postado
+    for (const e of pendingAttachmentSends.values())
+      if (e.state === "sent") e.state = "uncertain";
     lastWatchSent = ""; // sessão nova precisa receber o watch_state de novo
     clearHistoryRequests(); // pedidos em voo morreram com o socket (58)
     if (pendingPinUpdate !== null) finishPinUpdate(false); // sem confirmação, não grava
@@ -4796,6 +5028,9 @@ function handleServerEvent(msg) {
         state.rulesAcceptedVersion =
           Number((state.server || {}).rules_version) || 1;
       state.messages = msg.messages || {};
+      for (const id of Object.keys(state.messages))
+        state.messages[id] = trimMessageList(
+          state.messages[id], MESSAGE_MEMORY_MAX);
       state.historyMeta = msg.history_meta || null;
       state.loadedChannels = new Set(Object.keys(state.messages));
       state.users = msg.users || [];
@@ -4809,6 +5044,9 @@ function handleServerEvent(msg) {
       state.hasPin = !!msg.has_pin;
       state.profile = msg.profile || null;
       state.dms = msg.dms || {};
+      for (const nick of Object.keys(state.dms))
+        state.dms[nick] = trimMessageList(
+          state.dms[nick], MESSAGE_MEMORY_MAX);
       state.dmPinMessages =
         (msg.dm_pin_messages && typeof msg.dm_pin_messages === "object")
           ? msg.dm_pin_messages : {};
@@ -4905,6 +5143,7 @@ function handleServerEvent(msg) {
       if (state.dmCurrent) selectDm(state.dmCurrent, { keepReply: true });
       else if (!restoreVoiceChat) requestChannelHistory(state.currentChannel);
       if (msg.yt) applyYtState(msg.yt, true, true);
+      flushQueuedAttachmentSends(); // 35: anexo subido nao fica orfao
       syncPushSubscription(); // item 41: confirma inscrição pendente
       if (pendingPushDest) applyPushDest(pendingPushDest); // item 70
       if (state.wantVoiceChannel) {
@@ -5370,6 +5609,14 @@ function handleServerEvent(msg) {
       const chanList = (state.messages[m.channel_id] ||= []);
       if (m.id && chanList.some((x) => x.id === m.id)) break; // duplicada
       chanList.push(m);
+      state.messages[m.channel_id] = trimMessageList(chanList,
+        MESSAGE_MEMORY_MAX,
+        [replyingTo && replyingTo.id, openEditor && openEditor.messageId]);
+      if (m.author_id === myUserId && m.attachment) {
+        for (const [id, e] of [...pendingAttachmentSends])
+          if (e.payload.attachment_id === m.attachment.id)
+            pendingAttachmentSends.delete(id);
+      }
       if (m.author_id === myUserId) {
         const chan = channelById(m.channel_id);
         ackPendingSendByEcho(
@@ -5547,7 +5794,15 @@ function handleServerEvent(msg) {
       const dmList = (state.dms[dmListKey(other)] ||= []);
       if (m.id && dmList.some((x) => x.id === m.id)) break; // duplicada
       dmList.push(m);
+      state.dms[dmListKey(other)] = trimMessageList(dmList,
+        MESSAGE_MEMORY_MAX,
+        [replyingTo && replyingTo.id, openEditor && openEditor.messageId]);
       const mine = m.from_id === myUserId;
+      if (mine && m.attachment) {
+        for (const [id, e] of [...pendingAttachmentSends])
+          if (e.payload.attachment_id === m.attachment.id)
+            pendingAttachmentSends.delete(id);
+      }
       if (mine) ackPendingSendByEcho("dm:" + other.toLowerCase(), m.content);
       // mensagem nova reabre conversa fechada neste aparelho e
       // atualiza prévia/ordem da lista de DMs (item 29)
@@ -6027,8 +6282,8 @@ function handleServerEvent(msg) {
 function updateMyPanel() {
   const prof = state.profile || {};
   const av = $("my-avatar");
-  if (prof.avatar) {
-    av.innerHTML = `<img src="${escapeHtml(prof.avatar)}" alt="">`;
+  if (safeMediaUrl(prof.avatar, "image")) {
+    av.innerHTML = `<img src="${escapeHtml(safeMediaUrl(prof.avatar, "image"))}" alt="">`;
     av.style.background = "transparent";
   } else {
     av.textContent = (state.name || "?").charAt(0).toUpperCase();
@@ -6047,7 +6302,7 @@ function applyServerIdentity() {
   const srv = state.server || {};
   const name = srv.name || "FST";
   const subtitle = srv.subtitle || "";
-  const icon = srv.icon || "logo.png";
+  const icon = safeMediaUrl(srv.icon, "image") || "logo.png"; // 34
   document.title = subtitle ? `${name} — ${subtitle}` : name;
   const set = (id, fn) => { const el = $(id); if (el) fn(el); };
   set("server-name-img", (el) => { el.src = icon; el.alt = name; });
@@ -6809,7 +7064,7 @@ function updateAttachPermission() {
   const allowed = !chan || iCanInChannel(chan, "attach");
   btn.disabled = !allowed;
   setTip(btn, allowed
-    ? "Enviar imagem ou arquivo (ou cole com Ctrl+V, ou arraste para o chat)"
+    ? "Enviar imagem ou arquivo (ou cole com Ctrl+V, ou arraste para a conversa)"
     : "Sem permissão para anexar arquivos neste canal");
 }
 function selectTextChannel(id, opts = {}) {
@@ -7000,24 +7255,30 @@ function rememberAttachmentDims(key, w, h) {
 }
 function attachmentHtml(a) {
   if (!a) return "";
-  const url = escapeHtml(a.url);
+  // 34: esquema nao seguro nunca vira href/src — anexo estranho
+  // aparece como cartao sem link, nao como javascript: clicavel
+  const safe = safeMediaUrl(a.url, a.kind === "image" ? "image" : "file");
+  const url = escapeHtml(safe);
   const name = escapeHtml(a.name);
-  if (a.kind === "image") {
+  if (a.kind === "image" && safe) {
     const dims = attachmentDims.get(a.id || a.url);
     const sizeAttrs = dims
       ? ` width="${dims[0]}" height="${dims[1]}" style="aspect-ratio:${dims[0]} / ${dims[1]};width:min(420px,100%,${dims[0]}px)"`
       : "";
-    return `<div class="msg-attachment"><img class="att-img" src="${url}" alt="${name}" title="${name} (${formatBytes(a.size)}) — clique para ampliar" data-lightbox="${url}" data-att-key="${escapeHtml(a.id || a.url)}" loading="lazy" tabindex="0" role="button" aria-label="Ampliar imagem ${name}"${sizeAttrs}></div>`;
+    return `<div class="msg-attachment"><img class="att-img" src="${url}" alt="${name}" title="${name} (${formatBytes(a.size)}) — clique para ampliar" data-lightbox="${url}" data-att-key="${escapeHtml(a.id || a.url)}" loading="lazy" tabindex="-1" role="button" aria-label="Ampliar imagem ${name}"${sizeAttrs}></div>`;
   }
   const mime = String(a.mime || ""); // Etapa B (77): sem mime não lança
   const icon = mime === "application/pdf" ? "📕"
     : mime === "application/zip" ? "🗜️"
     : mime.startsWith("audio/") ? "🎵"
     : mime.startsWith("video/") ? "🎬" : "📄";
-  return `<div class="msg-attachment"><a class="att-card" href="${url}" download="${name}">
+  const inner = `
     <span class="att-icon">${icon}</span>
     <span><span class="att-name" title="${name}">${name}</span><br><span class="att-size">${formatBytes(a.size)}</span></span>
-    <span class="att-dl" title="Baixar">⬇️</span></a></div>`;
+    <span class="att-dl" title="Baixar">⬇️</span>`;
+  return safe
+    ? `<div class="msg-attachment"><a class="att-card" href="${url}" download="${name}">${inner}</a></div>`
+    : `<div class="msg-attachment"><span class="att-card" aria-label="Anexo ${name} (link indisponível)">${inner}</span></div>`;
 }
 function reactionLabel(emoji) {
   return emoji === "fst-logo"
@@ -7153,7 +7414,7 @@ function messageEl(m, opts = {}) {
     const label = `Reagir com ${reactionEmojiName(r.emoji)}: ` +
       `${r.users.length} reação(ões). Quem reagiu: ${who}` +
       (pending ? " (enviando…)" : "");
-    return `<button class="reaction ${r.users.includes(myUserId) ? "mine" : ""} ${pending ? "pending" : ""}" data-reaction="${escapeHtml(r.emoji)}" data-who="${escapeHtml(who)}" title="${escapeHtml(label)}" aria-label="${escapeHtml(label)}">${reactionLabel(r.emoji)} ${r.users.length}</button>`;
+    return `<button tabindex="-1" class="reaction ${r.users.includes(myUserId) ? "mine" : ""} ${pending ? "pending" : ""}" data-reaction="${escapeHtml(r.emoji)}" data-who="${escapeHtml(who)}" title="${escapeHtml(label)}" aria-label="${escapeHtml(label)}">${reactionLabel(r.emoji)} ${r.users.length}</button>`;
   }).join("");
   // Etapa B (77): conjunto de fixadas montado 1x por render (opts),
   // não varredura da lista a cada mensagem
@@ -7163,7 +7424,7 @@ function messageEl(m, opts = {}) {
     ? dmPinsFor(otherNick).includes(m.id)
     : (state.pins[m.channel_id] || []).includes(m.id);
   const quote = m.reply_to
-    ? `<div class="reply-quote" data-reply-target="${escapeHtml(m.reply_to.id)}" tabindex="0" role="button" aria-label="Ir até a mensagem original de ${escapeHtml(m.reply_to.author)}" title="Ir até a mensagem original — @${escapeHtml(m.reply_to.author)}: ${escapeHtml(m.reply_to.content)}">↩ <b>@${escapeHtml(m.reply_to.author)}</b> ${escapeHtml(m.reply_to.content)}</div>`
+    ? `<div class="reply-quote" data-reply-target="${escapeHtml(m.reply_to.id)}" tabindex="-1" role="button" aria-label="Ir até a mensagem original de ${escapeHtml(m.reply_to.author)}" title="Ir até a mensagem original — @${escapeHtml(m.reply_to.author)}: ${escapeHtml(m.reply_to.content)}">↩ <b>@${escapeHtml(m.reply_to.author)}</b> ${escapeHtml(m.reply_to.content)}</div>`
     : "";
   // DM completa (2.7.0): mesmas ações do canal; apagar/editar só a
   // própria, fixar qualquer um dos dois (o servidor confere tudo).
@@ -7181,7 +7442,7 @@ function messageEl(m, opts = {}) {
     ${grouped
       ? `<span class="msg-grouped-time" title="${formatTimeFull(m.timestamp)}">${formatTime(m.timestamp)}</span>`
       : m.system
-      ? `<div class="avatar"><img src="${escapeHtml(state.server.icon || "logo.png")}" alt=""></div>`
+      ? `<div class="avatar"><img src="${escapeHtml(safeMediaUrl(state.server.icon, "image") || "logo.png")}" alt=""></div>`
       : avatarHtml(author)}
     <div class="msg-body">
       ${quote}
@@ -7202,6 +7463,11 @@ function messageEl(m, opts = {}) {
       ${mine ? `<button data-edit tabindex="-1" title="Editar" aria-label="Editar mensagem">${icon("edit")}</button>` : ""}
       ${canDelete ? `<button data-delete tabindex="-1" title="${mine ? "Apagar" : "Apagar (moderação)"}" aria-label="${mine ? "Apagar mensagem" : "Apagar mensagem (moderação)"}">${icon("trash")}</button>` : ""}
     </div>`;
+  // 32: link/spoiler/previa tambem fora do Tab (centenas de paradas
+  // era o defeito); syncMessageRovingTabindex liga os da msg atual
+  div.querySelectorAll("a[href], [data-spoiler]").forEach((el) => {
+    el.tabIndex = -1;
+  });
   const img = div.querySelector("[data-lightbox]");
   if (img) {
     img.addEventListener("click", () =>
@@ -7258,7 +7524,7 @@ function messageEl(m, opts = {}) {
       if (!el) continue;
       el.classList.add("clickable-profile");
       el.title = "Ver perfil de " + author;
-      el.tabIndex = 0;
+      el.tabIndex = -1; // 32: roving — so a msg atual entra no Tab
       el.setAttribute("role", "button");
       el.setAttribute("aria-label", "Ver perfil de " + author);
       el.setAttribute("aria-haspopup", "dialog");
@@ -7470,6 +7736,7 @@ function startEditMessage(div, m, restore = null) {
   };
   openEditor = {
     messageId: m.id,
+    cancel: () => cancel(),
     unlock: (note) => {
       if (!saving) return;
       setSaving(false);
@@ -7485,7 +7752,15 @@ function startEditMessage(div, m, restore = null) {
       toast(`Edição com ${messageCharCount(content)} caracteres — o limite é ${MESSAGE_MAX_CHARS}. Nada foi cortado.`, 7000);
       return;
     }
-    if (content && content !== m.content) {
+    const editPlan = editSavePlan(content, m.content);
+    if (editPlan === "empty") {
+      // 58: nao cancela em silencio — editor fica, texto original
+      // continua valendo; apagar a mensagem e o botao de apagar
+      toast("A edição ficou vazia — nada foi apagado. Escreva algo, ou cancele a edição (para apagar a mensagem, use Apagar).", 7000);
+      input.focus();
+      return;
+    }
+    if (editPlan === "save") {
       const payload = isDmMessage(m)
         ? { event: "dm_edit_message", to: dmOtherNick(m, state.name),
             message_id: m.id, content }
@@ -7523,6 +7798,7 @@ function startEditMessage(div, m, restore = null) {
     if (action === "cancel") { e.preventDefault(); cancel(); }
     // "newline" (Shift+Enter): comportamento padrão do textarea
   });
+  syncMessageRovingTabindex(div); // 32: editor entra no roving da msg
 }
 // Rolagem preservada (2.7.0): captura fim/âncora antes de mexer no
 // DOM e restaura depois — quem lê histórico não é arrastado.
@@ -7568,10 +7844,14 @@ function refreshMessageEl(m, opts = {}) {
   if (!el) return false;
   const capEditor = opts.preserveEditor === false ? null : captureOpenEditor();
   const capScroll = captureScrollState();
-  el.replaceWith(messageEl(m, { grouped: el.classList.contains("grouped") }));
+  const wasCurrent = el.tabIndex === 0 ||
+    el.contains(document.activeElement);
+  const fresh = messageEl(m, { grouped: el.classList.contains("grouped") });
+  el.replaceWith(fresh);
   if (capEditor && capEditor.messageId === m.id)
     restoreOpenEditor(capEditor, [m]);
   restoreScrollState(capScroll);
+  syncMessageRovingTabindex(wasCurrent ? fresh : undefined); // 32
   return true;
 }
 // Reação: feedback imediato do estado pretendido + trava curta por
@@ -7631,16 +7911,61 @@ function scrollMessages() {
   if (wrap) wrap.scrollTop = wrap.scrollHeight;
   clearNewMessages();
 }
-function syncMessageRovingTabindex() {
+// 31: janela deslizante do DOM por conversa (teto MESSAGE_DOM_MAX);
+// a memoria guarda ate MESSAGE_MEMORY_MAX e rolar p/ cima revela
+// as anteriores da memoria, sem pedir historico de novo.
+let messageWindow = { destKey: null, start: 0, shown: 0 };
+function currentMessageList() {
+  return state.dmCurrent
+    ? (state.dms[dmListKey(state.dmCurrent)] || [])
+    : (state.messages[state.currentChannel] || []);
+}
+function syncMessageRovingTabindex(currentEl) {
   const wrap = $("messages");
   if (!wrap) return;
   const msgs = [...wrap.querySelectorAll(".msg")];
   if (!msgs.length) return;
-  const focused = msgs.find((el) =>
-    el === document.activeElement || el.contains(document.activeElement));
+  const focused = currentEl && msgs.includes(currentEl) ? currentEl
+    : msgs.find((el) => el === document.activeElement ||
+        el.contains(document.activeElement));
   const current = focused ||
     msgs.find((el) => el.tabIndex === 0) || msgs[msgs.length - 1];
-  for (const el of msgs) el.tabIndex = el === current ? 0 : -1;
+  for (const el of msgs) {
+    const on = el === current;
+    el.tabIndex = on ? 0 : -1;
+    // 32: TODOS os focaveis da mensagem acompanham o roving (acoes,
+    // reacoes, links, spoiler, citacao, foto, perfil) — uma parada
+    // de Tab por lista, nao centenas
+    el.querySelectorAll(
+      "button, a[href], [tabindex], input, textarea, select")
+      .forEach((child) => { child.tabIndex = on ? 0 : -1; });
+  }
+}
+function revealOlderMessages() {
+  const list = currentMessageList();
+  if (!messageWindow.start) return false;
+  const plan = messageWindowPlan(list.length,
+    messageWindow.start, messageWindow.shown, "older");
+  messageWindow = { destKey: draftKey(), start: plan.start, shown: plan.shown };
+  renderMessages(false); // ancora de rolagem preserva a leitura
+  return true;
+}
+function revealNewerMessages() {
+  const list = currentMessageList();
+  if (messageWindow.start + messageWindow.shown >= list.length)
+    return false;
+  const plan = messageWindowPlan(list.length,
+    messageWindow.start, messageWindow.shown, "newer");
+  messageWindow = { destKey: draftKey(), start: plan.start, shown: plan.shown };
+  renderMessages(false);
+  return true;
+}
+function jumpWindowToEnd() {
+  const list = currentMessageList();
+  const plan = messageWindowPlan(list.length, 0, 0, "end");
+  messageWindow = { destKey: draftKey(), start: plan.start, shown: plan.shown };
+  renderMessages(false);
+  scrollMessages();
 }
 function renderMessages(scroll = true) {
   const wrap = $("messages");
@@ -7686,31 +8011,56 @@ function renderMessages(scroll = true) {
     </div>`;
   }
   {
-    let prev = null;
-    let dividerPlaced = false;
+    // 31: so a janela entra no DOM; destino novo abre no fim
+    // historico que chega com a leitura no fim: janela acompanha o
+    // fim (senao mostrava as antigas e escondia as novas); com
+    // editor aberto, janela fica p/ nao perder a edicao
+    const plan = (destChanged || messageWindow.destKey !== destKey ||
+        (!capEditor && (!capScroll || capScroll.nearBottom)))
+      ? messageWindowPlan(list.length, 0, 0, "initial")
+      : messageWindowPlan(list.length,
+          messageWindow.start, messageWindow.shown, null);
+    messageWindow = { destKey, start: plan.start, shown: plan.shown };
+    const visible = list.slice(plan.start, plan.end);
+    let prev = plan.start > 0 ? list[plan.start - 1] : null;
     let firstMsgPlaced = false; // Etapa B (77): sem querySelector por msg
     const mark = unreadDividerMark && unreadDividerMark.key === destKey
       ? unreadDividerMark : null;
+    // indice da 1a nao-lida; se caiu na parte oculta, o divisor
+    // NOVO ancora no topo da janela (nao-lidas nao somem — 31)
+    let unreadIdx = -1;
+    if (mark) {
+      const afterIdx = mark.afterId
+        ? list.findIndex((m) => m.id === mark.afterId) : -1;
+      unreadIdx = afterIdx >= 0 ? afterIdx + 1
+        : list.findIndex((m) => (m.timestamp || 0) > (mark.ts || 0));
+      if (unreadIdx >= list.length) unreadIdx = -1;
+    }
     const pinnedIds = new Set(state.dmCurrent
       ? dmPinsFor(state.dmCurrent)
       : (state.pins[state.currentChannel] || []));
-    // Etapa B (77): monta fora do DOM e anexa 1x (sem reflow por msg)
     const frag = document.createDocumentFragment();
-    for (const m of list) {
+    if (plan.hiddenOlder > 0) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn-small msg-older-btn";
+      btn.textContent =
+        `↑ Mostrar mensagens anteriores (${plan.hiddenOlder} ocultas)`;
+      btn.addEventListener("click", revealOlderMessages);
+      frag.appendChild(btn);
+    }
+    visible.forEach((m, vi) => {
+      const idx = plan.start + vi;
       if (!prev || !sameMessageDay(prev.timestamp, m.timestamp)) {
         const div = document.createElement("div");
         div.innerHTML = dateDividerHtml(m.timestamp);
         frag.appendChild(div.firstElementChild);
         prev = null; // dia novo quebra o agrupamento
       }
-      if (mark && !dividerPlaced && prev &&
-          ((mark.afterId && prev.id === mark.afterId) ||
-           (mark.ts && (prev.timestamp || 0) <= mark.ts &&
-            (m.timestamp || 0) > mark.ts))) {
+      if (unreadIdx >= 0 && idx === Math.max(unreadIdx, plan.start)) {
         const div = document.createElement("div");
         div.innerHTML = unreadDividerHtml();
         frag.appendChild(div.firstElementChild);
-        dividerPlaced = true;
         prev = null;
       }
       const msgEl = messageEl(m, { grouped: shouldGroupMessage(prev, m),
@@ -7718,7 +8068,7 @@ function renderMessages(scroll = true) {
       if (!firstMsgPlaced) { msgEl.classList.add("msg-first"); firstMsgPlaced = true; }
       frag.appendChild(msgEl);
       prev = m;
-    }
+    });
     wrap.appendChild(frag);
   }
   lastRenderedDestKey = destKey;
@@ -7738,15 +8088,24 @@ function appendMessageEl(m) {
   const wrap = $("messages");
   if (m.id && wrap.querySelector(`.msg[data-message-id="${CSS.escape(m.id)}"]`))
     return false; // já está na tela (duplicada)
+  const destList = currentMessageList();
+  const idx = destList.findIndex((x) => x.id === m.id);
+  // 31: lendo historico antigo (janela nao encosta no fim): a nova
+  // nao entra no DOM agora — conta no botao e aparece ao descer
+  if (messageWindow.destKey === draftKey() && idx >= 0 &&
+      messageWindow.start + messageWindow.shown < idx) {
+    if (messageAuthorId(m) === myUserId) {
+      jumpWindowToEnd(); // minha mensagem sempre aparece
+      return true;
+    }
+    newMessagesCount++;
+    updateNewMessagesButton();
+    return true;
+  }
   const nearBottom = isNearBottom(wrap);
   const mine = messageAuthorId(m) === myUserId;
   const firstMsg = !wrap.querySelector(".msg");
   wrap.querySelectorAll(".msg-placeholder").forEach((el) => el.remove());
-  const destList = state.dmCurrent
-    ? (state.dms[dmListKey(state.dmCurrent)] || [])
-    : (state.messages[state.currentChannel] || []);
-  // Etapa B (77): anterior é o último (ou penúltimo) da lista, sem
-  // varrer/filtrar o histórico inteiro a cada mensagem nova
   const lastMsg = destList[destList.length - 1];
   const prevMsg = (lastMsg && lastMsg.id !== m.id
     ? lastMsg : destList[destList.length - 2]) || null;
@@ -7756,10 +8115,46 @@ function appendMessageEl(m) {
     grouped: prevMsg && sameMessageDay(prevMsg.timestamp, m.timestamp) &&
       shouldGroupMessage(prevMsg, m),
   });
-  // 2.17.0 (item 31): 1ª mensagem sem divisor acima — as ações
-  // (top:-12px) cortavam no topo da área de rolagem
   if (firstMsg && !prevMsg) el.classList.add("msg-first");
   wrap.appendChild(el);
+  if (messageWindow.destKey === draftKey()) {
+    messageWindow.shown++;
+    // 31: teto do DOM — poda as mais antigas da janela preservando
+    // a ancora de quem le historico e o foco do roving
+    let msgs = wrap.querySelectorAll(".msg");
+    while (msgs.length > MESSAGE_DOM_MAX) {
+      const old = msgs[0];
+      const removedH = old.offsetHeight;
+      const focusInside = old.contains(document.activeElement);
+      const prevDiv = old.previousElementSibling;
+      const nextEl = old.nextElementSibling;
+      old.remove();
+      if (prevDiv && prevDiv.classList.contains("date-divider") &&
+          nextEl && nextEl.classList.contains("date-divider"))
+        prevDiv.remove();
+      messageWindow.start++;
+      messageWindow.shown--;
+      if (!nearBottom && !mine)
+        wrap.scrollTop = Math.max(0, wrap.scrollTop - removedH);
+      msgs = wrap.querySelectorAll(".msg");
+      if (focusInside && msgs[0]) msgs[0].focus();
+    }
+    // botao "anteriores" acompanha a poda
+    const olderBtn = wrap.querySelector(".msg-older-btn");
+    if (messageWindow.start > 0 && !olderBtn) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn-small msg-older-btn";
+      btn.textContent =
+        `↑ Mostrar mensagens anteriores (${messageWindow.start} ocultas)`;
+      btn.addEventListener("click", revealOlderMessages);
+      wrap.insertBefore(btn, wrap.firstChild);
+    } else if (olderBtn) {
+      olderBtn.textContent =
+        `↑ Mostrar mensagens anteriores (${messageWindow.start} ocultas)`;
+    }
+  }
+  syncMessageRovingTabindex();
   if (shouldAutoScroll({ nearBottom, mine })) {
     scrollMessages();
   } else {
@@ -7822,6 +8217,9 @@ function pruneStaleMaps() {
   // Etapa B (78): os demais mapas de sessão também têm teto/poda
   for (const [k, v] of pendingSends)
     if (!v || now - v.at > 120000) pendingSends.delete(k);
+  for (const [k, v] of pendingAttachmentSends)
+    if (v.state === "sent" && now - v.at > 120000)
+      pendingAttachmentSends.delete(k);
   pruneMapToSize(state.historyWarned, 100);
   pruneMapToSize(state.knownOwnerNames, 500);
   pruneMapToSize(layout.notWatching, 200);
@@ -7850,8 +8248,104 @@ function registerPendingSend(id, destKey, content) {
     if (now - v.at > 120000) pendingSends.delete(k);
   pendingSends.set(id, { destKey, content: String(content || ""), at: now });
 }
+// 35: anexo que ja subiu e a mensagem ainda nao confirmou.
+// queued = nunca saiu pelo WS (reenvia sozinho ao reconectar);
+// sent = saiu, aguardando ack/eco; uncertain = caiu sem ack
+// (pode ter postado — oferece reenvio manual, sem re-upload).
+const pendingAttachmentSends = new Map(); // client_msg_id -> entry
+function trackAttachmentSend(entry) {
+  pendingAttachmentSends.set(entry.id, entry);
+  while (pendingAttachmentSends.size > 20)
+    pendingAttachmentSends.delete(pendingAttachmentSends.keys().next().value);
+}
+function attachmentAlreadyPosted(entry) {
+  const lists = entry.payload.event === "dm_message"
+    ? [state.dms[dmListKey(entry.payload.to)] || []]
+    : [state.messages[entry.payload.channel_id] || []];
+  return lists[0].some((m) => m.attachment &&
+    m.attachment.id === entry.payload.attachment_id &&
+    messageAuthorId(m) === myUserId);
+}
+function flushQueuedAttachmentSends() {
+  const plan = attachmentFlushPlan(
+    [...pendingAttachmentSends.values()], state.authed);
+  let sent = 0;
+  for (const id of plan.send) {
+    const entry = pendingAttachmentSends.get(id);
+    if (!entry) continue;
+    if (attachmentAlreadyPosted(entry)) {
+      pendingAttachmentSends.delete(id);
+      continue;
+    }
+    if (send(entry.payload)) {
+      entry.state = "sent";
+      entry.at = Date.now();
+      registerPendingSend(entry.id, entry.destKey, entry.content);
+      sent++;
+    }
+  }
+  if (sent)
+    toast(`📎 ${sent} anexo(s) que tinham subido foram enviados agora, sem precisar subir de novo.`, 7000);
+  renderPendingAttachmentBar();
+}
+function renderPendingAttachmentBar() {
+  if (sendingFiles) return; // barra de progresso manda agora
+  const bar = $("attach-bar");
+  if (!bar) return;
+  const entry = [...pendingAttachmentSends.values()]
+    .find((e) => e.state === "uncertain" && !attachmentAlreadyPosted(e));
+  // limpa confirmados que apareceram no historico
+  for (const [id, e] of [...pendingAttachmentSends])
+    if (e.state === "uncertain" && attachmentAlreadyPosted(e))
+      pendingAttachmentSends.delete(id);
+  if (!entry) {
+    if (bar.dataset.pendingAttachment) {
+      bar.classList.add("hidden");
+      bar.textContent = "";
+      delete bar.dataset.pendingAttachment;
+    }
+    return;
+  }
+  bar.dataset.pendingAttachment = entry.id;
+  bar.innerHTML = "";
+  const label = document.createElement("span");
+  label.className = "attach-label";
+  label.textContent = `📎 "${entry.name}" subiu, mas a conexão caiu antes de confirmar o envio. Confira se já apareceu na conversa; se não, reenvie sem subir de novo.`;
+  const resend = document.createElement("button");
+  resend.type = "button";
+  resend.className = "btn-small";
+  resend.textContent = "Reenviar anexo";
+  resend.addEventListener("click", () => {
+    if (attachmentAlreadyPosted(entry)) {
+      pendingAttachmentSends.delete(entry.id);
+      toast("Esse anexo já está na conversa — não enviei de novo.");
+      renderPendingAttachmentBar();
+      return;
+    }
+    if (!send(entry.payload)) {
+      toast("Sem conexão ainda — o anexo continua guardado aqui para reenviar.");
+      return;
+    }
+    entry.state = "sent";
+    entry.at = Date.now();
+    registerPendingSend(entry.id, entry.destKey, entry.content);
+    toast("📎 Anexo reenviado (sem subir o arquivo de novo).");
+    renderPendingAttachmentBar();
+  });
+  const discard = document.createElement("button");
+  discard.type = "button";
+  discard.className = "btn-small";
+  discard.textContent = "Descartar";
+  discard.addEventListener("click", () => {
+    pendingAttachmentSends.delete(entry.id);
+    renderPendingAttachmentBar();
+  });
+  bar.append(label, resend, discard);
+  bar.classList.remove("hidden");
+}
 function ackPendingSend(id) {
   if (!id) return;
+  pendingAttachmentSends.delete(id); // 35: confirmou, nao reenvia
   pendingSends.delete(id);
   ackedSends.add(id);
   while (ackedSends.size > 200) ackedSends.delete(ackedSends.values().next().value);
@@ -7921,7 +8415,11 @@ function jumpToMessage(channelId, messageId) {
   }
   if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
   let el = document.querySelector(`.msg[data-message-id="${CSS.escape(messageId)}"]`);
-  if (!el && (state.messages[channelId] || []).some((m) => m.id === messageId)) {
+  const chanList = state.messages[channelId] || [];
+  const chanIdx = chanList.findIndex((m) => m.id === messageId);
+  if (!el && chanIdx >= 0) {
+    const plan = messageWindowPlan(chanList.length, 0, 0, { around: chanIdx });
+    messageWindow = { destKey: draftKey(), start: plan.start, shown: plan.shown };
     renderMessages(false);
     el = document.querySelector(`.msg[data-message-id="${CSS.escape(messageId)}"]`);
   }
@@ -7945,7 +8443,10 @@ function jumpToDmMessage(nick, messageId) {
   if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
   let el = document.querySelector(`.msg[data-message-id="${CSS.escape(messageId)}"]`);
   const list = state.dms[dmListKey(nick)] || [];
-  if (!el && list.some((m) => m.id === messageId)) {
+  const dmIdx = list.findIndex((m) => m.id === messageId);
+  if (!el && dmIdx >= 0) {
+    const plan = messageWindowPlan(list.length, 0, 0, { around: dmIdx });
+    messageWindow = { destKey: draftKey(), start: plan.start, shown: plan.shown };
     renderMessages(false);
     el = document.querySelector(`.msg[data-message-id="${CSS.escape(messageId)}"]`);
   }
@@ -8482,7 +8983,10 @@ function applyRestore(restore) {
     foundByText,
     identicalRecentSends,
   });
-  if (restore.client_msg_id) pendingSends.delete(restore.client_msg_id);
+  if (restore.client_msg_id) {
+    pendingSends.delete(restore.client_msg_id);
+    pendingAttachmentSends.delete(restore.client_msg_id); // 35
+  }
   const input = $("msg-input");
   const currentKey = draftKey();
   const decision = restoreDecision({
@@ -8643,10 +9147,24 @@ async function sendFiles(files) {
             payload.confirm_mass_mention = true;
           sent = send(payload);
         }
-        if (!sent) {
-          toast("📎 Sem conexão para entregar o arquivo — a legenda ficou no campo.");
-          break;
-        }
+        // 35: subiu mas nao entregou = fila p/ reconectar (sem
+        // re-upload); entregou = aguarda ack/eco p/ nao duplicar
+        trackAttachmentSend({
+          id: clientMsgId,
+          payload: destDm
+            ? { event: "dm_message", to: destDm, content,
+                attachment_id: up.id, client_msg_id: clientMsgId,
+                ...(first && replyId ? { reply_to_id: replyId } : {}) }
+            : { event: "message", channel_id: destChannel, content,
+                attachment_id: up.id, client_msg_id: clientMsgId,
+                ...(first && replyId ? { reply_to_id: replyId } : {}),
+                ...(first && confirmPayload.confirm_mass_mention
+                  ? { confirm_mass_mention: true } : {}) },
+          destKey, content, name,
+          state: sent ? "sent" : "queued", at: Date.now(),
+        });
+        if (!sent)
+          toast("📎 O arquivo subiu, mas a conexão caiu — envio guardado e retoma sozinho ao reconectar, sem subir de novo.", 8000);
         registerPendingSend(clientMsgId, destKey, content);
         entregues++;
         if (first) {
@@ -8678,7 +9196,16 @@ async function sendFiles(files) {
     uploadAbort = null;
     bar.classList.add("hidden");
     bar.textContent = "";
-    focusComposer();
+    delete bar.dataset.pendingAttachment;
+    renderPendingAttachmentBar(); // 35: uncertain volta a aparecer
+    // 29: foco so volta se nenhum modal aberto e compositor visivel
+    const input = $("msg-input");
+    if (uploadFocusPlan({
+      modalOpen: !!topOpenModal() ||
+        !$("msg-sheet-wrap").classList.contains("hidden") ||
+        !$("lightbox").classList.contains("hidden"),
+      composerVisible: !!(input && input.offsetParent !== null),
+    })) focusComposer();
   }
 }
 // Etapa A (34): lightbox com botao de fechar visivel, legenda
@@ -8686,9 +9213,11 @@ async function sendFiles(files) {
 // ao fechar — antes era so a imagem, sem saida evidente no toque.
 let lightboxReturnFocus = null;
 function openLightbox(url, caption) {
+  const safe = safeMediaUrl(url, "image"); // 34
+  if (!safe) return;
   closeDrawerForOverlay("lightbox");
   const img = $("lightbox-img");
-  img.src = url;
+  img.src = safe;
   img.alt = caption || "Imagem ampliada";
   const cap = $("lightbox-caption");
   if (cap) {
@@ -8935,8 +9464,8 @@ function openProfileCard(name) {
     : "";
   const mutedPerson = !isMe && isUserMuted(state.notifyPrefs, nick);
   $("profile-card").innerHTML = `
-    <div class="pc-banner">${prof.banner
-      ? `<img src="${escapeHtml(prof.banner)}" alt="">` : ""}</div>
+    <div class="pc-banner">${safeMediaUrl(prof.banner, "image")
+      ? `<img src="${escapeHtml(safeMediaUrl(prof.banner, "image"))}" alt="">` : ""}</div>
     <div class="pc-body">
       <div class="pc-avatar">${avatarHtml(nick, "avatar pc-avatar-img", prof.avatar)}${statusDotHtml(status)}</div>
       <div class="pc-name" title="${escapeHtml(nick)}">${nameHtml(nick, !!(online && online.is_owner) || state.knownOwnerNames.has(nick.toLowerCase()))}</div>
@@ -10749,7 +11278,7 @@ function renderAdminServer(snap) {
   fill("admin-server-name", srv.name || "FST");
   fill("admin-server-subtitle", srv.subtitle || "");
   const iconPreview = $("admin-server-icon-preview");
-  if (iconPreview) iconPreview.src = srv.icon || "logo.png";
+  if (iconPreview) iconPreview.src = safeMediaUrl(srv.icon, "image") || "logo.png";
   fillCheck("admin-welcome-enabled", srv.welcome_enabled !== false);
   fill("admin-welcome-message", srv.welcome_message || "");
   const welcomeSel = $("admin-welcome-channel");
@@ -12558,11 +13087,12 @@ setInterval(() => {
       if (peer.speaking) { peer.speaking = false; changed = true; }
       continue;
     }
-    const data = new Uint8Array(peer.analyser.fftSize);
-    peer.analyser.getByteTimeDomainData(data);
-    let sum = 0;
-    for (const v of data) { const x = (v - 128) / 128; sum += x * x; }
-    const rms = Math.sqrt(sum / data.length);
+    // 66: mesmo buffer a cada 90ms (so realoca se o fftSize mudar)
+    if (!peer.analyserData ||
+        peer.analyserData.length !== peer.analyser.fftSize)
+      peer.analyserData = new Uint8Array(peer.analyser.fftSize);
+    peer.analyser.getByteTimeDomainData(peer.analyserData);
+    const rms = speakingRms(peer.analyserData);
     const speaking = rms > 0.015 && !voice.deafened && !voice.afkMuted &&
       !isServerSilenced(userById(peer.id));
     if (speaking !== peer.speaking) { peer.speaking = speaking; changed = true; }
@@ -12581,8 +13111,12 @@ function qualityDotHtml(peerId) {
 }
 // Um timer só, a cada 3s, só para quem está conectado comigo. Atualiza as
 // bolinhas no lugar (sem redesenhar os quadros nem reiniciar vídeos).
+const statsGate = createStatsGate(); // 33: um ciclo por vez
 setInterval(async () => {
   if (!voice.channelId || !voice.peers.size) return;
+  const statsGen = statsGate.tryBegin();
+  if (!statsGen) return; // ciclo anterior ainda medindo
+  try {
   // cliquei Assistir e a trilha não veio: repete o pedido (com freio)
   for (const id of layout.pendingWatch) {
     const peer = voice.peers.get(id);
@@ -12626,12 +13160,16 @@ setInterval(async () => {
       }
     } catch { /* peer fechando: tenta de novo no próximo ciclo */ }
   }
+  if (!statsGate.isCurrent(statsGen)) return; // ciclo cancelado
   document.querySelectorAll("[data-qid]").forEach((el) => {
     const peer = voice.peers.get(el.dataset.qid);
     if (!peer) return;
     el.className = "quality-dot " + ((peer.quality && peer.quality.level) || "unknown");
     el.title = qualityTitle(peer.quality);
   });
+  } finally {
+    statsGate.end(statsGen);
+  }
 }, 3000);
 
 // Sinaliza ao servidor quais telas estou assistindo (contador AO VIVO).
@@ -13315,7 +13853,9 @@ function updateTileEl(el, c, shape) {
   if (previewImg) {
     const preview = layout.previews[c.peerId];
     const fresh = preview && Date.now() - preview.at < 12000;
-    if (fresh && previewImg.src !== preview.image) previewImg.src = preview.image;
+    const previewUrl = safeMediaUrl(preview.image, "image");
+    if (fresh && previewUrl && previewImg.src !== previewUrl)
+      previewImg.src = previewUrl;
     previewImg.classList.toggle("hidden", !fresh);
     if (slot) slot.classList.toggle("hidden", !!fresh);
   }
@@ -14140,18 +14680,17 @@ const SHORTCUTS = {
   deafen: { codeKey: "deafenCode", labelKey: "deafenLabel", btnId: "set-deafen-key", name: "ensurdecer/desensurdecer" },
 };
 function refreshShortcutButtons() {
-  for (const meta of Object.values(SHORTCUTS)) {
+  for (const [kind, meta] of Object.entries(SHORTCUTS)) {
     const btn = $(meta.btnId);
     if (!btn) continue;
     btn.classList.remove("capturing");
-    btn.textContent = `${settings[meta.labelKey] || "nenhum"} — clique e aperte uma tecla ou botão do mouse`;
+    btn.textContent = shortcutButtonLabel(kind, settings[meta.labelKey]);
   }
 }
 function startShortcutCapture(kind) {
   capturingShortcut = kind;
   const btn = $(SHORTCUTS[kind].btnId);
-  btn.textContent = "Aperte uma tecla ou botão do mouse (Mouse 2/3/4/5)… " +
-    (kind === "ptt" ? "(Esc cancela)" : "(Esc cancela · Delete apaga o atalho)");
+  btn.textContent = shortcutCaptureLabel(kind);
   btn.classList.add("capturing");
   btn.blur();
 }
@@ -14422,8 +14961,8 @@ function refreshSettingsMobileProfile() {
   const statusClass = voice.channelId ? "online"
     : (prof.status || "online");
   box.innerHTML =
-    `<span class="settings-mobile-avatar">${prof.avatar
-      ? `<img src="${escapeHtml(prof.avatar)}" alt="">`
+    `<span class="settings-mobile-avatar">${safeMediaUrl(prof.avatar, "image")
+      ? `<img src="${escapeHtml(safeMediaUrl(prof.avatar, "image"))}" alt="">`
       : escapeHtml(name.charAt(0).toUpperCase())}</span>
      <span class="settings-mobile-who"><b>${escapeHtml(name)}</b><small class="status-${escapeHtml(statusClass)}">${escapeHtml(status)}</small></span>`;
 }
@@ -15078,8 +15617,11 @@ async function enter() {
     pendingLogin.donoSenha = dono; // grava só se entrar como dono (63)
   }
   $("login-error").classList.add("hidden");
-  if (settings.notifications && "Notification" in window && Notification.permission === "default") {
-    Notification.requestPermission().catch(() => {});
+  if (settings.notifications && "Notification" in window &&
+      Notification.permission === "default") {
+    // 16: nunca bloqueia nem lanca (Safari antigo sem Promise);
+    // a entrada segue na linha seguinte de qualquer jeito
+    void requestNotificationPermissionSafe(window.Notification);
   }
   if (!state.ws || state.ws.readyState > WebSocket.OPEN) connect();
   else if (state.ws.readyState === WebSocket.OPEN)
@@ -15099,8 +15641,8 @@ const dmCall = {
 const dmCallCancelledClientIds = [];
 function callAvatarHtml(nick) {
   const prof = state.profiles[nick.toLowerCase()] || {};
-  return prof.avatar
-    ? `<img src="${escapeHtml(prof.avatar)}" alt="">`
+  return safeMediaUrl(prof.avatar, "image")
+    ? `<img src="${escapeHtml(safeMediaUrl(prof.avatar, "image"))}" alt="">`
     : escapeHtml(nick.charAt(0).toUpperCase());
 }
 function showCallModal(title, subtitle, incoming) {
@@ -15538,7 +16080,8 @@ async function enablePush() {
     return;
   }
   try {
-    const permission = await Notification.requestPermission();
+    const permission =
+      await requestNotificationPermissionSafe(window.Notification);
     if (permission !== "granted") {
       toast("Permissão de notificação negada pelo aparelho.", 6000);
       refreshPushStatus();
@@ -15700,6 +16243,12 @@ function init() {
 
   $("send-btn").addEventListener("click", sendChat);
   // anexos: botão, Ctrl+V e arrastar-e-soltar
+  $("attach-input").accept = UPLOAD_ACCEPT; // 57: igual a validacao
+  for (const id of ["set-avatar-input", "set-banner-input",
+      "admin-server-icon-input"]) {
+    const el = $(id);
+    if (el) el.accept = AVATAR_ACCEPT;
+  }
   $("attach-btn").addEventListener("click", () => $("attach-input").click());
   $("attach-input").addEventListener("change", (e) => {
     sendFiles(e.target.files);
@@ -15731,33 +16280,48 @@ function init() {
     }
     sendFiles(files);
   });
-  const chatPanel = $("chat-panel");
+  // 59: soltar arquivo vale na area da conversa inteira (#main:
+  // cabecalho, palco e chat), nao so no painel do chat; sidebar de
+  // canais fica fora (soltar num canal nao desvia o destino) e com
+  // modal aberto nada entra por tras dele. Sem navegar nunca.
+  const dropZone = $("main");
   let dragDepth = 0;
-  chatPanel.addEventListener("dragenter", (e) => {
+  const modalOpenNow = () => !!topOpenModal() ||
+    !$("lightbox").classList.contains("hidden") ||
+    !$("msg-sheet-wrap").classList.contains("hidden");
+  const dropInsideChat = (e) =>
+    !!(e.target && e.target.closest && e.target.closest("#main"));
+  dropZone.addEventListener("dragenter", (e) => {
+    if (fileDropPlan(e.dataTransfer ? [...e.dataTransfer.types] : [],
+        true, modalOpenNow()) !== "allow-chat") return;
     e.preventDefault();
     dragDepth++;
     $("drop-hint").classList.remove("hidden");
   });
-  chatPanel.addEventListener("dragleave", () => {
+  dropZone.addEventListener("dragleave", () => {
     dragDepth = Math.max(0, dragDepth - 1);
     if (!dragDepth) $("drop-hint").classList.add("hidden");
   });
-  chatPanel.addEventListener("dragover", (e) => e.preventDefault());
-  chatPanel.addEventListener("drop", (e) => {
-    e.preventDefault();
+  dropZone.addEventListener("dragover", (e) => {
+    if (fileDropPlan(e.dataTransfer ? [...e.dataTransfer.types] : [],
+        true, modalOpenNow()) === "allow-chat") e.preventDefault();
+  });
+  dropZone.addEventListener("drop", (e) => {
     dragDepth = 0;
     $("drop-hint").classList.add("hidden");
+    if (fileDropPlan(e.dataTransfer ? [...e.dataTransfer.types] : [],
+        true, modalOpenNow()) !== "allow-chat") return;
+    e.preventDefault();
     if (e.dataTransfer) sendFiles(e.dataTransfer.files);
   });
-  // item 38: soltar arquivo fora do chat (sidebar/palco/modal) não
+  // item 38: soltar arquivo fora da conversa (sidebar/modal) não
   // pode navegar a página e derrubar a call. Bloqueio no documento
   // inteiro só p/ arquivo: texto arrastado p/ campo e arrastar de
-  // canais do dono seguem como sempre; no chat vale o drop acima.
-  const dropInsideChat = (e) =>
-    !!(e.target && e.target.closest && e.target.closest("#chat-panel"));
+  // canais do dono seguem como sempre.
   document.addEventListener("dragover", (e) => {
     const plan = fileDropPlan(
-      e.dataTransfer ? [...e.dataTransfer.types] : [], dropInsideChat(e));
+      e.dataTransfer ? [...e.dataTransfer.types] : [],
+      dropInsideChat(e), modalOpenNow());
     if (plan === "ignore") return;
     e.preventDefault(); // sem isto o navegador abre o arquivo
     if (e.dataTransfer)
@@ -15765,10 +16329,11 @@ function init() {
   });
   document.addEventListener("drop", (e) => {
     const plan = fileDropPlan(
-      e.dataTransfer ? [...e.dataTransfer.types] : [], dropInsideChat(e));
+      e.dataTransfer ? [...e.dataTransfer.types] : [],
+      dropInsideChat(e), modalOpenNow());
     dragDepth = 0;
     $("drop-hint").classList.add("hidden");
-    if (plan === "block") e.preventDefault(); // fora do chat: nada acontece
+    if (plan === "block") e.preventDefault(); // fora: nada acontece
   });
   document.addEventListener("dragleave", (e) => {
     if (!e.relatedTarget) { // saiu da janela: dica não fica presa
@@ -16098,10 +16663,30 @@ function init() {
   $("reply-cancel").addEventListener("click", () => { clearReply(true); $("msg-input").focus(); });
   restoreDraft(); // rascunho guardado do destino inicial
   // rolagem: chegar ao fim limpa o botão de novas mensagens
+  let windowRevealAt = 0;
   $("messages").addEventListener("scroll", () => {
-    if (isNearBottom($("messages"))) clearNewMessages();
+    const wrap = $("messages");
+    if (isNearBottom(wrap)) {
+      // 31: fim do DOM mas nao da conversa: desce a janela
+      if (messageWindow.start + messageWindow.shown <
+            currentMessageList().length &&
+          Date.now() - windowRevealAt > 250) {
+        windowRevealAt = Date.now();
+        revealNewerMessages();
+      } else clearNewMessages();
+    } else if (wrap.scrollTop < 80 && messageWindow.start > 0 &&
+        Date.now() - windowRevealAt > 250) {
+      windowRevealAt = Date.now();
+      revealOlderMessages(); // 31: historico ao rolar p/ cima
+    }
   }, { passive: true });
   $("new-messages-btn").addEventListener("click", () => {
+    // 31: se a janela nao encosta no fim, salta p/ o fim dela
+    if (messageWindow.start + messageWindow.shown <
+        currentMessageList().length) {
+      jumpWindowToEnd();
+      return;
+    }
     const wrap = $("messages");
     const reduce = document.body.classList.contains("reduce-motion");
     wrap.scrollTo({ top: wrap.scrollHeight,
@@ -16236,8 +16821,9 @@ function init() {
     if (!plan.ok) {
       toast("⚠️ " + plan.message, 7000);
       const btn = $(SHORTCUTS[kind].btnId);
-      btn.textContent = "Não vale fora do app — aperte uma tecla só " +
-        "ou botão do mouse (Esc cancela)…";
+      btn.textContent = kind === "ptt"
+        ? "Não vale fora do app — aperte uma tecla só ou botão do mouse (Esc cancela)…"
+        : "Não vale fora do app — aperte uma tecla só do teclado (Esc cancela)…";
       btn.classList.add("capturing");
       return;
     }
@@ -16346,13 +16932,7 @@ function init() {
     if (wrap) {
       wrap.addEventListener("focusin", (e) => {
         const msg = e.target.closest && e.target.closest(".msg");
-        if (!msg) return;
-        for (const el of wrap.querySelectorAll(".msg"))
-          el.tabIndex = el === msg ? 0 : -1;
-        for (const el of wrap.querySelectorAll(".msg"))
-          for (const btn of el.querySelectorAll(
-            ".msg-actions button, [data-msg-dots]"))
-            btn.tabIndex = el === msg ? 0 : -1;
+        if (msg) syncMessageRovingTabindex(msg); // 32: uma parada so
       });
       wrap.addEventListener("keydown", (e) => {
         const msg = e.target.closest && e.target.closest(".msg");
@@ -16361,15 +16941,40 @@ function init() {
         const idx = msgs.indexOf(msg);
         if (e.key === "ArrowDown" || e.key === "ArrowUp") {
           e.preventDefault();
-          const next = msgs[clamp(idx + (e.key === "ArrowDown" ? 1 : -1),
-            0, msgs.length - 1)];
-          if (next) next.focus();
+          const dir = e.key === "ArrowDown" ? 1 : -1;
+          // 31/32: na borda da janela, revela o proximo bloco e
+          // o foco anda para a mensagem vizinha de verdade
+          if (dir < 0 && idx === 0 && messageWindow.start > 0) {
+            const id = msg.dataset.messageId;
+            if (revealOlderMessages()) {
+              const all = [...wrap.querySelectorAll(".msg")];
+              const cur = all.findIndex((el) => el.dataset.messageId === id);
+              const target = all[Math.max(0, cur - 1)];
+              if (target) { syncMessageRovingTabindex(target); target.focus(); }
+            }
+            return;
+          }
+          if (dir > 0 && idx === msgs.length - 1 &&
+              messageWindow.start + messageWindow.shown <
+                currentMessageList().length) {
+            const id = msg.dataset.messageId;
+            if (revealNewerMessages()) {
+              const all = [...wrap.querySelectorAll(".msg")];
+              const cur = all.findIndex((el) => el.dataset.messageId === id);
+              const target = all[Math.min(all.length - 1, cur + 1)];
+              if (target) { syncMessageRovingTabindex(target); target.focus(); }
+            }
+            return;
+          }
+          const next = msgs[clamp(idx + dir, 0, msgs.length - 1)];
+          if (next) { syncMessageRovingTabindex(next); next.focus(); }
         } else if (e.key === "Home") {
           e.preventDefault();
-          if (msgs[0]) msgs[0].focus();
+          if (msgs[0]) { syncMessageRovingTabindex(msgs[0]); msgs[0].focus(); }
         } else if (e.key === "End") {
           e.preventDefault();
-          if (msgs.length) msgs[msgs.length - 1].focus();
+          const last = msgs[msgs.length - 1];
+          if (last) { syncMessageRovingTabindex(last); last.focus(); }
         } else if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           const dots = msg.querySelector("[data-msg-dots]");
@@ -16489,6 +17094,11 @@ function init() {
       $("btn-members").focus();
       return;
     }
+    // 60: sem modal/painel por cima (tratados acima), Esc cancela a
+    // edicao aberta e depois a resposta — de qualquer foco, nao so
+    // do compositor
+    if (openEditor && openEditor.cancel) { openEditor.cancel(); return; }
+    if (replyingTo) { clearReply(true); return; }
     if (layout.focusedKey) setFocused(null);
   });
 

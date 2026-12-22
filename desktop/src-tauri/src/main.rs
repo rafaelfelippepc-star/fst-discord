@@ -264,6 +264,35 @@ const LOG_TETO_BYTES: u64 = 1024 * 1024;
 
 /// Log simples em arquivo (pasta de configuração do app), para diagnosticar
 /// atalho global que não dispara: registro, disparo e injeção na página.
+/// Log com teto por categoria (item 45): pagina/hostil repetindo a
+/// mesma recusa nao enche o log nem faz I/O em rajada; o resumo diz
+/// quantas foram suprimidas.
+static LOG_LIMITADO: Mutex<Vec<(&'static str, std::time::Instant, u32)>> =
+    Mutex::new(Vec::new());
+fn log_diag_limitado(app: &AppHandle, categoria: &'static str, msg: &str) {
+    let agora = std::time::Instant::now();
+    let mut lista = LOG_LIMITADO.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, ultimo, suprimidas)) =
+        lista.iter_mut().find(|(c, _, _)| *c == categoria)
+    {
+        if agora.duration_since(*ultimo) < std::time::Duration::from_secs(60) {
+            *suprimidas += 1;
+            return;
+        }
+        let extra = if *suprimidas > 0 {
+            format!(" (+{} repetida(s) suprimida(s))", suprimidas)
+        } else { String::new() };
+        *ultimo = agora;
+        *suprimidas = 0;
+        drop(lista);
+        log_diag(app, &format!("{msg}{extra}"));
+        return;
+    }
+    lista.push((categoria, agora, 0));
+    drop(lista);
+    log_diag(app, msg);
+}
+
 fn log_diag(app: &AppHandle, msg: &str) {
     // Trava envenenada não pode derrubar quem chamou (hook do mouse etc.):
     // segue com o conteúdo mesmo assim, é só um log.
@@ -307,9 +336,25 @@ fn escrever_atomico(path: &std::path::Path, text: &str) -> Result<(), String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "config.json".into());
-    let tmp = path.with_file_name(format!("{nome}.{}.tmp", std::process::id()));
+    // Temporario imprevisivel + create_new (86): nome previsivel
+    // permitia plantar symlink/arquivo no caminho do salvamento.
+    static CONTADOR_TMP: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_file_name(format!(
+        "{nome}.{}.{}.{}.tmp",
+        std::process::id(),
+        nanos,
+        CONTADOR_TMP.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
     let resultado = (|| -> Result<(), String> {
-        let mut f = std::fs::File::create(&tmp)
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
             .map_err(|e| format!("não consegui salvar a configuração: {e}"))?;
         f.write_all(text.as_bytes())
             .map_err(|e| format!("não consegui salvar a configuração: {e}"))?;
@@ -399,7 +444,12 @@ fn register_shortcuts(
     let mut falhas: Vec<String> = Vec::new();
     let mut valendo: Vec<String> = Vec::new();
     let mut valendo_ids: Vec<u32> = Vec::new();
-    for (i, (nome, texto, texto_antigo)) in desejados.iter().enumerate() {
+    // Duas passadas (item 44): primeiro TODOS os desejados; so
+    // depois o fallback do antigo. Numa passada so, o fallback de
+    // uma funcao podia ficar com a tecla que outra funcao pediu
+    // (duplicando/conflitando) e a outra perdia sem necessidade.
+    let mut pendentes_fallback: Vec<(usize, String)> = Vec::new();
+    for (i, (nome, texto, _texto_antigo)) in desejados.iter().enumerate() {
         if texto.is_empty() {
             continue; // limpar o atalho é escolha: antigo sai mesmo
         }
@@ -409,7 +459,6 @@ fn register_shortcuts(
                 "{nome} (\"{texto}\") usa a mesma tecla de outra função"
             )),
             Ok(shortcut) if antigos_ids.contains(&shortcut.id()) => {
-                // Já registrado por nós e continua desejado: mantém.
                 Ok(shortcut)
             }
             Ok(shortcut) => match gs.register(shortcut) {
@@ -430,29 +479,30 @@ fn register_shortcuts(
                 valendo.push(texto.to_string());
                 valendo_ids.push(shortcut.id());
             }
-            Err(falha) => {
-                // item 37: mantém o antigo desta função valendo
-                let antigo_id = Shortcut::from_str(texto_antigo)
-                    .ok().map(|s| s.id());
-                match fallback_atalho(
-                    texto_antigo, antigo_id, &antigos_ids, &valendo_ids,
-                ) {
-                    Some(mantido) => {
-                        log_diag(app, &format!(
-                            "atalho novo de {nome} falhou; mantido o antigo {mantido}"));
-                        valendo_ids.push(antigo_id.unwrap());
-                        valendo.push(mantido.clone());
-                        match i {
-                            0 => efetiva.ptt_shortcut = mantido.clone(),
-                            1 => efetiva.mute_shortcut = mantido.clone(),
-                            _ => efetiva.deafen_shortcut = mantido.clone(),
-                        }
-                        falhas.push(format!(
-                            "{falha}; mantido o atalho antigo \"{mantido}\""));
-                    }
-                    None => falhas.push(falha),
+            Err(falha) => pendentes_fallback.push((i, falha)),
+        }
+    }
+    for (i, falha) in pendentes_fallback {
+        let (nome, _texto, texto_antigo) = desejados[i];
+        let antigo_id = Shortcut::from_str(texto_antigo)
+            .ok().map(|s| s.id());
+        match fallback_atalho(
+            texto_antigo, antigo_id, &antigos_ids, &valendo_ids,
+        ) {
+            Some(mantido) => {
+                log_diag(app, &format!(
+                    "atalho novo de {nome} falhou; mantido o antigo {mantido}"));
+                valendo_ids.push(antigo_id.unwrap());
+                valendo.push(mantido.clone());
+                match i {
+                    0 => efetiva.ptt_shortcut = mantido.clone(),
+                    1 => efetiva.mute_shortcut = mantido.clone(),
+                    _ => efetiva.deafen_shortcut = mantido.clone(),
                 }
+                falhas.push(format!(
+                    "{falha}; mantido o atalho antigo \"{mantido}\""));
             }
+            None => falhas.push(falha),
         }
     }
 
@@ -518,7 +568,12 @@ fn dispatch_to_page(app: &AppHandle, js: &str) {
 /// processa os eventos do mouse: um "apertou" já enfileirado antes do
 /// soltar preventivo carrega a geração antiga e é descartado ao sair da
 /// fila, nunca re-aperta depois do soltar.
+/// PTT de teclado apertado (dedupe de auto-repeat, item 86).
+static PTT_TECLA_APERTADO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn soltar_ptt_preventivo(app: &AppHandle, motivo: &str) {
+    PTT_TECLA_APERTADO.store(false, std::sync::atomic::Ordering::SeqCst);
     let _trava = PTT_DISPATCH_TRAVA
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -705,7 +760,9 @@ unsafe extern "system" fn mouse_hook_proc(
                     // fazia os dois laterais virarem Mouse5.
                     let info = &*(lparam as *const MSLLHOOKSTRUCT);
                     let x = (info.mouseData >> 16) & 0xffff;
-                    (if x == 1 { 3 } else { 4 }, wparam as u32 == WM_XBUTTONDOWN)
+                    // XBUTTON desconhecido nao vira Mouse5 (44).
+                    (match x { 1 => 3, 2 => 4, _ => 0 },
+                     wparam as u32 == WM_XBUTTONDOWN)
                 }
                 _ => (0, false),
             };
@@ -715,6 +772,16 @@ unsafe extern "system" fn mouse_hook_proc(
             if btn == btn_alvo
                 && PTT_MOUSE_APERTADO.swap(pressed, Ordering::SeqCst) != pressed
             {
+                // Corrida (44): o botao trocou entre ler o alvo e o
+                // swap — desfaz e nao enfileira apertar do botao
+                // antigo (o soltar dele nunca casaria com o novo).
+                if PTT_MOUSE_BTN.load(Ordering::SeqCst) != btn_alvo {
+                    if pressed {
+                        PTT_MOUSE_APERTADO.store(false, Ordering::SeqCst);
+                    }
+                    return CallNextHookEx(
+                        std::ptr::null_mut(), code, wparam, lparam);
+                }
                 let geracao = PTT_MOUSE_GERACAO.load(Ordering::SeqCst);
                 if let Some(tx) = MOUSE_TX.get() {
                     if tx.try_send(EventoMouse { pressed, geracao }).is_err() {
@@ -910,9 +977,7 @@ fn show_main(app: &AppHandle) {
             Ok(window) => {
                 let salvo = config_do_app(app).server_url;
                 if let Ok(url) = salvo.trim().parse::<tauri::Url>() {
-                    if !salvo.contains("trycloudflare.com")
-                        && !salvo.contains("ngrok")
-                    {
+                    if !url_eh_tunel(&salvo) {
                         let _ = window.navigate(url);
                     }
                 }
@@ -974,10 +1039,82 @@ fn mesma_origem(a: &tauri::Url, b: &tauri::Url) -> bool {
     ha == hb || (loopback(&ha) && loopback(&hb))
 }
 
-/// URL da tela local do app (configuracoes embutida)?
+/// URL da tela local CONFIÁVEL do app (configuracoes embutida)?
+/// Item 37: blob:/data:/about: NÃO são tela local — página remota
+/// navegando p/ um blob/data não pode herdar os comandos locais
+/// (get/save/connect). Só o protocolo do app e tauri.localhost.
 fn url_local_do_app(url: &tauri::Url) -> bool {
-    matches!(url.scheme(), "tauri" | "about" | "blob" | "data")
-        || url.host_str() == Some("tauri.localhost")
+    url.scheme() == "tauri"
+        || (matches!(url.scheme(), "http" | "https")
+            && url.host_str() == Some("tauri.localhost"))
+}
+
+/// Navegação interna que não é tela confiável (anexo blob, about):
+/// pode navegar, mas não chama comando local nem da página.
+fn url_navegacao_interna(url: &tauri::Url) -> bool {
+    url_local_do_app(url)
+        || matches!(url.scheme(), "blob" | "data" | "about")
+}
+
+/// Host de túnel que muda a cada ligação? Sufixo EXATO do host
+/// (item 40): substring sequestrava servidor customizado com
+/// "trycloudflare.com" no caminho/subdomínio alheio.
+fn eh_host_tunel(url: &tauri::Url) -> bool {
+    let Some(host) = url.host_str() else { return false };
+    let host = host.trim_end_matches('.').to_lowercase();
+    [".trycloudflare.com", ".ngrok-free.app", ".ngrok.app", ".ngrok.io"]
+        .iter()
+        .any(|sufixo| host.ends_with(sufixo))
+}
+fn url_eh_tunel(texto: &str) -> bool {
+    texto.trim().parse::<tauri::Url>()
+        .map(|u| eh_host_tunel(&u)).unwrap_or(false)
+}
+
+/// Origens já liberadas na capability dinâmica desta sessão.
+static CAPABILITY_ORIGENS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Item 6: capability remota p/ a origem EXATA do servidor salvo
+/// (domínio próprio, LAN, porta customizada), registrada em tempo
+/// de execução. A lista fixa de túneis do remote-fst.json é só a
+/// porta de entrada inicial; aqui entra só a origem que o usuário
+/// salvou/conectou — nunca qualquer site. Origem antiga continua
+/// na capability da sessão, mas pagina_do_servidor_salvo recusa
+/// comando se não for o servidor salvo atual.
+fn registrar_capability_servidor(app: &AppHandle, url: &tauri::Url) {
+    let Some((scheme, host, porta)) = origem_de(url) else { return };
+    let padrao = if scheme == "https" { 443 } else { 80 };
+    let origem = if porta == padrao {
+        format!("{scheme}://{host}")
+    } else if host.contains(':') {
+        format!("{scheme}://[{host}]:{porta}")
+    } else {
+        format!("{scheme}://{host}:{porta}")
+    };
+    {
+        let mut lista = CAPABILITY_ORIGENS
+            .lock().unwrap_or_else(|e| e.into_inner());
+        if lista.contains(&origem) { return; }
+        lista.push(origem.clone());
+    }
+    let id = format!("remote-salvo-{}", CAPABILITY_ORIGENS
+        .lock().unwrap_or_else(|e| e.into_inner()).len());
+    let capability = tauri::ipc::CapabilityBuilder::new(id)
+        .local(false)
+        .window("main")
+        .remote(format!("{origem}/*"))
+        .permission("allow-set-global-shortcuts")
+        .permission("allow-avisar-bandeja")
+        .permission("allow-verificar-atualizacao-agora")
+        .permission("allow-set-game-presence")
+        .permission("allow-set-voice-state")
+        .permission("core:app:allow-version");
+    match app.add_capability(capability) {
+        Ok(()) => log_diag(app, &format!(
+            "capability remota registrada p/ o servidor salvo {origem}")),
+        Err(e) => log_diag(app, &format!(
+            "não consegui registrar capability p/ {origem}: {e}")),
+    }
 }
 
 /// Configuracao valendo, a partir do AppHandle (handlers/comandos).
@@ -1019,8 +1156,9 @@ fn pagina_do_servidor_salvo(
     if mesma_origem(&atual, &salvo_url) {
         Ok(())
     } else {
-        log_diag(
+        log_diag_limitado(
             app,
+            "comando-recusado",
             &format!(
                 "comando recusado: página atual ({}) não é o servidor salvo ({})",
                 atual.origin().ascii_serialization(),
@@ -1143,9 +1281,29 @@ fn ptt_mouse_valido(texto: &str) -> bool {
 /// Abre link externo no navegador do sistema (item 29): so
 /// http/https/mailto/tel, sem shell (argumento unico; no Windows,
 /// ShellExecute). Link da pagina nunca navega a janela do FST p/ fora.
+/// Janela de aberturas externas (item 39): página em rajada não
+/// abre dezenas de abas/programas no sistema.
+static EXTERNOS_RECENTES: Mutex<Vec<std::time::Instant>> = Mutex::new(Vec::new());
+fn externo_rate_ok() -> bool {
+    let agora = std::time::Instant::now();
+    let mut lista = EXTERNOS_RECENTES.lock().unwrap_or_else(|e| e.into_inner());
+    lista.retain(|t| agora.duration_since(*t) < std::time::Duration::from_secs(10));
+    if lista.len() >= 5 {
+        return false;
+    }
+    lista.push(agora);
+    true
+}
+
 fn abrir_externo(app: &AppHandle, url: &tauri::Url) {
     if !matches!(url.scheme(), "http" | "https" | "mailto" | "tel") {
-        log_diag(app, &format!("link externo recusado (esquema {}): {url}", url.scheme()));
+        log_diag_limitado(app, "externo-recusado",
+            &format!("link externo recusado (esquema {}): {url}", url.scheme()));
+        return;
+    }
+    if !externo_rate_ok() {
+        log_diag_limitado(app, "externo-rate",
+            "abertura externa em rajada recusada (rate limit)");
         return;
     }
     let alvo = url.to_string();
@@ -1242,7 +1400,7 @@ fn destino_download_unico(pasta: &std::path::Path, nome: &str) -> PathBuf {
 /// recusado. O conectar grava o servidor salvo ANTES de navegar,
 /// entao trocar de servidor continua funcionando.
 fn navegacao_permitida(app: &AppHandle, url: &tauri::Url) -> bool {
-    if url_local_do_app(url) {
+    if url_navegacao_interna(url) {
         return true;
     }
     if matches!(url.scheme(), "http" | "https") {
@@ -1258,7 +1416,8 @@ fn navegacao_permitida(app: &AppHandle, url: &tauri::Url) -> bool {
     if matches!(url.scheme(), "mailto" | "tel") {
         abrir_externo(app, url);
     } else {
-        log_diag(app, &format!("navegação recusada (esquema {}): {url}", url.scheme()));
+        log_diag_limitado(app, "navegacao-recusada",
+            &format!("navegação recusada (esquema {}): {url}", url.scheme()));
     }
     false
 }
@@ -1267,8 +1426,19 @@ fn navegacao_permitida(app: &AppHandle, url: &tauri::Url) -> bool {
 /// propria pagina ou link do servidor salvo; download de origem
 /// alheia nao comeca em silencio dentro do app.
 fn download_permitido(app: &AppHandle, url: &tauri::Url) -> bool {
-    if matches!(url.scheme(), "blob" | "data") || url_local_do_app(url) {
+    if url.scheme() == "data" {
         return true;
+    }
+    if url.scheme() == "blob" {
+        // blob:https://host/id — só o da origem do servidor salvo.
+        let interno = url.as_str().trim_start_matches("blob:");
+        if let Ok(interno_url) = interno.parse::<tauri::Url>() {
+            let salvo = config_do_app(app).server_url;
+            if let Ok(salvo_url) = salvo.trim().parse::<tauri::Url>() {
+                return mesma_origem(&interno_url, &salvo_url);
+            }
+        }
+        return false;
     }
     if matches!(url.scheme(), "http" | "https") {
         let salvo = config_do_app(app).server_url;
@@ -1279,6 +1449,18 @@ fn download_permitido(app: &AppHandle, url: &tauri::Url) -> bool {
     false
 }
 
+
+/// Extensão executável/script (item 38): download assim não cai
+/// em Downloads em silêncio — é bloqueado com aviso; quem confia
+/// baixa pelo navegador. Anexo comum (foto/pdf/zip) segue normal.
+fn extensao_perigosa_download(nome: &str) -> bool {
+    let ext = nome.rsplit('.').next().unwrap_or("").to_lowercase();
+    matches!(ext.as_str(),
+        "exe" | "msi" | "bat" | "cmd" | "ps1" | "scr" | "com" | "jar"
+        | "hta" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh" | "reg"
+        | "lnk" | "appimage" | "sh" | "dll" | "sys" | "cpl" | "msc"
+        | "gadget" | "application" | "xbap" | "xap" | "scf" | "inf")
+}
 
 /// Janela principal criada em codigo (nao no tauri.conf) p/ ter os
 /// handlers que o Tauri so expoe no builder (item 29):
@@ -1302,14 +1484,25 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
         .visible(false)
         .on_navigation(move |url| navegacao_permitida(&handle_nav, url))
         .on_new_window(move |url, _features| {
-            if matches!(url.scheme(), "http" | "https" | "mailto" | "tel")
-                && !download_permitido(&handle_new, &url)
-            {
+            // Item 39: _blank da MESMA origem nao fica morto — navega
+            // na janela principal (anexo /uploads abre no navegador
+            // p/ nao trocar a tela do chat pela foto). Externo vai
+            // p/ o navegador com rate limit; resto e negado.
+            let salvo = config_do_app(&handle_new).server_url;
+            let mesma = salvo.trim().parse::<tauri::Url>()
+                .map(|salvo_url| mesma_origem(&url, &salvo_url))
+                .unwrap_or(false);
+            if mesma && !url.path().starts_with("/uploads/") {
+                if let Some(main) = handle_new.get_webview_window("main") {
+                    let _ = main.navigate(url);
+                }
+            } else if matches!(url.scheme(), "http" | "https" | "mailto" | "tel") {
                 abrir_externo(&handle_new, &url);
             } else {
-                log_diag(
+                log_diag_limitado(
                     &handle_new,
-                    &format!("nova janela negada (link fica na janela principal): {url}"),
+                    "nova-janela-negada",
+                    &format!("nova janela negada: {url}"),
                 );
             }
             NewWindowResponse::Deny
@@ -1317,7 +1510,24 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
         .on_download(move |_webview, event| match event {
             DownloadEvent::Requested { url, destination } => {
                 if !download_permitido(&handle_dl, &url) {
-                    log_diag(&handle_dl, &format!("download recusado (origem alheia): {url}"));
+                    log_diag_limitado(&handle_dl, "download-recusado",
+                        &format!("download recusado (origem alheia): {url}"));
+                    return false;
+                }
+                // Item 38: executavel/script nao baixa em silencio.
+                let nome_pedido = destination
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if extensao_perigosa_download(&nome_pedido) {
+                    log_diag_limitado(&handle_dl, "download-executavel",
+                        &format!("download de executavel bloqueado: {nome_pedido}"));
+                    use tauri_plugin_notification::NotificationExt;
+                    let _ = handle_dl.notification().builder()
+                        .title("FST — download bloqueado")
+                        .body(format!(
+                            "{nome_pedido} e executavel/script e nao foi baixado. Se voce confia, baixe pelo navegador."))
+                        .show();
                     return false;
                 }
                 let pasta = handle_dl
@@ -1389,8 +1599,12 @@ fn open_config_window(app: &AppHandle) -> Result<(), String> {
         .on_navigation(move |url| {
             if url_local_do_app(url) {
                 true
-            } else {
+            } else if matches!(url.scheme(), "http" | "https" | "mailto" | "tel") {
                 abrir_externo(&handle_nav, url);
+                false
+            } else {
+                log_diag_limitado(&handle_nav, "config-navegacao",
+                    &format!("navegacao recusada nas configuracoes: {url}"));
                 false
             }
         })
@@ -1415,6 +1629,11 @@ fn config_atual(state: &State<'_, AppState>) -> Config {
 
 fn guardar_config(state: &State<'_, AppState>, cfg: Config) {
     *state.config.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
+}
+fn guardar_config_app(app: &AppHandle, cfg: Config) {
+    if let Some(state) = app.try_state::<AppState>() {
+        *state.config.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
+    }
 }
 
 /// Aplica "iniciar com o Windows" no plugin oficial. A entrada de
@@ -1516,6 +1735,9 @@ fn save_config(
     };
     aplicar_autostart(&app, &config);
     aplicar_ptt_mouse(&config.ptt_mouse);
+    if let Ok(url) = config.server_url.trim().parse::<tauri::Url>() {
+        registrar_capability_servidor(&app, &url);
+    }
     log_diag(
         &app,
         &format!("configuração salva (mesclada); PTT mouse = {:?}", config.ptt_mouse),
@@ -1523,8 +1745,52 @@ fn save_config(
     Ok(aviso_atalhos)
 }
 
+/// O servidor responde neste endereço? (item 43: endereço morto não
+/// é salvo nem navegado.) http: GET /api/health esperando 200.
+/// https: a tela local já conferiu /api/health + logo antes de
+/// chamar (TLS não dá p/ conferir com std); aqui prova a conexão
+/// TCP com o host:porta.
+fn servidor_responde_probe(url: &tauri::Url) -> bool {
+    use std::io::{Read, Write};
+    use std::net::ToSocketAddrs;
+    let Some((scheme, host, porta)) = origem_de(url) else {
+        return false;
+    };
+    let destino = if host.contains(':') {
+        format!("[{host}]:{porta}")
+    } else {
+        format!("{host}:{porta}")
+    };
+    let Ok(mut enderecos) = destino.to_socket_addrs() else {
+        return false;
+    };
+    let Some(endereco) = enderecos.next() else { return false };
+    let Ok(mut fluxo) = std::net::TcpStream::connect_timeout(
+        &endereco, std::time::Duration::from_secs(3)) else {
+        return false;
+    };
+    if scheme == "https" {
+        return true;
+    }
+    let _ = fluxo.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+    let _ = fluxo.set_write_timeout(Some(std::time::Duration::from_secs(3)));
+    let pedido = format!(
+        "GET /api/health HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    if fluxo.write_all(pedido.as_bytes()).is_err() {
+        return false;
+    }
+    let mut resposta = [0u8; 256];
+    match fluxo.read(&mut resposta) {
+        Ok(n) if n > 0 => {
+            let texto = String::from_utf8_lossy(&resposta[..n]);
+            texto.starts_with("HTTP/1.1 200") || texto.starts_with("HTTP/1.0 200")
+        }
+        _ => false,
+    }
+}
+
 #[tauri::command]
-fn connect(
+async fn connect(
     app: AppHandle,
     state: State<'_, AppState>,
     window: WebviewWindow,
@@ -1538,6 +1804,16 @@ fn connect(
     let parsed: tauri::Url = url
         .parse()
         .map_err(|_| format!("Endereço inválido: \"{url}\""))?;
+    // Item 43: so salva/navega depois de provar que responde.
+    let parsed_probe = parsed.clone();
+    let responde = tauri::async_runtime::spawn_blocking(move || {
+        servidor_responde_probe(&parsed_probe)
+    }).await.unwrap_or(false);
+    if !responde {
+        return Err(format!(
+            "O servidor não respondeu em {url}. Confira se ele está ligado e se o endereço está certo — nada foi salvo."));
+    }
+    registrar_capability_servidor(&app, &parsed);
     // Guarda o endereço para a próxima abertura já conectar direto —
     // só o endereço muda; o resto da configuração fica como está
     // (mesma trava de escrita dos outros salvamentos).
@@ -1630,10 +1906,15 @@ fn acelerador_de_codigo(code: &str) -> Option<String> {
 /// jogo em foco. E a unica configuracao: nao ha tecla separada do app.
 /// Se alguma tecla estiver ocupada, as outras valem e o comando rejeita
 /// com mensagem listando o que falhou (p/ a pagina avisar o usuario).
+/// Última sincronização de atalhos aguardando o rate limit (45).
+static ATALHOS_PENDENTES: Mutex<Option<(String, String, String)>> =
+    Mutex::new(None);
+static ATALHOS_GERACAO: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 #[tauri::command]
 fn set_global_shortcuts(
     app: AppHandle,
-    state: State<'_, AppState>,
     window: WebviewWindow,
     ptt: String,
     mute: String,
@@ -1667,12 +1948,42 @@ fn set_global_shortcuts(
         }
     }
     if !comando_rate_ok("set_global_shortcuts", 1000) {
-        return Err("atalhos sincronizados rápido demais; tente de novo em 1s".into());
+        // Estado final não é descartado (45): aplica em ~1s, se
+        // nenhuma sincronização mais nova chegar antes.
+        let geracao = ATALHOS_GERACAO
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        *ATALHOS_PENDENTES.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((ptt, mute, deafen));
+        let app2 = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            if ATALHOS_GERACAO.load(std::sync::atomic::Ordering::SeqCst)
+                != geracao { return; }
+            let pendente = ATALHOS_PENDENTES
+                .lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some((ptt, mute, deafen)) = pendente {
+                if let Err(e) =
+                    aplicar_global_shortcuts(&app2, ptt, mute, deafen) {
+                    log_diag(&app2,
+                        &format!("atalhos pendentes não aplicados: {e}"));
+                }
+            }
+        });
+        return Ok(());
     }
+    aplicar_global_shortcuts(&app, ptt, mute, deafen)
+}
+
+fn aplicar_global_shortcuts(
+    app: &AppHandle,
+    ptt: String,
+    mute: String,
+    deafen: String,
+) -> Result<(), String> {
     // Mesma trava de escrita do salvar da janelinha: sincronização da
     // página e salvar manual nunca se atropelam/revertem.
     let _escrita = travar_escrita_config();
-    let antigo = config_atual(&state);
+    let antigo = config_do_app(app);
     let mut cfg = antigo.clone();
     // Item 73: código que não vira atalho global (modificador
     // sozinho, tecla exótica, mouse em mutar/ensurdecer) NÃO some em
@@ -1723,21 +2034,21 @@ fn set_global_shortcuts(
     if antigo.ptt_shortcut.trim() != cfg.ptt_shortcut.trim()
         || antigo.ptt_mouse.trim() != cfg.ptt_mouse.trim()
     {
-        soltar_ptt_preventivo(&app, "troca de tecla/botão do PTT sincronizada da página");
+        soltar_ptt_preventivo(app, "troca de tecla/botão do PTT sincronizada da página");
     }
     // Salva (atômico) antes de aplicar: se o disco falhar, nada muda.
     // Depois registra mantendo os que funcionarem; se algum falhar
     // (tecla ocupada), aplica mesmo assim e só então devolve Err com a
     // lista do que falhou — o invoke rejeita e a página mostra o aviso.
-    save_config_file(&app, &cfg)?;
-    guardar_config(&state, cfg.clone());
-    let (efetiva, resultado_atalhos) = register_shortcuts(&app, &cfg, Some(&antigo));
+    save_config_file(app, &cfg)?;
+    guardar_config_app(app, cfg.clone());
+    let (efetiva, resultado_atalhos) = register_shortcuts(app, &cfg, Some(&antigo));
     // item 37: grava a config efetiva (antigo mantido) se diferir
     let cfg = if atalhos_diferem(&efetiva, &cfg) {
-        if let Err(e) = save_config_file(&app, &efetiva) {
-            log_diag(&app, &format!("config efetiva nao gravada: {e}"));
+        if let Err(e) = save_config_file(app, &efetiva) {
+            log_diag(app, &format!("config efetiva nao gravada: {e}"));
         }
-        guardar_config(&state, efetiva.clone());
+        guardar_config_app(app, efetiva.clone());
         efetiva
     } else {
         cfg
@@ -1787,10 +2098,16 @@ fn pedir_rechecagem_presenca() {
 /// A página sincroniza a preferência de presença de jogo (desligada por
 /// padrão nas configurações do FST). Guarda e acorda a thread para ela
 /// rechecar/reenviar já, sem esperar o próximo ciclo dela.
+/// Estado final de presença aguardando o rate limit (item 45):
+/// rajada não descarta o último estado, ele é aplicado em seguida.
+static PRESENCA_PENDENTE: Mutex<Option<(bool, Vec<GameDef>)>> =
+    Mutex::new(None);
+static PRESENCA_GERACAO: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 #[tauri::command]
 fn set_game_presence(
     app: AppHandle,
-    state: State<'_, AppState>,
     window: WebviewWindow,
     enabled: bool,
     extra: Vec<GameDef>,
@@ -1800,20 +2117,45 @@ fn set_game_presence(
         return Err("jogos extras demais".into());
     }
     if !comando_rate_ok("set_game_presence", 250) {
-        return Ok(()); // rajada: a proxima sincronizacao acerta
+        let geracao = PRESENCA_GERACAO
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        *PRESENCA_PENDENTE.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((enabled, extra));
+        let app2 = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            if PRESENCA_GERACAO.load(std::sync::atomic::Ordering::SeqCst)
+                != geracao { return; }
+            let pendente = PRESENCA_PENDENTE
+                .lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some((enabled, extra)) = pendente {
+                if let Err(e) = aplicar_game_presence(&app2, enabled, extra) {
+                    log_diag(&app2, &format!("presença pendente não aplicada: {e}"));
+                }
+            }
+        });
+        return Ok(());
     }
+    aplicar_game_presence(&app, enabled, extra)
+}
+
+fn aplicar_game_presence(
+    app: &AppHandle,
+    enabled: bool,
+    extra: Vec<GameDef>,
+) -> Result<(), String> {
     let extra = sanitizar_jogos_extra(extra);
     // Sob a trava de escrita, relendo o estado atual: só presença de
     // jogo muda aqui, o resto (atalhos etc.) fica como está valendo.
     let _escrita = travar_escrita_config();
-    let mut cfg = config_atual(&state);
+    let mut cfg = config_do_app(app);
     cfg.game_presence = enabled;
     cfg.game_extra = extra;
-    save_config_file(&app, &cfg)?;
-    guardar_config(&state, cfg);
+    save_config_file(app, &cfg)?;
+    guardar_config_app(app, cfg);
     if !enabled {
         dispatch_to_page(
-            &app,
+            app,
             "window.dispatchEvent(new CustomEvent('fst-game-presence', { detail: { game: '' } }))",
         );
     }
@@ -2003,8 +2345,35 @@ fn avisar_bandeja(
     texto: String,
 ) -> Result<(), String> {
     pagina_do_servidor_salvo(&app, &window)?;
-    // Item 6: mencao em rajada nao vira spam de notificacao do sistema
+    // Item 6/45: mencao em rajada nao vira spam, mas tambem nao
+    // some: as suprimidas viram um resumo apos a janela do limite.
     if !comando_rate_ok("avisar_bandeja", 3000) {
+        static SUPRIMIDAS: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+        static RESUMO_AGENDADO: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        SUPRIMIDAS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        AVISOS_PENDENTES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !RESUMO_AGENDADO.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let app2 = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                RESUMO_AGENDADO.store(false, std::sync::atomic::Ordering::SeqCst);
+                let n = SUPRIMIDAS.swap(0, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 { return; }
+                let focada = app2.get_webview_window("main")
+                    .map(|w| w.is_visible().unwrap_or(false)
+                        && !w.is_minimized().unwrap_or(false)
+                        && w.is_focused().unwrap_or(false))
+                    .unwrap_or(false);
+                if focada { return; }
+                use tauri_plugin_notification::NotificationExt;
+                let _ = app2.notification().builder()
+                    .title("FST — menções novas")
+                    .body(format!("Você tem {n} menção(ões) nova(s) no FST."))
+                    .show();
+            });
+        }
         return Ok(());
     }
     use tauri_plugin_notification::NotificationExt;
@@ -2125,6 +2494,23 @@ fn zerar_estado_voz(motivo: &str) {
 /// Alguma janela do app visível (principal ou configurações)? Janela
 /// minimizada conta como não visível p/ o aviso de atualização: o
 /// diálogo não deve pipocar por cima do jogo/call sem ser chamado.
+/// Janela nossa em primeiro plano? (86: dialogo atras de jogo em
+/// tela cheia nao e "visivel" p/ o aviso automatico.)
+#[cfg(windows)]
+fn janela_nossa_na_frente(app: &AppHandle) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let frente = unsafe { GetForegroundWindow() };
+    if frente.is_null() { return false; }
+    ["main", "config"].iter().any(|label| {
+        app.get_webview_window(label)
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| h.0 as *mut std::ffi::c_void == frente as *mut std::ffi::c_void)
+            .unwrap_or(false)
+    })
+}
+#[cfg(not(windows))]
+fn janela_nossa_na_frente(_app: &AppHandle) -> bool { true }
+
 fn alguma_janela_visivel(app: &AppHandle) -> bool {
     ["main", "config"].iter().any(|label| {
         app.get_webview_window(label)
@@ -2142,16 +2528,38 @@ fn alguma_janela_visivel(app: &AppHandle) -> bool {
 /// nao checa a rede toda vez; pendencia espera o intervalo minimo).
 static ULTIMA_VERIFICACAO_AUTO: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 fn disparar_atualizacao_pendente(app: &AppHandle) {
+    // Item 36: throttle de 5 min nao prende a pendencia — se cair
+    // nele, agenda a tentativa p/ quando a janela abrir, em vez de
+    // esperar um foco que talvez nunca venha.
+    static RETRY_AGENDADO: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     {
         let mut ultima = ULTIMA_VERIFICACAO_AUTO
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let agora = std::time::Instant::now();
-        if ultima
-            .map(|t| agora.duration_since(t) < std::time::Duration::from_secs(5 * 60))
-            .unwrap_or(false)
-        {
-            return;
+        if let Some(t) = *ultima {
+            let decorrido = agora.duration_since(t);
+            let janela = std::time::Duration::from_secs(5 * 60);
+            if decorrido < janela {
+                let pendente = !ATUALIZACAO_PENDENTE
+                    .lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                if pendente
+                    && !RETRY_AGENDADO.swap(true,
+                        std::sync::atomic::Ordering::SeqCst)
+                {
+                    let app2 = app.clone();
+                    let espera = janela - decorrido
+                        + std::time::Duration::from_secs(1);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(espera);
+                        RETRY_AGENDADO.store(false,
+                            std::sync::atomic::Ordering::SeqCst);
+                        disparar_atualizacao_pendente(&app2);
+                    });
+                }
+                return;
+            }
         }
         *ultima = Some(agora);
     }
@@ -2260,6 +2668,10 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                 && *ATUALIZACAO_ADIADA.lock().unwrap_or_else(|e| e.into_inner())
                     == update.version
             {
+                // Sem pendencia presa re-disparando a verificacao
+                // a cada foco (36).
+                *ATUALIZACAO_PENDENTE
+                    .lock().unwrap_or_else(|e| e.into_inner()) = String::new();
                 log_diag(
                     &app,
                     "updater: versão adiada nesta sessão; sem novo aviso automático",
@@ -2272,8 +2684,10 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
             if !manual && cfg.update_defer_voice {
                 let motivo = if em_voz() == Some(true) {
                     Some("em voz")
-                } else if !alguma_janela_visivel(&app) {
-                    Some("janela escondida/minimizada")
+                } else if !alguma_janela_visivel(&app)
+                    || !janela_nossa_na_frente(&app)
+                {
+                    Some("janela escondida/minimizada ou jogo na frente")
                 } else {
                     None
                 };
@@ -2307,15 +2721,21 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                     update.version
                 )
             };
-            let aceitou = app
+            if manual {
+                show_main(&app);
+            }
+            let mut dialogo = app
                 .dialog()
                 .message(texto)
                 .title("FST — atualização")
                 .buttons(MessageDialogButtons::OkCancelCustom(
                     "Atualizar agora".into(),
                     "Depois".into(),
-                ))
-                .blocking_show();
+                ));
+            if let Some(main) = app.get_webview_window("main") {
+                dialogo = dialogo.parent(&main);
+            }
+            let aceitou = dialogo.blocking_show();
             if aceitou {
                 match update.download_and_install(|_, _| {}, || {}).await {
                     Ok(()) => {
@@ -2458,6 +2878,14 @@ fn main() {
                     };
                     if mesmo(&cfg.ptt_shortcut) {
                         let pressed = event.state() == ShortcutState::Pressed;
+                        // Auto-repeat do sistema nao redispara (86):
+                        // so transicoes apertou/soltou vao p/ a pagina.
+                        if PTT_TECLA_APERTADO.swap(
+                            pressed, std::sync::atomic::Ordering::SeqCst)
+                            == pressed
+                        {
+                            return;
+                        }
                         dispatch_to_page(
                             app,
                             &format!(
@@ -2531,11 +2959,15 @@ fn main() {
             // link de túnel (trycloudflare/ngrok), que muda a cada
             // ligação: nesse caso a página local detecta o link atual
             // publicado e conecta sozinha (ver desktop/src/main.js).
-            // Item 11: ngrok salvo morto tambem nao navega direto p/
+            // Item 11/40: tunel salvo (host exato) nao navega direto p/
             // pagina de erro sem busca (antes so trycloudflare).
+            // Capability da origem salva (dominio proprio/LAN/porta
+            // customizada) antes de navegar (item 6).
+            if let Ok(url) = cfg.server_url.trim().parse::<tauri::Url>() {
+                registrar_capability_servidor(&handle, &url);
+            }
             if !cfg.server_url.trim().is_empty()
-                && !cfg.server_url.contains("trycloudflare.com")
-                && !cfg.server_url.contains("ngrok")
+                && !url_eh_tunel(&cfg.server_url)
             {
                 if let (Some(main), Ok(url)) = (
                     handle.get_webview_window("main"),
@@ -2884,6 +3316,20 @@ mod testes {
         assert!(!atalho_acelerador_valido("Win+V"));
         assert!(!atalho_acelerador_valido("TeclaInventada"));
         assert!(ptt_mouse_valido("Mouse4") && !ptt_mouse_valido("Mouse9"));
+        // item 37/40/38: local estrito, tunel por host, executavel
+        let blob: tauri::Url = "blob:https://x.trycloudflare.com/1".parse().unwrap();
+        assert!(!url_local_do_app(&blob));
+        assert!(url_navegacao_interna(&blob));
+        let local: tauri::Url = "http://tauri.localhost/index.html".parse().unwrap();
+        assert!(url_local_do_app(&local));
+        assert!(url_eh_tunel("https://abc-def-ghi.trycloudflare.com"));
+        assert!(!url_eh_tunel("https://meu-servidor.example.com/trycloudflare.com"));
+        assert!(!url_eh_tunel("https://trycloudflare.com.evil.example"));
+        assert!(!url_eh_tunel("https://192.168.0.10:3000"));
+        assert!(extensao_perigosa_download("jogo.exe"));
+        assert!(extensao_perigosa_download("foto.pdf.exe"));
+        assert!(!extensao_perigosa_download("foto.png"));
+        assert!(!extensao_perigosa_download("backup.zip"));
         // download nome seguro (29)
         assert_eq!(nome_download_seguro("../../etc/passwd.txt"), "passwd.txt");
         assert_eq!(nome_download_seguro("a<b>c:d?.png"), "a_b_c_d_.png");

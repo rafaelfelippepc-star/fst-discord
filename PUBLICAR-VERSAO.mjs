@@ -1,17 +1,121 @@
-// Auxiliar do PUBLICAR-ATUALIZACAO.bat / COMPILAR-APP.bat (Node).
+// Auxiliar dos scripts de publicacao/preparacao (Node, ja e
+// dependencia do desktop). Modos:
 //   node PUBLICAR-VERSAO.mjs reparar
 //   node PUBLICAR-VERSAO.mjs versao 2.19.1
+//   node PUBLICAR-VERSAO.mjs validar-updater [dono/repo]
+//   node PUBLICAR-VERSAO.mjs preparar-github <url-do-repo> <arquivo .pub>
+//   node PUBLICAR-VERSAO.mjs guardas
+//   node PUBLICAR-VERSAO.mjs adicionar-publicaveis
+//   node PUBLICAR-VERSAO.mjs conferir-publicacao 2.19.1
+//   node PUBLICAR-VERSAO.mjs publicar 2.19.1
+//   node PUBLICAR-VERSAO.mjs latest-json <versao> <instalador> <sig> <dono/repo> <saida>
+//
+// Auditoria pos-2.19.2 (4,5,7,49,50): placeholder/chave vazia do
+// updater nao chega a publicacao; PREPARAR sempre atualiza repo e
+// chave e so diz sucesso depois de conferir a gravacao; commit so
+// leva arquivo da ALLOWLIST abaixo, com varredura de conteudo
+// suspeito (chave privada/senha literal) antes; publicar confere
+// branch, remoto EXATO (o do endpoint do updater), atraso/divergencia
+// do origin (link publicado por tras nao envenena: ff/rebase seguro
+// sem perder alteracao local) e a arvore do commit, e RERUN da mesma
+// versao retoma de onde parou (commit/tag/push parcial).
 // JSON e tratado com JSON.parse/stringify (o ConvertFrom-Json do
-// PowerShell 5.1 recusa package-lock.json valido e a publicacao
-// parava). Nada e gravado sem validar: tudo e preparado em memoria,
-// escrito em temporario, conferido e so entao substitui; em falha,
+// PowerShell 5.1 recusa package-lock.json valido). Nada e gravado
+// sem validar: temporario imprevisivel + fsync + rename; em falha,
 // os originais sao restaurados.
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const raiz = path.dirname(fileURLToPath(import.meta.url));
 const TAURI = "desktop/src-tauri/tauri.conf.json";
+
+// Allowlist de arquivos publicaveis (item 7). O que nao esta aqui
+// NAO entra em commit de publicacao/preparacao — nem com nome
+// inocente (copia da chave, backup.zip, id_rsa, .npmrc...). Arquivo
+// novo legitimo = adicionar aqui de proposito, revisando o conteudo.
+const PUBLICAVEIS_EXATOS = new Set([
+  ".dockerignore", ".gitattributes", ".gitignore", ".nvmrc",
+  ".github/workflows/publicar-app.yml",
+  "Caddyfile", "Cargo.lock", "Cargo.toml", "Dockerfile",
+  "INICIAR-COM-LINK.bat", "INICIAR.bat", "PREPARAR-GITHUB.bat",
+  "PUBLICAR-ATUALIZACAO.bat", "PUBLICAR-LINK.ps1",
+  "PUBLICAR-VERSAO.mjs", "PUBLICAR-VERSAO.ps1", "README.md",
+  "docker-compose.yml", "iniciar-com-link.sh", "iniciar.sh",
+  "instalar-na-nuvem.sh", "link-atual.txt", "rust-toolchain.toml",
+  "desktop/.gitignore", "desktop/COMPILAR-APP.bat", "desktop/README.md",
+  "desktop/package-lock.json", "desktop/package.json",
+  "desktop/src-tauri/Cargo.lock", "desktop/src-tauri/Cargo.toml",
+  "desktop/src-tauri/build.rs", "desktop/src-tauri/src/main.rs",
+  "desktop/src-tauri/tauri.conf.json",
+  "src/main.rs",
+]);
+const PUBLICAVEIS_PADROES = [
+  /^desktop\/src-tauri\/capabilities\/[a-z0-9-]+\.json$/,
+  /^desktop\/src-tauri\/icons\/[A-Za-z0-9@._-]+\.(png|ico)$/,
+  /^desktop\/src\/[A-Za-z0-9._-]+\.(html|js|css)$/,
+  /^web\/[A-Za-z0-9._-]+\.(html|js|css|png|webmanifest|txt|wasm)$/,
+  /^testes-[a-z0-9-]+\.mjs$/,
+];
+function publicavel(rel) {
+  const r = rel.replace(/\\/g, "/");
+  return PUBLICAVEIS_EXATOS.has(r) ||
+    PUBLICAVEIS_PADROES.some((re) => re.test(r));
+}
+
+// Ignorados (correcao 2.20.0): arquivos locais inofensivos que vivem
+// na pasta do Rafael — instrucoes dos pacotes (LEIA-ME*.txt) e o
+// script de limpeza antigo. Nao publicam e nao travam a publicacao:
+// as guardas pulam, o adicionar tira do indice (git rm --cached, o
+// arquivo fica no disco) se um dia entraram no repo, e a conferencia
+// da arvore do commit nao barra por eles.
+const IGNORADOS_PADROES = [
+  /^LEIA-ME[^/]*\.txt$/i,
+  /^LIMPAR-LIGAR-DO-GITHUB\.bat$/i,
+];
+function ignorado(rel) {
+  const r = rel.replace(/\\/g, "/").replace(/^"|"$/g, "");
+  return IGNORADOS_PADROES.some((re) => re.test(r));
+}
+
+// Conteudo suspeito (item 7): chave privada, segredo de assinatura
+// ou senha literal gravada em arquivo. Valores de exemplo do README
+// e referencias a variavel nao contam.
+const SENHAS_DE_EXEMPLO = new Set([
+  "minhasenha", "senhadodono", "segredo", "sua-senha-forte",
+  "sua-senha", "troque-esta-senha", "exemplo",
+]);
+function conteudoSuspeito(rel, buf) {
+  const texto = buf.toString("latin1");
+  if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(texto)) {
+    return "cabecalho de chave privada";
+  }
+  if (/minisign (encrypted )?secret key/i.test(texto)) {
+    return "chave secreta minisign (assinatura do updater)";
+  }
+  for (const tok of texto.match(/[A-Za-z0-9+/=]{100,}/g) || []) {
+    try {
+      const dec = Buffer.from(tok, "base64").toString("latin1");
+      if (/secret key|PRIVATE KEY/i.test(dec)) {
+        return "blob base64 de chave secreta";
+      }
+    } catch { /* nao e base64 de verdade */ }
+  }
+  if (/\.(png|ico|wasm)$/i.test(rel)) return null;
+  if (/TAURI_SIGNING_PRIVATE_KEY\s*[:=]\s*(?!\$\{\{)([^\s"']{8,})/.test(texto)) {
+    return "valor de TAURI_SIGNING_PRIVATE_KEY gravado";
+  }
+  for (const m of texto.matchAll(
+    /(?:^|[\s;])(?:set\s+|export\s+)?"?FST_(?:DONO_)?SENHA\s*=\s*"?([^\s"']+)/gm)) {
+    const valor = m[1];
+    if (/^[!%$(\[]/.test(valor) || valor.includes("%%")) continue;
+    if (SENHAS_DE_EXEMPLO.has(valor.toLowerCase())) continue;
+    return "senha literal (FST_SENHA/FST_DONO_SENHA) gravada em arquivo";
+  }
+  return null;
+}
 
 function ler(rel) {
   const p = path.join(raiz, rel);
@@ -27,9 +131,81 @@ function pubkeyDe(texto) {
   return m ? m[1] : "";
 }
 
-// Repara tauri.conf.json cortado pela migracao antiga (regex ate o
-// primeiro "]") ou com aspas escapadas gravadas. So aceita reparo
-// que volta a ser JSON valido.
+// Updater (item 4): pubkey e endpoint conferidos de verdade.
+// Pubkey do Tauri = base64 do arquivo minisign publico
+// ("untrusted comment: minisign public key: ..." + linha "RW...").
+function validarPubkey(pubkey) {
+  const v = (pubkey || "").trim();
+  if (!v) throw new Error("Chave publica do updater VAZIA no tauri.conf.json. Rode o PREPARAR-GITHUB.bat.");
+  if (v.includes("__")) {
+    throw new Error("Chave publica do updater ainda e placeholder (__CHAVE_PUBLICA__). Rode o PREPARAR-GITHUB.bat.");
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(v) || v.length < 80) {
+    throw new Error("Chave publica do updater em formato invalido (nao e o base64 da chave minisign). Rode o PREPARAR-GITHUB.bat.");
+  }
+  let dec = "";
+  try { dec = Buffer.from(v, "base64").toString("utf8"); } catch { /* abaixo */ }
+  if (!/minisign public key/.test(dec) ||
+      !/^RW[A-Za-z0-9+/=]{40,}$/m.test(dec)) {
+    throw new Error("Chave publica do updater nao decodifica como chave minisign publica. Rode o PREPARAR-GITHUB.bat.");
+  }
+  return v;
+}
+function validarEndpoint(endpoint) {
+  const v = (endpoint || "").trim();
+  if (!v || v.includes("__")) {
+    throw new Error("Endereco de atualizacao (endpoint) vazio ou placeholder no tauri.conf.json. Rode o PREPARAR-GITHUB.bat.");
+  }
+  const m = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/releases\/latest\/download\/latest\.json$/.exec(v);
+  if (!m) {
+    throw new Error(`Endereco de atualizacao em formato invalido: ${v} (esperado https://github.com/dono/repo/releases/latest/download/latest.json). Rode o PREPARAR-GITHUB.bat.`);
+  }
+  return { dono: m[1], repo: m[2] };
+}
+// Estrutura minima do tauri.conf (item 50): reparo nao aceita conf
+// mutilado sem bundle/updater/identidade.
+function validarEstruturaTauri(j) {
+  const erro = (msg) => {
+    throw new Error(`tauri.conf.json mutilado: ${msg}. Restaure o arquivo do repositorio (a chave do updater esta nele; nao apague).`);
+  };
+  if (!j || typeof j !== "object") erro("nao e um objeto JSON");
+  if (!j.productName || typeof j.productName !== "string") erro("sem productName");
+  if (!/^[a-z0-9]+(\.[a-z0-9-]+)+$/i.test(j.identifier || "")) erro("identifier invalido");
+  if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(j.version || "")) erro("version invalida");
+  if (!j.build || typeof j.build.frontendDist !== "string" || !j.build.frontendDist) {
+    erro("sem build.frontendDist");
+  }
+  if (!j.app || typeof j.app !== "object") erro("sem app");
+  if (j.app.windows !== undefined && !Array.isArray(j.app.windows)) {
+    erro("app.windows nao e lista");
+  }
+  if (!j.bundle || j.bundle.active !== true ||
+      !Array.isArray(j.bundle.targets) || !j.bundle.targets.length ||
+      !j.bundle.targets.every((t) => typeof t === "string")) {
+    erro("sem bundle.targets");
+  }
+  const up = j.plugins && j.plugins.updater;
+  if (!up || typeof up.pubkey !== "string" ||
+      !Array.isArray(up.endpoints) || !up.endpoints.length ||
+      !up.endpoints.every((e) => typeof e === "string")) {
+    erro("sem plugins.updater (pubkey/endpoints)");
+  }
+  return j;
+}
+function validarUpdaterConf(j, donoRepoEsperado) {
+  validarEstruturaTauri(j);
+  validarPubkey(j.plugins.updater.pubkey);
+  const repos = j.plugins.updater.endpoints.map(validarEndpoint);
+  if (donoRepoEsperado) {
+    const [dono, repo] = donoRepoEsperado.split("/");
+    if (!repos.some((r) => r.dono.toLowerCase() === (dono || "").toLowerCase() &&
+        r.repo.toLowerCase() === (repo || "").toLowerCase())) {
+      throw new Error(`Endpoint do updater aponta p/ ${repos[0].dono}/${repos[0].repo}, nao p/ ${donoRepoEsperado}. Rode o PREPARAR-GITHUB.bat com a URL certa.`);
+    }
+  }
+  return repos[0];
+}
+
 function repairTauriConf(texto) {
   const tentativas = [texto, texto.replace(/\\"/g, '"')];
   for (const base of [...tentativas]) {
@@ -39,18 +215,21 @@ function repairTauriConf(texto) {
     }
   }
   for (const t of tentativas) {
-    try { return JSON.parse(t); } catch { /* proxima */ }
+    try { return validarEstruturaTauri(JSON.parse(t)); } catch { /* proxima */ }
   }
-  throw new Error("tauri.conf.json nao e JSON valido e nao consegui reparar. Confira o arquivo (a chave do updater esta nele; nao apague).");
+  throw new Error("tauri.conf.json nao e JSON valido/estruturado e nao consegui reparar. Confira o arquivo (a chave do updater esta nele; nao apague).");
 }
 
-// Devolve o tauri.conf.json migrado (windows: []) como objeto.
 function tauriMigrado() {
   const antes = ler(TAURI);
   const pubAntes = pubkeyDe(antes);
   const j = repairTauriConf(antes);
   j.app = j.app || {};
   j.app.windows = [];
+  // Item 83: um instalador so (NSIS). Migrado aqui p/ nao precisar
+  // sobrescrever o tauri.conf do Rafael (que tem a chave real) com
+  // o modelo de placeholder: reparar/publicar/compilar aplicam.
+  j.bundle.targets = ["nsis"];
   if (pubAntes && j.plugins?.updater?.pubkey !== pubAntes) {
     throw new Error("A chave do updater mudaria na migracao; parei sem alterar nada.");
   }
@@ -67,12 +246,12 @@ function versaoLock(texto, rel, nome, versao) {
   return texto.replace(re, `$1${versao}$2`);
 }
 
-// Prepara {rel: conteudoNovo} validando tudo antes de gravar.
 function preparar(modo, versao) {
   const mudancas = new Map();
   const tauri = tauriMigrado();
   if (modo === "versao") {
     if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(versao)) throw new Error(`Versao invalida: ${versao}`);
+    validarUpdaterConf(tauri);
     tauri.version = versao;
     const pkg = parseJson(ler("desktop/package.json"), "desktop/package.json");
     pkg.version = versao;
@@ -91,15 +270,15 @@ function preparar(modo, versao) {
       versaoLock(ler("desktop/src-tauri/Cargo.lock"), "desktop/src-tauri/Cargo.lock", "fst-desktop", versao));
   }
   mudancas.set(TAURI, JSON.stringify(tauri, null, 2) + "\n");
-  // valida o resultado final de cada JSON antes de tocar no disco
   for (const [rel, conteudo] of mudancas) {
     if (rel.endsWith(".json")) parseJson(conteudo, rel);
   }
   return mudancas;
 }
 
-// Grava via temporario + rename; em qualquer falha restaura tudo.
-function gravar(mudancas) {
+// Temporario IMPREVISIVEL (50) + fsync + rename; falha restaura.
+// Reparo do tauri.conf guarda copia .bak-fst (fora da allowlist).
+function gravar(mudancas, { backupTauri = false } = {}) {
   const originais = new Map();
   const gravados = [];
   try {
@@ -108,10 +287,21 @@ function gravar(mudancas) {
       const atual = fs.existsSync(p) ? fs.readFileSync(p, "utf8") : null;
       originais.set(rel, atual);
       if (atual === conteudo) continue;
-      const tmp = p + ".tmp-fst";
-      fs.writeFileSync(tmp, conteudo, "utf8");
+      if (backupTauri && rel === TAURI && atual !== null) {
+        fs.writeFileSync(p + ".bak-fst", atual, "utf8");
+      }
+      const tmp = p + ".tmp-fst-" + crypto.randomBytes(8).toString("hex");
+      const fd = fs.openSync(tmp, "wx");
+      try {
+        fs.writeSync(fd, conteudo, null, "utf8");
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
       if (rel.endsWith(".json")) parseJson(fs.readFileSync(tmp, "utf8"), rel);
       fs.renameSync(tmp, p);
+      try {
+        const dfd = fs.openSync(path.dirname(p), "r");
+        try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
+      } catch { /* fsync de diretorio nao existe no Windows */ }
       gravados.push(rel);
     }
   } catch (e) {
@@ -122,24 +312,415 @@ function gravar(mudancas) {
         else fs.writeFileSync(p, originais.get(rel), "utf8");
       } catch { /* melhor esforco */ }
     }
-    for (const rel of mudancas.keys()) {
-      try { fs.unlinkSync(path.join(raiz, rel) + ".tmp-fst"); } catch { /* ok */ }
-    }
     throw e;
   }
   return gravados;
 }
 
-try {
-  const [modo, versao = ""] = process.argv.slice(2);
-  if (modo !== "reparar" && modo !== "versao") throw new Error(`Modo desconhecido: ${modo}`);
-  const gravados = gravar(preparar(modo, versao));
-  if (modo === "reparar") {
-    if (gravados.length) console.log("tauri.conf.json ok: windows vazio (janela nasce em codigo), chave do updater preservada.");
+// Git (guardas + publicar retomavel, itens 7/49)
+function git(args, { permitirFalha = false } = {}) {
+  try {
+    return execFileSync("git", args, {
+      cwd: raiz, encoding: "utf8",
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (e) {
+    if (permitirFalha) return null;
+    const detalhe = String(e.stderr || e.stdout || e.message || "")
+      .replace(/https:\/\/[^@\s]+@/g, "https://***@")
+      .trim().split("\n").slice(-3).join(" ");
+    throw new Error(`git ${args[0]} falhou: ${detalhe}`);
+  }
+}
+function gitOk(args) {
+  try {
+    execFileSync("git", args, {
+      cwd: raiz, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      stdio: "ignore",
+    });
+    return true;
+  } catch { return false; }
+}
+function listaZ(saida) {
+  return (saida || "").split("\0").map((s) => s.trim()).filter(Boolean);
+}
+function arquivosCandidatos() {
+  const rastreados = listaZ(git(["ls-files", "--cached", "-z"]));
+  const soltos = listaZ(git(["ls-files", "--others", "--exclude-standard", "-z"]));
+  return [...new Set([...rastreados, ...soltos])];
+}
+function guardas() {
+  const problemas = [];
+  const candidatos = arquivosCandidatos();
+  for (const rel of candidatos) {
+    if (ignorado(rel)) continue;
+    if (!publicavel(rel)) {
+      problemas.push(`${rel} (fora da allowlist de publicaveis)`);
+      continue;
+    }
+    const p = path.join(raiz, rel);
+    if (fs.existsSync(p) && fs.statSync(p).isFile()) {
+      const motivo = conteudoSuspeito(rel, fs.readFileSync(p));
+      if (motivo) problemas.push(`${rel} (${motivo})`);
+    }
+  }
+  for (const rel of listaZ(git(["diff", "--cached", "--name-only", "-z"]))) {
+    if (ignorado(rel)) continue;
+    if (!publicavel(rel)) {
+      problemas.push(`${rel} staged (fora da allowlist)`);
+      continue;
+    }
+    const blob = git(["show", `:${rel}`], { permitirFalha: true });
+    if (blob !== null) {
+      const motivo = conteudoSuspeito(rel, Buffer.from(blob, "utf8"));
+      if (motivo) problemas.push(`${rel} staged (${motivo})`);
+    }
+  }
+  if (gitOk(["rev-parse", "--verify", "-q", "origin/main"])) {
+    for (const rel of listaZ(git(
+      ["diff", "--name-only", "-z", "origin/main..HEAD"]))) {
+      if (ignorado(rel)) continue;
+      if (!publicavel(rel)) {
+        problemas.push(`${rel} em commit local nao publicado (fora da allowlist)`);
+      }
+    }
+    const diff = git(["diff", "--unified=0", "origin/main..HEAD"],
+      { permitirFalha: true }) || "";
+    const adicionadas = diff.split("\n")
+      .filter((l) => l.startsWith("+") && !l.startsWith("+++"))
+      .join("\n");
+    const motivo = conteudoSuspeito("diff", Buffer.from(adicionadas, "utf8"));
+    if (motivo) problemas.push(`commits locais nao publicados (${motivo})`);
+  }
+  if (problemas.length) {
+    throw new Error(
+      "Arquivo perigoso seria publicado:\n  " +
+      [...new Set(problemas)].join("\n  ") +
+      "\nTire do git/pasta (ou, se for arquivo novo legitimo, adicione " +
+      "na allowlist do PUBLICAR-VERSAO.mjs revisando o conteudo).");
+  }
+  return candidatos;
+}
+function adicionarPublicaveis() {
+  const candidatos = guardas();
+  // Ignorados nunca entram: se um dia foram rastreados, saem do
+  // indice (arquivo continua no disco) e a remocao vai no commit.
+  const ignorados = candidatos.filter((rel) => ignorado(rel));
+  if (ignorados.length) {
+    git(["rm", "-r", "--cached", "-q", "--ignore-unmatch", "--",
+      ...ignorados], { permitirFalha: true });
+  }
+  const publicaveis = candidatos.filter((rel) => publicavel(rel));
+  const existentes = publicaveis.filter((rel) =>
+    fs.existsSync(path.join(raiz, rel)));
+  if (existentes.length) git(["add", "--", ...existentes]);
+  const deletados = publicaveis.filter((rel) =>
+    !fs.existsSync(path.join(raiz, rel)));
+  if (deletados.length) git(["add", "-u", "--", ...deletados]);
+  guardas();
+}
+
+function compararVersao(a, b) {
+  const pa = a.split(".").map(Number), pb = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) if (pa[i] !== pb[i]) return pa[i] - pb[i];
+  return 0;
+}
+function versoesArquivos() {
+  const conf = parseJson(ler(TAURI), TAURI);
+  const pkg = parseJson(ler("desktop/package.json"), "desktop/package.json");
+  const cargo = (ler("Cargo.toml").match(/^version = "(.+)"/m) || [])[1];
+  const cargoApp = (ler("desktop/src-tauri/Cargo.toml")
+    .match(/^version = "(.+)"/m) || [])[1];
+  return { conf, atual: conf.version, pkg: pkg.version, cargo, cargoApp };
+}
+function donoRepoDoRemote(url) {
+  const m = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/
+    .exec((url || "").trim());
+  return m ? { dono: m[1], repo: m[2] } : null;
+}
+
+function estadoPublicacao(versao, { remoteLocalTeste = false } = {}) {
+  if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(versao)) {
+    throw new Error(`Versao invalida: ${versao}. Use X.Y.Z numerico.`);
+  }
+  if (!gitOk(["rev-parse", "--git-dir"])) {
+    throw new Error("Esta pasta nao e o repositorio git do FST. Rode o PREPARAR-GITHUB.bat.");
+  }
+  const branch = git(["rev-parse", "--abbrev-ref", "HEAD"]).trim();
+  if (branch !== "main") {
+    throw new Error(`Branch atual e "${branch}", nao main. Publicacao so sai da main.`);
+  }
+  const { conf, atual } = versoesArquivos();
+  const destino = validarUpdaterConf(conf);
+  const remoteUrl = git(["remote", "get-url", "origin"],
+    { permitirFalha: true });
+  if (!remoteUrl || !remoteUrl.trim()) {
+    throw new Error("Remote origin nao configurado. Rode o PREPARAR-GITHUB.bat.");
+  }
+  if (!remoteLocalTeste) {
+    const doRemote = donoRepoDoRemote(remoteUrl);
+    if (!doRemote) {
+      throw new Error("O remote origin nao e um repositorio do GitHub. Confira com: git remote -v");
+    }
+    if (doRemote.dono.toLowerCase() !== destino.dono.toLowerCase() ||
+        doRemote.repo.toLowerCase() !== destino.repo.toLowerCase()) {
+      throw new Error(
+        `Remote origin (${doRemote.dono}/${doRemote.repo}) nao e o repositorio do updater (${destino.dono}/${destino.repo}). Rode o PREPARAR-GITHUB.bat com a URL certa.`);
+    }
+  }
+  const rel = compararVersao(versao, atual);
+  if (rel < 0) {
+    throw new Error(`Versao ${versao} e MENOR que a atual ${atual}. Escolha um numero maior.`);
+  }
+  const tagRemota = git(["ls-remote", "--tags", "origin",
+    `refs/tags/v${versao}`], { permitirFalha: true });
+  if (tagRemota === null) {
+    throw new Error("Sem contato com o GitHub (ls-remote falhou). Confira internet/login e rode de novo; nada foi alterado.");
+  }
+  if (tagRemota.trim()) {
+    throw new Error(`A tag v${versao} ja existe NO GITHUB: essa versao ja foi publicada. Escolha um numero maior.`);
+  }
+  git(["fetch", "-q", "origin", "main"]);
+  const [atras, frente] = git(["rev-list", "--left-right", "--count",
+    "origin/main...HEAD"]).trim().split(/\s+/).map(Number);
+  const sujos = git(["status", "--porcelain"]).split("\n")
+    .map((l) => l.slice(3).trim()).filter(Boolean)
+    .filter((f) => !ignorado(f));
+  return { atual, destino, retomar: rel === 0, atras, frente, sujos };
+}
+
+function conferirPublicacao(versao, opcoes) {
+  const e = estadoPublicacao(versao, opcoes);
+  guardas();
+  console.log(`Versao atual nos arquivos: ${e.atual}`);
+  if (e.retomar) {
+    console.log(`Retomando a publicacao da v${versao} (versao ja gravada; ` +
+      "commit/tag/push que faltarem sao completados, sem duplicar).");
   } else {
-    console.log(`Versao ${versao} gravada e conferida nos arquivos.`);
+    console.log(`Nova versao: ${versao} (maior que a atual).`);
+  }
+  if (e.atras && e.frente) {
+    console.log(`Local divergiu do GitHub (${e.frente} commit(s) seus, ` +
+      `${e.atras} do GitHub — ex.: link publicado). Vou rebasear os seus ` +
+      "por cima, sem perder nada; conflito para tudo sem alterar.");
+  } else if (e.atras) {
+    console.log(`Local esta ${e.atras} commit(s) atras do GitHub ` +
+      "(ex.: link publicado): vou atualizar (fast-forward) antes.");
+  } else if (e.frente) {
+    console.log(`${e.frente} commit(s) local(is) nao publicado(s) vao junto.`);
+  }
+  if (e.sujos.length) {
+    console.log(`Alteracoes locais que entrarao no commit: ${e.sujos.join(", ")}`);
+  }
+  console.log("Guardas ok: so arquivo publicavel, nenhum segredo detectado.");
+}
+
+// Sincroniza com origin/main sem perder alteracao local (8/49).
+function sincronizarComOrigin() {
+  git(["fetch", "-q", "origin", "main"]);
+  const [atras, frente] = git(["rev-list", "--left-right", "--count",
+    "origin/main...HEAD"]).trim().split(/\s+/).map(Number);
+  if (!atras) return;
+  const linkLocal = fs.existsSync(path.join(raiz, "link-atual.txt"))
+    ? fs.readFileSync(path.join(raiz, "link-atual.txt"), "utf8") : null;
+  const sujos = git(["status", "--porcelain"]).split("\n")
+    .map((l) => l.slice(3).trim()).filter(Boolean)
+    .filter((f) => f !== "link-atual.txt" && !ignorado(f));
+  if (frente && sujos.length) {
+    throw new Error(
+      "Local divergiu do GitHub e ha alteracao nao commitada (" +
+      sujos.join(", ") + "). Commite ou guarde (git stash) e rode de " +
+      "novo — nao vou rebasear por cima de trabalho solto. Nada foi perdido.");
+  }
+  if (linkLocal !== null) git(["checkout", "--", "link-atual.txt"],
+    { permitirFalha: true });
+  try {
+    if (!frente) {
+      git(["merge", "--ff-only", "-q", "origin/main"]);
+    } else {
+      try {
+        git(["rebase", "-q", "origin/main"]);
+      } catch {
+        git(["rebase", "--abort"], { permitirFalha: true });
+        throw new Error(
+          "Rebase sobre o GitHub deu conflito; desfiz o rebase e nada " +
+          "foi perdido. Resolva na mao (git pull --rebase) e publique de novo.");
+      }
+    }
+  } finally {
+    if (linkLocal !== null) {
+      fs.writeFileSync(path.join(raiz, "link-atual.txt"), linkLocal, "utf8");
+    }
+  }
+}
+
+function publicar(versao, opcoes) {
+  let e = estadoPublicacao(versao, opcoes);
+  sincronizarComOrigin();
+  e = estadoPublicacao(versao, opcoes);
+  if (!e.retomar) {
+    gravar(preparar("versao", versao), { backupTauri: true });
+  } else {
+    const v = versoesArquivos();
+    if (v.pkg !== versao || v.cargo !== versao || v.cargoApp !== versao) {
+      gravar(preparar("versao", versao), { backupTauri: true });
+    }
+  }
+  adicionarPublicaveis();
+  const staged = git(["diff", "--cached", "--name-only"]).trim();
+  if (staged) {
+    git(["commit", "-q", "-m", `FST app v${versao}`]);
+    console.log(`Commit da v${versao} feito.`);
+  } else {
+    console.log("Nada novo para commitar (retomada).");
+  }
+  const arvore = git(["ls-tree", "-r", "--name-only", "HEAD"])
+    .split("\n").map((s) => s.trim()).filter(Boolean);
+  const fora = arvore.filter((rel) => !publicavel(rel) && !ignorado(rel));
+  if (fora.length) {
+    throw new Error(`Commit contem arquivo fora da allowlist: ${fora.join(", ")}. Nada foi enviado; tire do git e rode de novo.`);
+  }
+  const confHead = parseJson(git(["show", `HEAD:${TAURI}`]), TAURI);
+  if (confHead.version !== versao) {
+    throw new Error(`Versao no commit e ${confHead.version}, nao ${versao}. Nada foi enviado.`);
+  }
+  validarUpdaterConf(confHead);
+  const tagLocal = git(["rev-list", "-n", "1", `v${versao}`],
+    { permitirFalha: true });
+  const head = git(["rev-parse", "HEAD"]).trim();
+  if (tagLocal && tagLocal.trim() !== head) {
+    git(["tag", "-d", `v${versao}`]);
+    console.log(`Tag local v${versao} antiga (nunca enviada) refeita neste commit.`);
+  }
+  if (!gitOk(["rev-parse", "-q", "--verify", `refs/tags/v${versao}`])) {
+    git(["tag", `v${versao}`]);
+  }
+  for (let tentativa = 1; tentativa <= 2; tentativa++) {
+    try {
+      git(["push", "--atomic", "origin", "main", `refs/tags/v${versao}`]);
+      console.log(`Enviado! O GitHub esta compilando a v${versao} ` +
+        "(aba Actions). A release so vira 'latest' completa, com " +
+        "instalador assinado; os apps atualizam ao abrir.");
+      return;
+    } catch (err) {
+      const mainRemota = git(["ls-remote", "origin", "refs/heads/main"],
+        { permitirFalha: true }) || "";
+      const tagRemota = git(["ls-remote", "--tags", "origin",
+        `refs/tags/v${versao}`], { permitirFalha: true }) || "";
+      if (tagRemota.trim()) {
+        console.log(`A tag v${versao} ja esta no GitHub (envio anterior ` +
+          "tinha chegado). Nada a refazer.");
+        return;
+      }
+      if (tentativa === 1 && !mainRemota.startsWith(head)) {
+        console.log("O GitHub avancou no meio (link publicado?): " +
+          "sincronizando e tentando de novo, sem perder nada.");
+        sincronizarComOrigin();
+        const novoHead = git(["rev-parse", "HEAD"]).trim();
+        if (novoHead !== head) {
+          git(["tag", "-d", `v${versao}`], { permitirFalha: true });
+          git(["tag", `v${versao}`]);
+        }
+        continue;
+      }
+      throw new Error(
+        `${err.message} Commit e tag locais estao prontos: confira ` +
+        `login/internet e rode o PUBLICAR de novo com a MESMA versao ` +
+        `${versao} para retomar (nao escolha numero novo).`);
+    }
+  }
+}
+
+// PREPARAR-GITHUB (item 5): sempre atualiza endpoint + pubkey.
+function prepararGithub(urlRepo, caminhoPub) {
+  const m = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/
+    .exec((urlRepo || "").trim());
+  if (!m) throw new Error(`URL invalida: ${urlRepo}. Use https://github.com/voce/fst-discord`);
+  const [, dono, repo] = m;
+  if (!caminhoPub || !fs.existsSync(caminhoPub)) {
+    throw new Error(`Chave publica nao encontrada em ${caminhoPub || "(sem caminho)"}. Nada foi gravado.`);
+  }
+  const pubkey = validarPubkey(fs.readFileSync(caminhoPub, "utf8"));
+  const j = tauriMigrado();
+  j.plugins.updater.pubkey = pubkey;
+  j.plugins.updater.endpoints = [
+    `https://github.com/${dono}/${repo}/releases/latest/download/latest.json`];
+  validarUpdaterConf(j, `${dono}/${repo}`);
+  gravar(new Map([[TAURI, JSON.stringify(j, null, 2) + "\n"]]),
+    { backupTauri: true });
+  const relido = parseJson(ler(TAURI), TAURI);
+  validarUpdaterConf(relido, `${dono}/${repo}`);
+  if (relido.plugins.updater.pubkey !== pubkey) {
+    throw new Error("A chave gravada nao confere com a lida de volta. Nada foi publicado.");
+  }
+  console.log(`Chave publica e endereco do GitHub (${dono}/${repo}) gravados e conferidos no app.`);
+}
+
+function gerarLatestJson(versao, instalador, caminhoSig, donoRepo, saida) {
+  if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(versao)) {
+    throw new Error(`Versao invalida: ${versao}`);
+  }
+  if (!/^[A-Za-z0-9_.-]+\.exe$/.test(instalador || "")) {
+    throw new Error(`Nome de instalador invalido: ${instalador}`);
+  }
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(donoRepo || "")) {
+    throw new Error(`Repositorio invalido: ${donoRepo}`);
+  }
+  const assinatura = fs.readFileSync(caminhoSig, "utf8").trim();
+  if (!assinatura || !/^[A-Za-z0-9+/=]+$/.test(assinatura)) {
+    throw new Error("Assinatura do instalador vazia/invalida; nao gero latest.json.");
+  }
+  const dados = {
+    version: versao,
+    notes: "Nova versao do aplicativo FST. Quem ja tem o app recebe a atualizacao automatica ao abrir.",
+    pub_date: new Date().toISOString(),
+    platforms: {
+      "windows-x86_64": {
+        signature: assinatura,
+        url: `https://github.com/${donoRepo}/releases/download/v${versao}/${encodeURIComponent(instalador)}`,
+      },
+    },
+  };
+  fs.writeFileSync(saida, JSON.stringify(dados, null, 2) + "\n", "utf8");
+  console.log(`latest.json da v${versao} gerado (${instalador}).`);
+}
+
+try {
+  const [modo, a1 = "", a2 = "", a3 = "", a4 = "", a5 = ""] =
+    process.argv.slice(2);
+  const remoteLocalTeste = process.argv.includes("--remote-local-teste");
+  if (modo === "reparar") {
+    const gravados = gravar(preparar("reparar", ""), { backupTauri: true });
+    if (gravados.length) console.log("tauri.conf.json ok: windows vazio (janela nasce em codigo), chave do updater preservada.");
+  } else if (modo === "versao") {
+    gravar(preparar("versao", a1), { backupTauri: true });
+    console.log(`Versao ${a1} gravada e conferida nos arquivos.`);
+  } else if (modo === "validar-updater") {
+    const conf = parseJson(ler(TAURI), TAURI);
+    const destino = validarUpdaterConf(conf, a1 || undefined);
+    console.log(`Updater ok: chave publica valida, endpoint ${destino.dono}/${destino.repo}.`);
+  } else if (modo === "preparar-github") {
+    prepararGithub(a1, a2);
+  } else if (modo === "sincronizar-origin") {
+    sincronizarComOrigin();
+    console.log("Sincronizado com o GitHub (origin/main), sem perder alteracao local.");
+  } else if (modo === "guardas") {
+    guardas();
+    console.log("Guardas ok: so arquivo publicavel, nenhum segredo detectado.");
+  } else if (modo === "adicionar-publicaveis") {
+    adicionarPublicaveis();
+    console.log("Arquivos publicaveis adicionados ao commit (allowlist).");
+  } else if (modo === "conferir-publicacao") {
+    conferirPublicacao(a1, { remoteLocalTeste });
+  } else if (modo === "publicar") {
+    publicar(a1, { remoteLocalTeste });
+  } else if (modo === "latest-json") {
+    gerarLatestJson(a1, a2, a3, a4, a5);
+  } else {
+    throw new Error(`Modo desconhecido: ${modo}`);
   }
 } catch (e) {
-  console.log(`[ERRO] ${e.message} Nada foi publicado.`);
+  console.log(`[ERRO] ${e.message}`);
   process.exit(1);
 }

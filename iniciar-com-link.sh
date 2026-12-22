@@ -6,8 +6,8 @@
 # junto da senha do servidor. Ctrl+C encerra servidor e túnel juntos.
 #
 # Senha: neste modo ela é EXIGIDA. Se FST_SENHA não estiver definida, uma
-# senha forte e legível (4 palavras de uma lista de 128 + número de 4
-# dígitos, sorteados de /dev/urandom) é gerada só para esta ligação e
+# senha forte e legível (6 palavras de uma lista de 128 + número de 4
+# dígitos, ~55 bits, sorteados de /dev/urandom) é gerada só para esta ligação e
 # mostrada no console.
 # FST_DONO_SENHA é opcional e nunca é gerada sozinha (o script oferece
 # definir na hora, se você quiser).
@@ -29,25 +29,42 @@ LOG_TUNEL="$PASTA_FERRAMENTAS/cloudflared.log"
 
 # --- funções puras (testáveis: source neste arquivo não roda o main) --------
 gerar_senha() {
-  # 4 palavras de uma lista de 128 + número de 4 dígitos:
-  # 128^4 x 9000 ≈ 2,4 trilhões de combinações (~41 bits), legível para
-  # ditar/colar. O sorteio vem de /dev/urandom (não do $RANDOM, que é um
+  # 6 palavras de uma lista de 128 + número de 4 dígitos:
+  # 128^6 x 9000 ≈ 55 bits, legível para ditar/colar (item 15).
+  # O sorteio vem de /dev/urandom (não do $RANDOM, que é um
   # PRNG previsível); 128 é potência de 2, então o módulo não enviesa.
   local palavras=(gato lobo raposa coruja tigre panda falcao urso cervo lontra zebra girafa macaco coelho tartaruga pinguim baleia golfinho polvo caranguejo borboleta abelha formiga aranha cavalo vaca porco galinha pato cisne aguia corvo rio mar lago cachoeira montanha vale floresta deserto praia ilha vulcao geleira nuvem chuva vento trovao relampago estrela lua sol cometa planeta galaxia aurora pedra cristal diamante rubi esmeralda safira perola ouro prata cobre ferro madeira bambu palha algodao linho cafe cacau canela baunilha limao laranja morango banana manga abacaxi uva pera maca pessego ameixa kiwi mel acucar sal pimenta alho cebola tomate cenoura barco trem aviao bicicleta foguete balao ponte farol castelo cabana torre jardim parque praca rua avenida livro mapa chave sino tambor violao piano flauta danca festa jogo sonho viagem tesouro magia arco)
-  local sorteio=() i
-  # 5 números de 16 bits: 4 para as palavras, 1 para o número final.
-  read -r -a sorteio <<< "$(od -An -tu2 -N10 /dev/urandom 2>/dev/null)"
-  if [ "${#sorteio[@]}" -lt 5 ]; then
+  local sorteio=() i numero=""
+  # 6 números de 16 bits p/ as palavras; o número final usa 32 bits
+  # com rejeição (sem viés de módulo).
+  read -r -a sorteio <<< "$(od -An -tu2 -N12 /dev/urandom 2>/dev/null)"
+  if [ "${#sorteio[@]}" -lt 6 ]; then
     # Etapa D (57): sem RNG criptografico nao gera senha fraca
     # previsivel ($RANDOM) p/ expor na internet — falha alto e quem
     # chamou para a ligacao com orientacao.
     return 1
   fi
+  while [ -z "$numero" ]; do
+    local bruto
+    bruto="$(od -An -tu4 -N4 /dev/urandom 2>/dev/null | tr -d ' ')"
+    [ -n "$bruto" ] || return 1
+    if [ "$bruto" -lt 4294950000 ]; then
+      numero="$((1000 + bruto % 9000))"
+    fi
+  done
   local senha=""
-  for i in 0 1 2 3; do
+  for i in 0 1 2 3 4 5; do
     senha="${senha}${senha:+-}${palavras[$((sorteio[i] % ${#palavras[@]}))]}"
   done
-  printf '%s-%s' "$senha" "$((1000 + sorteio[4] % 9000))"
+  printf '%s-%s' "$senha" "$numero"
+}
+
+# Porta valida (47): so numero 1-65535.
+validar_porta() {
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
 }
 
 # Extrai a URL do quick tunnel do log do cloudflared (arquivo no $1 ou stdin).
@@ -101,49 +118,81 @@ sha256_de() {
 }
 
 # Baixa o cloudflared oficial de versão fixa para ferramentas/ e
-# confere o SHA-256 antes de qualquer execução. O marcador
-# ferramentas/.cloudflared-conferido guarda "versão hash" do que foi
-# conferido: binário sem marcador (versão antiga/"latest") é
-# rebaixado e conferido; se o download ou a conferência falhar, nada
-# roda sem conferência e o servidor local sobe mesmo assim.
+# confere o SHA-256 A CADA USO, sem confiar em marcador (item 10:
+# binário+marcador adulterados juntos passavam). Linux: o hash do
+# binário é o do asset oficial, conferido direto. macOS: o asset é
+# .tgz; o arquivo conferido fica guardado e é RE-EXTRAÍDO a cada
+# ligação p/ uma pasta temporária nova — o binário rodado sempre
+# veio do arquivo cujo hash acabou de conferir.
 # Devolve 0 se o binário conferido está pronto em $BIN_CLOUDFLARED.
 BIN_CLOUDFLARED=""
 preparar_cloudflared() {
   mkdir -p "$PASTA_FERRAMENTAS"
-  BIN_CLOUDFLARED="$PASTA_FERRAMENTAS/cloudflared"
-  local asset esperado marcador
+  local asset esperado
   asset="$(asset_cloudflared "$(uname -s)" "$(uname -m)")"
   if [ -z "$asset" ]; then
     echo "[AVISO] Sistema/arquitetura sem cloudflared oficial conhecido: $(uname -s)/$(uname -m)"
     return 1
   fi
   esperado="$(sha256_esperado_cloudflared "$asset")"
-  marcador="$PASTA_FERRAMENTAS/.cloudflared-conferido"
-  # Etapa D (64): reuso RE-CONFERE o hash do binario toda vez (o
-  # marcador guarda "versao hash-do-asset hash-do-binario"; binario
-  # trocado/adulterado depois da instalacao nao roda confiando no
-  # marcador velho). Marcador antigo (2 campos) = rebaixa e confere.
-  if [ -x "$BIN_CLOUDFLARED" ] && [ -f "$marcador" ]; then
-    local m_versao m_asset m_bin
-    read -r m_versao m_asset m_bin < "$marcador" || true
-    if [ "${m_versao:-}" = "$CLOUDFLARED_VERSAO" ] \
-       && [ "${m_asset:-}" = "$esperado" ] && [ -n "${m_bin:-}" ] \
-       && [ "$(sha256_de "$BIN_CLOUDFLARED")" = "$m_bin" ]; then
-      echo "cloudflared $CLOUDFLARED_VERSAO conferido (SHA-256 ok): reusando $BIN_CLOUDFLARED"
-      return 0
-    fi
-    echo "O cloudflared que ja estava aqui nao conferiu no re-hash (ou marcador antigo):"
-    echo "baixando a versao fixada e conferindo de novo..."
+  if [ -z "$esperado" ]; then
+    echo "[AVISO] Sem SHA-256 oficial conhecido p/ $asset; nao rodo sem conferir."
+    return 1
   fi
-  if [ -x "$BIN_CLOUDFLARED" ]; then
-    echo "O cloudflared que já estava aqui não é a versão fixada $CLOUDFLARED_VERSAO"
-    echo "(ou não foi conferido): baixando a versão fixada e conferindo..."
-  fi
+  case "$asset" in
+    *.tgz)
+      local arquivo="$PASTA_FERRAMENTAS/cloudflared-$CLOUDFLARED_VERSAO.tgz"
+      if [ ! -f "$arquivo" ] || [ "$(sha256_de "$arquivo")" != "$esperado" ]; then
+        baixar_cloudflared "$asset" "$esperado" "$arquivo" || return 1
+      else
+        echo "cloudflared $CLOUDFLARED_VERSAO conferido (SHA-256 do arquivo ok)."
+      fi
+      local destino
+      destino="$(mktemp -d "$PASTA_FERRAMENTAS/.cloudflared-bin.XXXXXX")" || return 1
+      if ! tar -xzf "$arquivo" -C "$destino" cloudflared 2>/dev/null; then
+        rm -rf "$destino"
+        echo "[AVISO] Nao consegui extrair o cloudflared conferido."
+        return 1
+      fi
+      chmod +x "$destino/cloudflared" 2>/dev/null || true
+      [ -x "$destino/cloudflared" ] || { rm -rf "$destino"; return 1; }
+      BIN_CLOUDFLARED="$destino/cloudflared"
+      ;;
+    *)
+      BIN_CLOUDFLARED="$PASTA_FERRAMENTAS/cloudflared"
+      if [ -x "$BIN_CLOUDFLARED" ] \
+         && [ "$(sha256_de "$BIN_CLOUDFLARED")" = "$esperado" ]; then
+        echo "cloudflared $CLOUDFLARED_VERSAO conferido (SHA-256 ok): reusando $BIN_CLOUDFLARED"
+        return 0
+      fi
+      if [ -e "$BIN_CLOUDFLARED" ]; then
+        echo "O cloudflared que ja estava aqui nao conferiu o SHA-256 da"
+        echo "versao fixada $CLOUDFLARED_VERSAO: baixando e conferindo de novo..."
+      fi
+      baixar_cloudflared "$asset" "$esperado" "$BIN_CLOUDFLARED" || return 1
+      chmod +x "$BIN_CLOUDFLARED" 2>/dev/null || true
+      [ -x "$BIN_CLOUDFLARED" ] || return 1
+      # Re-confere depois de gravar (troca no meio nao roda).
+      [ "$(sha256_de "$BIN_CLOUDFLARED")" = "$esperado" ] || {
+        echo "[ERRO] cloudflared nao conferiu depois de gravar; nao rodo."
+        return 1
+      }
+      ;;
+  esac
+  echo "cloudflared $CLOUDFLARED_VERSAO pronto e conferido (SHA-256 ok):"
+  "$BIN_CLOUDFLARED" --version 2>/dev/null | head -n 1 || true
+  return 0
+}
+
+# Baixa $1 da origem oficial p/ $3 conferindo o SHA-256 $2 antes de
+# gravar no destino (temporario + rename).
+baixar_cloudflared() {
+  local asset="$1" esperado="$2" destino="$3"
   local url tmp baixado
   url="https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSAO/$asset"
   echo "Baixando o cloudflared oficial $CLOUDFLARED_VERSAO:"
   echo "  $url"
-  tmp="$PASTA_FERRAMENTAS/.download-$asset"
+  tmp="$PASTA_FERRAMENTAS/.download-$asset.$$"
   rm -f "$tmp"
   if command -v curl >/dev/null 2>&1; then
     curl -fL --progress-bar -o "$tmp" "$url" || { rm -f "$tmp"; return 1; }
@@ -154,42 +203,24 @@ preparar_cloudflared() {
     return 1
   fi
   baixado="$(sha256_de "$tmp")"
-  if [ -z "$esperado" ] || [ "$baixado" != "$esperado" ]; then
-    echo "[ERRO] O cloudflared baixado NÃO conferiu o SHA-256 esperado."
+  if [ "$baixado" != "$esperado" ]; then
+    echo "[ERRO] O cloudflared baixado NAO conferiu o SHA-256 esperado."
     echo "       Esperado: $esperado"
     echo "       Baixado:  $baixado"
-    echo "       Apagando o arquivo e NÃO rodando o túnel por segurança."
+    echo "       Apagando o arquivo e NAO rodando o tunel por seguranca."
     rm -f "$tmp"
     return 1
   fi
-  case "$asset" in
-    *.tgz)
-      tar -xzf "$tmp" -C "$PASTA_FERRAMENTAS" cloudflared 2>/dev/null \
-        || tar -xzf "$tmp" -C "$PASTA_FERRAMENTAS" || { rm -f "$tmp"; return 1; }
-      rm -f "$tmp"
-      ;;
-    *)
-      mv "$tmp" "$BIN_CLOUDFLARED"
-      ;;
-  esac
-  chmod +x "$BIN_CLOUDFLARED" 2>/dev/null || true
-  if [ ! -x "$BIN_CLOUDFLARED" ]; then
-    echo "[AVISO] O cloudflared baixado não ficou executável."
-    return 1
-  fi
-  printf '%s %s %s\n' "$CLOUDFLARED_VERSAO" "$esperado" \
-    "$(sha256_de "$BIN_CLOUDFLARED")" > "$marcador"
-  echo "cloudflared $CLOUDFLARED_VERSAO baixado e conferido (SHA-256 ok):"
-  "$BIN_CLOUDFLARED" --version 2>/dev/null | head -n 1 || true
-  return 0
+  mv "$tmp" "$destino"
 }
 
-# Publica (ou limpa, com $1 vazio) o link-atual.txt no GitHub com as
-# guardas da Etapa D (56): branch main, nenhum commit local alheio
-# na frente do origin/main (push nao leva commit anterior junto),
-# commit SO do link-atual.txt e push HEAD:main. O arquivo local e
-# sempre gravado (o servidor libera o host exato dele — item 7),
-# mesmo sem git/publicacao.
+# Publica (ou limpa, com $1 vazio) o link-atual.txt no GitHub como
+# commit ISOLADO sobre o origin/main (item 8): indice temporario,
+# arvore do origin + link novo, commit-tree, push desse commit.
+# Nao toca HEAD/indice/arquivos locais: funciona atras, na frente
+# ou divergido, nunca leva commit/alteracao local junto e nunca
+# envenena o repo (push falho nao deixa commit local p/ tras).
+# O arquivo local e sempre gravado (o servidor libera o host exato).
 publicar_link() {
   local novo_link="${1:-}"
   if [ -n "$novo_link" ]; then
@@ -199,49 +230,57 @@ publicar_link() {
   fi
   command -v git >/dev/null 2>&1 || return 0
   [ -d .git ] || return 0
-  local branch
-  branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
-  if [ "$branch" != "main" ]; then
-    echo "[AVISO] Branch atual e '$branch' (nao main): link gravado local, nao publicado."
-    return 0
-  fi
-  if ! GIT_TERMINAL_PROMPT=0 git fetch -q origin main 2>/dev/null; then
-    echo "[AVISO] Sem contato com o GitHub: link gravado local, nao publicado."
-    return 0
-  fi
-  local na_frente
-  na_frente="$(git rev-list --count origin/main..HEAD 2>/dev/null || echo "?")"
-  if [ "$na_frente" != "0" ]; then
-    echo "[AVISO] Ha $na_frente commit(s) local(is) nao publicado(s): NAO vou"
-    echo "        dar push (levaria commit alheio junto). Publique voce"
-    echo "        ou passe o link na mao desta vez."
-    return 0
-  fi
-  git add -- link-atual.txt >/dev/null 2>&1
-  if git diff --cached --quiet -- link-atual.txt; then
-    return 0
-  fi
-  if ! git commit --only -q -m "link atual do servidor" -- link-atual.txt; then
-    echo "[AVISO] Nao consegui commitar o link; amigos colam o link na mao."
-    return 0
-  fi
-  # Confere que o commit so tem o link antes de empurrar
-  local arquivos
-  arquivos="$(git diff-tree --no-commit-id --name-only -r HEAD)"
-  if [ "$arquivos" != "link-atual.txt" ]; then
-    echo "[AVISO] Commit do link veio com arquivo a mais ($arquivos): nao publicado."
-    return 0
-  fi
-  if GIT_TERMINAL_PROMPT=0 git push -q origin HEAD:main 2>/dev/null; then
-    if [ -n "$novo_link" ]; then
-      echo "Link publicado: quem tem o app conecta sozinho ao abrir."
-    else
-      echo "Link antigo limpo no GitHub (app dos amigos para de tentar o morto)."
+  local tentativa
+  for tentativa in 1 2; do
+    if ! GIT_TERMINAL_PROMPT=0 git fetch -q origin main 2>/dev/null; then
+      echo "[AVISO] Sem contato com o GitHub: link gravado local, nao publicado."
+      return 0
     fi
-  else
-    echo "[AVISO] Nao consegui publicar o link no GitHub - os amigos"
-    echo "        com o app vao precisar colar o link na mao desta vez."
-  fi
+    local atual
+    atual="$(git show origin/main:link-atual.txt 2>/dev/null | tr -d '[:space:]')"
+    [ "$atual" = "$novo_link" ] && return 0
+    local indice_tmp blob arvore commit
+    indice_tmp="$(mktemp "${TMPDIR:-/tmp}/fst-link-index.XXXXXX")" || return 0
+    blob="$(printf '%s' "${novo_link:+$novo_link
+}" | git hash-object -w --stdin 2>/dev/null)"
+    if [ -z "$blob" ] \
+       || ! GIT_INDEX_FILE="$indice_tmp" git read-tree origin/main 2>/dev/null \
+       || ! GIT_INDEX_FILE="$indice_tmp" git update-index --add \
+            --cacheinfo "100644,$blob,link-atual.txt" 2>/dev/null; then
+      rm -f "$indice_tmp"
+      echo "[AVISO] Nao consegui preparar o commit do link; amigos colam na mao."
+      return 0
+    fi
+    arvore="$(GIT_INDEX_FILE="$indice_tmp" git write-tree 2>/dev/null)"
+    rm -f "$indice_tmp"
+    if [ -z "$arvore" ]; then
+      echo "[AVISO] Nao consegui preparar o commit do link; amigos colam na mao."
+      return 0
+    fi
+    local nome email
+    nome="$(git config user.name 2>/dev/null || echo 'FST (link)')"
+    email="$(git config user.email 2>/dev/null || echo 'fst-link@localhost')"
+    commit="$(GIT_AUTHOR_NAME="$nome" GIT_COMMITTER_NAME="$nome" \
+      GIT_AUTHOR_EMAIL="$email" GIT_COMMITTER_EMAIL="$email" \
+      git commit-tree "$arvore" -p origin/main \
+        -m "link atual do servidor" 2>/dev/null)"
+    if [ -z "$commit" ]; then
+      echo "[AVISO] Nao consegui commitar o link; amigos colam o link na mao."
+      return 0
+    fi
+    if GIT_TERMINAL_PROMPT=0 git push -q origin "$commit:main" 2>/dev/null; then
+      if [ -n "$novo_link" ]; then
+        echo "Link publicado: quem tem o app conecta sozinho ao abrir."
+      else
+        echo "Link antigo limpo no GitHub (app dos amigos para de tentar o morto)."
+      fi
+      return 0
+    fi
+    # Corrida: origin avancou no meio; refaz sobre o novo uma vez.
+  done
+  echo "[AVISO] Nao consegui publicar o link no GitHub - os amigos"
+  echo "        com o app vao precisar colar o link na mao desta vez."
+  return 0
 }
 
 main() {
@@ -250,6 +289,10 @@ main() {
   echo "=================================================="
   echo
 
+  if ! validar_porta "$PORTA"; then
+    echo "[ERRO] FST_PORT invalida: '$PORTA' (use um numero 1-65535, ex.: 3000)."
+    exit 1
+  fi
   if ! command -v cargo >/dev/null 2>&1; then
     echo "[ERRO] O Rust (cargo) não foi encontrado."
     echo "Instale uma única vez em https://rustup.rs e rode este script de novo."
@@ -285,7 +328,7 @@ main() {
       local dono_tmp=""
       # Etapa D (57): leitura OCULTA (read -s) — senha de dono nao
       # aparece na tela/print enquanto digita.
-      read -rsp "Quer definir uma agora? Digite (oculto) e Enter (ou só Enter para pular): " dono_tmp || dono_tmp=""
+      IFS= read -rsp "Quer definir uma agora? Digite (oculto) e Enter (ou só Enter para pular): " dono_tmp || dono_tmp=""
       echo
       if [ -n "$dono_tmp" ]; then
         FST_DONO_SENHA="$dono_tmp"
@@ -300,30 +343,56 @@ main() {
     echo
   fi
 
+  if [ -n "${FST_DONO_SENHA:-}" ] && [ "$FST_DONO_SENHA" = "$FST_SENHA" ]; then
+    echo "[ERRO] A senha de dono nao pode ser igual a senha do servidor"
+    echo "       (quem tem a dos amigos viraria dono). Escolha outra."
+    exit 1
+  fi
+
   echo "Compilando o servidor (na primeira vez demora alguns minutos)..."
   if ! cargo build --release --locked; then
     echo "[ERRO] A compilação falhou. Veja as mensagens acima."
     exit 1
   fi
 
-  local pid_servidor="" pid_tunel="" link=""
+  local pid_servidor="" pid_tunel="" link="" link_publicado=0 encerrando=0
   # Link velho nao vale nesta ligacao (56): limpa o arquivo local ja
   # (o servidor nao libera host antigo); o publicado e trocado/limpo
   # quando o tunel sobe ou falha.
   : > link-atual.txt
   encerrar() {
-    trap - INT TERM EXIT
+    # Segundo Ctrl+C durante a limpeza e ignorado (46): nao orfana
+    # servidor/tunel nem deixa link velho publicado.
+    [ "$encerrando" = "1" ] && return 0
+    encerrando=1
+    trap '' INT TERM HUP
     echo
     echo "Encerrando servidor e túnel..."
-    publicar_link ""
+    # Mata PRIMEIRO, limpa o link depois (46): publicar antes
+    # deixava janela com link limpo e servidor ainda no ar, e um
+    # segundo sinal no meio orfanava os filhos.
     [ -n "$pid_tunel" ] && kill "$pid_tunel" 2>/dev/null
     [ -n "$pid_servidor" ] && kill "$pid_servidor" 2>/dev/null
+    local espera
+    for espera in 1 2 3 4 5; do
+      { [ -z "$pid_tunel" ] || ! kill -0 "$pid_tunel" 2>/dev/null; } \
+        && { [ -z "$pid_servidor" ] || ! kill -0 "$pid_servidor" 2>/dev/null; } \
+        && break
+      sleep 1
+    done
+    [ -n "$pid_tunel" ] && kill -9 "$pid_tunel" 2>/dev/null
+    [ -n "$pid_servidor" ] && kill -9 "$pid_servidor" 2>/dev/null
     [ -n "$pid_tunel" ] && wait "$pid_tunel" 2>/dev/null
     [ -n "$pid_servidor" ] && wait "$pid_servidor" 2>/dev/null
+    if [ "$link_publicado" = "1" ]; then
+      publicar_link ""
+    else
+      : > link-atual.txt
+    fi
     echo "FST encerrado. O link parou de funcionar."
     exit 0
   }
-  trap encerrar INT TERM
+  trap encerrar INT TERM HUP
 
   ./target/release/fst &
   pid_servidor=$!
@@ -347,6 +416,8 @@ main() {
   if [ "$saude_ok" != "1" ]; then
     echo "[ERRO] O servidor nao respondeu em http://127.0.0.1:$PORTA em 60s."
     kill "$pid_servidor" 2>/dev/null
+    wait "$pid_servidor" 2>/dev/null
+    publicar_link ""
     exit 1
   fi
   echo "Servidor no ar em http://localhost:$PORTA (para você, confirmado)."
@@ -382,8 +453,10 @@ main() {
       echo "        Pode ser propagacao do tunel; teste em instantes."
     fi
     publicar_link "$link"
+    link_publicado=1
   else
     publicar_link ""
+    link_publicado=1
   fi
 
   echo
@@ -427,11 +500,16 @@ main() {
       echo "[AVISO] O túnel caiu — o link parou, mas o servidor local"
       echo "        continua em http://localhost:$PORTA. Ctrl+C encerra."
       publicar_link ""
+      link_publicado=1
     fi
     sleep 2
   done
   echo "[ERRO] O servidor encerrou. Fechando o túnel também."
+  trap '' INT TERM HUP
   [ -n "$pid_tunel" ] && kill "$pid_tunel" 2>/dev/null
+  [ -n "$pid_tunel" ] && wait "$pid_tunel" 2>/dev/null
+  # Servidor morto nao deixa link velho publicado (9).
+  publicar_link ""
   exit 1
 }
 

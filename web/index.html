@@ -224,14 +224,14 @@ try {
             <div id="attach-bar" class="hidden"></div>
             <div id="autocomplete-box" class="hidden" role="listbox" aria-label="Sugestões"></div>
             <div id="input-box">
-              <button id="attach-btn" title="Enviar imagem ou arquivo (ou cole com Ctrl+V, ou arraste para o chat)" data-tip="Enviar imagem ou arquivo" aria-label="Enviar imagem ou arquivo"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 12.5-8.5 8.5a5.5 5.5 0 0 1-7.8-7.8L13 5a3.7 3.7 0 0 1 5.2 5.2l-8.2 8.2a1.85 1.85 0 0 1-2.6-2.6L14 9.2"/></svg></button>
+              <button id="attach-btn" title="Enviar imagem ou arquivo (ou cole com Ctrl+V, ou arraste para a conversa)" data-tip="Enviar imagem ou arquivo" aria-label="Enviar imagem ou arquivo"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 12.5-8.5 8.5a5.5 5.5 0 0 1-7.8-7.8L13 5a3.7 3.7 0 0 1 5.2 5.2l-8.2 8.2a1.85 1.85 0 0 1-2.6-2.6L14 9.2"/></svg></button>
               <textarea id="msg-input" rows="1" placeholder="Conversar em #geral — @pessoa, #canal, :emoji, /ajuda" autocomplete="off" aria-label="Mensagem (Enter envia, Shift+Enter quebra linha)" title="Enter envia · Shift+Enter quebra linha"></textarea>
               <span id="char-counter" class="hidden" aria-live="polite"></span>
               <button id="emoji-btn" title="Emojis" data-tip="Emojis" aria-label="Emojis"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0"/><line x1="9" y1="9.5" x2="9.01" y2="9.5" stroke-width="2.6"/><line x1="15" y1="9.5" x2="15.01" y2="9.5" stroke-width="2.6"/></svg></button>
               <button id="send-btn" title="Enviar (Enter)" data-tip="Enviar (Enter)" aria-label="Enviar"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 3 10.5 13.5"/><path d="M21 3 14 21l-3.5-7.5L3 10z"/></svg></button>
             </div>
             <input id="attach-input" type="file" class="hidden" multiple
-              accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.zip,.txt,.mp3,.mp4,image/*">
+              accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.zip,.txt,.mp3,.mp4">
             <div id="drop-hint" class="hidden">Solte para enviar</div>
           </div>
         </div>
@@ -290,7 +290,7 @@ try {
 <!-- Modal: configurações -->
 <div class="modal-backdrop hidden" id="settings-modal">
   <div class="modal wide" role="dialog" aria-modal="true" aria-label="Configurações">
-    <div class="settings-head"><button class="settings-back hidden" id="settings-back" title="Voltar para a lista" aria-label="Voltar para a lista de configurações"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></svg></button><h3 id="settings-title">Configurações</h3><span class="set-sub">Mudou, valeu — sem botão de salvar.</span><span class="spacer"></span><span id="settings-applied" class="settings-applied" aria-hidden="true">Aplicado ✓</span><button class="settings-close-x" id="settings-close-x" title="Fechar (Esc)" aria-label="Fechar configurações"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/></svg></button></div>
+    <div class="settings-head"><button class="settings-back hidden" id="settings-back" title="Voltar para a lista" aria-label="Voltar para a lista de configurações"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></svg></button><h3 id="settings-title">Configurações</h3><span class="set-sub">Quase tudo vale na hora; apelido, perfil e código pessoal usam os botões próprios.</span><span class="spacer"></span><span id="settings-applied" class="settings-applied" aria-hidden="true">Aplicado ✓</span><button class="settings-close-x" id="settings-close-x" title="Fechar (Esc)" aria-label="Fechar configurações"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/></svg></button></div>
     <div class="settings-scroll">
       <h4>Meu perfil</h4>
       <div class="profile-row">
@@ -301,14 +301,14 @@ try {
           <small class="set-sub">A foto é recortada quadrada e reduzida para 256px aqui no navegador antes de enviar. Fica guardada no servidor pelo seu apelido (sem conta: quem entrar com o mesmo apelido usa o mesmo perfil).</small>
         </div>
       </div>
-      <input id="set-avatar-input" type="file" class="hidden" accept="image/png,image/jpeg,image/webp">
+      <input id="set-avatar-input" type="file" class="hidden" accept=".png,.jpg,.jpeg,.webp">
       <div class="banner-preview empty" id="set-banner-preview"></div>
       <div class="set-test">
         <button class="btn-small" id="set-banner-btn">Trocar banner do perfil…</button>
         <button class="btn-small" id="set-banner-clear">Tirar banner</button>
         <small class="set-sub">O banner aparece no seu cartão de perfil (clique num nome para ver). A imagem é recortada em 800×240 e reduzida aqui no navegador antes de enviar.</small>
       </div>
-      <input id="set-banner-input" type="file" class="hidden" accept="image/png,image/jpeg,image/webp">
+      <input id="set-banner-input" type="file" class="hidden" accept=".png,.jpg,.jpeg,.webp">
       <label class="set-label">Bio (sobre você, até 300 caracteres)
         <textarea id="set-bio" maxlength="300" rows="3"></textarea>
       </label>
@@ -460,11 +460,11 @@ try {
 
       <h4>Atalhos</h4>
       <label class="set-label">Mutar / desmutar microfone
-        <button class="btn-small shortcut-btn" id="set-mute-key">nenhum — clique e aperte uma tecla ou botão do mouse</button>
+        <button class="btn-small shortcut-btn" id="set-mute-key">nenhum — clique e aperte uma tecla (mouse só no apertar para falar)</button>
       </label>
       <label class="set-label">Ensurdecer / desensurdecer
-        <button class="btn-small shortcut-btn" id="set-deafen-key">nenhum — clique e aperte uma tecla ou botão do mouse</button>
-        <small class="set-sub">Tecla do teclado ou Mouse 2/3/4/5, igual ao apertar para falar. Não pode repetir o atalho do apertar para falar nem o outro atalho. Durante a captura, <b>Delete</b> apaga o atalho e <b>Esc</b> cancela. Digitando no chat, a tecla não dispara.</small>
+        <button class="btn-small shortcut-btn" id="set-deafen-key">nenhum — clique e aperte uma tecla (mouse só no apertar para falar)</button>
+        <small class="set-sub">Só tecla do teclado (botão do mouse só funciona no apertar para falar). Não pode repetir o atalho do apertar para falar nem o outro atalho. Durante a captura, <b>Delete</b> apaga o atalho e <b>Esc</b> cancela. Digitando no chat, a tecla não dispara.</small>
       </label>
 
       <h4>Tela compartilhada</h4>
@@ -570,7 +570,7 @@ try {
           <div id="admin-people"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
         </section>
         <section class="admin-pane hidden" id="admin-pane-roles" role="tabpanel">
-          <p class="set-sub">Cargo tem nome/cor <b>e permissões</b> (marque abaixo). Sem permissão marcada, é só visual. Uma pessoa tem no máximo um cargo; atribua na aba <b>Pessoas</b>. ⚠️ A permissão vale para o <b>apelido</b>: quem tiver cargo com poder deve criar um <b>código pessoal</b> (Configurações → Conta), senão qualquer um pode entrar com o apelido dele e usar o poder. Senhas, backup e configurações do servidor continuam <b>só do dono</b>.</p>
+          <p class="set-sub">Cargo tem nome/cor <b>e permissões</b> (marque abaixo). Sem permissão marcada, é só visual. Uma pessoa tem no máximo um cargo; atribua na aba <b>Pessoas</b>. ⚠️ A permissão vale para o <b>apelido</b>: quem tiver cargo com poder deve criar um <b>código pessoal</b> (Configurações → Meu perfil), senão qualquer um pode entrar com o apelido dele e usar o poder. Senhas, backup e configurações do servidor continuam <b>só do dono</b>.</p>
           <p class="set-sub">🪜 <b>Posição (hierarquia):</b> número maior = cargo mais alto. Moderador só consegue agir (castigo, expulsar, mutar…) em quem tem posição <b>menor</b> que a dele — nunca no dono nem em quem está no mesmo nível ou acima. Ex.: Moderador 10, Membro 0, Convidado −10.</p>
           <div class="admin-row-form">
             <input id="admin-new-role-name" aria-label="Nome do cargo novo" type="text" maxlength="24" placeholder="Nome do cargo (ex.: Admin, Membro, Convidado)" autocomplete="off">
@@ -644,7 +644,7 @@ try {
               <small class="set-sub">A imagem é recortada quadrada e reduzida para 256px aqui no navegador antes de enviar (png/jpg/webp até 1 MB, validado no servidor igual à foto de perfil).</small>
             </div>
           </div>
-          <input id="admin-server-icon-input" type="file" class="hidden" accept="image/png,image/jpeg,image/webp">
+          <input id="admin-server-icon-input" type="file" class="hidden" accept=".png,.jpg,.jpeg,.webp">
           <label class="set-label">Nome do servidor
             <input id="admin-server-name" aria-label="Nome do servidor" type="text" maxlength="48" placeholder="FST" autocomplete="off">
           </label>

@@ -76,12 +76,14 @@ function offlinePage() {
   body{background:#000;color:#eee;font-family:system-ui,sans-serif;
        display:flex;min-height:100vh;margin:0;align-items:center;justify-content:center}
   main{text-align:center;padding:24px;max-width:340px}
-  img{width:96px;height:96px;border-radius:50%}
+  .logo{width:96px;height:96px;border-radius:50%;background:#fff;color:#000;
+       display:flex;align-items:center;justify-content:center;
+       font-size:44px;font-weight:800;margin:0 auto}
   button{background:#fff;color:#000;border:0;border-radius:8px;
          padding:12px 20px;font-size:16px;font-weight:700;cursor:pointer}
   p{color:#bbb;line-height:1.5}
 </style></head><body><main>
-<img src="/logo.png" alt="FST">
+<div class="logo" role="img" aria-label="FST">F</div>
 <h1>FST fora do ar</h1>
 <p id="msg">O servidor não respondeu neste endereço. Procurando o link atual…</p>
 <button id="retry" type="button">Tentar de novo</button>

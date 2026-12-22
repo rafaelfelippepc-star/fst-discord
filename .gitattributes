@@ -1,6 +1,11 @@
 # Hash CSP do script inline e testes que leem arquivo assumem LF:
 # checkout Windows com CRLF mudava os bytes servidos e o hash.
 * text=auto eol=lf
+# Excecao (48): cmd.exe e sensivel a label/goto em arquivo LF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.sh text eol=lf
 *.png binary
 *.ico binary
 *.wasm binary
