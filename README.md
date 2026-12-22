@@ -833,8 +833,11 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
   conferem Origin/Host: uma página aberta na aba ao lado não entra no
   seu FST, nem em `localhost`, nem pelo link do túnel. App de PC,
   link do túnel, localhost e rede local continuam como sempre.
-  Domínio próprio fora da lista: libere com `FST_ALLOWED_HOSTS`
-  (ex.: `fst.meudominio.com,*.exemplo.com`).
+  Domínio próprio fora da lista: libere o host **exato** com
+  `FST_ALLOWED_HOSTS` (ex.: `fst.meudominio.com`; sem curingas nem
+  sufixo de túnel — subdomínio de terceiro apontando para
+  `127.0.0.1` não entra mais. O host do link publicado em
+  `link-atual.txt` e o domínio do kit nuvem entram sozinhos).
 - **Modo link só em loopback** — o servidor escuta só neste PC por
   padrão e o túnel expõe com HTTPS; a rede local não alcança mais o
   servidor por HTTP puro contornando o túnel. O `INICIAR.bat` /
@@ -1137,8 +1140,9 @@ Só correções, nada novo (delta sobre a 2.14.0):
   camada maior abre, e menus respeitam a safe-area do aparelho.
 - **ngrok** — o README indicava, mas a lista de hosts recusava o
   link (`ngrok-free.app`/`ngrok.app`/`ngrok.io`) no WebSocket,
-  nos uploads e nos atalhos globais do aplicativo. Aceitos agora,
-  com a mesma conferência de origem de sempre.
+  nos uploads e nos atalhos globais do aplicativo. Aceito com o
+  host **exato** liberado (ver alternativa ngrok abaixo) e o app
+  de PC procura o link atual se o ngrok salvo tiver morrido.
 - **Trava de instância** — após um crash, PID reutilizado por
   outro programa recusava a subida sem orientar; e dois FST
   abrindo juntos podiam ler a trava vazia um do outro e subir os
@@ -1251,6 +1255,208 @@ Só correções, nada novo (delta sobre a 2.17.0, itens 33–45):
   (reserva + contador) e recusava perto do limite; digitando no
   chat da sala de voz não exige mais permissão de falar na voz.
 
+### 🩹 Correção urgente (2.18.1)
+
+Só correções, nada novo (cumulativo sobre a 2.13.1, incluindo os
+pacotes 2.14.0–2.18.0):
+
+- **Sinalização da voz** — cada signal WebRTC lançava um erro no
+  cliente (`handleSignal` síncrona com `.catch` no chamador) e
+  forçava reconexão à toa. Agora sempre devolve Promise e a fila
+  por peer processa na ordem.
+- **Push no celular** — o curl do push tinha o separador `--`
+  antes dos cabeçalhos: o curl tratava cabeçalho e endereço como
+  URLs e a notificação nunca saía. Cabeçalhos antes, `--` só antes
+  do endereço, e descarte em `NUL` no Windows.
+- **Senhas iguais recusadas** — senha de dono igual à de entrada
+  anula a proteção (quem sabe entrar sabe a de dono). O servidor
+  não sobe com as duas iguais e o painel recusa a troca que
+  igualaria as duas, com explicação na tela/janela.
+- **Testes de integração no Windows** — arquivos em pasta
+  temporária única do sistema (nada de `/tmp` fixo herdando
+  `data.json`/trava velhos), prazos generosos esperando a condição
+  acontecer, processo encerrado e esperado sair (trava apagada)
+  antes de reusar porta/arquivo, e o teste de limite de pedidos em
+  levas até barrar, sem depender de relógio curto.
+
+---
+
+### 🛡️ Correções de servidor (Etapa C, sobre a 2.18.1)
+
+Só correções, nada novo de tela:
+
+- **Cargo com permissão exige código pessoal** — antes, quem soubesse
+  o apelido de um moderador entrava com as permissões dele. Agora
+  apelido com cargo que tem permissão (ou que está numa lista de
+  canal privado/falar/anexar/tela) só ganha o privilégio depois de
+  definir um **código pessoal** (Configurações → Meu perfil). Quem já
+  tinha cargo continua entrando e conversando normalmente; as
+  permissões ficam suspensas até definir o código. O primeiro código
+  segue a regra de sempre: aparelho mais antigo do apelido, ou o dono
+  libera em Pessoas → Liberar código. Cargo só de cor/nome não exige
+  código, e o dono não precisa (ele já prova a senha de dono). Ao
+  atribuir cargo com permissão a quem não tem código, o painel avisa.
+- **Senhas/códigos não travam o servidor** — a conferência pesada
+  (Argon2id) roda fora das threads principais, no máximo 2 por vez e
+  300 por minuto no servidor inteiro (reconectar não zera). Se estiver
+  ocupado, a resposta é "tente de novo", nunca "senha errada".
+- **`data.json` nunca é sobrescrito no escuro** — arquivo ilegível ou
+  com campo incompatível: o original é preservado como
+  `data.json.corrompido-<data>`, o que dá para aproveitar é
+  aproveitado campo a campo, e se não der para preservar, o servidor
+  **não sobe** (em vez de começar vazio por cima). Estados estranhos
+  de arquivo antigo (canal de tipo desconhecido, IDs duplicados,
+  datas absurdas, cargos mortos) são normalizados na subida.
+- **Tetos em tempo real** — no máximo 64 pedidos HTTP simultâneos com
+  prazo (30s; upload 120s), corpo lento/longo é recusado sem drenar
+  sem fim, anexo é servido em pedaços (não lido inteiro na memória),
+  mapas internos são podados a cada minuto (apelido inventado não
+  infla nada para sempre) e o `welcome` manda só os perfis de quem
+  importa agora. Boas-vindas automática não expulsa mensagem de
+  verdade de canal cheio.
+- **Trava de instância e salvamento** — se não der para travar, o
+  servidor não sobe (nada de duas instâncias no mesmo `data.json`);
+  salvar roda fora das threads principais, com arquivo temporário
+  único e permissão restrita desde a criação (Unix `0600`; no Windows
+  o `icacls` roda a cada salvamento, não só na subida).
+- **Código pessoal** — remover código que não existe é no-op (não
+  derruba sessões), e troca simultânea em outro aparelho não é
+  sobrescrita em silêncio.
+- **Sala AFK nunca é privada**, em qualquer ordem de configuração.
+- **Painel do moderador estreitado por permissão** — sem
+  expulsar/castigar/mover, só vê quem está online; banidos só para
+  quem expulsa; quem-tem-qual-cargo e categorias só para dono/
+  gerenciar canais; registro só das próprias ações; versão/tempo de
+  servidor só do dono. DM com participantes duplicados/malformados
+  não abre para ninguém.
+- **Flood dentro da sala** — sinalização WebRTC tem teto por alvo
+  (240 sinais / 4 MiB por janela; excesso é descartado, nunca fecha a
+  sessão de quem recebe) e a prévia de tela tem teto por sala.
+- **YouTube juntos** — título busca no máximo 2 por vez, com cache de
+  24h por vídeo; timestamp tem teto de 24h; `/shorts/` etc. só valem
+  em host do YouTube de verdade.
+- **Regras pendentes/castigo valem igual** para editar, reagir, fixar,
+  YouTube juntos e criar canal (antes a cobertura era inconsistente).
+- **Aparelho e upload** — segredo de aparelho evictado pelo teto vira
+  lápide: não reivindica a identidade de novo; upload sem `user_id`
+  válido é recusado (sem identidade previsível de reserva).
+- **Banimento/expulsão/castigo casam também pelo aparelho** — trocar
+  só o apelido no mesmo aparelho não foge. E quem prova o segredo do
+  aparelho conhecido não fica trancado pelo bloqueio de tentativas
+  que um atacante no mesmo IP provocou (o código continua sendo
+  conferido). Limite honesto continua: aparelho + apelido novos estão
+  fora do alcance — identidade aqui é apelido/conveniência, não conta.
+- **Push** — inscrição com strings infladas é recusada antes de
+  decodificar; endpoint já inscrito para outro apelido só muda de
+  dono com as mesmas chaves (mesmo aparelho).
+- **Cargos de canal** — listas sem duplicados e com teto; apagar um
+  cargo limpa o ID morto de todos os canais.
+- **Limpeza de órfãos segura** — `disk_name` adulterado
+  (`../../data.json`) nunca vira remoção fora de `uploads/`; o
+  contador de cota reconcilia com a pasta; trocar/remover
+  avatar/banner/ícone apaga o arquivo antigo na hora.
+- **Prévia de link** — imagem (`og:image`) só HTTPS e com host público
+  conferido na busca, com prazo de DNS (3s). Limite honesto: sem
+  proxy de imagem, o navegador resolve o nome de novo ao carregar;
+  HTTPS + conferência reduzem, não eliminam, DNS que muda depois.
+- **Automod** — contorno com separadores/repetição/leet
+  (`p.a.l.a.v.r.a.o`, `palaaavrao`, `p4l4vr40`) não passa; link
+  pelado (`discord.gg/...`, `exemplo.com`) conta; flood é por
+  identidade (reconectar não zera); **moderador não é mais isento**
+  de automod/flood (só o dono); DM bloqueada vai ao registro **sem o
+  trecho** da mensagem.
+- **Apelidos** — caracteres invisíveis/bidi são removidos, homóglifos
+  (cirílico/grego/fullwidth) caem na mesma identidade do apelido
+  real, e forma decomposta (NFD) é a mesma pessoa que a composta
+  (NFC). Reação só aceita emoji de verdade (texto qualquer não).
+- **Configuração inválida não sobe em silêncio** — porta/bind/LAN/
+  senhas vazias/TURN pela metade/`FST_TRUST_PROXY` fora de `0|1`
+  param a subida com explicação. Versões do workspace alinhadas em
+  2.18.1 (a publicação continua gravando a nova versão).
+- **Cabeçalhos** — CSP sem `unsafe-inline` em script (o script de tema
+  entra por hash), imagem externa só HTTPS, `/api/health` só diz
+  `ok`, e HSTS só atrás de proxy HTTPS (`FST_TRUST_PROXY=1` com
+  `x-forwarded-proto: https`) — nunca em localhost/LAN HTTP.
+- **Upload estrutural** — além dos magic bytes: PNG com CRC e fim
+  exato, JPEG com dimensões e fim exato, GIF/WebP/PDF/ZIP/MP4
+  conferidos, HTML/script colado (polyglot) recusado, imagem com
+  dimensão absurda (acima de 16.384 px ou 50 MP; avatar 4.096 px)
+  recusada.
+
+---
+
+
+### 🩹 Tudo arrumado (2.19.0)
+
+Só correções, nada novo. Pacote **único e cumulativo sobre a
+2.13.1**: junta os pacotes 2.14.0–2.18.0, a correção urgente
+2.18.1 e a auditoria geral seguinte (itens 4–83), feita em etapas
+— A: layout/design do cliente; B: comportamento do cliente;
+C: servidor (detalhada na seção acima); D: app de PC, scripts e
+infra; E: caça final a irmãos/regressões e este pacote.
+
+- **Etapa A (layout)** — palco não esmaga mais entre 901–1600px:
+  as colunas encolhem em degraus e a **lista de membros vira
+  painel sobreposto até 1400px** (acima disso volta a ser coluna).
+  No celular os controles da voz cabem sem empurrar o microfone e
+  o **Sair vira só o ícone** (o rótulo continua no leitor de tela).
+  Cor de cargo e selos com contraste ≥ 4,5:1 nos dois temas,
+  alvos de toque de 44px, lightbox com foco/legenda/safe-area,
+  "digitando" resumido sem vazar, textos longos sem estourar
+  painéis, acessibilidade (aria-label, dialog, abas, toast
+  anunciado), safe-area em paisagem e teto de largura em telas
+  muito largas.
+- **Etapa B (comportamento)** — trocar de sala mantém a live e
+  sala AFK barra transmissão; recusa de entrada velha não desfaz
+  entrada nova; cancelar e religar chamada DM não mistura as
+  tentativas; configurações salvas corrompidas normalizam campo a
+  campo; indicador de "falando" não prende nem vaza analisador;
+  cargo com `-`, `.` ou `+` é mencionado; bio/atividade meio
+  digitadas não publicam; qualidade de tela mostra a efetiva, sem
+  fingir; **sem `prompt()` nativo** (modal próprio; o `confirm()`
+  nativo continua nos pontos de sempre — limite conhecido);
+  YouTube juntos não acumula script nem player velho; anexo sem
+  tipo, rascunho, colar e lightbox robustos; filas de áudio/
+  sinalização com teto e poda.
+- **Etapa D (app/scripts/infra)** — comandos que a página manda
+  ao app de PC só valem se a página for o **servidor salvo**, com
+  limite de ritmo; link de túnel salvo que morreu (inclusive
+  ngrok) volta a procurar o link atual; fechar sem bandeja encerra
+  de verdade e "Abrir" recria a janela; link externo abre no
+  navegador do sistema sem sequestrar o app, download de anexo/
+  backup vai para a pasta de downloads com nome seguro; scripts
+  de ligação/publicação com travas (PID exato, senha oculta sem
+  sorteio fraco, versão sempre crescente, arquivo perigoso barra
+  antes do commit); nuvem/Docker com imagens pinadas, healthcheck
+  e limites; CI testa em todo push/PR só com leitura e só a
+  release tem escrita, com tag conferida contra a versão dos
+  arquivos. **Host de túnel só entra se for o exato configurado**
+  (`FST_ALLOWED_HOSTS`) — sufixo de túnel não configurado não
+  entra, mesmo parecendo legítimo.
+- **Mudanças de comportamento para avisar a turma** — membros
+  sobreposto até 1400px; Sair só ícone no celular; **cargo com
+  permissão sem código pessoal perde as permissões** até definir o
+  código (continua entrando e conversando); **moderador não é
+  mais isento do automod/flood** (só o dono); upload com
+  HTML/script colado (polyglot) é recusado; **variável de
+  ambiente inválida impede o servidor de subir**, com explicação
+  na janela, em vez de subir torto em silêncio; host de túnel só
+  o exato configurado.
+- **Etapa E (fechamento)** — a janela principal do app nasce em
+  código (handlers de download/navegação), então o
+  `tauri.conf.json` **não vai no pacote**: o seu já tem a chave do
+  updater e o endereço preenchidos, e sobrescrever quebraria a
+  atualização automática. Quem migra o seu arquivo é o
+  `PUBLICAR-ATUALIZACAO.bat` (e o `COMPILAR-APP.bat`): troca só o
+  bloco `"windows"` por `"windows": []`, preservando chave e
+  endereço byte a byte, e confere o resultado antes de enviar.
+  Se o app abrir com um conf antigo ainda não migrado, ele reusa
+  a janela declarada em vez de falhar na abertura (sem os
+  handlers novos naquela abertura; publicar/compilar de novo
+  resolve). Versões alinhadas em 2.19.0 em todos os arquivos,
+  incluindo os `Cargo.lock` e o `package-lock.json` (que o
+  publicar agora também atualiza).
+
 ---
 
 ## ⚠️ Limites honestos (importante)
@@ -1296,12 +1502,15 @@ Só correções, nada novo (delta sobre a 2.17.0, itens 33–45):
    dela); quem souber a senha de dono vira dono. O que mudou na 2.6.0:
    editar/apagar/reagir como autor exige o **segredo do aparelho**
    (copiar o `user_id` público não basta) e código pessoal protege o
-   apelido. Para um grupo de amigos com link privado + senha do
-   servidor, é o equilíbrio certo; não é um sistema de contas.
-10. **Anexos ocupam disco** na pasta `uploads/` (ao lado do `data.json`) e
-    não são apagados sozinhos: apagar a mensagem não apaga o arquivo, e
-    trocar a foto deixa a antiga em `uploads/avatars/`. De tempos em tempos,
-    feche o servidor e limpe a pasta na mão se ela crescer. Backup completo
+   apelido, e cargo com permissão só vale com código pessoal
+   definido (Etapa C). Para um grupo de amigos com link privado +
+   senha do servidor, é o equilíbrio certo; não é um sistema de
+   contas: trocar aparelho + apelido continua fora do alcance de
+   banimento/castigo.
+10. **Anexos ocupam disco** na pasta `uploads/` (ao lado do `data.json`).
+    Apagar a mensagem apaga o arquivo se ninguém mais referencia, e
+    trocar/remover foto/banner/ícone apaga o antigo na hora (Etapa C);
+    órfãos restantes saem na limpeza do painel. Backup completo
     = `data.json` + pasta `uploads/` juntos.
 11. **Estéreo (voz e áudio da tela) é pedido, não garantido**: depende do
     microfone/fonte e do navegador dos dois lados. O bitrate, esse sim, é
@@ -1394,10 +1603,15 @@ release oficial em <https://github.com/cloudflare/cloudflared/releases>.
 
 1. Crie conta grátis em <https://ngrok.com> e instale o ngrok.
 2. Com o FST rodando: `ngrok http 3000`
-3. Passe o link `https://...ngrok-free.app` que ele mostrar
-   (domínios `ngrok-free.app`, `ngrok.app` e `ngrok.io` são
-   aceitos pelo servidor e pelo aplicativo de PC, com a mesma
-   conferência de origem do link do Cloudflare). Na primeira
+3. Passe o link `https://...ngrok-free.app` que ele mostrar e
+   libere o host **exato** dele no servidor antes de ligar:
+   `FST_ALLOWED_HOSTS=abc123.ngrok-free.app` (sem isso o
+   WebSocket/upload recusa — sufixo de túnel qualquer não entra
+   mais, para subdomínio de atacante não virar porta de entrada;
+   o link do modo link/cloudflared entra sozinho pelo
+   `link-atual.txt` publicado). No aplicativo de PC é só colar o
+   link como servidor: os comandos do app só valem para a página
+   do servidor salvo. Na primeira
    visita o ngrok grátis pode mostrar uma página dele antes do
    FST — é só clicar para continuar. Defina `FST_SENHA` no
    servidor, igual ao outro túnel.
@@ -1441,7 +1655,8 @@ call INICIAR.bat
 | `FST_UPLOADS_DIR` | Pasta dos anexos e fotos | `uploads/` ao lado do `data.json` |
 | `FST_BIND` | Endereço de escuta (ex.: `127.0.0.1`) | `127.0.0.1` (só este PC) |
 | `FST_LAN` | `1` = escuta na rede local toda (HTTP puro; o INICIAR liga e avisa) | desligado |
-| `FST_ALLOWED_HOSTS` | Hosts extras aceitos no Origin/Host (domínio próprio) | — |
+| `FST_ALLOWED_HOSTS` | Hosts **exatos** aceitos no Origin/Host (domínio próprio/túnel manual; sem curingas) | — |
+| `FST_LINK_FILE` | Arquivo do link publicado cujo host exato é liberado | `link-atual.txt` |
 
 Exemplo completo (Linux/macOS):
 ```bash

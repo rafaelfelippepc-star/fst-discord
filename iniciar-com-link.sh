@@ -38,9 +38,10 @@ gerar_senha() {
   # 5 números de 16 bits: 4 para as palavras, 1 para o número final.
   read -r -a sorteio <<< "$(od -An -tu2 -N10 /dev/urandom 2>/dev/null)"
   if [ "${#sorteio[@]}" -lt 5 ]; then
-    # Sem /dev/urandom legível (não deveria acontecer): cai para o
-    # $RANDOM só para não travar a ligação, mantendo o formato forte.
-    sorteio=($RANDOM $RANDOM $RANDOM $RANDOM $RANDOM)
+    # Etapa D (57): sem RNG criptografico nao gera senha fraca
+    # previsivel ($RANDOM) p/ expor na internet — falha alto e quem
+    # chamou para a ligacao com orientacao.
+    return 1
   fi
   local senha=""
   for i in 0 1 2 3; do
@@ -118,10 +119,21 @@ preparar_cloudflared() {
   fi
   esperado="$(sha256_esperado_cloudflared "$asset")"
   marcador="$PASTA_FERRAMENTAS/.cloudflared-conferido"
-  if [ -x "$BIN_CLOUDFLARED" ] && [ -f "$marcador" ] \
-     && [ "$(cat "$marcador" 2>/dev/null)" = "$CLOUDFLARED_VERSAO $esperado" ]; then
-    echo "cloudflared $CLOUDFLARED_VERSAO conferido (SHA-256 ok): reusando $BIN_CLOUDFLARED"
-    return 0
+  # Etapa D (64): reuso RE-CONFERE o hash do binario toda vez (o
+  # marcador guarda "versao hash-do-asset hash-do-binario"; binario
+  # trocado/adulterado depois da instalacao nao roda confiando no
+  # marcador velho). Marcador antigo (2 campos) = rebaixa e confere.
+  if [ -x "$BIN_CLOUDFLARED" ] && [ -f "$marcador" ]; then
+    local m_versao m_asset m_bin
+    read -r m_versao m_asset m_bin < "$marcador" || true
+    if [ "${m_versao:-}" = "$CLOUDFLARED_VERSAO" ] \
+       && [ "${m_asset:-}" = "$esperado" ] && [ -n "${m_bin:-}" ] \
+       && [ "$(sha256_de "$BIN_CLOUDFLARED")" = "$m_bin" ]; then
+      echo "cloudflared $CLOUDFLARED_VERSAO conferido (SHA-256 ok): reusando $BIN_CLOUDFLARED"
+      return 0
+    fi
+    echo "O cloudflared que ja estava aqui nao conferiu no re-hash (ou marcador antigo):"
+    echo "baixando a versao fixada e conferindo de novo..."
   fi
   if [ -x "$BIN_CLOUDFLARED" ]; then
     echo "O cloudflared que já estava aqui não é a versão fixada $CLOUDFLARED_VERSAO"
@@ -165,10 +177,71 @@ preparar_cloudflared() {
     echo "[AVISO] O cloudflared baixado não ficou executável."
     return 1
   fi
-  printf '%s %s\n' "$CLOUDFLARED_VERSAO" "$esperado" > "$marcador"
+  printf '%s %s %s\n' "$CLOUDFLARED_VERSAO" "$esperado" \
+    "$(sha256_de "$BIN_CLOUDFLARED")" > "$marcador"
   echo "cloudflared $CLOUDFLARED_VERSAO baixado e conferido (SHA-256 ok):"
   "$BIN_CLOUDFLARED" --version 2>/dev/null | head -n 1 || true
   return 0
+}
+
+# Publica (ou limpa, com $1 vazio) o link-atual.txt no GitHub com as
+# guardas da Etapa D (56): branch main, nenhum commit local alheio
+# na frente do origin/main (push nao leva commit anterior junto),
+# commit SO do link-atual.txt e push HEAD:main. O arquivo local e
+# sempre gravado (o servidor libera o host exato dele — item 7),
+# mesmo sem git/publicacao.
+publicar_link() {
+  local novo_link="${1:-}"
+  if [ -n "$novo_link" ]; then
+    printf '%s\n' "$novo_link" > link-atual.txt
+  else
+    : > link-atual.txt
+  fi
+  command -v git >/dev/null 2>&1 || return 0
+  [ -d .git ] || return 0
+  local branch
+  branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
+  if [ "$branch" != "main" ]; then
+    echo "[AVISO] Branch atual e '$branch' (nao main): link gravado local, nao publicado."
+    return 0
+  fi
+  if ! GIT_TERMINAL_PROMPT=0 git fetch -q origin main 2>/dev/null; then
+    echo "[AVISO] Sem contato com o GitHub: link gravado local, nao publicado."
+    return 0
+  fi
+  local na_frente
+  na_frente="$(git rev-list --count origin/main..HEAD 2>/dev/null || echo "?")"
+  if [ "$na_frente" != "0" ]; then
+    echo "[AVISO] Ha $na_frente commit(s) local(is) nao publicado(s): NAO vou"
+    echo "        dar push (levaria commit alheio junto). Publique voce"
+    echo "        ou passe o link na mao desta vez."
+    return 0
+  fi
+  git add -- link-atual.txt >/dev/null 2>&1
+  if git diff --cached --quiet -- link-atual.txt; then
+    return 0
+  fi
+  if ! git commit --only -q -m "link atual do servidor" -- link-atual.txt; then
+    echo "[AVISO] Nao consegui commitar o link; amigos colam o link na mao."
+    return 0
+  fi
+  # Confere que o commit so tem o link antes de empurrar
+  local arquivos
+  arquivos="$(git diff-tree --no-commit-id --name-only -r HEAD)"
+  if [ "$arquivos" != "link-atual.txt" ]; then
+    echo "[AVISO] Commit do link veio com arquivo a mais ($arquivos): nao publicado."
+    return 0
+  fi
+  if GIT_TERMINAL_PROMPT=0 git push -q origin HEAD:main 2>/dev/null; then
+    if [ -n "$novo_link" ]; then
+      echo "Link publicado: quem tem o app conecta sozinho ao abrir."
+    else
+      echo "Link antigo limpo no GitHub (app dos amigos para de tentar o morto)."
+    fi
+  else
+    echo "[AVISO] Nao consegui publicar o link no GitHub - os amigos"
+    echo "        com o app vao precisar colar o link na mao desta vez."
+  fi
 }
 
 main() {
@@ -193,7 +266,11 @@ main() {
   # Senha do servidor: exigida neste modo.
   local senha_gerada=0
   if [ -z "${FST_SENHA:-}" ]; then
-    FST_SENHA="$(gerar_senha)"
+    if ! FST_SENHA="$(gerar_senha)" || [ -z "$FST_SENHA" ]; then
+      echo "[ERRO] Nao consegui gerar senha forte (sem /dev/urandom?)."
+      echo "       Defina uma voce mesmo: FST_SENHA='sua-senha-forte' ./iniciar-com-link.sh"
+      exit 1
+    fi
     senha_gerada=1
   fi
   export FST_SENHA FST_PORT="$PORTA"
@@ -206,31 +283,39 @@ main() {
     echo "Senha de DONO (poderes de moderação 👑): não definida — opcional."
     if [ -t 0 ]; then
       local dono_tmp=""
-      read -r -p "Quer definir uma agora? Digite e Enter (ou só Enter para pular): " dono_tmp || dono_tmp=""
+      # Etapa D (57): leitura OCULTA (read -s) — senha de dono nao
+      # aparece na tela/print enquanto digita.
+      read -rsp "Quer definir uma agora? Digite (oculto) e Enter (ou só Enter para pular): " dono_tmp || dono_tmp=""
+      echo
       if [ -n "$dono_tmp" ]; then
         FST_DONO_SENHA="$dono_tmp"
         export FST_DONO_SENHA
         echo "Senha de dono definida para esta ligação (não mande para os amigos)."
       else
-        echo "Sem dono nesta ligação. Para fixar: FST_DONO_SENHA=suasenha ./iniciar-com-link.sh"
+        echo "Sem dono nesta ligação. Para fixar, defina FST_DONO_SENHA no seu atalho fora do repositório."
       fi
     else
-      echo "Para ativar: FST_DONO_SENHA=suasenha ./iniciar-com-link.sh"
+      echo "Para ativar, defina FST_DONO_SENHA no ambiente (fora do repositório)."
     fi
     echo
   fi
 
   echo "Compilando o servidor (na primeira vez demora alguns minutos)..."
-  if ! cargo build --release; then
+  if ! cargo build --release --locked; then
     echo "[ERRO] A compilação falhou. Veja as mensagens acima."
     exit 1
   fi
 
   local pid_servidor="" pid_tunel="" link=""
+  # Link velho nao vale nesta ligacao (56): limpa o arquivo local ja
+  # (o servidor nao libera host antigo); o publicado e trocado/limpo
+  # quando o tunel sobe ou falha.
+  : > link-atual.txt
   encerrar() {
     trap - INT TERM EXIT
     echo
     echo "Encerrando servidor e túnel..."
+    publicar_link ""
     [ -n "$pid_tunel" ] && kill "$pid_tunel" 2>/dev/null
     [ -n "$pid_servidor" ] && kill "$pid_servidor" 2>/dev/null
     [ -n "$pid_tunel" ] && wait "$pid_tunel" 2>/dev/null
@@ -243,18 +328,28 @@ main() {
   ./target/release/fst &
   pid_servidor=$!
 
-  # Espera o servidor responder (ou morrer, ex.: porta tomada na corrida).
-  local i
+  # Espera o servidor responder (ou morrer, ex.: porta tomada na
+  # corrida). Etapa D (64): so anuncia "no ar" com /api/health ok;
+  # estourar o prazo e erro, nao anuncio no escuro.
+  local i saude_ok=0
   for i in $(seq 1 60); do
     if ! kill -0 "$pid_servidor" 2>/dev/null; then
       echo "[ERRO] O servidor fechou ao iniciar (porta $PORTA ocupada?)."
       echo "       Feche o outro programa ou use FST_PORT=3001."
       exit 1
     fi
-    if curl -s -o /dev/null "http://localhost:$PORTA/" 2>/dev/null; then break; fi
+    if curl -fsS --max-time 2 -o /dev/null "http://127.0.0.1:$PORTA/api/health" 2>/dev/null; then
+      saude_ok=1
+      break
+    fi
     sleep 1
   done
-  echo "Servidor no ar em http://localhost:$PORTA (para você)."
+  if [ "$saude_ok" != "1" ]; then
+    echo "[ERRO] O servidor nao respondeu em http://127.0.0.1:$PORTA em 60s."
+    kill "$pid_servidor" 2>/dev/null
+    exit 1
+  fi
+  echo "Servidor no ar em http://localhost:$PORTA (para você, confirmado)."
 
   if preparar_cloudflared; then
     : > "$LOG_TUNEL"
@@ -268,6 +363,27 @@ main() {
       kill -0 "$pid_tunel" 2>/dev/null || break
       sleep 1
     done
+  fi
+
+  # Confirma o link por fora antes de anunciar (64) e publica/limpa
+  # o link-atual.txt (56): tunel que falhou nao deixa link velho
+  # publicado apontando p/ servidor morto.
+  if [ -n "$link" ]; then
+    local link_ok=0
+    for i in $(seq 1 15); do
+      if curl -fsS --max-time 3 -o /dev/null "$link/api/health" 2>/dev/null; then
+        link_ok=1
+        break
+      fi
+      sleep 1
+    done
+    if [ "$link_ok" != "1" ]; then
+      echo "[AVISO] Link gerado, mas ainda nao confirmou por fora ($link)."
+      echo "        Pode ser propagacao do tunel; teste em instantes."
+    fi
+    publicar_link "$link"
+  else
+    publicar_link ""
   fi
 
   echo
@@ -310,6 +426,7 @@ main() {
       tunel_avisado=1
       echo "[AVISO] O túnel caiu — o link parou, mas o servidor local"
       echo "        continua em http://localhost:$PORTA. Ctrl+C encerra."
+      publicar_link ""
     fi
     sleep 2
   done

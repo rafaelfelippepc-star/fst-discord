@@ -3,6 +3,7 @@ chcp 65001 >nul
 title FST - preparar GitHub (uma unica vez)
 cd /d "%~dp0"
 setlocal EnableDelayedExpansion
+set "GIT_TERMINAL_PROMPT=0"
 
 echo ==================================================
 echo   FST no GitHub + atualizacao automatica do app
@@ -17,6 +18,13 @@ echo sem conta. O codigo fica visivel; senhas NAO vao para la.
 echo.
 set /p "REPO_URL=Cole a URL do repositorio (https://github.com/voce/fst-discord): "
 if not defined REPO_URL ( echo Sem URL, cancelando. & pause & exit /b 1 )
+rem Etapa D (58): URL conferida antes de qualquer passo
+echo !REPO_URL! | findstr /R /I "^https://github.com/[^/][^/]*/[^/][^/]*$" >nul
+if errorlevel 1 (
+  echo [ERRO] URL invalida: "!REPO_URL!"
+  echo Use o formato https://github.com/voce/fst-discord ^(sem .git^).
+  pause & exit /b 1
+)
 
 where git >nul 2>nul
 if errorlevel 1 (
@@ -65,6 +73,12 @@ if errorlevel 1 (
   echo [ERRO] Nao consegui ler usuario/repo da URL ou gravar a chave.
   pause & exit /b 1
 )
+findstr /C:"__CHAVE_PUBLICA__" /C:"__USUARIO__" /C:"__REPO__" desktop\src-tauri\tauri.conf.json >nul 2>nul
+if not errorlevel 1 (
+  echo [ERRO] Sobrou placeholder no tauri.conf.json - a chave/URL nao
+  echo        foram gravadas. Confira %CHAVE_DIR%\updater.key.pub e a URL.
+  pause & exit /b 1
+)
 echo Chave publica e endereco do GitHub gravados no app.
 
 rem --- primeiro envio do codigo ---
@@ -72,10 +86,42 @@ if not exist .git git init -b main
 git config user.name >nul 2>nul || git config user.name "Rafael"
 git config user.email >nul 2>nul || set /p "EMAIL=Seu e-mail do GitHub: "
 if defined EMAIL git config user.email "!EMAIL!"
+rem Branch tem que ser main (58)
+set "BRANCH_ATUAL="
+for /f "delims=" %%B in ('git rev-parse --abbrev-ref HEAD 2^>nul') do set "BRANCH_ATUAL=%%B"
+if not "!BRANCH_ATUAL!"=="main" (
+  echo [ERRO] Branch atual e "!BRANCH_ATUAL!", nao main. Troque p/ main
+  echo        ^(git checkout -b main^) e rode de novo.
+  pause & exit /b 1
+)
+rem Trava de arquivo perigoso ANTES do git add -A (58): o primeiro
+rem envio e justamente onde LIGAR/data.json/chave vazariam.
+powershell -NoProfile -Command "$padrao='(?i)(^|/)(ligar[^/]*\.(bat|cmd)|data\.json.*|.*\.corrompido-.*|fst-backup.*\.json|backup.*\.json|.*\.key(\.pub)?|.*\.pem|\.env.*|.*\.tmp|uploads/.*|ferramentas/.*)$'; $bad=@(git ls-files --cached) + @(git ls-files --others --exclude-standard) | Where-Object { $_ -match $padrao }; if ($bad) { Write-Host '[ERRO] Arquivo perigoso seria enviado ao GitHub publico:'; $bad | ForEach-Object { Write-Host ('  ' + $_) }; Write-Host 'Tire do git/pasta (ou ajuste o .gitignore) e rode de novo.'; exit 1 }"
+if errorlevel 1 ( pause & exit /b 1 )
 git add -A
-git commit -m "FST: servidor + app com atualizacao automatica" >nul 2>nul
+if errorlevel 1 ( echo [ERRO] git add falhou. Nada foi enviado. & pause & exit /b 1 )
+powershell -NoProfile -Command "$bad = git diff --cached --name-only | Where-Object { $_ -match '(?i)(^|/)(ligar[^/]*\.(bat|cmd)|data\.json.*|.*\.corrompido-.*|fst-backup.*\.json|backup.*\.json|.*\.key(\.pub)?|.*\.pem|\.env.*|.*\.tmp|uploads/.*|ferramentas/.*)$' }; if ($bad) { Write-Host '[ERRO] Arquivo perigoso entrou no commit:'; $bad | ForEach-Object { Write-Host ('  ' + $_) }; git reset -q; exit 1 }"
+if errorlevel 1 ( pause & exit /b 1 )
+git diff --cached --quiet
+if errorlevel 1 (
+  git commit -m "FST: servidor + app com atualizacao automatica"
+  if errorlevel 1 (
+    echo [ERRO] O commit falhou. Nada foi enviado.
+    pause & exit /b 1
+  )
+) else (
+  echo Nada novo para commitar ^(codigo ja commitado^).
+)
+rem Remote: se ja existe apontando p/ outro lugar, nao troca em silencio
+set "REMOTE_ATUAL="
+for /f "delims=" %%U in ('git remote get-url origin 2^>nul') do set "REMOTE_ATUAL=%%U"
+if defined REMOTE_ATUAL if /i not "!REMOTE_ATUAL!"=="%REPO_URL%" (
+  echo [AVISO] Remote origin atual: !REMOTE_ATUAL!
+  echo         Vou trocar para:     %REPO_URL%
+)
 git remote remove origin >nul 2>nul
 git remote add origin "%REPO_URL%"
+if errorlevel 1 ( echo [ERRO] Nao consegui configurar o remote origin. & pause & exit /b 1 )
 echo.
 echo Enviando o codigo... o navegador pode abrir para voce
 echo entrar na sua conta do GitHub (login oficial, sem senha aqui).

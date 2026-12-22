@@ -777,6 +777,8 @@ button { font-family: inherit; cursor: pointer; }
   position: fixed; inset: 0; background: rgba(0,0,0,.75); display: flex;
   align-items: center; justify-content: center; z-index: 100; padding: 16px;
 }
+/* Etapa B (29): pergunta modal acima de admin/menu/chamada */
+#ask-modal { z-index: 175; }
 .modal {
   background: var(--modal-bg); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 28px; width: 100%;
   max-width: 420px; text-align: center; max-height: 92vh; display: flex; flex-direction: column;
@@ -4438,3 +4440,591 @@ body.reduce-motion #sidebar { transition: none; }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .occupant > .quality-dot { flex: none; }
+
+/* =====================================================================
+   Etapa A pos-2.18.1 — layout/design do cliente (so correcoes).
+   4 palco 901-1600 · 5 controles celular · 14 nome sem cargo ·
+   15 contraste semantico · 16 .set-check · 30 desabilitados ·
+   31 alvos 44px · 32/33 pilula do quadro · 34 lightbox ·
+   35 digitando · 36 textos longos · 37 cabecalho 901-1100 ·
+   65 offline/silenciado · 66 icones · 67/68 rotulos/foco ·
+   69 safe-area/theme-color · 70 overscroll/zoom/scrollbar ·
+   71 telas largas · 72 temas/status/logo · 73 vazios.
+   Onix continua o padrao; nada de comportamento novo.
+   ===================================================================== */
+
+/* --- 4: faixa 901-1600px — o palco nao esmaga ---
+   Causa: servidores 72 + canais 240 + chat 380 + membros 220
+   deixavam ~189px de palco em 1101px (controles transbordando,
+   grade em 1 coluna, YouTube em faixa de ~46px). Correcao em
+   degraus, padrao Discord: colunas encolhem conforme a janela e
+   os membros viram painel sobreposto ate 1400px (botao Membros
+   abre/fecha, com veu — app.js MEMBERS_OVERLAY_MQ). Acima de
+   1600px nada muda. */
+:root { --header-h: 52px; }
+@media (max-width: 760px) { :root { --header-h: 54px; } }
+@media (max-width: 760px) and (max-height: 500px) {
+  :root { --header-h: 46px; }
+}
+@media (min-width: 901px) and (max-width: 1600px) {
+  #chat-panel { width: min(340px, 36vw); }
+  #sidebar { width: 224px; }
+}
+@media (min-width: 901px) and (max-width: 1400px) {
+  #chat-panel { width: min(312px, 34vw); }
+  #sidebar { width: 212px; }
+  #server-bar { width: 64px; }
+  .server-icon { width: 44px; height: 44px; }
+  /* membros sobrepostos (mesmo desenho do <=1100, item 37:
+     encostado no cabecalho, sem faixa de 4px) */
+  body.members-overlay-open #member-list,
+  #member-list.members-overlay {
+    display: block; position: fixed; top: var(--header-h); right: 0;
+    bottom: 0; z-index: 118; width: min(300px, calc(100vw - 48px));
+    background: var(--modal-bg); color: var(--text);
+    border-left: 1px solid var(--border);
+    box-shadow: -18px 0 44px rgba(0,0,0,.6);
+    padding: 0 max(10px, var(--safe-right))
+      calc(16px + var(--safe-bottom)) 10px;
+    overflow-y: auto; overscroll-behavior: contain;
+  }
+  .members-veil {
+    position: fixed; left: 0; right: 0; top: var(--header-h);
+    bottom: 0; z-index: 117; background: rgba(0,0,0,.5);
+    border: 0; padding: 0; cursor: pointer;
+  }
+  .members-veil.hidden { display: none !important; }
+  body.members-overlay-open .members-overlay-head {
+    display: flex; position: sticky; top: 0; z-index: 1;
+    background: var(--modal-bg);
+    padding: 12px 4px 10px; margin: 0 -2px;
+  }
+}
+@media (min-width: 1401px) {
+  /* coluna normal de sempre no desktop largo */
+  #member-list, #member-list.members-overlay {
+    position: static; width: 220px; height: auto; z-index: auto;
+    background: var(--bg-1); color: var(--text);
+    border-left: none; box-shadow: none;
+    padding: 14px 8px; overflow-y: auto;
+  }
+  .members-veil { display: none !important; }
+  .members-overlay-head { display: none; }
+}
+@media (min-width: 901px) and (max-width: 1150px) {
+  #chat-panel { width: min(284px, 32vw); }
+  #sidebar { width: 200px; }
+  #server-bar { width: 60px; }
+}
+@media (min-width: 901px) and (max-width: 1000px) {
+  #chat-panel { width: min(264px, 31vw); }
+  #sidebar { width: 190px; }
+}
+/* breakpoints pela largura DO PALCO (container query): vale com
+   chat aberto ou fechado, nao so pela janela. */
+#stage-wrap { container-type: inline-size; }
+@container (max-width: 760px) {
+  #voice-grid {
+    grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
+  }
+  #yt-side { width: 232px; }
+  #stage-controls { gap: 8px; padding-inline: 10px; }
+  #stage-controls .vc-btn.big { width: 48px; height: 48px; }
+  #stage-controls .vc-btn.big.leave-pill { min-width: 96px; padding: 0 16px; }
+}
+@container (max-width: 580px) {
+  #voice-grid {
+    grid-template-columns: repeat(auto-fit, minmax(min(168px, 100%), 1fr));
+    gap: 8px;
+  }
+  #voice-grid.focused { grid-template-rows: minmax(0, 1fr) 96px; }
+  /* YouTube empilha (player em cima, campo/fila embaixo) em vez de
+     faixa estreita ao lado — igual ao celular */
+  #yt-body { flex-direction: column; gap: 10px; }
+  #yt-player-wrap { flex: 1 1 auto; min-height: 140px; }
+  #yt-side {
+    display: block; width: auto; flex: 0 1 auto;
+    max-height: 44%; overflow-y: auto; min-height: 0;
+    border-top: 1px solid var(--border); padding-top: 10px;
+  }
+  #stage-body.focus-yt #yt-side,
+  #stage-body.focus-tile #yt-side { display: block; }
+  #stage-controls .vc-btn.big { width: 44px; height: 44px; }
+  #stage-controls { gap: 6px; }
+  #stage-controls .vc-btn.big.leave-pill { min-width: 0; padding: 0 14px; }
+  #voice-stage, #yt-panel { padding-inline: 10px; }
+}
+@container (max-width: 760px) {
+  /* palco estreito no desktop: o ⋯ aparece (qualidade/audio/
+     configuracoes moram nele — app.js syncStageMoreMenu) */
+  #vc-more { display: inline-flex !important; }
+  #stage-body.focus-tile #yt-panel { flex: 1 1 auto; min-height: 0; }
+}
+@container (max-width: 430px) {
+  #voice-grid {
+    grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr));
+  }
+}
+
+/* --- 5: controles do palco no celular nao cortam a esquerda ---
+   Causa: a regra centrada do desktop (2.13.1) vinha DEPOIS da
+   regra mobile; fileira de ~431px centrada em 360px cortava o
+   mic fora da tela, sem rolagem alcancavel. safe center: centra
+   quando cabe, encosta no inicio (mic primeiro) quando nao cabe. */
+@media (max-width: 760px) {
+  #stage-controls {
+    flex-wrap: nowrap; justify-content: flex-start;
+    justify-content: safe center;
+    overflow-x: auto; scrollbar-width: none;
+    gap: 6px;
+    padding: 26px max(8px, var(--safe-right))
+      calc(12px + var(--safe-bottom)) max(8px, var(--safe-left));
+  }
+  #stage-controls .vc-btn.big { width: 44px; height: 44px; flex: none; }
+  #stage-controls .spacer { display: none; }
+}
+@media (max-width: 430px) {
+  /* Sair vira so o icone (aria-label mantem o nome): a fileira
+     inteira cabe em 360px sem rolar */
+  #stage-controls .vc-btn.big.leave-pill {
+    min-width: 44px; width: 44px; padding: 0;
+  }
+  #stage-controls .leave-pill span { display: none; }
+}
+
+/* --- 14: nome sem cargo legivel; cargo com contraste; pilula ---
+   Sem cargo: --text-strong (o JS nao poe mais hsl inline).
+   Com cargo: cor na variavel --role-color (contraste calculado
+   no JS); na pilula escura do quadro ela clareia via color-mix,
+   porque a cor pensada p/ tema claro sumia no fundo preto. */
+.plain-name { color: var(--text-strong); }
+.role-name { color: var(--role-color, var(--text-strong)); }
+.role-badge {
+  color: var(--role-color, var(--text-dim));
+  border: 1px solid var(--role-color, var(--border));
+}
+.tile-foot .plain-name, .tile-foot .tname { color: #fff; }
+.tile-foot .role-name {
+  color: color-mix(in srgb, var(--role-color, #fff) 42%, #fff);
+}
+.tile-foot .role-badge {
+  color: color-mix(in srgb, var(--role-color, #fff) 42%, #fff);
+  border-color: color-mix(in srgb, var(--role-color, #fff) 55%, #fff);
+  background: rgba(0,0,0,.45);
+}
+.tile-foot .owner-name { color: #f0b232 !important; }
+
+/* --- 15: cores semanticas pequenas com contraste ---
+   Branco sobre --red (#f23f43) era ~3,9:1 e sobre --green
+   (#23a55a) ~3,0:1 em selos de 10-11px. Fundo escurecido so
+   onde ha texto branco pequeno; o vermelho/verde vivos ficam
+   nos pontos/indicadores (sem texto). Accent como texto ganha
+   variante por familia de tema (degrade claro escurece, escuro
+   clareia) p/ nao cair abaixo de 3:1 sobre o vidro. */
+:root {
+  --red-strong: color-mix(in srgb, var(--red) 76%, #000);
+  --green-strong: color-mix(in srgb, var(--green) 72%, #000);
+  --accent-text: var(--accent);
+}
+[data-theme="menta"], [data-theme="por-do-sol"], [data-theme="lavanda"],
+[data-theme="algodao-doce"], [data-theme="limao"], [data-theme="ceu"],
+[data-theme="areia"], [data-theme="rosa-pastel"] {
+  --accent-text: var(--accent-hover);
+}
+[data-theme="crepusculo"], [data-theme="neon"], [data-theme="floresta"],
+[data-theme="vinho"], [data-theme="oceano"], [data-theme="ametista"],
+[data-theme="terra"], [data-theme="azul-royal"] {
+  --accent-text: color-mix(in srgb, var(--accent) 45%, #fff);
+}
+.badge, .chat-badge, .badge.mention-badge, .novo-badge,
+.channel .badge, .dm-row .badge, .live-badge, .tile .live-badge {
+  background: var(--red-strong); color: #fff;
+}
+.badge.badge-muted, .channel .badge.badge-muted,
+.dm-row .badge.badge-muted {
+  background: var(--bg-active); color: var(--text-dim);
+}
+.vc-btn.danger, .btn-small.danger, .watch-btn.stop-live,
+#stage-controls .leave-pill, #call-hangup {
+  background: var(--red-strong); color: #fff;
+}
+.vc-btn.danger:hover, #stage-controls .leave-pill:hover {
+  background: color-mix(in srgb, var(--red) 64%, #000);
+}
+.admin-tag.on { background: var(--green-strong); color: #fff; }
+.admin-tag.bad { background: var(--red-strong); color: #fff; }
+#send-btn { color: var(--accent-text); }
+#send-btn:hover { color: var(--accent-text); }
+.voice-chat-btn.on { color: var(--accent-text); }
+.conn-on, #conn-status.conn-on { color: var(--green); }
+[data-theme="onix"] .conn-on, [data-theme="escuro"] .conn-on,
+[data-theme="cinza"] .conn-on {
+  color: color-mix(in srgb, var(--green) 62%, #fff);
+}
+.occ-live { color: color-mix(in srgb, var(--red) 68%, #fff); }
+
+/* --- 16: explicacao do .set-check empilha em vez de virar
+   coluna estreita ao lado do interruptor (360px) --- */
+.set-check { flex-wrap: wrap; align-items: center; }
+.set-check > .set-sub {
+  flex: 1 1 100%; min-width: 0; margin: 2px 0 4px;
+  padding-left: 54px; /* alinha com o texto, depois do interruptor */
+}
+@media (max-width: 430px) {
+  .set-check > .set-sub { padding-left: 0; }
+}
+
+/* --- 30: estados desabilitados com desenho ---
+   Anexar sem permissao, tela indisponivel e fila do YouTube
+   travada pareciam botoes normais (ou sumiam). Agora: esmaecido
+   + cursor not-allowed + sem hover, em todos os botoes. */
+button:disabled, .vc-btn:disabled, .btn-small:disabled,
+.btn-primary:disabled, .btn-secondary:disabled,
+#attach-btn:disabled, .queue-item button:disabled,
+input:disabled, select:disabled, textarea:disabled {
+  opacity: .45; cursor: not-allowed; filter: grayscale(.4);
+}
+#attach-btn:disabled:hover, .icon-btn:disabled:hover,
+.queue-item button:disabled:hover {
+  background: transparent;
+}
+.btn-primary:disabled:hover { background: var(--accent); }
+.btn-secondary:disabled:hover, .btn-small:disabled:hover {
+  background: var(--bg-3);
+}
+.vc-btn.danger:disabled:hover, #stage-controls .leave-pill:disabled:hover {
+  background: var(--red-strong);
+}
+#attach-btn:disabled { color: var(--text-faint); }
+.set-check:has(input:disabled) { opacity: .55; cursor: not-allowed; }
+.set-check input:disabled { cursor: not-allowed; }
+
+/* --- 31: alvos de toque restantes >= 44px (pointer coarse) ---
+   Compositor em tablet (761-1024px toque), Parar da pilula,
+   autocomplete e checkbox de menu. Area invisivel ::before
+   onde o desenho nao pode crescer; caixa maior onde pode. */
+.tile-foot .watch-btn { position: relative; min-height: 32px; }
+.ac-item { min-height: 40px; align-items: center; }
+@media (pointer: coarse) {
+  #attach-btn, #emoji-btn, #send-btn {
+    width: 44px; height: 44px; min-width: 44px; min-height: 44px;
+  }
+  .ac-item { min-height: 44px; padding-block: 10px; }
+  .tile-foot .watch-btn::before {
+    content: ""; position: absolute; display: block;
+    left: 50%; top: 50%; transform: translate(-50%, -50%);
+    width: max(100%, 44px); height: max(100%, 44px);
+    background: transparent; z-index: -1;
+  }
+  .tile-foot .watch-btn { z-index: 0; }
+  #context-menu .ctx-check, #context-menu label.set-check,
+  .stage-more-menu label.quality-label, .tile-menu .ctx-check {
+    min-height: 44px; display: flex; align-items: center; gap: 10px;
+  }
+  #context-menu input[type="checkbox"],
+  .stage-more-menu input[type="checkbox"],
+  .tile-menu input[type="checkbox"] {
+    width: 22px; height: 22px; flex: none;
+  }
+  .queue-item button { min-width: 44px; min-height: 44px; }
+  .members-overlay-close { width: 44px; height: 44px; }
+}
+@media (min-width: 761px) and (max-width: 1100px) and (pointer: coarse) {
+  /* tablet: compositor com alvo de dedo, sem mudar o desktop */
+  #input-box { padding-block: 4px; }
+  #msg-input { min-height: 44px; }
+}
+
+/* --- 32: pilula do quadro nao esmaga o nome em quadro estreito ---
+   Em quadro de ~140px, nome + selo de cargo + Parar + ⋯ deixavam
+   o nome com poucos px. Selo some no estreito, Parar compacta e
+   o nome fica com o espaco (reticencias so no fim). */
+.tile-foot .tname { flex: 1 1 auto; min-width: 0; }
+@container (max-width: 260px) {
+  .tile-foot { gap: 4px; padding: 4px 6px 4px 8px; left: 6px; bottom: 6px; }
+  .tile-foot .role-badge { display: none; }
+  .tile-foot .watch-btn { padding: 3px 7px; font-size: 11.5px; }
+  .tile-more-btn, .tile-menu-btn { width: 30px; height: 30px; }
+}
+@container (max-width: 190px) {
+  .tile-foot .quality-dot { display: none; }
+  .tile-foot .server-muted-tag { display: none; }
+  .tile-foot { font-size: 11.5px; }
+}
+
+/* --- 34: lightbox com fechar, legenda, foco e safe-area --- */
+#lightbox {
+  padding: calc(16px + var(--safe-top)) max(16px, var(--safe-right))
+    calc(16px + var(--safe-bottom)) max(16px, var(--safe-left));
+  box-sizing: border-box;
+}
+#lightbox.hidden { display: none; }
+#lightbox-figure {
+  margin: 0; display: flex; flex-direction: column;
+  align-items: center; gap: 10px; max-width: 100%; min-height: 0;
+}
+#lightbox img {
+  max-width: min(94vw, calc(100vw - 32px - var(--safe-left) - var(--safe-right)));
+  max-height: calc(100dvh - 110px - var(--safe-top) - var(--safe-bottom));
+  object-fit: contain;
+}
+#lightbox-caption {
+  color: #e3e5e8; font-size: 13.5px; text-align: center;
+  max-width: min(680px, 92vw); overflow-wrap: anywhere;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#lightbox-close {
+  position: absolute; z-index: 2;
+  top: calc(12px + var(--safe-top));
+  right: max(12px, var(--safe-right));
+  width: 44px; height: 44px; border-radius: 50%;
+  border: 1px solid rgba(255,255,255,.35);
+  background: rgba(0,0,0,.65); color: #fff; font-size: 17px;
+  display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer;
+}
+#lightbox-close:hover { background: rgba(0,0,0,.9); }
+#lightbox-close:focus-visible {
+  outline: 2px solid #fff; outline-offset: 2px;
+}
+
+/* --- 35: barra de digitando nao vaza sobre o compositor --- */
+#typing-bar {
+  height: 22px; min-height: 22px; flex: none;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  max-width: 100%; box-sizing: border-box;
+}
+
+/* --- 36: textos longos nao empurram o layout --- */
+.head-panel { max-width: min(440px, calc(100vw - 16px)); }
+.head-panel h4 {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.panel-item .p-head {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.panel-item .p-text {
+  display: -webkit-box; -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical; overflow: hidden;
+  overflow-wrap: anywhere; min-width: 0;
+}
+.ac-item { min-width: 0; }
+.ac-item > span, .ac-item small {
+  min-width: 0; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ac-item small { flex: 1 1 auto; text-align: right; }
+.ctx-slider { min-width: 0; }
+.ctx-slider > span, .ctx-slider label, .tile-menu-label {
+  flex: 0 1 auto; min-width: 0; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.ctx-slider input[type="range"] { flex: 1 1 60px; min-width: 48px; }
+#attach-bar { flex-wrap: nowrap; min-width: 0; max-width: 100%; }
+#attach-bar .attach-label {
+  flex: 1 1 auto; min-width: 0; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+#attach-bar .attach-cancel { flex: none; }
+.queue-item .q-info b, .queue-item .q-info small {
+  display: block; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis;
+}
+#yt-now, .yt-now {
+  min-width: 0; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis;
+}
+.server-name-text { min-width: 0; }
+#server-name-title, #server-name-subtitle {
+  display: block; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; max-width: 100%;
+}
+.member .m-info { min-width: 0; flex: 1 1 auto; }
+.admin-row, .admin-card { min-width: 0; overflow-wrap: anywhere; }
+
+/* --- 37: cabecalho 901-1100 sem esmagar titulo/topico --- */
+@media (min-width: 901px) and (max-width: 1100px) {
+  #chat-header { padding-inline: 10px; gap: 4px; }
+  #channel-title {
+    flex: 0 1 auto; min-width: 56px; max-width: 34%;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #chat-header .topic {
+    flex: 1 1 auto; min-width: 0; max-width: 30%;
+  }
+  #search-input { width: 132px; }
+  #search-input:focus { width: 132px; }
+  #chat-header .head-btn { padding-inline: 8px; }
+  #conn-status { margin-left: 4px; }
+}
+@media (min-width: 1101px) and (max-width: 1400px) {
+  #chat-header .topic { max-width: 36%; min-width: 0; }
+  #channel-title { min-width: 0; }
+}
+
+/* --- 65: offline/silenciado legiveis (texto pequeno) ---
+   Opacidade .42 sobre texto de 11-13px derrubava o contraste;
+   o estado continua claro pelo ponto cinza/avatar sem cor. */
+.member.offline { opacity: .72; }
+.member.offline:hover, .member.offline:focus-visible { opacity: .95; }
+.panel-item.mention-muted-item { opacity: .82; }
+.channel.notify-muted .chan-name, .dm-row.notify-muted .dm-name {
+  opacity: .88;
+}
+.channel.notify-muted { color: var(--text-dim); }
+
+/* --- 66: icones monocromaticos; ⋯ do canal so no hover/foco ---
+   No toque continua visivel (sem hover nao ha como descobrir). */
+.notify-indicator svg.ic, .occ-icons svg.ic, .occ-live svg.ic {
+  width: 14px; height: 14px; vertical-align: -2px;
+}
+.occ-tag {
+  font-size: 10.5px; font-weight: 700; color: var(--yellow);
+  white-space: nowrap;
+}
+.voice-chat-btn svg.ic { width: 16px; height: 16px; }
+@media (hover: hover) and (pointer: fine) {
+  .channel .chan-menu-btn[data-chan-menu],
+  .chan-group [data-cat-menu] {
+    opacity: 0; pointer-events: none;
+  }
+  .channel:hover .chan-menu-btn[data-chan-menu],
+  .channel:focus-within .chan-menu-btn[data-chan-menu],
+  .chan-group:hover [data-cat-menu],
+  .chan-group:focus-within [data-cat-menu] {
+    opacity: 1; pointer-events: auto;
+  }
+}
+
+/* --- 68: foco visivel consistente nos novos alvos --- */
+#lightbox-close:focus-visible, .ac-item:focus-visible,
+.theme-swatch:focus-visible, .admin-nav-item:focus-visible,
+.settings-nav-item:focus-visible {
+  outline: 2px solid var(--link); outline-offset: 2px;
+}
+
+/* --- 69: safe-area em paisagem (admin/compositor/lightbox) --- */
+.modal-backdrop {
+  padding: calc(16px + var(--safe-top)) max(16px, var(--safe-right))
+    calc(16px + var(--safe-bottom)) max(16px, var(--safe-left));
+  box-sizing: border-box;
+}
+#admin-modal .modal.admin-modal {
+  max-width: calc(100vw - 32px - var(--safe-left) - var(--safe-right));
+  max-height: calc(100dvh - 32px - var(--safe-top) - var(--safe-bottom));
+}
+#settings-modal .settings-head {
+  padding-left: max(24px, var(--safe-left));
+  padding-right: max(24px, var(--safe-right));
+}
+#input-area {
+  padding-left: max(var(--composer-inset), var(--safe-left));
+  padding-right: max(var(--composer-inset), var(--safe-right));
+  padding-bottom: calc(14px + var(--safe-bottom));
+}
+@media (orientation: landscape) and (max-height: 500px) {
+  #settings-modal .settings-content {
+    padding-left: max(16px, var(--safe-left));
+    padding-right: max(16px, var(--safe-right));
+  }
+  .admin-content {
+    padding-left: max(8px, var(--safe-left));
+    padding-right: max(8px, var(--safe-right));
+  }
+}
+
+/* --- 70: overscroll, flash de toque, zoom de texto, scrollbar ---
+   Sem puxar a pagina inteira (overscroll), sem retangulo cinza
+   de toque, sem zoom automatico do iOS em campo (16px no
+   celular) e a barra de rolagem do chat volta a ser visivel. */
+html, body {
+  overscroll-behavior: none;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+body { -webkit-tap-highlight-color: transparent; }
+#messages, #channel-list, #member-list, .head-panel,
+.settings-content, .admin-content, #yt-side, .settings-nav {
+  overscroll-behavior: contain;
+}
+#messages {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--text-faint) 62%, transparent)
+    transparent;
+}
+#messages::-webkit-scrollbar { width: 10px; }
+#messages::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text-faint) 55%, transparent);
+  border-radius: 5px; border: 2px solid transparent;
+  background-clip: padding-box;
+}
+@media (max-width: 760px) {
+  input[type="text"], input[type="password"], input[type="number"],
+  input[type="search"], select, textarea { font-size: 16px; }
+}
+
+/* --- 71: telas muito largas sem quadros gigantes/linhas eternas --- */
+@media (min-width: 1920px) {
+  #voice-grid, #yt-body {
+    width: min(100%, 1680px); margin-inline: auto;
+  }
+  #voice-stage-head, #yt-head {
+    width: min(100%, 1680px); margin-inline: auto;
+  }
+  .tile .tile-avatar {
+    width: max(40px, min(42cqmin, calc(100cqw - 24px),
+      calc(100cqh - 64px), 144px)) !important;
+    height: max(40px, min(42cqmin, calc(100cqw - 24px),
+      calc(100cqh - 64px), 144px)) !important;
+  }
+}
+@media (min-width: 1600px) {
+  /* chat em tela cheia (sem palco): linha de leitura com teto */
+  #stage-wrap.hidden + #chat-panel #messages {
+    padding-inline: max(16px, calc((100% - 980px) / 2));
+  }
+  #stage-wrap.hidden + #chat-panel #input-area,
+  #stage-wrap.hidden + #chat-panel #typing-bar {
+    width: min(100%, 1020px); margin-inline: auto;
+    box-sizing: border-box;
+  }
+}
+
+/* --- 72: cartoes de tema com altura igual; status movel real;
+   logo do login circular (igual ao icone do servidor) --- */
+.theme-grid { align-items: stretch; }
+.theme-option { display: flex; min-width: 0; }
+.theme-swatch {
+  display: flex; flex-direction: column; height: 100%; width: 100%;
+}
+.theme-card-foot {
+  margin-top: auto; min-height: 46px; align-items: center;
+}
+.theme-name {
+  display: -webkit-box; -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical; overflow: hidden;
+  min-width: 0; flex: 1 1 auto;
+}
+.settings-mobile-who small { color: var(--text-dim); }
+.settings-mobile-who small.status-online { color: var(--green); }
+.settings-mobile-who small.status-away { color: var(--yellow); }
+.settings-mobile-who small.status-busy { color: var(--red); }
+.settings-mobile-who small.status-invisible,
+.settings-mobile-who small.status-offline { color: var(--text-faint); }
+.login-logo, #nick-modal .login-logo { border-radius: 50%; }
+
+/* --- 73: estados vazios secundarios no mesmo padrao ---
+   Fila do YouTube, listas do admin e mencoes usam o mesmo
+   .empty-state compact das fixadas; busca e notas do admin
+   ganham o mesmo respiro/centro. */
+#yt-queue .empty-state.compact,
+.head-panel .empty-state.compact { padding: 16px 12px; }
+.head-panel .panel-empty {
+  text-align: center; padding: 16px 12px; line-height: 1.5;
+  color: var(--text-dim); margin: 0;
+}
+.empty-note {
+  text-align: center; padding: 16px 12px; line-height: 1.5;
+  color: var(--text-dim);
+}
+#yt-queue .muted { text-align: center; padding: 16px 12px; }

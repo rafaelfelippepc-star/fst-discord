@@ -2,20 +2,42 @@
 # Valores vem do .env gerado pelo instalar-na-nuvem.sh (chmod 600,
 # nunca vai para o GitHub). Variavel obrigatoria faltando = o compose
 # para com erro em vez de subir com senha vazia/conhecida.
+# Etapa D (60): imagens pinadas, healthchecks, limites de
+# CPU/memoria/processos, read-only onde da, log com rotacao.
+x-limites: &limites
+  mem_limit: 1g
+  cpus: 1.0
+  pids_limit: 256
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
 services:
   fst:
     build: .
     restart: unless-stopped
+    <<: *limites
+    read_only: true
+    tmpfs:
+      - /tmp
     environment:
       # dentro da rede do compose o Caddy precisa alcancar o FST;
       # a porta 3000 NAO e publicada no host (so o Caddy expoe)
       FST_BIND: 0.0.0.0
       FST_SENHA: ${FST_SENHA:?defina FST_SENHA no .env (rode instalar-na-nuvem.sh)}
       FST_DONO_SENHA: ${FST_DONO_SENHA:-}
-      # Proxy confiavel (item 52): a porta 3000 nao e publicada, so o
-      # Caddy alcanca o FST, entao o servidor pode confiar no
-      # X-Forwarded-For que o Caddy sobrescreve (ver Caddyfile).
-      # NUNCA ligue isto se a porta ficar exposta direto.
+      # Host EXATO do dominio (Etapa D item 7): sem sufixo dinamico
+      # de terceiro no Origin/Host; so este dominio entra.
+      FST_ALLOWED_HOSTS: ${DOMAIN:?defina DOMAIN no .env}
+      # Proxy confiavel (item 52/61): a porta 3000 nao e publicada,
+      # so o Caddy alcanca o FST, entao o servidor confia no
+      # X-Forwarded-For que o Caddy sobrescreve (Cf-Connecting-Ip e
+      # ignorado nesse modo). NUNCA ligue isto com a porta exposta.
       FST_TRUST_PROXY: "1"
       FST_TURN_URL: turn:${DOMAIN:?defina DOMAIN no .env}:3478
       # Credencial TURN temporaria por sessao (item 52): o servidor
@@ -24,38 +46,92 @@ services:
       FST_TURN_SECRET: ${TURN_PASS:?defina TURN_PASS no .env (rode instalar-na-nuvem.sh)}
     volumes:
       - dados:/dados
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
   caddy:
-    image: caddy:2
+    image: caddy:2.11.9
     restart: unless-stopped
+    <<: *limites
+    read_only: true
+    tmpfs:
+      - /tmp
     ports:
       - "80:80"
       - "443:443"
+      - "443:443/udp"
     environment:
       DOMAIN: ${DOMAIN:?defina DOMAIN no .env}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_dados:/data
+      - caddy_config:/config
     depends_on:
-      - fst
+      fst:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
   coturn:
-    image: coturn/coturn:latest
+    image: coturn/coturn:4.19.2-r0
     restart: unless-stopped
+    <<: *limites
+    read_only: true
+    tmpfs:
+      - /tmp
     network_mode: host
     # TURN com credencial temporaria (item 52): --use-auth-secret +
     # segredo por instalacao (64 hex, gerado pelo
     # instalar-na-nuvem.sh). O servidor FST gera usuario com
     # validade + HMAC por sessao; quem vaza uma credencial so tem
     # algumas horas de TURN, nao o segredo.
+    # Etapa D (60): --external-ip obrigatorio (IP publico, gravado
+    # no .env pelo instalar-na-nuvem.sh; sem ele o relay anuncia IP
+    # interno e a voz nao conecta de fora), quotas por usuario/total
+    # e teto de banda por sessao, e faixas privadas NEGADAS como
+    # peer (relay nao vira ponte p/ rede interna/metadata da nuvem).
     # Observacao: o segredo aparece no comando do container (docker
     # inspect/ps no host o mostram); proteja o acesso ao host/.env.
     command: >
       -n --log-file=stdout
       --realm=${DOMAIN:?defina DOMAIN no .env}
+      --external-ip=${TURN_EXTERNAL_IP:?defina TURN_EXTERNAL_IP no .env (rode instalar-na-nuvem.sh de novo)}
       --use-auth-secret
       --static-auth-secret=${TURN_PASS:?defina TURN_PASS no .env}
       --lt-cred-mech
+      --fingerprint
       --min-port=49152 --max-port=65535
+      --user-quota=20
+      --total-quota=200
+      --max-bps=10000000
+      --bps-capacity=100000000
+      --denied-peer-ip=0.0.0.0-0.255.255.255
+      --denied-peer-ip=10.0.0.0-10.255.255.255
+      --denied-peer-ip=100.64.0.0-100.127.255.255
+      --denied-peer-ip=127.0.0.0-127.255.255.255
+      --denied-peer-ip=169.254.0.0-169.254.255.255
+      --denied-peer-ip=172.16.0.0-172.31.255.255
+      --denied-peer-ip=192.0.0.0-192.0.0.255
+      --denied-peer-ip=192.168.0.0-192.168.255.255
+      --denied-peer-ip=198.18.0.0-198.19.255.255
+      --denied-peer-ip=::1
+      --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      --denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      --no-loopback-peers
       --no-multicast-peers
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/3478'"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
 volumes:
   dados:
   caddy_dados:
+  caddy_config:

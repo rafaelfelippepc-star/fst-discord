@@ -1,6 +1,6 @@
 [package]
 name = "fst-desktop"
-version = "2.18.0"
+version = "2.19.1"
 edition = "2021"
 description = "FST — aplicativo de PC (Tauri): janela própria + atalhos globais de teclado + bandeja"
 license = "MIT"
@@ -35,6 +35,7 @@ windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_System_LibraryLoader",
   "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Shell",
 ] }
 
 [profile.release]

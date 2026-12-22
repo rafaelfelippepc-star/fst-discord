@@ -1,31 +1,86 @@
+// Testes de integracao (servidor real). Robustez Windows (2.18.1):
+// arquivos em os.tmpdir() unico por execucao (nada de /tmp fixo, que
+// no Windows nao existe como esperado e herdava data/.lock velhos),
+// prazos generosos com espera por condicao, processo encerrado e
+// esperado sair (com .lock apagado) antes de reusar porta/data.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 const BIN = process.env.FST_BIN || path.join(path.dirname(fileURLToPath(import.meta.url)), "target", "release", process.platform === "win32" ? "fst.exe" : "fst");
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "fst-test-"));
+const tmpPath = (nome) => path.join(TMP, nome);
 let passed = 0, failed = 0;
 function check(name, cond, extra = "") {
   if (cond) { passed++; console.log("  OK  " + name); }
   else { failed++; console.log("  FAIL " + name + " " + extra); }
 }
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-
-function startServer(port, env = {}) {
-  const dataFile = `/tmp/fst-test-data-${port}.json`;
-  try { fs.unlinkSync(dataFile); } catch {}
+// espera de assentamento (checagem negativa/presenca): no Windows
+// lento 200-600ms nao bastava; minimo de 1s, sem mexer nos sleeps
+// que medem posicao do YouTube
+const settle = (ms = 400) => sleep(Math.max(ms, 1000));
+// fetch com prazo: servidor travado nao pendura a suite inteira
+async function fetchT(url, opts = {}) {
+  return fetch(url, { ...opts, signal: AbortSignal.timeout(20000) });
+}
+function spawnServer(port, env = {}, dataFile) {
   const proc = spawn(BIN, [], {
     env: { ...process.env, FST_PORT: String(port), FST_DATA_FILE: dataFile, ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });
+  proc._dataFile = dataFile;
+  proc._saida = "";
+  const guarda = (d) => { proc._saida = (proc._saida + d).slice(-4000); };
+  proc.stdout.on("data", guarda);
+  proc.stderr.on("data", guarda);
+  return proc;
+}
+function startServer(port, env = {}) {
+  const dataFile = tmpPath(`fst-test-data-${port}.json`);
+  for (const f of [dataFile, dataFile + ".lock"])
+    try { fs.unlinkSync(f); } catch {}
+  const proc = spawnServer(port, env, dataFile);
   return { proc, dataFile };
 }
-async function waitHealth(port) {
-  for (let i = 0; i < 50; i++) {
-    try { const r = await fetch(`http://127.0.0.1:${port}/api/health`); if (r.ok) return true; } catch {}
-    await sleep(200);
+// espera o processo sair de verdade (Windows demora a liberar
+// porta/arquivos); mata de novo se passar do prazo
+function waitExit(proc, timeout = 20000) {
+  if (proc.exitCode !== null || proc.signalCode) return Promise.resolve(proc.exitCode);
+  return new Promise((resolve) => {
+    const t = setTimeout(() => {
+      try { proc.kill("SIGKILL"); } catch {}
+      setTimeout(() => resolve(proc.exitCode), 3000);
+    }, timeout);
+    proc.once("exit", (code) => { clearTimeout(t); resolve(code); });
+  });
+}
+async function stopServer(alvo) {
+  const proc = alvo?.proc || alvo;
+  if (!proc) return;
+  try { proc.kill(); } catch {}
+  await waitExit(proc);
+  const dataFile = alvo?.dataFile || proc._dataFile;
+  if (dataFile) try { fs.unlinkSync(dataFile + ".lock"); } catch {}
+}
+async function waitHealth(port, proc = null) {
+  const limite = Date.now() + 60000;
+  while (Date.now() < limite) {
+    if (proc && (proc.exitCode !== null || proc.signalCode)) {
+      console.log(`  (servidor da porta ${port} saiu antes: ${proc._saida || ""})`);
+      return false;
+    }
+    try {
+      const r = await fetchT(`http://127.0.0.1:${port}/api/health`,
+        { signal: AbortSignal.timeout(3000) });
+      if (r.ok) return true;
+    } catch {}
+    await settle(250);
   }
+  console.log(`  (health da porta ${port} nao respondeu em 60s ${proc?._saida || ""})`);
   return false;
 }
 class Client {
@@ -38,15 +93,32 @@ class Client {
       this.waiters = this.waiters.filter(w => !w(m));
     };
   }
-  open() { return new Promise((res, rej) => { this.ws.onopen = res; this.ws.onerror = rej; }); }
+  open() {
+    return new Promise((res, rej) => {
+      const t = setTimeout(() => rej(new Error("ws open timeout " + this.name)), 30000);
+      this.ws.onopen = () => { clearTimeout(t); res(); };
+      this.ws.onerror = (e) => { clearTimeout(t); rej(e); };
+    });
+  }
   send(o) { this.ws.send(typeof o === "string" ? o : JSON.stringify(o)); }
-  waitFor(pred, timeout = 4000) {
+  // prazo generoso: espera por condicao, nao por relogio curto
+  waitFor(pred, timeout = 20000) {
     const found = this.msgs.find(pred);
     if (found) return Promise.resolve(found);
     return new Promise((resolve) => {
-      const t = setTimeout(() => resolve(null), timeout);
+      const t = setTimeout(() => resolve(null), Math.max(timeout, 20000));
       this.waiters.push((m) => { if (pred(m)) { clearTimeout(t); resolve(m); return true; } return false; });
     });
+  }
+  // checagem negativa: espera curta mas suficiente p/ Windows lento
+  async waitAbsent(pred, timeout = 2000) {
+    const limite = Date.now() + timeout;
+    while (Date.now() < limite) {
+      const found = this.msgs.find(pred);
+      if (found) return found;
+      await sleep(100);
+    }
+    return this.msgs.find(pred) || null;
   }
   clear() { this.msgs = []; }
   close() { try { this.ws.close(); } catch {} }
@@ -55,11 +127,11 @@ class Client {
 // ---------- servidor principal ----------
 const { proc, dataFile } = startServer(3199);
 check("servidor sobe", await waitHealth(3199));
-const cfg = await (await fetch("http://127.0.0.1:3199/api/config")).json();
+const cfg = await (await fetchT("http://127.0.0.1:3199/api/config")).json();
 check("config sem senha + STUN", cfg.senha_required === false && cfg.ice_servers.length >= 1);
-const home = await (await fetch("http://127.0.0.1:3199/")).text();
+const home = await (await fetchT("http://127.0.0.1:3199/")).text();
 check("index servido com logo", home.includes("logo.png") && home.includes("Fracos e sem talento"));
-const logoRes = await fetch("http://127.0.0.1:3199/logo.png");
+const logoRes = await fetchT("http://127.0.0.1:3199/logo.png");
 check("logo.png servida", logoRes.ok && (logoRes.headers.get("content-type") || "").includes("png"));
 
 const A = new Client(3199, "Rafa", "user-a"); await A.open();
@@ -88,7 +160,7 @@ check("editar própria mensagem", !!edited && edited.message.content.includes("e
 // B tenta editar a do A: não pode
 B.clear();
 B.send({ event: "edit_message", channel_id: "geral", message_id: msgId, content: "hackeado" });
-await sleep(500);
+await settle(500);
 check("não edita mensagem alheia", !B.msgs.some(m => m.event === "message_updated" && m.message.content === "hackeado"));
 // reação alterna
 B.send({ event: "reaction", channel_id: "geral", message_id: msgId, emoji: "🔥" });
@@ -108,7 +180,7 @@ check("criar canal de texto (nome sanitizado)", !!newChan && newChan.channel.nam
 // mensagem gigante é ignorada
 B.clear();
 A.send({ event: "message", channel_id: "geral", content: "x".repeat(5000) });
-await sleep(400);
+await settle(400);
 check("mensagem acima do limite ignorada", !B.msgs.some(m => m.event === "message"));
 // JSON malformado não derruba
 A.send("{isso nao e json");
@@ -118,17 +190,17 @@ check("JSON malformado não quebra (pong vem)", !!(await A.waitFor(m => m.event 
 // voz + sinalização
 A.send({ event: "voice_join", channel_id: "voz-geral" });
 B.send({ event: "voice_join", channel_id: "voz-geral" });
-await sleep(300);
+await settle(300);
 B.clear(); C.clear();
 A.send({ event: "signal", to: wB.client_id, type: "description", description: { type: "offer", sdp: "fake" } });
 const sig = await B.waitFor(m => m.event === "signal");
 check("sinal WebRTC chega ao destinatário com remetente carimbado", !!sig && sig.from === wA.client_id);
-await sleep(300);
+await settle(300);
 check("sinal NÃO vaza para terceiro", !C.msgs.some(m => m.event === "signal"));
 // C fora da voz não sinaliza para A
 A.clear();
 C.send({ event: "signal", to: wA.client_id, type: "description", description: { type: "offer", sdp: "x" } });
-await sleep(400);
+await settle(400);
 check("quem está fora da voz não sinaliza", !A.msgs.some(m => m.event === "signal"));
 // estado de voz
 A.send({ event: "voice_state", muted: true, camera: true });
@@ -156,12 +228,12 @@ C.send({ event: "pin_message", channel_id: "geral", message_id: msgId });
 const pin1 = await A.waitFor(m => m.event === "pins_updated" && m.pins.includes(msgId));
 check("fixar mensagem (qualquer um pode)", !!pin1);
 B.send({ event: "pin_message", channel_id: "geral", message_id: msgId });
-await sleep(400);
+await settle(400);
 check("fixar de novo nao duplica",
   A.msgs.filter(m => m.event === "pins_updated").every(m => m.pins.filter(id => id === msgId).length === 1));
 C.clear();
 C.send({ event: "pin_message", channel_id: "geral", message_id: "nao-existe" });
-await sleep(400);
+await settle(400);
 check("fixar mensagem inexistente e ignorado", !C.msgs.some(m => m.event === "pins_updated"));
 A.send({ event: "message", channel_id: "geral", content: "fixa essa aqui" });
 const pinTarget = await B.waitFor(m => m.event === "message" && m.message.content === "fixa essa aqui");
@@ -183,7 +255,7 @@ const watch1 = await A.waitFor(m => m.event === "presence" &&
   m.users.some(u => u.id === wB.client_id && (u.watching || []).includes(wA.client_id)));
 check("watch_state registra espectador", !!watch1);
 C.send({ event: "watch_state", watching: [wA.client_id] });
-await sleep(400);
+await settle(400);
 const presC = [...A.msgs].reverse().find(m => m.event === "presence");
 check("quem esta fora da sala nao vira espectador",
   !!presC && !(presC.users.find(u => u.id === wC.client_id)?.watching || []).includes(wA.client_id));
@@ -209,7 +281,7 @@ A.send({ event: "voice_state", screen: false });
 check("parar a transmissao poda espectadores", !!(await A.waitFor(m => m.event === "presence" &&
   m.users.some(u => u.id === wB.client_id && !(u.watching || []).includes(wA.client_id)))));
 A.send({ event: "voice_state", screen: true });
-await sleep(200);
+await settle(200);
 A.clear();
 B.send({ event: "watch_state", watching: [wA.client_id] });
 await A.waitFor(m => m.event === "presence" &&
@@ -220,7 +292,7 @@ check("sair da sala limpa o assistir", !!(await A.waitFor(m => m.event === "pres
   m.users.some(u => u.id === wB.client_id && !u.voice_channel && (u.watching || []).length === 0))));
 B.send({ event: "voice_join", channel_id: "voz-geral" });
 A.send({ event: "voice_state", screen: false });
-await sleep(300);
+await settle(300);
 
 // YouTube juntos
 A.clear(); B.clear(); C.clear();
@@ -270,20 +342,20 @@ const presAfter = await A.waitFor(m => m.event === "presence" && !m.users.some(u
 check("desconexão limpa presença", !!presAfter);
 
 // persistência
-await sleep(300);
+await settle(300);
 const saved = JSON.parse(fs.readFileSync(dataFile, "utf8"));
 check("data.json persistiu chat+canal", saved.messages.geral.some(m => m.id === msgId) && saved.channels.some(c => c.name === "teste-canal"));
 check("sem arquivo .tmp sobrando", !fs.existsSync(dataFile + ".tmp"));
 check("data.json persistiu pins e resposta", saved.pins && Array.isArray(saved.pins.geral) &&
   saved.messages.geral.some(m => m.reply_to?.id === msgId));
 
-A.close(); C.close(); D.close(); proc.kill();
-await sleep(400);
+A.close(); C.close(); D.close(); await stopServer(proc);
+await settle(400);
 
 // ---------- servidor com senha + TURN ----------
 const s2 = startServer(3200, { FST_SENHA: "segredo123", FST_TURN_URL: "turn:exemplo.com:3478", FST_TURN_USER: "u", FST_TURN_PASS: "p" });
 check("servidor 2 sobe", await waitHealth(3200));
-const cfg2 = await (await fetch("http://127.0.0.1:3200/api/config")).json();
+const cfg2 = await (await fetchT("http://127.0.0.1:3200/api/config")).json();
 // 2.6.0: /api/config é público — TURN (com credencial) só pós-login
 check("config exige senha e NAO entrega TURN sem login",
   cfg2.senha_required === true &&
@@ -300,10 +372,10 @@ check("senha certa entra", !!wF);
 check("2.6.0 TURN chega no welcome autenticado",
   (wF?.ice_servers || []).some(s => String(s.urls).startsWith("turn:") &&
     s.username === "u" && s.credential === "p"));
-F.close(); s2.proc.kill();
+F.close(); await stopServer(s2);
 
 // ---------- data.json antigo (sem pins/reply_to) continua abrindo ----------
-const oldFile = "/tmp/fst-test-data-old.json";
+const oldFile = tmpPath("fst-test-data-old.json");
 fs.writeFileSync(oldFile, JSON.stringify({
   channels: [
     { id: "geral", name: "geral", type: "text", topic: "" },
@@ -312,31 +384,28 @@ fs.writeFileSync(oldFile, JSON.stringify({
   messages: { geral: [{ id: "m-old", channel_id: "geral", author: "Rafa", author_id: "user-a",
     content: "mensagem antiga", timestamp: 1, edited: false, reactions: [] }] },
 }));
-const proc3 = spawn(BIN, [], {
-  env: { ...process.env, FST_PORT: "3201", FST_DATA_FILE: oldFile },
-  stdio: ["ignore", "pipe", "pipe"],
-});
+const proc3 = spawnServer(3201, {}, oldFile);
 check("servidor com data.json antigo sobe", await waitHealth(3201));
 const G = new Client(3201, "Gabi", "user-g"); await G.open();
 G.send({ event: "hello", name: "Gabi", user_id: "user-g" });
 const wG = await G.waitFor(m => m.event === "welcome");
 check("data.json antigo: historico abre e pins vem vazios",
   !!wG && wG.messages.geral[0].content === "mensagem antiga" && wG.pins && Object.keys(wG.pins).length === 0);
-const cfg3 = await (await fetch("http://127.0.0.1:3201/api/config")).json();
+const cfg3 = await (await fetchT("http://127.0.0.1:3201/api/config")).json();
 check("sem FST_DONO_SENHA: dono desligado no config", cfg3.dono_enabled === false);
 check("sem FST_DONO_SENHA: welcome sem dono", !!wG && wG.is_owner === false && wG.dono_enabled === false);
 G.clear();
 G.send({ event: "owner_login", senha: "qualquer" });
 check("sem FST_DONO_SENHA: owner_login recusado", !!(await G.waitFor(m => m.event === "error")));
-G.close(); proc3.kill();
+G.close(); await stopServer(proc3);
 
 
 // ---------- leva 2: anexos, perfil, DM, soundboard, dono ----------
-const uploadsDir = "/tmp/fst-test-uploads-3202";
+const uploadsDir = tmpPath("fst-test-uploads-3202");
 fs.rmSync(uploadsDir, { recursive: true, force: true });
 const s4 = startServer(3202, { FST_DONO_SENHA: "dono123", FST_UPLOADS_DIR: uploadsDir });
 check("servidor leva2 sobe", await waitHealth(3202));
-const cfg4 = await (await fetch("http://127.0.0.1:3202/api/config")).json();
+const cfg4 = await (await fetchT("http://127.0.0.1:3202/api/config")).json();
 check("config anuncia dono ativado", cfg4.dono_enabled === true);
 
 const R = new Client(3202, "Rafa", "user-r"); await R.open();
@@ -350,11 +419,11 @@ const wB2 = await B2.waitFor(m => m.event === "welcome");
 const wC2 = await C2.waitFor(m => m.event === "welcome");
 check("senha de dono errada no hello nao vira dono (mas entra)", !!wR && wR.is_owner === false);
 
-const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
-const JPG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC", "base64") // PNG 1x1 válido (Etapa C 83);
+const JPG = Buffer.from("/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AvwH/2Q==", "base64"); // JPEG 1x1 válido (Etapa C 83)
 async function doUpload(pathname, { name = "Rafa", userId = "user-r", filename, type, body,
     deviceSecret = wR?.device_secret || "" }) {
-  const r = await fetch(`http://127.0.0.1:3202${pathname}`, {
+  const r = await fetchT(`http://127.0.0.1:3202${pathname}`, {
     method: "POST",
     headers: {
       "X-FST-Name": encodeURIComponent(name),
@@ -371,7 +440,7 @@ async function doUpload(pathname, { name = "Rafa", userId = "user-r", filename, 
 // upload válido + servido
 const up1 = await doUpload("/api/upload", { filename: "print <b>.png", type: "image/png", body: PNG });
 check("upload png valido aceito", up1.status === 200 && up1.data.kind === "image" && !!up1.data.id, JSON.stringify(up1));
-const served = await fetch(`http://127.0.0.1:3202${up1.data.url}`);
+const served = await fetchT(`http://127.0.0.1:3202${up1.data.url}`);
 const servedBytes = Buffer.from(await served.arrayBuffer());
 check("anexo servido com content-type e nosniff",
   served.ok && (served.headers.get("content-type") || "").includes("image/png") &&
@@ -388,8 +457,8 @@ const upTrav = await doUpload("/api/upload", { filename: "../../evil.png", type:
 check("upload com traversal: nome limpo, arquivo gerado",
   upTrav.status === 200 && upTrav.data.name === "evil.png" &&
   fs.readdirSync(uploadsDir).every(f => /^[0-9a-f-]{36}\.png$/.test(f) || f === "avatars"));
-check("GET traversal nao entrega arquivo", (await fetch("http://127.0.0.1:3202/uploads/..%2f..%2fetc%2fpasswd")).status === 404);
-check("GET id desconhecido 404", (await fetch("http://127.0.0.1:3202/uploads/00000000-0000-0000-0000-000000000000")).status === 404);
+check("GET traversal nao entrega arquivo", (await fetchT("http://127.0.0.1:3202/uploads/..%2f..%2fetc%2fpasswd")).status === 404);
+check("GET id desconhecido 404", (await fetchT("http://127.0.0.1:3202/uploads/00000000-0000-0000-0000-000000000000")).status === 404);
 // mensagem só com anexo
 B2.clear();
 R.send({ event: "message", channel_id: "geral", content: "", attachment_id: up1.data.id });
@@ -405,7 +474,7 @@ B2.send({ event: "reaction", channel_id: "geral", message_id: attMsg.message.id,
 check("reacao com logo do FST", !!(await R.waitFor(m => m.event === "message_updated" &&
   m.message.reactions?.some(r => r.emoji === "fst-logo"))));
 B2.send({ event: "reaction", channel_id: "geral", message_id: attMsg.message.id, emoji: "<script>" });
-await sleep(300);
+await settle(300);
 check("reacao invalida ignorada",
   ![...R.msgs].reverse().find(m => m.event === "message_updated")?.message.reactions?.some(r => r.emoji.includes("script")));
 
@@ -420,26 +489,26 @@ R.send({ event: "profile_update", status: "busy", activity: "jogando Rust" });
 check("status+atividade na presenca", !!(await B2.waitFor(m => m.event === "presence" &&
   m.users.some(u => u.id === wR.client_id && u.status === "busy" && u.activity === "jogando Rust"))));
 R.send({ event: "profile_update", status: "online", activity: "jogando Rust" });
-await sleep(200);
+await settle(200);
 C2.send({ event: "profile_update", status: "invisible", activity: "segredo" });
-await sleep(400);
+await settle(400);
 const presR = [...R.msgs].reverse().find(m => m.event === "presence");
 check("invisivel some da presenca dos outros", !!presR && !presR.users.some(u => u.id === wC2.client_id));
 const presC2 = [...C2.msgs].reverse().find(m => m.event === "presence");
 check("invisivel continua se vendo", !!presC2 && presC2.users.some(u => u.id === wC2.client_id && u.status === "invisible"));
 C2.send({ event: "profile_update", status: "online", activity: "" });
-await sleep(200);
+await settle(200);
 
 // DM: só os dois, digitando, anexo
 B2.clear(); C2.clear();
 R.send({ event: "dm_message", to: "Bia", content: "oi, segredo" });
 const dm1 = await B2.waitFor(m => m.event === "dm_message");
 check("DM chega ao destinatario", !!dm1 && dm1.message.from === "Rafa" && dm1.message.content === "oi, segredo");
-await sleep(300);
+await settle(300);
 check("DM nao vaza para terceiro", !C2.msgs.some(m => m.event === "dm_message"));
 R.send({ event: "dm_typing", to: "Bia" });
 check("digitando na DM", !!(await B2.waitFor(m => m.event === "dm_typing" && m.from === "Rafa")));
-await sleep(200);
+await settle(200);
 check("digitando DM nao vaza", !C2.msgs.some(m => m.event === "dm_typing"));
 const upTxt = await doUpload("/api/upload", { filename: "nota.txt", type: "text/plain", body: Buffer.from("anotacao") });
 B2.clear();
@@ -449,22 +518,22 @@ check("DM com anexo", !!(await B2.waitFor(m => m.event === "dm_message" && m.mes
 // soundboard: sala recebe, fora não, cooldown
 R.send({ event: "voice_join", channel_id: "voz-geral" });
 B2.send({ event: "voice_join", channel_id: "voz-geral" });
-await sleep(300);
+await settle(300);
 R.clear(); B2.clear(); C2.clear();
 R.send({ event: "soundboard", sound: "buzina" });
 check("soundboard toca p/ sala (quem disparou ouve)",
   !!(await B2.waitFor(m => m.event === "soundboard" && m.sound === "buzina" && m.from_name === "Rafa")) &&
   !!(await R.waitFor(m => m.event === "soundboard")));
-await sleep(250);
+await settle(250);
 check("soundboard nao vaza p/ fora da sala", !C2.msgs.some(m => m.event === "soundboard"));
 R.send({ event: "soundboard", sound: "palmas" }); // dentro do cooldown de 2s
-await sleep(400);
+await settle(400);
 check("soundboard cooldown por pessoa", B2.msgs.filter(m => m.event === "soundboard").length === 1);
 C2.clear();
 C2.send({ event: "soundboard", sound: "buzina" });
 check("fora da sala nao dispara soundboard", !!(await C2.waitFor(m => m.event === "error")));
 R.send({ event: "soundboard", sound: "som-inventado" });
-await sleep(300);
+await settle(300);
 check("soundboard id invalido ignorado", B2.msgs.filter(m => m.event === "soundboard").length === 1);
 
 // dono: não-dono recusado, senha errada, poderes
@@ -485,7 +554,7 @@ check("dono muta forcado (aviso ao alvo)", !!(await B2.waitFor(m => m.event === 
 check("server_muted na presenca", !!(await R.waitFor(m => m.event === "presence" &&
   m.users.some(u => u.id === wB2.client_id && u.server_muted && u.muted))));
 B2.send({ event: "voice_state", muted: false });
-await sleep(400);
+await settle(400);
 const presAfterUnmuteTry = [...R.msgs].reverse().find(m => m.event === "presence");
 check("alvo nao desmuta sozinho", !!presAfterUnmuteTry &&
   presAfterUnmuteTry.users.find(u => u.id === wB2.client_id)?.muted === true);
@@ -495,7 +564,7 @@ check("dono libera o microfone", !!(await B2.waitFor(m => m.event === "owner_not
 R.send({ event: "owner_action", action: "server_deafen", target_id: wB2.client_id });
 check("dono ensurdece forcado", !!(await B2.waitFor(m => m.event === "owner_notice" && m.action === "server_deafen")));
 B2.send({ event: "voice_state", deafened: false, muted: false });
-await sleep(400);
+await settle(400);
 const presDeaf = [...R.msgs].reverse().find(m => m.event === "presence");
 check("alvo nao desensurdece sozinho", !!presDeaf &&
   presDeaf.users.find(u => u.id === wB2.client_id)?.deafened === true);
@@ -543,13 +612,10 @@ check("dono nao age sobre outro dono", !!(await R.waitFor(m => m.event === "erro
 D2.close();
 
 // reinício: anexo, avatar/perfil e DM persistem
-R.close(); B2.close(); C2.close(); s4.proc.kill();
-await sleep(500);
-const proc5 = spawn(BIN, [], {
-  env: { ...process.env, FST_PORT: "3202", FST_DATA_FILE: s4.dataFile,
-    FST_DONO_SENHA: "dono123", FST_UPLOADS_DIR: uploadsDir },
-  stdio: ["ignore", "pipe", "pipe"],
-});
+R.close(); B2.close(); C2.close(); await stopServer(s4);
+await settle(500);
+const proc5 = spawnServer(3202,
+  { FST_DONO_SENHA: "dono123", FST_UPLOADS_DIR: uploadsDir }, s4.dataFile);
 check("servidor reinicia", await waitHealth(3202));
 const R2 = new Client(3202, "Rafa", "user-r"); await R2.open();
 R2.send({ event: "hello", name: "Rafa", user_id: "user-r", dono_senha: "dono123" });
@@ -569,7 +635,7 @@ check("apos reinicio: historico DM persiste (sob demanda)",
   !!dmHist && dmHist.messages.some(m => m.content === "oi, segredo") &&
   dmHist.messages.some(m => m.attachment?.name === "nota.txt"));
 check("apos reinicio: arquivo continua servido",
-  (await fetch(`http://127.0.0.1:3202${up1.data.url}`)).ok);
+  (await fetchT(`http://127.0.0.1:3202${up1.data.url}`)).ok);
 const B3 = new Client(3202, "Bia", "user-b2"); await B3.open();
 B3.send({ event: "hello", name: "Bia", user_id: "user-b2" });
 const wB3 = await B3.waitFor(m => m.event === "welcome");
@@ -584,12 +650,12 @@ check("historico de canal sob demanda", !!histGeral && histGeral.messages.length
 // proteção: não apagar o último canal de texto
 for (const ch of wR2.channels.filter(c => c.type === "text" && c.id !== "geral"))
   R2.send({ event: "owner_action", action: "delete_channel", channel_id: ch.id });
-await sleep(600);
+await settle(600);
 R2.clear();
 R2.send({ event: "owner_action", action: "delete_channel", channel_id: "geral" });
 check("nao apaga o ultimo canal de texto", !!(await R2.waitFor(m => m.event === "error")));
-R2.close(); B3.close(); proc5.kill();
-await sleep(300);
+R2.close(); B3.close(); await stopServer(proc5);
+await settle(300);
 fs.rmSync(uploadsDir, { recursive: true, force: true });
 try { fs.unlinkSync(s4.dataFile); } catch {}
 check("uploads de teste limpos", !fs.existsSync(uploadsDir));
@@ -612,12 +678,12 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   BI.send({ event: "dm_message", to: "Rafa", content: "dm um" });
   const dmFirst = await RA.waitFor(m => m.event === "dm_message");
   RA.close();
-  await sleep(300);
+  await settle(300);
   BI.send({ event: "message", channel_id: "geral", content: "oi @Rafa offline" });
   BI.send({ event: "message", channel_id: "geral", content: "@Rafa2 nao e voce" });
   BI.send({ event: "message", channel_id: "geral", content: "link local http://127.0.0.1:3207/admin" });
   BI.send({ event: "dm_message", to: "Rafa", content: "dm offline" });
-  await sleep(600);
+  await settle(600);
   const RA2 = new Client(3207, "Rafa", "user-ra250"); await RA2.open();
   RA2.send({ event: "hello", name: "Rafa", user_id: "user-ra250", dono_senha: "dono123",
     read_state: {
@@ -657,13 +723,13 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   const priv = await RA2.waitFor(m => m.event === "channel_created" && m.channel.name === "segredo250");
   if (priv) RA2.send({ event: "owner_action", action: "set_channel_privacy",
     channel_id: priv.channel.id, private: true, allowed_role_ids: [] });
-  await sleep(300);
+  await settle(300);
   const CA = new Client(3207, "Caio", "user-ca250"); await CA.open();
   CA.send({ event: "hello", name: "Caio", user_id: "user-ca250" });
   await CA.waitFor(m => m.event === "welcome");
   if (priv) {
     RA2.send({ event: "message", channel_id: priv.channel.id, content: "oi @Caio segredo" });
-    await sleep(400);
+    await settle(400);
   }
   CA.send({ event: "request_mentions" });
   const boxCaio = await CA.waitFor(m => m.event === "mentions");
@@ -679,14 +745,14 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   RA2.send({ event: "owner_action", action: "set_link_preview", enabled: true });
   check("2.5.0 dono religa previa de link",
     !!(await RA2.waitFor(m => m.event === "owner_action_ok" && m.action === "set_link_preview")));
-  RA2.close(); BI.close(); CA.close(); s250.proc.kill();
-  await sleep(300);
+  RA2.close(); BI.close(); CA.close(); await stopServer(s250);
+  await settle(300);
   try { fs.unlinkSync(s250.dataFile); } catch {}
 }
 
 // ---------- pacote 2.6.0 ----------
 {
-  const uploads260 = "/tmp/fst-test-uploads-3208";
+  const uploads260 = tmpPath("fst-test-uploads-3208");
   fs.rmSync(uploads260, { recursive: true, force: true });
   const s260 = startServer(3208, { FST_DONO_SENHA: "dono123",
     FST_UPLOADS_DIR: uploads260 });
@@ -721,7 +787,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
     message_id: zeMsg.message.id, content: "hackeado" });
   MA.send({ event: "delete_message", channel_id: "geral",
     message_id: zeMsg.message.id });
-  await sleep(500);
+  await settle(500);
   check("2.6.0 impostor nao edita nem apaga mensagem do Ze",
     !BI.msgs.some(m => m.event === "message_updated" &&
       m.message.content === "hackeado") &&
@@ -741,16 +807,16 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
     "X-FST-Device-Secret": secret,
     "X-FST-Filename": "x.png", "Content-Type": "image/png",
   });
-  const png260 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]);
-  const upNo = await fetch("http://127.0.0.1:3208/api/upload",
+  const png260 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC", "base64") // PNG 1x1 válido (Etapa C 83);
+  const upNo = await fetchT("http://127.0.0.1:3208/api/upload",
     { method: "POST", headers: upHeaders(""), body: png260 });
-  const upYes = await fetch("http://127.0.0.1:3208/api/upload",
+  const upYes = await fetchT("http://127.0.0.1:3208/api/upload",
     { method: "POST", headers: upHeaders(wZE.device_secret), body: png260 });
   check("2.6.0 upload sem segredo 401, com segredo 200",
     upNo.status === 401 && upYes.status === 200);
 
   // aparelho legítimo reconecta com segredo e edita a própria
-  ZE.close(); await sleep(300);
+  ZE.close(); await settle(300);
   const ZE2 = new Client(3208, "Ze", "user-ze260"); await ZE2.open();
   ZE2.send({ event: "hello", name: "Ze", user_id: "user-ze260",
     device_secret: wZE.device_secret });
@@ -778,6 +844,16 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   RA.send({ event: "owner_action", action: "timeout", name: "Ze",
     duration_minutes: 60, reason: "motivo secreto do castigo" });
   await RA.waitFor(m => m.event === "owner_action_ok" && m.action === "timeout");
+  // Etapa C (18): cargo com permissão sem código pessoal não vale
+  BI.clear();
+  BI.send({ event: "owner_action", action: "admin_snapshot" });
+  await settle(500);
+  check("C18 moderadora sem codigo nao recebe snapshot",
+    !BI.msgs.some(m => m.event === "admin_snapshot"));
+  BI.send({ event: "pin_update", current_code: "", new_code: "bia123" });
+  const pinBI = await BI.waitFor(m => m.event === "pin_updated");
+  check("C18 moderadora define codigo (primeiro uso)", pinBI?.has_pin === true,
+    JSON.stringify(pinBI));
   BI.clear();
   BI.send({ event: "owner_action", action: "admin_snapshot" });
   const snapMod = await BI.waitFor(m => m.event === "admin_snapshot");
@@ -802,10 +878,10 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   BI.send({ event: "voice_join", channel_id: "voz-geral" });
   ZE2.send({ event: "voice_join", channel_id: afkChan.id });
   MA.send({ event: "voice_join", channel_id: afkChan.id });
-  await sleep(300);
+  await settle(300);
   RA.send({ event: "voice_state", muted: false, deafened: false,
     camera: false, screen: true, screen_preview: true });
-  await sleep(300);
+  await settle(300);
   BI.clear();
   BI.send({ event: "watch_state", watching: [wRA.client_id],
     watching_cameras: [wRA.client_id] });
@@ -817,7 +893,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
     !!biPres && !(biPres.watching_cameras || []).includes(wRA.client_id));
   RA.send({ event: "voice_state", muted: false, deafened: false,
     camera: true, screen: true, screen_preview: true });
-  await sleep(300);
+  await settle(300);
   BI.clear();
   BI.send({ event: "watch_state", watching: [wRA.client_id],
     watching_cameras: [wRA.client_id] });
@@ -828,7 +904,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   ZE2.clear();
   ZE2.send({ event: "watch_state", watching: [wRA.client_id],
     watching_cameras: [wRA.client_id] });
-  await sleep(400);
+  await settle(400);
   check("2.6.0 AFK nao assiste tela/camera",
     !ZE2.msgs.some(m => m.event === "presence" && m.users.some(u =>
       u.id === wZE2.client_id && ((u.watching || []).length ||
@@ -839,7 +915,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   RA.send({ event: "soundboard", sound: "buzina" });
   const sbOk = await BI.waitFor(m => m.event === "soundboard", 3000);
   ZE2.send({ event: "soundboard", sound: "buzina" });
-  await sleep(600);
+  await settle(600);
   check("2.6.0 soundboard chega na sala e nao no AFK",
     !!sbOk && !MA.msgs.some(m => m.event === "soundboard"));
 
@@ -850,7 +926,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   const revokedZe = await ZE2.waitFor(m => m.event === "session_revoked");
   check("2.6.0 reset de segredo derruba sessao do aparelho",
     revokedZe?.code === "device_secret_reset");
-  await sleep(400);
+  await settle(400);
   const ZE3 = new Client(3208, "Ze", "user-ze260"); await ZE3.open();
   ZE3.send({ event: "hello", name: "Ze", user_id: "user-ze260" });
   const wZE3 = await ZE3.waitFor(m => m.event === "welcome");
@@ -871,9 +947,9 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   RA.send({ event: "ping" });
   check("2.6.0 quem trocou a senha continua conectado",
     !!(await RA.waitFor(m => m.event === "pong")));
-  await sleep(500);
+  await settle(500);
   const BI2 = new Client(3208, "Bia", "user-bi260"); await BI2.open();
-  BI2.send({ event: "hello", name: "Bia", user_id: "user-bi260",
+  BI2.send({ event: "hello", name: "Bia", user_id: "user-bi260", pin_code: "bia123",
     device_secret: wBI.device_secret, senha: "entrada123" });
   const wBI2 = await BI2.waitFor(m => m.event === "welcome");
   check("2.6.0 reentrada com a senha nova funciona", !!wBI2);
@@ -891,23 +967,20 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
     new_password: "dono456", current_owner_password: "dono123" });
   const okDono = await RA.waitFor(m => m.event === "owner_action_ok" &&
     m.action === "set_owner_password");
-  await sleep(400);
+  await settle(400);
   check("2.6.0 senha de dono via ambiente: painel avisa e ninguem cai",
     !!okDono && /ambiente|\.bat/i.test(okDono.message || "") &&
     !RA2.msgs.some(m => m.event === "session_revoked"),
     okDono?.message);
 
   RA.close(); BI.close(); BI2.close(); MA.close(); ZE.close();
-  ZE2.close(); ZE3.close(); RA2.close(); s260.proc.kill();
-  await sleep(500);
+  ZE2.close(); ZE3.close(); RA2.close(); await stopServer(s260);
+  await settle(500);
 
   // reinicia SEM a variavel: vale o hash do painel (dono456) e a
   // troca derruba a outra sessao de dono, membro continua
-  const s261 = spawn(BIN, [], {
-    env: { ...process.env, FST_PORT: "3209",
-      FST_DATA_FILE: s260.dataFile, FST_UPLOADS_DIR: uploads260 },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const s261 = spawnServer(3209,
+    { FST_UPLOADS_DIR: uploads260 }, s260.dataFile);
   check("2.6.0 servidor reinicia com hash do painel", await waitHealth(3209));
   const RD = new Client(3209, "Rafa", "user-rd260"); await RD.open();
   const RD2 = new Client(3209, "Rafa2", "user-rd2260"); await RD2.open();
@@ -917,7 +990,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   RD2.send({ event: "hello", name: "Rafa2", user_id: "user-rd2260",
     senha: "entrada123", dono_senha: "dono456" });
   BD.send({ event: "hello", name: "Bia", user_id: "user-bd260",
-    senha: "entrada123" });
+    senha: "entrada123", pin_code: "bia123" });
   const wRD = await RD.waitFor(m => m.event === "welcome");
   const wRD2 = await RD2.waitFor(m => m.event === "welcome");
   await BD.waitFor(m => m.event === "welcome");
@@ -929,7 +1002,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   const okDono2 = await RD.waitFor(m => m.event === "owner_action_ok" &&
     m.action === "set_owner_password");
   const revokedRd2 = await RD2.waitFor(m => m.event === "session_revoked");
-  await sleep(400);
+  await settle(400);
   check("2.6.0 troca de senha de dono derruba outra sessao de dono",
     !!okDono2 && revokedRd2?.code === "owner_password_changed" &&
     !BD.msgs.some(m => m.event === "session_revoked"));
@@ -941,8 +1014,8 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   RD.send({ event: "ping" });
   check("2.6.0 dono que trocou continua conectado",
     !!(await RD.waitFor(m => m.event === "pong")));
-  RD.close(); RD2.close(); BD.close(); s261.kill();
-  await sleep(300);
+  RD.close(); RD2.close(); BD.close(); await stopServer(s261);
+  await settle(300);
   try { fs.unlinkSync(s260.dataFile); } catch {}
   fs.rmSync(uploads260, { recursive: true, force: true });
 }
@@ -1018,7 +1091,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   // terceiro nao mexe na DM dos outros
   RA.clear(); BI.clear();
   CA.send({ event: "dm_reaction", to: "Bia", message_id: dm1.message.id, emoji: "😂" });
-  await sleep(500);
+  await settle(500);
   check("2.7.0 terceiro nao reage na DM alheia",
     !RA.msgs.some(m => m.event === "dm_message_updated"));
   BI.send({ event: "dm_delete_message", to: "Rafa", message_id: dm2.message.id });
@@ -1052,15 +1125,15 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
     (wRA2.dm_summaries || []).some(s => s.nick === "Bia" && s.last_timestamp > 0) &&
     (wRA2.notify_prefs.muted_channels || []).includes("geral") &&
     (wRA2.dm_pins.Bia || []).includes(dm1.message.id));
-  RA.close(); BI.close(); CA.close(); RA2.close(); s270.proc.kill();
-  await sleep(300);
+  RA.close(); BI.close(); CA.close(); RA2.close(); await stopServer(s270);
+  await settle(300);
   try { fs.unlinkSync(s270.dataFile); } catch {}
 }
 
 
 // ---------- 2.8.0 pacote 3 (servidor): salas, permissoes, mencoes, convites, yt ----------
 {
-  const uploads280 = "/tmp/fst-uploads-280";
+  const uploads280 = tmpPath("fst-uploads-280");
   fs.rmSync(uploads280, { recursive: true, force: true });
   const s280 = startServer(3211, { FST_SENHA: "entrada280", FST_DONO_SENHA: "dono280",
     FST_UPLOADS_DIR: uploads280 });
@@ -1103,6 +1176,12 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   await ownerOk("assign_role", { name: "Bia", role_id: modId });
   await ownerOk("assign_role", { name: "Leo", role_id: chefeId });
   await ownerOk("assign_role", { name: "Caio", role_id: vetId });
+  // Etapa C (18): privilégio/lista por cargo exige código pessoal
+  for (const [c, code] of [[BIA, "bia280"], [LEO, "leo280"], [CAIO, "caio280"]]) {
+    c._pin = code;
+    c.send({ event: "pin_update", current_code: "", new_code: code });
+    await c.waitFor(m => m.event === "pin_updated" && m.has_pin === true);
+  }
   // editar cargo sem position (cliente antigo) nao zera a posicao
   await ownerOk("update_role", { role_id: modId, name: "Mod", color: "#f0b232",
     permissions: ["kick", "timeout", "move_voice", "manage_channels"] });
@@ -1146,7 +1225,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   // limite de sala: cheia recusa, dono entra, mover p/ cheia recusa, AFK isenta
   BIA.send({ event: "voice_join", channel_id: salaLimite.id });
   CAIO.send({ event: "voice_join", channel_id: salaLimite.id });
-  await sleep(300);
+  await settle(300);
   ZE.clear();
   ZE.send({ event: "voice_join", channel_id: salaLimite.id });
   const cheia = await ZE.waitFor(m => m.event === "error");
@@ -1157,7 +1236,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
     m.users.some(u => u.name === "Rafa" && u.voice_channel === salaLimite.id));
   check("2.8.0 dono entra na sala cheia p/ moderar", !!presDono);
   ZE.send({ event: "voice_join", channel_id: "voz-geral" });
-  await sleep(300);
+  await settle(300);
   DONO.clear();
   DONO.send({ event: "owner_action", action: "move",
     target_id: ZE.welcome.client_id, channel_id: salaLimite.id });
@@ -1174,7 +1253,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   ZE.send({ event: "voice_leave" }); LEO.send({ event: "voice_leave" });
   BIA.send({ event: "voice_leave" }); CAIO.send({ event: "voice_leave" });
   DONO.send({ event: "voice_leave" });
-  await sleep(300);
+  await settle(300);
 
   // falar/anexar por canal de texto
   ZE.clear(); CAIO.clear();
@@ -1187,9 +1266,9 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   check("2.8.0 quem tem o cargo envia no canal restrito",
     !!(await ZE.waitFor(m => m.event === "message" &&
       m.message.content === "veterano falando")));
-  const PNG280 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+  const PNG280 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC", "base64") // PNG 1x1 válido (Etapa C 83);
   const upload280 = async (client, name, userId, senha = "entrada280") => {
-    const r = await fetch("http://127.0.0.1:3211/api/upload", {
+    const r = await fetchT("http://127.0.0.1:3211/api/upload", {
       method: "POST",
       headers: {
         "X-FST-Name": encodeURIComponent(name),
@@ -1197,6 +1276,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
         "X-FST-Device-Secret": client.welcome?.device_secret || "",
         "X-FST-Filename": "foto.png",
         "X-FST-Senha": encodeURIComponent(senha),
+        "X-FST-Pin": encodeURIComponent(client._pin || ""),
         "X-FST-Channel-Id": soVet.id,
         "Content-Type": "image/png",
       },
@@ -1234,13 +1314,13 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   check("2.8.0 tela sem permissao e recusada com aviso",
     !!(await ZE.waitFor(m => m.event === "error" && /transmitir a tela/.test(m.message))));
   CAIO.send({ event: "voice_join", channel_id: palco.id });
-  await sleep(300);
+  await settle(300);
   CAIO.send({ event: "voice_state", screen: true });
   const presTela = await CAIO.waitFor(m => m.event === "presence" &&
     m.users.some(u => u.name === "Caio" && u.screen === true));
   check("2.8.0 quem tem o cargo transmite a tela", !!presTela);
   ZE.send({ event: "voice_leave" }); CAIO.send({ event: "voice_leave" });
-  await sleep(300);
+  await settle(300);
 
   // @todos/@cargo com confirmacao
   ZE.clear(); CAIO.clear();
@@ -1298,7 +1378,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   check("2.8.0 moderador nao da castigo em cargo maior",
     !!(await BIA.waitFor(m => m.event === "error" && /Hierarquia/.test(m.message))));
   LEO.send({ event: "voice_join", channel_id: "voz-geral" });
-  await sleep(300);
+  await settle(300);
   BIA.clear();
   BIA.send({ event: "owner_action", action: "move",
     target_id: LEO.welcome.client_id, channel_id: palco.id });
@@ -1410,14 +1490,14 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
     (await NINA3.waitFor(m => m.event === "error"))?.code === "invite_revoked");
   NINA3.close();
   // data.json guarda hash, nunca o codigo; backup nao leva convite
-  await sleep(600);
+  await settle(600);
   const saved280 = fs.readFileSync(s280.dataFile, "utf8");
   check("2.8.0 data.json guarda hash do convite, nao o codigo",
     saved280.includes("code_hash") && !saved280.includes(codigo));
   DONO.clear();
   DONO.send({ event: "owner_action", action: "backup_token" });
   const btok = await DONO.waitFor(m => m.event === "admin_backup_token");
-  const backupRes = await fetch("http://127.0.0.1:3211/api/admin/backup", {
+  const backupRes = await fetchT("http://127.0.0.1:3211/api/admin/backup", {
     method: "POST", headers: { "X-FST-Backup-Token": btok?.token || "" },
   });
   const backupText = await backupRes.text();
@@ -1435,8 +1515,8 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
 
   DONO.close(); BIA.close(); LEO.close(); CAIO.close(); ZE.close();
   NINA.close(); NINA2.close();
-  s280.proc.kill();
-  await sleep(300);
+  await stopServer(s280);
+  await settle(300);
   try { fs.unlinkSync(s280.dataFile); } catch {}
   fs.rmSync(uploads280, { recursive: true, force: true });
 }
@@ -1445,7 +1525,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
 {
   const s293 = startServer(3212, {
     FST_SENHA: "entrada293", FST_DONO_SENHA: "dono293",
-    FST_UPLOADS_DIR: "/tmp/fst-uploads-293",
+    FST_UPLOADS_DIR: tmpPath("fst-uploads-293"),
   });
   check("2.9.3 servidor sobe (loopback padrao)", await waitHealth(3212));
 
@@ -1508,7 +1588,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   MOD.send({ event: "typing", channel_id: "geral" });
   const typingOk = await BIA.waitFor(m => m.event === "typing" &&
     m.channel_id === "geral" && m.name === "Mod");
-  await sleep(300);
+  await settle(300);
   check("2.9.3 digitando legitimo chega, invalido nao vaza",
     !!typingOk && !BIA.msgs.some(m => m.event === "typing" &&
       m.channel_id !== "geral"));
@@ -1552,10 +1632,10 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   // item 42/30: upload sem senha = 401; com Origin malicioso = 403
   const upHeaders = { "X-FST-Name": "Rafa", "X-FST-User-Id": "user-rafa293",
     "X-FST-Filename": "x.txt", "Content-Type": "text/plain" };
-  const upSemSenha = await fetch("http://127.0.0.1:3212/api/upload", {
+  const upSemSenha = await fetchT("http://127.0.0.1:3212/api/upload", {
     method: "POST", headers: upHeaders, body: "oi" });
   check("2.9.3 upload sem senha recusado", upSemSenha.status === 401);
-  const upOrigin = await fetch("http://127.0.0.1:3212/api/upload", {
+  const upOrigin = await fetchT("http://127.0.0.1:3212/api/upload", {
     method: "POST",
     headers: { ...upHeaders, Origin: "https://evil.example",
       "X-FST-Senha": "entrada293" },
@@ -1573,18 +1653,18 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
     !!push2 && /Aguarde/.test(push2.message || ""), JSON.stringify(push2));
 
   DONO.close(); MOD.close(); BIA.close();
-  s293.proc.kill();
-  await sleep(300);
+  await stopServer(s293);
+  await settle(300);
   try { fs.unlinkSync(s293.dataFile); } catch {}
-  fs.rmSync("/tmp/fst-uploads-293", { recursive: true, force: true });
+  fs.rmSync(tmpPath("fst-uploads-293"), { recursive: true, force: true });
 }
 
 // ---------- 2.12.0 robustez do servidor (pacote 4) ----------
 {
   const s212 = startServer(3214, { FST_DONO_SENHA: "dono212",
-    FST_UPLOADS_DIR: "/tmp/fst-uploads-212" });
+    FST_UPLOADS_DIR: tmpPath("fst-uploads-212") });
   check("2.12.0 servidor sobe", await waitHealth(3214));
-  const cfgRes = await fetch("http://127.0.0.1:3214/api/config");
+  const cfgRes = await fetchT("http://127.0.0.1:3214/api/config");
   const cfg212 = await cfgRes.json();
   check("2.12.0 config publico reduzido (sem regras/config)",
     cfg212.server && cfg212.server.name !== undefined
@@ -1608,7 +1688,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   check("2.12.0 DM p/ inventado recusada",
     !!dmErr && /não encontrada/.test(dmErr.message || ""), JSON.stringify(dmErr));
   // anexo de DM vinculado: posta na DM, nao republica no canal (46)
-  const up = await fetch("http://127.0.0.1:3214/api/upload", {
+  const up = await fetchT("http://127.0.0.1:3214/api/upload", {
     method: "POST",
     headers: { "X-FST-Name": "Rafa", "X-FST-User-Id": "user-rafa212",
       "X-FST-Filename": "nota.txt", "X-FST-Dm-To": "Bia",
@@ -1625,10 +1705,10 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   R.send({ event: "message", channel_id: "geral", content: "",
     attachment_id: upData.id });
   const repErr = await R.waitFor(m => m.event === "error");
-  const vazou = await B.waitFor(m => m.event === "message" && m.message.attachment, 800);
+  const vazou = await B.waitAbsent(m => m.event === "message" && m.message.attachment);
   check("2.12.0 anexo de DM nao republica no canal", !!repErr && !vazou);
   // limpeza de orfaos nao apaga upload recente (item 55)
-  const up2 = await fetch("http://127.0.0.1:3214/api/upload", {
+  const up2 = await fetchT("http://127.0.0.1:3214/api/upload", {
     method: "POST",
     headers: { "X-FST-Name": "Rafa", "X-FST-User-Id": "user-rafa212",
       "X-FST-Filename": "recente.txt", "X-FST-Channel-Id": "geral",
@@ -1641,28 +1721,25 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   R.clear();
   R.send({ event: "owner_action", action: "cleanup_orphans", confirm: true });
   await R.waitFor(m => m.event === "owner_action_ok");
-  const ainda = await fetch(`http://127.0.0.1:3214/uploads/${up2Data.id}`);
+  const ainda = await fetchT(`http://127.0.0.1:3214/uploads/${up2Data.id}`);
   check("2.12.0 cleanup preserva orfao recente", ainda.ok);
   // segunda instancia com mesmo data.json e recusada (item 50)
-  const dup = spawn(BIN, [], { env: { ...process.env, FST_PORT: "3215",
-    FST_DATA_FILE: s212.dataFile }, stdio: ["ignore", "pipe", "pipe"] });
-  const dupExit = await new Promise(res => {
-    const t = setTimeout(() => res(null), 4000);
-    dup.on("exit", code => { clearTimeout(t); res(code); });
-  });
+  const dup = spawnServer(3215, {}, s212.dataFile);
+  const dupExit = await waitExit(dup, 30000);
   check("2.12.0 segunda instancia recusada", dupExit === 1, String(dupExit));
   R.close(); B.close();
-  s212.proc.kill();
-  await sleep(300);
+  await stopServer(s212);
+  await settle(300);
   try { fs.unlinkSync(s212.dataFile); } catch {}
   try { fs.unlinkSync(s212.dataFile + ".lock"); } catch {}
-  fs.rmSync("/tmp/fst-uploads-212", { recursive: true, force: true });
+  fs.rmSync(tmpPath("fst-uploads-212"), { recursive: true, force: true });
 }
 
 
 // ---------- correcoes pacote 2 (2.15.0, itens 3/4/5/11) ----------
 {
-  const s215 = startServer(3216, { FST_DONO_SENHA: "dono215" });
+  const s215 = startServer(3216, { FST_DONO_SENHA: "dono215",
+    FST_ALLOWED_HOSTS: "abc123.ngrok-free.app,abc123.ngrok.app,abc123.ngrok.io" });
   check("2.15.0 servidor sobe", await waitHealth(3216));
   const DONO = new Client(3216, "Rafa", "user-rafa215"); await DONO.open();
   const BIA = new Client(3216, "Bia", "user-bia215"); await BIA.open();
@@ -1705,7 +1782,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
     vErr?.code === "voice_join_refused", JSON.stringify(vErr));
   BIA.clear();
   BIA.send({ event: "voice_join", channel_id: "voz-geral" });
-  const contErr = await BIA.waitFor(m => m.event === "error", 800);
+  const contErr = await BIA.waitAbsent(m => m.event === "error");
   check("2.15.0 rejoin na mesma sala e continuacao, sem recusa (3)",
     !contErr, JSON.stringify(contErr));
   BIA.clear();
@@ -1744,7 +1821,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   CAIO.send({ event: "rules_accept" });
   await CAIO.waitFor(m => m.event === "rules_accepted");
   BIA.send({ event: "voice_leave" });
-  await sleep(200);
+  await settle(200);
 
   // chamada DM: recusada encerra; aceita entra; regras no meio nao orfa (3/5)
   CAIO.clear(); BIA.clear();
@@ -1765,7 +1842,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   check("2.15.0 chamada aceita dos dois lados (5)", !!accB && !!accC);
   BIA.send({ event: "voice_join", channel_id: accB.room });
   CAIO.send({ event: "voice_join", channel_id: accC.room });
-  await sleep(300);
+  await settle(300);
   BIA.clear();
   DONO.send({ event: "owner_action", action: "set_rules",
     enabled: true, text: "Sem spam nem flood.", ask_again: true });
@@ -1776,7 +1853,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   // reentrar na sala da chamada continua valendo pendente (3)
   BIA.clear();
   BIA.send({ event: "voice_join", channel_id: accB.room });
-  const callErr = await BIA.waitFor(m => m.event === "error", 800);
+  const callErr = await BIA.waitAbsent(m => m.event === "error");
   check("2.15.0 sala da chamada aceita pendente (continuacao) (3)",
     !callErr, JSON.stringify(callErr));
   CAIO.send({ event: "dm_call_end", call_id: incoming2.call_id });
@@ -1804,10 +1881,21 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
       "abc123.ngrok.io") === 101 &&
     await upgradeStatus("https://evil.example",
       "abc123.ngrok-free.app") === 403);
+  // Etapa D (7): sufixo dinamico NAO configurado nao entra, mesmo
+  // com Origin==Host (subdominio de atacante p/ 127.0.0.1)
+  check("Etapa D (7) tunel nao configurado/duckdns atacante = 403",
+    await upgradeStatus("https://outro-tunel.trycloudflare.com",
+      "outro-tunel.trycloudflare.com") === 403 &&
+    await upgradeStatus("https://127.0.0.1.duckdns.org",
+      "127.0.0.1.duckdns.org") === 403 &&
+    await upgradeStatus("https://xyz789.ngrok-free.app",
+      "xyz789.ngrok-free.app") === 403 &&
+    await upgradeStatus("http://203.0.113.7:3216",
+      "203.0.113.7:3216") === 403);
 
   DONO.close(); BIA.close(); CAIO.close();
-  s215.proc.kill();
-  await sleep(300);
+  await stopServer(s215);
+  await settle(300);
   try { fs.unlinkSync(s215.dataFile); } catch {}
   try { fs.unlinkSync(s215.dataFile + ".lock"); } catch {}
 }
@@ -1844,7 +1932,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
     m.event === "channel_created" && m.channel.name === "segredo216");
   DONO.send({ event: "owner_action", action: "set_channel_privacy",
     channel_id: priv.channel.id, private: true, allowed_role_ids: [] });
-  await sleep(300);
+  await settle(300);
   BIA.clear();
   BIA.send({ event: "message", channel_id: priv.channel.id,
     content: "compondo no privado", client_msg_id: "cmid216b" });
@@ -1889,15 +1977,21 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   const RL = new Client(3217, "Caio", "user-caio216"); await RL.open();
   RL.send({ event: "hello", name: "Caio", user_id: "user-caio216" });
   await RL.waitFor(m => m.event === "welcome");
-  RL.clear();
-  for (let i = 0; i < 125; i++)
-    RL.send({ event: "edit_message", channel_id: "geral",
-      message_id: "m" + i, content: "w".repeat(2001) });
-  const e7 = await RL.waitFor(m => m.event === "error" &&
-    /Muitos pedidos/.test(m.message || ""), 6000);
+  // flood em levas ate barrar: no Windows lento uma leva unica
+  // pode atravessar a janela de 10s sem nunca bater no teto
+  let e7 = null;
+  for (let leva = 0; leva < 4 && !e7; leva++) {
+    RL.clear();
+    for (let i = 0; i < 130; i++)
+      RL.send({ event: "edit_message", channel_id: "geral",
+        message_id: "m" + leva + "-" + i, content: "w".repeat(2001) });
+    e7 = await RL.waitFor(m => m.event === "error" &&
+      /Muitos pedidos/.test(m.message || ""), 30000);
+  }
   check("2.16.0 edicao barrada por rate-limit responde (15)",
     !!e7 && !!e7.message_id, JSON.stringify(e7));
-  await sleep(800); // drena os erros de edicao ainda em voo
+  // mensagem logo em seguida, ainda dentro da janela (sem drenar:
+  // esperar podia deixar a janela virar e a mensagem passar)
   RL.clear();
   RL.send({ event: "message", channel_id: "geral",
     content: "barrada pelo rate-limit", client_msg_id: "cmid216f" });
@@ -1916,7 +2010,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
     DONO.send({ event: "message", channel_id: "geral",
       content: "spam216-" + i });
   const wNovo = await NOVO.waitFor(m => m.event === "welcome");
-  await sleep(600);
+  await settle(600);
   const idxWelcome = NOVO.msgs.findIndex(m => m.event === "welcome");
   const antes = NOVO.msgs.slice(0, idxWelcome)
     .filter(m => m.event === "message" || m.event === "presence");
@@ -1931,8 +2025,8 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   NOVO.close();
 
   DONO.close(); BIA.close();
-  s216.proc.kill();
-  await sleep(300);
+  await stopServer(s216);
+  await settle(300);
   try { fs.unlinkSync(s216.dataFile); } catch {}
   try { fs.unlinkSync(s216.dataFile + ".lock"); } catch {}
 }
@@ -1973,15 +2067,15 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   check("2.17.0 push sem campo de chave segue aceito (26)",
     st3?.subscribed === true, JSON.stringify(st3));
   P.close();
-  s217.proc.kill();
-  await sleep(300);
+  await stopServer(s217);
+  await settle(300);
   try { fs.unlinkSync(s217.dataFile); } catch {}
   try { fs.unlinkSync(s217.dataFile + ".lock"); } catch {}
 }
 
 // --- correcoes pacote 5 FINAL (2.18.0, itens 36/45) ---
 {
-  const uploads218 = "/tmp/fst-test-uploads-3219";
+  const uploads218 = tmpPath("fst-test-uploads-3219");
   fs.rmSync(uploads218, { recursive: true, force: true });
   const s218 = startServer(3219, { FST_DONO_SENHA: "dono218",
     FST_UPLOADS_DIR: uploads218 });
@@ -2008,9 +2102,9 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
     criado218?.channel?.name === "canal-do-ze218", JSON.stringify(criado218));
 
   // item 36: upload invalido devolve a vaga (21 invalidos + 1 valido)
-  const PNG218 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+  const PNG218 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC", "base64") // PNG 1x1 válido (Etapa C 83);
   const up218 = async (filename, type, body) => {
-    const r = await fetch("http://127.0.0.1:3219/api/upload", {
+    const r = await fetchT("http://127.0.0.1:3219/api/upload", {
       method: "POST",
       headers: {
         "X-FST-Name": encodeURIComponent("Ze"),
@@ -2049,7 +2143,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
     m => m.event === "channel_created"))?.channel;
   DONO218.send({ event: "voice_join", channel_id: palco218.id });
   ZE218.send({ event: "voice_join", channel_id: palco218.id });
-  await sleep(400);
+  await settle(400);
   DONO218.clear();
   ZE218.send({ event: "typing", channel_id: palco218.id });
   const typing218 = await DONO218.waitFor(m => m.event === "typing" &&
@@ -2057,12 +2151,127 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   check("2.18.0 digitando no chat da voz sem speak_role (45)",
     !!vet218 && !!palco218 && !!typing218, JSON.stringify(typing218));
 
+  // 2.18.1: senha de entrada igual a de dono e recusada no painel
+  DONO218.clear();
+  DONO218.send({ event: "owner_action", action: "set_server_password",
+    new_password: "dono218", current_owner_password: "dono218" });
+  const igual1 = await DONO218.waitFor(m => m.event === "error");
+  check("2.18.1 painel recusa entrada igual a de dono",
+    !!igual1 && /igual/.test(igual1.message || ""), JSON.stringify(igual1));
+  DONO218.clear();
+  DONO218.send({ event: "owner_action", action: "set_server_password",
+    new_password: "entrada2181", current_owner_password: "dono218" });
+  const trocaOk = await DONO218.waitFor(m =>
+    m.event === "owner_action_ok" && m.action === "set_server_password");
+  check("2.18.1 painel aceita entrada diferente da de dono", !!trocaOk);
+  DONO218.clear();
+  DONO218.send({ event: "owner_action", action: "set_owner_password",
+    new_password: "entrada2181", current_owner_password: "dono218" });
+  const igual2 = await DONO218.waitFor(m => m.event === "error");
+  check("2.18.1 painel recusa dono igual a de entrada",
+    !!igual2 && /igual/.test(igual2.message || ""), JSON.stringify(igual2));
+
   DONO218.close(); ZE218.close();
-  s218.proc.kill();
-  await sleep(300);
+  await stopServer(s218);
+  await settle(300);
   try { fs.unlinkSync(s218.dataFile); } catch {}
   try { fs.unlinkSync(s218.dataFile + ".lock"); } catch {}
   fs.rmSync(uploads218, { recursive: true, force: true });
+}
+
+// 2.18.1: senha de dono igual a de entrada nao sobe
+{
+  const igual = startServer(3220,
+    { FST_SENHA: "mesma2181", FST_DONO_SENHA: "mesma2181" });
+  const codigo = await waitExit(igual.proc, 30000);
+  check("2.18.1 subida com senhas iguais e recusada",
+    codigo === 1 && /IGUAL/.test(igual.proc._saida || ""),
+    JSON.stringify({ codigo, saida: igual.proc._saida }));
+  await stopServer(igual);
+  check("2.18.1 recusa na subida nao deixa .lock para tras",
+    !fs.existsSync(igual.dataFile + ".lock"));
+}
+
+
+// Etapa B (9/10/24): recusa correlacionada, chamada por nonce e
+// cargo com hífen mencionado no servidor real
+{
+  const sB = startServer(3221, { FST_DONO_SENHA: "donoB" });
+  check("Etapa B servidor sobe", await waitHealth(3221));
+  const DONOB = new Client(3221, "RafaB", "user-rafab"); await DONOB.open();
+  const BIAB = new Client(3221, "BiaB", "user-biab"); await BIAB.open();
+  DONOB.send({ event: "hello", name: "RafaB", user_id: "user-rafab" });
+  BIAB.send({ event: "hello", name: "BiaB", user_id: "user-biab" });
+  await DONOB.waitFor(m => m.event === "welcome");
+  await BIAB.waitFor(m => m.event === "welcome");
+  DONOB.send({ event: "owner_login", senha: "donoB" });
+  await DONOB.waitFor(m => m.event === "owner_ok");
+
+  // 9: recusa ecoa channel_id + join_id da tentativa
+  BIAB.clear();
+  BIAB.send({ event: "voice_join", channel_id: "sala-sumida",
+    join_id: "tentativa-1" });
+  const vErrB = await BIAB.waitFor(m => m.event === "error");
+  check("Etapa B (9) recusa de voz ecoa canal e join_id",
+    vErrB?.code === "voice_join_refused" &&
+    vErrB.channel_id === "sala-sumida" &&
+    vErrB.join_id === "tentativa-1", JSON.stringify(vErrB));
+
+  // 10: ringing ecoa client_call_id; cancelar pelo nonce encerra;
+  // religar com nonce novo toca de novo sem misturar
+  BIAB.clear(); DONOB.clear();
+  BIAB.send({ event: "dm_call", to: "RafaB", client_call_id: "lig-1" });
+  const ringB = await BIAB.waitFor(m => m.event === "dm_call_ringing");
+  check("Etapa B (10) ringing ecoa client_call_id",
+    ringB?.client_call_id === "lig-1" && !!ringB.call_id,
+    JSON.stringify(ringB));
+  await DONOB.waitFor(m => m.event === "dm_call_incoming");
+  BIAB.send({ event: "dm_call_cancel", client_call_id: "lig-1" });
+  const endB = await DONOB.waitFor(m => m.event === "dm_call_ended");
+  check("Etapa B (10) cancelar pelo nonce encerra a chamada",
+    endB?.reason === "cancelada" && endB.call_id === ringB.call_id,
+    JSON.stringify(endB));
+  BIAB.clear(); DONOB.clear();
+  BIAB.send({ event: "dm_call", to: "RafaB", client_call_id: "lig-2" });
+  const ringB2 = await BIAB.waitFor(m => m.event === "dm_call_ringing");
+  const incB2 = await DONOB.waitFor(m => m.event === "dm_call_incoming");
+  check("Etapa B (10) religar toca como chamada nova",
+    ringB2?.client_call_id === "lig-2" &&
+    ringB2.call_id !== ringB.call_id && incB2?.call_id === ringB2.call_id,
+    JSON.stringify(ringB2));
+  DONOB.send({ event: "dm_call_decline", call_id: incB2.call_id });
+  await BIAB.waitFor(m => m.event === "dm_call_ended");
+
+  // 24: cargo "Mod-Chefe" é mencionado de verdade
+  DONOB.clear();
+  DONOB.send({ event: "owner_action", action: "create_role",
+    name: "Mod-Chefe", color: "#57f287", position: 1, permissions: [] });
+  await DONOB.waitFor(m => m.event === "owner_action_ok" &&
+    m.action === "create_role");
+  DONOB.clear();
+  DONOB.send({ event: "owner_action", action: "admin_snapshot" });
+  const snapB = await DONOB.waitFor(m => m.event === "admin_snapshot");
+  const modChefeId = snapB.roles.find(r => r.name === "Mod-Chefe")?.id;
+  DONOB.clear();
+  DONOB.send({ event: "owner_action", action: "assign_role",
+    name: "BiaB", role_id: modChefeId });
+  await DONOB.waitFor(m => m.event === "owner_action_ok" &&
+    m.action === "assign_role");
+  BIAB.clear();
+  DONOB.send({ event: "message", channel_id: "geral",
+    content: "oi @Mod-Chefe!", confirm_mass_mention: true });
+  const msgB = await BIAB.waitFor(m => m.event === "message" &&
+    m.message.content === "oi @Mod-Chefe!");
+  check("Etapa B (24) @Mod-Chefe menciona o cargo no servidor",
+    !!modChefeId &&
+    (msgB?.message.mention_role_ids || []).includes(modChefeId),
+    JSON.stringify(msgB?.message));
+
+  DONOB.close(); BIAB.close();
+  await stopServer(sB);
+  await settle(300);
+  try { fs.unlinkSync(sB.dataFile); } catch {}
+  try { fs.unlinkSync(sB.dataFile + ".lock"); } catch {}
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

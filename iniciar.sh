@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
-# FST — Discord caseiro v2 (Linux/macOS)
-set -e
+# FST — Discord caseiro v2 (Linux/macOS), modo casa/LAN.
+# Etapa D (64): respeita FST_PORT, avisa/pede senha da LAN e so
+# anuncia "no ar" (e abre o navegador) depois que /api/health
+# responde — antes anunciava e abria no escuro apos 6s fixos.
+set -u
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
+PORTA="${FST_PORT:-3000}"
 
 if ! command -v cargo >/dev/null 2>&1; then
   echo "[ERRO] O Rust (cargo) não foi encontrado."
@@ -12,17 +16,72 @@ fi
 
 # Rede local explícita (2.9.3): modo casa/LAN, HTTP puro na rede.
 export FST_LAN="${FST_LAN:-1}"
+export FST_PORT="$PORTA"
 echo "[AVISO] Rede local ABERTA neste modo (HTTP puro). Para amigos de fora, use ./iniciar-com-link.sh (HTTPS, rede local fechada)."
+
+# Senha da LAN (item 64): sem FST_SENHA, qualquer um no Wi-Fi entra
+# so com apelido. Oferece definir oculta; Enter pula com aviso.
+if [ -z "${FST_SENHA:-}" ] && [ -t 0 ]; then
+  senha_tmp=""
+  read -rsp "Senha do servidor na rede local (oculta; Enter = sem senha): " senha_tmp || senha_tmp=""
+  echo
+  if [ -n "$senha_tmp" ]; then
+    FST_SENHA="$senha_tmp"
+    export FST_SENHA
+    echo "Senha definida para esta ligação (amigos da rede digitam ao entrar)."
+  else
+    echo "[AVISO] Sem senha: qualquer pessoa na sua rede local entra só com apelido."
+  fi
+  unset senha_tmp
+fi
+
+echo "Compilando o servidor (na primeira vez demora alguns minutos)..."
+if ! cargo build --release --locked; then
+  echo "[ERRO] A compilação falhou. Veja as mensagens acima."
+  exit 1
+fi
+
+./target/release/fst &
+pid_servidor=$!
+encerrar() {
+  trap - INT TERM EXIT
+  kill "$pid_servidor" 2>/dev/null
+  wait "$pid_servidor" 2>/dev/null
+  exit 0
+}
+trap encerrar INT TERM
+
+# So anuncia/abre depois de confirmar que responde (item 64).
+saude_ok=0
+for _ in $(seq 1 60); do
+  if ! kill -0 "$pid_servidor" 2>/dev/null; then
+    echo "[ERRO] O servidor fechou ao iniciar (porta $PORTA ocupada?)."
+    echo "       Feche o outro programa ou use FST_PORT=3001."
+    exit 1
+  fi
+  if curl -fsS --max-time 2 -o /dev/null "http://127.0.0.1:$PORTA/api/health" 2>/dev/null; then
+    saude_ok=1
+    break
+  fi
+  sleep 1
+done
+if [ "$saude_ok" != "1" ]; then
+  echo "[ERRO] O servidor não respondeu em http://127.0.0.1:$PORTA em 60s."
+  kill "$pid_servidor" 2>/dev/null
+  exit 1
+fi
+
 echo "=================================================="
-echo "  FST — Discord caseiro v2"
-echo "  Você:           http://localhost:${FST_PORT:-3000}"
-echo "  Amigos na rede: http://SEU-IP-LOCAL:${FST_PORT:-3000}"
+echo "  FST — Discord caseiro v2 (no ar, confirmado)"
+echo "  Você:           http://localhost:$PORTA"
+echo "  Amigos na rede: http://SEU-IP-LOCAL:$PORTA"
 echo "  Deixe este terminal aberto. Encerrar: Ctrl+C"
 echo "=================================================="
+if command -v xdg-open >/dev/null 2>&1; then
+  xdg-open "http://localhost:$PORTA" >/dev/null 2>&1 || true
+elif command -v open >/dev/null 2>&1; then
+  open "http://localhost:$PORTA" >/dev/null 2>&1 || true
+fi
 
-( sleep 6
-  if command -v xdg-open >/dev/null 2>&1; then xdg-open "http://localhost:${FST_PORT:-3000}" >/dev/null 2>&1 || true
-  elif command -v open >/dev/null 2>&1; then open "http://localhost:${FST_PORT:-3000}" || true
-  fi ) &
-
-exec cargo run --release
+wait "$pid_servidor"
+echo "O servidor foi encerrado."

@@ -29,11 +29,18 @@ if errorlevel 1 (
   )
 )
 
+rem Etapa E: janela principal nasce em codigo (item 29); conf
+rem antigo declarando janela e migrado p/ "windows": [] sem tocar
+rem na chave/endereco do updater ja preenchidos.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\PUBLICAR-VERSAO.ps1" -Modo reparar
+if errorlevel 1 ( pause & exit /b 1 )
+echo.
 echo Passo 1 de 2: baixando a ferramenta de build ^(so na primeira vez^)...
-call npm install
+rem npm ci: exatamente o package-lock.json (nada de versao flutuante)
+if exist package-lock.json (call npm ci) else (call npm install)
 if errorlevel 1 (
   echo.
-  echo [ERRO] O npm install falhou. Copie as mensagens acima e mande
+  echo [ERRO] O npm ci/install falhou. Copie as mensagens acima e mande
   echo para corrigirmos.
   pause
   exit /b 1

@@ -145,9 +145,11 @@ self.addEventListener("fetch", (event) => {
         // abertura lenta por túnel não é "fora do ar" (item 13):
         // 45s até os cabeçalhos antes de mostrar a tela offline
         const resp = await fetchComPrazo(req, 45000);
-        // Túnel morto costuma responder erro (ex.: 530 do Cloudflare):
-        // trata como fora do ar em vez de mostrar a página de erro dele.
-        if (!resp.ok) return offlinePage();
+        // Túnel morto costuma responder 5xx (ex.: 530 do Cloudflare):
+        // trata como fora do ar em vez de mostrar a página de erro
+        // dele. Etapa B (74): 404/401/403 é o servidor RESPONDENDO —
+        // mostra a página dele, não "fora do ar" p/ sempre.
+        if (!resp.ok && resp.status >= 500) return offlinePage();
         return resp;
       } catch {
         return offlinePage();
@@ -184,17 +186,23 @@ self.addEventListener("notificationclick", (event) => {
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     for (const client of windows) {
-      if ("focus" in client) {
+      if (!("focus" in client)) continue;
+      try {
+        // Etapa B (74): focus() pode rejeitar (janela sem permissão/
+        // fechando) — tenta a próxima e, no fim, abre uma nova em
+        // vez de o toque na notificação não fazer nada
         await client.focus();
-        // item 70: aberto só focava — agora navega para a conversa
-        try {
-          client.postMessage({ type: "fst-open-dest", url });
-        } catch { /* janela antiga sem listener: só o foco */ }
-        return;
-      }
+      } catch { continue; }
+      // item 70: aberto só focava — agora navega para a conversa
+      try {
+        client.postMessage({ type: "fst-open-dest", url });
+      } catch { /* janela antiga sem listener: só o foco */ }
+      return;
     }
-    // fechado: abre já no destino (?canal=/?dm= na URL)
-    if (self.clients.openWindow) await self.clients.openWindow(url);
+    // fechado (ou nenhuma janela focável): abre já no destino
+    if (self.clients.openWindow) {
+      try { await self.clients.openWindow(url); } catch { /* sem janela */ }
+    }
   })());
 });
 

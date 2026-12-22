@@ -2,6 +2,8 @@
 chcp 65001 >nul
 title FST - Fracos e sem talento (Discord caseiro)
 cd /d "%~dp0"
+setlocal EnableDelayedExpansion
+if not defined FST_PORT set "FST_PORT=3000"
 
 echo ==================================================
 echo   FST - Discord caseiro v2
@@ -30,21 +32,42 @@ rem Rede local explicita (2.9.3): este atalho e o modo casa/LAN.
 rem HTTP puro na rede local - so em rede de confianca e com senha.
 if not defined FST_LAN set "FST_LAN=1"
 if not defined FST_BIND echo [AVISO] Rede local ABERTA neste modo ^(amigos no Wi-Fi/cabo entram pelo IP local, HTTP puro^). Para amigos de fora, use o INICIAR-COM-LINK.bat ^(HTTPS, rede local fechada^).
+rem Senha da LAN (64): sem FST_SENHA, qualquer um no Wi-Fi entra so
+rem com apelido. Oferece definir OCULTA; Enter pula com aviso.
+if not defined FST_SENHA (
+  set "SENHA_TMP="
+  for /f "delims=" %%S in ('powershell -NoProfile -Command "$s=Read-Host 'Senha do servidor na rede local (oculto; Enter = sem senha)' -AsSecureString; [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))"') do set "SENHA_TMP=%%S"
+  if defined SENHA_TMP (
+    set "FST_SENHA=!SENHA_TMP!"
+    set "SENHA_TMP="
+    echo Senha definida para esta ligacao ^(amigos da rede digitam ao entrar^).
+  ) else (
+    echo [AVISO] Sem senha: qualquer pessoa na sua rede local entra so com apelido.
+  )
+)
+rem Porta ocupada? (64: respeita FST_PORT em tudo, nada de 3000 fixo)
+netstat -ano | findstr /C:":%FST_PORT% " | findstr /C:"LISTENING" >nul 2>nul
+if not errorlevel 1 (
+  echo [ERRO] A porta %FST_PORT% ja esta ocupada - provavelmente ja tem um FST
+  echo        ^(ou outro programa^) aberto. Feche o outro e clique de novo,
+  echo        ou defina outra porta antes: set FST_PORT=3001
+  pause
+  exit /b 1
+)
 echo.
-echo Compilando e iniciando o servidor...
+echo Compilando e iniciando o servidor na porta %FST_PORT%...
 echo Na primeira vez demora alguns minutos. Nas proximas, abre rapido.
 echo.
-echo Quando aparecer "FST - Fracos e sem talento", abra:
-echo   Voce:           http://localhost:3000
-echo   Amigos na rede: http://SEU-IP-LOCAL:3000
+echo   Voce:           http://localhost:%FST_PORT%
+echo   Amigos na rede: http://SEU-IP-LOCAL:%FST_PORT%
 echo.
 echo Deixe esta janela ABERTA enquanto estiver usando.
 echo Para encerrar o servidor: feche esta janela ou aperte Ctrl+C.
 echo.
 
-rem Abre o navegador so quando o servidor responder (na 1a vez compila antes)
-start "" /min cmd /c "for /L %%i in (1,1,240) do (curl -s -o nul http://localhost:3000 && (start http://localhost:3000 & exit) || timeout /t 3 >nul)"
-cargo run --release
+rem Abre o navegador so quando o /api/health responder (64)
+start "" /min cmd /c "for /L %%i in (1,1,240) do (curl -fs -o nul http://127.0.0.1:%FST_PORT%/api/health && (start http://localhost:%FST_PORT% & exit) || timeout /t 3 >nul)"
+cargo run --release --locked
 
 echo.
 echo O servidor foi encerrado.

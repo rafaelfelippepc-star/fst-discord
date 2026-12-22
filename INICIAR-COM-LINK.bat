@@ -3,6 +3,8 @@ chcp 65001 >nul
 title FST - Discord caseiro (modo link HTTPS)
 cd /d "%~dp0"
 setlocal EnableDelayedExpansion
+rem git nunca pede credencial no meio da ligacao (travaria a janela)
+set "GIT_TERMINAL_PROMPT=0"
 
 rem ============================================================
 rem  FST - MODO LINK: servidor + tunel HTTPS em 1 clique
@@ -63,28 +65,37 @@ rem criptografico do .NET (RandomNumberGenerator), nao com Get-Random.
 set "SENHA_GERADA=0"
 if not defined FST_SENHA (
   for /f "delims=" %%S in ('powershell -NoProfile -Command "$p=@('gato','lobo','raposa','coruja','tigre','panda','falcao','urso','cervo','lontra','zebra','girafa','macaco','coelho','tartaruga','pinguim','baleia','golfinho','polvo','caranguejo','borboleta','abelha','formiga','aranha','cavalo','vaca','porco','galinha','pato','cisne','aguia','corvo','rio','mar','lago','cachoeira','montanha','vale','floresta','deserto','praia','ilha','vulcao','geleira','nuvem','chuva','vento','trovao','relampago','estrela','lua','sol','cometa','planeta','galaxia','aurora','pedra','cristal','diamante','rubi','esmeralda','safira','perola','ouro','prata','cobre','ferro','madeira','bambu','palha','algodao','linho','cafe','cacau','canela','baunilha','limao','laranja','morango','banana','manga','abacaxi','uva','pera','maca','pessego','ameixa','kiwi','mel','acucar','sal','pimenta','alho','cebola','tomate','cenoura','barco','trem','aviao','bicicleta','foguete','balao','ponte','farol','castelo','cabana','torre','jardim','parque','praca','rua','avenida','livro','mapa','chave','sino','tambor','violao','piano','flauta','danca','festa','jogo','sonho','viagem','tesouro','magia','arco'); $b=New-Object byte[] 10; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); $w=0..3 | ForEach-Object { $p[[BitConverter]::ToUInt16($b,$_*2) %% $p.Count] }; '{0}-{1}' -f ($w -join '-'),(1000 + ([BitConverter]::ToUInt16($b,8) %% 9000))"') do set "FST_SENHA=%%S"
-  if not defined FST_SENHA set "FST_SENHA=fst-%RANDOM%-%RANDOM%-%RANDOM%-%RANDOM%"
+  if not defined FST_SENHA (
+    echo [ERRO] Nao consegui gerar senha forte ^(PowerShell/RNG indisponivel^).
+    echo        Nao vou expor o servidor na internet com senha fraca
+    echo        previsivel. Defina uma voce mesmo no seu atalho fora
+    echo        do repositorio ^(FST_SENHA^) e clique de novo.
+    pause
+    exit /b 1
+  )
   set "SENHA_GERADA=1"
 )
 
 rem Senha de dono: opcional, nunca gerada sozinha.
 if not defined FST_DONO_SENHA (
   echo Senha de DONO ^(poderes de moderacao^): nao definida - opcional.
+  rem Etapa D (57): leitura OCULTA via PowerShell SecureString -
+  rem a senha de dono nao aparece na tela/print enquanto digita.
   set "DONO_TMP="
-  set /p "DONO_TMP=Quer definir uma agora? Digite e Enter (ou so Enter para pular): "
+  for /f "delims=" %%S in ('powershell -NoProfile -Command "$s=Read-Host 'Quer definir senha de dono agora? Digite (oculto) e Enter (ou so Enter para pular)' -AsSecureString; [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))"') do set "DONO_TMP=%%S"
   if defined DONO_TMP (
     set "FST_DONO_SENHA=!DONO_TMP!"
+    set "DONO_TMP="
     echo Senha de dono definida para esta ligacao ^(nao mande para os amigos^).
   ) else (
-    echo Sem dono nesta ligacao. Para fixar, crie um atalho .bat com:
-    echo   set FST_DONO_SENHA=suasenha
-    echo   call INICIAR-COM-LINK.bat
+    echo Sem dono nesta ligacao. Para fixar, defina FST_DONO_SENHA
+    echo no seu atalho FORA do repositorio ^(nunca commite a senha^).
   )
   echo.
 )
 
 echo Compilando o servidor ^(na primeira vez demora alguns minutos^)...
-cargo build --release
+cargo build --release --locked
 if errorlevel 1 (
   echo [ERRO] A compilacao falhou. Veja as mensagens acima.
   pause
@@ -144,47 +155,48 @@ if "!CF_HASH_ATUAL!"=="!CF_SHA256!" (
   )
 )
 
+rem Link velho nao vale nesta ligacao (56): limpa o arquivo local ja
+rem (o servidor nao libera host antigo - item 7); o publicado e
+rem trocado quando o tunel sobe ou limpo se ele falhar.
+type nul > link-atual.txt
+
 rem --- sobe o servidor (mesma janela: fechar encerra tudo) ---
 echo Subindo o servidor...
 set "SERVIDOR_PID="
 rem Sobe com o start nativo do cmd (sem PowerShell Start-Process, que
 rem travava nesta maquina) e a saida vai para arquivos de log.
 start "FST servidor" /min /b target\release\fst.exe > ferramentas\servidor.log 2> ferramentas\servidor-erro.log
-timeout /t 1 /nobreak >nul
-for /f "delims=" %%P in ('powershell -NoProfile -Command "(Get-Process fst -ErrorAction SilentlyContinue | Select-Object -First 1).Id"') do set "SERVIDOR_PID=%%P"
-if not defined SERVIDOR_PID (
-  echo [ERRO] Nao consegui iniciar o servidor ^(target\release\fst.exe^).
-  echo Ultimas linhas do erro dele ^(ferramentas\servidor-erro.log^):
-  powershell -NoProfile -Command "Get-Content 'ferramentas\servidor-erro.log' -Tail 15 -ErrorAction SilentlyContinue"
-  pause
-  exit /b 1
-)
-echo Servidor iniciado ^(PID !SERVIDOR_PID!^), aguardando responder...
+echo Servidor iniciando, aguardando responder...
 
-rem Espera o servidor responder (ate ~60s).
+rem Espera o servidor responder no /api/health (ate ~60s) e so
+rem entao anuncia "no ar" (64). O PID e o DONO DA PORTA cujo
+rem executavel e exatamente o nosso fst.exe (56) - nunca "primeiro
+rem processo chamado fst", que podia ser outro e ser morto no lugar.
 set "SERVIDOR_OK=0"
 for /L %%i in (1,1,30) do (
   if "!SERVIDOR_OK!"=="0" (
-    curl -s --max-time 2 -o nul "http://127.0.0.1:%PORTA%/" && set "SERVIDOR_OK=1"
+    curl -fs --max-time 2 -o nul "http://127.0.0.1:%PORTA%/api/health" && set "SERVIDOR_OK=1"
     if "!SERVIDOR_OK!"=="0" timeout /t 1 /nobreak >nul
   )
 )
-tasklist /FI "PID eq %SERVIDOR_PID%" 2>nul | findstr /C:"%SERVIDOR_PID%" >nul
-if errorlevel 1 (
-  echo [ERRO] O servidor fechou ao iniciar ^(porta %PORTA% ocupada?^).
-  echo        Feche o outro programa ou use set FST_PORT=3001 antes.
-  pause
-  exit /b 1
-)
+set "SERVIDOR_PID="
+for /f "delims=" %%P in ('powershell -NoProfile -Command "$exe=(Resolve-Path 'target\release\fst.exe').Path; $c=Get-NetTCPConnection -LocalPort %PORTA% -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { $proc=Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue; if ($proc -and $proc.Path -eq $exe) { $proc.Id } }"') do set "SERVIDOR_PID=%%P"
 if "!SERVIDOR_OK!"=="0" (
-  echo [ERRO] O servidor nao respondeu em 127.0.0.1:%PORTA%.
+  echo [ERRO] O servidor nao respondeu em 127.0.0.1:%PORTA% ^(porta ocupada?^).
   echo Ultimas linhas do erro dele ^(ferramentas\servidor-erro.log^):
   powershell -NoProfile -Command "Get-Content 'ferramentas\servidor-erro.log' -Tail 15 -ErrorAction SilentlyContinue"
   if defined SERVIDOR_PID taskkill /PID !SERVIDOR_PID! /T /F >nul 2>nul
   pause
   exit /b 1
 )
-echo Servidor no ar em http://localhost:%PORTA% ^(para voce^).
+if not defined SERVIDOR_PID (
+  echo [ERRO] Algo responde na porta %PORTA%, mas nao e o nosso
+  echo        target\release\fst.exe. Nao vou matar processo alheio;
+  echo        feche o outro programa ou use set FST_PORT=3001 antes.
+  pause
+  exit /b 1
+)
+echo Servidor no ar em http://localhost:%PORTA% ^(para voce, PID !SERVIDOR_PID!, confirmado^).
 
 rem --- sobe o tunel HTTPS ---
 set "LINK="
@@ -194,7 +206,9 @@ if "!TUNEL_OK!"=="1" (
   if exist "ferramentas\cloudflared-erro.log" del "ferramentas\cloudflared-erro.log"
   start "FST tunel" /min /b ferramentas\cloudflared.exe tunnel --url http://127.0.0.1:%PORTA% --no-autoupdate > ferramentas\cloudflared.log 2> ferramentas\cloudflared-erro.log
   timeout /t 1 /nobreak >nul
-  for /f "delims=" %%P in ('powershell -NoProfile -Command "(Get-Process cloudflared -ErrorAction SilentlyContinue | Select-Object -First 1).Id"') do set "TUNEL_PID=%%P"
+  rem PID do tunel: executavel exato + linha de comando desta porta,
+  rem o mais novo (56) - nunca o primeiro cloudflared qualquer.
+  for /f "delims=" %%P in ('powershell -NoProfile -Command "$exe=(Resolve-Path 'ferramentas\cloudflared.exe').Path; Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.ExecutablePath -eq $exe -and $_.CommandLine -like '*tunnel --url http://127.0.0.1:%PORTA%*' } | Sort-Object CreationDate -Descending | Select-Object -First 1 -ExpandProperty ProcessId"') do set "TUNEL_PID=%%P"
   echo Abrindo o tunel HTTPS ^(pode levar alguns segundos^)...
   for /L %%i in (1,1,45) do (
     if not defined LINK (
@@ -228,25 +242,26 @@ if defined LINK (
   echo   Confira sua internet e clique de novo para o link.
   echo   Detalhes do tunel em: ferramentas\cloudflared-erro.log
 )
-rem --- publica o link atual no GitHub (app dos amigos detecta sozinho) ---
+rem --- publica o link atual (ou limpa o velho) com guardas (56) ---
+rem O arquivo local e sempre gravado: o servidor libera o host EXATO
+rem dele (item 7). Publicar exige branch main, nenhum commit local
+rem alheio na frente do origin/main (push nao leva commit anterior
+rem junto), commit SO do link-atual.txt e push HEAD:main.
 if defined LINK (
-  where git >nul 2>nul
-  if not errorlevel 1 (
-    if exist ".git" (
-      > link-atual.txt echo !LINK!
-      rem Commit SO do link (item 35): arquivo staged alheio nao
-      rem entra neste commit nem vai pro repo publico junto.
-      git add -- link-atual.txt >nul 2>nul
-      git commit --only -m "link atual do servidor" -- link-atual.txt >nul 2>nul
-      git push origin HEAD >nul 2>nul
-      if errorlevel 1 (
-        echo [AVISO] Nao consegui publicar o link no GitHub - os amigos
-        echo         com o app vao precisar colar o link na mao desta vez.
-      ) else (
-        echo Link publicado: quem tem o app conecta sozinho ao abrir.
-      )
+  > link-atual.txt echo !LINK!
+  rem Confirma o link por fora antes de anunciar (64)
+  set "LINK_OK=0"
+  for /L %%i in (1,1,15) do (
+    if "!LINK_OK!"=="0" (
+      curl -fs --max-time 3 -o nul "!LINK!/api/health" && set "LINK_OK=1"
+      if "!LINK_OK!"=="0" timeout /t 1 /nobreak >nul
     )
   )
+  if "!LINK_OK!"=="0" echo [AVISO] Link gerado, mas ainda nao confirmou por fora; pode ser propagacao do tunel.
+  call :publica_link
+) else (
+  type nul > link-atual.txt
+  call :publica_link
 )
 
 echo ==================================================
@@ -267,6 +282,8 @@ if defined TUNEL_PID (
       set "TUNEL_AVISADO=1"
       echo [AVISO] O tunel caiu - o link parou, mas o servidor local
       echo         continua em http://localhost:%PORTA%. Ctrl+C encerra.
+      type nul > link-atual.txt
+      call :publica_link
     )
   )
 )
@@ -275,7 +292,61 @@ goto supervisiona
 
 :servidor_caiu
 echo [ERRO] O servidor encerrou. Fechando o tunel tambem.
-if defined TUNEL_PID taskkill /PID !TUNEL_PID! /T /F >nul 2>nul
+rem So mata o tunel se o PID ainda for o nosso cloudflared (56:
+rem PID reutilizado por outro programa nunca e morto)
+if defined TUNEL_PID (
+  powershell -NoProfile -Command "$exe=(Resolve-Path 'ferramentas\cloudflared.exe').Path; $p=Get-Process -Id !TUNEL_PID! -ErrorAction SilentlyContinue; if ($p -and $p.Path -eq $exe) { exit 0 } else { exit 1 }"
+  if not errorlevel 1 taskkill /PID !TUNEL_PID! /T /F >nul 2>nul
+)
+type nul > link-atual.txt
+call :publica_link
 echo FST encerrado. O link parou de funcionar.
 pause
 exit /b 1
+
+rem --- sub-rotina: publica link-atual.txt com guardas (56) ---
+:publica_link
+where git >nul 2>nul
+if errorlevel 1 goto :eof
+if not exist ".git" goto :eof
+set "BRANCH_ATUAL="
+for /f "delims=" %%B in ('git rev-parse --abbrev-ref HEAD 2^>nul') do set "BRANCH_ATUAL=%%B"
+if not "!BRANCH_ATUAL!"=="main" (
+  echo [AVISO] Branch atual e "!BRANCH_ATUAL!" ^(nao main^): link gravado local, nao publicado.
+  goto :eof
+)
+git fetch -q origin main >nul 2>nul
+if errorlevel 1 (
+  echo [AVISO] Sem contato com o GitHub: link gravado local, nao publicado.
+  goto :eof
+)
+set "NA_FRENTE="
+for /f "delims=" %%N in ('git rev-list --count origin/main..HEAD 2^>nul') do set "NA_FRENTE=%%N"
+if not "!NA_FRENTE!"=="0" (
+  echo [AVISO] Ha !NA_FRENTE! commit^(s^) local^(is^) nao publicado^(s^): NAO vou
+  echo         dar push ^(levaria commit alheio junto^). Publique voce
+  echo         ou passe o link na mao desta vez.
+  goto :eof
+)
+git add -- link-atual.txt >nul 2>nul
+git diff --cached --quiet -- link-atual.txt
+if not errorlevel 1 goto :eof
+git commit --only -q -m "link atual do servidor" -- link-atual.txt >nul 2>nul
+if errorlevel 1 (
+  echo [AVISO] Nao consegui commitar o link; amigos colam o link na mao.
+  goto :eof
+)
+set "ARQUIVOS_COMMIT="
+for /f "delims=" %%A in ('git diff-tree --no-commit-id --name-only -r HEAD') do set "ARQUIVOS_COMMIT=!ARQUIVOS_COMMIT! %%A"
+if not "!ARQUIVOS_COMMIT!"==" link-atual.txt" (
+  echo [AVISO] Commit do link veio com arquivo a mais^(!ARQUIVOS_COMMIT!^): nao publicado.
+  goto :eof
+)
+git push -q origin HEAD:main >nul 2>nul
+if errorlevel 1 (
+  echo [AVISO] Nao consegui publicar o link no GitHub - os amigos
+  echo         com o app vao precisar colar o link na mao desta vez.
+) else (
+  echo Link publicado/limpo no GitHub: quem tem o app detecta sozinho.
+)
+goto :eof

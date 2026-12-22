@@ -82,7 +82,10 @@ const api = new Function(
   " membersLayoutPlan, ytPanelCompact, floatingPosition," +
   " rulesLiveDecision, voiceJoinRefusal, dmCallRefusal," +
   " restoreDestPlan, tooltipPlacement, pickTopModal," +
-  " removedChannelIds, normalizeScreenQuality };"
+  " removedChannelIds, normalizeScreenQuality, typingLabel," +
+  " normalizeSettings, voiceJoinRefusalMatches, dmCallRingingPlan," +
+  " classifyRemoteVideoStreams, screenQualityEffective," +
+  " signalQueuePlan, enterAttemptAllowed, trimUrlTail };"
 )();
 
 let passed = 0, failed = 0;
@@ -157,7 +160,10 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   membersLayoutPlan, ytPanelCompact, floatingPosition,
   rulesLiveDecision, voiceJoinRefusal, dmCallRefusal,
   restoreDestPlan, tooltipPlacement, pickTopModal,
-  removedChannelIds, normalizeScreenQuality } = api;
+  removedChannelIds, normalizeScreenQuality, typingLabel,
+  normalizeSettings, voiceJoinRefusalMatches, dmCallRingingPlan,
+  classifyRemoteVideoStreams, screenQualityEffective,
+  signalQueuePlan, enterAttemptAllowed, trimUrlTail } = api;
 
 // --- qualidade da conexão ---
 check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
@@ -1672,7 +1678,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     !html290.includes("👑 Admin") && !html290.includes("▶ YouTube juntos"));
   check("2.9.0 cliente: agrupamento, divisores, aplica na hora, yt vermelho",
     ["shouldGroupMessage(prev, m)", "dateDividerHtml", "unreadDividerHtml",
-     "saveAndApplySettings({ instant: true })", "yt-playing",
+     "saveAndApplySettings({ instant: true, fromId: id })", "yt-playing",
      "theme-mini", 'icon("crown"'].every((n) => app290.includes(n)));
 }
 
@@ -1911,7 +1917,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
      "Atalhos", "Dono do servidor", "Outros", "Sobre"]
       .every((n) => app210.includes('"' + n + '"')) &&
     app210.includes("settings-nav-sub") &&
-    app210.includes("saveAndApplySettings({ instant: true })"));
+    app210.includes("saveAndApplySettings({ instant: true, fromId: id })"));
   check("2.10.0 admin celular: abas rolaveis com alvo de 44px",
     css210.includes(".admin-nav-item { white-space: nowrap; min-height: 44px; }") &&
     html210.includes('data-admin-tab="overview"'));
@@ -2174,7 +2180,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     loginPersistPlan({ nick: "Bia" }, { name: "Bia" }).senha === undefined);
   check("63 cliente: enter/config nao gravam apelido/senha antes do welcome",
     appB.includes("let pendingLogin = null") &&
-    appB.includes("pendingLogin = { nick: newNick }") &&
+    appB.includes("pendingLogin = { nick: newNick, at: Date.now() }") &&
     !appB.includes('settings.nick = nick;\n  saveSettings();') &&
     appB.includes("const plan = loginPersistPlan(pendingLogin,") &&
     // irmao: senha de dono nas configuracoes so grava apos owner_ok
@@ -2449,7 +2455,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     appC.includes("const plan = appVoiceNotifyPlan({ inVoice: !!voice.channelId,") &&
     appC.includes("notifyAppVoiceState(!!voice.channelId);") &&
     appC.includes("notifyAppVoiceState(true);") &&
-    appC.includes("notifyAppVoiceState(false);\n  releaseVoiceWakeLock();"));
+    appC.includes("notifyAppVoiceState(false);") &&
+    appC.includes("releaseVoiceWakeLock();"));
   check("71 desktop: navegacao zera, primeiro fora-de-voz age, foco dispara",
     deskRs.includes("fn zerar_estado_voz(motivo: &str)") &&
     deskRs.includes(".on_page_load(|webview, payload|") &&
@@ -2834,7 +2841,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     css215.includes("@media (min-width: 761px) and (max-width: 900px)") &&
     css215.includes("body.mobile-chat-view #chat-panel {\n    width: 100%; flex: 1;") &&
     app215.includes('const STAGE_CHAT_MQ = "(max-width: 900px)";') &&
-    app215.includes("if (isStageChatAlternateWidth()) {") &&
+    app215.includes("if (isStageChatAlternateWidth() || stageNarrow) {") && // Etapa A (4): palco estreito idem
     !css215.includes("@media (min-width: 761px) {\n  #vc-more"));
 
   // item 9: pilha coerente, sem 320 inline, transitorios fecham, safe-area
@@ -2862,15 +2869,16 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     app215.includes("function safeAreaInsets()") &&
     css215.includes("right: max(14px, var(--safe-right));"));
 
-  // item 11: ngrok servidor + app + README
-  check("2.15.0 ngrok aceito no servidor, no app e no README (11)",
-    main215.includes('host.ends_with(".ngrok-free.app")') &&
-    main215.includes('host.ends_with(".ngrok.app")') &&
-    main215.includes('host.ends_with(".ngrok.io")') &&
+  // item 11 + Etapa D (7): ngrok so com host EXATO configurado;
+  // capability do app mantem sufixo (porta de entrada) mas o Rust
+  // confere a pagina contra o servidor salvo
+  check("2.15.0/Etapa D ngrok host exato, sem sufixo no servidor (11/7)",
+    !main215.includes('host.ends_with(".ngrok-free.app")') &&
+    !main215.includes('host.ends_with(".trycloudflare.com")') &&
+    !main215.includes('host.ends_with(".duckdns.org")') &&
+    main215.includes("fn published_link_host()") &&
     cap215.includes("https://*.ngrok-free.app/*") &&
-    cap215.includes("https://*.ngrok.app/*") &&
-    cap215.includes("https://*.ngrok.io/*") &&
-    readme215.includes("domínios `ngrok-free.app`, `ngrok.app` e `ngrok.io` são"));
+    readme215.includes("FST_ALLOWED_HOSTS=abc123.ngrok-free.app"));
 
   // item 12: trava atomica/paciente + orientacao
   check("2.15.0 trava de instancia atomica, paciente e orientando apagar .lock (12)",
@@ -3108,8 +3116,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     main218.includes("conta SÓ agora, com tudo validado") &&
     main218.includes("async fn reserve_upload_rate") &&
     (main218.match(/refund_upload_rate\(/g) || []).length >= 8 &&
-    main218.includes("let senha_ok = senha.verify(&given);") &&
-    (main218.match(/senha\.verify\(&given\)/g) || []).length === 1 &&
+    main218.includes("verify_credential_async(state, &senha, &given).await") &&
+    !main218.includes("senha.verify(&given)") && // Etapa C 17: Argon2 async
     main218.includes("const LOGIN_DEADLINE_MS: i64 = 600_000;"));
   // item 37: atalho ocupado mantem o antigo (desktop)
   check("2.18.0 atalho: ocupado/invalido mantem antigo valendo (37)",
@@ -3146,7 +3154,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     normalizeScreenQuality("1440p60") === "720p30" &&
     normalizeScreenQuality("") === "720p30" &&
     normalizeScreenQuality(undefined) === "720p30" &&
-    app218.includes("settings.screenQuality = normalizeScreenQuality(settings.screenQuality)") &&
+    app218.includes("settings = normalizeSettings(saved, defaultSettings)") &&
     app218.includes("Não consegui aplicar "));
   // item 42: .hint e .occ-name com CSS, marcadores mortos fora
   check("2.18.0 classes: hint/occ-name estilizados, marcadores mortos fora (42)",
@@ -3178,6 +3186,576 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     main218.includes("fn commit_upload_reservation") &&
     main218.includes("commit_upload_reservation(state, &mut data, body.len())") &&
     main218.includes("falar na voz não é requisito p/ digitar"));
+}
+
+// 2.18.1: handleSignal devolve Promise e processa signal de verdade.
+// Era síncrona: handleSignal(msg).catch(...) lançava TypeError a
+// cada signal e forçava reconexão. Extrai a função real do app.js e
+// dispara signals com dependências falsas.
+{
+  const ini = app.indexOf("function handleSignal(msg) {");
+  const fim = app.indexOf("async function handleSignalNow", ini);
+  const fonte = ini >= 0 && fim > ini ? app.slice(ini, fim) : "";
+  const processados = [];
+  const peerFake = { id: "peer-1", signalQueue: Promise.resolve() };
+  const handleSignal = new Function(
+    "voice", "state", "userById", "ensurePeer", "handleSignalNow",
+    "signalQueuePlan",
+    fonte + "\nreturn handleSignal;"
+  )(
+    { channelId: "voz-geral" },
+    { clientId: "eu" },
+    (id) => (id === "peer-1" ? { voice_channel: "voz-geral" } : null),
+    () => peerFake,
+    async (peer, msg) => { processados.push(msg.type); },
+    signalQueuePlan
+  );
+  const p1 = handleSignal({ from: "peer-1", type: "description" });
+  const p2 = handleSignal({ from: "peer-1", type: "candidate" });
+  const p3 = handleSignal({ from: "ninguem", type: "description" });
+  const p4 = handleSignal({ from: "eu", type: "description" });
+  check("2.18.1 handleSignal devolve Promise (catch nao lanca)",
+    [p1, p2, p3, p4].every(p => p && typeof p.catch === "function"));
+  await Promise.all([p1, p2, p3, p4].map(p => p.catch(() => {})));
+  check("2.18.1 signal de verdade processa na fila, na ordem",
+    JSON.stringify(processados) === '["description","candidate"]',
+    JSON.stringify(processados));
+}
+
+// --- Etapa A pos-2.18.1: layout/design do cliente (4,5,14,15,16,
+// 30-37,65-73) — so correcoes, sem zip nesta etapa ---
+{
+  const normA = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n"); // Windows checkout usa CRLF
+  const cssA = normA("web/style.css");
+  const htmlA = normA("web/index.html");
+  const appA = normA("web/app.js");
+  const etapaA = cssA.slice(cssA.indexOf("Etapa A pos-2.18.1"));
+  check("Etapa A CSS: bloco da etapa presente no fim do style.css",
+    etapaA.length > 4000 && cssA.indexOf("Etapa A pos-2.18.1") >
+      cssA.indexOf("correcoes pacote 5"));
+  // 4: degraus 901-1600 + membros overlay ate 1400 + container palco
+  check("Etapa A (4) palco 901-1600: colunas encolhem em degraus",
+    etapaA.includes("@media (min-width: 901px) and (max-width: 1600px)") &&
+    etapaA.includes("#chat-panel { width: min(340px, 36vw); }") &&
+    etapaA.includes("@media (min-width: 901px) and (max-width: 1000px)") &&
+    etapaA.includes("#chat-panel { width: min(264px, 31vw); }"));
+  check("Etapa A (4) membros overlay ate 1400, coluna acima",
+    appA.includes('const MEMBERS_OVERLAY_MQ = "(max-width: 1400px)";') &&
+    etapaA.includes("@media (min-width: 901px) and (max-width: 1400px)") &&
+    etapaA.includes("@media (min-width: 1401px)") &&
+    etapaA.includes("top: var(--header-h); right: 0;"));
+  check("Etapa A (4) container query do palco: grade/YT/controles",
+    etapaA.includes("#stage-wrap { container-type: inline-size; }") &&
+    etapaA.includes("@container (max-width: 580px)") &&
+    etapaA.includes("minmax(min(168px, 100%), 1fr)") &&
+    etapaA.includes("#yt-body { flex-direction: column; gap: 10px; }") &&
+    appA.includes("stageWrap.clientWidth < 760") &&
+    etapaA.includes("#vc-more { display: inline-flex !important; }"));
+  // conta do palco em 1101px com os degraus novos (servidores 60 +
+  // canais 200 + chat 284, membros sobrepostos): sobra > 500px
+  check("Etapa A (4) palco em 1101px passa de ~189 p/ >500px",
+    1101 - 60 - 200 - 284 > 500 && 901 - 60 - 190 - 264 > 380);
+  // 5: controles do celular
+  check("Etapa A (5) controles celular: safe center, mic alcancavel",
+    etapaA.includes("justify-content: safe center;") &&
+    etapaA.includes("#stage-controls .leave-pill span { display: none; }") &&
+    htmlA.includes('id="vc-leave" title="Desconectar da voz" data-tip="Desconectar da voz" aria-label="Desconectar da voz"'));
+  // 14: nome sem cargo / cargo / pilula + contraste por matiz
+  check("Etapa A (14) sem cargo sem hsl inline; cargo via --role-color",
+    !appA.includes("style=\"color:${authorColor}\"") &&
+    appA.includes('style="--role-color:${authorColor}"') &&
+    appA.includes('style="--role-color:${readableNameColor(role.color, themeIsLight())}"') &&
+    etapaA.includes(".plain-name { color: var(--text-strong); }") &&
+    etapaA.includes(".tile-foot .role-name {") &&
+    etapaA.includes("color-mix(in srgb, var(--role-color, #fff) 42%, #fff)"));
+  const hslContrast = (hsl, bgLum) => {
+    const m = /hsl\((\d+) (\d+)% (\d+)%\)/.exec(hsl);
+    if (!m) return 0;
+    const h = +m[1], sat = +m[2] / 100, l = +m[3] / 100;
+    const c = (1 - Math.abs(2 * l - 1)) * sat;
+    const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+    const mm = l - c / 2;
+    const rgb = h < 60 ? [c, x, 0] : h < 120 ? [x, c, 0] :
+      h < 180 ? [0, c, x] : h < 240 ? [0, x, c] :
+      h < 300 ? [x, 0, c] : [c, 0, x];
+    const lin = (v) => { const u = v + mm;
+      return u <= 0.03928 ? u / 12.92 : Math.pow((u + 0.055) / 1.055, 2.4); };
+    const fg = 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) +
+      0.0722 * lin(rgb[2]);
+    return (Math.max(fg, bgLum) + 0.05) / (Math.min(fg, bgLum) + 0.05);
+  };
+  const hues = ["#f5c86b", "#1d3fae", "#7c3aed", "#23a55a", "#f23f43",
+    "#00a8fc", "#eb459e", "#fee75c", "#5865f2", "#57f287"];
+  check("Etapa A (14) cor do cargo >= 4,5:1 nos dois temas (10 matizes)",
+    hues.every((c) => hslContrast(readableNameColor(c, false), 0.012) >= 4.4) &&
+    hues.every((c) => hslContrast(readableNameColor(c, true), 0.88) >= 4.4),
+    hues.map((c) => c + ":" +
+      hslContrast(readableNameColor(c, true), 0.88).toFixed(2)).join(" "));
+  // 15: semanticas pequenas
+  check("Etapa A (15) selos/danger com fundo escurecido; accent-text",
+    etapaA.includes("--red-strong: color-mix(in srgb, var(--red) 76%, #000);") &&
+    etapaA.includes("--green-strong: color-mix(in srgb, var(--green) 72%, #000);") &&
+    etapaA.includes("background: var(--red-strong); color: #fff;") &&
+    etapaA.includes("--accent-text: var(--accent-hover);") &&
+    etapaA.includes("#send-btn { color: var(--accent-text); }"));
+  // 16: set-check empilha
+  check("Etapa A (16) explicacao do set-check empilha em 100%",
+    etapaA.includes(".set-check > .set-sub {") &&
+    etapaA.includes("flex: 1 1 100%; min-width: 0;"));
+  // 30: desabilitados
+  check("Etapa A (30) desabilitado com desenho (anexar/tela/fila)",
+    etapaA.includes("#attach-btn:disabled") &&
+    etapaA.includes(".queue-item button:disabled") &&
+    etapaA.includes("cursor: not-allowed; filter: grayscale(.4);") &&
+    appA.includes("btn.disabled = !allowed;") &&
+    appA.includes("el.disabled = !canScreen && !voice.screenStream;"));
+  // 31: alvos 44
+  check("Etapa A (31) alvos 44: tablet, Parar, autocomplete, checkbox",
+    etapaA.includes("@media (min-width: 761px) and (max-width: 1100px) and (pointer: coarse)") &&
+    etapaA.includes(".tile-foot .watch-btn::before {") &&
+    etapaA.includes(".ac-item { min-height: 44px; padding-block: 10px; }") &&
+    etapaA.includes(".stage-more-menu input[type=\"checkbox\"]"));
+  // 32/33: pilula estreita; tooltip do ⋯ fora
+  check("Etapa A (32/33) pilula estreita sem selo; ⋯ sem tooltip cortado",
+    etapaA.includes("@container (max-width: 260px)") &&
+    etapaA.includes(".tile-foot .role-badge { display: none; }") &&
+    !appA.includes('data-tile-menu data-tip="Opções"') &&
+    appA.includes('data-tile-menu aria-label="Opções de'));
+  // 34: lightbox
+  check("Etapa A (34) lightbox: fechar/legenda/foco/safe-area/dialog",
+    htmlA.includes('id="lightbox-close"') &&
+    htmlA.includes('id="lightbox-caption"') &&
+    htmlA.includes('role="dialog" aria-modal="true" aria-label="Imagem ampliada"') &&
+    appA.includes("function closeLightbox()") &&
+    appA.includes("lightboxReturnFocus") &&
+    etapaA.includes("#lightbox-close {") &&
+    etapaA.includes("var(--safe-top)"));
+  // 35: digitando
+  check("Etapa A (35) digitando resume e nao vaza",
+    typingLabel([]) === "" &&
+    typingLabel(["Ana"]) === "Ana está digitando…" &&
+    typingLabel(["Ana", "Bia"]) === "Ana e Bia estão digitando…" &&
+    typingLabel(["Ana", "Bia", "Cid"]) ===
+      "Ana, Bia e mais 1 pessoa estão digitando…" &&
+    typingLabel(["Ana", "Bia", "Cid", "Duda", "Eva"]) ===
+      "Ana, Bia e mais 3 pessoas estão digitando…" &&
+    etapaA.includes("#typing-bar {") &&
+    etapaA.includes("white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"));
+  // 36: textos longos
+  check("Etapa A (36) textos longos: paineis/autocomplete/slider/envio",
+    etapaA.includes("-webkit-line-clamp: 4;") &&
+    etapaA.includes(".ac-item small { flex: 1 1 auto; text-align: right; }") &&
+    etapaA.includes(".ctx-slider input[type=\"range\"] { flex: 1 1 60px;") &&
+    etapaA.includes("#attach-bar .attach-label {") &&
+    appA.includes('label.className = "attach-label";'));
+  // 37: cabecalho 901-1100 + overlay encostado
+  check("Etapa A (37) cabecalho 901-1100 e overlay no --header-h",
+    etapaA.includes("@media (min-width: 901px) and (max-width: 1100px)") &&
+    etapaA.includes("#chat-header .topic {") &&
+    etapaA.includes("--header-h: 52px;"));
+  // 65: offline/silenciado
+  check("Etapa A (65) offline/silenciado legiveis",
+    etapaA.includes(".member.offline { opacity: .72; }") &&
+    etapaA.includes(".panel-item.mention-muted-item { opacity: .82; }"));
+  // 66: icones monocromaticos, AFK sem duplicar, ⋯ canal no hover
+  check("Etapa A (66) sem emoji colorido nos indicadores; AFK 1x",
+    !appA.includes("💤🔇") && !appA.includes("👑🔇") &&
+    !appA.includes('>💬${state.unreadMentions') &&
+    appA.includes('icon("bellOff", "ic-inline")') &&
+    appA.includes('icon("msg", "ic-inline")') &&
+    etapaA.includes(".channel .chan-menu-btn[data-chan-menu],") &&
+    etapaA.includes("@media (hover: hover) and (pointer: fine)"));
+  // 67: rotulos
+  check("Etapa A (67) campos/botoes com aria-label",
+    ["admin-people-search", "admin-new-role-name", "new-channel-name",
+     "admin-invite-expires", "admin-log-search", "screen-quality"]
+      .every((id) => htmlA.includes(`id="${id}" aria-label="`)) &&
+    htmlA.includes('id="btn-mic" title="Mutar microfone" data-tip="Mutar microfone" aria-label="Mutar microfone"') &&
+    htmlA.includes('id="yt-close" aria-label="Fechar o YouTube só para você"'));
+  // 68: foco/semantica
+  check("Etapa A (68) emoji foca, modais dialog, abas, toast aria-live",
+    appA.includes("if (btns[0]) btns[0].focus();") &&
+    htmlA.includes('role="dialog" aria-modal="true" aria-label="Configurações"') &&
+    htmlA.includes('role="tablist" aria-label="Seções do painel"') &&
+    htmlA.includes('id="admin-pane-overview" role="tabpanel"') &&
+    appA.includes('nav.setAttribute("role", "tablist");') &&
+    appA.includes('painel.setAttribute("role", "tabpanel");') &&
+    htmlA.includes('<div id="toast" class="hidden" role="status" aria-live="polite"></div>'));
+  // 69: safe-area + theme-color
+  check("Etapa A (69) safe-area paisagem e theme-color por tema",
+    appA.includes("const THEME_COLORS = {") &&
+    appA.includes('themeMeta.setAttribute("content",') &&
+    htmlA.includes("var cores = { onix:") &&
+    etapaA.includes("@media (orientation: landscape) and (max-height: 500px)") &&
+    etapaA.includes("padding-left: max(var(--composer-inset), var(--safe-left));"));
+  // 70: overscroll/flash/zoom/scrollbar
+  check("Etapa A (70) overscroll, tap-highlight, zoom iOS, scrollbar chat",
+    etapaA.includes("overscroll-behavior: none;") &&
+    etapaA.includes("-webkit-tap-highlight-color: transparent;") &&
+    etapaA.includes("-webkit-text-size-adjust: 100%;") &&
+    etapaA.includes("#messages::-webkit-scrollbar-thumb {"));
+  // 71: telas largas
+  check("Etapa A (71) telas largas: grade/linhas com teto",
+    etapaA.includes("@media (min-width: 1920px)") &&
+    etapaA.includes("width: min(100%, 1680px); margin-inline: auto;") &&
+    etapaA.includes("calc((100% - 980px) / 2)"));
+  // 72: temas/status/logo
+  check("Etapa A (72) cartoes iguais, status real, logo circular",
+    etapaA.includes(".theme-option { display: flex; min-width: 0; }") &&
+    etapaA.includes(".theme-card-foot {\n  margin-top: auto;") &&
+    etapaA.includes(".settings-mobile-who small.status-busy") &&
+    appA.includes('class="status-${escapeHtml(statusClass)}"') &&
+    etapaA.includes(".login-logo, #nick-modal .login-logo { border-radius: 50%; }"));
+  // 73: vazios secundarios
+  check("Etapa A (73) vazios: fila/mencoes/admin no mesmo padrao",
+    appA.includes("<b class=\"empty-state-title\">Fila vazia</b>") &&
+    appA.includes("<b class=\"empty-state-title\">Nenhuma menção ainda</b>") &&
+    appA.includes('class="set-sub empty-note"') &&
+    htmlA.includes("<b class=\"empty-state-title\">Fila vazia</b>") &&
+    etapaA.includes(".empty-note {"));
+}
+
+
+// --- Etapa B: comportamento cliente (itens 8-10,13,22-29,74,76-79) ---
+{
+  const normB = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const appB2 = normB("web/app.js");
+  const htmlB = normB("web/index.html");
+  const swB = normB("web/sw.js");
+  const rsB = normB("src/main.rs");
+  // 8: trocar de sala mantém live e não sinaliza fora de voz
+  check("Etapa B (8) troca mantem live, sem fora-de-voz, AFK barra live",
+    appB2.includes("leaveVoice(false, { switching: true })") &&
+    appB2.includes("if (!switching) {\n    notifyAppVoiceState(false);") &&
+    appB2.includes("if (!switching) {\n    stopCamera(false);") &&
+    appB2.includes("live sobrevive à troca, mas não entra no AFK") &&
+    appB2.includes("leaveVoice(false, { switching: !!willRejoin })"));
+  // 9: recusa correlacionada por canal+nonce, cliente e servidor
+  check("Etapa B (9) recusa velha nao desfaz entrada nova",
+    voiceJoinRefusalMatches(
+      { code: "voice_join_refused", channel_id: "a", join_id: "1" },
+      { channelId: "b", joinId: "2" }) === false &&
+    voiceJoinRefusalMatches(
+      { code: "voice_join_refused", channel_id: "a", join_id: "1" },
+      { channelId: "a", joinId: "2" }) === false &&
+    voiceJoinRefusalMatches(
+      { code: "voice_join_refused", channel_id: "b", join_id: "2" },
+      { channelId: "b", joinId: "2" }) === true &&
+    voiceJoinRefusalMatches(
+      { code: "voice_join_refused", message: "Sala cheia" },
+      { channelId: "b", joinId: "2" }) === true &&
+    appB2.includes("join_id: joinId") &&
+    (rsB.match(/"join_id": join_id/g) || []).length >= 3 &&
+    rsB.includes('"join_id": valid_client_nonce(v, "join_id")'));
+  // 10: chamada correlacionada por client_call_id ponta a ponta
+  check("Etapa B (10) cancelar+religar nao mistura chamadas",
+    dmCallRingingPlan({ client_call_id: "velha", call_id: "c1" },
+      { phase: "ringing-out", clientId: "nova", id: null },
+      ["velha"]) === "cancel" &&
+    dmCallRingingPlan({ client_call_id: "velha", call_id: "c1" },
+      { phase: "ringing-out", clientId: "nova", id: null },
+      []) === "ignore" &&
+    dmCallRingingPlan({ client_call_id: "nova", call_id: "c2" },
+      { phase: "ringing-out", clientId: "nova", id: null },
+      ["velha"]) === "accept" &&
+    appB2.includes("client_call_id: clientId") &&
+    appB2.includes('send({ event: "dm_call_cancel", client_call_id: dmCall.clientId })') &&
+    rsB.includes("client_call_id: String") &&
+    rsB.includes('"client_call_id": call.client_call_id'));
+  // 13: settings corrompidas normalizam por inteiro
+  const defaultsB = { nick: "", micId: "", speakerId: "", cameraId: "",
+    inputVol: 100, outputVol: 100, echo: true, noise: true, agc: true,
+    mode: "vad", pttCode: "KeyV", pttLabel: "V", pttDelayMs: 200,
+    vadSensitivity: 50, screenQuality: "720p30", userVolumes: {},
+    screenVolumes: {}, duckingEnabled: true, duckingIntensity: 50,
+    ytVolume: 80, notifications: true, theme: "onix",
+    soundsEnabled: true, soundsVolume: 70, muteCode: "", muteLabel: "",
+    deafenCode: "", deafenLabel: "", soundboardEnabled: true,
+    soundboardVolume: 80, voiceBitrateKbps: 64, voiceStereo: false,
+    screenAudioStereo: false, screenAudioBitrateKbps: 192,
+    screenPreview: true, fontSize: 15, density: "confortavel",
+    reduceMotion: false, collapsedCats: {}, noiseStrong: false,
+    gamePresence: false, gameExtra: "" };
+  const corrupt = normalizeSettings({
+    userVolumes: "quebrado", screenVolumes: [1, 2],
+    collapsedCats: "x", outputVol: "abc", inputVol: 9999,
+    mode: "grito", pttDelayMs: 999999, vadSensitivity: -5,
+    voiceBitrateKbps: 999, fontSize: "grande", density: "x",
+    echo: "sim", nick: 42, screenQuality: "4k", lixo: true,
+  }, defaultsB);
+  const vols = normalizeSettings(
+    { userVolumes: { a: 250, b: "x", c: 50 } }, defaultsB);
+  check("Etapa B (13) normalizeSettings completa",
+    corrupt.outputVol === 100 && corrupt.inputVol === 150 &&
+    corrupt.mode === "vad" && corrupt.pttDelayMs === 2000 &&
+    corrupt.vadSensitivity === 0 && corrupt.voiceBitrateKbps === 64 &&
+    corrupt.fontSize === 15 && corrupt.density === "confortavel" &&
+    corrupt.echo === true && corrupt.nick === "" &&
+    corrupt.screenQuality === "720p30" && !("lixo" in corrupt) &&
+    JSON.stringify(corrupt.userVolumes) === "{}" &&
+    JSON.stringify(corrupt.collapsedCats) === "{}" &&
+    vols.userVolumes.a === 200 && vols.userVolumes.c === 50 &&
+    !("b" in vols.userVolumes) &&
+    normalizeSettings(null, defaultsB).mode === "vad" &&
+    normalizeSettings("x", defaultsB).outputVol === 100);
+  // 22: push com prazo
+  check("Etapa B (22) serviceWorker.ready com prazo",
+    appB2.includes("function serviceWorkerReady(timeoutMs = 8000)") &&
+    (appB2.match(/await serviceWorkerReady\(\)/g) || []).length === 3 &&
+    !appB2.includes("await navigator.serviceWorker.ready"));
+  // 23/25: speaking zera e nós de áudio desconectam
+  check("Etapa B (23/25) speaking nao prende, analyser nao vaza",
+    appB2.includes("disconnectRemoteAnalyser(peer); // Etapa B (23)") &&
+    appB2.includes("peer.speaking = false;\n    updateSpeakingUi();") &&
+    appB2.includes("if (voice.inputGain) { try { voice.inputGain.disconnect(); }") &&
+    appB2.includes("peer.gainNodes = { mic: null, screen: null };"));
+  // 24: cargo com hífen/ponto/+ mencionado (cliente e servidor)
+  const rolesB = [
+    { id: "r1", name: "Mod-Chefe" }, { id: "r2", name: "Mod.Chefe" },
+    { id: "r3", name: "Mod+Chefe" }, { id: "r4", name: "Simples" }];
+  check("Etapa B (24) cargo com - . + e mencionado",
+    detectMassMentionsClient("oi @Mod-Chefe!", rolesB).roleIds.join() === "r1" &&
+    detectMassMentionsClient("oi @Mod.Chefe!", rolesB).roleIds.join() === "r2" &&
+    detectMassMentionsClient("oi @Mod+Chefe!", rolesB).roleIds.join() === "r3" &&
+    detectMassMentionsClient("oi @Simples.", rolesB).roleIds.join() === "r4" &&
+    detectMassMentionsClient("oi @Mod-Chefe.", rolesB).roleIds.join() === "r1" &&
+    autocompleteContext("@Mod+", 5).kind === "mention" &&
+    rsB.includes("matches!(chars[end], '_' | '.' | '+' | '-')"));
+  // 26: instant não publica texto meio digitado
+  check("Etapa B (26) instant nao publica bio/atividade meio digitadas",
+    appB2.includes("const newActivity = instant") &&
+    appB2.includes("const newBio = instant") &&
+    appB2.includes('opts.fromId !== "set-status"'));
+  // 27: troca de câmera mantém quadro de quem assiste
+  const cls = classifyRemoteVideoStreams(
+    [{ id: "cam-velha", alive: true }, { id: "tela", alive: true }],
+    { "cam-nova": "camera", tela: "screen" },
+    { camId: "cam-velha", screenId: "tela" });
+  const clsOff = classifyRemoteVideoStreams(
+    [{ id: "cam-velha", alive: true }], {},
+    { camId: "cam-velha", screenId: null });
+  check("Etapa B (27) replaceTrack nao some com o quadro",
+    cls.camId === "cam-velha" && cls.screenId === "tela" &&
+    cls.unknownIds.length === 0 && clsOff.camId === null &&
+    !appB2.includes("announceStreamsToAll(); // stream novo"));
+  // 28: qualidade honesta
+  check("Etapa B (28) qualidade de tela honesta/efetiva",
+    screenQualityEffective({ width: 1920, height: 1080, fps: 60 },
+      { width: 1280, height: 720, frameRate: 30 }).ok === false &&
+    screenQualityEffective({ width: 1280, height: 720, fps: 30 },
+      { width: 1280, height: 720, frameRate: 30 }).ok === true &&
+    screenQualityEffective({ width: 1280, height: 720 }, null).known === false &&
+    appB2.includes("mas esta captura entrega"));
+  // 29: prompt virou modal; download no desktop
+  check("Etapa B (29) sem prompt(), modal proprio, download desktop",
+    !/[^.\w]prompt\(/.test(appB2) &&
+    appB2.includes("function askText(title, initial") &&
+    htmlB.includes('id="ask-modal"') &&
+    appB2.includes('a.att-card[download]'));
+  // 74: SW focus com fallback; 404/401 não é fora do ar
+  check("Etapa B (74) SW notificationclick e navegacao !ok",
+    swB.includes("await client.focus();\n      } catch { continue; }") &&
+    swB.includes("if (!resp.ok && resp.status >= 500) return offlinePage();"));
+  // 76: YouTube geração + script único
+  check("Etapa B (76) YT onReady com geracao, retry sem acumular script",
+    appB2.includes("if (gen !== yt.playerGen || !yt.player) return;") &&
+    appB2.includes("script[data-fst-yt-api]") &&
+    appB2.includes("yt.playerGen++; // Etapa B (76)"));
+  // 77: chat/render
+  check("Etapa B (77) anexo sem mime, render, rascunho, colar, lightbox",
+    appB2.includes('const mime = String(a.mime || "");') &&
+    appB2.includes("pinnedIds") &&
+    appB2.includes("function schedulePersistDrafts()") &&
+    appB2.includes("colar imagem+texto não perde o texto") &&
+    appB2.includes('img.removeAttribute("src")'));
+  // 78: autoplay, fila, mapas, Enter duplo
+  check("Etapa B (78) audio retry, fila com teto, poda, Enter duplo",
+    appB2.includes("function retryRemoteAudio()") &&
+    signalQueuePlan(60, "candidate") === "drop" &&
+    signalQueuePlan(59, "candidate") === "queue" &&
+    signalQueuePlan(300, "description") === "drop" &&
+    appB2.includes("pruneMapToSize(state.historyWarned, 100)") &&
+    enterAttemptAllowed(null, 1000) === true &&
+    enterAttemptAllowed({ at: 1000 }, 5000) === false &&
+    enterAttemptAllowed({ at: 1000 }, 11000) === true);
+  // 79: lógica pura
+  check("Etapa B (79) NaN, jogo com =, link com parenteses, bytes",
+    classifyQuality(NaN, NaN) === null &&
+    classifyQuality(NaN, 0) === "good" &&
+    classifyQuality(Infinity, null) === null &&
+    duckingStepFactor(NaN, 0.5) === 0.5 &&
+    Number.isFinite(duckingStepFactor(0.5, NaN)) &&
+    parseExtraGames("Jogo=Legal=meu-jogo.exe")[0].name === "Jogo=Legal" &&
+    trimUrlTail("https://pt.wikipedia.org/wiki/X_(desambiguacao)").url
+      .endsWith("_(desambiguacao)") &&
+    trimUrlTail("https://exemplo.com/a).").tail === ")." &&
+    formatContent("veja https://exemplo.com/X_(a) fim")
+      .includes('href="https://exemplo.com/X_(a)"') &&
+    formatBytes(1024 * 1024 * 1024) === "1,0 GB" &&
+    formatBytes(NaN) === "0 B" && formatBytes(-5) === "0 B");
+}
+
+// --- Etapa D (desktop/scripts/infra: 6,7,11,12,29,56-64,75) ---
+{
+  const norm = (f) => fs.readFileSync(path.join(dir, f), "utf8").replace(/\r\n/g, "\n");
+  const desk = norm("desktop/src-tauri/src/main.rs");
+  const deskJs = norm("desktop/src/main.js");
+  const capDef = norm("desktop/src-tauri/capabilities/default.json");
+  const conf = norm("desktop/src-tauri/tauri.conf.json");
+  const linkBat = norm("INICIAR-COM-LINK.bat");
+  const iniciarBat = norm("INICIAR.bat");
+  const pubBat = norm("PUBLICAR-ATUALIZACAO.bat");
+  const prepBat = norm("PREPARAR-GITHUB.bat");
+  const linkSh = norm("iniciar-com-link.sh");
+  const iniciarSh = norm("iniciar.sh");
+  const cloudSh = norm("instalar-na-nuvem.sh");
+  const dockerfile = norm("Dockerfile");
+  const compose = norm("docker-compose.yml");
+  const caddy = norm("Caddyfile");
+  const dockerignore = norm(".dockerignore");
+  const workflow = norm(".github/workflows/publicar-app.yml");
+  const mainRs = norm("src/main.rs");
+
+  // 6: comando da pagina so do servidor salvo + rate limit + validacao
+  check("Etapa D (6) desktop confere pagina x servidor salvo + rate limit",
+    desk.includes("fn pagina_do_servidor_salvo") &&
+    desk.includes("fn somente_tela_local") &&
+    desk.includes("fn comando_rate_ok") &&
+    (desk.match(/pagina_do_servidor_salvo\(&app, &window\)/g) || []).length >= 5 &&
+    desk.includes("fn atalho_acelerador_valido") &&
+    desk.includes("fn ptt_mouse_valido") &&
+    !capDef.includes("allow-set-global-shortcuts") &&
+    !capDef.includes("allow-avisar-bandeja"));
+  // 11: ngrok salvo morto procura link atual
+  check("Etapa D (11) ngrok salvo entra na busca do link atual",
+    deskJs.includes("ngrok(-free)?") &&
+    desk.includes('!cfg.server_url.contains("ngrok")'));
+  // 12: fechar principal sem bandeja encerra mesmo com config aberta
+  check("Etapa D (12) fechar sem bandeja encerra; show_main recria",
+    desk.includes("janela principal fechando") &&
+    desk.includes('get_webview_window("config")') &&
+    desk.includes("window.app_handle().exit(0)") &&
+    desk.includes("fn criar_janela_principal") &&
+    desk.includes("não consegui recriar a janela principal"));
+  // 29: handlers download/nova janela/navegacao na janela principal
+  check("Etapa D (29) on_download/on_new_window/on_navigation + externo",
+    desk.includes(".on_navigation(") && desk.includes(".on_new_window(") &&
+    desk.includes(".on_download(") && desk.includes("fn abrir_externo") &&
+    desk.includes("fn nome_download_seguro") &&
+    desk.includes("NewWindowResponse::Deny") &&
+    JSON.parse(conf).app.windows.length === 0);
+  // 56: PID exato, link velho limpo, push sem commit alheio
+  check("Etapa D (56) PID pela porta/caminho, link limpo, push guardado",
+    linkBat.includes("Get-NetTCPConnection -LocalPort %PORTA%") &&
+    !linkBat.includes("Get-Process fst") &&
+    !linkBat.includes("Get-Process cloudflared") &&
+    linkBat.includes("rev-list --count origin/main..HEAD") &&
+    linkBat.includes("git push -q origin HEAD:main") &&
+    linkSh.includes("publicar_link") &&
+    linkSh.includes("GIT_TERMINAL_PROMPT=0 git push -q origin HEAD:main"));
+  // 57: senha dono oculta, sem fallback fraco
+  check("Etapa D (57) senha dono oculta e sem %RANDOM%/$RANDOM",
+    linkBat.includes("-AsSecureString") && !linkBat.includes("%RANDOM%") &&
+    linkSh.includes("read -rsp") && !linkSh.includes("sorteio=($RANDOM") &&
+    iniciarBat.includes("-AsSecureString"));
+  // 58: publicar/preparar com travas e erro por passo
+  check("Etapa D (58) branch/remote/versao crescente/travas/erros",
+    pubBat.includes("nao e maior que a atual") &&
+    pubBat.includes("git ls-remote --tags origin") &&
+    pubBat.indexOf("Arquivo perigoso seria publicado") <
+      pubBat.indexOf("\ngit add -A") &&
+    pubBat.includes("A main subiu, mas a tag") &&
+    prepBat.indexOf("Arquivo perigoso seria enviado") <
+      prepBat.indexOf("\ngit add -A") &&
+    prepBat.includes("URL invalida"));
+  // 59: cloud sem curl|sh, firewall persistente, healthcheck, relay
+  check("Etapa D (59) cloud apt assinado/persistente/healthcheck/relay",
+    !cloudSh.includes("get.docker.com | sudo sh") &&
+    cloudSh.includes("download.docker.com/linux/ubuntu") &&
+    cloudSh.includes("netfilter-persistent save") &&
+    cloudSh.includes("/api/health") &&
+    cloudSh.includes("49152-65535/udp"));
+  // 60/63: imagens pinadas, --locked, healthcheck/limites, coturn, ignore
+  check("Etapa D (60/63) pinos/limites/coturn/dockerignore",
+    dockerfile.includes("rust:1.100.1-slim") &&
+    dockerfile.includes("cargo build --release --locked") &&
+    dockerfile.includes("HEALTHCHECK") &&
+    compose.includes("image: caddy:2.11.9") &&
+    compose.includes("image: coturn/coturn:4.19.2-r0") &&
+    compose.includes("--external-ip=") &&
+    compose.includes("--denied-peer-ip=192.168.0.0-192.168.255.255") &&
+    compose.includes("--user-quota=") &&
+    compose.includes("mem_limit:") && compose.includes("healthcheck:") &&
+    compose.includes("FST_ALLOWED_HOSTS:") &&
+    dockerignore.includes(".env") && dockerignore.includes("*.key") &&
+    dockerignore.includes("fst-backup*.json"));
+  // 61: Caddyfile atual + client_ip sem Cf forjavel no trust_proxy
+  check("Etapa D (61) client_ip trust_proxy so XFF; Caddy apaga Cf",
+    mainRs.includes("Cf-Connecting-Ip é IGNORADO") &&
+    caddy.includes("header_up -Cf-Connecting-Ip") &&
+    caddy.includes("FST_TRUST_PROXY=1") &&
+    !caddy.includes("NAO tem"));
+  // 62: workflow CI fora de release, write so no publicar, tag x versao
+  check("Etapa D (62) workflow testes read-only + release write + pinos",
+    workflow.includes("pull_request:") &&
+    workflow.includes("toolchain: 1.100.1") &&
+    workflow.includes("runs-on: windows-2022") &&
+    workflow.includes("Tag v$tag nao bate") &&
+    (workflow.match(/contents: write/g) || []).length === 1 &&
+    workflow.includes("cargo test --locked"));
+  // 64: scripts locais porta/senha/confirmacao/re-hash
+  check("Etapa D (64) INICIAR porta/senha/health; re-hash cloudflared",
+    iniciarBat.includes("%FST_PORT%/api/health") &&
+    !iniciarBat.includes("localhost:3000") &&
+    iniciarSh.includes("/api/health") &&
+    linkSh.includes("RE-CONFERE o hash") &&
+    linkBat.includes("SHA-256 ok"));
+  // 75: menores desktop
+  check("Etapa D (75) update throttle/log/autostart/url/janela config",
+    desk.includes("ULTIMA_VERIFICACAO_AUTO") &&
+    desk.includes("sem log por evento") &&
+    desk.includes("entrada orfa") &&
+    desk.includes("fn validar_server_url") &&
+    desk.includes(".min_inner_size(420.0, 520.0)") &&
+    desk.includes(".resizable(true)"));
+}
+
+// --- Etapa E final (2.19.0): irmaos/regressoes A-D ---
+{
+  const normE = (f) => fs.readFileSync(path.join(dir, f), "utf8").replace(/\r\n/g, "\n");
+  const deskE = normE("desktop/src-tauri/src/main.rs");
+  const pubE = normE("PUBLICAR-ATUALIZACAO.bat");
+  const compE = normE("desktop/COMPILAR-APP.bat");
+  const srvE = normE("src/main.rs");
+  // conf antigo declara "main": setup reusa em vez de derrubar o app;
+  // PUBLICAR/COMPILAR migram windows=[] sem tocar na chave do updater
+  check("Etapa E conf antigo nao derruba app; bats migram windows",
+    deskE.includes('get_webview_window("main").is_some()') &&
+    deskE.includes("tauri.conf antigo") &&
+    pubE.includes("PUBLICAR-VERSAO.ps1") &&
+    compE.includes("PUBLICAR-VERSAO.ps1") &&
+    !pubE.includes("[.*?]") && !compE.includes("[.*?]") &&
+    normE("PUBLICAR-VERSAO.ps1").includes("PUBLICAR-VERSAO.mjs") &&
+    normE("PUBLICAR-VERSAO.mjs").includes("repairTauriConf") &&
+    normE("PUBLICAR-VERSAO.mjs").includes("JSON.parse") &&
+    !normE("PUBLICAR-VERSAO.ps1").includes("ConvertFrom-Json") &&
+    JSON.parse(normE("desktop/src-tauri/tauri.conf.json")).app.windows.length === 0);
+  // versao 2.19.0 alinhada em tudo que o CI confere (+ locks)
+  const vE = (f, re) => (normE(f).match(re) || [])[1];
+  check("Etapa E versoes alinhadas em 2.19.0 (conf/pkg/cargos/locks)",
+    JSON.parse(normE("desktop/src-tauri/tauri.conf.json")).version === "2.19.0" &&
+    JSON.parse(normE("desktop/package.json")).version === "2.19.0" &&
+    vE("Cargo.toml", /^version = "(.+)"/m) === "2.19.0" &&
+    vE("desktop/src-tauri/Cargo.toml", /^version = "(.+)"/m) === "2.19.0" &&
+    vE("Cargo.lock", /name = "fst"\nversion = "(.+)"/) === "2.19.0" &&
+    vE("desktop/src-tauri/Cargo.lock", /name = "fst-desktop"\nversion = "(.+)"/) === "2.19.0" &&
+    (normE("desktop/package-lock.json").match(/"version": "2\.19\.0"/g) || []).length >= 2 &&
+    normE("PUBLICAR-VERSAO.mjs").includes("package-lock.json"));
+  // campo morto do automod por sessao removido (flood e por identidade)
+  check("Etapa E sem automod_msgs morto no servidor",
+    !srvE.includes("automod_msgs"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

@@ -88,14 +88,20 @@ async function detectarLinkAtual() {
       LINK_ATUAL_URL + "?t=" + Date.now(), {}, 10000);
     if (!r.ok) return null;
     const texto = (await r.text()).trim();
-    return /^https:\/\/[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$/.test(texto) ? texto : null;
+    // Etapa D (11): link publicado pode ser trycloudflare ou ngrok
+    return (/^https:\/\/[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$/.test(texto) ||
+      /^https:\/\/[a-z0-9-]+\.(ngrok-free\.app|ngrok\.app|ngrok\.io)$/.test(texto))
+      ? texto : null;
   } catch {
     return null;
   }
 }
 
 function usaLinkDeTunel(url) {
-  return !url || url.includes("trycloudflare.com");
+  // Etapa D (11): ngrok salvo tambem e tunel que muda/morre — sem
+  // isto o app navegava direto p/ o ngrok morto e nunca procurava
+  // o link atual publicado.
+  return !url || /trycloudflare\.com|ngrok(-free)?\.(app|io)/.test(url);
 }
 
 // Valida se o servidor do link está mesmo no ar ANTES de navegar (senão a
@@ -199,7 +205,7 @@ async function tentarLinkAutomatico(geracao, tentativa) {
     "(ou digite um endereço manual acima).");
   let link = await detectarLinkAtual();
   if (geracao !== buscaLinkGeracao) return;
-  if (!link && config.server_url && config.server_url.includes("trycloudflare.com")) {
+  if (!link && config.server_url && usaLinkDeTunel(config.server_url)) {
     // Sem link novo publicado (GitHub fora?): o salvo pode estar no ar.
     link = config.server_url;
   }

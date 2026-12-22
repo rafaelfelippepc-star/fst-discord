@@ -42,7 +42,7 @@ use tauri::{
     AppHandle, Manager, RunEvent, State, UserAttentionType, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
-use tauri::webview::PageLoadEvent;
+use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
@@ -196,7 +196,37 @@ fn load_config(app: &AppHandle) -> Config {
     if let Ok(path) = config_path(app) {
         if let Ok(text) = std::fs::read_to_string(&path) {
             match serde_json::from_str::<Config>(&text) {
-                Ok(cfg) => return cfg,
+                Ok(mut cfg) => {
+                    // Item 75: config gravada/adulterada nao entra
+                    // crua — endereco invalido volta ao padrao local,
+                    // atalho/botao desconhecido e limpo (com log).
+                    match validar_server_url(&cfg.server_url) {
+                        Ok(v) => cfg.server_url = v,
+                        Err(e) => {
+                            log_diag(app, &format!(
+                                "server_url salvo inválido ({e}); usando http://localhost:3000"));
+                            cfg.server_url = "http://localhost:3000".into();
+                        }
+                    }
+                    for (nome, campo) in [
+                        ("ptt_shortcut", &mut cfg.ptt_shortcut),
+                        ("mute_shortcut", &mut cfg.mute_shortcut),
+                        ("deafen_shortcut", &mut cfg.deafen_shortcut),
+                    ] {
+                        if !atalho_acelerador_valido(campo) {
+                            log_diag(app, &format!(
+                                "{nome} salvo inválido ({campo:?}); limpo"));
+                            campo.clear();
+                        }
+                    }
+                    if !ptt_mouse_valido(&cfg.ptt_mouse) {
+                        log_diag(app, &format!(
+                            "ptt_mouse salvo inválido ({:?}); limpo", cfg.ptt_mouse));
+                        cfg.ptt_mouse.clear();
+                    }
+                    cfg.game_extra = sanitizar_jogos_extra(cfg.game_extra);
+                    return cfg;
+                }
                 Err(e) => {
                     // Arquivo corrompido (ex.: queda de energia numa
                     // versão antiga sem escrita atômica): guarda uma
@@ -464,10 +494,13 @@ fn atalhos_diferem(a: &Config, b: &Config) -> bool {
 
 /// Injeta um evento na página do FST (janela principal).
 fn dispatch_to_page(app: &AppHandle, js: &str) {
+    // Item 75: sem log por evento (PTT apertar/soltar enchia o log e
+    // fazia I/O no caminho do atalho); so falha fica registrada.
     match app.get_webview_window("main") {
         Some(window) => {
-            let r = window.eval(js);
-            log_diag(app, &format!("dispatch para a página: {js} -> {r:?}"));
+            if let Err(e) = window.eval(js) {
+                log_diag(app, &format!("dispatch para a página falhou: {e}"));
+            }
         }
         None => log_diag(app, "dispatch: janela principal não encontrada"),
     }
@@ -869,6 +902,24 @@ static ABERTURA_MINIMIZADA: std::sync::atomic::AtomicBool =
 
 fn show_main(app: &AppHandle) {
     ABERTURA_MINIMIZADA.store(false, std::sync::atomic::Ordering::SeqCst);
+    // Item 12: principal destruida (ex.: fechada com configuracoes
+    // aberta numa versao antiga) nao deixa Abrir/Mutar da bandeja
+    // mortos — recria a janela e navega p/ o servidor salvo.
+    if app.get_webview_window("main").is_none() {
+        match criar_janela_principal(app) {
+            Ok(window) => {
+                let salvo = config_do_app(app).server_url;
+                if let Ok(url) = salvo.trim().parse::<tauri::Url>() {
+                    if !salvo.contains("trycloudflare.com")
+                        && !salvo.contains("ngrok")
+                    {
+                        let _ = window.navigate(url);
+                    }
+                }
+            }
+            Err(e) => log_diag(app, &format!("não consegui recriar a janela principal: {e}")),
+        }
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -881,6 +932,446 @@ fn show_main(app: &AppHandle) {
     disparar_atualizacao_pendente(app);
 }
 
+
+// ---------------------------------------------------------------------------
+// Etapa D (6/29/75): quem pode chamar comando do app, navegacao e limites
+// ---------------------------------------------------------------------------
+// A capability remote-fst libera os comandos p/ QUALQUER subdominio de
+// tunel (trycloudflare/ngrok/duckdns): o Tauri nao sabe qual e o
+// servidor do usuario. Quem confere e o Rust, a cada comando vindo da
+// pagina: a URL ATUAL da janela principal tem que ser a do servidor
+// SALVO (config.server_url, gravado pelo conectar/link automatico).
+// Um FST alheio (ou site qualquer num tunel) aberto na janela nao
+// registra atalho global, nao mexe em presenca/voz/bandeja nem pede
+// atualizacao. Comando local (get/save/connect/open_config) so da
+// tela local do app (tauri:// ou janela de configuracoes).
+
+/// Origem comparavel (esquema, host minusculo, porta efetiva).
+fn origem_de(url: &tauri::Url) -> Option<(String, String, u16)> {
+    let scheme = url.scheme().to_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = url.host_str()?.trim_end_matches('.').to_lowercase();
+    if host.is_empty() || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let porta = url.port().unwrap_or(if scheme == "https" { 443 } else { 80 });
+    Some((scheme, host, porta))
+}
+
+/// Duas origens sao o mesmo servidor? localhost e 127.0.0.1 (e ::1)
+/// na mesma porta/esquema contam como o mesmo (o usuario pode ter
+/// salvo um e a pagina estar no outro).
+fn mesma_origem(a: &tauri::Url, b: &tauri::Url) -> bool {
+    let (Some((sa, ha, pa)), Some((sb, hb, pb))) = (origem_de(a), origem_de(b)) else {
+        return false;
+    };
+    if sa != sb || pa != pb {
+        return false;
+    }
+    let loopback = |h: &str| matches!(h, "localhost" | "127.0.0.1" | "::1");
+    ha == hb || (loopback(&ha) && loopback(&hb))
+}
+
+/// URL da tela local do app (configuracoes embutida)?
+fn url_local_do_app(url: &tauri::Url) -> bool {
+    matches!(url.scheme(), "tauri" | "about" | "blob" | "data")
+        || url.host_str() == Some("tauri.localhost")
+}
+
+/// Configuracao valendo, a partir do AppHandle (handlers/comandos).
+fn config_do_app(app: &AppHandle) -> Config {
+    // try_state: handler pode disparar antes do setup registrar o
+    // estado (segunda abertura muito cedo) — padrao, nunca panic.
+    match app.try_state::<AppState>() {
+        Some(state) => state
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+        None => Config::default(),
+    }
+}
+
+/// A janela chamadora pode usar comando da PAGINA do servidor?
+/// Janela de configuracoes (local) nao; janela principal so se a URL
+/// atual for a do servidor salvo. Tela local na principal (busca do
+/// link) nao chama esses comandos — recusar e o comportamento certo.
+fn pagina_do_servidor_salvo(
+    app: &AppHandle,
+    window: &WebviewWindow,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("comando só da janela principal".into());
+    }
+    let atual = window
+        .url()
+        .map_err(|_| "não consegui ler o endereço atual da janela".to_string())?;
+    if url_local_do_app(&atual) {
+        return Err("comando só da página do servidor conectado".into());
+    }
+    let salvo = config_do_app(app).server_url;
+    let salvo_url: tauri::Url = salvo
+        .trim()
+        .parse()
+        .map_err(|_| "nenhum servidor salvo para conferir a origem".to_string())?;
+    if mesma_origem(&atual, &salvo_url) {
+        Ok(())
+    } else {
+        log_diag(
+            app,
+            &format!(
+                "comando recusado: página atual ({}) não é o servidor salvo ({})",
+                atual.origin().ascii_serialization(),
+                salvo_url.origin().ascii_serialization()
+            ),
+        );
+        Err("esta página não é o servidor salvo no aplicativo".into())
+    }
+}
+
+/// Comando LOCAL (configuracao/conectar): so da tela embutida do app
+/// (janela de configuracoes ou principal ainda na tela local). Pagina
+/// remota nunca le/grava configuracao nem troca o servidor.
+fn somente_tela_local(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() == "config" {
+        return Ok(());
+    }
+    let atual = window
+        .url()
+        .map_err(|_| "não consegui ler o endereço atual da janela".to_string())?;
+    if window.label() == "main" && url_local_do_app(&atual) {
+        Ok(())
+    } else {
+        Err("comando só da tela de configurações do aplicativo".into())
+    }
+}
+
+/// Rate limit simples por comando da pagina (item 6): devolve true se
+/// pode executar agora (e marca). Chamadas identicas/idempotentes sao
+/// tratadas antes, sem consumir o limite.
+static COMANDO_ULTIMA: Mutex<Vec<(&'static str, std::time::Instant)>> =
+    Mutex::new(Vec::new());
+fn comando_rate_ok(nome: &'static str, minimo_ms: u64) -> bool {
+    let agora = std::time::Instant::now();
+    let mut lista = COMANDO_ULTIMA.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, ultimo)) = lista.iter_mut().find(|(n, _)| *n == nome) {
+        if agora.duration_since(*ultimo)
+            < std::time::Duration::from_millis(minimo_ms)
+        {
+            return false;
+        }
+        *ultimo = agora;
+        return true;
+    }
+    lista.push((nome, agora));
+    true
+}
+
+/// Valida/normaliza o endereco do servidor (item 75): http/https com
+/// host, sem usuario/senha embutidos, sem espaco/controle, tamanho
+/// limitado. Vazio e permitido (busca automatica do link). Devolve o
+/// texto normalizado (sem barra final).
+fn validar_server_url(bruto: &str) -> Result<String, String> {
+    let url = bruto.trim();
+    if url.is_empty() {
+        return Ok(String::new());
+    }
+    if url.len() > 2048 || url.chars().any(|c| c.is_control() || c == ' ') {
+        return Err("Endereço do servidor inválido (muito longo ou com espaços).".into());
+    }
+    let parsed: tauri::Url = url
+        .parse()
+        .map_err(|_| format!("Endereço inválido: \"{url}\""))?;
+    if origem_de(&parsed).is_none() {
+        return Err(
+            "O endereço precisa ser http:// ou https:// com um host, sem usuário/senha embutidos."
+                .into(),
+        );
+    }
+    Ok(url.trim_end_matches('/').to_string())
+}
+
+/// Atalho da janelinha (formato acelerador) valido? Tecla unica
+/// conhecida ou combinacao com modificadores conhecidos; texto
+/// limitado. Letra comum SOZINHA continua valendo quando e o proprio
+/// usuario que escolhe na tela local/pagina do servidor salvo (o
+/// padrao do PTT e a tecla V) — o que o item 6 fecha e pagina
+/// alheia registrando, nao a escolha do dono.
+fn atalho_acelerador_valido(texto: &str) -> bool {
+    let texto = texto.trim();
+    if texto.is_empty() {
+        return true;
+    }
+    if texto.len() > 40 {
+        return false;
+    }
+    let partes: Vec<&str> = texto.split('+').collect();
+    let (tecla, mods) = partes.split_last().unwrap();
+    if tecla.is_empty()
+        || !mods
+            .iter()
+            .all(|m| matches!(*m, "Ctrl" | "Alt" | "Shift" | "Super" | "Command"))
+    {
+        return false;
+    }
+    // mesma lista de teclas que a pagina sabe mandar, no formato
+    // acelerador (letra, digito, F1-F24, nomeadas, pontuacao)
+    let tecla_ok = (tecla.len() == 1
+        && tecla.chars().all(|c| c.is_ascii_alphanumeric()
+            || "-=[];',./\\`".contains(c)))
+        || (tecla.starts_with('F')
+            && tecla[1..].parse::<u32>().map(|n| (1..=24).contains(&n)).unwrap_or(false))
+        || (tecla.starts_with("Num")
+            && tecla[3..].len() == 1
+            && tecla[3..].chars().all(|c| c.is_ascii_digit()))
+        || matches!(
+            *tecla,
+            "Space" | "Enter" | "Tab" | "CapsLock" | "Home" | "End"
+                | "PageUp" | "PageDown" | "Insert" | "Pause" | "ScrollLock"
+                | "Up" | "Down" | "Left" | "Right"
+        );
+    tecla_ok && Shortcut::from_str(texto).is_ok()
+}
+
+/// Botao do mouse do PTT: so os conhecidos (ou vazio).
+fn ptt_mouse_valido(texto: &str) -> bool {
+    matches!(texto.trim(), "" | "Mouse2" | "Mouse3" | "Mouse4" | "Mouse5")
+}
+
+/// Abre link externo no navegador do sistema (item 29): so
+/// http/https/mailto/tel, sem shell (argumento unico; no Windows,
+/// ShellExecute). Link da pagina nunca navega a janela do FST p/ fora.
+fn abrir_externo(app: &AppHandle, url: &tauri::Url) {
+    if !matches!(url.scheme(), "http" | "https" | "mailto" | "tel") {
+        log_diag(app, &format!("link externo recusado (esquema {}): {url}", url.scheme()));
+        return;
+    }
+    let alvo = url.to_string();
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let verbo: Vec<u16> = "open\0".encode_utf16().collect();
+        let arquivo: Vec<u16> = alvo.encode_utf16().chain(std::iter::once(0)).collect();
+        let r = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verbo.as_ptr(),
+                arquivo.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (r as isize) <= 32 {
+            log_diag(app, &format!("não consegui abrir o link externo {alvo} (ShellExecute={})", r as isize));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let programa = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        if let Err(e) = std::process::Command::new(programa).arg(&alvo).spawn() {
+            log_diag(app, &format!("não consegui abrir o link externo {alvo}: {e}"));
+        }
+    }
+}
+
+/// Nome de arquivo seguro p/ download (item 29): sem caminho, sem
+/// caracteres proibidos no Windows, sem nome reservado, limitado.
+fn nome_download_seguro(bruto: &str) -> String {
+    let base = bruto
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('.')
+        .trim()
+        .to_string();
+    let limpo: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(120)
+        .collect();
+    let limpo = limpo.trim().trim_matches('.').trim().to_string();
+    if limpo.is_empty() {
+        return "download".into();
+    }
+    let tronco = limpo.split('.').next().unwrap_or("").to_uppercase();
+    if matches!(tronco.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (tronco.len() == 4
+            && (tronco.starts_with("COM") || tronco.starts_with("LPT"))
+            && tronco[3..].chars().all(|c| c.is_ascii_digit()))
+    {
+        return format!("_{limpo}");
+    }
+    limpo
+}
+
+/// Destino unico na pasta de downloads (nao sobrescreve arquivo).
+fn destino_download_unico(pasta: &std::path::Path, nome: &str) -> PathBuf {
+    let nome = nome_download_seguro(nome);
+    let candidato = pasta.join(&nome);
+    if !candidato.exists() {
+        return candidato;
+    }
+    let (tronco, ext) = match nome.rsplit_once('.') {
+        Some((t, e)) if !t.is_empty() && e.len() <= 10 => (t.to_string(), format!(".{e}")),
+        _ => (nome.clone(), String::new()),
+    };
+    for i in 1..1000 {
+        let candidato = pasta.join(format!("{tronco} ({i}){ext}"));
+        if !candidato.exists() {
+            return candidato;
+        }
+    }
+    pasta.join(format!("{tronco} ({}){ext}", std::process::id()))
+}
+
+/// Navegacao da janela principal pode ir p/ esta URL? (item 29)
+/// Tela local, blob/data/about e o servidor SALVO: sim. Qualquer
+/// outro http/https: abre no navegador do sistema e a janela fica
+/// no FST (link de mensagem nao sequestra o app). Esquema estranho:
+/// recusado. O conectar grava o servidor salvo ANTES de navegar,
+/// entao trocar de servidor continua funcionando.
+fn navegacao_permitida(app: &AppHandle, url: &tauri::Url) -> bool {
+    if url_local_do_app(url) {
+        return true;
+    }
+    if matches!(url.scheme(), "http" | "https") {
+        let salvo = config_do_app(app).server_url;
+        if let Ok(salvo_url) = salvo.trim().parse::<tauri::Url>() {
+            if mesma_origem(url, &salvo_url) {
+                return true;
+            }
+        }
+        abrir_externo(app, url);
+        return false;
+    }
+    if matches!(url.scheme(), "mailto" | "tel") {
+        abrir_externo(app, url);
+    } else {
+        log_diag(app, &format!("navegação recusada (esquema {}): {url}", url.scheme()));
+    }
+    false
+}
+
+/// Download pode comecar? (item 29) Anexo/backup saem como blob da
+/// propria pagina ou link do servidor salvo; download de origem
+/// alheia nao comeca em silencio dentro do app.
+fn download_permitido(app: &AppHandle, url: &tauri::Url) -> bool {
+    if matches!(url.scheme(), "blob" | "data") || url_local_do_app(url) {
+        return true;
+    }
+    if matches!(url.scheme(), "http" | "https") {
+        let salvo = config_do_app(app).server_url;
+        if let Ok(salvo_url) = salvo.trim().parse::<tauri::Url>() {
+            return mesma_origem(url, &salvo_url);
+        }
+    }
+    false
+}
+
+
+/// Janela principal criada em codigo (nao no tauri.conf) p/ ter os
+/// handlers que o Tauri so expoe no builder (item 29):
+/// - on_navigation: link externo abre no navegador do sistema, a
+///   janela fica no servidor salvo (navegacao_permitida);
+/// - on_new_window: target=_blank/window.open nunca cria janela do
+///   app sem guarda — externo vai p/ o navegador, resto e negado;
+/// - on_download: anexo/backup (blob ou servidor salvo) baixa p/ a
+///   pasta de downloads com nome seguro e sem sobrescrever, com
+///   aviso ao terminar; origem alheia nao baixa em silencio.
+/// confirm()/alert() nativos: o Tauri/wry nao expoe handler de
+/// dialogo JS — quem mostra e o WebView2 (comportamento padrao).
+fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
+    let handle_nav = app.clone();
+    let handle_new = app.clone();
+    let handle_dl = app.clone();
+    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("FST - Discord caseiro")
+        .inner_size(1280.0, 800.0)
+        .min_inner_size(800.0, 560.0)
+        .visible(false)
+        .on_navigation(move |url| navegacao_permitida(&handle_nav, url))
+        .on_new_window(move |url, _features| {
+            if matches!(url.scheme(), "http" | "https" | "mailto" | "tel")
+                && !download_permitido(&handle_new, &url)
+            {
+                abrir_externo(&handle_new, &url);
+            } else {
+                log_diag(
+                    &handle_new,
+                    &format!("nova janela negada (link fica na janela principal): {url}"),
+                );
+            }
+            NewWindowResponse::Deny
+        })
+        .on_download(move |_webview, event| match event {
+            DownloadEvent::Requested { url, destination } => {
+                if !download_permitido(&handle_dl, &url) {
+                    log_diag(&handle_dl, &format!("download recusado (origem alheia): {url}"));
+                    return false;
+                }
+                let pasta = handle_dl
+                    .path()
+                    .download_dir()
+                    .unwrap_or_else(|_| {
+                        handle_dl
+                            .path()
+                            .app_config_dir()
+                            .unwrap_or_else(|_| PathBuf::from("."))
+                    });
+                let _ = std::fs::create_dir_all(&pasta);
+                let nome = destination
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|n| !n.trim().is_empty())
+                    .or_else(|| {
+                        url.path_segments()
+                            .and_then(|mut seg| seg.next_back().map(|v| v.to_string()))
+                            .filter(|n| !n.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| "download".into());
+                *destination = destino_download_unico(&pasta, &nome);
+                log_diag(&handle_dl, &format!("download iniciado: {}", destination.display()));
+                true
+            }
+            DownloadEvent::Finished { url, path, success } => {
+                log_diag(
+                    &handle_dl,
+                    &format!("download {}: {url} -> {path:?}",
+                        if success { "concluído" } else { "falhou" }),
+                );
+                if success {
+                    use tauri_plugin_notification::NotificationExt;
+                    let nome = path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "arquivo".into());
+                    let _ = handle_dl
+                        .notification()
+                        .builder()
+                        .title("FST — download concluído")
+                        .body(format!("{nome} salvo na pasta de downloads."))
+                        .show();
+                }
+                true
+            }
+            _ => true,
+        })
+        .build()
+        .map_err(|e| format!("não consegui criar a janela principal: {e}"))
+}
+
 fn open_config_window(app: &AppHandle) -> Result<(), String> {
     // Instância única: clicar de novo só traz a mesma janela para a
     // frente (mostra, desminimiza e foca) — nunca abre outra.
@@ -890,10 +1381,24 @@ fn open_config_window(app: &AppHandle) -> Result<(), String> {
         let _ = window.set_focus();
         return Ok(());
     }
+    let handle_nav = app.clone();
     WebviewWindowBuilder::new(app, "config", WebviewUrl::App("index.html".into()))
         .title("FST — Configurações do aplicativo")
+        // Configuracoes e tela local: link externo abre no navegador,
+        // a janela nunca navega p/ fora (item 29, irmao da principal)
+        .on_navigation(move |url| {
+            if url_local_do_app(url) {
+                true
+            } else {
+                abrir_externo(&handle_nav, url);
+                false
+            }
+        })
+        .on_new_window(|_url, _features| NewWindowResponse::Deny)
         .inner_size(560.0, 760.0)
-        .resizable(false)
+        .min_inner_size(420.0, 520.0)
+        .resizable(true)
+        .center()
         .build()
         .map_err(|e| format!("não consegui abrir as configurações: {e}"))?;
     Ok(())
@@ -919,20 +1424,34 @@ fn guardar_config(state: &State<'_, AppState>, cfg: Config) {
 /// "minimizado" não precisa re-registrar nada. Erro aqui não bloqueia
 /// salvar, mas fica no log (antes ia só p/ stderr, invisível no app).
 fn aplicar_autostart(app: &AppHandle, cfg: &Config) {
+    // Item 75: sincroniza nos dois sentidos e so mexe se diferir —
+    // entrada orfa (config desligada mas registro no Windows sobrou
+    // de versao antiga/manual) e removida na abertura; entrada
+    // faltando com a opcao ligada e recriada.
     let autolaunch = app.autolaunch();
-    let resultado = if cfg.autostart {
-        autolaunch.enable()
-    } else {
-        autolaunch.disable()
-    };
-    if let Err(e) = resultado {
-        log_diag(app, &format!("autostart não aplicado: {e}"));
+    match autolaunch.is_enabled() {
+        Ok(atual) if atual == cfg.autostart => {}
+        Ok(_) => {
+            let resultado = if cfg.autostart {
+                autolaunch.enable()
+            } else {
+                autolaunch.disable()
+            };
+            if let Err(e) = resultado {
+                log_diag(app, &format!("autostart não aplicado: {e}"));
+            }
+        }
+        Err(e) => log_diag(app, &format!("autostart não conferido: {e}")),
     }
 }
 
 #[tauri::command]
-fn get_config(state: State<'_, AppState>) -> Config {
-    config_atual(&state)
+fn get_config(
+    state: State<'_, AppState>,
+    window: WebviewWindow,
+) -> Result<Config, String> {
+    somente_tela_local(&window)?;
+    Ok(config_atual(&state))
 }
 
 /// Salva a configuração vinda da janelinha do app, MESCLANDO sobre a
@@ -949,11 +1468,27 @@ fn get_config(state: State<'_, AppState>) -> Config {
 fn save_config(
     app: AppHandle,
     state: State<'_, AppState>,
+    window: WebviewWindow,
     config: ConfigJanela,
 ) -> Result<String, String> {
+    somente_tela_local(&window)?;
     let _escrita = travar_escrita_config();
     let antigo = config_atual(&state);
-    let config = mesclar_config_janela(&antigo, &config);
+    let mut config = mesclar_config_janela(&antigo, &config);
+    // Item 75/6: endereco e atalhos validados antes de gravar/aplicar
+    config.server_url = validar_server_url(&config.server_url)?;
+    for (nome, campo) in [
+        ("apertar para falar", &config.ptt_shortcut),
+        ("mutar", &config.mute_shortcut),
+        ("ensurdecer", &config.deafen_shortcut),
+    ] {
+        if !atalho_acelerador_valido(campo) {
+            return Err(format!("Atalho de {nome} inválido: \"{campo}\""));
+        }
+    }
+    if !ptt_mouse_valido(&config.ptt_mouse) {
+        return Err(format!("Botão do mouse inválido: \"{}\"", config.ptt_mouse));
+    }
     // Trocou a tecla/botão do PTT: solta antes de aplicar, para não
     // ficar preso falando se o antigo estava apertado (ver
     // soltar_ptt_preventivo). Salvar sem trocar o PTT não mexe em nada.
@@ -995,9 +1530,10 @@ fn connect(
     window: WebviewWindow,
     url: String,
 ) -> Result<(), String> {
-    let url = url.trim().to_string();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("O endereço precisa começar com http:// ou https://".into());
+    somente_tela_local(&window)?;
+    let url = validar_server_url(&url)?;
+    if url.is_empty() {
+        return Err("Digite o endereço do servidor.".into());
     }
     let parsed: tauri::Url = url
         .parse()
@@ -1014,9 +1550,11 @@ fn connect(
             Err(e) => log_diag(&app, &format!("conectar: endereço não salvo: {e}")),
         }
     }
-    let main = app
-        .get_webview_window("main")
-        .ok_or("janela principal não encontrada")?;
+    // Item 12: principal destruida e recriada, nao erro morto
+    let main = match app.get_webview_window("main") {
+        Some(w) => w,
+        None => criar_janela_principal(&app)?,
+    };
     zerar_estado_voz("conectar em outro endereço");
     main.navigate(parsed)
         .map_err(|e| format!("não consegui abrir o endereço: {e}"))?;
@@ -1096,10 +1634,41 @@ fn acelerador_de_codigo(code: &str) -> Option<String> {
 fn set_global_shortcuts(
     app: AppHandle,
     state: State<'_, AppState>,
+    window: WebviewWindow,
     ptt: String,
     mute: String,
     deafen: String,
 ) -> Result<(), String> {
+    // Item 6: so a pagina do servidor SALVO sincroniza atalho global
+    pagina_do_servidor_salvo(&app, &window)?;
+    if ptt.len() > 40 || mute.len() > 40 || deafen.len() > 40 {
+        return Err("atalho longo demais".into());
+    }
+    // Rate limit: sincronizacao identica a valendo e no-op sem custo;
+    // mudanca de verdade no maximo 1x/segundo (pagina legitima manda
+    // na abertura e quando o usuario troca a tecla).
+    {
+        let atual = config_do_app(&app);
+        let mesmo_mouse = ptt.trim() == atual.ptt_mouse.trim();
+        let mesma_tecla = acelerador_de_codigo(ptt.trim())
+            .map(|a| a == atual.ptt_shortcut.trim())
+            .unwrap_or(false);
+        let mesmos = (mesmo_mouse || mesma_tecla
+            || (ptt.trim().is_empty()
+                && atual.ptt_mouse.is_empty() && atual.ptt_shortcut.is_empty()))
+            && acelerador_de_codigo(mute.trim())
+                .map(|a| a == atual.mute_shortcut.trim())
+                .unwrap_or(mute.trim().is_empty() && atual.mute_shortcut.is_empty())
+            && acelerador_de_codigo(deafen.trim())
+                .map(|a| a == atual.deafen_shortcut.trim())
+                .unwrap_or(deafen.trim().is_empty() && atual.deafen_shortcut.is_empty());
+        if mesmos {
+            return Ok(());
+        }
+    }
+    if !comando_rate_ok("set_global_shortcuts", 1000) {
+        return Err("atalhos sincronizados rápido demais; tente de novo em 1s".into());
+    }
     // Mesma trava de escrita do salvar da janelinha: sincronização da
     // página e salvar manual nunca se atropelam/revertem.
     let _escrita = travar_escrita_config();
@@ -1133,7 +1702,7 @@ fn set_global_shortcuts(
             }
         }
     };
-    if ptt.starts_with("Mouse") {
+    if ptt.starts_with("Mouse") && ptt_mouse_valido(&ptt) {
         cfg.ptt_mouse = ptt.clone();
         cfg.ptt_shortcut = String::new();
     } else if ptt.trim().is_empty() {
@@ -1222,23 +1791,18 @@ fn pedir_rechecagem_presenca() {
 fn set_game_presence(
     app: AppHandle,
     state: State<'_, AppState>,
+    window: WebviewWindow,
     enabled: bool,
     extra: Vec<GameDef>,
 ) -> Result<(), String> {
-    let extra: Vec<GameDef> = extra
-        .into_iter()
-        .filter(|g| {
-            let p = g.process.trim().to_lowercase();
-            p.ends_with(".exe")
-                && p.len() <= 80
-                && p.chars().all(|c| c.is_ascii_alphanumeric() || "._- ".contains(c))
-        })
-        .take(20)
-        .map(|g| GameDef {
-            name: g.name.trim().chars().take(40).collect(),
-            process: g.process.trim().to_lowercase(),
-        })
-        .collect();
+    pagina_do_servidor_salvo(&app, &window)?;
+    if extra.len() > 50 {
+        return Err("jogos extras demais".into());
+    }
+    if !comando_rate_ok("set_game_presence", 250) {
+        return Ok(()); // rajada: a proxima sincronizacao acerta
+    }
+    let extra = sanitizar_jogos_extra(extra);
     // Sob a trava de escrita, relendo o estado atual: só presença de
     // jogo muda aqui, o resto (atalhos etc.) fica como está valendo.
     let _escrita = travar_escrita_config();
@@ -1259,6 +1823,25 @@ fn set_game_presence(
     // para a thread limpar o último jogo guardado na hora.
     pedir_rechecagem_presenca();
     Ok(())
+}
+
+/// Jogos extras validos: processo .exe simples, nome curto, teto 20.
+/// Vale p/ pagina (set_game_presence) e p/ config carregada (75).
+fn sanitizar_jogos_extra(extra: Vec<GameDef>) -> Vec<GameDef> {
+    extra
+        .into_iter()
+        .filter(|g| {
+            let p = g.process.trim().to_lowercase();
+            p.ends_with(".exe")
+                && p.len() <= 80
+                && p.chars().all(|c| c.is_ascii_alphanumeric() || "._- ".contains(c))
+        })
+        .take(20)
+        .map(|g| GameDef {
+            name: g.name.trim().chars().take(40).collect(),
+            process: g.process.trim().to_lowercase(),
+        })
+        .collect()
 }
 
 /// Nomes de processo abertos agora (minúsculos). Windows: tasklist do
@@ -1393,7 +1976,8 @@ fn iniciar_presenca_jogo(app: AppHandle) {
 }
 
 #[tauri::command]
-fn open_config(app: AppHandle) -> Result<(), String> {
+fn open_config(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    somente_tela_local(&window)?;
     open_config_window(&app)
 }
 
@@ -1412,7 +1996,17 @@ fn open_config(app: AppHandle) -> Result<(), String> {
 /// (limpar_aviso_bandeja). Nenhuma permissão notification:* é exposta à
 /// página: ela só chama este comando (capability allow-avisar-bandeja).
 #[tauri::command]
-fn avisar_bandeja(app: AppHandle, titulo: String, texto: String) -> Result<(), String> {
+fn avisar_bandeja(
+    app: AppHandle,
+    window: WebviewWindow,
+    titulo: String,
+    texto: String,
+) -> Result<(), String> {
+    pagina_do_servidor_salvo(&app, &window)?;
+    // Item 6: mencao em rajada nao vira spam de notificacao do sistema
+    if !comando_rate_ok("avisar_bandeja", 3000) {
+        return Ok(());
+    }
     use tauri_plugin_notification::NotificationExt;
     // Título/texto vêm da página remota: limita o tamanho por segurança.
     let titulo: String = titulo.trim().chars().take(80).collect();
@@ -1544,7 +2138,23 @@ fn alguma_janela_visivel(app: &AppHandle) -> bool {
 /// Se há atualização adiada esperando, verifica de novo (a trava de
 /// verificação ignora se já houver uma aberta; a pendência só é limpa
 /// quando o aviso é mostrado/respondido ou some a atualização).
+/// Ultima verificacao automatica disparada (item 75: focar a janela
+/// nao checa a rede toda vez; pendencia espera o intervalo minimo).
+static ULTIMA_VERIFICACAO_AUTO: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 fn disparar_atualizacao_pendente(app: &AppHandle) {
+    {
+        let mut ultima = ULTIMA_VERIFICACAO_AUTO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let agora = std::time::Instant::now();
+        if ultima
+            .map(|t| agora.duration_since(t) < std::time::Duration::from_secs(5 * 60))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        *ultima = Some(agora);
+    }
     let pendente = ATUALIZACAO_PENDENTE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1567,7 +2177,11 @@ fn disparar_atualizacao_pendente(app: &AppHandle) {
 /// são no-op (só a transição p/ fora de voz age, inclusive vindo do
 /// estado zerado por navegação/recarregamento — item 71).
 #[tauri::command]
-fn set_voice_state(app: AppHandle, in_voice: bool) {
+fn set_voice_state(app: AppHandle, window: WebviewWindow, in_voice: bool) {
+    // Item 6: pagina alheia nao adia atualizacao nem solta PTT
+    if pagina_do_servidor_salvo(&app, &window).is_err() {
+        return;
+    }
     let anterior = {
         let mut estado = EM_VOZ.lock().unwrap_or_else(|e| e.into_inner());
         let anterior = *estado;
@@ -1765,7 +2379,18 @@ fn verificar_atualizacao(app: AppHandle, manual: bool) {
 /// o diálogo terminam, então o botão fica desabilitado o tempo todo.
 /// false = já havia uma verificação aberta (nada foi empilhado).
 #[tauri::command]
-async fn verificar_atualizacao_agora(app: AppHandle) -> bool {
+async fn verificar_atualizacao_agora(app: AppHandle, window: WebviewWindow) -> bool {
+    // Item 6: tela local (configuracoes) ou pagina do servidor salvo;
+    // pagina alheia nao dispara dialogo de atualizacao. Rate limit
+    // alem da trava de verificacao aberta.
+    if somente_tela_local(&window).is_err()
+        && pagina_do_servidor_salvo(&app, &window).is_err()
+    {
+        return false;
+    }
+    if !comando_rate_ok("verificar_atualizacao_agora", 5000) {
+        return false;
+    }
     executar_verificacao_atualizacao(app, true).await
 }
 
@@ -1817,10 +2442,8 @@ fn main() {
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
-                    log_diag(
-                        app,
-                        &format!("atalho global disparou: id={} estado={:?}", shortcut.id(), event.state()),
-                    );
+                    // Item 75: sem log por evento de atalho (I/O a
+                    // cada apertar/soltar); registro/falha ja logam.
                     let cfg = app
                         .state::<AppState>()
                         .config
@@ -1886,21 +2509,33 @@ fn main() {
             // argumento --minimized (entradas criadas por versões
             // antigas não tinham; sem isto o próximo boot abriria a
             // janela mesmo com "minimizado" ligado).
-            if cfg.autostart {
-                aplicar_autostart(&handle, &cfg);
-            }
-            // Titulo da janela definido em codigo, so com caracteres
-            // simples: nunca embaralha por codificacao de arquivo.
-            if let Some(main) = handle.get_webview_window("main") {
-                let _ = main.set_title("FST - Discord caseiro");
+            // Sempre sincroniza (item 75): ligado re-registra com
+            // --minimized; desligado remove entrada orfa se sobrou.
+            aplicar_autostart(&handle, &cfg);
+            // Janela principal em codigo (handlers do item 29; o
+            // tauri.conf nao declara janela nenhuma). Etapa E: conf
+            // antigo (pre-2.19.0, com a janela declarada e a chave do
+            // updater preenchida) criaria o label "main" antes e o
+            // builder falharia, derrubando a abertura do app. Nesse
+            // caso reusa a janela do conf (sem os handlers nesta
+            // abertura) e registra; o PUBLICAR/COMPILAR migra o conf
+            // p/ "windows": [] preservando chave/endereco.
+            if handle.get_webview_window("main").is_some() {
+                log_diag(&handle, "janela principal veio do tauri.conf antigo (sem handlers de download/navegacao); publique/compile de novo p/ migrar o conf");
+            } else {
+                criar_janela_principal(&handle)
+                    .map_err(|e| e.to_string())?;
             }
 
             // Já tem servidor salvo: conecta direto na abertura — exceto
-            // link de túnel (trycloudflare), que muda a cada ligação:
-            // nesse caso a página local detecta o link atual publicado
-            // no repositório e conecta sozinha (ver desktop/src/main.js).
+            // link de túnel (trycloudflare/ngrok), que muda a cada
+            // ligação: nesse caso a página local detecta o link atual
+            // publicado e conecta sozinha (ver desktop/src/main.js).
+            // Item 11: ngrok salvo morto tambem nao navega direto p/
+            // pagina de erro sem busca (antes so trycloudflare).
             if !cfg.server_url.trim().is_empty()
                 && !cfg.server_url.contains("trycloudflare.com")
+                && !cfg.server_url.contains("ngrok")
             {
                 if let (Some(main), Ok(url)) = (
                     handle.get_webview_window("main"),
@@ -2032,12 +2667,22 @@ fn main() {
                         api.prevent_close();
                         let _ = window.hide();
                     } else {
-                        // Vai fechar de verdade: PTT apertado não fica
-                        // preso na página que está saindo.
+                        // Item 12: fechar a principal SEM bandeja
+                        // encerra o app de verdade, mesmo com a
+                        // janela de configuracoes aberta (antes ela
+                        // segurava o processo vivo com Abrir/Mutar
+                        // mortos). PTT solto antes de sair.
+                        api.prevent_close();
                         soltar_ptt_preventivo(
                             window.app_handle(),
                             "janela principal fechando",
                         );
+                        if let Some(config) =
+                            window.app_handle().get_webview_window("config")
+                        {
+                            let _ = config.close();
+                        }
+                        window.app_handle().exit(0);
                     }
                 }
                 if let WindowEvent::Destroyed = event {
@@ -2208,5 +2853,43 @@ mod testes {
         let b = Config { ptt_shortcut: "F10".into(), ..Default::default() };
         assert!(atalhos_diferem(&a, &b));
         assert!(!atalhos_diferem(&a, &a.clone()));
+    }
+
+    #[test]
+    fn etapa_d_origem_url_e_download() {
+        // mesma origem: exata, loopback equivalente, porta/esquema nao
+        let a: tauri::Url = "https://abc-def-ghi.trycloudflare.com".parse().unwrap();
+        let b: tauri::Url = "https://abc-def-ghi.trycloudflare.com/chat".parse().unwrap();
+        let c: tauri::Url = "https://outro.trycloudflare.com".parse().unwrap();
+        assert!(mesma_origem(&a, &b));
+        assert!(!mesma_origem(&a, &c));
+        let l1: tauri::Url = "http://localhost:3000".parse().unwrap();
+        let l2: tauri::Url = "http://127.0.0.1:3000".parse().unwrap();
+        let l3: tauri::Url = "http://127.0.0.1:3001".parse().unwrap();
+        assert!(mesma_origem(&l1, &l2));
+        assert!(!mesma_origem(&l1, &l3));
+        // server_url validado (75)
+        assert_eq!(validar_server_url(" https://x.ngrok-free.app/ ").unwrap(),
+                   "https://x.ngrok-free.app");
+        assert_eq!(validar_server_url("").unwrap(), "");
+        assert!(validar_server_url("javascript:alert(1)").is_err());
+        assert!(validar_server_url("https://user:pass@x.example").is_err());
+        assert!(validar_server_url("http://").is_err());
+        assert!(validar_server_url("https://x.example/com espaco").is_err());
+        // atalho validado (6): formato conhecido, lixo nao
+        assert!(atalho_acelerador_valido("F9"));
+        assert!(atalho_acelerador_valido("Ctrl+Shift+M"));
+        assert!(atalho_acelerador_valido("V"));
+        assert!(!atalho_acelerador_valido("Ctrl+"));
+        assert!(!atalho_acelerador_valido("Win+V"));
+        assert!(!atalho_acelerador_valido("TeclaInventada"));
+        assert!(ptt_mouse_valido("Mouse4") && !ptt_mouse_valido("Mouse9"));
+        // download nome seguro (29)
+        assert_eq!(nome_download_seguro("../../etc/passwd.txt"), "passwd.txt");
+        assert_eq!(nome_download_seguro("a<b>c:d?.png"), "a_b_c_d_.png");
+        assert_eq!(nome_download_seguro("CON.txt"), "_CON.txt");
+        assert_eq!(nome_download_seguro(""), "download");
+        assert_eq!(nome_download_seguro("fst-backup-2026-12-22.json"),
+                   "fst-backup-2026-12-22.json");
     }
 }

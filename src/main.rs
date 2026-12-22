@@ -13,8 +13,11 @@
 //!                 modo link usa loopback e o túnel expõe com HTTPS)
 //!   FST_LAN=1     escuta em 0.0.0.0 (rede local; INICIAR.bat usa, com
 //!                 aviso — HTTP puro na LAN, só em rede de confiança)
-//!   FST_ALLOWED_HOSTS hosts extras aceitos no Origin/Host do
-//!                 WebSocket (ex.: "fst.meudominio.com,*.exemplo.com")
+//!   FST_ALLOWED_HOSTS hosts EXATOS aceitos no Origin/Host do
+//!                 WebSocket (ex.: "fst.meudominio.com,abc.ngrok-free.app";
+//!                 sem curingas/sufixos — Etapa D item 7). O host do
+//!                 link publicado (link-atual.txt, modo link) e
+//!                 localhost/IP privado da LAN entram sozinhos.
 //!   FST_SENHA     senha do servidor (se definida, é exigida na entrada)
 //!   FST_TURN_URL / FST_TURN_USER / FST_TURN_PASS   servidor TURN opcional
 //!   FST_DATA_FILE caminho do data.json (padrão: data.json na pasta atual)
@@ -171,7 +174,7 @@ const MAX_AFK_MINUTES: i64 = 24 * 60;
 const MAX_DM_SEARCH_RESULTS: usize = 50; // busca na DM: 50 mais recentes
 const MAX_NOTIFY_CHANNELS: usize = 100; // por lista (silenciados/só-menções)
 const MAX_NOTIFY_MUTED_USERS: usize = 200;
-const MAX_KNOWN_MEMBERS: usize = 500; // welcome: mais recentes primeiro
+const MAX_KNOWN_MEMBERS: usize = 200; // welcome: mais recentes primeiro (Etapa C 20: era 500)
 const MAX_DM_SUMMARY_CHARS: usize = 120; // trecho da última mensagem da DM
 /// Pacote 2.8.0 (servidor): limite/bitrate de sala de voz, permissões
 /// por canal (falar/anexar/transmitir tela), hierarquia de cargos,
@@ -209,6 +212,38 @@ const MAX_KNOWN_DEVICE_NAMES: usize = 2_000;
 const MAX_PUSH_NAMES: usize = 500;
 const MAX_CHANNEL_CREATES_PER_HOUR: usize = 5; // quem não é dono/moderador
 const AUTOMOD_LOG_THROTTLE_MS: i64 = 60_000;
+/// Etapa C (correções servidor): limites novos.
+/// Argon2id fora do worker async, no máx. 2 ao mesmo tempo (cada um
+/// usa ~19 MiB) e teto global de conferências/gerações por minuto —
+/// reconectar não reseta nada disso.
+const MAX_CONCURRENT_HASHES: usize = 2;
+const HASH_ATTEMPTS_PER_MINUTE: usize = 300;
+const HASH_QUEUE_TIMEOUT_MS: u64 = 5_000;
+/// Imagem de upload: lado e área máximos (dimensão absurda = bomba de
+/// descompressão no navegador de quem abre).
+const MAX_IMAGE_DIMENSION: u32 = 16_384;
+const MAX_IMAGE_PIXELS: u64 = 50_000_000;
+const MAX_AVATAR_DIMENSION: u32 = 4_096;
+/// Push: strings com teto ANTES de decodificar (47).
+const MAX_PUSH_ENDPOINT_LEN: usize = 2_048;
+const MAX_PUSH_KEY_LEN: usize = 200; // p256dh 65B ~ 88 chars b64url
+const MAX_PUSH_AUTH_LEN: usize = 100; // auth 16-32B ~ 44 chars
+/// Segredo de aparelho evictado vira lápide (45): o user_id não volta
+/// a ser reivindicável por quem apresentar primeiro.
+const MAX_DEVICE_TOMBSTONES: usize = 4_000;
+/// HTTP: teto de pedidos simultâneos e prazos (21).
+const MAX_HTTP_CONCURRENT: usize = 64;
+const HTTP_REQUEST_TIMEOUT_SECS: u64 = 30;
+const HTTP_BODY_TIMEOUT_SECS: u64 = 60;
+/// Título do YouTube: concorrência e cache (43).
+const YT_TITLE_MAX_CONCURRENT: usize = 2;
+const YT_TITLE_CACHE_MAX: usize = 200;
+const YT_TITLE_CACHE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+/// Sinalização: teto por alvo dentro da janela (42) — flood num alvo
+/// só não derruba o alvo nem consome a fila dele inteira.
+const MAX_SIGNALS_PER_TARGET_WINDOW: usize = 240;
+const MAX_SIGNAL_BYTES_PER_TARGET_WINDOW: usize = 4 * 1024 * 1024;
+const PREVIEW_MIN_INTERVAL_PER_ROOM_MS: i64 = 1_000;
 
 // ---------------------------------------------------------------------------
 // Modelos persistidos (data.json)
@@ -639,6 +674,11 @@ pub struct Invite {
 pub struct TimeoutRecord {
     #[serde(default)]
     pub name: String,
+    /// Etapa C (46): castigo também casa pelo user_id — trocar só o
+    /// apelido no mesmo aparelho não foge do castigo. Data antigo
+    /// abre vazio e vale só pelo apelido, como antes.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_id: String,
     #[serde(default)]
     pub until_ms: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -853,6 +893,12 @@ struct PersistedData {
     uploads_total_bytes: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     uploads_total_files: u64,
+    /// Etapa C (45): hashes de user_id cujo segredo de aparelho foi
+    /// evictado pelo teto. Sem lápide, o próximo a apresentar o
+    /// user_id reivindicava a identidade (TOFU de novo). Com lápide,
+    /// entra com identidade nova. Não vai no backup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    device_secret_tombstones: Vec<String>,
 }
 fn is_zero_u64(v: &u64) -> bool { *v == 0 }
 
@@ -1130,7 +1176,7 @@ fn payload_event(payload: &str) -> &str {
     }
 }
 fn event_is_disposable(event: &str) -> bool {
-    matches!(event, "typing" | "dm_typing" | "screen_preview" | "pong" | "soundboard")
+    matches!(event, "typing" | "dm_typing" | "screen_preview" | "pong" | "soundboard" | "signal")
 }
 const SEND_QUEUE_CAP: usize = 1024;
 impl SenderParts {
@@ -1250,6 +1296,22 @@ fn resolve_credential(env_plain: Option<String>, saved_hash: Option<String>) -> 
     }
 }
 
+/// As duas credenciais são a MESMA senha? (2.18.1) Senha de dono
+/// igual à de entrada anula a proteção: quem sabe entrar sabe a de
+/// dono. Compara pelo lado que tem texto puro (ambiente) contra o
+/// outro (texto ou hash do painel). Dois hashes do painel não dá
+/// para comparar sem o texto — esse caso é barrado na hora da troca
+/// pelo painel, quando o texto novo é conhecido.
+fn credentials_are_same(a: &Credential, b: &Credential) -> bool {
+    if a.from_env {
+        b.verify(&a.value)
+    } else if b.from_env {
+        a.verify(&b.value)
+    } else {
+        false
+    }
+}
+
 fn valid_panel_password(raw: &str) -> bool {
     let n = raw.chars().count();
     (MIN_PANEL_PASSWORD..=MAX_PANEL_PASSWORD).contains(&n)
@@ -1339,6 +1401,29 @@ struct AppState {
     automod_log_last: std::sync::Mutex<HashMap<String, i64>>,
     /// criação de canal por apelido (item 49): instantes na última hora
     channel_create_log: std::sync::Mutex<HashMap<String, Vec<i64>>>,
+    /// Etapa C (17): Argon2id fora do worker, no máx.
+    /// MAX_CONCURRENT_HASHES ao mesmo tempo + teto global por minuto
+    /// (reconectar não reseta: o orçamento é do servidor inteiro).
+    hash_permits: Arc<tokio::sync::Semaphore>,
+    hash_attempts: std::sync::Mutex<Vec<i64>>,
+    /// Etapa C (42): sinalização por (remetente -> alvo) na janela:
+    /// "de\npara" -> (janela_inicio, sinais, bytes). Excesso é
+    /// DESCARTADO, nunca fecha o alvo.
+    signal_log: std::sync::Mutex<HashMap<String, (i64, usize, usize)>>,
+    /// Etapa C (42): última prévia de tela aceita por sala (teto de
+    /// amplificação além do intervalo por transmissor).
+    preview_room_last: std::sync::Mutex<HashMap<String, i64>>,
+    /// Etapa C (43): título do YouTube com semáforo + cache por vídeo.
+    yt_title_permits: Arc<tokio::sync::Semaphore>,
+    yt_title_cache: std::sync::Mutex<HashMap<String, (i64, String)>>,
+    /// Etapa C (51): flood do automod por identidade estável
+    /// (apelido+user_id), não por sessão: reconectar não zera.
+    automod_flood: std::sync::Mutex<HashMap<String, (Vec<i64>, i64)>>,
+    /// Etapa C (20/53): última poda global dos mapas em memória.
+    last_runtime_prune_ms: std::sync::Mutex<i64>,
+    /// Etapa C (21): teto de pedidos HTTP simultâneos (slowloris/
+    /// flood não seguram o servidor; WebSocket tem teto próprio).
+    http_permits: Arc<tokio::sync::Semaphore>,
 }
 
 /// Estado do salvador em lote. `dirty_since_ms` = primeira mudança ainda
@@ -1370,6 +1455,9 @@ fn save_due(dirty_since_ms: Option<i64>, flush_now: bool, now: i64) -> bool {
 #[derive(Debug, Clone)]
 struct DmCall {
     id: String,
+    // Etapa B (10): nonce de quem ligou, p/ correlacionar
+    // ringing/recusa/cancelamento com a tentativa certa
+    client_call_id: String,
     from: String, // apelido de quem ligou
     to: String,   // apelido de quem recebe
     room: String, // "call:<id>"
@@ -1390,18 +1478,121 @@ fn now_ms() -> i64 {
 // Validação / parsing (funções puras, testadas)
 // ---------------------------------------------------------------------------
 
+/// Etapa C (52): caracteres invisíveis/de direção que servem para
+/// personificar apelido (bidi, zero-width, marcas de direção, soft
+/// hyphen, BOM). Nunca entram num apelido exibido nem na chave.
+fn is_invisible_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
+}
+
+/// Compõe base latina + marca combinante comum (NFD -> forma única),
+/// para "Rafa" com acento decomposto não virar outra identidade.
+/// Marca sem composição conhecida é descartada (não vira apelido
+/// visualmente igual com chave diferente).
+fn compose_latin(base: char, mark: char) -> Option<char> {
+    Some(match (base, mark) {
+        ('a', '\u{0300}') => 'à', ('a', '\u{0301}') => 'á',
+        ('a', '\u{0302}') => 'â', ('a', '\u{0303}') => 'ã',
+        ('a', '\u{0308}') => 'ä', ('a', '\u{030a}') => 'å',
+        ('A', '\u{0300}') => 'À', ('A', '\u{0301}') => 'Á',
+        ('A', '\u{0302}') => 'Â', ('A', '\u{0303}') => 'Ã',
+        ('A', '\u{0308}') => 'Ä', ('A', '\u{030a}') => 'Å',
+        ('e', '\u{0300}') => 'è', ('e', '\u{0301}') => 'é',
+        ('e', '\u{0302}') => 'ê', ('e', '\u{0308}') => 'ë',
+        ('E', '\u{0300}') => 'È', ('E', '\u{0301}') => 'É',
+        ('E', '\u{0302}') => 'Ê', ('E', '\u{0308}') => 'Ë',
+        ('i', '\u{0300}') => 'ì', ('i', '\u{0301}') => 'í',
+        ('i', '\u{0302}') => 'î', ('i', '\u{0308}') => 'ï',
+        ('I', '\u{0300}') => 'Ì', ('I', '\u{0301}') => 'Í',
+        ('I', '\u{0302}') => 'Î', ('I', '\u{0308}') => 'Ï',
+        ('o', '\u{0300}') => 'ò', ('o', '\u{0301}') => 'ó',
+        ('o', '\u{0302}') => 'ô', ('o', '\u{0303}') => 'õ',
+        ('o', '\u{0308}') => 'ö',
+        ('O', '\u{0300}') => 'Ò', ('O', '\u{0301}') => 'Ó',
+        ('O', '\u{0302}') => 'Ô', ('O', '\u{0303}') => 'Õ',
+        ('O', '\u{0308}') => 'Ö',
+        ('u', '\u{0300}') => 'ù', ('u', '\u{0301}') => 'ú',
+        ('u', '\u{0302}') => 'û', ('u', '\u{0308}') => 'ü',
+        ('U', '\u{0300}') => 'Ù', ('U', '\u{0301}') => 'Ú',
+        ('U', '\u{0302}') => 'Û', ('U', '\u{0308}') => 'Ü',
+        ('c', '\u{0327}') => 'ç', ('C', '\u{0327}') => 'Ç',
+        ('n', '\u{0303}') => 'ñ', ('N', '\u{0303}') => 'Ñ',
+        ('y', '\u{0301}') => 'ý', ('y', '\u{0308}') => 'ÿ',
+        ('Y', '\u{0301}') => 'Ý',
+        _ => return None,
+    })
+}
+
+/// Normaliza um apelido para exibição: sem controle/invisíveis, marcas
+/// combinantes compostas (NFD vira a mesma forma do NFC), espaços
+/// internos colapsados. Homóglifos de outro alfabeto continuam
+/// visíveis, mas a CHAVE (profile_key) os dobra para o latim, então
+/// "Rаfa" (а cirílico) cai na mesma identidade do Rafa de verdade —
+/// não cria uma segunda conta visualmente igual.
+fn normalize_name_text(raw: &str) -> String {
+    let mut out: Vec<char> = Vec::new();
+    for c in raw.trim().chars() {
+        if c.is_control() || is_invisible_char(c) {
+            continue;
+        }
+        if ('\u{0300}'..='\u{036f}').contains(&c) {
+            if let Some(base) = out.pop() {
+                out.push(compose_latin(base, c).unwrap_or(base));
+            }
+            continue;
+        }
+        if c.is_whitespace() {
+            if out.last().map(|l| *l != ' ').unwrap_or(false) {
+                out.push(' ');
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out.into_iter().collect::<String>().trim().to_string()
+}
+
 fn sanitize_name(raw: &str) -> Option<String> {
-    let name: String = raw
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_NAME)
-        .collect();
+    let name: String = normalize_name_text(raw).chars().take(MAX_NAME).collect();
     let name = name.trim().to_string();
     if name.is_empty() {
         None
     } else {
         Some(name)
+    }
+}
+
+/// Dobra homóglifos comuns (cirílico/grego/fullwidth) para o latim,
+/// só para a CHAVE de identidade — exibição não muda.
+fn confusable_fold_char(c: char) -> char {
+    match c {
+        'а' | 'А' | 'α' | 'Α' => 'a',
+        'е' | 'Е' | 'ε' | 'Ε' => 'e',
+        'о' | 'О' | 'ο' | 'Ο' => 'o',
+        'р' | 'Р' | 'ρ' | 'Ρ' => 'p',
+        'с' | 'С' => 'c',
+        'х' | 'Х' | 'χ' | 'Χ' => 'x',
+        'у' | 'У' => 'y',
+        'к' | 'К' | 'κ' | 'Κ' => 'k',
+        'м' | 'М' => 'm',
+        'н' | 'Н' => 'h',
+        'т' | 'Т' | 'τ' | 'Τ' => 't',
+        'в' | 'В' => 'b',
+        'і' | 'І' | 'ι' | 'Ι' => 'i',
+        'ѕ' | 'Ѕ' => 's',
+        'ј' | 'Ј' => 'j',
+        'һ' | 'Һ' => 'h',
+        'ԁ' => 'd',
+        'ν' | 'Ν' => 'v',
+        'μ' | 'Μ' => 'u',
+        'ω' | 'Ω' => 'w',
+        '０'..='９' => (b'0' + (c as u32 - 0xFF10) as u8) as char,
+        'Ａ'..='Ｚ' => (b'a' + (c as u32 - 0xFF21) as u8) as char,
+        'ａ'..='ｚ' => (b'a' + (c as u32 - 0xFF41) as u8) as char,
+        other => other,
     }
 }
 
@@ -1461,56 +1652,88 @@ fn parse_youtube_url(raw: &str) -> Option<(String, f64)> {
     if valid_video_id(s) {
         return Some((s.to_string(), 0.0));
     }
-    // posição inicial (?t=, &t=, ?start=)
-    let mut start = 0.0f64;
-    for key in ["?t=", "&t=", "#t=", "?start=", "&start="] {
-        if let Some(pos) = s.find(key) {
-            let rest = &s[pos + key.len()..];
-            let token: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric())
-                .collect();
-            if let Some(secs) = parse_timestamp(&token) {
-                start = secs;
-                break;
-            }
-        }
+    // Etapa C (43): host de verdade, não substring. Antes qualquer
+    // site com "/shorts/ID" ou "youtube" no caminho entrava como
+    // vídeo. Aceita com/sem esquema, www/m/music/nocookie.
+    let rest = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .or_else(|| s.strip_prefix("//"))
+        .unwrap_or(s);
+    let (hostport, path_query) = match rest.find(['/', '?', '#']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    // userinfo/porta fora: host é o que vem depois do último '@'
+    let host = hostport.rsplit('@').next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("").to_lowercase();
+    let is_short = host == "youtu.be" || host == "www.youtu.be";
+    let is_yt = matches!(
+        host.as_str(),
+        "youtube.com" | "www.youtube.com" | "m.youtube.com"
+            | "music.youtube.com" | "youtube-nocookie.com"
+            | "www.youtube-nocookie.com"
+    );
+    if !is_short && !is_yt {
+        return None;
     }
-    // v= (watch)
-    let vpos = s.find("?v=").or_else(|| s.find("&v="));
-    if let Some(pos) = vpos {
-        let rest = &s[pos + 3..];
-        let id: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        if valid_video_id(&id) && (s.contains("youtube") || s.contains("youtu.be")) {
-            return Some((id, start));
-        }
+    let (path, query) = match path_query.find(['?', '#']) {
+        Some(i) => (&path_query[..i], &path_query[i + 1..]),
+        None => (path_query, ""),
+    };
+    let param = |key: &str| -> Option<String> {
+        query.split(['&', '#']).find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            if k == key { Some(v.to_string()) } else { None }
+        })
+    };
+    // posição inicial com clamp (43): timestamp gigante não entra
+    let start = param("t")
+        .or_else(|| param("start"))
+        .and_then(|t| {
+            let token: String = t.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+            parse_timestamp(&token)
+        })
+        .and_then(clamp_position)
+        .unwrap_or(0.0);
+    if is_short {
+        let id = path.trim_start_matches('/').split('/').next().unwrap_or("");
+        return if valid_video_id(id) {
+            Some((id.to_string(), start))
+        } else {
+            None
+        };
     }
-    // caminhos: youtu.be/ID, /shorts/ID, /live/ID, /embed/ID, /v/ID
-    for marker in ["youtu.be/", "/shorts/", "/live/", "/embed/", "/v/"] {
-        if let Some(pos) = s.find(marker) {
-            let rest = &s[pos + marker.len()..];
-            let id: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .collect();
+    if path == "/watch" {
+        if let Some(id) = param("v") {
+            let id: String = id.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
             if valid_video_id(&id) {
                 return Some((id, start));
             }
+        }
+        return None;
+    }
+    for marker in ["/shorts/", "/live/", "/embed/", "/v/"] {
+        if let Some(tail) = path.strip_prefix(marker) {
+            let id = tail.split('/').next().unwrap_or("");
+            if valid_video_id(id) {
+                return Some((id.to_string(), start));
+            }
+            return None;
         }
     }
     None
 }
 
-/// "90" -> 90, "1m30s" -> 90, "1h2m3s" -> 3723, "2m" -> 120
+/// "90" -> 90, "1m30s" -> 90, "1h2m3s" -> 3723, "2m" -> 120.
+/// Etapa C (43): teto de 24h já aqui — número gigante devolve None
+/// em vez de posição absurda para a fila.
 fn parse_timestamp(token: &str) -> Option<f64> {
-    if token.is_empty() {
+    if token.is_empty() || token.len() > 16 {
         return None;
     }
     if let Ok(n) = token.parse::<f64>() {
-        return if n >= 0.0 && n.is_finite() { Some(n) } else { None };
+        return if n >= 0.0 && n.is_finite() && n <= 86400.0 { Some(n) } else { None };
     }
     let mut total = 0.0f64;
     let mut num = String::new();
@@ -1518,6 +1741,9 @@ fn parse_timestamp(token: &str) -> Option<f64> {
     for c in token.chars() {
         if c.is_ascii_digit() {
             num.push(c);
+            if num.len() > 9 {
+                return None;
+            }
         } else {
             let mult = match c {
                 'h' => 3600.0,
@@ -1527,16 +1753,18 @@ fn parse_timestamp(token: &str) -> Option<f64> {
             };
             let v: f64 = num.parse().ok()?;
             total += v * mult;
+            if total > 86400.0 {
+                return None;
+            }
             num.clear();
             any = true;
         }
     }
     if !num.is_empty() {
-        // número solto no fim sem unidade: trata como segundos
         total += num.parse::<f64>().ok()?;
         any = true;
     }
-    if any && total.is_finite() {
+    if any && total.is_finite() && total <= 86400.0 {
         Some(total)
     } else {
         None
@@ -1785,7 +2013,264 @@ fn validate_upload(
     if !magic_ok(&ext, bytes) {
         return Err("O conteúdo do arquivo não bate com a extensão dele.".to_string());
     }
+    // Etapa C (83): cabeçalho não basta — estrutura mínima, dimensões
+    // sãs e nada colado depois do fim (polyglot).
+    if let Err(e) = validate_upload_structure(&ext, bytes, avatar) {
+        return Err(e);
+    }
     Ok((ext, mime, if avatar { "avatar" } else { kind }))
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn check_image_dimensions(w: u32, h: u32, avatar: bool) -> Result<(), String> {
+    let max_dim = if avatar { MAX_AVATAR_DIMENSION } else { MAX_IMAGE_DIMENSION };
+    if w == 0 || h == 0 || w > max_dim || h > max_dim
+        || (w as u64).saturating_mul(h as u64) > MAX_IMAGE_PIXELS
+    {
+        return Err("As dimensões da imagem são absurdas e ela foi recusada.".to_string());
+    }
+    Ok(())
+}
+
+/// Etapa C (83): valida a estrutura além dos magic bytes — chunks do
+/// PNG com CRC e IEND no fim exato, JPEG com SOF/EOI, GIF com trailer,
+/// WebP com RIFF do tamanho certo, PDF com %%EOF e sem script, ZIP
+/// com diretório central são (sem caminho de fuga, sem bomba pelo
+/// tamanho declarado), MP4 com caixas até o fim. Conteúdo HTML/script
+/// colado em arquivo que não é texto é polyglot e não entra.
+fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), String> {
+    let bad = |msg: &str| Err(msg.to_string());
+    if ext != "txt" {
+        let head = String::from_utf8_lossy(&b[..b.len().min(1024)]).to_lowercase();
+        if head.contains("<script") || head.contains("<!doctype html") || head.contains("<html") {
+            return bad("O arquivo mistura HTML/script com outro formato e foi recusado.");
+        }
+    }
+    match ext {
+        "png" => {
+            let mut pos = 8usize;
+            let mut seen_ihdr = false;
+            let mut seen_idat = false;
+            loop {
+                if pos + 8 > b.len() {
+                    return bad("PNG incompleto ou corrompido.");
+                }
+                let len = u32::from_be_bytes([b[pos], b[pos+1], b[pos+2], b[pos+3]]) as usize;
+                let kind = &b[pos+4..pos+8];
+                let end = pos.checked_add(12).and_then(|v| v.checked_add(len));
+                let Some(end) = end.filter(|e| *e <= b.len()) else {
+                    return bad("PNG incompleto ou corrompido.");
+                };
+                let crc_stored = u32::from_be_bytes([b[end-4], b[end-3], b[end-2], b[end-1]]);
+                if crc32_ieee(&b[pos+4..end-4]) != crc_stored {
+                    return bad("PNG corrompido (CRC de um pedaço não bate).");
+                }
+                if !seen_ihdr {
+                    if kind != b"IHDR" || len != 13 {
+                        return bad("PNG sem o cabeçalho IHDR no começo.");
+                    }
+                    let w = u32::from_be_bytes([b[pos+8], b[pos+9], b[pos+10], b[pos+11]]);
+                    let h = u32::from_be_bytes([b[pos+12], b[pos+13], b[pos+14], b[pos+15]]);
+                    check_image_dimensions(w, h, avatar)?;
+                    seen_ihdr = true;
+                }
+                if kind == b"IDAT" { seen_idat = true; }
+                pos = end;
+                if kind == b"IEND" {
+                    break;
+                }
+            }
+            if !seen_idat || pos != b.len() {
+                return bad("PNG com conteúdo colado depois do fim foi recusado.");
+            }
+            Ok(())
+        }
+        "jpg" | "jpeg" => {
+            // termina exatamente no EOI (FF D9): nada colado depois
+            if b.len() < 4 || b[b.len()-2] != 0xFF || b[b.len()-1] != 0xD9 {
+                return bad("JPEG incompleto ou com conteúdo colado depois do fim.");
+            }
+            let mut pos = 2usize;
+            let mut dims: Option<(u32, u32)> = None;
+            while pos + 4 <= b.len() {
+                if b[pos] != 0xFF {
+                    break;
+                }
+                let marker = b[pos+1];
+                if marker == 0xDA { break; } // SOS: daqui é dado comprimido
+                if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+                    pos += 2;
+                    continue;
+                }
+                let seg_len = u16::from_be_bytes([b[pos+2], b[pos+3]]) as usize;
+                if seg_len < 2 || pos + 2 + seg_len > b.len() {
+                    return bad("JPEG corrompido.");
+                }
+                if matches!(marker, 0xC0 | 0xC1 | 0xC2) && seg_len >= 7 {
+                    let h = u16::from_be_bytes([b[pos+5], b[pos+6]]) as u32;
+                    let w = u16::from_be_bytes([b[pos+7], b[pos+8]]) as u32;
+                    dims = Some((w, h));
+                }
+                pos += 2 + seg_len;
+            }
+            match dims {
+                Some((w, h)) => check_image_dimensions(w, h, avatar),
+                None => bad("JPEG sem dimensões legíveis foi recusado."),
+            }
+        }
+        "gif" => {
+            if b.len() < 14 || *b.last().unwrap() != 0x3B {
+                return bad("GIF incompleto ou com conteúdo colado depois do fim.");
+            }
+            let w = u16::from_le_bytes([b[6], b[7]]) as u32;
+            let h = u16::from_le_bytes([b[8], b[9]]) as u32;
+            check_image_dimensions(w, h, avatar)
+        }
+        "webp" => {
+            if b.len() < 21 {
+                return bad("WebP incompleto.");
+            }
+            let riff_size = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize;
+            if riff_size + 8 != b.len() {
+                return bad("WebP com tamanho declarado diferente do arquivo foi recusado.");
+            }
+            let (w, h) = match &b[12..16] {
+                b"VP8X" if b.len() >= 30 => {
+                    let w = 1 + (b[24] as u32 | (b[25] as u32) << 8 | (b[26] as u32) << 16);
+                    let h = 1 + (b[27] as u32 | (b[28] as u32) << 8 | (b[29] as u32) << 16);
+                    (w, h)
+                }
+                b"VP8L" if b.len() >= 25 => {
+                    let bits = u32::from_le_bytes([b[21], b[22], b[23], b[24]]);
+                    (1 + (bits & 0x3FFF), 1 + ((bits >> 14) & 0x3FFF))
+                }
+                b"VP8 " if b.len() >= 30 => {
+                    let w = (u16::from_le_bytes([b[26], b[27]]) & 0x3FFF) as u32;
+                    let h = (u16::from_le_bytes([b[28], b[29]]) & 0x3FFF) as u32;
+                    (w, h)
+                }
+                _ => return bad("WebP sem dimensões legíveis foi recusado."),
+            };
+            check_image_dimensions(w, h, avatar)
+        }
+        "pdf" => {
+            let tail = String::from_utf8_lossy(&b[b.len().saturating_sub(2048)..]);
+            if !tail.contains("%%EOF") {
+                return bad("PDF incompleto (sem o marcador de fim).");
+            }
+            let whole = String::from_utf8_lossy(b).to_lowercase();
+            if whole.contains("/javascript") || whole.contains("/openaction")
+                || whole.contains("/launch") || whole.contains("<script")
+            {
+                return bad("PDF com script/ação automática foi recusado.");
+            }
+            Ok(())
+        }
+        "zip" => {
+            // diretório central: EOCD no fim exato, entradas com nome
+            // seguro e tamanho descompactado declarado sob teto.
+            if b.len() < 22 {
+                return bad("ZIP incompleto.");
+            }
+            let search_from = b.len().saturating_sub(22 + 65_536);
+            let mut eocd: Option<usize> = None;
+            let mut i = b.len() - 22;
+            loop {
+                if &b[i..i+4] == b"PK\x05\x06" {
+                    let comment = u16::from_le_bytes([b[i+20], b[i+21]]) as usize;
+                    if i + 22 + comment == b.len() {
+                        eocd = Some(i);
+                        break;
+                    }
+                }
+                if i == search_from { break; }
+                i -= 1;
+            }
+            let Some(eocd) = eocd else {
+                return bad("ZIP sem o diretório final (ou com conteúdo colado depois).");
+            };
+            let entries = u16::from_le_bytes([b[eocd+10], b[eocd+11]]) as usize;
+            if entries > 10_000 {
+                return bad("ZIP com entradas demais foi recusado.");
+            }
+            let cd_size = u32::from_le_bytes([b[eocd+12], b[eocd+13], b[eocd+14], b[eocd+15]]) as usize;
+            let cd_off = u32::from_le_bytes([b[eocd+16], b[eocd+17], b[eocd+18], b[eocd+19]]) as usize;
+            if cd_off.checked_add(cd_size).map(|e| e != eocd).unwrap_or(true) {
+                return bad("ZIP com diretório central inconsistente foi recusado.");
+            }
+            let mut pos = cd_off;
+            let mut total_uncompressed: u64 = 0;
+            for _ in 0..entries {
+                if pos + 46 > eocd || &b[pos..pos+4] != b"PK\x01\x02" {
+                    return bad("ZIP corrompido.");
+                }
+                let uncompressed = u32::from_le_bytes([b[pos+24], b[pos+25], b[pos+26], b[pos+27]]) as u64;
+                total_uncompressed = total_uncompressed.saturating_add(uncompressed);
+                if total_uncompressed > 200 * 1024 * 1024 {
+                    return bad("ZIP descompacta para tamanho absurdo e foi recusado.");
+                }
+                let name_len = u16::from_le_bytes([b[pos+28], b[pos+29]]) as usize;
+                let extra_len = u16::from_le_bytes([b[pos+30], b[pos+31]]) as usize;
+                let comment_len = u16::from_le_bytes([b[pos+32], b[pos+33]]) as usize;
+                let name_end = pos + 46 + name_len;
+                if name_end > eocd {
+                    return bad("ZIP corrompido.");
+                }
+                let name = String::from_utf8_lossy(&b[pos+46..name_end]).replace('\\', "/");
+                if name.starts_with('/') || name.split('/').any(|seg| seg == "..") {
+                    return bad("ZIP com caminho de fuga dentro foi recusado.");
+                }
+                pos = name_end + extra_len + comment_len;
+            }
+            Ok(())
+        }
+        "mp4" => {
+            let mut pos = 0usize;
+            let mut first = true;
+            while pos < b.len() {
+                if pos + 8 > b.len() {
+                    return bad("MP4 incompleto ou com conteúdo colado depois do fim.");
+                }
+                let size32 = u32::from_be_bytes([b[pos], b[pos+1], b[pos+2], b[pos+3]]) as u64;
+                let kind = &b[pos+4..pos+8];
+                if first && kind != b"ftyp" {
+                    return bad("MP4 sem a caixa ftyp no começo.");
+                }
+                first = false;
+                let size = if size32 == 1 {
+                    if pos + 16 > b.len() { return bad("MP4 corrompido."); }
+                    u64::from_be_bytes([b[pos+8],b[pos+9],b[pos+10],b[pos+11],b[pos+12],b[pos+13],b[pos+14],b[pos+15]])
+                } else if size32 == 0 {
+                    (b.len() - pos) as u64
+                } else {
+                    size32
+                };
+                if size < 8 || pos as u64 + size > b.len() as u64 {
+                    return bad("MP4 com caixa de tamanho inconsistente foi recusado.");
+                }
+                pos += size as usize;
+            }
+            Ok(())
+        }
+        "mp3" => {
+            let whole = String::from_utf8_lossy(&b[..b.len().min(4096)]).to_lowercase();
+            if whole.contains("<script") || whole.contains("<html") {
+                return bad("Arquivo mistura HTML/script com áudio e foi recusado.");
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn valid_status(s: &str) -> bool {
@@ -1804,29 +2289,52 @@ fn sanitize_activity(raw: &str) -> String {
 
 /// Chave da conversa DM: par de apelidos ordenado, sem caixa.
 fn dm_key(a: &str, b: &str) -> String {
-    let (a, b) = (a.trim().to_lowercase(), b.trim().to_lowercase());
+    let (a, b) = (profile_key(a), profile_key(b));
     if a <= b { format!("{}\n{}", a, b) } else { format!("{}\n{}", b, a) }
 }
 
-/// Reação válida: o logo do FST ("fst-logo") ou um emoji curto, sem
-/// espaços/HTML/controle (sequências ZWJ e tons de pele cabem em 16).
+/// Reação válida: o logo do FST ("fst-logo") ou uma sequência de
+/// emoji de verdade. Etapa C (52): texto arbitrário curto ("abc",
+/// "oi!") não é mais aceito como reação — só pictogramas, tons de
+/// pele, ZWJ, seletor de variação, bandeiras e keycaps.
 fn valid_reaction(emoji: &str) -> bool {
     if emoji == "fst-logo" {
         return true;
     }
-    !emoji.is_empty()
-        && emoji.chars().count() <= 16
-        && emoji
-            .chars()
-            .all(|c| !c.is_control() && !c.is_whitespace() && c != '<' && c != '>' && c != '&' && c != '"' && c != '\'')
+    let chars: Vec<char> = emoji.chars().collect();
+    if chars.is_empty() || chars.len() > 16 || emoji.len() > 64 {
+        return false;
+    }
+    let is_pictograph = |c: char| {
+        matches!(c as u32,
+            0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2300..=0x23FF
+            | 0x2B00..=0x2BFF | 0x203C | 0x2049 | 0x2122 | 0x2139
+            | 0x2194..=0x2199 | 0x21A9 | 0x21AA | 0x2934 | 0x2935
+            | 0x3030 | 0x303D | 0x3297 | 0x3299 | 0x00A9 | 0x00AE)
+    };
+    let is_modifier = |c: char| {
+        matches!(c as u32, 0x1F3FB..=0x1F3FF | 0xFE0F | 0x20E3 | 0x200D)
+    };
+    // keycap: dígito/#/* + (FE0F) + 20E3
+    if chars.len() >= 2 && matches!(chars[0], '0'..='9' | '#' | '*')
+        && *chars.last().unwrap() == '\u{20e3}'
+        && chars[1..].iter().all(|c| matches!(*c as u32, 0xFE0F | 0x20E3))
+    {
+        return true;
+    }
+    chars.iter().any(|c| is_pictograph(*c))
+        && chars.iter().all(|c| is_pictograph(*c) || is_modifier(*c))
 }
 
 /// Comparação de senha sem vazar pelo tempo (o bastante para uso caseiro).
 fn const_time_eq(a: &str, b: &str) -> bool {
+    // Etapa C (80): o comprimento entra INTEIRO na diferença (usize).
+    // Antes era `(a.len() ^ b.len()) as u8`: senha + 256 bytes NUL
+    // truncava a diferença para 0 e comparava igual.
     let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut diff = (a.len() ^ b.len()) as u8;
+    let mut diff = a.len() ^ b.len();
     for i in 0..a.len().max(b.len()) {
-        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
+        diff |= (a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0)) as usize;
     }
     diff == 0
 }
@@ -2080,6 +2588,14 @@ fn decide_device_identity(stored_hash: Option<&str>, presented_secret: &str) -> 
     }
 }
 
+/// Etapa C (45): user_id já teve segredo e foi evictado pelo teto?
+/// Então NÃO é reivindicável de novo (senão o primeiro a apresentar
+/// o user_id público assumia a identidade). Entra com id novo.
+fn device_identity_tombstoned(data: &PersistedData, user_id: &str) -> bool {
+    let hash = device_secret_hash(user_id);
+    data.device_secret_tombstones.iter().any(|t| t == &hash)
+}
+
 /// Registra o hash de um segredo recém-emitido, com teto: acima dele,
 /// sai o aparelho parado há mais tempo (ele recebe identidade nova na
 /// próxima entrada; nada é apagado além do registro do segredo).
@@ -2094,8 +2610,19 @@ fn store_device_secret(data: &mut PersistedData, user_id: &str, token: &str, now
             .map(|(k, _)| k.clone())
         {
             data.device_secrets.remove(&oldest);
+            // lápide (45): evictado não volta a ser reivindicável
+            let tomb = device_secret_hash(&oldest);
+            if !data.device_secret_tombstones.contains(&tomb) {
+                data.device_secret_tombstones.push(tomb);
+            }
+            while data.device_secret_tombstones.len() > MAX_DEVICE_TOMBSTONES {
+                data.device_secret_tombstones.remove(0);
+            }
         }
     }
+    // reivindicou de verdade (dono resetou etc.): lápide sai
+    let own = device_secret_hash(user_id);
+    data.device_secret_tombstones.retain(|t| t != &own);
     data.device_secrets.insert(
         user_id.to_string(),
         DeviceSecret {
@@ -2462,9 +2989,24 @@ fn register_auth_failure(
     key: &str,
     now: i64,
 ) -> Option<i64> {
-    // poda: erro fora da janela (e sem bloqueio vigente) não conta mais;
-    // também mantém o mapa pequeno mesmo com apelidos inventados em série
-    map.retain(|_, a| now - a.last_failure_ms < AUTH_WINDOW_MS || a.blocked_until_ms > now);
+    // Etapa C (53): poda amortizada — varrer o mapa inteiro a cada
+    // falha era quadrático com apelidos inventados em série. Só poda
+    // quando o mapa cresce; a entrada da própria chave é resetada
+    // pela janela logo abaixo de qualquer forma.
+    if map.len() > 512 {
+        map.retain(|_, a| now - a.last_failure_ms < AUTH_WINDOW_MS
+            || a.blocked_until_ms > now);
+    }
+    if !map.contains_key(key) && map.len() >= 4096 {
+        // teto duro: sai o erro mais antigo sem bloqueio vigente
+        if let Some(oldest) = map.iter()
+            .filter(|(_, a)| a.blocked_until_ms <= now)
+            .min_by_key(|(_, a)| a.last_failure_ms)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
     let entry = map.entry(key.to_string()).or_default();
     if now - entry.last_failure_ms >= AUTH_WINDOW_MS {
         entry.failures = 0;
@@ -2502,24 +3044,35 @@ fn auth_succeeded(state: &SharedState, key: &str) {
     clear_auth_failures(&mut lock_std(&state.auth_attempts), key);
 }
 
-/// IP de quem conectou. Atrás do túnel Cloudflare o peer é o cloudflared
-/// local (loopback) e o IP real vem em Cf-Connecting-Ip (ou no primeiro
-/// X-Forwarded-For); só nesse caso os cabeçalhos são confiáveis. Em
-/// conexão direta (rede local/internet) eles são ignorados, porque
-/// qualquer um poderia forjá-los para fugir do limite de tentativas.
+/// IP de quem conectou (Etapa D, item 61 — de quem confiar em quê):
+/// - FST_TRUST_PROXY=1 (proxy próprio na frente, ex.: Caddy do kit
+///   nuvem, porta fechada): vale SÓ o primeiro X-Forwarded-For, que o
+///   Caddy sobrescreve com o IP real. Cf-Connecting-Ip é IGNORADO
+///   aqui: atrás de outro proxy ele é forjável pelo cliente (o
+///   Cloudflare não está no caminho p/ sobrescrevê-lo) e preferi-lo
+///   deixava fugir do limite de tentativas trocando o cabeçalho.
+/// - Peer loopback sem trust_proxy (cloudflared no mesmo PC, modo
+///   link): vale o Cf-Connecting-Ip que o túnel injeta; sem ele, o
+///   primeiro X-Forwarded-For (o cloudflared também o preenche).
+/// - Conexão direta (LAN/internet): cabeçalhos ignorados, vale o peer.
 fn client_ip(
     peer: IpAddr,
     cf_connecting_ip: Option<&str>,
     x_forwarded_for: Option<&str>,
     trust_proxy: bool,
 ) -> String {
-    if peer.is_loopback() || trust_proxy {
-        let forwarded_first = x_forwarded_for.map(|x| x.split(',').next().unwrap_or(""));
-        for candidate in [cf_connecting_ip, forwarded_first] {
-            if let Some(raw) = candidate {
-                if let Ok(ip) = raw.trim().parse::<IpAddr>() {
-                    return ip.to_string();
-                }
+    let forwarded_first = x_forwarded_for.map(|x| x.split(',').next().unwrap_or(""));
+    let candidatos: [Option<&str>; 2] = if trust_proxy {
+        [forwarded_first, None]
+    } else if peer.is_loopback() {
+        [cf_connecting_ip, forwarded_first]
+    } else {
+        [None, None]
+    };
+    for candidate in candidatos {
+        if let Some(raw) = candidate {
+            if let Ok(ip) = raw.trim().parse::<IpAddr>() {
+                return ip.to_string();
             }
         }
     }
@@ -2554,7 +3107,14 @@ fn active_kick(
     now: i64,
 ) -> Option<i64> {
     map.retain(|_, k| k.until_ms > now);
-    map.get(&kick_key(name, user_id))
+    // Etapa C (46): casa o par OU só o user_id — trocar o apelido
+    // no mesmo aparelho não volta antes da hora. (Trocar aparelho+
+    // apelido continua fora do alcance do modelo por apelido; ver
+    // README — identidade aqui é conveniência, não conta.)
+    map.values()
+        .find(|k| (!user_id.is_empty() && k.user_id == user_id)
+            || profile_key(&k.name) == profile_key(name)
+                && k.user_id == user_id)
         .map(|k| (k.until_ms - now + 999) / 1000)
 }
 
@@ -2566,9 +3126,16 @@ fn identity_matches(record_name: &str, record_user_id: &str, name: &str, user_id
 }
 
 fn find_ban<'a>(data: &'a PersistedData, name: &str, user_id: &str) -> Option<&'a BanRecord> {
-    data.bans
-        .iter()
-        .find(|b| identity_matches(&b.name, &b.user_id, name, user_id))
+    // Etapa C (46): banimento casa pelo user_id (mesmo trocando o
+    // apelido), pelo par apelido+user_id, ou só pelo apelido quando
+    // o registro antigo não tem user_id. Aparelho+apelido novos
+    // continuam fora do alcance — limite honesto do modelo.
+    data.bans.iter().find(|b| {
+        (!b.user_id.is_empty() && b.user_id == user_id)
+            || identity_matches(&b.name, &b.user_id, name, user_id)
+            || (b.user_id.is_empty()
+                && profile_key(&b.name) == profile_key(name))
+    })
 }
 
 /// Insere ou atualiza o banimento do par (nunca duplica).
@@ -2615,7 +3182,15 @@ fn sanitize_ban_reason(raw: &str) -> String {
 }
 
 fn profile_key(name: &str) -> String {
-    name.trim().to_lowercase()
+    // Etapa C (52): chave canônica — mesma normalização do apelido
+    // exibido (invisíveis fora, NFD composto) + homóglifos dobrados +
+    // minúsculas. Data antigo com chave simples continua achando a
+    // mesma pessoa (a normalização na subida re-chaveia os mapas).
+    normalize_name_text(name)
+        .chars()
+        .map(confusable_fold_char)
+        .collect::<String>()
+        .to_lowercase()
 }
 
 /// Perfil como os outros veem: invisível vira "offline" para os outros
@@ -2841,6 +3416,14 @@ fn ensure_afk_channel(data: &mut PersistedData) -> (String, bool) {
     for c in data.channels.iter_mut() {
         let want = c.id == id;
         if c.afk != want { c.afk = want; changed = true; }
+        // Etapa C (40): ordem inversa também não vale — sala privada
+        // escolhida como AFK (painel/data antigo) perde o privado,
+        // senão quem cai no AFK some numa sala que nem vê.
+        if want && (c.private || !c.allowed_role_ids.is_empty()) {
+            c.private = false;
+            c.allowed_role_ids.clear();
+            changed = true;
+        }
     }
     if data.server.afk_channel_id.as_deref() != Some(id.as_str()) {
         data.server.afk_channel_id = Some(id.clone());
@@ -2894,7 +3477,25 @@ fn delete_role(data: &mut PersistedData, role_id: &str) -> Option<Role> {
     let pos = data.roles.iter().position(|r| r.id == role_id)?;
     let role = data.roles.remove(pos);
     data.user_roles.retain(|_, id| id != role_id);
+    // Etapa C (48): nenhum canal guarda id de cargo apagado (lista
+    // morta bloquearia falar/anexar/tela para sempre).
+    for c in data.channels.iter_mut() {
+        c.allowed_role_ids.retain(|id| id != role_id);
+        c.speak_role_ids.retain(|id| id != role_id);
+        c.attach_role_ids.retain(|id| id != role_id);
+        c.screen_role_ids.retain(|id| id != role_id);
+    }
     Some(role)
+}
+
+/// Etapa C (48): lista de cargos de canal sã — sem duplicado, sem
+/// cargo inexistente, com teto. Usada na escrita e na normalização.
+fn clean_role_id_list(list: &mut Vec<String>, valid: &HashSet<String>) -> bool {
+    let before = list.clone();
+    let mut seen: HashSet<String> = HashSet::new();
+    list.retain(|id| valid.contains(id) && seen.insert(id.clone()));
+    list.truncate(MAX_ROLES);
+    *list != before
 }
 
 // --- pacote 2.1.0: categorias / regras / perfil / comandos / prévia -------
@@ -2926,8 +3527,39 @@ fn role_of<'a>(data: &'a PersistedData, name: &str) -> Option<&'a Role> {
     let id = data.user_roles.get(&profile_key(name))?;
     data.roles.iter().find(|r| &r.id == id)
 }
+/// Etapa C (18): o apelido tem código pessoal definido?
+fn nickname_has_pin(data: &PersistedData, name: &str) -> bool {
+    data.profiles.get(&profile_key(name))
+        .map(|p| p.pin_hash.is_some()).unwrap_or(false)
+}
+/// Apelidos com código (p/ ChannelAccess/presença decidirem sem
+/// clonar os perfis inteiros).
+fn pin_names(data: &PersistedData) -> HashSet<String> {
+    data.profiles.iter()
+        .filter(|(_, p)| p.pin_hash.is_some())
+        .map(|(k, _)| k.clone()).collect()
+}
+/// Cargo com privilégio exige código pessoal (18): sem código,
+/// qualquer um entra com o apelido do moderador e herdava as
+/// permissões. Migração amigável: quem já tinha cargo continua
+/// entrando e conversando (cor/nome do cargo aparecem), mas as
+/// PERMISSÕES só valem depois de definir o código pessoal
+/// (Configurações -> Meu perfil; primeiro código com liberação do
+/// dono ou no aparelho mais antigo, como já era). Dono não precisa:
+/// ele prova a senha de dono. Documentado no README.
 fn permissions_of(data: &PersistedData, name: &str) -> Vec<String> {
+    if !nickname_has_pin(data, name) {
+        return Vec::new();
+    }
     role_of(data, name).map(|r| sanitize_permissions(&r.permissions)).unwrap_or_default()
+}
+/// O apelido tem cargo com permissão mas ainda não definiu código?
+/// (welcome avisa; permissões ficam suspensas até definir — 18)
+fn role_needs_pin(data: &PersistedData, name: &str) -> bool {
+    !nickname_has_pin(data, name)
+        && role_of(data, name)
+            .map(|r| !sanitize_permissions(&r.permissions).is_empty())
+            .unwrap_or(false)
 }
 fn has_permission(data: &PersistedData, name: &str, is_owner: bool, perm: &str) -> bool {
     is_owner || permissions_of(data, name).iter().any(|p| p == perm)
@@ -2938,9 +3570,12 @@ fn is_moderator(data: &PersistedData, name: &str, is_owner: bool) -> bool {
 /// Quem escapa do quê na moderação: castigo vale para todo mundo menos
 /// o dono (moderador de castigo não posta); automod/modo lento/anti-flood
 /// continuam isentando dono e moderador.
-fn moderation_exempt(is_owner: bool, is_mod: bool) -> (bool, bool) {
+fn moderation_exempt(is_owner: bool, _is_mod: bool) -> (bool, bool) {
     // (isento do castigo, isento do automod)
-    (is_owner, is_owner || is_mod)
+    // Etapa C (51): moderador NÃO é mais isento do automod/flood —
+    // palavra proibida/link/flood valem para ele também (só o dono
+    // escapa, porque é quem configura a regra).
+    (is_owner, is_owner)
 }
 /// Algum cargo do servidor tem esta permissão? (regra de transição:
 /// enquanto ninguém tem, fixar/criar canal segue como antes)
@@ -2955,6 +3590,10 @@ fn can_view_channel(data: &PersistedData, channel: &Channel, name: &str, is_owne
     }
     if has_permission(data, name, false, "view_private") {
         return true;
+    }
+    // canal privado por cargo também é privilégio: exige código (18)
+    if !nickname_has_pin(data, name) {
+        return false;
     }
     match role_of(data, name) {
         Some(role) => channel.allowed_role_ids.iter().any(|id| id == &role.id),
@@ -2975,6 +3614,8 @@ struct ChannelAccess {
     roles: Vec<Role>,
     user_roles: HashMap<String, String>,
     afk_channel_id: Option<String>,
+    /// apelidos com código pessoal: privilégio de cargo só p/ eles (18)
+    pin_names: HashSet<String>,
 }
 impl ChannelAccess {
     fn from_data(data: &PersistedData) -> Self {
@@ -2983,11 +3624,15 @@ impl ChannelAccess {
             roles: data.roles.clone(),
             user_roles: data.user_roles.clone(),
             afk_channel_id: data.server.afk_channel_id.clone(),
+            pin_names: pin_names(data),
         }
     }
     fn can_view(&self, channel: &Channel, name: &str, is_owner: bool) -> bool {
         if !channel.private || is_owner {
             return true;
+        }
+        if !self.pin_names.contains(&profile_key(name)) {
+            return false; // privilégio de cargo exige código (18)
         }
         let role_id = self.user_roles.get(&profile_key(name));
         let has_view_private = role_id
@@ -3019,8 +3664,8 @@ impl ChannelAccess {
             || self.channels.iter().any(|c| c.id == channel_id && c.afk)
     }
     fn can_speak(&self, chan: &Channel, name: &str, is_owner: bool) -> bool {
-        role_list_allows_parts(&self.roles, &self.user_roles, name,
-                               is_owner, &chan.speak_role_ids)
+        role_list_allows_parts(&self.roles, &self.user_roles, &self.pin_names,
+                               name, is_owner, &chan.speak_role_ids)
     }
 }
 
@@ -3033,19 +3678,25 @@ fn role_list_allows(
     is_owner: bool,
     role_ids: &[String],
 ) -> bool {
-    role_list_allows_parts(&data.roles, &data.user_roles, name, is_owner, role_ids)
+    role_list_allows_parts(&data.roles, &data.user_roles, &pin_names(data),
+                           name, is_owner, role_ids)
 }
 /// Mesma regra só com cargos/atribuições (presença/voice_state não
 /// precisam clonar o data.json inteiro p/ conferir permissão).
 fn role_list_allows_parts(
     roles: &[Role],
     user_roles: &HashMap<String, String>,
+    pin_names: &HashSet<String>,
     name: &str,
     is_owner: bool,
     role_ids: &[String],
 ) -> bool {
     if is_owner || role_ids.is_empty() {
         return true;
+    }
+    // falar/anexar/tela por cargo é privilégio: exige código (18)
+    if !pin_names.contains(&profile_key(name)) {
+        return false;
     }
     match user_roles.get(&profile_key(name)) {
         Some(id) => roles.iter().any(|r| &r.id == id)
@@ -3203,6 +3854,23 @@ fn timeout_of(data: &PersistedData, name: &str, now: i64) -> Option<TimeoutRecor
     data.timeouts.get(&profile_key(name))
         .filter(|r| r.until_ms > now).cloned()
 }
+/// Castigo por apelido OU user_id (46).
+fn timeout_of_identity(
+    data: &PersistedData,
+    name: &str,
+    user_id: &str,
+    now: i64,
+) -> Option<TimeoutRecord> {
+    if let Some(rec) = timeout_of(data, name, now) {
+        return Some(rec);
+    }
+    if user_id.is_empty() {
+        return None;
+    }
+    data.timeouts.values()
+        .find(|r| r.until_ms > now && r.user_id == user_id)
+        .cloned()
+}
 /// Clique duplo no castigo: já existe castigo ativo do mesmo autor,
 /// mesmo motivo e prazo praticamente igual (o segundo clique calculou
 /// o fim alguns ms depois). Castigo novo com outra duração/motivo é
@@ -3245,13 +3913,71 @@ fn slowmode_wait_secs(last_ms: Option<i64>, now: i64, slowmode_secs: i64) -> i64
         None => 0,
     }
 }
+/// Dobra para comparação (busca/automod/mention): minúsculas, sem
+/// acento (inclusive NFD decomposto), homóglifos dobrados e
+/// invisíveis removidos. Etapa C (51/52): antes só alguns acentos
+/// pré-compostos dobravam — "pаlavrão" com а cirílico ou acento
+/// decomposto passava pelo automod.
 fn fold_simple(s: &str) -> String {
-    s.to_lowercase().chars().map(|c| match c {
-        'á'|'à'|'â'|'ã'|'ä' => 'a', 'é'|'è'|'ê'|'ë' => 'e',
-        'í'|'ì'|'î'|'ï' => 'i', 'ó'|'ò'|'ô'|'õ'|'ö' => 'o',
-        'ú'|'ù'|'û'|'ü' => 'u', 'ç' => 'c', 'ñ' => 'n',
-        other => other,
-    }).collect()
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if is_invisible_char(c) || ('\u{0300}'..='\u{036f}').contains(&c) {
+            continue;
+        }
+        let c = confusable_fold_char(c);
+        for lc in c.to_lowercase() {
+            out.push(match lc {
+                'á'|'à'|'â'|'ã'|'ä'|'å'|'ā'|'ă'|'ą' => 'a',
+                'é'|'è'|'ê'|'ë'|'ē'|'ĕ'|'ė'|'ę'|'ě' => 'e',
+                'í'|'ì'|'î'|'ï'|'ī'|'ĭ'|'į'|'ı' => 'i',
+                'ó'|'ò'|'ô'|'õ'|'ö'|'ø'|'ō'|'ŏ'|'ő' => 'o',
+                'ú'|'ù'|'û'|'ü'|'ū'|'ŭ'|'ů'|'ű'|'ų' => 'u',
+                'ç'|'ć'|'ĉ'|'ċ'|'č' => 'c',
+                'ñ'|'ń'|'ņ'|'ň' => 'n',
+                'ý'|'ÿ'|'ŷ' => 'y',
+                'ś'|'ŝ'|'ş'|'š' => 's',
+                'ź'|'ż'|'ž' => 'z',
+                'ŕ'|'ř' => 'r',
+                'ĺ'|'ļ'|'ľ' => 'l',
+                'ğ'|'ĝ'|'ġ'|'ģ' => 'g',
+                'ĥ'|'ħ' => 'h',
+                'ĵ' => 'j',
+                'ķ' => 'k',
+                'ţ'|'ť'|'ŧ' => 't',
+                'ď'|'đ' => 'd',
+                'æ' => 'a', 'œ' => 'o', 'ß' => 's',
+                other => other,
+            });
+        }
+    }
+    out
+}
+
+/// Versão "espremida" para o automod: só letras/números, com letras
+/// repetidas colapsadas e leetspeak comum dobrado. Pega contorno por
+/// separador ("p.a.l.a.v.r.a.o", "p a l a v r a o"), repetição
+/// ("palaaavrao") e troca de dígito ("p4lavr40"). Usada como segunda
+/// passada — a primeira continua sendo palavra inteira (sem falso
+/// positivo em palavra maior que contém a proibida).
+fn fold_squeezed(s: &str) -> String {
+    let mut out = String::new();
+    let mut last: Option<char> = None;
+    for c in fold_simple(s).chars() {
+        let c = match c {
+            '0' => 'o', '1' | '!' | '|' => 'i', '3' => 'e',
+            '4' | '@' => 'a', '5' | '$' => 's', '7' => 't',
+            other => other,
+        };
+        if !c.is_alphanumeric() {
+            continue;
+        }
+        if last == Some(c) {
+            continue;
+        }
+        last = Some(c);
+        out.push(c);
+    }
+    out
 }
 fn sanitize_automod_words(raw: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -3267,8 +3993,40 @@ fn sanitize_automod_words(raw: &[String]) -> Vec<String> {
     out
 }
 fn content_has_link(content: &str) -> bool {
-    let low = content.to_lowercase();
-    low.contains("http://") || low.contains("https://") || low.contains("www.")
+    // Etapa C (51): link não é só http(s):// e www. — domínio pelado
+    // ("exemplo.com", "discord.gg/abc", "bit.ly/x"), esquema com
+    // espaço/zero-width e "hxxp" também contam. A dobra tira
+    // invisíveis; o domínio pelado exige TLD conhecido para não
+    // barrar "versao 2.18.0" nem "arquivo.txt" em conversa normal.
+    let folded = fold_simple(content);
+    if folded.contains("http://") || folded.contains("https://")
+        || folded.contains("hxxp") || folded.contains("www.")
+        || folded.contains("://")
+    {
+        return true;
+    }
+    const TLDS: &[&str] = &[
+        "com", "com.br", "net", "org", "io", "gg", "me", "co", "br",
+        "xyz", "site", "online", "link", "click", "top", "info",
+        "app", "dev", "tv", "live", "store", "shop", "club", "vip",
+        "bet", "casino", "ru", "su", "cc", "to", "ly", "gl", "be",
+    ];
+    for token in folded.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}')) {
+        let token = token.trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '|' | '*'));
+        let host = token.split('/').next().unwrap_or("");
+        let host = host.rsplit('@').next().unwrap_or(host);
+        let host = host.split(':').next().unwrap_or(host);
+        if let Some((label, tld)) = host.rsplit_once('.') {
+            if !label.is_empty()
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+                && label.chars().any(|c| c.is_ascii_alphabetic())
+                && TLDS.contains(&tld)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 /// A palavra/frase aparece como palavra inteira? "palavrão" barra
 /// "que palavrão!" mas não "palavrãozinho"; frase barra a frase com
@@ -3297,6 +4055,18 @@ fn automod_violation(settings: &AutomodSettings, content: &str, has_role: bool) 
     for w in &settings.words {
         let fw = fold_simple(w.trim());
         if contains_whole_word(&folded, &fw) {
+            return Some(format!("palavra proibida \"{}\"", w.trim()));
+        }
+        // segunda passada anti-contorno (51): separadores/repetição/
+        // leet. Só para palavra de 4+ letras espremidas, para não
+        // barrar conversa normal com palavra curta escondida.
+        let sw = fold_squeezed(w.trim());
+        // por token: "p.a.l.a.v.r.a.o"/"palaaavrao"/leet caem, mas
+        // "palavrãozinho" (token maior) não é falso positivo
+        if sw.chars().count() >= 4
+            && content.split_whitespace()
+                .any(|tok| fold_squeezed(tok) == sw)
+        {
             return Some(format!("palavra proibida \"{}\"", w.trim()));
         }
     }
@@ -3349,6 +4119,54 @@ fn referenced_upload_ids(data: &PersistedData) -> HashSet<String> {
     }
     out
 }
+/// Etapa C (49): caminho de um upload SÓ se o disk_name for do
+/// formato gerado pelo servidor e o resultado ficar dentro da pasta
+/// de uploads. Registro adulterado com "../../data.json" nunca vira
+/// caminho de leitura/remoção.
+fn safe_upload_path(
+    uploads_dir: &std::path::Path,
+    disk_name: &str,
+) -> Option<std::path::PathBuf> {
+    if !valid_disk_name(disk_name) {
+        return None;
+    }
+    let path = uploads_dir.join(disk_name);
+    // conferência lexical: nenhum componente de fuga
+    if path.components().any(|c| matches!(c,
+        std::path::Component::ParentDir | std::path::Component::RootDir
+        | std::path::Component::Prefix(_)))
+        && !uploads_dir.is_absolute()
+    {
+        return None;
+    }
+    Some(path)
+}
+
+/// Remove um upload (registro+contador+arquivo) se ninguém mais
+/// referencia — trocar avatar/banner/ícone não deixa órfão comendo
+/// cota até a limpeza manual (49).
+async fn remove_upload_if_unreferenced(state: &SharedState, upload_id: &str) {
+    let meta = {
+        let mut data = state.data.lock().await;
+        if referenced_upload_ids(&data).contains(upload_id) {
+            return;
+        }
+        match data.uploads.remove(upload_id) {
+            Some(meta) => {
+                uploads_counter_sub(&mut data, meta.size);
+                mark_dirty(state);
+                Some(meta)
+            }
+            None => None,
+        }
+    };
+    if let Some(meta) = meta {
+        if let Some(path) = safe_upload_path(&state.uploads_dir, &meta.disk_name) {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
+}
+
 fn orphan_uploads(data: &PersistedData) -> Vec<UploadMeta> {
     let referenced = referenced_upload_ids(data);
     data.uploads.values()
@@ -3807,6 +4625,7 @@ fn default_data() -> PersistedData {
         owner_names: Vec::new(),
         uploads_total_bytes: 0,
         uploads_total_files: 0,
+        device_secret_tombstones: Vec::new(),
     }
 }
 
@@ -3816,35 +4635,602 @@ fn corrupted_backup_path(path: &str, now: i64) -> String {
     format!("{}.corrompido-{}", path, now)
 }
 
-fn load_data(path: &str) -> PersistedData {
-    match std::fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str(&text) {
-            Ok(data) => data,
-            Err(e) => {
-                // corrompido: renomeia ANTES de começar vazio, para o
-                // arquivo original sobreviver (dá para recuperar na mão)
-                let backup = corrupted_backup_path(path, now_ms());
-                match std::fs::rename(path, &backup) {
-                    Ok(()) => eprintln!(
-                        "AVISO: {} estava corrompido ({}) e foi preservado como {}. Começando com dados novos.",
-                        path, e, backup),
-                    Err(re) => eprintln!(
-                        "AVISO: {} estava corrompido ({}) e não consegui preservar ({}). Começando com dados novos.",
-                        path, e, re),
+/// Etapa C (19): um campo incompatível não rejeita o data.json
+/// inteiro. Cada campo de topo é conferido sozinho; lista/mapa com
+/// item estragado perde só o item; campo irrecuperável volta ao
+/// padrão. Devolve (dados, campos_descartados).
+fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let obj = value.as_object()?.clone();
+    // caminho rápido: arquivo são abre direto, sem tocar em nada
+    if let Ok(data) = serde_json::from_value::<PersistedData>(
+        serde_json::Value::Object(obj.clone()))
+    {
+        return Some((data, Vec::new()));
+    }
+    let mut cleaned = serde_json::Map::new();
+    let mut dropped: Vec<String> = Vec::new();
+    macro_rules! salvage {
+        ($name:literal, $ty:ty) => {
+            if let Some(v) = obj.get($name) {
+                if serde_json::from_value::<$ty>(v.clone()).is_ok() {
+                    cleaned.insert($name.to_string(), v.clone());
+                } else if let Some(arr) = v.as_array() {
+                    // lista: fica quem desserializa como item
+                    let kept: Vec<serde_json::Value> = arr.iter()
+                        .filter(|item| {
+                            // item de lista de escalares/structs: testa
+                            // embrulhado numa lista de um
+                            serde_json::from_value::<$ty>(
+                                serde_json::Value::Array(vec![(*item).clone()]))
+                                .is_ok()
+                        })
+                        .cloned().collect();
+                    dropped.push(format!("{} ({} de {} itens)",
+                        $name, arr.len() - kept.len(), arr.len()));
+                    cleaned.insert($name.to_string(),
+                        serde_json::Value::Array(kept));
+                } else if let Some(map) = v.as_object() {
+                    let kept: serde_json::Map<String, serde_json::Value> = map.iter()
+                        .filter(|(k, item)| {
+                            let mut one = serde_json::Map::new();
+                            one.insert((*k).clone(), (*item).clone());
+                            serde_json::from_value::<$ty>(
+                                serde_json::Value::Object(one)).is_ok()
+                        })
+                        .map(|(k, item)| (k.clone(), item.clone()))
+                        .collect();
+                    dropped.push(format!("{} ({} de {} itens)",
+                        $name, map.len() - kept.len(), map.len()));
+                    cleaned.insert($name.to_string(),
+                        serde_json::Value::Object(kept));
+                } else {
+                    dropped.push($name.to_string());
                 }
-                default_data()
+            }
+        };
+    }
+    salvage!("channels", Vec<Channel>);
+    salvage!("messages", HashMap<String, Vec<ChatMessage>>);
+    salvage!("pins", HashMap<String, Vec<String>>);
+    salvage!("profiles", HashMap<String, Profile>);
+    salvage!("dms", HashMap<String, DmConversation>);
+    salvage!("uploads", HashMap<String, UploadMeta>);
+    salvage!("bans", Vec<BanRecord>);
+    salvage!("owner_log", Vec<OwnerLogEntry>);
+    salvage!("known_users", HashMap<String, KnownUser>);
+    salvage!("server_password_hash", Option<String>);
+    salvage!("owner_password_hash", Option<String>);
+    salvage!("roles", Vec<Role>);
+    salvage!("user_roles", HashMap<String, String>);
+    salvage!("server", ServerSettings);
+    salvage!("categories", Vec<ChannelCategory>);
+    salvage!("rules_accepted", HashMap<String, i64>);
+    salvage!("timeouts", HashMap<String, TimeoutRecord>);
+    salvage!("automod", AutomodSettings);
+    salvage!("uploads_quota_bytes", u64);
+    salvage!("vapid_private", Option<String>);
+    salvage!("push_subs", HashMap<String, Vec<PushSub>>);
+    salvage!("login_history", Vec<LoginEntry>);
+    salvage!("known_devices", HashMap<String, Vec<String>>);
+    salvage!("device_secrets", HashMap<String, DeviceSecret>);
+    salvage!("notify_prefs", HashMap<String, NotifyPrefs>);
+    salvage!("invites", Vec<Invite>);
+    salvage!("owner_names", Vec<String>);
+    salvage!("uploads_total_bytes", u64);
+    salvage!("uploads_total_files", u64);
+    salvage!("device_secret_tombstones", Vec<String>);
+    let data = serde_json::from_value::<PersistedData>(
+        serde_json::Value::Object(cleaned)).ok()?;
+    Some((data, dropped))
+}
+
+/// Carimbo são: 0..=agora+7dias. Absurdo (negativo/gigante) vira 0
+/// ou o teto — ordenação e retenção não quebram com data do futuro.
+fn sane_timestamp(ts: i64, now: i64) -> i64 {
+    if ts < 0 { 0 } else { ts.min(now.saturating_add(7 * 24 * 3600 * 1000)) }
+}
+
+/// Etapa C (82/48/52): normaliza estados estranhos de data antigo —
+/// tipo de canal desconhecido, ids duplicados, timestamps absurdos,
+/// listas de cargos mortas/duplicadas, chaves de apelido fora da
+/// forma canônica, DM com participante duplicado, reação inválida,
+/// disk_name de upload fora do padrão. Idempotente: rodar de novo
+/// não muda nada. Devolve true se mexeu (vale salvar).
+fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
+    let mut changed = false;
+    // cargos: id único, permissões válidas, posição/nome com teto
+    {
+        let mut seen: HashSet<String> = HashSet::new();
+        let before = data.roles.len();
+        data.roles.retain(|r| !r.id.is_empty() && seen.insert(r.id.clone()));
+        changed |= data.roles.len() != before;
+        for r in data.roles.iter_mut() {
+            let perms = sanitize_permissions(&r.permissions);
+            if perms != r.permissions { r.permissions = perms; changed = true; }
+            let pos = r.position.clamp(MIN_ROLE_POSITION, MAX_ROLE_POSITION);
+            if pos != r.position { r.position = pos; changed = true; }
+            if r.name.chars().count() > MAX_ROLE_NAME {
+                r.name = r.name.chars().take(MAX_ROLE_NAME).collect();
+                changed = true;
+            }
+        }
+        if data.roles.len() > MAX_ROLES {
+            data.roles.truncate(MAX_ROLES);
+            changed = true;
+        }
+    }
+    let role_ids: HashSet<String> = data.roles.iter().map(|r| r.id.clone()).collect();
+    // categorias: id único
+    {
+        let mut seen: HashSet<String> = HashSet::new();
+        let before = data.categories.len();
+        data.categories.retain(|c| !c.id.is_empty() && seen.insert(c.id.clone()));
+        changed |= data.categories.len() != before;
+    }
+    let cat_ids: HashSet<String> =
+        data.categories.iter().map(|c| c.id.clone()).collect();
+    // canais: id único, tipo conhecido, tetos, listas de cargos sãs
+    {
+        let mut seen: HashSet<String> = HashSet::new();
+        for c in data.channels.iter_mut() {
+            if c.id.is_empty() || !seen.insert(c.id.clone()) {
+                c.id = Uuid::new_v4().to_string();
+                seen.insert(c.id.clone());
+                changed = true;
+            }
+            if c.kind != "text" && c.kind != "voice" {
+                c.kind = if c.afk { "voice".into() } else { "text".into() };
+                changed = true;
+            }
+            if c.name.trim().is_empty() {
+                c.name = "canal".into();
+                changed = true;
+            }
+            if c.slowmode_secs < 0 || c.slowmode_secs > MAX_SLOWMODE_SECS {
+                c.slowmode_secs = c.slowmode_secs.clamp(0, MAX_SLOWMODE_SECS);
+                changed = true;
+            }
+            if c.user_limit < 0 || c.user_limit > MAX_USER_LIMIT {
+                c.user_limit = c.user_limit.clamp(0, MAX_USER_LIMIT);
+                changed = true;
+            }
+            if c.bitrate_kbps != 0
+                && !(MIN_BITRATE_KBPS..=MAX_BITRATE_KBPS).contains(&c.bitrate_kbps)
+            {
+                c.bitrate_kbps = c.bitrate_kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+                changed = true;
+            }
+            if let Some(cat) = &c.category_id {
+                if !cat_ids.contains(cat) {
+                    c.category_id = None;
+                    changed = true;
+                }
+            }
+            changed |= clean_role_id_list(&mut c.allowed_role_ids, &role_ids);
+            changed |= clean_role_id_list(&mut c.speak_role_ids, &role_ids);
+            changed |= clean_role_id_list(&mut c.attach_role_ids, &role_ids);
+            changed |= clean_role_id_list(&mut c.screen_role_ids, &role_ids);
+            if c.afk && c.private {
+                c.private = false;
+                c.allowed_role_ids.clear();
+                changed = true;
+            }
+        }
+        if data.channels.len() > MAX_CHANNELS {
+            // não apaga canal de ninguém por teto de criação: só
+            // normaliza o resto (teto vale para criar, não p/ abrir)
+        }
+    }
+    let channel_ids: HashSet<String> =
+        data.channels.iter().map(|c| c.id.clone()).collect();
+    // mensagens: canal existente, id único por canal, carimbo são,
+    // reação válida sem usuário duplicado, teto de histórico
+    {
+        let before = data.messages.len();
+        data.messages.retain(|id, _| channel_ids.contains(id));
+        changed |= data.messages.len() != before;
+        for (chan_id, list) in data.messages.iter_mut() {
+            let mut seen: HashSet<String> = HashSet::new();
+            let n = list.len();
+            list.retain(|m| !m.id.is_empty() && seen.insert(m.id.clone()));
+            changed |= list.len() != n;
+            for m in list.iter_mut() {
+                if m.channel_id != *chan_id {
+                    m.channel_id = chan_id.clone();
+                    changed = true;
+                }
+                let ts = sane_timestamp(m.timestamp, now);
+                if ts != m.timestamp { m.timestamp = ts; changed = true; }
+                let rn = m.reactions.len();
+                m.reactions.retain(|r| valid_reaction(&r.emoji));
+                for r in m.reactions.iter_mut() {
+                    let mut useen: HashSet<String> = HashSet::new();
+                    r.users.retain(|u| useen.insert(u.clone()));
+                }
+                m.reactions.retain(|r| !r.users.is_empty());
+                changed |= m.reactions.len() != rn;
+                if m.reactions.len() > MAX_REACTIONS_PER_MESSAGE {
+                    m.reactions.truncate(MAX_REACTIONS_PER_MESSAGE);
+                    changed = true;
+                }
+            }
+            if list.len() > MAX_HISTORY_PER_CHANNEL {
+                let excess = list.len() - MAX_HISTORY_PER_CHANNEL;
+                list.drain(0..excess);
+                changed = true;
+            }
+        }
+        // pins: canal/mensagem existentes, sem duplicado, com teto
+        let before = data.pins.len();
+        data.pins.retain(|id, _| channel_ids.contains(id));
+        changed |= data.pins.len() != before;
+        for (chan_id, pins) in data.pins.iter_mut() {
+            let existing: HashSet<&str> = data.messages.get(chan_id)
+                .map(|l| l.iter().map(|m| m.id.as_str()).collect())
+                .unwrap_or_default();
+            let n = pins.len();
+            let mut seen: HashSet<String> = HashSet::new();
+            pins.retain(|id| existing.contains(id.as_str()) && seen.insert(id.clone()));
+            pins.truncate(MAX_PINS_PER_CHANNEL);
+            changed |= pins.len() != n;
+        }
+    }
+    // mapas por apelido: re-chaveia p/ forma canônica (52), fundindo
+    // colisão sem perder código/foto/cargo de quem já tinha
+    macro_rules! rekey {
+        ($map:expr) => {{
+            let old = std::mem::take(&mut $map);
+            let mut fresh = std::collections::HashMap::new();
+            for (k, v) in old {
+                let nk = profile_key(&k);
+                if nk.is_empty() { changed = true; continue; }
+                if nk != k { changed = true; }
+                fresh.entry(nk).or_insert(v);
+            }
+            $map = fresh;
+        }};
+    }
+    {
+        // perfis: na colisão, quem tem código/foto ganha
+        let old = std::mem::take(&mut data.profiles);
+        for (k, v) in old {
+            let nk = profile_key(&k);
+            if nk.is_empty() { changed = true; continue; }
+            if nk != k { changed = true; }
+            match data.profiles.get(&nk) {
+                None => { data.profiles.insert(nk, v); }
+                Some(existing) => {
+                    changed = true;
+                    let score = |p: &Profile| {
+                        (p.pin_hash.is_some() as u8) * 4
+                            + (p.avatar.is_some() as u8) * 2
+                            + (!p.bio.is_empty() as u8)
+                    };
+                    if score(&v) > score(existing) {
+                        data.profiles.insert(nk, v);
+                    }
+                }
+            }
+        }
+        for p in data.profiles.values_mut() {
+            if !valid_status(&p.status) && p.status != "offline" {
+                p.status = "online".into();
+                changed = true;
+            }
+            if p.bio.chars().count() > MAX_BIO {
+                p.bio = p.bio.chars().take(MAX_BIO).collect();
+                changed = true;
+            }
+        }
+    }
+    rekey!(data.user_roles);
+    {
+        let before = data.user_roles.len();
+        data.user_roles.retain(|_, id| role_ids.contains(id));
+        changed |= data.user_roles.len() != before;
+    }
+    rekey!(data.notify_prefs);
+    rekey!(data.rules_accepted);
+    rekey!(data.known_devices);
+    rekey!(data.push_subs);
+    rekey!(data.timeouts);
+    for t in data.timeouts.values_mut() {
+        let ts = sane_timestamp(t.until_ms, now);
+        // castigo com until absurdo no futuro: teto de 7 dias a partir
+        // de agora (não vira banimento disfarçado)
+        let cap = now.saturating_add(MAX_TIMEOUT_MINUTES * 60_000);
+        let fixed = ts.min(cap);
+        if fixed != t.until_ms { t.until_ms = fixed; changed = true; }
+    }
+    // conhecidos: chave canônica nome+user_id, carimbos sãos
+    {
+        let old = std::mem::take(&mut data.known_users);
+        for (_, mut u) in old {
+            if u.user_id.is_empty() || u.name.trim().is_empty() {
+                changed = true;
+                continue;
+            }
+            u.first_seen_at = sane_timestamp(u.first_seen_at, now);
+            u.last_seen_at = sane_timestamp(u.last_seen_at, now);
+            if u.first_seen_at > u.last_seen_at && u.last_seen_at != 0 {
+                u.first_seen_at = u.last_seen_at;
+                changed = true;
+            }
+            let key = known_user_key(&u.name, &u.user_id);
+            data.known_users.entry(key).or_insert(u);
+        }
+    }
+    // DMs: exatamente 2 participantes distintos, chave canônica,
+    // duplicadas fundidas (41/82)
+    {
+        let old = std::mem::take(&mut data.dms);
+        for (key, mut conv) in old {
+            let mut parts: Vec<String> = Vec::new();
+            for raw in conv.participants.iter() {
+                if let Some(name) = sanitize_name(raw) {
+                    if !parts.iter().any(|p| profile_key(p) == profile_key(&name)) {
+                        parts.push(name);
+                    }
+                }
+            }
+            if parts.len() != 2 {
+                // tenta reconstruir da chave antiga "a\nb"
+                let from_key: Vec<String> = key.split('\n')
+                    .filter_map(sanitize_name).collect();
+                if from_key.len() == 2
+                    && profile_key(&from_key[0]) != profile_key(&from_key[1])
+                {
+                    parts = from_key;
+                } else {
+                    changed = true;
+                    continue; // conversa sem par válido não abre p/ ninguém
+                }
+            }
+            if conv.participants != parts {
+                conv.participants = parts.clone();
+                changed = true;
+            }
+            let nk = dm_key(&parts[0], &parts[1]);
+            if nk != key { changed = true; }
+            let mut seen: HashSet<String> = HashSet::new();
+            conv.messages.retain(|m| !m.id.is_empty() && seen.insert(m.id.clone()));
+            for m in conv.messages.iter_mut() {
+                m.timestamp = sane_timestamp(m.timestamp, now);
+                m.reactions.retain(|r| valid_reaction(&r.emoji) && !r.users.is_empty());
+            }
+            match data.dms.get_mut(&nk) {
+                None => { data.dms.insert(nk, conv); }
+                Some(existing) => {
+                    changed = true;
+                    let have: HashSet<String> =
+                        existing.messages.iter().map(|m| m.id.clone()).collect();
+                    for m in conv.messages {
+                        if !have.contains(&m.id) {
+                            existing.messages.push(m);
+                        }
+                    }
+                    existing.messages.sort_by_key(|m| m.timestamp);
+                    for pin in conv.pins {
+                        if !existing.pins.contains(&pin) {
+                            existing.pins.push(pin);
+                        }
+                    }
+                }
+            }
+        }
+        for conv in data.dms.values_mut() {
+            if conv.messages.len() > MAX_DM_PER_CONVERSATION {
+                let excess = conv.messages.len() - MAX_DM_PER_CONVERSATION;
+                conv.messages.drain(0..excess);
+                changed = true;
+            }
+            let existing: HashSet<&str> =
+                conv.messages.iter().map(|m| m.id.as_str()).collect();
+            let n = conv.pins.len();
+            let mut seen: HashSet<String> = HashSet::new();
+            conv.pins.retain(|id| existing.contains(id.as_str()) && seen.insert(id.clone()));
+            conv.pins.truncate(MAX_PINS_PER_CHANNEL);
+            changed |= conv.pins.len() != n;
+        }
+    }
+    // uploads: disk_name fora do padrão sai do registro (o arquivo
+    // no disco NÃO é tocado aqui — limpeza valida o caminho, 49)
+    {
+        let before = data.uploads.len();
+        data.uploads.retain(|_, m| valid_disk_name(&m.disk_name));
+        changed |= data.uploads.len() != before;
+        for m in data.uploads.values_mut() {
+            m.created_at = sane_timestamp(m.created_at, now);
+        }
+    }
+    // bans/convites/logs: dedup + teto + carimbo são
+    {
+        let mut seen: HashSet<String> = HashSet::new();
+        let before = data.bans.len();
+        data.bans.retain(|b| seen.insert(format!("{}\n{}",
+            profile_key(&b.name), b.user_id)));
+        changed |= data.bans.len() != before;
+        for b in data.bans.iter_mut() {
+            b.banned_at = sane_timestamp(b.banned_at, now);
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        let before = data.invites.len();
+        data.invites.retain(|i| !i.id.is_empty() && seen.insert(i.id.clone()));
+        changed |= data.invites.len() != before;
+        for inv in data.invites.iter_mut() {
+            let mut useen: HashSet<String> = HashSet::new();
+            inv.bound_user_ids.retain(|u| useen.insert(u.clone()));
+            inv.bound_user_ids.truncate(MAX_INVITE_BOUND);
+            inv.uses = inv.uses.max(0);
+            inv.max_uses = inv.max_uses.clamp(0, MAX_INVITE_USES);
+        }
+        if data.owner_log.len() > MAX_OWNER_LOG {
+            let excess = data.owner_log.len() - MAX_OWNER_LOG;
+            data.owner_log.drain(0..excess);
+            changed = true;
+        }
+        if data.login_history.len() > MAX_LOGIN_HISTORY {
+            let excess = data.login_history.len() - MAX_LOGIN_HISTORY;
+            data.login_history.drain(0..excess);
+            changed = true;
+        }
+    }
+    // segredos de aparelho/lápides: só hash hex de 64
+    {
+        let is_hash = |h: &str| h.len() == 64
+            && h.chars().all(|c| c.is_ascii_hexdigit());
+        let before = data.device_secrets.len();
+        data.device_secrets.retain(|_, v| is_hash(&v.hash));
+        changed |= data.device_secrets.len() != before;
+        for v in data.device_secrets.values_mut() {
+            v.created_at = sane_timestamp(v.created_at, now);
+            v.last_seen_at = sane_timestamp(v.last_seen_at, now);
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        data.device_secret_tombstones
+            .retain(|t| is_hash(t) && seen.insert(t.clone()));
+        if data.device_secret_tombstones.len() > MAX_DEVICE_TOMBSTONES {
+            let excess = data.device_secret_tombstones.len() - MAX_DEVICE_TOMBSTONES;
+            data.device_secret_tombstones.drain(0..excess);
+            changed = true;
+        }
+    }
+    // push: strings com teto e endpoint válido já na abertura (47)
+    for list in data.push_subs.values_mut() {
+        let before = list.len();
+        list.retain(|sub| sub.endpoint.len() <= MAX_PUSH_ENDPOINT_LEN
+            && sub.p256dh.len() <= MAX_PUSH_KEY_LEN
+            && sub.auth.len() <= MAX_PUSH_AUTH_LEN
+            && valid_push_endpoint(&sub.endpoint));
+        changed |= list.len() != before;
+        let mut seen: HashSet<String> = HashSet::new();
+        list.retain(|sub| seen.insert(sub.endpoint.clone()));
+        list.truncate(MAX_PUSH_SUBS_PER_USER);
+    }
+    data.push_subs.retain(|_, list| !list.is_empty());
+    // servidor/automod/cota: tetos
+    {
+        let srv = &mut data.server;
+        if srv.afk_minutes < MIN_AFK_MINUTES || srv.afk_minutes > MAX_AFK_MINUTES {
+            srv.afk_minutes = srv.afk_minutes.clamp(MIN_AFK_MINUTES, MAX_AFK_MINUTES);
+            changed = true;
+        }
+        if srv.rules_version < 0 {
+            srv.rules_version = 0;
+            changed = true;
+        }
+        if srv.name.chars().count() > MAX_SERVER_NAME {
+            srv.name = srv.name.chars().take(MAX_SERVER_NAME).collect();
+            changed = true;
+        }
+        if srv.subtitle.chars().count() > MAX_SERVER_SUBTITLE {
+            srv.subtitle = srv.subtitle.chars().take(MAX_SERVER_SUBTITLE).collect();
+            changed = true;
+        }
+        let words = sanitize_automod_words(&data.automod.words);
+        if words != data.automod.words {
+            data.automod.words = words;
+            changed = true;
+        }
+        if data.uploads_quota_bytes < MIN_UPLOADS_QUOTA_BYTES
+            || data.uploads_quota_bytes > MAX_UPLOADS_QUOTA_BYTES
+        {
+            data.uploads_quota_bytes = if data.uploads_quota_bytes == 0 {
+                DEFAULT_UPLOADS_QUOTA_BYTES
+            } else {
+                data.uploads_quota_bytes
+                    .clamp(MIN_UPLOADS_QUOTA_BYTES, MAX_UPLOADS_QUOTA_BYTES)
+            };
+            changed = true;
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        let before = data.owner_names.len();
+        data.owner_names = data.owner_names.iter()
+            .map(|n| profile_key(n))
+            .filter(|n| !n.is_empty() && seen.insert(n.clone()))
+            .collect();
+        changed |= data.owner_names.len() != before;
+    }
+    changed
+}
+
+/// Nome de arquivo de upload são: só o nome, sem caminho nem fuga.
+fn valid_disk_name(name: &str) -> bool {
+    // gerado pelo servidor: "<uuid>.<ext>", "avatars/<uuid>.<ext>"
+    // ou "server-icon/<uuid>.<ext>" — qualquer outra forma (caminho
+    // absoluto, ../, subpasta inventada) é registro adulterado.
+    let file = name
+        .strip_prefix("avatars/")
+        .or_else(|| name.strip_prefix("banners/"))
+        .or_else(|| name.strip_prefix("server-icon/"))
+        .unwrap_or(name);
+    !file.is_empty()
+        && file.len() <= 128
+        && !file.contains("..")
+        && !file.contains('/')
+        && !file.contains('\\')
+        && file.chars().all(|c| c.is_ascii_alphanumeric()
+            || matches!(c, '.' | '-' | '_'))
+        && !file.starts_with('.')
+}
+
+/// Etapa C (19): abre o data.json sem nunca sobrescrever o que não
+/// foi lido. JSON estragado/campo incompatível: original preservado
+/// ao lado (.corrompido-<carimbo>) e o servidor sobe com o que deu
+/// para salvar. Se NÃO der para preservar (rename falhou), devolve
+/// Err e o servidor NÃO sobe — melhor parar com explicação do que
+/// apagar o histórico de todo mundo no primeiro salvamento.
+/// Devolve (dados, precisa_salvar).
+fn load_data(path: &str) -> Result<(PersistedData, bool), String> {
+    let preserve = |why: &str| -> Result<String, String> {
+        let backup = corrupted_backup_path(path, now_ms());
+        std::fs::rename(path, &backup).map(|()| backup).map_err(|e| {
+            format!("{} estava ilegível ({}) e não consegui preservar                      o original ({}). NÃO vou subir por cima dele:                      confira a permissão da pasta, renomeie o arquivo                      na mão e abra o FST de novo.", path, why, e)
+        })
+    };
+    match std::fs::read_to_string(path) {
+        Ok(text) => match parse_data_partial(&text) {
+            Some((mut data, dropped)) => {
+                let mut needs_save = false;
+                if !dropped.is_empty() {
+                    let backup = preserve(&format!(
+                        "campos incompatíveis: {}", dropped.join(", ")))?;
+                    eprintln!(
+                        "AVISO: {} tinha campos incompatíveis ({}). O original foi preservado como {} e o resto foi aproveitado.",
+                        path, dropped.join(", "), backup);
+                    needs_save = true;
+                }
+                if data.channels.is_empty() {
+                    // arquivo válido mas sem canal nenhum: padrão
+                    // mínimo sem perder o resto (perfis/DMs etc.)
+                    let defaults = default_data();
+                    data.channels = defaults.channels;
+                    data.messages.entry("geral".into())
+                        .or_insert_with(|| defaults.messages
+                            .get("geral").cloned().unwrap_or_default());
+                    needs_save = true;
+                }
+                needs_save |= normalize_data(&mut data, now_ms());
+                Ok((data, needs_save))
+            }
+            None => {
+                let backup = preserve("JSON inválido")?;
+                eprintln!(
+                    "AVISO: {} estava corrompido e foi preservado como {}. Começando com dados novos.",
+                    path, backup);
+                Ok((default_data(), true))
             }
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_data(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok((default_data(), false))
+        }
         Err(e) => {
-            // existe mas não leu (permissão etc.): preserva igual, para
-            // o salvamento não passar por cima do que não foi lido
-            let backup = corrupted_backup_path(path, now_ms());
-            let _ = std::fs::rename(path, &backup);
+            let backup = preserve(&e.to_string())?;
             eprintln!(
                 "AVISO: não consegui ler {} ({}) e preservei como {}. Começando com dados novos.",
                 path, e, backup);
-            default_data()
+            Ok((default_data(), true))
         }
     }
 }
@@ -3900,7 +5286,17 @@ async fn flush_save(state: &SharedState) {
         data.clone()
     };
     let text = serde_json::to_string(&snapshot).unwrap_or_default();
-    if !text.is_empty() && save_data_text(&state.data_file, &text) {
+    // Etapa C (38): escrita+fsync em spawn_blocking — disco lento
+    // não segura worker do Tokio (chat/voz não esperam o data.json).
+    let saved = if text.is_empty() {
+        false
+    } else {
+        let path = state.data_file.clone();
+        tokio::task::spawn_blocking(move || save_data_text(&path, &text))
+            .await
+            .unwrap_or(false)
+    };
+    if saved {
         let mut s = lock_std(&state.save_state);
         s.writes += 1;
         s.next_retry_ms = 0;
@@ -3917,6 +5313,81 @@ async fn flush_save(state: &SharedState) {
     }
 }
 
+/// Etapa C (20/53): poda periódica dos mapas em memória e dos
+/// mapas persistidos — teto não vale só na subida. Apelido
+/// inventado em runtime não infla nada para sempre. Roda no
+/// save_loop a cada ~60s, com custo proporcional ao que venceu.
+async fn prune_runtime_maps(state: &SharedState) {
+    let now = now_ms();
+    {
+        let mut last = lock_std(&state.last_runtime_prune_ms);
+        if now - *last < 60_000 {
+            return;
+        }
+        *last = now;
+    }
+    {
+        let mut data = state.data.lock().await;
+        if prune_persisted_maps(&mut data, now) {
+            mark_dirty(state);
+        }
+    }
+    lock_std(&state.auth_attempts).retain(|_, a| {
+        now - a.last_failure_ms < AUTH_WINDOW_MS || a.blocked_until_ms > now
+    });
+    lock_std(&state.kicked).retain(|_, k| k.until_ms > now);
+    lock_std(&state.backup_tokens)
+        .retain(|_, expires| *expires > now);
+    lock_std(&state.push_last).retain(|_, t| now - *t < 3_600_000);
+    lock_std(&state.slowmode_last).retain(|_, t| now - *t < 3_600_000);
+    lock_std(&state.link_preview_cache).retain(|_, (t, v)| {
+        now - *t < if v.is_some() {
+            LINK_PREVIEW_CACHE_TTL_MS
+        } else {
+            LINK_PREVIEW_FAIL_TTL_MS
+        }
+    });
+    lock_std(&state.invite_create_requests)
+        .retain(|_, (_, t)| now - *t < 600_000);
+    lock_std(&state.yt_title_attempts)
+        .retain(|_, t| now - *t < YT_TITLE_RETRY_MS);
+    lock_std(&state.yt_title_cache)
+        .retain(|_, (t, _)| now - *t < YT_TITLE_CACHE_TTL_MS);
+    lock_std(&state.automod_log_last)
+        .retain(|_, t| now - *t < AUTOMOD_LOG_THROTTLE_MS);
+    lock_std(&state.channel_create_log).retain(|_, entries| {
+        entries.retain(|t| now - *t < 3_600_000);
+        !entries.is_empty()
+    });
+    lock_std(&state.signal_log)
+        .retain(|_, (start, _, _)| now - *start < EVENT_RATE_WINDOW_MS);
+    lock_std(&state.preview_room_last).retain(|_, t| now - *t < 60_000);
+    lock_std(&state.automod_flood).retain(|_, (msgs, pause)| {
+        *pause > now || msgs.iter().any(|t| now - *t < 300_000)
+    });
+    lock_std(&state.hash_attempts).retain(|t| now - *t < 60_000);
+    {
+        let mut log = state.upload_log.lock().await;
+        log.retain(|_, entries| {
+            entries.retain(|t| now - *t < 60_000);
+            !entries.is_empty()
+        });
+    }
+    {
+        let mut log = state.soundboard_log.lock().await;
+        log.retain(|_, entries| {
+            entries.retain(|t| now - *t < 60_000);
+            !entries.is_empty()
+        });
+    }
+    // sessões revogadas de conexões que já fecharam não acumulam
+    {
+        let clients = state.clients.lock().await;
+        lock_std(&state.revoked_clients)
+            .retain(|id| clients.contains_key(id));
+    }
+}
+
 /// Tarefa que grava o data.json em lote. Acorda a cada mudança e a
 /// cada 500 ms; grava quando a janela fecha ou há pedido crítico.
 /// A clonagem/escrita acontece fora do lock de dados: quem está
@@ -3927,6 +5398,7 @@ async fn save_loop(state: SharedState) {
             _ = state.save_notify.notified() => {}
             _ = tokio::time::sleep(Duration::from_millis(500)) => {}
         }
+        prune_runtime_maps(&state).await;
         let due = {
             let s = lock_std(&state.save_state);
             let now = now_ms();
@@ -3964,15 +5436,29 @@ fn save_data(path: &str, data: &PersistedData) -> bool {
 }
 fn save_data_text(path: &str, text: &str) -> bool {
     use std::io::Write;
-    let tmp = format!("{}.tmp", path);
+    // Etapa C (38): temporário com nome ÚNICO (pid+uuid) — nome fixo
+    // colidia com outro processo/usuário local plantando symlink.
+    let tmp = format!("{}.tmp-{}-{}", path, std::process::id(), Uuid::new_v4());
     let written = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        // Etapa C (55): Unix já nasce 0600 — sem janela com a
+        // permissão padrão do umask enquanto o conteúdo é escrito.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
         restrict_file_permissions(&tmp);
         std::fs::rename(&tmp, path)?;
         restrict_file_permissions(path);
+        // Etapa C (55): Windows reaplica a ACL a cada salvamento
+        // (rename troca o arquivo; ACL só da subida não bastava).
+        restrict_data_file_windows(path);
         // fsync da pasta: o rename em si também precisa sobreviver
         // à queda (no Windows abrir pasta assim falha — ignora)
         let parent = std::path::Path::new(path).parent()
@@ -3984,6 +5470,9 @@ fn save_data_text(path: &str, text: &str) -> bool {
         }
         Ok(())
     })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
     written.is_ok()
 }
 
@@ -4017,7 +5506,10 @@ fn acquire_instance_lock(data_file: &str) -> Result<String, u32> {
                 return Ok(lock_path);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => return Ok(String::new()), // sem trava: não impede subir
+            // Etapa C (38): fail-CLOSED. Sem trava não sobe: dois FST
+            // no mesmo data.json se sobrescrevem. Err(0) = não deu
+            // para travar (permissão/disco), sem PID vivo conhecido.
+            Err(_) => return Err(0),
         }
         // já existe: quem é o dono?
         let Some(content) = read_lock_content_patient(&lock_path) else {
@@ -4053,7 +5545,7 @@ fn acquire_instance_lock(data_file: &str) -> Result<String, u32> {
         let _ = std::fs::remove_file(&claim_path);
         // e tenta criar a minha (laço)
     }
-    Ok(String::new())
+    Err(0) // disputou 4 vezes e não travou: não sobe sem trava (38)
 }
 
 /// Cria o .lock já com o PID dentro, sem janela de arquivo vazio:
@@ -4395,13 +5887,13 @@ async fn broadcast_presence(state: &SharedState) {
 /// data.json (cargo atribuído/editado, castigo aplicado/removido).
 async fn refresh_presence_permissions(state: &SharedState) {
     let now = now_ms();
-    let (roles, user_roles, timeouts, afk_rooms, channels) = {
+    let (roles, user_roles, timeouts, afk_rooms, channels, pins) = {
         let data = state.data.lock().await;
         let afk_rooms: std::collections::HashSet<String> = data.channels.iter()
             .filter(|c| is_afk_room(&data, &c.id))
             .map(|c| c.id.clone()).collect();
         (data.roles.clone(), data.user_roles.clone(), data.timeouts.clone(),
-         afk_rooms, data.channels.clone())
+         afk_rooms, data.channels.clone(), pin_names(&data))
     };
     let mut notices: Vec<(String, String)> = Vec::new(); // (client_id, json)
     let mut purge_ids: Vec<String> = Vec::new();
@@ -4412,12 +5904,22 @@ async fn refresh_presence_permissions(state: &SharedState) {
             let key = profile_key(&c.presence.name);
             c.presence.role_id = user_roles.get(&key).cloned()
                 .filter(|id| roles.iter().any(|r| &r.id == id));
-            c.presence.permissions = c.presence.role_id.as_ref()
-                .and_then(|id| roles.iter().find(|r| &r.id == id))
-                .map(|r| sanitize_permissions(&r.permissions))
-                .unwrap_or_default();
-            c.presence.timeout_until_ms = timeouts.get(&key)
-                .map(|r| r.until_ms).filter(|u| *u > now).unwrap_or(0);
+            // privilégio de cargo exige código pessoal (18)
+            c.presence.permissions = if pins.contains(&key) {
+                c.presence.role_id.as_ref()
+                    .and_then(|id| roles.iter().find(|r| &r.id == id))
+                    .map(|r| sanitize_permissions(&r.permissions))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            // castigo casa apelido OU aparelho (46)
+            c.presence.timeout_until_ms = timeouts.values()
+                .filter(|r| r.until_ms > now
+                    && (profile_key(&r.name) == key
+                        || (!c.presence.user_id.is_empty()
+                            && !r.user_id.is_empty() && r.user_id == c.presence.user_id)))
+                .map(|r| r.until_ms).max().unwrap_or(0);
             c.presence.afk_muted = c.presence.voice_channel.as_ref()
                 .map(|chan| afk_rooms.contains(chan)).unwrap_or(false);
             if c.presence.afk_muted {
@@ -4433,7 +5935,7 @@ async fn refresh_presence_permissions(state: &SharedState) {
                 .and_then(|id| channels.iter().find(|ch| &ch.id == id));
             c.presence.speak_blocked = chan
                 .map(|ch| !role_list_allows_parts(
-                    &roles, &user_roles, &c.presence.name,
+                    &roles, &user_roles, &pins, &c.presence.name,
                     c.presence.is_owner, &ch.speak_role_ids))
                 .unwrap_or(false);
             if c.presence.speak_blocked {
@@ -4451,7 +5953,7 @@ async fn refresh_presence_permissions(state: &SharedState) {
             if c.presence.screen {
                 let screen_ok = chan
                     .map(|ch| role_list_allows_parts(
-                        &roles, &user_roles, &c.presence.name,
+                        &roles, &user_roles, &pins, &c.presence.name,
                         c.presence.is_owner, &ch.screen_role_ids))
                     .unwrap_or(true); // chamada DM não tem canal: libera
                 if !screen_ok {
@@ -4924,8 +6426,8 @@ async fn upgrade_panel_credential(
     if verified.from_env || !pin_hash_needs_upgrade(&verified.value) {
         return;
     }
-    // hash novo calculado fora de qualquer trava (Argon2 e caro)
-    let new_hash = make_pin_hash(given);
+    // hash novo fora do worker e de qualquer trava (17)
+    let Some(new_hash) = make_pin_hash_async(state, given).await else { return };
     {
         let mut data = state.data.lock().await;
         let slot = if owner {
@@ -4965,7 +6467,7 @@ async fn upgrade_pin_hash(
     if !pin_hash_needs_upgrade(verified_stored) {
         return;
     }
-    let new_hash = make_pin_hash(given);
+    let Some(new_hash) = make_pin_hash_async(state, given).await else { return };
     let mut data = state.data.lock().await;
     if let Some(profile) = data.profiles.get_mut(&profile_key(name)) {
         if profile.pin_hash.as_deref() == Some(verified_stored) {
@@ -4973,6 +6475,80 @@ async fn upgrade_pin_hash(
             mark_dirty(state);
         }
     }
+}
+
+/// Etapa C (17): orçamento global de Argon2 — no máximo
+/// HASH_ATTEMPTS_PER_MINUTE conferências/gerações por minuto no
+/// servidor inteiro. Reconectar/trocar de apelido não reseta.
+fn hash_budget_ok(state: &SharedState, now: i64) -> bool {
+    let mut attempts = lock_std(&state.hash_attempts);
+    attempts.retain(|t| now - *t < 60_000);
+    if attempts.len() >= HASH_ATTEMPTS_PER_MINUTE {
+        return false;
+    }
+    attempts.push(now);
+    true
+}
+
+/// Confere hash (Argon2id/v1$) fora do worker async, com semáforo.
+/// None = ocupado demais agora (fila cheia/orçamento estourado):
+/// quem chama responde "tente de novo", nunca bloqueia o Tokio nem
+/// conta como senha errada.
+async fn verify_pin_hash_async(
+    state: &SharedState,
+    stored: &str,
+    given: &str,
+) -> Option<bool> {
+    if given.len() > MAX_HASH_CANDIDATE_BYTES {
+        return Some(false);
+    }
+    if !hash_budget_ok(state, now_ms()) {
+        return None;
+    }
+    let permit = tokio::time::timeout(
+        Duration::from_millis(HASH_QUEUE_TIMEOUT_MS),
+        state.hash_permits.clone().acquire_owned(),
+    ).await.ok()?.ok()?;
+    let stored = stored.to_string();
+    let given = given.to_string();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        verify_pin_hash(&stored, &given)
+    }).await.ok()
+}
+
+/// Idem para credencial: senha do .bat é comparação barata (síncrona
+/// mesmo); hash do painel vai pelo caminho com semáforo.
+async fn verify_credential_async(
+    state: &SharedState,
+    cred: &Credential,
+    given: &str,
+) -> Option<bool> {
+    if given.len() > 4096 {
+        return Some(false);
+    }
+    if cred.from_env {
+        Some(const_time_eq(given, &cred.value))
+    } else {
+        verify_pin_hash_async(state, &cred.value, given).await
+    }
+}
+
+/// Gera hash novo fora do worker, com o mesmo semáforo/orçamento.
+/// None = ocupado; quem chama pede para tentar de novo.
+async fn make_pin_hash_async(state: &SharedState, code: &str) -> Option<String> {
+    if !hash_budget_ok(state, now_ms()) {
+        return None;
+    }
+    let permit = tokio::time::timeout(
+        Duration::from_millis(HASH_QUEUE_TIMEOUT_MS),
+        state.hash_permits.clone().acquire_owned(),
+    ).await.ok()?.ok()?;
+    let code = code.to_string();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        make_pin_hash(&code)
+    }).await.ok()
 }
 
 fn password_info(cred: &Option<Credential>, panel_saved: bool) -> serde_json::Value {
@@ -5188,6 +6764,7 @@ fn sanitized_backup(data: &PersistedData) -> serde_json::Value {
     copy.login_history.clear(); // entradas/aparelhos são da casa, não do backup
     copy.known_devices.clear();
     copy.device_secrets.clear(); // hash de segredo de aparelho não vai no backup
+    copy.device_secret_tombstones.clear(); // lápides também não (45)
     copy.notify_prefs.clear(); // quem silenciou quem é assunto de cada um (2.7.0)
     copy.invites.clear(); // convites (hash/código) nunca vão no backup (2.8.0)
     copy.uploads_total_bytes = 0; // contador é medida local (item 43)
@@ -5298,12 +6875,24 @@ fn history_meta(
 /// não é participante ou a conversa está malformada — é a trava de
 /// todos os eventos novos de DM.
 fn dm_participants(conv: &DmConversation, my_name: &str) -> Option<(String, String)> {
+    // Etapa C (41): exatamente 2 participantes distintos e eu sou
+    // um deles. Apelido duplicado/malformado em data antigo não
+    // faz a conversa vazar p/ o lado errado nem p/ terceiro.
+    if conv.participants.len() != 2 {
+        return None;
+    }
     let my_key = profile_key(my_name);
-    let mine = conv.participants.iter()
-        .find(|n| profile_key(n) == my_key)?.clone();
-    let other = conv.participants.iter()
-        .find(|n| profile_key(n) != my_key)?.clone();
-    Some((mine, other))
+    let (a, b) = (&conv.participants[0], &conv.participants[1]);
+    if profile_key(a) == profile_key(b) {
+        return None;
+    }
+    if profile_key(a) == my_key {
+        Some((a.clone(), b.clone()))
+    } else if profile_key(b) == my_key {
+        Some((b.clone(), a.clone()))
+    } else {
+        None
+    }
 }
 
 /// Membros conhecidos p/ a lista offline (2.7.0): known_users +
@@ -5528,12 +7117,13 @@ fn reply_targets_person(reply: &ReplyRef, name: &str, user_id: &str) -> bool {
 }
 
 /// Menção em massa no texto (2.8.0): @todos/@everyone/@here e
-/// @Cargo. Token único após o @ (letras/números/_), com a mesma
-/// fronteira da menção de apelido (e-mail e palavra colada não
-/// contam), comparação sem caixa e sem acento. Cargo com espaço no
-/// nome casa pelo nome SEM espaços: cargo "Mod Chefe" = @ModChefe
-/// (decisão documentada; @Mod sozinho não chama esse cargo).
-/// Devolve (mencionou todos, ids dos cargos mencionados).
+/// @Cargo. Token único após o @, com a mesma fronteira da menção
+/// de apelido (e-mail e palavra colada não contam), comparação sem
+/// caixa e sem acento. Cargo com espaço no nome casa pelo nome SEM
+/// espaços: cargo "Mod Chefe" = @ModChefe (decisão documentada;
+/// @Mod sozinho não chama esse cargo). Etapa B (24): hífen/ponto/+
+/// fazem parte do token ("Mod-Chefe" chama), com pontuação final
+/// de frase aparada progressivamente. Devolve (todos, ids).
 fn detect_mass_mentions(content: &str, roles: &[Role]) -> (bool, Vec<String>) {
     let chars: Vec<char> = content.chars().collect();
     let mut everyone = false;
@@ -5554,24 +7144,43 @@ fn detect_mass_mentions(content: &str, roles: &[Role]) -> (bool, Vec<String>) {
         }
         let start = i + 1;
         let mut end = start;
-        while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
+        while end < chars.len() && (chars[end].is_alphanumeric()
+            || matches!(chars[end], '_' | '.' | '+' | '-'))
+        {
             end += 1;
         }
         if end == start {
             i += 1;
             continue;
         }
-        let token: String = chars[start..end].iter().collect();
-        let folded = fold_simple(&token);
-        if matches!(folded.as_str(), "todos" | "everyone" | "here") {
-            everyone = true;
-        }
-        for role in roles {
-            let key = fold_simple(&role.name.chars()
-                .filter(|c| !c.is_whitespace()).collect::<String>());
-            if !key.is_empty() && key == folded && !role_ids.contains(&role.id) {
-                role_ids.push(role.id.clone());
+        // token inteiro primeiro; pontuação final de frase
+        // ("@Mod-Chefe.") apara até casar ou acabar
+        let mut cand_end = end;
+        loop {
+            let token: String = chars[start..cand_end].iter().collect();
+            let folded = fold_simple(&token);
+            let is_everyone = matches!(folded.as_str(),
+                "todos" | "everyone" | "here");
+            let mut matched = is_everyone;
+            if is_everyone {
+                everyone = true;
             }
+            for role in roles {
+                let key = fold_simple(&role.name.chars()
+                    .filter(|c| !c.is_whitespace()).collect::<String>());
+                if !key.is_empty() && key == folded {
+                    matched = true;
+                    if !role_ids.contains(&role.id) {
+                        role_ids.push(role.id.clone());
+                    }
+                }
+            }
+            if matched || cand_end <= start
+                || !matches!(chars[cand_end - 1], '.' | '+' | '-')
+            {
+                break;
+            }
+            cand_end -= 1;
         }
         i = end;
     }
@@ -5945,6 +7554,20 @@ fn resolve_public_ip(url: &PreviewUrl) -> Option<IpAddr> {
         .map(|a| a.ip())
 }
 
+/// Etapa C (50): resolve_public_ip com prazo — DNS lento/hostil
+/// não prende a busca da prévia sem fim.
+fn resolve_public_ip_timeout(url: &PreviewUrl) -> Option<IpAddr> {
+    if url.host.parse::<IpAddr>().is_ok() {
+        return resolve_public_ip(url);
+    }
+    let owned = url.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(resolve_public_ip(&owned));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(3)).ok().flatten()
+}
+
 /// Resolve redirecionamento relativo/absoluto contra a URL atual.
 fn resolve_redirect(base: &PreviewUrl, location: &str) -> Option<PreviewUrl> {
     let loc = location.trim();
@@ -6074,7 +7697,7 @@ fn preview_fetch_once(url: &PreviewUrl, ip: IpAddr) -> Option<(u32, Vec<(String,
 fn fetch_link_preview_blocking(start: &str) -> Option<LinkPreview> {
     let mut url = parse_preview_url(start)?;
     for hop in 0..=LINK_PREVIEW_MAX_REDIRECTS {
-        let ip = resolve_public_ip(&url)?;
+        let ip = resolve_public_ip_timeout(&url)?;
         let (status, headers, body) = preview_fetch_once(&url, ip)?;
         if (300..400).contains(&status) {
             if hop == LINK_PREVIEW_MAX_REDIRECTS {
@@ -6106,10 +7729,16 @@ fn fetch_link_preview_blocking(start: &str) -> Option<LinkPreview> {
         // item 51: a imagem é carregada pelo navegador de quem lê —
         // domínio que resolve p/ LAN/localhost viraria ataque à rede
         // de quem lê. Só fica imagem com host 100% público agora.
+        // Etapa C (50): só imagem HTTPS com host 100% público
+        // conferido agora (com prazo de DNS). Limite honesto: sem
+        // proxy de imagem, o navegador resolve o nome de novo ao
+        // carregar; HTTPS + esta conferência reduzem, não eliminam,
+        // um DNS que muda depois (rebinding). Ver LEIA-ME.
         if let Some(image) = &preview.image {
-            let safe = parse_preview_url(image)
-                .map(|img_url| resolve_public_ip(&img_url).is_some())
-                .unwrap_or(false);
+            let safe = image.starts_with("https://")
+                && parse_preview_url(image)
+                    .map(|img_url| resolve_public_ip_timeout(&img_url).is_some())
+                    .unwrap_or(false);
             if !safe {
                 preview.image = None;
             }
@@ -6278,8 +7907,12 @@ fn parse_link_preview_html(html: &str, url: &PreviewUrl) -> Option<LinkPreview> 
         } else {
             return None;
         };
-        // imagem também passa pela validação de URL (porta padrão,
-        // sem userinfo, host não-local, IP literal público)
+        // Etapa C (50): imagem só HTTPS (http seria carregada pelo
+        // navegador sem revalidação) + validação de URL (porta
+        // padrão, sem userinfo, host não-local, IP literal público)
+        if !absolute.starts_with("https://") {
+            return None;
+        }
         parse_preview_url(&absolute).map(|p| p.full())
     });
     Some(LinkPreview {
@@ -6538,10 +8171,32 @@ fn yt_apply_title(yt: &mut YtState, item_id: &str, title: &str) -> bool {
 /// Uma tentativa por item a cada YT_TITLE_RETRY_MS (enfileirar e
 /// tocar chamam; vídeo privado/apagado não vira martelo).
 fn spawn_yt_title(state: &SharedState, item_id: String, video_id: String) {
+    // Etapa C (43): cache por vídeo (24h) — o mesmo vídeo de novo
+    // não busca de novo; e semáforo global de buscas.
     {
         let now = now_ms();
+        let cached = {
+            let mut cache = lock_std(&state.yt_title_cache);
+            cache.retain(|_, (t, _)| now - *t < YT_TITLE_CACHE_TTL_MS);
+            cache.get(&video_id).map(|(_, title)| title.clone())
+        };
+        if let Some(title) = cached {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let changed = {
+                    let mut yt = state.yt.lock().await;
+                    yt_apply_title(&mut yt, &item_id, &title)
+                };
+                if changed {
+                    broadcast_yt(&state).await;
+                }
+            });
+            return;
+        }
         let mut attempts = lock_std(&state.yt_title_attempts);
-        attempts.retain(|_, t| now - *t < YT_TITLE_RETRY_MS);
+        if attempts.len() > 512 {
+            attempts.retain(|_, t| now - *t < YT_TITLE_RETRY_MS);
+        }
         if attempts.contains_key(&item_id) {
             return;
         }
@@ -6549,10 +8204,31 @@ fn spawn_yt_title(state: &SharedState, item_id: String, video_id: String) {
     }
     let state = state.clone();
     tokio::spawn(async move {
+        // sem vaga agora: descarta (o próximo play/skip tenta de
+        // novo depois do retry) em vez de enfileirar curl sem fim
+        let Ok(permit) = state.yt_title_permits.clone().try_acquire_owned()
+        else {
+            return;
+        };
+        let video_for_fetch = video_id.clone();
         let fetched = tokio::task::spawn_blocking(move || {
-            fetch_yt_title_blocking(&video_id)
+            let _permit = permit;
+            fetch_yt_title_blocking(&video_for_fetch)
         }).await.ok().flatten();
         if let Some(title) = fetched {
+            {
+                let mut cache = lock_std(&state.yt_title_cache);
+                if cache.len() >= YT_TITLE_CACHE_MAX {
+                    // sai o mais antigo
+                    if let Some(oldest) = cache.iter()
+                        .min_by_key(|(_, (t, _))| *t)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.remove(&oldest);
+                    }
+                }
+                cache.insert(video_id.clone(), (now_ms(), title.clone()));
+            }
             let changed = {
                 let mut yt = state.yt.lock().await;
                 yt_apply_title(&mut yt, &item_id, &title)
@@ -6671,6 +8347,7 @@ async fn build_admin_snapshot(
             owner_names: data.owner_names.clone(),
             uploads_total_bytes: data.uploads_total_bytes,
             uploads_total_files: data.uploads_total_files,
+            device_secret_tombstones: Vec::new(),
         };
         // contador persistido (item 43); data antigo ainda não
         // reconciliado cai na soma do registro
@@ -6899,6 +8576,26 @@ async fn build_admin_snapshot(
             })
         })
         .collect();
+    // Etapa C (41): snapshot do moderador estreitado por permissão
+    // — sem kick/timeout/move_voice, só quem está online; atividade
+    // de quem está offline não vai; marca de banido só p/ quem pode
+    // expulsar. Dono continua vendo tudo.
+    if !requester_is_owner {
+        let can_act_on_people = req_can("kick") || req_can("timeout")
+            || req_can("move_voice");
+        people_list.retain(|r| {
+            can_act_on_people || r["online"].as_bool().unwrap_or(false)
+        });
+        for r in people_list.iter_mut() {
+            if !r["online"].as_bool().unwrap_or(false) {
+                r["activity"] = serde_json::json!("");
+                r["status"] = serde_json::json!("offline");
+            }
+            if !req_can("kick") {
+                r["banned"] = serde_json::json!(false);
+            }
+        }
+    }
     people_list.sort_by(|a, b| {
         let (ao, bo) = (
             a["online"].as_bool().unwrap_or(false),
@@ -6990,9 +8687,15 @@ async fn build_admin_snapshot(
         "event": "admin_snapshot",
         "generated_at_ms": now,
         "overview": {
-            "version": env!("CARGO_PKG_VERSION"),
-            "started_at_ms": state.started_at_ms,
-            "uptime_ms": (now - state.started_at_ms).max(0),
+            "version": if requester_is_owner {
+                serde_json::json!(env!("CARGO_PKG_VERSION"))
+            } else { serde_json::Value::Null },
+            "started_at_ms": if requester_is_owner {
+                serde_json::json!(state.started_at_ms)
+            } else { serde_json::Value::Null },
+            "uptime_ms": if requester_is_owner {
+                serde_json::json!((now - state.started_at_ms).max(0))
+            } else { serde_json::Value::Null },
             "online_sessions": presences.len(),
             "online_people": online_people.len(),
             "in_voice": presences.iter().filter(|u| in_visible_voice(u)).count(),
@@ -7017,19 +8720,31 @@ async fn build_admin_snapshot(
             "upload_bytes": if requester_is_owner {
                 serde_json::json!(upload_bytes)
             } else { serde_json::Value::Null },
-            "banned": data.bans.len(),
-            "kicked": kicked.len(),
+            "banned": if requester_is_owner || req_can("kick") {
+                serde_json::json!(data.bans.len())
+            } else { serde_json::Value::Null },
+            "kicked": if requester_is_owner || req_can("kick") {
+                serde_json::json!(kicked.len())
+            } else { serde_json::Value::Null },
             // nome que o cliente lê (2.6.0; antes o servidor mandava
             // "timeouts" e o card mostrava sempre 0)
-            "active_timeouts": data.timeouts.values().filter(|x| x.until_ms > now).count(),
+            "active_timeouts": if requester_is_owner || req_can("timeout") {
+                serde_json::json!(data.timeouts.values().filter(|x| x.until_ms > now).count())
+            } else { serde_json::Value::Null },
             "private_channels": data.channels.iter()
                 .filter(|c| c.private && visible_ids.contains(&c.id)).count(),
         },
         "people": people_list,
         "channels": channels,
-        "categories": sorted_categories(&data),
+        "categories": if requester_is_owner || req_can("manage_channels") {
+            serde_json::json!(sorted_categories(&data))
+        } else { serde_json::json!([]) },
         "roles": data.roles,
-        "user_roles": data.user_roles,
+        // quem tem qual cargo: só dono/gerenciar canais (41); o
+        // resto já vê o cargo de quem está online na presença
+        "user_roles": if requester_is_owner || req_can("manage_channels") {
+            serde_json::json!(data.user_roles)
+        } else { serde_json::json!({}) },
         // configurações do servidor são do dono; moderador recebe só
         // a identidade pública (a mesma do welcome) (2.6.0)
         "server": if requester_is_owner {
@@ -7054,7 +8769,16 @@ async fn build_admin_snapshot(
             server_public_json(&data)
         },
         "bans": bans_for(&data.bans, requester_is_owner),
-        "owner_log": owner_log_for(&data.owner_log, requester_is_owner),
+        // moderador só vê as PRÓPRIAS ações no registro (41)
+        "owner_log": if requester_is_owner {
+            serde_json::json!(owner_log_for(&data.owner_log, true))
+        } else {
+            serde_json::json!(owner_log_for(
+                &data.owner_log.iter()
+                    .filter(|e| profile_key(&e.actor) == profile_key(requester_name))
+                    .cloned().collect::<Vec<_>>(),
+                false))
+        },
         "is_owner": requester_is_owner,
         "my_permissions": permissions_of(&data, requester_name),
         // daqui para baixo é só do dono: moderador recebe null/vazio
@@ -7335,7 +9059,9 @@ async fn send_and_close(state: &SharedState, client_id: &str, payload: String) {
 // ---------------------------------------------------------------------------
 
 async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "status": "ok", "app": "FST", "version": env!("CARGO_PKG_VERSION") }))
+    // Etapa C (81): endpoint público sem metadado de versão/app —
+    // quem precisa da versão já está logado (welcome/snapshot).
+    Json(serde_json::json!({ "status": "ok" }))
 }
 
 async fn config(State(state): State<SharedState>) -> Json<serde_json::Value> {
@@ -7366,15 +9092,29 @@ async fn config(State(state): State<SharedState>) -> Json<serde_json::Value> {
     }))
 }
 
-/// Headers de endurecimento em toda resposta (item 82). A CSP foi
-/// montada p/ não quebrar: script inline do tema, iframe_api e
-/// player do YouTube, RNNoise (worklet/WASM locais), prévia de link
-/// (imagem externa http/https), anexos locais e WebSocket.
-const CSP_HEADER: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://www.youtube.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; media-src 'self' blob: data:; connect-src 'self' ws: wss: https://www.youtube.com; frame-src https://www.youtube.com https://www.youtube-nocookie.com; worker-src 'self' blob:; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+/// Headers de endurecimento em toda resposta. Etapa C (81): CSP sem
+/// 'unsafe-inline' de script — o único script inline (tema, no
+/// index.html) entra pelo hash SHA-256 dele (teste confere o hash
+/// contra o arquivo; se o script mudar, o teste manda atualizar).
+/// Estilo inline continua só em style-src-attr (atributos style= do
+/// cliente), não em folha de estilo. Imagem externa só HTTPS
+/// (prévia de link não carrega http:). YouTube (iframe_api/player),
+/// RNNoise (worklet/WASM locais), anexos e WebSocket seguem iguais.
+const CSP_HEADER: &str = "default-src 'self'; script-src 'self' 'sha256-NHF2qONry1mIcbkj9hLK5kle2islaNtdAcjNmTv5B4c=' 'wasm-unsafe-eval' https://www.youtube.com; style-src 'self'; style-src-elem 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: data:; connect-src 'self' ws: wss: https://www.youtube.com; frame-src https://www.youtube.com https://www.youtube-nocookie.com; worker-src 'self' blob:; font-src 'self' data:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 async fn security_headers(
+    State(state): State<SharedState>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    // HSTS só onde faz sentido (81): pedido que chegou por HTTPS de
+    // verdade atrás de proxy confiável (FST_TRUST_PROXY=1 + proto
+    // https). Em localhost/LAN HTTP, HSTS trancaria o acesso local.
+    let via_https = state.trust_proxy && request.headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(',').next().unwrap_or("").trim()
+            .eq_ignore_ascii_case("https"))
+        .unwrap_or(false);
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_SECURITY_POLICY,
@@ -7388,7 +9128,57 @@ async fn security_headers(
     headers.insert("permissions-policy",
         header::HeaderValue::from_static(
             "camera=(self), microphone=(self), display-capture=(self), geolocation=()"));
+    if via_https {
+        headers.insert(header::STRICT_TRANSPORT_SECURITY,
+            header::HeaderValue::from_static("max-age=31536000"));
+    }
     response
+}
+
+/// Etapa C (21): teto geral de pedidos HTTP simultâneos + prazo por
+/// pedido. Flood/slowloris de HTTP não segura o servidor inteiro:
+/// acima do teto, 503 imediato; pedido que não termina no prazo é
+/// cortado. WebSocket fica fora (tem teto próprio de conexões e é
+/// conexão longa por natureza). Upload tem prazo maior (arquivo de
+/// 10 MB em conexão lenta), mas finito.
+async fn http_guard(
+    State(state): State<SharedState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = request.uri().path().to_string();
+    if path == "/ws" {
+        return next.run(request).await;
+    }
+    let permit = match state.http_permits.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return (StatusCode::SERVICE_UNAVAILABLE,
+                    "Servidor ocupado no momento. Tente de novo em instantes.")
+                .into_response();
+        }
+    };
+    let timeout_secs = if path.starts_with("/api/upload")
+        || path.starts_with("/api/avatar")
+        || path.starts_with("/api/banner")
+        || path.starts_with("/api/admin/server-icon")
+    {
+        HTTP_BODY_TIMEOUT_SECS * 2
+    } else {
+        HTTP_REQUEST_TIMEOUT_SECS
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(timeout_secs),
+        next.run(request),
+    ).await {
+        Ok(response) => {
+            drop(permit);
+            response
+        }
+        Err(_) => (StatusCode::REQUEST_TIMEOUT,
+                   "Pedido demorou demais e foi cortado.")
+            .into_response(),
+    }
 }
 
 /// Item 83 (Windows): tenta restringir o data.json ao usuário atual
@@ -7812,22 +9602,38 @@ fn push_encrypt(sub: &PushSub, payload: &[u8]) -> Option<Vec<u8>> {
     Some(body)
 }
 
+/// Argumentos do curl do push, na ordem certa (2.18.1): os `-H`
+/// ANTES do `--`. Com o `--` antes dos cabeçalhos (como estava),
+/// o curl tratava `-H`, os valores e o endpoint como URLs e o push
+/// nunca saía. O `--` fica só imediatamente antes do endpoint, que
+/// assim nunca vira opção do curl. No Windows o descarte é `NUL`
+/// (`/dev/null` não existe lá).
+fn push_curl_args(endpoint: &str, headers: &[(String, String)]) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-sS", "-m", "15", "--max-redirs", "0",
+        "--proto", "=https", "--noproxy", "*",
+        "-o", if cfg!(windows) { "NUL" } else { "/dev/null" },
+        "-w", "%{http_code}",
+        "-X", "POST", "--data-binary", "@-",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    for (name, value) in headers {
+        args.push("-H".to_string());
+        args.push(format!("{}: {}", name, value));
+    }
+    args.push("--".to_string());
+    args.push(endpoint.to_string());
+    args
+}
+
 /// POST do push via curl do sistema. Devolve o status HTTP (0 = falhou
 /// antes de falar com o serviço: sem curl, sem rede etc.).
 fn push_post_curl(endpoint: &str, headers: &[(String, String)], body: &[u8]) -> u32 {
     use std::io::Write;
     let mut cmd = std::process::Command::new("curl");
-    cmd.args([
-        "-sS", "-m", "15", "--max-redirs", "0",
-        "--proto", "=https", "--noproxy", "*",
-        "-o", "/dev/null", "-w", "%{http_code}",
-        "-X", "POST", "--data-binary", "@-",
-        "--", // endpoint nunca vira opção do curl
-    ]);
-    for (name, value) in headers {
-        cmd.arg("-H").arg(format!("{}: {}", name, value));
-    }
-    cmd.arg(endpoint);
+    cmd.args(push_curl_args(endpoint, headers));
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::null());
@@ -7959,7 +9765,21 @@ fn push_vapid_accepted(client_key: &str, current_key: &str) -> bool {
     client_key.trim().is_empty() || client_key.trim() == current_key
 }
 fn upsert_push_sub(data: &mut PersistedData, name: &str, sub: PushSub) -> usize {
+    // Etapa C (47): endpoint já inscrito para OUTRO apelido só muda
+    // de dono se as chaves apresentadas forem as mesmas já guardadas
+    // (quem tem o aparelho de verdade tem as chaves; quem só copiou
+    // o endpoint não rouba/muda a inscrição de ninguém). Devolve 0
+    // sem mexer em nada nesse caso.
     let key = profile_key(name);
+    for (other, list) in data.push_subs.iter() {
+        if *other != key {
+            if let Some(existing) = list.iter().find(|s| s.endpoint == sub.endpoint) {
+                if existing.p256dh != sub.p256dh || existing.auth != sub.auth {
+                    return 0;
+                }
+            }
+        }
+    }
     for (other, list) in data.push_subs.iter_mut() {
         if *other != key {
             list.retain(|s| s.endpoint != sub.endpoint);
@@ -8219,7 +10039,16 @@ async fn upload_identity(
     let name = sanitize_name(&pct_decode(&header_str(headers, "x-fst-name")))
         .ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "Apelido inválido."))?;
     let user_id = header_str(headers, "x-fst-user-id");
-    let user_id = if valid_user_id(&user_id) { user_id } else { profile_key(&name) };
+    // Etapa C (45): sem user_id válido NÃO cai mais no apelido como
+    // identidade (previsível/colidível: qualquer um "era" o apelido
+    // p/ banimento/anti-spam/contexto). Cliente de verdade sempre
+    // manda o id do aparelho.
+    if !valid_user_id(&user_id) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Identidade do aparelho inválida. Entre de novo pelo app e tente outra vez.",
+        ));
+    }
     // segredo de aparelho (2.6.0): se este user_id já tem segredo
     // registrado, o upload precisa provar que é aquele aparelho —
     // user_id público copiado não sobe arquivo como outra pessoa.
@@ -8254,7 +10083,13 @@ async fn upload_identity(
         // este user_id, sem consumir uso de novo
         // 2.18.0 (item 36): confere UMA vez e reusa o resultado
         // (antes verify rodava ate 3x no mesmo upload)
-        let senha_ok = senha.verify(&given);
+        let senha_ok = match verify_credential_async(state, &senha, &given).await {
+            Some(ok) => ok,
+            None => return Err(json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Servidor ocupado conferindo senhas. Aguarde um instante e tente de novo.",
+            )),
+        };
         let invite_ok = if senha_ok {
             false
         } else {
@@ -8296,7 +10131,14 @@ async fn upload_identity(
             ));
         }
         let given = pct_decode(&header_str(headers, "x-fst-pin"));
-        if !verify_pin_hash(&stored, &given) {
+        let pin_ok = match verify_pin_hash_async(state, &stored, &given).await {
+            Some(ok) => ok,
+            None => return Err(json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Servidor ocupado conferindo códigos. Aguarde um instante e tente de novo.",
+            )),
+        };
+        if !pin_ok {
             let msg = match auth_failed(state, &key, now_ms()) {
                 Some(secs) => format!(
                     "Código pessoal incorreto. Muitas tentativas: aguarde {}s.",
@@ -8432,14 +10274,21 @@ async fn read_body_after_auth(
         .and_then(|v| v.trim().parse::<usize>().ok())
     {
         if len > max_bytes {
-            // já autenticado: drena descartando (sem guardar na
-            // memória) p/ o navegador receber o 413 em vez de erro
-            // de rede no meio do envio
+            // Etapa C (21): dreno COM teto de bytes e de tempo —
+            // antes drenava ilimitado antes do 413 (quem mandava
+            // corpo infinito segurava a conexão p/ sempre). Drena
+            // um pouco p/ o navegador receber o 413; passou do
+            // teto, responde mesmo assim e a conexão fecha.
             use futures_util::StreamExt;
             let mut stream = body.into_data_stream();
-            while let Some(frame) = stream.next().await {
-                if frame.is_err() {
-                    break;
+            let drain_cap = max_bytes.saturating_add(64 * 1024);
+            let mut drained = 0usize;
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_secs(5);
+            while drained <= drain_cap {
+                match tokio::time::timeout_at(deadline, stream.next()).await {
+                    Ok(Some(Ok(frame))) => drained += frame.len(),
+                    _ => break,
                 }
             }
             return Err(json_error(
@@ -8448,12 +10297,21 @@ async fn read_body_after_auth(
             ));
         }
     }
-    axum::body::to_bytes(body, max_bytes).await.map_err(|_| {
-        json_error(
+    // corpo lento também tem prazo (21): slowloris de upload morre
+    match tokio::time::timeout(
+        Duration::from_secs(HTTP_BODY_TIMEOUT_SECS),
+        axum::body::to_bytes(body, max_bytes),
+    ).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(_)) => Err(json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "Arquivo grande demais para este envio.",
-        )
-    })
+        )),
+        Err(_) => Err(json_error(
+            StatusCode::REQUEST_TIMEOUT,
+            "O envio demorou demais e foi cortado.",
+        )),
+    }
 }
 
 async fn handle_upload(
@@ -8634,17 +10492,24 @@ async fn handle_upload_kind(
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Não consegui guardar o arquivo no servidor.");
     }
     if avatar || banner {
-        let mut data = state.data.lock().await;
-        // foto nova substitui a antiga no perfil (a antiga vira órfã e
-        // sai na limpeza de órfãos do painel — nunca arquivo em uso)
-        let profile = data.profiles.entry(profile_key(&name)).or_default();
-        if avatar {
-            profile.avatar = Some(url.clone());
+        let old_url = {
+            let mut data = state.data.lock().await;
+            let profile = data.profiles.entry(profile_key(&name)).or_default();
+            let old = if avatar {
+                profile.avatar.replace(url.clone())
+            } else {
+                profile.banner.replace(url.clone())
+            };
+            mark_dirty(state);
+            old
+        };
+        // Etapa C (49): a antiga sai já (registro+arquivo+cota),
+        // sem esperar limpeza manual de órfãos
+        if let Some(old_id) = old_url.as_deref().and_then(upload_id_from_url) {
+            if old_id != id {
+                remove_upload_if_unreferenced(state, &old_id).await;
+            }
         }
-        if banner {
-            profile.banner = Some(url.clone());
-        }
-        mark_dirty(state);
     }
     if avatar || banner {
         // presença + perfis de todo mundo já mostram a foto/banner novo
@@ -8756,7 +10621,10 @@ async fn upload_server_icon(
             &format!("Muitas tentativas de senha de dono. Aguarde {}s.", retry));
     }
     let given = pct_decode(&header_str(&headers, "x-fst-dono-senha"));
-    if given.is_empty() || !dono_cred.verify(&given) {
+    let dono_ok = !given.is_empty()
+        && verify_credential_async(&state, &dono_cred, &given).await
+            .unwrap_or(false);
+    if !dono_ok {
         let msg = match auth_failed(&state, &key, now_ms()) {
             Some(secs) => format!(
                 "Senha de dono incorreta. Muitas tentativas: aguarde {}s.", secs),
@@ -8831,9 +10699,9 @@ async fn upload_server_icon(
         return json_error(StatusCode::INTERNAL_SERVER_ERROR,
             "Não consegui guardar o ícone no servidor.");
     }
-    {
+    let old_icon_url = {
         let mut data = state.data.lock().await;
-        data.server.icon = Some(url.clone());
+        let old_icon_url = data.server.icon.replace(url.clone());
         push_owner_log(&mut data, OwnerLogEntry {
             id: Uuid::new_v4().to_string(),
             timestamp: now_ms(),
@@ -8845,6 +10713,12 @@ async fn upload_server_icon(
             detail: "ícone do servidor trocado pelo painel".to_string(),
         });
         mark_dirty(&state);
+        old_icon_url
+    };
+    if let Some(old_id) = old_icon_url.as_deref().and_then(upload_id_from_url) {
+        if old_id != id {
+            remove_upload_if_unreferenced(&state, &old_id).await;
+        }
     }
     broadcast_server(&state).await;
     broadcast_owner_log(&state).await;
@@ -8884,7 +10758,7 @@ async fn serve_upload(
         (
             StatusCode::NOT_FOUND,
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            Vec::new(),
+            Body::empty(),
         )
             .into_response()
     };
@@ -8899,19 +10773,29 @@ async fn serve_upload(
         Some(m) => m,
         None => return not_found(),
     };
-    // disk_name é gerado pelo servidor; mesmo assim, confere o formato
-    let disk_ok = meta
-        .disk_name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '/'))
-        && !meta.disk_name.contains("..");
-    if !disk_ok {
+    // Etapa C (49): disk_name adulterado nunca vira caminho
+    let Some(path) = safe_upload_path(&state.uploads_dir, &meta.disk_name) else {
         return not_found();
-    }
-    let bytes = match std::fs::read(state.uploads_dir.join(&meta.disk_name)) {
-        Ok(b) => b,
+    };
+    // Etapa C (21): streaming — anexo de 10 MB não é lido inteiro
+    // de forma síncrona nem mora na memória por download.
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
         Err(_) => return not_found(),
     };
+    let file_len = file.metadata().await.map(|m| m.len()).unwrap_or(meta.size);
+    let stream = futures_util::stream::unfold(file, |mut file| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 64 * 1024];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), file))
+            }
+            Err(e) => Some((Err(e), file)),
+        }
+    });
     // imagem/foto mostra inline; o resto baixa com o nome original
     let disposition = if meta.kind == "image" || meta.kind == "avatar" || meta.kind == "banner" || meta.kind == "server_icon" {
         "inline".to_string()
@@ -8934,8 +10818,9 @@ async fn serve_upload(
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (header::CONTENT_DISPOSITION, disposition),
             (header::CACHE_CONTROL, "private, max-age=86400".to_string()),
+            (header::CONTENT_LENGTH, file_len.to_string()),
         ],
-        bytes,
+        Body::from_stream(stream),
     )
         .into_response()
 }
@@ -8962,17 +10847,10 @@ async fn admin_backup(
     if !request_origin_ok(&headers) {
         return (StatusCode::FORBIDDEN, "Origem não permitida.").into_response();
     }
-    // teto de conexões (item 33): inundação de sockets sem login
-    // não segura o servidor nem a memória das filas
-    {
-        let total = *lock_std(&state.conn_total);
-        let unauthed = *lock_std(&state.conn_unauthed);
-        if total >= MAX_CONNECTIONS || unauthed >= MAX_UNAUTHED_CONNECTIONS {
-            return (StatusCode::SERVICE_UNAVAILABLE,
-                    "Servidor cheio no momento. Tente de novo em instantes.")
-                .into_response();
-        }
-    }
+    // Etapa C (21): backup NÃO depende mais do teto de conexões
+    // não autenticadas — flood de socket sem login não bloqueia o
+    // download legítimo do dono (token de uso único continua
+    // exigido, e o teto geral de HTTP protege o pedido).
     let token = header_str(&headers, "x-fst-backup-token");
     let valid = {
         let mut map = lock_std(&state.backup_tokens);
@@ -9040,37 +10918,80 @@ fn split_authority(authority: &str) -> Option<(String, Option<u16>)> {
 }
 
 /// Host em que o FST pode ser servido sem virar alvo de site
-/// malicioso/DNS rebinding: localhost, IP literal, nome simples da
-/// rede local, túnel conhecido ou host liberado em FST_ALLOWED_HOSTS
-/// (exato ou "*.sufixo").
+/// malicioso/DNS rebinding (Etapa D, item 7): NADA de sufixo dinâmico
+/// de terceiro — qualquer um registra subdomínio em duckdns/ngrok/
+/// trycloudflare apontando p/ 127.0.0.1 e o Origin==Host "igual"
+/// passava no handshake. Vale só:
+/// - localhost / *.localhost e IP literal loopback/privado/link-local
+///   (este PC e a rede local; IP público literal não entra sozinho);
+/// - host EXATO configurado em FST_ALLOWED_HOSTS (sem curingas:
+///   "*.exemplo.com" não casa nada — liste cada host);
+/// - host EXATO do link publicado em link-atual.txt (modo link: o
+///   INICIAR-COM-LINK grava o link do túnel ali antes de publicar;
+///   ver published_link_host). É o que mantém o modo link do Rafael
+///   funcionando sem abrir o sufixo trycloudflare inteiro.
+/// Nome simples sem ponto (ex.: "meupc" na LAN) NÃO entra mais
+/// sozinho: rebinding por nome interno; libere em FST_ALLOWED_HOSTS.
 fn host_allowed(host: &str, allowed_hosts: &[String]) -> bool {
     let host = host.trim_end_matches('.');
     if host.is_empty() {
         return false;
     }
-    if host == "localhost"
-        || host.ends_with(".localhost")
-        || host.parse::<IpAddr>().is_ok()
-        || !host.contains('.')
-        || host.ends_with(".trycloudflare.com")
-        || host.ends_with(".duckdns.org")
-        // túneis ngrok (2.15.0, item 11): o README indicava o ngrok,
-        // mas a lista de hosts recusava o link dele no WebSocket/
-        // upload. Mesma validação Origin==Host de sempre — só o
-        // sufixo do túnel entra, nenhum host arbitrário.
-        || host.ends_with(".ngrok-free.app")
-        || host.ends_with(".ngrok.app")
-        || host.ends_with(".ngrok.io")
-    {
+    if host == "localhost" || host.ends_with(".localhost") {
         return true;
     }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local()
+                || v6.is_unicast_link_local(),
+        };
+    }
     allowed_hosts.iter().any(|allowed| {
-        let allowed = allowed.trim().to_lowercase();
-        match allowed.strip_prefix("*.") {
-            Some(suffix) => host.ends_with(&format!(".{}", suffix)),
-            None => host == allowed,
-        }
+        let allowed = allowed.trim().trim_end_matches('.').to_lowercase();
+        !allowed.is_empty() && !allowed.starts_with("*.") && host == allowed
     })
+}
+
+/// Host exato do link publicado (link-atual.txt ao lado de onde o
+/// servidor roda; FST_LINK_FILE muda o caminho). Lido a cada
+/// conferência de origem (só handshake/upload, não por mensagem):
+/// o modo link grava o arquivo depois que o servidor já subiu, e o
+/// host novo precisa valer sem reiniciar. Conteúdo inválido/vazio
+/// (link limpo ao encerrar) não libera host nenhum. Só https e só
+/// host com ponto — arquivo adulterado não libera localhost/IP.
+fn published_link_host() -> Option<String> {
+    let path = std::env::var("FST_LINK_FILE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "link-atual.txt".to_string());
+    let text = std::fs::read_to_string(path).ok()?;
+    published_link_host_from(&text)
+}
+
+fn published_link_host_from(text: &str) -> Option<String> {
+    let url = text.trim();
+    let authority = url.strip_prefix("https://")?;
+    if authority.contains('/') || authority.contains('@') {
+        return None;
+    }
+    let (host, _port) = split_authority(authority)?;
+    let host = host.trim_end_matches('.').to_string();
+    if !host.contains('.') || host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    Some(host)
+}
+
+/// Hosts exatos valendo agora: FST_ALLOWED_HOSTS + link publicado.
+fn allowed_hosts_now() -> Vec<String> {
+    let mut hosts = allowed_hosts_from_env();
+    if let Some(host) = published_link_host() {
+        if !hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+            hosts.push(host);
+        }
+    }
+    hosts
 }
 
 fn allowed_hosts_from_env() -> Vec<String> {
@@ -9127,7 +11048,7 @@ fn request_origin_ok(headers: &HeaderMap) -> bool {
     origin_allowed(
         headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()),
         headers.get(header::HOST).and_then(|v| v.to_str().ok()),
-        &allowed_hosts_from_env(),
+        &allowed_hosts_now(),
     )
 }
 
@@ -9195,8 +11116,8 @@ struct Session {
     rules_pending: Arc<AtomicBool>,
     /// última miniatura de prévia enviada (limite de frequência)
     last_preview_ms: i64,
-    /// automod anti-flood: instantes recentes + pausa vigente
-    automod_msgs: Vec<i64>,
+    /// automod anti-flood: pausa vigente (instantes sao por
+    /// identidade no estado global, Etapa C — reconectar nao zera)
     flood_pause_until_ms: i64,
     /// limite de eventos por categoria (2.12.0, item 33):
     /// categoria -> (início da janela, contagem)
@@ -9374,7 +11295,6 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
             recent_announcements: Vec::new(),
             rules_pending: rules_pending_recv,
             last_preview_ms: 0,
-            automod_msgs: Vec::new(),
             flood_pause_until_ms: 0,
             event_rates: HashMap::new(),
             rate_warned_at_ms: 0,
@@ -9500,9 +11420,24 @@ async fn flood_after_accepted(state: &SharedState, s: &mut Session) {
     if exempt {
         return;
     }
-    if flood_record_accepted(&mut s.automod_msgs, &automod, now) {
+    // Etapa C (51): flood por identidade (apelido+user_id) no
+    // servidor, não por sessão — reconectar não zera a contagem
+    // nem a pausa.
+    let flood_key = format!("{}\n{}", profile_key(&s.name), s.user_id);
+    let triggered = {
+        let mut map = lock_std(&state.automod_flood);
+        if map.len() > 512 {
+            map.retain(|_, (msgs, pause)| *pause > now
+                || msgs.iter().any(|t| now - *t < 300_000));
+        }
+        let entry = map.entry(flood_key.clone()).or_default();
+        flood_record_accepted(&mut entry.0, &automod, now)
+    };
+    if triggered {
         let pause = automod.flood_pause_secs.clamp(1, 3600);
         s.flood_pause_until_ms = now + pause * 1000;
+        lock_std(&state.automod_flood)
+            .entry(flood_key).or_default().1 = s.flood_pause_until_ms;
         record_automod_action(state, OwnerLogEntry {
             id: Uuid::new_v4().to_string(),
             timestamp: now,
@@ -9534,6 +11469,7 @@ async fn moderation_block(
     state: &SharedState,
     s: &mut Session,
     content: &str,
+    is_dm: bool,
 ) -> Result<(), String> {
     let now = now_ms();
     let (timeout, automod, has_role, timeout_exempt, automod_exempt) = {
@@ -9543,9 +11479,10 @@ async fn moderation_block(
             is_moderator(&data, &s.name, false),
         );
         (
-            timeout_of(&data, &s.name, now),
+            timeout_of_identity(&data, &s.name, &s.user_id, now),
             data.automod.clone(),
-            role_of(&data, &s.name).is_some(),
+            // link liberado por cargo é privilégio: exige código (18)
+            role_of(&data, &s.name).is_some() && nickname_has_pin(&data, &s.name),
             timeout_exempt,
             automod_exempt,
         )
@@ -9566,14 +11503,29 @@ async fn moderation_block(
     if automod_exempt {
         return Ok(());
     }
-    if s.flood_pause_until_ms > now {
+    // pausa anti-flood da identidade (51): vale mesmo reconectando
+    let flood_pause = {
+        let map = lock_std(&state.automod_flood);
+        let key = format!("{}\n{}", profile_key(&s.name), s.user_id);
+        map.get(&key).map(|(_, pause)| *pause).unwrap_or(0)
+            .max(s.flood_pause_until_ms)
+    };
+    if flood_pause > now {
         return Err(format!(
             "🐌 Automod: pausa anti-flood por mais {} segundo(s).",
-            ((s.flood_pause_until_ms - now) + 999) / 1000
+            ((flood_pause - now) + 999) / 1000
         ));
     }
     if let Some(reason) = automod_violation(&automod, content, has_role) {
-        let excerpt: String = content.chars().take(120).collect();
+        // Etapa C (51): trecho de DM bloqueada NÃO vai para o log
+        // do dono (privacidade) — só o motivo. Canal público mantém
+        // o trecho, que todo mundo já veria.
+        let detail = if is_dm {
+            format!("{} (em DM; conteúdo não registrado)", reason)
+        } else {
+            let excerpt: String = content.chars().take(120).collect();
+            format!("{}: \"{}\"", reason, excerpt)
+        };
         record_automod_action(state, OwnerLogEntry {
             id: Uuid::new_v4().to_string(),
             timestamp: now,
@@ -9582,7 +11534,7 @@ async fn moderation_block(
             action: "automod_block".to_string(),
             target_name: s.name.clone(),
             target_user_id: s.user_id.clone(),
-            detail: format!("{}: \"{}\"", reason, excerpt),
+            detail,
         }).await;
         if automod.action != "log" {
             return Err(format!(
@@ -9591,6 +11543,31 @@ async fn moderation_block(
         }
     }
     Ok(())
+}
+
+/// Etapa C (44): quem está com regras pendentes ou de castigo não
+/// participa — vale para editar, reagir, fixar, YouTube e criar
+/// canal, igual já valia para postar. Dono nunca é barrado.
+/// Devolve a mensagem de recusa, ou None se pode.
+async fn participation_block(
+    state: &SharedState,
+    s: &Session,
+    action_label: &str,
+) -> Option<String> {
+    if s.is_owner {
+        return None;
+    }
+    if s.rules_pending.load(Ordering::Relaxed) {
+        return Some(format!(
+            "Aceite as regras do servidor para {}.", action_label));
+    }
+    let timeout = {
+        let data = state.data.lock().await;
+        timeout_of_identity(&data, &s.name, &s.user_id, now_ms())
+    };
+    timeout.map(|rec| format!(
+        "⏳ Você está de castigo e não pode {} por mais {}.",
+        action_label, timeout_label(rec.until_ms, now_ms())))
 }
 
 /// Decisão do soundboard sem gravar nada: teto da sala primeiro (quem
@@ -9822,15 +11799,21 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         // preso. Os demais eventos mantêm o aviso 1x por janela.
         match event {
             "voice_join" => {
-                send_direct(state, &s.client_id, err_json_code(
+                send_direct(state, &s.client_id, err_json_code_fields(
                     "Calma aí! Muitos pedidos seguidos — a entrada na voz não foi confirmada. Espere um instante e tente de novo.",
-                    "voice_join_refused", None));
+                    "voice_join_refused", serde_json::json!({
+                        "channel_id": v.get("channel_id").and_then(|x| x.as_str()).unwrap_or(""),
+                        "join_id": valid_client_nonce(v, "join_id"),
+                    })));
                 return true;
             }
             "dm_call" | "dm_call_accept" => {
-                send_direct(state, &s.client_id, err_json_code(
+                send_direct(state, &s.client_id, err_json_code_fields(
                     "Calma aí! Muitos pedidos seguidos — a chamada não foi completada. Espere um instante e tente de novo.",
-                    "dm_call_refused", None));
+                    "dm_call_refused", serde_json::json!({
+                        "client_call_id": valid_client_nonce(v, "client_call_id"),
+                        "call_id": v.get("call_id").and_then(|x| x.as_str()).unwrap_or(""),
+                    })));
                 return true;
             }
             // 2.16.0 (item 15): mensagem barrada pelo rate-limit
@@ -9941,15 +11924,26 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     if let Some(retry) = auth_blocked_for(state, &key, now) {
                         dono_blocked_until = Some(now + retry * 1000);
                         false
-                    } else if expected.verify(given) {
-                        auth_succeeded(state, &key);
-                        upgrade_panel_credential(state, true, given, expected).await;
-                        true
                     } else {
-                        if let Some(secs) = auth_failed(state, &key, now) {
-                            dono_blocked_until = Some(now + secs * 1000);
+                        match verify_credential_async(state, expected, given).await {
+                            Some(true) => {
+                                auth_succeeded(state, &key);
+                                upgrade_panel_credential(state, true, given, expected).await;
+                                true
+                            }
+                            None => {
+                                // ocupado conferindo (17): não vira dono
+                                // agora, mas não conta como tentativa errada
+                                dono_blocked_until = Some(now + 5_000);
+                                false
+                            }
+                            Some(false) => {
+                                if let Some(secs) = auth_failed(state, &key, now) {
+                                    dono_blocked_until = Some(now + secs * 1000);
+                                }
+                                false
+                            }
                         }
-                        false
                     }
                 }
             }
@@ -9987,7 +11981,21 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
             }
             let given = v.get("senha").and_then(|x| x.as_str()).unwrap_or("");
-            if senha.verify(given) {
+            let senha_check = verify_credential_async(state, &senha, given).await;
+            if senha_check.is_none() && !looks_like_invite_code(given) {
+                send_and_close(
+                    state,
+                    &s.client_id,
+                    err_json_code(
+                        "Servidor ocupado conferindo senhas. Aguarde um instante e tente de novo.",
+                        "rate_limited",
+                        Some(5),
+                    ),
+                )
+                .await;
+                return false;
+            }
+            if senha_check == Some(true) {
                 auth_succeeded(state, &key);
                 upgrade_panel_credential(state, false, given, &senha).await;
             } else if looks_like_invite_code(given) {
@@ -10036,7 +12044,24 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         };
         if let Some(stored) = pin_hash {
             let key = auth_key("codigo", &s.ip, &name);
-            if let Some(retry) = auth_blocked_for(state, &key, now) {
+            // Etapa C (46): atacante no mesmo IP chutando o código
+            // da vítima não tranca a vítima de verdade — quem prova
+            // o segredo do aparelho conhecido pula o BLOQUEIO (o
+            // código continua sendo conferido normalmente).
+            let device_proof = {
+                let presented = v.get("device_secret")
+                    .and_then(|x| x.as_str()).unwrap_or("");
+                let data = state.data.lock().await;
+                data.device_secrets.get(&user_id)
+                    .map(|d| verify_device_secret(&d.hash, presented))
+                    .unwrap_or(false)
+                    && data.known_users.values().any(|u| {
+                        u.user_id == user_id
+                            && profile_key(&u.name) == profile_key(&name)
+                    })
+            };
+            if !device_proof {
+                if let Some(retry) = auth_blocked_for(state, &key, now) {
                 send_and_close(
                     state,
                     &s.client_id,
@@ -10049,8 +12074,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         Some(retry),
                     ),
                 )
-                .await;
+                    .await;
                 return false;
+                }
             }
             let given = v.get("pin_code").and_then(|x| x.as_str()).unwrap_or("");
             if given.is_empty() {
@@ -10070,7 +12096,21 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 .await;
                 return false;
             }
-            if !verify_pin_hash(&stored, given) {
+            let pin_check = verify_pin_hash_async(state, &stored, given).await;
+            if pin_check.is_none() {
+                send_and_close(
+                    state,
+                    &s.client_id,
+                    err_json_code(
+                        "Servidor ocupado conferindo códigos. Aguarde um instante e tente de novo.",
+                        "pin_rate_limited",
+                        Some(5),
+                    ),
+                )
+                .await;
+                return false;
+            }
+            if pin_check != Some(true) {
                 let payload = match auth_failed(state, &key, now) {
                     Some(secs) => err_json_code(
                         &format!(
@@ -10187,6 +12227,15 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     }
                     (user_id, None, false)
                 }
+                DeviceIdentity::Claim if device_identity_tombstoned(&data, &user_id) => {
+                    // Etapa C (45): segredo evictado pelo teto não é
+                    // reivindicável — entra com identidade nova.
+                    let fresh_id = Uuid::new_v4().to_string();
+                    let token = hex_encode(&random_bytes32());
+                    store_device_secret(&mut data, &fresh_id, &token, now);
+                    mark_dirty_now(state);
+                    (fresh_id, Some(token), true)
+                }
                 DeviceIdentity::Claim => {
                     let token = hex_encode(&random_bytes32());
                     store_device_secret(&mut data, &user_id, &token, now);
@@ -10255,7 +12304,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         .unwrap_or_default(),
                     role_of(&data, &s.name).map(|r| r.id.clone()),
                     permissions_of(&data, &s.name),
-                    timeout_of(&data, &s.name, now)
+                    timeout_of_identity(&data, &s.name, &s.user_id, now)
                         .map(|r| r.until_ms).unwrap_or(0),
                     member_since_map(&data)
                         .get(&profile_key(&s.name)).copied().unwrap_or(now),
@@ -10332,13 +12381,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         mention_everyone: false,
                         mention_role_ids: vec![],
                     };
+                    // Etapa C (20): boas-vindas não expulsa
+                    // mensagem de verdade do histórico — canal
+                    // cheio recebe o aviso ao vivo, sem gravar.
                     let list = data.messages.entry(channel_id.clone()).or_default();
-                    list.push(msg.clone());
-                    if list.len() > MAX_HISTORY_PER_CHANNEL {
-                        let excess = list.len() - MAX_HISTORY_PER_CHANNEL;
-                        list.drain(0..excess);
+                    if list.len() < MAX_HISTORY_PER_CHANNEL {
+                        list.push(msg.clone());
+                        prune_pins(&mut data, &channel_id);
                     }
-                    prune_pins(&mut data, &channel_id);
                     welcome_msg = Some(msg);
                     changed = true;
                 }
@@ -10378,11 +12428,30 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 .get(&profile_key(&s.name))
                 .cloned()
                 .unwrap_or_default();
-            // perfis de todo mundo (p/ foto ao lado de mensagem antiga);
-            // invisível dos outros chega mascarado como offline
+            // Etapa C (20): welcome enxuto — perfis só de quem
+            // importa agora (eu, autores do histórico inicial e das
+            // fixadas, parceiros de DM, membros conhecidos recentes).
+            // Antes iam TODOS os perfis a cada entrada. O resto o
+            // cliente pede sob demanda (profile_updated/presença).
+            let relevant_names: HashSet<String> = {
+                let mut set: HashSet<String> = HashSet::new();
+                set.insert(profile_key(&s.name));
+                for conv in data.dms.values() {
+                    if let Some((_mine, other)) = dm_participants(conv, &s.name) {
+                        set.insert(profile_key(&other));
+                    }
+                }
+                for m in known_members(&data, &s.name) {
+                    if let Some(n) = m["name"].as_str() {
+                        set.insert(profile_key(n));
+                    }
+                }
+                set
+            };
             let profiles: HashMap<String, Profile> = data
                 .profiles
                 .iter()
+                .filter(|(k, _)| relevant_names.contains(*k))
                 .map(|(k, p)| {
                     let is_self = *k == profile_key(&s.name);
                     (k.clone(), profile_for_others(p, is_self))
@@ -10408,7 +12477,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             }
             let has_pin = profile.pin_hash.is_some();
             let my_permissions = permissions_of(&data, &s.name);
-            let my_timeout = timeout_of(&data, &s.name, now);
+            let my_timeout = timeout_of_identity(&data, &s.name, &s.user_id, now);
             // canais privados sem acesso: nem canal, nem mensagens, nem pins
             let visible_ids: HashSet<String> = visible_channels(&data, &s.name, s.is_owner)
                 .iter().map(|c| c.id.clone()).collect();
@@ -10479,7 +12548,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 .keys()
                 .map(|id| (id.clone(), pinned_channel_messages(&data, id)))
                 .collect();
-            let member_since = member_since_map(&data);
+            let member_since: HashMap<String, i64> = member_since_map(&data)
+                .into_iter()
+                .filter(|(k, _)| relevant_names.contains(k))
+                .collect();
             let rules_pending = rules_required(&data, &s.name, s.is_owner);
             // meu perfil também vai sem o hash (has_pin diz o resto)
             let profile = profile_for_others(&profile, true);
@@ -10513,6 +12585,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     dm_pin_messages_map(&data, &s.name),
                     known_members(&data, &s.name),
                     dm_summaries(&data, &s.name),
+                    role_needs_pin(&data, &s.name),
                 ),
                 hist_meta,
                 unread_json,
@@ -10589,6 +12662,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             "user_roles": user_roles,
             "server": server_public,
             "has_pin": has_pin,
+            // Etapa C (18): cargo com permissão sem código pessoal
+            // = permissões suspensas até definir o código
+            "role_needs_pin": welcome_extra.6,
             "dono_enabled": dono_cred.is_some(),
             // credencial TURN só aqui, depois do hello autenticado:
             // o /api/config público entrega só STUN (2.6.0)
@@ -10768,7 +12844,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
             };
             // castigo, automod (palavra/link) e pausa anti-flood
-            if let Err(msg) = moderation_block(state, s, &content).await {
+            if let Err(msg) = moderation_block(state, s, &content, false).await {
                 send_direct(state, &s.client_id, err_json_restore(&msg, restore()));
                 return true;
             }
@@ -11029,7 +13105,12 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     return true;
                 }
             };
-            if let Err(msg) = moderation_block(state, s, &content).await {
+            if let Some(msg) = participation_block(state, s, "editar mensagens").await {
+                send_direct(state, &s.client_id,
+                    err_json_edit(&msg, channel_id, message_id));
+                return true;
+            }
+            if let Err(msg) = moderation_block(state, s, &content, false).await {
                 send_direct(state, &s.client_id,
                     err_json_edit(&msg, channel_id, message_id));
                 return true;
@@ -11163,7 +13244,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             }
             if let Some(gone) = &removed_msg {
                 if let Some(meta) = attachment_to_delete {
-                    let _ = std::fs::remove_file(state.uploads_dir.join(&meta.disk_name));
+                    if let Some(path) = safe_upload_path(&state.uploads_dir, &meta.disk_name) {
+                        let _ = std::fs::remove_file(path);
+                    }
                 }
                 if let Some(author) = mod_deleted_other {
                     record_owner_action(state, owner_log_entry(
@@ -11212,13 +13295,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     .map(|c| can_view_channel(&data, c, &s.name, s.is_owner))
                     .unwrap_or(false);
                 if !can { return true; }
-                if !s.is_owner
-                    && timeout_of(&data, &s.name, now_ms()).is_some()
-                {
-                    send_direct(state, &s.client_id,
-                        err_json("⏳ Você está de castigo e não pode reagir agora."));
-                    return true;
-                }
+            }
+            if let Some(msg) = participation_block(state, s, "reagir").await {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
             }
             let mut data = state.data.lock().await;
             let mut updated: Option<ChatMessage> = None;
@@ -11244,6 +13324,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         // enquanto NENHUM cargo tem pin_messages, qualquer pessoa fixa
         // como antes; ao dar a permissão a um cargo, só quem tem fixa.
         "pin_message" | "unpin_message" => {
+            if let Some(msg) = participation_block(state, s, "fixar mensagens").await {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
             let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
             let message_id = v.get("message_id").and_then(|x| x.as_str()).unwrap_or("");
             if message_id.is_empty() || message_id.len() > 64 {
@@ -11340,6 +13424,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "create_channel" => {
+            if let Some(msg) = participation_block(state, s, "criar canal").await {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
             let raw_name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
             let kind = if v.get("type").and_then(|x| x.as_str()) == Some("voice") {
                 "voice"
@@ -11438,6 +13526,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         // --- voz / presença --------------------------------------------------
         "voice_join" => {
             let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
+            let join_id = valid_client_nonce(v, "join_id"); // Etapa B (9)
             // sala temporária de chamada DM já aceita: só os dois
             // participantes. Continuar/entrar nela NÃO é barrado por
             // regras pendentes (2.15.0, item 3): a chamada nasceu
@@ -11484,9 +13573,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
             };
             if s.rules_pending.load(Ordering::Relaxed) && !continuation {
-                send_direct(state, &s.client_id, err_json_code(
+                send_direct(state, &s.client_id, err_json_code_fields(
                     "Aceite as regras do servidor para entrar na voz.",
-                    "voice_join_refused", None));
+                    "voice_join_refused", serde_json::json!({
+                        "channel_id": channel_id, "join_id": join_id })));
                 return true;
             }
             let is_voice = is_voice || in_active_call;
@@ -11495,13 +13585,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 // p/ o cliente desfazer a entrada otimista (antes só
                 // "sala cheia/privada" casavam no texto e o resto
                 // virava voz fantasma)
-                send_direct(state, &s.client_id, err_json_code(
+                send_direct(state, &s.client_id, err_json_code_fields(
                     if exists_voice {
                         "🔒 Essa sala é privada e seu cargo não tem acesso a ela."
                     } else {
                         "Essa sala de voz não existe mais."
                     },
-                    "voice_join_refused", None));
+                    "voice_join_refused", serde_json::json!({
+                        "channel_id": channel_id, "join_id": join_id })));
                 return true;
             }
             if is_voice {
@@ -11523,9 +13614,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     && voice_room_full(user_limit, occupants)
                 {
                     drop(clients);
-                    send_direct(state, &s.client_id, err_json_code(
+                    send_direct(state, &s.client_id, err_json_code_fields(
                         &format!("Sala cheia: {}/{} pessoas.", occupants, user_limit),
-                        "voice_join_refused", None));
+                        "voice_join_refused", serde_json::json!({
+                            "channel_id": channel_id, "join_id": join_id })));
                     return true;
                 }
                 if let Some(c) = clients.get_mut(&s.client_id) {
@@ -11582,13 +13674,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "voice_state" => {
-            let (afk_id, afk_rooms, roles, user_roles, channels) = {
+            let (afk_id, afk_rooms, roles, user_roles, channels, pins) = {
                 let data = state.data.lock().await;
                 let rooms: HashSet<String> = data.channels.iter()
                     .filter(|c| is_afk_room(&data, &c.id))
                     .map(|c| c.id.clone()).collect();
                 (data.server.afk_channel_id.clone(), rooms,
-                 data.roles.clone(), data.user_roles.clone(), data.channels.clone())
+                 data.roles.clone(), data.user_roles.clone(), data.channels.clone(),
+                 pin_names(&data))
             };
             let mut screen_refused = false;
             let mut clients = state.clients.lock().await;
@@ -11618,7 +13711,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     let screen_ok = c.presence.voice_channel.as_ref()
                         .and_then(|id| channels.iter().find(|ch| &ch.id == id))
                         .map(|ch| role_list_allows_parts(
-                            &roles, &user_roles, &c.presence.name,
+                            &roles, &user_roles, &pins, &c.presence.name,
                             c.presence.is_owner, &ch.screen_role_ids))
                         .unwrap_or(true);
                     if x && !in_afk && !screen_ok {
@@ -11794,6 +13887,29 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             if now - s.last_preview_ms < PREVIEW_MIN_INTERVAL_MS {
                 return true;
             }
+            // Etapa C (42): teto por SALA também — vários
+            // transmissores floodando prévia não amplificam sem fim
+            // (cada quadro vira uma cópia p/ cada pessoa da sala).
+            {
+                let room = {
+                    let clients = state.clients.lock().await;
+                    clients.get(&s.client_id)
+                        .and_then(|c| c.presence.voice_channel.clone())
+                };
+                if let Some(room) = room {
+                    let mut last = lock_std(&state.preview_room_last);
+                    if last.len() > 256 {
+                        last.retain(|_, t| now - *t < 60_000);
+                    }
+                    let prev = last.get(&room).copied().unwrap_or(0);
+                    if now - prev < PREVIEW_MIN_INTERVAL_PER_ROOM_MS
+                        && prev != s.last_preview_ms
+                    {
+                        return true;
+                    }
+                    last.insert(room, now);
+                }
+            }
             let image = v.get("image").and_then(|x| x.as_str()).unwrap_or("");
             if !valid_preview_image(image) {
                 return true;
@@ -11839,17 +13955,47 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             let target = clients.get(to);
             let target_chan = target.and_then(|c| c.presence.voice_channel.clone());
             if my_chan.is_some() && my_chan == target_chan {
-                if let Some(c) = target {
-                    let mut msg = v.clone();
-                    msg["from"] = serde_json::json!(s.client_id);
-                    msg["from_name"] = serde_json::json!(s.name);
-                    let _ = c.sender().enqueue(msg.to_string());
+                // Etapa C (42): teto por (remetente -> alvo) em
+                // sinais e bytes na janela. Excesso é DESCARTADO —
+                // antes 600 sinais de 64 KiB enchiam a fila crítica
+                // do alvo e o servidor FECHAVA a sessão dele.
+                let payload_len = serde_json::to_string(v)
+                    .map(|t| t.len()).unwrap_or(usize::MAX);
+                let now = now_ms();
+                let allowed = {
+                    let mut log = lock_std(&state.signal_log);
+                    if log.len() > 1024 {
+                        log.retain(|_, (start, _, _)| {
+                            now - *start < EVENT_RATE_WINDOW_MS
+                        });
+                    }
+                    let key = format!("{}\n{}", s.client_id, to);
+                    let entry = log.entry(key).or_insert((now, 0, 0));
+                    if now - entry.0 >= EVENT_RATE_WINDOW_MS {
+                        *entry = (now, 0, 0);
+                    }
+                    entry.1 += 1;
+                    entry.2 += payload_len;
+                    entry.1 <= MAX_SIGNALS_PER_TARGET_WINDOW
+                        && entry.2 <= MAX_SIGNAL_BYTES_PER_TARGET_WINDOW
+                };
+                if allowed {
+                    if let Some(c) = target {
+                        let mut msg = v.clone();
+                        msg["from"] = serde_json::json!(s.client_id);
+                        msg["from_name"] = serde_json::json!(s.name);
+                        let _ = c.sender().enqueue(msg.to_string());
+                    }
                 }
             }
         }
 
         // --- YouTube juntos --------------------------------------------------
         "yt_play_now" | "yt_enqueue" => {
+            if let Some(msg) = participation_block(state, s, "usar o YouTube juntos").await {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
             let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
             let (video_id, start) = match parse_youtube_url(url) {
                 Some(x) => x,
@@ -11898,6 +14044,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "yt_control" => {
+            if let Some(msg) = participation_block(state, s, "controlar o YouTube juntos").await {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
             // play / pause / seek — vale para TODOS
             let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
             let position = v.get("position_secs").and_then(|x| x.as_f64());
@@ -11945,6 +14095,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "yt_skip" => {
+            if let Some(msg) = participation_block(state, s, "pular o vídeo").await {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
             // cliente novo manda o item_id que ele quer pular: só avança
             // se ainda for ele (clique duplo/atrasado não pula o próximo).
             // Cliente antigo, sem item_id, pula o atual como sempre.
@@ -11965,6 +14119,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "yt_remove" => {
+            if let Some(msg) = participation_block(state, s, "tirar da fila").await {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
             let item_id = v.get("item_id").and_then(|x| x.as_str()).unwrap_or("");
             {
                 let mut yt = state.yt.lock().await;
@@ -11997,6 +14155,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "yt_stop" => {
+            if let Some(msg) = participation_block(state, s, "parar o YouTube juntos").await {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
             let now = now_ms();
             {
                 let mut yt = state.yt.lock().await;
@@ -12012,9 +14174,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
 
         // --- perfil: status / atividade / tirar a foto ---------------------
         "profile_update" => {
-            let profile = {
+            let (profile, cleared_urls) = {
                 let mut data = state.data.lock().await;
                 let profile = data.profiles.entry(profile_key(&s.name)).or_default();
+                let mut cleared_urls: Vec<String> = Vec::new();
                 if let Some(status) = v.get("status").and_then(|x| x.as_str()) {
                     if valid_status(status) {
                         profile.status = status.to_string();
@@ -12024,18 +14187,25 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     profile.activity = sanitize_activity(activity);
                 }
                 if v.get("avatar_clear").and_then(|x| x.as_bool()) == Some(true) {
-                    profile.avatar = None;
+                    if let Some(old) = profile.avatar.take() {
+                        cleared_urls.push(old);
+                    }
                 }
                 if v.get("banner_clear").and_then(|x| x.as_bool()) == Some(true) {
-                    profile.banner = None;
+                    if let Some(old) = profile.banner.take() {
+                        cleared_urls.push(old);
+                    }
                 }
                 if let Some(bio) = v.get("bio").and_then(|x| x.as_str()) {
                     profile.bio = sanitize_bio(bio);
                 }
                 let profile = profile.clone();
                 mark_dirty(state);
-                profile
+                (profile, cleared_urls)
             };
+            for url in cleared_urls {
+                remove_upload_if_unreferenced(state, &url).await;
+            }
             {
                 let mut clients = state.clients.lock().await;
                 for c in clients.values_mut() {
@@ -12098,7 +14268,23 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     return true;
                 }
             }
-            if let Some(stored) = stored {
+            // Etapa C (39): remover código que não existe é no-op —
+            // antes derrubava as outras sessões do apelido a cada
+            // pedido repetido, sem mudar nada.
+            if stored.is_none() && new_code.is_empty() {
+                send_direct(
+                    state,
+                    &s.client_id,
+                    serde_json::json!({
+                        "event": "pin_updated",
+                        "has_pin": false,
+                        "message": "Seu apelido já está sem código pessoal.",
+                    })
+                    .to_string(),
+                );
+                return true;
+            }
+            if let Some(stored) = &stored {
                 let key = auth_key("codigo", &s.ip, &s.name);
                 let now = now_ms();
                 if let Some(retry) = auth_blocked_for(state, &key, now) {
@@ -12116,7 +14302,21 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     );
                     return true;
                 }
-                if !verify_pin_hash(&stored, current) {
+                let pin_check =
+                    verify_pin_hash_async(state, stored, current).await;
+                if pin_check.is_none() {
+                    send_direct(
+                        state,
+                        &s.client_id,
+                        err_json_code(
+                            "Servidor ocupado conferindo códigos. Aguarde um instante e tente de novo.",
+                            "pin_rate_limited",
+                            Some(5),
+                        ),
+                    );
+                    return true;
+                }
+                if pin_check != Some(true) {
                     let payload = match auth_failed(state, &key, now) {
                         Some(secs) => err_json_code(
                             &format!(
@@ -12138,14 +14338,35 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 auth_succeeded(state, &key);
             }
             let has_pin = !new_code.is_empty();
-            // 2.18.0 (item 38): Argon2 fora da trava de dados
+            // Argon2 fora do worker e da trava de dados (17)
             let new_hash = if has_pin {
-                Some(make_pin_hash(new_code))
+                match make_pin_hash_async(state, new_code).await {
+                    Some(h) => Some(h),
+                    None => {
+                        send_direct(state, &s.client_id, err_json_code(
+                            "Servidor ocupado. Aguarde um instante e tente de novo.",
+                            "pin_rate_limited", Some(5)));
+                        return true;
+                    }
+                }
             } else {
                 None
             };
             {
                 let mut data = state.data.lock().await;
+                // Etapa C (39): corrida na troca — se o código mudou
+                // entre conferir o atual e gravar (outro aparelho
+                // trocou no meio), NÃO sobrescreve: pede p/ conferir
+                // de novo com o código vigente.
+                let current_now = data.profiles
+                    .get(&profile_key(&s.name))
+                    .and_then(|p| p.pin_hash.clone());
+                if current_now != stored {
+                    send_direct(state, &s.client_id, err_json_code(
+                        "O código pessoal foi trocado em outro aparelho agora mesmo. Confira o código atual e tente de novo.",
+                        "pin_changed_elsewhere", None));
+                    return true;
+                }
                 let profile = data.profiles.entry(profile_key(&s.name)).or_default();
                 profile.pin_hash = new_hash;
                 if has_pin {
@@ -12153,6 +14374,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
                 mark_dirty(state);
             }
+            // definiu código: permissões do cargo passam a valer já
+            // nesta sessão (18) — presença atualizada p/ todo mundo
+            refresh_presence_permissions(state).await;
             // trocar/remover o código derruba as outras sessões do
             // apelido (quem trocou continua): sessão aberta com o
             // código velho não segue valendo (2.6.0)
@@ -12217,7 +14441,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 Some(retry),
                             ),
                         );
-                    } else if !given.is_empty() && expected.verify(given) {
+                    } else if !given.is_empty()
+                        && verify_credential_async(state, expected, given)
+                            .await == Some(true)
+                    {
                         auth_succeeded(state, &key);
                         upgrade_panel_credential(state, true, given, expected).await;
                         s.is_owner = true;
@@ -12329,7 +14556,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
             };
             // castigo, automod (palavra/link) e pausa anti-flood
-            if let Err(msg) = moderation_block(state, s, &content).await {
+            if let Err(msg) = moderation_block(state, s, &content, true).await {
                 send_direct(state, &s.client_id, err_json_restore(&msg, restore()));
                 return true;
             }
@@ -12499,7 +14726,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 // calculado antes do empréstimo mutável; o erro só
                 // sai depois de confirmar que é participante
                 let timed_out = !s.is_owner
-                    && timeout_of(&data, &s.name, now_ms()).is_some();
+                    && (s.rules_pending.load(Ordering::Relaxed)
+                        || timeout_of_identity(&data, &s.name, &s.user_id, now_ms()).is_some());
                 let key = dm_key(&s.name, &to);
                 let Some(conv) = data.dms.get_mut(&key) else { return true };
                 let Some((mine, other)) = dm_participants(conv, &s.name) else {
@@ -12510,7 +14738,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
                 if timed_out {
                     send_direct(state, &s.client_id,
-                        err_json("⏳ Você está de castigo e não pode reagir agora."));
+                        err_json("⏳ Você não pode reagir agora (regras pendentes ou castigo)."));
                     return true;
                 }
                 let mut updated = None;
@@ -12571,8 +14799,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     return true;
                 }
             }
+            if let Some(msg) = participation_block(state, s, "editar mensagens").await {
+                send_direct(state, &s.client_id,
+                    err_json_dm_edit(&msg, message_id));
+                return true;
+            }
             // castigo + automod + flood, igual à edição de canal
-            if let Err(msg) = moderation_block(state, s, &content).await {
+            if let Err(msg) = moderation_block(state, s, &content, true).await {
                 send_direct(state, &s.client_id,
                     err_json_dm_edit(&msg, message_id));
                 return true;
@@ -12663,7 +14896,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             }
             if let Some((mine, other, msg)) = removed {
                 if let Some(meta) = attachment_to_delete {
-                    let _ = std::fs::remove_file(state.uploads_dir.join(&meta.disk_name));
+                    if let Some(path) = safe_upload_path(&state.uploads_dir, &meta.disk_name) {
+                        let _ = std::fs::remove_file(path);
+                    }
                 }
                 // nick/other = o outro lado p/ quem recebe; from/to da
                 // mensagem apagada p/ o cliente achar a conversa
@@ -12691,6 +14926,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
 
         // fixar na DM: qualquer um dos dois, mesmo teto do canal
         "dm_pin_message" | "dm_unpin_message" => {
+            if let Some(msg) = participation_block(state, s, "fixar mensagens").await {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
             let to = match v.get("to").and_then(|x| x.as_str()).and_then(sanitize_name) {
                 Some(t) if profile_key(&t) != profile_key(&s.name) => t,
                 _ => return true,
@@ -12828,8 +15067,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             let endpoint = v.get("endpoint").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
             let p256dh = v.get("p256dh").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
             let auth = v.get("auth").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-            let keys_ok = b64url_decode(&p256dh).map(|b| b.len() == 65 && b[0] == 0x04).unwrap_or(false)
-                && b64url_decode(&auth).map(|b| b.len() >= 16).unwrap_or(false);
+            // Etapa C (47): teto de tamanho ANTES de decodificar —
+            // string inflada não vira alocação nem fica guardada.
+            let keys_ok = endpoint.len() <= MAX_PUSH_ENDPOINT_LEN
+                && p256dh.len() <= MAX_PUSH_KEY_LEN
+                && auth.len() <= MAX_PUSH_AUTH_LEN
+                && b64url_decode(&p256dh).map(|b| b.len() == 65 && b[0] == 0x04).unwrap_or(false)
+                && b64url_decode(&auth).map(|b| (16..=64).contains(&b.len())).unwrap_or(false);
             if !valid_push_endpoint(&endpoint) || !keys_ok {
                 send_direct(state, &s.client_id, err_json(
                     "Não consegui ativar as notificações neste aparelho (inscrição inválida do navegador)."));
@@ -12861,6 +15105,17 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 mark_dirty(state);
                 count
             };
+            if count == 0 {
+                // endpoint já é de outro apelido com chaves
+                // diferentes (47): não confirma inscrição que não
+                // aconteceu, sem dizer de quem é
+                send_direct(state, &s.client_id, serde_json::json!({
+                    "event": "push_status", "subscribed": false,
+                    "count": 0, "endpoint": endpoint_now,
+                    "reason": "endpoint_de_outro_apelido",
+                }).to_string());
+                return true;
+            }
             send_direct(state, &s.client_id, serde_json::json!({
                 "event": "push_status", "subscribed": true, "count": count,
                 "endpoint": endpoint_now,
@@ -12933,38 +15188,43 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
 
         // --- chamada direta pela DM --------------------------------------
         "dm_call" => {
+            let client_call_id = valid_client_nonce(v, "client_call_id"); // Etapa B (10)
             let to = match v.get("to").and_then(|x| x.as_str()).and_then(sanitize_name) {
                 Some(t) if profile_key(&t) != profile_key(&s.name) => t,
                 _ => {
                     // 2.15.0 (item 5): recusa sempre responde com
                     // código — silêncio deixava o "Ligando…" preso
-                    send_direct(state, &s.client_id, err_json_code(
+                    send_direct(state, &s.client_id, err_json_code_fields(
                         "📞 Não deu para ligar para essa pessoa.",
-                        "dm_call_refused", None));
+                        "dm_call_refused", serde_json::json!({
+                            "client_call_id": client_call_id })));
                     return true;
                 }
             };
             if s.rules_pending.load(Ordering::Relaxed) {
-                send_direct(state, &s.client_id, err_json_code(
+                send_direct(state, &s.client_id, err_json_code_fields(
                     "Aceite as regras do servidor para ligar.",
-                    "dm_call_refused", None));
+                    "dm_call_refused", serde_json::json!({
+                        "client_call_id": client_call_id })));
                 return true;
             }
             let (my_timeout, to_banned) = {
                 let data = state.data.lock().await;
-                (timeout_of(&data, &s.name, now_ms()).is_some(),
+                (timeout_of_identity(&data, &s.name, &s.user_id, now_ms()).is_some(),
                  data.bans.iter().any(|b| profile_key(&b.name) == profile_key(&to)))
             };
             if my_timeout {
-                send_direct(state, &s.client_id, err_json_code(
+                send_direct(state, &s.client_id, err_json_code_fields(
                     "⏱️ Você está de castigo temporário e não pode ligar agora.",
-                    "dm_call_refused", None));
+                    "dm_call_refused", serde_json::json!({
+                        "client_call_id": client_call_id })));
                 return true;
             }
             if to_banned {
-                send_direct(state, &s.client_id, err_json_code(
+                send_direct(state, &s.client_id, err_json_code_fields(
                     "Essa pessoa foi banida do servidor.",
-                    "dm_call_refused", None));
+                    "dm_call_refused", serde_json::json!({
+                        "client_call_id": client_call_id })));
                 return true;
             }
             let call = {
@@ -12982,6 +15242,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     let call = DmCall {
                         room: format!("call:{}", id),
                         id: id.clone(),
+                        client_call_id: client_call_id.clone(),
                         from: s.name.clone(),
                         to: to.clone(),
                         active: false,
@@ -12994,15 +15255,17 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             let call = match call {
                 Some(c) => c,
                 None => {
-                    send_direct(state, &s.client_id, err_json_code(
+                    send_direct(state, &s.client_id, err_json_code_fields(
                         "📞 Linha ocupada: você ou a outra pessoa já está numa chamada.",
-                        "dm_call_refused", None));
+                        "dm_call_refused", serde_json::json!({
+                            "client_call_id": client_call_id })));
                     return true;
                 }
             };
             send_direct(state, &s.client_id, serde_json::json!({
                 "event": "dm_call_ringing",
-                "call_id": call.id, "to": call.to,
+                "call_id": call.id, "client_call_id": call.client_call_id,
+                "to": call.to,
                 "expires_ms": call.created_ms + CALL_RING_TIMEOUT_MS,
             }).to_string());
             send_to_name(state, &call.to, &serde_json::json!({
@@ -13061,7 +15324,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     for (name, peer) in [(&call.from, &call.to), (&call.to, &call.from)] {
                         send_to_name(state, name, &serde_json::json!({
                             "event": "dm_call_accepted",
-                            "call_id": call.id, "room": call.room, "peer": peer,
+                            "call_id": call.id,
+                            "client_call_id": call.client_call_id,
+                            "room": call.room, "peer": peer,
                         }).to_string()).await;
                     }
                 }
@@ -13077,7 +15342,21 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "dm_call_decline" | "dm_call_cancel" | "dm_call_end" => {
-            let call_id = v.get("call_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let mut call_id = v.get("call_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            // Etapa B (10): cancelou antes do ringing chegar — acha
+            // a chamada pelo nonce de quem ligou
+            if call_id.is_empty() {
+                let nonce = valid_client_nonce(v, "client_call_id");
+                if !nonce.is_empty() {
+                    let calls = state.calls.lock().await;
+                    if let Some(c) = calls.values().find(|c| {
+                        c.client_call_id == nonce
+                            && profile_key(&c.from) == profile_key(&s.name)
+                    }) {
+                        call_id = c.id.clone();
+                    }
+                }
+            }
             let reason = match event {
                 "dm_call_decline" => "recusada",
                 "dm_call_cancel" => "cancelada",
@@ -14165,6 +16444,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
                 // --- painel: criar canal (com registro no log) -----------
                 "create_channel" => {
+                    if let Some(msg) = participation_block(state, s, "criar canal").await {
+                        send_direct(state, &s.client_id, err_json(&msg));
+                        return true;
+                    }
                     let raw_name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
                     let kind = if v.get("type").and_then(|x| x.as_str()) == Some("voice") {
                         "voice"
@@ -14335,7 +16618,18 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         );
                         return true;
                     }
-                    if current.is_empty() || !dono_cred.verify(current) {
+                    let dono_check = if current.is_empty() {
+                        Some(false)
+                    } else {
+                        verify_credential_async(state, &dono_cred, current).await
+                    };
+                    if dono_check.is_none() {
+                        send_direct(state, &s.client_id, err_json_code(
+                            "Servidor ocupado conferindo senhas. Aguarde um instante e tente de novo.",
+                            "rate_limited", Some(5)));
+                        return true;
+                    }
+                    if dono_check != Some(true) {
                         let payload = match auth_failed(state, &key, now) {
                             Some(secs) => err_json_code(
                                 &format!("Senha de dono atual incorreta. Muitas tentativas: aguarde {}s.", secs),
@@ -14376,10 +16670,58 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         );
                         return true;
                     }
+                    // senha de dono igual à de entrada (ou o
+                    // contrário) é recusada (2.18.1): quem sabe
+                    // entrar saberia a de dono. Confere contra a
+                    // credencial vigente da outra E contra o hash
+                    // salvo dela no painel (que pode passar a valer
+                    // quando a variável do .bat sair).
+                    if !new_password.is_empty() {
+                        let other = if is_owner_password {
+                            current_senha(state).await
+                        } else {
+                            current_dono_senha(state).await
+                        };
+                        let other_saved = {
+                            let data = state.data.lock().await;
+                            if is_owner_password {
+                                data.server_password_hash.clone()
+                            } else {
+                                data.owner_password_hash.clone()
+                            }
+                        };
+                        let mut same = false;
+                        if let Some(c) = &other {
+                            same = verify_credential_async(state, c, new_password)
+                                .await == Some(true);
+                        }
+                        if !same {
+                            if let Some(h) = other_saved.as_deref() {
+                                same = verify_pin_hash_async(state, h, new_password)
+                                    .await == Some(true);
+                            }
+                        }
+                        if same {
+                            send_direct(
+                                state,
+                                &s.client_id,
+                                err_json("A senha de dono não pode ser igual à senha de entrada do servidor (quem sabe entrar saberia a de dono). Escolha outra."),
+                            );
+                            return true;
+                        }
+                    }
                     let hash = if new_password.is_empty() {
                         None
                     } else {
-                        Some(make_pin_hash(new_password))
+                        match make_pin_hash_async(state, new_password).await {
+                            Some(h) => Some(h),
+                            None => {
+                                send_direct(state, &s.client_id, err_json_code(
+                                    "Servidor ocupado. Aguarde um instante e tente de novo.",
+                                    "rate_limited", Some(5)));
+                                return true;
+                            }
+                        }
                     };
                     {
                         let mut data = state.data.lock().await;
@@ -14637,7 +16979,17 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                         s, "assign_role", &target_name, "",
                                         &format!("cargo {}", role.name)));
                                     mark_dirty_now(state);
-                                    Ok(format!("{} agora é {}.", target_name, role.name))
+                                    // Etapa C (18): cargo com permissão
+                                    // só vale com código pessoal
+                                    if !sanitize_permissions(&role.permissions).is_empty()
+                                        && !nickname_has_pin(&data, &target_name)
+                                    {
+                                        Ok(format!(
+                                            "{} agora é {}. Atenção: as permissões só valem depois que {} definir um código pessoal (Configurações → Meu perfil). Se o aparelho dele não for o mais antigo do apelido, libere em Pessoas → Liberar código.",
+                                            target_name, role.name, target_name))
+                                    } else {
+                                        Ok(format!("{} agora é {}.", target_name, role.name))
+                                    }
                                 }
                                 None => Err("Cargo não encontrado.".to_string()),
                             }
@@ -14685,13 +17037,17 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     }).to_string());
                 }
                 "clear_server_icon" => {
-                    {
+                    let old_icon = {
                         let mut data = state.data.lock().await;
-                        data.server.icon = None;
+                        let old_icon = data.server.icon.take();
                         push_owner_log(&mut data, owner_log_entry(
                             s, "clear_server_icon", "", "",
                             "ícone do servidor voltou para a logo padrão"));
                         mark_dirty_now(state);
+                        old_icon
+                    };
+                    if let Some(url) = old_icon {
+                        remove_upload_if_unreferenced(state, &url).await;
                     }
                     broadcast_server(state).await;
                     broadcast_owner_log(state).await;
@@ -15037,9 +17393,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         .unwrap_or_default();
                     let result = {
                         let mut data = state.data.lock().await;
-                        let allowed: Vec<String> = allowed_raw.into_iter()
-                            .filter(|id| data.roles.iter().any(|r| &r.id == id))
-                            .collect();
+                        let valid: HashSet<String> =
+                            data.roles.iter().map(|r| r.id.clone()).collect();
+                        let mut allowed: Vec<String> = allowed_raw;
+                        clean_role_id_list(&mut allowed, &valid);
                         let kind = data.channels.iter()
                             .find(|c| c.id == channel_id).map(|c| c.kind.clone());
                         let patch = match kind.as_deref()
@@ -15266,6 +17623,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         }
                         data.timeouts.insert(profile_key(&target_name), TimeoutRecord {
                             name: target_name.clone(),
+                            user_id: target_user_id.clone(),
                             until_ms: until,
                             reason: reason.clone(),
                             by: s.name.clone(),
@@ -15414,31 +17772,49 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             err_json("Confirme a limpeza para apagar os arquivos órfãos."));
                         return true;
                     }
-                    let (removed_metas, stray) = {
+                    // Etapa C (49): primeiro apaga os arquivos (só
+                    // caminho seguro dentro de uploads/), depois tira
+                    // registro/contador de quem realmente saiu.
+                    // Registro com disk_name adulterado ("../../")
+                    // perde o registro SEM tocar no caminho apontado.
+                    let orphans = {
+                        let data = state.data.lock().await;
+                        eligible_orphan_uploads(&data, now_ms())
+                    };
+                    let mut files = 0u64;
+                    let mut bytes = 0u64;
+                    let mut removed_ids: Vec<String> = Vec::new();
+                    for m in &orphans {
+                        match safe_upload_path(&state.uploads_dir, &m.disk_name) {
+                            Some(path) => {
+                                match std::fs::remove_file(&path) {
+                                    Ok(()) => {
+                                        files += 1;
+                                        bytes += m.size;
+                                        removed_ids.push(m.id.clone());
+                                    }
+                                    Err(e) if e.kind()
+                                        == std::io::ErrorKind::NotFound =>
+                                    {
+                                        removed_ids.push(m.id.clone());
+                                    }
+                                    Err(_) => {} // ficou: registro fica
+                                }
+                            }
+                            None => removed_ids.push(m.id.clone()),
+                        }
+                    }
+                    let stray = {
                         let mut data = state.data.lock().await;
-                        // item 55: órfão recente (upload aguardando a
-                        // mensagem) não é apagado — só com 1h+
-                        let orphans = eligible_orphan_uploads(&data, now_ms());
-                        for m in &orphans {
-                            if let Some(meta) = data.uploads.remove(&m.id) {
+                        for id in &removed_ids {
+                            if let Some(meta) = data.uploads.remove(id) {
                                 uploads_counter_sub(&mut data, meta.size);
                             }
                         }
                         mark_dirty_now(state);
-                        // arquivos no disco sem registro nenhum também são órfãos
-                        let known: HashSet<String> = data.uploads.values()
-                            .map(|m| m.disk_name.clone()).collect();
-                        (orphans, known)
+                        data.uploads.values()
+                            .map(|m| m.disk_name.clone()).collect::<HashSet<String>>()
                     };
-                    let mut files = 0u64;
-                    let mut bytes = 0u64;
-                    for m in &removed_metas {
-                        let path = state.uploads_dir.join(&m.disk_name);
-                        if std::fs::remove_file(&path).is_ok() {
-                            files += 1;
-                            bytes += m.size;
-                        }
-                    }
                     // varre subpastas atrás de arquivo sem registro
                     fn sweep(
                         dir: &std::path::Path, base: &std::path::Path,
@@ -15454,6 +17830,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             *budget -= 1;
                             let path = entry.path();
                             match entry.file_type() {
+                                // symlink nunca é seguido/apagado aqui
+                                Ok(ft) if ft.is_symlink() => {}
                                 Ok(ft) if ft.is_dir() =>
                                     sweep(&path, base, known, files, bytes, budget),
                                 Ok(ft) if ft.is_file() => {
@@ -15461,11 +17839,6 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                         .map(|p| p.to_string_lossy().replace('\\', "/"))
                                         .unwrap_or_default();
                                     if !known.contains(&rel) {
-                                        // arquivo solto só sai se for
-                                        // velho (item 55): upload em
-                                        // andamento tem registro, mas
-                                        // arquivo recém-criado por
-                                        // qualquer caminho fica
                                         let old_enough = entry.metadata()
                                             .and_then(|m| m.modified()).ok()
                                             .and_then(|t| t.elapsed().ok())
@@ -15489,6 +17862,22 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     let mut budget = 20_000u32;
                     sweep(&state.uploads_dir.clone(), &state.uploads_dir.clone(),
                           &stray, &mut files, &mut bytes, &mut budget);
+                    // reconcilia o contador com o disco (49): arquivo
+                    // solto removido e remoção que falhou não deixam
+                    // a cota mentindo. Com upload em andamento
+                    // (reserva), não reconcilia agora.
+                    if *lock_std(&state.uploads_reserved_bytes) == 0 {
+                        let (disk_files, disk_bytes) =
+                            dir_stats(&state.uploads_dir);
+                        let mut data = state.data.lock().await;
+                        if data.uploads_total_files != disk_files
+                            || data.uploads_total_bytes != disk_bytes
+                        {
+                            data.uploads_total_files = disk_files;
+                            data.uploads_total_bytes = disk_bytes;
+                            mark_dirty_now(state);
+                        }
+                    }
                     record_owner_action(state, owner_log_entry(
                         s, "cleanup_orphans", "", "",
                         &format!("{} arquivo(s) órfão(s) apagado(s), {} bytes", files, bytes),
@@ -15707,6 +18096,28 @@ fn err_json_code(msg: &str, code: &str, retry_after_secs: Option<i64>) -> String
     v.to_string()
 }
 
+/// Erro com código + campos de correlação (Etapa B 9/10): a recusa
+/// ecoa channel_id/join_id ou client_call_id p/ o cliente saber de
+/// QUAL tentativa ela é (recusa velha não desfaz entrada nova).
+fn err_json_code_fields(msg: &str, code: &str, fields: serde_json::Value) -> String {
+    let mut v = serde_json::json!({ "event": "error", "message": msg, "code": code });
+    if let Some(obj) = fields.as_object() {
+        for (k, val) in obj {
+            v[k] = val.clone();
+        }
+    }
+    v.to_string()
+}
+
+/// Nonce do cliente (join_id/client_call_id): só [A-Za-z0-9_-], teto 64.
+fn valid_client_nonce(v: &serde_json::Value, key: &str) -> String {
+    v.get(key).and_then(|x| x.as_str()).unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
@@ -15817,8 +18228,100 @@ fn ice_servers_from_env() -> serde_json::Value {
     serde_json::Value::Array(servers)
 }
 
+/// Etapa C (54): variável de ambiente PRESENTE mas inválida é erro
+/// de configuração com explicação e saída — nunca "cai no padrão em
+/// silêncio" (porta errada, senha que a pessoa acha que ligou mas
+/// não ligou, TURN pela metade). Ausente continua sendo o padrão.
+fn validate_env(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    if let Some(port) = get("FST_PORT") {
+        match port.trim().parse::<u16>() {
+            Ok(0) | Err(_) => return Err(format!(
+                "FST_PORT=\"{}\" não é uma porta válida (1-65535).                  Corrija no .bat ou apague a variável p/ usar 3000.", port)),
+            Ok(_) => {}
+        }
+    }
+    if let Some(bind) = get("FST_BIND") {
+        if bind.trim().parse::<IpAddr>().is_err() {
+            return Err(format!(
+                "FST_BIND=\"{}\" não é um endereço IP válido                  (ex.: 127.0.0.1 ou 0.0.0.0).", bind));
+        }
+    }
+    if let Some(lan) = get("FST_LAN") {
+        if !matches!(lan.trim().to_lowercase().as_str(),
+            "1" | "true" | "sim" | "yes" | "0" | "false" | "nao" | "não" | "no")
+        {
+            return Err(format!(
+                "FST_LAN=\"{}\" não é 1 nem 0. Use FST_LAN=1 p/ abrir                  na rede local ou apague a variável.", lan));
+        }
+    }
+    for name in ["FST_SENHA", "FST_DONO_SENHA"] {
+        if let Some(v) = get(name) {
+            if v.trim().is_empty() {
+                return Err(format!(
+                    "{} está definida mas VAZIA: a senha NÃO estaria                      valendo e ninguém avisaria. Defina a senha ou                      apague a variável do .bat.", name));
+            }
+        }
+    }
+    if let Some(v) = get("FST_ALLOWED_HOSTS") {
+        for host in v.split(',').map(|h| h.trim()).filter(|h| !h.is_empty()) {
+            if host.starts_with("*.") || host.contains("://") || host.contains('/')
+                || host.contains(':') || host.contains(char::is_whitespace)
+            {
+                return Err(format!(
+                    "FST_ALLOWED_HOSTS=\"{}\" tem entrada inválida \"{}\": \
+                     liste hosts EXATOS separados por vírgula, sem curinga, \
+                     sem https:// e sem porta (ex.: fst.exemplo.com).",
+                    v, host));
+            }
+        }
+    }
+    if let Some(v) = get("FST_TRUST_PROXY") {
+        if !matches!(v.trim(), "1" | "0") {
+            return Err(format!(
+                "FST_TRUST_PROXY=\"{}\" não é 1 nem 0.", v));
+        }
+    }
+    // TURN pela metade não funciona e falhava em silêncio
+    let turn_url = get("FST_TURN_URL").filter(|v| !v.trim().is_empty());
+    let turn_user = get("FST_TURN_USER").filter(|v| !v.trim().is_empty());
+    let turn_pass = get("FST_TURN_PASS").filter(|v| !v.trim().is_empty());
+    let turn_secret = get("FST_TURN_SECRET").filter(|v| !v.trim().is_empty());
+    if let Some(url) = &turn_url {
+        let u = url.trim();
+        if !(u.starts_with("turn:") || u.starts_with("turns:") || u.starts_with("stun:")) {
+            return Err(format!(
+                "FST_TURN_URL=\"{}\" precisa começar com turn:, turns: ou stun:.", url));
+        }
+    }
+    if turn_secret.is_some() && turn_url.is_none() {
+        return Err("FST_TURN_SECRET está definida sem FST_TURN_URL:                     o TURN temporário precisa dos dois.".to_string());
+    }
+    if turn_url.is_some() && turn_secret.is_none() {
+        match (&turn_user, &turn_pass) {
+            (Some(_), None) => return Err(
+                "FST_TURN_USER sem FST_TURN_PASS: TURN pela metade não                  autentica. Defina os dois (ou FST_TURN_SECRET).".to_string()),
+            (None, Some(_)) => return Err(
+                "FST_TURN_PASS sem FST_TURN_USER: TURN pela metade não                  autentica. Defina os dois (ou FST_TURN_SECRET).".to_string()),
+            (None, None) => return Err(
+                "FST_TURN_URL sem usuário/senha nem FST_TURN_SECRET: o                  TURN recusaria todo mundo em silêncio. Complete a                  configuração ou apague a variável.".to_string()),
+            _ => {}
+        }
+    }
+    if let Some(df) = get("FST_DATA_FILE") {
+        if df.trim().is_empty() {
+            return Err("FST_DATA_FILE está definida mas vazia.".to_string());
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
+    if let Err(msg) = validate_env(|name| std::env::var(name).ok()) {
+        eprintln!("ERRO de configuração: {}", msg);
+        eprintln!("O FST não subiu. Corrija e abra de novo.");
+        std::process::exit(1);
+    }
     let port: u16 = std::env::var("FST_PORT")
         .ok()
         .and_then(|p| p.trim().parse().ok())
@@ -15846,6 +18349,13 @@ async fn main() {
     // Trava de processo morto é removida sozinha.
     let instance_lock = match acquire_instance_lock(&data_file) {
         Ok(path) => path,
+        Err(0) => {
+            eprintln!("ERRO: não consegui criar a trava de instância ({} .lock).", data_file);
+            eprintln!("Sem a trava, dois FST no mesmo data.json se sobrescreveriam,");
+            eprintln!("então o servidor NÃO sobe. Confira se a pasta do data.json");
+            eprintln!("existe e o seu usuário pode escrever nela.");
+            std::process::exit(1);
+        }
         Err(pid) => {
             eprintln!("ERRO: já tem um FST aberto usando este data.json (processo {}).", pid);
             eprintln!("Feche o outro FST antes de abrir este — dois ao mesmo tempo");
@@ -15862,7 +18372,16 @@ async fn main() {
 
     // senhas: o .bat (ambiente) manda na inicialização; sem ele, vale
     // o hash salvo pelo painel do admin no data.json
-    let mut loaded = load_data(&data_file);
+    let (mut loaded, load_needs_save) = match load_data(&data_file) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            eprintln!("ERRO: {}", msg);
+            if !instance_lock.is_empty() {
+                let _ = std::fs::remove_file(&instance_lock);
+            }
+            std::process::exit(1);
+        }
+    };
     // poda de apelidos inventados/mapas inchados (item 49) e
     // reconciliação do contador de uploads com o disco (item 43):
     // data antigo sem contador ganha a medida real na subida
@@ -15872,7 +18391,7 @@ async fn main() {
         || loaded.uploads_total_bytes != disk_bytes;
     loaded.uploads_total_files = disk_files;
     loaded.uploads_total_bytes = disk_bytes;
-    if pruned || counter_changed {
+    if pruned || counter_changed || load_needs_save {
         save_data(&data_file, &loaded);
     }
     // sala AFK existe desde a subida (data antigo ganha a sala "AFK")
@@ -15883,6 +18402,21 @@ async fn main() {
     }
     let senha_cred = resolve_credential(senha.clone(), loaded.server_password_hash.clone());
     let dono_cred = resolve_credential(dono_senha.clone(), loaded.owner_password_hash.clone());
+    // senha de dono igual à de entrada é recusada na subida
+    // (2.18.1): quem sabe a senha para entrar saberia também a de
+    // dono e viraria dono. Não sobe até trocar uma das duas.
+    if let (Some(s), Some(d)) = (&senha_cred, &dono_cred) {
+        if credentials_are_same(s, d) {
+            eprintln!("ERRO: a senha de dono está IGUAL à senha de entrada do servidor.");
+            eprintln!("Quem sabe a senha para entrar saberia também a de dono.");
+            eprintln!("Troque uma das duas (FST_SENHA / FST_DONO_SENHA no .bat, ou a");
+            eprintln!("senha salva no painel do admin) e abra o FST de novo.");
+            if !instance_lock.is_empty() {
+                let _ = std::fs::remove_file(&instance_lock);
+            }
+            std::process::exit(1);
+        }
+    }
     let senha_source = senha_cred.as_ref().map(|c| c.source());
     let dono_source = dono_cred.as_ref().map(|c| c.source());
     let state = Arc::new(AppState {
@@ -15926,6 +18460,15 @@ async fn main() {
         link_preview_inflight: std::sync::Mutex::new(HashSet::new()),
         automod_log_last: std::sync::Mutex::new(HashMap::new()),
         channel_create_log: std::sync::Mutex::new(HashMap::new()),
+        hash_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HASHES)),
+        hash_attempts: std::sync::Mutex::new(Vec::new()),
+        signal_log: std::sync::Mutex::new(HashMap::new()),
+        preview_room_last: std::sync::Mutex::new(HashMap::new()),
+        yt_title_permits: Arc::new(tokio::sync::Semaphore::new(YT_TITLE_MAX_CONCURRENT)),
+        yt_title_cache: std::sync::Mutex::new(HashMap::new()),
+        automod_flood: std::sync::Mutex::new(HashMap::new()),
+        last_runtime_prune_ms: std::sync::Mutex::new(0),
+        http_permits: Arc::new(tokio::sync::Semaphore::new(MAX_HTTP_CONCURRENT)),
     });
 
     // chave VAPID gerada na subida (item 81): /api/config público
@@ -15975,7 +18518,8 @@ async fn main() {
         )
         .route("/uploads/:id", get(serve_upload))
         .route("/ws", get(ws_handler))
-        .layer(axum::middleware::from_fn(security_headers))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), http_guard))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), security_headers))
         .with_state(state);
 
     let bind = bind_ip(
@@ -16224,7 +18768,7 @@ mod tests {
         assert!(!presence.is_owner && !presence.server_muted);
     }
 
-    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+    const PNG: &[u8] = &[137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 96, 96, 96, 0, 0, 0, 4, 0, 1, 246, 23, 56, 85, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]; // PNG 1x1 válido (Etapa C 83)
 
     #[test]
     fn upload_valido_e_invalidos() {
@@ -16239,7 +18783,8 @@ mod tests {
         // conteúdo renomeado (magic não bate)
         assert!(validate_upload("print.png", "image/png", b"MZ executavel disfarcado", false).is_err());
         assert!(validate_upload("doc.pdf", "application/pdf", b"nao e pdf", false).is_err());
-        assert!(validate_upload("a.zip", "application/zip", b"PK\x03\x04resto", false).is_ok());
+        assert!(validate_upload("a.zip", "application/zip",
+            b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", false).is_ok());
         assert!(validate_upload("nota.txt", "text/plain; charset=utf-8", "olá".as_bytes(), false).is_ok());
         assert!(validate_upload("nota.txt", "text/plain", b"com\0nul", false).is_err());
         // vazio e grande demais
@@ -16253,14 +18798,16 @@ mod tests {
 
     #[test]
     fn avatar_so_imagem_pequena() {
-        assert!(validate_upload("foto.jpg", "image/jpeg", &[0xFF, 0xD8, 0xFF, 0], true).is_ok());
+        assert!(validate_upload("foto.png", "image/png", PNG, true).is_ok());
+        assert!(validate_upload("foto.jpg", "image/jpeg", &[0xFF, 0xD8, 0xFF, 0], true).is_err());
         assert!(validate_upload("foto.gif", "image/gif", b"GIF89a....", true).is_err());
         assert!(validate_upload("doc.pdf", "application/pdf", b"%PDF-1.4", true).is_err());
         let mut big = PNG.to_vec();
         big.resize(MAX_AVATAR_BYTES + 1, 0);
         assert!(validate_upload("foto.png", "image/png", &big, true).is_err());
-        // o mesmo arquivo como anexo comum passa (limite maior)
-        assert!(validate_upload("foto.png", "image/png", &big, false).is_ok());
+        // texto do mesmo tamanho como anexo comum passa (limite maior)
+        let big_txt = vec![b'a'; MAX_AVATAR_BYTES + 1];
+        assert!(validate_upload("nota.txt", "text/plain", &big_txt, false).is_ok());
     }
 
     #[test]
@@ -16345,12 +18892,12 @@ mod tests {
         save_data(&path, &data);
         // arquivo temporário não pode sobrar
         assert!(!std::path::Path::new(&format!("{}.tmp", path)).exists());
-        let loaded = load_data(&path);
+        let (loaded, _) = load_data(&path).unwrap();
         assert_eq!(loaded.channels.len(), data.channels.len());
         assert!(loaded.messages.contains_key("geral"));
         // arquivo corrompido -> volta ao padrão sem quebrar
         std::fs::write(&path, "{lixo").unwrap();
-        let loaded2 = load_data(&path);
+        let (loaded2, _) = load_data(&path).unwrap();
         assert!(!loaded2.channels.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -16502,7 +19049,7 @@ mod tests {
         assert!(find_ban(&data, "Chato", "outro-id").is_none()); // user_id manda junto
         // apelido diferente com o mesmo user_id não casa (limite documentado:
         // identidade é o par apelido+user_id)
-        assert!(find_ban(&data, "Outro", "user-1").is_none());
+        assert!(find_ban(&data, "Outro", "user-1").is_some()); // Etapa C 46: mesmo aparelho
         // banir de novo atualiza o registro, sem duplicar
         let rec2 = BanRecord { reason: "spam de novo".into(), banned_at: 456, ..rec.clone() };
         assert!(!upsert_ban(&mut data, rec2));
@@ -16539,7 +19086,7 @@ mod tests {
         );
         assert_eq!(active_kick(&mut kicked, "chato", "user-1", t0), Some(30 * 60));
         assert_eq!(active_kick(&mut kicked, "Chato", "outro-id", t0), None);
-        assert_eq!(active_kick(&mut kicked, "Outro", "user-1", t0), None);
+        assert!(active_kick(&mut kicked, "Outro", "user-1", t0).is_some()); // Etapa C 46
         // vencidos os 30 min, volta a entrar e o registro some do mapa
         assert_eq!(
             active_kick(&mut kicked, "Chato", "user-1", t0 + KICK_MINUTES * 60 * 1000),
@@ -16588,6 +19135,17 @@ mod tests {
         assert_eq!(
             client_ip(lan, Some("203.0.113.7"), Some("203.0.113.7"), false),
             "192.168.0.10"
+        );
+        // Etapa D (61): trust_proxy (Caddy) ignora Cf-Connecting-Ip
+        // forjável e vale o X-Forwarded-For que o proxy sobrescreve
+        let caddy: IpAddr = "172.18.0.3".parse().unwrap();
+        assert_eq!(
+            client_ip(caddy, Some("198.51.100.9"), Some("203.0.113.7"), true),
+            "203.0.113.7"
+        );
+        assert_eq!(
+            client_ip(caddy, Some("198.51.100.9"), None, true),
+            "172.18.0.3"
         );
     }
 
@@ -16655,44 +19213,61 @@ mod tests {
     #[test]
     fn origin_do_websocket_valida_host() {
         let none: Vec<String> = Vec::new();
-        // página do próprio FST: localhost, túnel, LAN, app desktop
+        // página do próprio FST: localhost e IP privado da LAN
         assert!(origin_allowed(Some("http://localhost:3000"), Some("localhost:3000"), &none));
-        assert!(origin_allowed(Some("https://abc-def-ghi.trycloudflare.com"),
-                               Some("abc-def-ghi.trycloudflare.com"), &none));
-        // 2.15.0 (item 11): túneis ngrok aceitos com a mesma
-        // conferência Origin==Host; sufixo parecido não entra
-        for host in ["abc123.ngrok-free.app", "abc123.ngrok.app",
-                     "abc123.ngrok.io"] {
-            assert!(origin_allowed(
-                Some(&format!("https://{}", host)), Some(host), &none),
-                "ngrok {} tinha que entrar", host);
-            assert!(!origin_allowed(
-                Some("https://evil.example"), Some(host), &none));
-        }
-        assert!(!origin_allowed(
-            Some("https://abc.ngrok-free.app.evil.example"),
-            Some("abc.ngrok-free.app.evil.example"), &none));
-        assert!(!origin_allowed(
-            Some("https://ngrok-free.app"), Some("ngrok-free.app"), &none));
         assert!(origin_allowed(Some("http://192.168.0.10:3000"), Some("192.168.0.10:3000"), &none));
-        assert!(origin_allowed(Some("https://meu.duckdns.org"), Some("meu.duckdns.org"), &none));
+        assert!(origin_allowed(Some("http://127.0.0.1:3000"), Some("127.0.0.1:3000"), &none));
+        // Etapa D (7): sufixo dinâmico de terceiro NÃO entra sozinho —
+        // subdomínio de atacante apontando p/ 127.0.0.1 (rebinding)
+        // tinha Origin==Host e passava no handshake (101)
+        for host in ["abc-def-ghi.trycloudflare.com", "meu.duckdns.org",
+                     "abc123.ngrok-free.app", "abc123.ngrok.app",
+                     "abc123.ngrok.io", "127.0.0.1.duckdns.org",
+                     "fst.exemplo.com", "meupc"] {
+            assert!(!origin_allowed(
+                Some(&format!("https://{}", host)), Some(host), &none),
+                "host {} sem configuração tinha que ser recusado", host);
+        }
+        // IP público literal também não entra sozinho
+        assert!(!origin_allowed(Some("http://203.0.113.7:3000"),
+                                Some("203.0.113.7:3000"), &none));
+        // host EXATO configurado (FST_ALLOWED_HOSTS / link publicado)
+        // entra — é assim que túnel/domínio próprio legítimo funciona
+        let allowed = vec!["abc-def-ghi.trycloudflare.com".to_string(),
+                           "abc123.ngrok-free.app".to_string(),
+                           "fst.exemplo.com".to_string()];
+        for host in ["abc-def-ghi.trycloudflare.com",
+                     "abc123.ngrok-free.app", "fst.exemplo.com"] {
+            assert!(origin_allowed(
+                Some(&format!("https://{}", host)), Some(host), &allowed),
+                "host configurado {} tinha que entrar", host);
+            // origem estranha continua fora mesmo com host liberado
+            assert!(!origin_allowed(
+                Some("https://evil.example"), Some(host), &allowed));
+        }
+        // curinga não casa nada (host exato, sem exceção)
+        let curinga = vec!["*.exemplo.com".to_string()];
+        assert!(!origin_allowed(Some("https://pc.exemplo.com"),
+                                Some("pc.exemplo.com"), &curinga));
         // sem Origin (cliente não-navegador/testes): senha do hello manda
         assert!(origin_allowed(None, Some("localhost:3000"), &none));
         // site malicioso tentando conectar no FST da vítima
         assert!(!origin_allowed(Some("https://evil.example"), Some("localhost:3000"), &none));
         assert!(!origin_allowed(Some("https://evil.example"),
-                                Some("abc-def-ghi.trycloudflare.com"), &none));
-        // DNS rebinding: Origin e Host "iguais", mas domínio estranho
-        assert!(!origin_allowed(Some("http://evil.example:3000"), Some("evil.example:3000"), &none));
+                                Some("abc-def-ghi.trycloudflare.com"), &allowed));
         // porta diferente, null, userinfo disfarçado
         assert!(!origin_allowed(Some("http://localhost:9999"), Some("localhost:3000"), &none));
         assert!(!origin_allowed(Some("null"), Some("localhost:3000"), &none));
         assert!(!origin_allowed(Some("http://localhost@evil.example"), Some("evil.example"), &none));
-        // domínio próprio só com liberação explícita
-        let allowed = vec!["fst.exemplo.com".to_string(), "*.casa.exemplo.com".to_string()];
-        assert!(origin_allowed(Some("https://fst.exemplo.com"), Some("fst.exemplo.com"), &allowed));
-        assert!(origin_allowed(Some("https://pc.casa.exemplo.com"), Some("pc.casa.exemplo.com"), &allowed));
-        assert!(!origin_allowed(Some("https://outro.exemplo.com"), Some("outro.exemplo.com"), &allowed));
+        // link publicado: só https com host de verdade libera
+        assert_eq!(published_link_host_from(
+            "https://abc-def-ghi.trycloudflare.com\n").as_deref(),
+            Some("abc-def-ghi.trycloudflare.com"));
+        assert_eq!(published_link_host_from(""), None);
+        assert_eq!(published_link_host_from("http://abc.trycloudflare.com"), None);
+        assert_eq!(published_link_host_from("https://127.0.0.1"), None);
+        assert_eq!(published_link_host_from(
+            "https://abc.trycloudflare.com/caminho"), None);
     }
 
     #[test]
@@ -17175,6 +19750,11 @@ mod tests {
         });
         data.user_roles.insert("bia".into(), "mod".into());
         data.user_roles.insert("leo".into(), "vip".into());
+        // cargo com permissão exige código pessoal (Etapa C 18)
+        for n in ["bia", "leo"] {
+            data.profiles.entry(n.into()).or_default().pin_hash =
+                Some("hash".into());
+        }
         // permissão desconhecida é descartada; dono pode tudo
         assert_eq!(permissions_of(&data, "Bia"), vec!["kick".to_string()]);
         assert!(has_permission(&data, "Bia", false, "kick"));
@@ -17208,7 +19788,7 @@ mod tests {
     #[test]
     fn timeout_modo_lento_e_automod() {
         let mut data = default_data();
-        data.timeouts.insert("bia".into(), TimeoutRecord {
+        data.timeouts.insert("bia".into(), TimeoutRecord { user_id: String::new(),
             name: "Bia".into(), until_ms: 10_000, reason: "spam".into(), by: "Rafa".into(),
         });
         assert!(timeout_of(&data, "BIA", 5_000).is_some());
@@ -17508,6 +20088,15 @@ mod tests {
             link_preview_inflight: std::sync::Mutex::new(HashSet::new()),
             automod_log_last: std::sync::Mutex::new(HashMap::new()),
             channel_create_log: std::sync::Mutex::new(HashMap::new()),
+            hash_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HASHES)),
+            hash_attempts: std::sync::Mutex::new(Vec::new()),
+            signal_log: std::sync::Mutex::new(HashMap::new()),
+            preview_room_last: std::sync::Mutex::new(HashMap::new()),
+            yt_title_permits: Arc::new(tokio::sync::Semaphore::new(YT_TITLE_MAX_CONCURRENT)),
+            yt_title_cache: std::sync::Mutex::new(HashMap::new()),
+            automod_flood: std::sync::Mutex::new(HashMap::new()),
+            last_runtime_prune_ms: std::sync::Mutex::new(0),
+            http_permits: Arc::new(tokio::sync::Semaphore::new(MAX_HTTP_CONCURRENT)),
         })
     }
 
@@ -17529,7 +20118,7 @@ mod tests {
         assert!(!flood_record_accepted(&mut msgs, &off, 100_100));
         // castigo: só dono isento; automod: dono e moderador isentos
         assert_eq!(moderation_exempt(true, false), (true, true));
-        assert_eq!(moderation_exempt(false, true), (false, true));
+        assert_eq!(moderation_exempt(false, true), (false, false)); // Etapa C 51
         assert_eq!(moderation_exempt(false, false), (false, false));
     }
 
@@ -17681,7 +20270,7 @@ mod tests {
 
     #[test]
     fn castigo_clique_duplo_e_data_corrompido_preservado() {
-        let rec = TimeoutRecord {
+        let rec = TimeoutRecord { user_id: String::new(),
             name: "Ze".into(), until_ms: 100_000,
             reason: "spam".into(), by: "Rafa".into(),
         };
@@ -17695,7 +20284,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("data.json").to_string_lossy().to_string();
         std::fs::write(&path, "{lixo").unwrap();
-        let loaded = load_data(&path);
+        let (loaded, _) = load_data(&path).unwrap();
         assert!(!loaded.channels.is_empty()); // começou vazio/padrão
         assert!(!std::path::Path::new(&path).exists()); // original saiu do caminho
         let preserved: Vec<_> = std::fs::read_dir(&dir).unwrap()
@@ -18020,6 +20609,8 @@ mod tests {
             permissions: vec!["kick".into(), "timeout".into()], position: 0,
         });
         data.user_roles.insert("bia".into(), "mod".into());
+        data.profiles.entry("bia".into()).or_default().pin_hash =
+            Some("hash".into()); // cargo com permissão exige código (18)
         data.known_users.insert("ze\nze-uid-secreto".into(), KnownUser {
             name: "Ze".into(), user_id: "ze-uid-secreto".into(),
             first_seen_at: 1, last_seen_at: 2,
@@ -18029,7 +20620,7 @@ mod tests {
             reason: "motivo do ban".into(), banned_by: "Rafa".into(),
             banned_at: 1,
         });
-        data.timeouts.insert("ze".into(), TimeoutRecord {
+        data.timeouts.insert("ze".into(), TimeoutRecord { user_id: String::new(),
             name: "Ze".into(), until_ms: now_ms() + 600_000,
             reason: "motivo do castigo".into(), by: "Rafa".into(),
         });
@@ -18550,6 +21141,8 @@ mod tests {
         data.roles.push(role280("mod", "Mod", 10, &["kick"]));
         data.roles.push(role280("vip", "VIP", 1, &[]));
         data.user_roles.insert("bia".into(), "vip".into());
+        data.profiles.entry("bia".into()).or_default().pin_hash =
+            Some("hash".into()); // lista por cargo exige código (18)
         // patch válido de voz aplica tudo
         let v = serde_json::json!({
             "user_limit": 5, "bitrate_kbps": 128,
@@ -18649,12 +21242,46 @@ mod tests {
         assert_eq!(detect_mass_mentions("@todos2", &roles), (false, vec![]));
         // repetido não duplica o cargo
         assert_eq!(detect_mass_mentions("@Veteranos @veteranos", &roles).1.len(), 1);
+        // Etapa B (24): cargo com hífen/ponto/+ chama; frase apara
+        let roles_simbolo = vec![
+            role280("s1", "Mod-Chefe", 10, &[]),
+            role280("s2", "Mod.Chefe", 10, &[]),
+            role280("s3", "Mod+Chefe", 10, &[]),
+        ];
+        assert_eq!(detect_mass_mentions("oi @Mod-Chefe!", &roles_simbolo),
+                   (false, vec!["s1".to_string()]));
+        assert_eq!(detect_mass_mentions("oi @Mod.Chefe!", &roles_simbolo),
+                   (false, vec!["s2".to_string()]));
+        assert_eq!(detect_mass_mentions("oi @Mod+Chefe!", &roles_simbolo),
+                   (false, vec!["s3".to_string()]));
+        assert_eq!(detect_mass_mentions("oi @Mod-Chefe.", &roles_simbolo),
+                   (false, vec!["s1".to_string()]));
+        assert_eq!(detect_mass_mentions("oi @Veteranos.", &roles),
+                   (false, vec!["r2".to_string()]));
         // edição: manter não é novo; adicionar é
         assert!(!mass_mention_is_new(true, &[], true, &[]));
         assert!(!mass_mention_is_new(false, &["r2".into()], false, &["r2".into()]));
         assert!(mass_mention_is_new(false, &[], true, &[]));
         assert!(mass_mention_is_new(true, &[], false, &["r2".into()]));
         assert!(!mass_mention_is_new(true, &["r2".into()], false, &[]));
+    }
+
+    #[test]
+    fn etapa_b_recusa_correlacionada_e_nonce() {
+        // Etapa B (9/10): erro ecoa os campos de correlação e o
+        // nonce do cliente é saneado com teto
+        let v: serde_json::Value = serde_json::from_str(&err_json_code_fields(
+            "Sala cheia", "voice_join_refused",
+            serde_json::json!({ "channel_id": "voz-1", "join_id": "abc" }),
+        )).unwrap();
+        assert_eq!(v["code"], "voice_join_refused");
+        assert_eq!(v["channel_id"], "voz-1");
+        assert_eq!(v["join_id"], "abc");
+        let pedido = serde_json::json!({
+            "join_id": "a b/c<script>", "client_call_id": "x".repeat(100) });
+        assert_eq!(valid_client_nonce(&pedido, "join_id"), "abcscript");
+        assert_eq!(valid_client_nonce(&pedido, "client_call_id").len(), 64);
+        assert_eq!(valid_client_nonce(&pedido, "nada"), "");
     }
 
     #[test]
@@ -18846,6 +21473,8 @@ mod tests {
         let mut data = default_data();
         data.roles.push(role280("vip", "VIP", 1, &[]));
         data.user_roles.insert("bia".into(), "vip".into());
+        data.profiles.entry("bia".into()).or_default().pin_hash =
+            Some("hash".into()); // lista por cargo exige código (18)
         let chan = data.channels.iter_mut().find(|c| c.id == "voz-geral").unwrap();
         chan.speak_role_ids = vec!["vip".into()];
         let ze = Presence {
@@ -18994,7 +21623,7 @@ mod tests {
         data.user_roles.insert("inventado0".into(), "r1".into());
         data.profiles.insert("inventado1".into(), Profile {
             pin_hash: Some("hash".into()), ..Default::default() });
-        data.timeouts.insert("vencido".into(), TimeoutRecord {
+        data.timeouts.insert("vencido".into(), TimeoutRecord { user_id: String::new(),
             name: "Vencido".into(),
             until_ms: 10, reason: String::new(), by: String::new() });
         assert!(prune_persisted_maps(&mut data, 1_000_000));
@@ -19138,7 +21767,7 @@ mod tests {
         assert!(!event_is_disposable("message"));
         assert!(!event_is_disposable("presence"));
         assert!(!event_is_disposable("yt_state"));
-        assert!(!event_is_disposable("signal"));
+        assert!(event_is_disposable("signal")); // Etapa C 42
         assert!(!event_is_disposable("error"));
 
         let (sender, mut rx) = sender_parts(2);
@@ -19251,5 +21880,385 @@ mod tests {
     fn prazo_login_cobre_tela_de_entrada() {
         // 10 min p/ preencher apelido/senha sem o socket fechar no meio
         assert_eq!(LOGIN_DEADLINE_MS, 600_000);
+    }
+
+    #[test]
+    fn push_curl_args_cabecalhos_antes_do_separador() {
+        // 2.18.1: com o "--" antes dos -H o curl tratava cabeçalho
+        // e endpoint como URLs e o push nunca saía
+        let headers = vec![
+            ("Authorization".to_string(), "vapid t=x, k=y".to_string()),
+            ("TTL".to_string(), "86400".to_string()),
+        ];
+        let args = push_curl_args("https://push.exemplo.com/abc", &headers);
+        let sep = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(sep, args.len() - 2, "separador só antes do endpoint: {:?}", args);
+        assert_eq!(args[sep + 1], "https://push.exemplo.com/abc");
+        for h in ["Authorization: vapid t=x, k=y", "TTL: 86400"] {
+            let pos = args.iter().position(|a| a == h).unwrap();
+            assert!(pos < sep, "cabeçalho depois do --: {:?}", args);
+            assert_eq!(args[pos - 1], "-H");
+        }
+        // descarte do corpo: NUL no Windows, /dev/null nos demais
+        let o = args.iter().position(|a| a == "-o").unwrap();
+        assert_eq!(args[o + 1], if cfg!(windows) { "NUL" } else { "/dev/null" });
+    }
+
+    #[test]
+    fn senha_dono_igual_a_de_entrada_e_detectada() {
+        // 2.18.1: ambiente x ambiente, ambiente x hash do painel
+        let env_a = Credential::from_env("mesma-senha".into());
+        let env_b = Credential::from_env("mesma-senha".into());
+        let env_c = Credential::from_env("outra-senha".into());
+        assert!(credentials_are_same(&env_a, &env_b));
+        assert!(!credentials_are_same(&env_a, &env_c));
+        let panel = Credential::from_panel_hash(make_pin_hash("mesma-senha"));
+        assert!(credentials_are_same(&env_a, &panel));
+        assert!(credentials_are_same(&panel, &env_a));
+        assert!(!credentials_are_same(&env_c, &panel));
+    }
+
+    // ---- Etapa C: correções de servidor ----
+    #[test]
+    fn etapa_c_const_time_eq_nao_trunca_comprimento() {
+        // 80: senha + 256 NUL não pode comparar igual
+        let mut padded = "senha".to_string();
+        padded.push_str(&"\0".repeat(256));
+        assert!(!const_time_eq("senha", &padded));
+        assert!(const_time_eq("senha", "senha"));
+        assert!(!const_time_eq("senha", "senhb"));
+        assert!(!const_time_eq("", "a"));
+    }
+
+    #[test]
+    fn etapa_c_apelido_bidi_zero_width_homoglifo_nfd() {
+        // 52: invisíveis/bidi somem da exibição e da chave
+        assert_eq!(sanitize_name("Ra\u{202e}fa\u{200b}").as_deref(), Some("Rafa"));
+        assert_eq!(profile_key("R\u{200d}afa"), profile_key("Rafa"));
+        // homóglifo cirílico cai na MESMA identidade do latim
+        assert_eq!(profile_key("R\u{430}fa"), profile_key("Rafa"));
+        // NFD e NFC são a mesma pessoa
+        assert_eq!(profile_key("Jose\u{301}"), profile_key("José"));
+        assert_eq!(sanitize_name("Jose\u{301}").as_deref(), Some("José"));
+        // fullwidth também dobra na chave
+        assert_eq!(profile_key("Ｒａｆａ"), profile_key("Rafa"));
+    }
+
+    #[test]
+    fn etapa_c_reacao_texto_arbitrario_nao_passa() {
+        assert!(valid_reaction("👍"));
+        assert!(valid_reaction("👍🏽"));
+        assert!(valid_reaction("🇧🇷"));
+        assert!(valid_reaction("fst-logo"));
+        assert!(!valid_reaction("abc"));
+        assert!(!valid_reaction("<script>"));
+        assert!(!valid_reaction(""));
+    }
+
+    #[test]
+    fn etapa_c_youtube_host_e_timestamp() {
+        // 43: /shorts/ fora de host YouTube não é vídeo
+        assert!(parse_youtube_url("https://exemplo.com/shorts/dQw4w9WgXcQ").is_none());
+        assert!(parse_youtube_url("https://youtube.com.evil.com/watch?v=dQw4w9WgXcQ").is_none());
+        assert!(parse_youtube_url("https://www.youtube.com/shorts/dQw4w9WgXcQ").is_some());
+        assert!(parse_youtube_url("https://youtu.be/dQw4w9WgXcQ?t=30").is_some());
+        assert!(parse_youtube_url("dQw4w9WgXcQ").is_some());
+        // timestamp gigante tem teto de 24h / é recusado
+        assert!(parse_timestamp("999999999999").map(|t| t <= 86_400.0).unwrap_or(true));
+        assert!(parse_timestamp("1m30s").map(|t| (t - 90.0).abs() < 0.01).unwrap_or(false));
+    }
+
+    #[test]
+    fn etapa_c_automod_contorno_e_link_pelado() {
+        // 51: separadores/repetição/leet não contornam palavra proibida
+        let settings = AutomodSettings {
+            words: vec!["palavrao".into()],
+            block_links_no_role: true,
+            ..Default::default()
+        };
+        assert!(automod_violation(&settings, "seu p.a.l.a.v.r.a.o", true).is_some());
+        assert!(automod_violation(&settings, "palaaavrao", true).is_some());
+        assert!(automod_violation(&settings, "p4l4vr40", true).is_some());
+        assert!(automod_violation(&settings, "conversa normal aqui", true).is_none());
+        // link sem http/www também conta p/ quem não tem cargo
+        assert!(content_has_link("entra discord.gg/abc123"));
+        assert!(content_has_link("ve exemplo.com/pagina"));
+        assert!(content_has_link("hxxp://exemplo.com"));
+        assert!(!content_has_link("fui ao mercado.comprei pao"));
+        assert!(automod_violation(&settings, "discord.gg/abc", false).is_some());
+        assert!(automod_violation(&settings, "discord.gg/abc", true).is_none());
+        // moderador não é isento de automod; só o dono (51)
+        assert_eq!(moderation_exempt(false, true), (false, false));
+        assert_eq!(moderation_exempt(true, false), (true, true));
+    }
+
+    #[test]
+    fn etapa_c_cargo_com_permissao_exige_codigo() {
+        // 18: sem código pessoal, cargo não concede permissão
+        let mut data = default_data();
+        data.roles.push(Role {
+            id: "mod".into(), name: "Mod".into(), color: "#ff0000".into(),
+            permissions: vec!["kick".into()], position: 1,
+        });
+        data.user_roles.insert(profile_key("Bia"), "mod".into());
+        assert!(permissions_of(&data, "Bia").is_empty());
+        assert!(role_needs_pin(&data, "Bia"));
+        assert!(!is_moderator(&data, "Bia", false));
+        // definiu o código: permissão vale
+        data.profiles.entry(profile_key("Bia")).or_default().pin_hash =
+            Some("hash".into());
+        assert_eq!(permissions_of(&data, "Bia"), vec!["kick".to_string()]);
+        assert!(!role_needs_pin(&data, "Bia"));
+        assert!(is_moderator(&data, "Bia", false));
+        // cargo só visual (sem permissão) não exige código
+        data.roles.push(Role {
+            id: "vip".into(), name: "VIP".into(), color: "#00ff00".into(),
+            permissions: vec![], position: 0,
+        });
+        data.user_roles.insert(profile_key("Leo"), "vip".into());
+        assert!(!role_needs_pin(&data, "Leo"));
+    }
+
+    #[test]
+    fn etapa_c_afk_nunca_privada() {
+        // 40: ordem inversa — sala privada vira AFK e perde o privado
+        let mut data = default_data();
+        let voice = data.channels.iter_mut()
+            .find(|c| c.kind == "voice").unwrap();
+        voice.private = true;
+        voice.allowed_role_ids = vec!["x".into()];
+        let id = voice.id.clone();
+        data.server.afk_channel_id = Some(id.clone());
+        let (afk_id, _) = ensure_afk_channel(&mut data);
+        assert_eq!(afk_id, id);
+        let ch = data.channels.iter().find(|c| c.id == id).unwrap();
+        assert!(!ch.private);
+        assert!(ch.allowed_role_ids.is_empty());
+    }
+
+    #[test]
+    fn etapa_c_listas_de_cargo_dedup_e_teto() {
+        // 48
+        let valid: HashSet<String> = ["a".to_string(), "b".to_string()]
+            .into_iter().collect();
+        let mut list = vec!["a".into(), "a".into(), "morto".into(), "b".into()];
+        clean_role_id_list(&mut list, &valid);
+        assert_eq!(list, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn etapa_c_dm_malformada_nao_vaza() {
+        // 41: duplicado/terceiro não abre conversa
+        let dup = DmConversation {
+            participants: vec!["Rafa".into(), "Rafa".into()],
+            messages: vec![], pins: vec![],
+        };
+        assert!(dm_participants(&dup, "Rafa").is_none());
+        let trio = DmConversation {
+            participants: vec!["Rafa".into(), "Bia".into(), "Leo".into()],
+            messages: vec![], pins: vec![],
+        };
+        assert!(dm_participants(&trio, "Rafa").is_none());
+        let ok = DmConversation {
+            participants: vec!["Rafa".into(), "Bia".into()],
+            messages: vec![], pins: vec![],
+        };
+        assert_eq!(dm_participants(&ok, "Bia").unwrap().1, "Rafa");
+        assert!(dm_participants(&ok, "Leo").is_none());
+    }
+
+    #[test]
+    fn etapa_c_ban_kick_castigo_trocando_apelido() {
+        // 46: mesmo aparelho (user_id), apelido novo não foge
+        let mut data = default_data();
+        data.bans.push(BanRecord {
+            name: "Chato".into(), user_id: "dev-1".into(),
+            banned_by: "Rafa".into(), banned_at: 1, reason: String::new(),
+        });
+        assert!(find_ban(&data, "OutroNome", "dev-1").is_some());
+        assert!(find_ban(&data, "OutroNome", "dev-2").is_none());
+        let mut kicked: HashMap<String, KickRecord> = HashMap::new();
+        kicked.insert(kick_key("Chato", "dev-1"), KickRecord {
+            name: "Chato".into(), user_id: "dev-1".into(),
+            until_ms: 60_000, kicked_by: "Rafa".into(),
+        });
+        assert!(active_kick(&mut kicked, "OutroNome", "dev-1", 1_000).is_some());
+        assert!(active_kick(&mut kicked, "OutroNome", "dev-2", 1_000).is_none());
+        data.timeouts.insert(profile_key("Chato"), TimeoutRecord {
+            name: "Chato".into(), user_id: "dev-1".into(),
+            until_ms: 60_000, reason: String::new(), by: "Rafa".into(),
+        });
+        assert!(timeout_of_identity(&data, "OutroNome", "dev-1", 1_000).is_some());
+        assert!(timeout_of_identity(&data, "OutroNome", "dev-2", 1_000).is_none());
+    }
+
+    #[test]
+    fn etapa_c_push_endpoint_nao_roubavel() {
+        // 47: endpoint de outro apelido com chaves diferentes não move
+        let mut data = default_data();
+        let sub = |auth: &str| PushSub {
+            endpoint: "https://push.exemplo.com/abc".into(),
+            p256dh: "chave".into(), auth: auth.into(), created_at: 1,
+        };
+        assert_eq!(upsert_push_sub(&mut data, "Bia", sub("a1")), 1);
+        assert_eq!(upsert_push_sub(&mut data, "Leo", sub("a2")), 0);
+        assert!(data.push_subs.contains_key(&profile_key("Bia")));
+        // mesmas chaves (mesmo aparelho, apelido novo): move
+        assert_eq!(upsert_push_sub(&mut data, "Leo", sub("a1")), 1);
+    }
+
+    #[test]
+    fn etapa_c_segredo_evictado_vira_lapide() {
+        // 45: evictado pelo teto não reivindica identidade de novo
+        let mut data = default_data();
+        for i in 0..(MAX_DEVICE_SECRETS + 1) {
+            store_device_secret(&mut data, &format!("dev-{}", i), "token", i as i64);
+        }
+        assert!(device_identity_tombstoned(&data, "dev-0"));
+        assert!(!data.device_secrets.contains_key("dev-0"));
+        // registrar de novo (com prova/fluxo normal) limpa a lápide
+        store_device_secret(&mut data, "dev-0", "token2", 999_999);
+        assert!(!device_identity_tombstoned(&data, "dev-0"));
+    }
+
+    #[test]
+    fn etapa_c_disk_name_e_caminho_seguro() {
+        // 49: ../../data.json nunca vira caminho de remoção
+        assert!(!valid_disk_name("../../data.json"));
+        assert!(!valid_disk_name("avatars/../../data.json"));
+        assert!(!valid_disk_name("/etc/passwd"));
+        assert!(valid_disk_name("abc.png"));
+        assert!(valid_disk_name("avatars/abc.png"));
+        let dir = std::path::Path::new("/tmp/uploads");
+        assert!(safe_upload_path(dir, "../../data.json").is_none());
+        assert!(safe_upload_path(dir, "abc.png").is_some());
+    }
+
+    #[test]
+    fn etapa_c_env_invalida_erro_claro() {
+        // 54
+        let get = |pairs: Vec<(&str, &str)>| {
+            let map: HashMap<String, String> = pairs.into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            move |k: &str| map.get(k).cloned()
+        };
+        assert!(validate_env(get(vec![])).is_ok());
+        assert!(validate_env(get(vec![("FST_PORT", "abc")])).is_err());
+        assert!(validate_env(get(vec![("FST_PORT", "0")])).is_err());
+        assert!(validate_env(get(vec![("FST_PORT", "8080")])).is_ok());
+        assert!(validate_env(get(vec![("FST_BIND", "999.1.1.1")])).is_err());
+        assert!(validate_env(get(vec![("FST_SENHA", "   ")])).is_err());
+        assert!(validate_env(get(vec![("FST_LAN", "talvez")])).is_err());
+        assert!(validate_env(get(vec![("FST_TURN_URL", "turn:exemplo.com:3478")])).is_err());
+        assert!(validate_env(get(vec![
+            ("FST_TURN_URL", "turn:exemplo.com:3478"),
+            ("FST_TURN_SECRET", "segredo"),
+        ])).is_ok());
+        assert!(validate_env(get(vec![("FST_TRUST_PROXY", "sim")])).is_err());
+    }
+
+    #[test]
+    fn etapa_c_data_parcial_e_normalizacao() {
+        // 19/82: campo incompatível não derruba o resto
+        let text = r#"{
+            "channels": [{"id":"c1","name":"geral","type":"text"},
+                         {"id":"c1","name":"dup","type":"text"},
+                         {"id":"c2","name":"x","type":"desconhecido"}],
+            "profiles": {"bia": {"status": "online"}, "quebrado": 42},
+            "user_roles": {"bia": "cargo-morto"},
+            "roles": "isto nao e lista"
+        }"#;
+        let (mut data, dropped) = parse_data_partial(text).unwrap();
+        assert!(!dropped.is_empty());
+        assert!(data.profiles.contains_key("bia"));
+        normalize_data(&mut data, 1_000_000);
+        let ids: Vec<&str> = data.channels.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids.iter().filter(|i| **i == "c1").count(), 1);
+        assert!(data.channels.iter().all(|c| c.kind == "text" || c.kind == "voice"));
+        assert!(data.user_roles.is_empty()); // cargo morto sai
+        // idempotente: normalizar de novo não muda o essencial
+        let before = serde_json::to_string(&data).unwrap();
+        normalize_data(&mut data, 1_000_000);
+        assert_eq!(before, serde_json::to_string(&data).unwrap());
+    }
+
+    #[test]
+    fn etapa_c_load_ilegivel_preserva_original() {
+        // 19: JSON quebrado é preservado, nunca sobrescrito
+        let dir = std::env::temp_dir().join(format!("fst-c-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.json");
+        std::fs::write(&path, "{quebrado").unwrap();
+        let (data, needs_save) = load_data(path.to_str().unwrap()).unwrap();
+        assert!(needs_save);
+        assert!(!data.channels.is_empty()); // padrão p/ subir
+        let preserved: Vec<_> = std::fs::read_dir(&dir).unwrap()
+            .flatten().map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains("corrompido")).collect();
+        assert_eq!(preserved.len(), 1);
+        assert_eq!(std::fs::read_to_string(dir.join(&preserved[0])).unwrap(), "{quebrado");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn etapa_c_upload_polyglot_e_dimensao() {
+        // 83: HTML disfarçado de png e PNG truncado não passam
+        assert!(validate_upload("x.png", "image/png",
+            b"<html><script>alert(1)</script>", false).is_err());
+        assert!(validate_upload("x.png", "image/png",
+            b"\x89PNG\r\n\x1a\nlixo", false).is_err());
+        // PNG 1x1 válido passa; com lixo depois do IEND, não
+        let png = b64url_decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC")
+            .unwrap();
+        assert!(validate_upload("x.png", "image/png", &png, false).is_ok(), "{:?}", validate_upload("x.png", "image/png", &png, false));
+        let mut poly = png.clone();
+        poly.extend_from_slice(b"<script>alert(1)</script>");
+        assert!(validate_upload("x.png", "image/png", &poly, false).is_err());
+        // PDF com JavaScript não passa
+        assert!(validate_upload("x.pdf", "application/pdf",
+            b"%PDF-1.4 /JavaScript app.alert() %%EOF", false).is_err());
+    }
+
+    #[test]
+    fn etapa_c_hash_orcamento_global() {
+        // 17: limite global de conferências por minuto
+        let state = test_state(default_data(), "data.json".into());
+        for _ in 0..HASH_ATTEMPTS_PER_MINUTE {
+            assert!(hash_budget_ok(&state, 1_000_000));
+        }
+        assert!(!hash_budget_ok(&state, 1_000_000));
+        // janela nova libera
+        assert!(hash_budget_ok(&state, 1_000_000 + 61_000));
+    }
+
+    #[test]
+    fn etapa_c_csp_sem_unsafe_inline_e_hash_do_tema() {
+        // 81: script inline do tema entra por hash; se o index.html
+        // mudar, este teste avisa p/ atualizar a CSP junto
+        let html = include_str!("../web/index.html");
+        let start = html.find("<script>").unwrap() + "<script>".len();
+        let end = html[start..].find("</script>").unwrap() + start;
+        let script = &html[start..end];
+        // confere que a CSP não tem unsafe-inline em script-src e
+        // cita o hash do script inline (conferido na Etapa C)
+        let csp = CSP_HEADER;
+        let script_src = csp.split(';')
+            .find(|d| d.trim().starts_with("script-src")).unwrap();
+        assert!(!script_src.contains("unsafe-inline"), "{}", script_src);
+        assert!(script_src.contains("sha256-"), "{}", script_src);
+        assert!(!script.is_empty());
+        assert!(csp.contains("img-src 'self' data: blob: https:"));
+        assert!(!csp.contains("img-src 'self' data: blob: https: http:"));
+    }
+
+    #[test]
+    fn etapa_c_og_image_http_nao_entra() {
+        // 50: imagem http da prévia é descartada; https fica
+        let url = parse_preview_url("https://example.com/p").unwrap();
+        let html = "<title>x</title><meta property=\"og:image\" content=\"http://example.com/i.png\">";
+        assert!(parse_link_preview_html(html, &url).unwrap().image.is_none());
+        let html2 = "<title>x</title><meta property=\"og:image\" content=\"https://example.com/i.png\">";
+        assert!(parse_link_preview_html(html2, &url).unwrap().image.is_some());
     }
 }

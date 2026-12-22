@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "remote-fst",
-  "description": "Pagina do servidor FST (local, link HTTPS ou dominio proprio) pode SOMENTE sincronizar os atalhos globais escolhidos nas configuracoes de voz, a presenca de jogo, avisar se esta em voz (set_voice_state, p/ adiar atualizacao) e pedir aviso de mencao na bandeja (avisar_bandeja). Nenhuma permissao notification:* e exposta: quem notifica e o Rust.",
+  "description": "Pagina do servidor FST pode sincronizar atalhos/presenca/voz, avisar mencao e pedir atualizacao. A lista de sufixos de tunel e so a porta de entrada do Tauri: o Rust recusa todo comando se a URL atual nao for o servidor SALVO, com rate limit (Etapa D item 6). Nenhuma permissao notification:* e exposta.",
   "windows": [
     "main"
   ],
@@ -21,6 +21,7 @@
     "allow-avisar-bandeja",
     "allow-verificar-atualizacao-agora",
     "allow-set-game-presence",
-    "allow-set-voice-state"
+    "allow-set-voice-state",
+    "core:app:allow-version"
   ]
 }

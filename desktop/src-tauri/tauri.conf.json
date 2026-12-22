@@ -1,23 +1,14 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "FST",
-  "version": "2.18.0",
+  "version": "2.19.1",
   "identifier": "com.fst.discordcaseiro",
   "build": {
     "frontendDist": "../src"
   },
   "app": {
     "withGlobalTauri": true,
-    "windows": [
-      {
-        "label": "main",
-        "title": "FST ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â Discord caseiro",
-        "width": 1280,
-        "height": 800,
-        "minWidth": 800,
-        "minHeight": 560
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": null
     }
@@ -45,4 +36,3 @@
     }
   }
 }
-

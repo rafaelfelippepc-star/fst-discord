@@ -22,6 +22,15 @@ try {
   var t = (JSON.parse(localStorage.getItem("fst-settings-v2") || "{}").theme) || "onix";
   if (t === "dispositivo") t = matchMedia("(prefers-color-scheme: light)").matches ? "claro" : "escuro";
   document.documentElement.dataset.theme = t;
+  var cores = { onix:"#000000", escuro:"#1e1f22", cinza:"#34363c",
+    claro:"#ffffff", menta:"#ecfdf5", "por-do-sol":"#fff7ed",
+    lavanda:"#f3f0ff", "algodao-doce":"#fff0f6", limao:"#f7fee7",
+    ceu:"#f0f9ff", areia:"#fffaf5", "rosa-pastel":"#fff1f2",
+    crepusculo:"#2a1a3e", neon:"#1e0a38", floresta:"#0a2417",
+    vinho:"#2b0a12", oceano:"#041e3a", ametista:"#211a45",
+    terra:"#2e2019", "azul-royal":"#0a1638" };
+  var metaTema = document.querySelector('meta[name="theme-color"]');
+  if (metaTema && cores[t]) metaTema.setAttribute("content", cores[t]);
 } catch (e) { document.documentElement.dataset.theme = "onix"; }
 </script>
 </head>
@@ -29,11 +38,11 @@ try {
 <div id="app">
   <!-- Barra de servidores -->
   <nav id="server-bar" aria-label="Servidores">
-    <button class="server-icon active" id="server-bar-icon" title="FST — Fracos e sem talento">
+    <button class="server-icon active" id="server-bar-icon" title="FST — Fracos e sem talento" aria-label="FST — Fracos e sem talento">
       <img src="logo.png" alt="FST" id="server-bar-img">
     </button>
     <div class="server-sep"></div>
-    <button class="server-icon yt-server" id="btn-yt-bar" title="YouTube juntos" data-tip="YouTube juntos"><svg class="ic " viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><path d="M7 4.5v15l13-7.5z"/></svg></button>
+    <button class="server-icon yt-server" id="btn-yt-bar" title="YouTube juntos" data-tip="YouTube juntos" aria-label="YouTube juntos"><svg class="ic " viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><path d="M7 4.5v15l13-7.5z"/></svg></button>
   </nav>
 
   <!-- Sidebar de canais -->
@@ -46,17 +55,17 @@ try {
     <div id="voice-status" class="hidden">
       <div class="vs-head"><span class="vs-dot"></span><b id="vs-channel">Voz</b><span class="spacer"></span><span id="ping-indicator" class="ping-indicator" title="Ping: medindo…"></span></div>
       <div class="vs-actions">
-        <button class="vc-btn" id="vs-cam" title="Ligar câmera" data-tip="Ligar câmera"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="6" width="13" height="12" rx="2.5"/><path d="m15.5 10.5 6-3.5v10l-6-3.5"/></svg></button>
-        <button class="vc-btn" id="vs-screen" title="Compartilhar tela" data-tip="Compartilhar tela"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M9 20.5h6M12 16.5v4"/></svg></button>
-        <button class="vc-btn danger" id="vs-leave" title="Desconectar da voz" data-tip="Desconectar da voz"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h4l1.5 4.5L8 10a12 12 0 0 0 6 6l1.5-2.5L20 15v4a2 2 0 0 1-2.2 2A17.5 17.5 0 0 1 3 6.2 2 2 0 0 1 5 4z"/></svg></button>
+        <button class="vc-btn" id="vs-cam" title="Ligar câmera" data-tip="Ligar câmera" aria-label="Ligar câmera"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="6" width="13" height="12" rx="2.5"/><path d="m15.5 10.5 6-3.5v10l-6-3.5"/></svg></button>
+        <button class="vc-btn" id="vs-screen" title="Compartilhar tela" data-tip="Compartilhar tela" aria-label="Compartilhar tela"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M9 20.5h6M12 16.5v4"/></svg></button>
+        <button class="vc-btn danger" id="vs-leave" title="Desconectar da voz" data-tip="Desconectar da voz" aria-label="Desconectar da voz"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h4l1.5 4.5L8 10a12 12 0 0 0 6 6l1.5-2.5L20 15v4a2 2 0 0 1-2.2 2A17.5 17.5 0 0 1 3 6.2 2 2 0 0 1 5 4z"/></svg></button>
       </div>
     </div>
     <div id="user-panel">
       <span class="avatar-wrap"><div class="avatar" id="my-avatar">?</div><span class="status-dot online" id="my-status-dot"></span></span>
       <div class="who"><b id="my-name">Convidado</b><span id="my-status">Online</span></div>
-      <button class="icon-btn" id="btn-mic" title="Mutar microfone" data-tip="Mutar microfone"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><line x1="12" y1="17.5" x2="12" y2="21"/></svg></button>
-      <button class="icon-btn" id="btn-deafen" title="Ensurdecer" data-tip="Ensurdecer"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="2.5" y="14" width="4.5" height="7" rx="1.8"/><rect x="17" y="14" width="4.5" height="7" rx="1.8"/></svg></button>
-      <button class="icon-btn" id="btn-settings" title="Configurações" data-tip="Configurações"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.51 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.24.6.86 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg></button>
+      <button class="icon-btn" id="btn-mic" title="Mutar microfone" data-tip="Mutar microfone" aria-label="Mutar microfone"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><line x1="12" y1="17.5" x2="12" y2="21"/></svg></button>
+      <button class="icon-btn" id="btn-deafen" title="Ensurdecer" data-tip="Ensurdecer" aria-label="Ensurdecer"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="2.5" y="14" width="4.5" height="7" rx="1.8"/><rect x="17" y="14" width="4.5" height="7" rx="1.8"/></svg></button>
+      <button class="icon-btn" id="btn-settings" title="Configurações" data-tip="Configurações" aria-label="Configurações"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.51 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.24.6.86 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg></button>
     </div>
   </aside>
 
@@ -86,13 +95,13 @@ try {
     </header>
 
     <div id="mobile-stage-chat-seg" class="hidden" role="tablist" aria-label="Palco ou chat">
-      <button type="button" id="seg-palco" role="tab" aria-selected="true">Palco</button>
-      <button type="button" id="seg-chat" role="tab" aria-selected="false">Chat<span id="seg-chat-badge" class="chat-badge hidden">0</span></button>
+      <button type="button" id="seg-palco" role="tab" aria-selected="true" aria-controls="stage-wrap">Palco</button>
+      <button type="button" id="seg-chat" role="tab" aria-selected="false" aria-controls="chat-panel">Chat<span id="seg-chat-badge" class="chat-badge hidden">0</span></button>
     </div>
 
     <div id="admin-banner" class="hidden" role="alert">
       <span id="admin-banner-text"></span>
-      <button class="vc-btn" id="admin-banner-close" title="Fechar aviso">✕</button>
+      <button class="vc-btn" id="admin-banner-close" title="Fechar aviso" aria-label="Fechar aviso">✕</button>
     </div>
 
     <div id="content">
@@ -132,7 +141,7 @@ try {
               <button class="vc-btn" id="yt-fs" title="Tela cheia" data-tip="Tela cheia" aria-label="Tela cheia"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/></svg></button>
               <button class="vc-btn" id="yt-skip" title="Pular para o próximo da fila" data-tip="Pular" aria-label="Pular"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 5.5v13l8-6.5z"/><line x1="17" y1="5" x2="17" y2="19"/></svg></button>
               <button class="vc-btn danger" id="yt-stop" title="Parar e limpar a fila para todos" data-tip="Parar" aria-label="Parar"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg></button>
-              <button class="vc-btn" id="yt-close" title="Fechar o YouTube só para você (encerra o player neste aparelho, sem consumir rede/CPU; continua para os outros)"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/></svg></button>
+              <button class="vc-btn" id="yt-close" aria-label="Fechar o YouTube só para você" title="Fechar o YouTube só para você (encerra o player neste aparelho, sem consumir rede/CPU; continua para os outros)"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/></svg></button>
             </div>
             <div id="yt-body">
               <div id="yt-player-wrap"><div id="yt-player"></div>
@@ -149,7 +158,7 @@ try {
                   </div>
                 </div>
                 <h4>Fila</h4>
-                <div id="yt-queue"><p class="muted">Fila vazia.</p></div>
+                <div id="yt-queue"><div class="empty-state compact panel-empty-state"><b class="empty-state-title">Fila vazia</b><p class="empty-state-text">Cole um link acima e aperte + Fila para enfileirar o próximo vídeo.</p></div></div>
               </div>
             </div>
           </section>
@@ -176,14 +185,14 @@ try {
           <button class="vc-btn big" id="vc-screen" data-tip="Compartilhar tela" aria-label="Compartilhar tela" title="Compartilhar tela"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M9 20.5h6M12 16.5v4"/></svg></button>
           <button class="vc-btn big" id="vc-soundboard" aria-expanded="false" aria-controls="soundboard-panel" data-tip="Soundboard" aria-label="Soundboard" title="Soundboard (sons para toda a sala)"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="7" x2="19" y2="7"/><circle cx="9" cy="7" r="2.2"/><line x1="5" y1="12" x2="19" y2="12"/><circle cx="15" cy="12" r="2.2"/><line x1="5" y1="17" x2="19" y2="17"/><circle cx="7" cy="17" r="2.2"/></svg></button>
           <button class="vc-btn big stage-more-btn" id="vc-more" data-tip="Mais opções" aria-label="Mais opções do palco" aria-haspopup="true" aria-expanded="false" aria-controls="stage-more-menu" title="Mais opções (qualidade e áudio da tela, configurações)"><svg class="ic " viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><circle cx="5" cy="12" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="19" cy="12" r="1.9"/></svg></button>
-          <button class="vc-btn big danger leave-pill" id="vc-leave" title="Desconectar da voz" data-tip="Desconectar da voz"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h4l1.5 4.5L8 10a12 12 0 0 0 6 6l1.5-2.5L20 15v4a2 2 0 0 1-2.2 2A17.5 17.5 0 0 1 3 6.2 2 2 0 0 1 5 4z"/></svg><span>Sair</span></button>
+          <button class="vc-btn big danger leave-pill" id="vc-leave" title="Desconectar da voz" data-tip="Desconectar da voz" aria-label="Desconectar da voz"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h4l1.5 4.5L8 10a12 12 0 0 0 6 6l1.5-2.5L20 15v4a2 2 0 0 1-2.2 2A17.5 17.5 0 0 1 3 6.2 2 2 0 0 1 5 4z"/></svg><span>Sair</span></button>
           <span class="spacer"></span>
           <span class="stage-hint">clique num quadro p/ focar · Esc volta</span>
         </div>
       <div id="stage-more-menu" class="stage-more-menu hidden" role="menu" aria-label="Mais opções do palco">
           <label class="quality-label stage-more-item" title="Qualidade da transmissão de tela">
             Tela:
-            <select id="screen-quality">
+            <select id="screen-quality" aria-label="Qualidade da transmissão de tela">
               <option value="480p30">480p · 30fps</option>
               <option value="720p30" selected>720p · 30fps</option>
               <option value="720p60">720p · 60fps</option>
@@ -192,7 +201,7 @@ try {
             </select>
           </label>
           <label class="quality-label stage-more-item" title="Enviar também o áudio da tela/aba. Atenção ao eco: se a tela compartilhada tiver a voz da sala (ou o som sair na caixinha), a transmissão pode capturar a voz da galera e devolver eco — use fone ou compartilhe só a janela do jogo/vídeo.">
-            <input type="checkbox" id="screen-audio" checked> áudio da tela
+            <input type="checkbox" id="screen-audio" checked aria-label="Enviar o áudio da tela"> áudio da tela
           </label>
           <button class="vc-btn big stage-more-item stage-more-settings" id="vc-settings" data-tip="Configurações" aria-label="Configurações" title="Configurações de voz e vídeo"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.51 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.24.6.86 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg><span class="stage-more-settings-label">Configurações</span></button>
         </div>
@@ -209,7 +218,7 @@ try {
           <div id="input-area">
             <div id="reply-bar" class="hidden">
               <span id="reply-bar-text"></span>
-              <button id="reply-cancel" title="Cancelar a resposta (Esc)">✕</button>
+              <button id="reply-cancel" title="Cancelar a resposta (Esc)" aria-label="Cancelar a resposta">✕</button>
             </div>
             <div id="attach-bar" class="hidden"></div>
             <div id="autocomplete-box" class="hidden" role="listbox" aria-label="Sugestões"></div>
@@ -238,7 +247,7 @@ try {
 
 <!-- Modal: entrada -->
 <div class="modal-backdrop" id="nick-modal">
-  <div class="modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Entrar no FST">
     <img class="login-logo" src="logo.png" alt="FST" id="login-logo">
     <h3 id="login-title">FST — Fracos e sem talento</h3>
     <p>Escolha seu apelido para entrar. Ele fica salvo neste navegador.</p>
@@ -264,11 +273,11 @@ try {
 
 <!-- Modal: criar canal -->
 <div class="modal-backdrop hidden" id="channel-modal">
-  <div class="modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Criar canal">
     <h3>Criar canal</h3>
     <p>Um canal novo aparece para todo mundo conectado.</p>
-    <input id="new-channel-name" type="text" placeholder="nome-do-canal" maxlength="32" autocomplete="off">
-    <select id="new-channel-type">
+    <input id="new-channel-name" aria-label="Nome do canal novo" type="text" placeholder="nome-do-canal" maxlength="32" autocomplete="off">
+    <select id="new-channel-type" aria-label="Tipo do canal novo">
       <option value="text">Canal de texto</option>
       <option value="voice">Canal de voz</option>
     </select>
@@ -279,7 +288,7 @@ try {
 
 <!-- Modal: configurações -->
 <div class="modal-backdrop hidden" id="settings-modal">
-  <div class="modal wide">
+  <div class="modal wide" role="dialog" aria-modal="true" aria-label="Configurações">
     <div class="settings-head"><button class="settings-back hidden" id="settings-back" title="Voltar para a lista" aria-label="Voltar para a lista de configurações"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></svg></button><h3 id="settings-title">Configurações</h3><span class="set-sub">Mudou, valeu — sem botão de salvar.</span><span class="spacer"></span><span id="settings-applied" class="settings-applied" aria-hidden="true">Aplicado ✓</span><button class="settings-close-x" id="settings-close-x" title="Fechar (Esc)" aria-label="Fechar configurações"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/></svg></button></div>
     <div class="settings-scroll">
       <h4>Meu perfil</h4>
@@ -490,7 +499,7 @@ try {
         <p class="set-sub"><b>🔐 Códigos pessoais</b> — apelidos protegidos por código. Remover é o resgate de quem esqueceu: a pessoa cai se estiver dentro e volta a entrar sem código (pode definir um novo depois). Você nunca vê o código de ninguém.</p>
         <div id="owner-pins"></div>
         <div class="set-test">
-          <input id="owner-pin-nick" type="text" maxlength="32" placeholder="Apelido para remover o código" autocomplete="off">
+          <input id="owner-pin-nick" aria-label="Apelido para remover o código pessoal" type="text" maxlength="32" placeholder="Apelido para remover o código" autocomplete="off">
           <button class="btn-small" id="owner-pin-reset">Remover código desse apelido</button>
         </div>
         <p class="set-sub"><b>📜 Registro de ações do dono</b> (mais recentes primeiro)</p>
@@ -518,7 +527,7 @@ try {
 
 <!-- Chamada direta pela DM: tocando, ligando ou em andamento -->
 <div class="modal-backdrop hidden" id="call-modal">
-  <div class="modal call-modal" role="dialog" aria-label="Chamada">
+  <div class="modal call-modal" role="dialog" aria-modal="true" aria-label="Chamada">
     <div class="call-avatar" id="call-avatar">?</div>
     <h3 id="call-title">Chamada</h3>
     <p class="set-sub" id="call-subtitle"></p>
@@ -532,7 +541,7 @@ try {
 
 <!-- Modal: painel do admin (dono completo; moderador limitado às permissões) -->
 <div class="modal-backdrop hidden" id="admin-modal">
-  <div class="modal admin-modal" role="dialog" aria-label="Painel do admin">
+  <div class="modal admin-modal" role="dialog" aria-modal="true" aria-label="Painel do admin">
     <div class="admin-head">
       <h3>👑 Painel do admin</h3>
       <span class="set-sub" id="admin-subtitle">Pedindo os dados ao servidor…</span>
@@ -541,40 +550,40 @@ try {
       <button class="btn-small" id="admin-close">✕ Fechar</button>
     </div>
     <div class="admin-layout">
-      <nav class="admin-nav" aria-label="Seções do painel">
-        <button class="admin-nav-item active" data-admin-tab="overview">📊 Visão geral</button>
-        <button class="admin-nav-item" data-admin-tab="people">👥 Pessoas</button>
-        <button class="admin-nav-item" data-admin-tab="roles">🏷️ Cargos</button>
-        <button class="admin-nav-item" data-admin-tab="channels">💬 Canais</button>
-        <button class="admin-nav-item hidden" data-admin-tab="invites" id="admin-tab-invites">🎟️ Convites</button>
-        <button class="admin-nav-item" data-admin-tab="log">📜 Registro</button>
-        <button class="admin-nav-item hidden" data-admin-tab="sessions" id="admin-tab-sessions">🖥️ Sessões</button>
-        <button class="admin-nav-item" data-admin-tab="server">🛠️ Servidor</button>
+      <nav class="admin-nav" role="tablist" aria-label="Seções do painel">
+        <button class="admin-nav-item active" data-admin-tab="overview" role="tab" aria-selected="true" aria-controls="admin-pane-overview">📊 Visão geral</button>
+        <button class="admin-nav-item" data-admin-tab="people" role="tab" aria-selected="false" aria-controls="admin-pane-people">👥 Pessoas</button>
+        <button class="admin-nav-item" data-admin-tab="roles" role="tab" aria-selected="false" aria-controls="admin-pane-roles">🏷️ Cargos</button>
+        <button class="admin-nav-item" data-admin-tab="channels" role="tab" aria-selected="false" aria-controls="admin-pane-channels">💬 Canais</button>
+        <button class="admin-nav-item hidden" data-admin-tab="invites" id="admin-tab-invites" role="tab" aria-selected="false" aria-controls="admin-pane-invites">🎟️ Convites</button>
+        <button class="admin-nav-item" data-admin-tab="log" role="tab" aria-selected="false" aria-controls="admin-pane-log">📜 Registro</button>
+        <button class="admin-nav-item hidden" data-admin-tab="sessions" id="admin-tab-sessions" role="tab" aria-selected="false" aria-controls="admin-pane-sessions">🖥️ Sessões</button>
+        <button class="admin-nav-item" data-admin-tab="server" role="tab" aria-selected="false" aria-controls="admin-pane-server">🛠️ Servidor</button>
       </nav>
       <div class="admin-content">
-        <section class="admin-pane" id="admin-pane-overview">
+        <section class="admin-pane" id="admin-pane-overview" role="tabpanel">
           <div id="admin-overview"><p class="set-sub">Pedindo os dados ao servidor…</p></div>
         </section>
-        <section class="admin-pane hidden" id="admin-pane-people">
-          <input id="admin-people-search" type="text" placeholder="🔍 Buscar pessoa pelo apelido" autocomplete="off">
+        <section class="admin-pane hidden" id="admin-pane-people" role="tabpanel">
+          <input id="admin-people-search" aria-label="Buscar pessoa pelo apelido" type="text" placeholder="🔍 Buscar pessoa pelo apelido" autocomplete="off">
           <div id="admin-people"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
         </section>
-        <section class="admin-pane hidden" id="admin-pane-roles">
+        <section class="admin-pane hidden" id="admin-pane-roles" role="tabpanel">
           <p class="set-sub">Cargo tem nome/cor <b>e permissões</b> (marque abaixo). Sem permissão marcada, é só visual. Uma pessoa tem no máximo um cargo; atribua na aba <b>Pessoas</b>. ⚠️ A permissão vale para o <b>apelido</b>: quem tiver cargo com poder deve criar um <b>código pessoal</b> (Configurações → Conta), senão qualquer um pode entrar com o apelido dele e usar o poder. Senhas, backup e configurações do servidor continuam <b>só do dono</b>.</p>
           <p class="set-sub">🪜 <b>Posição (hierarquia):</b> número maior = cargo mais alto. Moderador só consegue agir (castigo, expulsar, mutar…) em quem tem posição <b>menor</b> que a dele — nunca no dono nem em quem está no mesmo nível ou acima. Ex.: Moderador 10, Membro 0, Convidado −10.</p>
           <div class="admin-row-form">
-            <input id="admin-new-role-name" type="text" maxlength="24" placeholder="Nome do cargo (ex.: Admin, Membro, Convidado)" autocomplete="off">
-            <input id="admin-new-role-color" type="color" value="#f0b232" title="Cor do cargo">
-            <input id="admin-new-role-position" type="number" min="-1000" max="1000" step="1" value="0" title="Posição na hierarquia (maior = mais alto)" style="width:6.5em">
+            <input id="admin-new-role-name" aria-label="Nome do cargo novo" type="text" maxlength="24" placeholder="Nome do cargo (ex.: Admin, Membro, Convidado)" autocomplete="off">
+            <input id="admin-new-role-color" aria-label="Cor do cargo novo" type="color" value="#f0b232" title="Cor do cargo">
+            <input id="admin-new-role-position" aria-label="Posição do cargo na hierarquia (maior = mais alto)" type="number" min="-1000" max="1000" step="1" value="0" title="Posição na hierarquia (maior = mais alto)" style="width:6.5em">
             <button class="btn-small" id="admin-create-role">＋ Criar cargo</button>
           </div>
           <div class="perm-grid" id="admin-new-role-perms"></div>
           <div id="admin-roles"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
         </section>
-        <section class="admin-pane hidden" id="admin-pane-channels">
+        <section class="admin-pane hidden" id="admin-pane-channels" role="tabpanel">
           <div class="admin-create-channel">
-            <input id="admin-new-channel-name" type="text" placeholder="nome-do-canal" maxlength="32" autocomplete="off">
-            <select id="admin-new-channel-type">
+            <input id="admin-new-channel-name" aria-label="Nome do canal novo" type="text" placeholder="nome-do-canal" maxlength="32" autocomplete="off">
+            <select id="admin-new-channel-type" aria-label="Tipo do canal novo">
               <option value="text">Canal de texto</option>
               <option value="voice">Canal de voz</option>
             </select>
@@ -582,19 +591,19 @@ try {
           </div>
           <div id="admin-channels"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
         </section>
-        <section class="admin-pane hidden" id="admin-pane-invites">
+        <section class="admin-pane hidden" id="admin-pane-invites" role="tabpanel">
           <p class="set-sub">🎟️ <b>Convites</b> deixam uma pessoa nova entrar colando o código no campo de senha da tela de entrada (o código fica lembrado no aparelho dela). ⚠️ <b>Convite só barra quem não tem se houver senha do servidor definida</b> — sem senha do servidor, qualquer um entra com ou sem convite.</p>
           <p class="set-sub invite-warn hidden" id="admin-invite-password-warn">🚨 Este servidor está <b>sem senha</b>: do jeito que está, o convite não barra ninguém. Defina uma senha do servidor na aba <b>Servidor</b> para o convite valer como porta de entrada.</p>
           <div class="admin-row-form">
-            <input id="admin-invite-label" type="text" maxlength="48" placeholder="Rótulo (ex.: primo do Zé, turma do jogo)" autocomplete="off">
-            <select id="admin-invite-expires" title="Validade do convite">
+            <input id="admin-invite-label" aria-label="Rótulo do convite" type="text" maxlength="48" placeholder="Rótulo (ex.: primo do Zé, turma do jogo)" autocomplete="off">
+            <select id="admin-invite-expires" aria-label="Validade do convite" title="Validade do convite">
               <option value="1">Vale 1 hora</option>
               <option value="24" selected>Vale 1 dia</option>
               <option value="168">Vale 7 dias</option>
               <option value="720">Vale 30 dias</option>
               <option value="0">Nunca expira</option>
             </select>
-            <select id="admin-invite-uses" title="Quantas pessoas podem usar">
+            <select id="admin-invite-uses" aria-label="Quantas pessoas podem usar o convite" title="Quantas pessoas podem usar">
               <option value="1" selected>1 uso</option>
               <option value="5">5 usos</option>
               <option value="10">10 usos</option>
@@ -605,25 +614,25 @@ try {
           <div class="invite-code-box hidden" id="admin-invite-created">
             <b>🎟️ Código criado — copie agora:</b>
             <div class="admin-row-form">
-              <input id="admin-invite-code" type="text" readonly autocomplete="off">
+              <input id="admin-invite-code" aria-label="Código do convite criado" type="text" readonly autocomplete="off">
               <button class="btn-small" id="admin-invite-copy">📋 Copiar código</button>
             </div>
             <small class="set-sub">⚠️ Este código <b>não aparece de novo</b> (o servidor guarda só a impressão digital dele). Se perder, revogue e crie outro.</small>
           </div>
           <div id="admin-invites"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
         </section>
-        <section class="admin-pane hidden" id="admin-pane-log">
-          <input id="admin-log-search" type="text" placeholder="🔍 Buscar no registro (ação, pessoa, motivo…)" autocomplete="off">
+        <section class="admin-pane hidden" id="admin-pane-log" role="tabpanel">
+          <input id="admin-log-search" aria-label="Buscar no registro" type="text" placeholder="🔍 Buscar no registro (ação, pessoa, motivo…)" autocomplete="off">
           <div id="admin-log"><p class="set-sub">Pedindo o registro ao servidor…</p></div>
         </section>
-        <section class="admin-pane hidden" id="admin-pane-sessions">
+        <section class="admin-pane hidden" id="admin-pane-sessions" role="tabpanel">
           <p class="set-sub">Conexões abertas agora (só o dono vê). Derrubar desconecta só aquela conexão, sem banir — a pessoa pode voltar. IP aparece mascarado.</p>
           <div id="admin-sessions"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
           <h4>Entradas recentes</h4>
           <p class="set-sub">Quem entrou, quando e de qual aparelho (IP mascarado). Apelido conhecido entrando de aparelho novo fica destacado e você recebe aviso na hora. Guardamos as últimas 200 entradas.</p>
           <div id="admin-logins"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
         </section>
-        <section class="admin-pane hidden" id="admin-pane-server">
+        <section class="admin-pane hidden" id="admin-pane-server" role="tabpanel">
           <h4>Nome e ícone do servidor</h4>
           <p class="set-sub">Vale para todo mundo na hora: barra lateral, tela de entrada e título da aba.</p>
           <div class="profile-row">
@@ -636,10 +645,10 @@ try {
           </div>
           <input id="admin-server-icon-input" type="file" class="hidden" accept="image/png,image/jpeg,image/webp">
           <label class="set-label">Nome do servidor
-            <input id="admin-server-name" type="text" maxlength="48" placeholder="FST" autocomplete="off">
+            <input id="admin-server-name" aria-label="Nome do servidor" type="text" maxlength="48" placeholder="FST" autocomplete="off">
           </label>
           <label class="set-label">Subtítulo (embaixo do nome)
-            <input id="admin-server-subtitle" type="text" maxlength="80" placeholder="Fracos e sem talento" autocomplete="off">
+            <input id="admin-server-subtitle" aria-label="Subtítulo do servidor" type="text" maxlength="80" placeholder="Fracos e sem talento" autocomplete="off">
           </label>
           <div class="set-test">
             <button class="btn-small" id="admin-server-identity-save">Salvar nome e subtítulo</button>
@@ -648,10 +657,10 @@ try {
           <h4>Mensagem de boas-vindas</h4>
           <label class="set-check"><input id="admin-welcome-enabled" type="checkbox" checked> Postar boas-vindas quando um apelido entrar pela primeira vez</label>
           <label class="set-label">Mensagem (use {nome} para o apelido)
-            <input id="admin-welcome-message" type="text" maxlength="500" autocomplete="off">
+            <input id="admin-welcome-message" aria-label="Mensagem de boas-vindas" type="text" maxlength="500" autocomplete="off">
           </label>
           <label class="set-label">Canal
-            <select id="admin-welcome-channel"></select>
+            <select id="admin-welcome-channel" aria-label="Canal das boas-vindas"></select>
           </label>
           <p class="set-sub" id="admin-welcome-preview"></p>
           <div class="set-test">
@@ -661,10 +670,10 @@ try {
           <h4>Sala AFK automática</h4>
           <label class="set-check"><input id="admin-afk-enabled" type="checkbox" checked> Mover para a sala AFK quem ficar mudo por muito tempo</label>
           <label class="set-label">Tempo mudo até cair para o AFK (minutos — 60 = 1 hora)
-            <input id="admin-afk-minutes" type="number" min="1" max="1440" step="1" value="60">
+            <input id="admin-afk-minutes" aria-label="Minutos mudo até cair no AFK" type="number" min="1" max="1440" step="1" value="60">
           </label>
           <label class="set-label">Sala AFK
-            <select id="admin-afk-channel"></select>
+            <select id="admin-afk-channel" aria-label="Sala AFK"></select>
           </label>
           <p class="set-sub">Conta só o tempo <b>mudo contínuo dentro de voz</b> (ensurdecido também conta). Desmutar zera o relógio; quem já está no AFK não é movido de novo. A pessoa recebe um aviso e fica no registro.</p>
           <div class="set-test">
@@ -682,7 +691,7 @@ try {
           <p class="set-sub" id="admin-rules-status">—</p>
           <label class="set-check"><input id="admin-rules-enabled" type="checkbox"> Mostrar as regras e pedir aceite na primeira entrada</label>
           <label class="set-label">Texto das regras (aceita **negrito**, listas com - e &gt; citação)
-            <textarea id="admin-rules-text" maxlength="4000" rows="6" placeholder="Ex.:&#10;1. Sem spam.&#10;2. Respeita a galera."></textarea>
+            <textarea id="admin-rules-text" aria-label="Texto das regras do servidor" maxlength="4000" rows="6" placeholder="Ex.:&#10;1. Sem spam.&#10;2. Respeita a galera."></textarea>
           </label>
           <label class="set-check"><input id="admin-rules-ask-again" type="checkbox"> Pedir aceite de novo para todo mundo (as regras mudaram)</label>
           <p class="set-sub">Quem não aceitou a versão atual vê a tela ao entrar e só conversa/entra na voz depois de aceitar. <b>Editar o texto sozinho não pede aceite novo de ninguém</b> (quem já aceitou continua dentro, inclusive na voz/chamada); para exigir de todo mundo, marque a caixinha acima — e quem estiver na voz/chamada continua lá e aceita ao sair. Religar as regras depois de desligadas também pede aceite novo. Você, como dono, nunca fica travado. O aceite fica registrado por apelido no servidor.</p>
@@ -693,17 +702,17 @@ try {
           <h4>Aviso para todo mundo</h4>
           <p class="set-sub">Aparece como faixa na tela de todos os conectados e fica no registro.</p>
           <div class="admin-row-form">
-            <input id="admin-announce-text" type="text" maxlength="500" placeholder="Ex.: vou reiniciar o servidor em 5 minutos" autocomplete="off">
+            <input id="admin-announce-text" aria-label="Texto do aviso para todo mundo" type="text" maxlength="500" placeholder="Ex.: vou reiniciar o servidor em 5 minutos" autocomplete="off">
             <button class="btn-small" id="admin-announce-send">📣 Enviar aviso</button>
           </div>
 
           <h4>Senha de entrada do servidor</h4>
           <p class="set-sub" id="admin-server-password-status">—</p>
           <label class="set-label">Nova senha de entrada (6 a 128 caracteres)
-            <input id="admin-server-password-new" type="password" maxlength="128" autocomplete="new-password">
+            <input id="admin-server-password-new" aria-label="Nova senha do servidor" type="password" maxlength="128" autocomplete="new-password">
           </label>
           <label class="set-label">Confirme a nova senha
-            <input id="admin-server-password-confirm" type="password" maxlength="128" autocomplete="new-password">
+            <input id="admin-server-password-confirm" aria-label="Confirmar a nova senha do servidor" type="password" maxlength="128" autocomplete="new-password">
           </label>
           <div class="set-test">
             <button class="btn-small" id="admin-server-password-save">Trocar senha de entrada</button>
@@ -713,39 +722,39 @@ try {
           <h4>Senha de dono</h4>
           <p class="set-sub" id="admin-owner-password-status">—</p>
           <label class="set-label">Nova senha de dono (6 a 128 caracteres)
-            <input id="admin-owner-password-new" type="password" maxlength="128" autocomplete="new-password">
+            <input id="admin-owner-password-new" aria-label="Nova senha de dono" type="password" maxlength="128" autocomplete="new-password">
           </label>
           <label class="set-label">Confirme a nova senha de dono
-            <input id="admin-owner-password-confirm" type="password" maxlength="128" autocomplete="new-password">
+            <input id="admin-owner-password-confirm" aria-label="Confirmar a nova senha de dono" type="password" maxlength="128" autocomplete="new-password">
           </label>
           <div class="set-test">
             <button class="btn-small" id="admin-owner-password-save">Trocar senha de dono</button>
           </div>
           <label class="set-label">Sua senha de dono atual (exigida para trocar qualquer senha)
-            <input id="admin-current-owner-password" type="password" maxlength="128" autocomplete="current-password">
+            <input id="admin-current-owner-password" aria-label="Senha de dono atual" type="password" maxlength="128" autocomplete="current-password">
           </label>
           <p class="set-sub">Precedência: se o .bat define FST_SENHA / FST_DONO_SENHA, a variável manda enquanto existir; a senha salva nesta tela fica guardada (só hash, nunca texto puro) e passa a valer quando você tirar a variável do .bat e reiniciar o servidor. Sem a variável, a troca aqui vale na hora para as próximas entradas. Quem já está dentro continua dentro.</p>
 
           <h4>🤖 Automod (moderação automática)</h4>
           <p class="set-sub">Vale para todo mundo, menos dono e moderadores (cargo com alguma permissão). Tudo que ele barrar fica no <b>Registro</b> — nada é apagado em silêncio.</p>
           <label class="set-label">Palavras/frases proibidas (uma por linha; ignora maiúsculas e acentos)
-            <textarea id="admin-automod-words" rows="4" maxlength="6000" placeholder="Ex.:&#10;palavra proibida&#10;frase inteira proibida"></textarea>
+            <textarea id="admin-automod-words" aria-label="Palavras proibidas, uma por linha" rows="4" maxlength="6000" placeholder="Ex.:&#10;palavra proibida&#10;frase inteira proibida"></textarea>
           </label>
           <label class="set-label">Quando achar uma palavra proibida
-            <select id="admin-automod-action">
+            <select id="admin-automod-action" aria-label="O que fazer com mensagem que bate no filtro">
               <option value="delete">Apagar a mensagem e avisar a pessoa</option>
               <option value="log">Só registrar no log (mensagem fica)</option>
             </select>
           </label>
           <label class="set-check"><input id="admin-automod-block-links" type="checkbox"> Bloquear links de quem não tem cargo</label>
           <label class="set-label">Anti-flood: mensagens seguidas
-            <input id="admin-automod-flood-count" type="number" min="3" max="50" step="1" value="8">
+            <input id="admin-automod-flood-count" aria-label="Mensagens seguidas que contam como flood" type="number" min="3" max="50" step="1" value="8">
           </label>
           <label class="set-label">…em quantos segundos
-            <input id="admin-automod-flood-window" type="number" min="2" max="120" step="1" value="5">
+            <input id="admin-automod-flood-window" aria-label="Janela do flood, em segundos" type="number" min="2" max="120" step="1" value="5">
           </label>
           <label class="set-label">Pausa automática ao estourar (segundos)
-            <input id="admin-automod-flood-pause" type="number" min="5" max="3600" step="1" value="30">
+            <input id="admin-automod-flood-pause" aria-label="Pausa após flood, em segundos" type="number" min="5" max="3600" step="1" value="30">
           </label>
           <div class="set-test">
             <button class="btn-small" id="admin-automod-save">Salvar automod</button>
@@ -754,7 +763,7 @@ try {
           <h4>🗂️ Arquivos enviados (uploads)</h4>
           <div id="admin-uploads"><p class="set-sub">Pedindo os números ao servidor…</p></div>
           <label class="set-label">Cota total da pasta uploads (GB)
-            <input id="admin-uploads-quota-gb" type="number" min="0.01" max="1024" step="0.5" value="2">
+            <input id="admin-uploads-quota-gb" aria-label="Cota de anexos do servidor, em GB" type="number" min="0.01" max="1024" step="0.5" value="2">
           </label>
           <p class="set-sub">Ao atingir a cota, envios novos são recusados com aviso — nada é apagado sozinho. Limpar órfãos apaga só arquivos que nenhuma mensagem/perfil/servidor referencia.</p>
           <div class="set-test">
@@ -775,12 +784,12 @@ try {
 
 <!-- Modal: cartão de perfil -->
 <div class="modal-backdrop hidden" id="profile-modal">
-  <div class="modal profile-card-modal" id="profile-card" role="dialog" aria-label="Perfil"></div>
+  <div class="modal profile-card-modal" id="profile-card" role="dialog" aria-modal="true" aria-label="Perfil"></div>
 </div>
 
 <!-- Modal: regras do servidor (aceite obrigatório quando ligadas) -->
 <div class="modal-backdrop hidden" id="diag-modal">
-  <div class="modal diag-modal" role="dialog" aria-label="Diagnóstico de voz">
+  <div class="modal diag-modal" role="dialog" aria-modal="true" aria-label="Diagnóstico de voz">
     <h3 id="diag-title">🩺 Por que não ouço essa pessoa?</h3>
     <div id="diag-body"><p class="hint">Medindo a conexão…</p></div>
     <div class="diag-actions">
@@ -791,7 +800,7 @@ try {
 </div>
 
 <div class="modal-backdrop hidden" id="rules-modal">
-  <div class="modal rules-modal" role="dialog" aria-label="Regras do servidor">
+  <div class="modal rules-modal" role="dialog" aria-modal="true" aria-label="Regras do servidor">
     <h3 id="rules-title">📜 Regras do servidor</h3>
     <div id="rules-text" class="rules-text"></div>
     <p id="rules-version" class="set-sub hidden"></p>
@@ -812,8 +821,26 @@ try {
 <!-- 2.17.0 (item 23): molde empty-state-template removido — era morto, o JS monta os estados vazios direto -->
 <div id="emoji-panel" class="hidden"></div>
 <div id="context-menu" class="hidden"></div>
-<div id="lightbox" class="hidden"><img id="lightbox-img" alt="Imagem ampliada"></div>
-<div id="toast" class="hidden"></div>
+<div id="lightbox" class="hidden" role="dialog" aria-modal="true" aria-label="Imagem ampliada">
+  <button type="button" id="lightbox-close" aria-label="Fechar imagem ampliada" title="Fechar (Esc)">✕</button>
+  <figure id="lightbox-figure">
+    <img id="lightbox-img" alt="Imagem ampliada">
+    <figcaption id="lightbox-caption" class="hidden"></figcaption>
+  </figure>
+</div>
+<!-- Etapa B (29): modal próprio de texto — prompt() é função morta
+     no WebView do app de PC (renomear/castigo/modo lento/ban) -->
+<div class="modal-backdrop hidden" id="ask-modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="ask-title">
+    <h3 id="ask-title">Pergunta</h3>
+    <p id="ask-hint" style="white-space:pre-line"></p>
+    <input id="ask-input" aria-label="Resposta" type="text" autocomplete="off">
+    <button class="btn-primary" id="ask-ok">Confirmar</button>
+    <button class="btn-secondary" id="ask-cancel">Cancelar</button>
+  </div>
+</div>
+
+<div id="toast" class="hidden" role="status" aria-live="polite"></div>
 <script src="app.js"></script>
 </body>
 </html>
