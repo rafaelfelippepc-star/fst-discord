@@ -235,11 +235,16 @@ services:
       - "--denied-peer-ip=100::-100:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=2001:db8::-2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"
       # Transicao/especial v6 (pos-2.29.0 item 31): Teredo
-      # 2001::/32, benchmarking 2001:2::/48, ORCHIDv2
+      # 2001:0000::/32, benchmarking 2001:2::/48, ORCHIDv2
       # 2001:20::/28 e 6to4 2002::/16 embutem IPv4 no endereco
       # — relay p/ eles e ponte disfarcada p/ o IPv4 embutido
       # (inclusive privado/metadata). Negados como peer.
-      - "--denied-peer-ip=2001::-2001:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+      # Faixa do Teredo e SO o /32 (pos-2.30.1 item 6): a faixa
+      # antiga 2001::-2001:ffff:... era 2001::/16 e bloqueava
+      # relay p/ IPv6 publico legitimo de 2001::/16 inteiro
+      # (ex.: 2001:4860::). Sintaxe coturn: inicio-fim, com o
+      # segundo grupo 0000 fixo nos dois extremos.
+      - "--denied-peer-ip=2001:0::-2001:0:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=2001:2:0::-2001:2:0:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=2001:20::-2001:2f:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=2002::-2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff"

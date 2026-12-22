@@ -42,6 +42,14 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 env:
   TAG_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  # Pin manual (pos-2.30.1 item 20): o Dependabot nao enxerga
+  # imagem citada so no workflow (docker = Dockerfile,
+  # docker-compose = compose). Fonte UNICA aqui, listada na
+  # revisao manual do .github/dependabot.yml; o job
+  # testes-linux confere que o --version da imagem bate com a
+  # tag daqui. Atualizar = trocar a tag aqui de proposito e
+  # rodar a suite (lint novo pode apontar aviso novo nos .sh).
+  SHELLCHECK_IMAGE: koalaman/shellcheck:v0.10.0
 jobs:
   # Pos-2.23.0 item 1: publicar empurra main+tag no MESMO commit
   # (push atomico) e a suite rodava duas vezes inteiras (main e
@@ -110,10 +118,47 @@ jobs:
                  fi ;;
             esac
           fi
+          # So-link/so-docs/so-dependabot pula a suite (pos-2.30.1
+          # item 19: mudar so o dependabot.yml rodava a suite
+          # inteira). arquivos so e calculado p/ PR/push da main:
+          # tag e dispatch NUNCA pulam. dependabot.yml pulado
+          # exige YAML valido conferido aqui (config quebrada nao
+          # entra verde em silencio); nao deu p/ buscar/validar =
+          # suite roda (nunca pula no escuro).
           if [ -n "$arquivos" ] && ! printf '%s\n' "$arquivos" | \
-               grep -Ev '^(link-atual\.txt|.*\.md)$' | grep -q .; then
-            rodar=false; docker=false; bundle=false
-            echo "Push/PR so de link-atual.txt/docs: suite pulada (tag/dispatch nunca pulam)."
+               grep -Ev '^(link-atual\.txt|.*\.md|\.github/dependabot\.yml)$' | grep -q .; then
+            pular=true
+            if printf '%s\n' "$arquivos" | grep -qx '.github/dependabot.yml'; then
+              dep_tmp="$(mktemp)"
+              if gh api "repos/$GITHUB_REPOSITORY/contents/.github/dependabot.yml?ref=$head_cmp" \
+                   --jq '.content' 2>/dev/null | base64 -d > "$dep_tmp" 2>/dev/null \
+                 && [ -s "$dep_tmp" ]; then
+                if command -v ruby >/dev/null 2>&1; then
+                  if ! ruby -ryaml -e 'YAML.safe_load(File.read(ARGV[0]), aliases: true)' "$dep_tmp" 2>/dev/null; then
+                    echo "::error::.github/dependabot.yml nao e YAML valido"
+                    rm -f "$dep_tmp"
+                    exit 1
+                  fi
+                elif python3 -c 'import yaml' 2>/dev/null; then
+                  if ! python3 -c 'import sys,yaml; yaml.safe_load(open(sys.argv[1]))' "$dep_tmp" 2>/dev/null; then
+                    echo "::error::.github/dependabot.yml nao e YAML valido"
+                    rm -f "$dep_tmp"
+                    exit 1
+                  fi
+                else
+                  echo "Sem ruby/pyyaml p/ validar o dependabot.yml: suite roda."
+                  pular=false
+                fi
+              else
+                echo "Nao consegui buscar o dependabot.yml p/ validar: suite roda."
+                pular=false
+              fi
+              rm -f "$dep_tmp"
+            fi
+            if [ "$pular" = "true" ]; then
+              rodar=false; docker=false; bundle=false
+              echo "Push/PR so de link-atual.txt/docs/dependabot.yml: suite pulada (tag/dispatch nunca pulam)."
+            fi
           fi
           if [ "$rodar" = "true" ] && [ "$GITHUB_EVENT_NAME" = "push" ] && \
              [ "$GITHUB_REF" = "refs/heads/main" ]; then
@@ -221,6 +266,21 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
           persist-credentials: false
+      - name: Toolchain do rust-toolchain.toml (fonte unica)
+        timeout-minutes: 5
+        id: toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Pos-2.30.1 item 20: versao derivada do
+          # rust-toolchain.toml, nao literal repetido no
+          # workflow/cache. Trocar a toolchain = trocar o .toml
+          # (e o rust: do Dockerfile, conferido no testes-linux).
+          $m = [regex]::Match((Get-Content -Raw rust-toolchain.toml),
+            'channel\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"')
+          if (-not $m.Success) { throw "channel nao encontrado no rust-toolchain.toml" }
+          "versao=$($m.Groups[1].Value)" >> $env:GITHUB_OUTPUT
+          Write-Host "Toolchain: $($m.Groups[1].Value)"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         timeout-minutes: 5
         with:
@@ -236,16 +296,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10 (tag v1)
         timeout-minutes: 10
         with:
-          toolchain: 1.100.1
+          toolchain: ${{ steps.toolchain.outputs.versao }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         timeout-minutes: 10
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: windows-cargo-1.100.1-${{ hashFiles('Cargo.lock', 'desktop/src-tauri/Cargo.lock') }}
+          key: windows-cargo-${{ steps.toolchain.outputs.versao }}-${{ hashFiles('Cargo.lock', 'desktop/src-tauri/Cargo.lock') }}
           restore-keys: |
-            windows-cargo-1.100.1-
+            windows-cargo-${{ steps.toolchain.outputs.versao }}-
       # target/ do servidor + do app, SO p/ testes (mesmo pin de
       # actions/cache acima): recompilar tudo do zero a cada push
       # era o grosso do tempo do job. Chave por toolchain+locks;
@@ -258,9 +318,9 @@ jobs:
           path: |
             target
             desktop/src-tauri/target
-          key: windows-2022-target-1.100.1-${{ hashFiles('Cargo.lock', 'desktop/src-tauri/Cargo.lock') }}
+          key: windows-2022-target-${{ steps.toolchain.outputs.versao }}-${{ hashFiles('Cargo.lock', 'desktop/src-tauri/Cargo.lock') }}
           restore-keys: |
-            windows-2022-target-1.100.1-
+            windows-2022-target-${{ steps.toolchain.outputs.versao }}-
       - name: Conferir versao (tag x arquivos)
         timeout-minutes: 5
         shell: pwsh
@@ -350,9 +410,12 @@ jobs:
           $env:TMP = $tmpUsuario
           node testes-integracao.mjs
           if ($LASTEXITCODE -ne 0) { throw "Testes de integracao falharam" }
+      # npm ci so p/ o bundle de teste abaixo (cargo test do app
+      # nao precisa dele): mesma condicao do bundle, incl. o
+      # pulo em tag/dispatch do item 19.
       - name: Instalar dependencias do app (npm ci)
         timeout-minutes: 10
-        if: needs.preparar.outputs.bundle == 'true'
+        if: needs.preparar.outputs.bundle == 'true' && !startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch'
         working-directory: desktop
         run: npm ci --ignore-scripts --fetch-timeout=120000 --fetch-retries=2
       # So cargo test (item 37): check+test compilava duas vezes;
@@ -365,9 +428,17 @@ jobs:
         if: needs.preparar.outputs.bundle == 'true'
         working-directory: desktop/src-tauri
         run: cargo test --locked
+      # Pos-2.30.1 item 19: em tag/dispatch o bundle de TESTE
+      # nao compila aqui — o job compilar compila o MESMO NSIS
+      # (limpo, sem cache) e e ele que prova/publica; compilar
+      # duas vezes por release era o passo mais caro duplicado.
+      # Reaproveitar o artefato daqui no compilar enfraqueceria
+      # a proveniencia (target com cache assinado depois), por
+      # isso pula-se o duplicado, nao se reusa o binario.
+      # Push/PR seguem compilando o bundle de teste.
       - name: Bundle de teste NSIS (sem assinar, sem publicar)
         timeout-minutes: 30
-        if: needs.preparar.outputs.bundle == 'true'
+        if: needs.preparar.outputs.bundle == 'true' && !startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch'
         working-directory: desktop
         run: npm run build -- --no-sign --bundles nsis -- --locked
 
@@ -387,14 +458,34 @@ jobs:
       - name: Lint de scripts shell
         timeout-minutes: 10
         run: |
+          set -euo pipefail
           bash -n iniciar.sh iniciar-com-link.sh instalar-na-nuvem.sh
-          # Shellcheck PINADO por imagem (item 32): o do runner
+          # Shellcheck PINADO por imagem (item 32), fonte unica
+          # no env SHELLCHECK_IMAGE (item 20): o do runner
           # flutuava de versao e o lint mudava sem mudanca nossa.
+          # --version conferido contra a tag: imagem re-apontada
+          # p/ outra versao nao passa em silencio.
+          versao_esperada="${SHELLCHECK_IMAGE##*:}"
+          versao_esperada="${versao_esperada#v}"
+          saida_versao="$(docker run --rm "$SHELLCHECK_IMAGE" --version)"
+          printf '%s\n' "$saida_versao" | head -n 2
+          printf '%s\n' "$saida_versao" | grep -Eq "^version: v?${versao_esperada}([[:space:]-]|$)" || {
+            echo "shellcheck da imagem nao e a versao pinada $versao_esperada"
+            exit 1
+          }
           docker run --rm -v "$PWD:/mnt" -w /mnt \
-            koalaman/shellcheck:v0.10.0 --version | head -n 2
-          docker run --rm -v "$PWD:/mnt" -w /mnt \
-            koalaman/shellcheck:v0.10.0 -S warning \
+            "$SHELLCHECK_IMAGE" -S warning \
             iniciar.sh iniciar-com-link.sh instalar-na-nuvem.sh
+          # Toolchain x Dockerfile (item 20): rust-toolchain.toml
+          # e a fonte; o rust: do Dockerfile (Dependabot docker)
+          # nao pode divergir em silencio.
+          canal="$(sed -n 's/^channel = "\([0-9.]*\)"/\1/p' rust-toolchain.toml | head -n 1)"
+          docker_rust="$(sed -n 's/^FROM rust:\([0-9.]*\)-.*/\1/p' Dockerfile | head -n 1)"
+          if [ -z "$canal" ] || [ "$canal" != "$docker_rust" ]; then
+            echo "Toolchain divergente: rust-toolchain.toml=$canal Dockerfile rust=$docker_rust"
+            exit 1
+          fi
+          echo "Toolchain confere: $canal (toml = Dockerfile; workflow deriva do toml)."
       # Pos-2.28.0 item 29: piso Node 20 declarado (engines/.nvmrc)
       # testado de verdade, leve: os outros jobs usam Node 24 e
       # sintaxe/API nova passava aqui e quebrava no PC com Node
@@ -651,6 +742,20 @@ jobs:
                           rede.broadcast_address <= b
                           for a, b in faixas),
                       f"denied-peer-ip nao cobre {rede_txt}")
+          # Publico NAO negado (pos-2.30.1 item 6): a faixa do
+          # Teredo era 2001::/16 e bloqueava relay p/ 2001::/16
+          # publico inteiro. Amostras v4/v6 publicas tem que
+          # passar; Teredo/6to4 continuam negados (acima).
+          for ip_txt in ["8.8.8.8", "1.1.1.1", "2001:4860:4860::8888",
+                         "2606:4700:4700::1111", "2001:db8::1"]:
+              ip_pub = ipaddress.ip_address(ip_txt)
+              negado = any(a.version == ip_pub.version and
+                           a <= ip_pub <= b for a, b in faixas)
+              if ip_txt == "2001:db8::1":
+                  confere(negado, "2001:db8::1 (documentacao) nao negado")
+              else:
+                  confere(not negado,
+                          f"denied-peer-ip bloqueia IP publico {ip_txt}")
           confere(coturn.get("network_mode") == "host",
                   "coturn sem network_mode host (relay UDP)")
           volumes = coturn.get("volumes") or []
@@ -693,6 +798,21 @@ jobs:
         with:
           ref: ${{ env.TAG_RELEASE }}
           persist-credentials: false
+      - name: Toolchain do rust-toolchain.toml (fonte unica)
+        timeout-minutes: 5
+        id: toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Pos-2.30.1 item 20: versao derivada do
+          # rust-toolchain.toml, nao literal repetido no
+          # workflow/cache. Trocar a toolchain = trocar o .toml
+          # (e o rust: do Dockerfile, conferido no testes-linux).
+          $m = [regex]::Match((Get-Content -Raw rust-toolchain.toml),
+            'channel\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"')
+          if (-not $m.Success) { throw "channel nao encontrado no rust-toolchain.toml" }
+          "versao=$($m.Groups[1].Value)" >> $env:GITHUB_OUTPUT
+          Write-Host "Toolchain: $($m.Groups[1].Value)"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         timeout-minutes: 5
         with:
@@ -701,7 +821,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10 (tag v1)
         timeout-minutes: 10
         with:
-          toolchain: 1.100.1
+          toolchain: ${{ steps.toolchain.outputs.versao }}
       - name: Validar tag, versao e updater antes de compilar
         timeout-minutes: 5
         shell: pwsh

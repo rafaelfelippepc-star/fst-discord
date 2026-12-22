@@ -388,6 +388,9 @@ set "FST_CHAVE_ARQUIVO="
 echo Se o historico da area de transferencia (Win+V) estiver
 echo ligado, abra o Win+V e confira/limpe o historico tambem.
 pause
+rem Fim do fluxo principal (pos-2.30.1 item 23): sem este exit o
+rem script caia dentro da sub-rotina abaixo apos o pause final.
+exit /b 0
 
 rem --- sub-rotina: mascara credencial de URL p/ tela (item 14) ---
 :mascara_url

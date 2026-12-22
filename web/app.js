@@ -119,7 +119,7 @@ function roleForName(name) {
 function roleBadgeHtml(name) {
   const role = roleForName(name);
   if (!role || !validRoleColor(role.color)) return "";
-  return ` <span class="role-badge" style="--role-color:${readableRoleColor(role.color)}" title="Cargo: ${escapeHtml(role.name)}${role.permissions && role.permissions.length ? " (moderador)" : ""}">${escapeHtml(role.name)}</span>`;
+  return ` <span class="role-badge" data-role-color-src="${escapeHtml(role.color)}" style="--role-color:${readableRoleColor(role.color)}" title="Cargo: ${escapeHtml(role.name)}${role.permissions && role.permissions.length ? " (moderador)" : ""}">${escapeHtml(role.name)}</span>`;
 }
 // Nome com coroa/dourado quando é o dono; senão, na cor do cargo (se
 // tiver), sempre com a etiqueta do cargo ao lado.
@@ -129,7 +129,7 @@ function nameHtml(name, isOwner) {
     return `<span class="owner-name" title="${escapeHtml(name)} — dono do servidor">${icon("crown","ic-inline")} ${escapeHtml(name)}</span>${badge}`;
   const role = roleForName(name);
   if (role && validRoleColor(role.color))
-    return `<span class="role-name" style="--role-color:${readableRoleColor(role.color)}" title="${escapeHtml(name)}">${escapeHtml(name)}</span>${badge}`;
+    return `<span class="role-name" data-role-color-src="${escapeHtml(role.color)}" style="--role-color:${readableRoleColor(role.color)}" title="${escapeHtml(name)}">${escapeHtml(name)}</span>${badge}`;
   return `<span class="plain-name" title="${escapeHtml(name)}">${escapeHtml(name)}</span>` + badge;
 }
 function can(perm) { return hasPerm(state.myPermissions, state.isOwner, perm); }
@@ -236,6 +236,28 @@ function roleBgLuminance() {
 function readableRoleColor(color) {
   return readableNameColor(color, themeIsLight(), roleBgLuminance());
 }
+// Auditoria pós-2.30.1 (5): a cor do cargo é calculada p/ a
+// família do tema (claro escurece, escuro clareia) e fica inline;
+// trocar de tema sem redesenhar deixava nome/selo ilegível até o
+// próximo render. Cada elemento guarda a cor ORIGINAL em
+// data-role-color-src e a troca de tema recalcula no lugar — sem
+// reconstruir listas (foco, rolagem e edição do admin ficam).
+// mode: "" = variável --role-color; "color" = color inline;
+// "color-border" = color + border-color inline.
+function refreshRoleColors() {
+  if (typeof document === "undefined" || !document.querySelectorAll)
+    return;
+  for (const el of document.querySelectorAll("[data-role-color-src]")) {
+    const src = el.getAttribute("data-role-color-src");
+    if (!validRoleColor(src)) continue;
+    const cor = readableRoleColor(src);
+    const mode = el.getAttribute("data-role-color-mode") || "";
+    if (mode === "color" || mode === "color-border")
+      el.style.color = cor;
+    if (mode === "color-border") el.style.borderColor = cor;
+    if (!mode) el.style.setProperty("--role-color", cor);
+  }
+}
 
 let toastTimer = null;
 let toastRemainingMs = 0;
@@ -327,6 +349,24 @@ function advanceToastQueue() {
   toastRemainingMs = 0;
   $("toast").classList.add("hidden");
 }
+// Pós-2.30.1 (12): progresso de download atualiza o toast que
+// já está na tela (marcado com downloadName) em vez de enfileirar
+// um aviso por pedaço; se outro aviso importante está na tela,
+// não rouba — o próximo progresso (ou o fim) avisa.
+function updateDownloadToast(name, text) {
+  if (toastCurrent && toastCurrent.downloadName === name) {
+    toastCurrent.msg = text;
+    const textEl = $("toast-text");
+    if (textEl) textEl.textContent = text;
+    toastRemainingMs = Math.max(toastRemainingMs, 8000);
+    if (!document.hidden) armToastTimer();
+    return;
+  }
+  if (!toastCurrent) {
+    toast(text, 8000);
+    if (toastCurrent) toastCurrent.downloadName = name;
+  }
+}
 function toast(msg, ms = 4200) {
   const item = { msg: String(msg ?? ""), ms: Math.max(1200, Number(ms) || 4200),
     important: toastIsImportant(msg, ms) };
@@ -349,6 +389,7 @@ function toast(msg, ms = 4200) {
 // morta lá). Devolve Promise<string|null> (null = cancelou), com
 // fila se outra pergunta já estiver aberta.
 let askTextQueue = Promise.resolve();
+let activeAskCancel = null; // (1) fechar por fora também resolve
 function askText(title, initial = "", hint = "") {
   const run = () => new Promise((resolve) => {
     const box = $("ask-modal"), input = $("ask-input");
@@ -363,22 +404,36 @@ function askText(title, initial = "", hint = "") {
     input.value = initial ?? "";
     const returnFocus = document.activeElement;
     box.classList.remove("hidden");
+    let settled = false;
     const done = (value) => {
+      if (settled) return;
+      settled = true;
+      if (activeAskCancel === cancel) activeAskCancel = null;
       box.classList.add("hidden");
       $("ask-ok").onclick = null;
       $("ask-cancel").onclick = null;
       box.onclick = null;
+      box.onkeydown = null;
       input.onkeydown = null;
       if (returnFocus && document.contains(returnFocus) &&
           returnFocus.focus) returnFocus.focus();
       resolve(value);
     };
+    const cancel = () => done(null);
+    activeAskCancel = cancel;
     $("ask-ok").onclick = () => done(input.value);
     $("ask-cancel").onclick = () => done(null);
     box.onclick = (e) => { if (e.target === box) done(null); };
     input.onkeydown = (e) => {
       if (e.key === "Enter") { e.preventDefault(); done(input.value); }
       else if (e.key === "Escape") {
+        e.preventDefault(); e.stopPropagation(); done(null);
+      }
+    };
+    // foco nos botões/fundo do modal: Esc cancela igual (o global
+    // cobre o foco fora; ver activeAskCancel no Esc/watchModals)
+    box.onkeydown = (e) => {
+      if (e.key === "Escape") {
         e.preventDefault(); e.stopPropagation(); done(null);
       }
     };
@@ -395,6 +450,7 @@ function askText(title, initial = "", hint = "") {
 // do app e não dá p/ focar o Cancelar em ação destrutiva).
 // Promise<boolean>, com fila igual à do askText.
 let askConfirmQueue = Promise.resolve();
+let activeConfirmCancel = null; // (1) idem p/ confirmação
 const askConfirmPending = new Map();
 function askConfirm(text, opts = {}) {
   const key = String(text || "");
@@ -411,7 +467,12 @@ function askConfirm(text, opts = {}) {
     cancel.textContent = opts.cancelLabel || "Cancelar";
     const returnFocus = document.activeElement;
     box.classList.remove("hidden");
+    let settled = false;
     const done = (value) => {
+      if (settled) return;
+      settled = true;
+      if (activeConfirmCancel === cancelActive)
+        activeConfirmCancel = null;
       box.classList.add("hidden");
       ok.onclick = null; cancel.onclick = null; box.onclick = null;
       box.onkeydown = null;
@@ -419,6 +480,8 @@ function askConfirm(text, opts = {}) {
           returnFocus.focus) returnFocus.focus();
       resolve(value);
     };
+    const cancelActive = () => done(false);
+    activeConfirmCancel = cancelActive;
     ok.onclick = () => done(true);
     cancel.onclick = () => done(false);
     box.onclick = (e) => { if (e.target === box) done(false); };
@@ -677,9 +740,46 @@ const SPACE_LOCAL_ACTION_SELECTOR =
 function ytSpaceShouldToggle(opts = {}) {
   if (opts.code !== "Space" || opts.repeat || opts.ctrlKey ||
       opts.metaKey || opts.altKey) return false;
+  // pós-2.30.1 (13): modal/diálogo/camada aberta — espaço é da
+  // camada (ou de nada), nunca pausa p/ todos por trás dela,
+  // mesmo com o foco no corpo da página
+  if (opts.modalOpen || opts.layerOpen) return false;
   if (!opts.hasCurrent || !opts.watching) return false;
   // espaço já é atalho da pessoa (PTT/mutar/ensurdecer): é dele
   return !opts.localAction && !opts.shortcutSpace;
+}
+// Pós-2.30.1 (8): voltar p/ a aba/janela ou a rede voltar
+// reconecta JÁ se estiver desconectado — o timer de reconexão é
+// estrangulado em segundo plano e a volta esperava ele. Socket
+// aberto/abindo não é trocado; banido/recusado não volta em loop;
+// sem rede, quem chama é o evento online quando ela voltar.
+function reconnectNowPlan(opts = {}) {
+  if (opts.entryBlocked) return false;
+  if (opts.online === false) return false;
+  const rs = opts.readyState;
+  if (rs === 0 || rs === 1) return false; // CONNECTING/OPEN
+  return true;
+}
+// Pós-2.30.1 (12): anexo no app de PC. Mesma origem baixa via
+// fetch (cookie de sessão vai junto); origem externa o fetch
+// morre no CORS — abre direto no navegador/sistema em vez de
+// falhar. Esquema fora de http(s) não abre nada.
+function attachmentDownloadPlan(href, origin) {
+  let url;
+  try { url = new URL(String(href || ""), origin || undefined); }
+  catch { return "invalid"; }
+  if (url.protocol !== "http:" && url.protocol !== "https:")
+    return "invalid";
+  return origin && url.origin === origin ? "blob" : "direct";
+}
+function downloadProgressText(name, received, total) {
+  const got = Math.max(0, Number(received) || 0);
+  const all = Number(total) || 0;
+  if (all > 0) {
+    const pct = Math.min(100, Math.floor(got / all * 100));
+    return `⬇️ Baixando ${name}… ${pct}%`;
+  }
+  return `⬇️ Baixando ${name}… ${formatBytes(got)}`;
 }
 // Auditoria pós-2.21.2 (16): Home/End do seletor de emoji são da
 // linha da GRADE atual (categoria), não do índice global — as
@@ -3245,7 +3345,7 @@ function deviceGonePlan(opts = {}) {
 const FETCH_TIMEOUTS_MS = {
   config: 10000, health: 10000, upload: 120000, avatar: 60000,
   banner: 60000, serverIcon: 60000, backup: 120000, wasm: 30000,
-  anexo: 120000, // Etapa B (29): download de anexo no app de PC
+  anexo: 120000, // legado: download no app de PC usa inatividade (12)
 };
 function fetchTimeoutFor(kind) {
   return FETCH_TIMEOUTS_MS[kind] || 30000;
@@ -4466,6 +4566,7 @@ function applyTheme() {
       .getPropertyValue("--theme-color").trim();
     themeMeta.setAttribute("content", cor || "#000000");
   }
+  refreshRoleColors(); // (5) cargo inline acompanha a família nova
 }
 function selectTheme(id) {
   settings.theme = normalizeThemeId(id);
@@ -5338,6 +5439,13 @@ function watchModals() {
           focusModalInitial(modal);
         }
       } else if (!wasHidden && isHidden) {
+        // (1) escondido por qualquer caminho (não só pelos
+        // botões/Esc): a pergunta/confirmação resolve como
+        // cancelada e a fila anda — nunca fica pendurada
+        if (modal.id === "confirm-modal" && activeConfirmCancel)
+          activeConfirmCancel();
+        if (modal.id === "ask-modal" && activeAskCancel)
+          activeAskCancel();
         const back = modalFocusReturn.get(modal.id);
         modalFocusReturn.delete(modal.id);
         const top = topOpenModal();
@@ -6698,6 +6806,22 @@ function connect() {
     }
   };
   ws.onerror = () => { try { ws.close(); } catch {} };
+}
+
+// Pós-2.30.1 (8): reconecta agora (voltar p/ aba/janela, rede
+// voltou) sem esperar o timer estrangulado de segundo plano.
+function reconnectNow() {
+  if (!reconnectNowPlan({
+    entryBlocked: state.entryBlocked,
+    online: typeof navigator === "undefined" ||
+      navigator.onLine !== false,
+    readyState: state.ws ? state.ws.readyState : null,
+  })) return false;
+  clearTimeout(state.reconnectTimer);
+  stopReconnectCountdown();
+  state.reconnectDelay = 1000;
+  connect();
+  return true;
 }
 
 let lastConnAnnounced = null;
@@ -9653,7 +9777,7 @@ function messageEl(m, opts = {}) {
       : avatarHtml(author)}
     <div class="msg-body">
       ${quote}
-      ${grouped ? "" : `<div class="msg-head"><span class="msg-author"${authorColor ? ` style="--role-color:${authorColor}"` : ""}>${m.system ? escapeHtml(author) : nameHtml(author, isOwnerName(author))}</span>${m.system ? ' <span class="role-badge system-badge" title="Mensagem automática do servidor">sistema</span>' : ""}
+      ${grouped ? "" : `<div class="msg-head"><span class="msg-author"${authorColor ? ` data-role-color-src="${escapeHtml(authorRole.color)}" style="--role-color:${authorColor}"` : ""}>${m.system ? escapeHtml(author) : nameHtml(author, isOwnerName(author))}</span>${m.system ? ' <span class="role-badge system-badge" title="Mensagem automática do servidor">sistema</span>' : ""}
       <span class="msg-time" title="${formatTimeFull(m.timestamp)}">${formatTime(m.timestamp)}</span>${isPinned ? `<span class="msg-pin-mark" title="Mensagem fixada">${icon("pin","ic-inline")}</span>` : ""}</div>`}
       ${m.content ? `<div class="msg-content${jumbo ? " jumbo" : ""}">${renderContent(m.content)}${m.edited ? ' <span class="msg-edited">(editado)</span>' : ""}</div>` : ""}
       ${linkPreviewCardHtml(m.link_preview)}
@@ -13215,7 +13339,7 @@ function renderAdminPeople(snap) {
     const personRole = (snap.roles || []).find((r) => r.id === p.role_id);
     const tags = [
       p.online ? `<span class="admin-tag on">online</span>` : `<span class="admin-tag">offline</span>`,
-      personRole ? `<span class="admin-tag"${validRoleColor(personRole.color) ? ` style="color:${readableRoleColor(personRole.color)};border:1px solid ${readableRoleColor(personRole.color)}"` : ""}>${escapeHtml(personRole.name)}</span>` : "",
+      personRole ? `<span class="admin-tag"${validRoleColor(personRole.color) ? ` data-role-color-src="${escapeHtml(personRole.color)}" data-role-color-mode="color-border" style="color:${readableRoleColor(personRole.color)};border:1px solid ${readableRoleColor(personRole.color)}"` : ""}>${escapeHtml(personRole.name)}</span>` : "",
       p.is_owner ? `<span class="admin-tag">👑 dono</span>` : "",
       p.has_pin ? `<span class="admin-tag">🔐 código</span>` : "",
       p.banned ? `<span class="admin-tag bad">banido</span>` : "",
@@ -13320,7 +13444,7 @@ function renderAdminRoles(snap) {
       : "só visual — sem permissão";
     return `<div class="admin-row">
       <div class="admin-main">
-        <b style="color:${escapeHtml(readableRoleColor(r.color))}">${escapeHtml(r.name)}</b>
+        <b data-role-color-src="${escapeHtml(r.color)}" data-role-color-mode="color" style="color:${escapeHtml(readableRoleColor(r.color))}">${escapeHtml(r.name)}</b>
         <span class="admin-tag">${counts[r.id] || 0} pessoa(s)</span>
         <span class="admin-tag" title="Posição na hierarquia: maior = mais alto; moderador só age em quem está abaixo">🪜 posição ${r.position || 0}</span>
         <small>${escapeHtml(permText)}</small>
@@ -13518,7 +13642,7 @@ function chanPermCheckboxesHtml(snap, index, kind, selected) {
   if (!roles.length)
     return `<small class="set-sub">Nenhum cargo criado ainda — crie na aba Cargos para restringir.</small>`;
   return `<div class="perm-grid">` + roles.map((r) =>
-    `<label class="set-check"><input type="checkbox" data-chan-perm="${kind}" data-chan-index="${index}" value="${escapeHtml(r.id)}" ${sel.has(r.id) ? "checked" : ""}> <span style="color:${escapeHtml(readableRoleColor(r.color))}">${escapeHtml(r.name)}</span></label>`
+    `<label class="set-check"><input type="checkbox" data-chan-perm="${kind}" data-chan-index="${index}" value="${escapeHtml(r.id)}" ${sel.has(r.id) ? "checked" : ""}> <span data-role-color-src="${escapeHtml(r.color)}" data-role-color-mode="color" style="color:${escapeHtml(readableRoleColor(r.color))}">${escapeHtml(r.name)}</span></label>`
   ).join("") + `</div>`;
 }
 function channelPermEditorHtml(snap, c, index) {
@@ -14732,9 +14856,17 @@ async function sendScreenPreview() {
     // espera um quadro de verdade (no máximo ~600ms)
     await new Promise((res) => {
       if (video.readyState >= 2 && video.videoWidth) return res();
-      const done = () => res();
-      video.addEventListener("loadeddata", done, { once: true });
-      setTimeout(done, 600);
+      // (10) limpa listener E timer em todos os caminhos: se o
+      // timeout vencia sempre, um listener {once} por captura
+      // acumulava no elemento reusado p/ sempre
+      let timer = null;
+      const done = () => {
+        video.removeEventListener("loadeddata", done);
+        if (timer) clearTimeout(timer);
+        res();
+      };
+      video.addEventListener("loadeddata", done);
+      timer = setTimeout(done, 600);
     });
     if (!stillValid() || !video.videoWidth) return;
     const w = 320;
@@ -19506,16 +19638,93 @@ function init() {
   // download pode não fazer nada visível no WebView; busca o arquivo
   // e dispara o download do blob com aviso. No navegador, o link
   // normal já funciona e não é interceptado.
+  // Pós-2.30.1 (12): prazo por INATIVIDADE (60s sem nenhum
+  // pedaço), não absoluto de 120s — anexo grande por túnel lento
+  // baixando de verdade não é cortado no meio; progresso no
+  // toast. Anexo de outra origem abre direto (fetch morreria no
+  // CORS). Mesma origem mantém credentials same-origin (cookie
+  // de sessão do anexo vai junto, igual ao link normal).
+  const downloadsInFlight = new Set();
+  const baixarAnexoAppPc = async (href, name) => {
+    const controller = new AbortController();
+    let idleTimer = null;
+    const armIdle = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        try { controller.abort(); } catch {}
+      }, 60000);
+    };
+    armIdle();
+    try {
+      const r = await fetch(href, {
+        credentials: "same-origin", signal: controller.signal,
+      });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const total = Number(r.headers.get("content-length")) || 0;
+      let blob;
+      if (r.body && r.body.getReader) {
+        const reader = r.body.getReader();
+        const chunks = [];
+        let received = 0;
+        let lastProgressAt = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          armIdle(); // chegou pedaço: o prazo de inatividade renova
+          chunks.push(value);
+          received += value.byteLength;
+          const now = Date.now();
+          if (now - lastProgressAt >= 500) {
+            lastProgressAt = now;
+            updateDownloadToast(name,
+              downloadProgressText(name, received, total));
+          }
+        }
+        blob = new Blob(chunks, {
+          type: r.headers.get("content-type") || "",
+        });
+      } else {
+        blob = await r.blob(); // WebView sem stream: como antes
+      }
+      return blob;
+    } finally {
+      clearTimeout(idleTimer);
+    }
+  };
   document.addEventListener("click", (e) => {
     const a = e.target.closest && e.target.closest("a.att-card[download]");
     if (!a || !window.__TAURI__) return;
     e.preventDefault();
     const name = a.getAttribute("download") || "anexo";
-    toast("⬇️ Baixando " + name + "…");
-    fetchComPrazo(a.href, {}, "anexo", async (r) => {
-      if (!r.ok) throw new Error("HTTP " + r.status);
-      return r.blob();
-    }).then((blob) => {
+    const plan = attachmentDownloadPlan(a.href, location.origin);
+    if (plan === "invalid") {
+      toast("Não consegui baixar " + name + " (link inválido).", 6000);
+      return;
+    }
+    if (plan === "direct") {
+      // outra origem: sem fetch/CORS e sem vazar cookie — abre
+      // direto; nunca navega a janela do FST p/ fora (derrubaria
+      // a chamada)
+      const opened = window.open(a.href, "_blank", "noopener");
+      if (!opened) {
+        const link = document.createElement("a");
+        link.href = a.href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      }
+      toast("⬇️ Abrindo " + name + " fora do FST (anexo de outro site)…");
+      return;
+    }
+    if (downloadsInFlight.has(a.href)) {
+      toast("⬇️ " + name + " já está baixando…");
+      return;
+    }
+    downloadsInFlight.add(a.href);
+    updateDownloadToast(name, "⬇️ Baixando " + name + "…");
+    baixarAnexoAppPc(a.href, name).then((blob) => {
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
@@ -19525,7 +19734,9 @@ function init() {
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 4000);
       toast("⬇️ " + name + " baixado — confira a pasta Downloads.");
-    }).catch(() => toast("Não consegui baixar " + name + ". Tente de novo.", 6000));
+    }).catch(() => toast("Não consegui baixar " + name +
+      ". Confira a conexão e tente de novo.", 6000))
+      .finally(() => downloadsInFlight.delete(a.href));
   });
   document.addEventListener("click", (e) => {
     if (!e.target.closest("#emoji-panel, #emoji-btn, [data-react-more]")) closeEmojiPanel();
@@ -19671,15 +19882,15 @@ function init() {
       try { state.ws.close(); } catch {} // onclose agenda a volta
     }
   });
-  window.addEventListener("online", () => {
-    if (state.entryBlocked) return;
-    if (state.ws && (state.ws.readyState === WebSocket.OPEN ||
-        state.ws.readyState === WebSocket.CONNECTING)) return;
-    clearTimeout(state.reconnectTimer);
-    stopReconnectCountdown();
-    state.reconnectDelay = 1000;
-    connect();
+  window.addEventListener("online", () => reconnectNow());
+  // (8) voltar p/ a aba/janela: o setTimeout da reconexão fica
+  // estrangulado em segundo plano (até ~1 min) — ao voltar,
+  // reconecta na hora se estiver desconectado
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) reconnectNow();
   });
+  window.addEventListener("focus", () => reconnectNow());
+  window.addEventListener("pageshow", () => reconnectNow());
   $("btn-mentions").addEventListener("click", () => {
     const panel = $("mentions-panel");
     const opening = panel.classList.contains("hidden");
@@ -19933,7 +20144,17 @@ function init() {
       e.preventDefault();
       if (escapeLayerPlan(layer.kind) === "consume") return;
       switch (layer.kind) {
-        case "ask-modal": $("ask-cancel").click(); return;
+        case "ask-modal":
+          if (activeAskCancel) activeAskCancel();
+          else $("ask-cancel").click();
+          return;
+        case "confirm-modal":
+          // (1) antes caía no default e só escondia: a Promise
+          // nunca resolvia e a fila (apagar/banir/parar) morria
+          // até recarregar quando o foco saía do modal
+          if (activeConfirmCancel) activeConfirmCancel();
+          else $("confirm-cancel").click();
+          return;
         case "msg-sheet-wrap": closeMsgSheet(); return;
         case "diag-modal": closeVoiceDiag(); return;
         case "profile-modal":
@@ -20054,6 +20275,7 @@ function init() {
       metaKey: e.metaKey, altKey: e.altKey,
       hasCurrent: !!(yt.server && yt.server.current),
       watching: !!layout.ytWatching, localAction,
+      layerOpen: !!topOpenLayer(), // (13) modal/diálogo aberto
       shortcutSpace: settings.muteCode === "Space" ||
         settings.deafenCode === "Space" ||
         (settings.mode === "ptt" && settings.pttCode === "Space"),

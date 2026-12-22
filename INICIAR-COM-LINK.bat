@@ -32,6 +32,36 @@ echo ==================================================
 echo   FST - Discord caseiro v2 - MODO LINK (HTTPS)
 echo ==================================================
 echo.
+rem Diagnostico (pos-2.30.2): se fechar rapido apos o banner, o
+rem passo onde parou fica na tela e em
+rem ferramentas\ligar-diagnostico.log. O wrapper chama este
+rem mesmo arquivo; erro fatal do trecho interno volta p/ ca,
+rem mostra o codigo e SEGURA a janela com pause (nunca fecha
+rem em silencio). Saida normal longa nao pausa de novo.
+if not exist "ferramentas" mkdir "ferramentas"
+if not defined FST_LIGAR_WRAPPER (
+  set "FST_LIGAR_WRAPPER=1"
+  set "LIGAR_INICIO=0"
+  for /f "delims=" %%T in ('powershell -NoProfile -Command "[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()"') do set "LIGAR_INICIO=%%T"
+  echo [%DATE% %TIME%] inicio wrapper>> "ferramentas\ligar-diagnostico.log"
+  call "%~f0" %*
+  set "LIGAR_COD=!errorlevel!"
+  set "LIGAR_FIM=!LIGAR_INICIO!"
+  for /f "delims=" %%T in ('powershell -NoProfile -Command "[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()"') do set "LIGAR_FIM=%%T"
+  set /a LIGAR_DUR=!LIGAR_FIM!-!LIGAR_INICIO!
+  echo [%DATE% %TIME%] fim wrapper codigo=!LIGAR_COD! duracao=!LIGAR_DUR!s>> "ferramentas\ligar-diagnostico.log"
+  if not "!LIGAR_COD!"=="0" if !LIGAR_DUR! LSS 90 (
+    echo.
+    echo [ERRO] O FST parou logo no comeco ^(codigo !LIGAR_COD!, !LIGAR_DUR!s^).
+    echo        O ultimo [passo] acima e onde parou. Log:
+    echo        ferramentas\ligar-diagnostico.log
+    echo        Mande um print desta janela.
+    pause
+  )
+  exit /b !LIGAR_COD!
+)
+echo [passo 1/6] conferindo PowerShell, Rust e curl...
+echo [%DATE% %TIME%] passo 1 powershell/rust/curl>> "ferramentas\ligar-diagnostico.log"
 
 rem PowerShell ausente (pos-2.29.0 item 29): sem ele, cada
 rem checagem via powershell devolvia 9009 e o script lia como
@@ -68,6 +98,8 @@ if errorlevel 1 (
   exit /b 1
 )
 
+echo [passo 2/6] conferindo a porta...
+echo [%DATE% %TIME%] passo 2 porta>> "ferramentas\ligar-diagnostico.log"
 if not defined FST_PORT set "FST_PORT=3000"
 rem Porta validada (47): so numero 1-65535, senao netstat/curl/
 rem cloudflared receberiam texto qualquer.
@@ -115,6 +147,8 @@ rem tunel deixava servidor/tunel orfaos e o link anterior (ou o
 rem novo ja publicado) apontando p/ nada. O vigia de subida
 rem observa pai/heartbeat desde ja e limpa tudo se a janela
 rem fechar; o vigia principal assume no fim e este e encerrado.
+echo [passo 3/6] preparando vigia de subida...
+echo [%DATE% %TIME%] passo 3 vigia subida>> "ferramentas\ligar-diagnostico.log"
 set "LINK_ANTERIOR="
 if exist link-atual.txt for /f "delims=" %%L in (link-atual.txt) do set "LINK_ANTERIOR=%%L"
 type nul > link-atual.txt
@@ -126,7 +160,7 @@ for /f "delims=" %%G in ('powershell -NoProfile -Command "[Guid]::NewGuid().ToSt
 if not defined LOG_SUFIXO set "LOG_SUFIXO=!RANDOM!-!RANDOM!-!RANDOM!"
 set "PAI_PID="
 set "PAI_CRIADO="
-for /f "tokens=1,2 delims=|" %%P in ('powershell -NoProfile -Command "$pai=(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId; $avo=(Get-CimInstance Win32_Process -Filter \"ProcessId=$pai\").ParentProcessId; $proc=Get-Process -Id $avo -ErrorAction SilentlyContinue; if ($proc) { $ticks=''; try { $ticks=$proc.StartTime.Ticks } catch { }; \"$avo|$ticks\" }"') do ( set "PAI_PID=%%P" & set "PAI_CRIADO=%%Q" )
+for /f "tokens=1,2 delims=;" %%P in ('powershell -NoProfile -Command "$pai=(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId; $avo=(Get-CimInstance Win32_Process -Filter \"ProcessId=$pai\").ParentProcessId; $proc=Get-Process -Id $avo -ErrorAction SilentlyContinue; if ($proc) { $ticks=''; try { $ticks=$proc.StartTime.Ticks } catch { }; \"$avo;$ticks\" }"') do ( set "PAI_PID=%%P" & set "PAI_CRIADO=%%Q" )
 set "HEARTBEAT=ferramentas\fst-vigia-heartbeat-!LOG_SUFIXO!.txt"
 echo vivo !PAI_PID!> "!HEARTBEAT!"
 if errorlevel 1 echo [AVISO] Nao consegui gravar o heartbeat do vigia em !HEARTBEAT! ^(disco/permissao^); fechar a janela pode nao limpar o link.
@@ -140,6 +174,8 @@ rem Senha do servidor: exigida neste modo; gera uma forte e legivel se nao
 rem houver: 6 palavras de uma lista de 128 + numero de 4 digitos
 rem (128^6 x 9000 = ~55 bits de entropia), sorteados com o RNG
 rem criptografico do .NET (RandomNumberGenerator), nao com Get-Random.
+echo [passo 4/6] conferindo as senhas...
+echo [%DATE% %TIME%] passo 4 senhas>> "ferramentas\ligar-diagnostico.log"
 set "SENHA_GERADA=0"
 if not defined FST_SENHA (
   for /f "delims=" %%S in ('powershell -NoProfile -Command "$p=@('gato','lobo','raposa','coruja','tigre','panda','falcao','urso','cervo','lontra','zebra','girafa','macaco','coelho','tartaruga','pinguim','baleia','golfinho','polvo','caranguejo','borboleta','abelha','formiga','aranha','cavalo','vaca','porco','galinha','pato','cisne','aguia','corvo','rio','mar','lago','cachoeira','montanha','vale','floresta','deserto','praia','ilha','vulcao','geleira','nuvem','chuva','vento','trovao','relampago','estrela','lua','sol','cometa','planeta','galaxia','aurora','pedra','cristal','diamante','rubi','esmeralda','safira','perola','ouro','prata','cobre','ferro','madeira','bambu','palha','algodao','linho','cafe','cacau','canela','baunilha','limao','laranja','morango','banana','manga','abacaxi','uva','pera','maca','pessego','ameixa','kiwi','mel','acucar','sal','pimenta','alho','cebola','tomate','cenoura','barco','trem','aviao','bicicleta','foguete','balao','ponte','farol','castelo','cabana','torre','jardim','parque','praca','rua','avenida','livro','mapa','chave','sino','tambor','violao','piano','flauta','danca','festa','jogo','sonho','viagem','tesouro','magia','arco'); $rng=[Security.Cryptography.RandomNumberGenerator]::Create(); $w=1..6 | ForEach-Object { $b=New-Object byte[] 2; $rng.GetBytes($b); $p[[BitConverter]::ToUInt16($b,0) %% $p.Count] }; do { $b=New-Object byte[] 4; $rng.GetBytes($b); $n=[BitConverter]::ToUInt32($b,0) } while ($n -ge 4294950000); '{0}-{1}' -f ($w -join '-'),(1000 + ($n %% 9000))"') do set "FST_SENHA=%%S"
@@ -209,6 +245,8 @@ if defined FST_DONO_SENHA (
   if errorlevel 1 echo [AVISO] A senha de DONO tem menos de 12 caracteres ^(poderes de moderacao^). Considere uma senha longa e diferente da do servidor.
 )
 
+echo [passo 5/6] compilando...
+echo [%DATE% %TIME%] passo 5 compilando>> "ferramentas\ligar-diagnostico.log"
 echo Compilando o servidor ^(na primeira vez demora alguns minutos^)...
 cargo build --release --locked
 if errorlevel 1 (
@@ -374,6 +412,7 @@ echo Servidor no ar em http://localhost:%PORTA% ^(para voce, PID !SERVIDOR_PID!,
 
 rem --- sobe o tunel HTTPS ---
 set "LINK="
+set "LINK_OK=0"
 set "LINK_PUBLICADO=0"
 set "LINK_ESPERADO=!LINK_ANTERIOR!"
 set "TUNEL_PID="
@@ -449,7 +488,6 @@ rem dele. Publicar e commit isolado sobre o origin/main (item 8):
 rem nao exige branch/atraso limpo e nunca leva commit alheio.
 if defined LINK (
   rem Confirma o link por fora antes de anunciar (64)
-  set "LINK_OK=0"
   for /L %%i in (1,1,15) do (
     if "!LINK_OK!"=="0" (
       rem Health EXATO + sem proxy (32): o link nao vaza p/ proxy
@@ -516,6 +554,11 @@ set "HEARTBEAT_N=0"
 set "TUNEL_BUSCA=0"
 set "CONFERE_PID_N=0"
 set "LOG_N=0"
+set "LINK_SAUDE_N=0"
+set "LINK_MORTO_N=0"
+set "LINK_MORTO_AVISADO=0"
+set "LINK_CONFIRMADO=0"
+if "!LINK_OK!"=="1" set "LINK_CONFIRMADO=1"
 :supervisiona
 tasklist /FI "PID eq %SERVIDOR_PID%" 2>nul | findstr /R /C:" %SERVIDOR_PID% " >nul
 if errorlevel 1 goto servidor_caiu
@@ -525,7 +568,9 @@ rem servidor e do tunel. PID de outro programa = caiu.
 set /a CONFERE_PID_N+=1
 if !CONFERE_PID_N! GEQ 5 (
   set "CONFERE_PID_N=0"
-set "LOG_N=0"
+  rem Sem zerar LOG_N aqui (pos-2.30.1 item 16): o reset dentro
+  rem deste bloco de 5 ciclos impedia LOG_N de chegar ao limiar
+  rem 15 e o aviso de log >20 MB era inalcancavel.
   call :pid_nosso %SERVIDOR_PID% "target\release\fst.exe" "!SERVIDOR_CRIADO!"
   if errorlevel 1 goto servidor_caiu
   if defined TUNEL_PID (
@@ -593,6 +638,64 @@ if defined TUNEL_PID (
         if errorlevel 1 set "LINK=!LINK_ANTIGO!"
       )
     )
+  )
+)
+rem Link morto sem PID do tunel (pos-2.30.1 item 18): tunel que
+rem morre sem o PID ter sido descoberto nao era detectado e o
+rem link morto ficava publicado ate fechar a janela. A cada
+rem ~30s confere o health EXATO do link; falhas seguidas com
+rem PID desconhecido = avisa e limpa o publicado (3 falhas se
+rem o link ja confirmou um dia, 6 se nunca confirmou - folga p/
+rem propagacao). Com PID conhecido e vivo, so avisa uma vez:
+rem o processo pode estar reconectando e limpar o link ai
+rem derrubaria o endereco que volta sozinho.
+if defined LINK (
+  set /a LINK_SAUDE_N+=1
+  if !LINK_SAUDE_N! GEQ 15 (
+    set "LINK_SAUDE_N=0"
+    set "LINK_VIVO="
+    set "HEALTH_TMP="
+    for /f "delims=" %%H in ('curl -q -fs --noproxy "*" --max-time 3 "!LINK!/api/health" 2^>nul') do set "HEALTH_TMP=%%H"
+    if defined HEALTH_TMP (
+      powershell -NoProfile -Command "if ($env:HEALTH_TMP.Trim() -ceq '{\"status\":\"ok\"}') { exit 0 } else { exit 1 }"
+      if not errorlevel 1 set "LINK_VIVO=1"
+    )
+    set "HEALTH_TMP="
+    if defined LINK_VIVO (
+      set "LINK_MORTO_N=0"
+      set "LINK_MORTO_AVISADO=0"
+      set "LINK_CONFIRMADO=1"
+    ) else (
+      set /a LINK_MORTO_N+=1
+      set "LINK_MORTO_LIMITE=6"
+      if "!LINK_CONFIRMADO!"=="1" set "LINK_MORTO_LIMITE=3"
+      if !LINK_MORTO_N! GEQ !LINK_MORTO_LIMITE! (
+        if defined TUNEL_PID (
+          if "!LINK_MORTO_AVISADO!"=="0" (
+            set "LINK_MORTO_AVISADO=1"
+            echo [AVISO] O link nao responde ha varias conferencias, mas o
+            echo         processo do tunel segue vivo ^(pode estar
+            echo         reconectando^). Servidor local continua em
+            echo         http://localhost:%PORTA%.
+          )
+          set "LINK_MORTO_N=0"
+        ) else (
+          set "TUNEL_AVISADO=1"
+          echo [AVISO] O link nao responde e o tunel nao foi encontrado:
+          echo         o link morreu. Limpando o link publicado; o
+          echo         servidor local continua em http://localhost:%PORTA%.
+          echo         Ctrl+C encerra; clique de novo p/ um link novo.
+          set "LINK_ANTIGO=!LINK!"
+          set "LINK="
+          call :publica_link
+          if errorlevel 1 set "LINK=!LINK_ANTIGO!"
+          rem Limpeza falhou: zera p/ tentar de novo so apos
+          rem outro ciclo de falhas, sem martelar o git.
+          set "LINK_MORTO_N=0"
+        )
+      )
+    )
+    set "LINK_VIVO="
   )
 )
 rem Publicacao inicial que falhou tenta de novo a cada ~30s (6)

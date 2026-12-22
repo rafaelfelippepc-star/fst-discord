@@ -663,6 +663,54 @@ detectar_ip_publico() {
   printf '%s' "$ip" | tr -d '[:space:]'
 }
 
+# Grava TURN_EXTERNAL_IP no .env substituindo a linha (nunca
+# anexa outra: env_get le a primeira e o Compose pode ler a
+# ultima). Temporario imprevisivel 600, igual ao resto.
+gravar_turn_external_ip() {
+  local tmp_env
+  tmp_env="$(mktemp .env.tmp.XXXXXX)"
+  trap 'rm -f "$tmp_env"' EXIT
+  grep -v '^TURN_EXTERNAL_IP=' .env > "$tmp_env" || true
+  printf 'TURN_EXTERNAL_IP=%s\n' "$1" >> "$tmp_env"
+  chmod 600 "$tmp_env"
+  mv "$tmp_env" .env
+  trap - EXIT
+  chmod 600 .env
+}
+# IP reconferido a cada rodada (pos-2.30.1 item 7): VM recriada/
+# IP publico trocado deixava o TURN_EXTERNAL_IP velho no .env p/
+# sempre e o relay anunciava IP morto com o instalador dizendo
+# sucesso. Detectou IP publico diferente = atualiza o .env (o
+# comando do coturn muda e o compose recria; a conferencia do
+# container abaixo prova). Nao conseguiu detectar = mantem o
+# gravado, avisa e NAO conta como sucesso provado no fim
+# (IP_NAO_CONFERIDO), sem apagar um IP que pode estar certo.
+IP_NAO_CONFERIDO=0
+reconferir_turn_external_ip() {
+  local ip_gravado ip_atual
+  ip_gravado="$(env_get TURN_EXTERNAL_IP)"
+  ip_atual="$(detectar_ip_publico)"
+  if ipv4_publico_valido "$ip_atual"; then
+    if [ "$ip_atual" != "$ip_gravado" ]; then
+      echo "[AVISO] O IP publico desta maquina mudou"
+      echo "        ($ip_gravado -> $ip_atual): atualizando o"
+      echo "        TURN_EXTERNAL_IP do .env; o coturn sera"
+      echo "        recriado p/ anunciar o IP novo no relay."
+      gravar_turn_external_ip "$ip_atual"
+    else
+      echo "IP publico do TURN reconferido: $ip_atual (sem mudanca)."
+    fi
+  else
+    IP_NAO_CONFERIDO=1
+    echo "[AVISO] Nao consegui reconferir o IP publico agora"
+    echo "        (metadata/servico de IP nao responderam):"
+    echo "        mantendo TURN_EXTERNAL_IP=$ip_gravado do .env."
+    echo "        Se esse IP estiver velho, o relay anuncia um"
+    echo "        endereco morto e a voz de fora nao conecta;"
+    echo "        rode de novo com a rede de pe p/ reconferir."
+  fi
+}
+
 if [ ! -f .env ]; then
   echo
   echo "Dominio gratuito: crie um em duckdns.org (ex.: fst.duckdns.org)"
@@ -754,23 +802,12 @@ else
       read -rp "IP publico desta maquina (p/ o TURN/voz): " TURN_EXTERNAL_IP
       TURN_EXTERNAL_IP="$(aparar_bordas "$TURN_EXTERNAL_IP")"
     done
-    # Substitui linha vazia/duplicada em vez de anexar outra (o
-    # env_get le a primeira e o compose pode ler a ultima: os dois
-    # tem que enxergar o mesmo IP). Temporario imprevisivel 600
-    # (29): copia do .env com segredos nunca fica legivel p/ todos
-    # nem p/ tras se o script morrer no meio.
-    # mktemp cria 600; umask aqui vazava p/ o resto do script (40)
-    tmp_env="$(mktemp .env.tmp.XXXXXX)"
-    trap 'rm -f "$tmp_env"' EXIT
-    grep -v '^TURN_EXTERNAL_IP=' .env > "$tmp_env" || true
-    printf 'TURN_EXTERNAL_IP=%s\n' "$TURN_EXTERNAL_IP" >> "$tmp_env"
-    chmod 600 "$tmp_env"
-    mv "$tmp_env" .env
-    trap - EXIT
-    chmod 600 .env
+    gravar_turn_external_ip "$TURN_EXTERNAL_IP"
     echo "TURN_EXTERNAL_IP gravado no .env ($TURN_EXTERNAL_IP)."
     unset TURN_EXTERNAL_IP
   fi
+  # Mesmo com IP ja gravado: reconfere o atual (item 7).
+  reconferir_turn_external_ip
   echo "Usando o .env existente (apague-o e rode de novo para reconfigurar)."
 fi
 
@@ -1041,6 +1078,36 @@ recriar_se_mudou() {
 }
 recriar_se_mudou caddy "$caddy_hash" "$caddy_id_pre"
 recriar_se_mudou coturn "$coturn_hash" "$coturn_id_pre"
+# External-ip de verdade no container (item 7): IP atualizado no
+# .env muda o comando e o compose deveria recriar o coturn no
+# up; se nao recriou (ou recriou com o velho), forca e confere
+# de novo. Relay anunciando IP velho nao passa como sucesso.
+turn_ip_env="$(env_get TURN_EXTERNAL_IP)"
+coturn_cmd="$(sudo docker inspect \
+  --format '{{json .Config.Cmd}}' \
+  "$(sudo docker compose ps -q coturn 2>/dev/null)" 2>/dev/null || true)"
+case "$coturn_cmd" in
+  *"--external-ip=$turn_ip_env"*) ;;
+  *)
+    echo "coturn rodando sem --external-ip=$turn_ip_env (IP do"
+    echo ".env); recriando p/ o relay anunciar o IP certo."
+    sudo docker compose up -d --no-deps --force-recreate coturn
+    coturn_cmd="$(sudo docker inspect \
+      --format '{{json .Config.Cmd}}' \
+      "$(sudo docker compose ps -q coturn 2>/dev/null)" 2>/dev/null || true)"
+    case "$coturn_cmd" in
+      *"--external-ip=$turn_ip_env"*) ;;
+      *)
+        echo "ERRO: o coturn nao subiu com --external-ip=$turn_ip_env."
+        echo "Sem isso o relay anuncia IP errado/morto e a voz de"
+        echo "fora nao conecta. Estado e logs:"
+        sudo docker compose ps || true
+        sudo docker compose logs --tail 50 coturn || true
+        exit 1
+        ;;
+    esac
+    ;;
+esac
 
 # Healthcheck de verdade (Etapa D item 59): so anuncia "no ar"
 # depois que o servidor responde dentro do container; se nao
@@ -1154,33 +1221,43 @@ elif [ "$https_ok" != "1" ]; then
   lembrete_security_list
   exit 1
 fi
-# Carimbo so agora, com saude/TURN/HTTPS conferidos: e ele que
-# diz "esta config ja esta valendo" p/ a proxima rodada nao
-# recriar a toa — e p/ trocar TURN_PASS/Caddyfile recriar de novo.
-# Pos-2.29.0 item 30: prova SO-LOCAL (STUN nao respondeu ou
-# HTTPS so pelo --resolve local) NAO grava sucesso — o carimbo
-# dizia "config valendo" e a rodada seguinte nem recriava nem
-# reconferia, com a voz/site mortos de fora p/ sempre.
+# Carimbo = config APLICADA (pos-2.30.1 item 23), nao prova de
+# fora. Chegar aqui ja exige saude do servidor, coturn ouvindo,
+# external-ip conferido no container e HTTPS respondendo (local
+# com certificado ou publico) — falha dura sai com erro antes.
+# A versao anterior so carimbava com prova EXTERNA (STUN +
+# HTTPS publico): atras de hairpin (a VM nao alcanca o proprio
+# IP publico) a prova nunca vinha, o carimbo nunca gravava e
+# TODA rodada recompilava/recriava fst/caddy/coturn, derrubando
+# quem estava em voz. Agora carimba o aplicado e a prova de
+# fora continua sendo RECONFERIDA a cada rodada (STUN, HTTPS
+# publico e IP reconferido acima), com aviso e banner honesto
+# quando nao prova — sem loop de recriacao. Trocar
+# TURN_PASS/Caddyfile muda o hash e recria do mesmo jeito.
 sucesso_provado=1
 [ "$stun_ok" = "1" ] || sucesso_provado=0
 [ "$https_ok" = "1" ] || sucesso_provado=0
-if [ "$sucesso_provado" = "1" ]; then
-  if ! printf 'caddy %s\ncoturn %s\n' "$caddy_hash" "$coturn_hash" \
-       > "$carimbo"; then
-    echo "[AVISO] Nao consegui gravar $carimbo; a proxima rodada"
-    echo "        pode recriar caddy/coturn sem necessidade."
+# Relay com IP nao reconferido nao e sucesso (item 7): pode
+# estar anunciando IP morto sem ninguem saber.
+[ "$IP_NAO_CONFERIDO" = "1" ] && sucesso_provado=0
+if ! printf 'caddy %s\ncoturn %s\n' "$caddy_hash" "$coturn_hash" \
+     > "$carimbo"; then
+  echo "[AVISO] Nao consegui gravar $carimbo; a proxima rodada"
+  echo "        pode recriar caddy/coturn sem necessidade."
+fi
+if hash_valido "$build_hash"; then
+  if ! printf '%s\n' "$build_hash" > "$carimbo_build"; then
+    echo "[AVISO] Nao consegui gravar $carimbo_build; a proxima"
+    echo "        rodada pode recompilar sem necessidade."
   fi
-  if hash_valido "$build_hash"; then
-    if ! printf '%s\n' "$build_hash" > "$carimbo_build"; then
-      echo "[AVISO] Nao consegui gravar $carimbo_build; a proxima"
-      echo "        rodada pode recompilar sem necessidade."
-    fi
-  fi
-else
-  echo "[AVISO] Sem prova de fora (STUN/HTTPS publico), NAO gravei"
-  echo "        o carimbo de sucesso: a proxima rodada reconfere"
-  echo "        e recria o que precisar. Teste de outra rede e"
-  echo "        rode este script de novo p/ fechar a conferencia."
+fi
+if [ "$sucesso_provado" != "1" ]; then
+  echo "[AVISO] Sem prova completa de fora (STUN/HTTPS publico/"
+  echo "        IP reconferido): o carimbo gravado e so da"
+  echo "        config aplicada localmente. A proxima rodada"
+  echo "        reconfere tudo de novo sem recriar a toa."
+  echo "        Teste de outra rede e rode este script de novo"
+  echo "        p/ fechar a conferencia."
 fi
 echo
 echo "=================================================="

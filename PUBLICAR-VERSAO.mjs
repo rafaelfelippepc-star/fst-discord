@@ -142,6 +142,27 @@ function conteudoSuspeito(rel, buf) {
   if (/\b(?:ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})\b/.test(texto)) {
     return "token do GitHub gravado em arquivo";
   }
+  // Token de tunel da Cloudflare (pos-2.30.1 item 21): o
+  // "cloudflared service install <token>" / --token usa base64
+  // do JSON {"a":<conta>,"t":<tunel>,"s":<segredo>}, que comeca
+  // com eyJhIjoi. So o prefixo nao basta (JWT/base64 comum
+  // tambem comeca com eyJ): decodifica e exige as tres chaves
+  // a/t/s como texto nao vazio. Negativos: JWT
+  // (eyJhbGciOi...), eyJhIjoi curto, JSON sem "s" e base64
+  // qualquer nao barram. Positivo: token de verdade, mesmo
+  // solto no arquivo, sem "token=" na frente.
+  for (const m of texto.matchAll(/\beyJhIjoi[A-Za-z0-9+/=_-]{60,}/g)) {
+    try {
+      const bruto = m[0].replace(/-/g, "+").replace(/_/g, "/");
+      const dec = Buffer.from(bruto, "base64").toString("utf8");
+      const obj = JSON.parse(dec);
+      if (obj && typeof obj.a === "string" && obj.a &&
+          typeof obj.t === "string" && obj.t &&
+          typeof obj.s === "string" && obj.s) {
+        return "token de tunel da Cloudflare gravado em arquivo";
+      }
+    } catch { /* nao decodifica p/ o JSON do tunel: nao e ele */ }
+  }
   // Bearer/URL com senha/base64 quebrado (pos-2.29.0 item 28):
   // "Authorization: Bearer <token>", https://usuario:senha@host
   // e chave secreta base64 partida em linhas passavam. Sem

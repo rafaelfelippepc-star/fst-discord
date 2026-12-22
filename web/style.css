@@ -5583,3 +5583,109 @@ body.kb-open #input-area {
 @media (pointer: coarse) {
   #toast-close { width: 44px; height: 44px; margin: -12px -14px -12px 0; }
 }
+
+/* =====================================================================
+   Auditoria pós-2.30.1 — cliente web (itens 4 e 9). Só correções:
+   desktop e Ônix padrão intactos além do selo de castigo legível.
+   ===================================================================== */
+/* --- 4: cabeçalho do YouTube cabe em celular estreito ---
+   Causa: @media (pointer:coarse) .vc-btn{min-width:44px} anulava
+   a compactação (36/33px): 6 botões×44 + slider + título =
+   ~368px fixos; em 320px o fechar saía cortado e em 360px ficava
+   no limite. Igual ao cabeçalho do chat (pós-2.29.0 item 5): a
+   largura segue o degrau (min-width:0), a altura de toque fica
+   44px. Conta do fixo (botões+slider+título+gaps; yt-now fica
+   com o resto e encolhe com reticências; padding do cabeçalho
+   28px): 390px→6×34+44+48+30=326 (sobram ~36), 360px→6×32+40+
+   40+30=302 (sobram ~30), 320px→6×30+36+0+27=243 (sobram ~49,
+   título "YouTube juntos" some só nesse degrau — o yt-now com o
+   nome do vídeo continua). Container query vale p/ palco
+   estreito no desktop; @media é a reserva sem container query. */
+@container (max-width: 620px) {
+  #yt-head .vc-btn {
+    width: 36px; height: 44px; min-width: 0; min-height: 44px;
+  }
+  #yt-head .quality-label input[type="range"] {
+    width: 48px; min-width: 40px;
+  }
+}
+@container (max-width: 430px) {
+  #yt-head { gap: 3px; }
+  #yt-head > b { font-size: 12.5px; max-width: 48px; }
+  #yt-head .vc-btn { width: 34px; }
+  #yt-head .quality-label input[type="range"] {
+    width: 44px; min-width: 36px;
+  }
+}
+@container (max-width: 380px) {
+  #yt-head > b { max-width: 40px; }
+  #yt-head .vc-btn { width: 32px; }
+  #yt-head .quality-label input[type="range"] {
+    width: 40px; min-width: 32px;
+  }
+}
+@container (max-width: 340px) {
+  #yt-head > b { display: none; }
+  #yt-head .vc-btn { width: 30px; }
+  #yt-head .vc-btn svg.ic { width: 16px; height: 16px; }
+  #yt-head .quality-label input[type="range"] {
+    width: 36px; min-width: 28px;
+  }
+}
+@media (max-width: 620px) {
+  #yt-head .vc-btn {
+    width: 36px; height: 44px; min-width: 0; min-height: 44px;
+  }
+  #yt-head .quality-label input[type="range"] {
+    width: 48px; min-width: 40px;
+  }
+}
+@media (max-width: 430px) {
+  #yt-head { gap: 3px; }
+  #yt-head > b { font-size: 12.5px; max-width: 48px; }
+  #yt-head .vc-btn { width: 34px; }
+  #yt-head .quality-label input[type="range"] {
+    width: 44px; min-width: 36px;
+  }
+}
+@media (max-width: 380px) {
+  #yt-head > b { max-width: 40px; }
+  #yt-head .vc-btn { width: 32px; }
+  #yt-head .quality-label input[type="range"] {
+    width: 40px; min-width: 32px;
+  }
+}
+@media (max-width: 340px) {
+  #yt-head > b { display: none; }
+  #yt-head .vc-btn { width: 30px; }
+  #yt-head .vc-btn svg.ic { width: 16px; height: 16px; }
+  #yt-head .quality-label input[type="range"] {
+    width: 36px; min-width: 28px;
+  }
+}
+
+/* --- 9: selo de castigo legível em todos os temas ---
+   Variantes fora do contraste: .occ-tag usava --yellow cru
+   (#9a6700 nos pastéis = 3,5–4,4:1 sobre o vidro da sidebar) e
+   .timeout-tag tinha fundo cinza translúcido que derrubava o
+   --red-text (pastéis ~4,3:1, Cinza ~4,2:1, degradês ~3,5:1).
+   Agora .occ-tag usa --yellow-text (pastéis >=5,3:1) e o fundo
+   do .timeout-tag reforça a família: escuro translúcido nos
+   temas escuros (texto claro >=6,2:1 no pior degradê) e branco
+   translúcido nos claros/pastéis (texto escuro >=6,1:1).
+   Fonte: piso de 12px (era 11px; .occ-tag 10,5px). Irmãos do
+   mesmo tamanho sobem junto (.slow-tag, .admin-tag — o castigo
+   do painel é .admin-tag.bad, branco sobre --red-strong >=5,9:1). */
+.timeout-tag, .slow-tag, .admin-tag { font-size: 12px; }
+.occ-tag {
+  font-size: 12px;
+  color: var(--yellow-text, var(--yellow));
+}
+.timeout-tag { background: rgba(0,0,0,.38); }
+[data-theme="claro"] .timeout-tag,
+[data-theme="menta"] .timeout-tag, [data-theme="por-do-sol"] .timeout-tag,
+[data-theme="lavanda"] .timeout-tag, [data-theme="algodao-doce"] .timeout-tag,
+[data-theme="limao"] .timeout-tag, [data-theme="ceu"] .timeout-tag,
+[data-theme="areia"] .timeout-tag, [data-theme="rosa-pastel"] .timeout-tag {
+  background: rgba(255,255,255,.45);
+}

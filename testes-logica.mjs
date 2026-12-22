@@ -96,6 +96,7 @@ const api = new Function(
   " shortcutButtonLabel, shortcutCaptureLabel, toastExpiryPlan," +
   " UPLOAD_ACCEPT, AVATAR_ACCEPT, UPLOAD_TYPES, normalizeThemeId, VALID_THEME_IDS, avatarInitialColor, hslLuminance, contrastWithLuminance, pickTopLayer, escapeLayerPlan, tablistNextIndex, emojiGridNextIndex, dmSearchAcceptPlan, createGenerationGate, scrollHintPlan, FORMAT_MAX_DEPTH," +
   " SPACE_LOCAL_ACTION_SELECTOR, ytSpaceShouldToggle, emojiPanelNextIndex," +
+  " reconnectNowPlan, attachmentDownloadPlan, downloadProgressText," +
   " avatarInitial, adminChannelsOrdered, settingsInstantApply," +
   " PROFILE_IMAGE_SOURCE_MAX_BYTES, profileImageSourceCheck," +
   " decodedImageSizeCheck, imageHeaderSize, cutText, voiceStateLabel," +
@@ -189,6 +190,7 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   shortcutButtonLabel, shortcutCaptureLabel, toastExpiryPlan,
   UPLOAD_ACCEPT, AVATAR_ACCEPT, UPLOAD_TYPES, normalizeThemeId, VALID_THEME_IDS, avatarInitialColor, hslLuminance, contrastWithLuminance, pickTopLayer, escapeLayerPlan, tablistNextIndex, emojiGridNextIndex, dmSearchAcceptPlan, createGenerationGate, scrollHintPlan, FORMAT_MAX_DEPTH,
   SPACE_LOCAL_ACTION_SELECTOR, ytSpaceShouldToggle, emojiPanelNextIndex,
+  reconnectNowPlan, attachmentDownloadPlan, downloadProgressText,
   avatarInitial, adminChannelsOrdered, settingsInstantApply,
   PROFILE_IMAGE_SOURCE_MAX_BYTES, profileImageSourceCheck,
   decodedImageSizeCheck, imageHeaderSize, foldText, cutText,
@@ -2152,7 +2154,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     fetchErrorText("upload", "AbortError", false, true).includes("demorou demais") &&
     fetchErrorText("banner", "TypeError", false, false).includes("Sem conexão"));
   check("37 cliente: nenhum fetch fora do wrapper com AbortController",
-    (appB.match(/await fetch\(/g) || []).length === 1 &&
+    (appB.match(/await fetch\(/g) || []).length === 2 &&
+    appB.includes("prazo por INATIVIDADE (60s") &&
     appB.includes("async function fetchComPrazo(") &&
     appB.includes("new AbortController()") &&
     appB.includes('fetchJsonComPrazo("/api/config"') &&
@@ -2170,7 +2173,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     swB.includes("function fetchComPrazo(req, ms)") &&
     // pos-2.29 (24): navegacao 12s (era 45s) + navigation preload;
     // offline cai cedo na tela que procura o link atual
-    swB.includes("fetchComPrazo(req, 12000)") &&
+    swB.includes("const deadline = Date.now() + 12000") &&
     !swB.includes("fetchComPrazo(req, 45000)") &&
     swB.includes("navigationPreload.enable()") &&
     swB.includes("event.preloadResponse") &&
@@ -2980,7 +2983,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     sw216.includes("o prazo vale só até os CABEÇALHOS") &&
     sw216.includes("fetchComPrazo(req, 120000)") &&
     // pos-2.29 (24): 45s -> 12s ate os cabecalhos, com preload
-    sw216.includes("fetchComPrazo(req, 12000)") &&
+    sw216.includes("const deadline = Date.now() + 12000") &&
+    sw216.includes("fetchComPrazo(req, remaining)") &&
     !sw216.includes("fetchComPrazo(req, 45000)") &&
     !sw216.includes("fetchComPrazo(req, 15000)") &&
     sw216.includes("clearTimeout(timer); return resp;"));
@@ -3802,7 +3806,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   // 62: workflow CI fora de release, write so no publicar, tag x versao
   check("Etapa D (62) workflow testes read-only + release write + pinos",
     workflow.includes("pull_request:") &&
-    workflow.includes("toolchain: 1.100.1") &&
+    workflow.includes("toolchain: ${{ steps.toolchain.outputs.versao }}") &&
+    workflow.includes("Toolchain do rust-toolchain.toml (fonte unica)") &&
     workflow.includes("runs-on: windows-2022") &&
     workflow.includes("Tag v$tag nao bate") &&
     (workflow.match(/contents: write/g) || []).length === 2 &&
@@ -4194,7 +4199,9 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     desk.includes("INSTALACAO_PENDENTE") &&
     // pos-2.29 (27): download separado, mas com progresso
     // logado e teto de bytes (callback nao e mais vazio)
-    desk.includes("let resultado_download = update.download(") &&
+    desk.includes("update_download.download(") &&
+    desk.includes("tarefa_download.abort()") &&
+    desk.includes("updater_teto_estourado(") &&
     desk.includes("UPDATER_TETO_BYTES") &&
     desk.includes("updater: baixando {pct}%") &&
     desk.includes("bytes.len() as u64 > UPDATER_TETO_BYTES") &&
@@ -4279,7 +4286,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("pos-2.20 (30-53) workflow release sem corrida nem rebaixar latest",
     workflow.includes("'fst-release'") &&
     // pos-2.29 (32): shellcheck pinado por imagem, nao o do runner
-    workflow.includes("koalaman/shellcheck:v0.10.0 -S warning") &&
+    workflow.includes("SHELLCHECK_IMAGE: koalaman/shellcheck:v0.10.0") &&
+    workflow.includes('"$SHELLCHECK_IMAGE" -S warning') &&
     !workflow.includes("command -v shellcheck") &&
     workflow.includes('FST_${versao}_x64-setup.exe') &&
     workflow.includes("nao rebaixo") &&
@@ -4933,7 +4941,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     // release); pulo so-link/so-docs e decisao do job preparar,
     // so main/PR — tag/dispatch nunca pulam
     !wf.includes("\n    paths-ignore:") &&
-    wf.includes("grep -Ev '^(link-atual\\.txt|.*\\.md)$'") &&
+    wf.includes("grep -Ev '^(link-atual\\.txt|.*\\.md|\\.github/dependabot\\.yml)$'") &&
     wf.includes("tag/dispatch nunca pulam") &&
     !wf.includes("docker compose up"));
   check("2.24.0 desktop/infra presentes",
@@ -5038,7 +5046,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     wf.includes("--verify-tag") && wf.includes("coturn-flags:") &&
     !wf.includes("continue-on-error: true") &&
     // pos-2.29 (32): docs no pulo do preparar, nao paths-ignore
-    wf.includes("grep -Ev '^(link-atual\\.txt|.*\\.md)$'") &&
+    wf.includes("grep -Ev '^(link-atual\\.txt|.*\\.md|\\.github/dependabot\\.yml)$'") &&
     !wf.includes('"**/*.md"') &&
     !wf.includes("docker compose up") && !wf.includes("[int]$Matches") &&
     wf.includes("LASTEXITCODE"));
@@ -5182,7 +5190,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     // pos-2.29 (32): docs PR pulam pelo preparar, sem
     // paths-ignore (que tambem pulava tag manual)
     !wf.includes("\n    paths-ignore:") &&
-    wf.includes("Push/PR so de link-atual.txt/docs: suite pulada") &&
+    wf.includes("Push/PR so de link-atual.txt/docs/dependabot.yml: suite pulada") &&
     !wf.includes("docker compose up") &&
     !desk.includes("fn open_config(") &&
     !buildRs.includes('"open_config"') &&
@@ -5935,8 +5943,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     iniciarSh229.includes('FST_BIND="$(aparar "$FST_BIND")"') &&
     iniciarSh229.includes('FST_LAN="$(aparar "$FST_LAN")"') &&
     iniciarSh229.includes("FST_BIND so tinha espacos; ignorando") &&
-    iniciarBat229.includes("if defined FST_BIND call :apara FST_BIND") &&
-    iniciarBat229.includes("if defined FST_LAN call :apara FST_LAN") &&
+    iniciarBat229.includes("call :apara FST_BIND") &&
+    iniciarBat229.includes("call :apara FST_LAN") &&
+    iniciarBat229.includes("FST_LAN so tinha espacos") &&
+    iniciarSh229.includes("FST_LAN so tinha espacos") &&
     iniciarBat229.includes(":apara_ini") &&
     iniciarBat229.includes(":apara_fim") &&
     srv.includes("bind.and_then(|b| b.trim().parse::<IpAddr>().ok())") &&
@@ -6087,7 +6097,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("pos-2.29 (31) compose/caddy init/faixas-v6/idle/health",
     (compose229.match(/^\s+init: true$/gm) || []).length === 3 &&
     compose229.includes(
-      '"--denied-peer-ip=2001::-2001:ffff:ffff:ffff:ffff:ffff:ffff:ffff"') &&
+      '"--denied-peer-ip=2001:0::-2001:0:ffff:ffff:ffff:ffff:ffff:ffff"') &&
     compose229.includes(
       '"--denied-peer-ip=2001:2:0::-2001:2:0:ffff:ffff:ffff:ffff:ffff"') &&
     compose229.includes(
@@ -6115,7 +6125,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     wf229.indexOf("Tag do dispatch invalida") <
       wf229.indexOf("arquivos=\"\"") &&
     wf229.includes("node-version: 20.19.0") &&
-    wf229.includes("koalaman/shellcheck:v0.10.0 -S warning") &&
+    wf229.includes("SHELLCHECK_IMAGE: koalaman/shellcheck:v0.10.0") &&
     !wf229.includes("docker compose up"));
 
   // (33) README: secao pos-2.29 descreve o que foi feito (sem
@@ -6202,6 +6212,98 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     campos302.length >= 20 && !!base302 &&
     campos302.every((c) =>
       new RegExp(`^\\s+${c}:`, "m").test(base302[1])));
+}
+
+
+// Auditoria pos-2.30.1: 23 itens (2.31.0)
+{
+  const norm230 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const app230 = norm230("web/app.js"), css230 = norm230("web/style.css"),
+    sw230 = norm230("web/sw.js"), srv230 = norm230("src/main.rs"),
+    wf230 = norm230(".github/workflows/publicar-app.yml"),
+    compose230 = norm230("docker-compose.yml"),
+    cloud230 = norm230("instalar-na-nuvem.sh"),
+    linkBat230 = norm230("INICIAR-COM-LINK.bat"),
+    linkSh230 = norm230("iniciar-com-link.sh"),
+    preparar230 = norm230("PREPARAR-GITHUB.bat"),
+    pub230 = norm230("PUBLICAR-VERSAO.mjs"),
+    desk230 = norm230("desktop/src-tauri/src/main.rs");
+  check("pos-2.30 (1) Esc resolve confirmacao em qualquer foco",
+    app230.includes("activeConfirmCancel") &&
+    app230.includes('modal.id === "confirm-modal" && activeConfirmCancel') &&
+    app230.includes("if (activeConfirmCancel) activeConfirmCancel();"));
+  check("pos-2.30 (2/3/14/15) servidor credencial/zip/moderador/push",
+    srv230.includes("Item 2 (pós-2.30.1)") &&
+    srv230.includes("validar ZIP agora INFLA de verdade") &&
+    srv230.includes("Item 14 (pós-2.30.1)") &&
+    srv230.includes("Item 15 (pós-2.30.1)") &&
+    srv230.includes("auditoria pos-2.30.1 (servidor): itens 2, 3, 14, 15"));
+  check("pos-2.30 (4/9) yt cabecalho estreito e selo castigo legivel",
+    css230.includes("Auditoria pós-2.30.1") &&
+    css230.includes("#yt-head .vc-btn") &&
+    css230.includes("--yellow-text"));
+  check("pos-2.30 (5) tema recalcula cor de cargo no lugar",
+    app230.includes("function refreshRoleColors()") &&
+    app230.includes("refreshRoleColors(); // (5)") &&
+    (app230.match(/data-role-color-src/g) || []).length >= 6);
+  check("pos-2.30 (6/7) teredo /32 e IP nuvem reconferido",
+    compose230.includes(
+      '"--denied-peer-ip=2001:0::-2001:0:ffff:ffff:ffff:ffff:ffff:ffff"') &&
+    wf230.includes("Publico NAO negado (pos-2.30.1 item 6)") &&
+    cloud230.includes("IP reconferido a cada rodada (pos-2.30.1 item 7)"));
+  check("pos-2.30 (8) voltar p/ aba reconecta ja",
+    reconnectNowPlan({ readyState: 3, online: true }) === true &&
+    reconnectNowPlan({ readyState: 1, online: true }) === false &&
+    reconnectNowPlan({ readyState: 0, online: true }) === false &&
+    reconnectNowPlan({ readyState: 3, online: false }) === false &&
+    reconnectNowPlan({ readyState: 3, entryBlocked: true }) === false &&
+    app230.includes('window.addEventListener("focus", () => reconnectNow())') &&
+    app230.includes('window.addEventListener("pageshow", () => reconnectNow())'));
+  check("pos-2.30 (10/11) previa sem listener preso, SW teto unico",
+    app230.includes('video.removeEventListener("loadeddata", done)') &&
+    sw230.includes("const deadline = Date.now() + 12000") &&
+    sw230.includes("fetchComPrazo(req, remaining)"));
+  check("pos-2.30 (12) download anexo idle/progresso/externo direto",
+    attachmentDownloadPlan("https://x.test/a.png", "https://x.test") === "blob" &&
+    attachmentDownloadPlan("https://outro.test/a.png", "https://x.test") === "direct" &&
+    attachmentDownloadPlan("javascript:alert(1)", "https://x.test") === "invalid" &&
+    downloadProgressText("a.png", 50, 100).includes("50%") &&
+    app230.includes("prazo por INATIVIDADE (60s"));
+  check("pos-2.30 (13) espaco com modal nao pausa p/ todos",
+    ytSpaceShouldToggle({ code: "Space", hasCurrent: true,
+      watching: true, modalOpen: true }) === false &&
+    ytSpaceShouldToggle({ code: "Space", hasCurrent: true,
+      watching: true, layerOpen: true }) === false &&
+    app230.includes("layerOpen: !!topOpenLayer()"));
+  check("pos-2.30 (16/17/18) log/LAN espacos/link morto",
+    linkBat230.includes("Sem zerar LOG_N aqui (pos-2.30.1 item 16)") &&
+    norm230("iniciar.sh").includes("FST_LAN so tinha espacos") &&
+    norm230("INICIAR.bat").includes("FST_LAN so tinha espacos") &&
+    linkBat230.includes("Link morto sem PID do tunel (pos-2.30.1 item 18)") &&
+    linkSh230.includes("Link morto com o processo vivo (pos-2.30.1 item 18"));
+  check("pos-2.30 (19/20) CI bundle unico/dependabot/pin shellcheck",
+    wf230.includes("So-link/so-docs/so-dependabot pula a suite (pos-2.30.1") &&
+    wf230.includes("SHELLCHECK_IMAGE: koalaman/shellcheck:v0.10.0") &&
+    wf230.includes("Pin manual (pos-2.30.1 item 20)") &&
+    !wf230.includes("docker compose up"));
+  check("pos-2.30 (21) guarda conhece token tunel cloudflare",
+    pub230.includes("Token de tunel da Cloudflare (pos-2.30.1 item 21)") &&
+    pub230.includes("eyJhIjoi"));
+  check("pos-2.30 (22) updater aborta download acima do teto",
+    desk230.includes("fn updater_teto_estourado") &&
+    desk230.includes("tarefa_download.abort()") &&
+    desk230.includes("total anunciado"));
+  check("pos-2.30 ligar diagnostico wrapper/passos/log/pipe pai",
+    linkBat230.includes("FST_LIGAR_WRAPPER") &&
+    linkBat230.includes("[passo 1/6]") &&
+    linkBat230.includes("ligar-diagnostico.log") &&
+    linkBat230.includes('delims=;') &&
+    !linkBat230.includes("$avo|$ticks") &&
+    norm230("PUBLICAR-LINK.ps1").includes("heartbeat fresco prova a janela viva"));
+  check("pos-2.30 (23) preparar nao cai na sub-rotina, carimbo aplicado",
+    preparar230.includes("Fim do fluxo principal (pos-2.30.1 item 23)") &&
+    cloud230.includes("Carimbo = config APLICADA (pos-2.30.1 item 23)"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

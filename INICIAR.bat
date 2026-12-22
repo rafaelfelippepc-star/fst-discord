@@ -77,8 +77,28 @@ rem Trim igual ao servidor (pos-2.29.0 item 17): ele apara
 rem espacos de FST_BIND/FST_LAN antes de decidir o bind; sem
 rem aparar aqui, " 127.0.0.1 " anunciava LAN aberta (fechada de
 rem verdade) e " 0.0.0.0 " escondia LAN aberta.
-if defined FST_BIND call :apara FST_BIND
-if defined FST_LAN call :apara FST_LAN
+rem FST_BIND/FST_LAN so com espacos (pos-2.30.1 item 17): o
+rem apara esvazia a variavel e a LAN fechava em silencio neste
+rem modo (o .sh quebrava a subida). Espaco so = nao definida:
+rem avisa e vale o padrao (FST_LAN=1 / sem FST_BIND), igual ao
+rem iniciar.sh.
+set "FST_BIND_ESPACOS="
+if defined FST_BIND (
+  call :apara FST_BIND
+  if not defined FST_BIND set "FST_BIND_ESPACOS=1"
+)
+if defined FST_BIND_ESPACOS echo [AVISO] FST_BIND so tinha espacos; ignorando ^(vale o FST_LAN deste modo^).
+set "FST_BIND_ESPACOS="
+set "FST_LAN_ESPACOS="
+if defined FST_LAN (
+  call :apara FST_LAN
+  if not defined FST_LAN set "FST_LAN_ESPACOS=1"
+)
+if defined FST_LAN_ESPACOS (
+  echo [AVISO] FST_LAN so tinha espacos; ignorando ^(vale o padrao deste modo: rede local aberta^).
+  set "FST_LAN=1"
+)
+set "FST_LAN_ESPACOS="
 set "LAN_ABERTA=0"
 set "LAN_ENDERECO=SEU-IP-LOCAL"
 if defined FST_BIND (

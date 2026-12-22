@@ -398,7 +398,17 @@ function PaiVivo {
   # ProcessName/StartTime de processo que acabou de morrer lancam
   # excecao (item 24) e matavam o vigia sem limpar nada.
   try {
-    if ($proc.ProcessName -ne 'cmd') { return $false }
+    if ($proc.ProcessName -ne 'cmd') {
+      # Avo pode nao ser cmd (atalho/explorer, pos-2.30.2):
+      # heartbeat fresco prova a janela viva; nome diferente
+      # so condena com heartbeat velho/ausente.
+      if ($Heartbeat -and (Test-Path $Heartbeat)) {
+        $idadeHb = (Get-Date) - (Get-Item $Heartbeat).LastWriteTime
+        $limiarHb = if ($Subida) { 1800 } else { 180 }
+        if ($idadeHb.TotalSeconds -le $limiarHb) { return $true }
+      }
+      return $false
+    }
   } catch { return $false }
   # PID reutilizado: mesmo numero, outra criacao = janela morreu.
   # Ticks ilegivel nao condena sozinho (heartbeat e a outra prova).
@@ -409,6 +419,9 @@ function PaiVivo {
   return $true
 }
 $tunelAvisado = $false
+$linkMortoN = 0
+$linkConfirmado = $false
+$ciclosSaudeLink = 0
 $proximaLimpeza = [DateTime]::MinValue
 $esperaLimpeza = 20
 $ultimoCiclo = Get-Date
@@ -498,6 +511,58 @@ while ($true) {
       Remove-Item $Heartbeat -Force -ErrorAction SilentlyContinue
     }
     exit 0
+  }
+  # Link morto sem PID do tunel (pos-2.30.1 item 18): com
+  # TunelPid=0 o vigia nao tinha como saber que o tunel morreu
+  # e o link morto ficava publicado ate a janela fechar. A
+  # cada ~30s confere o health EXATO do link esperado; falhas
+  # seguidas (3 se ja confirmou, 6 se nunca - propagacao)
+  # limpam o publicado com o mesmo backoff. O .bat faz o mesmo
+  # na supervisao e avisa na tela; aqui e a rede de seguranca
+  # se a supervisao travar. Compare-e-limpa protege link novo.
+  if (-not $Subida -and $TunelPid -le 0 -and -not $tunelAvisado -and
+      $LinkEsperado -match '^https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$') {
+    $ciclosSaudeLink++
+    if ($ciclosSaudeLink -ge 15) {
+      $ciclosSaudeLink = 0
+      $linkVivo = $false
+      try {
+        $curlExe = Get-Command curl.exe -ErrorAction SilentlyContinue
+        if ($curlExe) {
+          $corpo = & curl.exe -q -fs --noproxy '*' --max-time 5 `
+            "$LinkEsperado/api/health" 2>$null
+          if ($LASTEXITCODE -eq 0 -and
+              ("$corpo" -replace '\s', '') -eq '{"status":"ok"}') {
+            $linkVivo = $true
+          }
+        } else {
+          $resp = Invoke-RestMethod -Uri "$LinkEsperado/api/health" `
+            -TimeoutSec 5 -ErrorAction Stop
+          if ($resp.status -eq 'ok') { $linkVivo = $true }
+        }
+      } catch { $linkVivo = $false }
+      if ($linkVivo) {
+        $linkMortoN = 0
+        $linkConfirmado = $true
+      } else {
+        $linkMortoN++
+        $limiteMorto = if ($linkConfirmado) { 3 } else { 6 }
+        if ($linkMortoN -ge $limiteMorto -and
+            (Get-Date) -ge $proximaLimpeza) {
+          $limpouMorto = $false
+          try { $limpouMorto = Publicar-Link '' $LinkEsperado } catch {
+            Write-Host "[AVISO] Limpeza do link morto falhou ($($_.Exception.Message)); vigia segue vivo."
+          }
+          if ($limpouMorto) {
+            $tunelAvisado = $true
+          } else {
+            $linkMortoN = 0
+            $proximaLimpeza = (Get-Date).AddSeconds($esperaLimpeza)
+            $esperaLimpeza = [Math]::Min($esperaLimpeza * 2, 300)
+          }
+        }
+      }
+    }
   }
   if (-not $Subida -and $TunelPid -gt 0 -and
       -not (ProcessoNosso $TunelPid 'ferramentas\cloudflared.exe' $TunelCriado) -and

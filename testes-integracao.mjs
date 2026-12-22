@@ -2071,7 +2071,14 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   P.send({ event: "hello", name: "Rafa", user_id: "user-rafa217" });
   const wP = await P.waitFor(m => m.event === "welcome");
   const vapid = wP?.vapid_public_key || "";
-  const p256 = Buffer.alloc(65, 7); p256[0] = 4;
+  // pos-2.30.1 (15): p256dh tem que ser ponto P-256 de verdade
+  // (65 bytes 0x07 fora da curva agora e recusado sem push_status)
+  const { generateKeyPairSync } = await import("node:crypto");
+  const jwk217 = generateKeyPairSync("ec", { namedCurve: "prime256v1" })
+    .publicKey.export({ format: "jwk" });
+  const p256 = Buffer.concat([Buffer.from([4]),
+    Buffer.from(jwk217.x, "base64url"),
+    Buffer.from(jwk217.y, "base64url")]);
   const sub = {
     event: "push_subscribe",
     endpoint: "https://fcm.googleapis.com/fcm/send/teste217",

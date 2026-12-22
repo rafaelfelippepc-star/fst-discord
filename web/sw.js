@@ -161,6 +161,11 @@ self.addEventListener("fetch", (event) => {
         // cabeçalhos (preload quando houver) e cai na tela que
         // procura o link atual; túnel lento-mas-vivo acima disso
         // mostra essa tela com "Tentar de novo" em vez de branco.
+        // Pós-2.30.1 (11): teto TOTAL único de 12s — antes o
+        // preload estourava 12s e o fetch de reserva ganhava
+        // outros 12s (~24s de tela em branco). O fetch só entra
+        // com o tempo que sobrou do mesmo prazo.
+        const deadline = Date.now() + 12000;
         let resp = null;
         if (event.preloadResponse) {
           let timer = null;
@@ -169,12 +174,17 @@ self.addEventListener("fetch", (event) => {
               event.preloadResponse,
               new Promise((_, reject) => {
                 timer = setTimeout(
-                  () => reject(new Error("prazo")), 12000);
+                  () => reject(new Error("prazo")),
+                  Math.max(0, deadline - Date.now()));
               }),
             ]);
-          } finally { clearTimeout(timer); }
+          } catch { resp = null; } finally { clearTimeout(timer); }
         }
-        if (!resp) resp = await fetchComPrazo(req, 12000);
+        if (!resp) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) return offlinePage();
+          resp = await fetchComPrazo(req, remaining);
+        }
         // Túnel morto costuma responder 5xx (ex.: 530 do Cloudflare):
         // trata como fora do ar em vez de mostrar a página de erro
         // dele. Etapa B (74): 404/401/403 é o servidor RESPONDENDO —

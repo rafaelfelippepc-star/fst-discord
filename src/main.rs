@@ -99,6 +99,21 @@ const PIN_HASH_ITERATIONS: u32 = 20_000;
 /// do painel até 128 caracteres — candidato gigante nem chega ao
 /// Argon2 (não queima CPU de graça).
 const MAX_HASH_CANDIDATE_BYTES: usize = 1024;
+/// Item 2 (pós-2.30.1): teto do REGISTRO de credencial guardado.
+/// Hash legítimo (Argon2id PHC ~97 chars; v1$ com salt de 16B
+/// ~110) cabe com folga; registro gigante de data.json adulterado
+/// é inválido ANTES de parsear/decodificar/iterar — salt v1$ de
+/// 100 KiB × 1M iterações segurava a vaga de hash por ~2 min.
+const MAX_STORED_CREDENTIAL_LEN: usize = 512;
+/// Salt do v1$ legítimo tem 16 bytes; 64 é folga generosa.
+const MAX_LEGACY_SALT_BYTES: usize = 64;
+/// Iterações do v1$ legítimo: 20 mil (PIN_HASH_ITERATIONS).
+const MAX_LEGACY_ITERATIONS: u32 = 200_000;
+/// Registro de credencial presente mas inválido (normalização):
+/// curto, nunca confere e NÃO some — apagar hash inválido de
+/// código/senha abriria a porta (fail-open); presente e inválido
+/// trava o apelido/senha até o dono resgatar/trocar (fail-closed).
+const INVALID_CREDENTIAL_RECORD: &str = "!registro-invalido";
 /// Painel do admin: aviso geral, senhas trocadas pela tela e backup.
 const MAX_ANNOUNCEMENT: usize = 500;
 const MIN_PANEL_PASSWORD: usize = 6;
@@ -2369,7 +2384,29 @@ async fn validate_upload_async(
     bytes: Bytes,
     avatar: bool,
 ) -> Result<(String, &'static str, &'static str), String> {
+    // item 3 (pós-2.30.1): validar ZIP agora INFLA de verdade (até
+    // o teto descompactado) — no máx. 2 inflações ao mesmo tempo,
+    // senão rajada de zip-bomb pequeno (corpo de KB, inflação de
+    // centenas de MiB) vira DoS de CPU fora do orçamento de
+    // memória dos corpos.
+    let _zip_permit = if file_extension(&original_name) == "zip" {
+        static ZIP_PERMITS: std::sync::OnceLock<
+            std::sync::Arc<tokio::sync::Semaphore>,
+        > = std::sync::OnceLock::new();
+        let permits = ZIP_PERMITS.get_or_init(|| {
+            std::sync::Arc::new(tokio::sync::Semaphore::new(2))
+        });
+        match permits.clone().acquire_owned().await {
+            Ok(permit) => Some(permit),
+            Err(_) => return Err(
+                "Não consegui validar o arquivo agora. Tente de novo."
+                    .to_string()),
+        }
+    } else {
+        None
+    };
     tokio::task::spawn_blocking(move || {
+        let _zip_permit = _zip_permit;
         validate_upload(&original_name, &content_type, &bytes, avatar)
     })
     .await
@@ -2377,15 +2414,118 @@ async fn validate_upload_async(
         "Não consegui validar o arquivo agora. Tente de novo.".to_string()))
 }
 
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+/// CRC-32 IEEE incremental (tabela): conferir ZIP inflado de até
+/// centenas de MiB bit a bit era custo desnecessário (item 3).
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0u32; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut c = i as u32;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 != 0 {
+                    (c >> 1) ^ 0xEDB8_8320
+                } else {
+                    c >> 1
+                };
+                k += 1;
+            }
+            table[i] = c;
+            i += 1;
         }
+        table
+    };
+    for &b in data {
+        crc = TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
-    !crc
+    crc
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    !crc32_update(0xFFFF_FFFF, data)
+}
+
+/// Teto do ZIP descompactado (soma REAL das entradas, item 3).
+const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 200 * 1024 * 1024;
+
+/// Item 3 (pós-2.30.1): confere uma entrada ZIP inflando de
+/// verdade, em streaming com teto — nunca aloca o descompactado.
+/// O tamanho declarado no cabeçalho não é confiável: zip-bomb com
+/// cabeçalho mentiroso (declara 1000, infla 50 MiB) passava pelo
+/// teto declarado. Aqui a leitura para em min(declarado, teto
+/// restante)+1 bytes: divergiu do declarado, do CRC ou do teto,
+/// recusa. Só stored (0) e deflate (8) são conferíveis com o que
+/// o projeto já tem (flate2); método exótico/criptografado é
+/// recusado em vez de aceito sem conferência. Devolve o tamanho
+/// real descompactado.
+fn zip_entry_real_size(
+    method: u16,
+    flags: u16,
+    data: &[u8],
+    declared_uncompressed: u64,
+    declared_crc: u32,
+    budget_remaining: u64,
+) -> Result<u64, String> {
+    let bad = |msg: &str| Err(msg.to_string());
+    if flags & 0x1 != 0 {
+        return bad("ZIP com entrada criptografada foi recusado (não dá para conferir o conteúdo).");
+    }
+    match method {
+        0 => {
+            if data.len() as u64 != declared_uncompressed {
+                return bad("ZIP corrompido (tamanho real diverge do declarado).");
+            }
+            if crc32_ieee(data) != declared_crc {
+                return bad("ZIP corrompido (CRC de uma entrada não bate).");
+            }
+            Ok(data.len() as u64)
+        }
+        8 => {
+            use std::io::Read;
+            let limit = declared_uncompressed.min(budget_remaining);
+            let mut decoder = flate2::read::DeflateDecoder::new(data);
+            let mut crc: u32 = 0xFFFF_FFFF;
+            let mut real: u64 = 0;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                // lê no máximo até passar 1 byte do limite: bomb
+                // é detectada sem inflar o resto
+                let want = ((limit + 1).saturating_sub(real))
+                    .min(buf.len() as u64) as usize;
+                if want == 0 {
+                    return bad("ZIP descompacta para tamanho absurdo e foi recusado.");
+                }
+                match decoder.read(&mut buf[..want]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        crc = crc32_update(crc, &buf[..n]);
+                        real += n as u64;
+                        if real > declared_uncompressed {
+                            return bad("ZIP corrompido (tamanho real diverge do declarado).");
+                        }
+                        if real > budget_remaining {
+                            return bad("ZIP descompacta para tamanho absurdo e foi recusado.");
+                        }
+                    }
+                    Err(_) => return bad("ZIP corrompido (entrada não descompacta)."),
+                }
+            }
+            if real != declared_uncompressed {
+                return bad("ZIP corrompido (tamanho real diverge do declarado).");
+            }
+            if !crc != declared_crc {
+                return bad("ZIP corrompido (CRC de uma entrada não bate).");
+            }
+            // stream tem que consumir exatamente a faixa declarada:
+            // sobra dentro da faixa é conteúdo escondido/polyglot
+            if decoder.total_in() != data.len() as u64 {
+                return bad("ZIP corrompido (dados a mais dentro de uma entrada).");
+            }
+            Ok(real)
+        }
+        _ => bad("ZIP com método de compressão que não dá para conferir foi recusado (só sem compressão ou deflate)."),
+    }
 }
 
 fn check_image_dimensions(w: u32, h: u32, avatar: bool) -> Result<(), String> {
@@ -2401,8 +2541,9 @@ fn check_image_dimensions(w: u32, h: u32, avatar: bool) -> Result<(), String> {
 // Etapa C (83) + item 23: valida a estrutura além dos magic bytes —
 // PNG com CRC/IEND exato, JPEG/GIF/WebP/MP4/MP3 parseados de
 // verdade, PDF com %%EOF e sem script, ZIP com diretório central
-// são (sem fuga/duplicado/reservado/ADS, sem bomba pelo tamanho
-// declarado). Conteúdo HTML/script colado em arquivo que não é
+// são (sem fuga/duplicado/reservado/ADS, sem bomba: tamanho
+// REAL inflado sob teto, item 3). Conteúdo HTML/script colado
+// em arquivo que não é
 // texto é polyglot e não entra.
 
 /// GIF de verdade (item 23): blocos até o trailer exato, pelo menos
@@ -3292,6 +3433,9 @@ fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), St
             }
             let mut pos = cd_off as usize;
             let mut total_uncompressed: u64 = 0;
+            // item 3: soma REAL inflada (a declarada é só corte
+            // barato antecipado; quem manda é a real)
+            let mut total_real_uncompressed: u64 = 0;
             let mut ranges: Vec<(usize, usize)> = Vec::new();
             // item 23: duplicado (sem caixa, como o Windows vê) e
             // conflito arquivo × pasta ("a" e "a/b") são recusados:
@@ -3330,6 +3474,9 @@ fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), St
                 }
                 // ZIP64 da entrada: valores reais no extra 0x0001,
                 // na ordem dos campos sentinela
+                let zip64_entry = uncompressed == 0xFFFF_FFFF
+                    || compressed == 0xFFFF_FFFF
+                    || local_off == 0xFFFF_FFFF;
                 if uncompressed == 0xFFFF_FFFF
                     || compressed == 0xFFFF_FFFF
                     || local_off == 0xFFFF_FFFF
@@ -3371,7 +3518,7 @@ fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), St
                 }
                 total_uncompressed =
                     total_uncompressed.saturating_add(uncompressed);
-                if total_uncompressed > 200 * 1024 * 1024 {
+                if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES {
                     return bad("ZIP descompacta para tamanho absurdo e foi recusado.");
                 }
                 if method == 0 && compressed != uncompressed
@@ -3379,12 +3526,17 @@ fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), St
                 {
                     return bad("ZIP corrompido (entrada sem compressão com tamanhos diferentes).");
                 }
-                // método desconhecido/AES (99): extrator comum não
-                // abre e o tamanho declarado não é conferível aqui
-                if !matches!(method, 0 | 8 | 9 | 12 | 14 | 93 | 95
-                             | 96 | 97 | 98)
-                {
-                    return bad("ZIP com método de compressão desconhecido foi recusado.");
+                // item 3: só stored/deflate são infláveis e
+                // conferíveis aqui (flate2 já é dependência);
+                // método exótico (bzip2/LZMA/zstd/AES...) ou
+                // entrada criptografada não entra sem conferência
+                // do tamanho real — era o caminho do zip-bomb com
+                // cabeçalho mentiroso.
+                if flags & 0x1 != 0 {
+                    return bad("ZIP com entrada criptografada foi recusado (não dá para conferir o conteúdo).");
+                }
+                if !matches!(method, 0 | 8) {
+                    return bad("ZIP com método de compressão que não dá para conferir foi recusado (só sem compressão ou deflate).");
                 }
                 let raw_name = &b[name_start..name_end];
                 if raw_name.is_empty() || raw_name.contains(&0) {
@@ -3495,6 +3647,26 @@ fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), St
                 {
                     return bad("ZIP com entrada divergente do cabeçalho local.");
                 }
+                // item 3 (irmao): extra ZIP64 do header LOCAL
+                // tambem declara tamanhos — divergente do central
+                // e polyglot p/ extrator que le o local
+                {
+                    let mut p = local + 30 + l_name_len;
+                    while p + 4 <= data_start {
+                        let tag = rd16(p);
+                        let len = rd16(p + 2) as usize;
+                        if p + 4 + len > data_start {
+                            return bad("ZIP corrompido.");
+                        }
+                        if tag == 0x0001 && len >= 16
+                            && (rd64(p + 4) != uncompressed
+                                || rd64(p + 12) != compressed)
+                        {
+                            return bad("ZIP com entrada divergente do cabeçalho local.");
+                        }
+                        p += 4 + len;
+                    }
+                }
                 let data_end = (data_start as u64)
                     .checked_add(compressed)
                     .filter(|e| *e <= cd_off)
@@ -3502,7 +3674,43 @@ fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), St
                         "ZIP com dados invadindo o diretório central."
                             .to_string()
                     })? as usize;
-                ranges.push((local, data_end));
+                // item 3: infla de verdade com teto e confere
+                // tamanho real + CRC contra o declarado
+                let real = zip_entry_real_size(
+                    method, flags, &b[data_start..data_end],
+                    uncompressed, rd32(pos + 16),
+                    MAX_ZIP_UNCOMPRESSED_BYTES
+                        .saturating_sub(total_real_uncompressed))?;
+                total_real_uncompressed += real;
+                // item 3 (irmao): data descriptor com assinatura
+                // declara CRC/tamanhos de novo depois dos dados —
+                // divergente do central/real e polyglot, e a faixa
+                // dele entra na conferencia de sobreposicao
+                let mut range_end = data_end;
+                if flags & 0x8 != 0
+                    && b[data_end..].starts_with(b"PK\x07\x08")
+                {
+                    let width = if zip64_entry { 8 } else { 4 };
+                    let desc_end = data_end + 4 + 4 + 2 * width;
+                    if desc_end > cd_off as usize {
+                        return bad("ZIP corrompido.");
+                    }
+                    let read_n = |at: usize| -> u64 {
+                        if width == 8 {
+                            rd64(at)
+                        } else {
+                            rd32(at) as u64
+                        }
+                    };
+                    if rd32(data_end + 4) != rd32(pos + 16)
+                        || read_n(data_end + 8) != compressed
+                        || read_n(data_end + 8 + width) != uncompressed
+                    {
+                        return bad("ZIP com entrada divergente do descritor de dados.");
+                    }
+                    range_end = desc_end;
+                }
+                ranges.push((local, range_end));
                 pos = entry_end;
             }
             if pos != cd_end {
@@ -3717,15 +3925,15 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 fn pin_digest(salt: &[u8], code: &str, iterations: u32) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(salt.len() + code.len());
+    // buffer reaproveitado: iterar não aloca por rodada (item 2)
+    let mut buf = Vec::with_capacity(salt.len() + code.len().max(32));
     buf.extend_from_slice(salt);
     buf.extend_from_slice(code.as_bytes());
     let mut digest = sha256(&buf);
     for _ in 1..iterations.max(1) {
-        let mut next = Vec::with_capacity(salt.len() + digest.len());
-        next.extend_from_slice(salt);
-        next.extend_from_slice(&digest);
-        digest = sha256(&next);
+        buf.truncate(salt.len());
+        buf.extend_from_slice(&digest);
+        digest = sha256(&buf);
     }
     digest
 }
@@ -3755,36 +3963,100 @@ fn pin_hash_needs_upgrade(stored: &str) -> bool {
     stored.starts_with("v1$")
 }
 
+/// Item 2 (pós-2.30.1): o registro guardado tem formato e tamanho
+/// de um hash que este servidor gera/gerou? Argon2 PHC com
+/// parâmetros sob teto (legítimo: m=19456, t=2, p=1, salt 16B,
+/// hash 32B) ou v1$ com salt/iteracões sob teto (legítimo: salt
+/// 16B, 20 mil iterações, hash 32B). Qualquer outra coisa —
+/// inclusive gigante — é inválida e nunca chega a gastar CPU ou
+/// memória. Vale p/ código pessoal e senhas do painel (mesmo
+/// formato) na normalização e na conferência.
+fn valid_stored_pin_hash(stored: &str) -> bool {
+    if stored.is_empty() || stored.len() > MAX_STORED_CREDENTIAL_LEN {
+        return false;
+    }
+    if stored.starts_with("$argon2") {
+        use argon2::password_hash::PasswordHash;
+        let Ok(parsed) = PasswordHash::new(stored) else { return false };
+        if !matches!(parsed.algorithm.as_str(),
+                     "argon2id" | "argon2i" | "argon2d")
+            || !matches!(parsed.version, None | Some(16) | Some(19))
+        {
+            return false;
+        }
+        let param = |name: &str| parsed.params.get_decimal(name).unwrap_or(0);
+        // tetos com folga sobre o legítimo, sem virar DoS de
+        // memória/CPU segurando a vaga de hash
+        if !(8..=32_768).contains(&param("m"))
+            || !(1..=4).contains(&param("t"))
+            || !(1..=2).contains(&param("p"))
+        {
+            return false;
+        }
+        // salt/hash presentes e de tamanho são (b64 do PHC:
+        // salt legítimo 22 chars, hash 43)
+        let salt_len = parsed.salt.map(|s| s.as_str().len()).unwrap_or(0);
+        let hash_len = parsed.hash.map(|h| h.len()).unwrap_or(0);
+        return (11..=88).contains(&salt_len)
+            && (16..=64).contains(&hash_len);
+    }
+    let mut parts = stored.split('$');
+    let (Some("v1"), Some(iterations), Some(salt), Some(hash), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next(),
+         parts.next())
+    else {
+        return false;
+    };
+    if iterations.is_empty() || iterations.len() > 6
+        || !iterations.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let Ok(iterations) = iterations.parse::<u32>() else { return false };
+    (1..=MAX_LEGACY_ITERATIONS).contains(&iterations)
+        && salt.len() >= 16
+        && salt.len() <= MAX_LEGACY_SALT_BYTES * 2
+        && hex_decode(salt).is_some()
+        && hash.len() == 64
+        && hex_decode(hash).is_some()
+}
+
+/// Hash SHA-256 em hex (segredo de aparelho, lápide, convite):
+/// exatamente 64 hex. Maiúscula é o mesmo valor (normalização
+/// rebaixa p/ minúscula, forma que a conferência gera).
+fn valid_sha256_hex_hash(stored: &str) -> bool {
+    stored.len() == 64
+        && stored.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Confere hash guardado contra o calculado sem deixar registro
+/// gigante virar laço gigante no const_time_eq (item 2): fora do
+/// formato, nem compara.
+fn stored_hash_eq(stored: &str, computed: &str) -> bool {
+    valid_sha256_hex_hash(stored) && const_time_eq(stored, computed)
+}
+
 /// Confere o código contra o registro. Aceita o formato novo
 /// (Argon2id PHC) e o antigo v1$ (migração transparente: quem chama
 /// regrava com make_pin_hash após o acerto). Candidato acima do teto
-/// nem é conferido; parâmetros absurdos num registro adulterado são
-/// recusados antes de gastar memória/CPU.
+/// nem é conferido; registro fora do formato/teto (item 2) é
+/// recusado antes de gastar memória/CPU.
 fn verify_pin_hash(stored: &str, code: &str) -> bool {
-    if code.len() > MAX_HASH_CANDIDATE_BYTES {
+    if code.len() > MAX_HASH_CANDIDATE_BYTES
+        || !valid_stored_pin_hash(stored)
+    {
         return false;
     }
     if stored.starts_with("$argon2") {
         use argon2::password_hash::{PasswordHash, PasswordVerifier};
         let Ok(parsed) = PasswordHash::new(stored) else { return false };
-        // tetos anti-DoS sobre os parâmetros gravados
-        let param = |name: &str| parsed.params.get_decimal(name).unwrap_or(0);
-        if param("m") > 65_536 || param("t") > 10 || param("p") > 4 {
-            return false;
-        }
         return argon2::Argon2::default()
             .verify_password(code.as_bytes(), &parsed).is_ok();
     }
     let parts: Vec<&str> = stored.split('$').collect();
-    if parts.len() != 4 || parts[0] != "v1" {
-        return false;
-    }
-    let iterations: u32 = match parts[1].parse() {
-        Ok(n) if (1..=1_000_000).contains(&n) => n,
-        _ => return false,
-    };
+    let iterations: u32 = parts[1].parse().unwrap_or(0);
     let (salt, expected) = match (hex_decode(parts[2]), hex_decode(parts[3])) {
-        (Some(s), Some(e)) if !s.is_empty() && e.len() == 32 => (s, e),
+        (Some(s), Some(e)) => (s, e),
         _ => return false,
     };
     let digest = pin_digest(&salt, code, iterations);
@@ -3826,10 +4098,11 @@ fn device_secret_hash(token: &str) -> String {
 }
 
 fn verify_device_secret(stored_hash: &str, token: &str) -> bool {
-    !stored_hash.is_empty()
-        && !token.is_empty()
+    // item 2: registro fora do formato nem compara (hash gigante
+    // não vira laço gigante no const_time_eq)
+    !token.is_empty()
         && token.len() <= 256
-        && const_time_eq(&device_secret_hash(token), stored_hash)
+        && stored_hash_eq(stored_hash, &device_secret_hash(token))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4036,7 +4309,7 @@ fn check_invite(
     // mesmas recusas do resgate, sem clonar o data.json inteiro
     let hash = invite_code_hash(code);
     let invite = data.invites.iter()
-        .find(|i| const_time_eq(&i.code_hash, &hash))
+        .find(|i| stored_hash_eq(&i.code_hash, &hash))
         .ok_or(("invite_invalid",
             "Código de convite não reconhecido. Confira o código e tente de novo.".to_string()))?;
     if invite.revoked {
@@ -4069,7 +4342,7 @@ fn redeem_invite_inner(
 ) -> Result<InviteRedeem, (&'static str, String)> {
     let hash = invite_code_hash(code);
     let invite = data.invites.iter_mut()
-        .find(|i| const_time_eq(&i.code_hash, &hash))
+        .find(|i| stored_hash_eq(&i.code_hash, &hash))
         .ok_or(("invite_invalid",
             "Código de convite não reconhecido. Confira o código e tente de novo.".to_string()))?;
     if invite.revoked {
@@ -4106,7 +4379,7 @@ fn invite_bound_ok(data: &PersistedData, code: &str, user_id: &str, now: i64) ->
     }
     let hash = invite_code_hash(code);
     data.invites.iter().any(|i| {
-        const_time_eq(&i.code_hash, &hash)
+        stored_hash_eq(&i.code_hash, &hash)
             && !i.revoked
             && (i.expires_at == 0 || i.expires_at > now)
             && i.bound_user_ids.iter().any(|id| id == user_id)
@@ -6359,6 +6632,29 @@ fn permission_for_action(action: &str) -> Option<&'static str> {
         _ => None, // ban, senhas, backup, cargos, automod, sessões... só dono
     }
 }
+/// Item 14 (pós-2.30.1): a permissão do moderador vale AGORA,
+/// neste estado dos dados? Conferida no início do owner_action E
+/// de novo sob a trava que aplica a ação (commit) — cargo
+/// revogado/editado ou código removido entre o início e a
+/// aplicação (janela de ms; no snapshot, o sono da fila + a
+/// montagem) não conclui a ação com a permissão velha.
+fn moderator_action_allowed(
+    data: &PersistedData,
+    name: &str,
+    is_owner: bool,
+    action: &str,
+) -> bool {
+    if is_owner {
+        return true;
+    }
+    match permission_for_action(action) {
+        Some("") => is_moderator(data, name, false),
+        Some(perm) => has_permission(data, name, false, perm),
+        None => false,
+    }
+}
+const MODERATOR_PERMISSION_LOST: &str =
+    "Você não tem permissão para isso. Peça ao dono do servidor.";
 fn upload_id_from_url(url: &str) -> Option<String> {
     url.strip_prefix("/uploads/")
         .filter(|id| !id.is_empty() && id.len() <= 64)
@@ -8149,6 +8445,18 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
             if let Some(banner) = &mut p.banner {
                 changed |= truncate_chars(banner, 256);
             }
+            // item 2: hash de código fora do formato/teto vira
+            // registro curto inválido — presente (apelido continua
+            // travado até o dono resgatar), sem o peso nem o custo
+            // do registro gigante adulterado. Apagar abriria o
+            // apelido p/ qualquer um (fail-open).
+            if let Some(hash) = &p.pin_hash {
+                if !valid_stored_pin_hash(hash) {
+                    p.pin_hash =
+                        Some(INVALID_CREDENTIAL_RECORD.to_string());
+                    changed = true;
+                }
+            }
         }
     }
     rekey!(data.user_roles);
@@ -8172,7 +8480,10 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
     rekey!(data.known_devices);
     for devices in data.known_devices.values_mut() {
         let before = devices.len();
-        devices.retain(|d| !d.is_empty() && d.len() <= 128);
+        // impressão de aparelho: 16 hex (legado) ou 32 hex
+        devices.retain(|d| (d.len() == 16 || d.len() == 32)
+            && d.bytes().all(|b| b.is_ascii_hexdigit()
+                && !b.is_ascii_uppercase()));
         devices.truncate(MAX_KNOWN_DEVICES);
         changed |= devices.len() != before;
     }
@@ -8476,9 +8787,19 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
         }
         let mut seen: HashSet<String> = HashSet::new();
         let before = data.invites.len();
-        data.invites.retain(|i| !i.id.is_empty() && seen.insert(i.id.clone()));
+        // item 2: convite sem hash SHA-256 válido é morto (código
+        // nenhum confere) e sai; maiúscula rebaixa p/ a forma que
+        // a conferência gera
+        data.invites.retain(|i| !i.id.is_empty()
+            && valid_sha256_hex_hash(&i.code_hash)
+            && seen.insert(i.id.clone()));
         changed |= data.invites.len() != before;
         for inv in data.invites.iter_mut() {
+            let lower = inv.code_hash.to_ascii_lowercase();
+            if lower != inv.code_hash {
+                inv.code_hash = lower;
+                changed = true;
+            }
             // item 1: qualquer ajuste aqui marca changed — antes
             // uses/max_uses/bound/carimbos mexiam sem marcar e a
             // normalizacao nunca era gravada (repetia a cada subida)
@@ -8531,13 +8852,35 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
             changed = true;
         }
     }
-    // segredos de aparelho/lápides: só hash hex de 64
+    // segredos de aparelho/lápides: só hash hex de 64 (item 2)
     {
-        let is_hash = |h: &str| h.len() == 64
-            && h.chars().all(|c| c.is_ascii_hexdigit());
+        let is_hash = valid_sha256_hex_hash;
+        // chave fora do formato de user_id não é apresentável:
+        // sai. Hash inválido com user_id válido vira LÁPIDE em vez
+        // de sumir — sumir reabriria a reivindicação TOFU do
+        // user_id público (fail-open); lápide mantém fail-closed.
+        let invalid: Vec<String> = data.device_secrets.iter()
+            .filter(|(k, v)| valid_user_id(k) && !is_hash(&v.hash))
+            .map(|(k, _)| k.clone()).collect();
+        for key in invalid {
+            data.device_secrets.remove(&key);
+            let tomb = device_secret_hash(&key);
+            if !data.device_secret_tombstones.contains(&tomb) {
+                data.device_secret_tombstones.push(tomb);
+            }
+            changed = true;
+        }
         let before = data.device_secrets.len();
-        data.device_secrets.retain(|_, v| is_hash(&v.hash));
+        data.device_secrets.retain(|k, v| valid_user_id(k)
+            && is_hash(&v.hash));
         changed |= data.device_secrets.len() != before;
+        for v in data.device_secrets.values_mut() {
+            let lower = v.hash.to_ascii_lowercase();
+            if lower != v.hash {
+                v.hash = lower;
+                changed = true;
+            }
+        }
         for v in data.device_secrets.values_mut() {
             v.created_at = sane_timestamp(v.created_at, now);
             v.last_seen_at = sane_timestamp(v.last_seen_at, now);
@@ -8556,21 +8899,51 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
             }
             changed = true;
         }
+        for tomb in data.device_secret_tombstones.iter_mut() {
+            let lower = tomb.to_ascii_lowercase();
+            if lower != *tomb {
+                *tomb = lower;
+                changed = true;
+            }
+        }
         let mut seen: HashSet<String> = HashSet::new();
+        let before_tombs = data.device_secret_tombstones.len();
         data.device_secret_tombstones
             .retain(|t| is_hash(t) && seen.insert(t.clone()));
+        changed |= data.device_secret_tombstones.len() != before_tombs;
         if data.device_secret_tombstones.len() > MAX_DEVICE_TOMBSTONES {
             let excess = data.device_secret_tombstones.len() - MAX_DEVICE_TOMBSTONES;
             data.device_secret_tombstones.drain(0..excess);
             changed = true;
         }
     }
-    // push: strings com teto e endpoint válido já na abertura (47)
+    // item 2: senhas do painel e chave VAPID guardadas. Hash de
+    // senha fora do formato/teto vira registro curto inválido
+    // (presente: servidor/dono continua travado, sem custo do
+    // registro gigante; apagar abriria o servidor). VAPID
+    // inválida some e ensure_vapid gera outra na subida.
+    for slot in [&mut data.server_password_hash,
+                 &mut data.owner_password_hash] {
+        if let Some(hash) = slot.as_deref() {
+            if !valid_stored_pin_hash(hash) {
+                *slot = Some(INVALID_CREDENTIAL_RECORD.to_string());
+                changed = true;
+            }
+        }
+    }
+    if let Some(priv_b64) = &data.vapid_private {
+        if !valid_vapid_private(priv_b64) {
+            data.vapid_private = None;
+            changed = true;
+        }
+    }
+    // push: strings com teto, endpoint válido e chaves utilizáveis
+    // já na abertura (47 + item 15: ponto fora da curva/auth
+    // inválida não ocupa vaga do apelido)
     for list in data.push_subs.values_mut() {
         let before = list.len();
         list.retain(|sub| sub.endpoint.len() <= MAX_PUSH_ENDPOINT_LEN
-            && sub.p256dh.len() <= MAX_PUSH_KEY_LEN
-            && sub.auth.len() <= MAX_PUSH_AUTH_LEN
+            && valid_push_sub_keys(sub)
             && valid_push_endpoint(&sub.endpoint));
         changed |= list.len() != before;
         let mut seen: HashSet<String> = HashSet::new();
@@ -15358,8 +15731,28 @@ fn p256_public_bytes(secret: &p256::SecretKey) -> Vec<u8> {
     p256::Sec1Point::from(secret.public_key()).as_ref().to_vec()
 }
 
+/// Item 2 (pós-2.30.1): privada VAPID guardada válida é
+/// base64url de um escalar P-256 de 32 bytes (43 chars, 44 com
+/// padding). Teto ANTES de decodificar/hash: string gigante de
+/// data.json adulterado não vira alocação nem SHA-256 gigante a
+/// cada /api/config. Inválida = tratada como ausente (normalização
+/// apaga, ensure_vapid gera outra).
+fn valid_vapid_private(private_b64: &str) -> bool {
+    if private_b64.len() > 48 {
+        return false;
+    }
+    match b64url_decode(private_b64) {
+        Some(raw) => raw.len() == 32
+            && p256::SecretKey::from_slice(&raw).is_ok(),
+        None => false,
+    }
+}
+
 /// Chave pública VAPID (base64url) a partir da privada guardada.
 fn vapid_public_b64(private_b64: &str) -> Option<String> {
+    if !valid_vapid_private(private_b64) {
+        return None;
+    }
     let raw = b64url_decode(private_b64)?;
     let secret = p256::SecretKey::from_slice(&raw).ok()?;
     Some(b64url_encode(&p256_public_bytes(&secret)))
@@ -15373,6 +15766,11 @@ fn vapid_public_b64_cached(private_b64: &str) -> Option<String> {
         std::sync::Mutex<Option<(String, String)>>,
     > = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    // item 2: nem o hash da impressão digital roda sobre string
+    // gigante guardada
+    if !valid_vapid_private(private_b64) {
+        return None;
+    }
     let fingerprint = hex_encode(&sha256(private_b64.as_bytes()));
     if let Some((fp, public)) = &*lock_std(cache) {
         if *fp == fingerprint {
@@ -15464,6 +15862,9 @@ fn valid_push_endpoint(endpoint: &str) -> bool {
 fn vapid_jwt(private_b64: &str, endpoint: &str, now_s: i64) -> Option<String> {
     use p256::ecdsa::{signature::Signer, SigningKey};
     let origin = endpoint_origin(endpoint)?;
+    if !valid_vapid_private(private_b64) {
+        return None;
+    }
     let raw = b64url_decode(private_b64)?;
     let signing = SigningKey::from_slice(&raw).ok()?;
     let header = b64url_encode(br#"{"typ":"JWT","alg":"ES256"}"#);
@@ -15480,6 +15881,33 @@ fn vapid_jwt(private_b64: &str, endpoint: &str, now_s: i64) -> Option<String> {
         signing_input,
         b64url_encode(signature.to_bytes().as_slice())
     ))
+}
+
+/// Item 15 (pós-2.30.1): p256dh válido é ponto P-256 DE VERDADE
+/// (65 bytes não comprimidos, na curva), não só tamanho+0x04.
+/// Ponto fora da curva nunca cifra: a inscrição ocupava vaga do
+/// apelido para sempre, sem nunca morrer no envio.
+fn valid_push_p256dh(p256dh: &str) -> bool {
+    if p256dh.len() > MAX_PUSH_KEY_LEN {
+        return false;
+    }
+    match b64url_decode(p256dh) {
+        Some(raw) => raw.len() == 65 && raw[0] == 0x04
+            && p256::PublicKey::from_sec1_bytes(&raw).is_ok(),
+        None => false,
+    }
+}
+/// Auth do Web Push: segredo base64url de 16..=64 bytes.
+fn valid_push_auth(auth: &str) -> bool {
+    auth.len() <= MAX_PUSH_AUTH_LEN
+        && b64url_decode(auth)
+            .map(|b| (16..=64).contains(&b.len()))
+            .unwrap_or(false)
+}
+/// Chaves da inscrição utilizáveis p/ cifrar (inscrição, abertura
+/// e envio conferem o mesmo critério).
+fn valid_push_sub_keys(sub: &PushSub) -> bool {
+    valid_push_p256dh(&sub.p256dh) && valid_push_auth(&sub.auth)
 }
 
 /// Cifra o payload para o aparelho (RFC 8291, aes128gcm).
@@ -15645,6 +16073,15 @@ async fn send_push_to_name_filtered(
             // morta/inválida não queima o teto por minuto de quem
             // tem aparelho válido esperando no mesmo lote
             if !valid_push_endpoint(&sub.endpoint) {
+                dead.push(sub.endpoint.clone());
+                continue;
+            }
+            // item 15: inscrição com chave inutilizável (ponto
+            // fora da curva/auth inválida, ex.: guardada antes
+            // desta conferência) morre aqui e libera a vaga —
+            // antes o push_encrypt falhava em silêncio p/ sempre.
+            // Falha de JWT/VAPID continua NÃO matando inscrição.
+            if !valid_push_sub_keys(sub) {
                 dead.push(sub.endpoint.clone());
                 continue;
             }
@@ -16247,7 +16684,7 @@ fn upload_commit_refusal(
     }
     if !identity.invite_hash.is_empty() {
         let invite_ok = data.invites.iter().any(|i| {
-            const_time_eq(&i.code_hash, &identity.invite_hash)
+            stored_hash_eq(&i.code_hash, &identity.invite_hash)
                 && !i.revoked
                 && (i.expires_at == 0 || i.expires_at > now)
                 && i.bound_user_ids.iter().any(|id| id == &identity.user_id)
@@ -17514,7 +17951,7 @@ fn upload_session_still_valid(
     }
     if !session.invite_hash.is_empty() {
         let invite_ok = data.invites.iter().any(|i| {
-            const_time_eq(&i.code_hash, &session.invite_hash)
+            stored_hash_eq(&i.code_hash, &session.invite_hash)
                 && !i.revoked
                 && (i.expires_at == 0 || i.expires_at > now)
                 && i.bound_user_ids.iter().any(|id| id == &session.user_id)
@@ -23790,11 +24227,11 @@ async fn handle_event(
             let auth = v.get("auth").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
             // Etapa C (47): teto de tamanho ANTES de decodificar —
             // string inflada não vira alocação nem fica guardada.
+            // item 15: ponto P-256 na curva de verdade, não só
+            // 65 bytes com 0x04 (fora da curva nunca recebe push)
             let keys_ok = endpoint.len() <= MAX_PUSH_ENDPOINT_LEN
-                && p256dh.len() <= MAX_PUSH_KEY_LEN
-                && auth.len() <= MAX_PUSH_AUTH_LEN
-                && b64url_decode(&p256dh).map(|b| b.len() == 65 && b[0] == 0x04).unwrap_or(false)
-                && b64url_decode(&auth).map(|b| (16..=64).contains(&b.len())).unwrap_or(false);
+                && valid_push_p256dh(&p256dh)
+                && valid_push_auth(&auth);
             if !valid_push_endpoint(&endpoint) || !keys_ok {
                 send_direct(state, &s.client_id, err_json(
                     "Não consegui ativar as notificações neste aparelho (inscrição inválida do navegador)."));
@@ -24441,17 +24878,15 @@ async fn handle_event(
             if !s.is_owner {
                 let allowed = {
                     let data = state.data.lock().await;
-                    match permission_for_action(action) {
-                        Some("") => is_moderator(&data, &s.name, false),
-                        Some(perm) => has_permission(&data, &s.name, false, perm),
-                        None => false,
-                    }
+                    moderator_action_allowed(&data, &s.name, false, action)
                 };
                 if !allowed {
                     send_direct(state, &s.client_id, err_json(
-                        "Você não tem permissão para isso. Peça ao dono do servidor."));
+                        MODERATOR_PERMISSION_LOST));
                     return true;
                 }
+                // item 14: esta é só a conferência inicial; cada
+                // ação reconfere sob a trava que aplica (commit)
                 // item 21: manage_channels não apaga/renomeia/mexe em
                 // canal privado que a pessoa nem pode ver (nem
                 // confirma que ele existe)
@@ -24570,7 +25005,28 @@ async fn handle_event(
                             }
                         }
                     }
-                    let afk_id = { state.data.lock().await.server.afk_channel_id.clone() };
+                    // item 14: commit sob a trava de dados segurada
+                    // durante a aplicacao nos clientes (ordem
+                    // dados -> clientes, como no typing): permissao,
+                    // hierarquia, visibilidade das salas e destino
+                    // sao os de AGORA, e revogar o cargo no meio nao
+                    // atravessa a aplicacao.
+                    let commit_data = state.data.lock().await;
+                    if !moderator_action_allowed(
+                        &commit_data, &s.name, s.is_owner, action)
+                    {
+                        send_direct(state, &s.client_id, err_json(
+                            MODERATOR_PERMISSION_LOST));
+                        return true;
+                    }
+                    let afk_id = commit_data.server.afk_channel_id.clone();
+                    if action == "move" {
+                        let chan = commit_data.channels.iter()
+                            .find(|c| c.id == dest);
+                        dest_user_limit =
+                            chan.map(|c| c.user_limit).unwrap_or(0);
+                        dest_is_afk = is_afk_room(&commit_data, dest);
+                    }
                     let mut notice: Option<(String, String)> = None; // (client_id, json)
                     let mut call_room_to_end: Option<String> = None; // item 27
                     let mut refusal: Option<String> = None;
@@ -24618,8 +25074,63 @@ async fn handle_event(
                                         &target_user_id,
                                     )
                                 } else { 0 };
+                                // item 14: hierarquia/visibilidade/
+                                // destino reconferidos no commit, com
+                                // o alvo e as salas de agora
+                                let commit_refusal: Option<String> =
+                                    if s.is_owner {
+                                        None
+                                    } else {
+                                        let invisible = |room: &str| {
+                                            commit_data.channels.iter()
+                                                .find(|c| c.id == room)
+                                                .map(|c| c.private
+                                                    && !can_view_channel(
+                                                        &commit_data, c,
+                                                        &s.name, false))
+                                                .unwrap_or(false)
+                                        };
+                                        hierarchy_refusal(
+                                            &commit_data, &s.name, false,
+                                            &target_name, target_owner)
+                                        .or_else(|| {
+                                            if target_chan.as_deref()
+                                                .map(invisible)
+                                                .unwrap_or(false)
+                                            {
+                                                Some("Pessoa não encontrada (talvez tenha saído).".to_string())
+                                            } else if action == "move"
+                                                && invisible(dest)
+                                            {
+                                                Some("Canal de voz de destino inválido.".to_string())
+                                            } else if action == "move" {
+                                                match commit_data.channels
+                                                    .iter()
+                                                    .find(|c| c.id == dest)
+                                                {
+                                                    Some(ch)
+                                                        if ch.kind == "voice"
+                                                        && (!ch.private
+                                                            || can_view_channel(
+                                                                &commit_data,
+                                                                ch,
+                                                                &target_name,
+                                                                target_owner)) =>
+                                                        None,
+                                                    Some(ch)
+                                                        if ch.kind == "voice" =>
+                                                        Some("Essa sala é privada e a pessoa não tem cargo autorizado para entrar nela.".to_string()),
+                                                    _ => Some("Canal de voz de destino inválido.".to_string()),
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    };
                                 if !owner_can_act(true, target_owner, target_id == s.client_id) {
                                     refusal = Some("Não dá para fazer isso com outro dono (nem consigo mesmo).".to_string());
+                                } else if let Some(msg) = commit_refusal {
+                                    refusal = Some(msg);
                                 } else if already {
                                     // nada a fazer
                                 } else if action == "move" && target_chan.is_none() {
@@ -24728,6 +25239,26 @@ async fn handle_event(
                             );
                         }
                     }
+                    // item 14: o silêncio que sobrevive à reconexão
+                    // entra ainda sob a trava do commit
+                    if refusal.is_none() && !already {
+                        if let Some((target_name, _)) = &log_target {
+                            let mut silenced =
+                                lock_std(&state.server_silenced);
+                            match action {
+                                "server_mute" =>
+                                    set_server_silence(&mut silenced, target_name, Some(true), None),
+                                "server_unmute" =>
+                                    set_server_silence(&mut silenced, target_name, Some(false), None),
+                                "server_deafen" =>
+                                    set_server_silence(&mut silenced, target_name, None, Some(true)),
+                                "server_undeafen" =>
+                                    set_server_silence(&mut silenced, target_name, None, Some(false)),
+                                _ => {}
+                            }
+                        }
+                    }
+                    drop(commit_data);
                     if already && refusal.is_none() {
                         return true;
                     }
@@ -24739,20 +25270,6 @@ async fn handle_event(
                         send_direct(state, &tid, payload);
                     }
                     if let Some((target_name, target_user_id)) = log_target {
-                        {
-                            let mut silenced = lock_std(&state.server_silenced);
-                            match action {
-                                "server_mute" =>
-                                    set_server_silence(&mut silenced, &target_name, Some(true), None),
-                                "server_unmute" =>
-                                    set_server_silence(&mut silenced, &target_name, Some(false), None),
-                                "server_deafen" =>
-                                    set_server_silence(&mut silenced, &target_name, None, Some(true)),
-                                "server_undeafen" =>
-                                    set_server_silence(&mut silenced, &target_name, None, Some(false)),
-                                _ => {}
-                            }
-                        }
                         let detail = if action == "move" {
                             format!("para o canal {}", dest)
                         } else {
@@ -24783,6 +25300,14 @@ async fn handle_event(
                             Some(c) => c,
                             None => return true,
                         };
+                        // item 14: permissao reconferida no commit
+                        if !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         // item 10: canal que virou privado entre a
                         // pre-checagem e aqui nao e apagado por
                         // moderador que nem o ve mais
@@ -24885,6 +25410,14 @@ async fn handle_event(
                             Some(k) => k,
                             None => return true,
                         };
+                        // item 14: permissao reconferida no commit
+                        if !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         if !s.is_owner && !data.channels.iter()
                             .find(|c| c.id == channel_id)
                             .map(|c| can_view_channel(
@@ -24971,31 +25504,30 @@ async fn handle_event(
                         send_direct(state, &s.client_id, err_json(msg));
                         return true;
                     }
-                    // hierarquia de cargos (2.8.0)
-                    if !s.is_owner {
-                        let refusal = {
-                            let data = state.data.lock().await;
-                            hierarchy_refusal(&data, &s.name, false, &target_name, is_known_owner_name(&data, &target_name))
-                        };
-                        if let Some(msg) = refusal {
-                            send_direct(state, &s.client_id, err_json(&msg));
-                            return true;
-                        }
-                    }
-                    // item 10: hierarquia de novo no instante de
-                    // aplicar (cargo do alvo pode ter subido no meio)
-                    if !s.is_owner {
-                        let refusal = {
-                            let data = state.data.lock().await;
-                            hierarchy_refusal(&data, &s.name, false, &target_name, is_known_owner_name(&data, &target_name))
-                        };
-                        if let Some(msg) = refusal {
-                            send_direct(state, &s.client_id, err_json(&msg));
-                            return true;
-                        }
-                    }
                     let until = now_ms() + KICK_MINUTES * 60 * 1000;
                     {
+                        // item 14: commit do kick — permissao e
+                        // hierarquia conferidas sob a mesma trava
+                        // que registra a expulsao (desconectar depois
+                        // e consequencia do commit, nao outra acao)
+                        let data = state.data.lock().await;
+                        if !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
+                        if !s.is_owner {
+                            if let Some(msg) = hierarchy_refusal(
+                                &data, &s.name, false, &target_name,
+                                is_known_owner_name(&data, &target_name))
+                            {
+                                send_direct(state, &s.client_id,
+                                    err_json(&msg));
+                                return true;
+                            }
+                        }
                         let mut kicked = lock_std(&state.kicked);
                         kicked.insert(
                             kick_key(&target_name, &target_user_id),
@@ -25482,8 +26014,34 @@ async fn handle_event(
                         return true;
                     }
                     s.recent_admin.push(now);
+                    // item 14: o sono da fila pode durar ate
+                    // SNAPSHOT_MAX_WAIT_MS e a montagem e pesada —
+                    // permissao revogada nesse meio nao recebe o
+                    // painel: reconfere antes de montar e, sob a
+                    // trava, no instante de entregar.
+                    if !s.is_owner {
+                        let data = state.data.lock().await;
+                        if !moderator_action_allowed(
+                            &data, &s.name, false, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
+                    }
                     let snapshot = build_admin_snapshot(state, &s.name, s.is_owner).await;
-                    send_direct(state, &s.client_id, snapshot.to_string());
+                    {
+                        let data = state.data.lock().await;
+                        if moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id,
+                                snapshot.to_string());
+                        } else {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                        }
+                    }
                 }
                 // --- painel: desconectar do servidor (sem expulsar) ------
                 "disconnect" => {
@@ -25570,6 +26128,14 @@ async fn handle_event(
                     };
                     let channel = {
                         let mut data = state.data.lock().await;
+                        // item 14: permissao reconferida no commit
+                        if !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         if data.channels.len() >= MAX_CHANNELS {
                             send_direct(state, &s.client_id, err_json("Limite de canais atingido."));
                             return true;
@@ -26377,6 +26943,14 @@ async fn handle_event(
                     let cat_id = v.get("category_id").and_then(|x| x.as_str()).unwrap_or("");
                     let result = {
                         let mut data = state.data.lock().await;
+                        // item 14: permissao reconferida no commit
+                        if !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         if data.categories.iter().any(|c| c.id != cat_id
                             && c.name.eq_ignore_ascii_case(&name)) {
                             Err("Já existe uma categoria com esse nome.".to_string())
@@ -26421,6 +26995,14 @@ async fn handle_event(
                     let cat_id = v.get("category_id").and_then(|x| x.as_str()).unwrap_or("");
                     let removed = {
                         let mut data = state.data.lock().await;
+                        // item 14: permissao reconferida no commit
+                        if !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         let removed = delete_category(&mut data, cat_id);
                         if let Some(cat) = &removed {
                             push_owner_log(&mut data, owner_log_entry(
@@ -26450,6 +27032,14 @@ async fn handle_event(
                     let index = v.get("index").and_then(|x| x.as_u64()).unwrap_or(usize::MAX as u64) as usize;
                     let ok = {
                         let mut data = state.data.lock().await;
+                        // item 14: permissao reconferida no commit
+                        if !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         let visible = s.is_owner || data.channels.iter()
                             .find(|c| c.id == channel_id)
                             .map(|c| can_view_channel(
@@ -26479,6 +27069,14 @@ async fn handle_event(
                         .unwrap_or_default();
                     {
                         let mut data = state.data.lock().await;
+                        // item 14: permissao reconferida no commit
+                        if !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         if reorder_categories(&mut data, &ids) {
                             mark_dirty_now(state);
                         }
@@ -26494,6 +27092,14 @@ async fn handle_event(
                     let topic = sanitize_topic(v.get("topic").and_then(|x| x.as_str()).unwrap_or(""));
                     let updated = {
                         let mut data = state.data.lock().await;
+                        // item 14: permissao reconferida no commit
+                        if !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         let kind = data.channels.iter()
                             .find(|c| c.id == channel_id).map(|c| c.kind.clone());
                         let patch = match kind.as_deref()
@@ -26603,6 +27209,14 @@ async fn handle_event(
                         .unwrap_or_default();
                     let result = {
                         let mut data = state.data.lock().await;
+                        // item 14: permissao reconferida no commit
+                        if !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         let valid: HashSet<String> =
                             data.roles.iter().map(|r| r.id.clone()).collect();
                         let mut allowed: Vec<String> = allowed_raw;
@@ -26685,6 +27299,14 @@ async fn handle_event(
                         .unwrap_or(0).clamp(0, MAX_SLOWMODE_SECS);
                     let result = {
                         let mut data = state.data.lock().await;
+                        // item 14: permissao reconferida no commit
+                        if !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         let patch = match parse_channel_field_patch(v, &data, "text") {
                             Ok(p) => p,
                             Err(msg) => {
@@ -26739,6 +27361,14 @@ async fn handle_event(
                     let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
                     let result = {
                         let mut data = state.data.lock().await;
+                        // item 14: permissao reconferida no commit
+                        if !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         let kind = data.channels.iter()
                             .find(|c| c.id == channel_id).map(|c| c.kind.clone());
                         let visible = s.is_owner || data.channels.iter()
@@ -26826,6 +27456,14 @@ async fn handle_event(
                     if action == "untimeout" {
                         let removed = {
                             let mut data = state.data.lock().await;
+                            // item 14: permissao no commit
+                            if !moderator_action_allowed(
+                                &data, &s.name, s.is_owner, action)
+                            {
+                                send_direct(state, &s.client_id,
+                                    err_json(MODERATOR_PERMISSION_LOST));
+                                return true;
+                            }
                             if !s.is_owner {
                                 if let Some(msg) = hierarchy_refusal(
                                     &data, &s.name, false, &target_name,
@@ -26874,6 +27512,14 @@ async fn handle_event(
                     let until = now_ms() + minutes * 60_000;
                     {
                         let mut data = state.data.lock().await;
+                        // item 14: permissao no commit
+                        if !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id,
+                                err_json(MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         if !s.is_owner {
                             if let Some(msg) = hierarchy_refusal(
                                 &data, &s.name, false, &target_name,
@@ -26903,31 +27549,31 @@ async fn handle_event(
                                 if reason.is_empty() { String::new() }
                                 else { format!(": {}", reason) })));
                         mark_dirty_now(state);
-                    }
-                    // item 3: castigo tira da voz na hora e encerra
-                    // chamada DM (não fica sinalizando mídia)
-                    {
-                        // item 26 (2.20.0): castigo só pelo apelido
-                        // (painel do moderador, sem user_id) também
-                        // tira da voz — casa apelido OU aparelho,
-                        // igual ao timeout_of_identity. Dono com o
-                        // mesmo apelido não cai.
-                        let mut clients = state.clients.lock().await;
-                        let mut gone: Vec<String> = Vec::new();
-                        for c in clients.values_mut() {
-                            if !c.presence.is_owner
-                                && !c.presence.name.is_empty()
-                                && (profile_key(&c.presence.name)
-                                        == profile_key(&target_name)
-                                    || (!target_user_id.is_empty()
-                                        && c.presence.user_id == target_user_id))
-                                && c.presence.voice_channel.is_some()
-                            {
-                                gone.push(c.presence.id.clone());
-                                clear_voice_presence(c);
+                        // item 3 + 14: castigo tira da voz na hora,
+                        // ainda sob a trava do commit (dados ->
+                        // clientes); encerrar chamada DM é depois.
+                        // Item 26 (2.20.0): castigo só pelo apelido
+                        // também tira — casa apelido OU aparelho;
+                        // dono com o mesmo apelido não cai.
+                        {
+                            let mut clients = state.clients.lock().await;
+                            let mut gone: Vec<String> = Vec::new();
+                            for c in clients.values_mut() {
+                                if !c.presence.is_owner
+                                    && !c.presence.name.is_empty()
+                                    && (profile_key(&c.presence.name)
+                                            == profile_key(&target_name)
+                                        || (!target_user_id.is_empty()
+                                            && c.presence.user_id
+                                                == target_user_id))
+                                    && c.presence.voice_channel.is_some()
+                                {
+                                    gone.push(c.presence.id.clone());
+                                    clear_voice_presence(c);
+                                }
                             }
+                            purge_watching(&mut clients, &gone);
                         }
-                        purge_watching(&mut clients, &gone);
                     }
                     end_dm_calls_for_names(
                         state, std::slice::from_ref(&target_name), "encerrada").await;
@@ -33069,10 +33715,11 @@ mod tests {
         lock_std(&state.kicked).clear();
         // convite: vinculado vale, revogado/expirado/desvinculado nao
         let mut session = base.clone();
-        session.invite_hash = "hash-convite".into();
+        session.invite_hash = invite_code_hash("FST-COOKIE");
         assert!(!upload_session_still_valid(&state, &data, &session, now));
         data.invites.push(Invite {
-            id: "i1".into(), code_hash: "hash-convite".into(),
+            id: "i1".into(),
+            code_hash: invite_code_hash("FST-COOKIE"),
             bound_user_ids: vec!["u-ze".into()],
             ..Default::default()
         });
@@ -33274,7 +33921,7 @@ mod tests {
         let mut data = default_data();
         data.invites.push(Invite {
             id: "conv1".into(), label: "Amigos".into(),
-            code_hash: "hash".into(), created_by: "Rafa".into(),
+            code_hash: invite_code_hash("FST-TESTE"), created_by: "Rafa".into(),
             created_at: now, expires_at: now + 30 * day,
             max_uses: 0, uses: 0, revoked: false,
             bound_user_ids: vec![],
@@ -33917,5 +34564,351 @@ mod tests {
         }
         assert_eq!(guard.check_text(true, 128 * 1024, 64 * 1024, 1_000),
                    FrameDecision::Close);
+    }
+
+    // --- auditoria pos-2.30.1 (servidor): itens 2, 3, 14, 15 ---
+
+    #[test]
+    fn credencial_guardada_gigante_ou_fora_do_formato_nao_trava() {
+        // item 2: salt v1$ gigante x iteracoes no teto antigo era
+        // DoS segurando a vaga de hash; agora invalido de imediato
+        let giant_salt = format!("v1$1000000${}${}",
+            "ab".repeat(100 * 1024), "cd".repeat(32));
+        assert!(!valid_stored_pin_hash(&giant_salt));
+        assert!(!verify_pin_hash(&giant_salt, "codigo"));
+        let many_iters = format!("v1${}${}${}",
+            MAX_LEGACY_ITERATIONS + 1, "ab".repeat(16), "cd".repeat(32));
+        assert!(!valid_stored_pin_hash(&many_iters));
+        let legacy_ok = format!("v1$20000${}${}",
+            "ab".repeat(16), "cd".repeat(32));
+        assert!(valid_stored_pin_hash(&legacy_ok));
+        assert!(valid_stored_pin_hash(&make_pin_hash("codigo-123")));
+        // Argon2 com parametros acima do teto ou registro gigante
+        for evil in [
+            "$argon2id$v=19$m=32769,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "$argon2id$v=19$m=19456,t=5,p=1$c2FsdHNhbHRzYWx0c2FsdA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "$argon2id$v=19$m=19456,t=2,p=3$c2FsdHNhbHRzYWx0c2FsdA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ] {
+            assert!(!valid_stored_pin_hash(evil), "{evil}");
+            assert!(!verify_pin_hash(evil, "codigo"));
+        }
+        assert!(!valid_stored_pin_hash(&"x".repeat(100_000)));
+        // hash hex gigante nao vira laco gigante na comparacao
+        assert!(!verify_device_secret(&"a".repeat(100_000), "token"));
+        assert!(!stored_hash_eq(&"a".repeat(100_000),
+                                &device_secret_hash("token")));
+        assert!(stored_hash_eq(&device_secret_hash("token"),
+                               &device_secret_hash("token")));
+        // VAPID: so escalar P-256 de 32B em base64url curto
+        let vapid_ok = b64url_encode(
+            new_p256_secret().to_bytes().as_slice());
+        assert!(valid_vapid_private(&vapid_ok));
+        assert!(!valid_vapid_private(&"A".repeat(100_000)));
+        assert!(!valid_vapid_private(
+            &b64url_encode(&[0u8; 32]))); // escalar zero
+        assert!(vapid_public_b64(&"A".repeat(100_000)).is_none());
+    }
+
+    #[test]
+    fn normalizacao_credencial_invalida_fail_closed() {
+        // item 2: invalido nao some abrindo a porta nem fica gigante
+        let now = 1_800_000_000_000i64;
+        let mut data = default_data();
+        data.profiles.insert("bia".into(), Profile {
+            pin_hash: Some("x".repeat(100_000)),
+            ..Default::default()
+        });
+        data.server_password_hash = Some("lixo".into());
+        data.owner_password_hash = Some(format!("v1$1000000${}${}",
+            "ab".repeat(50_000), "cd".repeat(32)));
+        data.vapid_private = Some("A".repeat(100_000));
+        data.invites.push(Invite {
+            id: "morto".into(), code_hash: "hash".into(),
+            created_at: now, ..Default::default()
+        });
+        data.invites.push(Invite {
+            id: "vivo".into(),
+            code_hash: invite_code_hash("FST-TESTE").to_uppercase(),
+            created_at: now, ..Default::default()
+        });
+        data.device_secrets.insert("dev-1".into(), DeviceSecret {
+            hash: "lixo".into(), created_at: now, last_seen_at: now,
+        });
+        data.device_secrets.insert("dev-2".into(), DeviceSecret {
+            hash: device_secret_hash("token").to_uppercase(),
+            created_at: now, last_seen_at: now,
+        });
+        data.known_devices.insert("bia".into(),
+            vec!["z".repeat(5_000), "a".repeat(32)]);
+        normalize_data(&mut data, now);
+        // presente e invalido (travado), nao removido (aberto)
+        assert_eq!(data.profiles["bia"].pin_hash.as_deref(),
+                   Some(INVALID_CREDENTIAL_RECORD));
+        assert_eq!(data.server_password_hash.as_deref(),
+                   Some(INVALID_CREDENTIAL_RECORD));
+        assert_eq!(data.owner_password_hash.as_deref(),
+                   Some(INVALID_CREDENTIAL_RECORD));
+        assert!(!verify_pin_hash(INVALID_CREDENTIAL_RECORD, "x"));
+        // VAPID invalida some p/ regenerar; convite morto sai,
+        // vivo rebaixa o hash p/ minuscula
+        assert!(data.vapid_private.is_none());
+        assert_eq!(data.invites.len(), 1);
+        assert_eq!(data.invites[0].id, "vivo");
+        assert_eq!(data.invites[0].code_hash,
+                   invite_code_hash("FST-TESTE"));
+        // segredo invalido vira lapide (nao reabre reivindicacao)
+        assert!(!data.device_secrets.contains_key("dev-1"));
+        assert!(device_identity_tombstoned(&data, "dev-1"));
+        assert_eq!(data.device_secrets["dev-2"].hash,
+                   device_secret_hash("token"));
+        assert_eq!(data.known_devices["bia"], vec!["a".repeat(32)]);
+        // idempotente
+        let before = serde_json::to_string(&data).unwrap();
+        normalize_data(&mut data, now);
+        assert_eq!(before, serde_json::to_string(&data).unwrap());
+    }
+
+    #[test]
+    fn zip_bomb_cabecalho_mentiroso_e_crc_conferidos() {
+        // item 3: infla de verdade com teto; declarado nao manda
+        use std::io::Write;
+        fn deflate(data: &[u8]) -> Vec<u8> {
+            let mut enc = flate2::write::DeflateEncoder::new(
+                Vec::new(), flate2::Compression::best());
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        }
+        fn make_zip(method: u16, flags: u16, compressed: &[u8],
+                    declared_uncompressed: u32, crc: u32) -> Vec<u8> {
+            let name = b"arquivo.txt";
+            let mut out: Vec<u8> = Vec::new();
+            out.extend(b"PK\x03\x04");
+            out.extend(20u16.to_le_bytes());
+            out.extend(flags.to_le_bytes());
+            out.extend(method.to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend(crc.to_le_bytes());
+            out.extend((compressed.len() as u32).to_le_bytes());
+            out.extend(declared_uncompressed.to_le_bytes());
+            out.extend((name.len() as u16).to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend(name);
+            out.extend(compressed);
+            let cd_off = out.len() as u32;
+            let mut central: Vec<u8> = Vec::new();
+            central.extend(b"PK\x01\x02");
+            central.extend(20u16.to_le_bytes());
+            central.extend(20u16.to_le_bytes());
+            central.extend(flags.to_le_bytes());
+            central.extend(method.to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(crc.to_le_bytes());
+            central.extend((compressed.len() as u32).to_le_bytes());
+            central.extend(declared_uncompressed.to_le_bytes());
+            central.extend((name.len() as u16).to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(0u16.to_le_bytes());
+            central.extend(0u32.to_le_bytes());
+            central.extend(0u32.to_le_bytes());
+            central.extend(name);
+            let cd_size = central.len() as u32;
+            out.extend(central);
+            out.extend(b"PK\x05\x06");
+            out.extend(0u16.to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend(1u16.to_le_bytes());
+            out.extend(1u16.to_le_bytes());
+            out.extend(cd_size.to_le_bytes());
+            out.extend(cd_off.to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out
+        }
+        let valid = |bytes: &[u8]|
+            validate_upload_structure("zip", bytes, false);
+        // deflate honesto passa
+        let content = b"oi mundo ".repeat(1_000);
+        let zip = make_zip(8, 0x0800, &deflate(&content),
+                           content.len() as u32, crc32_ieee(&content));
+        assert!(valid(&zip).is_ok(), "{:?}", valid(&zip));
+        // bomb mentiroso: declara 1000, infla 1 MiB
+        let bomb_content = vec![0u8; 1024 * 1024];
+        let zip = make_zip(8, 0x0800, &deflate(&bomb_content),
+                           1000, crc32_ieee(&bomb_content[..1000]));
+        let err = valid(&zip).unwrap_err();
+        assert!(err.contains("diverge") || err.contains("absurdo"),
+                "{err}");
+        // CRC errado (deflate e stored) nao passa
+        let zip = make_zip(8, 0x0800, &deflate(&content),
+                           content.len() as u32, 0xDEAD_BEEF);
+        assert!(valid(&zip).is_err());
+        let zip = make_zip(0, 0x0800, b"oi", 2, 0xDEAD_BEEF);
+        assert!(valid(&zip).is_err());
+        let zip = make_zip(0, 0x0800, b"oi", 2, crc32_ieee(b"oi"));
+        assert!(valid(&zip).is_ok());
+        // metodo nao conferivel e criptografado: recusados
+        let zip = make_zip(12, 0x0800, b"qualquer", 8,
+                           crc32_ieee(b"qualquer"));
+        assert!(valid(&zip).unwrap_err().contains("conferir"));
+        let zip = make_zip(8, 0x0801, &deflate(&content),
+                           content.len() as u32, crc32_ieee(&content));
+        assert!(valid(&zip).unwrap_err().contains("criptografada"));
+        // lixo escondido dentro da faixa comprimida declarada
+        let mut padded = deflate(&content);
+        padded.extend(b"lixo-escondido");
+        let zip = make_zip(8, 0x0800, &padded,
+                           content.len() as u32, crc32_ieee(&content));
+        assert!(valid(&zip).is_err());
+        // data descriptor divergente do central: polyglot
+        {
+            let comp = deflate(&content);
+            let zip = make_zip(8, 0x0808, &comp,
+                               content.len() as u32,
+                               crc32_ieee(&content));
+            let cd_start = 30 + 11 + comp.len();
+            let mut desc = b"PK\x07\x08".to_vec();
+            desc.extend(crc32_ieee(&content).to_le_bytes());
+            desc.extend((comp.len() as u32).to_le_bytes());
+            desc.extend(999_999u32.to_le_bytes()); // mente o tamanho
+            let mut spliced = zip[..cd_start].to_vec();
+            spliced.extend(&desc);
+            spliced.extend(&zip[cd_start..]);
+            let eocd = spliced.len() - 22;
+            let new_cd_off = (cd_start + desc.len()) as u32;
+            spliced[eocd + 16..eocd + 20]
+                .copy_from_slice(&new_cd_off.to_le_bytes());
+            assert!(valid(&spliced).is_err());
+            // descriptor honesto passa
+            let mut desc_ok = b"PK\x07\x08".to_vec();
+            desc_ok.extend(crc32_ieee(&content).to_le_bytes());
+            desc_ok.extend((comp.len() as u32).to_le_bytes());
+            desc_ok.extend((content.len() as u32).to_le_bytes());
+            let mut spliced = zip[..cd_start].to_vec();
+            spliced.extend(&desc_ok);
+            spliced.extend(&zip[cd_start..]);
+            let eocd = spliced.len() - 22;
+            let new_cd_off = (cd_start + desc_ok.len()) as u32;
+            spliced[eocd + 16..eocd + 20]
+                .copy_from_slice(&new_cd_off.to_le_bytes());
+            assert!(valid(&spliced).is_ok(), "{:?}", valid(&spliced));
+        }
+        // extra ZIP64 local divergente do central: polyglot
+        {
+            let comp = deflate(&content);
+            let zip = make_zip(8, 0x0800, &comp,
+                               content.len() as u32,
+                               crc32_ieee(&content));
+            let mut extra = Vec::new();
+            extra.extend(0x0001u16.to_le_bytes());
+            extra.extend(16u16.to_le_bytes());
+            extra.extend(999_999u64.to_le_bytes());
+            extra.extend((comp.len() as u64).to_le_bytes());
+            let name_end = 30 + 11;
+            let mut spliced = zip[..name_end].to_vec();
+            spliced.extend(&extra);
+            spliced.extend(&zip[name_end..]);
+            spliced[28..30]
+                .copy_from_slice(&(extra.len() as u16).to_le_bytes());
+            let eocd = spliced.len() - 22;
+            let new_cd_off = (name_end + extra.len() + comp.len()) as u32;
+            spliced[eocd + 16..eocd + 20]
+                .copy_from_slice(&new_cd_off.to_le_bytes());
+            assert!(valid(&spliced).is_err());
+        }
+        // teto real restante manda mesmo com declarado honesto
+        let real = deflate(&bomb_content);
+        assert!(zip_entry_real_size(
+            8, 0, &real, bomb_content.len() as u64,
+            crc32_ieee(&bomb_content), 1_000).is_err());
+        assert_eq!(zip_entry_real_size(
+            8, 0, &real, bomb_content.len() as u64,
+            crc32_ieee(&bomb_content),
+            MAX_ZIP_UNCOMPRESSED_BYTES).unwrap(),
+            bomb_content.len() as u64);
+    }
+
+    #[test]
+    fn moderador_permissao_reconferida_no_commit() {
+        // item 14: a mesma funcao do inicio e do commit reflete
+        // cargo/permissao/codigo de AGORA
+        let mut data = default_data();
+        data.roles.push(Role {
+            id: "mod".into(), name: "Mod".into(), color: "#123456".into(),
+            permissions: vec!["kick".into(), "timeout".into(),
+                              "move_voice".into(),
+                              "manage_channels".into()],
+            position: 10,
+        });
+        data.user_roles.insert("bia".into(), "mod".into());
+        data.profiles.insert("bia".into(), Profile {
+            pin_hash: Some(format!("v1$20000${}${}",
+                "ab".repeat(16), "cd".repeat(32))),
+            ..Default::default()
+        });
+        for action in ["kick", "timeout", "untimeout", "server_mute",
+                       "move", "disconnect_voice", "create_channel",
+                       "delete_channel", "admin_snapshot"] {
+            assert!(moderator_action_allowed(&data, "Bia", false, action),
+                    "{action}");
+        }
+        for action in ["ban", "delete_role", "set_automod", "backup"] {
+            assert!(!moderator_action_allowed(&data, "Bia", false, action),
+                    "{action}");
+            assert!(moderator_action_allowed(&data, "Bia", true, action),
+                    "dono: {action}");
+        }
+        // permissao tirada do cargo: kick cai, timeout fica
+        data.roles[0].permissions.retain(|p| p != "kick");
+        assert!(!moderator_action_allowed(&data, "Bia", false, "kick"));
+        assert!(moderator_action_allowed(&data, "Bia", false, "timeout"));
+        // cargo tirado da pessoa: tudo cai, inclusive snapshot
+        data.user_roles.remove("bia");
+        assert!(!moderator_action_allowed(
+            &data, "Bia", false, "admin_snapshot"));
+        // codigo removido: privilegio de cargo suspenso
+        data.user_roles.insert("bia".into(), "mod".into());
+        data.profiles.get_mut("bia").unwrap().pin_hash = None;
+        assert!(!moderator_action_allowed(&data, "Bia", false, "timeout"));
+    }
+
+    #[test]
+    fn push_ponto_fora_da_curva_nao_inscreve_nem_fica() {
+        // item 15
+        let secret = new_p256_secret();
+        let good = PushSub {
+            endpoint: "https://fcm.googleapis.com/fcm/send/x".into(),
+            p256dh: b64url_encode(&p256_public_bytes(&secret)),
+            auth: b64url_encode(&[7u8; 16]),
+            created_at: 0, owner_proven: false,
+        };
+        assert!(valid_push_sub_keys(&good));
+        // 65 bytes com 0x04 mas fora da curva (0,0) e (>= p, >= p)
+        for bad_point in [vec![0u8; 64], vec![0xFFu8; 64]] {
+            let mut raw = vec![0x04u8];
+            raw.extend(bad_point);
+            let encoded = b64url_encode(&raw);
+            assert!(!valid_push_p256dh(&encoded));
+            let mut bad = good.clone();
+            bad.p256dh = encoded;
+            assert!(!valid_push_sub_keys(&bad));
+            assert!(push_encrypt(&bad, b"oi").is_none());
+        }
+        let mut bad_auth = good.clone();
+        bad_auth.auth = b64url_encode(&[7u8; 8]);
+        assert!(!valid_push_sub_keys(&bad_auth));
+        // normalizacao poda a invalida e mantem a boa
+        let mut data = default_data();
+        let mut bad = good.clone();
+        bad.endpoint = "https://fcm.googleapis.com/fcm/send/y".into();
+        let mut raw = vec![0x04u8];
+        raw.extend([0u8; 64]);
+        bad.p256dh = b64url_encode(&raw);
+        data.push_subs.insert("bia".into(), vec![bad, good]);
+        normalize_data(&mut data, 1_800_000_000_000);
+        assert_eq!(data.push_subs["bia"].len(), 1);
+        assert!(data.push_subs["bia"][0].endpoint.ends_with("/x"));
     }
 }

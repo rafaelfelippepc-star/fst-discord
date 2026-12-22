@@ -803,6 +803,7 @@ main() {
   # Confirma o link por fora antes de anunciar (64) e publica/limpa
   # o link-atual.txt (56): tunel que falhou nao deixa link velho
   # publicado apontando p/ servidor morto.
+  local link_confirmado=0
   if [ -n "$link" ]; then
     local link_ok=0
     for i in $(seq 1 15); do
@@ -812,6 +813,7 @@ main() {
       fi
       sleep 1
     done
+    [ "$link_ok" = "1" ] && link_confirmado=1
     if [ "$link_ok" != "1" ]; then
       echo "[AVISO] Link gerado, mas ainda nao confirmou por fora ($link)."
       echo "        Pode ser propagacao do tunel; teste em instantes."
@@ -859,6 +861,7 @@ main() {
   # Supervisiona: se o servidor morrer, encerra o túnel junto; se só o
   # túnel cair, avisa e mantém o servidor local no ar.
   local tunel_avisado=0 link_retry=0
+  local link_saude_n=0 link_morto_n=0 link_morto_avisado=0
   while kill -0 "$pid_servidor" 2>/dev/null; do
     if [ -n "$pid_tunel" ] && ! kill -0 "$pid_tunel" 2>/dev/null \
        && [ "$tunel_avisado" = "0" ]; then
@@ -868,6 +871,36 @@ main() {
       if publicar_link "" "$link"; then
         link_publicado=1
         link=""
+      fi
+    fi
+    # Link morto com o processo vivo (pos-2.30.1 item 18,
+    # irmao do .bat): aqui o PID do tunel e sempre conhecido e
+    # a morte dele ja limpa o link acima; processo vivo sem
+    # responder o health pode estar reconectando, entao so
+    # avisa uma vez por episodio (3 falhas se ja confirmou, 6
+    # se nunca) sem limpar o endereco que volta sozinho.
+    if [ -n "$link" ] && [ "$tunel_avisado" = "0" ]; then
+      link_saude_n=$((link_saude_n + 1))
+      if [ "$link_saude_n" -ge 15 ]; then
+        link_saude_n=0
+        if saude_fst "$link/api/health" 3; then
+          link_morto_n=0
+          link_morto_avisado=0
+          link_confirmado=1
+        else
+          link_morto_n=$((link_morto_n + 1))
+          local limite_morto=6
+          [ "$link_confirmado" = "1" ] && limite_morto=3
+          if [ "$link_morto_n" -ge "$limite_morto" ] \
+             && [ "$link_morto_avisado" = "0" ]; then
+            link_morto_avisado=1
+            echo "[AVISO] O link nao responde ha varias conferencias, mas o"
+            echo "        processo do tunel segue vivo (pode estar"
+            echo "        reconectando). Servidor local continua em"
+            echo "        http://localhost:$PORTA."
+          fi
+          [ "$link_morto_n" -ge "$limite_morto" ] && link_morto_n=0
+        fi
       fi
     fi
     # Publicar/limpar que falhou tenta de novo a cada ~30s (6):

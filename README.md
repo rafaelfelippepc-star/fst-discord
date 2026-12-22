@@ -2032,3 +2032,37 @@ job preparar, só main/PR), main testa se a execução da tag
 falhar, bundle confere contrato página↔desktop, dispatch
 validado cedo, Node do piso e shellcheck pinados. Sem
 `compose up` no CI, como antes.
+
+### 🩹 Auditoria pós-2.30.1 — infra/desktop/scripts
+
+Só correções. Coturn: faixa do Teredo corrigida p/
+`2001:0000::/32` (era `/16` e bloqueava relay p/ IPv6 público
+de `2001::/16`); o CI agora também confere que IP público
+**não** está negado. Instalador da nuvem: o
+`TURN_EXTERNAL_IP` é reconferido a cada rodada e atualizado
+no `.env` se o IP público mudou (com o `--external-ip`
+conferido no container; IP não reconferido não conta como
+sucesso), e os carimbos de config/build registram a config
+**aplicada** — a prova de fora (STUN/HTTPS público/IP) segue
+reconferida e avisada a cada rodada, sem recompilar/recriar
+tudo atrás de hairpin. Lançadores: aviso de log >20 MB
+alcançável de novo; `FST_LAN`/`FST_BIND` só com espaços
+avisam e valem como não definidos (`.bat` e `.sh` iguais);
+túnel que morre sem PID descoberto é detectado pelo health
+do link e o link morto é limpo (supervisão do `.bat` e vigia;
+com PID vivo, só avisa — pode estar reconectando).
+`PREPARAR-GITHUB.bat` não cai mais na sub-rotina após o
+`pause` final. CI: bundle NSIS não compila duas vezes por
+release (em tag/dispatch quem compila é o job de release;
+push/PR seguem com bundle de teste), mudança só de
+`dependabot.yml` não roda a suíte inteira (YAML validado no
+`preparar`; tag nunca pula), toolchain derivada do
+`rust-toolchain.toml` (cache inclusive, Dockerfile conferido
+contra ele) e imagem do shellcheck em fonte única listada na
+revisão manual de pins. Publicador: guarda de segredo conhece
+o token de túnel da Cloudflare (`eyJh…`, decodificando e
+exigindo as chaves `a`/`t`/`s` — JWT/base64 comum não barra).
+Desktop: teto de 512 MB do updater aborta o download
+**durante** (total anunciado ou bytes baixados), não só
+depois de baixar tudo p/ memória. Sem `compose up` no CI,
+como antes.

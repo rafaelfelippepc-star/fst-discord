@@ -95,6 +95,14 @@ if [ -n "${FST_BIND:-}" ]; then
   fi
 fi
 FST_LAN="$(aparar "$FST_LAN")"
+if [ -z "$FST_LAN" ]; then
+  # So espacos (pos-2.30.1 item 17): exportar "" fazia o
+  # servidor recusar a subida depois de compilar. Espaco so =
+  # nao definida: vale o padrao deste modo (LAN aberta), com
+  # aviso — igual ao INICIAR.bat.
+  echo "[AVISO] FST_LAN so tinha espacos; ignorando (vale o padrao deste modo: rede local aberta)."
+  FST_LAN=1
+fi
 export FST_LAN
 if [ -n "${FST_BIND:-}" ]; then
   case "$FST_BIND" in

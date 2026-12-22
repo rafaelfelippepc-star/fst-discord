@@ -224,3 +224,4 @@ echo   aparece no menu Iniciar.
 echo ==================================================
 start "" "src-tauri\target\release\bundle\nsis"
 pause
+exit /b 0

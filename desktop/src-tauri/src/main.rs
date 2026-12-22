@@ -4074,6 +4074,39 @@ fn tentar_trava_atualizacao() -> Option<TravaAtualizacao> {
 /// Verificação MANUAL sempre mostra na hora (foi o usuário que pediu).
 /// Aceitou mas está em voz ao terminar de baixar: a INSTALAÇÃO
 /// espera sair da voz (INSTALACAO_PENDENTE), nunca corta a call.
+/// Teto do download do updater estourado? (pos-2.30.1 item 22)
+/// Total anunciado (Content-Length) acima do teto ja condena no
+/// primeiro chunk; sem total, os bytes baixados mandam.
+fn updater_teto_estourado(baixado: u64, total_anunciado: u64, teto: u64) -> bool {
+    baixado > teto || (total_anunciado != u64::MAX && total_anunciado > teto)
+}
+
+/// Espera assincrona sem tokio::time (nao e dependencia direta):
+/// thread curta acorda o waker. NUNCA std::thread::sleep na
+/// supervisao do download — bloquearia um worker do runtime e,
+/// em maquina de 1 nucleo, a tarefa do download nunca rodaria.
+async fn dormir_async(ms: u64) {
+    let acordou = std::sync::Arc::new(
+        std::sync::atomic::AtomicBool::new(false));
+    let mut agendado = false;
+    std::future::poll_fn(move |cx| {
+        if acordou.load(std::sync::atomic::Ordering::SeqCst) {
+            return std::task::Poll::Ready(());
+        }
+        if !agendado {
+            agendado = true;
+            let acordou2 = acordou.clone();
+            let waker = cx.waker().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                acordou2.store(true, std::sync::atomic::Ordering::SeqCst);
+                waker.wake();
+            });
+        }
+        std::task::Poll::Pending
+    }).await;
+}
+
 async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
     use tauri_plugin_updater::UpdaterExt;
@@ -4214,47 +4247,85 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                 // Item 2: baixa (e confere a assinatura) SEM
                 // instalar. Install no Windows encerra o app na
                 // hora; em voz, ele espera a saida da call.
-                // Progresso + teto (pos-2.29.0 item 27): o
-                // callback era vazio — download gigante/travado
-                // nao deixava rastro e bytes sem teto iam p/
-                // memoria. Log a cada 10% (e no fim); teto de
-                // 512 MB conferido no total anunciado e nos
-                // bytes finais (instalador de verdade tem
-                // dezenas de MB; acima disso nao instala).
+                // Progresso + teto DURANTE o download
+                // (pos-2.29.0 item 27, pos-2.30.1 item 22): o
+                // callback do plugin nao aborta (devolve ()) e
+                // nao ha preflight de Content-Length na API —
+                // antes o teto de 512 MB so era conferido com
+                // tudo ja baixado p/ memoria. Agora o download
+                // roda em tarefa propria e esta supervisao
+                // aborta a tarefa assim que o total anunciado
+                // (Content-Length, visto no 1o chunk) ou os
+                // bytes baixados passam do teto: o buffer do
+                // plugin e liberado no abort, sem baixar o
+                // resto. Residuo: entre conferencias (100 ms)
+                // pode entrar um burst acima do teto, e sem
+                // Content-Length so os bytes contam — o teto
+                // final abaixo continua como ultima trava.
+                // Instalador de verdade tem dezenas de MB.
                 const UPDATER_TETO_BYTES: u64 = 512 * 1024 * 1024;
                 let progresso_app = app.clone();
                 let ultimo_pct = std::sync::Arc::new(
                     std::sync::atomic::AtomicU64::new(u64::MAX));
                 let baixado = std::sync::Arc::new(
                     std::sync::atomic::AtomicU64::new(0));
+                let total_anunciado = std::sync::Arc::new(
+                    std::sync::atomic::AtomicU64::new(u64::MAX));
                 let baixado_cb = baixado.clone();
-                let resultado_download = update.download(
-                    move |chunk, total| {
-                        let soma = baixado_cb.fetch_add(
-                            chunk as u64,
-                            std::sync::atomic::Ordering::SeqCst)
-                            + chunk as u64;
-                        if let Some(total) = total {
-                            if total > UPDATER_TETO_BYTES {
-                                log_diag_limitado(&progresso_app,
-                                    "updater-teto",
-                                    &format!("updater: total anunciado {total} bytes acima do teto; nao instala"));
-                            }
-                            if total > 0 {
-                                let pct = soma.saturating_mul(100)
-                                    / total;
-                                let anterior = ultimo_pct.swap(
-                                    pct / 10,
+                let total_cb = total_anunciado.clone();
+                let update_download = update.clone();
+                let tarefa_download = tauri::async_runtime::spawn(async move {
+                    update_download.download(
+                        move |chunk, total| {
+                            let soma = baixado_cb.fetch_add(
+                                chunk as u64,
+                                std::sync::atomic::Ordering::SeqCst)
+                                + chunk as u64;
+                            if let Some(total) = total {
+                                total_cb.store(
+                                    total,
                                     std::sync::atomic::Ordering::SeqCst);
-                                if anterior != pct / 10 {
-                                    log_diag(&progresso_app,
-                                        &format!("updater: baixando {pct}% ({soma}/{total} bytes)"));
+                                if total > UPDATER_TETO_BYTES {
+                                    log_diag_limitado(&progresso_app,
+                                        "updater-teto",
+                                        &format!("updater: total anunciado {total} bytes acima do teto; abortando o download"));
+                                }
+                                if total > 0 {
+                                    let pct = soma.saturating_mul(100)
+                                        / total;
+                                    let anterior = ultimo_pct.swap(
+                                        pct / 10,
+                                        std::sync::atomic::Ordering::SeqCst);
+                                    if anterior != pct / 10 {
+                                        log_diag(&progresso_app,
+                                            &format!("updater: baixando {pct}% ({soma}/{total} bytes)"));
+                                    }
                                 }
                             }
-                        }
-                    },
-                    || {},
-                ).await;
+                        },
+                        || {},
+                    ).await
+                });
+                let mut estourou_teto = false;
+                let resultado_download = loop {
+                    if updater_teto_estourado(
+                        baixado.load(std::sync::atomic::Ordering::SeqCst),
+                        total_anunciado.load(std::sync::atomic::Ordering::SeqCst),
+                        UPDATER_TETO_BYTES,
+                    ) {
+                        estourou_teto = true;
+                        tarefa_download.abort();
+                        let _ = tarefa_download.await;
+                        break Err("teto".to_string());
+                    }
+                    if tarefa_download.inner().is_finished() {
+                        break match tarefa_download.await {
+                            Ok(resultado) => resultado.map_err(|e| e.to_string()),
+                            Err(e) => Err(e.to_string()),
+                        };
+                    }
+                    dormir_async(100).await;
+                };
                 match resultado_download {
                     Ok(bytes) => {
                         if bytes.len() as u64 > UPDATER_TETO_BYTES {
@@ -4326,11 +4397,24 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                         }
                     }
                     Err(e) => {
-                        log_diag(&app, &format!("falha ao baixar atualização: {e}"));
-                        app.dialog()
-                            .message("Não consegui baixar a atualização (sem internet ou o GitHub não respondeu). Nada foi instalado; tente de novo daqui a pouco.")
-                            .title("FST — atualização")
-                            .blocking_show();
+                        if estourou_teto {
+                            log_diag(&app, &format!(
+                                "updater: download abortado pelo teto de {UPDATER_TETO_BYTES} bytes (baixado {}, total anunciado {}); nao instala",
+                                baixado.load(
+                                    std::sync::atomic::Ordering::SeqCst),
+                                total_anunciado.load(
+                                    std::sync::atomic::Ordering::SeqCst)));
+                            app.dialog()
+                                .message("A atualização anunciada é grande demais para ser o instalador do FST e o download foi interrompido. Baixe o instalador na página de releases do GitHub.")
+                                .title("FST — atualização")
+                                .blocking_show();
+                        } else {
+                            log_diag(&app, &format!("falha ao baixar atualização: {e}"));
+                            app.dialog()
+                                .message("Não consegui baixar a atualização (sem internet ou o GitHub não respondeu). Nada foi instalado; tente de novo daqui a pouco.")
+                                .title("FST — atualização")
+                                .blocking_show();
+                        }
                     }
                 }
             } else {
@@ -5303,6 +5387,16 @@ mod testes {
                    "fotognp.exe");
         assert!(extensao_perigosa_download("foto\u{202e}gnp.exe"));
     }
+    #[test]
+    fn updater_teto_durante_download() {
+        // Item 22: total anunciado condena ja no 1o chunk;
+        // sem total (MAX), so os bytes baixados.
+        assert!(updater_teto_estourado(1, 513, 512));
+        assert!(updater_teto_estourado(513, u64::MAX, 512));
+        assert!(!updater_teto_estourado(512, 512, 512));
+        assert!(!updater_teto_estourado(0, u64::MAX, 512));
+    }
+
     #[test]
     fn contador_downloads_reserva_atomica() {
         // item 20 (pos-2.27.0): teto conferido e vaga ocupada no
