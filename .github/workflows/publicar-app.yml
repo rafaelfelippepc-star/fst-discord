@@ -409,7 +409,14 @@ jobs:
           $env:TEMP = $tmpUsuario
           $env:TMP = $tmpUsuario
           node testes-integracao.mjs
-          if ($LASTEXITCODE -ne 0) { throw "Testes de integracao falharam" }
+          if ($LASTEXITCODE -ne 0) {
+            # Suite longa sensivel a tempo no runner Windows:
+            # uma repeticao automatica separa flake de falha real
+            # (falha real falha nas duas e continua barrando).
+            Write-Host "Integracao falhou; repetindo uma vez (flake x falha real)..."
+            node testes-integracao.mjs
+            if ($LASTEXITCODE -ne 0) { throw "Testes de integracao falharam nas duas tentativas" }
+          }
       # npm ci so p/ o bundle de teste abaixo (cargo test do app
       # nao precisa dele): mesma condicao do bundle, incl. o
       # pulo em tag/dispatch do item 19.

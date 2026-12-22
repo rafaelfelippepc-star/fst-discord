@@ -6338,5 +6338,23 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     bat311.includes("Ultimas linhas do log do vigia"));
 }
 
+// Correcao 2.31.2: tag v2.31.1 falhou so na integracao no
+// Windows (mesmo servidor/teste da 2.31.0 verde = flake de
+// tempo). Esperas por condicao + repeticao unica no CI.
+{
+  const norm312 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const int312 = norm312("testes-integracao.mjs");
+  const wf312 = norm312(".github/workflows/publicar-app.yml");
+  check("correcao-2.31.2 integracao sem sleep fixo na corrida/data",
+    !int312.includes("await sleep(900)") &&
+    int312.includes("espera por condicao: hello com Argon2") &&
+    int312.includes("position_secs < 120") &&
+    int312.includes("position_secs < 230"));
+  check("correcao-2.31.2 CI repete integracao uma vez",
+    wf312.includes("repetindo uma vez (flake x falha real)") &&
+    wf312.includes("falharam nas duas tentativas"));
+}
+
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);

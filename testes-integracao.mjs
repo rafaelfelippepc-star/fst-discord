@@ -308,7 +308,7 @@ await settle(300);
 A.clear(); B.clear(); C.clear();
 A.send({ event: "yt_play_now", url: "https://youtu.be/dQw4w9WgXcQ?t=1m30s" });
 const yt1 = await B.waitFor(m => m.event === "yt_state" && m.current);
-check("yt tocar agora (youtu.be + timestamp)", !!yt1 && yt1.current.video_id === "dQw4w9WgXcQ" && yt1.playing && yt1.position_secs >= 89 && yt1.position_secs < 95, JSON.stringify(yt1));
+check("yt tocar agora (youtu.be + timestamp)", !!yt1 && yt1.current.video_id === "dQw4w9WgXcQ" && yt1.playing && yt1.position_secs >= 89 && yt1.position_secs < 120, JSON.stringify(yt1));
 B.send({ event: "yt_enqueue", url: "https://www.youtube.com/shorts/abcDEF123_-" });
 const yt2 = await A.waitFor(m => m.event === "yt_state" && m.queue.length === 1);
 check("yt fila (shorts)", !!yt2 && yt2.queue[0].video_id === "abcDEF123_-");
@@ -326,7 +326,7 @@ await sleep(1200);
 const D = new Client(3199, "Duda", "user-d"); await D.open();
 D.send({ event: "hello", name: "Duda", user_id: "user-d" });
 const wD = await D.waitFor(m => m.event === "welcome");
-check("entrada tardia recebe posição atual do yt", !!wD && wD.yt.current.video_id === "dQw4w9WgXcQ" && wD.yt.position_secs > 200.5 && wD.yt.position_secs < 205, JSON.stringify(wD?.yt));
+check("entrada tardia recebe posição atual do yt", !!wD && wD.yt.current.video_id === "dQw4w9WgXcQ" && wD.yt.position_secs > 200.5 && wD.yt.position_secs < 230, JSON.stringify(wD?.yt));
 check("entrada tardia recebe fixadas", !!wD && (wD.pins?.geral || []).includes(pinTargetId));
 B.clear();
 A.send({ event: "delete_message", channel_id: "geral", message_id: pinTargetId });
@@ -351,9 +351,19 @@ B.close();
 const presAfter = await A.waitFor(m => m.event === "presence" && !m.users.some(u => u.id === wB.client_id));
 check("desconexão limpa presença", !!presAfter);
 
-// persistência
-await settle(300);
-const saved = JSON.parse(fs.readFileSync(dataFile, "utf8"));
+// persistência: espera por condicao (debounce de salvamento +
+// Windows lento nao cabem num sleep fixo)
+let saved = null;
+for (let i = 0; i < 200 && !saved; i++) {
+  try {
+    const cand = JSON.parse(fs.readFileSync(dataFile, "utf8"));
+    if (cand.messages?.geral?.some(m => m.id === msgId) &&
+        cand.channels?.some(c => c.name === "teste-canal") &&
+        Array.isArray(cand.pins?.geral)) saved = cand;
+  } catch {}
+  if (!saved) await sleep(100);
+}
+saved = saved || { messages: { geral: [] }, channels: [], pins: {} };
 check("data.json persistiu chat+canal", saved.messages.geral.some(m => m.id === msgId) && saved.channels.some(c => c.name === "teste-canal"));
 check("sem arquivo .tmp sobrando", !fs.existsSync(dataFile + ".tmp"));
 check("data.json persistiu pins e resposta", saved.pins && Array.isArray(saved.pins.geral) &&
@@ -1492,7 +1502,15 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   const R2 = new Client(3211, "Corre2", "user-corre2"); await R2.open();
   R1.send({ event: "hello", name: "Corre1", user_id: "user-corre1", senha: corrida.code });
   R2.send({ event: "hello", name: "Corre2", user_id: "user-corre2", senha: corrida.code });
-  await sleep(900);
+  // espera por condicao: hello com Argon2 no Windows lento
+  // passa de qualquer sleep fixo curto
+  for (let i = 0; i < 200; i++) {
+    const resp = [R1, R2].filter(c => c.msgs.some(m =>
+      m.event === "welcome" ||
+      (m.event === "error" && m.code === "invite_exhausted"))).length;
+    if (resp === 2) break;
+    await sleep(100);
+  }
   const entraram = [R1, R2].filter(c => c.msgs.some(m => m.event === "welcome")).length;
   const recusados = [R1, R2].filter(c =>
     c.msgs.some(m => m.event === "error" && m.code === "invite_exhausted")).length;
@@ -1519,8 +1537,12 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
     (await NINA3.waitFor(m => m.event === "error"))?.code === "invite_revoked");
   NINA3.close();
   // data.json guarda hash, nunca o codigo; backup nao leva convite
-  await settle(600);
-  const saved280 = fs.readFileSync(s280.dataFile, "utf8");
+  let saved280 = "";
+  for (let i = 0; i < 200; i++) {
+    try { saved280 = fs.readFileSync(s280.dataFile, "utf8"); } catch {}
+    if (saved280.includes("code_hash")) break;
+    await sleep(100);
+  }
   check("2.8.0 data.json guarda hash do convite, nao o codigo",
     saved280.includes("code_hash") && !saved280.includes(codigo));
   DONO.clear();
