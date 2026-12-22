@@ -21,11 +21,14 @@
 # ("SHA256 Checksums") — versão e hashes juntos, sempre.
 set -u
 cd "$(dirname "$0")" || exit 1
-export PATH="$HOME/.cargo/bin:$PATH"
+# HOME ausente (cron/systemd) nao derruba com set -u (item 40).
+[ -n "${HOME:-}" ] && export PATH="$HOME/.cargo/bin:$PATH"
 
 PORTA="${FST_PORT:-3000}"
 PASTA_FERRAMENTAS="ferramentas"
-LOG_TUNEL="$PASTA_FERRAMENTAS/cloudflared.log"
+# Log unico desta ligacao (item 15): ligacao concorrente nao
+# trunca/le o log do tunel alheio.
+LOG_TUNEL="$PASTA_FERRAMENTAS/cloudflared-$$.log"
 
 # --- funções puras (testáveis: source neste arquivo não roda o main) --------
 gerar_senha() {
@@ -145,9 +148,11 @@ PASTA_CLOUDFLARED_TMP=""
 preparar_cloudflared() {
   mkdir -p "$PASTA_FERRAMENTAS"
   # Limpeza de orfaos (29): temporario de ligacao morta a forca
-  # (kill -9/queda) nao acumula em ferramentas/.
-  rm -rf "$PASTA_FERRAMENTAS"/.cloudflared-bin.* \
-    "$PASTA_FERRAMENTAS"/.download-* 2>/dev/null || true
+  # nao acumula — mas so o VELHO (>1 dia): apagar todos matava o
+  # binario extraido de ligacao concorrente no macOS (item 15).
+  find "$PASTA_FERRAMENTAS" -maxdepth 1 \
+    \( -name '.cloudflared-bin.*' -o -name '.download-*' \) \
+    -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
   local asset esperado
   asset="$(asset_cloudflared "$(uname -s)" "$(uname -m)")"
   if [ -z "$asset" ]; then
@@ -263,11 +268,13 @@ publicar_link() {
   # Formato conferido (30): link fora do padrao trycloudflare nao
   # vai p/ o repo que os apps leem.
   if [ -n "$novo_link" ]; then
-    case "$novo_link" in
-      https://*.trycloudflare.com) ;;
-      *) echo "[AVISO] Link fora do padrao esperado; nao publico: $novo_link"
-         return 1 ;;
-    esac
+    # Padrao estrito (item 40), igual ao PUBLICAR-LINK.ps1:
+    # palavra-palavra-palavra.trycloudflare.com, nada alem.
+    if ! printf '%s' "$novo_link" | grep -Eq \
+        '^https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$'; then
+      echo "[AVISO] Link fora do padrao esperado; nao publico: $novo_link"
+      return 1
+    fi
   fi
   # Arquivo local so depois de conferir o publicado (item 8):
   # zerar antes apagava link de outra ligacao quando a limpeza
@@ -360,12 +367,14 @@ EOF
        || ! GIT_INDEX_FILE="$indice_tmp" git update-index --add \
             --cacheinfo "100644,$blob,link-atual.txt" 2>/dev/null; then
       rm -f "$indice_tmp"
+      gravar_local
       echo "[AVISO] Nao consegui preparar o commit do link; amigos colam na mao."
       return 1
     fi
     arvore="$(GIT_INDEX_FILE="$indice_tmp" git write-tree 2>/dev/null)"
     rm -f "$indice_tmp"
     if [ -z "$arvore" ]; then
+      gravar_local
       echo "[AVISO] Nao consegui preparar o commit do link; amigos colam na mao."
       return 1
     fi
@@ -377,6 +386,7 @@ EOF
       git commit-tree "$arvore" -p origin/main \
         -m "link atual do servidor" 2>/dev/null)"
     if [ -z "$commit" ]; then
+      gravar_local
       echo "[AVISO] Nao consegui commitar o link; amigos colam o link na mao."
       return 1
     fi
@@ -391,6 +401,7 @@ EOF
     fi
     # Corrida: origin avancou no meio; refaz sobre o novo uma vez.
   done
+  gravar_local
   echo "[AVISO] Nao consegui publicar o link no GitHub - os amigos"
   echo "        com o app vao precisar colar o link na mao desta vez."
   return 1

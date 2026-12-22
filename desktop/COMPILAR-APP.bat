@@ -135,7 +135,10 @@ rem --no-sign: instalador local nao precisa de assinatura; quem assina
 rem as atualizacoes e o GitHub, com a chave guardada nos secrets.
 rem Marca de tempo + instalador ESPERADO da versao (31): exe de
 rem versao velha sobrando na pasta nao prova build novo.
-powershell -NoProfile -Command "New-Item -ItemType File -Force -Path (Join-Path $env:TEMP 'fst-compilar-inicio.tmp') | Out-Null"
+rem Marcador unico desta compilacao (item 40): nome fixo no TEMP
+rem era disputado por compilacao concorrente/outro usuario.
+set "MARCA_INICIO=%TEMP%\fst-compilar-inicio-!RANDOM!-!RANDOM!.tmp"
+powershell -NoProfile -Command "New-Item -ItemType File -Force -Path $env:MARCA_INICIO | Out-Null"
 call npm run build -- --no-sign --bundles nsis -- --locked
 if errorlevel 1 (
   echo.
@@ -156,13 +159,15 @@ if not exist "!INSTALADOR!" (
   pause
   exit /b 1
 )
-powershell -NoProfile -Command "if ((Get-Item '!INSTALADOR!').LastWriteTime -lt (Get-Item (Join-Path $env:TEMP 'fst-compilar-inicio.tmp')).LastWriteTime) { exit 1 }"
+powershell -NoProfile -Command "if ((Get-Item '!INSTALADOR!').LastWriteTime -lt (Get-Item $env:MARCA_INICIO).LastWriteTime) { exit 1 }"
 if errorlevel 1 (
+  del "!MARCA_INICIO!" >nul 2>nul
   echo [ERRO] O instalador !INSTALADOR! e anterior a esta compilacao
   echo        ^(sobra de build velho^). Apague a pasta bundle\nsis e rode de novo.
   pause
   exit /b 1
 )
+del "!MARCA_INICIO!" >nul 2>nul
 echo.
 echo ==================================================
 echo   PRONTO! Instalador gerado e conferido:

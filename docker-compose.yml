@@ -43,7 +43,12 @@ services:
         hard: 8192
     read_only: true
     tmpfs:
-      - /tmp
+      # Tamanho explicito (item 38): sem teto, /tmp comia a RAM
+      # ate o mem_limit matar o container.
+      - /tmp:size=64m,mode=1777
+    networks:
+      default:
+        ipv4_address: 172.31.240.2
     environment:
       # dentro da rede do compose o Caddy precisa alcancar o FST;
       # a porta NAO e publicada no host (so o Caddy expoe)
@@ -61,6 +66,10 @@ services:
       # X-Forwarded-For que o Caddy sobrescreve (Cf-Connecting-Ip e
       # ignorado nesse modo). NUNCA ligue isto com a porta exposta.
       FST_TRUST_PROXY: "1"
+      # Pinado no IP fixo do Caddy nesta rede (item 8): sem isto,
+      # qualquer IP privado (outro container, LAN se a porta
+      # vazar) era "proxy confiavel" e forjava X-Forwarded-For.
+      FST_TRUSTED_PROXY_IPS: "172.31.240.3/32"
       # TURN so UDP nesta URL (item 32): o servidor aceita UMA
       # FST_TURN_URL; o coturn ouve TCP+UDP 3478 e o firewall ja
       # abre os dois, mas sem uma segunda URL ?transport=tcp o
@@ -98,7 +107,10 @@ services:
         hard: 8192
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:size=64m,mode=1777
+    networks:
+      default:
+        ipv4_address: 172.31.240.3
     ports:
       - "80:80"
       - "443:443"
@@ -112,9 +124,13 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_dados:/data
       - caddy_config:/config
+    # service_started, NAO service_healthy (item 38): Caddy
+    # esperando o FST ficar healthy atrasava o ACME (certificado)
+    # e, com o FST quebrado, o HTTPS nunca subia nem p/ mostrar
+    # erro. Proxy responde 502 ate o FST subir.
     depends_on:
       fst:
-        condition: service_healthy
+        condition: service_started
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:2019/config/"]
       interval: 30s
@@ -137,9 +153,9 @@ services:
         hard: 65536
     read_only: true
     tmpfs:
-      - /tmp
-      - /var/tmp
-      - /run
+      - /tmp:size=32m,mode=1777
+      - /var/tmp:size=32m,mode=1777
+      - /run:size=16m
     network_mode: host
     # TURN com credencial temporaria (item 52): --use-auth-secret +
     # segredo por instalacao (64 hex, gerado pelo
@@ -200,23 +216,43 @@ services:
       - "--denied-peer-ip=172.16.0.0-172.31.255.255"
       - "--denied-peer-ip=192.0.0.0-192.0.0.255"
       - "--denied-peer-ip=192.168.0.0-192.168.255.255"
+      - "--denied-peer-ip=192.0.2.0-192.0.2.255"
       - "--denied-peer-ip=198.18.0.0-198.19.255.255"
+      - "--denied-peer-ip=198.51.100.0-198.51.100.255"
+      - "--denied-peer-ip=203.0.113.0-203.0.113.255"
+      - "--denied-peer-ip=240.0.0.0-255.255.255.255"
+      - "--denied-peer-ip=::"
       - "--denied-peer-ip=::1"
+      - "--denied-peer-ip=64:ff9b::-64:ff9b:ffff:ffff:ffff:ffff:ffff:ffff"
+      - "--denied-peer-ip=100::-100:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+      - "--denied-peer-ip=2001:db8::-2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=::ffff:0:0-::ffff:ffff:ffff"
       - "--denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--no-multicast-peers"
-    # Imagem coturn/coturn e base Debian (tem bash); o teste so
-    # abre TCP no 3478. Se um dia a base mudar e o bash sumir, o
-    # healthcheck fica unhealthy sem derrubar o relay — o
-    # instalar-na-nuvem.sh tambem confere o TCP do host.
+    # Healthcheck STUN de verdade (item 38): binding request UDP
+    # e resposta 0x0101, nao so TCP aberto (coturn travado com a
+    # porta aberta passava). Imagem coturn/coturn e base Debian
+    # (tem bash/od); se a base mudar, fica unhealthy sem derrubar
+    # o relay — o instalar-na-nuvem.sh confere STUN no host tambem.
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/3478'"]
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/udp/127.0.0.1/3478; printf '\\000\\001\\000\\000\\041\\022\\244\\102fstfstfstfst' >&3; head -c 2 <&3 | od -An -tx1 | grep -q '01 01'"]
       interval: 30s
       timeout: 5s
       start_period: 15s
       start_interval: 5s
       retries: 3
+# Rede do compose com sub-rede fixa (item 8): IP estavel p/ o
+# Caddy (172.31.240.3) ser o unico proxy confiavel pinado no
+# FST_TRUSTED_PROXY_IPS. Faixa pouco usada de proposito; se a sua
+# LAN ja usa 172.31.240.0/24, troque a sub-rede e os dois IPs
+# juntos. Instalacao antiga: a rede e recriada no proximo up
+# (containers recriam, volumes/dados ficam).
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.31.240.0/24
 volumes:
   dados:
   caddy_dados:

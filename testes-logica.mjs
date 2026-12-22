@@ -98,7 +98,7 @@ const api = new Function(
   " SPACE_LOCAL_ACTION_SELECTOR, ytSpaceShouldToggle, emojiPanelNextIndex," +
   " avatarInitial, adminChannelsOrdered, settingsInstantApply," +
   " PROFILE_IMAGE_SOURCE_MAX_BYTES, profileImageSourceCheck," +
-  " decodedImageSizeCheck, imageHeaderSize };"
+  " decodedImageSizeCheck, imageHeaderSize, cutText, voiceStateLabel };"
 )();
 
 let passed = 0, failed = 0;
@@ -188,7 +188,8 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   SPACE_LOCAL_ACTION_SELECTOR, ytSpaceShouldToggle, emojiPanelNextIndex,
   avatarInitial, adminChannelsOrdered, settingsInstantApply,
   PROFILE_IMAGE_SOURCE_MAX_BYTES, profileImageSourceCheck,
-  decodedImageSizeCheck, imageHeaderSize } = api;
+  decodedImageSizeCheck, imageHeaderSize, foldText, cutText,
+  voiceStateLabel } = api;
 
 // --- qualidade da conexão ---
 check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
@@ -4275,13 +4276,14 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     // 2.21.1: HEALTHCHECK de Dockerfile so aceita CMD (CMD-SHELL e
     // sintaxe do compose e derrubou o docker build no CI em 4s).
     !dockerfile.includes("CMD-SHELL") &&
-    dockerfile.includes("CMD curl -q -fsS") &&
+    // 2.26.0: HEALTHCHECK em forma exec conferindo o corpo ok
+    dockerfile.includes('CMD ["sh", "-c", "curl -q -fsS') &&
     // 2.21.2: aspa solta no fim da linha do caddy validate derrubava
     // o passo com bash exit 2 DEPOIS do build (77s); a linha certa e
     // entrypoint caddy + servico caddy + comando validate, sem aspa.
     workflow.includes(
       "docker compose run --rm --no-deps --entrypoint caddy caddy validate --config /etc/caddy/Caddyfile\n") &&
-    !workflow.includes("Caddyfile'") &&
+    !workflow.includes("Caddyfile'\n") &&
     cloudSh.includes("docker-compose-plugin"));
   // 78-81 baixos
   check("pos-2.20 (78-81) desktop miudezas, compilar node/placeholder, docs",
@@ -4912,6 +4914,83 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     html.includes("defer") && html.includes('role="alert"') &&
     app.includes("referrerpolicy") && app.includes("mqdefault"));
   check("2.25.0 CI cache testes", wf.includes("actions/cache"));
+}
+
+// 2.26.0: 42 itens auditoria pos-2.25.0
+{
+  const norm=(f)=>fs.readFileSync(path.join(dir,f),"utf8").replace(/\r\n/g,"\n");
+  const app=norm("web/app.js"), css=norm("web/style.css"), main=norm("src/main.rs"),
+    wf=norm(".github/workflows/publicar-app.yml"), prep=norm("PREPARAR-GITHUB.bat"),
+    pub=norm("PUBLICAR-VERSAO.mjs"), compose=norm("docker-compose.yml"),
+    docker=norm("Dockerfile"), desk=norm("desktop/src-tauri/src/main.rs"),
+    deskCargo=norm("desktop/src-tauri/Cargo.toml"), inst=norm("instalar-na-nuvem.sh"),
+    link=norm("INICIAR-COM-LINK.bat");
+  check("2.26.0 (1) settings carregam sem TDZ de tema",
+    app.includes("return validThemeIds().includes(value)") &&
+    normalizeSettings({ nick: "Rafael", theme: "menta", inputVol: 42 },
+      { nick: "", theme: "onix", inputVol: 100 }).nick === "Rafael" &&
+    normalizeSettings({ theme: "menta" }, { theme: "onix" }).theme === "menta");
+  check("2.26.0 (29) fold ss/ae/oe e destaque sem acento",
+    foldText("Straße Æsop Œuvre") === "strasse aesop oeuvre" &&
+    highlightSnippet("vamos de ação hoje", "acao").includes("<mark>ação</mark>") &&
+    highlightSnippet("die Straße ist lang", "strasse").includes("<mark>Straße</mark>"));
+  check("2.26.0 (30) cutText nao parte emoji",
+    cutText("a".repeat(89) + "🔥🔥", 90) === "a".repeat(89) &&
+    cutText("👨‍👩‍👧família", 8) === "👨‍👩‍👧");
+  check("2.26.0 (31) markdown triplo/escape/citacao",
+    formatContent("***a***") === "<b><i>a</i></b>" &&
+    formatContent("\\*nao italico\\*") === "*nao italico*" &&
+    formatContent("antes\n> citacao").includes('<blockquote class="md-quote">citacao</blockquote>') &&
+    formatContent("C:\\Users\\rafa") === "C:\\Users\\rafa");
+  check("2.26.0 (32) safeMediaUrl IPv6/decimal/octal",
+    safeMediaUrl("http://[2606:4700:4700::1111]/a.png", "image").startsWith("https://") &&
+    safeMediaUrl("http://[::1]/a.png", "image").startsWith("http://") &&
+    safeMediaUrl("http://0177.0.0.1/a.png", "image").startsWith("http://") &&
+    safeMediaUrl("http://010.0.0.1/a.png", "image").startsWith("https://") &&
+    safeMediaUrl("http://2130706433/a.png", "image").startsWith("http://"));
+  check("2.26.0 (28) estado de voz em texto p/ leitor de tela",
+    voiceStateLabel({ muted: true, camera: true }) === "microfone mutado, câmera ligada" &&
+    app.includes('aria-label="Opções de ${escapeHtml(u.name)}'));
+  check("2.26.0 (33/39) slider toque, inputmode, Enter dono",
+    app.includes('data-unit="%" aria-valuetext=') &&
+    app.includes('inputmode="numeric" min="0" max="99"') &&
+    app.includes('$("dono-input").addEventListener("keydown"') &&
+    css.includes('input[type="range"] {\n    min-height: 44px;'));
+  check("2.26.0 (17/18) contraste offline e link mencionado",
+    css.includes(".member.offline .m-activity { color: var(--text); }") &&
+    css.includes('[data-theme="escuro"] .msg.mentioned .msg-content a { color: #66ccff; }') &&
+    css.includes('[data-theme="cinza"] .msg.mentioned .msg-content a { color: #bde6ff; }'));
+  check("2.26.0 (3/4/20/21/25) servidor revogacao/welcome/registro/hash",
+    main.includes("dono_epoch") && main.includes("hello_pin_hash") &&
+    main.includes("strip_welcome_invisible_channels") &&
+    main.includes("owner_log_for_viewer") && main.includes("HashIpWaitGuard"));
+  check("2.26.0 (19) assets fingerprint immutable",
+    main.includes("immutable") && main.includes("/assets/"));
+  check("2.26.0 (2) preparar URL sem espaco antes do pipe",
+    prep.includes("echo !REPO_URL!| findstr /R"));
+  check("2.26.0 (7/10/41) publicar pushurls, conf seguro, dependabot",
+    pub.includes('"remote", "get-url", "--push", "--all", "origin"') &&
+    pub.includes("j.app.withGlobalTauri = false;") &&
+    pub.includes("win.allowDowngrades = false;") &&
+    pub.includes('installMode: "currentUser"') &&
+    pub.includes(".github/dependabot.yml"));
+  check("2.26.0 (8/38) compose proxy pinado e caddy sem esperar healthy",
+    compose.includes('FST_TRUSTED_PROXY_IPS: "172.31.240.3/32"') &&
+    compose.includes("condition: service_started") &&
+    docker.includes("EXPOSE ${FST_PORT}") && !docker.includes("CMD-SHELL"));
+  check("2.26.0 (5/9/36/37) workflow lint/coturn/verify-tag/docs",
+    wf.includes("--verify-tag") && wf.includes("coturn-flags:") &&
+    wf.includes("continue-on-error: true") && wf.includes('"**/*.md"') &&
+    !wf.includes("docker compose up") && !wf.includes("[int]$Matches") &&
+    wf.includes("LASTEXITCODE"));
+  check("2.26.0 (12/13/14/39) desktop timeout/download/mouse/strip",
+    desk.includes(".timeout(std::time::Duration::from_secs(180))") &&
+    desk.includes("info.flags & 0x3 != 0") && desk.includes('"CONIN$"') &&
+    desk.includes('"appref-ms"') && deskCargo.includes("strip = true"));
+  check("2.26.0 (15/16) lancador vigia e instalador ip/firewall",
+    inst.includes("ipv4_publico_valido") && inst.includes("DOCKER-USER") &&
+    link.includes("fst-vigia-heartbeat-!LOG_SUFIXO!.txt") &&
+    link.includes("-Porta %PORTA%"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

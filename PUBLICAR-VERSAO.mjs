@@ -42,7 +42,7 @@ const TAURI = "desktop/src-tauri/tauri.conf.json";
 // novo legitimo = adicionar aqui de proposito, revisando o conteudo.
 const PUBLICAVEIS_EXATOS = new Set([
   ".dockerignore", ".gitattributes", ".gitignore", ".nvmrc",
-  ".github/workflows/publicar-app.yml",
+  ".github/workflows/publicar-app.yml", ".github/dependabot.yml",
   "Caddyfile", "Cargo.lock", "Cargo.toml", "Dockerfile",
   "INICIAR-COM-LINK.bat", "INICIAR.bat", "PREPARAR-GITHUB.bat",
   "PUBLICAR-ATUALIZACAO.bat", "PUBLICAR-LINK.ps1",
@@ -127,7 +127,8 @@ function conteudoSuspeito(rel, buf) {
       }
     } catch { /* nao e base64 de verdade */ }
   }
-  if (/\.(png|ico|wasm)$/i.test(rel)) return null;
+  // Binario NAO pula o resto da varredura (item 41): token/senha
+  // colado num .png/.ico/.wasm ia p/ o repo publico sem ninguem ver.
   if (/TAURI_SIGNING_PRIVATE_KEY\s*[:=]\s*["']?(?!\$\{\{)([^\s"']{8,})/.test(texto)) {
     return "valor de TAURI_SIGNING_PRIVATE_KEY gravado";
   }
@@ -275,7 +276,7 @@ function validarEstruturaTauri(j) {
   if (!j || typeof j !== "object") erro("nao e um objeto JSON");
   if (!j.productName || typeof j.productName !== "string") erro("sem productName");
   if (!/^[a-z0-9]+(\.[a-z0-9-]+)+$/i.test(j.identifier || "")) erro("identifier invalido");
-  if (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(j.version || "")) erro("version invalida");
+  if (!/^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$/.test(j.version || "")) erro("version invalida");
   if (!j.build || typeof j.build.frontendDist !== "string" || !j.build.frontendDist) {
     erro("sem build.frontendDist");
   }
@@ -350,34 +351,33 @@ function tauriMigrado() {
   // - instalador NSIS x64 p/ usuario atual, portugues, WebView2
   //   com bootstrapper embutido (sem baixar o bootstrapper; o
   //   runtime ainda baixa se faltar) e sem downgrade silencioso.
-  // Item 41: customizacao existente e PRESERVADA — a migracao so
-  // preenche o que falta (antes sobrescrevia CSP/installMode/
-  // linguagens que o dono tinha ajustado, a cada reparar).
-  // Excecoes estruturais: windows=[] (janela nasce em codigo) e
-  // nsis presente nos targets (updater precisa dele).
-  if (j.app.withGlobalTauri === undefined) j.app.withGlobalTauri = false;
+  // Item 10: valor INSEGURO existente NAO e preservado — a
+  // migracao forca o seguro (withGlobalTauri ligado, CSP nula/
+  // fraca, downgrade liberado e artefato de updater desligado
+  // sobreviviam a cada reparar). Preserva pubkey/endpoint/
+  // versao/identidade e o que nao e seguranca (linguagens do
+  // NSIS, targets extras). windows=[] e nsis presente tambem
+  // sao estruturais (janela nasce em codigo; updater precisa).
+  j.app.withGlobalTauri = false;
   j.app.security = j.app.security || {};
-  if (!j.app.security.csp) {
-    j.app.security.csp =
-      "default-src 'self' tauri: http://tauri.localhost; " +
-      "script-src 'self'; style-src 'self'; " +
-      "img-src 'self' data: blob: http: https:; " +
-      "connect-src 'self' tauri: http://tauri.localhost http: https:; " +
-      "object-src 'none'; base-uri 'none'; form-action 'none'; " +
-      "frame-ancestors 'none'";
-  }
-  if (j.bundle.createUpdaterArtifacts === undefined) {
-    j.bundle.createUpdaterArtifacts = true;
-  }
+  j.app.security.csp =
+    "default-src 'self' tauri: http://tauri.localhost; " +
+    "script-src 'self'; style-src 'self'; " +
+    "img-src 'self' data: blob: http: https:; " +
+    "connect-src 'self' tauri: http://tauri.localhost http: https:; " +
+    "object-src 'none'; base-uri 'none'; form-action 'none'; " +
+    "frame-ancestors 'none'";
+  j.bundle.createUpdaterArtifacts = true;
   const win = j.bundle.windows || {};
   if (!win.webviewInstallMode) {
     win.webviewInstallMode = { type: "embedBootstrapper", silent: true };
   }
-  if (win.allowDowngrades === undefined) win.allowDowngrades = false;
+  win.allowDowngrades = false;
   win.nsis = {
-    installMode: "currentUser",
-    languages: ["PortugueseBR"],
     ...(win.nsis || {}),
+    installMode: "currentUser",
+    languages: (win.nsis && Array.isArray(win.nsis.languages) &&
+      win.nsis.languages.length) ? win.nsis.languages : ["PortugueseBR"],
   };
   j.bundle.windows = win;
   if (pubAntes && j.plugins?.updater?.pubkey !== pubAntes) {
@@ -400,7 +400,7 @@ function preparar(modo, versao) {
   const mudancas = new Map();
   const tauri = tauriMigrado();
   if (modo === "versao") {
-    if (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(versao)) throw new Error(`Versao invalida: ${versao}`);
+    if (!/^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$/.test(versao)) throw new Error(`Versao invalida: ${versao}`);
     validarUpdaterConf(tauri);
     tauri.version = versao;
     const pkg = parseJson(ler("desktop/package.json"), "desktop/package.json");
@@ -598,6 +598,18 @@ function guardas() {
   const candidatos = arquivosCandidatos();
   for (const rel of candidatos) {
     const p = path.join(raiz, rel);
+    // Symlink nao publica (item 41): o git grava o ALVO como
+    // conteudo e a varredura lia o arquivo apontado — link p/
+    // fora da pasta (chave, config) escapava da conferencia do
+    // que realmente vai no commit. Submodule (gitlink) idem:
+    // conferido pelo modo no indice/arvore, abaixo.
+    let ehLink = false;
+    try { ehLink = fs.lstatSync(p).isSymbolicLink(); } catch { /* nao existe */ }
+    if (ehLink) {
+      problemas.push(`${rel} (link simbolico nao publica: ` +
+        "troque pelo arquivo de verdade ou tire do git/pasta)");
+      continue;
+    }
     const existe = fs.existsSync(p) && fs.statSync(p).isFile();
     if (ignorado(rel)) {
       // Item 1: LEIA-ME/LIMPAR rastreado nao publica e nao trava —
@@ -618,7 +630,10 @@ function guardas() {
       continue;
     }
     if (!publicavel(rel)) {
-      problemas.push(`${rel} (fora da allowlist de publicaveis)`);
+      problemas.push(`${rel} (fora da allowlist de publicaveis: ` +
+        "se for arquivo novo legitimo do projeto, adicione o nome " +
+        "exato em PUBLICAVEIS_EXATOS no PUBLICAR-VERSAO.mjs depois " +
+        "de revisar o conteudo; se nao for, tire da pasta/git)");
       continue;
     }
     if (existe) {
@@ -639,16 +654,28 @@ function guardas() {
     const tab = entrada.indexOf("\t");
     if (tab < 0) continue;
     const meta = entrada.slice(0, tab).trim().split(/\s+/);
-    if (meta[1]) indice.set(entrada.slice(tab + 1), meta[1]);
+    if (meta[1]) indice.set(entrada.slice(tab + 1),
+      { modo: meta[0], oid: meta[1] });
   }
   const tamanhosStaged = tamanhosBlobs(
-    staged.map((rel) => indice.get(rel)));
+    staged.map((rel) => indice.get(rel)?.oid));
   for (const rel of staged) {
     if (!ignorado(rel) && !publicavel(rel)) {
       problemas.push(`${rel} staged (fora da allowlist)`);
       continue;
     }
-    const oid = indice.get(rel);
+    const entradaIndice = indice.get(rel);
+    // Symlink (120000) e submodule/gitlink (160000) staged nao
+    // publicam (item 41): o blob e o alvo/commit alheio, nao o
+    // conteudo varrido.
+    if (entradaIndice &&
+        (entradaIndice.modo === "120000" ||
+         entradaIndice.modo === "160000")) {
+      problemas.push(`${rel} staged (link simbolico/submodule ` +
+        "nao publica; troque pelo arquivo de verdade)");
+      continue;
+    }
+    const oid = entradaIndice?.oid;
     // Tamanho antes de ler o blob (item 25): blob >64 MB fazia o
     // gitBuffer devolver null e a varredura pulava em silencio.
     const tamanho = oid ? tamanhosStaged.get(oid) : undefined;
@@ -684,7 +711,12 @@ function guardas() {
     // Mensagens em lote (item 40: era um git log por commit).
     if (commits.length) {
       const log = gitBuffer(["log", "--format=%H%x1f%B%x1e", faixa]);
-      if (log) {
+      if (!log) {
+        // Buffer estourado/erro nao pula a varredura (item 41):
+        // mensagem de commit sem conferir nao publica.
+        problemas.push("mensagens dos commits (nao consegui ler " +
+          "p/ varrer; nao publica)");
+      } else {
         for (const registro of log.toString("utf8").split("\x1e")) {
           const sep = registro.indexOf("\x1f");
           if (sep < 0) continue;
@@ -709,12 +741,22 @@ function guardas() {
           gitBuffer(["ls-tree", "-r", "-l", "-z", commit]));
       }
       const arvore = CACHE_ARVORE_COMMIT.get(commit);
-      if (!arvore) continue;
+      if (!arvore) {
+        problemas.push(`commit ${commit.slice(0, 8)} (arvore nao ` +
+          "lida p/ varrer — buffer/erro; nao publica)");
+        continue;
+      }
       for (const entrada of arvore.toString("utf8").split("\0").filter(Boolean)) {
         const tab = entrada.indexOf("\t");
         if (tab < 0) continue;
         const meta = entrada.slice(0, tab).trim().split(/\s+/);
         const oid = meta[2];
+        if (meta[0] === "120000" || meta[0] === "160000") {
+          problemas.push(
+            `${rel} em commit ${commit.slice(0, 8)} (link ` +
+            "simbolico/submodule nao publica)");
+          continue;
+        }
         const tamanho = /^\d+$/.test(meta[3] || "")
           ? Number(meta[3]) : NaN;
         const rel = entrada.slice(tab + 1);
@@ -794,7 +836,7 @@ function donoRepoDoRemote(url) {
 }
 
 function estadoPublicacao(versao, { remoteLocalTeste = false } = {}) {
-  if (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(versao)) {
+  if (!/^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$/.test(versao)) {
     throw new Error(`Versao invalida: ${versao}. Use X.Y.Z numerico.`);
   }
   if (!gitOk(["rev-parse", "--git-dir"])) {
@@ -815,24 +857,35 @@ function estadoPublicacao(versao, { remoteLocalTeste = false } = {}) {
     throw new Error("Remote origin nao configurado. Rode o PREPARAR-GITHUB.bat.");
   }
   if (!remoteLocalTeste) {
-    // Pushurl tambem (item 31): fetch certo com pushurl p/ outro
-    // repo publicava a versao no lugar errado sem ninguem ver.
-    const pushUrl = git(["remote", "get-url", "--push", "origin"],
-      { permitirFalha: true });
-    const doPush = donoRepoDoRemote(pushUrl || "");
-    if (!doPush || doPush.dono.toLowerCase() !== destino.dono.toLowerCase() ||
-        doPush.repo.toLowerCase() !== destino.repo.toLowerCase()) {
+    // Pushurl tambem (item 31) e TODAS elas (item 7): com varias
+    // pushurls o git empurra p/ todas — conferir so a primeira
+    // deixava a segunda (errada) receber a release. Fetch idem.
+    const urlsDe = (args) => (git(args, { permitirFalha: true }) || "")
+      .split("\n").map((u) => u.trim()).filter(Boolean);
+    const pushUrls = urlsDe(["remote", "get-url", "--push", "--all", "origin"]);
+    if (!pushUrls.length) {
       throw new Error(
-        "A URL de PUSH do origin (pushurl) nao e o repositorio do updater. Confira com: git remote -v");
+        "O origin nao tem URL de PUSH conferivel. Confira com: git remote -v");
     }
-    const doRemote = donoRepoDoRemote(remoteUrl);
-    if (!doRemote) {
-      throw new Error("O remote origin nao e um repositorio do GitHub. Confira com: git remote -v");
+    for (const pushUrl of pushUrls) {
+      const doPush = donoRepoDoRemote(pushUrl);
+      if (!doPush || doPush.dono.toLowerCase() !== destino.dono.toLowerCase() ||
+          doPush.repo.toLowerCase() !== destino.repo.toLowerCase()) {
+        throw new Error(
+          `Uma URL de PUSH do origin (${pushUrl}) nao e o repositorio do updater (${destino.dono}/${destino.repo}). Confira com: git remote -v`);
+      }
     }
-    if (doRemote.dono.toLowerCase() !== destino.dono.toLowerCase() ||
-        doRemote.repo.toLowerCase() !== destino.repo.toLowerCase()) {
-      throw new Error(
-        `Remote origin (${doRemote.dono}/${doRemote.repo}) nao e o repositorio do updater (${destino.dono}/${destino.repo}). Rode o PREPARAR-GITHUB.bat com a URL certa.`);
+    const fetchUrls = urlsDe(["remote", "get-url", "--all", "origin"]);
+    for (const fetchUrl of fetchUrls.length ? fetchUrls : [remoteUrl]) {
+      const doRemote = donoRepoDoRemote(fetchUrl);
+      if (!doRemote) {
+        throw new Error("O remote origin nao e um repositorio do GitHub. Confira com: git remote -v");
+      }
+      if (doRemote.dono.toLowerCase() !== destino.dono.toLowerCase() ||
+          doRemote.repo.toLowerCase() !== destino.repo.toLowerCase()) {
+        throw new Error(
+          `Remote origin (${doRemote.dono}/${doRemote.repo}) nao e o repositorio do updater (${destino.dono}/${destino.repo}). Rode o PREPARAR-GITHUB.bat com a URL certa.`);
+      }
     }
   }
   const rel = compararVersao(versao, atual);
@@ -941,6 +994,10 @@ function sincronizarComOrigin() {
       fs.writeFileSync(path.join(raiz, "link-atual.txt"), linkLocal, "utf8");
     }
   }
+  // Re-guarda depois do ff/rebase (item 41): commit reescrito
+  // pelo rebase e arvore nova — varre de novo antes de qualquer
+  // push que venha depois desta sincronizacao.
+  guardas();
 }
 
 function publicar(versao, opcoes) {
@@ -1160,7 +1217,7 @@ function verificarAssinaturaMinisign(pubkey, assinatura, bytes, instalador) {
 function prepararGithub(urlRepo, caminhoPub) {
   // Dono do GitHub: letra/numero/hifen (sem _ nem ponto); repo:
   // letra/numero/._- (item 31: aspas/&/espaco nunca passam).
-  const m = /^https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)\/([A-Za-z0-9._-]+?)(?:\.git)?\/?$/
+  const m = /^https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)\/([A-Za-z0-9][A-Za-z0-9._-]*?)(?:\.git)?\/?$/
     .exec((urlRepo || "").trim());
   if (!m) throw new Error(`URL invalida: ${urlRepo}. Use https://github.com/voce/fst-discord`);
   const [, dono, repo] = m;
@@ -1196,7 +1253,7 @@ function prepararGithub(urlRepo, caminhoPub) {
 }
 
 function gerarLatestJson(versao, instalador, caminhoSig, donoRepo, saida) {
-  if (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(versao)) {
+  if (!/^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$/.test(versao)) {
     throw new Error(`Versao invalida: ${versao}`);
   }
   if (instalador !== `FST_${versao}_x64-setup.exe`) {
@@ -1260,7 +1317,7 @@ function gerarLatestJson(versao, instalador, caminhoSig, donoRepo, saida) {
 // os NOMES dos assets eram olhados e um latest.json/assinatura
 // velhos ou trocados eram promovidos sem conferir conteudo.
 function conferirRelease(versao, donoRepo, pasta) {
-  if (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(versao)) {
+  if (!/^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$/.test(versao)) {
     throw new Error(`Versao invalida: ${versao}`);
   }
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(donoRepo || "")) {

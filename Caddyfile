@@ -2,7 +2,9 @@
 # cabecalhos de IP com o IP real de quem conectou (sem confiar em
 # X-Forwarded-For forjado pelo cliente) e apaga Cf-Connecting-Ip
 # forjado. O servidor roda com FST_TRUST_PROXY=1 no compose (porta
-# 3000 nao publicada, so o Caddy alcanca) e nesse modo confia SO no
+# 3000 nao publicada) e FST_TRUSTED_PROXY_IPS pinado no IP fixo
+# deste Caddy na rede do compose (172.31.240.3/32): so ele e
+# proxy confiavel. Nesse modo o servidor confia SO no
 # X-Forwarded-For daqui — Cf-Connecting-Ip e ignorado no client_ip.
 # Limites/timeouts (54/37): corpo um pouco acima do teto de upload
 # do servidor (10 MB), cabecalho/corpo nao podem pendurar,

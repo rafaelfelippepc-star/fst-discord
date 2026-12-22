@@ -22,7 +22,8 @@ param(
   [string]$ServidorCriado = '',
   [string]$TunelCriado = '',
   [string]$LinkEsperado = '',
-  [string]$Heartbeat = ''
+  [string]$Heartbeat = '',
+  [int]$Porta = 0
 )
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
@@ -121,6 +122,7 @@ function Publicar-Link([string]$NovoLink, [string]$Esperado = '') {
     & $gravarLocal; return $false
   }
   if (-not (Repo-Confere)) { & $gravarLocal; return $false }
+  try {
   foreach ($tentativa in 1..2) {
     $env:GIT_HTTP_LOW_SPEED_LIMIT='1'; $env:GIT_HTTP_LOW_SPEED_TIME='20'; git fetch -q origin main 2>$null
     if ($LASTEXITCODE -ne 0) {
@@ -187,6 +189,7 @@ function Publicar-Link([string]$NovoLink, [string]$Esperado = '') {
     }
     $commit = (git commit-tree $arvore -p origin/main -m 'link atual do servidor').Trim()
     if ($LASTEXITCODE -ne 0 -or -not $commit) {
+      & $gravarLocal
       Write-Host '[AVISO] Nao consegui commitar o link; amigos colam o link na mao.'
       return $false
     }
@@ -202,10 +205,16 @@ function Publicar-Link([string]$NovoLink, [string]$Esperado = '') {
     }
     # Corrida: origin avancou entre fetch e push; refaz uma vez.
     if ($tentativa -eq 2) {
+      & $gravarLocal
       Write-Host '[AVISO] Nao consegui publicar o link no GitHub - os amigos'
       Write-Host '        com o app vao precisar colar o link na mao desta vez.'
       return $false
     }
+  }
+  } catch {
+    & $gravarLocal
+    Write-Host "[AVISO] Falha ao publicar o link ($($_.Exception.Message)); link local preservado."
+    return $false
   }
   return $false
 }
@@ -236,6 +245,23 @@ function Encerrar-Orfao([int]$ProcessoPid, [string]$ExeRelativo,
   # (PID reutilizado por outro programa nunca e morto).
   if (ProcessoNosso $ProcessoPid $ExeRelativo $Criado) {
     Stop-Process -Id $ProcessoPid -Force -ErrorAction SilentlyContinue
+    return
+  }
+  # Vigia sem PID do tunel (item 15): a busca inicial do .bat
+  # pode nao achar o PID e o tunel ficava orfao p/ sempre ao
+  # fechar a janela. Sem PID, encerra pelo executavel EXATO +
+  # linha de comando desta porta (nunca cloudflared alheio).
+  if ($ProcessoPid -le 0 -and $Porta -gt 0 -and
+      $ExeRelativo -like '*cloudflared.exe') {
+    try {
+      $exe = (Resolve-Path (Join-Path $PSScriptRoot $ExeRelativo)).Path
+      Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" |
+        Where-Object { $_.ExecutablePath -eq $exe -and
+          $_.CommandLine -like "*tunnel --url http://127.0.0.1:$Porta *" } |
+        ForEach-Object {
+          Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+    } catch { }
   }
 }
 
@@ -263,7 +289,16 @@ function Limpar-Link-ComRetry {
 
 # --- vigia ---
 function PaiVivo {
-  if ($PaiPid -le 0) { return $false }
+  # Sem PID do pai (item 15): o heartbeat e a prova de vida —
+  # antes o vigia nem era iniciado nesse caso e fechar a janela
+  # deixava servidor/tunel orfaos com o link publicado.
+  if ($PaiPid -le 0) {
+    if (-not $Heartbeat -or -not (Test-Path $Heartbeat)) {
+      return $false
+    }
+    $idade = (Get-Date) - (Get-Item $Heartbeat).LastWriteTime
+    return ($idade.TotalSeconds -le 180)
+  }
   $proc = Get-Process -Id $PaiPid -ErrorAction SilentlyContinue
   if (-not $proc) { return $false }
   if ($proc.ProcessName -ne 'cmd') { return $false }
@@ -276,15 +311,30 @@ function PaiVivo {
 $tunelAvisado = $false
 $proximaLimpeza = [DateTime]::MinValue
 $esperaLimpeza = 20
+$ultimoCiclo = Get-Date
+$gracaAte = [DateTime]::MinValue
 while ($true) {
   Start-Sleep -Seconds 2
+  $agora = Get-Date
+  if (($agora - $ultimoCiclo).TotalSeconds -gt 30) {
+    # Hibernou/suspendeu (item 15): o heartbeat ficou velho
+    # dormindo, nao porque a janela fechou. Graca de 3 min p/
+    # a supervisao renovar ao acordar antes de declarar morte.
+    $gracaAte = $agora.AddSeconds(180)
+  }
+  $ultimoCiclo = $agora
   $paiVivo = PaiVivo
+  if (-not $paiVivo -and $agora -lt $gracaAte -and $Heartbeat -and
+      (Test-Path $Heartbeat)) {
+    $paiVivo = $true
+  }
   # Pai cmd que nunca morre (item 30): .bat rodado de um cmd /k
   # ou terminal que fica aberto — o processo pai segue vivo
   # depois que o .bat acabou. O heartbeat que a supervisao do
   # .bat renova e a prova de vida de verdade: parado ha 3 min
   # (folga p/ um publicar lento no meio), a janela acabou.
-  if ($paiVivo -and $Heartbeat -and (Test-Path $Heartbeat)) {
+  if ($paiVivo -and $Heartbeat -and (Test-Path $Heartbeat) -and
+      $agora -ge $gracaAte) {
     $idade = (Get-Date) - (Get-Item $Heartbeat).LastWriteTime
     if ($idade.TotalSeconds -gt 180) { $paiVivo = $false }
   }
@@ -297,11 +347,17 @@ while ($true) {
     Encerrar-Orfao $TunelPid 'ferramentas\cloudflared.exe' $TunelCriado
     Encerrar-Orfao $ServidorPid 'target\release\fst.exe' $ServidorCriado
     Limpar-Link-ComRetry
+    if ($Heartbeat) {
+      Remove-Item $Heartbeat -Force -ErrorAction SilentlyContinue
+    }
     exit 0
   }
   if (-not $servidorVivo) {
     Encerrar-Orfao $TunelPid 'ferramentas\cloudflared.exe' $TunelCriado
     Limpar-Link-ComRetry
+    if ($Heartbeat) {
+      Remove-Item $Heartbeat -Force -ErrorAction SilentlyContinue
+    }
     exit 0
   }
   if ($TunelPid -gt 0 -and

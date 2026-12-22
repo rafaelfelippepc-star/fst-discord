@@ -226,8 +226,15 @@ fn load_config(app: &AppHandle) -> Config {
         let eh_link = std::fs::symlink_metadata(&path)
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false);
+        // Teto de tamanho (item 39): config de verdade tem poucos
+        // KB; arquivo gigante/adulterado nao e lido p/ memoria.
+        let grande_demais = std::fs::metadata(&path)
+            .map(|m| m.len() > 256 * 1024)
+            .unwrap_or(false);
         if eh_link {
             log_diag(app, "config.json e um link simbolico; ignorado");
+        } else if grande_demais {
+            log_diag(app, "config.json grande demais (>256 KB); ignorado");
         } else if let Ok(text) = std::fs::read_to_string(&path) {
             match serde_json::from_str::<Config>(&text) {
                 Ok(mut cfg) => {
@@ -365,7 +372,14 @@ fn log_diag(app: &AppHandle, msg: &str) {
         {
             // Titulo/URL vindos da pagina nao forjam linha nova no log.
             let msg = msg.replace(['\r', '\n'], " ");
-            let _ = writeln!(f, "{msg}");
+            // Timestamp em cada linha (item 39): sem ele nao da p/
+            // correlacionar o log com o que aconteceu na tela.
+            // Segundos desde a epoch (UTC), sem dependencia nova.
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = writeln!(f, "[{secs}] {msg}");
         }
     }
 }
@@ -414,7 +428,30 @@ fn escrever_atomico(path: &std::path::Path, text: &str) -> Result<(), String> {
         // No Windows o rename do Rust substitui o destino existente
         // (MoveFileEx com REPLACE_EXISTING); mesma pasta = mesmo volume.
         std::fs::rename(&tmp, path)
-            .map_err(|e| format!("não consegui salvar a configuração: {e}"))
+            .map_err(|e| format!("não consegui salvar a configuração: {e}"))?;
+        // Fsync do DIRETORIO (item 39): sem ele, queda de energia
+        // logo apos o rename pode perder a entrada nova mesmo com
+        // o arquivo sincronizado. Melhor esforco: o rename ja
+        // valeu, falha aqui nao desfaz o salvamento.
+        if let Some(parent) = path.parent() {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // FILE_FLAG_BACKUP_SEMANTICS: abrir diretorio.
+                if let Ok(dir) = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(0x0200_0000)
+                    .open(parent)
+                {
+                    let _ = dir.sync_all();
+                }
+            }
+            #[cfg(not(windows))]
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
     })();
     if resultado.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -847,10 +884,19 @@ unsafe extern "system" fn mouse_hook_proc(
                 }
                 _ => (0, false),
             };
+            // Evento INJETADO nao vale (item 14): LLMHF_INJECTED
+            // (0x1) / LLMHF_LOWER_IL_INJECTED (0x2) na MSLLHOOKSTRUCT
+            // = clique sintetico (SendInput, macro, outro programa).
+            // PTT so com o botao fisico; injetado nem mexe no estado
+            // (soltar injetado nao solta apertar fisico e vice-versa).
+            let injetado = btn != 0 && btn == btn_alvo && {
+                let info = &*(lparam as *const MSLLHOOKSTRUCT);
+                info.flags & 0x3 != 0
+            };
             // Só transições: apertar repetido/soltar sem apertar não
             // enfileira nada (clique duplo rápido vira apertou/soltou/
             // apertou/soltou, na ordem, sem duplicar estado).
-            if btn == btn_alvo
+            if !injetado && btn == btn_alvo
                 && PTT_MOUSE_APERTADO.swap(pressed, Ordering::SeqCst) != pressed
             {
                 // Corrida (44): o botao trocou entre ler o alvo e o
@@ -888,7 +934,23 @@ fn processar_eventos_mouse(rx: std::sync::mpsc::Receiver<EventoMouse>) {
     use std::sync::atomic::Ordering;
     let mut descartados_logados = 0u32;
     loop {
-        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        // Espera adaptativa (item 39): parado sem PTT apertado,
+        // acorda so a cada 5 min (antes 10s p/ sempre); apertado,
+        // acorda no teto anti-preso; soltar pendente, logo.
+        let espera = if MOUSE_SOLTAR_PENDENTE.load(Ordering::SeqCst) {
+            std::time::Duration::from_secs(1)
+        } else if let Some(desde) = *PTT_MOUSE_APERTADO_DESDE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            PTT_MOUSE_TETO_APERTADO
+                .saturating_sub(desde.elapsed())
+                .min(std::time::Duration::from_secs(60))
+                .max(std::time::Duration::from_millis(100))
+        } else {
+            std::time::Duration::from_secs(300)
+        };
+        match rx.recv_timeout(espera) {
             Ok(evento) => {
                 if let Some(app) = APP_GLOBAL.get() {
                     let _trava = PTT_DISPATCH_TRAVA
@@ -1464,7 +1526,10 @@ fn atalho_acelerador_valido(texto: &str) -> bool {
             *tecla,
             "Space" | "Enter" | "Tab" | "CapsLock" | "Home" | "End"
                 | "PageUp" | "PageDown" | "Insert" | "Pause" | "ScrollLock"
-                | "Up" | "Down" | "Left" | "Right"
+                | "Up" | "Down" | "Left" | "Right" | "Delete" | "Backspace"
+                | "Escape" | "NumLock" | "PrintScreen" | "NumpadAdd"
+                | "NumpadSubtract" | "NumpadMultiply" | "NumpadDivide"
+                | "NumpadDecimal" | "NumpadEnter" | "NumpadEqual"
         );
     tecla_ok && Shortcut::from_str(texto).is_ok()
 }
@@ -1578,10 +1643,21 @@ fn nome_download_seguro(bruto: &str) -> String {
         return "download".into();
     }
     let tronco = limpo.split('.').next().unwrap_or("").to_uppercase();
-    if matches!(tronco.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (tronco.len() == 4
-            && (tronco.starts_with("COM") || tronco.starts_with("LPT"))
-            && tronco[3..].chars().all(|c| c.is_ascii_digit()))
+    // CONIN$/CONOUT$ tambem sao dispositivos (item 13), e COM¹/
+    // LPT² (digito sobrescrito U+00B9/B2/B3) o Windows trata
+    // como COM1/LPT2.
+    let tronco_norm: String = tronco.chars().map(|c| match c {
+        '\u{00b9}' => '1',
+        '\u{00b2}' => '2',
+        '\u{00b3}' => '3',
+        outro => outro,
+    }).collect();
+    if matches!(tronco_norm.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || (tronco_norm.len() == 4
+            && (tronco_norm.starts_with("COM")
+                || tronco_norm.starts_with("LPT"))
+            && tronco_norm[3..].chars().all(|c| c.is_ascii_digit()))
     {
         return format!("_{limpo}");
     }
@@ -1593,7 +1669,9 @@ fn nome_download_seguro(bruto: &str) -> String {
 /// tinha corrida — symlink plantado entre a conferencia e a
 /// escrita do WebView fazia o download cair no alvo do link. O
 /// arquivo vazio reservado e o destino; o WebView escreve nele.
-fn destino_download_unico(pasta: &std::path::Path, nome: &str) -> PathBuf {
+fn destino_download_unico(pasta: &std::path::Path, nome: &str)
+    -> Option<PathBuf>
+{
     let nome = nome_download_seguro(nome);
     let (tronco, ext) = match nome.rsplit_once('.') {
         Some((t, e)) if !t.is_empty() && e.len() <= 10 => (t.to_string(), format!(".{e}")),
@@ -1608,12 +1686,15 @@ fn destino_download_unico(pasta: &std::path::Path, nome: &str) -> PathBuf {
         match std::fs::OpenOptions::new()
             .write(true).create_new(true).open(&candidato)
         {
-            Ok(_) => return candidato,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return candidato,
+            Ok(_) => return Some(candidato),
+            // Ja existe OU erro qualquer (item 13): tenta o
+            // proximo nome. Devolver destino SEM reserva era a
+            // corrida que o create_new existe p/ fechar (symlink
+            // plantado / sobrescrever arquivo alheio).
+            Err(_) => continue,
         }
     }
-    pasta.join(format!("{tronco} ({}){ext}", std::process::id()))
+    None
 }
 
 /// URL sem query/fragmento p/ log (item 28): link de anexo pode
@@ -1773,7 +1854,7 @@ fn extensao_perigosa_download(nome: &str) -> bool {
     let ext_sanitizada = extensao(&sanitizado);
     let perigosa = |e: &str| {
         matches!(e,
-            "exe" | "msi" | "msix" | "msixbundle" | "appx" | "appxbundle"
+            "exe" | "msi" | "msu" | "msp" | "mst" | "appref-ms" | "msix" | "msixbundle" | "appx" | "appxbundle"
             | "appinstaller" | "bat" | "cmd" | "ps1" | "psm1" | "psd1"
             | "psc1" | "scr" | "com" | "jar" | "hta" | "vbs" | "vbe"
             | "js" | "jse" | "mjs" | "wsf" | "wsh" | "reg" | "lnk"
@@ -1955,8 +2036,14 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                             .unwrap_or_else(|_| PathBuf::from("."))
                     });
                 let _ = std::fs::create_dir_all(&pasta);
-                *destination =
-                    destino_download_unico(&pasta, &nome_pedido);
+                match destino_download_unico(&pasta, &nome_pedido) {
+                    Some(destino) => *destination = destino,
+                    None => {
+                        log_diag_limitado(&handle_dl, "download-sem-destino",
+                            "download recusado: nao consegui reservar destino seguro");
+                        return false;
+                    }
+                }
                 DOWNLOADS_ATIVOS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 log_diag(&handle_dl, &format!("download iniciado: {}", destination.display()));
                 true
@@ -2284,13 +2371,15 @@ fn servidor_responde_probe(url: &tauri::Url) -> bool {
             }
         }
         let texto = String::from_utf8_lossy(&resposta);
-        // 200 de qualquer servico nao basta (27): o /api/health do
-        // FST responde {"status":"ok"}; outro programa na porta
-        // nao vira "servidor FST" salvo.
+        // 200 de qualquer servico nao basta (27/11): status 200 E
+        // corpo EXATO do /api/health do FST (sem espacos), nao
+        // substring em cabecalho/pagina de outro programa.
+        let corpo = texto.split("\r\n\r\n").nth(1).unwrap_or("");
+        let corpo_limpo: String = corpo.chars()
+            .filter(|c| !c.is_whitespace()).collect();
         if (texto.starts_with("HTTP/1.1 200")
             || texto.starts_with("HTTP/1.0 200"))
-            && (texto.contains("\"status\":\"ok\"")
-                || texto.contains("\"status\": \"ok\""))
+            && corpo_limpo == "{\"status\":\"ok\"}"
         {
             return true;
         }
@@ -2390,7 +2479,10 @@ fn acelerador_de_codigo(code: &str) -> Option<String> {
     }
     let simples = [
         "Space", "Enter", "Tab", "CapsLock", "Home", "End", "PageUp",
-        "PageDown", "Insert", "Pause", "ScrollLock",
+        "PageDown", "Insert", "Pause", "ScrollLock", "Delete",
+        "Backspace", "Escape", "NumLock", "PrintScreen",
+        "NumpadAdd", "NumpadSubtract", "NumpadMultiply",
+        "NumpadDivide", "NumpadDecimal", "NumpadEnter", "NumpadEqual",
     ];
     if simples.contains(&code)
         || (code.starts_with('F')
@@ -3402,7 +3494,15 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
         }
         return instalar_pendente(&app);
     }
-    let updater = match app.updater() {
+    // Timeout explicito (item 12): sem ele, check/download
+    // pendurados seguravam a trava de verificacao p/ sempre e
+    // nenhuma verificacao nova (nem manual) rodava. 180s cobre
+    // download em conexao lenta; estourado, libera a trava e a
+    // proxima verificacao tenta de novo.
+    let updater = match app.updater_builder()
+        .timeout(std::time::Duration::from_secs(180))
+        .build()
+    {
         Ok(u) => u,
         Err(e) => {
             log_diag(&app, &format!("updater indisponível: {e}"));
@@ -3644,6 +3744,10 @@ fn agendar_salvar_janela(app: &AppHandle) {
             JANELA_SALVAR_AGENDADO.store(
                 false, std::sync::atomic::Ordering::SeqCst);
             let Some(main) = app.get_webview_window("main") else { return };
+            // Minimizada (item 39): tamanho/posicao sao lixo
+            // (0/-32000) e gravados apagavam o tamanho de
+            // restauracao. Nao grava nada minimizada.
+            if main.is_minimized().unwrap_or(false) { return; }
             let (Ok(tamanho), Ok(posicao)) =
                 (main.inner_size(), main.outer_position()) else { return };
             let escala = main.scale_factor().unwrap_or(1.0);
@@ -3837,28 +3941,55 @@ fn main() {
             if !cfg.server_url.trim().is_empty()
                 && !url_eh_tunel(&cfg.server_url)
             {
-                if let (Some(main), Ok(url)) = (
-                    handle.get_webview_window("main"),
-                    cfg.server_url.trim().parse::<tauri::Url>(),
-                ) {
+                if let Ok(url) = cfg.server_url.trim().parse::<tauri::Url>() {
                     // Servidor salvo morto (27): prova antes de
-                    // navegar, com teto total de 3s (DNS incluso,
-                    // via thread). Morto = fica na tela local, que
+                    // navegar. Morto = fica na tela local, que
                     // avisa e procura de novo; antes caia na pagina
                     // de erro do navegador e nunca mais procurava.
-                    let url_probe = url.clone();
-                    let (tx, rx) = std::sync::mpsc::channel();
+                    // Prova em thread (item 39): o setup nao bloqueia
+                    // ate 3s esperando DNS/servidor morto — a janela
+                    // abre na tela local e navega quando provar.
+                    let handle_probe = handle.clone();
                     std::thread::spawn(move || {
-                        let _ = tx.send(servidor_responde_probe(&url_probe));
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let url_probe = url.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(
+                                servidor_responde_probe(&url_probe));
+                        });
+                        let responde = rx.recv_timeout(
+                            std::time::Duration::from_secs(3))
+                            .unwrap_or(false);
+                        if responde {
+                            if let Some(main) =
+                                handle_probe.get_webview_window("main")
+                            {
+                                // Corrida (item 39): se o usuario ja
+                                // conectou na mao nesses ~3s (pagina
+                                // fora da tela local ou servidor
+                                // salvo trocado), a prova velha nao
+                                // navega por cima da escolha dele.
+                                let ainda_local = main.url()
+                                    .map(|u| {
+                                        u.scheme() == "tauri"
+                                            || u.as_str() == "about:blank"
+                                    })
+                                    .unwrap_or(false);
+                                let salvo_igual =
+                                    server_url_do_app(&handle_probe)
+                                        .trim()
+                                        .parse::<tauri::Url>()
+                                        .map(|u| u.as_str() == url.as_str())
+                                        .unwrap_or(false);
+                                if ainda_local && salvo_igual {
+                                    let _ = main.navigate(url);
+                                }
+                            }
+                        } else {
+                            log_diag(&handle_probe,
+                                "servidor salvo nao respondeu na abertura; tela local procura");
+                        }
                     });
-                    let responde = rx.recv_timeout(
-                        std::time::Duration::from_secs(3)).unwrap_or(false);
-                    if responde {
-                        let _ = main.navigate(url);
-                    } else {
-                        log_diag(&handle,
-                            "servidor salvo nao respondeu na abertura; tela local procura");
-                    }
                 }
             }
 
@@ -4146,7 +4277,9 @@ mod testes {
         // item 73: mouse em mutar/ensurdecer e tecla exótica também
         // não viram global (set_global_shortcuts avisa, não silencia)
         assert_eq!(acelerador_de_codigo("Mouse4"), None);
-        assert_eq!(acelerador_de_codigo("Delete"), None);
+        assert_eq!(acelerador_de_codigo("Delete").as_deref(), Some("Delete"));
+        assert_eq!(acelerador_de_codigo("NumpadAdd").as_deref(),
+            Some("NumpadAdd"));
         assert_eq!(acelerador_de_codigo("ShiftLeft"), None);
     }
 
@@ -4285,6 +4418,12 @@ mod testes {
         assert_eq!(nome_download_seguro("../../etc/passwd.txt"), "passwd.txt");
         assert_eq!(nome_download_seguro("a<b>c:d?.png"), "a_b_c_d_.png");
         assert_eq!(nome_download_seguro("CON.txt"), "_CON.txt");
+        assert_eq!(nome_download_seguro("CONIN$.txt"), "_CONIN$.txt");
+        assert_eq!(nome_download_seguro("COM\u{00b9}.txt"),
+            "_COM\u{00b9}.txt");
+        for nome in ["update.msu", "patch.msp", "app.appref-ms"] {
+            assert!(extensao_perigosa_download(nome), "{nome}");
+        }
         assert_eq!(nome_download_seguro(""), "download");
         assert_eq!(nome_download_seguro("fst-backup-2026-12-22.json"),
                    "fst-backup-2026-12-22.json");

@@ -1,6 +1,6 @@
 [package]
 name = "fst-desktop"
-version = "2.25.0"
+version = "2.26.0"
 edition = "2021"
 description = "FST — aplicativo de PC (Tauri): janela própria + atalhos globais de teclado + bandeja"
 license = "MIT"
@@ -40,3 +40,9 @@ windows-sys = { version = "0.59", features = [
 
 [profile.release]
 opt-level = 2
+# Strip de simbolos (item 39): instalador menor, sem custo de CI.
+strip = true
+# LTO NAO ligado de proposito: lto="thin"/fat aumenta bastante o
+# tempo de compilacao da release no CI (job compilar + bundle de
+# teste) p/ ganho pequeno num app que e quase todo WebView.
+# Reavaliar se o tempo de CI deixar de ser problema.

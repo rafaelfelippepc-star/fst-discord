@@ -5,7 +5,8 @@
 # responde — antes anunciava e abria no escuro apos 6s fixos.
 set -u
 cd "$(dirname "$0")" || exit 1
-export PATH="$HOME/.cargo/bin:$PATH"
+# HOME ausente (cron/systemd) nao derruba com set -u (item 40).
+[ -n "${HOME:-}" ] && export PATH="$HOME/.cargo/bin:$PATH"
 PORTA="${FST_PORT:-3000}"
 case "$PORTA" in ''|*[!0-9]*) echo "[ERRO] FST_PORT invalida (numero 1-65535)."; exit 1 ;; esac
 # Zeros a esquerda fora (03000 = 3000) e gigante recusado sem

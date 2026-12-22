@@ -47,6 +47,9 @@ function renderShortcuts() {
 // digita "http://" explicito e a escolha fica visivel.
 function hostPrivado(host) {
   if (!host) return true;
+  // Ponto final nao muda o host (item 39): "servidor.local." e
+  // "localhost." sao os mesmos nomes privados.
+  host = host.replace(/\.+$/, "");
   if (host === "localhost" || host.endsWith(".local") ||
       host.endsWith(".ts.net")) return true; // mDNS / Tailscale
   if (host.includes(":")) { // IPv6 literal (sem colchetes)
@@ -57,15 +60,40 @@ function hostPrivado(host) {
     const v4 = host.match(/::ffff:(\d+\.\d+\.\d+\.\d+)$/);
     return v4 ? hostPrivado(v4[1]) : false; // publico: https
   }
-  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (v4) {
-    const [a, b] = [Number(v4[1]), Number(v4[2])];
-    return a === 127 || a === 10 || a === 0 ||
-      (a === 172 && b >= 16 && b <= 31) || // privado
-      (a === 192 && b === 168) || // privado
-      (a === 169 && b === 254) || // link-local
-      (a === 100 && b >= 64 && b <= 127) || // CGNAT/Tailscale
-      (a === 198 && (b === 18 || b === 19)); // benchmarking
+  // IPv4 em qualquer forma que o navegador aceita (item 39):
+  // decimal, octal (0177.0.0.1), hex (0x7f.0.0.1, 0x7f000001) e
+  // forma curta (127.1). Sem isto, loopback disfarcado virava
+  // "publico" e o esquema pelado ia p/ https (ou o contrario).
+  const numeroIp = (parte) => {
+    if (/^0x[0-9a-f]+$/i.test(parte)) return parseInt(parte, 16);
+    if (/^0[0-7]+$/.test(parte)) return parseInt(parte, 8);
+    if (/^(0|[1-9]\d*)$/.test(parte)) return Number(parte);
+    return null;
+  };
+  const partes = host.split(".");
+  if (partes.length <= 4 &&
+      partes.every((p) => numeroIp(p) !== null)) {
+    const nums = partes.map(numeroIp);
+    // Ultima parte preenche os bytes que faltam (127.1 = 127.0.0.1).
+    const tetoUltima = 256 ** (5 - nums.length);
+    if (nums.slice(0, -1).some((n) => n > 255) ||
+        nums[nums.length - 1] >= tetoUltima) {
+      return false; // nao e IPv4 valido: trata como nome publico
+    }
+    // Valor de 32 bits como o navegador monta: partes antes da
+    // ultima ocupam os bytes altos, a ultima preenche o resto.
+    let valor = nums[nums.length - 1];
+    for (let i = 0; i < nums.length - 1; i++) {
+      valor += nums[i] * 256 ** (3 - i);
+    }
+    const primeiro = Math.floor(valor / 16777216);
+    const segundo = Math.floor(valor / 65536) % 256;
+    return primeiro === 127 || primeiro === 10 || primeiro === 0 ||
+      (primeiro === 172 && segundo >= 16 && segundo <= 31) ||
+      (primeiro === 192 && segundo === 168) ||
+      (primeiro === 169 && segundo === 254) ||
+      (primeiro === 100 && segundo >= 64 && segundo <= 127) ||
+      (primeiro === 198 && (segundo === 18 || segundo === 19));
   }
   return !host.includes("."); // nome curto da LAN (ex.: "servidor")
 }
@@ -234,7 +262,7 @@ async function fetchTextoComTimeout(url, ms) {
   }
 }
 
-function imagemCarrega(url, ms) {
+function imagemCarrega(url, ms, largura, altura) {
   return new Promise((resolve) => {
     const img = new Image();
     let resolvido = false;
@@ -246,7 +274,10 @@ function imagemCarrega(url, ms) {
       resolve(ok);
     };
     const timer = setTimeout(() => { img.src = ""; fim(false); }, ms);
-    img.onload = () => fim(true);
+    // Dimensao EXATA (item 11): logo.png de outro servico
+    // qualquer carregava e provava "FST no ar" sem ser o FST.
+    img.onload = () => fim(!largura ||
+      (img.naturalWidth === largura && img.naturalHeight === altura));
     img.onerror = () => fim(false);
     img.src = url;
   });
@@ -262,10 +293,10 @@ async function servidorResponde(link) {
   const health = link.replace(/\/+$/, "") + "/api/health";
   try {
     const corpo = await fetchTextoComTimeout(health, Math.min(5000, resta()));
-    // Corpo legivel tem que ser o health do FST (27): 200 de outro
-    // servico na mesma porta nao prova servidor FST no ar.
-    if (corpo) return /"status"\s*:\s*"ok"/.test(corpo);
-    return true;
+    // Corpo legivel tem que ser o health EXATO do FST (27/11):
+    // 200 vazio ou de outro servico nao prova nada. Status ja
+    // veio conferido (fetchTextoComTimeout recusa nao-2xx).
+    return corpo.replace(/\s+/g, "") === '{"status":"ok"}';
   } catch {
     // Sem CORS (caso atual), HTTP de erro ou rede fora: segue
     // para as provas opacas abaixo, dentro do mesmo prazo.
@@ -278,8 +309,20 @@ async function servidorResponde(link) {
     return false;
   }
   if (!resta()) return false;
-  return imagemCarrega(
-    link.replace(/\/+$/, "") + "/logo.png?t=" + Date.now(), resta());
+  // Prova opaca forte (item 11): os TRES icones do FST com as
+  // dimensoes exatas. Um servico qualquer com logo.png nao
+  // passa; o FST de verdade serve os tres.
+  const base = link.replace(/\/+$/, "");
+  const provas = [
+    ["/logo.png", 256], ["/icon-192.png", 192], ["/icon-512.png", 512],
+  ];
+  for (const [caminho, tamanho] of provas) {
+    if (!resta()) return false;
+    const ok = await imagemCarrega(
+      base + caminho + "?t=" + Date.now(), resta(), tamanho, tamanho);
+    if (!ok) return false;
+  }
+  return true;
 }
 
 // Busca insistente do link (só na janela main): repete a cada ~20s
@@ -539,6 +582,13 @@ function ligarBotoes() {
 
   $("btn-connect").addEventListener("click", () =>
     comTravaSalvar(conectarManual));
+  // Enter no endereco = Salvar e conectar (item 39).
+  $("server-url").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      $("btn-connect").click();
+    }
+  });
 
   async function conectarManual() {
     // Manual pausa a busca; se falhar, ela RETOMA (72). Endereço
@@ -639,6 +689,12 @@ function acceleratorFromEvent(e) {
       ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right",
       Home: "Home", End: "End", PageUp: "PageUp", PageDown: "PageDown",
       Insert: "Insert", Pause: "Pause", ScrollLock: "ScrollLock",
+      Delete: "Delete", Backspace: "Backspace", Escape: "Escape",
+      NumLock: "NumLock", PrintScreen: "PrintScreen",
+      NumpadAdd: "NumpadAdd", NumpadSubtract: "NumpadSubtract",
+      NumpadMultiply: "NumpadMultiply", NumpadDivide: "NumpadDivide",
+      NumpadDecimal: "NumpadDecimal", NumpadEnter: "NumpadEnter",
+      NumpadEqual: "NumpadEqual",
       Minus: "-", Equal: "=", BracketLeft: "[", BracketRight: "]",
       Semicolon: ";", Quote: "'", Comma: ",", Period: ".", Slash: "/",
       Backslash: "\\", Backquote: "`",

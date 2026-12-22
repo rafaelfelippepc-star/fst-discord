@@ -1837,6 +1837,7 @@ call INICIAR.bat
 | `FST_TURN_PASS` | Senha fixa do TURN (legado) | — |
 | `FST_TURN_SECRET` | Segredo HMAC do coturn: credencial TURN temporária por sessão (12h) | — |
 | `FST_TRUST_PROXY` | `1` = confia no X-Forwarded-For do proxy (só com a porta fechada, kit nuvem) | desligado |
+| `FST_TRUSTED_PROXY_IPS` | IPs/CIDRs que podem ser o proxy confiável (kit nuvem pina o IP fixo do Caddy, `172.31.240.3/32`) | qualquer IP privado/loopback |
 | `FST_DATA_FILE` | Caminho do arquivo de histórico | `data.json` |
 | `FST_DONO_SENHA` | Senha de dono (poderes de moderação 👑) | sem dono |
 | `FST_UPLOADS_DIR` | Pasta dos anexos e fotos | `uploads/` ao lado do `data.json` |

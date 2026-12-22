@@ -1231,7 +1231,7 @@ fn payload_field<'a>(payload: &'a str, wanted: &str) -> &'a str {
     // Lê só as chaves do nível de cima do JSON (sem parse completo):
     // um `"event":"typing"` dentro do TEXTO de uma mensagem não pode
     // classificar a mensagem como descartável.
-    fn read_string<'a>(b: &'a [u8], mut i: usize) -> Option<(&'a str, usize)> {
+    fn read_string(b: &[u8], mut i: usize) -> Option<(&str, usize)> {
         if b.get(i) != Some(&b'"') { return None; }
         i += 1;
         let start = i;
@@ -2301,9 +2301,7 @@ fn validate_upload(
     }
     // Etapa C (83): cabeçalho não basta — estrutura mínima, dimensões
     // sãs e nada colado depois do fim (polyglot).
-    if let Err(e) = validate_upload_structure(&ext, bytes, avatar) {
-        return Err(e);
-    }
+    validate_upload_structure(&ext, bytes, avatar)?;
     Ok((ext, mime, if avatar { "avatar" } else { kind }))
 }
 
@@ -2346,12 +2344,596 @@ fn check_image_dimensions(w: u32, h: u32, avatar: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Etapa C (83): valida a estrutura além dos magic bytes — chunks do
-/// PNG com CRC e IEND no fim exato, JPEG com SOF/EOI, GIF com trailer,
-/// WebP com RIFF do tamanho certo, PDF com %%EOF e sem script, ZIP
-/// com diretório central são (sem caminho de fuga, sem bomba pelo
-/// tamanho declarado), MP4 com caixas até o fim. Conteúdo HTML/script
-/// colado em arquivo que não é texto é polyglot e não entra.
+// Etapa C (83) + item 23: valida a estrutura além dos magic bytes —
+// PNG com CRC/IEND exato, JPEG/GIF/WebP/MP4/MP3 parseados de
+// verdade, PDF com %%EOF e sem script, ZIP com diretório central
+// são (sem fuga/duplicado/reservado/ADS, sem bomba pelo tamanho
+// declarado). Conteúdo HTML/script colado em arquivo que não é
+// texto é polyglot e não entra.
+
+/// GIF de verdade (item 23): blocos até o trailer exato, pelo menos
+/// uma imagem, sub-blocos íntegros. Antes bastava cabeçalho + 0x3B
+/// no fim (lixo colado com trailer passava).
+fn validate_gif_structure(b: &[u8], avatar: bool) -> Result<(), String> {
+    let bad = |msg: &str| Err(msg.to_string());
+    if b.len() < 14 {
+        return bad("GIF incompleto.");
+    }
+    let w = u16::from_le_bytes([b[6], b[7]]) as u32;
+    let h = u16::from_le_bytes([b[8], b[9]]) as u32;
+    check_image_dimensions(w, h, avatar)?;
+    let packed = b[10];
+    let mut pos = 13usize;
+    if packed & 0x80 != 0 {
+        pos += 3 * (1usize << ((packed & 0x07) + 1));
+    }
+    let sub_blocks = |b: &[u8], mut pos: usize| -> Option<usize> {
+        loop {
+            let size = *b.get(pos)? as usize;
+            pos += 1;
+            if size == 0 {
+                return Some(pos);
+            }
+            pos = pos.checked_add(size).filter(|e| *e <= b.len())?;
+        }
+    };
+    let mut images = 0usize;
+    loop {
+        let Some(&block) = b.get(pos) else {
+            return bad("GIF incompleto (sem trailer).");
+        };
+        match block {
+            0x3B => {
+                if pos != b.len() - 1 || images == 0 {
+                    return bad("GIF sem imagem ou com conteúdo colado depois do fim.");
+                }
+                return Ok(());
+            }
+            0x21 => {
+                // extensão: rótulo + sub-blocos
+                if pos + 2 > b.len() {
+                    return bad("GIF corrompido.");
+                }
+                pos = sub_blocks(b, pos + 2)
+                    .ok_or_else(|| "GIF corrompido.".to_string())?;
+            }
+            0x2C => {
+                if pos + 10 > b.len() {
+                    return bad("GIF corrompido.");
+                }
+                let iw = u16::from_le_bytes([b[pos + 5], b[pos + 6]]) as u32;
+                let ih = u16::from_le_bytes([b[pos + 7], b[pos + 8]]) as u32;
+                check_image_dimensions(iw, ih, avatar)?;
+                let ipacked = b[pos + 9];
+                let mut p = pos + 10;
+                if ipacked & 0x80 != 0 {
+                    p += 3 * (1usize << ((ipacked & 0x07) + 1));
+                }
+                let Some(&lzw_min) = b.get(p) else {
+                    return bad("GIF corrompido.");
+                };
+                if !(2..=8).contains(&lzw_min) {
+                    return bad("GIF corrompido (código LZW inválido).");
+                }
+                pos = sub_blocks(b, p + 1)
+                    .ok_or_else(|| "GIF corrompido.".to_string())?;
+                images += 1;
+            }
+            _ => return bad("GIF corrompido (bloco desconhecido)."),
+        }
+    }
+}
+
+/// JPEG de verdade (item 23): marcadores/segmentos íntegros, SOF
+/// com dimensões, tabelas, SOS e varredura de entropia até o EOI
+/// exato (FF00/restart tratados; progressivo com vários SOS vale).
+fn validate_jpeg_structure(b: &[u8], avatar: bool) -> Result<(), String> {
+    let bad = |msg: &str| Err(msg.to_string());
+    if b.len() < 4 || b[0] != 0xFF || b[1] != 0xD8 {
+        return bad("JPEG incompleto.");
+    }
+    let mut pos = 2usize;
+    let mut dims: Option<(u32, u32)> = None;
+    let mut seen_table = false; // DQT
+    let mut seen_huffman = false; // DHT ou DAC (aritmético)
+    let mut seen_scan = false;
+    loop {
+        // marcador: FF (+ preenchimento FF) + byte != 00/FF
+        if pos + 2 > b.len() || b[pos] != 0xFF {
+            return bad("JPEG incompleto ou corrompido.");
+        }
+        let mut marker_at = pos + 1;
+        while marker_at < b.len() && b[marker_at] == 0xFF {
+            marker_at += 1;
+        }
+        let Some(&marker) = b.get(marker_at) else {
+            return bad("JPEG incompleto.");
+        };
+        if marker == 0x00 || marker == 0xD8 {
+            return bad("JPEG corrompido.");
+        }
+        pos = marker_at + 1;
+        if marker == 0xD9 {
+            // EOI exato no fim, com quadro e varredura vistos
+            if pos != b.len() || !seen_scan {
+                return bad("JPEG incompleto ou com conteúdo colado depois do fim.");
+            }
+            return match dims {
+                Some((w, h)) => check_image_dimensions(w, h, avatar),
+                None => bad("JPEG sem dimensões legíveis foi recusado."),
+            };
+        }
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue; // standalone fora da entropia: tolera
+        }
+        if pos + 2 > b.len() {
+            return bad("JPEG corrompido.");
+        }
+        let seg_len = u16::from_be_bytes([b[pos], b[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > b.len() {
+            return bad("JPEG corrompido.");
+        }
+        let seg = &b[pos + 2..pos + seg_len];
+        let is_sof = matches!(marker,
+            0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7
+            | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF);
+        if is_sof {
+            if seg.len() < 6 {
+                return bad("JPEG corrompido.");
+            }
+            let precision = seg[0];
+            if precision != 8 && precision != 12 {
+                return bad("JPEG com precisão incomum foi recusado.");
+            }
+            let h = u16::from_be_bytes([seg[1], seg[2]]) as u32;
+            let w = u16::from_be_bytes([seg[3], seg[4]]) as u32;
+            let components = seg[5] as usize;
+            if components == 0 || components > 4
+                || seg.len() < 6 + 3 * components
+            {
+                return bad("JPEG corrompido.");
+            }
+            dims = Some((w, h));
+        } else if marker == 0xDB {
+            seen_table = true;
+        } else if marker == 0xC4 || marker == 0xCC {
+            seen_huffman = true;
+        } else if marker == 0xDA {
+            // SOS: exige quadro + tabelas antes da entropia
+            if dims.is_none() || !seen_table || !seen_huffman {
+                return bad("JPEG sem quadro/tabelas antes dos dados foi recusado.");
+            }
+            if seg.is_empty() {
+                return bad("JPEG corrompido.");
+            }
+            let components = seg[0] as usize;
+            if components == 0 || components > 4
+                || seg_len != 6 + 2 * components
+            {
+                return bad("JPEG corrompido.");
+            }
+            seen_scan = true;
+            // entropia: FF00 = FF literal, FFD0-D7 = restart,
+            // FFFF = preenchimento; outro FFxx encerra a varredura
+            let mut p = pos + seg_len;
+            let entropy_start = p;
+            loop {
+                let Some(&byte) = b.get(p) else {
+                    return bad("JPEG incompleto (sem EOI).");
+                };
+                if byte != 0xFF {
+                    p += 1;
+                    continue;
+                }
+                let Some(&next) = b.get(p + 1) else {
+                    return bad("JPEG incompleto (sem EOI).");
+                };
+                match next {
+                    0x00 | 0xD0..=0xD7 => p += 2,
+                    0xFF => p += 1,
+                    _ => break,
+                }
+            }
+            if p == entropy_start {
+                return bad("JPEG sem dados de imagem foi recusado.");
+            }
+            pos = p;
+            continue;
+        }
+        pos += seg_len;
+    }
+}
+
+/// WebP de verdade (item 23): chunks RIFF ladrilhando o arquivo
+/// exato, primeiro chunk de imagem/extensão válido, dimensões do
+/// formato certo (VP8 com magic de keyframe, VP8L com assinatura e
+/// versão 0, VP8X com flags reservadas zeradas + chunk de imagem).
+fn validate_webp_structure(b: &[u8], avatar: bool) -> Result<(), String> {
+    let bad = |msg: &str| Err(msg.to_string());
+    if b.len() < 21 {
+        return bad("WebP incompleto.");
+    }
+    let riff_size = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize;
+    if riff_size + 8 != b.len() {
+        return bad("WebP com tamanho declarado diferente do arquivo foi recusado.");
+    }
+    // devolve (dimensões se for chunk de imagem, é imagem?)
+    let image_chunk = |kind: &[u8], data: &[u8]|
+        -> Result<Option<(u32, u32)>, String>
+    {
+        match kind {
+            b"VP8 " => {
+                if data.len() < 10 {
+                    return Err("WebP incompleto.".to_string());
+                }
+                // frame tag: keyframe (bit0=0) e show_frame (bit4=1)
+                if data[0] & 0x01 != 0 || data[0] & 0x10 == 0 {
+                    return Err("WebP sem keyframe válido foi recusado.".to_string());
+                }
+                if &data[3..6] != b"\x9d\x01\x2a" {
+                    return Err("WebP corrompido.".to_string());
+                }
+                let w = (u16::from_le_bytes([data[6], data[7]]) & 0x3FFF) as u32;
+                let h = (u16::from_le_bytes([data[8], data[9]]) & 0x3FFF) as u32;
+                Ok(Some((w, h)))
+            }
+            b"VP8L" => {
+                if data.len() < 5 || data[0] != 0x2F {
+                    return Err("WebP corrompido.".to_string());
+                }
+                let bits = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+                if bits >> 29 != 0 {
+                    return Err("WebP com versão desconhecida foi recusado.".to_string());
+                }
+                Ok(Some((1 + (bits & 0x3FFF), 1 + ((bits >> 14) & 0x3FFF))))
+            }
+            _ => Ok(None),
+        }
+    };
+    let mut pos = 12usize;
+    let mut first = true;
+    let mut dims: Option<(u32, u32)> = None;
+    let mut seen_image = false;
+    while pos < b.len() {
+        if pos + 8 > b.len() {
+            return bad("WebP corrompido.");
+        }
+        let kind = &b[pos..pos + 4];
+        if !kind.iter().all(|c| c.is_ascii_alphanumeric() || *c == b' ') {
+            return bad("WebP corrompido.");
+        }
+        let size = u32::from_le_bytes([b[pos + 4], b[pos + 5], b[pos + 6], b[pos + 7]]) as usize;
+        let data_start = pos + 8;
+        let data_end = data_start.checked_add(size)
+            .filter(|e| *e <= b.len())
+            .ok_or_else(|| "WebP corrompido.".to_string())?;
+        let data = &b[data_start..data_end];
+        if first && !matches!(kind, b"VP8X" | b"VP8 " | b"VP8L") {
+            return bad("WebP sem chunk de imagem no começo foi recusado.");
+        }
+        match kind {
+            b"VP8X" => {
+                if !first || data.len() < 10 || data[0] & 0xC1 != 0 {
+                    return bad("WebP estendido corrompido.");
+                }
+                let w = 1 + (data[4] as u32 | (data[5] as u32) << 8
+                    | (data[6] as u32) << 16);
+                let h = 1 + (data[7] as u32 | (data[8] as u32) << 8
+                    | (data[9] as u32) << 16);
+                dims = Some((w, h));
+            }
+            b"VP8 " | b"VP8L" => {
+                let d = image_chunk(kind, data)?;
+                if first {
+                    dims = d;
+                }
+                seen_image = true;
+            }
+            b"ANMF" => {
+                // quadro de animação: cabeçalho 16 + sub-chunks
+                if data.len() < 16 {
+                    return bad("WebP animado corrompido.");
+                }
+                let mut p = 16usize;
+                let mut frame_image = false;
+                while p < data.len() {
+                    if p + 8 > data.len() {
+                        return bad("WebP animado corrompido.");
+                    }
+                    let sub_kind = &data[p..p + 4];
+                    let sub_size = u32::from_le_bytes(
+                        [data[p + 4], data[p + 5], data[p + 6], data[p + 7]]) as usize;
+                    let sub_end = (p + 8).checked_add(sub_size)
+                        .filter(|e| *e <= data.len())
+                        .ok_or_else(|| "WebP animado corrompido.".to_string())?;
+                    if matches!(sub_kind, b"VP8 " | b"VP8L") {
+                        image_chunk(sub_kind, &data[p + 8..sub_end])?;
+                        frame_image = true;
+                    }
+                    p = sub_end + (sub_size % 2);
+                    if p > data.len() {
+                        return bad("WebP animado corrompido.");
+                    }
+                }
+                if !frame_image {
+                    return bad("WebP animado sem imagem no quadro foi recusado.");
+                }
+                seen_image = true;
+            }
+            _ => {}
+        }
+        first = false;
+        pos = data_end + (size % 2);
+        if pos > b.len() {
+            return bad("WebP corrompido.");
+        }
+    }
+    if pos != b.len() || !seen_image {
+        return bad("WebP sem imagem ou com conteúdo colado depois do fim.");
+    }
+    match dims {
+        Some((w, h)) => check_image_dimensions(w, h, avatar),
+        None => bad("WebP sem dimensões legíveis foi recusado."),
+    }
+}
+
+/// Caixas MP4 ladrilhando [start, end) exatamente; devolve os tipos
+/// dos filhos diretos. Containers conhecidos são conferidos por
+/// dentro (profundidade limitada); meta é full box (+4).
+fn mp4_child_boxes(
+    b: &[u8],
+    mut pos: usize,
+    end: usize,
+    depth: usize,
+) -> Result<Vec<[u8; 4]>, String> {
+    let bad = |msg: &str| Err(msg.to_string());
+    if depth > 8 {
+        return bad("MP4 com caixas aninhadas demais foi recusado.");
+    }
+    let mut kinds = Vec::new();
+    while pos < end {
+        if pos + 8 > end {
+            return bad("MP4 incompleto ou com conteúdo colado depois do fim.");
+        }
+        let size32 = u32::from_be_bytes([b[pos], b[pos + 1], b[pos + 2], b[pos + 3]]) as u64;
+        let kind: [u8; 4] = [b[pos + 4], b[pos + 5], b[pos + 6], b[pos + 7]];
+        if !kind.iter().all(|c| (0x20..=0x7E).contains(c) || *c == 0xA9) {
+            return bad("MP4 corrompido.");
+        }
+        let (size, header) = if size32 == 1 {
+            if pos + 16 > end {
+                return bad("MP4 corrompido.");
+            }
+            (u64::from_be_bytes([b[pos + 8], b[pos + 9], b[pos + 10], b[pos + 11],
+                                 b[pos + 12], b[pos + 13], b[pos + 14], b[pos + 15]]), 16usize)
+        } else if size32 == 0 {
+            // só mdat no nível de cima pode ir até o fim do arquivo
+            if depth != 0 || &kind != b"mdat" {
+                return bad("MP4 com caixa de tamanho inconsistente foi recusado.");
+            }
+            ((end - pos) as u64, 8usize)
+        } else {
+            (size32, 8usize)
+        };
+        if size < header as u64 || pos as u64 + size > end as u64 {
+            return bad("MP4 com caixa de tamanho inconsistente foi recusado.");
+        }
+        let box_end = pos + size as usize;
+        let payload = pos + header;
+        match &kind {
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts"
+            | b"dinf" | b"udta" | b"moof" | b"traf" | b"mvex"
+            | b"sinf" | b"schi" => {
+                let children =
+                    mp4_child_boxes(b, payload, box_end, depth + 1)?;
+                if &kind == b"trak"
+                    && !children.iter().any(|c| c == b"mdia")
+                {
+                    return bad("MP4 com trilha sem mídia foi recusado.");
+                }
+                if &kind == b"moov"
+                    && (!children.iter().any(|c| c == b"mvhd")
+                        || !children.iter().any(|c| c == b"trak"))
+                {
+                    return bad("MP4 sem cabeçalho/trilha foi recusado.");
+                }
+            }
+            b"meta" => {
+                if payload + 4 > box_end {
+                    return bad("MP4 corrompido.");
+                }
+                mp4_child_boxes(b, payload + 4, box_end, depth + 1)?;
+            }
+            b"uuid" if size < (header + 16) as u64 => {
+                return bad("MP4 corrompido.");
+            }
+            _ => {}
+        }
+        kinds.push(kind);
+        pos = box_end;
+    }
+    if pos != end {
+        return bad("MP4 com caixas inconsistentes foi recusado.");
+    }
+    Ok(kinds)
+}
+
+/// MP4 de verdade (item 23): ftyp com marca conhecida no começo,
+/// moov (mvhd + trak/mdia) e mdat com dados, caixas ladrilhando o
+/// arquivo exato. Antes qualquer sequência de caixas passava.
+fn validate_mp4_structure(b: &[u8]) -> Result<(), String> {
+    let bad = |msg: &str| Err(msg.to_string());
+    if b.len() < 16 || &b[4..8] != b"ftyp" {
+        return bad("MP4 sem a caixa ftyp no começo.");
+    }
+    let ftyp_size = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
+    if ftyp_size < 16 || !ftyp_size.is_multiple_of(4) || ftyp_size > b.len() {
+        return bad("MP4 corrompido.");
+    }
+    const BRANDS: &[&[u8]] = &[
+        b"isom", b"iso2", b"iso3", b"iso4", b"iso5", b"iso6",
+        b"iso8", b"iso9", b"avc1", b"mp41", b"mp42", b"mp4v",
+        b"dash", b"M4V ", b"M4A ", b"av01", b"hev1", b"hvc1",
+        b"vp09", b"qt  ",
+    ];
+    let major = &b[8..12];
+    let compatible_ok = b[16..ftyp_size].as_chunks::<4>().0.iter()
+        .any(|brand| BRANDS.contains(&brand.as_slice()));
+    if !BRANDS.contains(&major) && !compatible_ok {
+        return bad("MP4 com marca desconhecida foi recusado.");
+    }
+    // marcas imprimíveis (a minor version, bytes 12..16, é binária)
+    if !major.iter().chain(b[16..ftyp_size].iter())
+        .all(|c| (0x20..=0x7E).contains(c))
+    {
+        return bad("MP4 corrompido.");
+    }
+    let kinds = mp4_child_boxes(b, 0, b.len(), 0)?;
+    if !kinds.iter().any(|k| k == b"moov")
+        || !kinds.iter().any(|k| k == b"mdat")
+    {
+        return bad("MP4 sem índice (moov) ou sem dados (mdat) foi recusado.");
+    }
+    Ok(())
+}
+
+/// MP3 de verdade (item 23): ID3v2 íntegro (se houver) + quadros
+/// MPEG de áudio ladrilhando o arquivo (mesma versão/camada/taxa),
+/// com ID3v1 opcional no fim. Antes bastava ID3 ou sync solto.
+fn validate_mp3_structure(b: &[u8]) -> Result<(), String> {
+    let bad = |msg: &str| Err(msg.to_string());
+    let mut pos = 0usize;
+    if b.starts_with(b"ID3") {
+        if b.len() < 10 {
+            return bad("MP3 incompleto.");
+        }
+        let (major, _revision, flags) = (b[3], b[4], b[5]);
+        if !matches!(major, 2..=4) || b[4] == 0xFF
+            || flags & 0x0F != 0
+        {
+            return bad("MP3 com cabeçalho ID3 inválido foi recusado.");
+        }
+        if b[6..10].iter().any(|c| *c >= 0x80) {
+            return bad("MP3 com cabeçalho ID3 inválido foi recusado.");
+        }
+        let size = ((b[6] as usize) << 21) | ((b[7] as usize) << 14)
+            | ((b[8] as usize) << 7) | b[9] as usize;
+        let footer = if major == 4 && flags & 0x10 != 0 { 10 } else { 0 };
+        pos = 10 + size + footer;
+        if pos > b.len() {
+            return bad("MP3 incompleto.");
+        }
+    }
+    const BR_V1: [[u32; 14]; 3] = [
+        [32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
+        [32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+        [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+    ];
+    const BR_V2: [[u32; 14]; 3] = [
+        [32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
+        [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+        [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    ];
+    let mut frames = 0usize;
+    let mut format: Option<(u8, u8, u8)> = None; // versão, camada, taxa
+    while pos < b.len() {
+        // ID3v1: 128 bytes finais começando com TAG
+        if b.len() - pos == 128 && &b[pos..pos + 3] == b"TAG" {
+            pos = b.len();
+            break;
+        }
+        if pos + 4 > b.len() {
+            return bad("MP3 incompleto ou com conteúdo colado depois do fim.");
+        }
+        let h = u32::from_be_bytes([b[pos], b[pos + 1], b[pos + 2], b[pos + 3]]);
+        if h >> 21 != 0x7FF {
+            return bad("MP3 corrompido (quadro de áudio inválido).");
+        }
+        let version = ((h >> 19) & 0x3) as u8; // 3=V1, 2=V2, 0=V2.5
+        let layer = ((h >> 17) & 0x3) as u8; // 3=I, 2=II, 1=III
+        let bitrate_idx = ((h >> 12) & 0xF) as usize;
+        let rate_idx = ((h >> 10) & 0x3) as u8;
+        let padding = ((h >> 9) & 0x1) as usize;
+        if version == 1 || layer == 0 || bitrate_idx == 0
+            || bitrate_idx == 15 || rate_idx == 3
+        {
+            return bad("MP3 corrompido (quadro de áudio inválido).");
+        }
+        match format {
+            None => format = Some((version, layer, rate_idx)),
+            Some(f) if f != (version, layer, rate_idx) => {
+                return bad("MP3 com formato trocando no meio foi recusado.");
+            }
+            _ => {}
+        }
+        let layer_idx = (3 - layer) as usize;
+        let bitrate = if version == 3 {
+            BR_V1[layer_idx][bitrate_idx - 1]
+        } else {
+            BR_V2[layer_idx][bitrate_idx - 1]
+        } * 1000;
+        let sample_rate = match (version, rate_idx) {
+            (3, 0) => 44_100, (3, 1) => 48_000, (3, _) => 32_000,
+            (2, 0) => 22_050, (2, 1) => 24_000, (2, _) => 16_000,
+            (_, 0) => 11_025, (_, 1) => 12_000, _ => 8_000,
+        };
+        let frame_len = match layer {
+            3 => (12 * bitrate as usize / sample_rate + padding) * 4,
+            2 => 144 * bitrate as usize / sample_rate + padding,
+            _ if version == 3 => {
+                144 * bitrate as usize / sample_rate + padding
+            }
+            _ => 72 * bitrate as usize / sample_rate + padding,
+        };
+        if frame_len < 4 || pos + frame_len > b.len() {
+            return bad("MP3 incompleto.");
+        }
+        pos += frame_len;
+        frames += 1;
+    }
+    if frames == 0 || pos != b.len() {
+        return bad("MP3 sem áudio foi recusado.");
+    }
+    Ok(())
+}
+
+/// Nome de entrada ZIP seguro p/ extrair no Windows (item 23):
+/// sem ADS (dois-pontos), sem reservado DOS (CON/PRN/AUX/NUL/
+/// COM1-9/LPT1-9, com ou sem extensão), sem caractere proibido,
+/// sem segmento vazio/"." nem terminando em ponto/espaço (o
+/// Windows corta e colide com outro arquivo).
+fn zip_entry_name_ok(name: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+        "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
+        "COM7", "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3",
+        "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let segments: Vec<&str> = name.split('/').collect();
+    for (i, seg) in segments.iter().enumerate() {
+        if seg.is_empty() {
+            // vazio só como barra final de pasta
+            if i != segments.len() - 1 || segments.len() == 1 {
+                return false;
+            }
+            continue;
+        }
+        if *seg == "." || *seg == ".."
+            || seg.ends_with('.') || seg.ends_with(' ')
+            || seg.chars().any(|c| c.is_control()
+                || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+        {
+            return false;
+        }
+        let base = seg.split('.').next().unwrap_or("")
+            .trim_end_matches(['.', ' ']).to_ascii_uppercase();
+        if RESERVED.contains(&base.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
 fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), String> {
     let bad = |msg: &str| Err(msg.to_string());
     if ext != "txt" {
@@ -2399,74 +2981,9 @@ fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), St
             }
             Ok(())
         }
-        "jpg" | "jpeg" => {
-            // termina exatamente no EOI (FF D9): nada colado depois
-            if b.len() < 4 || b[b.len()-2] != 0xFF || b[b.len()-1] != 0xD9 {
-                return bad("JPEG incompleto ou com conteúdo colado depois do fim.");
-            }
-            let mut pos = 2usize;
-            let mut dims: Option<(u32, u32)> = None;
-            while pos + 4 <= b.len() {
-                if b[pos] != 0xFF {
-                    break;
-                }
-                let marker = b[pos+1];
-                if marker == 0xDA { break; } // SOS: daqui é dado comprimido
-                if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
-                    pos += 2;
-                    continue;
-                }
-                let seg_len = u16::from_be_bytes([b[pos+2], b[pos+3]]) as usize;
-                if seg_len < 2 || pos + 2 + seg_len > b.len() {
-                    return bad("JPEG corrompido.");
-                }
-                if matches!(marker, 0xC0 | 0xC1 | 0xC2) && seg_len >= 7 {
-                    let h = u16::from_be_bytes([b[pos+5], b[pos+6]]) as u32;
-                    let w = u16::from_be_bytes([b[pos+7], b[pos+8]]) as u32;
-                    dims = Some((w, h));
-                }
-                pos += 2 + seg_len;
-            }
-            match dims {
-                Some((w, h)) => check_image_dimensions(w, h, avatar),
-                None => bad("JPEG sem dimensões legíveis foi recusado."),
-            }
-        }
-        "gif" => {
-            if b.len() < 14 || *b.last().unwrap() != 0x3B {
-                return bad("GIF incompleto ou com conteúdo colado depois do fim.");
-            }
-            let w = u16::from_le_bytes([b[6], b[7]]) as u32;
-            let h = u16::from_le_bytes([b[8], b[9]]) as u32;
-            check_image_dimensions(w, h, avatar)
-        }
-        "webp" => {
-            if b.len() < 21 {
-                return bad("WebP incompleto.");
-            }
-            let riff_size = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize;
-            if riff_size + 8 != b.len() {
-                return bad("WebP com tamanho declarado diferente do arquivo foi recusado.");
-            }
-            let (w, h) = match &b[12..16] {
-                b"VP8X" if b.len() >= 30 => {
-                    let w = 1 + (b[24] as u32 | (b[25] as u32) << 8 | (b[26] as u32) << 16);
-                    let h = 1 + (b[27] as u32 | (b[28] as u32) << 8 | (b[29] as u32) << 16);
-                    (w, h)
-                }
-                b"VP8L" if b.len() >= 25 => {
-                    let bits = u32::from_le_bytes([b[21], b[22], b[23], b[24]]);
-                    (1 + (bits & 0x3FFF), 1 + ((bits >> 14) & 0x3FFF))
-                }
-                b"VP8 " if b.len() >= 30 => {
-                    let w = (u16::from_le_bytes([b[26], b[27]]) & 0x3FFF) as u32;
-                    let h = (u16::from_le_bytes([b[28], b[29]]) & 0x3FFF) as u32;
-                    (w, h)
-                }
-                _ => return bad("WebP sem dimensões legíveis foi recusado."),
-            };
-            check_image_dimensions(w, h, avatar)
-        }
+        "jpg" | "jpeg" => validate_jpeg_structure(b, avatar),
+        "gif" => validate_gif_structure(b, avatar),
+        "webp" => validate_webp_structure(b, avatar),
         "pdf" => {
             // item 12: header com versão, %%EOF FINAL (nada colado
             // depois dele), startxref apontando p/ xref/trailer ou
@@ -2653,6 +3170,12 @@ fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), St
             let mut pos = cd_off as usize;
             let mut total_uncompressed: u64 = 0;
             let mut ranges: Vec<(usize, usize)> = Vec::new();
+            // item 23: duplicado (sem caixa, como o Windows vê) e
+            // conflito arquivo × pasta ("a" e "a/b") são recusados:
+            // extrair sobrescrevia um com o outro em silêncio.
+            let mut seen_names: HashSet<String> = HashSet::new();
+            let mut file_names: HashSet<String> = HashSet::new();
+            let mut dir_prefixes: HashSet<String> = HashSet::new();
             for _ in 0..entries {
                 if pos + 46 > cd_end || &b[pos..pos + 4] != b"PK\x01\x02" {
                     return bad("ZIP corrompido.");
@@ -2747,6 +3270,36 @@ fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), St
                 {
                     return bad("ZIP com caminho de fuga dentro foi recusado.");
                 }
+                // item 23: ADS (a.txt:oculto), reservado do Windows
+                // (CON, AUX.txt...), caractere proibido, segmento
+                // vazio/"." e ponto/espaço no fim do segmento.
+                if !zip_entry_name_ok(&name) {
+                    return bad("ZIP com nome de arquivo proibido no Windows (reservado, ADS ou caractere inválido) foi recusado.");
+                }
+                {
+                    let key = name.trim_end_matches('/')
+                        .to_lowercase();
+                    if key.is_empty() || !seen_names.insert(key.clone()) {
+                        return bad("ZIP com arquivo duplicado dentro foi recusado.");
+                    }
+                    let is_dir = name.ends_with('/');
+                    let mut prefix = String::new();
+                    let segments: Vec<&str> = key.split('/').collect();
+                    for seg in &segments[..segments.len() - 1] {
+                        if !prefix.is_empty() { prefix.push('/'); }
+                        prefix.push_str(seg);
+                        if file_names.contains(&prefix) {
+                            return bad("ZIP com arquivo e pasta de mesmo caminho foi recusado.");
+                        }
+                        dir_prefixes.insert(prefix.clone());
+                    }
+                    if !is_dir {
+                        if dir_prefixes.contains(&key) {
+                            return bad("ZIP com arquivo e pasta de mesmo caminho foi recusado.");
+                        }
+                        file_names.insert(key);
+                    }
+                }
                 // symlink/especial Unix: modo nos 16 bits altos dos
                 // atributos externos (host 3 = Unix). Arquivo comum,
                 // pasta e modo sem tipo (0, ex.: Python writestr)
@@ -2766,6 +3319,27 @@ fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), St
                     || &b[local..local + 4] != b"PK\x03\x04"
                 {
                     return bad("ZIP com entrada sem o cabeçalho local correspondente.");
+                }
+                // item 23: header local e central têm de concordar
+                // (método, criptografia/descriptor/UTF-8 e, sem
+                // descriptor, CRC e tamanhos) — extratores leem um
+                // ou outro e divergência é polyglot.
+                if rd16(local + 8) != method
+                    || rd16(local + 6) & 0x0809 != flags & 0x0809
+                {
+                    return bad("ZIP com entrada divergente do cabeçalho local.");
+                }
+                if flags & 0x8 == 0 {
+                    let l_crc = rd32(local + 14);
+                    let l_comp = rd32(local + 18) as u64;
+                    let l_uncomp = rd32(local + 22) as u64;
+                    if l_crc != rd32(pos + 16)
+                        || (l_comp != 0xFFFF_FFFF && l_comp != compressed)
+                        || (l_uncomp != 0xFFFF_FFFF
+                            && l_uncomp != uncompressed)
+                    {
+                        return bad("ZIP com entrada divergente do cabeçalho local.");
+                    }
                 }
                 let l_name_len = rd16(local + 26) as usize;
                 let l_extra_len = rd16(local + 28) as usize;
@@ -2797,41 +3371,8 @@ fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), St
             }
             Ok(())
         }
-        "mp4" => {
-            let mut pos = 0usize;
-            let mut first = true;
-            while pos < b.len() {
-                if pos + 8 > b.len() {
-                    return bad("MP4 incompleto ou com conteúdo colado depois do fim.");
-                }
-                let size32 = u32::from_be_bytes([b[pos], b[pos+1], b[pos+2], b[pos+3]]) as u64;
-                let kind = &b[pos+4..pos+8];
-                if first && kind != b"ftyp" {
-                    return bad("MP4 sem a caixa ftyp no começo.");
-                }
-                first = false;
-                let size = if size32 == 1 {
-                    if pos + 16 > b.len() { return bad("MP4 corrompido."); }
-                    u64::from_be_bytes([b[pos+8],b[pos+9],b[pos+10],b[pos+11],b[pos+12],b[pos+13],b[pos+14],b[pos+15]])
-                } else if size32 == 0 {
-                    (b.len() - pos) as u64
-                } else {
-                    size32
-                };
-                if size < 8 || pos as u64 + size > b.len() as u64 {
-                    return bad("MP4 com caixa de tamanho inconsistente foi recusado.");
-                }
-                pos += size as usize;
-            }
-            Ok(())
-        }
-        "mp3" => {
-            let whole = String::from_utf8_lossy(&b[..b.len().min(4096)]).to_lowercase();
-            if whole.contains("<script") || whole.contains("<html") {
-                return bad("Arquivo mistura HTML/script com áudio e foi recusado.");
-            }
-            Ok(())
-        }
+        "mp4" => validate_mp4_structure(b),
+        "mp3" => validate_mp3_structure(b),
         _ => Ok(()),
     }
 }
@@ -2926,7 +3467,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return None;
     }
     (0..text.len())
@@ -2960,7 +3501,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -3080,7 +3621,7 @@ fn verify_pin_hash(stored: &str, code: &str) -> bool {
         return false;
     }
     let iterations: u32 = match parts[1].parse() {
-        Ok(n) if n >= 1 && n <= 1_000_000 => n,
+        Ok(n) if (1..=1_000_000).contains(&n) => n,
         _ => return false,
     };
     let (salt, expected) = match (hex_decode(parts[2]), hex_decode(parts[3])) {
@@ -3837,11 +4378,9 @@ fn client_ip(
         } else {
             [None, None]
         };
-    for candidate in candidatos {
-        if let Some(raw) = candidate {
-            if let Ok(ip) = raw.trim().parse::<IpAddr>() {
-                return ip.to_string();
-            }
+    for raw in candidatos.into_iter().flatten() {
+        if let Ok(ip) = raw.trim().parse::<IpAddr>() {
+            return ip.to_string();
         }
     }
     peer.to_string()
@@ -4155,6 +4694,121 @@ fn owner_log_for(entries: &[OwnerLogEntry], is_owner: bool) -> Vec<OwnerLogEntry
     }).collect()
 }
 
+/// Item 21: a MESMA minimização do snapshot em todo caminho que
+/// entrega o registro (welcome, broadcast, owner_action). Moderador
+/// só vê as PRÓPRIAS ações, sem detalhe nem user_ids — antes o
+/// broadcast/welcome mandavam o registro inteiro (só sem detalhe) e
+/// o moderador ficava sabendo de ação do dono e de outros
+/// moderadores, o que o snapshot já escondia.
+fn owner_log_for_viewer(
+    entries: &[OwnerLogEntry],
+    is_owner: bool,
+    viewer_name: &str,
+) -> Vec<OwnerLogEntry> {
+    if is_owner {
+        return entries.to_vec();
+    }
+    let key = profile_key(viewer_name);
+    let own: Vec<OwnerLogEntry> = entries.iter()
+        .filter(|e| profile_key(&e.actor) == key)
+        .cloned().collect();
+    owner_log_for(&own, false)
+}
+
+/// Item 20: tira do welcome tudo que aponta p/ canal que NÃO é mais
+/// visível p/ quem está entrando (canal que virou privado ou cargo
+/// que perdeu acesso entre o snapshot e o envio). Vale p/ lista de
+/// canais, histórico/pins/metadados/não-lidas e p/ a sala de voz na
+/// presença (sala oculta some, junto do speak_blocked dela).
+fn strip_welcome_invisible_channels(
+    welcome: &mut serde_json::Value,
+    visible: &HashSet<String>,
+) {
+    if let Some(channels) =
+        welcome.get_mut("channels").and_then(|c| c.as_array_mut())
+    {
+        channels.retain(|c| c.get("id").and_then(|id| id.as_str())
+            .map(|id| visible.contains(id)).unwrap_or(false));
+    }
+    for key in ["messages", "pins", "pin_messages"] {
+        if let Some(map) =
+            welcome.get_mut(key).and_then(|m| m.as_object_mut())
+        {
+            map.retain(|id, _| visible.contains(id));
+        }
+    }
+    for parent in ["history_meta", "unread"] {
+        if let Some(map) = welcome.get_mut(parent)
+            .and_then(|p| p.get_mut("channels"))
+            .and_then(|m| m.as_object_mut())
+        {
+            map.retain(|id, _| visible.contains(id));
+        }
+    }
+    if let Some(users) =
+        welcome.get_mut("users").and_then(|u| u.as_array_mut())
+    {
+        for user in users.iter_mut() {
+            let room = user.get("voice_channel")
+                .and_then(|r| r.as_str()).map(|r| r.to_string());
+            if let Some(room) = room {
+                if !room.starts_with("call:") && !visible.contains(&room) {
+                    user["voice_channel"] = serde_json::Value::Null;
+                    user["camera"] = serde_json::json!(false);
+                    user["screen"] = serde_json::json!(false);
+                    user["speak_blocked"] = serde_json::json!(false);
+                    user["afk_muted"] = serde_json::json!(false);
+                    user["watching"] = serde_json::json!([]);
+                    user["watching_cameras"] = serde_json::json!([]);
+                }
+            }
+        }
+    }
+}
+
+/// Item 20: payload que ficou na fila de espera do welcome também é
+/// reconferido na entrega — mensagem/typing/pin de canal que virou
+/// privado não sai atrás do welcome. Presença guardada é descartada
+/// (welcome + broadcast logo depois mandam a atual, já filtrada);
+/// channels_updated guardado é filtrado p/ os canais visíveis agora;
+/// owner_log guardado só sai se a pessoa continua moderadora/dona.
+/// None = descartar.
+fn filter_queued_welcome_payload(
+    payload: &str,
+    visible: &HashSet<String>,
+    keep_owner_log: bool,
+) -> Option<String> {
+    let Ok(mut value) =
+        serde_json::from_str::<serde_json::Value>(payload)
+    else {
+        return Some(payload.to_string());
+    };
+    let event = value.get("event").and_then(|e| e.as_str())
+        .unwrap_or("").to_string();
+    match event.as_str() {
+        "presence" => return None,
+        "owner_log" if !keep_owner_log => return None,
+        "channels_updated" => {
+            strip_welcome_invisible_channels(&mut value, visible);
+            return Some(value.to_string());
+        }
+        _ => {}
+    }
+    let channel_id = value.get("channel_id")
+        .and_then(|c| c.as_str())
+        .or_else(|| value.get("message")
+            .and_then(|m| m.get("channel_id"))
+            .and_then(|c| c.as_str()))
+        .unwrap_or("");
+    if !channel_id.is_empty()
+        && !channel_id.starts_with("call:")
+        && !visible.contains(channel_id)
+    {
+        return None;
+    }
+    Some(payload.to_string())
+}
+
 /// Atualiza o mute/deafen forçado guardado por apelido (C7): cada ação
 /// mexe só no seu campo; os dois liberados apagam o registro.
 fn set_server_silence(
@@ -4325,10 +4979,22 @@ fn can_set_first_pin(
     oldest_device_user_id(data, &key) == Some(user_id)
 }
 
+/// Sala de voz reaproveitável como AFK sem criar canal novo?
+fn afk_reusable_exists(data: &PersistedData) -> bool {
+    data.server.afk_channel_id.as_ref()
+        .map(|id| data.channels.iter()
+            .any(|c| &c.id == id && c.kind == "voice"))
+        .unwrap_or(false)
+        || data.channels.iter().any(|c| c.kind == "voice"
+            && (c.afk || c.name.eq_ignore_ascii_case("afk")))
+}
 /// Garante a sala AFK: usa a configurada/marcada, senão uma voz chamada
 /// "AFK", senão cria. Marca só ela como afk e guarda o id nas settings.
-/// Devolve (id, mudou_algo).
-fn ensure_afk_channel(data: &mut PersistedData) -> (String, bool) {
+/// Devolve (id, mudou_algo). Item 26: criar respeita o teto de
+/// canais — no limite e sem sala reaproveitável, devolve None (AFK
+/// fica sem sala até apagarem um canal ou escolherem uma voz
+/// existente) em vez de furar MAX_CHANNELS a cada recriação.
+fn ensure_afk_channel(data: &mut PersistedData) -> (Option<String>, bool) {
     let mut changed = false;
     let existing = data.server.afk_channel_id.clone()
         .filter(|id| data.channels.iter().any(|c| &c.id == id && c.kind == "voice"))
@@ -4336,6 +5002,13 @@ fn ensure_afk_channel(data: &mut PersistedData) -> (String, bool) {
         .or_else(|| data.channels.iter()
             .find(|c| c.kind == "voice" && c.name.eq_ignore_ascii_case("afk"))
             .map(|c| c.id.clone()));
+    if existing.is_none() && data.channels.len() >= MAX_CHANNELS {
+        if data.server.afk_channel_id.is_some() {
+            data.server.afk_channel_id = None;
+            changed = true;
+        }
+        return (None, changed);
+    }
     let id = match existing {
         Some(id) => id,
         None => {
@@ -4368,7 +5041,7 @@ fn ensure_afk_channel(data: &mut PersistedData) -> (String, bool) {
         data.server.afk_channel_id = Some(id.clone());
         changed = true;
     }
-    (id, changed)
+    (Some(id), changed)
 }
 /// Relógio do AFK de uma sessão: conta só mudo (ou ensurdecido) contínuo
 /// dentro de voz e fora da sala AFK. Desmutar/sair/entrar no AFK zera.
@@ -4551,46 +5224,57 @@ fn visible_channels(data: &PersistedData, name: &str, is_owner: bool) -> Vec<Cha
 #[derive(Debug, Clone, Default)]
 struct ChannelAccess {
     channels: Vec<Channel>,
-    roles: Vec<Role>,
     user_roles: HashMap<String, String>,
     afk_channel_id: Option<String>,
     /// apelidos com código pessoal: privilégio de cargo só p/ eles (18)
     pin_names: HashSet<String>,
+    /// item 27: classificação pré-computada uma vez (antes can_view
+    /// sanitizava as permissões do cargo e varria os cargos a cada
+    /// destinatário/canal da difusão)
+    role_ids: HashSet<String>,
+    view_private_roles: HashSet<String>,
 }
 impl ChannelAccess {
     fn from_data(data: &PersistedData) -> Self {
         ChannelAccess {
             channels: data.channels.clone(),
-            roles: data.roles.clone(),
             user_roles: data.user_roles.clone(),
             afk_channel_id: data.server.afk_channel_id.clone(),
             pin_names: pin_names(data),
+            role_ids: data.roles.iter().map(|r| r.id.clone()).collect(),
+            view_private_roles: data.roles.iter()
+                .filter(|r| sanitize_permissions(&r.permissions)
+                    .iter().any(|p| p == "view_private"))
+                .map(|r| r.id.clone()).collect(),
         }
     }
     fn can_view(&self, channel: &Channel, name: &str, is_owner: bool) -> bool {
         if !channel.private || is_owner {
             return true;
         }
-        if !self.pin_names.contains(&profile_key(name)) {
+        let key = profile_key(name);
+        if !self.pin_names.contains(&key) {
             return false; // privilégio de cargo exige código (18)
         }
-        let role_id = self.user_roles.get(&profile_key(name));
-        let has_view_private = role_id
-            .and_then(|id| self.roles.iter().find(|r| &r.id == id))
-            .map(|r| sanitize_permissions(&r.permissions)
-                .iter().any(|p| p == "view_private"))
-            .unwrap_or(false);
-        if has_view_private {
-            return true;
-        }
-        match role_id {
-            Some(id) => channel.allowed_role_ids.iter().any(|x| x == id),
+        match self.user_roles.get(&key) {
+            Some(id) => self.view_private_roles.contains(id)
+                || channel.allowed_role_ids.iter().any(|x| x == id),
             None => false,
         }
     }
     fn can_speak(&self, chan: &Channel, name: &str, is_owner: bool) -> bool {
-        role_list_allows_parts(&self.roles, &self.user_roles, &self.pin_names,
-                               name, is_owner, &chan.speak_role_ids)
+        if is_owner || chan.speak_role_ids.is_empty() {
+            return true;
+        }
+        let key = profile_key(name);
+        if !self.pin_names.contains(&key) {
+            return false;
+        }
+        match self.user_roles.get(&key) {
+            Some(id) => self.role_ids.contains(id)
+                && chan.speak_role_ids.iter().any(|x| x == id),
+            None => false,
+        }
     }
 }
 
@@ -4614,29 +5298,6 @@ fn role_list_allows(
     }
     match data.user_roles.get(&profile_key(name)) {
         Some(id) => data.roles.iter().any(|r| &r.id == id)
-            && role_ids.iter().any(|x| x == id),
-        None => false,
-    }
-}
-/// Mesma regra só com cargos/atribuições (presença/voice_state não
-/// precisam clonar o data.json inteiro p/ conferir permissão).
-fn role_list_allows_parts(
-    roles: &[Role],
-    user_roles: &HashMap<String, String>,
-    pin_names: &HashSet<String>,
-    name: &str,
-    is_owner: bool,
-    role_ids: &[String],
-) -> bool {
-    if is_owner || role_ids.is_empty() {
-        return true;
-    }
-    // falar/anexar/tela por cargo é privilégio: exige código (18)
-    if !pin_names.contains(&profile_key(name)) {
-        return false;
-    }
-    match user_roles.get(&profile_key(name)) {
-        Some(id) => roles.iter().any(|r| &r.id == id)
             && role_ids.iter().any(|x| x == id),
         None => false,
     }
@@ -5089,6 +5750,44 @@ fn upload_id_from_url(url: &str) -> Option<String> {
 }
 /// Ids de uploads referenciados por mensagens, DMs, perfis e ícone.
 /// Arquivo fora daqui é órfão (limpeza nunca apaga referenciado).
+/// Ids referenciados como referências (item 27: snapshot não clona
+/// uma String por anexo só p/ conferir órfão sob a trava).
+fn referenced_upload_id_refs<'a>(
+    data: &'a PersistedData,
+) -> HashSet<&'a str> {
+    let mut out: HashSet<&'a str> = HashSet::new();
+    for list in data.messages.values() {
+        for m in list {
+            if let Some(a) = &m.attachment { out.insert(a.id.as_str()); }
+        }
+    }
+    for conv in data.dms.values() {
+        for m in &conv.messages {
+            if let Some(a) = &m.attachment { out.insert(a.id.as_str()); }
+        }
+    }
+    for p in data.profiles.values() {
+        if let Some(id) = p.avatar.as_deref()
+            .and_then(|u| u.strip_prefix("/uploads/"))
+            .filter(|id| !id.is_empty() && id.len() <= 64)
+        {
+            out.insert(id);
+        }
+        if let Some(id) = p.banner.as_deref()
+            .and_then(|u| u.strip_prefix("/uploads/"))
+            .filter(|id| !id.is_empty() && id.len() <= 64)
+        {
+            out.insert(id);
+        }
+    }
+    if let Some(id) = data.server.icon.as_deref()
+        .and_then(|u| u.strip_prefix("/uploads/"))
+        .filter(|id| !id.is_empty() && id.len() <= 64)
+    {
+        out.insert(id);
+    }
+    out
+}
 fn referenced_upload_ids(data: &PersistedData) -> HashSet<String> {
     let mut out = HashSet::new();
     for list in data.messages.values() {
@@ -5273,6 +5972,17 @@ fn claim_attachment_context(
     }
 }
 /// Peso por tipo: anexos de chat/DM, avatares, banners e ícone.
+fn uploads_by_kind_json(
+    att: (u64, u64), ava: (u64, u64),
+    ban: (u64, u64), ico: (u64, u64),
+) -> serde_json::Value {
+    let j = |x: (u64, u64)| serde_json::json!({ "files": x.0, "bytes": x.1 });
+    serde_json::json!({
+        "attachments": j(att), "avatars": j(ava),
+        "banners": j(ban), "server_icon": j(ico),
+    })
+}
+#[cfg(test)]
 fn uploads_by_kind(data: &PersistedData) -> serde_json::Value {
     let (mut att, mut ava, mut ban, mut ico) = ((0u64, 0u64), (0u64, 0u64), (0u64, 0u64), (0u64, 0u64));
     for m in data.uploads.values() {
@@ -5285,11 +5995,7 @@ fn uploads_by_kind(data: &PersistedData) -> serde_json::Value {
         slot.0 += 1;
         slot.1 += m.size;
     }
-    let j = |x: (u64, u64)| serde_json::json!({ "files": x.0, "bytes": x.1 });
-    serde_json::json!({
-        "attachments": j(att), "avatars": j(ava),
-        "banners": j(ban), "server_icon": j(ico),
-    })
+    uploads_by_kind_json(att, ava, ban, ico)
 }
 /// IP resumido p/ aba Sessões: identifica a rede sem expor o endereço
 /// inteiro de cada amigo no painel.
@@ -5370,10 +6076,10 @@ fn normalize_channel_layout(data: &mut PersistedData) -> bool {
             .filter(|c| c.kind == kind).map(|c| c.position).collect();
         let all_zero = positions.len() > 1 && positions.iter().all(|p| *p == 0);
         if all_zero {
-            let mut next = 0i64;
-            for c in data.channels.iter_mut().filter(|c| c.kind == kind) {
-                c.position = next;
-                next += 1;
+            for (i, c) in data.channels.iter_mut()
+                .filter(|c| c.kind == kind).enumerate()
+            {
+                c.position = i as i64;
             }
             changed = true;
         }
@@ -5408,17 +6114,51 @@ fn sorted_category_refs(data: &PersistedData) -> Vec<&ChannelCategory> {
         .then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     list
 }
+/// Classificação que decide a lista de canais visíveis: dono,
+/// cargo e ter código pessoal. Pessoas na mesma classificação veem
+/// a mesma lista (item 27).
+type ChannelClassKey = (bool, Option<String>, bool);
+/// Destinatário de presença: (client_id, sender, permissões,
+/// cargo, dono, castigo até).
+type PresenceRecipient =
+    (String, SenderParts, Vec<String>, Option<String>, bool, i64);
+/// Payload pronto p/ um destinatário: (sender, regras pendentes,
+/// visto, dono, castigo até, texto).
+type BroadcastPayload = (SenderParts, Arc<AtomicBool>,
+    Arc<AtomicI64>, bool, i64, String);
+/// Cache de payload por chave+generation de salvamento.
+type PayloadCache =
+    std::sync::Mutex<HashMap<String, (u64, Arc<String>)>>;
+/// Resposta crua da prévia: (status, cabeçalhos, corpo).
+type PreviewFetch = (u32, Vec<(String, String)>, Vec<u8>);
+/// Cache do host publicado: (caminho, quando, host).
+type LinkHostCache =
+    std::sync::Mutex<Option<(String, i64, Option<String>)>>;
+fn channel_class_key(
+    data: &PersistedData,
+    name: &str,
+    is_owner: bool,
+) -> ChannelClassKey {
+    let key = profile_key(name);
+    (
+        is_owner,
+        data.user_roles.get(&key).cloned()
+            .filter(|id| data.roles.iter().any(|r| &r.id == id)),
+        data.profiles.get(&key)
+            .map(|p| p.pin_hash.is_some()).unwrap_or(false),
+    )
+}
 /// JSON da lista de canais visível p/ esta pessoa, com cache por
-/// (apelido, dono) dentro da mesma difusão (item 22: sessões da
-/// mesma pessoa não remontam/serializam a lista de novo, e nada é
-/// clonado p/ Value).
+/// classificação dentro da mesma difusão (itens 22/27: quem vê a
+/// mesma lista não remonta/serializa de novo, e nada é clonado
+/// p/ Value).
 fn visible_channels_json(
     data: &PersistedData,
     name: &str,
     is_owner: bool,
-    cache: &mut HashMap<(String, bool), String>,
+    cache: &mut HashMap<ChannelClassKey, String>,
 ) -> String {
-    let key = (profile_key(name), is_owner);
+    let key = channel_class_key(data, name, is_owner);
     if let Some(json) = cache.get(&key) {
         return json.clone();
     }
@@ -7631,31 +8371,81 @@ fn presence_for(users: &[Presence], viewer_id: &str) -> Vec<Presence> {
 /// Presença vista por uma pessoa: invisível mascarado e quem está em
 /// sala de voz PRIVADA que o espectador não pode ver aparece sem sala
 /// (não vaza nem que a sala existe, nem quem está nela).
-fn presence_for_data<'a>(
+/// Índice da presença montado UMA vez por difusão (item 27):
+/// canais/salas por id e os derivados que NÃO dependem de quem
+/// olha (afk_muted, speak_blocked de cada pessoa). Antes isso era
+/// recalculado p/ cada destinatário da mesma difusão.
+struct PresenceIndex<'a> {
+    channel_by_id: HashMap<&'a str, &'a Channel>,
+    room_by_id: HashMap<&'a str, Option<&'a str>>,
+    /// client_id -> (afk_muted, speak_blocked)
+    derived: HashMap<&'a str, (bool, bool)>,
+}
+fn presence_index<'a>(
     users: &'a [Presence],
-    viewer_id: &str,
     data: Option<&'a ChannelAccess>,
-) -> Vec<Presence> {
-    // Item 20 (pós-2.22.0): índices e caches por chamada. Antes,
-    // p/ cada usuário da lista: busca linear do canal (2x), do alvo
-    // de cada "assistindo" e can_view recalculado (com profile_key
-    // e sanitize_permissions) — e isso p/ CADA espectador, ou seja
-    // O(n³) de CPU segurando a trava de clientes na difusão.
-    // A saída é idêntica; só o caminho até ela ficou linear.
-    let viewer = users.iter().find(|u| u.id == viewer_id);
-    let viewer_room = viewer.and_then(|v| v.voice_channel.as_deref());
-    let room_by_id: HashMap<&'a str, Option<&'a str>> = users.iter()
-        .map(|u| (u.id.as_str(), u.voice_channel.as_deref())).collect();
+) -> PresenceIndex<'a> {
     let channel_by_id: HashMap<&'a str, &'a Channel> = match data {
         Some(data) => data.channels.iter()
             .map(|c| (c.id.as_str(), c)).collect(),
         None => HashMap::new(),
     };
+    let room_by_id: HashMap<&'a str, Option<&'a str>> = users.iter()
+        .map(|u| (u.id.as_str(), u.voice_channel.as_deref())).collect();
+    let mut speak_cache: HashMap<(&str, String, bool), bool> =
+        HashMap::new();
+    let mut derived: HashMap<&'a str, (bool, bool)> = HashMap::new();
+    for original in users {
+        let chan_id = original.voice_channel.as_deref();
+        let chan = chan_id.and_then(|id| channel_by_id.get(id).copied());
+        let afk_muted = match (data, chan_id) {
+            (Some(data), Some(id)) => data.afk_channel_id.as_deref()
+                == Some(id) || chan.map(|c| c.afk).unwrap_or(false),
+            _ => original.afk_muted && chan_id.is_some(),
+        };
+        let speak_blocked = match (data, chan_id, chan) {
+            (Some(data), Some(id), Some(chan)) => {
+                if chan.speak_role_ids.is_empty() || original.is_owner {
+                    false
+                } else {
+                    let key = (id, profile_key(&original.name),
+                               original.is_owner);
+                    *speak_cache.entry(key).or_insert_with(|| {
+                        !data.can_speak(chan, &original.name,
+                                        original.is_owner)
+                    })
+                }
+            }
+            (Some(_), Some(_), None) => false,
+            _ if chan_id.is_none() => false,
+            _ => original.speak_blocked,
+        };
+        derived.insert(original.id.as_str(), (afk_muted, speak_blocked));
+    }
+    PresenceIndex { channel_by_id, room_by_id, derived }
+}
+fn presence_for_data<'a>(
+    users: &'a [Presence],
+    viewer_id: &str,
+    data: Option<&'a ChannelAccess>,
+) -> Vec<Presence> {
+    presence_for_indexed(users, viewer_id, data, &presence_index(users, data))
+}
+fn presence_for_indexed<'a>(
+    users: &'a [Presence],
+    viewer_id: &str,
+    data: Option<&'a ChannelAccess>,
+    index: &PresenceIndex<'a>,
+) -> Vec<Presence> {
+    // Item 20 (pós-2.22.0): índices e caches por chamada; item 27:
+    // o índice é da difusão inteira, não de cada espectador.
+    let viewer = users.iter().find(|u| u.id == viewer_id);
+    let viewer_room = viewer.and_then(|v| v.voice_channel.as_deref());
+    let room_by_id = &index.room_by_id;
+    let channel_by_id = &index.channel_by_id;
     // espectador pode ver a sala? (cache por sala: a resposta só
     // depende da sala e de quem olha)
     let mut room_visible: HashMap<&'a str, bool> = HashMap::new();
-    let mut speak_blocked_cache: HashMap<(&str, String, bool), bool> =
-        HashMap::new();
     let mut out: Vec<Presence> = Vec::with_capacity(users.len());
     for original in users {
         if original.name.is_empty() {
@@ -7673,31 +8463,10 @@ fn presence_for_data<'a>(
         let hide_call_room = !is_self
             && chan_id.map(|c| c.starts_with("call:")).unwrap_or(false)
             && viewer_room != chan_id;
-        // AFK totalmente mutado: estado derivado da sala
-        let afk_muted = match (data, chan_id) {
-            (Some(data), Some(id)) => data.afk_channel_id.as_deref()
-                == Some(id) || chan.map(|c| c.afk).unwrap_or(false),
-            _ => original.afk_muted && chan_id.is_some(),
-        };
-        // sem permissão de falar nesta sala (2.8.0): derivado do
-        // canal; chamada DM nunca bloqueia
-        let speak_blocked = match (data, chan_id, chan) {
-            (Some(data), Some(id), Some(chan)) => {
-                if chan.speak_role_ids.is_empty() || original.is_owner {
-                    false
-                } else {
-                    let key = (id, profile_key(&original.name),
-                               original.is_owner);
-                    *speak_blocked_cache.entry(key).or_insert_with(|| {
-                        !data.can_speak(chan, &original.name,
-                                        original.is_owner)
-                    })
-                }
-            }
-            (Some(_), Some(_), None) => false,
-            _ if chan_id.is_none() => false,
-            _ => original.speak_blocked,
-        };
+        // derivados do índice da difusão (item 27)
+        let (afk_muted, speak_blocked) = index.derived
+            .get(original.id.as_str()).copied()
+            .unwrap_or((original.afk_muted, original.speak_blocked));
         // sala privada que o espectador não pode ver: some a sala
         let hide_private_room = !is_self && match (data, viewer, chan) {
             (Some(data), Some(viewer), Some(chan)) => {
@@ -7725,11 +8494,11 @@ fn presence_for_data<'a>(
             u.screen = false;
             u.watching.clear();
             u.watching_cameras.clear();
-            if hide_private_room {
+            if hide_private_room || hide_call_room {
                 u.afk_muted = false;
             }
         }
-        if !hide_private_room {
+        if !hide_private_room && !hide_call_room {
             u.afk_muted = afk_muted;
         }
         if u.afk_muted {
@@ -7738,7 +8507,11 @@ fn presence_for_data<'a>(
             u.watching.clear();
             u.watching_cameras.clear();
         }
-        u.speak_blocked = speak_blocked;
+        // item 26: speak_blocked de sala que o espectador não pode
+        // ver vazava a existência de uma sala restrita com a pessoa
+        // dentro — sala oculta, derivado oculto junto.
+        u.speak_blocked = speak_blocked
+            && !hide_private_room && !hide_call_room;
         // assistindo: não entrega id de quem transmite numa sala que
         // o espectador não pode ver (nem id que já saiu da voz)
         if !u.watching.is_empty() || !u.watching_cameras.is_empty() {
@@ -7826,8 +8599,7 @@ async fn broadcast_presence_now(state: &SharedState) {
         let clients = state.clients.lock().await;
         let users: Vec<Presence> =
             clients.values().map(|c| c.presence.clone()).collect();
-        let recipients: Vec<(String, SenderParts, Vec<String>,
-                             Option<String>, bool, i64)> = clients.iter()
+        let recipients: Vec<PresenceRecipient> = clients.iter()
             .filter(|(_, c)| !c.presence.name.is_empty())
             .map(|(id, c)| (
                 id.clone(),
@@ -7839,8 +8611,9 @@ async fn broadcast_presence_now(state: &SharedState) {
             )).collect();
         (users, recipients)
     };
+    let index = presence_index(&users, Some(&data));
     for (id, sender, permissions, role_id, is_owner, timeout) in recipients {
-        let visible = presence_for_data(&users, &id, Some(&data));
+        let visible = presence_for_indexed(&users, &id, Some(&data), &index);
         // item 79: além da lista, a permissão/cargo DE QUEM RECEBE vai
         // explícita (já refrescada acima) p/ perfil/menu/busca/painel
         // refletirem a mudança sem depender de derivar do cargo.
@@ -8085,7 +8858,7 @@ async fn broadcast_channels_filtered(state: &SharedState) {
         let data = state.data.lock().await;
         let categories = serde_json::to_string(
             &sorted_category_refs(&data)).unwrap_or_else(|_| "[]".into());
-        let mut cache: HashMap<(String, bool), String> = HashMap::new();
+        let mut cache: HashMap<ChannelClassKey, String> = HashMap::new();
         recipients.into_iter().map(|(sender, name, is_owner)| {
             let channels = visible_channels_json(
                 &data, &name, is_owner, &mut cache);
@@ -8262,30 +9035,34 @@ async fn broadcast_owner_pins(state: &SharedState) {
 }
 
 async fn broadcast_owner_log(state: &SharedState) {
-    // Item 22: dois payloads prontos (dono/moderador), não um clone
-    // + serialização por destinatário.
-    let (owner_payload, mod_payload) = {
+    // Item 21: moderador só recebe as próprias ações (igual ao
+    // snapshot) — payload por apelido, com cache por difusão
+    // (sessões da mesma pessoa compartilham; item 27: classificação
+    // por destinatário não se repete).
+    let entries = {
         let data = state.data.lock().await;
-        let make = |is_owner: bool| format!(
-            "{{\"event\":\"owner_log\",\"entries\":{}}}",
-            serde_json::to_string(&owner_log_for(&data.owner_log, is_owner))
-                .unwrap_or_else(|_| "[]".into()));
-        (make(true), make(false))
+        data.owner_log.clone()
     };
-    let recipients: Vec<(SenderParts, bool)> = {
+    let recipients: Vec<(SenderParts, String, bool)> = {
         let clients = state.clients.lock().await;
         clients.values()
             .filter(|c| !c.presence.name.is_empty()
                 && (c.presence.is_owner
                     || !c.presence.permissions.is_empty()))
-            .map(|c| (c.sender(), c.presence.is_owner)).collect()
+            .map(|c| (c.sender(), c.presence.name.clone(),
+                      c.presence.is_owner)).collect()
     };
-    let owner_shared: Arc<String> = Arc::new(owner_payload);
-    let mod_shared: Arc<String> = Arc::new(mod_payload);
-    for (sender, is_owner) in recipients {
-        let _ = sender.enqueue(
-            if is_owner { owner_shared.clone() }
-            else { mod_shared.clone() });
+    let mut cache: HashMap<(String, bool), Arc<String>> = HashMap::new();
+    for (sender, name, is_owner) in recipients {
+        let key = (profile_key(&name), is_owner);
+        let payload = cache.entry(key).or_insert_with(|| {
+            Arc::new(format!(
+                "{{\"event\":\"owner_log\",\"entries\":{}}}",
+                serde_json::to_string(
+                    &owner_log_for_viewer(&entries, is_owner, &name))
+                    .unwrap_or_else(|_| "[]".into())))
+        }).clone();
+        let _ = sender.enqueue(payload);
     }
 }
 
@@ -8384,13 +9161,12 @@ async fn broadcast_server(state: &SharedState) {
     if recipients.is_empty() {
         return;
     }
-    let payloads: Vec<(SenderParts, Arc<AtomicBool>, Arc<AtomicI64>,
-                       bool, i64, String)> = {
+    let payloads: Vec<BroadcastPayload> = {
         let data = state.data.lock().await;
         let server = server_public_json(&data).to_string();
         let categories = serde_json::to_string(
             &sorted_category_refs(&data)).unwrap_or_else(|_| "[]".into());
-        let mut cache: HashMap<(String, bool), String> = HashMap::new();
+        let mut cache: HashMap<ChannelClassKey, String> = HashMap::new();
         recipients.into_iter().map(
             |(sender, name, is_owner, pending_flag, seen_flag)| {
                 // item 80: a trava da sessão acompanha as regras
@@ -8439,8 +9215,7 @@ async fn broadcast_rules(state: &SharedState) -> usize {
                       c.rules_seen_version.clone())).collect()
     };
     let mut pending_people: HashSet<String> = HashSet::new();
-    let payloads: Vec<(SenderParts, Arc<AtomicBool>, Arc<AtomicI64>,
-                       bool, i64, String)> = {
+    let payloads: Vec<BroadcastPayload> = {
         let data = state.data.lock().await;
         let server = server_public_json(&data).to_string();
         recipients.into_iter().map(
@@ -8492,9 +9267,12 @@ async fn afk_watch_loop(state: SharedState) {
             let mut data = state.data.lock().await;
             let (id, changed) = ensure_afk_channel(&mut data);
             if changed { mark_dirty(&state); }
-            let name = data.channels.iter().find(|c| c.id == id)
+            let name = id.as_ref()
+                .and_then(|id| data.channels.iter().find(|c| &c.id == id))
                 .map(|c| c.name.clone()).unwrap_or_else(|| "AFK".to_string());
-            (data.server.afk_enabled, data.server.afk_minutes, id, name)
+            // sem sala (teto de canais): ninguém é movido
+            (data.server.afk_enabled && id.is_some(),
+             data.server.afk_minutes, id.unwrap_or_default(), name)
         };
         if !enabled { continue; }
         let mut moved: Vec<(String, String, String)> = Vec::new(); // client, apelido, user_id
@@ -8677,24 +9455,30 @@ async fn upgrade_panel_credential(
 /// 2.18.0 (itens 36/38): idem — `verified_stored` ja foi conferido
 /// por quem chama; o Argon2 novo roda fora da trava de dados (antes
 /// conferir+gerar seguravam a trava e atrasavam todo mundo).
+/// Devolve o hash novo SE a migração gravou (item 4: quem chama no
+/// hello atualiza o pin_hash esperado do commit — migração de
+/// formato não é troca de código; troca de verdade no meio faz a
+/// gravação não acontecer e o commit aborta pela divergência).
 async fn upgrade_pin_hash(
     state: &SharedState,
     ip: &str,
     name: &str,
     given: &str,
     verified_stored: &str,
-) {
+) -> Option<String> {
     if !pin_hash_needs_upgrade(verified_stored) {
-        return;
+        return None;
     }
-    let Some(new_hash) = make_pin_hash_async(state, ip, given).await else { return };
+    let new_hash = make_pin_hash_async(state, ip, given).await?;
     let mut data = state.data.lock().await;
     if let Some(profile) = data.profiles.get_mut(&profile_key(name)) {
         if profile.pin_hash.as_deref() == Some(verified_stored) {
-            profile.pin_hash = Some(new_hash);
+            profile.pin_hash = Some(new_hash.clone());
             mark_dirty(state);
+            return Some(new_hash);
         }
     }
+    None
 }
 
 /// Etapa C (17): orçamento global de Argon2 — no máximo
@@ -8747,11 +9531,48 @@ impl Drop for HashIpSlot {
     fn drop(&mut self) {
         {
             let mut map = lock_std(&self.state.hash_running_by_ip);
-            if let Some(n) = map.get_mut(&self.key) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    map.remove(&self.key);
-                }
+            hash_ip_release(&mut map, &self.key);
+        }
+        self.state.hash_ip_notify.notify_waiters();
+    }
+}
+/// Tenta pegar a vaga do IP sem criar entrada p/ quem só espera
+/// (item 25: entry().or_insert(0) de quem desistia na fila deixava
+/// entrada zerada no mapa p/ sempre — IP novo em massa inflava o
+/// mapa sem teto). true = pegou.
+fn hash_ip_try_acquire(
+    map: &mut HashMap<String, usize>,
+    key: &str,
+) -> bool {
+    match map.get_mut(key) {
+        Some(n) if *n > 0 => false,
+        Some(n) => { *n = 1; true }
+        None => { map.insert(key.to_string(), 1); true }
+    }
+}
+/// Solta a vaga e apaga a entrada ao zerar (nunca sobra zero).
+fn hash_ip_release(map: &mut HashMap<String, usize>, key: &str) {
+    if let Some(n) = map.get_mut(key) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            map.remove(key);
+        }
+    }
+}
+/// Guarda de quem espera na fila (item 25): desistir (prazo),
+/// cancelar a future ou sair por qualquer caminho limpa uma
+/// eventual entrada zerada da chave e acorda os outros — nenhum
+/// caminho deixa resíduo no mapa.
+struct HashIpWaitGuard {
+    state: SharedState,
+    key: String,
+}
+impl Drop for HashIpWaitGuard {
+    fn drop(&mut self) {
+        {
+            let mut map = lock_std(&self.state.hash_running_by_ip);
+            if map.get(&self.key) == Some(&0) {
+                map.remove(&self.key);
             }
         }
         self.state.hash_ip_notify.notify_waiters();
@@ -8764,6 +9585,11 @@ async fn acquire_hash_ip_slot(
     wait_ms: u64,
 ) -> Option<HashIpSlot> {
     let key = format!("{}\n{}", ip, if priority { "prio" } else { "comum" });
+    // item 25: quem espera não cria entrada; a guarda limpa resíduo
+    // zerado em qualquer saída (prazo, cancelamento, sucesso).
+    let _wait_guard = HashIpWaitGuard {
+        state: state.clone(), key: key.clone(),
+    };
     let deadline = tokio::time::Instant::now()
         + Duration::from_millis(wait_ms);
     loop {
@@ -8773,9 +9599,7 @@ async fn acquire_hash_ip_slot(
         let _ = notified.as_mut().enable();
         {
             let mut map = lock_std(&state.hash_running_by_ip);
-            let n = map.entry(key.clone()).or_insert(0);
-            if *n == 0 {
-                *n = 1;
+            if hash_ip_try_acquire(&mut map, &key) {
                 return Some(HashIpSlot { state: state.clone(), key });
             }
         }
@@ -9094,8 +9918,10 @@ fn record_login(
 /// hashes de código pessoal e das senhas (entrada/dono) são removidos.
 /// O resto (canais, mensagens, DMs, perfis, banidos, registro) vai —
 /// por isso a tela avisa que o arquivo contém conversas.
-fn sanitized_backup(data: &PersistedData) -> serde_json::Value {
-    let mut copy = data.clone();
+/// Limpa os segredos NA cópia dada (item 27: o download já clonou
+/// sob a trava; sanitizar não clona de novo nem monta a árvore
+/// Value inteira só p/ serializar em seguida).
+fn sanitize_backup_copy(copy: &mut PersistedData) {
     for profile in copy.profiles.values_mut() {
         profile.pin_hash = None;
         // item 72 (2.20.0): liberação de primeiro código também não
@@ -9115,20 +9941,44 @@ fn sanitized_backup(data: &PersistedData) -> serde_json::Value {
     copy.invites.clear(); // convites (hash/código) nunca vão no backup (2.8.0)
     copy.uploads_total_bytes = 0; // contador é medida local (item 43)
     copy.uploads_total_files = 0;
+}
+fn backup_meta_json() -> serde_json::Value {
+    serde_json::json!({
+        "app": "FST",
+        "version": env!("CARGO_PKG_VERSION"),
+        "exported_at_ms": now_ms(),
+        "secrets_removed": true,
+        "note": "Hashes de código pessoal, senhas, chaves/inscrições de push e convites foram removidos desta cópia. Contém mensagens e DMs: guarde com cuidado.",
+    })
+}
+#[cfg(test)]
+fn sanitized_backup(data: &PersistedData) -> serde_json::Value {
+    let mut copy = data.clone();
+    sanitize_backup_copy(&mut copy);
     let mut value = serde_json::to_value(&copy).unwrap_or_else(|_| serde_json::json!({}));
     if let Some(obj) = value.as_object_mut() {
-        obj.insert(
-            "_backup".to_string(),
-            serde_json::json!({
-                "app": "FST",
-                "version": env!("CARGO_PKG_VERSION"),
-                "exported_at_ms": now_ms(),
-                "secrets_removed": true,
-                "note": "Hashes de código pessoal, senhas, chaves/inscrições de push e convites foram removidos desta cópia. Contém mensagens e DMs: guarde com cuidado.",
-            }),
-        );
+        obj.insert("_backup".to_string(), backup_meta_json());
     }
     value
+}
+
+/// Backup p/ download a partir da cópia já feita sob a trava:
+/// sanitiza no lugar e serializa direto (flatten + _backup), sem
+/// segunda cópia do data.json nem árvore Value intermediária.
+fn sanitized_backup_json_owned(
+    mut copy: PersistedData,
+) -> Result<String, serde_json::Error> {
+    sanitize_backup_copy(&mut copy);
+    #[derive(Serialize)]
+    struct BackupOut<'a> {
+        #[serde(flatten)]
+        data: &'a PersistedData,
+        _backup: serde_json::Value,
+    }
+    serde_json::to_string_pretty(&BackupOut {
+        data: &copy,
+        _backup: backup_meta_json(),
+    })
 }
 
 /// Token de backup: uso único e curto. Gera, guarda SÓ O HASH
@@ -9222,12 +10072,9 @@ fn dir_stats(dir: &std::path::Path) -> (u64, u64) {
 /// conferência de acesso — canal que virou privado continua
 /// barrado antes de olhar o cache). Tetos pequenos: é cache, não
 /// segunda cópia do banco.
-fn payload_cache() -> &'static std::sync::Mutex<
-    HashMap<String, (u64, Arc<String>)>,
-> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<String, (u64, Arc<String>)>>,
-    > = std::sync::OnceLock::new();
+fn payload_cache() -> &'static PayloadCache {
+    static CACHE: std::sync::OnceLock<PayloadCache> =
+        std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 fn payload_cache_get(key: &str, generation: u64) -> Option<Arc<String>> {
@@ -9942,14 +10789,10 @@ fn parse_preview_url(raw: &str) -> Option<PreviewUrl> {
     if raw.is_empty() || raw.len() > 2048 || raw.chars().any(|c| c.is_control() || c == ' ') {
         return None;
     }
-    let (scheme, rest) = if let Some(r) = raw.strip_prefix("https://") {
-        ("https", r)
-    } else if let Some(r) = raw.strip_prefix("http://") {
-        ("http", r)
-    } else {
-        return None;
-    };
-    let (authority, path_query) = match rest.find(|c| c == '/' || c == '?' || c == '#') {
+    let (scheme, rest) = raw.strip_prefix("https://")
+        .map(|r| ("https", r))
+        .or_else(|| raw.strip_prefix("http://").map(|r| ("http", r)))?;
+    let (authority, path_query) = match rest.find(['/', '?', '#']) {
         Some(pos) => {
             let (a, p) = rest.split_at(pos);
             let p = p.split('#').next().unwrap_or("/");
@@ -10158,7 +11001,7 @@ fn resolve_redirect(base: &PreviewUrl, location: &str) -> Option<PreviewUrl> {
 /// com --resolve (o nome continua valendo p/ SNI/certificado), sem
 /// proxy, sem seguir redirecionamento (quem segue somos nós,
 /// revalidando cada salto), teto de bytes lendo a saída.
-fn preview_fetch_once(url: &PreviewUrl, ip: IpAddr) -> Option<(u32, Vec<(String, String)>, Vec<u8>)> {
+fn preview_fetch_once(url: &PreviewUrl, ip: IpAddr) -> Option<PreviewFetch> {
     use std::io::Read;
     let mut cmd = std::process::Command::new("curl");
     cmd.args([
@@ -10213,7 +11056,7 @@ fn preview_fetch_once(url: &PreviewUrl, ip: IpAddr) -> Option<(u32, Vec<(String,
     loop {
         let split = rest.find("\r\n\r\n").map(|p| (p, 4))
             .or_else(|| rest.find("\n\n").map(|p| (p, 2)));
-        let Some((pos, sep)) = split else { return None };
+        let (pos, sep) = split?;
         let head = &rest[..pos];
         let first = head.lines().next().unwrap_or("");
         let code: u32 = first
@@ -10580,6 +11423,23 @@ async fn link_preview_cached(state: &SharedState, url: &str) -> Option<LinkPrevi
 /// avisa quem está vendo (message_updated / dm_message_updated).
 /// Se a mensagem foi editada/apagada no meio, o resultado é jogado
 /// fora (confere id + conteúdo antes de gravar).
+/// Item 26: prévia de link respeita regras/castigo do AUTOR no
+/// momento de aplicar — regras novas pedindo aceite ou castigo que
+/// caiu enquanto a busca rodava não ganham cartão na mensagem.
+/// Dono conhecido é isento, igual à participação. (A mensagem em si
+/// já tinha passado pelas regras quando foi enviada/editada.)
+fn link_preview_author_blocked(
+    data: &PersistedData,
+    name: &str,
+    user_id: &str,
+    now: i64,
+) -> bool {
+    if is_known_owner_name(data, name) {
+        return false;
+    }
+    rules_required(data, name, false)
+        || timeout_of_identity(data, name, user_id, now).is_some()
+}
 fn spawn_link_preview(state: &SharedState, channel_id: Option<String>, dm_key: Option<String>, message_id: String, content: String) {
     if is_shutting_down(state) {
         return; // item 23: nada nasce no encerramento
@@ -10625,15 +11485,24 @@ fn spawn_link_preview(state: &SharedState, channel_id: Option<String>, dm_key: O
                 {
                     return;
                 }
+                // item 26: autor barrado agora (regras/castigo)
+                // não recebe a prévia atrasada
+                let author_blocked = data.messages.get(&channel_id)
+                    .and_then(|l| l.iter().find(|m| m.id == message_id))
+                    .map(|m| link_preview_author_blocked(
+                        &data, &m.author, &m.author_id, now_ms()))
+                    .unwrap_or(true);
                 let mut found = None;
-                if let Some(msg) = data
-                    .messages
-                    .get_mut(&channel_id)
-                    .and_then(|l| l.iter_mut().find(|m| m.id == message_id))
-                {
-                    if msg.content == content && msg.link_preview.as_ref() != Some(&preview) {
-                        msg.link_preview = Some(preview);
-                        found = Some(msg.clone());
+                if !author_blocked {
+                    if let Some(msg) = data
+                        .messages
+                        .get_mut(&channel_id)
+                        .and_then(|l| l.iter_mut().find(|m| m.id == message_id))
+                    {
+                        if msg.content == content && msg.link_preview.as_ref() != Some(&preview) {
+                            msg.link_preview = Some(preview);
+                            found = Some(msg.clone());
+                        }
                     }
                 }
                 if found.is_some() {
@@ -10654,12 +11523,20 @@ fn spawn_link_preview(state: &SharedState, channel_id: Option<String>, dm_key: O
                 {
                     return;
                 }
+                let author_blocked = data.dms.get(&key)
+                    .and_then(|conv| conv.messages.iter()
+                        .find(|m| m.id == message_id))
+                    .map(|m| link_preview_author_blocked(
+                        &data, &m.from, &m.from_id, now_ms()))
+                    .unwrap_or(true);
                 let mut found = None;
-                if let Some(conv) = data.dms.get_mut(&key) {
-                    if let Some(msg) = conv.messages.iter_mut().find(|m| m.id == message_id) {
-                        if msg.content == content && msg.link_preview.as_ref() != Some(&preview) {
-                            msg.link_preview = Some(preview);
-                            found = Some(msg.clone());
+                if !author_blocked {
+                    if let Some(conv) = data.dms.get_mut(&key) {
+                        if let Some(msg) = conv.messages.iter_mut().find(|m| m.id == message_id) {
+                            if msg.content == content && msg.link_preview.as_ref() != Some(&preview) {
+                                msg.link_preview = Some(preview);
+                                found = Some(msg.clone());
+                            }
                         }
                     }
                 }
@@ -10678,8 +11555,8 @@ fn spawn_link_preview(state: &SharedState, channel_id: Option<String>, dm_key: O
     });
 }
 
-/// Monta o snapshot completo do painel. Só deve ser chamado para sessão
-/// de dono já validada — contém banidos, registro e quem tem código.
+// (build_admin_snapshot: snapshot completo do painel; só p/ sessão
+// de dono/moderador já validada, com minimização por papel.)
 // --- título do YouTube via oEmbed (2.8.0) --------------------------------
 // Host FIXO www.youtube.com, sem credenciais, sem seguir redirect,
 // timeout curto, curl do sistema como a prévia/push. Falha em
@@ -10756,7 +11633,7 @@ fn fetch_yt_title_blocking(video_id: &str) -> Option<String> {
     if status != 200 {
         return None;
     }
-    parse_yt_oembed_title(text[pos + sep..].as_bytes())
+    parse_yt_oembed_title(&text.as_bytes()[pos + sep..])
 }
 /// Grava o título no item (atual ou fila) se ele ainda existe e
 /// ainda está sem título. Devolve se mudou algo.
@@ -10932,14 +11809,24 @@ async fn build_admin_snapshot(
             .map(|(id, list)| (id.clone(), list.len())).collect();
         let total_dm_messages: usize =
             data.dms.values().map(|c| c.messages.len()).sum();
+        // item 27: profile_key (aloca) uma vez por autor distinto,
+        // não por mensagem do histórico inteiro sob a trava
         let mut seen_authors: HashSet<String> = HashSet::new();
+        let mut author_seen: HashMap<&str, bool> = HashMap::new();
         let mut message_authors: Vec<(String, String)> = Vec::new();
         for list in data.messages.values() {
             for m in list {
                 if m.author_id.is_empty() || m.author_id == "fst-bot" {
                     continue;
                 }
-                if seen_authors.insert(profile_key(&m.author)) {
+                let seen = author_seen.get(m.author.as_str()).copied()
+                    .unwrap_or_else(|| {
+                        let first = seen_authors
+                            .insert(profile_key(&m.author));
+                        author_seen.insert(m.author.as_str(), !first);
+                        !first
+                    });
+                if !seen {
                     message_authors.push((m.author.clone(), m.author_id.clone()));
                 }
             }
@@ -10955,7 +11842,14 @@ async fn build_admin_snapshot(
             // por-tipo são calculados na extração, abaixo
             uploads: HashMap::new(),
             bans: data.bans.clone(),
-            owner_log: data.owner_log.clone(),
+            // item 27: moderador só recebe as próprias ações — o
+            // lite dele já nasce filtrado, sem clonar o registro todo
+            owner_log: if requester_is_owner {
+                data.owner_log.clone()
+            } else {
+                owner_log_for_viewer(
+                    &data.owner_log, false, requester_name)
+            },
             known_users: data.known_users.clone(),
             server_password_hash: data.server_password_hash.clone(),
             owner_password_hash: data.owner_password_hash.clone(),
@@ -10969,43 +11863,72 @@ async fn build_admin_snapshot(
             uploads_quota_bytes: data.uploads_quota_bytes,
             vapid_private: None,
             push_subs: HashMap::new(),
-            login_history: data.login_history.clone(),
+            // sessões/entradas e convites são só do dono: moderador
+            // não paga o clone sob a trava (item 27)
+            login_history: if requester_is_owner {
+                data.login_history.clone()
+            } else { Vec::new() },
             known_devices: HashMap::new(),
             device_secrets: HashMap::new(),
             notify_prefs: HashMap::new(),
-            invites: data.invites.clone(),
+            invites: if requester_is_owner {
+                data.invites.clone()
+            } else { Vec::new() },
             owner_names: data.owner_names.clone(),
             uploads_total_bytes: data.uploads_total_bytes,
             uploads_total_files: data.uploads_total_files,
             device_secret_tombstones: Vec::new(),
         };
-        // contador persistido (item 43); data antigo ainda não
-        // reconciliado cai na soma do registro
-        let (files, bytes) = if lite.uploads_total_files > 0
-            || data.uploads.is_empty()
-        {
-            (lite.uploads_total_files, lite.uploads_total_bytes)
+        let device_secret_ids: HashSet<String> = if requester_is_owner {
+            data.device_secrets.keys().cloned().collect()
         } else {
-            (data.uploads.len() as u64,
-             data.uploads.values().map(|m| m.size).sum())
+            HashSet::new() // assunto do dono; moderador nem clona
         };
-        let device_secret_ids: HashSet<String> =
-            data.device_secrets.keys().cloned().collect();
-        // item 28: órfãos contados nos dados REAIS (mensagens/DMs
-        // referenciam anexos) — no lite sem mensagens, anexo
-        // referenciado contava como órfão. Item 22: conta sem
-        // clonar os UploadMeta dos órfãos.
-        let referenced = referenced_upload_ids(&data);
-        let (mut orphan_files, mut orphan_bytes) = (0usize, 0u64);
-        for meta in data.uploads.values() {
-            if !referenced.contains(&meta.id)
-                && orphan_is_eligible(meta, now)
-            {
-                orphan_files += 1;
-                orphan_bytes += meta.size;
+        // Item 27: uploads são assunto do dono no snapshot —
+        // moderador não varre mensagens/DMs/uploads sob a trava p/
+        // um bloco que sai null p/ ele. P/ o dono, UMA passada nos
+        // uploads resolve órfãos + por-tipo + soma de reserva
+        // (antes eram três varreduras + clones de ids).
+        let (files, bytes, orphan_files, orphan_bytes, uploads_by_kind) =
+        if requester_is_owner {
+            // item 28: órfãos contados nos dados REAIS (mensagens/
+            // DMs referenciam anexos)
+            let referenced = referenced_upload_id_refs(&data);
+            let (mut att, mut ava, mut ban, mut ico) =
+                ((0u64, 0u64), (0u64, 0u64), (0u64, 0u64), (0u64, 0u64));
+            let (mut orphan_files, mut orphan_bytes) = (0usize, 0u64);
+            let mut total_size = 0u64;
+            for meta in data.uploads.values() {
+                total_size += meta.size;
+                let slot = match meta.kind.as_str() {
+                    "avatar" => &mut ava,
+                    "banner" => &mut ban,
+                    "server_icon" => &mut ico,
+                    _ => &mut att,
+                };
+                slot.0 += 1;
+                slot.1 += meta.size;
+                if !referenced.contains(meta.id.as_str())
+                    && orphan_is_eligible(meta, now)
+                {
+                    orphan_files += 1;
+                    orphan_bytes += meta.size;
+                }
             }
-        }
-        let uploads_by_kind = uploads_by_kind(&data);
+            // contador persistido (item 43); data antigo ainda não
+            // reconciliado cai na soma do registro
+            let (files, bytes) = if lite.uploads_total_files > 0
+                || data.uploads.is_empty()
+            {
+                (lite.uploads_total_files, lite.uploads_total_bytes)
+            } else {
+                (data.uploads.len() as u64, total_size)
+            };
+            (files, bytes, orphan_files, orphan_bytes,
+             uploads_by_kind_json(att, ava, ban, ico))
+        } else {
+            (0, 0, 0, 0, serde_json::Value::Null)
+        };
         (lite, files, bytes, message_counts, total_dm_messages,
          message_authors, device_secret_ids, orphan_files, orphan_bytes,
          uploads_by_kind)
@@ -11425,16 +12348,9 @@ async fn build_admin_snapshot(
             server_public_json(&data)
         },
         "bans": bans_for(&data.bans, requester_is_owner),
-        // moderador só vê as PRÓPRIAS ações no registro (41)
-        "owner_log": if requester_is_owner {
-            serde_json::json!(owner_log_for(&data.owner_log, true))
-        } else {
-            serde_json::json!(owner_log_for(
-                &data.owner_log.iter()
-                    .filter(|e| profile_key(&e.actor) == profile_key(requester_name))
-                    .cloned().collect::<Vec<_>>(),
-                false))
-        },
+        // moderador só vê as PRÓPRIAS ações no registro (41/21)
+        "owner_log": serde_json::json!(owner_log_for_viewer(
+            &data.owner_log, requester_is_owner, requester_name)),
         "is_owner": requester_is_owner,
         "my_permissions": permissions_of(&data, requester_name),
         // daqui para baixo é só do dono: moderador recebe null/vazio
@@ -11476,11 +12392,8 @@ async fn build_admin_snapshot(
     })
 }
 
-/// Desconecta todas as sessões do par apelido+user_id (expulsar/banir):
-/// avisa com o owner_notice, some da presença na hora, marca as sessões
-/// como revogadas (qualquer evento novo delas fecha a conexão) e fecha
-/// o socket ~300ms depois, tempo de o aviso chegar. Devolve quantas
-/// sessões foram desconectadas.
+// (disconnect_identity: desconecta as sessões do par apelido+
+// user_id avisando antes, com prazo proporcional à fila.)
 
 /// Item 1: registra a sessão pendente desde a conexão (identidade
 /// ainda vazia; o hello preenche). Gerações capturadas aqui e
@@ -11557,12 +12470,7 @@ where
     for sender in &senders {
         let _ = sender.enqueue(notice.to_string());
     }
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        for sender in senders {
-            sender.close();
-        }
-    });
+    spawn_close_after_notice(senders);
     ids.len()
 }
 
@@ -11660,12 +12568,7 @@ async fn disconnect_identity(
     }
     let closers: Vec<SenderParts> =
         targets.iter().map(|(_, sender)| sender.clone()).collect();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        for sender in closers {
-            sender.close();
-        }
-    });
+    spawn_close_after_notice(closers);
     end_dm_calls_for_names(state, &[name.to_string()], "encerrada").await;
     broadcast_presence(state).await;
     targets.len() + pending_dropped
@@ -11714,12 +12617,7 @@ async fn disconnect_name(state: &SharedState, name: &str, notice: String) -> usi
     }
     let closers: Vec<SenderParts> =
         targets.iter().map(|(_, sender)| sender.clone()).collect();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        for sender in closers {
-            sender.close();
-        }
-    });
+    spawn_close_after_notice(closers);
     end_dm_calls_for_names(state, &[name.to_string()], "encerrada").await;
     broadcast_presence(state).await;
     targets.len() + pending_dropped
@@ -11728,19 +12626,8 @@ async fn disconnect_name(state: &SharedState, name: &str, notice: String) -> usi
 /// Derruba sessões escolhidas por um critério (troca de senha/código,
 /// 2.6.0): avisa com session_revoked (o cliente mostra a tela de
 /// entrada com o motivo e limpa a credencial guardada), some da
-/// presença, revoga e fecha o socket ~300ms depois.
-async fn disconnect_sessions_where<F>(
-    state: &SharedState,
-    except_client_id: &str,
-    notice: String,
-    affected: F,
-) -> usize
-where
-    F: FnMut(&Presence) -> bool,
-{
-    disconnect_sessions_where_pending(
-        state, except_client_id, notice, affected, |_| false).await
-}
+/// presença, revoga e fecha o socket depois do prazo proporcional
+/// à fila (item 26).
 /// Idem derrubando também pendentes que casam `pending_affected`
 /// (item 1: troca de senha/convite revogado no meio do hello).
 async fn disconnect_sessions_where_pending<F, G>(
@@ -11792,12 +12679,7 @@ where
     }
     let closers: Vec<SenderParts> =
         targets.iter().map(|(_, sender)| sender.clone()).collect();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        for sender in closers {
-            sender.close();
-        }
-    });
+    spawn_close_after_notice(closers);
     end_dm_calls_for_names(state, &target_names, "encerrada").await;
     broadcast_presence(state).await;
     targets.len() + pending_dropped
@@ -11894,16 +12776,46 @@ async fn owner_target_refusal(
     None
 }
 
+/// Prazo p/ o aviso de fechamento sair antes de fechar o socket
+/// (item 26): proporcional aos bytes na fila (túnel lento ~64 KiB/s),
+/// com piso de 300ms e teto de 5s. O prazo fixo de 300ms cortava o
+/// aviso de quem tinha fila grande/conexão lenta — a pessoa só via
+/// a conexão cair, sem o motivo.
+fn close_notice_delay_ms(queued_bytes: usize) -> u64 {
+    (300 + (queued_bytes as u64) / 65).min(5_000)
+}
+fn sender_close_delay_ms(sender: &SenderParts) -> u64 {
+    close_notice_delay_ms(
+        sender.queued_bytes.load(Ordering::Relaxed))
+}
+/// Fecha cada socket depois do prazo proporcional à fila dele.
+fn spawn_close_after_notice(senders: Vec<SenderParts>) {
+    for sender in senders {
+        let delay = sender_close_delay_ms(&sender);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            sender.close();
+        });
+    }
+}
+
 /// Envia a recusa direto (sem spawn) e espera um instante para a
 /// mensagem sair antes de a conexão fechar (quem chama retorna false).
 async fn send_and_close(state: &SharedState, client_id: &str, payload: String) {
-    {
+    let delay = {
         let clients = state.clients.lock().await;
-        if let Some(c) = clients.get(client_id) {
-            let _ = c.sender().enqueue(payload);
+        match clients.get(client_id) {
+            Some(c) => {
+                let sender = c.sender();
+                let queued = sender.queued_bytes
+                    .load(Ordering::Relaxed) + payload.len();
+                let _ = sender.enqueue(payload);
+                close_notice_delay_ms(queued)
+            }
+            None => 300,
         }
-    }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    tokio::time::sleep(Duration::from_millis(delay)).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -11934,7 +12846,7 @@ async fn config(State(state): State<SharedState>) -> impl IntoResponse {
             "icon": data.server.icon,
         });
         let vapid_public = data.vapid_private.as_deref()
-            .and_then(|priv_b64| vapid_public_b64_cached(priv_b64))
+            .and_then(vapid_public_b64_cached)
             .unwrap_or_default();
         (server, vapid_public)
     };
@@ -12079,12 +12991,12 @@ async fn http_guard(
     // rotas não leem corpo nenhum (token vai no cabeçalho) e mesmo
     // assim aceitavam corpo sem teto declarado/chunked, segurando
     // conexão e vaga. Declarado acima do teto: 413 sem ler.
-    if !is_upload {
-        if declared_len.map(|len| len > MAX_HTTP_BODY_BYTES).unwrap_or(false) {
-            return (StatusCode::PAYLOAD_TOO_LARGE,
-                    "Corpo do pedido grande demais para esta rota.")
-                .into_response();
-        }
+    if !is_upload
+        && declared_len.is_some_and(|len| len > MAX_HTTP_BODY_BYTES)
+    {
+        return (StatusCode::PAYLOAD_TOO_LARGE,
+                "Corpo do pedido grande demais para esta rota.")
+            .into_response();
     }
     // justiça por IP antes da vaga global (item 4)
     let ip_slot = match request.extensions()
@@ -12223,38 +13135,139 @@ fn restrict_data_file_windows(data_file: &str) {
 
 // --- página e assets embutidos: página sempre nova -------------------------
 // Depois de atualizar o servidor, ninguém pode ficar com a página velha
-// em cache. A página e os assets vão com Cache-Control: no-cache (o
-// navegador/App pode guardar, mas é OBRIGADO a revalidar antes de usar)
-// + ETag derivado do conteúdo embutido: se nada mudou, o servidor
-// responde 304 sem corpo (rápido); se o binário é novo, o ETag muda e
-// a versão nova desce na hora. Vale atrás do túnel Cloudflare (cabeçalhos
-// passam) e no app de PC (localhost/túnel). Uploads/avatares seguem com
-// cache próprio (private, 1 dia) — arquivo de upload nunca muda.
-fn asset_etag(bytes: &[u8]) -> String {
-    // FNV-1a 64: suficiente para distinguir versões do conteúdo embutido
+// em cache. A página (index) e o service worker vão sempre com
+// Cache-Control: no-cache + ETag do conteúdo (revalida; 304 sem corpo
+// se nada mudou). Assets referenciados pelo index saem versionados
+// (?v=<fingerprint>, reescrito no servidor — item 19) e com
+// immutable de 1 ano: conteúdo novo = fingerprint/URL novos, sem
+// revalidar a cada visita. Sem fingerprint (ou velho), no-cache +
+// ETag como antes. Vale atrás do túnel Cloudflare e no app de PC.
+// Uploads/avatares seguem com cache próprio (private, 1 dia).
+// Assets embutidos (uma cópia só no binário; handlers e a rota
+// /assets/<fingerprint>/<arquivo> compartilham os mesmos slices).
+const INDEX_HTML: &[u8] = include_bytes!("../web/index.html");
+const APP_JS: &[u8] = include_bytes!("../web/app.js");
+const STYLE_CSS: &[u8] = include_bytes!("../web/style.css");
+const LOGO_PNG: &[u8] = include_bytes!("../web/logo.png");
+const MANIFEST: &[u8] = include_bytes!("../web/manifest.webmanifest");
+const SERVICE_WORKER: &[u8] = include_bytes!("../web/sw.js");
+const RNNOISE_WORKLET: &[u8] = include_bytes!("../web/rnnoise-worklet.js");
+const RNNOISE_WASM: &[u8] = include_bytes!("../web/rnnoise.wasm");
+const RNNOISE_LICENSE: &[u8] = include_bytes!("../web/rnnoise-LICENSE.txt");
+const ICON_192: &[u8] = include_bytes!("../web/icon-192.png");
+const ICON_512: &[u8] = include_bytes!("../web/icon-512.png");
+const ICON_MASKABLE: &[u8] = include_bytes!("../web/icon-maskable-512.png");
+const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../web/apple-touch-icon.png");
+
+/// Fingerprint do conteúdo (item 19): o mesmo FNV-1a do ETag, em
+/// hex. URL com ?v=<fingerprint> (ou /assets/<fingerprint>/...)
+/// pode ser cacheada p/ sempre (immutable): conteúdo novo tem
+/// fingerprint novo e URL nova; URL velha nunca é reusada p/ bytes
+/// diferentes sem a conferência abaixo recusar o immutable.
+fn asset_fingerprint(bytes: &[u8]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in bytes {
         hash ^= *b as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!("\"fst-{}-{:016x}\"", env!("CARGO_PKG_VERSION"), hash)
+    format!("{:016x}", hash)
+}
+/// ?v= da query, se houver (sem percent-decode: fingerprint é hex).
+fn asset_query_version(uri: &axum::http::Uri) -> Option<&str> {
+    uri.query()?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if k == "v" && !v.is_empty() { Some(v) } else { None }
+    })
+}
+/// Immutable só com fingerprint CERTO do conteúdo atual: ?v= velho
+/// (index em cache de versão anterior) recebe os bytes atuais com
+/// no-cache, nunca immutable de conteúdo trocado.
+fn asset_immutable(uri: &axum::http::Uri, bytes: &[u8]) -> bool {
+    asset_query_version(uri)
+        .map(|v| v == asset_fingerprint(bytes))
+        .unwrap_or(false)
+}
+/// Reescreve as referências do index p/ a forma versionada
+/// (item 19, só servidor: web/ não muda). Só atributo entre aspas
+/// duplas com o nome exato — texto solto não é tocado.
+fn rewrite_index_asset_refs(
+    html: &str,
+    refs: &[(&str, &[u8])],
+) -> String {
+    let mut out = html.to_string();
+    for (name, bytes) in refs {
+        out = out.replace(
+            &format!("\"{}\"", name),
+            &format!("\"{}?v={}\"", name, asset_fingerprint(bytes)),
+        );
+    }
+    out
+}
+/// Index servido: o embutido com app.js/style.css/logo/ícone
+/// versionados, montado UMA vez. A página em si continua no-cache
+/// (é ela que aponta p/ as URLs novas depois de atualizar).
+fn index_html_bytes() -> &'static [u8] {
+    static INDEX: std::sync::OnceLock<Vec<u8>> =
+        std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        let html = String::from_utf8_lossy(INDEX_HTML);
+        rewrite_index_asset_refs(&html, &[
+            ("app.js", APP_JS),
+            ("style.css", STYLE_CSS),
+            ("logo.png", LOGO_PNG),
+            ("apple-touch-icon.png", APPLE_TOUCH_ICON),
+        ]).into_bytes()
+    }).as_slice()
+}
+/// Asset pelo nome p/ a rota /assets/<fingerprint>/<arquivo>.
+/// Index/service worker/manifest ficam fora de propósito: página e
+/// worker precisam revalidar sempre, e o manifest aponta ícones
+/// sem versão (o ?v= nele já é aceito na rota normal).
+fn asset_by_name(name: &str) -> Option<(&'static str, &'static [u8])> {
+    Some(match name {
+        "app.js" => ("text/javascript; charset=utf-8", APP_JS),
+        "style.css" => ("text/css; charset=utf-8", STYLE_CSS),
+        "logo.png" => ("image/png", LOGO_PNG),
+        "rnnoise-worklet.js" =>
+            ("text/javascript; charset=utf-8", RNNOISE_WORKLET),
+        "rnnoise.wasm" => ("application/wasm", RNNOISE_WASM),
+        "rnnoise-LICENSE.txt" =>
+            ("text/plain; charset=utf-8", RNNOISE_LICENSE),
+        "icon-192.png" => ("image/png", ICON_192),
+        "icon-512.png" => ("image/png", ICON_512),
+        "icon-maskable-512.png" => ("image/png", ICON_MASKABLE),
+        "apple-touch-icon.png" => ("image/png", APPLE_TOUCH_ICON),
+        _ => return None,
+    })
+}
+
+fn asset_etag(bytes: &[u8]) -> String {
+    // FNV-1a 64: suficiente para distinguir versões do conteúdo embutido
+    format!("\"fst-{}-{}\"", env!("CARGO_PKG_VERSION"),
+            asset_fingerprint(bytes))
 }
 
 /// ETag de asset embutido calculado UMA vez (item 26): pedido não
 /// autenticado repetido não recalcula FNV sobre app.js/WASM inteiro
 /// a cada vez. Chave = ponteiro+tamanho do slice 'static embutido.
 fn asset_etag_cached(bytes: &'static [u8]) -> String {
+    // item 27: single-flight por asset — a 1ª rajada não recalcula
+    // o FNV do app.js inteiro em paralelo (célula por chave; quem
+    // chega depois espera o cálculo curto de quem chegou primeiro).
+    type Cell = Arc<std::sync::Mutex<Option<String>>>;
     static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<(usize, usize), String>>,
+        std::sync::Mutex<HashMap<(usize, usize), Cell>>,
     > = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let key = (bytes.as_ptr() as usize, bytes.len());
-    if let Some(etag) = lock_std(cache).get(&key) {
-        return etag.clone();
+    let cell = lock_std(cache).entry(key)
+        .or_insert_with(|| Arc::new(std::sync::Mutex::new(None)))
+        .clone();
+    let mut slot = lock_std(&cell);
+    if slot.is_none() {
+        *slot = Some(asset_etag(bytes));
     }
-    let etag = asset_etag(bytes);
-    lock_std(cache).insert(key, etag.clone());
-    etag
+    slot.clone().unwrap_or_default()
 }
 
 /// Aceita gzip? (Accept-Encoding com q: "gzip;q=0" recusa mesmo
@@ -12286,39 +13299,58 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
 /// do túnel é a diferença entre abrir na hora e esperar. None =
 /// não vale comprimir (pequeno ou já comprimido, ex.: PNG).
 fn asset_gzip_cached(bytes: &'static [u8]) -> Option<Arc<[u8]>> {
+    // item 27: single-flight — só UMA thread comprime cada asset na
+    // 1ª requisição; quem chega durante a compressão recebe a
+    // identidade (sem gzip) desta vez em vez de comprimir de novo
+    // em paralelo ou bloquear o worker esperando.
+    // Célula: None = ainda não calculado; Some(None) = não vale
+    // comprimir; Some(Some(gz)) = pronto.
+    type Cell = Arc<std::sync::Mutex<Option<Option<Arc<[u8]>>>>>;
     static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<(usize, usize), Option<Arc<[u8]>>>>,
+        std::sync::Mutex<HashMap<(usize, usize), Cell>>,
     > = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let key = (bytes.as_ptr() as usize, bytes.len());
-    if let Some(hit) = lock_std(cache).get(&key) {
-        return hit.clone();
-    }
-    let compressed = if bytes.len() < 1024 {
-        None
-    } else {
-        use std::io::Write;
-        let mut encoder = flate2::write::GzEncoder::new(
-            Vec::new(), flate2::Compression::best());
-        let done = encoder.write_all(bytes).ok()
-            .and_then(|()| encoder.finish().ok())
-            .filter(|gz| gz.len() * 10 < bytes.len() * 9);
-        done.map(|gz| Arc::<[u8]>::from(gz))
+    let cell = lock_std(cache).entry(key)
+        .or_insert_with(|| Arc::new(std::sync::Mutex::new(None)))
+        .clone();
+    let mut slot = match cell.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
     };
-    // outra thread pode ter comprimido o mesmo asset no meio:
-    // fica com o que já está no cache
-    let mut slot = lock_std(cache);
-    if let Some(hit) = slot.get(&key) {
-        return hit.clone();
+    if slot.is_none() {
+        *slot = Some(if bytes.len() < 1024 {
+            None
+        } else {
+            use std::io::Write;
+            let mut encoder = flate2::write::GzEncoder::new(
+                Vec::new(), flate2::Compression::best());
+            let done = encoder.write_all(bytes).ok()
+                .and_then(|()| encoder.finish().ok())
+                .filter(|gz| gz.len() * 10 < bytes.len() * 9);
+            done.map(Arc::<[u8]>::from)
+        });
     }
-    slot.insert(key, compressed.clone());
-    compressed
+    slot.clone().flatten()
 }
 
 fn asset_response(
     headers: &HeaderMap,
     content_type: &'static str,
     bytes: &'static [u8],
+) -> axum::response::Response {
+    asset_response_cached(headers, content_type, bytes, false)
+}
+/// Idem com cache longo quando a URL traz o fingerprint certo
+/// (item 19): immutable dispensa até a revalidação 304 a cada
+/// visita; sem fingerprint (ou com fingerprint velho) continua
+/// no-cache + ETag, como antes.
+fn asset_response_cached(
+    headers: &HeaderMap,
+    content_type: &'static str,
+    bytes: &'static [u8],
+    immutable: bool,
 ) -> axum::response::Response {
     // item 11: gzip só p/ texto/wasm (PNG já é comprimido) e só
     // p/ quem declarou aceitar; ETag por variante (cache não mistura)
@@ -12347,7 +13379,11 @@ fn asset_response(
         .any(|c| c.trim().trim_start_matches("W/") == etag);
     let mut response_headers = HeaderMap::new();
     response_headers.insert(header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-cache, must-revalidate"));
+        header::HeaderValue::from_static(if immutable {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache, must-revalidate"
+        }));
     if let Ok(value) = header::HeaderValue::from_str(&etag) {
         response_headers.insert(header::ETAG, value);
     }
@@ -12389,84 +13425,116 @@ fn asset_response(
 }
 
 async fn index(headers: HeaderMap) -> axum::response::Response {
+    // página sempre no-cache; ela aponta p/ os assets versionados
     asset_response(
         &headers,
         "text/html; charset=utf-8",
-        include_bytes!("../web/index.html"),
+        index_html_bytes(),
     )
 }
-async fn app_js(headers: HeaderMap) -> axum::response::Response {
-    asset_response(
-        &headers,
-        "text/javascript; charset=utf-8",
-        include_bytes!("../web/app.js"),
-    )
+/// Asset com ?v=<fingerprint> certo vai immutable (item 19); sem
+/// versão ou com versão velha, no-cache + ETag como antes.
+fn versioned_asset(
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    content_type: &'static str,
+    bytes: &'static [u8],
+) -> axum::response::Response {
+    asset_response_cached(
+        headers, content_type, bytes, asset_immutable(uri, bytes))
 }
-async fn style_css(headers: HeaderMap) -> axum::response::Response {
-    asset_response(
-        &headers,
-        "text/css; charset=utf-8",
-        include_bytes!("../web/style.css"),
-    )
+async fn app_js(
+    headers: HeaderMap, uri: axum::http::Uri,
+) -> axum::response::Response {
+    versioned_asset(&headers, &uri,
+        "text/javascript; charset=utf-8", APP_JS)
 }
-async fn logo_png(headers: HeaderMap) -> axum::response::Response {
-    asset_response(&headers, "image/png", include_bytes!("../web/logo.png"))
+async fn style_css(
+    headers: HeaderMap, uri: axum::http::Uri,
+) -> axum::response::Response {
+    versioned_asset(&headers, &uri, "text/css; charset=utf-8", STYLE_CSS)
+}
+async fn logo_png(
+    headers: HeaderMap, uri: axum::http::Uri,
+) -> axum::response::Response {
+    versioned_asset(&headers, &uri, "image/png", LOGO_PNG)
 }
 // PWA instalável no celular: manifest, service worker e ícones gerados
-// da logo. O service worker NÃO cacheia a página (ver web/sw.js).
-async fn manifest(headers: HeaderMap) -> axum::response::Response {
-    asset_response(
-        &headers,
-        "application/manifest+json; charset=utf-8",
-        include_bytes!("../web/manifest.webmanifest"),
-    )
+// da logo. O service worker NÃO cacheia a página (ver web/sw.js) e
+// continua no-cache sempre (é ele que precisa atualizar).
+async fn manifest(
+    headers: HeaderMap, uri: axum::http::Uri,
+) -> axum::response::Response {
+    versioned_asset(&headers, &uri,
+        "application/manifest+json; charset=utf-8", MANIFEST)
 }
 async fn service_worker(headers: HeaderMap) -> axum::response::Response {
     asset_response(
         &headers,
         "text/javascript; charset=utf-8",
-        include_bytes!("../web/sw.js"),
+        SERVICE_WORKER,
     )
 }
 // RNNoise local (supressão de ruído forte): worklet + WASM embutidos,
 // servidos pelo próprio servidor — nenhum CDN em tempo de execução.
 // Procedência/licenças em web/rnnoise-LICENSE.txt.
-async fn rnnoise_worklet(headers: HeaderMap) -> axum::response::Response {
-    asset_response(
-        &headers,
-        "text/javascript; charset=utf-8",
-        include_bytes!("../web/rnnoise-worklet.js"),
-    )
+async fn rnnoise_worklet(
+    headers: HeaderMap, uri: axum::http::Uri,
+) -> axum::response::Response {
+    versioned_asset(&headers, &uri,
+        "text/javascript; charset=utf-8", RNNOISE_WORKLET)
 }
-async fn rnnoise_wasm(headers: HeaderMap) -> axum::response::Response {
-    asset_response(&headers, "application/wasm", include_bytes!("../web/rnnoise.wasm"))
+async fn rnnoise_wasm(
+    headers: HeaderMap, uri: axum::http::Uri,
+) -> axum::response::Response {
+    versioned_asset(&headers, &uri, "application/wasm", RNNOISE_WASM)
 }
-async fn rnnoise_license(headers: HeaderMap) -> axum::response::Response {
-    asset_response(
-        &headers,
-        "text/plain; charset=utf-8",
-        include_bytes!("../web/rnnoise-LICENSE.txt"),
-    )
+async fn rnnoise_license(
+    headers: HeaderMap, uri: axum::http::Uri,
+) -> axum::response::Response {
+    versioned_asset(&headers, &uri,
+        "text/plain; charset=utf-8", RNNOISE_LICENSE)
 }
-async fn icon_192(headers: HeaderMap) -> axum::response::Response {
-    asset_response(&headers, "image/png", include_bytes!("../web/icon-192.png"))
+async fn icon_192(
+    headers: HeaderMap, uri: axum::http::Uri,
+) -> axum::response::Response {
+    versioned_asset(&headers, &uri, "image/png", ICON_192)
 }
-async fn icon_512(headers: HeaderMap) -> axum::response::Response {
-    asset_response(&headers, "image/png", include_bytes!("../web/icon-512.png"))
+async fn icon_512(
+    headers: HeaderMap, uri: axum::http::Uri,
+) -> axum::response::Response {
+    versioned_asset(&headers, &uri, "image/png", ICON_512)
 }
-async fn icon_maskable(headers: HeaderMap) -> axum::response::Response {
-    asset_response(
-        &headers,
-        "image/png",
-        include_bytes!("../web/icon-maskable-512.png"),
-    )
+async fn icon_maskable(
+    headers: HeaderMap, uri: axum::http::Uri,
+) -> axum::response::Response {
+    versioned_asset(&headers, &uri, "image/png", ICON_MASKABLE)
 }
-async fn apple_touch_icon(headers: HeaderMap) -> axum::response::Response {
-    asset_response(
-        &headers,
-        "image/png",
-        include_bytes!("../web/apple-touch-icon.png"),
-    )
+async fn apple_touch_icon(
+    headers: HeaderMap, uri: axum::http::Uri,
+) -> axum::response::Response {
+    versioned_asset(&headers, &uri, "image/png", APPLE_TOUCH_ICON)
+}
+/// /assets/<fingerprint>/<arquivo> (item 19): forma em caminho do
+/// mesmo fingerprint, p/ quem preferir URL versionada sem query.
+/// Fingerprint errado/arquivo desconhecido = 404 sem cache (nunca
+/// serve bytes atuais como se fossem os da URL pedida).
+async fn asset_fingerprinted(
+    headers: HeaderMap,
+    Path((fingerprint, file)): Path<(String, String)>,
+) -> axum::response::Response {
+    match asset_by_name(&file) {
+        Some((content_type, bytes))
+            if fingerprint == asset_fingerprint(bytes) =>
+        {
+            asset_response_cached(&headers, content_type, bytes, true)
+        }
+        _ => (
+            StatusCode::NOT_FOUND,
+            [(header::CACHE_CONTROL, "no-store")],
+            "Asset não encontrado.",
+        ).into_response(),
+    }
 }
 
 
@@ -13491,7 +14559,7 @@ async fn upload_identity(
             return Err(json_error(StatusCode::UNAUTHORIZED, &msg));
         }
         reservation.succeed();
-        upgrade_pin_hash(state, ip, &name, &given, &stored).await;
+        let _ = upgrade_pin_hash(state, ip, &name, &given, &stored).await;
     }
     {
         let data = state.data.lock().await;
@@ -14858,7 +15926,7 @@ async fn admin_backup(
     };
     // item 24: serializar o backup inteiro fora do worker
     let body = match tokio::task::spawn_blocking(move || {
-        serde_json::to_string_pretty(&sanitized_backup(&snapshot))
+        sanitized_backup_json_owned(snapshot)
     }).await {
         Ok(Ok(body)) => body,
         _ => {
@@ -14934,6 +16002,7 @@ fn split_authority(authority: &str) -> Option<(String, Option<u16>)> {
 ///   INICIAR-COM-LINK grava o link do túnel ali antes de publicar;
 ///   ver published_link_host). É o que mantém o modo link do Rafael
 ///   funcionando sem abrir o sufixo trycloudflare inteiro.
+///
 /// Nome simples sem ponto (ex.: "meupc" na LAN) NÃO entra mais
 /// sozinho: rebinding por nome interno; libere em FST_ALLOWED_HOSTS.
 fn host_allowed(host: &str, allowed_hosts: &[String]) -> bool {
@@ -14973,9 +16042,8 @@ fn published_link_host() -> Option<String> {
     // arquivo 2-3x (request_ip no guard, de novo no handler e na
     // conferência de origem). O modo link grava o arquivo com o
     // servidor já de pé; meio segundo de atraso p/ valer é nada.
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<Option<(String, i64, Option<String>)>>,
-    > = std::sync::OnceLock::new();
+    static CACHE: std::sync::OnceLock<LinkHostCache> =
+        std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
     let now = now_ms();
     {
@@ -15284,6 +16352,22 @@ impl FrameGuard {
         };
         if len > cap {
             self.oversized_strikes += 1;
+            // item 24: quadro oversized pré-login também entra no
+            // orçamento de quadros/bytes da janela — antes ele só
+            // contava strike e o orçamento nunca via esses bytes
+            // (flood de quadro grande escapava do teto de bytes).
+            if !authed {
+                self.prelogin_frames += 1;
+                self.prelogin_bytes =
+                    self.prelogin_bytes.saturating_add(len);
+                if self.prelogin_frames
+                        > MAX_PRELOGIN_FRAMES_PER_WINDOW
+                    || self.prelogin_bytes
+                        > MAX_PRELOGIN_BYTES_PER_WINDOW
+                {
+                    return FrameDecision::Close;
+                }
+            }
             return if self.oversized_strikes >= MAX_OVERSIZED_STRIKES {
                 FrameDecision::Close
             } else {
@@ -15489,7 +16573,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
                     None => break,
                 },
                 _ = ping.tick() => {
-                    send_or_close!(WsMessage::Ping(Vec::new().into()), 'send_loop);
+                    send_or_close!(WsMessage::Ping(Vec::new()), 'send_loop);
                 }
                 _ = watchdog.tick() => {
                     if zombie_due(last_seen_send.load(Ordering::Relaxed), now_ms()) {
@@ -16557,6 +17641,11 @@ async fn handle_event(
                 .get(&profile_key(&name))
                 .and_then(|p| p.pin_hash.clone())
         };
+        // item 4: o pin_hash conferido aqui é reconferido no commit
+        // do hello — definir/trocar/remover o código durante o hello
+        // (snapshot demora) aborta a entrada em vez de deixar entrar
+        // com o código velho (ou sem código, se ele nasceu no meio).
+        let mut hello_pin_hash = pin_hash.clone();
         if let Some(stored) = pin_hash {
             let key = auth_key("codigo", &s.ip, &name);
             // Item 7 (2.20.0): o bloqueio do código pessoal vale
@@ -16636,7 +17725,11 @@ async fn handle_event(
                 return false;
             }
             reservation.succeed();
-            upgrade_pin_hash(state, &s.ip, &name, given, &stored).await;
+            if let Some(migrated) =
+                upgrade_pin_hash(state, &s.ip, &name, given, &stored).await
+            {
+                hello_pin_hash = Some(migrated);
+            }
         }
 
         // banido/expulso não entra (mensagem distingue os dois). Quem
@@ -16768,9 +17861,17 @@ async fn handle_event(
                 };
                 ban || kicked
             };
+            // item 4: código definido/trocado/removido no meio do
+            // hello barra já aqui (a definitiva é no commit)
+            let pin_changed = {
+                let data = state.data.lock().await;
+                data.profiles.get(&profile_key(&name))
+                    .and_then(|p| p.pin_hash.clone()) != hello_pin_hash
+            };
             if session_revoked(state, &s.client_id)
                 || cred_changed
                 || banned_or_kicked
+                || pin_changed
             {
                 send_and_close(state, &s.client_id, serde_json::json!({
                     "event": "session_revoked",
@@ -17189,9 +18290,16 @@ async fn handle_event(
                 let tombstoned_now =
                     decision_now == DeviceIdentity::Claim
                         && device_identity_tombstoned(&data, &presented_user_id);
+                // item 4: pin_hash do commit tem que ser o mesmo
+                // que foi conferido no começo do hello (migração de
+                // formato já atualizou hello_pin_hash)
+                let pin_now = data.profiles
+                    .get(&profile_key(&s.name))
+                    .and_then(|p| p.pin_hash.clone());
                 if session_revoked(state, &s.client_id)
                     || cred_changed
                     || banned_or_kicked
+                    || pin_now != hello_pin_hash
                     || decision_now != identity_decision
                     || tombstoned_now != identity_tombstoned
                 {
@@ -17209,7 +18317,7 @@ async fn handle_event(
                         },
                     }
                     .map(|()| &mut data)
-                    .and_then(|data| {
+                    .map(|data| {
                         // convite resgatado: agora o segredo grava
                         if let Some(token) = &issued_device_secret {
                             store_device_secret(
@@ -17222,7 +18330,6 @@ async fn handle_event(
                             }
                         }
                         mark_dirty_now(state);
-                        Ok(())
                     })
                     .map(|()| {
                         let out = register_hello_arrival(
@@ -17410,8 +18517,8 @@ async fn handle_event(
         // registro: dono completo, moderador sem detalhe/user_ids;
         // lista de banidos (motivo/user_id): só dono (2.6.0)
         if s.is_owner || !my_permissions.is_empty() {
-            welcome["owner_log"] =
-                serde_json::json!(owner_log_for(&owner_log, s.is_owner));
+            welcome["owner_log"] = serde_json::json!(
+                owner_log_for_viewer(&owner_log, s.is_owner, &s.name));
         }
         if s.is_owner {
             welcome["bans"] = serde_json::json!(bans_for(&bans, true));
@@ -17427,6 +18534,25 @@ async fn handle_event(
         welcome["upload_session_token"] = serde_json::json!(
             issue_upload_session_token(
                 state, &s.name, &s.user_id, s.is_owner).await);
+        // Item 20: reconferência FINAL de visibilidade/permissões
+        // no envio, com a trava de dados segurada até enfileirar —
+        // canal que virou privado (ou cargo/permissão que caiu)
+        // entre o snapshot e agora não vai no welcome nem na fila
+        // de espera atrás dele. Privatizar depois do enqueue é o
+        // caminho normal (channels_updated tira o canal do cliente).
+        let data_guard = state.data.lock().await;
+        let visible_now: HashSet<String> =
+            visible_channels(&data_guard, &s.name, s.is_owner)
+                .iter().map(|c| c.id.clone()).collect();
+        let perms_now = permissions_of(&data_guard, &s.name);
+        strip_welcome_invisible_channels(&mut welcome, &visible_now);
+        welcome["my_permissions"] = serde_json::json!(perms_now);
+        let keep_owner_log = s.is_owner || !perms_now.is_empty();
+        if !keep_owner_log {
+            if let Some(obj) = welcome.as_object_mut() {
+                obj.remove("owner_log");
+            }
+        }
         // 2.16.0 (item 16): welcome primeiro, depois o que chegou
         // ao vivo durante o snapshot — tudo sob a trava do hold p/
         // nenhum evento pular na frente (enqueue espera a trava)
@@ -17441,7 +18567,7 @@ async fn handle_event(
                 // do welcome, nunca no meio.
                 let revoked = lock_std(&state.revoked_clients);
                 let mut hold = lock_std(&sender.hold);
-                let queued = hold.take().unwrap_or_default();
+                let queued_raw = hold.take().unwrap_or_default();
                 // item 17: devolve a reserva dos guardados que não
                 // forem p/ a fila (revogado/fila cheia) — vazamento
                 // deixava o contador cheio p/ sempre.
@@ -17451,6 +18577,35 @@ async fn handle_event(
                         Ordering::Relaxed, Ordering::Relaxed,
                         |q| Some(q.saturating_sub(total)));
                 };
+                // item 20: fila de espera filtrada pela visibilidade
+                // de agora; descartado devolve os bytes reservados
+                // (payload reescrito conta pelo tamanho novo).
+                let mut queued: Vec<Arc<String>> = Vec::new();
+                let mut dropped_bytes: i64 = 0;
+                for payload in queued_raw {
+                    match filter_queued_welcome_payload(
+                        &payload, &visible_now, keep_owner_log)
+                    {
+                        Some(filtered) if filtered == *payload => {
+                            queued.push(payload);
+                        }
+                        Some(filtered) => {
+                            dropped_bytes += payload.len() as i64
+                                - filtered.len() as i64;
+                            queued.push(Arc::new(filtered));
+                        }
+                        None => dropped_bytes += payload.len() as i64,
+                    }
+                }
+                if dropped_bytes != 0 {
+                    let _ = sender.queued_bytes.try_update(
+                        Ordering::Relaxed, Ordering::Relaxed,
+                        |q| Some(if dropped_bytes > 0 {
+                            q.saturating_sub(dropped_bytes as usize)
+                        } else {
+                            q.saturating_add((-dropped_bytes) as usize)
+                        }));
+                }
                 if revoked.contains(&s.client_id) {
                     welcome_revoked = true;
                     release_queued(&sender, &queued);
@@ -17503,6 +18658,7 @@ async fn handle_event(
                 }
             }
         }
+        drop(data_guard);
         // pendente só sai depois do welcome enfileirado (item 21)
         clear_pending(state, &s.client_id);
         if welcome_revoked {
@@ -18135,6 +19291,14 @@ async fn handle_event(
                 return true;
             }
             let mut data = state.data.lock().await;
+            // item 22: visibilidade reconferida SOB a mesma trava
+            // que aplica — canal que virou privado (ou cargo que
+            // perdeu acesso) entre a primeira conferência e o
+            // participation_block não recebe a reação.
+            let can = data.channels.iter().find(|c| c.id == channel_id)
+                .map(|c| can_view_channel(&data, c, &s.name, s.is_owner))
+                .unwrap_or(false);
+            if !can { return true; }
             let mut updated: Option<ChatMessage> = None;
             let mut refused = false;
             if let Some(msg) = data
@@ -19512,9 +20676,15 @@ async fn handle_event(
                     "code": "pin_changed",
                     "message": "O código pessoal deste apelido foi trocado/removido em outro aparelho. Entre de novo com o código atual.",
                 }).to_string();
-                disconnect_sessions_where(state, &s.client_id, notice, |p| {
-                    profile_key(&p.name) == my_key && !p.is_owner
-                }).await;
+                // item 4: hello em andamento do mesmo apelido cai
+                // junto (antes só sessão já dentro caía e o hello
+                // concluía com o código velho)
+                disconnect_sessions_where_pending(
+                    state, &s.client_id, notice,
+                    |p| profile_key(&p.name) == my_key && !p.is_owner,
+                    |p| profile_key(&p.name) == my_key
+                        && !p.is_owner_candidate,
+                ).await;
             }
             let upload_token = issue_upload_session_token(
                 state, &s.name, &s.user_id, s.is_owner).await;
@@ -19595,26 +20765,49 @@ async fn handle_event(
                                 Some(retry),
                             ),
                         );
-                    } else if check == Some(true)
-                        && state.dono_epoch.load(Ordering::Relaxed)
-                            == dono_epoch_at_start
-                        && !session_revoked(state, &s.client_id)
-                    {
+                    } else if check == Some(true) {
                         if let Some(r) = reservation.take() { r.succeed(); }
                         upgrade_panel_credential(state, &s.ip, true, given, expected).await;
+                        // item 3: COMMIT reconfere época/revogação
+                        // sob a trava de clientes, no mesmo instante
+                        // em que a presença vira dono. Antes a época
+                        // era conferida ANTES dos awaits (upgrade,
+                        // travas, token) e troca de senha nesse meio
+                        // não derrubava esta sessão (presença ainda
+                        // não-dono) nem barrava o login: virava dono
+                        // com a senha antiga. Agora ou o commit
+                        // acontece antes da troca (e a troca derruba
+                        // a sessão já dona) ou a época já mudou e o
+                        // commit falha.
+                        let committed = {
+                            let mut clients = state.clients.lock().await;
+                            let fresh =
+                                state.dono_epoch.load(Ordering::Relaxed)
+                                    == dono_epoch_at_start
+                                && !session_revoked(state, &s.client_id);
+                            if fresh {
+                                if let Some(c) =
+                                    clients.get_mut(&s.client_id)
+                                {
+                                    c.presence.is_owner = true;
+                                    c.rules_pending
+                                        .store(false, Ordering::Relaxed);
+                                }
+                            }
+                            fresh
+                        };
+                        if !committed {
+                            send_direct(state, &s.client_id, err_json_code(
+                                "A senha de dono foi trocada enquanto conferia. Entre com a senha nova.",
+                                "wrong_password", None));
+                            return true;
+                        }
                         s.is_owner = true;
                         s.rules_pending.store(false, Ordering::Relaxed);
                         {
                             let mut data = state.data.lock().await;
                             if remember_owner_name(&mut data, &s.name) {
                                 mark_dirty(state);
-                            }
-                        }
-                        {
-                            let mut clients = state.clients.lock().await;
-                            if let Some(c) = clients.get_mut(&s.client_id) {
-                                c.presence.is_owner = true;
-                                c.rules_pending.store(false, Ordering::Relaxed);
                             }
                         }
                         let (bans, owner_log, owner_pins) = {
@@ -19627,6 +20820,15 @@ async fn handle_event(
                         };
                         let upload_token = issue_upload_session_token(
                             state, &s.name, &s.user_id, true).await;
+                        // troca de senha entre o commit e aqui já
+                        // derrubou esta sessão (presença dona): não
+                        // entrega owner_ok/token atrás do aviso
+                        if state.dono_epoch.load(Ordering::Relaxed)
+                                != dono_epoch_at_start
+                            || session_revoked(state, &s.client_id)
+                        {
+                            return true;
+                        }
                         send_direct(
                             state,
                             &s.client_id,
@@ -19643,12 +20845,6 @@ async fn handle_event(
                         );
                         broadcast_channels_filtered(state).await;
                         broadcast_presence(state).await;
-                    } else if check == Some(true) {
-                        // senha era a antiga e trocou no meio (item 2):
-                        // não vira dono e não conta como erro
-                        send_direct(state, &s.client_id, err_json_code(
-                            "A senha de dono foi trocada enquanto conferia. Entre com a senha nova.",
-                            "wrong_password", None));
                     } else {
                         let failed = match reservation.take() {
                             Some(r) => r.fail(now),
@@ -21302,8 +22498,9 @@ async fn handle_event(
                             // a sala AFK volta sozinha (regra do servidor)
                             data.server.afk_channel_id = None;
                             let (new_id, _) = ensure_afk_channel(&mut data);
-                            recreated_afk = data.channels.iter()
-                                .find(|c| c.id == new_id).cloned();
+                            recreated_afk = new_id.as_ref().and_then(|id|
+                                data.channels.iter()
+                                    .find(|c| &c.id == id).cloned());
                         }
                         push_owner_log(
                             &mut data,
@@ -22684,13 +23881,19 @@ async fn handle_event(
                         if !channel_id.is_empty()
                             && !data.channels.iter().any(|c| c.id == channel_id && c.kind == "voice") {
                             Err("Sala AFK inválida (precisa ser canal de voz).".to_string())
+                        } else if enabled && channel_id.is_empty()
+                            && !afk_reusable_exists(&data)
+                            && data.channels.len() >= MAX_CHANNELS
+                        {
+                            // item 26: teto de canais — AFK não fura
+                            Err("Limite de canais atingido: apague um canal ou escolha uma sala de voz existente para ser a AFK.".to_string())
                         } else {
                             data.server.afk_enabled = enabled;
                             data.server.afk_minutes = minutes;
                             if !channel_id.is_empty() {
                                 data.server.afk_channel_id = Some(channel_id.to_string());
                             }
-                            ensure_afk_channel(&mut data);
+                            let _ = ensure_afk_channel(&mut data);
                             push_owner_log(&mut data, owner_log_entry(
                                 s, "set_afk", "", "",
                                 &format!("AFK {} · mudo por {}",
@@ -23230,7 +24433,7 @@ async fn handle_event(
                         purge_watching(&mut clients, &gone);
                     }
                     end_dm_calls_for_names(
-                        state, &[target_name.clone()], "encerrada").await;
+                        state, std::slice::from_ref(&target_name), "encerrada").await;
                     send_to_name(state, &target_name, &serde_json::json!({
                         "event": "owner_notice", "action": "timeout",
                         "message": format!(
@@ -23301,13 +24504,10 @@ async fn handle_event(
                     lock_std(&state.revoked_clients).insert(target_id.to_string());
                     for sender in targets {
                         let _ = sender.enqueue(notice.clone());
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(300)).await;
-                            sender.close();
-                        });
+                        spawn_close_after_notice(vec![sender]);
                     }
                     end_dm_calls_for_names(
-                        state, &[target_name.clone()], "encerrada").await;
+                        state, std::slice::from_ref(&target_name), "encerrada").await;
                     broadcast_presence(state).await;
                     record_owner_action(state, owner_log_entry(
                         s, "disconnect_session", &target_name, &target_user_id,
@@ -23407,14 +24607,15 @@ async fn handle_event(
                             let mut bytes = 0u64;
                             let mut failed: Vec<UploadMeta> = Vec::new();
                             for m in claimed {
-                                match safe_upload_path(&uploads_dir, &m.disk_name) {
-                                    Some(path) => match std::fs::remove_file(&path) {
+                                if let Some(path) =
+                                    safe_upload_path(&uploads_dir, &m.disk_name)
+                                {
+                                    match std::fs::remove_file(&path) {
                                         Ok(()) => { files += 1; bytes += m.size; }
                                         Err(e) if e.kind()
                                             == std::io::ErrorKind::NotFound => {}
                                         Err(_) => failed.push(m),
-                                    },
-                                    None => {}
+                                    }
                                 }
                             }
                             (files, bytes, failed, uploads_dir)
@@ -23549,7 +24750,11 @@ async fn handle_event(
                     );
                 }
                 "owner_log" => {
-                    let entries = { state.data.lock().await.owner_log.clone() };
+                    let entries = {
+                        let data = state.data.lock().await;
+                        owner_log_for_viewer(
+                            &data.owner_log, s.is_owner, &s.name)
+                    };
                     send_direct(
                         state,
                         &s.client_id,
@@ -23773,16 +24978,25 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
     msg.push(0x80);
     while msg.len() % 64 != 56 { msg.push(0); }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([chunk[i*4], chunk[i*4+1], chunk[i*4+2], chunk[i*4+3]]);
+        for (slot, bytes) in w.iter_mut()
+            .zip(chunk.as_chunks::<4>().0.iter())
+        {
+            *slot = u32::from_be_bytes(*bytes);
         }
-        for i in 16..80 {
-            w[i] = (w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16]).rotate_left(1);
+        // janela deslizante dos últimos 16 (w[i-16..i])
+        let mut window = [0u32; 16];
+        window.copy_from_slice(&w[..16]);
+        for slot in &mut w[16..] {
+            let v = (window[13] ^ window[8] ^ window[2] ^ window[0])
+                .rotate_left(1);
+            *slot = v;
+            window.rotate_left(1);
+            window[15] = v;
         }
         let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
-        for i in 0..80 {
+        for (i, &wi) in w.iter().enumerate() {
             let (f, k) = match i {
                 0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
                 20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
@@ -23790,7 +25004,7 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
                 _ => (b ^ c ^ d, 0xCA62C1D6),
             };
             let tmp = a.rotate_left(5).wrapping_add(f).wrapping_add(e)
-                .wrapping_add(k).wrapping_add(w[i]);
+                .wrapping_add(k).wrapping_add(wi);
             e = d; d = c; c = b.rotate_left(30); b = a; a = tmp;
         }
         h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b);
@@ -24193,6 +25407,7 @@ async fn main() {
         .route("/icon-512.png", get(icon_512))
         .route("/icon-maskable-512.png", get(icon_maskable))
         .route("/apple-touch-icon.png", get(apple_touch_icon))
+        .route("/assets/:fingerprint/:file", get(asset_fingerprinted))
         .route("/api/health", get(health))
         .route("/api/config", get(config))
         .route(
@@ -24309,6 +25524,11 @@ async fn main() {
         loop {
             tokio::select! {
                 _ = &mut shutdown => break,
+                // item 27: conexão terminada é reapada na hora,
+                // mesmo com o servidor ocioso — antes o JoinSet só
+                // era drenado depois do próximo accept e tarefas
+                // concluídas acumulavam até alguém conectar.
+                Some(_) = conns.join_next(), if !conns.is_empty() => {}
                 accepted = listener.accept() => {
                     let (stream, remote_addr) = match accepted {
                         Ok(pair) => pair,
@@ -25398,6 +26618,7 @@ mod tests {
               {"id":"voz-geral","name":"Geral","type":"voice"}],"messages":{}}"#,
         ).unwrap();
         let (id, changed) = ensure_afk_channel(&mut data);
+        let id = id.unwrap();
         assert!(changed);
         let afk = data.channels.iter().find(|c| c.id == id).unwrap();
         assert_eq!(afk.name, "AFK");
@@ -25405,14 +26626,14 @@ mod tests {
         assert_eq!(data.server.afk_channel_id.as_deref(), Some(id.as_str()));
         // de novo: nada muda, mesma sala
         let (id2, changed2) = ensure_afk_channel(&mut data);
-        assert_eq!(id, id2);
+        assert_eq!(Some(id), id2);
         assert!(!changed2);
         // sala de voz chamada AFK é reaproveitada (não duplica)
         let mut data2: PersistedData = serde_json::from_str(
             r#"{"channels":[{"id":"minha","name":"afk","type":"voice"}],"messages":{}}"#,
         ).unwrap();
         let (id3, _) = ensure_afk_channel(&mut data2);
-        assert_eq!(id3, "minha");
+        assert_eq!(id3.as_deref(), Some("minha"));
         assert_eq!(data2.channels.len(), 1);
         // padrões do servidor em data antigo
         assert_eq!(data.server.name, "FST");
@@ -26972,8 +28193,10 @@ mod tests {
     #[test]
     fn known_members_dm_summaries_e_pins_sem_segredos() {
         let mut data = default_data();
-        let mut bia_profile = Profile::default();
-        bia_profile.pin_hash = Some("hash-secreto".into());
+        let bia_profile = Profile {
+            pin_hash: Some("hash-secreto".into()),
+            ..Default::default()
+        };
         data.profiles.insert("bia".into(), bia_profile);
         data.profiles.insert("caio".into(), Profile::default());
         data.known_users.insert("bia\nuid-bia-secreto".into(), KnownUser {
@@ -28062,7 +29285,7 @@ mod tests {
         let id = voice.id.clone();
         data.server.afk_channel_id = Some(id.clone());
         let (afk_id, _) = ensure_afk_channel(&mut data);
-        assert_eq!(afk_id, id);
+        assert_eq!(afk_id.as_deref(), Some(id.as_str()));
         let ch = data.channels.iter().find(|c| c.id == id).unwrap();
         assert!(!ch.private);
         assert!(ch.allowed_role_ids.is_empty());
@@ -28701,15 +29924,27 @@ mod tests {
     // --- auditoria pós-2.23.0 (servidor) ---------------------------
     #[test]
     fn guarda_quadros_prelogin_e_controle() {
-        // item 2: texto grande pré-login é strike e fecha no teto
+        // item 24: quadro oversized pré-login conta no orçamento
+        // de bytes da janela (256 KiB): 4×64 KiB cabem, o 5º fecha
+        // — antes nem os bytes contavam e só o strike fechava.
         let mut guard = FrameGuard::default();
-        for _ in 0..MAX_OVERSIZED_STRIKES - 1 {
+        for _ in 0..4 {
             assert_eq!(
-                guard.check_text(false, 64 * 1024, 64 * 1024, 1_000),
+                guard.check_text(false, 64 * 1024, 16 * 1024, 1_000),
                 FrameDecision::Drop);
         }
         assert_eq!(
-            guard.check_text(false, 64 * 1024, 64 * 1024, 1_000),
+            guard.check_text(false, 64 * 1024, 16 * 1024, 1_000),
+            FrameDecision::Close);
+        // autenticado: oversized continua só strike, fecha no teto
+        let mut guard = FrameGuard::default();
+        for _ in 0..MAX_OVERSIZED_STRIKES - 1 {
+            assert_eq!(
+                guard.check_text(true, 128 * 1024, 64 * 1024, 1_000),
+                FrameDecision::Drop);
+        }
+        assert_eq!(
+            guard.check_text(true, 128 * 1024, 64 * 1024, 1_000),
             FrameDecision::Close);
         // hello/ping legítimos pré-login passam e renovam
         let mut guard = FrameGuard::default();
@@ -28857,4 +30092,360 @@ mod tests {
         assert!(map.contains_key(&backup_token_hash(&token)));
         assert!(consume_backup_token(&mut map, &token, 2_000));
     }
+    // --- auditoria servidor (itens 19-27) --------------------------
+    #[test]
+    fn welcome_nao_entrega_canal_que_virou_privado() {
+        // item 20: strip no envio + fila de espera filtrada
+        let visible: HashSet<String> =
+            ["geral".to_string()].into_iter().collect();
+        let mut welcome = serde_json::json!({
+            "channels": [{"id": "geral"}, {"id": "secreto"}],
+            "messages": {"geral": [], "secreto": [{"id": "m"}]},
+            "pins": {"secreto": []},
+            "pin_messages": {"secreto": []},
+            "history_meta": {"channels": {"geral": {}, "secreto": {}}},
+            "unread": {"channels": {"secreto": 3}},
+            "users": [{
+                "name": "Ze", "voice_channel": "voz-secreta",
+                "camera": true, "screen": true, "speak_blocked": true,
+                "afk_muted": true, "watching": ["c9"],
+                "watching_cameras": ["c9"],
+            }],
+        });
+        strip_welcome_invisible_channels(&mut welcome, &visible);
+        assert_eq!(welcome["channels"].as_array().unwrap().len(), 1);
+        assert!(welcome["messages"].get("secreto").is_none());
+        assert!(welcome["pins"].get("secreto").is_none());
+        assert!(welcome["history_meta"]["channels"]
+            .get("secreto").is_none());
+        assert!(welcome["unread"]["channels"].get("secreto").is_none());
+        let ze = &welcome["users"][0];
+        assert!(ze["voice_channel"].is_null());
+        assert_eq!(ze["speak_blocked"], false);
+        assert_eq!(ze["camera"], false);
+        assert_eq!(ze["watching"].as_array().unwrap().len(), 0);
+        // fila guardada: mensagem de canal invisível, presença e
+        // owner_log sem permissão não saem atrás do welcome
+        assert!(filter_queued_welcome_payload(
+            r#"{"event":"message","message":{"channel_id":"secreto"}}"#,
+            &visible, true).is_none());
+        assert!(filter_queued_welcome_payload(
+            r#"{"event":"presence","users":[]}"#,
+            &visible, true).is_none());
+        assert!(filter_queued_welcome_payload(
+            r#"{"event":"owner_log","entries":[]}"#,
+            &visible, false).is_none());
+        assert!(filter_queued_welcome_payload(
+            r#"{"event":"message","message":{"channel_id":"geral"}}"#,
+            &visible, false).is_some());
+        let kept = filter_queued_welcome_payload(
+            r#"{"event":"channels_updated","channels":[{"id":"geral"},{"id":"secreto"}]}"#,
+            &visible, false).unwrap();
+        assert!(!kept.contains("secreto"));
+    }
+
+    #[test]
+    fn moderador_so_ve_as_proprias_acoes_no_registro() {
+        // item 21: broadcast/welcome minimizam igual ao snapshot
+        let entry = |actor: &str, detail: &str| OwnerLogEntry {
+            id: actor.into(), timestamp: 1, actor: actor.into(),
+            actor_user_id: "u-ator".into(), action: "kick".into(),
+            target_name: "Chato".into(),
+            target_user_id: "u-alvo".into(), detail: detail.into(),
+        };
+        let entries = vec![entry("Rafa", "segredo"), entry("Bia", "x")];
+        let mod_view = owner_log_for_viewer(&entries, false, "bia");
+        assert_eq!(mod_view.len(), 1);
+        assert_eq!(mod_view[0].actor, "Bia");
+        assert!(mod_view[0].detail.is_empty());
+        assert!(mod_view[0].actor_user_id.is_empty());
+        assert!(mod_view[0].target_user_id.is_empty());
+        let owner_view = owner_log_for_viewer(&entries, true, "Rafa");
+        assert_eq!(owner_view.len(), 2);
+        assert_eq!(owner_view[0].detail, "segredo");
+    }
+
+    #[test]
+    fn hash_por_ip_nao_vaza_entrada_de_quem_espera() {
+        // item 25: esperar não cria entrada; soltar remove
+        let mut map: HashMap<String, usize> = HashMap::new();
+        assert!(hash_ip_try_acquire(&mut map, "1.2.3.4"));
+        assert!(!hash_ip_try_acquire(&mut map, "1.2.3.4"));
+        assert_eq!(map.len(), 1);
+        hash_ip_release(&mut map, "1.2.3.4");
+        assert!(map.is_empty(), "entrada zerada não fica p/ sempre");
+        assert!(hash_ip_try_acquire(&mut map, "1.2.3.4"));
+        hash_ip_release(&mut map, "1.2.3.4");
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn asset_versionado_so_immutable_com_fingerprint_certo() {
+        // item 19: ?v= certo cacheia p/ sempre; velho/ausente, não
+        let bytes: &[u8] = b"conteudo do asset";
+        let fp = asset_fingerprint(bytes);
+        assert_ne!(fp, asset_fingerprint(b"outro conteudo"));
+        let uri = |q: &str| format!("/app.js{}", q)
+            .parse::<axum::http::Uri>().unwrap();
+        assert!(asset_immutable(&uri(&format!("?v={}", fp)), bytes));
+        assert!(!asset_immutable(&uri("?v=0000000000000000"), bytes));
+        assert!(!asset_immutable(&uri(""), bytes));
+        // rewrite do index versiona só referência entre aspas
+        let html = r#"<script src="app.js"></script>app.js solto"#;
+        let out = rewrite_index_asset_refs(html, &[("app.js", bytes)]);
+        assert!(out.contains(&format!("\"app.js?v={}\"", fp)));
+        assert!(out.ends_with("app.js solto"));
+        // gzip single-flight: mesmo resultado, menor que o original
+        let gz1 = asset_gzip_cached(APP_JS).unwrap();
+        let gz2 = asset_gzip_cached(APP_JS).unwrap();
+        assert_eq!(&*gz1, &*gz2);
+        assert!(gz1.len() < APP_JS.len());
+    }
+
+    #[test]
+    fn previa_de_link_respeita_regras_e_castigo() {
+        // item 26: autor que caiu em regras pendentes/castigo
+        // enquanto a prévia buscava não ganha o cartão
+        let mut data = default_data();
+        assert!(!link_preview_author_blocked(&data, "Ze", "u-ze", 1_000));
+        data.server.rules_enabled = true;
+        data.server.rules_text = "Seja legal".into();
+        data.server.rules_version = 1;
+        assert!(link_preview_author_blocked(&data, "Ze", "u-ze", 1_000));
+        data.rules_accepted.insert("ze".into(), 1);
+        assert!(!link_preview_author_blocked(&data, "Ze", "u-ze", 1_000));
+        data.timeouts.insert("ze".into(), TimeoutRecord {
+            name: "Ze".into(), user_id: "u-ze".into(),
+            until_ms: 2_000, reason: String::new(), by: "Rafa".into(),
+        });
+        assert!(link_preview_author_blocked(&data, "Ze", "u-ze", 1_000));
+        assert!(!link_preview_author_blocked(&data, "Ze", "u-ze", 3_000));
+        // dono conhecido é isento, como no resto das regras
+        data.owner_names.push("rafa".into());
+        assert!(!link_preview_author_blocked(&data, "Rafa", "u-r", 1_000));
+    }
+
+    #[test]
+    fn speak_blocked_nao_vaza_sala_oculta() {
+        // item 26: sala privada some da presença E o speak_blocked
+        // derivado dela também (não revela que a pessoa está lá)
+        let mut data = default_data();
+        data.roles.push(role280("vip", "VIP", 1, &[]));
+        let chan = data.channels.iter_mut()
+            .find(|c| c.id == "voz-geral").unwrap();
+        chan.private = true;
+        chan.allowed_role_ids = vec!["vip".into()];
+        chan.speak_role_ids = vec!["vip".into()];
+        let ze = Presence {
+            id: "c1".into(), name: "Ze".into(),
+            voice_channel: Some("voz-geral".into()),
+            ..Default::default()
+        };
+        let bia = Presence {
+            id: "c2".into(), name: "Bia".into(), ..Default::default()
+        };
+        let users = vec![ze, bia];
+        let seen = presence_for_data(
+            &users, "c2", Some(&ChannelAccess::from_data(&data)));
+        let ze = seen.iter().find(|u| u.id == "c1").unwrap();
+        assert!(ze.voice_channel.is_none());
+        assert!(!ze.speak_blocked);
+        assert!(!ze.afk_muted);
+    }
+
+    #[test]
+    fn afk_respeita_teto_de_canais() {
+        // item 26: sem sala reaproveitável e no teto, não cria a 51ª
+        let mut data = default_data();
+        data.channels.retain(|c| c.id != "voz-afk");
+        data.server.afk_channel_id = None;
+        while data.channels.len() < MAX_CHANNELS {
+            let n = data.channels.len();
+            data.channels.push(Channel {
+                id: format!("extra-{}", n), name: format!("extra{}", n),
+                kind: "text".into(), ..Default::default()
+            });
+        }
+        let (id, _) = ensure_afk_channel(&mut data);
+        assert!(id.is_none());
+        assert_eq!(data.channels.len(), MAX_CHANNELS);
+        // com sala de voz AFK existente no teto, reaproveita
+        data.channels[0].kind = "voice".into();
+        data.channels[0].name = "AFK".into();
+        let (id, _) = ensure_afk_channel(&mut data);
+        assert_eq!(id.as_deref(), Some(data.channels[0].id.as_str()));
+        assert_eq!(data.channels.len(), MAX_CHANNELS);
+    }
+
+    #[test]
+    fn aviso_de_fechamento_prazo_proporcional() {
+        // item 26: piso, proporcional à fila e teto
+        assert_eq!(close_notice_delay_ms(0), 300);
+        assert!(close_notice_delay_ms(65_000) > close_notice_delay_ms(0));
+        assert_eq!(close_notice_delay_ms(usize::MAX), 5_000);
+    }
+
+    #[test]
+    fn upload_amostras_minimas_estruturais() {
+        // item 23: amostras mínimas válidas e inválidas por formato
+        let ok = |ext: &str, b: &[u8]|
+            validate_upload_structure(ext, b, false).is_ok();
+        // GIF 1x1 com uma imagem; sem imagem não passa
+        let gif: &[u8] = b"GIF89a\x01\x00\x01\x00\x00\x00\x00\
+            \x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b";
+        assert!(ok("gif", gif));
+        assert!(!ok("gif", b"GIF89a\x01\x00\x01\x00\x00\x00\x00\x3b"));
+        let mut gif_junk = gif.to_vec();
+        gif_junk.push(0x00);
+        assert!(!ok("gif", &gif_junk));
+        // JPEG: DQT + DHT + SOF0 1x1 + SOS + entropia + EOI
+        let mut jpg: Vec<u8> = vec![0xFF, 0xD8];
+        jpg.extend([0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        jpg.extend([16u8; 64]);
+        jpg.extend([0xFF, 0xC4, 0x00, 0x1F, 0x00]);
+        jpg.extend([0u8, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]);
+        jpg.extend([0u8; 12]);
+        jpg.extend([0xFF, 0xC0, 0x00, 0x0B, 8, 0, 1, 0, 1, 1, 1, 0x11, 0]);
+        jpg.extend([0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 63, 0]);
+        jpg.extend([0x00, 0x3F, 0xFF, 0x00, 0x7F]); // FF00 literal
+        jpg.extend([0xFF, 0xD9]);
+        assert!(ok("jpg", &jpg));
+        let mut jpg_no_scan = jpg.clone();
+        jpg_no_scan.truncate(jpg.len() - 13); // corta SOS/entropia/EOI
+        jpg_no_scan.extend([0xFF, 0xD9]);
+        assert!(!ok("jpg", &jpg_no_scan));
+        let mut jpg_junk = jpg.clone();
+        jpg_junk.push(0x00);
+        assert!(!ok("jpg", &jpg_junk));
+        // WebP VP8L 1x1; VP8X sem imagem não passa
+        let mut webp: Vec<u8> = Vec::new();
+        webp.extend(b"RIFF\x12\x00\x00\x00WEBPVP8L\x05\x00\x00\x00");
+        webp.extend([0x2F, 0, 0, 0, 0, 0]); // assinatura+dims+padding
+        assert!(ok("webp", &webp));
+        let mut webpx: Vec<u8> = Vec::new();
+        webpx.extend(b"RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00");
+        webpx.extend([0u8; 10]);
+        assert!(!ok("webp", &webpx));
+        // MP4: ftyp isom + mdat + moov(mvhd, trak(mdia))
+        let bx = |kind: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            let mut v = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+            v.extend(kind);
+            v.extend(payload);
+            v
+        };
+        let mdia = bx(b"mdia", &bx(b"hdlr", &[0u8; 8]));
+        let trak = bx(b"trak", &mdia);
+        let mut moov_payload = bx(b"mvhd", &[0u8; 8]);
+        moov_payload.extend(trak);
+        let mut mp4 = bx(b"ftyp", b"isom\x00\x00\x00\x00isomiso2");
+        mp4.extend(bx(b"mdat", &[1, 2, 3, 4]));
+        mp4.extend(bx(b"moov", &moov_payload));
+        assert!(ok("mp4", &mp4));
+        let mut mp4_no_moov = bx(b"ftyp", b"isom\x00\x00\x00\x00isomiso2");
+        mp4_no_moov.extend(bx(b"mdat", &[1, 2, 3, 4]));
+        assert!(!ok("mp4", &mp4_no_moov));
+        let mut mp4_brand = bx(b"ftyp", b"xxxx\x00\x00\x00\x00yyyy");
+        mp4_brand.extend(bx(b"mdat", &[1, 2, 3, 4]));
+        mp4_brand.extend(bx(b"moov", &moov_payload));
+        assert!(!ok("mp4", &mp4_brand));
+        // MP3: quadros MPEG1 L3 128k/44.1k (417 bytes) ladrilhando
+        let mut frame = vec![0u8; 417];
+        frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+        let mut mp3 = frame.clone();
+        mp3.extend(&frame);
+        assert!(ok("mp3", &mp3));
+        let mut mp3_id3 = b"ID3\x03\x00\x00\x00\x00\x00\x00".to_vec();
+        mp3_id3.extend(&frame);
+        assert!(ok("mp3", &mp3_id3));
+        assert!(!ok("mp3", b"ID3\x03\x00\x00\x00\x00\x00\x00"));
+        assert!(!ok("mp3", &frame[..200])); // quadro truncado
+        let mut mp3_junk = frame.clone();
+        mp3_junk.extend(b"lixo");
+        assert!(!ok("mp3", &mp3_junk));
+    }
+
+    #[test]
+    fn zip_nomes_duplicados_reservados_e_ads() {
+        // item 23: constrói ZIP stored mínimo p/ cada caso
+        fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut out: Vec<u8> = Vec::new();
+            let mut central: Vec<u8> = Vec::new();
+            for (name, data) in entries {
+                let crc = crc32_ieee(data);
+                let local_off = out.len() as u32;
+                out.extend(b"PK\x03\x04");
+                out.extend(20u16.to_le_bytes()); // versão
+                out.extend(0x0800u16.to_le_bytes()); // UTF-8
+                out.extend(0u16.to_le_bytes()); // stored
+                out.extend(0u16.to_le_bytes()); // hora
+                out.extend(0u16.to_le_bytes()); // data
+                out.extend(crc.to_le_bytes());
+                out.extend((data.len() as u32).to_le_bytes());
+                out.extend((data.len() as u32).to_le_bytes());
+                out.extend((name.len() as u16).to_le_bytes());
+                out.extend(0u16.to_le_bytes()); // extra
+                out.extend(name.as_bytes());
+                out.extend(*data);
+                central.extend(b"PK\x01\x02");
+                central.extend(20u16.to_le_bytes());
+                central.extend(20u16.to_le_bytes());
+                central.extend(0x0800u16.to_le_bytes());
+                central.extend(0u16.to_le_bytes());
+                central.extend(0u16.to_le_bytes());
+                central.extend(0u16.to_le_bytes());
+                central.extend(crc.to_le_bytes());
+                central.extend((data.len() as u32).to_le_bytes());
+                central.extend((data.len() as u32).to_le_bytes());
+                central.extend((name.len() as u16).to_le_bytes());
+                central.extend(0u16.to_le_bytes()); // extra
+                central.extend(0u16.to_le_bytes()); // comentário
+                central.extend(0u16.to_le_bytes()); // disco
+                central.extend(0u16.to_le_bytes()); // attrs internos
+                central.extend(0u32.to_le_bytes()); // attrs externos
+                central.extend(local_off.to_le_bytes());
+                central.extend(name.as_bytes());
+            }
+            let cd_off = out.len() as u32;
+            let cd_size = central.len() as u32;
+            out.extend(central);
+            out.extend(b"PK\x05\x06");
+            out.extend(0u16.to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend((entries.len() as u16).to_le_bytes());
+            out.extend((entries.len() as u16).to_le_bytes());
+            out.extend(cd_size.to_le_bytes());
+            out.extend(cd_off.to_le_bytes());
+            out.extend(0u16.to_le_bytes()); // comentário
+            out
+        }
+        let ok = |entries: &[(&str, &[u8])]|
+            validate_upload_structure("zip", &make_zip(entries), false)
+                .is_ok();
+        assert!(ok(&[("pasta/", b""), ("pasta/arquivo.txt", b"oi")]));
+        assert!(ok(&[("relatorio final.pdf", b"oi")]));
+        assert!(!ok(&[("a.txt", b"1"), ("A.TXT", b"2")])); // duplicado
+        assert!(!ok(&[("CON.txt", b"1")])); // reservado
+        assert!(!ok(&[("pasta/aux", b"1")])); // reservado em pasta
+        assert!(!ok(&[("a.txt:oculto", b"1")])); // ADS
+        assert!(!ok(&[("a", b"1"), ("a/b.txt", b"2")])); // arquivo×pasta
+        assert!(!ok(&[("nome.", b"1")])); // ponto final (Windows corta)
+        assert!(!ok(&[("pasta//a.txt", b"1")])); // segmento vazio
+    }
+
+    #[test]
+    fn backup_owned_sem_segredos_e_com_meta() {
+        // item 27: caminho do download sanitiza a cópia e serializa
+        // direto, com o mesmo _backup e sem segredo
+        let mut data = default_data();
+        data.profiles.entry("ze".into()).or_default().pin_hash =
+            Some("hash-secreto".into());
+        let text = sanitized_backup_json_owned(data).unwrap();
+        assert!(!text.contains("hash-secreto"));
+        let value: serde_json::Value =
+            serde_json::from_str(&text).unwrap();
+        assert_eq!(value["_backup"]["app"], "FST");
+        assert_eq!(value["_backup"]["secrets_removed"], true);
+        assert!(value["channels"].is_array());
+    }
+
 }

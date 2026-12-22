@@ -41,6 +41,13 @@ if errorlevel 1 (
   )
 )
 
+where curl >nul 2>nul
+if errorlevel 1 (
+  echo [ERRO] O curl nao foi encontrado ^(vem no Windows 10/11^).
+  echo        Ele confirma o servidor antes de abrir o navegador.
+  pause
+  exit /b 1
+)
 rem Trust proxy herdado nunca vale aqui (26): cliente da LAN
 rem forjaria X-Forwarded-For e furaria rate-limit/IP.
 if defined FST_TRUST_PROXY echo [AVISO] FST_TRUST_PROXY do ambiente ignorado neste modo (so vale no kit nuvem atras do Caddy).
@@ -114,7 +121,7 @@ rem Abre o navegador so quando o /api/health responder (64), com
 rem teto curto: servidor ja compilado sobe em segundos; vigia
 rem longo abria o navegador p/ outro servico que pegasse a porta
 rem depois (32).
-start "" /min cmd /c "for /L %%i in (1,1,60) do (curl -q -fs --connect-timeout 2 --max-time 2 http://127.0.0.1:%FST_PORT%/api/health | findstr /R status.:.ok >nul && (start http://localhost:%FST_PORT% & exit) || timeout /t 2 >nul)"
+start "" /min cmd /c "for /L %%i in (1,1,30) do (curl -q -fs --connect-timeout 2 --max-time 2 http://127.0.0.1:%FST_PORT%/api/health | findstr /R status.:.ok >nul && (start http://localhost:%FST_PORT% & exit) || timeout /t 2 >nul)"
 target\release\fst.exe
 set "CODIGO_SAIDA=%ERRORLEVEL%"
 

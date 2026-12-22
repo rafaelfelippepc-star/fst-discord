@@ -223,7 +223,6 @@ body {
 button { font-family: inherit; cursor: pointer; }
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 5px; border: 2px solid transparent; background-clip: padding-box; }
-::-webkit-scrollbar-track { background: transparent; }
 
 #app { display: flex; height: 100vh; height: 100dvh; }
 
@@ -270,7 +269,6 @@ button { font-family: inherit; cursor: pointer; }
   user-select: none;
 }
 .channel:hover { background: var(--bg-hover); color: var(--text); }
-.channel.active { background: var(--bg-active); color: var(--text-strong); }
 .channel .hash { color: var(--text-faint); font-size: 18px; }
 .channel.unread { color: var(--text-strong); font-weight: 600; }
 .channel .badge {
@@ -311,7 +309,6 @@ button { font-family: inherit; cursor: pointer; }
   background: none; border: none; color: var(--text-dim); font-size: 17px;
   width: 32px; height: 32px; border-radius: 4px;
 }
-.icon-btn:hover { background: var(--bg-hover); color: var(--text); }
 .icon-btn.off { color: var(--red); position: relative; }
 .icon-btn.off::after {
   content: ""; position: absolute; left: 4px; right: 4px; top: 50%; height: 2px;
@@ -512,7 +509,6 @@ button { font-family: inherit; cursor: pointer; }
 #messages-wrap { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 #messages { flex: 1; overflow-y: auto; padding: 16px; }
 .msg { display: flex; gap: 14px; padding: 6px 8px; border-radius: 4px; position: relative; }
-.msg:hover { background: var(--overlay); }
 .msg.mentioned { background: var(--mentioned-bg); border-left: 3px solid var(--yellow); }
 .msg .avatar { margin-top: 2px; }
 .msg-body { flex: 1; min-width: 0; }
@@ -579,9 +575,7 @@ button { font-family: inherit; cursor: pointer; }
   letter-spacing: .04em; margin-bottom: 8px; padding: 0 6px;
 }
 .member { display: flex; align-items: center; gap: 10px; padding: 6px; border-radius: 4px; }
-.member:hover { background: var(--bg-hover); }
 .member .avatar { width: 32px; height: 32px; font-size: 13px; position: relative; }
-.member .m-info { min-width: 0; }
 .member .m-info b { display: block; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .member .m-info span { font-size: 12px; color: var(--text-dim); }
 .member.speaking .avatar { box-shadow: 0 0 0 2px var(--green); }
@@ -1910,11 +1904,9 @@ body.density-compact .msg.grouped { margin-top: 0; }
   #main { width: 100%; }
   #chat-header { height: 54px; min-height: 54px; padding: 0 8px; gap: 6px; }
   .head-btn { width: 44px; height: 44px; border-radius: 10px; }
-  #search-input { display: none; }
   #conn-status { display: none; }
   #channel-topic { display: none; }
   .channel { min-height: 44px; padding: 11px 10px; font-size: 14.5px; }
-  #user-panel .icon-btn { width: 44px; height: 44px; }
   #messages { padding: 12px 14px; }
   .msg.grouped { padding-left: 50px; }
   #input-box { margin: 4px 10px 14px; border-radius: 22px; padding: 4px 8px; }
@@ -2793,7 +2785,6 @@ body.reduce-motion #msg-sheet { animation: none; }
   }
   #stage-controls::-webkit-scrollbar { display: none; }
   #stage-controls .quality-label { display: none; }
-  #stage-controls .spacer { display: none; }
   #stage-controls .vc-btn.big { flex: none; }
   #stage-controls .leave-pill { flex: none; padding: 0 16px; }
   .stage-more-menu {
@@ -2929,10 +2920,6 @@ body.reduce-motion #msg-sheet { animation: none; }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .occupant .occ-icons, .occupant .quality-dot { flex: none; }
-.queue-item .q-info b, .queue-item .q-info small {
-  display: block; white-space: nowrap; overflow: hidden;
-  text-overflow: ellipsis;
-}
 .queue-item img, .queue-item button { flex: none; }
 #yt-placeholder-title {
   min-width: 0; white-space: nowrap; overflow: hidden;
@@ -2968,7 +2955,6 @@ body.reduce-motion #msg-sheet { animation: none; }
   min-width: 17px; height: 17px; border-radius: 9px; padding: 0 4px;
   display: inline-flex; align-items: center; justify-content: center;
 }
-.cat-unread-badge.muted { background: var(--bg-active); color: var(--text-dim); }
 .cat-unread-badge.mention-badge {
   background: var(--accent);
 }
@@ -3109,7 +3095,6 @@ body.density-compact .msg.grouped { padding-left: 54px; }
 .link-preview-domain {
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.att-card { max-width: min(420px, 100%); }
 .att-card > * { min-width: 0; }
 .att-card .att-icon, .att-card .att-dl { flex: none; }
 .att-card .att-name {
@@ -3154,7 +3139,9 @@ body.density-compact .msg.grouped { padding-left: 54px; }
   .icon-btn { min-width: 44px; }
   .set-check { min-height: 44px; }
   .stage-more-item { min-height: 48px; }
-  .tile-menu input[type="range"], .ctx-slider input[type="range"] {
+  /* auditoria (33): todo slider com altura de toque, não só os
+     do menu — configurações/YouTube/quadro também */
+  input[type="range"] {
     min-height: 44px;
   }
   .member, .occupant, .dm-row { min-height: 44px; }
@@ -3194,10 +3181,6 @@ body.density-compact .msg.grouped { padding-left: 54px; }
   #mobile-stage-chat-seg {
     margin-left: max(14px, var(--safe-left));
     margin-right: max(14px, var(--safe-right));
-  }
-  .head-panel {
-    left: max(8px, var(--safe-left));
-    right: max(8px, var(--safe-right));
   }
   .settings-head { padding-top: calc(12px + var(--safe-top)); }
   #stage-controls {
@@ -3499,9 +3482,6 @@ body.members-overlay-open #member-list { /* idem members-mobile-open */ }
   display: inline; white-space: nowrap;
 }
 #stage-controls > #vc-settings .stage-more-settings-label { display: none; }
-@media (min-width: 901px) {
-  #vc-more { display: none !important; }
-}
 
 /* --- 6: menu da pessoa (pílula do quadro) ---
    Causas: o JS criava .tile-more-btn e o CSS só tinha
@@ -4166,7 +4146,6 @@ body.members-overlay-open #member-list,
 .ping-indicator.warn .ping-bar.on { background: var(--yellow); }
 .ping-indicator.bad .ping-bar.on { background: var(--red); }
 .owner-name { color: var(--yellow) !important; }
-.tile-foot .owner-name { color: #f0b232 !important; }
 .occ-ice-warn { color: var(--yellow); }
 .occ-live, .timeout-tag, .voice-limit-tag.full { color: var(--red); }
 .admin-row.login-new-device { border-left-color: var(--yellow); }
@@ -5185,3 +5164,49 @@ body.reduce-motion .msg.highlight { background: var(--mentioned-bg); }
   background: var(--red-strong, var(--red)); color: #fff;
 }
 .cat-unread-badge.muted { background: var(--bg-active); color: var(--text-dim); }
+
+/* =====================================================================
+   Auditoria cliente web (17/18/34): contraste e fonte mínima.
+   Só cor/tamanho de texto — layout aprovado não muda, Ônix segue
+   padrão (no Ônix o link mencionado já passava; a atividade offline
+   só fica um tom mais forte, sem mexer no fundo).
+   ===================================================================== */
+
+/* --- 17: "visto por último" offline legível ---
+   A opacidade .72 do membro offline sobre --text-faint derrubava a
+   atividade miúda p/ 3,3–3,7:1 nos pastéis (e abaixo de 4,5:1 nos
+   demais). A atividade offline usa --text: com a mesma opacidade
+   fica >=5,2:1 no pior pastel e folgado nos escuros. O estado
+   continua claro pelo ponto cinza, avatar sem cor e opacidade. */
+.member.offline .m-activity { color: var(--text); }
+
+/* --- 18: link dentro de mensagem que menciona você ---
+   O fundo amarelo da menção lavava o --link: 4,19:1 no Escuro e
+   abaixo de 4,5:1 no Cinza (irmão: Crepúsculo 4,25:1). Só o link
+   da mensagem mencionada clareia, até >=4,9:1 no fundo composto. */
+[data-theme="escuro"] .msg.mentioned .msg-content a { color: #66ccff; }
+[data-theme="cinza"] .msg.mentioned .msg-content a { color: #bde6ff; }
+[data-theme="crepusculo"] .msg.mentioned .msg-content a,
+[data-theme="neon"] .msg.mentioned .msg-content a,
+[data-theme="floresta"] .msg.mentioned .msg-content a,
+[data-theme="vinho"] .msg.mentioned .msg-content a,
+[data-theme="oceano"] .msg.mentioned .msg-content a,
+[data-theme="ametista"] .msg.mentioned .msg-content a,
+[data-theme="terra"] .msg.mentioned .msg-content a,
+[data-theme="azul-royal"] .msg.mentioned .msg-content a { color: #a8e0ff; }
+
+/* --- 34: fonte mínima legível onde é texto ---
+   55 declarações abaixo de 12px: as de TEXTO (horário, atividade,
+   prévia, rótulos) sobem p/ 12px. Selos/contadores/pílulas em
+   negrito (badge, AO VIVO, tags) e inicial de avatar ficam como
+   estão — são marca, não leitura, e crescer quebraria o desenho. */
+#server-name small, #server-name-subtitle, .chan-group,
+.msg-time, .msg-edited, .msg-grouped-time, #member-list h4,
+.theme-name, #emoji-panel h5, .occ-ice-warn, .tile .bitrate-note,
+.ping-indicator .ping-ms, .msg-edit-hint, .link-preview-domain,
+.dm-time, .voice-limit-tag, .date-divider,
+#my-status, .member .m-activity, #char-counter, .msg-edit-counter,
+.tile.not-watching .ice-warn, #settings-applied, .tile-foot,
+.tile-foot .watch-btn, .mention-kind, .mention-new {
+  font-size: 12px;
+}

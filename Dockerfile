@@ -46,9 +46,13 @@ COPY --from=build /app/fst-bin /usr/local/bin/fst
 USER fst
 ENV FST_PORT=3000 FST_DATA_FILE=/dados/data.json FST_UPLOADS_DIR=/dados/uploads
 VOLUME /dados
-EXPOSE 3000
-# Healthcheck da imagem (o compose tambem define o dele)
+# EXPOSE acompanha o FST_PORT da imagem (item 38); e so metadado:
+# trocar FST_PORT no compose/.env muda a porta real e o
+# healthcheck, nao este numero.
+EXPOSE ${FST_PORT}
+# Healthcheck da imagem (o compose tambem define o dele), forma
+# exec CMD ["sh","-c",...] — nunca forma shell solta.
 # Corpo conferido (item 35): qualquer 200 nao prova o FST.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD curl -q -fsS "http://127.0.0.1:\${FST_PORT:-3000}/api/health" | grep -q '"status":"ok"' || exit 1
+  CMD ["sh", "-c", "curl -q -fsS http://127.0.0.1:${FST_PORT:-3000}/api/health | grep -q '\"status\":\"ok\"'"]
 CMD ["fst"]

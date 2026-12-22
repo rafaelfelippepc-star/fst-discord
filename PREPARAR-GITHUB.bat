@@ -25,8 +25,16 @@ rem Etapa D (58) + item 31: URL conferida antes de qualquer
 rem passo, so com caracteres de dono/repo do GitHub. A regex
 rem antiga aceitava aspas e & colados: a URL depois entra em
 rem comandos do cmd e um & executava o resto da linha.
-echo !REPO_URL! | findstr /R /I "^https://github\.com/[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-][A-Za-z0-9._-]*$" >nul
-if errorlevel 1 (
+rem SEM espaco antes do pipe: "echo !REPO_URL! | findstr" punha um
+rem espaco no fim da linha e a regex ancorada no $ recusava TODA
+rem URL valida. Repo comeca com letra/numero ("." e ".." fora) e
+rem o sufixo .git e recusado na conferencia seguinte.
+set "REPO_URL_INVALIDA="
+echo !REPO_URL!| findstr /R /I "^https://github\.com/[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9._-]*$" >nul
+if errorlevel 1 set "REPO_URL_INVALIDA=1"
+if not defined REPO_URL_INVALIDA echo !REPO_URL!| findstr /R /I "\.git$" >nul
+if not defined REPO_URL_INVALIDA if not errorlevel 1 set "REPO_URL_INVALIDA=1"
+if defined REPO_URL_INVALIDA (
   echo [ERRO] URL invalida: "!REPO_URL!"
   echo Use o formato https://github.com/voce/fst-discord ^(sem .git^).
   pause & exit /b 1
@@ -176,10 +184,20 @@ git remote add origin "!REPO_URL!"
 if errorlevel 1 ( echo [ERRO] Nao consegui configurar o remote origin. & pause & exit /b 1 )
 rem Pushurl conferido (item 31): fetch certo com push p/ outro
 rem lugar enviava o codigo p/ repo errado sem ninguem ver.
-set "PUSH_URL="
-for /f "delims=" %%U in ('git remote get-url --push origin 2^>nul') do set "PUSH_URL=%%U"
-if /i not "!PUSH_URL!"=="!REPO_URL!" (
-  echo [ERRO] A URL de push do origin ^(!PUSH_URL!^) nao e a informada.
+rem --all: com varias pushurls o git empurra p/ TODAS; conferir so
+rem a primeira deixava a segunda (errada) receber o codigo tambem.
+set "PUSH_URL_OK=0"
+set "PUSH_URL_ERRADA="
+for /f "delims=" %%U in ('git remote get-url --push --all origin 2^>nul') do (
+  if /i "%%U"=="!REPO_URL!" ( set "PUSH_URL_OK=1" ) else ( set "PUSH_URL_ERRADA=%%U" )
+)
+if defined PUSH_URL_ERRADA (
+  echo [ERRO] Uma URL de push do origin ^(!PUSH_URL_ERRADA!^) nao e a informada.
+  echo        Confira com: git remote -v
+  pause & exit /b 1
+)
+if "!PUSH_URL_OK!"=="0" (
+  echo [ERRO] O origin nao tem URL de push conferivel.
   echo        Confira com: git remote -v
   pause & exit /b 1
 )

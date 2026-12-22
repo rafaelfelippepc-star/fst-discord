@@ -110,6 +110,34 @@ ipv4_valido() {
   return 0
 }
 
+# IP PUBLICO de verdade p/ o coturn anunciar (item 16): privado,
+# loopback, CGNAT, link-local, documentacao (TEST-NET), benchmark,
+# multicast e reservado anunciavam relay inalcancavel com o
+# instalador dizendo sucesso.
+ipv4_publico_valido() {
+  ipv4_valido "$1" || return 1
+  local IFS='.'
+  # shellcheck disable=SC2206
+  local p=($1)
+  case "${p[0]}" in
+    0|10|127) return 1 ;;
+    100) [ "${p[1]}" -ge 64 ] && [ "${p[1]}" -le 127 ] && return 1 ;;
+    169) [ "${p[1]}" = "254" ] && return 1 ;;
+    172) [ "${p[1]}" -ge 16 ] && [ "${p[1]}" -le 31 ] && return 1 ;;
+    192)
+      [ "${p[1]}" = "168" ] && return 1
+      [ "${p[1]}" = "0" ] && [ "${p[2]}" = "2" ] && return 1
+      ;;
+    198)
+      { [ "${p[1]}" = "18" ] || [ "${p[1]}" = "19" ]; } && return 1
+      [ "${p[1]}" = "51" ] && [ "${p[2]}" = "100" ] && return 1
+      ;;
+    203) [ "${p[1]}" = "0" ] && [ "${p[2]}" = "113" ] && return 1 ;;
+  esac
+  [ "${p[0]}" -ge 224 ] && return 1
+  return 0
+}
+
 # .env editado no Windows (CRLF) ou DOMAIN em maiusculas
 # quebrava Caddy/allowed-hosts (item 43): normaliza no lugar,
 # temporario 600, antes de validar/subir.
@@ -121,7 +149,7 @@ normalizar_env() {
   grep -q $'\r' .env && precisa=1
   [ "$domain" != "$domain_minusculo" ] && precisa=1
   [ "$precisa" = "1" ] || return 0
-  umask 077
+  # mktemp cria 600; umask aqui vazava p/ o resto do script (40)
   local tmp_env
   tmp_env="$(mktemp .env.tmp.XXXXXX)"
   trap 'rm -f "$tmp_env"' EXIT
@@ -157,6 +185,16 @@ validar_env_existente() {
     echo "script precisam enxergar o mesmo valor)."
     exit 1
   fi
+  # Formato que o Compose aceita mas este parser nao (item 40):
+  # "export CHAVE=", "CHAVE = valor" — validar um valor e subir
+  # com outro. Recusa pedindo o formato simples CHAVE=valor.
+  if grep -Eq '^export[[:space:]]+(DOMAIN|FST_SENHA|FST_DONO_SENHA|FST_PORT|TURN_USER|TURN_PASS|TURN_EXTERNAL_IP)=' .env \
+     || grep -Eq '^(DOMAIN|FST_SENHA|FST_DONO_SENHA|FST_PORT|TURN_USER|TURN_PASS|TURN_EXTERNAL_IP)[[:space:]]+=' .env \
+     || grep -Eq '^[[:space:]]+[^#[:space:]][^=]*=' .env; then
+    echo "ERRO: .env com linha fora do formato CHAVE=valor"
+    echo "(sem export, sem espacos ao redor do =). Corrija e rode de novo."
+    exit 1
+  fi
   domain="$(env_get DOMAIN)"
   if [[ ! "$domain" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || [ "${#domain}" -gt 253 ]; then
     echo "ERRO: DOMAIN do .env invalido. Corrija o .env ou apague-o e rode de novo."
@@ -168,6 +206,29 @@ validar_env_existente() {
     echo "ERRO: FST_SENHA vazia no .env."
     exit 1
   fi
+  # Placeholder de exemplo nao e senha (item 40).
+  case "$(printf '%s' "$senha" | tr '[:upper:]' '[:lower:]')" in
+    *troque*|*sua-senha*|*changeme*|*exemplo*|__*__)
+      echo "ERRO: FST_SENHA do .env parece placeholder de exemplo."
+      echo "Defina uma senha de verdade e rode de novo."
+      exit 1
+      ;;
+  esac
+  # $ ou # sem aspas simples: o Compose interpola/comenta e a
+  # senha que sobe nao e a que foi validada aqui (item 40).
+  local chave_senha linha_senha
+  for chave_senha in FST_SENHA FST_DONO_SENHA; do
+    linha_senha="$(grep -E "^${chave_senha}=" .env | head -n 1 || true)"
+    case "$linha_senha" in
+      "${chave_senha}='"*) ;;
+      *'$'*|*'#'*)
+        echo "ERRO: $chave_senha com \$ ou # sem aspas simples no .env:"
+        echo "o Compose mudaria o valor. Use aspas simples ao redor"
+        echo "da senha (ou apague o .env e rode de novo)."
+        exit 1
+        ;;
+    esac
+  done
   if [ -n "$dono" ] && [ "$dono" = "$senha" ]; then
     echo "ERRO: a senha de dono do .env e igual a do servidor. Troque uma delas no .env."
     exit 1
@@ -178,8 +239,9 @@ validar_env_existente() {
     exit 1
   fi
   ip="$(env_get TURN_EXTERNAL_IP)"
-  if [ -n "$ip" ] && ! ipv4_valido "$ip"; then
-    echo "ERRO: TURN_EXTERNAL_IP do .env nao e um IPv4 valido."
+  if [ -n "$ip" ] && ! ipv4_publico_valido "$ip"; then
+    echo "ERRO: TURN_EXTERNAL_IP do .env nao e um IPv4 PUBLICO valido"
+    echo "(privado/loopback/CGNAT/documentacao nao serve p/ o relay)."
     exit 1
   fi
   # FST_PORT opcional (padrao 3000 no compose/Caddy/healthcheck):
@@ -213,7 +275,7 @@ gerar_coturn_conf() {
     echo "ERRO: TURN_PASS invalido; coturn.conf nao gerado."
     exit 1
   fi
-  umask 077
+  # mktemp cria 600; umask aqui vazava p/ o resto do script (40)
   local tmp_conf
   tmp_conf="$(mktemp coturn.conf.tmp.XXXXXX)"
   printf 'static-auth-secret=%s\n' "$turn" > "$tmp_conf"
@@ -448,13 +510,13 @@ if [ ! -f .env ]; then
   fi
 
   TURN_EXTERNAL_IP="$(detectar_ip_publico)"
-  while ! ipv4_valido "$TURN_EXTERNAL_IP"; do
+  while ! ipv4_publico_valido "$TURN_EXTERNAL_IP"; do
     read -rp "IP publico desta maquina (p/ o TURN/voz): " TURN_EXTERNAL_IP
     TURN_EXTERNAL_IP="$(printf '%s' "$TURN_EXTERNAL_IP" | tr -d '[:space:]')"
   done
   echo "IP publico do TURN: $TURN_EXTERNAL_IP"
 
-  umask 077
+  # mktemp cria 600; umask aqui vazava p/ o resto do script (40)
   tmp_env="$(mktemp .env.tmp.XXXXXX)"
   trap 'rm -f "$tmp_env"' EXIT
   {
@@ -489,7 +551,7 @@ else
   validar_env_existente
   if ! grep -Eq '^TURN_EXTERNAL_IP=.+' .env; then
     TURN_EXTERNAL_IP="$(detectar_ip_publico)"
-    while ! ipv4_valido "$TURN_EXTERNAL_IP"; do
+    while ! ipv4_publico_valido "$TURN_EXTERNAL_IP"; do
       read -rp "IP publico desta maquina (p/ o TURN/voz): " TURN_EXTERNAL_IP
       TURN_EXTERNAL_IP="$(printf '%s' "$TURN_EXTERNAL_IP" | tr -d '[:space:]')"
     done
@@ -498,7 +560,7 @@ else
     # tem que enxergar o mesmo IP). Temporario imprevisivel 600
     # (29): copia do .env com segredos nunca fica legivel p/ todos
     # nem p/ tras se o script morrer no meio.
-    umask 077
+    # mktemp cria 600; umask aqui vazava p/ o resto do script (40)
     tmp_env="$(mktemp .env.tmp.XXXXXX)"
     trap 'rm -f "$tmp_env"' EXIT
     grep -v '^TURN_EXTERNAL_IP=' .env > "$tmp_env" || true
@@ -517,6 +579,15 @@ fi
 # IPv4 e IPv6 (51). Persistencia grava SO as regras do FST nos
 # arquivos do iptables-persistent, sem salvar regra temporaria
 # alheia que esteja ativa agora.
+# ATENCAO (item 16): regra INPUT governa o coturn (network host)
+# e servico local, mas NAO as portas publicadas pelo Docker
+# (80/443 do Caddy): elas entram por DNAT e passam por
+# FORWARD/DOCKER-USER, nao por INPUT. Ou seja: INPUT aberta nao
+# e o que libera o site, e fechar INPUT nao fecha o Caddy.
+# Quem manda no caminho de fora e a Security List da nuvem +
+# DOCKER-USER/FORWARD desta maquina. Se voce restringiu
+# DOCKER-USER/FORWARD na mao, libere 80/443 tcp e 443 udp la;
+# este script nao mexe nessas chains (o Docker as recria).
 regras_fst=(
   "-p tcp --dport 80" "-p tcp --dport 443" "-p tcp --dport 3478"
   "-p udp --dport 443" "-p udp --dport 3478"
@@ -551,10 +622,21 @@ if ! command -v netfilter-persistent >/dev/null 2>&1; then
     -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
     -o Acquire::Retries=3 install -y \
     "iptables-persistent=$(versao_candidata iptables-persistent)"
-  if command -v systemctl >/dev/null 2>&1; then
-    sudo systemctl enable netfilter-persistent >/dev/null 2>&1 \
-      || echo "[AVISO] nao consegui habilitar o netfilter-persistent no boot; confira com: systemctl status netfilter-persistent"
-  fi
+fi
+# Habilita no boot SEMPRE (item 16): ja instalado mas desabilitado
+# perdia as regras no reboot do mesmo jeito.
+if command -v netfilter-persistent >/dev/null 2>&1 \
+   && command -v systemctl >/dev/null 2>&1; then
+  sudo systemctl enable netfilter-persistent >/dev/null 2>&1 \
+    || echo "[AVISO] nao consegui habilitar o netfilter-persistent no boot; confira com: systemctl status netfilter-persistent"
+fi
+# FORWARD/DOCKER-USER restritivo detectado = aviso (item 16).
+if sudo iptables -S FORWARD 2>/dev/null | head -n 1 | grep -q 'DROP'; then
+  echo "[AVISO] Politica FORWARD e DROP nesta maquina: as portas"
+  echo "        publicadas pelo Docker (80/443) passam por"
+  echo "        FORWARD/DOCKER-USER, nao por INPUT. Se o site nao"
+  echo "        abrir de fora, libere 80/443 tcp e 443 udp em"
+  echo "        DOCKER-USER (e confira a Security List da nuvem)."
 fi
 persistir_regras_fst() {
   local arquivo="$1"

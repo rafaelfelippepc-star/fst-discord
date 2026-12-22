@@ -22,6 +22,10 @@ on:
     # muda nos arquivos), entao a release nao e pulada por isto.
     paths-ignore:
       - "link-atual.txt"
+      # So docs (item 37): suite inteira nao roda p/ README.
+      # Tag de versao muda arquivos de versao, entao a release
+      # nao e pulada por isto.
+      - "**/*.md"
   pull_request:
   workflow_dispatch:
     inputs:
@@ -39,7 +43,9 @@ concurrency:
   # rodavam a suite inteira em duplicado ao mesmo tempo. Release
   # nunca cancela; pendente de release substituido por um mais
   # novo e o comportamento desejado (apps pulam p/ a mais nova).
-  group: ${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && 'fst-release' || format('fst-{0}', github.head_ref || github.ref_name) }}
+  # Fork no grupo (item 36): PRs de forks diferentes com a mesma
+  # branch colidiam/cancelavam um ao outro no mesmo grupo.
+  group: ${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && 'fst-release' || format('fst-{0}-{1}', github.event.pull_request.head.repo.id || github.repository_id, github.head_ref || github.ref_name) }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 env:
   TAG_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
@@ -58,6 +64,7 @@ jobs:
     outputs:
       rodar: ${{ steps.decidir.outputs.rodar }}
       docker: ${{ steps.decidir.outputs.docker }}
+      bundle: ${{ steps.decidir.outputs.bundle }}
     steps:
       - name: Este commit ja e uma tag de versao? (deduplicar main x tag)
         id: decidir
@@ -70,6 +77,7 @@ jobs:
           set -uo pipefail
           rodar=true
           docker=true
+          bundle=true
           if [ "$GITHUB_EVENT_NAME" = "push" ] && \
              [ "$GITHUB_REF" = "refs/heads/main" ]; then
             # Tag ESPECIFICA da versao deste commit (Cargo.toml),
@@ -107,6 +115,7 @@ jobs:
           # arquivos) = roda, nunca pula no escuro.
           if [ "$rodar" = "false" ]; then
             docker=false
+            bundle=false
           elif [ "$GITHUB_EVENT_NAME" = "push" ] && \
                [ "$GITHUB_REF" = "refs/heads/main" ] || \
                [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
@@ -122,17 +131,29 @@ jobs:
                   "repos/$GITHUB_REPOSITORY/compare/$base...$head" \
                   --jq '.files[].filename' 2>/dev/null || true)"
                 if [ -n "$arquivos" ] && \
-                   [ "$(printf '%s\n' "$arquivos" | wc -l)" -lt 300 ] && \
-                   ! printf '%s\n' "$arquivos" | grep -Eq \
+                   [ "$(printf '%s\n' "$arquivos" | wc -l)" -lt 300 ]; then
+                  if ! printf '%s\n' "$arquivos" | grep -Eq \
                      '^(Dockerfile|docker-compose\.yml|Caddyfile|instalar-na-nuvem\.sh|\.dockerignore|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.github/workflows/publicar-app\.yml|src/|web/)'; then
-                  docker=false
-                  echo "Sem mudanca no kit de nuvem neste push/PR: docker-nuvem pulado."
+                    docker=false
+                    echo "Sem mudanca no kit de nuvem neste push/PR: docker-nuvem pulado."
+                  fi
+                  # Bundle NSIS de teste so quando o desktop (ou o
+                  # workflow/publicador) muda (item 37): compilar o
+                  # instalador em todo push era o passo mais caro
+                  # p/ mudanca que nao toca o app. Tag/dispatch
+                  # sempre compilam (compilar, sem condicao).
+                  if ! printf '%s\n' "$arquivos" | grep -Eq \
+                     '^(desktop/|\.github/workflows/publicar-app\.yml|PUBLICAR-VERSAO\.mjs|rust-toolchain\.toml)'; then
+                    bundle=false
+                    echo "Sem mudanca no desktop neste push/PR: bundle de teste pulado."
+                  fi
                 fi
                 ;;
             esac
           fi
           echo "rodar=$rodar" >> "$GITHUB_OUTPUT"
           echo "docker=$docker" >> "$GITHUB_OUTPUT"
+          echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
 
   testes:
     needs: preparar
@@ -233,15 +254,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          node --check PUBLICAR-VERSAO.mjs
-          node --check testes-logica.mjs
-          node --check testes-integracao.mjs
-          node --check desktop/src/main.js
-          # Cliente web tambem (34): rnnoise-worklet fora do lint
-          # quebrava so no navegador do amigo.
-          node --check web/app.js
-          node --check web/sw.js
-          node --check web/rnnoise-worklet.js
+          # $LASTEXITCODE conferido a CADA node --check (item 5):
+          # sem isto, falha intermediária era mascarada pela
+          # ultima chamada e o lint passava com arquivo quebrado.
+          foreach ($js in 'PUBLICAR-VERSAO.mjs','testes-logica.mjs',
+              'testes-integracao.mjs','desktop/src/main.js',
+              'web/app.js','web/sw.js','web/rnnoise-worklet.js') {
+            node --check $js
+            if ($LASTEXITCODE -ne 0) { throw "node --check falhou: $js" }
+          }
           foreach ($f in 'PUBLICAR-VERSAO.ps1','PUBLICAR-LINK.ps1') {
             $erros = $null
             [void][System.Management.Automation.PSParser]::Tokenize(
@@ -267,14 +288,16 @@ jobs:
           node testes-integracao.mjs
           if ($LASTEXITCODE -ne 0) { throw "Testes de integracao falharam" }
       - name: Instalar dependencias do app (npm ci)
+        if: needs.preparar.outputs.bundle == 'true'
         working-directory: desktop
         run: npm ci --ignore-scripts --fetch-timeout=120000 --fetch-retries=2
-      - name: Conferir e testar o app de PC (cargo check/test --locked)
+      # So cargo test (item 37): check+test compilava duas vezes;
+      # o test ja confere tipos e o bundle confere o release.
+      - name: Testar o app de PC (cargo test --locked)
         working-directory: desktop/src-tauri
-        run: |
-          cargo check --locked
-          cargo test --locked
+        run: cargo test --locked
       - name: Bundle de teste NSIS (sem assinar, sem publicar)
+        if: needs.preparar.outputs.bundle == 'true'
         working-directory: desktop
         run: npm run build -- --no-sign --bundles nsis -- --locked
 
@@ -320,12 +343,15 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/.buildx-cache
-          key: docker-nuvem-${{ hashFiles('Dockerfile', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'src/**', 'web/**') }}
+          key: docker-nuvem-${{ hashFiles('Dockerfile', '.dockerignore', 'docker-compose.yml', 'Caddyfile', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'src/**', 'web/**') }}
           restore-keys: |
             docker-nuvem-
-      - name: Versoes das ferramentas do runner (evidencia, sem travar)
+      - name: Versoes das ferramentas do runner (evidencia)
         run: |
-          docker --version; docker compose version; docker buildx version
+          set -euo pipefail
+          docker --version
+          docker compose version
+          docker buildx version
       - name: Validar Docker e compose
         env:
           DOMAIN: fst.exemplo.invalid
@@ -379,6 +405,50 @@ jobs:
       # curl/binario na imagem e Caddyfile validado pela imagem
       # pinada. Quem for usar a nuvem testa a pilha na maquina
       # dele com instalar-na-nuvem.sh (que confere saude/TURN).
+  # Flags do coturn x imagem pinada (item 9): SEM compose-up
+  # (derrubou 2.22.0-2 e foi removido de proposito). Job
+  # NAO-BLOQUEANTE: flag renomeada/removida numa troca de digest
+  # aparece vermelha aqui sem segurar a release do app (kit
+  # nuvem opcional). So roda quando o kit muda/tag (docker).
+  coturn-flags:
+    needs: preparar
+    if: needs.preparar.outputs.rodar == 'true' && needs.preparar.outputs.docker == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
+          persist-credentials: false
+      - name: Conferir flags do compose contra o --help da imagem pinada
+        run: |
+          set -uo pipefail
+          imagem="$(sed -n 's/^[[:space:]]*image:[[:space:]]*\(coturn\/coturn[^[:space:]]*\).*/\1/p' docker-compose.yml | head -n 1)"
+          if [ -z "$imagem" ]; then
+            echo "Imagem do coturn nao encontrada no docker-compose.yml"
+            exit 1
+          fi
+          echo "Imagem pinada: $imagem"
+          docker pull -q "$imagem"
+          # --help pode sair != 0; o que importa e o texto.
+          ajuda="$(docker run --rm --entrypoint turnserver "$imagem" --help 2>&1 || true)"
+          if [ -z "$ajuda" ]; then
+            echo "turnserver --help nao devolveu texto"
+            exit 1
+          fi
+          faltando=0
+          for flag in $(grep -oE '"--[a-z][a-z0-9-]*' docker-compose.yml | tr -d '"' | sort -u); do
+            if ! printf '%s' "$ajuda" | grep -q -- "$flag"; then
+              echo "Flag do compose fora do --help da imagem: $flag"
+              faltando=1
+            fi
+          done
+          if [ "$faltando" != "0" ]; then
+            echo "Confira as flags contra a imagem pinada antes de usar o kit nuvem."
+            exit 1
+          fi
+          echo "Todas as flags do coturn existem na imagem pinada."
   compilar:
     # Build da release: SEM segredo de assinatura neste job.
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
@@ -492,7 +562,7 @@ jobs:
             throw "gh release view falhou (nao e ausencia comprovada): $saidaView"
           }
           if ($LASTEXITCODE -ne 0) {
-            gh release create $env:TAG_RELEASE --draft `
+            gh release create $env:TAG_RELEASE --draft --verify-tag `
               --title "FST $env:TAG_RELEASE" `
               --notes "Nova versao do aplicativo FST. Quem ja tem o app recebe a atualizacao automatica ao abrir."
             if ($LASTEXITCODE -ne 0) { throw "Nao consegui criar a release draft" }
@@ -629,17 +699,6 @@ jobs:
               throw "Release incompleta (falta $esperado); segue draft, nao vira latest"
             }
           }
-          # Limpeza (item 29): asset estranho/velho (MSI antigo,
-          # instalador de outra versao) nao vai junto p/ latest.
-          foreach ($nome in $nomes) {
-            if ($nome -notin $instalador, "$instalador.sig", 'latest.json') {
-              Write-Host "Removendo asset estranho da release: $nome"
-              gh release delete-asset $env:TAG_RELEASE $nome --yes
-              if ($LASTEXITCODE -ne 0) {
-                throw "Nao consegui remover asset estranho $nome; segue draft"
-              }
-            }
-          }
           # Retomada de versao ANTIGA nao rebaixa o latest: se ja
           # existe latest mais nova, esta so sai do draft.
           $saidaLatest = gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name 2>&1
@@ -662,11 +721,34 @@ jobs:
             }
           }
           if ($latestAtual -match '^v([0-9]+)\.([0-9]+)\.([0-9]+)$') {
-            $atual = @([int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
-            $esta = @($versao.Split('.') | ForEach-Object { [int]$_ })
+            # Comparacao numerica por texto (item 36): [int]
+            # estourava em tag absurda (v99999999999.0.0) e o
+            # passo morria depois de ja ter mexido na release.
+            $atual = @($Matches[1], $Matches[2], $Matches[3])
+            $esta = @($versao.Split('.'))
             for ($i = 0; $i -lt 3; $i++) {
-              if ($atual[$i] -gt $esta[$i]) { $promover = $false; break }
-              if ($atual[$i] -lt $esta[$i]) { break }
+              $a = $atual[$i].TrimStart('0'); if (-not $a) { $a = '0' }
+              $b = $esta[$i].TrimStart('0'); if (-not $b) { $b = '0' }
+              if ($a.Length -gt $b.Length -or
+                  ($a.Length -eq $b.Length -and $a -gt $b)) {
+                $promover = $false; break
+              }
+              if ($a.Length -lt $b.Length -or
+                  ($a.Length -eq $b.Length -and $a -lt $b)) { break }
+            }
+          }
+          # Limpeza SO depois de conferir o latest (item 36):
+          # apagar asset antes e falhar na conferencia deixava a
+          # release mutilada sem promover nada.
+          # Limpeza (item 29): asset estranho/velho (MSI antigo,
+          # instalador de outra versao) nao vai junto p/ latest.
+          foreach ($nome in $nomes) {
+            if ($nome -notin $instalador, "$instalador.sig", 'latest.json') {
+              Write-Host "Removendo asset estranho da release: $nome"
+              gh release delete-asset $env:TAG_RELEASE $nome --yes
+              if ($LASTEXITCODE -ne 0) {
+                throw "Nao consegui remover asset estranho $nome; segue draft"
+              }
             }
           }
           if ($rel.isDraft -and $promover) {

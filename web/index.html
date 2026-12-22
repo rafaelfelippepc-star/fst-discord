@@ -139,7 +139,7 @@ try {
               <span id="yt-now" class="yt-now"></span>
               <span class="spacer"></span>
               <label class="quality-label" title="Este volume é só seu, não muda para os outros">
-                <span class="yt-vol-label">Meu volume</span> <input id="yt-volume" type="range" min="0" max="100" value="80" aria-label="Meu volume do YouTube (só para você)">
+                <span class="yt-vol-label">Meu volume</span> <input id="yt-volume" type="range" min="0" max="100" value="80" aria-label="Meu volume do YouTube (só para você)" data-unit="%">
               </label>
               <button class="vc-btn hidden" id="yt-playpause" type="button" title="Pausar para todos" data-tip="Pausar para todos" aria-label="Pausar para todos">⏸</button>
               <button class="vc-btn" id="yt-focus" title="Focar o YouTube no centro / voltar à grade" data-tip="Focar" aria-label="Focar"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg></button>
@@ -356,7 +356,7 @@ try {
       <div class="theme-grid" id="theme-color-grid"></div>
       <p class="set-sub" id="theme-current"></p>
       <label class="set-label">Tamanho da fonte das mensagens <span id="set-font-size-label">15px</span>
-        <input id="set-font-size" type="range" min="12" max="20" step="1" value="15">
+        <input id="set-font-size" type="range" min="12" max="20" step="1" value="15" data-unit="px">
       </label>
       <label class="set-label">Densidade das mensagens
         <select id="set-density">
@@ -380,10 +380,10 @@ try {
         <select id="set-camera-id"></select>
       </label>
       <label class="set-label">Volume de entrada (seu microfone) <span id="set-input-vol-label">100%</span>
-        <input id="set-input-vol" type="range" min="0" max="150" value="100">
+        <input id="set-input-vol" type="range" min="0" max="150" value="100" data-unit="%">
       </label>
       <label class="set-label">Volume de saída (o que você ouve) <span id="set-output-vol-label">100%</span>
-        <input id="set-output-vol" type="range" min="0" max="100" value="100">
+        <input id="set-output-vol" type="range" min="0" max="100" value="100" data-unit="%">
       </label>
       <div class="set-test">
         <button class="btn-small" id="set-test-mic">🎙️ Testar microfone (ouvir minha voz)</button>
@@ -406,7 +406,7 @@ try {
       <h4>Modo de entrada</h4>
       <label class="set-check"><input id="set-mode-vad" type="radio" name="set-mode" checked> Atividade de voz (fala e o microfone abre sozinho)</label>
       <label class="set-label" id="set-vad-row">Sensibilidade da atividade de voz <span id="set-vad-label">50%</span>
-        <input id="set-vad" type="range" min="0" max="100" value="50">
+        <input id="set-vad" type="range" min="0" max="100" value="50" data-unit="%">
         <small class="set-sub">Mais sensibilidade = abre com voz mais baixa (mas pode abrir com ruído).</small>
       </label>
       <label class="set-check"><input id="set-mode-ptt" type="radio" name="set-mode"> Apertar para falar (push-to-talk)</label>
@@ -416,7 +416,7 @@ try {
           <small class="set-sub">Aceita teclado e os botões Mouse 3 (meio), Mouse 4 e Mouse 5 (laterais) e Mouse 2 (direito). O botão esquerdo não pode, porque é o clique normal da tela.</small>
         </label>
         <label class="set-label">Atraso ao soltar a tecla/botão <span id="set-ptt-delay-label">200 ms</span>
-          <input id="set-ptt-delay" type="range" min="0" max="2000" step="50" value="200">
+          <input id="set-ptt-delay" type="range" min="0" max="2000" step="50" value="200" data-unit=" ms">
           <small class="set-sub">Depois que você solta a tecla/botão, o microfone continua aberto por esse tempo (evita cortar o fim da frase).</small>
         </label>
         <p class="set-sub">⚠️ No navegador, a tecla/botão só funciona com a janela/aba do FST em foco e o cursor sobre a página (não é global como no Discord instalado). Com o cursor sobre o vídeo do YouTube o clique vai para o player e pode não chegar ao PTT — tire o cursor de cima do vídeo para falar.</p>
@@ -425,11 +425,11 @@ try {
       <h4>Sons</h4>
       <label class="set-check"><input id="set-sounds" type="checkbox" checked> Sons do FST (entrar/sair da voz, mutar, menção, mensagem nova)</label>
       <label class="set-label">Volume dos sons <span id="set-sounds-vol-label">70%</span>
-        <input id="set-sounds-vol" type="range" min="0" max="100" value="70">
+        <input id="set-sounds-vol" type="range" min="0" max="100" value="70" data-unit="%">
       </label>
       <label class="set-check"><input id="set-ducking" type="checkbox" checked> Abaixar transmissão e YouTube quando alguém falar (ducking)</label>
       <label class="set-label">Intensidade do ducking <span id="set-ducking-intensity-label">50%</span>
-        <input id="set-ducking-intensity" type="range" min="0" max="90" step="5" value="50">
+        <input id="set-ducking-intensity" type="range" min="0" max="90" step="5" value="50" data-unit="%">
       </label>
       <small class="set-sub">Com o ducking ligado, o som da tela compartilhada e do YouTube abaixa suave enquanto alguém fala na sala e volta ~0,5s depois do silêncio. A voz de ninguém abaixa. O volume de cada transmissão é separado do volume da voz (slider 🖥️ no quadro/menu da pessoa).</small>
       <div class="set-test">
@@ -461,7 +461,7 @@ try {
       <h4>Soundboard</h4>
       <label class="set-check"><input id="set-soundboard" type="checkbox" checked> Ouvir o soundboard da sala de voz</label>
       <label class="set-label">Volume do soundboard <span id="set-soundboard-vol-label">80%</span>
-        <input id="set-soundboard-vol" type="range" min="0" max="100" value="80">
+        <input id="set-soundboard-vol" type="range" min="0" max="100" value="80" data-unit="%">
       </label>
 
       <h4>Atalhos</h4>
@@ -584,7 +584,7 @@ try {
           <div class="admin-row-form">
             <input id="admin-new-role-name" aria-label="Nome do cargo novo" type="text" maxlength="24" placeholder="Nome do cargo (ex.: Admin, Membro, Convidado)" autocomplete="off">
             <input id="admin-new-role-color" aria-label="Cor do cargo novo" type="color" value="#f0b232" title="Cor do cargo">
-            <input id="admin-new-role-position" aria-label="Posição do cargo na hierarquia (maior = mais alto)" type="number" min="-1000" max="1000" step="1" value="0" title="Posição na hierarquia (maior = mais alto)" style="width:6.5em">
+            <input id="admin-new-role-position" aria-label="Posição do cargo na hierarquia (maior = mais alto)" type="number" min="-1000" max="1000" step="1" value="0" title="Posição na hierarquia (maior = mais alto)" style="width:6.5em" inputmode="numeric">
             <button class="btn-small" id="admin-create-role">＋ Criar cargo</button>
           </div>
           <div class="perm-grid" id="admin-new-role-perms"></div>
@@ -680,7 +680,7 @@ try {
           <h4>Sala AFK automática</h4>
           <label class="set-check"><input id="admin-afk-enabled" type="checkbox" checked> Mover para a sala AFK quem ficar mudo por muito tempo</label>
           <label class="set-label">Tempo mudo até cair para o AFK (minutos — 60 = 1 hora)
-            <input id="admin-afk-minutes" aria-label="Minutos mudo até cair no AFK" type="number" min="1" max="1440" step="1" value="60">
+            <input id="admin-afk-minutes" aria-label="Minutos mudo até cair no AFK" type="number" min="1" max="1440" step="1" value="60" inputmode="numeric">
           </label>
           <label class="set-label">Sala AFK
             <select id="admin-afk-channel" aria-label="Sala AFK"></select>
@@ -758,13 +758,13 @@ try {
           </label>
           <label class="set-check"><input id="admin-automod-block-links" type="checkbox"> Bloquear links de quem não tem cargo</label>
           <label class="set-label">Anti-flood: mensagens seguidas
-            <input id="admin-automod-flood-count" aria-label="Mensagens seguidas que contam como flood" type="number" min="3" max="50" step="1" value="8">
+            <input id="admin-automod-flood-count" aria-label="Mensagens seguidas que contam como flood" type="number" min="3" max="50" step="1" value="8" inputmode="numeric">
           </label>
           <label class="set-label">…em quantos segundos
-            <input id="admin-automod-flood-window" aria-label="Janela do flood, em segundos" type="number" min="2" max="120" step="1" value="5">
+            <input id="admin-automod-flood-window" aria-label="Janela do flood, em segundos" type="number" min="2" max="120" step="1" value="5" inputmode="numeric">
           </label>
           <label class="set-label">Pausa automática ao estourar (segundos)
-            <input id="admin-automod-flood-pause" aria-label="Pausa após flood, em segundos" type="number" min="5" max="3600" step="1" value="30">
+            <input id="admin-automod-flood-pause" aria-label="Pausa após flood, em segundos" type="number" min="5" max="3600" step="1" value="30" inputmode="numeric">
           </label>
           <div class="set-test">
             <button class="btn-small" id="admin-automod-save">Salvar automod</button>
@@ -773,7 +773,7 @@ try {
           <h4>🗂️ Arquivos enviados (uploads)</h4>
           <div id="admin-uploads"><p class="set-sub">Pedindo os números ao servidor…</p></div>
           <label class="set-label">Cota total da pasta uploads (GB)
-            <input id="admin-uploads-quota-gb" aria-label="Cota de anexos do servidor, em GB" type="number" min="0.01" max="1024" step="0.5" value="2">
+            <input id="admin-uploads-quota-gb" aria-label="Cota de anexos do servidor, em GB" type="number" min="0.01" max="1024" step="0.5" value="2" inputmode="decimal">
           </label>
           <p class="set-sub">Ao atingir a cota, envios novos são recusados com aviso — nada é apagado sozinho. Limpar órfãos apaga só arquivos que nenhuma mensagem/perfil/servidor referencia.</p>
           <div class="set-test">

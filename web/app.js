@@ -107,7 +107,7 @@ function avatarHtml(name, cls = "avatar", avatarUrl) {
 }
 function statusDotHtml(status) {
   const st = ["online", "away", "busy", "invisible", "offline"].includes(status) ? status : "online";
-  return `<span class="status-dot ${st}" title="${escapeHtml(statusLabel(st))}"></span>`;
+  return `<span class="status-dot ${st}" role="img" aria-label="${escapeHtml(statusLabel(st))}" title="${escapeHtml(statusLabel(st))}"></span>`;
 }
 function avatarWithStatusHtml(user, cls = "avatar") {
   return `<span class="avatar-wrap">${avatarHtml(user.name, cls, user.avatar)}${statusDotHtml(user.status)}</span>`;
@@ -424,12 +424,20 @@ function escapeHtml(s) {
 
 // 2.20.0 (61): tema salvo inválido normaliza p/ Ônix (padrão) já na
 // leitura das configurações — picker/label nunca ficam sem seleção.
-const VALID_THEME_IDS = ["claro", "cinza", "escuro", "onix", "dispositivo",
-  "menta", "por-do-sol", "lavanda", "algodao-doce", "limao", "ceu",
-  "areia", "rosa-pastel", "crepusculo", "neon", "floresta", "vinho",
-  "oceano", "ametista", "terra", "azul-royal"];
+// Auditoria (1): a lista mora numa FUNÇÃO (hoisted), não numa const
+// posterior: a carga das settings roda antes deste bloco e ler a
+// const caía no TDZ — o try/catch engolia e TODA configuração salva
+// voltava ao padrão (apelido, tema, volumes, atalhos). A const
+// continua existindo p/ quem só lê depois da inicialização.
+function validThemeIds() {
+  return ["claro", "cinza", "escuro", "onix", "dispositivo",
+    "menta", "por-do-sol", "lavanda", "algodao-doce", "limao", "ceu",
+    "areia", "rosa-pastel", "crepusculo", "neon", "floresta", "vinho",
+    "oceano", "ametista", "terra", "azul-royal"];
+}
+const VALID_THEME_IDS = validThemeIds();
 function normalizeThemeId(value) {
-  return VALID_THEME_IDS.includes(value) ? value : "onix";
+  return validThemeIds().includes(value) ? value : "onix";
 }
 // Luminância relativa WCAG de uma cor HSL (h em graus, s/l 0..1).
 function hslLuminance(h, s, l) {
@@ -569,8 +577,68 @@ function emojiPanelNextIndex(current, key, cols, total,
 }
 // Auditoria pós-2.21.2 (18): inicial do avatar é o primeiro
 // grafema inteiro — charAt(0) partia emoji (surrogate/ZWJ) no meio.
-let graphemeSegmenter = null;
 const avatarInitialCache = new Map();
+// Auditoria (30): segmentador criado sob demanda e guardado NA
+// função — cutText roda já na carga das configurações, antes de
+// qualquer const/let daqui inicializar (TDZ de novo, não).
+function graphemeSegmenterGet() {
+  if (!graphemeSegmenterGet.tried) {
+    graphemeSegmenterGet.tried = true;
+    try {
+      if (typeof Intl !== "undefined" && Intl.Segmenter)
+        graphemeSegmenterGet.seg = new Intl.Segmenter(undefined,
+          { granularity: "grapheme" });
+    } catch { graphemeSegmenterGet.seg = null; }
+  }
+  return graphemeSegmenterGet.seg || null;
+}
+// Auditoria (30): corta texto do usuário sem partir emoji/grafema
+// (slice por unidade UTF-16 deixava surrogate solto -> "�" na tela).
+// Mantém o teto antigo: resultado nunca passa de `max` unidades;
+// só recua até a fronteira do grafema. Sem Segmenter, code point.
+function cutText(text, max) {
+  const str = String(text ?? "");
+  const cap = Math.max(0, Math.floor(Number(max) || 0));
+  if (str.length <= cap) return str;
+  const seg = graphemeSegmenterGet();
+  let end = 0;
+  if (seg) {
+    for (const part of seg.segment(str)) {
+      if (part.index + part.segment.length > cap) break;
+      end = part.index + part.segment.length;
+    }
+  } else {
+    for (const ch of str) {
+      if (end + ch.length > cap) break;
+      end += ch.length;
+    }
+  }
+  return str.slice(0, end);
+}
+// Fronteira de grafema em/antes de um índice (janela do
+// destaque da busca não pode começar/terminar no meio do emoji).
+function graphemeBoundaryBefore(text, index) {
+  const str = String(text ?? "");
+  const i = Math.max(0, Math.min(str.length, Math.floor(Number(index) || 0)));
+  if (i === 0 || i === str.length) return i;
+  const seg = graphemeSegmenterGet();
+  let end = 0;
+  if (seg) {
+    for (const part of seg.segment(str)) {
+      if (part.index === i) return i;
+      if (part.index > i) break;
+      end = part.index;
+    }
+    return end;
+  }
+  let pos = 0;
+  for (const ch of str) {
+    if (pos === i) return i;
+    if (pos > i) break;
+    end = pos; pos += ch.length;
+  }
+  return end;
+}
 function avatarInitial(name) {
   const text = String(name || "").trim();
   if (!text) return "?";
@@ -578,13 +646,9 @@ function avatarInitial(name) {
   if (cached) return cached;
   let first = "";
   try {
-    if (typeof Intl !== "undefined" && Intl.Segmenter) {
-      if (!graphemeSegmenter)
-        graphemeSegmenter = new Intl.Segmenter(undefined,
-          { granularity: "grapheme" });
-      first = graphemeSegmenter.segment(text)[Symbol.iterator]()
-        .next().value.segment;
-    }
+    const seg = graphemeSegmenterGet();
+    if (seg)
+      first = seg.segment(text)[Symbol.iterator]().next().value.segment;
   } catch { first = ""; }
   if (!first) first = [...text][0] || "?";
   const initial = first.toUpperCase();
@@ -812,8 +876,31 @@ function soundGate(cfg, interacted) {
 }
 
 // Busca no canal: sem diferenciar maiúsculas nem acentos.
+// Auditoria (29): letras que o NFD não decompõe dobram na mão
+// (ß->ss, æ->ae, œ->oe e irmãs), senão "strasse" não achava "straße".
 function foldText(s) {
-  return String(s ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  return String(s ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replaceAll("ß", "ss").replaceAll("æ", "ae").replaceAll("œ", "oe")
+    .replaceAll("ø", "o").replaceAll("đ", "d").replaceAll("ð", "d")
+    .replaceAll("þ", "th").replaceAll("ł", "l");
+}
+// Dobra guardando, p/ cada unidade do texto dobrado, o trecho
+// original correspondente — o destaque acha no dobrado e marca no
+// original mesmo quando o tamanho muda (é->e, ß->ss).
+function foldTextWithMap(s) {
+  const raw = String(s ?? "");
+  let folded = "";
+  const map = [];
+  let i = 0;
+  for (const ch of raw) {
+    const f = foldText(ch);
+    for (let k = 0; k < f.length; k++)
+      map.push({ start: i, end: i + ch.length });
+    folded += f;
+    i += ch.length;
+  }
+  return { folded, map };
 }
 function searchMessages(messages, query, limit = 50) {
   const q = foldText(query).trim();
@@ -826,18 +913,25 @@ function searchMessages(messages, query, limit = 50) {
 // Trecho ao redor do termo, já escapado, com <mark> no termo encontrado.
 function highlightSnippet(text, query) {
   const raw = String(text ?? "");
-  const q = String(query ?? "").trim();
-  const i = q ? raw.toLowerCase().indexOf(q.toLowerCase()) : -1;
+  const q = foldText(String(query ?? "").trim());
+  // Auditoria (29): procura no texto DOBRADO (sem acento/caixa) e
+  // destaca o trecho original — antes "acao" achava "ação" na busca
+  // mas o trecho vinha sem <mark> nenhum.
+  const { folded, map } = q ? foldTextWithMap(raw) : { folded: "", map: [] };
+  const i = q ? folded.indexOf(q) : -1;
   if (i < 0) {
-    // casou só sem acento (ou pelo autor): mostra o começo, sem destaque
-    return escapeHtml(raw.slice(0, 140)) + (raw.length > 140 ? "…" : "");
+    // casou só pelo autor: mostra o começo, sem destaque
+    return escapeHtml(cutText(raw, 140)) + (raw.length > 140 ? "…" : "");
   }
-  const start = Math.max(0, i - 40);
-  const end = Math.min(raw.length, i + q.length + 60);
+  const hitStart = map[i].start;
+  const hitEnd = map[i + q.length - 1].end;
+  const start = graphemeBoundaryBefore(raw, Math.max(0, hitStart - 40));
+  const end = Math.max(hitEnd,
+    graphemeBoundaryBefore(raw, Math.min(raw.length, hitEnd + 60)));
   return (start > 0 ? "…" : "") +
-    escapeHtml(raw.slice(start, i)) +
-    "<mark>" + escapeHtml(raw.slice(i, i + q.length)) + "</mark>" +
-    escapeHtml(raw.slice(i + q.length, end)) +
+    escapeHtml(raw.slice(start, hitStart)) +
+    "<mark>" + escapeHtml(raw.slice(hitStart, hitEnd)) + "</mark>" +
+    escapeHtml(raw.slice(hitEnd, end)) +
     (end < raw.length ? "…" : "");
 }
 
@@ -1226,6 +1320,13 @@ function budgetTake(budget, spoiler = false) {
 // match já foi capturado e nada depende dele depois.
 const MD_LINK_RE = /https?:\/\/[^\s<>"']+/y;
 const MD_BOLD_RE = /\*\*([\s\S]+?)\*\*/y;
+// Auditoria (31): ***a*** é negrito+itálico (antes virava <b>*a</b>*)
+const MD_TRIPLE_STAR_RE = /\*\*\*([\s\S]+?)\*\*\*/y;
+const MD_TRIPLE_UNDER_RE = /___([\s\S]+?)___/y;
+// Auditoria (31): \* \_ \` \| \> etc. escapam o marcador (sai
+// literal, sem a barra); barra antes de letra continua barra
+// (caminho do Windows não perde nada).
+const MD_ESCAPABLE_RE = /^[!"#$%&'()*+,\-.\/:;<=>?@[\\\]^_`{|}~]$/;
 const MD_UNDERLINE_RE = /__([\s\S]+?)__/y;
 const MD_STRIKE_RE = /~~([\s\S]+?)~~/y;
 const MD_ITALIC_STAR_RE = /\*([^\*\n]+?)\*/y;
@@ -1237,7 +1338,7 @@ const MD_MENTION_PREV_RE = /[\p{L}\p{N}_.]/u;
 // próximo caractere que pode abrir formatação (busca sem fatiar a
 // string: o slice(pos+1) antigo copiava o resto a cada token e um
 // flood de "@"/"::" virava O(n²) — ~15ms por mensagem de 20 mil)
-const MD_NEXT_SPECIAL_RE = /[*_~@:]|https?:\/\//g;
+const MD_NEXT_SPECIAL_RE = /[*_~@:\\]|https?:\/\//g;
 function mdInline(text, depth = 0, budget = null) {
   // 2.20.0 (17): teto de aninhamento — além dele, texto literal
   const src = String(text ?? "");
@@ -1275,8 +1376,26 @@ function mdInline(text, depth = 0, budget = null) {
         const { url, tail } = trimUrlTail(m[0]);
         return `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>${escapeHtml(tail)}`;
       };
+    } else if (ch === "\\") {
+      const nextCh = src[pos + 1] || "";
+      if (MD_ESCAPABLE_RE.test(nextCh)) {
+        html += escapeHtml(nextCh);
+        prevChar = nextCh;
+        pos += 2;
+        continue;
+      }
+      html += "\\";
+      prevChar = "\\";
+      pos += 1;
+      continue;
     } else if (ch === "*") {
-      if (src[pos + 1] === "*" && lastBold > pos + 1) {
+      if (src[pos + 1] === "*" && src[pos + 2] === "*") {
+        MD_TRIPLE_STAR_RE.lastIndex = pos;
+        m = MD_TRIPLE_STAR_RE.exec(src);
+        if (m) build = () =>
+          `<b><i>${mdInline(m[1], depth + 1, budget)}</i></b>`;
+      }
+      if (!m && src[pos + 1] === "*" && lastBold > pos + 1) {
         MD_BOLD_RE.lastIndex = pos;
         m = MD_BOLD_RE.exec(src);
         if (m) build = () => `<b>${mdInline(m[1], depth + 1, budget)}</b>`;
@@ -1287,7 +1406,13 @@ function mdInline(text, depth = 0, budget = null) {
         if (m) build = () => `<i>${mdInline(m[1], depth + 1, budget)}</i>`;
       }
     } else if (ch === "_") {
-      if (src[pos + 1] === "_" && lastUnderline > pos + 1) {
+      if (src[pos + 1] === "_" && src[pos + 2] === "_") {
+        MD_TRIPLE_UNDER_RE.lastIndex = pos;
+        m = MD_TRIPLE_UNDER_RE.exec(src);
+        if (m) build = () =>
+          `<u><i>${mdInline(m[1], depth + 1, budget)}</i></u>`;
+      }
+      if (!m && src[pos + 1] === "_" && lastUnderline > pos + 1) {
         MD_UNDERLINE_RE.lastIndex = pos;
         m = MD_UNDERLINE_RE.exec(src);
         if (m) build = () => `<u>${mdInline(m[1], depth + 1, budget)}</u>`;
@@ -1364,7 +1489,7 @@ const FORMAT_CODE_BLOCK_RE = /```[^\n`]*\n?([\s\S]*?)(?:```|$)/y;
 const FORMAT_QUOTE_RE = /(?:>[ ]?.*(?:\n|$))+/y;
 const FORMAT_INLINE_CODE_RE = /`([^`\n]+)`/y;
 const FORMAT_SPOILER_RE = /\|\|([\s\S]+?)\|\|/y;
-const FORMAT_NEXT_SPECIAL_RE = /```|`|\|\||\n>/g;
+const FORMAT_NEXT_SPECIAL_RE = /```|`|\|\||\\|\n(?=>)/g;
 function formatContent(content, depth = 0, budget = null) {
   const src = String(content ?? "");
   if (!budget) budget = formatBudget();
@@ -1387,6 +1512,17 @@ function formatContent(content, depth = 0, budget = null) {
         continue;
       }
     }
+    // Auditoria (31): escape no nível do bloco (\`, \|, \> no
+    // começo da linha não abrem código/spoiler/citação)
+    if (src[pos] === "\\" && MD_ESCAPABLE_RE.test(src[pos + 1] || "")) {
+      html += escapeHtml(src[pos + 1]);
+      pos += 2;
+      continue;
+    }
+    // Auditoria (31): citação depois de texto ("antes\n> oi") não
+    // era reconhecida e colava como "> oi" literal na mensagem.
+    // A quebra antes do bloco é consumida (a margem separa).
+    if (src[pos] === "\n" && src[pos + 1] === ">") { pos += 1; continue; }
     // citação: linhas seguidas começando com "> "
     if (src[pos] === ">") {
       FORMAT_QUOTE_RE.lastIndex = pos;
@@ -1500,6 +1636,27 @@ function presenceSubLabel(u, voiceChannelName, nowMs) {
   if (voiceChannelName) return "🔊 " + voiceChannelName;
   return statusLabel(u ? u.status : "offline");
 }
+// Auditoria (28): estado de voz em TEXTO p/ leitor de tela — antes
+// mutado/ensurdecido/câmera/tela só existiam como ícone com title,
+// que o leitor de tela não anuncia. Aceita o formato do usuário
+// (muted/afk_muted/...) e o do quadro (muted/afkMuted/...).
+function voiceStateLabel(u) {
+  if (!u) return "";
+  const parts = [];
+  if (u.afk_muted || u.afkMuted) parts.push("mutado no AFK");
+  else if (u.speak_blocked || u.speakBlocked)
+    parts.push("sem permissão de falar nesta sala");
+  else if (u.server_muted || u.serverMuted) parts.push("mutado pelo dono");
+  else if (u.muted || u.deafened) parts.push("microfone mutado");
+  if (u.server_deafened || u.serverDeafened)
+    parts.push("ensurdecido pelo dono");
+  else if (u.deafened && !(u.afk_muted || u.afkMuted))
+    parts.push("ensurdecido");
+  if (u.camera || u.kind === "cam") parts.push("câmera ligada");
+  if (u.screen || u.kind === "screen") parts.push("transmitindo a tela");
+  if (u.timeout_until_ms > Date.now()) parts.push("de castigo");
+  return parts.join(", ");
+}
 // Jogos extras digitados pela pessoa: "Nome=processo.exe" por linha ou
 // vírgula; sem "=", o nome sai do próprio executável. Teto de 20.
 function parseExtraGames(text) {
@@ -1514,7 +1671,7 @@ function parseExtraGames(text) {
     if (!process.endsWith(".exe")) process += ".exe";
     if (!/^[a-z0-9._ -]+\.exe$/.test(process)) continue;
     if (!name) name = process.replace(/\.exe$/, "").replace(/[-_]+/g, " ");
-    out.push({ name: name.slice(0, 40), process });
+    out.push({ name: cutText(name, 40), process });
     if (out.length >= 20) break;
   }
   return out;
@@ -1684,7 +1841,7 @@ function normalizeReadState(raw) {
       if (!val || typeof val !== "object") continue;
       const id = typeof val.id === "string" ? val.id.slice(0, 64) : "";
       const ts = Number(val.ts) || 0;
-      if (id || ts > 0) out[kind][String(key).slice(0, 80)] = { id, ts };
+      if (id || ts > 0) out[kind][cutText(String(key), 80)] = { id, ts };
     }
   }
   if (Number.isFinite(raw.mentions_ts)) out.mentions_ts = raw.mentions_ts;
@@ -1974,13 +2131,13 @@ function normalizeDrafts(raw, validKeys) {
     : new Set([...validKeys].map((k) => String(k)));
   const entries = [];
   for (const [key, val] of Object.entries(src)) {
-    const k = String(key).slice(0, 120);
+    const k = cutText(String(key), 120);
     if (!k || (valid && !valid.has(k))) continue;
     const text = typeof val === "string" ? val
       : (val && typeof val.text === "string" ? val.text : "");
     if (!text.trim()) continue; // rascunho vazio não guarda
     const at = val && Number.isFinite(val.at) ? val.at : 0;
-    entries.push([k, { text: text.slice(0, DRAFT_MAX_CHARS), at }]);
+    entries.push([k, { text: cutText(text, DRAFT_MAX_CHARS), at }]);
   }
   entries.sort((a, b) => b[1].at - a[1].at); // mais recentes ficam
   const out = {};
@@ -2193,7 +2350,7 @@ function normalizeKnownMembers(raw) {
   const byKey = new Map();
   for (const item of Array.isArray(raw) ? raw : []) {
     if (!item || typeof item !== "object") continue;
-    const name = String(item.name || "").trim().slice(0, 64);
+    const name = cutText(String(item.name || "").trim(), 64);
     if (!name) continue;
     const ts = Math.max(0, Math.floor(Number(item.last_seen_at) || 0));
     const key = name.toLowerCase();
@@ -2250,13 +2407,13 @@ function normalizeDmSummaries(raw) {
   const byKey = new Map();
   for (const item of Array.isArray(raw) ? raw : []) {
     if (!item || typeof item !== "object") continue;
-    const nick = String(item.nick || "").trim().slice(0, 64);
+    const nick = cutText(String(item.nick || "").trim(), 64);
     if (!nick) continue;
     const entry = {
       nick,
-      last_content: String(item.last_content || "").slice(0, 300),
+      last_content: cutText(String(item.last_content || ""), 300),
       last_timestamp: Math.max(0, Math.floor(Number(item.last_timestamp) || 0)),
-      last_from: String(item.last_from || "").trim().slice(0, 64),
+      last_from: cutText(String(item.last_from || "").trim(), 64),
     };
     const key = nick.toLowerCase();
     const prev = byKey.get(key);
@@ -2276,7 +2433,7 @@ function dmSummaryFromMessages(nick, messages) {
     (last.attachment ? `[anexo: ${last.attachment.name || "arquivo"}]` : "");
   return {
     nick,
-    last_content: content.slice(0, 300),
+    last_content: cutText(content, 300),
     last_timestamp: Math.max(0, Math.floor(Number(last.timestamp) || 0)),
     last_from: String(last.from || "").trim(),
   };
@@ -2305,7 +2462,7 @@ function dmPreviewLabel(summary, myName) {
   const text = String((summary && summary.last_content) || "")
     .replace(/\s+/g, " ").trim();
   if (!text) return "Sem mensagens ainda";
-  const short = text.length > 90 ? text.slice(0, 89).trimEnd() + "…" : text;
+  const short = text.length > 90 ? cutText(text, 89).trimEnd() + "…" : text;
   const from = String((summary && summary.last_from) || "").trim().toLowerCase();
   const me = String(myName || "").trim().toLowerCase();
   return from && me && from === me ? "Você: " + short : short;
@@ -2319,11 +2476,11 @@ function normalizeClosedDms(raw) {
   const out = {};
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
   for (const [owner, list] of Object.entries(raw)) {
-    const ownerKey = String(owner || "").trim().toLowerCase().slice(0, 64);
+    const ownerKey = cutText(String(owner || "").trim().toLowerCase(), 64);
     if (!ownerKey || !Array.isArray(list)) continue;
     const nicks = [];
     for (const item of list) {
-      const nick = String(item ?? "").trim().toLowerCase().slice(0, 64);
+      const nick = cutText(String(item ?? "").trim().toLowerCase(), 64);
       if (nick && nick !== ownerKey && !nicks.includes(nick))
         nicks.push(nick);
     }
@@ -2950,7 +3107,7 @@ function fetchErrorText(kind, errName, userCancelled, timedOut) {
 // conexão, rotação, troca de apelido) é estado próprio, nunca ✅.
 function normalizePushConfirmed(raw) {
   if (!raw || typeof raw !== "object") return null;
-  const nick = String(raw.nick || "").trim().slice(0, 64);
+  const nick = cutText(String(raw.nick || "").trim(), 64);
   const endpoint = String(raw.endpoint || "").trim().slice(0, 1024);
   if (!nick || !endpoint) return null;
   return { nick, endpoint };
@@ -3024,7 +3181,7 @@ function loginPersistPlan(pending, welcome) {
 // rascunho de outra pessoa, que é exatamente o defeito.
 const OWNER_STATE_MAX_OWNERS = 10;
 function ownerKeyOf(nick) {
-  return String(nick || "").trim().toLowerCase().slice(0, 64);
+  return cutText(String(nick || "").trim().toLowerCase(), 64);
 }
 function pruneOwnerMap(map) {
   const entries = Object.entries(map)
@@ -3516,7 +3673,7 @@ function normalizeSettings(saved, defaults) {
     ? saved : {};
   const out = { ...d };
   const str = (k, max) => {
-    if (typeof src[k] === "string") out[k] = src[k].slice(0, max);
+    if (typeof src[k] === "string") out[k] = cutText(src[k], max);
   };
   const bool = (k) => {
     if (typeof src[k] === "boolean") out[k] = src[k];
@@ -3710,17 +3867,97 @@ function requestNotificationPermissionSafe(ctor) {
 // Host local/LAN: http dele NÃO sobe p/ https (servidor caseiro na
 // rede interna costuma não ter certificado; quebrar o avatar de
 // quem hospeda na LAN seria pior que o http).
+// Auditoria (32): IPv4 nas formas que o navegador aceita — decimal
+// de um número só (2130706433), hex (0x7f000001), octal (0177.0.0.1),
+// curta (127.1). Devolve o inteiro de 32 bits ou null se não é IP.
+function parseIpv4Loose(host) {
+  const parts = String(host || "").split(".");
+  if (parts.length > 4 || parts.some((x) => x === "")) return null;
+  const nums = [];
+  for (const part of parts) {
+    let v;
+    if (/^0[xX][0-9a-fA-F]+$/.test(part)) v = parseInt(part, 16);
+    else if (/^0[0-7]+$/.test(part)) v = parseInt(part, 8);
+    else if (/^(0|[1-9]\d*)$/.test(part)) v = Number(part);
+    else return null;
+    if (!Number.isSafeInteger(v) || v < 0) return null;
+    nums.push(v);
+  }
+  for (let i = 0; i < nums.length - 1; i++)
+    if (nums[i] > 255) return null;
+  const lastMax = Math.pow(256, 5 - nums.length);
+  if (nums[nums.length - 1] >= lastMax) return null;
+  let ip = nums[nums.length - 1];
+  for (let i = 0; i < nums.length - 1; i++)
+    ip += nums[i] * Math.pow(256, 3 - i);
+  return ip;
+}
+function isPrivateIpv4Int(ip) {
+  const a = Math.floor(ip / 16777216), b = Math.floor(ip / 65536) % 256;
+  const c = Math.floor(ip / 256) % 256;
+  return a === 0 || a === 10 || a === 127 || // "esta rede"/privado/loopback
+    (a === 169 && b === 254) || // link-local
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127) || // CGNAT
+    (a === 198 && (b === 18 || b === 19)) || // benchmark
+    (a === 192 && b === 0 && (c === 0 || c === 2)) || // IETF/TEST-NET-1
+    (a === 198 && b === 51 && c === 100) || // TEST-NET-2
+    (a === 203 && b === 0 && c === 113) || // TEST-NET-3
+    a >= 224; // multicast/reservado/broadcast
+}
+// Auditoria (32): IPv6 literal classifica de verdade — público sobe
+// p/ https, loopback/link-local/ULA/mapped-privado fica http.
+function isLocalIpv6Host(host) {
+  let h = String(host || "").toLowerCase()
+    .replace(/^\[/, "").replace(/\]$/, "").split("%")[0]; // zona fe80::1%eth0
+  const mapped = h.match(/^::ffff:(.+)$/);
+  if (mapped) {
+    const v4 = parseIpv4Loose(mapped[1]);
+    if (v4 != null) return isPrivateIpv4Int(v4);
+  }
+  if (h.includes(".")) { // cauda IPv4 embutida: troca pelos 2 grupos hex
+    const idx = h.lastIndexOf(":");
+    const v4 = idx >= 0 ? parseIpv4Loose(h.slice(idx + 1)) : null;
+    if (v4 == null) return true; // forma estranha: não sobe p/ https
+    h = h.slice(0, idx + 1) +
+      Math.floor(v4 / 65536).toString(16) + ":" + (v4 % 65536).toString(16);
+  }
+  const halves = h.split("::");
+  if (halves.length > 2) return true;
+  const parseSide = (side) => side === "" ? []
+    : side.split(":").map((g) => /^[0-9a-f]{1,4}$/.test(g)
+        ? parseInt(g, 16) : NaN);
+  const left = parseSide(halves[0]);
+  const right = halves.length === 2 ? parseSide(halves[1]) : [];
+  if ([...left, ...right].some((g) => Number.isNaN(g))) return true;
+  const groups = halves.length === 2
+    ? [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill(0),
+       ...right]
+    : left;
+  if (groups.length !== 8) return true; // inválido: conservador
+  const [g0, g1] = groups;
+  if (groups.every((g) => g === 0)) return true; // :: não especificado
+  if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1)
+    return true; // ::1 loopback
+  if ((g0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+  if ((g0 & 0xff00) === 0xff00) return true; // multicast
+  if (g0 === 0x2001 && g1 === 0x0db8) return true; // documentação
+  if (g0 === 0x0064 && g1 === 0xff9b) // NAT64: vale o IPv4 embutido
+    return isPrivateIpv4Int(groups[6] * 65536 + groups[7]);
+  if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff)
+    return isPrivateIpv4Int(groups[6] * 65536 + groups[7]); // mapped hex
+  return false; // público de verdade
+}
 function isLocalOrLanHost(host) {
   const h = String(host || "").toLowerCase().replace(/\.$/, "");
   if (!h || h === "localhost" || h.endsWith(".local")) return true;
+  if (h.startsWith("[") || h.includes(":")) return isLocalIpv6Host(h);
+  const ip = parseIpv4Loose(h);
+  if (ip != null) return isPrivateIpv4Int(ip);
   if (!h.includes(".")) return true; // nome simples da rede interna
-  if (h === "::1" || h.startsWith("[")) return true; // IPv6 literal
-  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (!m) return false;
-  const a = Number(m[1]), b = Number(m[2]);
-  return a === 127 || a === 10 || a === 0 ||
-    (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) ||
-    (a === 169 && b === 254);
+  return false;
 }
 // 34: URL de anexo/avatar/banner/icone so vira href/src com esquema
 // seguro. Relativa (uploads/logo) e http/https sempre; blob: idem;
@@ -4346,6 +4583,23 @@ function dedupeTooltips(root) {
 }
 // Item 12: tooltip dinâmico vai p/ data-tip (+ aria-label), nunca
 // title junto — senão os dois tooltips aparecem sobrepostos.
+// Auditoria (33): slider anuncia o valor COM unidade ("70%",
+// "200 ms", "15px") em vez do número cru. data-unit no input diz
+// a unidade; o delegado cobre qualquer slider, inclusive os que
+// nascem depois (menu da pessoa), e syncRangeValueTexts acerta os
+// que foram preenchidos por código (abrir configurações/init).
+function syncRangeValueText(el) {
+  if (!el || el.type !== "range") return;
+  el.setAttribute("aria-valuetext",
+    el.value + (el.dataset.unit || ""));
+}
+function syncRangeValueTexts() {
+  document.querySelectorAll('input[type="range"]')
+    .forEach(syncRangeValueText);
+}
+document.addEventListener("input", (e) => {
+  if (e.target && e.target.type === "range") syncRangeValueText(e.target);
+});
 function setTip(el, text) {
   if (!el) return;
   el.dataset.tip = text;
@@ -5181,7 +5435,7 @@ function noteMentionArrival(m, kind = "mention") {
       message_id: m.id, channel_id: m.channel_id,
       channel_name: chan ? chan.name : m.channel_id,
       channel_kind: chan ? chan.type : "text",
-      author: m.author, content: String(m.content || "").slice(0, 300),
+      author: m.author, content: cutText(String(m.content || ""), 300),
       timestamp: m.timestamp, system: !!m.system,
       // resposta direta entra na caixa igual menção (item 26)
       is_reply: kind === "reply", kind,
@@ -6807,7 +7061,7 @@ function handleServerEvent(msg) {
       const alert = !mine && notifyDecision({ prefs: state.notifyPrefs,
         channelId: null, author: m.from, direct: true }).alert;
       if (alert && settings.notifications)
-        notifyTray("FST — mensagem direta", `${m.from}: ${(m.content || "[anexo]").slice(0, 120)}`);
+        notifyTray("FST — mensagem direta", `${m.from}: ${cutText(m.content || "[anexo]", 120)}`);
       if (state.dmCurrent && state.dmCurrent.toLowerCase() === other.toLowerCase()) {
         appendMessageEl(m); // rolagem decidida lá (perto do fim/minha)
         if (alert) playSound("message");
@@ -6824,11 +7078,11 @@ function handleServerEvent(msg) {
         addDmUnread(other);
         if (alert && settings.notifications) playSound("mention");
         if (alert)
-          toast(`💬 ${m.from}: ${(m.content || "[anexo]").slice(0, 90)}`);
+          toast(`💬 ${m.from}: ${cutText(m.content || "[anexo]", 90)}`);
         if (alert && settings.notifications && "Notification" in window &&
             Notification.permission === "granted" && document.hidden) {
           showPageNotification("FST — mensagem direta",
-            `${m.from}: ${(m.content || "[anexo]").slice(0, 120)}`,
+            `${m.from}: ${cutText(m.content || "[anexo]", 120)}`,
             { kind: "dm", nick: other });
         }
       }
@@ -7383,10 +7637,10 @@ function maybeNotifyMention(m, kind) {
     : callKind === "role" ? "FST — seu cargo" : "FST — menção";
   const preview = String(m.content || "[anexo]");
   playSound("mention");
-  notifyTray(title, `${m.author} ${verb}: ${preview.slice(0, 120)}`);
-  toast(`${m.author} ${verb}: ${preview.slice(0, 90)}`);
+  notifyTray(title, `${m.author} ${verb}: ${cutText(preview, 120)}`);
+  toast(`${m.author} ${verb}: ${cutText(preview, 90)}`);
   if ("Notification" in window && Notification.permission === "granted" && document.hidden) {
-    showPageNotification(title, `${m.author}: ${preview.slice(0, 120)}`,
+    showPageNotification(title, `${m.author}: ${cutText(preview, 120)}`,
       { kind: "channel", channelId: m.channel_id });
   }
   return true;
@@ -7465,7 +7719,7 @@ function renderChannels() {
       <button class="chan-menu-btn" tabindex="-1" data-chan-menu="${escapeHtml(c.id)}" data-tip="Opções do canal" aria-label="Opções do canal ${escapeHtml(c.name)}" aria-haspopup="menu">⋯</button></div>`;
     if (occupants.length) {
       html += `<div class="voice-occupants" data-voice-occupants="${escapeHtml(c.id)}">` + occupants.map((u) => `
-        <div class="occupant" data-occupant="${escapeHtml(u.id)}" tabindex="-1" role="button" aria-haspopup="menu" aria-label="Opções de ${escapeHtml(u.name)}" title="${escapeHtml(u.name)} — clique para opções">
+        <div class="occupant" data-occupant="${escapeHtml(u.id)}" tabindex="-1" role="button" aria-haspopup="menu" aria-label="Opções de ${escapeHtml(u.name)} — ${escapeHtml(statusLabel(u.status))}${voiceStateLabel(u) ? ", " + escapeHtml(voiceStateLabel(u)) : ""}" title="${escapeHtml(u.name)} — clique para opções">
           ${avatarWithStatusHtml(u)}
           <span class="occ-name" title="${escapeHtml(u.name)}">${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}</span>
           ${voice.channelId === c.id && u.id !== state.clientId ? qualityDotHtml(u.id) : ""}
@@ -7524,7 +7778,7 @@ function renderChannels() {
       const preview = dmPreviewLabel(row, state.name);
       const when = relativeTimeLabel(row.last_timestamp, nowMs);
       html += `<div class="channel dm-row ${state.dmCurrent && state.dmCurrent.toLowerCase() === nick.toLowerCase() ? "active" : ""} ${unread ? "unread" : ""}${mutedPerson ? " notify-muted" : ""}" data-draft-key="dm:${escapeHtml(nick.toLowerCase())}" title="${escapeHtml(nick)}${preview ? " — " + escapeHtml(preview) : ""}">
-        <button type="button" class="row-primary" tabindex="-1" data-dm="${escapeHtml(nick)}" aria-label="Conversa com ${escapeHtml(nick)}${unread ? `, ${unread} não-lida(s)` : ""}">${online ? avatarWithStatusHtml(online) : `<span class="avatar-wrap">${avatarHtml(nick)}${statusDotHtml("offline")}</span>`}
+        <button type="button" class="row-primary" tabindex="-1" data-dm="${escapeHtml(nick)}" aria-label="Conversa com ${escapeHtml(nick)} — ${escapeHtml(online ? statusLabel(online.status) : "Offline")}${unread ? `, ${unread} não-lida(s)` : ""}">${online ? avatarWithStatusHtml(online) : `<span class="avatar-wrap">${avatarHtml(nick)}${statusDotHtml("offline")}</span>`}
         <span class="dm-info"><span class="dm-name">${nameHtml(nick, !!(online && online.is_owner) || state.knownOwnerNames.has(nick.toLowerCase()))}${mutedPerson ? `<span class="notify-indicator" title="Pessoa silenciada para você: sem som/toast/notificação">${icon("bellOff", "ic-inline")}</span>` : ""}${draftIndicatorHtml("dm:" + nick.toLowerCase())}</span><span class="dm-preview" title="${escapeHtml(preview)}">${escapeHtml(preview)}</span></span>
         ${when ? `<span class="dm-time">${escapeHtml(when)}</span>` : ""}
         ${unread ? `<span class="badge${mutedPerson ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}</button>
@@ -7764,7 +8018,9 @@ function renderMembers() {
     const sub = presenceSubLabel(u, vc ? vc.name : null, nowMs);
     const timeoutTag = u.timeout_until_ms > Date.now()
       ? ` <span class="timeout-tag" title="De castigo por mais ${escapeHtml(timeoutRemainingLabel(u.timeout_until_ms))}">castigo</span>` : "";
-    return `<div class="member" tabindex="-1" role="button" aria-haspopup="menu" data-member="${escapeHtml(u.id)}" aria-label="${escapeHtml(u.name)}${sub ? " — " + escapeHtml(sub) : ""}" title="${escapeHtml(u.name)}${sub ? " — " + escapeHtml(sub) : ""} · clique para mensagem direta${isMod() ? " e ações de moderação" : ""}">
+    const estado = [statusLabel(u.status),
+      vc ? voiceStateLabel(u) : ""].filter(Boolean).join(", ");
+    return `<div class="member" tabindex="-1" role="button" aria-haspopup="menu" data-member="${escapeHtml(u.id)}" aria-label="${escapeHtml(u.name)}${sub ? " — " + escapeHtml(sub) : ""}${estado ? " (" + escapeHtml(estado) + ")" : ""}" title="${escapeHtml(u.name)}${sub ? " — " + escapeHtml(sub) : ""} · clique para mensagem direta${isMod() ? " e ações de moderação" : ""}">
       ${avatarWithStatusHtml(u)}
       <div class="m-info"><b title="${escapeHtml(u.name)}">${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}${mutedTag(u.name, u.id === state.clientId)}${timeoutTag}</b>
       <span class="m-activity" title="${escapeHtml(sub)}">${escapeHtml(sub)}</span></div>
@@ -8001,7 +8257,7 @@ function flushDrafts() {
 function setDraft(key, text) {
   if (!key) return;
   if (String(text ?? "").trim())
-    drafts.set(key, { text: String(text).slice(0, DRAFT_MAX_CHARS), at: Date.now() });
+    drafts.set(key, { text: cutText(String(text), DRAFT_MAX_CHARS), at: Date.now() });
   else
     drafts.delete(key);
   schedulePersistDrafts();
@@ -8457,8 +8713,8 @@ function openMsgSheet(m, ctx) {
   if (!wrap) return;
   msgSheetReturnFocus = ctx.returnFocus || null;
   const author = messageAuthorName(m);
-  const preview = String(m.content || (m.attachment ? "[anexo]" : ""))
-    .replace(/\s+/g, " ").slice(0, 90);
+  const preview = cutText(String(m.content || (m.attachment ? "[anexo]" : ""))
+    .replace(/\s+/g, " "), 90);
   $("msg-sheet-head").innerHTML =
     `<b>${escapeHtml(author)}</b>${preview ? " · " + escapeHtml(preview) : ""}`;
   const reactRow = $("msg-sheet-reactions");
@@ -8772,7 +9028,7 @@ function messageEl(m, opts = {}) {
   // dela entram no Tab quando ela está focada, não as 11 de todas
   div.tabIndex = -1;
   div.setAttribute("aria-label",
-    `Mensagem de ${author}${m.content ? ": " + String(m.content).slice(0, 120) : ""}`);
+    `Mensagem de ${author}${m.content ? ": " + cutText(String(m.content), 120) : ""}`);
   let shownReactions = m.reactions || [];
   for (const [key, pending] of pendingReactions.size ? pendingReactions : []) {
     const [mid, emoji] = key.split("\n");
@@ -9706,7 +9962,7 @@ function setReply(m, opts = {}) {
   const text = String(m.content || "").trim() ||
     (m.attachment ? `[anexo: ${m.attachment.name}]` : "");
   $("reply-bar-text").textContent =
-    `Respondendo a @${messageAuthorName(m)}: ${text.slice(0, 90)}`;
+    `Respondendo a @${messageAuthorName(m)}: ${cutText(text, 90)}`;
   $("reply-bar-text").title =
     `Respondendo a @${messageAuthorName(m)}: ${text}`;
   $("reply-bar").classList.remove("hidden");
@@ -11119,7 +11375,7 @@ function openContextMenu(x, y, headHtml, items, opts = {}) {
   menu.setAttribute("role", "menu");
   menu.innerHTML = headHtml + items.map((it, i) =>
     it.sep ? `<div class="ctx-sep" role="separator"></div>`
-      : it.slider ? `<label class="ctx-slider"><span>${escapeHtml(it.slider.label)}</span><input type="range" min="0" max="200" step="5" value="${clampUserVolume(it.slider.value)}" data-ctx-slider="${i}" aria-label="${escapeHtml(String(it.slider.label).replace(/^[^\wÀ-ÿ]+/, ""))}"><b data-ctx-slider-label="${i}">${clampUserVolume(it.slider.value)}%</b></label>`
+      : it.slider ? `<label class="ctx-slider"><span>${escapeHtml(it.slider.label)}</span><input type="range" min="0" max="200" step="5" value="${clampUserVolume(it.slider.value)}" data-ctx-slider="${i}" data-unit="%" aria-valuetext="${clampUserVolume(it.slider.value)}%" aria-label="${escapeHtml(String(it.slider.label).replace(/^[^\wÀ-ÿ]+/, ""))}"><b data-ctx-slider-label="${i}">${clampUserVolume(it.slider.value)}%</b></label>`
       : it.checkbox ? `<label class="ctx-slider ctx-check"><span>${escapeHtml(it.checkbox.label)}</span><input type="checkbox" ${it.checkbox.checked ? "checked" : ""} data-ctx-check="${i}"></label>`
       : `<button class="ctx-item ${it.danger ? "danger" : ""}" role="menuitem" tabindex="-1" data-ctx="${i}"${it.title ? ` title="${escapeHtml(it.title)}"` : ""}>${escapeHtml(it.label)}</button>`
   ).join("");
@@ -12094,7 +12350,7 @@ function captureAdminEdits() {
       tag: active.tagName,
       dataset: { ...(active.dataset || {}) },
       ariaLabel: active.getAttribute && active.getAttribute("aria-label") || "",
-      text: (active.textContent || "").trim().slice(0, 80),
+      text: cutText((active.textContent || "").trim(), 80),
     };
   }
   for (const el of adminEditableFields()) {
@@ -12168,7 +12424,7 @@ function restoreAdminFocusAndScroll(captured) {
         desc.ariaLabel &&
         el.getAttribute("aria-label") === desc.ariaLabel) ||
       candidates.find((el) => el.tagName === desc.tag && desc.text &&
-        (el.textContent || "").trim().slice(0, 80) === desc.text);
+        cutText((el.textContent || "").trim(), 80) === desc.text);
     if (match) match.focus({ preventScroll: true });
     else {
       const pane = modal.querySelector(
@@ -12380,7 +12636,7 @@ function renderAdminRoles(snap) {
       ${state.isOwner ? `<div class="admin-actions">
         <input type="text" maxlength="24" value="${escapeHtml(r.name)}" data-role-name="${index}" title="Nome do cargo" aria-label="Nome do cargo ${escapeHtml(r.name)}">
         <input type="color" value="${validRoleColor(r.color) ? escapeHtml(r.color) : "#99aab5"}" data-role-color="${index}" title="Cor do cargo" aria-label="Cor do cargo ${escapeHtml(r.name)}">
-        <input type="number" min="-1000" max="1000" step="1" value="${r.position || 0}" data-role-position="${index}" title="Posição na hierarquia (maior = mais alto)" aria-label="Posição do cargo ${escapeHtml(r.name)} na hierarquia (maior = mais alto)" style="width:6.5em">
+        <input type="number" inputmode="numeric" min="-1000" max="1000" step="1" value="${r.position || 0}" data-role-position="${index}" title="Posição na hierarquia (maior = mais alto)" aria-label="Posição do cargo ${escapeHtml(r.name)} na hierarquia (maior = mais alto)" style="width:6.5em">
         <button class="btn-small" data-role-save="${index}">Salvar</button>
         <button class="btn-small danger" data-role-delete="${index}">🗑️ Apagar</button>
       </div>` : ""}
@@ -12578,10 +12834,10 @@ function channelPermEditorHtml(snap, c, index) {
     <summary>⚙️ Permissões e limites${c.user_limit ? ` · 👥 até ${c.user_limit}` : ""}${c.bitrate_kbps ? ` · 🎚️ ${c.bitrate_kbps} kbps` : ""}</summary>
     ${voice ? `<div class="chan-perm-row">
       <label class="set-label">Limite de pessoas na sala (0 = sem limite, máx. 99)
-        <input type="number" min="0" max="99" step="1" value="${c.user_limit || 0}" data-chan-limit="${index}">
+        <input type="number" inputmode="numeric" min="0" max="99" step="1" value="${c.user_limit || 0}" data-chan-limit="${index}">
       </label>
       <label class="set-label">Bitrate máximo de envio (kbps; 0 = sem teto do canal)
-        <input type="number" min="0" max="20000" step="1" value="${c.bitrate_kbps || 0}" data-chan-bitrate="${index}">
+        <input type="number" inputmode="numeric" min="0" max="20000" step="1" value="${c.bitrate_kbps || 0}" data-chan-bitrate="${index}">
       </label>
       <small class="set-sub">O bitrate limita tela, câmera e áudio de quem está na sala (vale o menor entre o teto da sala e o ajuste de cada pessoa). Ex.: 64 = sala econômica, 8000 = tela em alta qualidade.</small>
     </div>` : ""}
@@ -15505,6 +15761,9 @@ function updateTileEl(el, c, shape) {
     if (tname.dataset.sig !== sig) {
       tname.dataset.sig = sig;
       tname.title = c.name;
+      // Auditoria (28): estado de voz no nome acessível do quadro
+      tname.setAttribute("aria-label", "Opções de " + c.name +
+        (voiceStateLabel(c) ? " — " + voiceStateLabel(c) : ""));
       tname.innerHTML =
         `${c.isMe ? "" : qualityDotHtml(c.peerId) + " "}${nameHtml(c.rawName || c.name, c.isOwner)}${c.isMe ? " (você)" : ""}` +
         `${c.muted ? ` <span title="${c.afkMuted ? "Mutado no AFK (ninguém ouve)" : c.speakBlocked ? "Sem permissão de falar nesta sala (ninguém ouve)" : c.serverMuted ? "Mutado pelo dono (ninguém ouve)" : "Microfone mutado"}">${ICON_MIC_OFF}</span>` : ""}` +
@@ -15623,6 +15882,10 @@ window.addEventListener("contextmenu", (e) => {
       settings.muteCode === "Mouse2" || settings.deafenCode === "Mouse2" ||
       (settings.mode === "ptt" && pttMouseButton() === 2)) {
     e.preventDefault();
+    // Auditoria (39): preventDefault sozinho não bastava — o menu
+    // PRÓPRIO do app (canal/DM) abria mesmo com o Mouse 2 de PTT,
+    // porque o handler da lista recebia o evento do mesmo jeito.
+    e.stopPropagation();
   }
 }, true);
 // soltou o botão fora da janela: o mouseup não chega, mas o próximo
@@ -16812,6 +17075,7 @@ async function openSettings() {
   renderThemePicker();
   refreshSettingsMobileProfile();
   syncSettingsMobile();
+  syncRangeValueTexts(); // auditoria (33): valuetext dos sliders
   $("settings-modal").classList.remove("hidden"); // abre primeiro (39)
   populateDevices().catch(() => {}); // sem permissão: não acende nada
 }
@@ -17040,7 +17304,7 @@ async function saveAndApplySettings(opts = {}) {
   settings.gamePresence = $("set-game-presence").checked;
   // Etapa B (26): texto livre meio digitado não publica no instant
   settings.gameExtra = instant ? prev.gameExtra
-    : $("set-game-extra").value.slice(0, 600);
+    : cutText($("set-game-extra").value, 600);
   settings.mode = $("set-mode-ptt").checked ? "ptt" : "vad";
   settings.vadSensitivity = Number($("set-vad").value);
   settings.pttDelayMs = Number($("set-ptt-delay").value);
@@ -17072,10 +17336,10 @@ async function saveAndApplySettings(opts = {}) {
     ? (state.profile.status || "online") : $("set-status").value;
   const newActivity = instant
     ? (state.profile.activity || "")
-    : $("set-activity").value.trim().slice(0, 60);
+    : cutText($("set-activity").value.trim(), 60);
   const newBio = instant
     ? (state.profile.bio || "")
-    : $("set-bio").value.trim().slice(0, 300);
+    : cutText($("set-bio").value.trim(), 300);
   if (state.profile.status !== newStatus || state.profile.activity !== newActivity ||
       (state.profile.bio || "") !== newBio) {
     state.profile.status = newStatus;
@@ -18231,6 +18495,7 @@ function init() {
   window.addEventListener("pageshow", () =>
     notifyAppVoiceState(!!voice.channelId));
   watchTooltips(); // item 12
+  syncRangeValueTexts(); // auditoria (33)
   watchModals(); // item 14: foco inicial/retorno + trava de Tab
   syncDrawerA11y(); // 2.18.0 (35): gaveta nasce fechada fora do Tab
   {
@@ -18314,6 +18579,8 @@ function init() {
   $("nick-input").addEventListener("keydown", (e) => { if (e.key === "Enter") enter(); });
   $("senha-input").addEventListener("keydown", (e) => { if (e.key === "Enter") enter(); });
   $("pin-input").addEventListener("keydown", (e) => { if (e.key === "Enter") enter(); });
+  // Auditoria (39): Enter no campo da senha de dono não entrava
+  $("dono-input").addEventListener("keydown", (e) => { if (e.key === "Enter") enter(); });
 
   $("send-btn").addEventListener("click", sendChat);
   // anexos: botão, Ctrl+V e arrastar-e-soltar
