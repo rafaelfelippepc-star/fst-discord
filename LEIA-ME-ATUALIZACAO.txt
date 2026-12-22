@@ -1,48 +1,21 @@
-FST 2.19.0 - TUDO ARRUMADO (pacote unico, cumulativo sobre a 2.13.1)
-====================================================================
+FST 2.19.2 — correcao da publicacao (a 2.19.1 falhou no GitHub)
 
-CORRECAO DE PUBLICACAO (re-extraia por cima e publique 2.19.1)
---------------------------------------------------------------
-Se o PUBLICAR parou com "package-lock.json ficou invalido" (ou erro
-de JSON no tauri.conf.json), era o leitor de JSON do PowerShell
-recusando arquivo valido. Este zip corrigido grava a versao com
-Node (PUBLICAR-VERSAO.mjs), validando tudo antes, gravando em
-temporario e sem deixar arquivo quebrado. Re-extraia POR CIMA
-(mesma pasta), rode o PUBLICAR-ATUALIZACAO.bat e digite 2.19.1
-(a 2.19.0 ja esta gravada nos arquivos, por isso o numero novo).
-
-Este zip junta TUDO que veio depois da 2.13.1 num pacote so:
-os pacotes 2.14.0-2.18.0, a correcao urgente 2.18.1 e a auditoria
-geral seguinte (itens 4-83). So correcoes, nada novo.
-NAO precisa baixar/instalar nenhum pacote intermediario.
+Causa: um teste novo usava a pasta "/tmp/uploads"; no Windows esse
+caminho tem raiz sem drive e a conferencia de caminho recusava ate
+arquivo valido — o cargo test quebrava so la. Corrigido na funcao
+(e nao so no teste). De quebra: um teste de logica exigia a versao
+fixa 2.19.0 e quebraria o CI seguinte; agora confere alinhamento.
+E .gitattributes novo mantem LF no checkout (hash CSP do tema).
 
 COMO INSTALAR
--------------
-1. Feche o servidor (feche a janela do LIGAR-FST.bat).
-2. Extraia este zip POR CIMA da pasta do FST (a mesma da 2.13.1),
-   substituindo os arquivos. O LIGAR-FST.bat e o data.json NAO
-   estao no zip de proposito: suas senhas e os dados ficam intactos.
-3. Ligue de novo pelo LIGAR-FST.bat.
-4. Publique SO a 2.19.1: rode o PUBLICAR-ATUALIZACAO.bat e digite
-   2.19.1. O GitHub testa, compila, assina e publica; os apps dos
-   amigos atualizam sozinhos ao abrir.
+1. Feche o servidor.
+2. Extraia este zip por cima da pasta do FST (sem apagar target,
+   data.json, uploads nem LIGAR-FST.bat).
+3. Abra pelo LIGAR-FST.bat.
+4. Rode PUBLICAR-ATUALIZACAO.bat e digite 2.19.2.
+5. Confira no GitHub o verde e, no app, Configuracoes > Sobre
+   v2.19.2 dos dois lados.
 
-SOBRE O tauri.conf.json (desta vez ele VAI no zip)
---------------------------------------------------
-Excecao unica: o seu desktop\src-tauri\tauri.conf.json corrompeu
-nas tentativas anteriores, entao este zip traz um integro,
-reconstruido do seu proprio repositorio, com a chave PUBLICA do
-updater e o endereco do GitHub ja preenchidos e "windows": [].
-Extraia substituindo esse arquivo. A chave PRIVADA continua fora
-do zip, em %USERPROFILE%\.fst - nao apague essa pasta.
-
-TESTES RODADOS NESTA ENTREGA
-----------------------------
-- Logica do cliente: 558/558, tambem simulando checkout CRLF.
-- Simulacao da gravacao de versao em todos os arquivos
-  (tauri.conf.json, package.json, package-lock.json, Cargo.toml
-  e Cargo.lock dos dois lados): JSON/TOML validos depois,
-  dependencias do package-lock intactas.
-- Arquivo quebrado de proposito: script recusa sem tocar nos
-  outros arquivos.
-- O app de PC so compila no GitHub Actions (Windows) ao publicar.
+O tauri.conf.json vai junto de novo (integro, chave publica real,
+windows vazio) so para garantir; a chave privada continua fora do
+zip, em %USERPROFILE%\.fst — nao apague.

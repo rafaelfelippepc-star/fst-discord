@@ -1,0 +1,6 @@
+# Hash CSP do script inline e testes que leem arquivo assumem LF:
+# checkout Windows com CRLF mudava os bytes servidos e o hash.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.wasm binary

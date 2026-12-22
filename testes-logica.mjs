@@ -3742,16 +3742,19 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     normE("PUBLICAR-VERSAO.mjs").includes("JSON.parse") &&
     !normE("PUBLICAR-VERSAO.ps1").includes("ConvertFrom-Json") &&
     JSON.parse(normE("desktop/src-tauri/tauri.conf.json")).app.windows.length === 0);
-  // versao 2.19.0 alinhada em tudo que o CI confere (+ locks)
+  // versoes ALINHADAS entre si em tudo que o CI confere (+ locks);
+  // nunca numero fixo: o script de publicar grava a versao nova
+  // antes do push, e exigir "2.19.0" aqui derrubava o CI da 2.19.1+
   const vE = (f, re) => (normE(f).match(re) || [])[1];
-  check("Etapa E versoes alinhadas em 2.19.0 (conf/pkg/cargos/locks)",
-    JSON.parse(normE("desktop/src-tauri/tauri.conf.json")).version === "2.19.0" &&
-    JSON.parse(normE("desktop/package.json")).version === "2.19.0" &&
-    vE("Cargo.toml", /^version = "(.+)"/m) === "2.19.0" &&
-    vE("desktop/src-tauri/Cargo.toml", /^version = "(.+)"/m) === "2.19.0" &&
-    vE("Cargo.lock", /name = "fst"\nversion = "(.+)"/) === "2.19.0" &&
-    vE("desktop/src-tauri/Cargo.lock", /name = "fst-desktop"\nversion = "(.+)"/) === "2.19.0" &&
-    (normE("desktop/package-lock.json").match(/"version": "2\.19\.0"/g) || []).length >= 2 &&
+  const versaoE = JSON.parse(normE("desktop/src-tauri/tauri.conf.json")).version;
+  check("Etapa E versoes alinhadas entre si (conf/pkg/cargos/locks)",
+    /^\d+\.\d+\.\d+$/.test(versaoE) &&
+    JSON.parse(normE("desktop/package.json")).version === versaoE &&
+    vE("Cargo.toml", /^version = "(.+)"/m) === versaoE &&
+    vE("desktop/src-tauri/Cargo.toml", /^version = "(.+)"/m) === versaoE &&
+    vE("Cargo.lock", /name = "fst"\nversion = "(.+)"/) === versaoE &&
+    vE("desktop/src-tauri/Cargo.lock", /name = "fst-desktop"\nversion = "(.+)"/) === versaoE &&
+    (normE("desktop/package-lock.json").match(new RegExp(`"version": "${versaoE.replace(/\./g, "\\.")}"`, "g")) || []).length >= 2 &&
     normE("PUBLICAR-VERSAO.mjs").includes("package-lock.json"));
   // campo morto do automod por sessao removido (flood e por identidade)
   check("Etapa E sem automod_msgs morto no servidor",

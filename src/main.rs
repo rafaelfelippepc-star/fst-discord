@@ -4130,16 +4130,18 @@ fn safe_upload_path(
     if !valid_disk_name(disk_name) {
         return None;
     }
-    let path = uploads_dir.join(disk_name);
-    // conferência lexical: nenhum componente de fuga
-    if path.components().any(|c| matches!(c,
+    // conferência lexical só do nome gravado: nenhum componente de
+    // fuga nele. (Olhar o caminho inteiro quebrava no Windows, onde
+    // a pasta de uploads pode ser "\tmp\uploads" — com RootDir mas
+    // sem drive, is_absolute() é false e até arquivo válido era
+    // recusado; foi o que derrubou o cargo test da 2.19.1 no CI.)
+    if std::path::Path::new(disk_name).components().any(|c| matches!(c,
         std::path::Component::ParentDir | std::path::Component::RootDir
         | std::path::Component::Prefix(_)))
-        && !uploads_dir.is_absolute()
     {
         return None;
     }
-    Some(path)
+    Some(uploads_dir.join(disk_name))
 }
 
 /// Remove um upload (registro+contador+arquivo) se ninguém mais
@@ -22132,6 +22134,9 @@ mod tests {
         let dir = std::path::Path::new("/tmp/uploads");
         assert!(safe_upload_path(dir, "../../data.json").is_none());
         assert!(safe_upload_path(dir, "abc.png").is_some());
+        assert!(safe_upload_path(dir, "avatars/abc.png").is_some());
+        assert!(safe_upload_path(dir, "/etc/passwd").is_none());
+        assert!(safe_upload_path(dir, "..\\data.json").is_none());
     }
 
     #[test]
