@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "fst"
-version = "2.22.1"
+version = "2.22.2"
 dependencies = [
  "aes-gcm",
  "argon2",

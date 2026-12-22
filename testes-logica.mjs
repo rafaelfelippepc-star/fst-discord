@@ -4758,6 +4758,19 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     compose.includes("FST_DONO_SENHA: ${FST_DONO_SENHA:-}") &&
     cloudSh.includes('if [ -n "$FST_DONO_SENHA" ]; then') &&
     norm("src/main.rs").includes("FST_DONO_SENHA vazia = sem senha de dono"));
+  // 2.22.2: command do coturn em LISTA — na forma texto o
+  // comentario dentro do bloco virava argumento e o ";" de
+  // "padrao;" truncava min-port/quotas/denied-peer/no-multicast
+  // no compose renderizado (provado com compose config real).
+  check("2.22.2 coturn command lista sem truncar + CI robusto",
+    compose.includes('command:\n      - "-c"') &&
+    !compose.includes("command: >") &&
+    compose.includes('"-' + '-denied-peer-ip=127.0.0.0-127.255.255.255"') &&
+    compose.includes('"-' + '-no-multicast-peers"') &&
+    workflow.includes("comando coturn renderizado sem") &&
+    workflow.includes("docker compose pull coturn") &&
+    workflow.includes("docker compose ps -a") &&
+    workflow.includes("seq 1 45") && workflow.includes("seq 1 30"));
   // 27 capability retry + link repo
   check("pos-2.21.2 (27) capability retry e link no mesmo repo",
     desk.includes("CAPABILITY_CONTADOR") &&

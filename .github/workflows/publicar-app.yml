@@ -142,7 +142,21 @@ jobs:
           TURN_PASS: "0000000000000000000000000000000000000000000000000000000000000000"
           TURN_EXTERNAL_IP: 203.0.113.10
         run: |
+          set -euo pipefail
           docker compose config -q
+          # 2.22.2: comando do coturn RENDERIZADO tem que chegar
+          # inteiro (denied-peer/quotas/no-multicast) e sem token
+          # de comentario — na forma texto o "#" virava argumento
+          # e o ";" truncava tudo depois de "padrao;".
+          renderizado="$(docker compose config)"
+          for trecho in --denied-peer-ip=127.0.0.0-127.255.255.255 \
+              --no-multicast-peers --user-quota=10 --min-port=49152; do
+            grep -q -- "$trecho" <<<"$renderizado" || {
+              echo "comando coturn renderizado sem $trecho"; exit 1; }
+          done
+          if grep -q -- "- '#'" <<<"$renderizado"; then
+            echo "comando coturn com token de comentario"; exit 1
+          fi
           docker build -t fst-ci .
           docker run --rm --entrypoint sh fst-ci -c 'command -v curl && ls -l /usr/local/bin/fst'
           # Caddyfile de verdade validado pela imagem pinada do compose.
@@ -169,9 +183,23 @@ jobs:
           # antes do compose up). Mesma ordem do instalador.
           chmod 600 coturn.conf
           sudo chown 65534:65534 coturn.conf
-          docker compose up -d --build fst coturn
+          # Pull com retry: registry/rate-limit nao pode derrubar
+          # a publicacao (2.22.2); up tambem com diagnostico total.
+          puxou=0
+          for tentativa in 1 2 3; do
+            if docker compose pull coturn; then puxou=1; break; fi
+            echo "pull coturn falhou (tentativa $tentativa); de novo em 10s"
+            sleep 10
+          done
+          [ "$puxou" = "1" ] || { echo "pull coturn nao foi"; exit 1; }
+          if ! docker compose up -d --build fst coturn; then
+            docker compose ps -a || true
+            docker compose logs --tail 80 fst coturn || true
+            echo "compose up falhou"; exit 1
+          fi
+          docker compose ps -a
           saude=0
-          for i in $(seq 1 30); do
+          for i in $(seq 1 45); do
             if docker compose exec -T fst curl -q -fsS --max-time 3 \
                  http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
               saude=1; break
@@ -179,19 +207,20 @@ jobs:
             sleep 2
           done
           if [ "$saude" != "1" ]; then
-            docker compose ps; docker compose logs --tail 50 fst
+            docker compose ps -a; docker compose logs --tail 80 fst coturn
             echo "fst nao respondeu no compose"; exit 1
           fi
           # TURN ouvindo em TCP 3478 (network_mode host)
           turn=0
-          for i in $(seq 1 15); do
+          for i in $(seq 1 30); do
             if timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/3478' 2>/dev/null; then
               turn=1; break
             fi
             sleep 2
           done
           if [ "$turn" != "1" ]; then
-            docker compose ps; docker compose logs --tail 50 coturn
+            docker compose ps -a; docker compose logs --tail 80 coturn fst
+            ss -tlnp 2>/dev/null | grep 3478 || true
             echo "coturn nao ouve em 3478"; exit 1
           fi
           docker compose ps

@@ -107,36 +107,43 @@ services:
     # credencial e temporaria (HMAC 12h) e o relay e UDP/TCP 3478.
     volumes:
       - ./coturn.conf:/etc/coturn/turnserver.conf:ro
-    command: >
-      -c /etc/coturn/turnserver.conf --log-file=stdout
-      --realm=${DOMAIN:?defina DOMAIN no .env}
-      --external-ip=${TURN_EXTERNAL_IP:?defina TURN_EXTERNAL_IP no .env (rode instalar-na-nuvem.sh de novo)}
-      --use-auth-secret
-      --lt-cred-mech
-      --fingerprint
-      --no-tls
-      # coturn 4.19: DTLS, CLI e loopback-peer ja sao desligados
-      # por padrao; as flags antigas de desligar viraram opcao
-      # desconhecida/depreciada e derrubavam o coturn (2.22.0).
-      --min-port=49152 --max-port=65535
-      --user-quota=10
-      --total-quota=100
-      --max-bps=10000000
-      --bps-capacity=100000000
-      --denied-peer-ip=0.0.0.0-0.255.255.255
-      --denied-peer-ip=10.0.0.0-10.255.255.255
-      --denied-peer-ip=100.64.0.0-100.127.255.255
-      --denied-peer-ip=127.0.0.0-127.255.255.255
-      --denied-peer-ip=169.254.0.0-169.254.255.255
-      --denied-peer-ip=172.16.0.0-172.31.255.255
-      --denied-peer-ip=192.0.0.0-192.0.0.255
-      --denied-peer-ip=192.168.0.0-192.168.255.255
-      --denied-peer-ip=198.18.0.0-198.19.255.255
-      --denied-peer-ip=::1
-      --denied-peer-ip=::ffff:0:0-::ffff:ffff:ffff
-      --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
-      --denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
-      --no-multicast-peers
+    # coturn 4.19: DTLS, CLI e loopback-peer ja sao desligados
+    # por padrao; as flags antigas de desligar viraram opcao
+    # desconhecida/depreciada e derrubavam o coturn (2.22.0).
+    # command em LISTA (2.22.2): na forma texto (>) o comentario
+    # dentro do bloco virava argumento e o ";" de "padrao;"
+    # truncava o comando no compose — min-port/quotas/
+    # denied-peer/no-multicast nunca chegavam ao coturn.
+    command:
+      - "-c"
+      - "/etc/coturn/turnserver.conf"
+      - "--log-file=stdout"
+      - "--realm=${DOMAIN:?defina DOMAIN no .env}"
+      - "--external-ip=${TURN_EXTERNAL_IP:?defina TURN_EXTERNAL_IP no .env (rode instalar-na-nuvem.sh de novo)}"
+      - "--use-auth-secret"
+      - "--lt-cred-mech"
+      - "--fingerprint"
+      - "--no-tls"
+      - "--min-port=49152"
+      - "--max-port=65535"
+      - "--user-quota=10"
+      - "--total-quota=100"
+      - "--max-bps=10000000"
+      - "--bps-capacity=100000000"
+      - "--denied-peer-ip=0.0.0.0-0.255.255.255"
+      - "--denied-peer-ip=10.0.0.0-10.255.255.255"
+      - "--denied-peer-ip=100.64.0.0-100.127.255.255"
+      - "--denied-peer-ip=127.0.0.0-127.255.255.255"
+      - "--denied-peer-ip=169.254.0.0-169.254.255.255"
+      - "--denied-peer-ip=172.16.0.0-172.31.255.255"
+      - "--denied-peer-ip=192.0.0.0-192.0.0.255"
+      - "--denied-peer-ip=192.168.0.0-192.168.255.255"
+      - "--denied-peer-ip=198.18.0.0-198.19.255.255"
+      - "--denied-peer-ip=::1"
+      - "--denied-peer-ip=::ffff:0:0-::ffff:ffff:ffff"
+      - "--denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+      - "--denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+      - "--no-multicast-peers"
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/3478'"]
       interval: 30s
