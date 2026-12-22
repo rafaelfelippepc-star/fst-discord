@@ -74,6 +74,7 @@ const api = new Function(
   " messageCharCount, composerCharState, parsePushDest," +
   " pinnedPanelItems," +
   " ytAutoplayPlan, YT_AUTOPLAY_GRACE_MS, ytPausedEventPlan," +
+  " ytTogglePlan, ytOverlayShouldShow," +
   " YT_API_TIMEOUT_MS, YT_API_MAX_ATTEMPTS, ytApiRetryDelayMs," +
   " ytApiLoadPlan, YT_SUBMIT_DEDUP_MS, ytSubmitPlan," +
   " appVoiceNotifyPlan, SHORTCUT_MODIFIER_CODES," +
@@ -153,6 +154,7 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   deviceLabelsPlan, asyncCaptureStillValid, peerRecoveryPlan,
   peerRecreateDelayMs, PEER_RECREATE_MAX, deviceGonePlan,
   ytAutoplayPlan, YT_AUTOPLAY_GRACE_MS, ytPausedEventPlan,
+  ytTogglePlan, ytOverlayShouldShow,
   YT_API_TIMEOUT_MS, YT_API_MAX_ATTEMPTS, ytApiRetryDelayMs,
   ytApiLoadPlan, YT_SUBMIT_DEDUP_MS, ytSubmitPlan, appVoiceNotifyPlan,
   globalShortcutSupportedCode, shortcutCapturePlan,
@@ -2397,6 +2399,23 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     appC.includes("hideYtTapPlay(); // tocou: aviso some (61)") &&
     appC.includes('plan === "autoplay-blocked"') &&
     appC.includes("const plan = ytAutoplayPlan({"));
+  check("2.19.3 toggle: tocando pausa p/ todos, pausado toca, sem video nada",
+    ytTogglePlan({ hasCurrent: true, serverPlaying: true }) === "pause" &&
+    ytTogglePlan({ hasCurrent: true, serverPlaying: false }) === "play" &&
+    ytTogglePlan({ hasCurrent: false, serverPlaying: true }) === "none");
+  check("2.19.3 overlay: so bloqueado de verdade, nunca tocando/buffering",
+    ytOverlayShouldShow({ hasCurrent: true, watching: true, serverPlaying: true, playerState: 2 }) === true &&
+    ytOverlayShouldShow({ hasCurrent: true, watching: true, serverPlaying: true, playerState: 1 }) === false &&
+    ytOverlayShouldShow({ hasCurrent: true, watching: true, serverPlaying: true, playerState: 3 }) === false &&
+    ytOverlayShouldShow({ hasCurrent: true, watching: true, serverPlaying: false, playerState: 2 }) === false &&
+    ytOverlayShouldShow({ hasCurrent: false, watching: true, serverPlaying: true, playerState: 2 }) === false);
+  check("2.19.3 cliente: botao cabecalho, espaco, overlay nao rouba pause",
+    htmlC.includes('id="yt-playpause"') &&
+    appC.includes('$("yt-playpause").addEventListener("click", toggleYtPlayPause)') &&
+    appC.includes("function toggleYtPlayPause()") &&
+    appC.includes('sendYtControl("pause", pos)') &&
+    appC.includes('e.code !== "Space"') &&
+    appC.includes("if (ps === 1 || ps === 3) { toggleYtPlayPause(); return; }"));
   check("61 irmao: ended duplicado continua barrado, embed pulando sem aviso",
     ytEndedShouldReport({ now: 10000, applyingUntil: 0, key: "a",
       lastKey: "a", hasPlayer: true }) === false &&

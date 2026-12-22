@@ -3124,7 +3124,7 @@ body.reduce-motion #msg-sheet { animation: none; }
   flex: 1 1 auto; min-width: 0;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-#yt-head .quality-label, #yt-focus, #yt-fs, #yt-skip, #yt-stop,
+#yt-head .quality-label, #yt-playpause, #yt-focus, #yt-fs, #yt-skip, #yt-stop,
 #yt-close { flex: none; }
 #yt-head .quality-label input[type="range"] { width: 84px; }
 .member .m-info { min-width: 0; }

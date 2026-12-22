@@ -1,21 +1,26 @@
-FST 2.19.2 — correcao da publicacao (a 2.19.1 falhou no GitHub)
+FST 2.19.3 — correção: pausar o YouTube juntos
 
-Causa: um teste novo usava a pasta "/tmp/uploads"; no Windows esse
-caminho tem raiz sem drive e a conferencia de caminho recusava ate
-arquivo valido — o cargo test quebrava so la. Corrigido na funcao
-(e nao so no teste). De quebra: um teste de logica exigia a versao
-fixa 2.19.0 e quebraria o CI seguinte; agora confere alinhamento.
-E .gitattributes novo mantem LF no checkout (hash CSP do tema).
+O que estava errado: o aviso "Clique para tocar" cobria o vídeo
+inteiro e todo clique nele retomava — não havia como pausar. E se o
+vídeo já estava tocando, o aviso podia ficar por cima interceptando
+o clique.
 
-COMO INSTALAR
+Correção:
+- Botão ⏸/▶ novo no cabeçalho do YouTube, sempre visível com vídeo
+  tocando/pausado: pausa/toca para todo mundo.
+- O aviso some assim que o vídeo toca ou bufferiza, e só aparece
+  quando o autoplay está realmente bloqueado.
+- Clicar no aviso com o vídeo já tocando PAUSA para todos.
+- Tecla espaço (sem estar digitando) alterna pausar/tocar p/ todos.
+
+Instalação:
 1. Feche o servidor.
-2. Extraia este zip por cima da pasta do FST (sem apagar target,
-   data.json, uploads nem LIGAR-FST.bat).
+2. Extraia este zip por cima da pasta do FST (sobre a 2.19.2), sem
+   apagar target, data.json, uploads nem o LIGAR-FST.bat.
 3. Abra pelo LIGAR-FST.bat.
-4. Rode PUBLICAR-ATUALIZACAO.bat e digite 2.19.2.
-5. Confira no GitHub o verde e, no app, Configuracoes > Sobre
-   v2.19.2 dos dois lados.
+4. Rode o PUBLICAR-ATUALIZACAO.bat e publique a 2.19.3.
+5. Confira o verde no GitHub e o Sobre v2.19.3.
 
-O tauri.conf.json vai junto de novo (integro, chave publica real,
-windows vazio) so para garantir; a chave privada continua fora do
-zip, em %USERPROFILE%\.fst — nao apague.
+Teste rápido: coloque um vídeo, pause pelo ⏸ do cabeçalho, toque de
+novo pelo ▶; recarregue a página com vídeo tocando e confira que o
+aviso não fica sobre o vídeo tocando.

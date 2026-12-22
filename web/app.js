@@ -2680,6 +2680,19 @@ function ytPausedEventPlan(opts = {}) {
       (Number(opts.msSinceApply) || 0) < 15000) return "autoplay-blocked";
   return "user-pause";
 }
+// 2.19.3: botão/clique/espaço alternam para TODOS. Servidor tocando
+// = pausar (mesmo com autoplay bloqueado aqui: a intenção é pausar,
+// não "retomar"); servidor pausado = tocar. Overlay só quando o
+// servidor toca e o player local NÃO está tocando/buffering.
+function ytTogglePlan(opts = {}) {
+  if (!opts.hasCurrent) return "none";
+  return opts.serverPlaying ? "pause" : "play";
+}
+function ytOverlayShouldShow(opts = {}) {
+  if (!opts.hasCurrent || !opts.watching || !opts.serverPlaying) return false;
+  const ps = Number(opts.playerState);
+  return ps !== 1 && ps !== 3; // tocando/buffering: sem overlay
+}
 // Item 62: carregamento da API do player com prazo e tentativas
 // limitadas com espera crescente; esgotou, aviso com "tentar de novo"
 // manual (nunca trava em silêncio nem martela a rede).
@@ -13622,9 +13635,50 @@ function hideYtApiError() {
 }
 function showYtTapPlay() {
   const btn = $("yt-tap-play");
-  if (btn && layout.ytWatching && yt.server && yt.server.current &&
-      yt.server.playing && !yt.apiFailed)
+  let ps = -1;
+  try { ps = yt.player && yt.player.getPlayerState ? yt.player.getPlayerState() : -1; } catch {}
+  if (btn && !yt.apiFailed && ytOverlayShouldShow({
+      hasCurrent: !!(yt.server && yt.server.current),
+      watching: layout.ytWatching,
+      serverPlaying: !!(yt.server && yt.server.playing),
+      playerState: ps }))
     btn.classList.remove("hidden");
+  else if (btn) btn.classList.add("hidden");
+}
+// 2.19.3: botão ⏸/▶ do cabeçalho sempre reflete o estado do servidor
+function renderYtPlayPause() {
+  const btn = $("yt-playpause");
+  if (!btn) return;
+  const has = !!(yt.server && yt.server.current);
+  btn.classList.toggle("hidden", !has);
+  const playing = !!(has && yt.server.playing);
+  btn.textContent = playing ? "⏸" : "▶";
+  const label = playing ? "Pausar para todos" : "Tocar para todos";
+  btn.title = label; btn.dataset.tip = label;
+  btn.setAttribute("aria-label", label);
+}
+// 2.19.3: alterna para todos — funciona mesmo com o overlay de
+// autoplay bloqueado na tela (antes todo clique virava "retomar" e
+// não havia como pausar). Posição: a do player se houver, senão a
+// esperada do servidor.
+function toggleYtPlayPause() {
+  if (!yt.server || !yt.server.current) return;
+  const plan = ytTogglePlan({ hasCurrent: true,
+    serverPlaying: !!yt.server.playing });
+  let pos = ytExpectedPosition(yt.server);
+  try {
+    if (yt.ready && yt.player && yt.player.getCurrentTime)
+      pos = yt.player.getCurrentTime();
+  } catch {}
+  if (plan === "pause") {
+    hideYtTapPlay();
+    if (sendYtControl("pause", pos)) {
+      try { if (yt.player) yt.player.pauseVideo(); } catch {}
+    }
+  } else if (plan === "play") {
+    if (sendYtControl("play", pos)) resumeYtSynced();
+  }
+  renderYtPlayPause();
 }
 function hideYtTapPlay() {
   const btn = $("yt-tap-play");
@@ -13762,7 +13816,7 @@ function applyYtState(s, force, fromServer = false) {
     yt.pendingSeek = null;
     yt.lastEndedKey = null;
     yt.playedKey = null;
-    hideYtTapPlay(); hideYtApiError();
+    hideYtTapPlay(); hideYtApiError(); renderYtPlayPause();
     layout.ytWatching = true; // próximo vídeo aparece de novo
     if (layout.focusedKey === "yt") layout.focusedKey = null;
     $("yt-empty").classList.remove("hidden");
@@ -13775,6 +13829,7 @@ function applyYtState(s, force, fromServer = false) {
   const isNewVideo = s.current.video_id !== prevVideoId;
   if (isNewVideo) { yt.pendingSeek = null; yt.playedKey = null; }
   if (!s.playing) hideYtTapPlay(); // pausado p/ todos: sem aviso (61)
+  renderYtPlayPause();
   const itemKey = s.current.id || s.current.video_id;
   if (itemKey !== yt.lastEndedKey) yt.lastEndedKey = null;
   layout.ytPanelOpen = true;
@@ -13852,6 +13907,7 @@ function sendYtControl(action, positionSecs, playing) {
   }
   yt.appliedPlaying = yt.server ? !!yt.server.playing : yt.appliedPlaying;
   yt.applyingUntil = Date.now() + 1500;
+  renderYtPlayPause();
   return true;
 }
 // Skip/remover: trava até o próximo yt_state (clique duplo não pula
@@ -13892,6 +13948,13 @@ function onYtPlayerState(e) {
   }
   // eco da sincronização é ignorado; clique rápido no sentido
   // contrário dentro da janela é a pessoa e vale (último comando)
+  // 2.19.3: tocando/buffering esconde o overlay SEMPRE, mesmo se o
+  // evento for eco da sincronização (antes o eco retornava antes e o
+  // overlay ficava sobre o vídeo tocando, interceptando o clique)
+  if (e.data === S.PLAYING || e.data === S.BUFFERING) {
+    yt.playedKey = yt.server.current.id || yt.server.current.video_id;
+    hideYtTapPlay();
+  }
   if (ytStateEventIsEcho(e.data, yt.appliedPlaying, yt.applyingUntil, Date.now())) return;
   if (e.data === S.PLAYING) {
     yt.playedKey = yt.server.current.id || yt.server.current.video_id;
@@ -13947,9 +14010,11 @@ setInterval(() => {
     if (plan.action === "retry-play") {
       if (plan.showNotice) showYtTapPlay();
       if (!inWindow) resumeYtSynced();
-    } else if (!yt.server.playing || ps === YT.PlayerState.PLAYING) {
+    } else if (!yt.server.playing || ps === YT.PlayerState.PLAYING ||
+        ps === YT.PlayerState.BUFFERING) {
       hideYtTapPlay();
     }
+    renderYtPlayPause();
   }
 
   if (yt.lastPos !== null) {
@@ -16473,7 +16538,24 @@ function init() {
   });
   // item 61: clique é o gesto que libera o autoplay; retoma na
   // posição do servidor e o aviso some quando tocar (PLAYING)
+  $("yt-playpause").addEventListener("click", toggleYtPlayPause);
+  // espaço alterna p/ todos quando o YouTube está aberto e a pessoa
+  // não está digitando (nem num botão, onde espaço já clica)
+  document.addEventListener("keydown", (e) => {
+    if (e.code !== "Space" || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!yt.server || !yt.server.current || !layout.ytWatching) return;
+    const t = e.target;
+    if (t && (t.isContentEditable ||
+        ["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(t.tagName))) return;
+    e.preventDefault();
+    toggleYtPlayPause();
+  });
   $("yt-tap-play").addEventListener("click", () => {
+    // 2.19.3: se o vídeo já está tocando aqui, o clique no overlay
+    // PAUSA para todos (era o bug: todo clique retomava)
+    let ps = -1;
+    try { ps = yt.player && yt.player.getPlayerState ? yt.player.getPlayerState() : -1; } catch {}
+    if (ps === 1 || ps === 3) { toggleYtPlayPause(); return; }
     resumeYtSynced();
     setTimeout(() => {
       try {
