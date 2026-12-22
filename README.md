@@ -1659,9 +1659,9 @@ apelido; texto dos temas degradê/claro ficou legível.
 3. **Apertar para falar no navegador não é global.** A tecla/botão do mouse
    só funciona com a janela/aba do FST em foco e o cursor sobre a página;
    com o jogo em foco não chega. Para PTT **global** (jogo em foco), use o
-   **aplicativo de PC** da pasta `desktop/` (atalhos globais de teclado —
-   ver `desktop/README.md`; botão do mouse global não é suportado pelo
-   plugin de atalhos). Com o cursor sobre o vídeo do YouTube, o clique vai
+   **aplicativo de PC** da pasta `desktop/` (atalhos globais de teclado
+   e botão do mouse no apertar-para-falar — ver `desktop/README.md`;
+   mutar/ensurdecer globais são de teclado). Com o cursor sobre o vídeo do YouTube, o clique vai
    para o player (iframe) e pode não chegar ao PTT: tire o cursor de cima
    do vídeo para falar. Dica: deixe o FST num segundo monitor ou use
    atividade de voz jogando.
@@ -1715,7 +1715,7 @@ apelido; texto dos temas degradê/claro ficou legível.
      MANDE PARA OS AMIGOS:
 
      Link:  https://palavra-palavra-palavra.trycloudflare.com
-     Senha: gato-azul-42
+     Senha: gato-lobo-rio-estrela-cafe-ponte-1234
    ```
 
 3. **Mande o link + a senha** para os amigos (WhatsApp, Discord, onde for).
@@ -1728,7 +1728,7 @@ apelido; texto dos temas degradê/claro ficou legível.
 
 **Senha neste modo é obrigatória** (quem tem link + senha entra): se você
 não definiu `FST_SENHA`, o script gera uma senha forte e legível
-(4 palavras + número de 4 dígitos) só para aquela ligação e mostra
+(6 palavras + número de 4 dígitos) só para aquela ligação e mostra
 junto do link; se já definiu, usa a sua. Senha errada repetida gera
 espera progressiva (até 60s) por apelido tentado, sem trancar os
 amigos legítimos atrás do túnel. A senha
@@ -1737,10 +1737,14 @@ de **dono** (`FST_DONO_SENHA`, poderes de moderação 👑) é opcional e nunca
 
 ```bat
 @echo off
-set FST_SENHA=minhasenha
-set FST_DONO_SENHA=senhadodono
+set "FST_SENHA=minhasenha"
+set "FST_DONO_SENHA=senhadodono"
 call INICIAR-COM-LINK.bat
 ```
+
+Senha com `!...!` ou `%...%` não grave no atalho: o `.bat` expandiria
+esses trechos como variável. Deixe sem definir e digite na leitura
+oculta que o script oferece (a de dono), ou use a senha gerada.
 
 **Avisos honestos do modo link:**
 
@@ -1776,7 +1780,7 @@ release oficial em <https://github.com/cloudflare/cloudflared/releases>.
    `cloudflared` e rode:
 
    ```
-   cloudflared tunnel --url http://localhost:3000
+   cloudflared tunnel --url http://127.0.0.1:3000
    ```
 
 3. Ele mostra um link tipo `https://algo-aleatorio.trycloudflare.com`.
@@ -1823,8 +1827,8 @@ criar um arquivo `INICIAR-COM-SENHA.bat` assim:
 
 ```bat
 @echo off
-set FST_SENHA=minhasenha
-set FST_DONO_SENHA=senhadodono
+set "FST_SENHA=minhasenha"
+set "FST_DONO_SENHA=senhadodono"
 call INICIAR.bat
 ```
 

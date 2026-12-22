@@ -1,7 +1,12 @@
 "use strict";
-// Tela de configuração do FST desktop. Fala com o Rust por comandos Tauri
-// (get_config / save_config / connect). Sem bundler: usa o shim minimo
-// window.__TAURI__ injetado pelo Rust (withGlobalTauri desligado).
+// Telas locais do FST desktop: na janela principal, uma tela propria
+// de carregando (logo + procurando/conectando) enquanto busca o
+// servidor — a configuracao so aparece se a busca falhar de verdade
+// ou se o usuario clicar em Configuracoes. Na janela "config"
+// (bandeja, pedido explicito) a configuracao abre direto. Fala com o
+// Rust por comandos Tauri (get_config / save_config / connect). Sem
+// bundler: usa o shim minimo window.__TAURI__ injetado pelo Rust
+// (withGlobalTauri desligado).
 
 const invoke = window.__TAURI__.core.invoke;
 const $ = (id) => document.getElementById(id);
@@ -21,11 +26,78 @@ function marcarMexido(mapa, campo) {
   mapa.set(campo, (mapa.get(campo) || 0) + 1);
 }
 
+// --- Tela de carregando x configuracao ---------------------------
+// A configuracao nasce escondida no HTML (sem flash dela na janela
+// principal). So aparece: (a) na janela "config" da bandeja, que e
+// pedido explicito; (b) clique em Configuracoes na tela de
+// carregando; (c) falha de verdade apos a busca inicial (ver
+// revelarConfigSeBuscaFalhou). A busca continua rodando atras da
+// configuracao revelada — conectar navega p/ o servidor do mesmo
+// jeito, e "Voltar" retorna p/ a tela de procura.
+const BUSCA_TENTATIVAS_ATE_CONFIG = 4;
+let falhaJaRevelouConfig = false;
+
+function janelaPrincipal() {
+  try {
+    return window.__TAURI__.window.getCurrentWindow().label === "main";
+  } catch {
+    return false;
+  }
+}
+function mostrarCarregando() {
+  $("tela-carregando").hidden = false;
+  $("tela-config").hidden = true;
+}
+function mostrarConfig() {
+  $("tela-carregando").hidden = true;
+  $("tela-config").hidden = false;
+  // Voltar so faz sentido na principal (na "config" nao ha procura).
+  $("btn-voltar-carregando").hidden = !janelaPrincipal();
+}
+// Falha de verdade: depois de algumas tentativas sem servidor (ou
+// erro repetido), mostra a configuracao p/ conferir o endereco —
+// uma vez so. Se o usuario voltar p/ a tela de procura, a escolha
+// dele vale e a falha nao reabre a configuracao sozinha.
+function revelarConfigSeBuscaFalhou(tentativa) {
+  if (!janelaPrincipal() || falhaJaRevelouConfig ||
+      tentativa < BUSCA_TENTATIVAS_ATE_CONFIG) return false;
+  falhaJaRevelouConfig = true;
+  if (!$("tela-config").hidden) return false; // ja estava aberta
+  mostrarConfig();
+  return true;
+}
+// Titulo curto da tela de carregando a partir da mensagem completa
+// (que vai p/ o detalhe e p/ o #status da configuracao).
+function tituloCarregando(texto, erro) {
+  if (/Conectando|encontrado/.test(texto)) return "Conectando ao servidor…";
+  if (/Conferindo/.test(texto)) return "Conferindo o servidor…";
+  if (/servidor salvo/.test(texto)) return "Procurando o servidor salvo…";
+  if (/configuração/.test(texto)) return "Carregando…";
+  return erro ? "Ainda procurando o servidor…" : "Procurando o servidor…";
+}
 function setStatus(texto, erro) {
   const el = $("status");
   el.textContent = texto || "";
   el.className = erro ? "erro" : "ok";
+  // Espelha na tela de carregando: e ela que esta visivel enquanto
+  // procura/conecta, entao o estado tem que aparecer nela.
+  const detalhe = $("carregando-detalhe");
+  if (detalhe && texto) {
+    detalhe.textContent = texto;
+    detalhe.className = erro ? "erro" : "";
+    $("carregando-estado").textContent = tituloCarregando(texto, erro);
+  }
 }
+// Troca de tela ligada ja na carga do script (nao espera o init nem
+// o get_config): Configuracoes funciona mesmo se ler a config
+// falhar, e a janela "config" nao pisca a tela de carregando.
+function ligarTelas() {
+  $("btn-abrir-config").addEventListener("click", mostrarConfig);
+  $("btn-voltar-carregando").addEventListener("click", mostrarCarregando);
+  if (janelaPrincipal()) mostrarCarregando();
+  else mostrarConfig();
+}
+ligarTelas();
 
 function renderShortcuts() {
   document.querySelectorAll(".capture").forEach((btn) => {
@@ -104,6 +176,20 @@ function urlDoCampo() {
       .replace(/:\d+$/, "").replace(/^\[|\]$/g, "").toLowerCase();
     url = (hostPrivado(host) ? "http://" : "https://") + url;
   }
+  // Caminho colado junto (item 23): quem cola o link da barra do
+  // navegador traz /caminho?query#fragmento (e as vezes
+  // usuario:senha@). O Rust ja salvava so a origem, mas a PROVA
+  // daqui montava host/caminho/api/health e condenava servidor
+  // vivo, e o status ecoava a URL com token. Reduz p/ a origem
+  // ja no campo: prova, comparacao com o salvo e status veem o
+  // mesmo endereco que sera salvo. Invalido volta como veio, p/
+  // o Rust recusar com a mensagem dele.
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.origin;
+    }
+  } catch { /* o Rust valida e explica */ }
   return url;
 }
 const CAMPOS_FORM = {
@@ -375,7 +461,7 @@ async function tentarLinkAutomatico(geracao, tentativa) {
   buscaLinkAtiva = true;
   setStatus("Procurando o servidor… tentativa " + tentativa +
     ". Pode deixar aberto: conecto sozinho quando ele ligar " +
-    "(ou digite um endereço manual acima).");
+    "(ou abra Configurações para digitar um endereço manual).");
   let link = await detectarLinkAtual();
   if (geracao !== buscaLinkGeracao) return;
   if (!link && config.server_url && usaLinkDeTunel(config.server_url)) {
@@ -403,6 +489,11 @@ async function tentarLinkAutomatico(geracao, tentativa) {
         } catch (e) {
           setStatus("Achei o servidor, mas não consegui conectar: " + e +
             " Tentando de novo em breve…", true);
+          if (revelarConfigSeBuscaFalhou(tentativa)) {
+            setStatus("Achei o servidor, mas não consegui conectar: " + e +
+              " Continuo tentando sozinho; confira o endereço abaixo " +
+              "se quiser.", true);
+          }
           buscaLinkAtiva = true;
           agendarBusca(buscaLinkGeracao, tentativa + 1);
           return;
@@ -412,11 +503,23 @@ async function tentarLinkAutomatico(geracao, tentativa) {
       setStatus("Procurando o servidor… tentativa " + tentativa +
         ": link publicado, mas o servidor ainda não respondeu. " +
         "Nova busca em breve.");
+      if (revelarConfigSeBuscaFalhou(tentativa)) {
+        setStatus("Ainda não encontrei o servidor depois de " + tentativa +
+          " tentativas (link publicado, mas ele não respondeu). " +
+          "Continuo procurando sozinho e conecto quando ele ligar; " +
+          "se quiser, confira o endereço abaixo.", true);
+      }
     }
   } else if (geracao === buscaLinkGeracao) {
     setStatus("Procurando o servidor… tentativa " + tentativa +
       ": ele ainda não ligou ou o link não foi publicado. " +
       "Nova busca em breve — pode deixar aberto.");
+    if (revelarConfigSeBuscaFalhou(tentativa)) {
+      setStatus("Ainda não encontrei o servidor depois de " + tentativa +
+        " tentativas (ele ainda não ligou ou o link não foi " +
+        "publicado). Continuo procurando sozinho e conecto quando " +
+        "ele ligar; se quiser, confira o endereço abaixo.", true);
+    }
   }
   if (geracao !== buscaLinkGeracao) return;
   agendarBusca(geracao, tentativa + 1);
@@ -430,6 +533,11 @@ async function init() {
     setStatus("Não consegui ler a configuração: " + e +
       " Tentando de novo em breve…", true);
     initTentativas++;
+    // Erro repetido lendo a config e falha de verdade: mostra a
+    // configuracao (com o erro) em vez de girar p/ sempre.
+    if (initTentativas >= 3) {
+      revelarConfigSeBuscaFalhou(BUSCA_TENTATIVAS_ATE_CONFIG);
+    }
     setTimeout(init, buscaLinkIntervalo(initTentativas));
     return;
   }
@@ -470,7 +578,10 @@ async function reprovarServidorFixo(tentativa) {
   reprovaFixoAtiva = true;
   setStatus("O servidor salvo (" + url + ") ainda não respondeu. " +
     "Tentativa " + tentativa + ": conecto sozinho quando ele voltar, " +
-    "ou corrija o endereço acima.", true);
+    "ou corrija o endereço em Configurações.", true);
+  // Servidor fixo fora do ar apos a busca inicial: configuracao
+  // aparece p/ corrigir o endereco; a reprova continua atras dela.
+  revelarConfigSeBuscaFalhou(tentativa);
   if (await servidorResponde(url)) {
     if (enderecoEditadoManual) { reprovaFixoAtiva = false; return; }
     try {
@@ -646,12 +757,30 @@ function ligarBotoes() {
   window.addEventListener("keydown", (e) => {
     if (!capturingField) return;
     e.preventDefault();
-    if (e.key === "Escape") {
+    // Esc/Backspace/Delete (item 23, igual a pagina do FST): SO
+    // sem modificador eles cancelam/apagam. Com Ctrl/Alt/Shift/
+    // Win sao atalho de verdade (Ctrl+Escape, Shift+Delete) e
+    // caem no acceleratorFromEvent abaixo — antes cancelavam/
+    // apagavam e o combo nunca existia (o mapa de teclas dele
+    // era codigo morto p/ essas tres).
+    const semModificador = !e.ctrlKey && !e.altKey && !e.shiftKey &&
+      !e.metaKey;
+    if (e.key === "Escape" && semModificador) {
       capturingField = null;
       renderShortcuts();
       return;
     }
-    if (e.key === "Backspace" || e.key === "Delete") {
+    if ((e.key === "Backspace" || e.key === "Delete") &&
+        semModificador) {
+      // PTT de teclado precisa de tecla (igual a pagina): apagar
+      // aqui deixava o apertar-para-falar sem tecla em silencio.
+      // Mute/ensurdecer/mouse apagam normalmente.
+      if (capturingField === "ptt_shortcut") {
+        setStatus("O apertar-para-falar precisa de uma tecla: " +
+          "Backspace/Delete so apaga mutar/ensurdecer/mouse. " +
+          "Aperte outra tecla — ou Esc para cancelar.", true);
+        return;
+      }
       config[capturingField] = "";
       marcarMexido(atalhosMexidos, capturingField);
       capturingField = null;

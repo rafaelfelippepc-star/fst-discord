@@ -2,46 +2,81 @@
 # npm, Dockerfile e imagens do compose sao pinados; o Dependabot
 # abre PR de atualizacao p/ revisar (nada entra sozinho — a suite
 # do publicar-app.yml roda no PR e a release continua manual).
+#
+# Agrupamento (item 22): minor/patch vao agrupados num PR so por
+# ecossistema. Major NUNCA vai junto com minor/patch (um major
+# quebrado segurava todas as correcoes) e major avulso vem sozinho
+# p/ revisar/isolar a quebra — exceto familia que so anda junta:
+# tauri + plugins (major de um sem os outros nem compila) e
+# axum/hyper/tower idem, agrupados entre si.
+# Limite de PRs abertos conta o grupo como 1: teto maior que o
+# numero de grupos p/ major pendente nao bloquear o grupo de
+# minor/patch da semana seguinte. Dias escalonados p/ nao cair
+# tudo no mesmo dia.
+# Pins que o Dependabot NAO enxerga (revisar na mao, juntos):
+# rust-toolchain.toml + toolchain do workflow + rust: do
+# Dockerfile (mesma versao), node-version do workflow/.nvmrc e
+# cloudflared (versao+SHA nos INICIAR-COM-LINK.bat/.sh).
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 3
+      day: monday
+    open-pull-requests-limit: 5
     groups:
-      actions:
+      actions-minor-patch:
         patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 3
+      day: tuesday
+    open-pull-requests-limit: 5
     groups:
-      servidor:
+      servidor-minor-patch:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+      servidor-axum-major:
+        patterns: ["axum", "hyper", "hyper-util", "tower"]
+        update-types: ["major"]
   - package-ecosystem: cargo
     directory: /desktop/src-tauri
     schedule:
       interval: weekly
-    open-pull-requests-limit: 3
+      day: wednesday
+    open-pull-requests-limit: 5
     groups:
-      desktop:
+      desktop-minor-patch:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+      desktop-tauri-major:
+        patterns: ["tauri", "tauri-build", "tauri-plugin-*"]
+        update-types: ["major"]
   - package-ecosystem: npm
     directory: /desktop
     schedule:
       interval: weekly
-    open-pull-requests-limit: 2
+      day: thursday
+    open-pull-requests-limit: 3
+    groups:
+      npm-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+  # Imagens NAO agrupadas: rust/debian (Dockerfile) e caddy/coturn
+  # (compose) sao trocas independentes; uma quebrada nao segura a
+  # outra. Digest+tag andam juntos no mesmo PR de cada imagem.
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 2
+      day: friday
+    open-pull-requests-limit: 3
   - package-ecosystem: docker-compose
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 2
+      day: friday
+    open-pull-requests-limit: 3

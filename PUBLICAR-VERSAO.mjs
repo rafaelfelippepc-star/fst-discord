@@ -59,7 +59,7 @@ const PUBLICAVEIS_EXATOS = new Set([
 const PUBLICAVEIS_PADROES = [
   /^desktop\/src-tauri\/capabilities\/[a-z0-9-]+\.json$/,
   /^desktop\/src-tauri\/icons\/[A-Za-z0-9@._-]+\.(png|ico)$/,
-  /^desktop\/src\/[A-Za-z0-9._-]+\.(html|js|css)$/,
+  /^desktop\/src\/[A-Za-z0-9._-]+\.(html|js|css|png)$/,
   /^web\/[A-Za-z0-9._-]+\.(html|js|css|png|webmanifest|txt|wasm)$/,
   /^testes-[a-z0-9-]+\.mjs$/,
 ];
@@ -359,7 +359,20 @@ function tauriMigrado() {
   // NSIS, targets extras). windows=[] e nsis presente tambem
   // sao estruturais (janela nasce em codigo; updater precisa).
   j.app.withGlobalTauri = false;
-  j.app.security = j.app.security || {};
+  if (!j.app.security || typeof j.app.security !== "object" ||
+      Array.isArray(j.app.security)) {
+    j.app.security = {};
+  }
+  // Item 27: assetProtocol antigo (enable + scope largo) sobrevivia
+  // a migracao e a pagina remota podia ler arquivo local via
+  // asset:// — o app nao usa o protocolo, entao ele nasce DESLIGADO
+  // e sem escopo. Irmaos da mesma classe: capabilities inline
+  // gravadas no conf (permissao extra p/ a pagina, fora dos
+  // arquivos de capabilities/) e dangerousDisableAssetCspModification
+  // (desliga o reforco de CSP do Tauri) tambem nao sobrevivem.
+  j.app.security.assetProtocol = { enable: false, scope: [] };
+  delete j.app.security.capabilities;
+  j.app.security.dangerousDisableAssetCspModification = false;
   j.app.security.csp =
     "default-src 'self' tauri: http://tauri.localhost; " +
     "script-src 'self'; style-src 'self'; " +
@@ -751,6 +764,11 @@ function guardas() {
         if (tab < 0) continue;
         const meta = entrada.slice(0, tab).trim().split(/\s+/);
         const oid = meta[2];
+        // rel ANTES do ramo symlink/gitlink (item 6): usar rel na
+        // mensagem antes do const era TDZ — a guarda morria com
+        // ReferenceError sem dizer arquivo/commit, em vez de barrar
+        // o link com a mensagem certa.
+        const rel = entrada.slice(tab + 1);
         if (meta[0] === "120000" || meta[0] === "160000") {
           problemas.push(
             `${rel} em commit ${commit.slice(0, 8)} (link ` +
@@ -759,7 +777,6 @@ function guardas() {
         }
         const tamanho = /^\d+$/.test(meta[3] || "")
           ? Number(meta[3]) : NaN;
-        const rel = entrada.slice(tab + 1);
         if (!ignorado(rel) && !publicavel(rel)) {
           problemas.push(
             `${rel} em commit ${commit.slice(0, 8)} (fora da allowlist)`);
@@ -1188,6 +1205,10 @@ function verificarAssinaturaMinisign(pubkey, assinatura, bytes, instalador) {
   }
   const trusted = linhas[2].slice("trusted comment: ".length);
   const arquivoAssinado = (trusted.match(/\bfile:\s*(\S+)/) || [])[1];
+  // item 27 (pos-2.26.0): trusted comment sem file: nao confere
+  if (instalador && !arquivoAssinado) {
+    erro("trusted comment sem file: (nao diz o que foi assinado)");
+  }
   if (instalador && arquivoAssinado && arquivoAssinado !== instalador) {
     erro(`assinatura e do arquivo ${arquivoAssinado}, nao de ${instalador}`);
   }
@@ -1345,6 +1366,19 @@ function conferirRelease(versao, donoRepo, pasta) {
   const urlEsperada =
     `https://github.com/${donoRepo}/releases/download/v${versao}/` +
     encodeURIComponent(instalador);
+  // item 27: pub_date valida e plausivel; so a plataforma
+  // windows; notes texto (latest adulterado nao promove)
+  const pubDate = Date.parse(latest.pub_date || "");
+  if (!Number.isFinite(pubDate) ||
+      pubDate < Date.parse("2020-01-01T00:00:00Z") ||
+      pubDate > Date.now() + 24 * 60 * 60 * 1000 ||
+      (latest.notes !== undefined &&
+        typeof latest.notes !== "string") ||
+      Object.keys(latest.platforms || {}).length !== 1) {
+    throw new Error(
+      "latest.json nao confere (pub_date/plataformas/notes); " +
+      "nao promovo. Refaça a assinatura/latest.json.");
+  }
   if (latest.version !== versao || !plataforma ||
       plataforma.url !== urlEsperada ||
       plataforma.signature !== assinatura) {

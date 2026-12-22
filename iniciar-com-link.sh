@@ -153,6 +153,14 @@ preparar_cloudflared() {
   find "$PASTA_FERRAMENTAS" -maxdepth 1 \
     \( -name '.cloudflared-bin.*' -o -name '.download-*' \) \
     -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
+  # Teto dos logs (item 25): log do tunel tem sufixo unico por
+  # ligacao ($$) e nada apagava os antigos — a rotacao por tamanho
+  # so olhava o arquivo DESTA ligacao, que nasce vazio. Velho
+  # (>7 dias) sai; o desta ligacao e recente e fica.
+  find "$PASTA_FERRAMENTAS" -maxdepth 1 \
+    \( -name 'cloudflared-*.log' -o -name 'cloudflared-*.log.1' \
+       -o -name 'servidor-*.log' -o -name 'fst-vigia-heartbeat-*.txt' \) \
+    -mmin +10080 -exec rm -f {} + 2>/dev/null || true
   local asset esperado
   asset="$(asset_cloudflared "$(uname -s)" "$(uname -m)")"
   if [ -z "$asset" ]; then

@@ -123,7 +123,10 @@ if not defined FST_DONO_SENHA (
   rem trunca no meio ("delims= eol=" cortava no 1o espaco/e/o/l/=,
   rem auditoria pos-2.21.2 grave); digitou-mas-perdeu vira erro,
   rem nunca "segue sem dono" em silencio.
-  for /f "delims=" %%S in ('powershell -NoProfile -Command "$s=Read-Host 'Quer definir senha de dono agora? Digite (oculto) e Enter (ou so Enter para pular)' -AsSecureString; 'OK:' + [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))"') do set "DONO_TMP=%%S"
+  rem Captura em sub-rotina SEM delayed expansion (item 8): senha
+  rem de dono com !...! truncava na substituicao do %%S com ela
+  rem ligada. Ver :ler_senha_dono no fim do arquivo.
+  call :ler_senha_dono
   if not defined DONO_TMP (
     echo [ERRO] Nao consegui ler a senha de dono ^(PowerShell indisponivel^).
     echo        Nao vou seguir sem dono em silencio: defina
@@ -187,6 +190,12 @@ if /i not "%PROCESSOR_ARCHITECTURE%"=="AMD64" if /i not "%PROCESSOR_ARCHITEW6432
 set "CF_VERSAO=2026.12.2"
 set "CF_SHA256=6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264"
 if not exist "ferramentas" mkdir "ferramentas"
+rem Teto dos logs (item 25): cada ligacao cria logs/heartbeat com
+rem sufixo unico e nada apagava — ferramentas\ crescia p/ sempre.
+rem Velho (>7 dias) ou grande e nao-recente (>5 MB e >1 dia) sai;
+rem log de ligacao concorrente viva e recente e fica (arquivo
+rem aberto nem apaga no Windows, o SilentlyContinue cobre).
+powershell -NoProfile -Command "Get-ChildItem 'ferramentas' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(cloudflared|servidor|fst-vigia-heartbeat)-.*\.(log|txt)$' -and ($_.LastWriteTime -lt (Get-Date).AddDays(-7) -or ($_.Length -gt 5MB -and $_.LastWriteTime -lt (Get-Date).AddDays(-1))) } | Remove-Item -Force -ErrorAction SilentlyContinue"
 set "TUNEL_OK=1"
 if "!TUNEL_ARQ_OK!"=="0" (
   echo [AVISO] Windows %PROCESSOR_ARCHITECTURE%: cloudflared fixado e amd64,
@@ -309,7 +318,7 @@ if not defined SERVIDOR_PID (
   pause
   exit /b 1
 )
-for /f "delims=" %%C in ('powershell -NoProfile -Command "(Get-Process -Id !SERVIDOR_PID!).StartTime.Ticks"') do set "SERVIDOR_CRIADO=%%C"
+for /f "delims=" %%C in ('powershell -NoProfile -Command "try { (Get-Process -Id !SERVIDOR_PID! -ErrorAction Stop).StartTime.Ticks } catch { }"') do set "SERVIDOR_CRIADO=%%C"
 echo Servidor no ar em http://localhost:%PORTA% ^(para voce, PID !SERVIDOR_PID!, confirmado^).
 
 rem --- sobe o tunel HTTPS ---
@@ -348,7 +357,7 @@ if "!TUNEL_OK!"=="1" (
     )
   )
   set "TUNEL_CRIADO="
-  if defined TUNEL_PID for /f "delims=" %%C in ('powershell -NoProfile -Command "(Get-Process -Id !TUNEL_PID!).StartTime.Ticks"') do set "TUNEL_CRIADO=%%C"
+  if defined TUNEL_PID for /f "delims=" %%C in ('powershell -NoProfile -Command "try { (Get-Process -Id !TUNEL_PID! -ErrorAction Stop).StartTime.Ticks } catch { }"') do set "TUNEL_CRIADO=%%C"
   echo Abrindo o tunel HTTPS ^(pode levar alguns segundos^)...
   for /L %%i in (1,1,45) do (
     if not defined LINK (
@@ -413,7 +422,7 @@ set "PAI_CRIADO="
 rem O pai do PowerShell e o cmd /c do for; o avo e o cmd deste .bat.
 rem Junto vai o instante de criacao: PID reutilizado por outro
 rem processo nao e confundido com esta janela pelo vigia.
-for /f "tokens=1,2 delims=|" %%P in ('powershell -NoProfile -Command "$pai=(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId; $avo=(Get-CimInstance Win32_Process -Filter \"ProcessId=$pai\").ParentProcessId; $proc=Get-Process -Id $avo -ErrorAction SilentlyContinue; if ($proc) { \"$avo|$($proc.StartTime.Ticks)\" }"') do ( set "PAI_PID=%%P" & set "PAI_CRIADO=%%Q" )
+for /f "tokens=1,2 delims=|" %%P in ('powershell -NoProfile -Command "$pai=(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId; $avo=(Get-CimInstance Win32_Process -Filter \"ProcessId=$pai\").ParentProcessId; $proc=Get-Process -Id $avo -ErrorAction SilentlyContinue; if ($proc) { $ticks=''; try { $ticks=$proc.StartTime.Ticks } catch { }; \"$avo|$ticks\" }"') do ( set "PAI_PID=%%P" & set "PAI_CRIADO=%%Q" )
 rem Heartbeat da supervisao (item 30): pai cmd de cmd /k nunca
 rem morre; o vigia usa este arquivo renovado como prova de vida.
 rem Nome UNICO desta ligacao (item 15): heartbeat fixo era
@@ -555,13 +564,13 @@ rem Redescobre o PID do tunel (item 9): executavel exato + linha
 rem de comando desta porta, o mais novo.
 :descobre_tunel
 for /f "delims=" %%P in ('powershell -NoProfile -Command "$exe=(Resolve-Path 'ferramentas\cloudflared.exe').Path; Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.ExecutablePath -eq $exe -and $_.CommandLine -like '*tunnel --url http://127.0.0.1:%PORTA% *' } | Sort-Object CreationDate -Descending | Select-Object -First 1 -ExpandProperty ProcessId"') do set "TUNEL_PID=%%P"
-if defined TUNEL_PID for /f "delims=" %%C in ('powershell -NoProfile -Command "(Get-Process -Id !TUNEL_PID!).StartTime.Ticks"') do set "TUNEL_CRIADO=%%C"
+if defined TUNEL_PID for /f "delims=" %%C in ('powershell -NoProfile -Command "try { (Get-Process -Id !TUNEL_PID! -ErrorAction Stop).StartTime.Ticks } catch { }"') do set "TUNEL_CRIADO=%%C"
 goto :eof
 
 rem PID ainda e o nosso processo? %1=PID %2=exe relativo
 rem %3=instante de criacao (Ticks, pode ser vazio).
 :pid_nosso
-powershell -NoProfile -Command "$exe=(Resolve-Path '%~2').Path; $p=Get-Process -Id %~1 -ErrorAction SilentlyContinue; if ($p -and $p.Path -eq $exe -and ('%~3' -eq '' -or "$($p.StartTime.Ticks)" -eq '%~3')) { exit 0 } else { exit 1 }"
+powershell -NoProfile -Command "try { $exe=(Resolve-Path '%~2').Path; $p=Get-Process -Id %~1 -ErrorAction SilentlyContinue; $ticks=''; if ($p) { try { $ticks=\"$($p.StartTime.Ticks)\" } catch { } }; if ($p -and $p.Path -eq $exe -and ('%~3' -eq '' -or $ticks -eq '' -or $ticks -eq '%~3')) { exit 0 } else { exit 1 } } catch { exit 1 }"
 goto :eof
 
 rem Encerra fst.exe desta ligacao (nao estavam na foto inicial)
@@ -571,3 +580,15 @@ for /f "delims=" %%P in ('powershell -NoProfile -Command "$exe=(Resolve-Path 'ta
   if errorlevel 1 taskkill /PID %%P /T /F >nul 2>nul
 )
 goto :eof
+
+rem --- sub-rotina: le a senha de dono oculta p/ DONO_TMP (item 8) ---
+rem Delayed expansion DESLIGADA so nesta captura: o %%S com !...! na
+rem senha nao e expandido. A devolucao usa o truque classico
+rem endlocal & set "%VAR%": a linha e lida ainda com delayed
+rem desligada, entao ! e % da senha sobrevivem inteiros.
+:ler_senha_dono
+setlocal DisableDelayedExpansion
+for /f "delims=" %%S in ('powershell -NoProfile -Command "$s=Read-Host 'Quer definir senha de dono agora? Digite (oculto) e Enter (ou so Enter para pular)' -AsSecureString; 'OK:' + [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))"') do set "DONO_TMP=%%S"
+if not defined DONO_TMP ( endlocal & exit /b 1 )
+endlocal & set "DONO_TMP=%DONO_TMP%"
+exit /b 0

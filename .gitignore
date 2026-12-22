@@ -30,6 +30,10 @@ id_ed25519*
 .npmrc
 *.zip
 coturn.conf
+# Temporario do gerar_coturn_conf (item 25): tem o segredo do TURN;
+# morto no meio, nao pode ir p/ o repo (so coturn.conf era ignorado,
+# coturn.conf.tmp.XXXXXX nao casava com *.tmp).
+coturn.conf.tmp.*
 *.bak-fst
 tauri.conf.json.bak-fst
 *.sig

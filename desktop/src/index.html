@@ -3,11 +3,28 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>FST — Configurações do aplicativo</title>
+<title>FST</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<main>
+<!-- Tela inicial da janela principal: carregando/procurando. A
+     configuracao (abaixo) nasce escondida e so aparece se a busca
+     falhar de verdade ou se o usuario clicar em Configuracoes.
+     Na janela "config" (bandeja) o main.js troca p/ a configuracao
+     ja na carga do script, antes do primeiro desenho util. -->
+<div id="tela-carregando">
+  <img class="logo-carregando" src="logo.png" alt="FST" width="112" height="112">
+  <h1 class="titulo-carregando">FST</h1>
+  <div class="spinner" aria-hidden="true"></div>
+  <p id="carregando-estado">Procurando o servidor…</p>
+  <p id="carregando-detalhe" aria-live="polite">Pode deixar aberto:
+  conecto sozinho quando o servidor ligar.</p>
+  <button id="btn-abrir-config" class="link-discreto" type="button">Configurações</button>
+</div>
+
+<main id="tela-config" hidden>
+  <button id="btn-voltar-carregando" class="link-discreto" type="button" hidden>
+    ← Voltar para a tela de procura</button>
   <h1>FST <span>aplicativo de PC</span></h1>
   <p class="sub">Janela própria para o seu servidor FST, com atalhos
   <strong>globais</strong> de teclado e mouse — funcionam com o jogo em foco.</p>

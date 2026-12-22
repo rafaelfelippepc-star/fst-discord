@@ -98,7 +98,8 @@ const api = new Function(
   " SPACE_LOCAL_ACTION_SELECTOR, ytSpaceShouldToggle, emojiPanelNextIndex," +
   " avatarInitial, adminChannelsOrdered, settingsInstantApply," +
   " PROFILE_IMAGE_SOURCE_MAX_BYTES, profileImageSourceCheck," +
-  " decodedImageSizeCheck, imageHeaderSize, cutText, voiceStateLabel };"
+  " decodedImageSizeCheck, imageHeaderSize, cutText, voiceStateLabel," +
+  " normalizeSavedPins, savedPinFor, withSavedPin, isAnimatedImageName };"
 )();
 
 let passed = 0, failed = 0;
@@ -189,7 +190,8 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   avatarInitial, adminChannelsOrdered, settingsInstantApply,
   PROFILE_IMAGE_SOURCE_MAX_BYTES, profileImageSourceCheck,
   decodedImageSizeCheck, imageHeaderSize, foldText, cutText,
-  voiceStateLabel } = api;
+  voiceStateLabel, normalizeSavedPins, savedPinFor, withSavedPin,
+  isAnimatedImageName } = api;
 
 // --- qualidade da conexão ---
 check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
@@ -794,7 +796,7 @@ check("cliente: historico em voo, placeholder some, dedup por id",
     .every((n) => app.includes(n)));
 check("cliente: codigo pessoal so grava apos pin_updated/welcome",
   ["let pendingPinUpdate = null", "function finishPinUpdate(confirmed)",
-   "pendingLoginPin = pinDigitado"]
+   "pendingLoginPin = state.pinCode"]
     .every((n) => app.includes(n)));
 check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   ["micTestStarting", "testCamStarting", "gen !== testCamGen",
@@ -4991,6 +4993,257 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     inst.includes("ipv4_publico_valido") && inst.includes("DOCKER-USER") &&
     link.includes("fst-vigia-heartbeat-!LOG_SUFIXO!.txt") &&
     link.includes("-Porta %PORTA%"));
+}
+
+// Pós-2.26.0 cliente: itens 3,4,5,16,17,18,19,20,21,28,29,30
+{
+  const norm=(f)=>fs.readFileSync(path.join(dir,f),"utf8").replace(/\r\n/g,"\n");
+  const app=norm("web/app.js"), css=norm("web/style.css"),
+    html=norm("web/index.html"), manifest=norm("web/manifest.webmanifest");
+  check("pos-2.26 cliente (3) PIN lembrado por apelido",
+    savedPinFor(normalizeSavedPins(null, "segredo", "Rafael"), "rafael") === "segredo" &&
+    savedPinFor(normalizeSavedPins(null, "segredo", ""), "rafael") === "" &&
+    savedPinFor(withSavedPin({ rafael: "a" }, "Bia", "b"), "rafael") === "a" &&
+    savedPinFor(withSavedPin({ rafael: "a" }, "Rafael", ""), "rafael") === "" &&
+    app.includes('storeSavedPin(plan.nick, plan.pin)') &&
+    app.includes('state.pinCode = savedPinFor(savedPins, newNick)') &&
+    !app.includes('fstStorage.setItem("fst-pin",'));
+  check("pos-2.26 cliente (4) RNNoise fallback reaplica supressao comum",
+    app.includes("reapplyCommonNoiseSuppression(") &&
+    app.includes("onFallback ? onFallback()") &&
+    app.includes("seguindo sem supressão de ruído"));
+  check("pos-2.26 cliente (5) busca de canal declara escopo",
+    app.includes("Buscar nas mensagens carregadas") &&
+    app.includes("search-scope") &&
+    !app.includes("Busca nas mensagens guardadas deste canal") &&
+    html.includes("Buscar nas mensagens já carregadas deste canal"));
+  check("pos-2.26 cliente (16) rascunho na posicao do template DM/canal",
+    app.includes('row.querySelector(".dm-info > .dm-name")') &&
+    app.includes('primary.querySelector(":scope > .badge")') &&
+    !app.includes('":scope > .dm-info > .dm-name"'));
+  check("pos-2.26 cliente (17) aria-current/labels/iframe title",
+    app.includes('aria-current="page"') &&
+    app.includes('aria-label="Desafixar mensagem de') &&
+    app.includes('frame.title = "Player do YouTube juntos"') &&
+    html.includes('aria-current="page"'));
+  check("pos-2.26 cliente (18) selos Chat/fixadas teto 99+",
+    app.includes("badge.textContent = unreadBadgeLabel(layout.chatUnread)") &&
+    app.includes("badge.textContent = unreadBadgeLabel(n)") &&
+    unreadBadgeLabel(150) === "99+");
+  check("pos-2.26 cliente (19) textos nao envelhecem admin/compositor/vazio",
+    app.includes("dados de ${snapTime}") &&
+    !app.includes("· atualizado agora") &&
+    app.includes("function syncDestHeader()") &&
+    app.includes("syncDestHeader(); // (19)"));
+  check("pos-2.26 cliente (20) cabecalho <=380 toque sem roubar vizinho",
+    css.includes("@media (max-width: 380px) {\n  #chat-header .head-btn { width: 38px; height: 40px; }") &&
+    css.includes("width: calc(100% + 2px); height: max(100%, 44px);"));
+  check("pos-2.26 cliente (21) reduzir animacoes congela GIF/WebP",
+    isAnimatedImageName("foto.GIF?x=1") && isAnimatedImageName("/u/a.webp") &&
+    !isAnimatedImageName("foto.png") &&
+    app.includes("function freezeAnimatedImage(img)") &&
+    app.includes("data-animated-src"));
+  check("pos-2.26 cliente (28) slider grava com debounce",
+    app.includes("function saveSettingsDebounced()") &&
+    app.includes("flushSettingsSave();") &&
+    !app.includes("sliderSaveTimer"));
+  check("pos-2.26 cliente (29) selo da gaveta coalescido",
+    app.includes("function scheduleDrawerBadge()") &&
+    app.includes("scheduleDrawerBadge();\n}"));
+  check("pos-2.26 cliente (30) manifest seguro sem screenshot fabricado",
+    manifest.includes('"shortcuts"') &&
+    manifest.includes('"display_override"') &&
+    !manifest.includes('"screenshots"') &&
+    !html.includes('rel="preload" href="style.css"') &&
+    html.includes('<template id="tpl-settings-modal">') &&
+    html.includes('<template id="tpl-admin-modal">'));
+}
+
+// pos-2.26.0 desktop/scripts/infra (6/7/8/22/23/24/25/26/27/34)
+{
+  const norm=(f)=>fs.readFileSync(path.join(dir,f),"utf8").replace(/\r\n/g,"\n");
+  const pub=norm("PUBLICAR-VERSAO.mjs"), inst=norm("instalar-na-nuvem.sh"),
+    iniciar=norm("INICIAR.bat"), linkBat=norm("INICIAR-COM-LINK.bat"),
+    linkSh=norm("iniciar-com-link.sh"), vigia=norm("PUBLICAR-LINK.ps1"),
+    desk=norm("desktop/src-tauri/src/main.rs"), deskJs=norm("desktop/src/main.js"),
+    dep=norm(".github/dependabot.yml"), wf=norm(".github/workflows/publicar-app.yml"),
+    gitign=norm(".gitignore"), readme=norm("README.md"),
+    conf=norm("desktop/src-tauri/tauri.conf.json"),
+    cap=norm("desktop/src-tauri/capabilities/default.json"),
+    buildRs=norm("desktop/src-tauri/build.rs");
+  const arvore=pub.slice(pub.indexOf("for (const entrada of arvore"));
+  check("pos-2.26 (6) guardas symlink/gitlink sem TDZ, arquivo+commit",
+    arvore.indexOf("const rel = entrada.slice(tab + 1);") <
+      arvore.indexOf('meta[0] === "120000"') &&
+    arvore.includes("em commit ${commit.slice(0, 8)} (link "));
+  check("pos-2.26 (7) .env aspas duplas do instalador valida na rodada seguinte",
+    inst.includes("aspas duplas com") &&
+    inst.includes('valor_senha="${linha_senha#*=}"'));
+  check("pos-2.26 (8) senha .bat sem delayed expansion na captura",
+    iniciar.includes("call :ler_senha_lan") &&
+    linkBat.includes("call :ler_senha_dono") &&
+    iniciar.includes("setlocal DisableDelayedExpansion") &&
+    linkBat.includes("setlocal DisableDelayedExpansion") &&
+    iniciar.includes('endlocal & set "SENHA_TMP=%SENHA_TMP%"') &&
+    linkBat.includes('endlocal & set "DONO_TMP=%DONO_TMP%"'));
+  check("pos-2.26 (22) dependabot minor/patch agrupado, major isolado/familia",
+    dep.includes("actions-minor-patch") &&
+    dep.includes("desktop-tauri-major") &&
+    dep.includes("servidor-axum-major") &&
+    dep.includes("open-pull-requests-limit: 5") &&
+    !dep.includes("patterns: [\"*\"]\n  - package-ecosystem"));
+  check("pos-2.26 (23) desktop prova https, caminho colado, Esc/Del atalho",
+    desk.includes("servidor salvo https: tela local prova") &&
+    deskJs.includes("return parsed.origin;") &&
+    deskJs.includes("semModificador") &&
+    deskJs.includes('capturingField === "ptt_shortcut"'));
+  check("pos-2.26 (24) vigia StartTime com try/catch",
+    vigia.includes("function CriadoTicks") &&
+    vigia.includes("try { return \"$($Proc.StartTime.Ticks)\" } catch") &&
+    linkBat.includes("try { (Get-Process -Id !SERVIDOR_PID!") &&
+    linkBat.includes("$ticks -eq ''"));
+  check("pos-2.26 (25) coturn.conf.tmp ignorado e logs com teto",
+    gitign.includes("coturn.conf.tmp.*") &&
+    inst.includes("coturn.conf.tmp.*") &&
+    linkBat.includes("Get-ChildItem 'ferramentas'") &&
+    linkSh.includes("-mmin +10080"));
+  check("pos-2.26 (26) README mouse global/senha/localhost certos",
+    !readme.includes("botão do mouse global não é suportado") &&
+    readme.includes("(6 palavras + número de 4 dígitos)") &&
+    readme.includes("cloudflared tunnel --url http://127.0.0.1:3000"));
+  check("pos-2.26 (27) assetProtocol desligado na migracao e no conf",
+    pub.includes("j.app.security.assetProtocol = { enable: false, scope: [] };") &&
+    pub.includes("delete j.app.security.capabilities;") &&
+    conf.includes('"assetProtocol"') && conf.includes('"enable": false'));
+  const passoDesktop=wf.slice(wf.indexOf("- name: Testar o app de PC"));
+  check("pos-2.26 (34) CI cargo desktop condicional, timeouts, docs PR, sem open_config",
+    passoDesktop.slice(0,300).includes("if: needs.preparar.outputs.bundle == 'true'") &&
+    (wf.match(/timeout-minutes:/g)||[]).length >= 25 &&
+    wf.includes("pull_request:\n    paths-ignore:") &&
+    !wf.includes("docker compose up") &&
+    !desk.includes("fn open_config(") &&
+    !buildRs.includes('"open_config"') &&
+    !cap.includes("allow-open-config") &&
+    desk.includes("fn open_config_window"));
+}
+
+// Tela inicial do app de PC: carregando proprio (logo + procurando/
+// conectando), configuracao so em falha de verdade ou pedido explicito
+{
+  const norm=(f)=>fs.readFileSync(path.join(dir,f),"utf8").replace(/\r\n/g,"\n");
+  const html=norm("desktop/src/index.html"), css=norm("desktop/src/style.css"),
+    js=norm("desktop/src/main.js");
+  check("desktop carregando: tela propria antes da config, config nasce escondida",
+    html.indexOf('id="tela-carregando"') > -1 &&
+    html.indexOf('id="tela-carregando"') < html.indexOf('id="tela-config"') &&
+    html.includes('<main id="tela-config" hidden>') &&
+    html.includes('src="logo.png"') &&
+    html.includes('id="carregando-estado">Procurando o servidor…') &&
+    html.includes('id="carregando-detalhe"') &&
+    html.includes('class="spinner"') &&
+    html.includes('id="btn-abrir-config"') &&
+    html.includes('id="btn-voltar-carregando"'));
+  check("desktop carregando: logo embutida e a mesma do servidor (256px)",
+    fs.readFileSync(path.join(dir,"desktop/src/logo.png"))
+      .equals(fs.readFileSync(path.join(dir,"web/logo.png"))) &&
+    // sem isto a allowlist barrava o logo.png na publicacao
+    norm("PUBLICAR-VERSAO.mjs")
+      .includes("/^desktop\\/src\\/[A-Za-z0-9._-]+\\.(html|js|css|png)$/"));
+  check("desktop carregando: css spinner/reduced-motion/hidden/discreto",
+    css.includes("[hidden] { display: none !important; }") &&
+    css.includes("@keyframes girar") &&
+    css.includes("prefers-reduced-motion") &&
+    css.includes("button.link-discreto"));
+  check("desktop carregando: principal carrega, janela config abre config",
+    js.includes('getCurrentWindow().label === "main"') &&
+    js.includes("if (janelaPrincipal()) mostrarCarregando();") &&
+    js.includes("else mostrarConfig();") &&
+    // ligado na carga do script, nao so no init/get_config
+    js.indexOf("ligarTelas();") < js.indexOf("async function init()") &&
+    js.includes('$("btn-abrir-config").addEventListener("click", mostrarConfig)') &&
+    js.includes('$("btn-voltar-carregando").addEventListener("click", mostrarCarregando)'));
+  check("desktop carregando: config so apos falha repetida, uma vez so",
+    js.includes("const BUSCA_TENTATIVAS_ATE_CONFIG = 4;") &&
+    js.includes("tentativa < BUSCA_TENTATIVAS_ATE_CONFIG") &&
+    js.includes("falhaJaRevelouConfig = true;") &&
+    (js.match(/revelarConfigSeBuscaFalhou\(tentativa\)/g)||[]).length >= 4 &&
+    js.includes("initTentativas >= 3"));
+  check("desktop carregando: status espelhado com titulo claro",
+    js.includes('$("carregando-detalhe")') &&
+    js.includes('"Conectando ao servidor…"') &&
+    js.includes('"Procurando o servidor salvo…"') &&
+    js.includes('"Ainda procurando o servidor…"'));
+  check("desktop carregando: busca/prova/manual/atalhos preservados",
+    js.includes("detectarLinkAtual()") &&
+    js.includes("servidorResponde(link)") &&
+    js.includes('invoke("connect", { url: link })') &&
+    js.includes("retomarBuscaLink") &&
+    js.includes("reprovarServidorFixo(1)") &&
+    js.includes("return parsed.origin;") &&
+    js.includes('url.startsWith("https://") && !(await servidorResponde(url))') &&
+    html.includes('data-field="ptt_shortcut"') &&
+    html.includes('data-field="ptt_mouse"'));
+}
+
+// Pos-2.26.0: YouTube juntos + transmissao no desktop — campo/fila
+// visiveis com video tocando (focado ou nao), palco sem sobreposicao
+// e focar/expandir o YouTube direto com transmissao ativa.
+{
+  const norm = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const cssYt = norm("web/style.css"), appYt = norm("web/app.js"),
+    htmlYt = norm("web/index.html");
+  const sideNone = cssYt.lastIndexOf(
+    "#stage-body.focus-tile #yt-side { display: none; }");
+  const sideFlex = cssYt.lastIndexOf(
+    "#stage-body.focus-tile #yt-panel:not(.yt-compact) #yt-side");
+  check("pos-2.26 yt desktop: lateral visivel focado/quadro, vence o display none",
+    sideFlex > sideNone && sideNone > -1 &&
+    cssYt.includes("#yt-panel:not(.yt-compact) #yt-side {\n  display: flex; flex-direction: column;") &&
+    cssYt.includes("#stage-body.focus-yt #yt-panel:not(.yt-compact) #yt-side,"));
+  check("pos-2.26 yt desktop: campo/botoes fixos, fila rola sozinha",
+    cssYt.includes("#yt-panel:not(.yt-compact) #yt-add { flex: none; }") &&
+    cssYt.includes("#yt-panel:not(.yt-compact) #yt-queue {") &&
+    cssYt.includes("overflow-y: auto; overscroll-behavior: contain;") &&
+    htmlYt.includes('id="yt-url"') &&
+    htmlYt.includes('id="yt-play-now">Tocar agora') &&
+    htmlYt.includes('id="yt-enqueue">+ Fila') &&
+    htmlYt.includes('id="yt-queue"'));
+  check("pos-2.26 yt desktop: alturas minimas e faixas focadas utilizaveis",
+    cssYt.includes("@media (min-width: 901px) {") &&
+    cssYt.includes("flex: 0 0 208px; min-height: 208px;") &&
+    cssYt.includes("flex: 0 0 312px; min-height: 312px;") &&
+    cssYt.includes("min-height: 248px;") &&
+    cssYt.includes("min-height: 336px;") &&
+    cssYt.includes("#yt-player-wrap { min-height: 160px; }"));
+  check("pos-2.26 palco: grade contida com rolagem, sem vazar sobre o yt",
+    cssYt.includes("#voice-stage {\n  position: relative; z-index: 0;\n  overflow: hidden;") &&
+    cssYt.includes("#yt-panel { position: relative; z-index: 1;") &&
+    cssYt.includes("grid-auto-rows: minmax(132px, 1fr);") &&
+    cssYt.includes("grid-template-rows: minmax(168px, 1fr) 108px;") &&
+    cssYt.includes("#stage-body {\n  overflow-y: auto; overflow-x: hidden;") &&
+    cssYt.includes("grid-auto-flow: column;") &&
+    cssYt.includes("grid-auto-columns: minmax(176px, 232px);"));
+  check("pos-2.26 yt foco direto: botao com estado e clique no cabecalho",
+    appYt.includes('$("yt-focus").addEventListener("click", () =>\n    setFocused(layout.focusedKey === "yt" ? null : "yt"));') &&
+    appYt.includes('$("yt-head").addEventListener("click", (e) => {') &&
+    appYt.includes('if (e.target.closest("button, input, label, a, select")) return;') &&
+    appYt.includes('ytFocusBtn.setAttribute("aria-pressed", ytFocused ? "true" : "false");') &&
+    appYt.includes('ytFocusBtn.classList.toggle("on", ytFocused);') &&
+    htmlYt.includes('id="yt-focus"') &&
+    htmlYt.includes('aria-pressed="false"') &&
+    htmlYt.includes('id="yt-head" title="Clique para focar o YouTube'));
+  check("pos-2.26 yt voltar: Esc, quadro expandido e botao desfocar",
+    appYt.includes("if (layout.focusedKey) setFocused(null);") &&
+    appYt.includes("setFocused(layout.focusedKey === el.dataset.key ? null : el.dataset.key);") &&
+    appYt.includes('$("btn-unfocus").addEventListener("click", () => setFocused(null));'));
+  check("pos-2.26 yt preservado: pausa/espaco/overlay/volume/fechar local",
+    appYt.includes('$("yt-playpause").addEventListener("click", toggleYtPlayPause);') &&
+    appYt.includes("ytSpaceShouldToggle({") &&
+    appYt.includes("if (ps === 1 || ps === 3) { toggleYtPlayPause(); return; }") &&
+    appYt.includes('$("yt-volume").addEventListener("input", onYtVolume);') &&
+    appYt.includes('$("yt-close").addEventListener("click", () => {') &&
+    appYt.includes("destroyLocalYtPlayer();"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

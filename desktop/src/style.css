@@ -40,3 +40,37 @@ label.check { display: flex; gap: 8px; align-items: center; padding: 6px 0; curs
 #status { min-height: 20px; font-size: 14px; }
 #status.ok { color: #57f287; }
 #status.erro { color: #ed4245; }
+
+/* Tela de carregando (janela principal procurando/conectando):
+   propria, sem os campos de configuracao. */
+[hidden] { display: none !important; }
+#tela-carregando {
+  min-height: calc(100vh - 48px);
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  text-align: center; gap: 10px;
+}
+.logo-carregando { width: 112px; height: 112px; border-radius: 24px; }
+.titulo-carregando { margin: 2px 0 0; font-size: 34px; letter-spacing: 2px; }
+.spinner {
+  width: 34px; height: 34px; margin-top: 10px; border-radius: 50%;
+  border: 4px solid #3f4147; border-top-color: #5865f2;
+  animation: girar 0.9s linear infinite;
+}
+@keyframes girar { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .spinner { animation: none; border-top-color: #3f4147; }
+}
+#carregando-estado { margin: 6px 0 0; font-size: 18px; font-weight: 600; }
+#carregando-detalhe {
+  margin: 0; max-width: 440px; color: #b5bac1;
+  font-size: 14px; line-height: 1.5;
+}
+#carregando-detalhe.erro { color: #ed4245; }
+button.link-discreto {
+  background: none; color: #b5bac1; padding: 6px 10px;
+  font-size: 13px; text-decoration: underline; text-underline-offset: 3px;
+}
+button.link-discreto:hover { color: #e3e5e8; filter: none; }
+#tela-carregando .link-discreto { margin-top: 26px; }
+#btn-voltar-carregando { padding-left: 0; margin-bottom: 10px; }

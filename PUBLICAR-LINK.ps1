@@ -219,6 +219,14 @@ function Publicar-Link([string]$NovoLink, [string]$Esperado = '') {
   return $false
 }
 
+function CriadoTicks($Proc) {
+  # StartTime lanca excecao se o processo morreu entre o
+  # Get-Process e a leitura (ou sem acesso) — item 24: com
+  # ErrorActionPreference Stop, isso MATAVA o vigia no meio do
+  # ciclo, sem limpar o link nem encerrar orfaos. '' = nao deu
+  # p/ ler; quem chama decide pelo resto (caminho/nome).
+  try { return "$($Proc.StartTime.Ticks)" } catch { return '' }
+}
 function ProcessoNosso([int]$ProcessoPid, [string]$ExeRelativo,
     [string]$Criado = '') {
   if ($ProcessoPid -le 0) { return $false }
@@ -226,18 +234,17 @@ function ProcessoNosso([int]$ProcessoPid, [string]$ExeRelativo,
   if (-not $proc) { return $false }
   # PID reutilizado por OUTRA ligacao do mesmo exe (5): mesmo
   # caminho, outra criacao = nao e o nosso; vigia velho nao mata
-  # servidor/tunel novos nem segura link morto.
-  if ($Criado -and "$($proc.StartTime.Ticks)" -ne $Criado) {
+  # servidor/tunel novos nem segura link morto. Ticks ilegivel
+  # (morreu na corrida/sem acesso) nao condena sozinho: o caminho
+  # exato abaixo decide (processo morto nao devolve Path).
+  $ticks = CriadoTicks $proc
+  if ($Criado -and $ticks -and $ticks -ne $Criado) {
     return $false
   }
   try {
     $esperado = (Resolve-Path (Join-Path $PSScriptRoot $ExeRelativo)).Path
     return ($proc.Path -eq $esperado)
   } catch { return $false }
-}
-function Vivo([int]$ProcessoPid) {
-  return ($ProcessoPid -gt 0 -and
-    [bool](Get-Process -Id $ProcessoPid -ErrorAction SilentlyContinue))
 }
 function Encerrar-Orfao([int]$ProcessoPid, [string]$ExeRelativo,
     [string]$Criado = '') {
@@ -301,9 +308,15 @@ function PaiVivo {
   }
   $proc = Get-Process -Id $PaiPid -ErrorAction SilentlyContinue
   if (-not $proc) { return $false }
-  if ($proc.ProcessName -ne 'cmd') { return $false }
+  # ProcessName/StartTime de processo que acabou de morrer lancam
+  # excecao (item 24) e matavam o vigia sem limpar nada.
+  try {
+    if ($proc.ProcessName -ne 'cmd') { return $false }
+  } catch { return $false }
   # PID reutilizado: mesmo numero, outra criacao = janela morreu.
-  if ($PaiCriado -and "$($proc.StartTime.Ticks)" -ne $PaiCriado) {
+  # Ticks ilegivel nao condena sozinho (heartbeat e a outra prova).
+  $ticks = CriadoTicks $proc
+  if ($PaiCriado -and $ticks -and $ticks -ne $PaiCriado) {
     return $false
   }
   return $true

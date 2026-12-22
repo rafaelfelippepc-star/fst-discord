@@ -378,7 +378,21 @@ try {
   settings = normalizeSettings(saved, defaultSettings);
 } catch { /* usa padrão */ }
 function saveSettings() {
+  clearTimeout(saveSettingsTimer); saveSettingsTimer = null;
   try { fstStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch {}
+}
+// Pós-2.26.0 (28): slider arrastando disparava JSON+localStorage a
+// cada tick (volume da pessoa/transmissão/YouTube; os das
+// configurações já adiavam). O efeito vale na hora; a gravação
+// espera 250ms de pausa e o fechamento da página grava já
+// (flushSettingsSave no beforeunload).
+let saveSettingsTimer = null;
+function saveSettingsDebounced() {
+  clearTimeout(saveSettingsTimer);
+  saveSettingsTimer = setTimeout(saveSettings, 250);
+}
+function flushSettingsSave() {
+  if (saveSettingsTimer) saveSettings();
 }
 // Dentro do aplicativo de PC, os atalhos escolhidos aqui valem tambem
 // FORA dele (jogo em foco): a pagina manda tecla/botao para o app, que
@@ -3173,6 +3187,44 @@ function loginPersistPlan(pending, welcome) {
       ? pending.donoSenha : undefined,
   };
 }
+// Pós-2.26.0 (3): código pessoal lembrado é POR APELIDO. Antes era
+// um "fst-pin" global: trocar de apelido neste aparelho mandava (e
+// gravava) o código da pessoa anterior para o apelido novo. Formato
+// novo {v:2, pins:{apelido:código}}; o antigo migra só para o
+// apelido salvo neste aparelho — sem apelido salvo, descarta (não
+// atribui a quem logar primeiro, igual rascunho/leitura do item 64).
+const SAVED_PINS_MAX = 10;
+function normalizeSavedPins(raw, legacyPin, legacyOwner) {
+  const out = {};
+  const src = raw && typeof raw === "object" && raw.pins &&
+    typeof raw.pins === "object" ? raw.pins : {};
+  for (const [owner, pin] of Object.entries(src)) {
+    const key = ownerKeyOf(owner);
+    const code = String(pin || "");
+    if (key && code) out[key] = code.slice(0, 64);
+  }
+  const legacyKey = ownerKeyOf(legacyOwner);
+  if (legacyPin && legacyKey && !out[legacyKey])
+    out[legacyKey] = String(legacyPin).slice(0, 64);
+  const keys = Object.keys(out);
+  for (const key of keys.slice(0, Math.max(0, keys.length - SAVED_PINS_MAX)))
+    delete out[key];
+  return out;
+}
+function savedPinFor(pins, nick) {
+  return (pins || {})[ownerKeyOf(nick)] || "";
+}
+function withSavedPin(pins, nick, pin) {
+  const out = normalizeSavedPins({ pins: pins || {} });
+  const key = ownerKeyOf(nick);
+  if (!key) return out;
+  delete out[key]; // regrava no fim (mais recente p/ o teto)
+  if (pin) out[key] = String(pin).slice(0, 64);
+  const keys = Object.keys(out);
+  for (const k of keys.slice(0, Math.max(0, keys.length - SAVED_PINS_MAX)))
+    delete out[k];
+  return out;
+}
 // Item 64: rascunhos e leitura separados por apelido (como as
 // conversas fechadas já eram). Formato novo: {v:2, owners:{apelido:
 // {drafts:{...}, at}}}. O formato antigo (sem dono) migra para o
@@ -3959,6 +4011,13 @@ function isLocalOrLanHost(host) {
   if (!h.includes(".")) return true; // nome simples da rede interna
   return false;
 }
+// Pós-2.26.0 (21): imagem que pode ser animada (GIF/WebP) pelo nome
+// ou URL, ignorando query/fragmento. WebP estático também entra: o
+// congelamento é só sob "reduzir animações" e desfaz ao desligar.
+function isAnimatedImageName(nameOrUrl) {
+  const clean = String(nameOrUrl || "").split(/[?#]/)[0].trim().toLowerCase();
+  return clean.endsWith(".gif") || clean.endsWith(".webp");
+}
 // 34: URL de anexo/avatar/banner/icone so vira href/src com esquema
 // seguro. Relativa (uploads/logo) e http/https sempre; blob: idem;
 // data: so imagem raster (nunca data:text/html nem svg com script).
@@ -4192,7 +4251,53 @@ function applyA11y() {
   const systemReduce = typeof matchMedia === "function" &&
     matchMedia("(prefers-reduced-motion: reduce)").matches;
   document.body.classList.toggle("reduce-motion", !!settings.reduceMotion || systemReduce);
+  syncAnimatedImages(); // (21) GIF/WebP animado não obedece CSS
 }
+// Pós-2.26.0 (21): "reduzir animações" (ajuste ou sistema) congela
+// GIF/WebP animado num quadro parado (canvas -> PNG); desligar
+// restaura o original. Anexo é same-origin (canvas limpo); prévia
+// de link externa pode contaminar o canvas — aí fica como está,
+// sem quebrar a imagem. Teto de 1280px no quadro p/ não virar um
+// dataURL gigante de um GIF enorme.
+function freezeAnimatedImage(img) {
+  if (!document.body.classList.contains("reduce-motion")) return;
+  if (!img || img.dataset.frozenSrc) return;
+  const src = img.dataset.animatedSrc || img.getAttribute("src") || "";
+  if (!isAnimatedImageName(src)) return;
+  if (!img.complete || !img.naturalWidth) return; // load chama de novo
+  try {
+    const scale = Math.min(1, 1280 / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+    img.dataset.animatedSrc = src;
+    img.dataset.frozenSrc = "1";
+    img.src = canvas.toDataURL("image/png");
+  } catch { img.dataset.frozenSrc = "failed"; }
+}
+function syncAnimatedImages() {
+  const reduce = document.body.classList.contains("reduce-motion");
+  document.querySelectorAll("img.att-img, #lightbox-img, img.link-preview-img")
+    .forEach((img) => {
+      if (reduce) freezeAnimatedImage(img);
+      else if (img.dataset.frozenSrc === "1" && img.dataset.animatedSrc) {
+        const original = img.dataset.animatedSrc;
+        delete img.dataset.frozenSrc;
+        img.src = original;
+      } else if (img.dataset.frozenSrc === "failed") {
+        delete img.dataset.frozenSrc; // tentar de novo ao religar
+      }
+    });
+}
+document.addEventListener("load", (e) => {
+  const el = e.target;
+  if (el && el.tagName === "IMG" &&
+      (el.classList.contains("att-img") ||
+       el.classList.contains("link-preview-img") ||
+       el.id === "lightbox-img"))
+    freezeAnimatedImage(el);
+}, true);
 function renderThemePicker() {
   settings.theme = normalizeThemeId(settings.theme); // 2.20.0 (61)
   const current = THEMES.find((t) => t.id === settings.theme);
@@ -4241,6 +4346,24 @@ if (deviceThemeQuery && deviceThemeQuery.addEventListener) {
 applyTheme();
 applyA11y();
 
+// Pós-2.26.0 (3): PIN lembrado amarrado ao apelido (ver
+// normalizeSavedPins). A chave global antiga sai na migração.
+let savedPins = {};
+try {
+  savedPins = normalizeSavedPins(
+    JSON.parse(fstStorage.getItem("fst-pin-v2") || "null"),
+    fstStorage.getItem("fst-pin") || "", settings.nick);
+  fstStorage.setItem("fst-pin-v2",
+    JSON.stringify({ v: 2, pins: savedPins }));
+  fstStorage.removeItem("fst-pin");
+} catch { savedPins = {}; }
+function storeSavedPin(nick, pin) {
+  savedPins = withSavedPin(savedPins, nick, pin);
+  try {
+    fstStorage.setItem("fst-pin-v2",
+      JSON.stringify({ v: 2, pins: savedPins }));
+  } catch {}
+}
 let myUserId = fstStorage.getItem("fst-user-id") || "";
 if (!myUserId) {
   myUserId = (crypto.randomUUID ? crypto.randomUUID() : "u" + Date.now() + Math.random().toString(16).slice(2));
@@ -4269,7 +4392,7 @@ const state = {
   ws: null, connected: false, authed: false,
   clientId: null, name: settings.nick || "",
   senha: fstStorage.getItem("fst-senha") || fstSessionStorage.getItem("fst-senha") || "",
-  pinCode: fstStorage.getItem("fst-pin") || "", // código pessoal lembrado
+  pinCode: savedPinFor(savedPins, settings.nick), // código lembrado DESTE apelido (3)
   hasPin: false, // meu apelido tem código pessoal (welcome/pin_updated)
   senhaRequired: false,
   iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
@@ -4309,7 +4432,7 @@ const state = {
   entryBlocked: false, // banido/expulso: não reconectar em loop
   bans: null, ownerLog: null, // null = ainda não pedido/sem resposta
   ownerPins: null, // apelidos com código pessoal (só dono recebe)
-  admin: null, // snapshot do painel (dono completo; moderador limitado)
+  admin: null, adminAt: 0, // snapshot do painel + hora dele (19)
   invites: [], // convites (só dono; snapshot/invites_updated, sem código)
   adminTab: "overview",
   roles: [], userRoles: {}, // cargos (um por apelido, com permissões)
@@ -4467,6 +4590,19 @@ function isMembersOverlayWidth() {
 }
 // Item 29: selo de não-lidas no botão da gaveta (canais + DMs), p/
 // saber que tem mensagem nova sem abrir a lista. Menção destaca.
+// Pós-2.26.0 (29): renderChannels/updateLayout chamam dezenas de
+// vezes numa rajada (presença/mensagem) e cada chamada somava os
+// mapas de não-lidas e mexia no DOM; o selo coalesce p/ 1x/frame.
+// Abrir/fechar a gaveta continua imediato (visibilidade do selo).
+let drawerBadgeQueued = false;
+function scheduleDrawerBadge() {
+  if (drawerBadgeQueued) return;
+  drawerBadgeQueued = true;
+  const run = () => { drawerBadgeQueued = false; updateDrawerBadge(); };
+  if (typeof requestAnimationFrame === "function")
+    requestAnimationFrame(run);
+  else run();
+}
 function updateDrawerBadge() {
   const btn = $("btn-drawer");
   if (!btn) return;
@@ -5557,12 +5693,28 @@ function updateLayout() {
   body.classList.toggle("focus-yt", layout.focusedKey === "yt");
   body.classList.toggle("focus-tile", !!layout.focusedKey && layout.focusedKey !== "yt");
   $("btn-unfocus").classList.toggle("hidden", !layout.focusedKey);
+  // botão de focar o YouTube mostra o estado: com transmissão ativa
+  // (ou quadro focado) ele amplia o YouTube direto; já focado, o
+  // mesmo botão volta à grade — sem depender de clicar na transmissão
+  const ytFocusBtn = $("yt-focus");
+  if (ytFocusBtn) {
+    const ytFocused = layout.focusedKey === "yt";
+    const ytFocusLabel = ytFocused
+      ? "Voltar à grade" : "Focar o YouTube no centro";
+    ytFocusBtn.classList.toggle("on", ytFocused);
+    ytFocusBtn.setAttribute("aria-pressed", ytFocused ? "true" : "false");
+    ytFocusBtn.setAttribute("aria-label", ytFocusLabel);
+    ytFocusBtn.title = ytFocusLabel + " (Esc volta)";
+    ytFocusBtn.dataset.tip = ytFocused ? "Voltar à grade" : "Focar YouTube";
+  }
   // chat: sem palco, sempre visível; com palco, painel recolhível
   // (no celular, a tela alternada escolhida na aba Palco | Chat)
   $("chat-panel").classList.toggle("hidden", active && !layout.chatOpen);
   $("btn-chat").classList.toggle("on", !active || layout.chatOpen);
+  $("btn-chat").setAttribute("aria-pressed",
+    !active || layout.chatOpen ? "true" : "false");
   const badge = $("chat-badge");
-  badge.textContent = layout.chatUnread;
+  badge.textContent = unreadBadgeLabel(layout.chatUnread); // (18) teto 99+
   badge.classList.toggle("hidden", !layout.chatUnread);
   // aba Palco | Chat (até 900px, só com palco): selo = não-lidas
   const seg = $("mobile-stage-chat-seg");
@@ -5617,7 +5769,7 @@ function updateLayout() {
   // item 9: bolinha de conexão sempre visível (nunca some no estreito)
   const conn = $("conn-status");
   if (conn) conn.classList.remove("hidden");
-  updateDrawerBadge();
+  scheduleDrawerBadge();
   syncStageControlsReserve();
   // texto do YouTube vazio acompanha a posição real do campo (item 3)
   const ytHint = $("yt-empty-hint");
@@ -6241,9 +6393,7 @@ function handleServerEvent(msg) {
               else fstStorage.removeItem("fst-senha");
             } catch {}
           }
-          if (plan.pin !== undefined) {
-            try { fstStorage.setItem("fst-pin", plan.pin); } catch {}
-          }
+          if (plan.pin !== undefined) storeSavedPin(plan.nick, plan.pin);
           if (plan.donoSenha !== undefined) {
             try { fstSessionStorage.setItem("fst-dono-senha", plan.donoSenha); } catch {}
           }
@@ -6251,7 +6401,7 @@ function handleServerEvent(msg) {
         pendingLogin = null;
         pendingLoginPin = null;
       } else if (pendingLoginPin !== null) {
-        try { fstStorage.setItem("fst-pin", pendingLoginPin); } catch {}
+        storeSavedPin(msg.name, pendingLoginPin);
         pendingLoginPin = null;
       }
       state.entryBlocked = false;
@@ -6461,7 +6611,7 @@ function handleServerEvent(msg) {
       }
       if (plan.clearPin) {
         state.pinCode = "";
-        try { fstStorage.removeItem("fst-pin"); } catch {}
+        storeSavedPin(state.name || settings.nick, "");
         $("pin-input").value = "";
         $("pin-input").classList.remove("hidden");
         $("pin-label")?.classList.remove("hidden");
@@ -6638,7 +6788,7 @@ function handleServerEvent(msg) {
         finishPinUpdate(true); // confirmação chegou: agora sim grava
       } else if (!state.hasPin) {
         state.pinCode = "";
-        try { fstStorage.removeItem("fst-pin"); } catch {}
+        storeSavedPin(state.name, "");
       }
       updatePinSettingsUi();
       if (msg.message) toast(msg.message, 6000);
@@ -7007,19 +7157,20 @@ function handleServerEvent(msg) {
     case "channel_updated": {
       const i = state.channels.findIndex((c) => c.id === msg.channel.id);
       if (i >= 0) state.channels[i] = msg.channel;
-      if (!state.dmCurrent && state.currentChannel === msg.channel.id) {
-        $("channel-title").textContent = msg.channel.name;
-        $("msg-input").placeholder = `Conversar em #${msg.channel.name}`;
-      }
       if (voice.channelId === msg.channel.id) {
         $("voice-channel-name").textContent = msg.channel.name;
         $("voice-channel-name").title = msg.channel.name;
         $("vs-channel").textContent = msg.channel.name;
         $("vs-channel").title = msg.channel.name;
       }
-      if (state.voiceChatChannel === msg.channel.id) {
-        $("channel-title").textContent = msg.channel.name;
-        $("channel-topic").textContent = "Chat de texto da sala de voz — só quem está na sala escreve; o histórico fica guardado.";
+      // (19) destino aberto: nome/tópico/modo lento/placeholder e o
+      // estado vazio ("Bem-vindo ao #nome") acompanham a edição
+      if (!state.dmCurrent &&
+          (state.currentChannel === msg.channel.id ||
+           state.voiceChatChannel === msg.channel.id)) {
+        syncDestHeader();
+        if (!(state.messages[msg.channel.id] || []).length)
+          renderMessages(false);
       }
       renderChannels();
       applyChannelLimitsUi(); // limite/bitrate/permissões novos valem já
@@ -7303,6 +7454,7 @@ function handleServerEvent(msg) {
       // 2.20.0 (59): fechado, snapshot não guarda edição velha
       pendingAdminEdits = adminIsOpen() ? captureAdminEdits() : null;
       state.admin = msg;
+      state.adminAt = Date.now(); // (19) idade dos dados na tela
       if (Array.isArray(msg.invites)) state.invites = msg.invites;
       if (Array.isArray(msg.bans)) state.bans = normalizeBans(msg.bans);
       if (Array.isArray(msg.owner_log)) state.ownerLog = normalizeOwnerLog(msg.owner_log);
@@ -7696,7 +7848,7 @@ function renderChannels() {
     const mentionUnread = state.unreadMentions[c.id] || 0;
     const muted = channelNotifyMode(state.notifyPrefs, c.id) === "muted";
     return `<div class="channel ${!state.dmCurrent && !state.voiceChatChannel && c.id === state.currentChannel ? "active" : ""} ${unread ? "unread" : ""} ${mentionUnread && !muted ? "mention-unread" : ""}${notifyClass(c)}" data-draft-key="chan:${escapeHtml(c.id)}"${dragAttrs(c)}>
-      <button type="button" class="row-primary" tabindex="-1" data-text-channel="${escapeHtml(c.id)}" aria-label="Canal de texto ${escapeHtml(c.name)}${unread ? `, ${unread} não-lida(s)` : ""}"><span class="hash">${c.private ? icon("lock","ic-chan") : icon("hash","ic-chan")}</span><span class="chan-name" title="${escapeHtml(c.name)}${c.topic ? " — " + escapeHtml(c.topic) : ""}">${escapeHtml(c.name)}</span>${c.slowmode_secs ? `<span class="slow-tag" title="Modo lento: uma mensagem a cada ${c.slowmode_secs}s por pessoa">🐌 ${c.slowmode_secs}s</span>` : ""}${notifyIndicator(c)}${draftIndicatorHtml("chan:" + c.id)}
+      <button type="button" class="row-primary" tabindex="-1" data-text-channel="${escapeHtml(c.id)}"${!state.dmCurrent && !state.voiceChatChannel && c.id === state.currentChannel ? ' aria-current="page"' : ""} aria-label="Canal de texto ${escapeHtml(c.name)}${unread ? `, ${unread} não-lida(s)` : ""}${draftText("chan:" + c.id).trim() ? ", rascunho não enviado" : ""}"><span class="hash">${c.private ? icon("lock","ic-chan") : icon("hash","ic-chan")}</span><span class="chan-name" title="${escapeHtml(c.name)}${c.topic ? " — " + escapeHtml(c.topic) : ""}">${escapeHtml(c.name)}</span>${c.slowmode_secs ? `<span class="slow-tag" title="Modo lento: uma mensagem a cada ${c.slowmode_secs}s por pessoa">🐌 ${c.slowmode_secs}s</span>` : ""}${notifyIndicator(c)}${draftIndicatorHtml("chan:" + c.id)}
       ${mentionUnread ? `<span class="badge mention-badge${muted ? " badge-muted" : ""}" title="${mentionUnread} menção(ões)/resposta(s) não-lida(s)${muted ? " (canal silenciado)" : ""}">@${unreadBadgeLabel(mentionUnread)}</span>` : ""}
       ${unread ? `<span class="badge${muted ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}</button>
       <button class="chan-menu-btn" tabindex="-1" data-chan-menu="${escapeHtml(c.id)}" data-tip="Opções do canal" aria-label="Opções do canal ${escapeHtml(c.name)}" aria-haspopup="menu">⋯</button></div>`;
@@ -7714,8 +7866,8 @@ function renderChannels() {
     const unread = state.unread[c.id] || 0;
     const muted = channelNotifyMode(state.notifyPrefs, c.id) === "muted";
     let html = `<div class="channel ${voice.channelId === c.id ? "active" : ""}${notifyClass(c)}" data-draft-key="voice:${escapeHtml(c.id)}" title="${c.afk ? "Sala AFK: quem fica mudo por " + escapeHtml(afkMinutesLabel(state.server.afk_minutes || 60)) + " cai aqui" : "Clique para entrar na voz"}"${dragAttrs(c)}>
-      <button type="button" class="row-primary" tabindex="-1" data-voice-channel="${escapeHtml(c.id)}" aria-label="Canal de voz ${escapeHtml(c.name)}"><span class="hash">${c.private ? icon("lock","ic-chan") : icon("vol","ic-chan")}</span><span class="chan-name" title="${escapeHtml(c.name)}">${escapeHtml(c.name)}</span>${c.afk ? `<span class="afk-tag" title="Sala AFK automática">AFK</span>` : ""}${limitTag}${notifyIndicator(c)}${draftIndicatorHtml("voice:" + c.id)}</button>
-      <button tabindex="-1" class="chan-menu-btn voice-chat-btn ${state.voiceChatChannel === c.id ? "on" : ""}" data-voice-chat="${escapeHtml(c.id)}" data-tip="Chat da sala" aria-label="Chat de texto da sala ${escapeHtml(c.name)}">${icon("msg", "ic-inline")}${state.unreadMentions[c.id] ? `<span class="badge mention-badge${muted ? " badge-muted" : ""}">@</span>` : ""}${unread ? `<span class="badge${muted ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}</button>
+      <button type="button" class="row-primary" tabindex="-1" data-voice-channel="${escapeHtml(c.id)}"${voice.channelId === c.id ? ' aria-current="true"' : ""} aria-label="Canal de voz ${escapeHtml(c.name)}${voice.channelId === c.id ? ", você está aqui" : ""}${draftText("voice:" + c.id).trim() ? ", rascunho não enviado no chat da sala" : ""}"><span class="hash">${c.private ? icon("lock","ic-chan") : icon("vol","ic-chan")}</span><span class="chan-name" title="${escapeHtml(c.name)}">${escapeHtml(c.name)}</span>${c.afk ? `<span class="afk-tag" title="Sala AFK automática">AFK</span>` : ""}${limitTag}${notifyIndicator(c)}${draftIndicatorHtml("voice:" + c.id)}</button>
+      <button tabindex="-1" class="chan-menu-btn voice-chat-btn ${state.voiceChatChannel === c.id ? "on" : ""}" data-voice-chat="${escapeHtml(c.id)}" data-tip="Chat da sala" aria-pressed="${state.voiceChatChannel === c.id}" aria-label="Chat de texto da sala ${escapeHtml(c.name)}">${icon("msg", "ic-inline")}${state.unreadMentions[c.id] ? `<span class="badge mention-badge${muted ? " badge-muted" : ""}">@</span>` : ""}${unread ? `<span class="badge${muted ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}</button>
       <button class="chan-menu-btn" tabindex="-1" data-chan-menu="${escapeHtml(c.id)}" data-tip="Opções do canal" aria-label="Opções do canal ${escapeHtml(c.name)}" aria-haspopup="menu">⋯</button></div>`;
     if (occupants.length) {
       html += `<div class="voice-occupants" data-voice-occupants="${escapeHtml(c.id)}">` + occupants.map((u) => `
@@ -7778,7 +7930,7 @@ function renderChannels() {
       const preview = dmPreviewLabel(row, state.name);
       const when = relativeTimeLabel(row.last_timestamp, nowMs);
       html += `<div class="channel dm-row ${state.dmCurrent && state.dmCurrent.toLowerCase() === nick.toLowerCase() ? "active" : ""} ${unread ? "unread" : ""}${mutedPerson ? " notify-muted" : ""}" data-draft-key="dm:${escapeHtml(nick.toLowerCase())}" title="${escapeHtml(nick)}${preview ? " — " + escapeHtml(preview) : ""}">
-        <button type="button" class="row-primary" tabindex="-1" data-dm="${escapeHtml(nick)}" aria-label="Conversa com ${escapeHtml(nick)} — ${escapeHtml(online ? statusLabel(online.status) : "Offline")}${unread ? `, ${unread} não-lida(s)` : ""}">${online ? avatarWithStatusHtml(online) : `<span class="avatar-wrap">${avatarHtml(nick)}${statusDotHtml("offline")}</span>`}
+        <button type="button" class="row-primary" tabindex="-1" data-dm="${escapeHtml(nick)}"${state.dmCurrent && state.dmCurrent.toLowerCase() === nick.toLowerCase() ? ' aria-current="page"' : ""} aria-label="Conversa com ${escapeHtml(nick)} — ${escapeHtml(online ? statusLabel(online.status) : "Offline")}${unread ? `, ${unread} não-lida(s)` : ""}${draftText("dm:" + nick.toLowerCase()).trim() ? ", rascunho não enviado" : ""}">${online ? avatarWithStatusHtml(online) : `<span class="avatar-wrap">${avatarHtml(nick)}${statusDotHtml("offline")}</span>`}
         <span class="dm-info"><span class="dm-name">${nameHtml(nick, !!(online && online.is_owner) || state.knownOwnerNames.has(nick.toLowerCase()))}${mutedPerson ? `<span class="notify-indicator" title="Pessoa silenciada para você: sem som/toast/notificação">${icon("bellOff", "ic-inline")}</span>` : ""}${draftIndicatorHtml("dm:" + nick.toLowerCase())}</span><span class="dm-preview" title="${escapeHtml(preview)}">${escapeHtml(preview)}</span></span>
         ${when ? `<span class="dm-time">${escapeHtml(when)}</span>` : ""}
         ${unread ? `<span class="badge${mutedPerson ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}</button>
@@ -7815,7 +7967,7 @@ function renderChannels() {
   wireRovingList(wrap,
     ".channel, .chan-cat, .chan-group, .occupant");
   updateSpeakingUi();
-  updateDrawerBadge();
+  scheduleDrawerBadge();
 }
 let channelsRenderPending = false;
 function wireChannelListOnce(wrap) {
@@ -8212,29 +8364,48 @@ function persistDrafts() {
 }
 function draftIndicatorHtml(key) {
   return draftText(key).trim()
-    ? `<span class="draft-indicator" title="Rascunho não enviado neste destino">✏️</span>`
+    ? `<span class="draft-indicator" aria-hidden="true" title="Rascunho não enviado neste destino">✏️</span>`
     : "";
 }
 // Atualiza só os ✏️ da lista (digitar não redesenha a barra inteira).
+// Pós-2.26.0 (16): os seletores antigos (:scope > .dm-info,
+// :scope > .badge) não casavam com a estrutura real (tudo dentro de
+// .row-primary) — o ✏️ dinâmico caía no fim da linha, depois dos
+// botões ⋯/✕, e pulava de lugar no próximo redesenho. Agora entra
+// exatamente onde o template põe: DM dentro do nome; canal dentro
+// do botão principal, antes dos selos. O aria-label da linha
+// acompanha (o emoji é decorativo p/ leitor de tela).
 function updateDraftIndicators() {
   document.querySelectorAll("[data-draft-key]").forEach((row) => {
     const has = !!draftText(row.dataset.draftKey).trim();
-    // na DM o ✏️ mora dentro do nome; no canal, filho direto da linha
-    const span = row.querySelector(".draft-indicator");
-    if (has && !span) {
-      const el = document.createElement("span");
-      el.className = "draft-indicator";
-      el.title = "Rascunho não enviado neste destino";
-      el.textContent = "✏️";
-      const dmName = row.querySelector(":scope > .dm-info > .dm-name");
-      if (dmName) dmName.appendChild(el);
-      else {
-        const before = row.querySelector(
-          ":scope > .badge, :scope > .chan-menu-btn, :scope > .voice-chat-btn");
-        if (before) row.insertBefore(el, before); else row.appendChild(el);
-      }
-    } else if (!has && span) {
-      span.remove();
+    const primary = row.querySelector(":scope > .row-primary");
+    if (primary) {
+      const label = primary.getAttribute("aria-label") || "";
+      const clean = label.replace(/, rascunho não enviado( no chat da sala)?$/, "");
+      const next = has
+        ? clean + (row.dataset.draftKey.startsWith("voice:")
+            ? ", rascunho não enviado no chat da sala"
+            : ", rascunho não enviado")
+        : clean;
+      if (next !== label) primary.setAttribute("aria-label", next);
+    }
+    let span = row.querySelector(".draft-indicator");
+    if (!has) { if (span) span.remove(); return; }
+    if (!span) {
+      span = document.createElement("span");
+      span.className = "draft-indicator";
+      span.setAttribute("aria-hidden", "true");
+      span.title = "Rascunho não enviado neste destino";
+      span.textContent = "✏️";
+    }
+    const dmName = row.querySelector(".dm-info > .dm-name");
+    if (dmName) {
+      if (span.parentElement !== dmName) dmName.appendChild(span);
+    } else if (primary) {
+      const before = primary.querySelector(":scope > .badge");
+      if (span.parentElement !== primary ||
+          (before && span.nextElementSibling !== before))
+        primary.insertBefore(span, before || null);
     }
   });
 }
@@ -8385,11 +8556,24 @@ function updateHeadToolsForDest() {
   if (state.dmCurrent) {
     setTip($("btn-pins"), "Mensagens fixadas desta conversa");
     $("search-input").placeholder = "🔍 Buscar nesta conversa";
-    $("search-input").title = "Busca nas mensagens desta conversa direta";
+    $("search-input").title =
+      "Busca no servidor, em toda esta conversa direta";
+    $("search-input").setAttribute("aria-label",
+      "Buscar em toda esta conversa direta");
+    $("btn-search-mobile")?.setAttribute("aria-label",
+      "Buscar nesta conversa");
   } else {
     setTip($("btn-pins"), "Mensagens fixadas deste canal");
-    $("search-input").placeholder = "🔍 Buscar neste canal";
-    $("search-input").title = "Busca nas mensagens guardadas deste canal";
+    // Pós-2.26.0 (5): a busca de canal é local, só nas mensagens
+    // já carregadas — o texto antigo ("guardadas") prometia o
+    // histórico inteiro e "nada encontrado" enganava.
+    $("search-input").placeholder = "🔍 Buscar nas mensagens carregadas";
+    $("search-input").title =
+      "Busca só nas mensagens já carregadas deste canal (role para cima para carregar as antigas)";
+    $("search-input").setAttribute("aria-label",
+      "Buscar nas mensagens já carregadas deste canal");
+    $("btn-search-mobile")?.setAttribute("aria-label",
+      "Buscar nas mensagens carregadas deste canal");
   }
 }
 // Botão de anexar acompanha a permissão do canal atual (item 56);
@@ -8403,6 +8587,42 @@ function updateAttachPermission() {
   setTip(btn, allowed
     ? "Enviar imagem ou arquivo (ou cole com Ctrl+V, ou arraste para a conversa)"
     : "Sem permissão para anexar arquivos neste canal");
+}
+// Pós-2.26.0 (19): título/tópico/placeholder do destino atual numa
+// fonte só. Antes cada caminho escrevia o seu e o texto envelhecia:
+// canal renomeado/tópico novo não chegava ao cabeçalho (só o nome),
+// o placeholder do chat da sala virava "Conversar em #…" e entrar/
+// sair da sala não trocava "Entre na sala… para escrever".
+function syncDestHeader() {
+  const title = $("channel-title"), topic = $("channel-topic");
+  if (!title || !topic) return;
+  if (state.dmCurrent) {
+    title.textContent = state.dmCurrent;
+    title.title = state.dmCurrent;
+    topic.textContent = "Mensagem direta (só vocês dois)";
+    $("msg-input").placeholder = `Mensagem para @${state.dmCurrent}`;
+  } else if (state.voiceChatChannel) {
+    const c = channelById(state.voiceChatChannel);
+    if (!c) return;
+    title.textContent = c.name;
+    title.title = c.name;
+    topic.textContent =
+      "Chat de texto da sala de voz — só quem está na sala escreve; o histórico fica guardado.";
+    $("msg-input").placeholder = voice.channelId === c.id
+      ? `Conversar no chat da sala ${c.name}`
+      : `Entre na sala ${c.name} para escrever aqui`;
+  } else {
+    const c = channelById(state.currentChannel);
+    if (!c) return;
+    title.textContent = c.name;
+    title.title = c.name;
+    topic.textContent =
+      (c.private ? "🔒 canal privado" : "") +
+      (c.slowmode_secs ? `${c.private ? " · " : ""}🐌 modo lento ${c.slowmode_secs}s` : "") +
+      (c.topic ? `${c.private || c.slowmode_secs ? " · " : ""}${c.topic}` : "");
+    $("msg-input").placeholder = `Conversar em #${c.name}`;
+  }
+  topic.title = topic.textContent;
 }
 function selectTextChannel(id, opts = {}) {
   saveDraft();
@@ -8418,17 +8638,9 @@ function selectTextChannel(id, opts = {}) {
   clearTimeout(searchTimer);
   $("search-input").value = "";
   updateHeadToolsForDest();
-  const c = channelById(id);
-  if (c) {
+  if (channelById(id)) {
     document.querySelector("#chat-header .hash").innerHTML = icon("hash");
-    $("channel-title").textContent = c.name;
-    $("channel-title").title = c.name;
-    $("channel-topic").textContent =
-      (c.private ? "🔒 canal privado" : "") +
-      (c.slowmode_secs ? `${c.private ? " · " : ""}🐌 modo lento ${c.slowmode_secs}s` : "") +
-      (c.topic ? `${c.private || c.slowmode_secs ? " · " : ""}${c.topic}` : "");
-    $("channel-topic").title = $("channel-topic").textContent;
-    $("msg-input").placeholder = `Conversar em #${c.name}`;
+    syncDestHeader();
   }
   restoreDraft();
   updateAttachPermission();
@@ -8459,14 +8671,7 @@ function selectVoiceChat(id, opts = {}) {
   $("search-input").value = "";
   updateHeadToolsForDest();
   document.querySelector("#chat-header .hash").innerHTML = icon("vol");
-  $("channel-title").textContent = c.name;
-  $("channel-title").title = c.name;
-  $("channel-topic").textContent =
-    "Chat de texto da sala de voz — só quem está na sala escreve; o histórico fica guardado.";
-  $("channel-topic").title = $("channel-topic").textContent;
-  $("msg-input").placeholder = voice.channelId === id
-    ? `Conversar no chat da sala ${c.name}`
-    : `Entre na sala ${c.name} para escrever aqui`;
+  syncDestHeader();
   restoreDraft();
   updateAttachPermission();
   renderChannels(); renderMessages(); renderTyping(); updatePinsUi();
@@ -8500,11 +8705,7 @@ function selectDm(nick, opts = {}) {
   updateHeadToolsForDest(); // 📌 e busca também na DM (2.7.0)
   $("btn-dm-call").classList.remove("hidden");
   document.querySelector("#chat-header .hash").innerHTML = icon("at");
-  $("channel-title").textContent = nick;
-  $("channel-title").title = nick;
-  $("channel-topic").textContent = "Mensagem direta (só vocês dois)";
-  $("channel-topic").title = $("channel-topic").textContent;
-  $("msg-input").placeholder = `Mensagem para @${nick}`;
+  syncDestHeader();
   restoreDraft();
   updateAttachPermission();
   renderChannels(); renderMessages(); renderTyping(); updatePinsUi();
@@ -8653,7 +8854,8 @@ function attachmentHtml(a) {
     const sizeAttrs = dims
       ? ` width="${dims[0]}" height="${dims[1]}" style="aspect-ratio:${dims[0]} / ${dims[1]};width:min(420px,100%,${dims[0]}px)"`
       : "";
-    return `<div class="msg-attachment"><img class="att-img" src="${url}" alt="${name}" title="${name} (${formatBytes(a.size)}) — clique para ampliar" data-lightbox="${url}" data-att-key="${escapeHtml(a.id || a.url)}" loading="lazy" tabindex="-1" role="button" aria-label="Ampliar imagem ${name}" decoding="async" referrerpolicy="no-referrer"${sizeAttrs}></div>`;
+    const animated = isAnimatedImageName(a.name) || isAnimatedImageName(safe);
+    return `<div class="msg-attachment"><img class="att-img" src="${url}" alt="${name}" title="${name} (${formatBytes(a.size)}) — clique para ampliar" data-lightbox="${url}" data-att-key="${escapeHtml(a.id || a.url)}"${animated ? ` data-animated-src="${url}"` : ""} loading="lazy" tabindex="-1" role="button" aria-label="Ampliar imagem ${name}" decoding="async" referrerpolicy="no-referrer"${sizeAttrs}></div>`;
   }
   const mime = String(a.mime || ""); // Etapa B (77): sem mime não lança
   const icon = mime === "application/pdf" ? "📕"
@@ -10205,8 +10407,10 @@ function updatePinsUi() {
     ? dmPinsFor(state.dmCurrent).length
     : (state.pins[state.currentChannel] || []).length;
   const badge = $("pins-count");
-  badge.textContent = n;
+  badge.textContent = unreadBadgeLabel(n); // (18) teto 99+
   badge.classList.toggle("hidden", !n);
+  $("btn-pins")?.setAttribute("aria-label",
+    n ? `Mensagens fixadas (${n})` : "Mensagens fixadas");
   if (!$("pins-panel").classList.contains("hidden")) renderPinsPanel();
 }
 function renderPinsPanel() {
@@ -10245,14 +10449,14 @@ function renderPinsPanel() {
           <div class="p-head"><b>${escapeHtml(messageAuthorName(m))}</b> · ${formatTime(m.timestamp)}</div>
           <div class="p-text" title="${escapeHtml(m.content || (m.attachment ? "[anexo: " + m.attachment.name + "]" : ""))}">${escapeHtml(m.content || (m.attachment ? "[anexo: " + m.attachment.name + "]" : ""))}</div>
         </div></button>
-        <button class="p-unpin" tabindex="-1" data-unpin="${escapeHtml(m.id)}" title="Desafixar">✕</button>
+        <button class="p-unpin" tabindex="-1" data-unpin="${escapeHtml(m.id)}" title="Desafixar" aria-label="Desafixar mensagem de ${escapeHtml(messageAuthorName(m))}">✕</button>
       </div>` : `
       <div class="panel-item pin-missing">
         <div class="p-body">
           <div class="p-head"><b>Mensagem fixada antiga</b></div>
           <div class="p-text">O conteúdo não está no histórico carregado aqui (servidor antigo ou mensagem fora do histórico guardado). Dá para desafixar pelo ✕.</div>
         </div>
-        <button class="p-unpin" tabindex="-1" data-unpin="${escapeHtml(id)}" title="Desafixar">✕</button>
+        <button class="p-unpin" tabindex="-1" data-unpin="${escapeHtml(id)}" title="Desafixar" aria-label="Desafixar mensagem antiga">✕</button>
       </div>`).join("")
       : empty);
   panel.querySelectorAll("[data-jump]").forEach((el) =>
@@ -10401,8 +10605,11 @@ function renderSearchPanel(forceRefresh = false) {
     return;
   }
   const chan = channelById(state.currentChannel);
-  const results = searchMessages(state.messages[state.currentChannel] || [], query);
-  panel.innerHTML = `<h4>🔍 ${results.length} resultado(s) em #${escapeHtml(chan ? chan.name : "")}</h4>` +
+  const loaded = state.messages[state.currentChannel] || [];
+  const results = searchMessages(loaded, query);
+  // (5) escopo na cara do resultado, não só no title do campo
+  const scopeNote = `<p class="panel-empty search-scope">Busca só nas ${loaded.length} mensagem(ns) já carregadas deste canal — role para cima para carregar as antigas e buscar de novo.${results.length >= 50 ? " Mostrando as 50 mais recentes." : ""}</p>`;
+  panel.innerHTML = `<h4>🔍 ${results.length} resultado(s) em #${escapeHtml(chan ? chan.name : "")}</h4>` + scopeNote +
     (results.length ? results.map((m) => `
       <div class="panel-item" title="Ir até a mensagem de ${escapeHtml(messageAuthorName(m))}">
         <button type="button" class="row-primary" tabindex="-1" data-jump="${escapeHtml(m.id)}" aria-label="Ir até a mensagem de ${escapeHtml(m.author)}">${avatarHtml(m.author)}
@@ -10411,9 +10618,10 @@ function renderSearchPanel(forceRefresh = false) {
           <div class="p-text">${highlightSnippet(m.content, query)}</div>
         </div></button>
       </div>`).join("")
-      : `<p class="panel-empty">Nada encontrado neste canal para “${escapeHtml(query)}”.</p>`);
+      : `<p class="panel-empty">Nada encontrado nas mensagens carregadas deste canal para “${escapeHtml(query)}”.</p>`);
   panel.classList.remove("hidden");
-  syncSearchPanelA11y(false, `${results.length} resultado(s) no canal.`);
+  syncSearchPanelA11y(false,
+    `${results.length} resultado(s) nas mensagens carregadas do canal.`);
   panel.querySelectorAll("[data-jump]").forEach((el) =>
     el.addEventListener("click", () => {
       closeHeadPanels();
@@ -11572,7 +11780,7 @@ function openMemberMenu(u, x, y) {
       label: "🎙️ Volume da voz", value: userVolumeFor(u.id),
       onInput: (v) => {
         settings.userVolumes[u.user_id || u.id] = v;
-        saveSettings();
+        saveSettingsDebounced();
         const peer = voice.peers.get(u.id);
         if (peer) applyPeerVolume(peer);
         renderVoiceTiles();
@@ -12466,8 +12674,13 @@ function renderAdmin() {
   const edits = pendingAdminEdits || captureAdminEdits();
   pendingAdminEdits = null;
   const sub = $("admin-subtitle");
+  // (19) "atualizado agora" envelhecia mentindo com o painel
+  // aberto; a hora do snapshot diz a idade real dos números
+  const snapTime = state.adminAt
+    ? new Date(state.adminAt).toLocaleTimeString("pt-BR")
+    : "";
   if (sub) sub.textContent = snap
-    ? `${state.isOwner ? "👑 Dono" : "🛡️ Moderador (limitado às suas permissões)"} · servidor v${snap.overview.version} · ligado há ${formatUptime(snap.overview.uptime_ms)} · atualizado agora`
+    ? `${state.isOwner ? "👑 Dono" : "🛡️ Moderador (limitado às suas permissões)"} · servidor v${snap.overview.version} · ligado há ${formatUptime(snap.overview.uptime_ms)}${snapTime ? ` · dados de ${snapTime}` : ""}`
     : "Pedindo os dados ao servidor…";
   if (!snap) return;
   renderAdminOverview(snap);
@@ -12485,7 +12698,7 @@ function renderAdminOverview(snap) {
   const cards = [
     [formatUptime(o.uptime_ms), "servidor ligado há"],
     ["v" + o.version, "versão do servidor"],
-    [`${o.online_people} (${o.online_sessions} sessões)`, "online agora"],
+    [`${o.online_people} (${o.online_sessions} sessões)`, "online no snapshot"],
     [o.in_voice, "em canal de voz"],
     [o.streaming, "transmitindo tela"],
     [o.known_people, "pessoas conhecidas"],
@@ -12874,8 +13087,8 @@ function renderAdminChannels(snap) {
       <div class="admin-main"><b>📁 ${escapeHtml(cat.name)}</b>
         <small>${snap.channels.filter((c) => c.category_id === cat.id).length} canal(is)</small></div>
       <div class="admin-actions">${manage ? `
-        <button class="btn-small" data-admin-cat="up" data-cat="${ci}" ${ci === 0 ? "disabled" : ""} title="Mover categoria para cima">⬆️</button>
-        <button class="btn-small" data-admin-cat="down" data-cat="${ci}" ${ci === cats.length - 1 ? "disabled" : ""} title="Mover categoria para baixo">⬇️</button>
+        <button class="btn-small" data-admin-cat="up" data-cat="${ci}" ${ci === 0 ? "disabled" : ""} title="Mover categoria para cima" aria-label="Mover categoria ${escapeHtml(cat.name)} para cima">⬆️</button>
+        <button class="btn-small" data-admin-cat="down" data-cat="${ci}" ${ci === cats.length - 1 ? "disabled" : ""} title="Mover categoria para baixo" aria-label="Mover categoria ${escapeHtml(cat.name)} para baixo">⬇️</button>
         <button class="btn-small" data-admin-cat="rename" data-cat="${ci}">✏️ Renomear</button>
         <button class="btn-small danger" data-admin-cat="delete" data-cat="${ci}">🗑️ Apagar</button>` : ""}
       </div>
@@ -12899,8 +13112,8 @@ function renderAdminChannels(snap) {
         ${manage ? channelPermEditorHtml(snap, c, index) : ""}
       </div>
       <div class="admin-actions">${manage ? `
-        <button class="btn-small" data-admin-chan="up" data-channel="${index}" ${gi <= 0 ? "disabled" : ""} title="Mover para cima">⬆️</button>
-        <button class="btn-small" data-admin-chan="down" data-channel="${index}" ${gi >= group.length - 1 ? "disabled" : ""} title="Mover para baixo">⬇️</button>
+        <button class="btn-small" data-admin-chan="up" data-channel="${index}" ${gi <= 0 ? "disabled" : ""} title="Mover para cima" aria-label="Mover canal ${escapeHtml(c.name)} para cima">⬆️</button>
+        <button class="btn-small" data-admin-chan="down" data-channel="${index}" ${gi >= group.length - 1 ? "disabled" : ""} title="Mover para baixo" aria-label="Mover canal ${escapeHtml(c.name)} para baixo">⬇️</button>
         <select data-admin-chan-cat="${index}" title="Categoria do canal" aria-label="Categoria do canal ${escapeHtml(c.name)}">
           <option value="" ${!c.category_id ? "selected" : ""}>Sem categoria</option>
           ${cats.map((cat) => `<option value="${escapeHtml(cat.id)}" ${c.category_id === cat.id ? "selected" : ""}>📁 ${escapeHtml(cat.name)}</option>`).join("")}
@@ -13257,6 +13470,7 @@ function submitAdminPassword(kind, remove) {
 let pendingPinUpdate = null; // código aguardando confirmação ("" = remover)
 let pendingPinTimer = null;
 let pendingLoginPin = null;
+let pinInputEdited = false; // campo do código mexido à mão (item 3)
 function finishPinUpdate(confirmed) {
   const next = pendingPinUpdate;
   pendingPinUpdate = null;
@@ -13264,10 +13478,7 @@ function finishPinUpdate(confirmed) {
   pendingPinTimer = null;
   if (confirmed && next !== null) {
     state.pinCode = next;
-    try {
-      if (next) fstStorage.setItem("fst-pin", next);
-      else fstStorage.removeItem("fst-pin");
-    } catch {}
+    storeSavedPin(state.name, next);
     const cur = $("set-pin-current"), novo = $("set-pin-new");
     if (cur) cur.value = "";
     if (novo) novo.value = "";
@@ -13399,7 +13610,18 @@ function destroyRnnoiseNode(node) {
 // Insere o RNNoise entre source e gain (assíncrono: a voz começa sem
 // ele e o nó entra quando o WASM carrega; se falhar, segue sem e avisa
 // uma vez). gen protege contra troca de pipeline no meio do caminho.
-function insertRnnoise(ctx, source, gain, isCurrent, attempt = 0) {
+// Pós-2.26.0 (4): o RNNoise substitui a supressão do navegador nas
+// constraints (micConstraints/teste desligam noiseSuppression). Se
+// ele não carrega, o aviso prometia "supressão comum" mas nada
+// reaplicava — a voz seguia SEM supressão nenhuma. O fallback
+// reaplica na trilha viva; devolve se conseguiu pedir.
+function reapplyCommonNoiseSuppression(track, enabled) {
+  if (!track || !enabled || typeof track.applyConstraints !== "function")
+    return false;
+  track.applyConstraints({ noiseSuppression: true }).catch(() => {});
+  return true;
+}
+function insertRnnoise(ctx, source, gain, isCurrent, attempt = 0, onFallback = null) {
   createRnnoiseNode(ctx).then((node) => {
     rnnoiseWarned = false; // funcionou: um erro futuro avisa de novo
     if (!isCurrent()) { destroyRnnoiseNode(node); return; }
@@ -13413,14 +13635,19 @@ function insertRnnoise(ctx, source, gain, isCurrent, attempt = 0) {
     // de desistir — só se o pipeline ainda é o mesmo
     if (attempt < 1 && isCurrent()) {
       setTimeout(() => {
-        if (isCurrent()) insertRnnoise(ctx, source, gain, isCurrent, attempt + 1);
+        if (isCurrent())
+          insertRnnoise(ctx, source, gain, isCurrent, attempt + 1, onFallback);
       }, 1500);
       return;
     }
     console.warn("RNNoise indisponível:", e);
+    // (4) reaplica a supressão comum ANTES de prometer no aviso
+    const commonBack = isCurrent() && onFallback ? onFallback() : false;
     if (!rnnoiseWarned) {
       rnnoiseWarned = true;
-      toast("Supressão forte (RNNoise) não carregou neste navegador — seguindo com a supressão comum.", 6000);
+      toast(commonBack
+        ? "Supressão forte (RNNoise) não carregou neste navegador — seguindo com a supressão comum."
+        : "Supressão forte (RNNoise) não carregou neste navegador — seguindo sem supressão de ruído (ligue a comum nas configurações se quiser).", 6000);
     }
   });
 }
@@ -13465,7 +13692,9 @@ function setupMicPipeline(rawStream) {
   voice.inputGain.connect(dest);
   if (settings.noiseStrong && !settings.voiceStereo) {
     insertRnnoise(ctx, voice.micSource, voice.inputGain,
-      () => voice.pipelineGen === gen && voice.micRawStream === rawStream);
+      () => voice.pipelineGen === gen && voice.micRawStream === rawStream,
+      0, () => reapplyCommonNoiseSuppression(
+        rawStream.getAudioTracks()[0], settings.noise));
   }
   voice.processedStream = dest.stream;
   voice.processedTrack = dest.stream.getAudioTracks()[0];
@@ -13745,6 +13974,7 @@ async function joinVoice(channelId) {
     stopPreviewLoop();
   }
   voice.channelId = channelId;
+  syncDestHeader(); // (19) "Entre na sala…" vira "Conversar…" já
   clearPendingVoiceJoin();
   const joinId = newClientMsgId(); // Etapa B (9): nonce desta tentativa
   pendingVoiceJoin = { channelId, prevChannelId, joinId,
@@ -13897,6 +14127,7 @@ function leaveVoice(notify = true, opts = {}) {
   const wasInVoice = !!voice.channelId;
   if (voice.channelId && notify) send({ event: "voice_leave" });
   voice.channelId = null;
+  syncDestHeader(); // (19) idem ao sair
   voice.speakBlocked = false;
   clearPendingVoiceJoin();
   duckLastSpokeAt = 0;
@@ -14135,12 +14366,18 @@ function updateVoiceButtons() {
       ? "Mutado no AFK (volte para outra sala para ouvir)"
       : voice.deafened ? "Desensurdecer" : "Ensurdecer");
   }
-  for (const id of ["vc-cam", "vs-cam"]) $(id).classList.toggle("on", !!voice.camStream);
+  for (const id of ["vc-cam", "vs-cam"]) {
+    const el = $(id);
+    el.classList.toggle("on", !!voice.camStream);
+    el.setAttribute("aria-pressed", voice.camStream ? "true" : "false");
+    setTip(el, voice.camStream ? "Desligar câmera" : "Ligar câmera");
+  }
   const canScreen = !voice.channelId || voice.channelId.startsWith("call:") ||
     iCanInChannel(channelById(voice.channelId), "screen");
   for (const id of ["vc-screen", "vs-screen"]) {
     const el = $(id);
     el.classList.toggle("on", !!voice.screenStream);
+    el.setAttribute("aria-pressed", voice.screenStream ? "true" : "false");
     el.disabled = !canScreen && !voice.screenStream;
     // transmitindo, o mesmo botão é o parar (a barra do
     // Chrome/WebView2 não sai da tela; ver screenBarHint)
@@ -14845,7 +15082,7 @@ function setScreenVolume(peerId, value) {
   const u = userById(peerId);
   settings.screenVolumes = settings.screenVolumes || {};
   settings.screenVolumes[u ? u.user_id : peerId] = clampUserVolume(value);
-  saveSettings();
+  saveSettingsDebounced();
   const peer = voice.peers.get(peerId);
   if (peer) applyPeerVolume(peer);
 }
@@ -15521,7 +15758,7 @@ function openTileMenu(tileEl, x, y) {
       onInput: (v) => {
         const fresh = userById(peerId);
         settings.userVolumes[fresh ? fresh.user_id : peerId] = v;
-        saveSettings();
+        saveSettingsDebounced();
         const peer = voice.peers.get(peerId);
         if (peer) applyPeerVolume(peer);
       },
@@ -15970,6 +16207,13 @@ function createYtPlayer() {
         // Etapa B (76): onReady de player já destruído/recriado não
         // marca o novo como pronto nem aplica estado no morto
         if (gen !== yt.playerGen || !yt.player) return;
+        // Pós-2.26.0 (17): iframe sem title é um buraco p/ leitor
+        // de tela; a API cria o elemento, então o título entra aqui
+        try {
+          const frame = yt.player.getIframe && yt.player.getIframe();
+          if (frame && !frame.title)
+            frame.title = "Player do YouTube juntos";
+        } catch {}
         clearTimeout(yt.playerReadyTimer);
         yt.ready = true;
         hideYtApiError();
@@ -16503,7 +16747,7 @@ function renderYtQueue() {
       <img src="https://i.ytimg.com/vi/${escapeHtml(item.video_id)}/mqdefault.jpg" alt="" width="64" height="36" loading="lazy" decoding="async" referrerpolicy="no-referrer">
       <div class="q-info"><b title="${escapeHtml(ytItemLabel(item))}">${i + 1}. ${escapeHtml(ytItemLabel(item))}</b>
       <small title="por ${escapeHtml(item.added_by)}">por ${escapeHtml(item.added_by)}</small></div>
-      <button data-yt-remove="${escapeHtml(item.id)}" title="Remover da fila" ${yt.actionLocked ? "disabled" : ""}>✕</button>
+      <button data-yt-remove="${escapeHtml(item.id)}" title="Remover da fila" aria-label="Remover da fila: ${escapeHtml(ytItemLabel(item) || "vídeo")}" ${yt.actionLocked ? "disabled" : ""}>✕</button>
     </div>`).join("");
   wrap.querySelectorAll("[data-yt-remove]").forEach((btn) =>
     btn.addEventListener("click", () => {
@@ -17171,7 +17415,11 @@ async function startMicTest(gen) {
   gain.connect(analyser);
   gain.connect(dest);
   if (strongOn) {
-    insertRnnoise(ctx, source, gain, () => !!(micTest && micTest.source === source));
+    const noiseOn = $("set-noise").checked;
+    insertRnnoise(ctx, source, gain,
+      () => !!(micTest && micTest.source === source),
+      0, () => reapplyCommonNoiseSuppression(
+        stream.getAudioTracks()[0], noiseOn));
   }
   const audioEl = new Audio();
   audioEl.srcObject = dest.stream;
@@ -17241,7 +17489,6 @@ function showSettingsApplied() {
 // rótulo mudava e o efeito vinha ao soltar, no change). Aplicação
 // leve por campo + salvar adiado; o change final continua rodando
 // o aplicar completo de sempre.
-let sliderSaveTimer = null;
 function applySliderLive(id, rawValue) {
   const value = Number(rawValue);
   if (!Number.isFinite(value)) return false;
@@ -17268,8 +17515,7 @@ function applySliderLive(id, rawValue) {
     default:
       return false;
   }
-  clearTimeout(sliderSaveTimer);
-  sliderSaveTimer = setTimeout(saveSettings, 250);
+  saveSettingsDebounced();
   return true;
 }
 async function saveAndApplySettings(opts = {}) {
@@ -17421,6 +17667,7 @@ async function saveAndApplySettings(opts = {}) {
     // (se ele tiver código/banimento, o salvo continua o antigo)
     pendingLogin = { nick: newNick, at: Date.now() };
     state.name = newNick;
+    state.pinCode = savedPinFor(savedPins, newNick); // (3) não o do velho
     ensureOwnerState(newNick);
     // silêncio pendente era do apelido velho; o novo começa limpo
     // até o welcome trazer os silêncios dele
@@ -17546,11 +17793,17 @@ async function enter() {
     state.senha = $("senha-input").value;
     pendingLogin.senha = state.senha; // grava só após o welcome (63)
   }
-  const pinDigitado = $("pin-input").value;
-  if (pinDigitado) {
-    state.pinCode = pinDigitado;
-    pendingLoginPin = pinDigitado; // grava só após o welcome confirmar
-    pendingLogin.pin = pinDigitado;
+  // Pós-2.26.0 (3): sem edição manual do campo, vale o código
+  // lembrado DESTE apelido — o pré-preenchido era do apelido salvo
+  // e não pode ir para um apelido diferente. Editado (inclusive
+  // apagado) vale o campo, gravado só após o welcome (63).
+  if (pinInputEdited) {
+    state.pinCode = $("pin-input").value;
+    pendingLoginPin = state.pinCode;
+    pendingLogin.pin = state.pinCode;
+  } else {
+    state.pinCode = savedPinFor(savedPins, nick);
+    pendingLoginPin = null;
   }
   const dono = $("dono-input").value;
   if (dono) {
@@ -18579,6 +18832,18 @@ function init() {
   $("nick-input").addEventListener("keydown", (e) => { if (e.key === "Enter") enter(); });
   $("senha-input").addEventListener("keydown", (e) => { if (e.key === "Enter") enter(); });
   $("pin-input").addEventListener("keydown", (e) => { if (e.key === "Enter") enter(); });
+  $("pin-input").addEventListener("input", () => { pinInputEdited = true; });
+  // (3) trocar o apelido digitado troca o código pré-preenchido
+  // pelo lembrado daquele apelido (ou limpa) — nunca o do anterior
+  $("nick-input").addEventListener("input", (e) => {
+    pinInputEdited = false;
+    const saved = savedPinFor(savedPins, e.target.value.trim());
+    $("pin-input").value = saved;
+    if (saved) {
+      $("pin-input").classList.remove("hidden");
+      $("pin-label")?.classList.remove("hidden");
+    }
+  });
   // Auditoria (39): Enter no campo da senha de dono não entrava
   $("dono-input").addEventListener("keydown", (e) => { if (e.key === "Enter") enter(); });
 
@@ -18842,7 +19107,9 @@ function init() {
                     behavior: reduce ? "auto" : "smooth" });
     clearNewMessages();
   });
-  window.addEventListener("beforeunload", () => { saveDraft(); flushDrafts(); });
+  window.addEventListener("beforeunload", () => {
+    saveDraft(); flushDrafts(); flushSettingsSave();
+  });
   // pós-2.23.0 (38): rede caiu/voltou — avisa na hora e, ao
   // voltar, reconecta já em vez de esperar o backoff inteiro
   window.addEventListener("offline", () => {
@@ -19182,6 +19449,14 @@ function init() {
   $("yt-watch-again").addEventListener("click", openYt);
   $("yt-focus").addEventListener("click", () =>
     setFocused(layout.focusedKey === "yt" ? null : "yt"));
+  // clicar no cabeçalho do YouTube (título/área livre) foca direto,
+  // mesmo com transmissão ativa ou quadro focado; focado, volta à
+  // grade. Botões, volume e campo mantêm a ação própria, e o clique
+  // no player continua pausando/retomando p/ todos (overlay).
+  $("yt-head").addEventListener("click", (e) => {
+    if (e.target.closest("button, input, label, a, select")) return;
+    setFocused(layout.focusedKey === "yt" ? null : "yt");
+  });
   $("yt-fs").addEventListener("click", () => toggleFullscreen($("yt-player-wrap")));
   $("yt-close").addEventListener("click", () => {
     // fechar = encerrar o player NESTE aparelho (iframe destruído:
@@ -19267,7 +19542,7 @@ function init() {
   });
   const onYtVolume = (e) => {
     settings.ytVolume = Number(e.target.value);
-    saveSettings();
+    saveSettingsDebounced();
     $("yt-volume").value = settings.ytVolume;
     if (yt.ready && yt.player.setVolume) yt.player.setVolume(effectiveYtVolume());
     // volume do YouTube é SÓ local: nunca é enviado ao servidor

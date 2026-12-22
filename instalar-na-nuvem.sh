@@ -214,17 +214,57 @@ validar_env_existente() {
       exit 1
       ;;
   esac
-  # $ ou # sem aspas simples: o Compose interpola/comenta e a
-  # senha que sobe nao e a que foi validada aqui (item 40).
-  local chave_senha linha_senha
+  # $ ou # sem protecao: o Compose interpola/comenta e a senha
+  # que sobe nao e a que foi validada aqui (item 40). Aspas
+  # SIMPLES bem fechadas = literal. Aspas DUPLAS bem fechadas
+  # tambem valem (item 7): e o formato que o proprio env_quote
+  # grava quando a senha tem aspa simples/tab/CR, escapando
+  # \, ", $ e controles — antes a rodada seguinte recusava o
+  # .env que o instalador tinha acabado de escrever (senha com
+  # aspa simples + $ ou # nunca mais subia). Em aspas duplas o
+  # # e literal, mas $ SEM escape continua interpolando no
+  # Compose: recusa. Aspa nao fechada idem (o valor que o
+  # Compose le nao e o que o env_get decodifica).
+  local chave_senha linha_senha valor_senha resto_senha
   for chave_senha in FST_SENHA FST_DONO_SENHA; do
     linha_senha="$(grep -E "^${chave_senha}=" .env | head -n 1 || true)"
-    case "$linha_senha" in
-      "${chave_senha}='"*) ;;
-      *'$'*|*'#'*)
-        echo "ERRO: $chave_senha com \$ ou # sem aspas simples no .env:"
-        echo "o Compose mudaria o valor. Use aspas simples ao redor"
-        echo "da senha (ou apague o .env e rode de novo)."
+    [ -n "$linha_senha" ] || continue
+    valor_senha="${linha_senha#*=}"
+    case "$valor_senha" in
+      "'"*"'")
+        # Simples: nada de aspa simples no meio (fechava antes).
+        resto_senha="${valor_senha:1:${#valor_senha}-2}"
+        case "$resto_senha" in
+          *"'"*)
+            echo "ERRO: $chave_senha com aspas simples quebradas no .env."
+            echo "Corrija a linha (ou apague o .env e rode de novo)."
+            exit 1
+            ;;
+        esac
+        ;;
+      '"'*'"')
+        # Duplas: tira os escapes validos (\\, \", \$, \t, \r,
+        # \n); $ que sobrar esta sem escape e interpolaria.
+        resto_senha="${valor_senha:1:${#valor_senha}-2}"
+        resto_senha="${resto_senha//\\\\/}"
+        resto_senha="${resto_senha//\\\"/}"
+        resto_senha="${resto_senha//\\\$/}"
+        resto_senha="${resto_senha//\\t/}"
+        resto_senha="${resto_senha//\\r/}"
+        resto_senha="${resto_senha//\\n/}"
+        case "$resto_senha" in
+          *'$'*|*'"'*)
+            echo "ERRO: $chave_senha em aspas duplas com \$ sem escape"
+            echo "(ou aspa solta) no .env: o Compose mudaria o valor."
+            echo "Escape o $ com barra invertida (ou apague o .env e rode de novo)."
+            exit 1
+            ;;
+        esac
+        ;;
+      "'"*|'"'*|*'$'*|*'#'*)
+        echo "ERRO: $chave_senha com \$, # ou aspa nao fechada sem"
+        echo "protecao no .env: o Compose mudaria o valor. Use aspas"
+        echo "simples ao redor da senha (ou apague o .env e rode de novo)."
         exit 1
         ;;
     esac
@@ -269,6 +309,11 @@ validar_env_existente() {
 
 # coturn.conf (53): segredo fora do comando do container.
 gerar_coturn_conf() {
+  # Temporario de rodada morta no meio (item 25): coturn.conf.tmp.*
+  # e .env.tmp.* carregam segredo; velho (>1h, nao e de rodada
+  # concorrente viva) sai antes de gerar outro.
+  find . -maxdepth 1 \( -name 'coturn.conf.tmp.*' -o -name '.env.tmp.*' \) \
+    -mmin +60 -exec rm -f {} + 2>/dev/null || true
   local turn
   turn="$(env_get TURN_PASS)"
   if [[ ! "$turn" =~ ^[0-9a-f]{64}$ ]]; then

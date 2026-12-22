@@ -327,6 +327,17 @@ const MAX_HTTP_BODY_BYTES: usize = 16 * 1024;
 /// em vez de estourar a memória lendo/parseando sem teto. Folga
 /// grande sobre o uso real (histórico podado por canal/DM).
 const MAX_DATA_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Item 12 (pos-2.26.0): orcamento estimado do data.json. Os
+/// tetos por colecao multiplicados (500 DMs x 500 msgs x 2000
+/// chars + reacoes...) passavam de 512 MiB e o salvamento
+/// recusava — servidor vivo sem conseguir gravar. A poda por
+/// orcamento tira as mensagens mais antigas antes disso.
+const DATA_BUDGET_BYTES: usize = 384 * 1024 * 1024;
+const MAX_TIMEOUTS: usize = 2_000;
+const MAX_OWNER_NAMES: usize = 20;
+/// Teto duro de canais guardados (criar ja limita a MAX_CHANNELS;
+/// isto e so p/ arquivo adulterado nao inflar sem fim).
+const MAX_CHANNELS_STORED: usize = 500;
 /// Snapshot do painel (item 21): espera máxima na fila do limite
 /// de 2/s por pessoa — além disso recusa em vez de acumular
 /// pedidos dormindo (cada um segurava a sessão dele).
@@ -532,7 +543,7 @@ pub struct UploadMeta {
 }
 
 /// Perfil por apelido (identidade é o apelido, sem conta — documentado).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>, // /uploads/<id>
@@ -1622,6 +1633,9 @@ struct AppState {
     /// Etapa C (51): flood do automod por identidade estável
     /// (apelido+user_id), não por sessão: reconectar não zera.
     automod_flood: std::sync::Mutex<HashMap<String, (Vec<i64>, i64)>>,
+    /// item 32 (pos-2.26.0): automod em Arc cacheado por geracao
+    /// de dados — mensagem nao clona as 200 palavras toda vez
+    automod_cache: std::sync::Mutex<Option<(u64, Arc<AutomodSettings>)>>,
     /// Etapa C (20/53): última poda global dos mapas em memória.
     last_runtime_prune_ms: std::sync::Mutex<i64>,
     /// Etapa C (21): teto de pedidos HTTP simultâneos (slowloris/
@@ -1681,6 +1695,9 @@ struct UploadSession {
     name: String,
     user_id: String,
     is_owner: bool,
+    /// hash do convite usado no hello (vazio = senha/sem senha):
+    /// revogar/expirar o convite mata o cookie (item 2, pos-2.26.0)
+    invite_hash: String,
     expires_at_ms: i64,
     senha_epoch: u64,
     dono_epoch: u64,
@@ -4710,7 +4727,13 @@ fn owner_log_for_viewer(
     }
     let key = profile_key(viewer_name);
     let own: Vec<OwnerLogEntry> = entries.iter()
-        .filter(|e| profile_key(&e.actor) == key)
+        // item 11 (pos-2.26.0): ator de sistema (Automod/Sistema)
+        // nao e "acao propria" de moderador com esse apelido — o
+        // registro do automod (trecho de canal privado inclusive)
+        // e so do dono.
+        .filter(|e| profile_key(&e.actor) == key
+            && !e.action.starts_with("automod_")
+            && e.action != "afk_move")
         .cloned().collect();
     owner_log_for(&own, false)
 }
@@ -4745,6 +4768,19 @@ fn strip_welcome_invisible_channels(
             map.retain(|id, _| visible.contains(id));
         }
     }
+    // item 1 (pos-2.26.0): id do canal de boas-vindas dentro do
+    // objeto server tambem e metadado de canal privatizado
+    if let Some(server) = welcome.get_mut("server")
+        .and_then(|v| v.as_object_mut())
+    {
+        let hidden = server.get("welcome_channel_id")
+            .and_then(|id| id.as_str())
+            .map(|id| !visible.contains(id)).unwrap_or(false);
+        if hidden {
+            server.insert("welcome_channel_id".to_string(),
+                          serde_json::Value::Null);
+        }
+    }
     if let Some(users) =
         welcome.get_mut("users").and_then(|u| u.as_array_mut())
     {
@@ -4777,6 +4813,7 @@ fn filter_queued_welcome_payload(
     payload: &str,
     visible: &HashSet<String>,
     keep_owner_log: bool,
+    is_owner: bool,
 ) -> Option<String> {
     let Ok(mut value) =
         serde_json::from_str::<serde_json::Value>(payload)
@@ -4788,9 +4825,27 @@ fn filter_queued_welcome_payload(
     match event.as_str() {
         "presence" => return None,
         "owner_log" if !keep_owner_log => return None,
-        "channels_updated" => {
+        // item 1 (pos-2.26.0): evento so-do-dono guardado na fila
+        // nao sai p/ quem perdeu o dono/permissao no snapshot
+        "owner_bans" | "invites_updated" | "owner_pins"
+        | "admin_snapshot" | "login_alert" if !is_owner => return None,
+        // server_updated carrega a lista de canais igual ao
+        // channels_updated: filtra os que viraram privados
+        "channels_updated" | "server_updated" => {
             strip_welcome_invisible_channels(&mut value, visible);
             return Some(value.to_string());
+        }
+        // channel_created/updated carregam o objeto channel (sem
+        // channel_id no topo): canal que virou privado nao vaza
+        // nome/topico/cargos atras do welcome
+        "channel_created" | "channel_updated" => {
+            let id = value.get("channel")
+                .and_then(|c| c.get("id"))
+                .and_then(|id| id.as_str()).unwrap_or("");
+            if id.is_empty() || !visible.contains(id) {
+                return None;
+            }
+            return Some(payload.to_string());
         }
         _ => {}
     }
@@ -5607,7 +5662,8 @@ fn sanitize_automod_words(raw: &[String]) -> Vec<String> {
         let w: String = w.trim().chars()
             .filter(|c| !c.is_control()).take(MAX_AUTOMOD_WORD_LEN).collect();
         let w = w.trim().to_string();
-        if !w.is_empty() && seen.insert(fold_simple(&w)) {
+        if !fold_simple(&w).trim().is_empty()
+            && seen.insert(fold_simple(&w)) {
             out.push(w);
         }
         if out.len() >= MAX_AUTOMOD_WORDS { break; }
@@ -5618,7 +5674,32 @@ fn sanitize_automod_words(raw: &[String]) -> Vec<String> {
 fn content_has_link(content: &str) -> bool {
     content_has_link_folded(&fold_simple(content))
 }
-fn content_has_link_folded(folded: &str) -> bool {
+fn content_has_link_folded(raw_folded: &str) -> bool {
+    // item 15 (pos-2.26.0): "exemplo . com", "exemplo[.]com",
+    // "http ://" e "www . exemplo . com" sao o mesmo link
+    let mut folded_owned = raw_folded
+        .replace("[.]", ".").replace("(.)", ".").replace("{.}", ".")
+        .replace("http ://", "http://")
+        .replace("https ://", "https://")
+        .replace("hxxp ://", "hxxp://");
+    {
+        let chars: Vec<char> = folded_owned.chars().collect();
+        let mut out = String::with_capacity(folded_owned.len());
+        for (i, c) in chars.iter().enumerate() {
+            if *c == ' ' {
+                let prev = chars[..i].iter().rev()
+                    .find(|p| **p != ' ');
+                let next = chars[i + 1..].iter()
+                    .find(|p| **p != ' ');
+                if prev == Some(&'.') || next == Some(&'.') {
+                    continue;
+                }
+            }
+            out.push(*c);
+        }
+        folded_owned = out;
+    }
+    let folded = folded_owned.as_str();
     // Etapa C (51): link não é só http(s):// e www. — domínio pelado
     // ("exemplo.com", "discord.gg/abc", "bit.ly/x"), esquema com
     // espaço/zero-width e "hxxp" também contam. A dobra tira
@@ -5635,17 +5716,34 @@ fn content_has_link_folded(folded: &str) -> bool {
         "xyz", "site", "online", "link", "click", "top", "info",
         "app", "dev", "tv", "live", "store", "shop", "club", "vip",
         "bet", "casino", "ru", "su", "cc", "to", "ly", "gl", "be",
+        "fun", "pro", "buzz", "work", "life", "world", "today",
+        "digital", "network", "company", "email", "group", "media",
+        "zone", "website", "space", "press", "host", "page", "one",
+        "art", "games", "stream", "chat", "social", "red", "money",
+        "cash", "finance", "market", "trade", "download", "free",
+        "win", "gift", "promo", "icu", "rest", "bar", "mom", "lol",
     ];
     for token in folded.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}')) {
         let token = token.trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '|' | '*'));
+        let has_path = token.contains('/');
         let host = token.split('/').next().unwrap_or("");
         let host = host.rsplit('@').next().unwrap_or(host);
         let host = host.split(':').next().unwrap_or(host);
+        // IP pelado com caminho/porta tambem e link
+        if has_path && host.parse::<std::net::Ipv4Addr>().is_ok() {
+            return true;
+        }
         if let Some((label, tld)) = host.rsplit_once('.') {
+            // com caminho, qualquer TLD alfabetico vale
+            // ("exemplo.qualquercoisa/abc"); sem caminho, lista
+            // conhecida p/ nao barrar "arquivo.txt" da conversa
+            let tld_ok = TLDS.contains(&tld)
+                || (has_path && tld.len() >= 2 && tld.len() <= 24
+                    && tld.chars().all(|c| c.is_ascii_alphabetic()));
             if !label.is_empty()
                 && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
                 && label.chars().any(|c| c.is_ascii_alphabetic())
-                && TLDS.contains(&tld)
+                && tld_ok
             {
                 return true;
             }
@@ -5687,10 +5785,17 @@ fn automod_violation(settings: &AutomodSettings, content: &str, has_role: bool) 
             .split(|c: char| !is_word_char(c))
             .filter(|t| !t.is_empty())
             .collect();
-        let squeezed: HashSet<String> = content.split_whitespace()
-            .map(fold_squeezed)
-            .filter(|t| t.chars().count() >= 4)
+        let token_list: Vec<&str> = folded
+            .split(|c: char| !is_word_char(c))
+            .filter(|t| !t.is_empty())
             .collect();
+        let squeezed_tokens: Vec<String> = content.split_whitespace()
+            .map(fold_squeezed)
+            .filter(|t| !t.is_empty())
+            .collect();
+        let squeezed: HashSet<String> = squeezed_tokens.iter()
+            .filter(|t| t.chars().count() >= 4)
+            .cloned().collect();
         for w in &settings.words {
             let fw = fold_simple(w.trim());
             if fw.is_empty() {
@@ -5702,8 +5807,18 @@ fn automod_violation(settings: &AutomodSettings, content: &str, has_role: bool) 
                 // frase/pontuação: só varre com a 1ª palavra presente
                 let first = fw.split(|c: char| !is_word_char(c))
                     .find(|t| !t.is_empty()).unwrap_or("");
-                (first.is_empty() || tokens.contains(first))
-                    && contains_whole_word(&folded, &fw)
+                // item 15: frase casa com espacamento/pontuacao
+                // variavel entre as palavras ("frase  proibida",
+                // "frase, proibida") pela sequencia de tokens
+                let phrase: Vec<&str> = fw
+                    .split(|c: char| !is_word_char(c))
+                    .filter(|t| !t.is_empty()).collect();
+                let phrase_hit = phrase.len() > 1
+                    && token_list.windows(phrase.len())
+                        .any(|w| w == phrase.as_slice());
+                phrase_hit
+                    || ((first.is_empty() || tokens.contains(first))
+                        && contains_whole_word(&folded, &fw))
             };
             if whole {
                 return Some(format!("palavra proibida \"{}\"", w.trim()));
@@ -5714,6 +5829,24 @@ fn automod_violation(settings: &AutomodSettings, content: &str, has_role: bool) 
             let sw = fold_squeezed(w.trim());
             if sw.chars().count() >= 4 && squeezed.contains(&sw) {
                 return Some(format!("palavra proibida \"{}\"", w.trim()));
+            }
+            // item 15: palavra repartida entre tokens vizinhos
+            // ("p a l a v r a o", "pala vrao") — concatenacao de
+            // tokens espremidos consecutivos igual a proibida
+            if sw.chars().count() >= 4 {
+                for start in 0..squeezed_tokens.len() {
+                    let mut joined = String::new();
+                    for token in &squeezed_tokens[start..] {
+                        joined.push_str(token);
+                        if joined.len() >= sw.len() {
+                            break;
+                        }
+                    }
+                    if joined == sw {
+                        return Some(format!(
+                            "palavra proibida \"{}\"", w.trim()));
+                    }
+                }
             }
         }
     }
@@ -6127,8 +6260,13 @@ type PresenceRecipient =
 type BroadcastPayload = (SenderParts, Arc<AtomicBool>,
     Arc<AtomicI64>, bool, i64, String);
 /// Cache de payload por chave+generation de salvamento.
+/// Valor: (geração, sequência de inserção, payload).
 type PayloadCache =
-    std::sync::Mutex<HashMap<String, (u64, Arc<String>)>>;
+    std::sync::Mutex<HashMap<String, (u64, u64, Arc<String>)>>;
+/// Teto total do cache de payload (item 31 pos-2.26.0): 32
+/// entradas de ate 8 MiB seriam 256 MiB so de cache.
+const PAYLOAD_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const PAYLOAD_CACHE_MAX_ENTRIES: usize = 32;
 /// Resposta crua da prévia: (status, cabeçalhos, corpo).
 type PreviewFetch = (u32, Vec<(String, String)>, Vec<u8>);
 /// Cache do host publicado: (caminho, quando, host).
@@ -6755,8 +6893,10 @@ fn normalize_reactions(reactions: &mut Vec<Reaction>, changed: &mut bool) {
             if u.is_empty() || !seen.insert(u.clone()) {
                 continue;
             }
-            users.push(u.clone());
-            names.push(r.names.get(i).cloned().unwrap_or_default());
+            users.push(u.chars().take(128).collect());
+            names.push(r.names.get(i)
+                .map(|n| n.chars().take(64).collect())
+                .unwrap_or_default());
             if users.len() >= MAX_REACTION_USERS {
                 break;
             }
@@ -6812,6 +6952,148 @@ fn normalize_preview(p: &mut LinkPreview, changed: &mut bool) {
     if let Some(image) = &mut p.image {
         *changed |= truncate_chars(image, 2048);
     }
+}
+fn estimated_message_bytes(
+    content: &str,
+    reactions: &[Reaction],
+    extra_lens: usize,
+) -> usize {
+    320 + content.len() + extra_lens
+        + reactions.iter().map(|r| {
+            48 + r.emoji.len()
+                + r.users.iter().map(|u| u.len() + 4).sum::<usize>()
+                + r.names.iter().map(|n| n.len() + 4).sum::<usize>()
+        }).sum::<usize>()
+}
+fn estimated_data_bytes(data: &PersistedData) -> usize {
+    let mut total = 1024 * 1024usize;
+    for list in data.messages.values() {
+        for m in list {
+            total = total.saturating_add(estimated_message_bytes(
+                &m.content, &m.reactions,
+                m.author.len() + m.author_id.len()
+                    + m.reply_to.as_ref()
+                        .map(|r| r.content.len() + 160).unwrap_or(0)
+                    + m.attachment.as_ref()
+                        .map(|_| 320).unwrap_or(0)
+                    + m.link_preview.as_ref()
+                        .map(|p| p.url.len() + p.title.len()
+                            + p.description.len() + 160)
+                        .unwrap_or(0)));
+        }
+    }
+    for conv in data.dms.values() {
+        for m in &conv.messages {
+            total = total.saturating_add(estimated_message_bytes(
+                &m.content, &m.reactions,
+                m.from.len() + m.from_id.len() + m.to.len()
+                    + m.reply_to.as_ref()
+                        .map(|r| r.content.len() + 160).unwrap_or(0)
+                    + m.attachment.as_ref()
+                        .map(|_| 320).unwrap_or(0)
+                    + m.link_preview.as_ref()
+                        .map(|p| p.url.len() + p.title.len()
+                            + p.description.len() + 160)
+                        .unwrap_or(0)));
+        }
+    }
+    total = total.saturating_add(data.uploads.len() * 640);
+    total = total.saturating_add(data.profiles.len() * 1024);
+    total = total.saturating_add(data.known_users.len() * 320);
+    total = total.saturating_add(data.bans.len() * 384);
+    total = total.saturating_add(data.invites.len() * 1024);
+    total = total.saturating_add(data.device_secrets.len() * 320);
+    total = total.saturating_add(data.device_secret_tombstones.len() * 80);
+    total = total.saturating_add(data.channels.len() * 1024);
+    total = total.saturating_add(data.roles.len() * 512);
+    total
+}
+/// Poda mensagens (canal e DM) mais antigas ate a estimativa
+/// caber no orcamento. Devolve ids de anexos podados p/ limpeza
+/// de orfaos. Pins de mensagem podada saem junto.
+fn prune_data_to_budget(
+    data: &mut PersistedData,
+    budget: usize,
+) -> (bool, Vec<String>) {
+    let mut pruned_attachments: Vec<String> = Vec::new();
+    let estimate = estimated_data_bytes(data);
+    if estimate <= budget {
+        return (false, pruned_attachments);
+    }
+    // (timestamp, eh_dm, chave, bytes estimados)
+    let mut entries: Vec<(i64, bool, String, usize)> = Vec::new();
+    for (key, list) in &data.messages {
+        for m in list {
+            entries.push((m.timestamp, false, key.clone(),
+                estimated_message_bytes(&m.content, &m.reactions,
+                    m.author.len() + m.author_id.len() + 480)));
+        }
+    }
+    for (key, conv) in &data.dms {
+        for m in &conv.messages {
+            entries.push((m.timestamp, true, key.clone(),
+                estimated_message_bytes(&m.content, &m.reactions,
+                    m.from.len() + m.from_id.len() + 480)));
+        }
+    }
+    entries.sort_by_key(|(ts, _, _, _)| *ts);
+    let mut remaining = estimate;
+    let mut drop_counts: HashMap<(bool, String), usize> =
+        HashMap::new();
+    for (_, is_dm, key, bytes) in entries {
+        if remaining <= budget {
+            break;
+        }
+        remaining = remaining.saturating_sub(bytes);
+        *drop_counts.entry((is_dm, key)).or_insert(0) += 1;
+    }
+    for ((is_dm, key), count) in drop_counts {
+        if is_dm {
+            if let Some(conv) = data.dms.get_mut(&key) {
+                let count = count.min(conv.messages.len());
+                for m in conv.messages.drain(0..count) {
+                    if let Some(a) = m.attachment {
+                        pruned_attachments.push(a.id);
+                    }
+                }
+                let existing: HashSet<&str> = conv.messages.iter()
+                    .map(|m| m.id.as_str()).collect();
+                conv.pins.retain(|id| existing.contains(id.as_str()));
+            }
+        } else if let Some(list) = data.messages.get_mut(&key) {
+            let count = count.min(list.len());
+            for m in list.drain(0..count) {
+                if let Some(a) = m.attachment {
+                    pruned_attachments.push(a.id);
+                }
+            }
+            let existing: HashSet<&str> =
+                list.iter().map(|m| m.id.as_str()).collect();
+            if let Some(pins) = data.pins.get_mut(&key) {
+                pins.retain(|id| existing.contains(id.as_str()));
+            }
+        }
+    }
+    // ainda acima (metadado de upload dominando): orfaos mais
+    // antigos saem — referenciado nunca sai por orcamento
+    if estimated_data_bytes(data) > budget
+        && data.uploads.len() > 1_000
+    {
+        let referenced = referenced_upload_ids(data);
+        let mut orphans: Vec<(String, i64)> = data.uploads.iter()
+            .filter(|(id, _)| !referenced.contains(*id))
+            .map(|(id, m)| (id.clone(), m.created_at)).collect();
+        orphans.sort_by_key(|(_, ts)| *ts);
+        let mut estimate = estimated_data_bytes(data);
+        for (id, _) in orphans {
+            if estimate <= budget {
+                break;
+            }
+            data.uploads.remove(&id);
+            estimate = estimate.saturating_sub(640);
+        }
+    }
+    (true, pruned_attachments)
 }
 fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
     let mut changed = false;
@@ -6908,9 +7190,13 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
                 changed = true;
             }
         }
-        if data.channels.len() > MAX_CHANNELS {
-            // não apaga canal de ninguém por teto de criação: só
-            // normaliza o resto (teto vale para criar, não p/ abrir)
+        if data.channels.len() > MAX_CHANNELS_STORED {
+            // criar limita a MAX_CHANNELS; acima do teto duro de
+            // seguranca e arquivo adulterado (item 12) — ficam os
+            // primeiros por posicao, o resto sai com mensagens
+            data.channels.sort_by_key(|c| c.position);
+            data.channels.truncate(MAX_CHANNELS_STORED);
+            changed = true;
         }
     }
     let channel_ids: HashSet<String> =
@@ -7207,6 +7493,16 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
         }
         changed = true;
     }
+    // item 12: orcamento total — mensagens mais antigas saem
+    // antes de o arquivo passar do teto de salvamento
+    {
+        let (pruned_any, pruned) =
+            prune_data_to_budget(data, DATA_BUDGET_BYTES);
+        if pruned_any {
+            pruned_attachment_ids.extend(pruned);
+            changed = true;
+        }
+    }
     // uploads (item 82): metadado consistente — chave é o id,
     // extensão do disk_name manda em mime/kind, prefixo manda no
     // contexto; registro incoerente sai (arquivo no disco NÃO é
@@ -7492,6 +7788,58 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
             .filter(|n| !n.is_empty() && seen.insert(n.clone()))
             .collect();
         changed |= data.owner_names.len() != before;
+        if data.owner_names.len() > MAX_OWNER_NAMES {
+            data.owner_names.truncate(MAX_OWNER_NAMES);
+            changed = true;
+        }
+    }
+    // item 12: tetos duros das colecoes por apelido tambem na
+    // abertura (a poda de runtime protege conhecidos e podia
+    // ficar acima do teto p/ sempre com arquivo adulterado).
+    // Protegido (dono/cargo/codigo) sai por ultimo.
+    {
+        let protected: HashSet<String> = {
+            let mut set: HashSet<String> =
+                data.owner_names.iter().cloned().collect();
+            set.extend(data.user_roles.keys().cloned());
+            set.extend(data.profiles.iter()
+                .filter(|(_, p)| p.pin_hash.is_some())
+                .map(|(k, _)| k.clone()));
+            set
+        };
+        macro_rules! hard_cap {
+            ($map:expr, $max:expr) => {
+                if $map.len() > $max {
+                    let mut excess = $map.len() - $max;
+                    let keys: Vec<String> = $map.keys()
+                        .filter(|k| !protected.contains(*k))
+                        .cloned().collect();
+                    for key in keys {
+                        if excess == 0 { break; }
+                        $map.remove(&key);
+                        excess -= 1;
+                        changed = true;
+                    }
+                    if excess > 0 {
+                        let keys: Vec<String> =
+                            $map.keys().cloned().collect();
+                        for key in keys {
+                            if excess == 0 { break; }
+                            $map.remove(&key);
+                            excess -= 1;
+                            changed = true;
+                        }
+                    }
+                }
+            };
+        }
+        hard_cap!(data.profiles, MAX_PROFILES);
+        hard_cap!(data.user_roles, MAX_PROFILES);
+        hard_cap!(data.notify_prefs, MAX_NOTIFY_PREFS);
+        hard_cap!(data.rules_accepted, MAX_RULES_ACCEPTED);
+        hard_cap!(data.known_devices, MAX_KNOWN_DEVICE_NAMES);
+        hard_cap!(data.push_subs, MAX_PUSH_NAMES);
+        hard_cap!(data.timeouts, MAX_TIMEOUTS);
     }
     changed
 }
@@ -9265,6 +9613,11 @@ async fn afk_watch_loop(state: SharedState) {
         let now = now_ms();
         let (enabled, minutes, afk_id, afk_name) = {
             let mut data = state.data.lock().await;
+            // item 14: AFK desligado nao recria sala apagada nem
+            // desprivatiza a sala escolhida a cada 30s
+            if !data.server.afk_enabled {
+                continue;
+            }
             let (id, changed) = ensure_afk_channel(&mut data);
             if changed { mark_dirty(&state); }
             let name = id.as_ref()
@@ -9329,6 +9682,13 @@ async fn afk_watch_loop(state: SharedState) {
         }
         broadcast_presence(&state).await;
     }
+}
+
+/// Rotulo de quem agiu nos avisos (item 10, pos-2.26.0):
+/// moderador nao aparece como "(dono)" p/ quem foi moderado.
+fn actor_label(s: &Session) -> String {
+    format!("{} ({})", s.name,
+        if s.is_owner { "dono" } else { "moderador" })
 }
 
 fn owner_log_entry(
@@ -9832,6 +10192,26 @@ fn prune_persisted_maps(data: &mut PersistedData, now: i64) -> bool {
         data.dms.retain(|_, conv| !conv.messages.is_empty());
         changed |= data.dms.len() != before;
     }
+    if data.timeouts.len() > MAX_TIMEOUTS {
+        // castigo que vence antes sai primeiro
+        let mut entries: Vec<(String, i64)> = data.timeouts.iter()
+            .map(|(k, t)| (k.clone(), t.until_ms)).collect();
+        entries.sort_by_key(|(_, until)| *until);
+        let excess = data.timeouts.len() - MAX_TIMEOUTS;
+        for (key, _) in entries.into_iter().take(excess) {
+            data.timeouts.remove(&key);
+        }
+        changed = true;
+    }
+    if data.owner_names.len() > MAX_OWNER_NAMES {
+        data.owner_names.truncate(MAX_OWNER_NAMES);
+        changed = true;
+    }
+    // item 12: crescimento em runtime tambem respeita o
+    // orcamento (anexo podado vira orfao p/ limpeza do dono)
+    if prune_data_to_budget(data, DATA_BUDGET_BYTES).0 {
+        changed = true;
+    }
     changed
 }
 
@@ -9870,8 +10250,11 @@ fn remember_known_user(data: &mut PersistedData, name: &str, user_id: &str, now:
 /// (user_id guardado no aparelho) e o resumo é genérico ("Chrome ·
 /// Windows"). Serve só para perceber "apelido conhecido, aparelho novo".
 fn device_fingerprint(user_id: &str, user_agent: &str) -> String {
+    // item 32: 16 bytes (era 8 — colisao entre aparelhos do mesmo
+    // apelido ficava plausivel); entrada antiga de 16 hex e
+    // prefixo da nova e migra sem alerta falso (record_login)
     let material = format!("{}\n{}", user_id, summarize_user_agent(user_agent));
-    sha256(material.as_bytes()).iter().take(8)
+    sha256(material.as_bytes()).iter().take(16)
         .map(|b| format!("{:02x}", b)).collect()
 }
 
@@ -9890,8 +10273,16 @@ fn record_login(
 ) -> LoginEntry {
     let fingerprint = device_fingerprint(user_id, user_agent);
     let devices = data.known_devices.entry(profile_key(name)).or_default();
+    // migracao do fingerprint curto: o antigo (16 hex) e prefixo
+    // do novo — mesmo aparelho, sem alerta, entrada substituida
+    let legacy = devices.iter()
+        .position(|d| d.len() == 16 && fingerprint.starts_with(d.as_str()));
     let new_device = known_before && !devices.is_empty()
+        && legacy.is_none()
         && !devices.iter().any(|d| d == &fingerprint);
+    if let Some(pos) = legacy {
+        devices[pos] = fingerprint.clone();
+    }
     if !devices.iter().any(|d| d == &fingerprint) {
         devices.push(fingerprint);
         if devices.len() > MAX_KNOWN_DEVICES {
@@ -9988,12 +10379,44 @@ fn backup_token_hash(token: &str) -> String {
     hex_encode(&sha256(token.as_bytes()))
 }
 fn issue_backup_token(map: &mut HashMap<String, i64>, now: i64) -> String {
-    map.retain(|_, until| *until > now);
+    // item 14: gerar um token novo invalida os anteriores — so
+    // um token de backup vivo por vez
+    map.clear();
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     map.insert(backup_token_hash(&token), now + BACKUP_TOKEN_TTL_MS);
     token
 }
+/// Reivindica o token atomicamente (remove do mapa) ANTES de gerar
+/// o corpo: dois downloads paralelos com o mesmo token nao geram
+/// o backup inteiro os dois. Devolve o vencimento p/ restaurar se
+/// a geracao falhar. None = invalido/vencido/ja reivindicado.
+fn claim_backup_token(
+    map: &mut HashMap<String, i64>,
+    token: &str,
+    now: i64,
+) -> Option<i64> {
+    if token.is_empty() {
+        return None;
+    }
+    match map.remove(&backup_token_hash(token)) {
+        Some(until) if until > now => Some(until),
+        _ => None,
+    }
+}
+/// Devolve um token reivindicado cuja geracao falhou (item 80),
+/// se ainda vale e nenhum token novo foi gerado no meio.
+fn restore_backup_token(
+    map: &mut HashMap<String, i64>,
+    token: &str,
+    until: i64,
+    now: i64,
+) {
+    if until > now && map.is_empty() {
+        map.insert(backup_token_hash(token), until);
+    }
+}
 
+#[cfg(test)]
 fn consume_backup_token(map: &mut HashMap<String, i64>, token: &str, now: i64) -> bool {
     map.retain(|_, until| *until > now);
     match map.remove(&backup_token_hash(token)) {
@@ -10080,21 +10503,46 @@ fn payload_cache() -> &'static PayloadCache {
 fn payload_cache_get(key: &str, generation: u64) -> Option<Arc<String>> {
     let cache = lock_std(payload_cache());
     match cache.get(key) {
-        Some((gen, payload)) if *gen == generation => {
+        Some((gen, _, payload)) if *gen == generation => {
             Some(payload.clone())
         }
         _ => None,
     }
 }
 fn payload_cache_put(key: String, generation: u64, payload: Arc<String>) {
-    if payload.len() > 8 * 1024 * 1024 {
+    payload_cache_put_in(
+        &mut lock_std(payload_cache()), key, generation, payload);
+}
+fn payload_cache_put_in(
+    cache: &mut HashMap<String, (u64, u64, Arc<String>)>,
+    key: String,
+    generation: u64,
+    payload: Arc<String>,
+) {
+    if payload.len() > 8 * 1024 * 1024
+        || payload.len() > PAYLOAD_CACHE_MAX_BYTES
+    {
         return;
     }
-    let mut cache = lock_std(payload_cache());
-    if cache.len() >= 32 && !cache.contains_key(&key) {
-        cache.clear(); // simples: encheu, recomeça
+    let seq = cache.values().map(|(_, seq, _)| *seq)
+        .max().unwrap_or(0) + 1;
+    cache.insert(key.clone(), (generation, seq, payload));
+    // despeja os mais antigos ate caber em entradas E bytes
+    loop {
+        let total: usize = cache.values()
+            .map(|(_, _, p)| p.len()).sum();
+        if cache.len() <= PAYLOAD_CACHE_MAX_ENTRIES
+            && total <= PAYLOAD_CACHE_MAX_BYTES
+        {
+            break;
+        }
+        let Some(oldest) = cache.iter()
+            .filter(|(k, _)| *k != &key)
+            .min_by_key(|(_, (_, seq, _))| *seq)
+            .map(|(k, _)| k.clone())
+        else { break };
+        cache.remove(&oldest);
     }
-    cache.insert(key, (generation, payload));
 }
 /// Geração atual de mutações persistidas (ver payload_cache).
 fn data_generation(state: &SharedState) -> u64 {
@@ -10754,15 +11202,29 @@ fn first_preview_url(content: &str) -> Option<String> {
         }
     }
     for token in no_inline.split_whitespace() {
-        let start = match (token.find("http://"), token.find("https://")) {
+        // item 15: scheme em maiusculas tambem e link
+        let lower = token.to_ascii_lowercase();
+        let start = match (lower.find("http://"), lower.find("https://")) {
             (Some(a), Some(b)) => a.min(b),
             (Some(a), None) => a,
             (None, Some(b)) => b,
             (None, None) => continue,
         };
-        let raw = token[start..].trim_end_matches(|c| {
-            matches!(c, ')' | ']' | '}' | '.' | ',' | '!' | '?' | ';' | ':' | '"' | '\'' | '>')
-        });
+        // pontuacao de frase sai; ')' que fecha '(' do proprio
+        // link (Wikipedia) fica
+        let mut raw = &token[start..];
+        loop {
+            let Some(last) = raw.chars().last() else { break };
+            let trim = match last {
+                ']' | '}' | '.' | ',' | '!' | '?' | ';' | ':'
+                | '"' | '\'' | '>' => true,
+                ')' => raw.matches(')').count()
+                    > raw.matches('(').count(),
+                _ => false,
+            };
+            if !trim { break; }
+            raw = &raw[..raw.len() - last.len_utf8()];
+        }
         if let Some(parsed) = parse_preview_url(raw) {
             if is_youtube_host(&parsed.host) {
                 continue; // YouTube já tem o player juntos
@@ -10789,9 +11251,15 @@ fn parse_preview_url(raw: &str) -> Option<PreviewUrl> {
     if raw.is_empty() || raw.len() > 2048 || raw.chars().any(|c| c.is_control() || c == ' ') {
         return None;
     }
-    let (scheme, rest) = raw.strip_prefix("https://")
-        .map(|r| ("https", r))
-        .or_else(|| raw.strip_prefix("http://").map(|r| ("http", r)))?;
+    let lower_prefix = raw.get(..8).unwrap_or("")
+        .to_ascii_lowercase();
+    let (scheme, rest) = if lower_prefix.starts_with("https://") {
+        ("https", &raw[8..])
+    } else if lower_prefix.starts_with("http://") {
+        ("http", &raw[7..])
+    } else {
+        return None;
+    };
     let (authority, path_query) = match rest.find(['/', '?', '#']) {
         Some(pos) => {
             let (a, p) = rest.split_at(pos);
@@ -10829,8 +11297,28 @@ fn parse_preview_url(raw: &str) -> Option<PreviewUrl> {
     if port != default_port {
         return None; // só porta padrão: nada de varrer serviço interno
     }
+    // item 15: ponto final do host ("example.com.", "localhost.")
+    // normaliza antes das checagens locais/YouTube
+    let host = host.strip_suffix('.').unwrap_or(&host).to_string();
     if host.is_empty() || host.len() > 253 {
         return None;
+    }
+    // rotulos validos: sem vazio ("a..b"), sem comecar/terminar
+    // com hifen, teto por rotulo (IP literal passa pelo parse)
+    if host.parse::<IpAddr>().is_err() {
+        let labels: Vec<&str> = host.split('.').collect();
+        if labels.iter().any(|l| l.is_empty() || l.len() > 63
+            || l.starts_with('-') || l.ends_with('-'))
+        {
+            return None;
+        }
+        // TLD so letras (nome) — "example.123" nao e host
+        if labels.last()
+            .map(|t| !t.chars().all(|c| c.is_ascii_alphabetic()))
+            .unwrap_or(true)
+        {
+            return None;
+        }
     }
     // nomes locais óbvios nem chegam no DNS
     if host == "localhost"
@@ -10845,7 +11333,7 @@ fn parse_preview_url(raw: &str) -> Option<PreviewUrl> {
     {
         return None;
     }
-    if !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'_')) {
+    if !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':')) {
         return None;
     }
     // IP literal já nasce validado aqui; nome é validado na resolução
@@ -10961,7 +11449,10 @@ fn resolve_public_ip_timeout(url: &PreviewUrl) -> Option<IpAddr> {
 /// Resolve redirecionamento relativo/absoluto contra a URL atual.
 fn resolve_redirect(base: &PreviewUrl, location: &str) -> Option<PreviewUrl> {
     let loc = location.trim();
-    if loc.starts_with("http://") || loc.starts_with("https://") {
+    let loc_lower = loc.get(..8).unwrap_or("").to_ascii_lowercase();
+    if loc_lower.starts_with("http://")
+        || loc_lower.starts_with("https://")
+    {
         return parse_preview_url(loc);
     }
     if let Some(rest) = loc.strip_prefix("//") {
@@ -11245,6 +11736,15 @@ fn parse_link_preview_html(html: &str, url: &PreviewUrl) -> Option<LinkPreview> 
     let mut search = 0usize;
     while let Some(pos) = lower[search..].find("<meta") {
         let start = search + pos;
+        // fronteira: <metadata> nao e <meta>
+        match lower.as_bytes().get(start + 5) {
+            Some(b) if b.is_ascii_whitespace()
+                || *b == b'/' || *b == b'>' => {}
+            _ => {
+                search = start + 5;
+                continue;
+            }
+        }
         let Some(end) = lower[start..].find('>') else { break };
         let tag = &html[start..start + end + 1];
         search = start + end + 1;
@@ -11269,7 +11769,14 @@ fn parse_link_preview_html(html: &str, url: &PreviewUrl) -> Option<LinkPreview> 
             break; // meta mora no <head>; não varre a página inteira
         }
     }
-    let title_tag = lower.find("<title").and_then(|start| {
+    let title_tag = lower.match_indices("<title")
+        .find(|(start, _)| match lower.as_bytes().get(start + 6) {
+            Some(b) => b.is_ascii_whitespace()
+                || *b == b'/' || *b == b'>',
+            None => false,
+        })
+        .map(|(start, _)| start)
+        .and_then(|start| {
         let open_end = lower[start..].find('>')? + start + 1;
         let close = lower[open_end..].find("</title>")? + open_end;
         Some(html[open_end..close].to_string())
@@ -11287,7 +11794,11 @@ fn parse_link_preview_html(html: &str, url: &PreviewUrl) -> Option<LinkPreview> 
     );
     let image = og_image.or(tw_image).and_then(|raw| {
         let raw = decode_html_entities(raw.trim());
-        let absolute = if raw.starts_with("http://") || raw.starts_with("https://") {
+        let raw_lower = raw.get(..8).unwrap_or("")
+            .to_ascii_lowercase();
+        let absolute = if raw_lower.starts_with("http://")
+            || raw_lower.starts_with("https://")
+        {
             raw
         } else if let Some(rest) = raw.strip_prefix("//") {
             format!("{}://{}", url.scheme, rest)
@@ -11302,13 +11813,36 @@ fn parse_link_preview_html(html: &str, url: &PreviewUrl) -> Option<LinkPreview> 
                 },
                 raw
             )
+        } else if !raw.is_empty()
+            && !raw.chars().any(|c| c.is_control() || c == ' ')
+        {
+            // relativo ao diretorio da pagina ("img.png", "../i.png"
+            // sem normalizar .. — o parse rejeita host invalido e o
+            // navegador resolve; aqui so monta a URL absoluta)
+            let dir = match url.path_query.rfind('/') {
+                Some(pos) => &url.path_query[..pos + 1],
+                None => "/",
+            };
+            format!(
+                "{}://{}{}{}",
+                url.scheme,
+                if url.host.contains(':') {
+                    format!("[{}]", url.host)
+                } else {
+                    url.host.clone()
+                },
+                dir,
+                raw
+            )
         } else {
             return None;
         };
         // Etapa C (50): imagem só HTTPS (http seria carregada pelo
         // navegador sem revalidação) + validação de URL (porta
         // padrão, sem userinfo, host não-local, IP literal público)
-        if !absolute.starts_with("https://") {
+        if !absolute.get(..8).unwrap_or("")
+            .eq_ignore_ascii_case("https://")
+        {
             return None;
         }
         parse_preview_url(&absolute).map(|p| p.full())
@@ -11573,10 +12107,17 @@ fn yt_oembed_url(video_id: &str) -> String {
 fn parse_yt_oembed_title(body: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let raw = value.get("title")?.as_str()?;
-    let title: String = raw.chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_YT_TITLE_CHARS)
+    // item 33: sem controle, invisivel ou bidi disfarcando o
+    // titulo; espacos colapsados
+    let cleaned: String = raw.chars()
+        .filter(|c| !c.is_control()
+            && !matches!(*c,
+                '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}' | '\u{feff}'))
         .collect();
+    let title: String = cleaned.split_whitespace()
+        .collect::<Vec<_>>().join(" ")
+        .chars().take(MAX_YT_TITLE_CHARS).collect();
     let title = title.trim().to_string();
     if title.is_empty() { None } else { Some(title) }
 }
@@ -11688,13 +12229,19 @@ fn spawn_yt_title_retry(state: &SharedState, item_id: String, video_id: String, 
             return;
         }
         let mut attempts = lock_std(&state.yt_title_attempts);
-        if attempts.len() > 512 {
-            attempts.retain(|_, t| now - *t < YT_TITLE_RETRY_MS);
-        }
-        if attempts.contains_key(&item_id) {
+        attempts.retain(|_, t| now - *t < YT_TITLE_RETRY_MS);
+        // item 33: tentativa vencida libera de novo (antes o item
+        // ficava sem titulo p/ sempre se o mapa nao passasse de
+        // 512); e o mesmo video em outro item nao busca em
+        // paralelo nem logo apos uma falha
+        let video_key = format!("video:{}", video_id);
+        if attempts.contains_key(&item_id)
+            || attempts.contains_key(&video_key)
+        {
             return;
         }
         attempts.insert(item_id.clone(), now);
+        attempts.insert(video_key, now);
     }
     let state = state.clone();
     tokio::spawn(async move {
@@ -11703,7 +12250,11 @@ fn spawn_yt_title_retry(state: &SharedState, item_id: String, video_id: String, 
         // (antes título sem vaga só voltava se algo chamasse de novo)
         let Ok(permit) = state.yt_title_permits.clone().try_acquire_owned()
         else {
-            lock_std(&state.yt_title_attempts).remove(&item_id);
+            {
+                let mut attempts = lock_std(&state.yt_title_attempts);
+                attempts.remove(&item_id);
+                attempts.remove(&format!("video:{}", video_id));
+            }
             if retries_left > 0 {
                 tokio::time::sleep(Duration::from_millis(YT_TITLE_RETRY_DELAY_MS)).await;
                 spawn_yt_title_retry(&state, item_id, video_id, retries_left - 1);
@@ -11803,7 +12354,8 @@ async fn build_admin_snapshot(
     // trava o chat, e nada aqui é quadrático (índices abaixo).
     let (data, upload_files, upload_bytes, message_counts,
          total_dm_messages, message_authors, device_secret_ids,
-         orphan_files, orphan_bytes, uploads_by_kind) = {
+         orphan_files, orphan_bytes, uploads_by_kind,
+         rules_accepted_count, req_perms) = {
         let data = state.data.lock().await;
         let message_counts: HashMap<String, usize> = data.messages.iter()
             .map(|(id, list)| (id.clone(), list.len())).collect();
@@ -11831,11 +12383,31 @@ async fn build_admin_snapshot(
                 }
             }
         }
+        // item 32: permissoes de quem pediu na extracao — o lite
+        // nao clona colecao que o papel nem pode ver
+        let req_perms = permissions_of(&data, requester_name);
+        let can_timeout = requester_is_owner
+            || req_perms.iter().any(|x| x == "timeout");
+        let rules_accepted_count = data.rules_accepted.values()
+            .filter(|v| **v >= data.server.rules_version).count();
         let lite = PersistedData {
             channels: data.channels.clone(),
             messages: HashMap::new(),
             pins: HashMap::new(),
-            profiles: data.profiles.clone(),
+            // perfil leve: avatar/atividade e PRESENCA de codigo
+            // (hash real, bio e banner nao viajam no lite)
+            profiles: data.profiles.iter().map(|(k, p)| {
+                (k.clone(), Profile {
+                    status: p.status.clone(),
+                    activity: p.activity.clone(),
+                    avatar: p.avatar.clone(),
+                    banner: None,
+                    bio: String::new(),
+                    pin_hash: p.pin_hash.as_ref()
+                        .map(|_| "presente".to_string()),
+                    pin_first_allowed: p.pin_first_allowed,
+                })
+            }).collect(),
             dms: HashMap::new(),
             // item 22: uploads NÃO são clonados p/ o lite (até
             // 100 mil registros sob a trava); contadores/órfãos/
@@ -11857,8 +12429,10 @@ async fn build_admin_snapshot(
             user_roles: data.user_roles.clone(),
             server: data.server.clone(),
             categories: data.categories.clone(),
-            rules_accepted: data.rules_accepted.clone(),
-            timeouts: data.timeouts.clone(),
+            rules_accepted: HashMap::new(),
+            timeouts: if can_timeout {
+                data.timeouts.clone()
+            } else { HashMap::new() },
             automod: data.automod.clone(),
             uploads_quota_bytes: data.uploads_quota_bytes,
             vapid_private: None,
@@ -11931,7 +12505,7 @@ async fn build_admin_snapshot(
         };
         (lite, files, bytes, message_counts, total_dm_messages,
          message_authors, device_secret_ids, orphan_files, orphan_bytes,
-         uploads_by_kind)
+         uploads_by_kind, rules_accepted_count, req_perms)
     };
     let access = ChannelAccess::from_data(&data);
 
@@ -12064,7 +12638,6 @@ async fn build_admin_snapshot(
     };
     // permissões de quem pediu: o payload do moderador só leva o que
     // a permissão dele exige (2.6.0)
-    let req_perms = permissions_of(&data, requester_name);
     let req_can = |perm: &str| requester_is_owner || req_perms.iter().any(|x| x == perm);
     for row in people.values_mut() {
         row.role_id = data.user_roles.get(&profile_key(&row.name)).cloned()
@@ -12107,8 +12680,8 @@ async fn build_admin_snapshot(
             }
         }
     }
-    let timeouts_now = data.timeouts.clone();
-    let roles_now = data.roles.clone();
+    let timeouts_now = &data.timeouts;
+    let roles_now = &data.roles;
     let mut people_list: Vec<serde_json::Value> = people
         .into_values()
         .map(|r| {
@@ -12341,8 +12914,7 @@ async fn build_admin_snapshot(
                 "rules_text": data.server.rules_text,
                 "rules_version": data.server.rules_version,
                 "link_preview_enabled": data.server.link_preview_enabled,
-                "rules_accepted_count": data.rules_accepted.values()
-                    .filter(|v| **v >= data.server.rules_version).count(),
+                "rules_accepted_count": rules_accepted_count,
             })
         } else {
             server_public_json(&data)
@@ -14561,34 +15133,53 @@ async fn upload_identity(
         reservation.succeed();
         let _ = upgrade_pin_hash(state, ip, &name, &given, &stored).await;
     }
-    {
-        let data = state.data.lock().await;
-        if find_ban(&data, &name, &user_id).is_some() {
-            return Err(json_error(
-                StatusCode::FORBIDDEN,
-                "Você foi banido deste servidor pelo dono.",
-            ));
-        }
-        // item 3: castigo não sobe arquivo (avatar/banner/anexo);
-        // dono conhecido é isento, igual na participação
-        if timeout_of_identity(&data, &name, &user_id, now_ms()).is_some()
-            && !is_known_owner_name(&data, &name)
-        {
-            return Err(json_error(
-                StatusCode::FORBIDDEN,
-                "Você está de castigo e não pode enviar arquivos agora.",
-            ));
-        }
-    }
-    let kicked_retry = {
-        let mut kicked = lock_std(&state.kicked);
-        active_kick(&mut kicked, &name, &user_id, now_ms())
+    // item 9 (pos-2.26.0): isencao de ban/expulsao/castigo/regras
+    // so p/ dono PROVADO (sessao de dono online com este apelido+
+    // aparelho, igual ao anexo de canal) — apelido conhecido do
+    // dono sozinho nao isenta quem usa o nome dele sem a senha.
+    let proven_owner = {
+        let clients = state.clients.lock().await;
+        clients.values().any(|c| c.presence.is_owner
+            && profile_key(&c.presence.name) == profile_key(&name)
+            && c.presence.user_id == user_id)
     };
-    if kicked_retry.is_some() {
-        return Err(json_error(
-            StatusCode::FORBIDDEN,
-            "Você foi expulso pelo dono e ainda não pode voltar.",
-        ));
+    if !proven_owner {
+        {
+            let data = state.data.lock().await;
+            if find_ban(&data, &name, &user_id).is_some() {
+                return Err(json_error(
+                    StatusCode::FORBIDDEN,
+                    "Você foi banido deste servidor pelo dono.",
+                ));
+            }
+            // item 3: castigo não sobe arquivo (avatar/banner/anexo)
+            if timeout_of_identity(&data, &name, &user_id, now_ms())
+                .is_some()
+            {
+                return Err(json_error(
+                    StatusCode::FORBIDDEN,
+                    "Você está de castigo e não pode enviar arquivos agora.",
+                ));
+            }
+            // item 9: regras pendentes de aceite tambem barram
+            // upload (participacao), igual postar/entrar na voz
+            if rules_required(&data, &name, false) {
+                return Err(json_error(
+                    StatusCode::FORBIDDEN,
+                    "Aceite as regras do servidor para enviar arquivos.",
+                ));
+            }
+        }
+        let kicked_retry = {
+            let mut kicked = lock_std(&state.kicked);
+            active_kick(&mut kicked, &name, &user_id, now_ms())
+        };
+        if kicked_retry.is_some() {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                "Você foi expulso pelo dono e ainda não pode voltar.",
+            ));
+        }
     }
     Ok((name, user_id))
 }
@@ -14909,11 +15500,11 @@ async fn handle_upload_kind(
         Ok(x) => x,
         Err(e) => return e,
     };
-    // item 9 (2.20.0): foto/banner só de identidade conhecida
-    // (sessão online ou aparelho que já entrou com esse apelido).
-    // Apelido inventado não cria perfil/arquivo em massa variando o
-    // nome a cada upload.
-    if avatar || banner {
+    // item 9 (2.20.0 + pos-2.26.0): TODO upload só de identidade
+    // conhecida (sessão online ou aparelho que já entrou com esse
+    // apelido). Apelido inventado não cria perfil/arquivo em massa
+    // variando o nome a cada upload (furava o teto apelido+IP).
+    {
         let online = {
             let clients = state.clients.lock().await;
             clients.values().any(|c| {
@@ -14930,7 +15521,7 @@ async fn handle_upload_kind(
         };
         if !known {
             return json_error(StatusCode::FORBIDDEN,
-                "Entre no servidor com esse apelido antes de enviar a foto.");
+                "Entre no servidor com esse apelido antes de enviar arquivo.");
         }
     }
     // permissão de anexar por canal (2.8.0): anexo de canal manda o
@@ -15137,7 +15728,8 @@ async fn handle_upload_kind(
             "name": original,
             "size": body.len(),
             "mime": mime,
-            "kind": if avatar || banner { "image" } else { kind },
+            "kind": if avatar { "avatar" }
+                else if banner { "banner" } else { kind },
             "url": url,
         })),
     )
@@ -15432,6 +16024,7 @@ async fn issue_upload_session_token(
     name: &str,
     user_id: &str,
     is_owner: bool,
+    invite_hash: &str,
 ) -> String {
     let (pin_fingerprint, device_fingerprint) = {
         let data = state.data.lock().await;
@@ -15447,6 +16040,7 @@ async fn issue_upload_session_token(
             name: name.to_string(),
             user_id: user_id.to_string(),
             is_owner,
+            invite_hash: invite_hash.to_string(),
             expires_at_ms: now + UPLOAD_SESSION_TOKEN_TTL_MS,
             senha_epoch: state.senha_epoch.load(Ordering::Relaxed),
             dono_epoch: state.dono_epoch.load(Ordering::Relaxed),
@@ -15473,7 +16067,45 @@ fn upload_session_still_valid(
     }
     let (pin, device) =
         upload_session_fingerprints(data, &session.name, &session.user_id);
-    pin == session.pin_fingerprint && device == session.device_fingerprint
+    if pin != session.pin_fingerprint
+        || device != session.device_fingerprint
+    {
+        return false;
+    }
+    // item 2 (pos-2.26.0): cookie de 7 dias reconfere o estado de
+    // participacao a cada download/troca — expulso, de castigo, com
+    // regras pendentes ou com o convite revogado/expirado nao baixa
+    // anexo pelo cookie velho. Dono provado nunca e barrado.
+    if session.is_owner {
+        return true;
+    }
+    if find_ban(data, &session.name, &session.user_id).is_some()
+        || timeout_of_identity(data, &session.name, &session.user_id, now)
+            .is_some()
+        || rules_required(data, &session.name, false)
+    {
+        return false;
+    }
+    {
+        let mut kicked = lock_std(&state.kicked);
+        if active_kick(&mut kicked, &session.name, &session.user_id, now)
+            .is_some()
+        {
+            return false;
+        }
+    }
+    if !session.invite_hash.is_empty() {
+        let invite_ok = data.invites.iter().any(|i| {
+            const_time_eq(&i.code_hash, &session.invite_hash)
+                && !i.revoked
+                && (i.expires_at == 0 || i.expires_at > now)
+                && i.bound_user_ids.iter().any(|id| id == &session.user_id)
+        });
+        if !invite_ok {
+            return false;
+        }
+    }
+    true
 }
 
 fn upload_cookie_value(headers: &HeaderMap) -> String {
@@ -15902,15 +16534,14 @@ async fn admin_backup(
     // download legítimo do dono (token de uso único continua
     // exigido, e o teto geral de HTTP protege o pedido).
     let token = header_str(&headers, "x-fst-backup-token");
-    // item 80: confere sem consumir — token só queima depois que o
-    // corpo foi gerado com sucesso (falha no meio não queima)
-    let valid = {
-        let map = lock_std(&state.backup_tokens);
-        !token.is_empty()
-            && map.get(&backup_token_hash(&token))
-                .map(|exp| *exp > now_ms()).unwrap_or(false)
+    // item 14: reivindica atomicamente antes de gerar (paralelo
+    // com o mesmo token nao gera o corpo duas vezes); falha na
+    // geracao restaura o token (item 80: nao queima a toa)
+    let claimed_until = {
+        let mut map = lock_std(&state.backup_tokens);
+        claim_backup_token(&mut map, &token, now_ms())
     };
-    if !valid {
+    let Some(claimed_until) = claimed_until else {
         return (
             StatusCode::UNAUTHORIZED,
             [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
@@ -15918,7 +16549,7 @@ async fn admin_backup(
                 .to_string(),
         )
             .into_response();
-    }
+    };
     // 2.18.0 (item 38): idem no backup — clone sob a trava, JSON fora
     let snapshot = {
         let data = state.data.lock().await;
@@ -15930,20 +16561,14 @@ async fn admin_backup(
     }).await {
         Ok(Ok(body)) => body,
         _ => {
+            let mut map = lock_std(&state.backup_tokens);
+            restore_backup_token(&mut map, &token, claimed_until, now_ms());
             return (StatusCode::INTERNAL_SERVER_ERROR,
                     "Não consegui gerar o backup agora. Tente de novo.")
                 .into_response();
         }
     };
-    // corpo pronto: agora sim consome o token (uso único)
-    {
-        let mut map = lock_std(&state.backup_tokens);
-        if !consume_backup_token(&mut map, &token, now_ms()) {
-            return (StatusCode::UNAUTHORIZED,
-                    "Token de backup já usado ou vencido. Gere outro no painel do admin.")
-                .into_response();
-        }
-    }
+    // token ja consumido na reivindicacao (uso unico atomico)
     (
         StatusCode::OK,
         [
@@ -16211,6 +16836,8 @@ struct Session {
     user_agent: String,
     authed: bool,
     is_owner: bool,
+    /// hash do convite usado no hello (vazio = senha/sem senha)
+    invite_hash: String,
     /// provou o segredo do aparelho para o user_id desta sessão
     /// (ou acabou de receber um): sem isso, nada de editar/apagar/
     /// reagir como o dono daquele user_id (2.6.0)
@@ -16234,7 +16861,7 @@ struct Session {
     flood_pause_until_ms: i64,
     /// limite de eventos por categoria (2.12.0, item 33):
     /// categoria -> (início da janela, contagem)
-    event_rates: HashMap<&'static str, (i64, u32)>,
+    event_rates: HashMap<&'static str, std::collections::VecDeque<i64>>,
     /// já avisou do limite nesta janela (não vira flood de avisos)
     rate_warned_at_ms: i64,
 }
@@ -16281,17 +16908,25 @@ fn event_max_bytes(event: &str) -> usize {
 }
 /// true = pode processar; false = estourou o teto da categoria.
 fn event_rate_ok(
-    rates: &mut HashMap<&'static str, (i64, u32)>,
+    rates: &mut HashMap<&'static str, std::collections::VecDeque<i64>>,
     event: &str,
     now: i64,
 ) -> bool {
+    // item 33 (pos-2.26.0): janela deslizante — a fixa deixava
+    // 2x o teto na virada (fim de uma janela + comeco da outra)
     let (category, limit) = event_rate_limit(event);
-    let slot = rates.entry(category).or_insert((now, 0));
-    if now - slot.0 >= EVENT_RATE_WINDOW_MS {
-        *slot = (now, 0);
+    let slot = rates.entry(category).or_default();
+    while slot.front()
+        .map(|t| now - *t >= EVENT_RATE_WINDOW_MS)
+        .unwrap_or(false)
+    {
+        slot.pop_front();
     }
-    slot.1 += 1;
-    slot.1 <= limit
+    if (slot.len() as u32) >= limit {
+        return false;
+    }
+    slot.push_back(now);
+    true
 }
 
 /// Decisão da guarda de quadros (item 2, pós-2.23.0).
@@ -16319,23 +16954,36 @@ enum FrameDecision {
 ///   valendo por cima para quem não entra.
 #[derive(Default)]
 struct FrameGuard {
-    window_start_ms: i64,
-    prelogin_frames: u32,
-    prelogin_bytes: usize,
-    control_frames: u32,
-    binary_frames: u32,
-    oversized_strikes: u32,
+    // item 33: janelas deslizantes (antes a virada da janela
+    // fixa deixava 2x o teto de uma vez)
+    prelogin_events: std::collections::VecDeque<(i64, usize)>,
+    control_times: std::collections::VecDeque<i64>,
+    binary_times: std::collections::VecDeque<i64>,
+    oversized_times: std::collections::VecDeque<i64>,
 }
 impl FrameGuard {
-    fn roll_window(&mut self, now: i64) {
-        if now - self.window_start_ms >= EVENT_RATE_WINDOW_MS {
-            self.window_start_ms = now;
-            self.prelogin_frames = 0;
-            self.prelogin_bytes = 0;
-            self.control_frames = 0;
-            self.binary_frames = 0;
-            self.oversized_strikes = 0;
+    fn prune(&mut self, now: i64) {
+        let old = |t: i64| now - t >= EVENT_RATE_WINDOW_MS;
+        while self.prelogin_events.front()
+            .map(|(t, _)| old(*t)).unwrap_or(false)
+        {
+            self.prelogin_events.pop_front();
         }
+        for deque in [&mut self.control_times,
+                      &mut self.binary_times,
+                      &mut self.oversized_times]
+        {
+            while deque.front().map(|t| old(*t)).unwrap_or(false) {
+                deque.pop_front();
+            }
+        }
+    }
+    fn prelogin_over(&self) -> bool {
+        self.prelogin_events.len() as u32
+                > MAX_PRELOGIN_FRAMES_PER_WINDOW
+            || self.prelogin_events.iter()
+                .map(|(_, len)| *len).sum::<usize>()
+                > MAX_PRELOGIN_BYTES_PER_WINDOW
     }
     fn check_text(
         &mut self,
@@ -16344,42 +16992,34 @@ impl FrameGuard {
         event_max: usize,
         now: i64,
     ) -> FrameDecision {
-        self.roll_window(now);
+        self.prune(now);
         let cap = if authed {
             event_max.min(MAX_WS_BYTES)
         } else {
             event_max.min(MAX_PRELOGIN_FRAME_BYTES)
         };
         if len > cap {
-            self.oversized_strikes += 1;
+            self.oversized_times.push_back(now);
             // item 24: quadro oversized pré-login também entra no
             // orçamento de quadros/bytes da janela — antes ele só
             // contava strike e o orçamento nunca via esses bytes
             // (flood de quadro grande escapava do teto de bytes).
             if !authed {
-                self.prelogin_frames += 1;
-                self.prelogin_bytes =
-                    self.prelogin_bytes.saturating_add(len);
-                if self.prelogin_frames
-                        > MAX_PRELOGIN_FRAMES_PER_WINDOW
-                    || self.prelogin_bytes
-                        > MAX_PRELOGIN_BYTES_PER_WINDOW
-                {
+                self.prelogin_events.push_back((now, len));
+                if self.prelogin_over() {
                     return FrameDecision::Close;
                 }
             }
-            return if self.oversized_strikes >= MAX_OVERSIZED_STRIKES {
+            return if self.oversized_times.len() as u32
+                    >= MAX_OVERSIZED_STRIKES {
                 FrameDecision::Close
             } else {
                 FrameDecision::Drop
             };
         }
         if !authed {
-            self.prelogin_frames += 1;
-            self.prelogin_bytes = self.prelogin_bytes.saturating_add(len);
-            if self.prelogin_frames > MAX_PRELOGIN_FRAMES_PER_WINDOW
-                || self.prelogin_bytes > MAX_PRELOGIN_BYTES_PER_WINDOW
-            {
+            self.prelogin_events.push_back((now, len));
+            if self.prelogin_over() {
                 return FrameDecision::Close;
             }
         }
@@ -16393,19 +17033,20 @@ impl FrameGuard {
         len: usize,
         now: i64,
     ) -> FrameDecision {
-        self.roll_window(now);
-        self.control_frames += 1;
+        self.prune(now);
+        self.control_times.push_back(now);
         if kind == "binary" {
-            self.binary_frames += 1;
+            self.binary_times.push_back(now);
         }
-        if !authed {
-            self.prelogin_bytes = self.prelogin_bytes.saturating_add(len);
-            if self.prelogin_bytes > MAX_PRELOGIN_BYTES_PER_WINDOW {
+        if !authed && len > 0 {
+            self.prelogin_events.push_back((now, len));
+            if self.prelogin_over() {
                 return FrameDecision::Close;
             }
         }
-        if self.control_frames > MAX_CONTROL_FRAMES_PER_WINDOW
-            || self.binary_frames >= MAX_OVERSIZED_STRIKES
+        if self.control_times.len() as u32
+                > MAX_CONTROL_FRAMES_PER_WINDOW
+            || self.binary_times.len() as u32 >= MAX_OVERSIZED_STRIKES
         {
             return FrameDecision::Close;
         }
@@ -16609,6 +17250,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
             user_agent,
             authed: false,
             is_owner: false,
+            invite_hash: String::new(),
             device_verified: false,
             recent_msgs: Vec::new(),
             recent_admin: Vec::new(),
@@ -16830,14 +17472,27 @@ fn flood_record_accepted(
 
 /// Depois de postar (canal ou DM): registra no anti-flood e, se
 /// disparou, liga a pausa e registra no log. Só o dono é isento.
+async fn automod_settings(state: &SharedState) -> Arc<AutomodSettings> {
+    let generation = data_generation(state);
+    if let Some((gen, settings)) = &*lock_std(&state.automod_cache) {
+        if *gen == generation {
+            return settings.clone();
+        }
+    }
+    let (settings, generation) = {
+        let data = state.data.lock().await;
+        (Arc::new(data.automod.clone()), data_generation(state))
+    };
+    *lock_std(&state.automod_cache) =
+        Some((generation, settings.clone()));
+    settings
+}
 async fn flood_after_accepted(state: &SharedState, s: &mut Session) {
     let now = now_ms();
-    let (automod, exempt) = {
+    let automod = automod_settings(state).await;
+    let exempt = {
         let data = state.data.lock().await;
-        (
-            data.automod.clone(),
-            moderation_exempt(s.is_owner, is_moderator(&data, &s.name, false)).1,
-        )
+        moderation_exempt(s.is_owner, is_moderator(&data, &s.name, false)).1
     };
     if exempt {
         return;
@@ -16893,8 +17548,21 @@ async fn moderation_block(
     content: &str,
     is_dm: bool,
 ) -> Result<(), String> {
+    moderation_block_excerpt(state, s, content, is_dm, !is_dm).await
+}
+/// excerpt_ok=false: o registro do automod guarda so o motivo, sem
+/// trecho — DM e canal privado (item 11, pos-2.26.0: trecho de
+/// sala privada nao mora no log, que backup/snapshot carregam).
+async fn moderation_block_excerpt(
+    state: &SharedState,
+    s: &mut Session,
+    content: &str,
+    is_dm: bool,
+    excerpt_ok: bool,
+) -> Result<(), String> {
     let now = now_ms();
-    let (timeout, automod, has_role, timeout_exempt, automod_exempt) = {
+    let automod = automod_settings(state).await;
+    let (timeout, has_role, timeout_exempt, automod_exempt) = {
         let data = state.data.lock().await;
         let (timeout_exempt, automod_exempt) = moderation_exempt(
             s.is_owner,
@@ -16902,7 +17570,6 @@ async fn moderation_block(
         );
         (
             timeout_of_identity(&data, &s.name, &s.user_id, now),
-            data.automod.clone(),
             // link liberado por cargo é privilégio: exige código (18)
             role_of(&data, &s.name).is_some() && nickname_has_pin(&data, &s.name),
             timeout_exempt,
@@ -16944,6 +17611,8 @@ async fn moderation_block(
         // o trecho, que todo mundo já veria.
         let detail = if is_dm {
             format!("{} (em DM; conteúdo não registrado)", reason)
+        } else if !excerpt_ok {
+            format!("{} (em canal privado; conteúdo não registrado)", reason)
         } else {
             let excerpt: String = content.chars().take(120).collect();
             format!("{}: \"{}\"", reason, excerpt)
@@ -17887,6 +18556,8 @@ async fn handle_event(
         s.name = name;
         s.authed = true;
         s.is_owner = is_owner;
+        s.invite_hash = invite_pending.as_deref()
+            .map(invite_code_hash).unwrap_or_default();
         s.device_verified = true;
         s.rules_pending.store(false, Ordering::Relaxed); // recalculado abaixo, já com o apelido
         // 2.16.0 (item 16): registra o destinatário ANTES do snapshot
@@ -18332,9 +19003,11 @@ async fn handle_event(
                         mark_dirty_now(state);
                     })
                     .map(|()| {
+                        let first = first_time
+                            && !nickname_already_known(&data, &s.name);
                         let out = register_hello_arrival(
                             &mut data, &s.name, &s.user_id,
-                            &s.user_agent, &s.ip, now, first_time, s.is_owner);
+                            &s.user_agent, &s.ip, now, first, s.is_owner);
                         mark_dirty(state);
                         out
                     })
@@ -18350,9 +19023,11 @@ async fn handle_event(
                             mark_dirty(state);
                         }
                     }
+                    let first = first_time
+                        && !nickname_already_known(&data, &s.name);
                     let (msg, entry) = register_hello_arrival(
                         &mut data, &s.name, &s.user_id,
-                        &s.user_agent, &s.ip, now, first_time, s.is_owner);
+                        &s.user_agent, &s.ip, now, first, s.is_owner);
                     mark_dirty(state);
                     Ok((msg, entry))
                 }
@@ -18533,7 +19208,8 @@ async fn handle_event(
         // nesta sessão autenticada, nunca em presença/config
         welcome["upload_session_token"] = serde_json::json!(
             issue_upload_session_token(
-                state, &s.name, &s.user_id, s.is_owner).await);
+                state, &s.name, &s.user_id, s.is_owner,
+                &s.invite_hash).await);
         // Item 20: reconferência FINAL de visibilidade/permissões
         // no envio, com a trava de dados segurada até enfileirar —
         // canal que virou privado (ou cargo/permissão que caiu)
@@ -18584,7 +19260,8 @@ async fn handle_event(
                 let mut dropped_bytes: i64 = 0;
                 for payload in queued_raw {
                     match filter_queued_welcome_payload(
-                        &payload, &visible_now, keep_owner_log)
+                        &payload, &visible_now, keep_owner_log,
+                        s.is_owner)
                     {
                         Some(filtered) if filtered == *payload => {
                             queued.push(payload);
@@ -18789,19 +19466,32 @@ async fn handle_event(
                     return true;
                 }
             };
-            // castigo, automod (palavra/link) e pausa anti-flood
-            if let Err(msg) = moderation_block(state, s, &content, false).await {
+            // castigo, automod (palavra/link) e pausa anti-flood.
+            // Item 11: trecho so vai p/ o log se o canal e publico e
+            // visivel p/ quem manda; privado/inexistente, so o motivo.
+            let excerpt_ok = {
+                let data = state.data.lock().await;
+                data.channels.iter().find(|c| c.id == channel_id)
+                    .map(|c| !c.private
+                        && can_view_channel(&data, c, &s.name, s.is_owner))
+                    .unwrap_or(false)
+            };
+            if let Err(msg) = moderation_block_excerpt(
+                state, s, &content, false, excerpt_ok).await {
                 send_direct(state, &s.client_id, err_json_restore(&msg, restore()));
                 return true;
             }
             // chat da sala de voz: canal de voz aceita mensagem de quem
-            // está NA sala; histórico fica guardado e aparece ao entrar
+            // está NA sala; histórico fica guardado e aparece ao entrar.
+            // Item 11: a sala e reconferida sob dados->clientes, no
+            // instante de postar — sair/ser movido durante o automod
+            // nao posta na sala antiga.
+            let mut data = state.data.lock().await;
             let my_voice = {
                 let clients = state.clients.lock().await;
                 clients.get(&s.client_id)
                     .and_then(|c| c.presence.voice_channel.clone())
             };
-            let mut data = state.data.lock().await;
             if session_revoked(state, &s.client_id) {
                 return false;
             }
@@ -19096,7 +19786,15 @@ async fn handle_event(
                     err_json_edit(&msg, channel_id, message_id));
                 return true;
             }
-            if let Err(msg) = moderation_block(state, s, &content, false).await {
+            let excerpt_ok = {
+                let data = state.data.lock().await;
+                data.channels.iter().find(|c| c.id == channel_id)
+                    .map(|c| !c.private
+                        && can_view_channel(&data, c, &s.name, s.is_owner))
+                    .unwrap_or(false)
+            };
+            if let Err(msg) = moderation_block_excerpt(
+                state, s, &content, false, excerpt_ok).await {
                 send_direct(state, &s.client_id,
                     err_json_edit(&msg, channel_id, message_id));
                 return true;
@@ -19504,11 +20202,10 @@ async fn handle_event(
                 send_direct(state, &s.client_id, err_json("Limite de canais atingido."));
                 return true;
             }
-            if data
-                .channels
-                .iter()
-                .any(|c| c.kind == kind && c.name.eq_ignore_ascii_case(&name))
-            {
+            if data.channels.iter().any(|c| {
+                c.kind == kind && c.name.eq_ignore_ascii_case(&name)
+                    && can_view_channel(&data, c, &s.name, s.is_owner)
+            }) {
                 send_direct(state, &s.client_id, err_json("Já existe um canal com esse nome."));
                 return true;
             }
@@ -20453,8 +21150,10 @@ async fn handle_event(
                 send_direct(state, &s.client_id, err_json(&msg));
                 return true;
             }
-            let (profile, cleared_urls) = {
+            let (profile, cleared_urls, changed) = {
                 let mut data = state.data.lock().await;
+                let before = data.profiles
+                    .get(&profile_key(&s.name)).cloned();
                 let profile = data.profiles.entry(profile_key(&s.name)).or_default();
                 let mut cleared_urls: Vec<String> = Vec::new();
                 if let Some(status) = v.get("status").and_then(|x| x.as_str()) {
@@ -20479,9 +21178,25 @@ async fn handle_event(
                     profile.bio = sanitize_bio(bio);
                 }
                 let profile = profile.clone();
-                mark_dirty(state);
-                (profile, cleared_urls)
+                // item 33: nada mudou (mesmos valores, status
+                // invalido ignorado, limpar o que ja estava
+                // limpo) = sem dirty e sem broadcast p/ todos;
+                // so a propria sessao recebe a confirmacao
+                let changed = before.as_ref() != Some(&profile)
+                    || !cleared_urls.is_empty();
+                if changed {
+                    mark_dirty(state);
+                }
+                (profile, cleared_urls, changed)
             };
+            if !changed {
+                send_direct(state, &s.client_id, serde_json::json!({
+                    "event": "profile_updated",
+                    "name": s.name,
+                    "profile": profile_for_others(&profile, true),
+                }).to_string());
+                return true;
+            }
             for url in cleared_urls {
                 remove_upload_if_unreferenced(state, &url).await;
             }
@@ -20687,7 +21402,7 @@ async fn handle_event(
                 ).await;
             }
             let upload_token = issue_upload_session_token(
-                state, &s.name, &s.user_id, s.is_owner).await;
+                state, &s.name, &s.user_id, s.is_owner, &s.invite_hash).await;
             send_direct(
                 state,
                 &s.client_id,
@@ -20819,7 +21534,7 @@ async fn handle_event(
                             )
                         };
                         let upload_token = issue_upload_session_token(
-                            state, &s.name, &s.user_id, true).await;
+                            state, &s.name, &s.user_id, true, "").await;
                         // troca de senha entre o commit e aqui já
                         // derrubou esta sessão (presença dona): não
                         // entrega owner_ok/token atrás do aviso
@@ -22209,9 +22924,10 @@ async fn handle_event(
                     // desconecta quem está numa sala privada que ele
                     // nem vê, nem move para uma — a sala invisível
                     // não vaza nem pela ação.
-                    if !s.is_owner
-                        && matches!(action, "move" | "disconnect_voice")
-                    {
+                    if !s.is_owner {
+                        // item 10: mutar/ensurdecer quem esta numa
+                        // sala privada invisivel tambem e agir sobre
+                        // sala que o moderador nem ve
                         let target_room = {
                             let clients = state.clients.lock().await;
                             clients.get(target_id)
@@ -22333,32 +23049,32 @@ async fn handle_event(
                                         "server_mute" => {
                                             c.presence.server_muted = true;
                                             c.presence.muted = true;
-                                            format!("{} (dono) mutou seu microfone. Só o dono desmuta.", s.name)
+                                            format!("{} mutou seu microfone. Só o dono ou um moderador desmuta.", actor_label(s))
                                         }
                                         "server_unmute" => {
                                             c.presence.server_muted = false;
-                                            format!("{} (dono) liberou seu microfone.", s.name)
+                                            format!("{} liberou seu microfone.", actor_label(s))
                                         }
                                         "server_deafen" => {
                                             c.presence.server_deafened = true;
                                             c.presence.deafened = true;
                                             c.presence.muted = true;
-                                            format!("{} (dono) ensurdeceu você. Só o dono desfaz.", s.name)
+                                            format!("{} ensurdeceu você. Só o dono ou um moderador desfaz.", actor_label(s))
                                         }
                                         "server_undeafen" => {
                                             c.presence.server_deafened = false;
-                                            format!("{} (dono) liberou seu áudio.", s.name)
+                                            format!("{} liberou seu áudio.", actor_label(s))
                                         }
                                         "disconnect_voice" => {
                                             clear_voice_presence(c);
-                                            format!("{} (dono) desconectou você da voz.", s.name)
+                                            format!("{} desconectou você da voz.", actor_label(s))
                                         }
                                         _ => {
                                             // move
                                             c.presence.voice_channel = Some(dest.to_string());
                                             c.presence.watching.clear();
                                             c.presence.watching_cameras.clear();
-                                            format!("{} (dono) moveu você para outra sala de voz.", s.name)
+                                            format!("{} moveu você para outra sala de voz.", actor_label(s))
                                         }
                                     };
                                     refresh_muted_since(c, afk_id.as_deref(), now_ms());
@@ -22474,6 +23190,16 @@ async fn handle_event(
                             Some(c) => c,
                             None => return true,
                         };
+                        // item 10: canal que virou privado entre a
+                        // pre-checagem e aqui nao e apagado por
+                        // moderador que nem o ve mais
+                        if !s.is_owner && !can_view_channel(
+                            &data, &chan, &s.name, false)
+                        {
+                            send_direct(state, &s.client_id,
+                                err_json("Canal não encontrado."));
+                            return true;
+                        }
                         if chan.kind == "text"
                             && data.channels.iter().filter(|c| c.kind == "text").count() <= 1
                         {
@@ -22495,9 +23221,12 @@ async fn handle_event(
                             data.server.welcome_channel_id = None;
                         }
                         if chan.afk || data.server.afk_channel_id.as_deref() == Some(channel_id) {
-                            // a sala AFK volta sozinha (regra do servidor)
+                            // a sala AFK volta sozinha (regra do
+                            // servidor) — so com o AFK ligado (item 14)
                             data.server.afk_channel_id = None;
-                            let (new_id, _) = ensure_afk_channel(&mut data);
+                            let (new_id, _) = if data.server.afk_enabled {
+                                ensure_afk_channel(&mut data)
+                            } else { (None, false) };
                             recreated_afk = new_id.as_ref().and_then(|id|
                                 data.channels.iter()
                                     .find(|c| &c.id == id).cloned());
@@ -22541,7 +23270,7 @@ async fn handle_event(
                             serde_json::json!({
                                 "event": "owner_notice",
                                 "action": "disconnect_voice",
-                                "message": format!("{} (dono) apagou a sala de voz; você saiu dela.", s.name),
+                                "message": format!("{} apagou a sala de voz; você saiu dela.", actor_label(s)),
                             })
                             .to_string(),
                         );
@@ -22563,6 +23292,16 @@ async fn handle_event(
                             Some(k) => k,
                             None => return true,
                         };
+                        if !s.is_owner && !data.channels.iter()
+                            .find(|c| c.id == channel_id)
+                            .map(|c| can_view_channel(
+                                &data, c, &s.name, false))
+                            .unwrap_or(false)
+                        {
+                            send_direct(state, &s.client_id,
+                                err_json("Canal não encontrado."));
+                            return true;
+                        }
                         let name = if kind == "voice" {
                             sanitize_name(raw)
                         } else {
@@ -22579,6 +23318,8 @@ async fn handle_event(
                             c.id != channel_id
                                 && c.kind == kind
                                 && c.name.eq_ignore_ascii_case(&name)
+                                && can_view_channel(
+                                    &data, c, &s.name, s.is_owner)
                         }) {
                             send_direct(state, &s.client_id, err_json("Já existe um canal com esse nome."));
                             return true;
@@ -22648,6 +23389,18 @@ async fn handle_event(
                             return true;
                         }
                     }
+                    // item 10: hierarquia de novo no instante de
+                    // aplicar (cargo do alvo pode ter subido no meio)
+                    if !s.is_owner {
+                        let refusal = {
+                            let data = state.data.lock().await;
+                            hierarchy_refusal(&data, &s.name, false, &target_name, is_known_owner_name(&data, &target_name))
+                        };
+                        if let Some(msg) = refusal {
+                            send_direct(state, &s.client_id, err_json(&msg));
+                            return true;
+                        }
+                    }
                     let until = now_ms() + KICK_MINUTES * 60 * 1000;
                     {
                         let mut kicked = lock_std(&state.kicked);
@@ -22665,8 +23418,8 @@ async fn handle_event(
                         "event": "owner_notice",
                         "action": "kick",
                         "message": format!(
-                            "{} (dono) expulsou você. Você pode voltar em {} minutos.",
-                            s.name, KICK_MINUTES
+                            "{} expulsou você. Você pode voltar em {} minutos.",
+                            actor_label(s), KICK_MINUTES
                         ),
                     })
                     .to_string();
@@ -22938,6 +23691,12 @@ async fn handle_event(
                     };
                     let result = {
                         let mut data = state.data.lock().await;
+                        // item 14: apelido que nunca entrou nao
+                        // ganha perfil nem liberacao de codigo
+                        // (quem estrear com esse nome herdaria)
+                        if !nickname_already_known(&data, &target_name) {
+                            Err("Esse apelido ainda não entrou neste servidor. Libere o código depois que a pessoa entrar uma vez.")
+                        } else {
                         let profile = data.profiles
                             .entry(profile_key(&target_name)).or_default();
                         if profile.pin_hash.is_some() {
@@ -22952,6 +23711,7 @@ async fn handle_event(
                                 mark_dirty_now(state);
                             }
                             Ok(already)
+                        }
                         }
                     };
                     match result {
@@ -22990,19 +23750,22 @@ async fn handle_event(
                     let removed = {
                         let mut data = state.data.lock().await;
                         let had = data.device_secrets.remove(&target_user_id).is_some();
-                        if had {
-                            push_owner_log(&mut data, owner_log_entry(
-                                s, "reset_device_secret", &target_name,
-                                &target_user_id,
-                                "segredo de aparelho resetado pelo dono (resgate)"));
-                            mark_dirty_now(state);
-                        }
+                        push_owner_log(&mut data, owner_log_entry(
+                            s, "reset_device_secret", &target_name,
+                            &target_user_id,
+                            if had {
+                                "segredo de aparelho resetado pelo dono (resgate)"
+                            } else {
+                                "resgate sem segredo registrado: sessões derrubadas pelo dono"
+                            }));
+                        mark_dirty_now(state);
                         had
                     };
-                    if !removed {
-                        send_direct(state, &s.client_id, err_json(
-                            "Esse aparelho ainda não tem segredo registrado."));
-                    } else {
+                    {
+                        // item 14: sem segredo registrado tambem
+                        // derruba as sessoes do apelido/aparelho —
+                        // resgate repetido nao deixa sessao suspeita
+                        // dentro so porque o segredo ja tinha saido
                         let notice = serde_json::json!({
                             "event": "session_revoked",
                             "code": "device_secret_reset",
@@ -23033,9 +23796,15 @@ async fn handle_event(
                             "event": "owner_action_ok",
                             "action": "reset_device_secret",
                             "disconnected_sessions": disconnected,
-                            "message": format!(
-                                "Segredo do aparelho de {} resetado. Na próxima entrada ele recebe um novo.",
-                                target_name),
+                            "message": if removed {
+                                format!(
+                                    "Segredo do aparelho de {} resetado. Na próxima entrada ele recebe um novo.",
+                                    target_name)
+                            } else {
+                                format!(
+                                    "{} não tinha segredo registrado; as sessões do apelido foram derrubadas mesmo assim.",
+                                    target_name)
+                            },
                         }).to_string());
                     }
                 }
@@ -23182,7 +23951,10 @@ async fn handle_event(
                             return true;
                         }
                         if data.channels.iter().any(|c| {
-                            c.kind == kind && c.name.eq_ignore_ascii_case(&name)
+                            c.kind == kind
+                                && c.name.eq_ignore_ascii_case(&name)
+                                && can_view_channel(
+                                    &data, c, &s.name, s.is_owner)
                         }) {
                             send_direct(state, &s.client_id, err_json("Já existe um canal com esse nome."));
                             return true;
@@ -23544,7 +24316,7 @@ async fn handle_event(
                     // item 24: a geração subiu e o cookie velho
                     // morreu; quem trocou recebe token novo
                     let upload_token = issue_upload_session_token(
-                        state, &s.name, &s.user_id, s.is_owner).await;
+                        state, &s.name, &s.user_id, s.is_owner, &s.invite_hash).await;
                     send_direct(
                         state,
                         &s.client_id,
@@ -23730,7 +24502,11 @@ async fn handle_event(
                     let role_id = v.get("role_id").and_then(|x| x.as_str()).unwrap_or("");
                     let result = {
                         let mut data = state.data.lock().await;
-                        if role_id.is_empty() {
+                        if !role_id.is_empty()
+                            && !nickname_already_known(&data, &target_name)
+                        {
+                            Err("Esse apelido ainda não entrou neste servidor. Atribua o cargo depois que a pessoa entrar uma vez.".to_string())
+                        } else if role_id.is_empty() {
                             data.user_roles.remove(&profile_key(&target_name));
                             push_owner_log(&mut data, owner_log_entry(
                                 s, "assign_role", &target_name, "", "ficou sem cargo"));
@@ -23868,9 +24644,28 @@ async fn handle_event(
                 }
                 // --- AFK: ligar/desligar, tempo e sala ---------------------
                 "set_afk" => {
-                    let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
-                    let minutes = v.get("minutes").and_then(|x| x.as_i64())
-                        .unwrap_or(DEFAULT_AFK_MINUTES);
+                    // item 14: campo com tipo errado e erro claro,
+                    // nao "ligado por padrao" silencioso
+                    let enabled = match v.get("enabled") {
+                        None => true,
+                        Some(x) => match x.as_bool() {
+                            Some(b) => b,
+                            None => {
+                                send_direct(state, &s.client_id, err_json("AFK: enabled precisa ser true ou false."));
+                                return true;
+                            }
+                        },
+                    };
+                    let minutes = match v.get("minutes") {
+                        None => DEFAULT_AFK_MINUTES,
+                        Some(x) => match x.as_i64() {
+                            Some(n) => n,
+                            None => {
+                                send_direct(state, &s.client_id, err_json("Tempo do AFK precisa ser um número de minutos."));
+                                return true;
+                            }
+                        },
+                    };
                     if !(MIN_AFK_MINUTES..=MAX_AFK_MINUTES).contains(&minutes) {
                         send_direct(state, &s.client_id, err_json("Tempo do AFK precisa ser de 1 minuto a 24 horas."));
                         return true;
@@ -23893,7 +24688,11 @@ async fn handle_event(
                             if !channel_id.is_empty() {
                                 data.server.afk_channel_id = Some(channel_id.to_string());
                             }
-                            let _ = ensure_afk_channel(&mut data);
+                            // desligado: nao cria sala nem
+                            // desprivatiza a escolhida (item 14)
+                            if enabled {
+                                let _ = ensure_afk_channel(&mut data);
+                            }
                             push_owner_log(&mut data, owner_log_entry(
                                 s, "set_afk", "", "",
                                 &format!("AFK {} · mudo por {}",
@@ -24027,7 +24826,13 @@ async fn handle_event(
                     let index = v.get("index").and_then(|x| x.as_u64()).unwrap_or(usize::MAX as u64) as usize;
                     let ok = {
                         let mut data = state.data.lock().await;
-                        let ok = move_channel(&mut data, channel_id, category_id, index);
+                        let visible = s.is_owner || data.channels.iter()
+                            .find(|c| c.id == channel_id)
+                            .map(|c| can_view_channel(
+                                &data, c, &s.name, false))
+                            .unwrap_or(false);
+                        let ok = visible && move_channel(
+                            &mut data, channel_id, category_id, index);
                         if ok { mark_dirty_now(state); }
                         ok
                     };
@@ -24077,11 +24882,20 @@ async fn handle_event(
                             }
                             None => ChannelFieldPatch::default(),
                         };
+                        let visible = s.is_owner || data.channels.iter()
+                            .find(|c| c.id == channel_id)
+                            .map(|c| can_view_channel(
+                                &data, c, &s.name, false))
+                            .unwrap_or(false);
                         let mut found = None;
-                        if let Some(c) = data.channels.iter_mut().find(|c| c.id == channel_id) {
-                            c.topic = topic.clone();
-                            patch.apply(c);
-                            found = Some(c.clone());
+                        if visible {
+                            if let Some(c) = data.channels.iter_mut()
+                                .find(|c| c.id == channel_id)
+                            {
+                                c.topic = topic.clone();
+                                patch.apply(c);
+                                found = Some(c.clone());
+                            }
                         }
                         if found.is_some() { mark_dirty_now(state); }
                         found
@@ -24178,8 +24992,33 @@ async fn handle_event(
                             Some(Err(msg)) => Err(msg),
                             None => Ok(ChannelFieldPatch::default()),
                         };
+                        // item 10: visibilidade reconferida aqui e
+                        // moderador privatizando precisa continuar
+                        // vendo o canal (cargo na lista ou
+                        // view_private), senao tranca todo mundo
+                        // (inclusive ele) sem o dono saber
+                        let visible_before = s.is_owner
+                            || data.channels.iter()
+                                .find(|c| c.id == channel_id)
+                                .map(|c| can_view_channel(
+                                    &data, c, &s.name, false))
+                                .unwrap_or(false);
+                        let keeps_access = s.is_owner || !private
+                            || has_permission(
+                                &data, &s.name, false, "view_private")
+                            || (nickname_has_pin(&data, &s.name)
+                                && role_of(&data, &s.name)
+                                    .map(|r| allowed.iter()
+                                        .any(|id| id == &r.id))
+                                    .unwrap_or(false));
                         match (patch, data.channels.iter_mut().find(|c| c.id == channel_id)) {
                             (Err(msg), _) => Err(msg),
+                            (Ok(_), Some(_)) if !visible_before => {
+                                Err("Canal não encontrado.".to_string())
+                            }
+                            (Ok(_), Some(_)) if !keeps_access => {
+                                Err("Você ficaria sem acesso a esse canal privado: inclua o seu cargo na lista ou peça ao dono.".to_string())
+                            }
                             (Ok(_), Some(chan)) if private && chan.afk => {
                                 Err("A sala AFK não pode ser privada (todo mundo precisa poder cair nela).".to_string())
                             }
@@ -24229,8 +25068,15 @@ async fn handle_event(
                                 return true;
                             }
                         };
-                        match data.channels.iter_mut()
-                            .find(|c| c.id == channel_id && c.kind == "text")
+                        let visible = s.is_owner || data.channels.iter()
+                            .find(|c| c.id == channel_id)
+                            .map(|c| can_view_channel(
+                                &data, c, &s.name, false))
+                            .unwrap_or(false);
+                        match if visible {
+                            data.channels.iter_mut()
+                                .find(|c| c.id == channel_id && c.kind == "text")
+                        } else { None }
                         {
                             Some(chan) => {
                                 chan.slowmode_secs = seconds;
@@ -24271,8 +25117,15 @@ async fn handle_event(
                         let mut data = state.data.lock().await;
                         let kind = data.channels.iter()
                             .find(|c| c.id == channel_id).map(|c| c.kind.clone());
+                        let visible = s.is_owner || data.channels.iter()
+                            .find(|c| c.id == channel_id)
+                            .map(|c| can_view_channel(
+                                &data, c, &s.name, false))
+                            .unwrap_or(false);
                         match kind {
                             None => Err("Canal não encontrado.".to_string()),
+                            Some(_) if !visible => Err(
+                                "Canal não encontrado.".to_string()),
                             Some(kind) => match parse_channel_field_patch(v, &data, &kind) {
                                 Err(msg) => Err(msg),
                                 Ok(patch) if patch.is_empty() => Err(
@@ -24349,6 +25202,16 @@ async fn handle_event(
                     if action == "untimeout" {
                         let removed = {
                             let mut data = state.data.lock().await;
+                            if !s.is_owner {
+                                if let Some(msg) = hierarchy_refusal(
+                                    &data, &s.name, false, &target_name,
+                                    is_known_owner_name(&data, &target_name))
+                                {
+                                    send_direct(state, &s.client_id,
+                                        err_json(&msg));
+                                    return true;
+                                }
+                            }
                             let removed = remove_timeouts_for(
                                 &mut data, &target_name, &target_user_id);
                             if removed {
@@ -24387,6 +25250,16 @@ async fn handle_event(
                     let until = now_ms() + minutes * 60_000;
                     {
                         let mut data = state.data.lock().await;
+                        if !s.is_owner {
+                            if let Some(msg) = hierarchy_refusal(
+                                &data, &s.name, false, &target_name,
+                                is_known_owner_name(&data, &target_name))
+                            {
+                                send_direct(state, &s.client_id,
+                                    err_json(&msg));
+                                return true;
+                            }
+                        }
                         if timeout_is_duplicate(
                             data.timeouts.get(&profile_key(&target_name)),
                             &s.name, &reason, until, now_ms(),
@@ -24519,10 +25392,36 @@ async fn handle_event(
                 }
                 // --- automod (só dono) ------------------------------------
                 "set_automod" => {
-                    let words_raw: Vec<String> = v.get("words")
-                        .and_then(|x| x.as_array())
-                        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-                        .unwrap_or_default();
+                    // item 15: campo com tipo errado e erro claro —
+                    // antes "words" nao-lista apagava todas as
+                    // palavras proibidas em silencio
+                    let words_raw: Vec<String> = match v.get("words") {
+                        None => Vec::new(),
+                        Some(x) => match x.as_array() {
+                            Some(a) if a.iter().all(|i| i.is_string()) =>
+                                a.iter().filter_map(|i| i.as_str()
+                                    .map(|s| s.to_string())).collect(),
+                            _ => {
+                                send_direct(state, &s.client_id, err_json("Automod: words precisa ser uma lista de textos."));
+                                return true;
+                            }
+                        },
+                    };
+                    if v.get("action_mode")
+                        .map(|x| !matches!(x.as_str(),
+                            Some("delete") | Some("log")))
+                        .unwrap_or(false)
+                        || v.get("block_links_no_role")
+                            .map(|x| !x.is_boolean()).unwrap_or(false)
+                        || ["flood_count", "flood_window_secs",
+                            "flood_pause_secs"].iter()
+                            .any(|k| v.get(k)
+                                .map(|x| x.as_i64().is_none())
+                                .unwrap_or(false))
+                    {
+                        send_direct(state, &s.client_id, err_json("Automod: confira os campos (ação delete/log, links true/false, flood em números). Nada foi salvo."));
+                        return true;
+                    }
                     let settings = AutomodSettings {
                         words: sanitize_automod_words(&words_raw),
                         action: if v.get("action_mode").and_then(|x| x.as_str()) == Some("log") {
@@ -25274,7 +26173,8 @@ async fn main() {
     // sala AFK existe desde a subida (data antigo ganha a sala "AFK")
     // + ordem dos canais gravada (data antigo vira lista na ordem atual)
     let layout_changed = normalize_channel_layout(&mut loaded);
-    let afk_changed = ensure_afk_channel(&mut loaded).1;
+    let afk_changed = loaded.server.afk_enabled
+        && ensure_afk_channel(&mut loaded).1;
     if pruned || counter_changed || load_needs_save || afk_changed || layout_changed {
         // item 82: save da subida conferido — se não grava, NÃO sobe
         // com estado que se perderia/corromperia no próximo save;
@@ -25356,6 +26256,7 @@ async fn main() {
         yt_title_permits: Arc::new(tokio::sync::Semaphore::new(YT_TITLE_MAX_CONCURRENT)),
         yt_title_cache: std::sync::Mutex::new(HashMap::new()),
         automod_flood: std::sync::Mutex::new(HashMap::new()),
+        automod_cache: std::sync::Mutex::new(None),
         last_runtime_prune_ms: std::sync::Mutex::new(0),
         http_permits: Arc::new(tokio::sync::Semaphore::new(MAX_HTTP_CONCURRENT)),
         upload_memory_permits: Arc::new(
@@ -27158,6 +28059,7 @@ mod tests {
             yt_title_permits: Arc::new(tokio::sync::Semaphore::new(YT_TITLE_MAX_CONCURRENT)),
             yt_title_cache: std::sync::Mutex::new(HashMap::new()),
             automod_flood: std::sync::Mutex::new(HashMap::new()),
+        automod_cache: std::sync::Mutex::new(None),
             last_runtime_prune_ms: std::sync::Mutex::new(0),
             http_permits: Arc::new(tokio::sync::Semaphore::new(MAX_HTTP_CONCURRENT)),
         upload_memory_permits: Arc::new(
@@ -27431,7 +28333,8 @@ mod tests {
         Session {
             client_id: "c-teste".into(), user_id: user_id.into(),
             name: name.into(), ip: String::new(), user_agent: String::new(),
-            authed: true, is_owner, device_verified: true,
+            authed: true, is_owner, invite_hash: String::new(),
+            device_verified: true,
             recent_msgs: Vec::new(), recent_admin: Vec::new(),
             recent_announcements: Vec::new(),
             rules_pending: Arc::new(AtomicBool::new(false)),
@@ -29854,6 +30757,7 @@ mod tests {
             name: name.into(),
             user_id: format!("u-{}", profile_key(name)),
             is_owner,
+            invite_hash: String::new(),
             expires_at_ms: i64::MAX,
             senha_epoch: 0,
             dono_epoch: 0,
@@ -30128,19 +31032,19 @@ mod tests {
         // owner_log sem permissão não saem atrás do welcome
         assert!(filter_queued_welcome_payload(
             r#"{"event":"message","message":{"channel_id":"secreto"}}"#,
-            &visible, true).is_none());
+            &visible, true, false).is_none());
         assert!(filter_queued_welcome_payload(
             r#"{"event":"presence","users":[]}"#,
-            &visible, true).is_none());
+            &visible, true, false).is_none());
         assert!(filter_queued_welcome_payload(
             r#"{"event":"owner_log","entries":[]}"#,
-            &visible, false).is_none());
+            &visible, false, false).is_none());
         assert!(filter_queued_welcome_payload(
             r#"{"event":"message","message":{"channel_id":"geral"}}"#,
-            &visible, false).is_some());
+            &visible, false, false).is_some());
         let kept = filter_queued_welcome_payload(
             r#"{"event":"channels_updated","channels":[{"id":"geral"},{"id":"secreto"}]}"#,
-            &visible, false).unwrap();
+            &visible, false, false).unwrap();
         assert!(!kept.contains("secreto"));
     }
 
@@ -30446,6 +31350,264 @@ mod tests {
         assert_eq!(value["_backup"]["app"], "FST");
         assert_eq!(value["_backup"]["secrets_removed"], true);
         assert!(value["channels"].is_array());
+    }
+
+    // --- auditoria pos-2.26.0 (servidor) ---------------------------
+    #[test]
+    fn welcome_fila_nao_vaza_canal_privatizado_nem_evento_do_dono() {
+        // item 1: server_updated/channel_created/updated na fila e
+        // evento so-do-dono p/ quem nao e dono no snapshot
+        let visible: HashSet<String> =
+            ["geral".to_string()].into_iter().collect();
+        let kept = filter_queued_welcome_payload(
+            r#"{"event":"server_updated","channels":[{"id":"geral"},{"id":"secreto"}],"server":{"welcome_channel_id":"secreto"}}"#,
+            &visible, false, false).unwrap();
+        assert!(!kept.contains("secreto"), "{}", kept);
+        for event in ["channel_created", "channel_updated"] {
+            let payload = format!(
+                r#"{{"event":"{}","channel":{{"id":"secreto","name":"Segredo","topic":"x"}}}}"#,
+                event);
+            assert!(filter_queued_welcome_payload(
+                &payload, &visible, false, false).is_none());
+            let payload_ok = format!(
+                r#"{{"event":"{}","channel":{{"id":"geral"}}}}"#, event);
+            assert!(filter_queued_welcome_payload(
+                &payload_ok, &visible, false, false).is_some());
+        }
+        for event in ["owner_bans", "invites_updated", "owner_pins",
+                      "admin_snapshot", "login_alert"] {
+            let payload = format!(r#"{{"event":"{}"}}"#, event);
+            assert!(filter_queued_welcome_payload(
+                &payload, &visible, true, false).is_none(), "{}", event);
+            assert!(filter_queued_welcome_payload(
+                &payload, &visible, true, true).is_some(), "{}", event);
+        }
+    }
+
+    #[test]
+    fn cookie_anexo_reconfere_castigo_regras_kick_convite() {
+        // item 2: cookie de 7 dias nao sobrevive a castigo, regras
+        // pendentes, kick nem convite revogado/desvinculado
+        let now = 1_000_000;
+        let mut data = default_data();
+        let state = test_state(default_data(), "x".into());
+        let (pin, device) =
+            upload_session_fingerprints(&data, "Ze", "u-ze");
+        let base = UploadSession {
+            name: "Ze".into(), user_id: "u-ze".into(), is_owner: false,
+            invite_hash: String::new(), expires_at_ms: now + 100_000,
+            senha_epoch: 0, dono_epoch: 0,
+            pin_fingerprint: pin, device_fingerprint: device,
+        };
+        assert!(upload_session_still_valid(&state, &data, &base, now));
+        // castigo
+        data.timeouts.insert("ze".into(), TimeoutRecord {
+            name: "Ze".into(), user_id: "u-ze".into(),
+            until_ms: now + 60_000, reason: String::new(),
+            by: "Rafa".into(),
+        });
+        assert!(!upload_session_still_valid(&state, &data, &base, now));
+        data.timeouts.clear();
+        // regras pendentes
+        data.server.rules_enabled = true;
+        data.server.rules_text = "Seja legal".into();
+        data.server.rules_version = 1;
+        assert!(!upload_session_still_valid(&state, &data, &base, now));
+        data.rules_accepted.insert("ze".into(), 1);
+        assert!(upload_session_still_valid(&state, &data, &base, now));
+        // kick ativo
+        lock_std(&state.kicked).insert(
+            kick_key("Ze", "u-ze"),
+            KickRecord { name: "Ze".into(), user_id: "u-ze".into(),
+                until_ms: now + 60_000, kicked_by: "Rafa".into() });
+        assert!(!upload_session_still_valid(&state, &data, &base, now));
+        lock_std(&state.kicked).clear();
+        // convite: vinculado vale, revogado/expirado/desvinculado nao
+        let mut session = base.clone();
+        session.invite_hash = "hash-convite".into();
+        assert!(!upload_session_still_valid(&state, &data, &session, now));
+        data.invites.push(Invite {
+            id: "i1".into(), code_hash: "hash-convite".into(),
+            bound_user_ids: vec!["u-ze".into()],
+            ..Default::default()
+        });
+        assert!(upload_session_still_valid(&state, &data, &session, now));
+        data.invites[0].revoked = true;
+        assert!(!upload_session_still_valid(&state, &data, &session, now));
+        data.invites[0].revoked = false;
+        data.invites[0].bound_user_ids = vec!["outro".into()];
+        assert!(!upload_session_still_valid(&state, &data, &session, now));
+        // dono provado nao e barrado por nada disso
+        let mut owner = session.clone();
+        owner.is_owner = true;
+        assert!(upload_session_still_valid(&state, &data, &owner, now));
+    }
+
+    #[test]
+    fn automod_contorno_espacos_frase_e_link() {
+        // item 15: palavra repartida, frase com espacamento
+        // variavel, link com espaco/colchete/IP com caminho
+        let settings = AutomodSettings {
+            words: vec!["palavrão".into(), "frase proibida".into()],
+            block_links_no_role: true,
+            ..Default::default()
+        };
+        assert!(automod_violation(&settings,
+            "p a l a v r a o feio", false).is_some());
+        assert!(automod_violation(&settings,
+            "pala vrao feio", false).is_some());
+        assert!(automod_violation(&settings,
+            "uma frase  proibida aqui", false).is_some());
+        assert!(automod_violation(&settings,
+            "uma frase, proibida aqui", false).is_some());
+        assert!(automod_violation(&settings,
+            "conversa normal sem nada", false).is_none());
+        assert!(content_has_link("entra exemplo . com agora"));
+        assert!(content_has_link("entra exemplo[.]com agora"));
+        assert!(content_has_link("entra 1.2.3.4/admin agora"));
+        assert!(content_has_link("ve exemplo.qualquercoisa/abc"));
+        assert!(content_has_link("http ://exemplo.com"));
+        assert!(!content_has_link("arquivo.txt na pasta"));
+        assert!(!content_has_link("versao 2.18.0 saiu"));
+    }
+
+    #[test]
+    fn previa_url_maiuscula_parenteses_e_host() {
+        // item 15: scheme maiusculo, ) balanceado, host local com
+        // ponto final, rotulo invalido
+        assert!(first_preview_url(
+            "veja HTTPS://example.com/pagina").is_some());
+        let url = first_preview_url(
+            "(https://pt.wikipedia.org/wiki/Foo_(bar))").unwrap();
+        assert!(url.ends_with("Foo_(bar)"), "{}", url);
+        assert!(parse_preview_url("http://localhost./x").is_none());
+        assert!(parse_preview_url("http://a..b.com/x").is_none());
+        assert!(parse_preview_url("http://-exemplo.com/x").is_none());
+        assert!(parse_preview_url("http://exemplo.123/x").is_none());
+        assert!(parse_preview_url("https://example.com./x").is_some());
+        assert_eq!(
+            parse_yt_oembed_title(
+                "{\"title\":\"  Ola\\u200b  mundo \\u202e x \"}"
+                    .as_bytes()).as_deref(),
+            Some("Ola mundo x"));
+    }
+
+    #[test]
+    fn token_backup_claim_atomico_e_um_so_vivo() {
+        // item 14: gerar novo invalida o anterior; claim consome
+        // antes de gerar; falha restaura so se nada novo nasceu
+        let mut map = HashMap::new();
+        let t1 = issue_backup_token(&mut map, 1_000);
+        let t2 = issue_backup_token(&mut map, 1_000);
+        assert!(claim_backup_token(&mut map, &t1, 1_000).is_none());
+        let until = claim_backup_token(&mut map, &t2, 1_000).unwrap();
+        assert!(claim_backup_token(&mut map, &t2, 1_000).is_none());
+        restore_backup_token(&mut map, &t2, until, 1_000);
+        assert!(claim_backup_token(&mut map, &t2, 1_000).is_some());
+        // token novo no meio: o velho nao volta
+        let t3 = issue_backup_token(&mut map, 1_000);
+        restore_backup_token(&mut map, &t2, until, 1_000);
+        assert!(claim_backup_token(&mut map, &t2, 1_000).is_none());
+        assert!(claim_backup_token(&mut map, &t3, 1_000).is_some());
+    }
+
+    #[test]
+    fn cache_payload_teto_de_bytes() {
+        // item 31: total em bytes manda, nao so numero de entradas
+        let mut cache: HashMap<String, (u64, u64, Arc<String>)> =
+            HashMap::new();
+        let big = Arc::new("x".repeat(8 * 1024 * 1024));
+        for i in 0..8 {
+            payload_cache_put_in(&mut cache, format!("k{}", i),
+                1, big.clone());
+        }
+        let total: usize = cache.values().map(|(_, _, p)| p.len()).sum();
+        assert!(total <= PAYLOAD_CACHE_MAX_BYTES, "{}", total);
+        assert!(cache.contains_key("k7"));
+        assert!(!cache.contains_key("k0"));
+    }
+
+    #[test]
+    fn rate_limit_janela_deslizante_sem_dobro_na_virada() {
+        // item 33: teto vale em qualquer janela de 10s, nao so na
+        // alinhada (antes: 2x na virada)
+        let mut rates: HashMap<&'static str,
+            std::collections::VecDeque<i64>> = HashMap::new();
+        let (_, limit) = event_rate_limit("typing");
+        for _ in 0..limit {
+            assert!(event_rate_ok(&mut rates, "typing", 9_999));
+        }
+        assert!(!event_rate_ok(&mut rates, "typing", 10_001));
+        assert!(event_rate_ok(&mut rates, "typing",
+            9_999 + EVENT_RATE_WINDOW_MS));
+    }
+
+    #[test]
+    fn poda_orcamento_tira_mensagem_mais_antiga() {
+        // item 12: estimativa acima do orcamento poda as mais
+        // antigas (canal e DM) e pin orfao sai junto
+        let mut data = default_data();
+        let msg = |id: &str, ts: i64| ChatMessage {
+            id: id.into(), channel_id: "geral".into(),
+            author: "Ze".into(), author_id: "u-ze".into(),
+            content: "x".repeat(2_000), timestamp: ts,
+            edited: false, reactions: vec![], reply_to: None,
+            attachment: None, system: false, link_preview: None,
+            mention_everyone: false, mention_role_ids: vec![],
+        };
+        data.messages.insert("geral".into(),
+            (0..20).map(|i| msg(&format!("m{}", i), i)).collect());
+        data.pins.insert("geral".into(),
+            vec!["m0".into(), "m19".into()]);
+        let budget = estimated_data_bytes(&data) - 10_000;
+        let (changed, _) = prune_data_to_budget(&mut data, budget);
+        assert!(changed);
+        assert!(estimated_data_bytes(&data) <= budget + 3_000);
+        let list = &data.messages["geral"];
+        assert!(list.len() < 20);
+        assert_eq!(list.last().unwrap().id, "m19");
+        assert!(!data.pins["geral"].contains(&"m0".to_string()));
+        // dentro do orcamento: nada muda
+        let (changed, _) = prune_data_to_budget(
+            &mut data, DATA_BUDGET_BYTES);
+        assert!(!changed);
+    }
+
+    #[test]
+    fn fingerprint_aparelho_migra_sem_alerta() {
+        // item 32: fingerprint novo tem 32 hex; o antigo (16 hex,
+        // prefixo) migra sem virar "aparelho novo"
+        let fp = device_fingerprint("u-ze", "Mozilla Chrome Windows");
+        assert_eq!(fp.len(), 32);
+        let mut data = default_data();
+        data.known_devices.insert("ze".into(),
+            vec![fp[..16].to_string()]);
+        let entry = record_login(&mut data, "Ze", "u-ze",
+            "Mozilla Chrome Windows", "1.2.3.4", 1_000, true);
+        assert!(!entry.new_device);
+        assert_eq!(data.known_devices["ze"], vec![fp]);
+    }
+
+    #[test]
+    fn registro_moderador_sem_automod_nem_afk() {
+        // item 11: moderador chamado Automod/Sistema nao herda as
+        // entradas de sistema; dono ve tudo
+        let entry = |actor: &str, action: &str| OwnerLogEntry {
+            id: format!("{}-{}", actor, action), timestamp: 1,
+            actor: actor.into(), actor_user_id: String::new(),
+            action: action.into(), target_name: "Ze".into(),
+            target_user_id: String::new(),
+            detail: "trecho privado".into(),
+        };
+        let entries = vec![
+            entry("Automod", "automod_delete"),
+            entry("Sistema", "afk_move"),
+            entry("Automod", "kick"),
+        ];
+        let view = owner_log_for_viewer(&entries, false, "automod");
+        assert_eq!(view.len(), 1);
+        assert_eq!(view[0].action, "kick");
+        assert_eq!(owner_log_for_viewer(&entries, true, "Rafa").len(), 3);
     }
 
 }

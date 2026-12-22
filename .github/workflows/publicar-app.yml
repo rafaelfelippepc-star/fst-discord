@@ -27,6 +27,9 @@ on:
       # nao e pulada por isto.
       - "**/*.md"
   pull_request:
+    paths-ignore:
+      - "link-atual.txt"
+      - "**/*.md"
   workflow_dispatch:
     inputs:
       tag:
@@ -67,6 +70,7 @@ jobs:
       bundle: ${{ steps.decidir.outputs.bundle }}
     steps:
       - name: Este commit ja e uma tag de versao? (deduplicar main x tag)
+        timeout-minutes: 4
         id: decidir
         env:
           BEFORE_SHA: ${{ github.event.before }}
@@ -270,12 +274,16 @@ jobs:
             if ($erros) { throw "$f com erro de sintaxe: $erros" }
           }
       - name: Testes do servidor (cargo test --locked)
+        timeout-minutes: 30
         run: cargo test --locked
       - name: Testes de logica do cliente
+        timeout-minutes: 10
         run: node testes-logica.mjs
       - name: Compilar servidor (release) para os testes de integracao
+        timeout-minutes: 30
         run: cargo build --release --locked
       - name: Testes de integracao (servidor real)
+        timeout-minutes: 15
         shell: pwsh
         run: |
           # Caminho de usuario de verdade (43): TEMP com espaco e
@@ -288,15 +296,22 @@ jobs:
           node testes-integracao.mjs
           if ($LASTEXITCODE -ne 0) { throw "Testes de integracao falharam" }
       - name: Instalar dependencias do app (npm ci)
+        timeout-minutes: 10
         if: needs.preparar.outputs.bundle == 'true'
         working-directory: desktop
         run: npm ci --ignore-scripts --fetch-timeout=120000 --fetch-retries=2
       # So cargo test (item 37): check+test compilava duas vezes;
       # o test ja confere tipos e o bundle confere o release.
+      # So quando o desktop muda (item 34, mesmo output do bundle):
+      # push de servidor/web/scripts nao compila o Tauri a toa.
+      # Tag/dispatch sempre (bundle=true) e falha da API idem.
       - name: Testar o app de PC (cargo test --locked)
+        timeout-minutes: 30
+        if: needs.preparar.outputs.bundle == 'true'
         working-directory: desktop/src-tauri
         run: cargo test --locked
       - name: Bundle de teste NSIS (sem assinar, sem publicar)
+        timeout-minutes: 30
         if: needs.preparar.outputs.bundle == 'true'
         working-directory: desktop
         run: npm run build -- --no-sign --bundles nsis -- --locked
@@ -314,6 +329,7 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
           persist-credentials: false
       - name: Lint de scripts shell
+        timeout-minutes: 10
         run: |
           bash -n iniciar.sh iniciar-com-link.sh instalar-na-nuvem.sh
           # Sem shellcheck o lint NAO passa em silencio: falha alto.
@@ -353,6 +369,7 @@ jobs:
           docker compose version
           docker buildx version
       - name: Validar Docker e compose
+        timeout-minutes: 45
         env:
           DOMAIN: fst.exemplo.invalid
           FST_SENHA: senha-de-teste-ci
@@ -422,6 +439,7 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
           persist-credentials: false
       - name: Conferir flags do compose contra o --help da imagem pinada
+        timeout-minutes: 12
         run: |
           set -uo pipefail
           imagem="$(sed -n 's/^[[:space:]]*image:[[:space:]]*\(coturn\/coturn[^[:space:]]*\).*/\1/p' docker-compose.yml | head -n 1)"
@@ -528,10 +546,12 @@ jobs:
             "ja_publicada=false" >> $env:GITHUB_OUTPUT
           }
       - name: Instalar dependencias do app (npm ci)
+        timeout-minutes: 10
         if: steps.estado.outputs.ja_publicada != 'true'
         working-directory: desktop
         run: npm ci --ignore-scripts --fetch-timeout=120000 --fetch-retries=2
       - name: Compilar instalador NSIS (sem assinar)
+        timeout-minutes: 45
         id: bundle
         if: steps.estado.outputs.ja_publicada != 'true'
         shell: pwsh
@@ -551,6 +571,7 @@ jobs:
           "caminho=$($exe.FullName)" >> $env:GITHUB_OUTPUT
           Write-Host "Instalador: $($exe.Name)"
       - name: Subir instalador p/ release DRAFT (nunca latest parcial)
+        timeout-minutes: 10
         if: steps.estado.outputs.ja_publicada != 'true'
         shell: pwsh
         env:
@@ -601,6 +622,7 @@ jobs:
           node-version: 24.22.1
           package-manager-cache: false
       - name: Baixar instalador da draft
+        timeout-minutes: 10
         if: needs.compilar.outputs.ja_publicada != 'true'
         shell: pwsh
         env:
@@ -613,6 +635,7 @@ jobs:
             --dir release-tmp --clobber
           if ($LASTEXITCODE -ne 0) { throw "Download do instalador da draft falhou" }
       - name: Baixar release ja completa p/ conferir (retomada)
+        timeout-minutes: 10
         if: needs.compilar.outputs.ja_publicada == 'true'
         shell: pwsh
         env:
@@ -630,10 +653,12 @@ jobs:
             --pattern 'latest.json' --dir release-tmp --clobber
           if ($LASTEXITCODE -ne 0) { throw "Download da release completa falhou" }
       - name: Instalar dependencias do app (npm ci)
+        timeout-minutes: 10
         if: needs.compilar.outputs.ja_publicada != 'true'
         working-directory: desktop
         run: npm ci --ignore-scripts --fetch-timeout=120000 --fetch-retries=2
       - name: Assinar instalador (segredo so neste passo)
+        timeout-minutes: 10
         if: needs.compilar.outputs.ja_publicada != 'true'
         shell: pwsh
         working-directory: desktop
@@ -654,6 +679,7 @@ jobs:
             throw "Arquivo .sig nao gerado"
           }
       - name: Gerar latest.json e subir assinatura
+        timeout-minutes: 10
         if: needs.compilar.outputs.ja_publicada != 'true'
         shell: pwsh
         env:
@@ -671,6 +697,7 @@ jobs:
             release-tmp/latest.json --clobber
           if ($LASTEXITCODE -ne 0) { throw "Upload de assinatura/latest.json falhou" }
       - name: Conferir release ponta a ponta (assinatura/latest)
+        timeout-minutes: 10
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -681,6 +708,7 @@ jobs:
             throw "Release nao conferiu ponta a ponta; segue draft, nao vira latest"
           }
       - name: Conferir release completa e promover a latest
+        timeout-minutes: 10
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -698,6 +726,22 @@ jobs:
             if ($nomes -notcontains $esperado) {
               throw "Release incompleta (falta $esperado); segue draft, nao vira latest"
             }
+          }
+          # Item 27 (pos-2.26.0): confere o CONTEUDO remoto antes
+          # de promover — upload parcial/trocado deixava asset
+          # remoto diferente do local conferido e so os nomes
+          # eram olhados aqui.
+          New-Item -ItemType Directory -Force release-remota | Out-Null
+          gh release download $env:TAG_RELEASE `
+            --pattern $instalador --pattern "$instalador.sig" `
+            --pattern 'latest.json' --dir release-remota --clobber
+          if ($LASTEXITCODE -ne 0) {
+            throw "Download da release remota p/ conferir falhou; segue draft"
+          }
+          node PUBLICAR-VERSAO.mjs conferir-release $versao `
+            "${{ github.repository }}" release-remota
+          if ($LASTEXITCODE -ne 0) {
+            throw "Conteudo remoto da release nao confere; segue draft, nao vira latest"
           }
           # Retomada de versao ANTIGA nao rebaixa o latest: se ja
           # existe latest mais nova, esta so sai do draft.

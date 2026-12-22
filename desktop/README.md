@@ -16,8 +16,12 @@ automática** pelo GitHub Releases (adiável enquanto estiver em voz).
 
 1. Abra o app. Na primeira vez (sem servidor salvo) ele **procura o
    link atual publicado** e conecta sozinho quando o servidor ligar —
-   pode deixar aberto procurando. A tela de configuração aparece
-   enquanto procura.
+   pode deixar aberto procurando. Enquanto procura/conecta, aparece
+   uma tela própria de carregando (logo FST + estado da procura) —
+   não a de configuração. A configuração só aparece se a busca
+   falhar de verdade (sem servidor depois de algumas tentativas;
+   a procura continua atrás dela) ou clicando em **Configurações**
+   na tela de carregando (dá para voltar para a tela de procura).
 2. **Endereço do servidor** (se quiser fixar um): `http://localhost:3000`
    se o servidor roda no seu PC, ou o link `https://…trycloudflare.com`
    de quem hospeda (modo link). Clique em **Salvar e conectar**. O endereço fica salvo e
@@ -32,8 +36,10 @@ automática** pelo GitHub Releases (adiável enquanto estiver em voz).
    do app nem padrões escondidos: sem nada escolhido no FST, nenhum
    atalho global está registrado. A janelinha de configuração do app
    **mostra** o que está valendo e serve de ajuste manual (clique no
-   campo e aperte a tecla/botão; Esc cancela, Backspace apaga; **Salvar**
-   para valer). Salvar na janelinha só altera os campos que você mexeu
+   campo e aperte a tecla/botão; Esc cancela e Backspace/Delete apaga
+   mutar/ensurdecer/mouse (o apertar-para-falar de teclado precisa de
+   uma tecla; com Ctrl/Alt/Shift junto, Esc/Backspace/Delete viram
+   atalho); **Salvar** para valer). Salvar na janelinha só altera os campos que você mexeu
    nela — nunca reverte atalhos/presença de jogo sincronizados pela
    página. Se a tecla já estiver usada por outro programa, o app avisa
    quais falharam e mantém os demais.

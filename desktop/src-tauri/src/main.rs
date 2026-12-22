@@ -1157,7 +1157,7 @@ fn show_main(app: &AppHandle) {
 // SALVO (config.server_url, gravado pelo conectar/link automatico).
 // Um FST alheio (ou site qualquer num tunel) aberto na janela nao
 // registra atalho global, nao mexe em presenca/voz/bandeja nem pede
-// atualizacao. Comando local (get/save/connect/open_config) so da
+// atualizacao. Comando local (get/save/connect) so da
 // tela local do app (tauri:// ou janela de configuracoes).
 
 /// Origem comparavel (esquema, host minusculo, porta efetiva).
@@ -2305,9 +2305,11 @@ fn save_config_blocking(
 
 /// O servidor responde neste endereço? (item 43: endereço morto não
 /// é salvo nem navegado.) http: GET /api/health esperando 200.
-/// https: a tela local já conferiu /api/health + logo antes de
-/// chamar (TLS não dá p/ conferir com std); aqui prova a conexão
-/// TCP com o host:porta.
+/// https: a tela local já conferiu /api/health + ícones antes de
+/// chamar connect (TLS não dá p/ conferir com std); aqui prova só
+/// a conexão TCP com o host:porta. Por isso a abertura NÃO navega
+/// direto p/ https salvo (item 23): TCP aberto não prova que é o
+/// FST — quem prova e a tela local, antes do connect.
 fn servidor_responde_probe(url: &tauri::Url) -> bool {
     use std::io::{Read, Write};
     use std::net::ToSocketAddrs;
@@ -3086,12 +3088,6 @@ fn iniciar_presenca_jogo(app: AppHandle) {
             }
         }
     });
-}
-
-#[tauri::command]
-fn open_config(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
-    somente_tela_local(&window)?;
-    open_config_window(&app)
 }
 
 /// Aviso de menção vindo da página do FST: se a janela principal estiver
@@ -3942,54 +3938,70 @@ fn main() {
                 && !url_eh_tunel(&cfg.server_url)
             {
                 if let Ok(url) = cfg.server_url.trim().parse::<tauri::Url>() {
-                    // Servidor salvo morto (27): prova antes de
-                    // navegar. Morto = fica na tela local, que
-                    // avisa e procura de novo; antes caia na pagina
-                    // de erro do navegador e nunca mais procurava.
-                    // Prova em thread (item 39): o setup nao bloqueia
-                    // ate 3s esperando DNS/servidor morto — a janela
-                    // abre na tela local e navega quando provar.
-                    let handle_probe = handle.clone();
-                    std::thread::spawn(move || {
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        let url_probe = url.clone();
+                    // HTTPS salvo NAO navega daqui (item 23): a prova
+                    // do Rust em https e so TCP aberto (sem TLS no
+                    // std) — qualquer servico na 443 passava e a
+                    // janela caia nele com a capability da origem
+                    // salva registrada. Quem prova https de verdade
+                    // e a tela local (servidorResponde: /api/health
+                    // exato ou os 3 icones com dimensao exata) e so
+                    // entao chama connect; a reprova dela ja roda na
+                    // abertura p/ servidor fixo. HTTP (LAN/localhost)
+                    // continua daqui: a prova le o corpo exato do
+                    // /api/health, que e prova de verdade.
+                    if url.scheme() == "https" {
+                        log_diag(&handle,
+                            "servidor salvo https: tela local prova health/icones antes de navegar");
+                    } else {
+                        // Servidor salvo morto (27): prova antes de
+                        // navegar. Morto = fica na tela local, que
+                        // avisa e procura de novo; antes caia na pagina
+                        // de erro do navegador e nunca mais procurava.
+                        // Prova em thread (item 39): o setup nao bloqueia
+                        // ate 3s esperando DNS/servidor morto — a janela
+                        // abre na tela local e navega quando provar.
+                        let handle_probe = handle.clone();
                         std::thread::spawn(move || {
-                            let _ = tx.send(
-                                servidor_responde_probe(&url_probe));
-                        });
-                        let responde = rx.recv_timeout(
-                            std::time::Duration::from_secs(3))
-                            .unwrap_or(false);
-                        if responde {
-                            if let Some(main) =
-                                handle_probe.get_webview_window("main")
-                            {
-                                // Corrida (item 39): se o usuario ja
-                                // conectou na mao nesses ~3s (pagina
-                                // fora da tela local ou servidor
-                                // salvo trocado), a prova velha nao
-                                // navega por cima da escolha dele.
-                                let ainda_local = main.url()
-                                    .map(|u| {
-                                        u.scheme() == "tauri"
-                                            || u.as_str() == "about:blank"
-                                    })
-                                    .unwrap_or(false);
-                                let salvo_igual =
-                                    server_url_do_app(&handle_probe)
-                                        .trim()
-                                        .parse::<tauri::Url>()
-                                        .map(|u| u.as_str() == url.as_str())
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            let url_probe = url.clone();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(
+                                    servidor_responde_probe(&url_probe));
+                            });
+                            let responde = rx.recv_timeout(
+                                std::time::Duration::from_secs(3))
+                                .unwrap_or(false);
+                            if responde {
+                                if let Some(main) =
+                                    handle_probe.get_webview_window("main")
+                                {
+                                    // Corrida (item 39): se o usuario ja
+                                    // conectou na mao nesses ~3s (pagina
+                                    // fora da tela local ou servidor
+                                    // salvo trocado), a prova velha nao
+                                    // navega por cima da escolha dele.
+                                    let ainda_local = main.url()
+                                        .map(|u| {
+                                            u.scheme() == "tauri"
+                                                || u.as_str() == "about:blank"
+                                        })
                                         .unwrap_or(false);
-                                if ainda_local && salvo_igual {
-                                    let _ = main.navigate(url);
+                                    let salvo_igual =
+                                        server_url_do_app(&handle_probe)
+                                            .trim()
+                                            .parse::<tauri::Url>()
+                                            .map(|u| u.as_str() == url.as_str())
+                                            .unwrap_or(false);
+                                    if ainda_local && salvo_igual {
+                                        let _ = main.navigate(url);
+                                    }
                                 }
+                            } else {
+                                log_diag(&handle_probe,
+                                    "servidor salvo nao respondeu na abertura; tela local procura");
                             }
-                        } else {
-                            log_diag(&handle_probe,
-                                "servidor salvo nao respondeu na abertura; tela local procura");
-                        }
-                    });
+                        });
+                    }
                 }
             }
 
@@ -4153,7 +4165,6 @@ fn main() {
             get_config,
             save_config,
             connect,
-            open_config,
             set_global_shortcuts,
             set_game_presence,
             set_voice_state,

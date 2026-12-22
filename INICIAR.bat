@@ -64,7 +64,11 @@ if not defined FST_SENHA (
   rem com ;/espaco nao some e nada trunca no meio. "delims= eol="
   rem fazia o cmd tratar " eol=" como delimitadores e cortava a
   rem senha no primeiro espaco/e/o/l/= (auditoria pos-2.21.2, grave).
-  for /f "delims=" %%S in ('powershell -NoProfile -Command "$s=Read-Host 'Senha do servidor na rede local (oculto; Enter = sem senha)' -AsSecureString; 'OK:' + [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))"') do set "SENHA_TMP=%%S"
+  rem Captura em sub-rotina SEM delayed expansion (item 8): com ela
+  rem ligada, senha com !...! era expandida na substituicao do %%S
+  rem e truncava em silencio (o par !nome! virava o valor da
+  rem variavel, ou nada). Ver :ler_senha_lan no fim do arquivo.
+  call :ler_senha_lan
   if not defined SENHA_TMP (
     echo [ERRO] Nao consegui ler a senha ^(PowerShell indisponivel^).
     pause
@@ -129,3 +133,15 @@ echo.
 echo O servidor foi encerrado (codigo %CODIGO_SAIDA%).
 pause
 exit /b %CODIGO_SAIDA%
+
+rem --- sub-rotina: le a senha da LAN oculta p/ SENHA_TMP (item 8) ---
+rem Delayed expansion DESLIGADA so nesta captura: o %%S com !...! na
+rem senha nao e expandido. A devolucao usa o truque classico
+rem endlocal & set "%VAR%": a linha e lida ainda com delayed
+rem desligada, entao ! e % da senha sobrevivem inteiros.
+:ler_senha_lan
+setlocal DisableDelayedExpansion
+for /f "delims=" %%S in ('powershell -NoProfile -Command "$s=Read-Host 'Senha do servidor na rede local (oculto; Enter = sem senha)' -AsSecureString; 'OK:' + [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))"') do set "SENHA_TMP=%%S"
+if not defined SENHA_TMP ( endlocal & exit /b 1 )
+endlocal & set "SENHA_TMP=%SENHA_TMP%"
+exit /b 0

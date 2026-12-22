@@ -10,7 +10,6 @@
     "allow-get-config",
     "allow-save-config",
     "allow-connect",
-    "allow-open-config",
     "allow-verificar-atualizacao-agora"
   ]
 }
