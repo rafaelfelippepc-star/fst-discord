@@ -153,6 +153,16 @@ Cada pessoa escolhe um apelido ao entrar. Pronto.
 - **Transmissão de tela com qualidade**: 480p/720p/1080p, 30 ou 60 fps,
   aplicada de verdade (limite de bitrate + resolução/fps da captura), com
   **áudio da tela** opcional. Dá para trocar a qualidade no meio da transmissão
+- **Barrinha "está compartilhando uma janela"** (com **Parar
+  compartilhamento** / **Ocultar**): é do Chrome (no navegador) ou do
+  WebView2 (no app de PC), desenhada fora da página como aviso de
+  privacidade — o FST **não consegue tirar ela da tela** (nem a página,
+  nem o app: no Windows a captura de tela nem passa pelo handler de
+  permissão do Tauri). Clique em **Ocultar** nela para recolher. Para
+  parar pelo FST: botão **Parar** no seu próprio quadro ou o botão de
+  tela dos controles, que durante a transmissão vira **Parar
+  transmissão**. Parar pela barrinha também funciona e o FST sincroniza
+  na hora (a transmissão encerra para todo mundo igual)
 - **Palco no centro, tela toda** (como no Discord): ao entrar na voz ou
   abrir o YouTube, o palco ocupa a área principal inteira, sem rolagem da
   página, e os controles (mudo, câmera, tela, sair) ficam fixos embaixo.

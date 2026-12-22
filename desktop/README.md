@@ -140,6 +140,16 @@ invoke("verificar_atualizacao_agora")                 // botão do Sobre
 - Microfone/câmera/tela dentro do app seguem a mesma regra do navegador:
   `localhost` ou HTTPS. Com o link HTTPS ou servidor local, funciona;
   pelo IP da rede local (`http://192.168…`), pode bloquear.
+- A barrinha flutuante "…está compartilhando uma janela. Parar
+  compartilhamento / Ocultar" ao transmitir tela é do **WebView2**
+  (Chromium), igual à do Chrome: o app **não tem API suportada para
+  suprimi-la** — no Windows o `getDisplayMedia` não passa pelo handler
+  de permissão do Tauri/wry (o WebView2 não expõe kind de captura de
+  tela; conferido no wry 0.58.2 fixado), e esconder a janela dela na
+  mão (HWND) já derrubou outro app Tauri durante a captura, então não
+  fazemos isso. Clique em **Ocultar** para recolher; para parar, use o
+  botão **Parar** no quadro ou o botão de tela (**Parar transmissão**)
+  dentro do FST — parar pela barrinha também sincroniza.
 - Atalho global pode conflitar com o jogo/outro programa se a mesma tecla
   já estiver registrada — troque a tecla nas configurações de voz do FST.
 - Presença de jogo ("jogando X") é opcional, desligada por padrão, e

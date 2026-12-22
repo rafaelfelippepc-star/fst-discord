@@ -47,7 +47,7 @@ services:
     volumes:
       - dados:/dados
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]
+      test: ["CMD", "curl", "-q", "-fsS", "http://127.0.0.1:3000/api/health"]
       interval: 30s
       timeout: 5s
       start_period: 20s
@@ -96,10 +96,12 @@ services:
     # interno e a voz nao conecta de fora), quotas por usuario/total
     # e teto de banda por sessao, e faixas privadas NEGADAS como
     # peer (relay nao vira ponte p/ rede interna/metadata da nuvem).
-    # Segredo FORA do comando (53): vai no coturn.conf (chmod 600,
-    # gerado pelo instalar-na-nuvem.sh a partir do .env, montado
-    # somente-leitura). docker inspect/ps nao mostram mais o
-    # segredo. network_mode host continua (relay UDP 49152-65535
+    # Segredo FORA do comando (53): vai no coturn.conf (chmod 600
+    # dono nobody/65534 — usuario da imagem; 600 do usuario do
+    # host era ilegivel p/ o coturn e a voz morria em silencio,
+    # pos-2.21.2 item 10 — gerado pelo instalar-na-nuvem.sh a
+    # partir do .env, montado somente-leitura). docker inspect/ps
+    # nao mostram mais o segredo. network_mode host continua (relay UDP 49152-65535
     # nao cabe em mapeamento de portas); denied-peer + quotas
     # limitam o estrago. TLS/DTLS de TURN nao configurado: a
     # credencial e temporaria (HMAC 12h) e o relay e UDP/TCP 3478.

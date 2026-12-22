@@ -13,8 +13,16 @@ FROM debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b50
 # curl + ca-certificates sao OBRIGATORIOS na imagem final: o servidor
 # chama o curl do sistema para push, previa de link e titulo do
 # YouTube. Sem eles essas funcoes falham em silencio (item 52).
-RUN apt-get update \
- && apt-get install -y --no-install-recommends curl ca-certificates \
+# Pacotes pinados por familia (pos-2.21.2 item 30): nada de versao
+# flutuando livre a cada build; ponto de seguranca do Debian 13
+# dentro da familia entra, troca de familia e deliberada junto
+# com a imagem base. Timeout/retry p/ download nao pendurar.
+RUN apt-get -o Acquire::http::Timeout=30 \
+      -o Acquire::https::Timeout=30 -o Acquire::Retries=3 update \
+ && apt-get -o Acquire::http::Timeout=30 \
+      -o Acquire::https::Timeout=30 -o Acquire::Retries=3 \
+      install -y --no-install-recommends \
+      'curl=8.14.1-*' 'ca-certificates=202*' \
  && rm -rf /var/lib/apt/lists/*
 RUN useradd -m fst && mkdir -p /dados/uploads && chown -R fst /dados
 COPY --from=build /app/target/release/fst /usr/local/bin/fst
@@ -24,5 +32,5 @@ VOLUME /dados
 EXPOSE 3000
 # Healthcheck da imagem (o compose tambem define o dele)
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD curl -fsS "http://127.0.0.1:\${FST_PORT:-3000}/api/health" || exit 1
+  CMD curl -q -fsS "http://127.0.0.1:\${FST_PORT:-3000}/api/health" || exit 1
 CMD ["fst"]

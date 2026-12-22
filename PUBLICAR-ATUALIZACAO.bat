@@ -4,6 +4,9 @@ title FST - publicar atualizacao do app
 cd /d "%~dp0"
 setlocal EnableDelayedExpansion
 set "GIT_TERMINAL_PROMPT=0"
+rem Rede travada nao pendura ls-remote/fetch/push p/ sempre (30)
+set "GIT_HTTP_LOW_SPEED_LIMIT=1"
+set "GIT_HTTP_LOW_SPEED_TIME=20"
 
 echo ==================================================
 echo   Publicar nova versao do app FST

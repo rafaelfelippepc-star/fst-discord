@@ -48,6 +48,9 @@ if [ -z "${FST_SENHA:-}" ] && [ -t 0 ]; then
   unset senha_tmp
 fi
 
+if [ -n "${FST_SENHA:-}" ] && [ "${#FST_SENHA}" -lt 12 ]; then
+  echo "[AVISO] A senha do servidor tem menos de 12 caracteres (rede local em HTTP puro). Considere uma senha longa."
+fi
 if [ -n "${FST_DONO_SENHA:-}" ] && [ -n "${FST_SENHA:-}" ] \
    && [ "$FST_DONO_SENHA" = "$FST_SENHA" ]; then
   echo "[ERRO] A senha de dono nao pode ser igual a senha do servidor."
@@ -78,7 +81,7 @@ for _ in $(seq 1 60); do
     echo "       Feche o outro programa ou use FST_PORT=3001."
     exit 1
   fi
-  if curl -fsS --max-time 2 -o /dev/null "http://127.0.0.1:$PORTA/api/health" 2>/dev/null; then
+  if curl -q -fsS --max-time 2 -o /dev/null "http://127.0.0.1:$PORTA/api/health" 2>/dev/null; then
     saude_ok=1
     break
   fi

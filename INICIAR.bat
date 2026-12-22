@@ -49,8 +49,11 @@ rem Senha da LAN (64): sem FST_SENHA, qualquer um no Wi-Fi entra so
 rem com apelido. Oferece definir OCULTA; Enter pula com aviso.
 if not defined FST_SENHA (
   set "SENHA_TMP="
-  rem Prefixo OK: + eol= : senha comecando com ;/espaco nao some (47)
-  for /f "delims= eol=" %%S in ('powershell -NoProfile -Command "$s=Read-Host 'Senha do servidor na rede local (oculto; Enter = sem senha)' -AsSecureString; 'OK:' + [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))"') do set "SENHA_TMP=%%S"
+  rem Prefixo OK: + delims= (SO delims, por ultimo): senha comecando
+  rem com ;/espaco nao some e nada trunca no meio. "delims= eol="
+  rem fazia o cmd tratar " eol=" como delimitadores e cortava a
+  rem senha no primeiro espaco/e/o/l/= (auditoria pos-2.21.2, grave).
+  for /f "delims=" %%S in ('powershell -NoProfile -Command "$s=Read-Host 'Senha do servidor na rede local (oculto; Enter = sem senha)' -AsSecureString; 'OK:' + [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))"') do set "SENHA_TMP=%%S"
   if not defined SENHA_TMP (
     echo [ERRO] Nao consegui ler a senha ^(PowerShell indisponivel^).
     pause
@@ -95,7 +98,7 @@ if defined FST_DONO_SENHA if defined FST_SENHA (
   )
 )
 rem Abre o navegador so quando o /api/health responder (64)
-start "" /min cmd /c "for /L %%i in (1,1,240) do (curl -fs -o nul http://127.0.0.1:%FST_PORT%/api/health && (start http://localhost:%FST_PORT% & exit) || timeout /t 3 >nul)"
+start "" /min cmd /c "for /L %%i in (1,1,240) do (curl -q -fs --connect-timeout 2 --max-time 2 -o nul http://127.0.0.1:%FST_PORT%/api/health && (start http://localhost:%FST_PORT% & exit) || timeout /t 3 >nul)"
 cargo run --release --locked
 set "CODIGO_SAIDA=%ERRORLEVEL%"
 

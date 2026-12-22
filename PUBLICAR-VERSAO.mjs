@@ -9,6 +9,7 @@
 //   node PUBLICAR-VERSAO.mjs conferir-publicacao 2.19.1
 //   node PUBLICAR-VERSAO.mjs publicar 2.19.1
 //   node PUBLICAR-VERSAO.mjs latest-json <versao> <instalador> <sig> <dono/repo> <saida>
+//   node PUBLICAR-VERSAO.mjs conferir-release <versao> <dono/repo> <pasta>
 //
 // Auditoria pos-2.19.2 (4,5,7,49,50): placeholder/chave vazia do
 // updater nao chega a publicacao; PREPARAR sempre atualiza repo e
@@ -87,18 +88,30 @@ const SENHAS_DE_EXEMPLO = new Set([
   "minhasenha", "senhadodono", "segredo", "sua-senha-forte",
   "sua-senha", "troque-esta-senha", "exemplo", "senha-de-teste-ci", "valor",
 ]);
+// Assinatura minisign e publica: o comentario dela diz "signature
+// from ..." sem conter segredo nenhum (vetor de teste em
+// testes-logica.mjs). Remove SO esse comentario antes de
+// procurar chave secreta; cabecalho de chave secreta de verdade
+// (comentario da chave cifrada + blob, ou o base64 dele do
+// Tauri) continua barrado, inclusive se vier
+// junto de uma assinatura no mesmo arquivo.
+function semComentarioAssinaturaMinisign(texto) {
+  return texto.replace(/signature from minisign secret key/gi, "");
+}
 function conteudoSuspeito(rel, buf) {
   const texto = buf.toString("latin1");
   if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(texto)) {
     return "cabecalho de chave privada";
   }
-  if (/minisign (encrypted )?secret key/i.test(texto)) {
+  if (/minisign (encrypted )?secret key/i.test(
+      semComentarioAssinaturaMinisign(texto))) {
     return "chave secreta minisign (assinatura do updater)";
   }
   for (const tok of texto.match(/[A-Za-z0-9+/=]{100,}/g) || []) {
     try {
       const dec = Buffer.from(tok, "base64").toString("latin1");
-      if (/secret key|PRIVATE KEY/i.test(dec)) {
+      if (/secret key|PRIVATE KEY/i.test(
+          semComentarioAssinaturaMinisign(dec))) {
         return "blob base64 de chave secreta";
       }
     } catch { /* nao e base64 de verdade */ }
@@ -302,6 +315,7 @@ function preparar(modo, versao) {
 function gravar(mudancas, { backupTauri = false } = {}) {
   const originais = new Map();
   const gravados = [];
+  let tmpAtual = null;
   try {
     for (const [rel, conteudo] of mudancas) {
       const p = path.join(raiz, rel);
@@ -312,6 +326,7 @@ function gravar(mudancas, { backupTauri = false } = {}) {
         fs.writeFileSync(p + ".bak-fst", atual, "utf8");
       }
       const tmp = p + ".tmp-fst-" + crypto.randomBytes(8).toString("hex");
+      tmpAtual = tmp;
       const fd = fs.openSync(tmp, "wx");
       try {
         fs.writeSync(fd, conteudo, null, "utf8");
@@ -319,6 +334,7 @@ function gravar(mudancas, { backupTauri = false } = {}) {
       } finally { fs.closeSync(fd); }
       if (rel.endsWith(".json")) parseJson(fs.readFileSync(tmp, "utf8"), rel);
       fs.renameSync(tmp, p);
+      tmpAtual = null;
       try {
         const dfd = fs.openSync(path.dirname(p), "r");
         try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
@@ -326,6 +342,10 @@ function gravar(mudancas, { backupTauri = false } = {}) {
       gravados.push(rel);
     }
   } catch (e) {
+    // Temporario da gravacao que falhou nao fica p/ tras (29).
+    if (tmpAtual) {
+      try { fs.unlinkSync(tmpAtual); } catch { /* ja saiu */ }
+    }
     for (const rel of gravados) {
       const p = path.join(raiz, rel);
       try {
@@ -339,11 +359,18 @@ function gravar(mudancas, { backupTauri = false } = {}) {
 }
 
 // Git (guardas + publicar retomavel, itens 7/49)
+const GIT_ENV = {
+  GIT_TERMINAL_PROMPT: "0",
+  // Rede travada aborta (30): sem isto ls-remote/fetch/push
+  // penduravam p/ sempre numa conexao morta sem RST.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1",
+  GIT_HTTP_LOW_SPEED_TIME: "20",
+};
 function git(args, { permitirFalha = false } = {}) {
   try {
     return execFileSync("git", args, {
-      cwd: raiz, encoding: "utf8",
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      cwd: raiz, encoding: "utf8", timeout: 10 * 60 * 1000,
+      env: { ...process.env, ...GIT_ENV },
       stdio: ["ignore", "pipe", "pipe"],
     });
   } catch (e) {
@@ -357,7 +384,8 @@ function git(args, { permitirFalha = false } = {}) {
 function gitBuffer(args) {
   try {
     return execFileSync("git", args, {
-      cwd: raiz, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      cwd: raiz, env: { ...process.env, ...GIT_ENV },
+      timeout: 10 * 60 * 1000,
       stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024,
     });
   } catch { return null; }
@@ -365,7 +393,8 @@ function gitBuffer(args) {
 function gitOk(args) {
   try {
     execFileSync("git", args, {
-      cwd: raiz, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      cwd: raiz, env: { ...process.env, ...GIT_ENV },
+      timeout: 10 * 60 * 1000,
       stdio: "ignore",
     });
     return true;
@@ -690,6 +719,105 @@ function publicar(versao, opcoes) {
   }
 }
 
+// Link atual x repositorio (pos-2.21.2 item 27): o app/web buscam
+// link-atual.txt num repo fixo no codigo. Se o PREPARAR trocar o
+// repo do updater mas nao esses enderecos, os apps seguem buscando
+// o link no repo antigo p/ sempre. Preparar reescreve os tres e
+// validar-updater confere que batem com o endpoint.
+const ARQUIVOS_LINK_REPO = [
+  ["desktop/src/main.js",
+   /https:\/\/raw\.githubusercontent\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/main\/link-atual\.txt/g,
+   (dono, repo) =>
+     `https://raw.githubusercontent.com/${dono}/${repo}/main/link-atual.txt`],
+  ["web/sw.js",
+   /https:\/\/raw\.githubusercontent\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/main\/link-atual\.txt/g,
+   (dono, repo) =>
+     `https://raw.githubusercontent.com/${dono}/${repo}/main/link-atual.txt`],
+  ["web/app.js",
+   /https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/releases(?=["'\s])/g,
+   (dono, repo) => `https://github.com/${dono}/${repo}/releases`],
+];
+function conferirLinkRepo(dono, repo) {
+  for (const [rel, re, esperado] of ARQUIVOS_LINK_REPO) {
+    const texto = ler(rel);
+    const achados = texto.match(re) || [];
+    if (!achados.length) {
+      throw new Error(
+        `${rel} sem endereco do repositorio (link atual/releases); ` +
+        "nao consigo conferir o repo. Restaure o arquivo do pacote.");
+    }
+    if (!achados.every((a) => a === esperado(dono, repo))) {
+      throw new Error(
+        `${rel} aponta p/ outro repositorio (${achados[0]}), nao ` +
+        `${dono}/${repo}. Rode o PREPARAR-GITHUB.bat com a URL certa.`);
+    }
+  }
+}
+
+// Assinatura minisign conferida DE VERDADE (pos-2.21.2 item 7):
+// pubkey do tauri.conf x assinatura x bytes do instalador, ponta a
+// ponta. Antes so o formato/nome no trusted comment eram olhados:
+// segredo de assinatura trocado (chave nova sem PREPARAR de novo)
+// promovia latest que TODO app rejeitava em silencio. Ed25519 via
+// crypto do Node; prehashed = BLAKE2b-512 do arquivo (formato que
+// o signer do Tauri gera), legado = arquivo cru.
+function verificarAssinaturaMinisign(pubkey, assinatura, bytes, instalador) {
+  const erro = (msg) => {
+    throw new Error(`Assinatura do instalador nao confere: ${msg}. ` +
+      "Nada vira latest; confira se o secret TAURI_SIGNING_PRIVATE_KEY " +
+      "e o par da chave publica do tauri.conf.json (PREPARAR-GITHUB).");
+  };
+  const pubTexto = Buffer.from(pubkey, "base64").toString("utf8");
+  const linhaChave = pubTexto.split(/\r?\n/)
+    .find((l) => /^RW[A-Za-z0-9+/=]+$/.test(l.trim()));
+  if (!linhaChave) erro("chave publica sem linha RW");
+  const chaveBin = Buffer.from(linhaChave.trim(), "base64");
+  if (chaveBin.length !== 42 ||
+      chaveBin.subarray(0, 2).toString("latin1") !== "Ed") {
+    erro("chave publica em formato inesperado");
+  }
+  const sigTexto = Buffer.from(assinatura, "base64").toString("utf8");
+  const linhas = sigTexto.split(/\r?\n/).filter((l) => l.length);
+  if (linhas.length !== 4 ||
+      !linhas[0].startsWith("untrusted comment:") ||
+      !linhas[2].startsWith("trusted comment: ")) {
+    erro("arquivo .sig em formato inesperado");
+  }
+  const sigBin = Buffer.from(linhas[1].trim(), "base64");
+  const algoritmo = sigBin.subarray(0, 2).toString("latin1");
+  if (sigBin.length !== 74 || !["Ed", "ED"].includes(algoritmo)) {
+    erro("assinatura em formato inesperado");
+  }
+  if (!sigBin.subarray(2, 10).equals(chaveBin.subarray(2, 10))) {
+    erro("assinatura e de OUTRA chave (key id diferente da publica)");
+  }
+  const trusted = linhas[2].slice("trusted comment: ".length);
+  const arquivoAssinado = (trusted.match(/\bfile:\s*(\S+)/) || [])[1];
+  if (instalador && arquivoAssinado && arquivoAssinado !== instalador) {
+    erro(`assinatura e do arquivo ${arquivoAssinado}, nao de ${instalador}`);
+  }
+  const chave = crypto.createPublicKey({
+    key: Buffer.concat([
+      Buffer.from("302a300506032b6570032100", "hex"),
+      chaveBin.subarray(10, 42)]),
+    format: "der", type: "spki",
+  });
+  const assinaturaBin = sigBin.subarray(10, 74);
+  const mensagem = algoritmo === "ED"
+    ? crypto.createHash("blake2b512").update(bytes).digest()
+    : bytes;
+  if (!crypto.verify(null, mensagem, chave, assinaturaBin)) {
+    erro("assinatura nao vale p/ os bytes deste instalador");
+  }
+  const globalBin = Buffer.from(linhas[3].trim(), "base64");
+  if (globalBin.length !== 64 ||
+      !crypto.verify(null,
+        Buffer.concat([assinaturaBin, Buffer.from(trusted, "utf8")]),
+        chave, globalBin)) {
+    erro("assinatura global do trusted comment nao vale");
+  }
+}
+
 // PREPARAR-GITHUB (item 5): sempre atualiza endpoint + pubkey.
 function prepararGithub(urlRepo, caminhoPub) {
   const m = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/
@@ -705,14 +833,26 @@ function prepararGithub(urlRepo, caminhoPub) {
   j.plugins.updater.endpoints = [
     `https://github.com/${dono}/${repo}/releases/latest/download/latest.json`];
   validarUpdaterConf(j, `${dono}/${repo}`);
-  gravar(new Map([[TAURI, JSON.stringify(j, null, 2) + "\n"]]),
-    { backupTauri: true });
+  // Item 27: link atual/releases apontam p/ o MESMO repo, na
+  // mesma gravacao atomica (falha restaura tudo).
+  const mudancas = new Map([[TAURI, JSON.stringify(j, null, 2) + "\n"]]);
+  for (const [rel, re, esperado] of ARQUIVOS_LINK_REPO) {
+    const texto = ler(rel);
+    if (!(texto.match(re) || []).length) {
+      throw new Error(
+        `${rel} sem endereco do repositorio; nada foi gravado. ` +
+        "Restaure o arquivo do pacote e rode de novo.");
+    }
+    mudancas.set(rel, texto.replace(re, esperado(dono, repo)));
+  }
+  gravar(mudancas, { backupTauri: true });
   const relido = parseJson(ler(TAURI), TAURI);
   validarUpdaterConf(relido, `${dono}/${repo}`);
   if (relido.plugins.updater.pubkey !== pubkey) {
     throw new Error("A chave gravada nao confere com a lida de volta. Nada foi publicado.");
   }
-  console.log(`Chave publica e endereco do GitHub (${dono}/${repo}) gravados e conferidos no app.`);
+  conferirLinkRepo(dono, repo);
+  console.log(`Chave publica e endereco do GitHub (${dono}/${repo}) gravados e conferidos no app (updater + link atual).`);
 }
 
 function gerarLatestJson(versao, instalador, caminhoSig, donoRepo, saida) {
@@ -747,6 +887,19 @@ function gerarLatestJson(versao, instalador, caminhoSig, donoRepo, saida) {
     throw new Error(
       `Assinatura e do arquivo ${arquivoAssinado}, nao de ${instalador}; nao gero latest.json.`);
   }
+  // Item 7 ponta a ponta: endpoint x repo, pubkey x assinatura x
+  // bytes do instalador (ao lado do .sig). Sem isto, segredo
+  // trocado promovia latest que todo app rejeitava.
+  const conf = parseJson(ler(TAURI), TAURI);
+  validarUpdaterConf(conf, donoRepo);
+  const caminhoInstalador = path.join(path.dirname(caminhoSig), instalador);
+  if (!fs.existsSync(caminhoInstalador)) {
+    throw new Error(
+      `Instalador ${instalador} nao esta ao lado da assinatura ` +
+      `(${caminhoInstalador}); nao gero latest.json sem conferir os bytes.`);
+  }
+  verificarAssinaturaMinisign(conf.plugins.updater.pubkey, assinatura,
+    fs.readFileSync(caminhoInstalador), instalador);
   const dados = {
     version: versao,
     notes: "Nova versao do aplicativo FST. Quem ja tem o app recebe a atualizacao automatica ao abrir.",
@@ -762,6 +915,53 @@ function gerarLatestJson(versao, instalador, caminhoSig, donoRepo, saida) {
   console.log(`latest.json da v${versao} gerado (${instalador}).`);
 }
 
+// Release completa conferida ponta a ponta antes de promover
+// (item 7/29): vale tambem p/ retomada "ja completa" — antes so
+// os NOMES dos assets eram olhados e um latest.json/assinatura
+// velhos ou trocados eram promovidos sem conferir conteudo.
+function conferirRelease(versao, donoRepo, pasta) {
+  if (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(versao)) {
+    throw new Error(`Versao invalida: ${versao}`);
+  }
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(donoRepo || "")) {
+    throw new Error(`Repositorio invalido: ${donoRepo}`);
+  }
+  const instalador = `FST_${versao}_x64-setup.exe`;
+  const conf = parseJson(ler(TAURI), TAURI);
+  validarUpdaterConf(conf, donoRepo);
+  if (conf.version !== versao) {
+    throw new Error(
+      `Versao do tauri.conf.json e ${conf.version}, nao ${versao}; ` +
+      "release nao confere com os arquivos desta tag.");
+  }
+  const caminho = (nome) => path.join(pasta, nome);
+  for (const nome of [instalador, `${instalador}.sig`, "latest.json"]) {
+    if (!fs.existsSync(caminho(nome))) {
+      throw new Error(`Release incompleta: falta ${nome} em ${pasta}.`);
+    }
+  }
+  const assinatura = fs.readFileSync(caminho(`${instalador}.sig`), "utf8").trim();
+  const latest = parseJson(
+    fs.readFileSync(caminho("latest.json"), "utf8"), "latest.json");
+  const plataforma = latest.platforms &&
+    latest.platforms["windows-x86_64"];
+  const urlEsperada =
+    `https://github.com/${donoRepo}/releases/download/v${versao}/` +
+    encodeURIComponent(instalador);
+  if (latest.version !== versao || !plataforma ||
+      plataforma.url !== urlEsperada ||
+      plataforma.signature !== assinatura) {
+    throw new Error(
+      "latest.json nao confere (versao/url/assinatura divergem da " +
+      "release); nao promovo. Refaça a assinatura/latest.json.");
+  }
+  verificarAssinaturaMinisign(conf.plugins.updater.pubkey, assinatura,
+    fs.readFileSync(caminho(instalador)), instalador);
+  console.log(
+    `Release v${versao} conferida ponta a ponta: instalador, ` +
+    "assinatura (pubkey x bytes) e latest.json batem.");
+}
+
 try {
   const [modo, a1 = "", a2 = "", a3 = "", a4 = "", a5 = ""] =
     process.argv.slice(2);
@@ -775,7 +975,8 @@ try {
   } else if (modo === "validar-updater") {
     const conf = parseJson(ler(TAURI), TAURI);
     const destino = validarUpdaterConf(conf, a1 || undefined);
-    console.log(`Updater ok: chave publica valida, endpoint ${destino.dono}/${destino.repo}.`);
+    conferirLinkRepo(destino.dono, destino.repo);
+    console.log(`Updater ok: chave publica valida, endpoint ${destino.dono}/${destino.repo}, link atual no mesmo repo.`);
   } else if (modo === "preparar-github") {
     prepararGithub(a1, a2);
   } else if (modo === "sincronizar-origin") {
@@ -793,6 +994,8 @@ try {
     publicar(a1, { remoteLocalTeste });
   } else if (modo === "latest-json") {
     gerarLatestJson(a1, a2, a3, a4, a5);
+  } else if (modo === "conferir-release") {
+    conferirRelease(a1, a2, a3);
   } else {
     throw new Error(`Modo desconhecido: ${modo}`);
   }

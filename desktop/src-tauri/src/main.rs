@@ -241,6 +241,20 @@ fn load_config(app: &AppHandle) -> Config {
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
                     let copia = path.with_file_name(format!("config.json.corrompido-{secs}"));
+                    // Limpeza (29): so a copia corrompida mais nova
+                    // fica; as antigas nao acumulam na pasta.
+                    if let Some(dir) = path.parent() {
+                        if let Ok(entradas) = std::fs::read_dir(dir) {
+                            for entrada in entradas.flatten() {
+                                let nome = entrada.file_name();
+                                if nome.to_string_lossy()
+                                    .starts_with("config.json.corrompido-")
+                                {
+                                    let _ = std::fs::remove_file(entrada.path());
+                                }
+                            }
+                        }
+                    }
                     let _ = std::fs::rename(&path, &copia);
                     log_diag(
                         app,
@@ -513,18 +527,29 @@ fn register_shortcuts(
 
     // Só agora solta os antigos que não estão mais valendo (os novos
     // e os mantidos já valem; sem janela sem atalho nenhum).
+    // Pos-2.21.2 item 30: antigo que NAO liberou continua na lista
+    // de registrados — antes ele sumia da lista mas seguia
+    // registrado no sistema (tecla presa p/ outros programas) e
+    // registrar de novo falhava como "ocupada" sem retry possivel.
+    let mut nao_liberados: Vec<String> = Vec::new();
     for texto in &antigos {
-        if let Ok(shortcut) = Shortcut::from_str(texto) {
-            if !valendo_ids.contains(&shortcut.id()) {
-                match gs.unregister(shortcut) {
-                    Ok(()) => log_diag(app, &format!("atalho antigo liberado: {texto}")),
-                    Err(e) => {
-                        log_diag(app, &format!("não consegui liberar {texto}: {e}"))
+        match Shortcut::from_str(texto) {
+            Ok(shortcut) => {
+                if !valendo_ids.contains(&shortcut.id()) {
+                    match gs.unregister(shortcut) {
+                        Ok(()) => log_diag(app, &format!("atalho antigo liberado: {texto}")),
+                        Err(e) => {
+                            log_diag(app, &format!(
+                                "não consegui liberar {texto}: {e} (tento de novo no próximo registro)"));
+                            nao_liberados.push(texto.clone());
+                        }
                     }
                 }
             }
+            Err(_) => nao_liberados.push(texto.clone()),
         }
     }
+    valendo.extend(nao_liberados);
     *ATALHOS_REGISTRADOS
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = valendo;
@@ -974,6 +999,12 @@ static ABERTURA_MINIMIZADA: std::sync::atomic::AtomicBool =
 
 fn show_main(app: &AppHandle) {
     ABERTURA_MINIMIZADA.store(false, std::sync::atomic::Ordering::SeqCst);
+    // Item 27: capability que falhou no setup tenta de novo ao
+    // abrir a janela (sem isto, so salvar/conectar de novo
+    // re-registrava e os comandos da pagina seguiam mortos).
+    if let Ok(url) = config_do_app(app).server_url.trim().parse::<tauri::Url>() {
+        registrar_capability_servidor(app, &url);
+    }
     // Item 12: principal destruida (ex.: fechada com configuracoes
     // aberta numa versao antiga) nao deixa Abrir/Mutar da bandeja
     // mortos — recria a janela e navega p/ o servidor salvo.
@@ -1022,7 +1053,16 @@ fn origem_de(url: &tauri::Url) -> Option<(String, String, u16)> {
     if scheme != "http" && scheme != "https" {
         return None;
     }
-    let host = url.host_str()?.trim_end_matches('.').to_lowercase();
+    // IPv6 literal (pos-2.21.2 item 5): host_str() devolve "[::1]"
+    // COM colchetes. Sem tirar, mesma_origem nunca casava ::1 com
+    // localhost e capability/probe montavam "[[::1]]" (invalido).
+    let bruto = url.host_str()?.to_lowercase();
+    let host = bruto
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&bruto)
+        .trim_end_matches('.')
+        .to_string();
     if host.is_empty() || !url.username().is_empty() || url.password().is_some() {
         return None;
     }
@@ -1124,6 +1164,27 @@ fn url_eh_tunel(texto: &str) -> bool {
 
 /// Origens já liberadas na capability dinâmica desta sessão.
 static CAPABILITY_ORIGENS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Contador monotônico de ids de capability (pos-2.21.2 item 27):
+/// id derivado do tamanho da lista repetia após uma falha/remocao e
+/// o add_capability passava a falhar p/ sempre com id duplicado.
+static CAPABILITY_CONTADOR: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Origem textual p/ a capability: IPv6 sempre entre colchetes,
+/// porta padrao omitida.
+fn origem_capability(scheme: &str, host: &str, porta: u16) -> String {
+    let padrao = if scheme == "https" { 443 } else { 80 };
+    let host_fmt = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if porta == padrao {
+        format!("{scheme}://{host_fmt}")
+    } else {
+        format!("{scheme}://{host_fmt}:{porta}")
+    }
+}
 
 /// Item 6: capability remota p/ a origem EXATA do servidor salvo
 /// (domínio próprio, LAN, porta customizada), registrada em tempo
@@ -1134,22 +1195,15 @@ static CAPABILITY_ORIGENS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// comando se não for o servidor salvo atual.
 fn registrar_capability_servidor(app: &AppHandle, url: &tauri::Url) {
     let Some((scheme, host, porta)) = origem_de(url) else { return };
-    let padrao = if scheme == "https" { 443 } else { 80 };
-    let origem = if porta == padrao {
-        format!("{scheme}://{host}")
-    } else if host.contains(':') {
-        format!("{scheme}://[{host}]:{porta}")
-    } else {
-        format!("{scheme}://{host}:{porta}")
-    };
+    let origem = origem_capability(&scheme, &host, porta);
     {
         let mut lista = CAPABILITY_ORIGENS
             .lock().unwrap_or_else(|e| e.into_inner());
         if lista.contains(&origem) { return; }
         lista.push(origem.clone());
     }
-    let id = format!("remote-salvo-{}", CAPABILITY_ORIGENS
-        .lock().unwrap_or_else(|e| e.into_inner()).len());
+    let id = format!("remote-salvo-{}", CAPABILITY_CONTADOR
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1);
     let capability = tauri::ipc::CapabilityBuilder::new(id)
         .local(false)
         .window("main")
@@ -1163,8 +1217,17 @@ fn registrar_capability_servidor(app: &AppHandle, url: &tauri::Url) {
     match app.add_capability(capability) {
         Ok(()) => log_diag(app, &format!(
             "capability remota registrada p/ o servidor salvo {origem}")),
-        Err(e) => log_diag(app, &format!(
-            "não consegui registrar capability p/ {origem}: {e}")),
+        Err(e) => {
+            // Item 27: falha NAO marca a origem como liberada — tira
+            // da lista p/ a proxima chamada (conectar/salvar/abrir)
+            // tentar de novo, em vez de nunca mais registrar nesta
+            // sessao e os comandos da pagina morrerem em silencio.
+            CAPABILITY_ORIGENS
+                .lock().unwrap_or_else(|e| e.into_inner())
+                .retain(|o| o != &origem);
+            log_diag(app, &format!(
+                "não consegui registrar capability p/ {origem}: {e} (tento de novo na próxima)"));
+        }
     }
 }
 
@@ -1809,23 +1872,26 @@ fn guardar_config_app(app: &AppHandle, cfg: Config) {
 /// "minimizado" não precisa re-registrar nada. Erro aqui não bloqueia
 /// salvar, mas fica no log (antes ia só p/ stderr, invisível no app).
 fn aplicar_autostart(app: &AppHandle, cfg: &Config) {
-    // Item 75: sincroniza nos dois sentidos e so mexe se diferir —
-    // entrada orfa (config desligada mas registro no Windows sobrou
-    // de versao antiga/manual) e removida na abertura; entrada
-    // faltando com a opcao ligada e recriada.
+    // Item 75 + pos-2.21.2 item 9: ligado RE-REGISTRA sempre
+    // (enable sobrescreve a entrada): entrada antiga sem o
+    // argumento --minimized, ou apontando p/ caminho velho do exe,
+    // nunca era corrigida porque is_enabled ja era true e a funcao
+    // nao mexia — o proximo boot abria a janela mesmo com
+    // "minimizado" ligado. Desligado remove entrada orfa se sobrou.
     let autolaunch = app.autolaunch();
+    if cfg.autostart {
+        if let Err(e) = autolaunch.enable() {
+            log_diag(app, &format!("autostart não aplicado: {e}"));
+        }
+        return;
+    }
     match autolaunch.is_enabled() {
-        Ok(atual) if atual == cfg.autostart => {}
-        Ok(_) => {
-            let resultado = if cfg.autostart {
-                autolaunch.enable()
-            } else {
-                autolaunch.disable()
-            };
-            if let Err(e) = resultado {
+        Ok(true) => {
+            if let Err(e) = autolaunch.disable() {
                 log_diag(app, &format!("autostart não aplicado: {e}"));
             }
         }
+        Ok(false) => {}
         Err(e) => log_diag(app, &format!("autostart não conferido: {e}")),
     }
 }
@@ -1858,6 +1924,14 @@ fn save_config(
 ) -> Result<String, String> {
     somente_tela_local(&window)?;
     let _escrita = travar_escrita_config();
+    // Item 8: atalho mexido na janelinha e a mudanca mais nova;
+    // pendente antigo da pagina nao sobrescreve ao acordar.
+    if config.ptt_shortcut.is_some() || config.ptt_mouse.is_some()
+        || config.mute_shortcut.is_some()
+        || config.deafen_shortcut.is_some()
+    {
+        invalidar_atalhos_pendentes();
+    }
     let antigo = config_atual(&state);
     let mut config = mesclar_config_janela(&antigo, &config);
     // Item 75/6: endereco e atalhos validados antes de gravar/aplicar
@@ -2100,6 +2174,15 @@ static ATALHOS_PENDENTES: Mutex<Option<(String, String, String)>> =
 static ATALHOS_GERACAO: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Invalida sincronizacao de atalhos aguardando o rate limit
+/// (pos-2.21.2 item 8): mudanca mais nova (direta da pagina ou
+/// manual na janelinha) nunca e sobrescrita pelo pendente antigo
+/// quando a thread dele acordar.
+fn invalidar_atalhos_pendentes() {
+    ATALHOS_GERACAO.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    *ATALHOS_PENDENTES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 #[tauri::command]
 fn set_global_shortcuts(
     app: AppHandle,
@@ -2132,6 +2215,9 @@ fn set_global_shortcuts(
                 .map(|a| a == atual.deafen_shortcut.trim())
                 .unwrap_or(deafen.trim().is_empty() && atual.deafen_shortcut.is_empty());
         if mesmos {
+            // Estado mais novo ja e o valendo: pendente antigo
+            // diferente nao pode aplicar depois (item 8).
+            invalidar_atalhos_pendentes();
             return Ok(());
         }
     }
@@ -2150,8 +2236,8 @@ fn set_global_shortcuts(
             let pendente = ATALHOS_PENDENTES
                 .lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some((ptt, mute, deafen)) = pendente {
-                if let Err(e) =
-                    aplicar_global_shortcuts(&app2, ptt, mute, deafen) {
+                if let Err(e) = aplicar_global_shortcuts(
+                    &app2, ptt, mute, deafen, Some(geracao)) {
                     log_diag(&app2,
                         &format!("atalhos pendentes não aplicados: {e}"));
                 }
@@ -2159,7 +2245,8 @@ fn set_global_shortcuts(
         });
         return Ok(());
     }
-    aplicar_global_shortcuts(&app, ptt, mute, deafen)
+    invalidar_atalhos_pendentes();
+    aplicar_global_shortcuts(&app, ptt, mute, deafen, None)
 }
 
 fn aplicar_global_shortcuts(
@@ -2167,10 +2254,20 @@ fn aplicar_global_shortcuts(
     ptt: String,
     mute: String,
     deafen: String,
+    geracao_esperada: Option<u64>,
 ) -> Result<(), String> {
     // Mesma trava de escrita do salvar da janelinha: sincronização da
     // página e salvar manual nunca se atropelam/revertem.
     let _escrita = travar_escrita_config();
+    // Item 8: pendente que acordou depois de uma mudanca mais nova
+    // (geracao trocou) nao aplica por cima dela.
+    if let Some(geracao) = geracao_esperada {
+        if ATALHOS_GERACAO.load(std::sync::atomic::Ordering::SeqCst)
+            != geracao
+        {
+            return Ok(());
+        }
+    }
     let antigo = config_do_app(app);
     let mut cfg = antigo.clone();
     // Item 73: código que não vira atalho global (modificador
@@ -2293,6 +2390,13 @@ static PRESENCA_PENDENTE: Mutex<Option<(bool, Vec<GameDef>)>> =
 static PRESENCA_GERACAO: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Idem atalhos (item 8): estado de presenca mais novo invalida o
+/// pendente antigo aguardando o rate limit.
+fn invalidar_presenca_pendente() {
+    PRESENCA_GERACAO.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    *PRESENCA_PENDENTE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 #[tauri::command]
 fn set_game_presence(
     app: AppHandle,
@@ -2317,25 +2421,35 @@ fn set_game_presence(
             let pendente = PRESENCA_PENDENTE
                 .lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some((enabled, extra)) = pendente {
-                if let Err(e) = aplicar_game_presence(&app2, enabled, extra) {
+                if let Err(e) = aplicar_game_presence(
+                    &app2, enabled, extra, Some(geracao)) {
                     log_diag(&app2, &format!("presença pendente não aplicada: {e}"));
                 }
             }
         });
         return Ok(());
     }
-    aplicar_game_presence(&app, enabled, extra)
+    invalidar_presenca_pendente();
+    aplicar_game_presence(&app, enabled, extra, None)
 }
 
 fn aplicar_game_presence(
     app: &AppHandle,
     enabled: bool,
     extra: Vec<GameDef>,
+    geracao_esperada: Option<u64>,
 ) -> Result<(), String> {
     let extra = sanitizar_jogos_extra(extra);
     // Sob a trava de escrita, relendo o estado atual: só presença de
     // jogo muda aqui, o resto (atalhos etc.) fica como está valendo.
     let _escrita = travar_escrita_config();
+    if let Some(geracao) = geracao_esperada {
+        if PRESENCA_GERACAO.load(std::sync::atomic::Ordering::SeqCst)
+            != geracao
+        {
+            return Ok(());
+        }
+    }
     let mut cfg = config_do_app(app);
     cfg.game_presence = enabled;
     cfg.game_extra = extra;
@@ -3564,6 +3678,20 @@ mod testes {
         let l3: tauri::Url = "http://127.0.0.1:3001".parse().unwrap();
         assert!(mesma_origem(&l1, &l2));
         assert!(!mesma_origem(&l1, &l3));
+        // pos-2.21.2 (5): IPv6 literal sem colchetes na origem,
+        // ::1 == localhost, capability com colchetes simples.
+        let v6: tauri::Url = "http://[::1]:3000".parse().unwrap();
+        assert_eq!(origem_de(&v6),
+            Some(("http".to_string(), "::1".to_string(), 3000)));
+        assert!(mesma_origem(&v6, &l1));
+        assert_eq!(origem_capability("http", "::1", 3000),
+            "http://[::1]:3000");
+        assert_eq!(origem_capability("https", "2001:db8::1", 443),
+            "https://[2001:db8::1]");
+        assert_eq!(origem_capability("https", "exemplo.com", 443),
+            "https://exemplo.com");
+        assert_eq!(origem_capability("http", "192.168.0.10", 3000),
+            "http://192.168.0.10:3000");
         // server_url validado (75)
         assert_eq!(validar_server_url(" https://x.ngrok-free.app/ ").unwrap(),
                    "https://x.ngrok-free.app");

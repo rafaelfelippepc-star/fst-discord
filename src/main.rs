@@ -282,6 +282,21 @@ const MAX_TCP_CONNECTIONS: usize = 256;
 /// Normalização (item 73): tetos de coleções sem constante própria.
 const MAX_BANS_STORED: usize = 2_000;
 const MAX_UPLOADS_STORED: usize = 100_000;
+/// Auditoria pós-2.21.2 (servidor): justiça por IP dentro dos tetos
+/// globais — um IP só não ocupa o orçamento/vagas de todo mundo.
+/// Valores folgados p/ NAT de casa (grupo de ~10 atrás do mesmo IP).
+const HASH_ATTEMPTS_PER_IP_MINUTE: usize = 120;
+const HASH_PRIORITY_ATTEMPTS_PER_IP_MINUTE: usize = 30;
+const MAX_HTTP_PER_IP: usize = 24;
+const MAX_UPLOAD_MEMORY_PER_IP_MIB: usize = 24;
+const MAX_WS_PER_IP: usize = 48;
+const MAX_WS_UNAUTHED_PER_IP: usize = 12;
+/// Sessão HTTP de anexos (item 24): token de uso único entregue na
+/// sessão autenticada vira cookie HttpOnly; o link /uploads/<id>
+/// sozinho não entrega mais o arquivo.
+const UPLOAD_SESSION_TOKEN_TTL_MS: i64 = 2 * 60 * 1000;
+const UPLOAD_SESSION_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const MAX_UPLOAD_SESSIONS: usize = 2_000;
 
 // ---------------------------------------------------------------------------
 // Modelos persistidos (data.json)
@@ -1507,7 +1522,12 @@ struct AppState {
     /// MAX_CONCURRENT_HASHES ao mesmo tempo + teto global por minuto
     /// (reconectar não reseta: o orçamento é do servidor inteiro).
     hash_permits: Arc<tokio::sync::Semaphore>,
-    hash_attempts: std::sync::Mutex<Vec<(i64, bool)>>,
+    hash_attempts: std::sync::Mutex<Vec<(i64, bool, String)>>,
+    /// justiça por IP (pós-2.21.2 item 4): Argon2 rodando por
+    /// IP+prioridade (máx. 1 comum por IP; as 2 vagas globais não
+    /// vão para o mesmo IP) + aviso p/ quem espera a vaga do IP.
+    hash_running_by_ip: std::sync::Mutex<HashMap<String, usize>>,
+    hash_ip_notify: Notify,
     /// Etapa C (42): sinalização por (remetente -> alvo) na janela:
     /// "de\npara" -> (janela_inicio, sinais, bytes). Excesso é
     /// DESCARTADO, nunca fecha o alvo.
@@ -1557,6 +1577,34 @@ struct AppState {
     /// Serializa flush_save (item 19): save velho nunca sobrescreve
     /// save novo, mesmo com flushes concorrentes.
     save_flush_lock: Mutex<()>,
+    /// justiça por IP (item 4): HTTP simultâneo, memória de upload
+    /// e WebSockets (total/sem login) por IP dentro dos tetos globais.
+    http_by_ip: std::sync::Mutex<HashMap<String, usize>>,
+    upload_memory_by_ip: std::sync::Mutex<HashMap<String, usize>>,
+    ws_by_ip: std::sync::Mutex<HashMap<String, (usize, usize)>>,
+    /// sessões de anexo (item 24): hash do token -> identidade.
+    /// `upload_session_tokens` é o de uso único (welcome/owner_ok);
+    /// `upload_sessions` é o cookie HttpOnly já trocado.
+    upload_session_tokens: std::sync::Mutex<HashMap<String, UploadSession>>,
+    upload_sessions: std::sync::Mutex<HashMap<String, UploadSession>>,
+    /// encerramento (item 23): ligado no sinal; tarefas de fundo
+    /// aquietam e nada novo nasce depois dele.
+    shutting_down: AtomicBool,
+}
+
+/// Identidade provada p/ baixar anexo (item 24). As gerações e
+/// impressões digitais amarram a sessão às credenciais vigentes:
+/// trocar senha/código/segredo de aparelho invalida o cookie.
+#[derive(Debug, Clone)]
+struct UploadSession {
+    name: String,
+    user_id: String,
+    is_owner: bool,
+    expires_at_ms: i64,
+    senha_epoch: u64,
+    dono_epoch: u64,
+    pin_fingerprint: String,
+    device_fingerprint: String,
 }
 
 /// Estado do salvador em lote. `dirty_since_ms` = primeira mudança ainda
@@ -2158,6 +2206,24 @@ fn validate_upload(
         return Err(e);
     }
     Ok((ext, mime, if avatar { "avatar" } else { kind }))
+}
+
+/// Validação fora do worker async (item 12): CRC de PNG, varredura
+/// de PDF/ZIP de até 10 MB não trava o Tokio de todo mundo. O corpo
+/// já está reservado no orçamento de memória, então o número de
+/// validações simultâneas é limitado por ele.
+async fn validate_upload_async(
+    original_name: String,
+    content_type: String,
+    bytes: Bytes,
+    avatar: bool,
+) -> Result<(String, &'static str, &'static str), String> {
+    tokio::task::spawn_blocking(move || {
+        validate_upload(&original_name, &content_type, &bytes, avatar)
+    })
+    .await
+    .unwrap_or_else(|_| Err(
+        "Não consegui validar o arquivo agora. Tente de novo.".to_string()))
 }
 
 fn crc32_ieee(data: &[u8]) -> u32 {
@@ -3091,6 +3157,10 @@ struct AuthAttempts {
     failures: u32,
     blocked_until_ms: i64,
     last_failure_ms: i64,
+    /// tentativas reservadas e ainda conferindo (item 3): lote
+    /// paralelo não fura o bloqueio — a vaga é ocupada ANTES de
+    /// conferir, não registrada só depois do erro.
+    in_flight: u32,
 }
 
 fn auth_key(scope: &str, ip: &str, name: &str) -> String {
@@ -3144,12 +3214,12 @@ fn register_auth_failure(
     // pela janela logo abaixo de qualquer forma.
     if map.len() > 512 {
         map.retain(|_, a| now - a.last_failure_ms < AUTH_WINDOW_MS
-            || a.blocked_until_ms > now);
+            || a.blocked_until_ms > now || a.in_flight > 0);
     }
     if !map.contains_key(key) && map.len() >= 4096 {
         // teto duro: sai o erro mais antigo sem bloqueio vigente
         if let Some(oldest) = map.iter()
-            .filter(|(_, a)| a.blocked_until_ms <= now)
+            .filter(|(_, a)| a.blocked_until_ms <= now && a.in_flight == 0)
             .min_by_key(|(_, a)| a.last_failure_ms)
             .map(|(k, _)| k.clone())
         {
@@ -3174,15 +3244,124 @@ fn register_auth_failure(
 }
 
 fn clear_auth_failures(map: &mut HashMap<String, AuthAttempts>, key: &str) {
-    map.remove(key);
+    // acerto limpa os erros, mas NÃO apaga reservas paralelas ainda
+    // conferindo: o erro delas conta quando resolverem (item 3).
+    if let Some(entry) = map.get_mut(key) {
+        if entry.in_flight == 0 {
+            map.remove(key);
+        } else {
+            entry.failures = 0;
+            entry.blocked_until_ms = 0;
+        }
+    }
+}
+
+/// Reserva uma tentativa ANTES de conferir (item 3). Sem reserva,
+/// lote paralelo passava inteiro pela checagem de bloqueio antes de
+/// qualquer erro ser registrado. Regra: erros + reservas nunca
+/// passam de 5; depois do bloqueio vencer, só 1 por vez (a próxima
+/// que errar prorroga a espera, como no sequencial).
+/// Err(segundos) = bloqueado ou lote cheio; nem confere a senha.
+fn reserve_auth_attempt(
+    map: &mut HashMap<String, AuthAttempts>,
+    key: &str,
+    now: i64,
+) -> Result<(), i64> {
+    if let Some(retry) = auth_retry_after(map, key, now) {
+        return Err(retry);
+    }
+    if !map.contains_key(key) && map.len() >= 4096 {
+        if let Some(oldest) = map.iter()
+            .filter(|(_, a)| a.blocked_until_ms <= now && a.in_flight == 0)
+            .min_by_key(|(_, a)| a.last_failure_ms)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        } else {
+            return Err(1);
+        }
+    }
+    let entry = map.entry(key.to_string()).or_default();
+    if entry.last_failure_ms > 0
+        && now - entry.last_failure_ms >= AUTH_WINDOW_MS
+        && entry.blocked_until_ms <= now
+    {
+        entry.failures = 0;
+        entry.blocked_until_ms = 0;
+    }
+    let allowed = if entry.failures < 5 {
+        5 - entry.failures
+    } else {
+        1
+    };
+    if entry.in_flight >= allowed {
+        return Err(1);
+    }
+    entry.in_flight += 1;
+    Ok(())
+}
+
+fn release_auth_attempt(map: &mut HashMap<String, AuthAttempts>, key: &str) {
+    if let Some(entry) = map.get_mut(key) {
+        entry.in_flight = entry.in_flight.saturating_sub(1);
+        if entry.in_flight == 0 && entry.failures == 0
+            && entry.blocked_until_ms == 0
+        {
+            map.remove(key);
+        }
+    }
+}
+
+/// Reserva viva: resolve como erro/acerto ou devolve a vaga no Drop
+/// (hash ocupado, campo vazio, conexão caída no meio — nada disso
+/// conta como erro, mas a vaga não vaza).
+struct AuthReservation {
+    state: SharedState,
+    key: String,
+    active: bool,
+}
+impl AuthReservation {
+    fn fail(mut self, now: i64) -> Option<i64> {
+        self.active = false;
+        let mut map = lock_std(&self.state.auth_attempts);
+        if let Some(entry) = map.get_mut(&self.key) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+        }
+        register_auth_failure(&mut map, &self.key, now)
+    }
+    fn succeed(mut self) {
+        self.active = false;
+        let mut map = lock_std(&self.state.auth_attempts);
+        if let Some(entry) = map.get_mut(&self.key) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+        }
+        clear_auth_failures(&mut map, &self.key);
+    }
+}
+impl Drop for AuthReservation {
+    fn drop(&mut self) {
+        if self.active {
+            release_auth_attempt(
+                &mut lock_std(&self.state.auth_attempts), &self.key);
+        }
+    }
+}
+
+fn auth_reserve(
+    state: &SharedState,
+    key: &str,
+    now: i64,
+) -> Result<AuthReservation, i64> {
+    reserve_auth_attempt(&mut lock_std(&state.auth_attempts), key, now)?;
+    Ok(AuthReservation {
+        state: state.clone(),
+        key: key.to_string(),
+        active: true,
+    })
 }
 
 fn lock_std<'a, T>(m: &'a std::sync::Mutex<T>) -> std::sync::MutexGuard<'a, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn auth_blocked_for(state: &SharedState, key: &str, now: i64) -> Option<i64> {
-    auth_retry_after(&lock_std(&state.auth_attempts), key, now)
 }
 
 fn auth_failed(state: &SharedState, key: &str, now: i64) -> Option<i64> {
@@ -3750,9 +3929,9 @@ fn has_permission(data: &PersistedData, name: &str, is_owner: bool, perm: &str) 
 fn is_moderator(data: &PersistedData, name: &str, is_owner: bool) -> bool {
     is_owner || !permissions_of(data, name).is_empty()
 }
-/// Quem escapa do quê na moderação: castigo vale para todo mundo menos
-/// o dono (moderador de castigo não posta); automod/modo lento/anti-flood
-/// continuam isentando dono e moderador.
+/// Quem escapa do quê na moderação: castigo e automod/anti-flood
+/// valem para todo mundo menos o dono (moderador inclusive). O
+/// modo lento é separado e continua isentando dono e moderador.
 fn moderation_exempt(is_owner: bool, _is_mod: bool) -> (bool, bool) {
     // (isento do castigo, isento do automod)
     // Etapa C (51): moderador NÃO é mais isento do automod/flood —
@@ -6085,6 +6264,13 @@ fn mark_dirty_now(state: &SharedState) {
     state.save_notify.notify_one();
 }
 
+/// Encerramento em andamento (item 23)? Tarefas de fundo conferem
+/// antes de nascer/agir: depois do sinal, nada novo é disparado e
+/// resultado atrasado não grava nem difunde por cima do flush final.
+fn is_shutting_down(state: &SharedState) -> bool {
+    state.shutting_down.load(Ordering::Relaxed)
+}
+
 /// Grava agora se houver mudança pendente (desligamento gracioso).
 /// O "sujo" só limpa DEPOIS da escrita dar certo — e só se nenhuma
 /// mudança nova chegou no meio (geração). Escrita que falha mantém o
@@ -6162,7 +6348,8 @@ async fn prune_runtime_maps(state: &SharedState) {
         }
     }
     lock_std(&state.auth_attempts).retain(|_, a| {
-        now - a.last_failure_ms < AUTH_WINDOW_MS || a.blocked_until_ms > now
+        now - a.last_failure_ms < AUTH_WINDOW_MS
+            || a.blocked_until_ms > now || a.in_flight > 0
     });
     lock_std(&state.kicked).retain(|_, k| k.until_ms > now);
     lock_std(&state.backup_tokens)
@@ -6194,7 +6381,7 @@ async fn prune_runtime_maps(state: &SharedState) {
     lock_std(&state.automod_flood).retain(|_, (msgs, pause)| {
         *pause > now || msgs.iter().any(|t| now - *t < 300_000)
     });
-    lock_std(&state.hash_attempts).retain(|(t, _)| now - *t < 60_000);
+    lock_std(&state.hash_attempts).retain(|(t, _, _)| now - *t < 60_000);
     {
         let mut log = state.upload_log.lock().await;
         log.retain(|_, entries| {
@@ -6226,6 +6413,11 @@ async fn save_loop(state: SharedState) {
         tokio::select! {
             _ = state.save_notify.notified() => {}
             _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+        // item 23: encerrando, aquieta — o flush final é do main,
+        // depois das conexões; poda/save novos não nascem aqui
+        if is_shutting_down(&state) {
+            return;
         }
         prune_runtime_maps(&state).await;
         let due = {
@@ -6686,6 +6878,9 @@ fn presence_for_data(
 }
 
 async fn broadcast_presence(state: &SharedState) {
+    if is_shutting_down(state) {
+        return; // item 23 (pós-2.21.2): presença aquieta no fim
+    }
     // item 23: rajada de broadcasts (voice_state/watch/typing de
     // estado) coalesce em 1 a cada PRESENCE_COALESCE_MS, com
     // trailing garantido — presença é O(n²) de serialização.
@@ -7155,6 +7350,9 @@ async fn broadcast_channels(state: &SharedState) {
 async fn afk_watch_loop(state: SharedState) {
     loop {
         tokio::time::sleep(Duration::from_secs(30)).await;
+        if is_shutting_down(&state) {
+            return; // item 23: não move ninguém no encerramento
+        }
         let now = now_ms();
         let (enabled, minutes, afk_id, afk_name) = {
             let mut data = state.data.lock().await;
@@ -7298,6 +7496,7 @@ async fn current_dono_senha(state: &SharedState) -> Option<Credential> {
 /// `verified` (Argon2 uma vez so por fluxo); aqui nao reconfere.
 async fn upgrade_panel_credential(
     state: &SharedState,
+    ip: &str,
     owner: bool,
     given: &str,
     verified: &Credential,
@@ -7306,7 +7505,7 @@ async fn upgrade_panel_credential(
         return;
     }
     // hash novo fora do worker e de qualquer trava (17)
-    let Some(new_hash) = make_pin_hash_async(state, given).await else { return };
+    let Some(new_hash) = make_pin_hash_async(state, ip, given).await else { return };
     {
         let mut data = state.data.lock().await;
         let slot = if owner {
@@ -7339,6 +7538,7 @@ async fn upgrade_panel_credential(
 /// conferir+gerar seguravam a trava e atrasavam todo mundo).
 async fn upgrade_pin_hash(
     state: &SharedState,
+    ip: &str,
     name: &str,
     given: &str,
     verified_stored: &str,
@@ -7346,7 +7546,7 @@ async fn upgrade_pin_hash(
     if !pin_hash_needs_upgrade(verified_stored) {
         return;
     }
-    let Some(new_hash) = make_pin_hash_async(state, given).await else { return };
+    let Some(new_hash) = make_pin_hash_async(state, ip, given).await else { return };
     let mut data = state.data.lock().await;
     if let Some(profile) = data.profiles.get_mut(&profile_key(name)) {
         if profile.pin_hash.as_deref() == Some(verified_stored) {
@@ -7359,28 +7559,89 @@ async fn upgrade_pin_hash(
 /// Etapa C (17): orçamento global de Argon2 — no máximo
 /// HASH_ATTEMPTS_PER_MINUTE conferências/gerações por minuto no
 /// servidor inteiro. Reconectar/trocar de apelido não reseta.
-fn hash_budget_ok(state: &SharedState, now: i64) -> bool {
-    hash_budget_ok_prio(state, now, false)
+/// Item 4 (pós-2.21.2): dentro do global, teto por IP — um IP só
+/// não esgota o orçamento de todo mundo.
+fn hash_budget_ok(state: &SharedState, ip: &str, now: i64) -> bool {
+    hash_budget_ok_prio(state, ip, now, false)
 }
 /// Item 78: orçamento com reserva prioritária. Tentativas comuns
 /// param em HASH_ATTEMPTS_PER_MINUTE; prioritárias (dono) têm
 /// reserva própria por cima — flood de hello esgota o comum, mas
-/// não a reserva do dono. Registro guarda (instante, prioritária).
-fn hash_budget_ok_prio(state: &SharedState, now: i64, priority: bool) -> bool {
+/// não a reserva do dono. Registro guarda (instante, prioritária, IP).
+fn hash_budget_ok_prio(
+    state: &SharedState,
+    ip: &str,
+    now: i64,
+    priority: bool,
+) -> bool {
     let mut attempts = lock_std(&state.hash_attempts);
-    attempts.retain(|(t, _)| now - *t < 60_000);
-    let common = attempts.iter().filter(|(_, p)| !*p).count();
-    let prio = attempts.iter().filter(|(_, p)| *p).count();
+    attempts.retain(|(t, _, _)| now - *t < 60_000);
+    let common = attempts.iter().filter(|(_, p, _)| !*p).count();
+    let prio = attempts.iter().filter(|(_, p, _)| *p).count();
+    let mine = attempts.iter()
+        .filter(|(_, p, a)| *p == priority && a == ip).count();
     let ok = if priority {
         prio < HASH_PRIORITY_ATTEMPTS_PER_MINUTE
+            && mine < HASH_PRIORITY_ATTEMPTS_PER_IP_MINUTE
     } else {
         common < HASH_ATTEMPTS_PER_MINUTE
+            && mine < HASH_ATTEMPTS_PER_IP_MINUTE
     };
     if !ok {
         return false;
     }
-    attempts.push((now, priority));
+    attempts.push((now, priority, ip.to_string()));
     true
+}
+
+/// Vaga de Argon2 rodando p/ este IP (item 4): no máx. 1 comum por
+/// IP — as MAX_CONCURRENT_HASHES vagas globais não vão todas p/ o
+/// mesmo IP. Prioritário (dono) tem chave própria e não espera o
+/// comum do mesmo IP. Espera com prazo; None = ocupado.
+struct HashIpSlot {
+    state: SharedState,
+    key: String,
+}
+impl Drop for HashIpSlot {
+    fn drop(&mut self) {
+        {
+            let mut map = lock_std(&self.state.hash_running_by_ip);
+            if let Some(n) = map.get_mut(&self.key) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    map.remove(&self.key);
+                }
+            }
+        }
+        self.state.hash_ip_notify.notify_waiters();
+    }
+}
+async fn acquire_hash_ip_slot(
+    state: &SharedState,
+    ip: &str,
+    priority: bool,
+    wait_ms: u64,
+) -> Option<HashIpSlot> {
+    let key = format!("{}\n{}", ip, if priority { "prio" } else { "comum" });
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_millis(wait_ms);
+    loop {
+        let notified = state.hash_ip_notify.notified();
+        tokio::pin!(notified);
+        // registra o interesse antes de conferir (sem perder aviso)
+        let _ = notified.as_mut().enable();
+        {
+            let mut map = lock_std(&state.hash_running_by_ip);
+            let n = map.entry(key.clone()).or_insert(0);
+            if *n == 0 {
+                *n = 1;
+                return Some(HashIpSlot { state: state.clone(), key });
+            }
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return None;
+        }
+    }
 }
 
 /// Confere hash (Argon2id/v1$) fora do worker async, com semáforo.
@@ -7389,15 +7650,17 @@ fn hash_budget_ok_prio(state: &SharedState, now: i64, priority: bool) -> bool {
 /// conta como senha errada.
 async fn verify_pin_hash_async(
     state: &SharedState,
+    ip: &str,
     stored: &str,
     given: &str,
 ) -> Option<bool> {
-    verify_pin_hash_async_prio(state, stored, given, false).await
+    verify_pin_hash_async_prio(state, ip, stored, given, false).await
 }
 /// Idem com prioridade (item 78): vaga reservada do dono + orçamento
 /// reservado; espera mais na fila em vez de desistir.
 async fn verify_pin_hash_async_prio(
     state: &SharedState,
+    ip: &str,
     stored: &str,
     given: &str,
     priority: bool,
@@ -7405,15 +7668,18 @@ async fn verify_pin_hash_async_prio(
     if given.len() > MAX_HASH_CANDIDATE_BYTES {
         return Some(false);
     }
-    if !hash_budget_ok_prio(state, now_ms(), priority) {
+    if !hash_budget_ok_prio(state, ip, now_ms(), priority) {
         return None;
     }
+    let wait_ms = if priority { HASH_QUEUE_TIMEOUT_MS * 4 } else { HASH_QUEUE_TIMEOUT_MS };
+    // vaga do IP antes da global: quem espera o próprio IP não
+    // segura vaga global dos outros (item 4)
+    let ip_slot = acquire_hash_ip_slot(state, ip, priority, wait_ms).await?;
     let permits = if priority {
         state.hash_priority_permits.clone()
     } else {
         state.hash_permits.clone()
     };
-    let wait_ms = if priority { HASH_QUEUE_TIMEOUT_MS * 4 } else { HASH_QUEUE_TIMEOUT_MS };
     let permit = tokio::time::timeout(
         Duration::from_millis(wait_ms),
         permits.acquire_owned(),
@@ -7422,6 +7688,7 @@ async fn verify_pin_hash_async_prio(
     let given = given.to_string();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _ip_slot = ip_slot;
         verify_pin_hash(&stored, &given)
     }).await.ok()
 }
@@ -7430,13 +7697,15 @@ async fn verify_pin_hash_async_prio(
 /// mesmo); hash do painel vai pelo caminho com semáforo.
 async fn verify_credential_async(
     state: &SharedState,
+    ip: &str,
     cred: &Credential,
     given: &str,
 ) -> Option<bool> {
-    verify_credential_async_prio(state, cred, given, false).await
+    verify_credential_async_prio(state, ip, cred, given, false).await
 }
 async fn verify_credential_async_prio(
     state: &SharedState,
+    ip: &str,
     cred: &Credential,
     given: &str,
     priority: bool,
@@ -7447,16 +7716,22 @@ async fn verify_credential_async_prio(
     if cred.from_env {
         Some(const_time_eq(given, &cred.value))
     } else {
-        verify_pin_hash_async_prio(state, &cred.value, given, priority).await
+        verify_pin_hash_async_prio(state, ip, &cred.value, given, priority).await
     }
 }
 
 /// Gera hash novo fora do worker, com o mesmo semáforo/orçamento.
 /// None = ocupado; quem chama pede para tentar de novo.
-async fn make_pin_hash_async(state: &SharedState, code: &str) -> Option<String> {
-    if !hash_budget_ok(state, now_ms()) {
+async fn make_pin_hash_async(
+    state: &SharedState,
+    ip: &str,
+    code: &str,
+) -> Option<String> {
+    if !hash_budget_ok(state, ip, now_ms()) {
         return None;
     }
+    let ip_slot = acquire_hash_ip_slot(
+        state, ip, false, HASH_QUEUE_TIMEOUT_MS).await?;
     let permit = tokio::time::timeout(
         Duration::from_millis(HASH_QUEUE_TIMEOUT_MS),
         state.hash_permits.clone().acquire_owned(),
@@ -7464,6 +7739,7 @@ async fn make_pin_hash_async(state: &SharedState, code: &str) -> Option<String> 
     let code = code.to_string();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _ip_slot = ip_slot;
         make_pin_hash(&code)
     }).await.ok()
 }
@@ -8652,7 +8928,9 @@ fn preview_fetch_once(url: &PreviewUrl, ip: IpAddr) -> Option<(u32, Vec<(String,
     use std::io::Read;
     let mut cmd = std::process::Command::new("curl");
     cmd.args([
-        "-sS",
+        // -q primeiro (item 25): ~/.curlrc do usuário não injeta
+        // opção (proxy/insecure/output) nestas buscas do servidor
+        "-q", "-sS",
         "--max-time", &LINK_PREVIEW_TIMEOUT_SECS.to_string(),
         "--connect-timeout", "3",
         "--noproxy", "*",
@@ -9051,6 +9329,9 @@ async fn link_preview_cached(state: &SharedState, url: &str) -> Option<LinkPrevi
 /// Se a mensagem foi editada/apagada no meio, o resultado é jogado
 /// fora (confere id + conteúdo antes de gravar).
 fn spawn_link_preview(state: &SharedState, channel_id: Option<String>, dm_key: Option<String>, message_id: String, content: String) {
+    if is_shutting_down(state) {
+        return; // item 23: nada nasce no encerramento
+    }
     let Some(url) = first_preview_url(&content) else { return };
     // item 25: teto de tarefas vivas — rajada de links não acumula
     // task esperando vaga/cache sem fim; excesso só não tem cartão
@@ -9076,6 +9357,9 @@ fn spawn_link_preview(state: &SharedState, channel_id: Option<String>, dm_key: O
             }
         }
         let Some(preview) = link_preview_cached(&state, &url).await else { return };
+        if is_shutting_down(&state) {
+            return; // resultado atrasado não grava após o flush final
+        }
         if let Some(channel_id) = channel_id {
             let updated = {
                 let mut data = state.data.lock().await;
@@ -9167,7 +9451,9 @@ fn fetch_yt_title_blocking(video_id: &str) -> Option<String> {
     }
     let mut cmd = std::process::Command::new("curl");
     cmd.args([
-        "-sS",
+        // -q primeiro (item 25): ~/.curlrc do usuário não injeta
+        // opção (proxy/insecure/output) nestas buscas do servidor
+        "-q", "-sS",
         "--max-time", &YT_TITLE_TIMEOUT_SECS.to_string(),
         "--connect-timeout", "3",
         "--noproxy", "*",
@@ -9239,6 +9525,9 @@ fn spawn_yt_title(state: &SharedState, item_id: String, video_id: String) {
     spawn_yt_title_retry(state, item_id, video_id, YT_TITLE_MAX_RETRIES);
 }
 fn spawn_yt_title_retry(state: &SharedState, item_id: String, video_id: String, retries_left: u32) {
+    if is_shutting_down(state) {
+        return; // item 23
+    }
     // Etapa C (43): cache por vídeo (24h) — o mesmo vídeo de novo
     // não busca de novo; e semáforo global de buscas.
     {
@@ -9289,6 +9578,9 @@ fn spawn_yt_title_retry(state: &SharedState, item_id: String, video_id: String, 
             let _permit = permit;
             fetch_yt_title_blocking(&video_for_fetch)
         }).await.ok().flatten();
+        if is_shutting_down(&state) {
+            return; // item 23: título atrasado não difunde no fim
+        }
         if let Some(title) = fetched {
             {
                 let mut cache = lock_std(&state.yt_title_cache);
@@ -10360,7 +10652,7 @@ async fn config(State(state): State<SharedState>) -> Json<serde_json::Value> {
             "icon": data.server.icon,
         });
         let vapid_public = data.vapid_private.as_deref()
-            .and_then(vapid_public_b64)
+            .and_then(|priv_b64| vapid_public_b64_cached(priv_b64))
             .unwrap_or_default();
         (server, vapid_public)
     };
@@ -10425,6 +10717,33 @@ async fn security_headers(
 /// cortado. WebSocket fica fora (tem teto próprio de conexões e é
 /// conexão longa por natureza). Upload tem prazo maior (arquivo de
 /// 10 MB em conexão lenta), mas finito.
+/// Vaga HTTP deste IP (item 4): dentro do teto global, nenhum IP
+/// segura mais que MAX_HTTP_PER_IP pedidos/download ao mesmo tempo.
+struct HttpIpSlot {
+    state: SharedState,
+    ip: String,
+}
+impl Drop for HttpIpSlot {
+    fn drop(&mut self) {
+        let mut map = lock_std(&self.state.http_by_ip);
+        if let Some(n) = map.get_mut(&self.ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
+}
+fn acquire_http_ip_slot(state: &SharedState, ip: &str) -> Option<HttpIpSlot> {
+    let mut map = lock_std(&state.http_by_ip);
+    let n = map.entry(ip.to_string()).or_insert(0);
+    if *n >= MAX_HTTP_PER_IP {
+        return None;
+    }
+    *n += 1;
+    Some(HttpIpSlot { state: state.clone(), ip: ip.to_string() })
+}
+
 async fn http_guard(
     State(state): State<SharedState>,
     request: axum::extract::Request,
@@ -10434,6 +10753,28 @@ async fn http_guard(
     if path == "/ws" {
         return next.run(request).await;
     }
+    if is_shutting_down(&state) && path != "/api/health" {
+        // item 23: conexão keep-alive antiga não começa trabalho
+        // novo (upload/download) durante o encerramento
+        return (StatusCode::SERVICE_UNAVAILABLE,
+                "Servidor encerrando. Tente de novo em instantes.")
+            .into_response();
+    }
+    // justiça por IP antes da vaga global (item 4)
+    let _ip_slot = match request.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+    {
+        Some(ConnectInfo(peer)) => {
+            let ip = request_ip(&state, peer.ip(), request.headers());
+            match acquire_http_ip_slot(&state, &ip) {
+                Some(slot) => Some(slot),
+                None => return (StatusCode::SERVICE_UNAVAILABLE,
+                    "Muitos pedidos deste endereço ao mesmo tempo. Tente de novo em instantes.")
+                    .into_response(),
+            }
+        }
+        None => None,
+    };
     let permit = match state.http_permits.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -10509,12 +10850,29 @@ fn asset_etag(bytes: &[u8]) -> String {
     format!("\"fst-{}-{:016x}\"", env!("CARGO_PKG_VERSION"), hash)
 }
 
+/// ETag de asset embutido calculado UMA vez (item 26): pedido não
+/// autenticado repetido não recalcula FNV sobre app.js/WASM inteiro
+/// a cada vez. Chave = ponteiro+tamanho do slice 'static embutido.
+fn asset_etag_cached(bytes: &'static [u8]) -> String {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<(usize, usize), String>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let key = (bytes.as_ptr() as usize, bytes.len());
+    if let Some(etag) = lock_std(cache).get(&key) {
+        return etag.clone();
+    }
+    let etag = asset_etag(bytes);
+    lock_std(cache).insert(key, etag.clone());
+    etag
+}
+
 fn asset_response(
     headers: &HeaderMap,
     content_type: &'static str,
     bytes: &'static [u8],
 ) -> axum::response::Response {
-    let etag = asset_etag(bytes);
+    let etag = asset_etag_cached(bytes);
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
@@ -10748,12 +11106,31 @@ fn vapid_public_b64(private_b64: &str) -> Option<String> {
     Some(b64url_encode(&p256_public_bytes(&secret)))
 }
 
+/// Idem com cache (item 26): /api/config é público e não recalcula
+/// o ponto P-256 a cada pedido. Guarda só a impressão digital da
+/// privada (SHA-256) + a pública; privada trocada recalcula.
+fn vapid_public_b64_cached(private_b64: &str) -> Option<String> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(String, String)>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let fingerprint = hex_encode(&sha256(private_b64.as_bytes()));
+    if let Some((fp, public)) = &*lock_std(cache) {
+        if *fp == fingerprint {
+            return Some(public.clone());
+        }
+    }
+    let public = vapid_public_b64(private_b64)?;
+    *lock_std(cache) = Some((fingerprint, public.clone()));
+    Some(public)
+}
+
 /// Garante a chave VAPID do servidor (gera e persiste na primeira vez)
 /// e devolve (privada_b64, pública_b64). A privada nunca sai daqui.
 async fn ensure_vapid(state: &SharedState) -> (String, String) {
     let mut data = state.data.lock().await;
     if let Some(priv_b64) = &data.vapid_private {
-        if let Some(pub_b64) = vapid_public_b64(priv_b64) {
+        if let Some(pub_b64) = vapid_public_b64_cached(priv_b64) {
             return (priv_b64.clone(), pub_b64);
         }
     }
@@ -10894,7 +11271,8 @@ fn push_encrypt(sub: &PushSub, payload: &[u8]) -> Option<Vec<u8>> {
 /// (`/dev/null` não existe lá).
 fn push_curl_args(endpoint: &str, headers: &[(String, String)]) -> Vec<String> {
     let mut args: Vec<String> = [
-        "-sS", "-m", "15", "--max-redirs", "0",
+        // -q primeiro (item 25): sem ~/.curlrc injetando opção
+        "-q", "-sS", "-m", "15", "--max-redirs", "0",
         "--proto", "=https", "--noproxy", "*",
         "-o", if cfg!(windows) { "NUL" } else { "/dev/null" },
         "-w", "%{http_code}",
@@ -11111,6 +11489,9 @@ fn maybe_push(
     author: &str,
     channel_id: Option<&str>,
 ) {
+    if is_shutting_down(state) {
+        return; // item 23: push não nasce no encerramento
+    }
     // item 11 (2.20.0): reserva o agrupamento ANTES de spawnar —
     // rajada de menções não cria uma task por alvo só p/ descobrir
     // que estava no cooldown.
@@ -11166,6 +11547,9 @@ fn maybe_push_many(
     author: &str,
     channel_id: &str,
 ) {
+    if is_shutting_down(state) {
+        return; // item 23
+    }
     let reserved_at = now_ms();
     let mut reserved: Vec<(String, String, String, String)> = Vec::new();
     {
@@ -11482,23 +11866,25 @@ async fn upload_identity(
     }
     if let Some(senha) = current_senha(state).await {
         let key = auth_key("servidor", ip, &name);
-        if let Some(retry) = auth_blocked_for(state, &key, now_ms()) {
-            return Err(json_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                &format!("Muitas tentativas de senha. Aguarde {}s e tente de novo.", retry),
-            ));
-        }
         let given = pct_decode(&header_str(headers, "x-fst-senha"));
         if given.is_empty() {
             return Err(json_error(StatusCode::UNAUTHORIZED,
                 "Este servidor tem senha de entrada. Entre de novo pelo app e tente outra vez."));
         }
+        // item 3: reserva antes de conferir (lote paralelo não fura)
+        let reservation = match auth_reserve(state, &key, now_ms()) {
+            Ok(r) => r,
+            Err(retry) => return Err(json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &format!("Muitas tentativas de senha. Aguarde {}s e tente de novo.", retry),
+            )),
+        };
         // quem entrou por convite guarda o CÓDIGO como senha no
         // aparelho (2.8.0): upload aceita o código já vinculado a
         // este user_id, sem consumir uso de novo
         // 2.18.0 (item 36): confere UMA vez e reusa o resultado
         // (antes verify rodava ate 3x no mesmo upload)
-        let senha_ok = match verify_credential_async(state, &senha, &given).await {
+        let senha_ok = match verify_credential_async(state, ip, &senha, &given).await {
             Some(ok) => ok,
             None => return Err(json_error(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -11512,7 +11898,7 @@ async fn upload_identity(
             invite_bound_ok(&data, &given, &user_id, now_ms())
         };
         if !senha_ok && !invite_ok {
-            let msg = match auth_failed(state, &key, now_ms()) {
+            let msg = match reservation.fail(now_ms()) {
                 Some(secs) => format!(
                     "Senha do servidor incorreta. Muitas tentativas: aguarde {}s.",
                     secs
@@ -11521,9 +11907,9 @@ async fn upload_identity(
             };
             return Err(json_error(StatusCode::UNAUTHORIZED, &msg));
         }
-        auth_succeeded(state, &key);
+        reservation.succeed();
         if senha_ok {
-            upgrade_panel_credential(state, false, &given, &senha).await;
+            upgrade_panel_credential(state, ip, false, &given, &senha).await;
         }
     }
     // código pessoal do apelido (se tiver): mesmo limite de tentativas
@@ -11536,21 +11922,22 @@ async fn upload_identity(
     };
     if let Some(stored) = pin_hash {
         let key = auth_key("codigo", ip, &name);
-        if let Some(retry) = auth_blocked_for(state, &key, now_ms()) {
-            return Err(json_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                &format!(
-                    "Muitas tentativas de código pessoal. Aguarde {}s e tente de novo.",
-                    retry
-                ),
-            ));
-        }
         let given = pct_decode(&header_str(headers, "x-fst-pin"));
         if given.is_empty() {
             return Err(json_error(StatusCode::UNAUTHORIZED,
                 "Seu apelido tem código pessoal. Entre de novo pelo app e tente outra vez."));
         }
-        let pin_ok = match verify_pin_hash_async(state, &stored, &given).await {
+        let reservation = match auth_reserve(state, &key, now_ms()) {
+            Ok(r) => r,
+            Err(retry) => return Err(json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &format!(
+                    "Muitas tentativas de código pessoal. Aguarde {}s e tente de novo.",
+                    retry
+                ),
+            )),
+        };
+        let pin_ok = match verify_pin_hash_async(state, ip, &stored, &given).await {
             Some(ok) => ok,
             None => return Err(json_error(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -11558,7 +11945,7 @@ async fn upload_identity(
             )),
         };
         if !pin_ok {
-            let msg = match auth_failed(state, &key, now_ms()) {
+            let msg = match reservation.fail(now_ms()) {
                 Some(secs) => format!(
                     "Código pessoal incorreto. Muitas tentativas: aguarde {}s.",
                     secs
@@ -11567,8 +11954,8 @@ async fn upload_identity(
             };
             return Err(json_error(StatusCode::UNAUTHORIZED, &msg));
         }
-        auth_succeeded(state, &key);
-        upgrade_pin_hash(state, &name, &given, &stored).await;
+        reservation.succeed();
+        upgrade_pin_hash(state, ip, &name, &given, &stored).await;
     }
     {
         let data = state.data.lock().await;
@@ -11640,6 +12027,8 @@ fn release_upload_reservation(state: &SharedState, bytes: usize) {
 struct UploadReservation {
     state: SharedState,
     quota_bytes: usize,
+    ip: String,
+    memory_mib: usize,
     _memory: tokio::sync::OwnedSemaphorePermit,
 }
 impl UploadReservation {
@@ -11672,6 +12061,13 @@ impl Drop for UploadReservation {
         if self.quota_bytes > 0 {
             release_upload_reservation(&self.state, self.quota_bytes);
         }
+        let mut map = lock_std(&self.state.upload_memory_by_ip);
+        if let Some(n) = map.get_mut(&self.ip) {
+            *n = n.saturating_sub(self.memory_mib);
+            if *n == 0 {
+                map.remove(&self.ip);
+            }
+        }
     }
 }
 /// Reserva cota+memória pelo Content-Length declarado (sem ele, o
@@ -11680,6 +12076,7 @@ impl Drop for UploadReservation {
 /// acima do teto não reserva cota: quem recusa é a leitura (413).
 async fn begin_upload_reservation(
     state: &SharedState,
+    ip: &str,
     headers: &HeaderMap,
     max_bytes: usize,
 ) -> Result<UploadReservation, (StatusCode, Json<serde_json::Value>)> {
@@ -11689,12 +12086,33 @@ async fn begin_upload_reservation(
         .and_then(|v| v.trim().parse::<usize>().ok());
     let reserve_bytes = declared.unwrap_or(max_bytes).min(max_bytes);
     // memória primeiro: sem vaga, nem lê o corpo (503, tenta de novo)
+    // justiça por IP (item 4): um IP não reserva os 48 MiB globais
     let mib = reserve_bytes.div_ceil(1024 * 1024).max(1) as u32;
-    let memory = state.upload_memory_permits.clone()
+    {
+        let mut map = lock_std(&state.upload_memory_by_ip);
+        let used = map.entry(ip.to_string()).or_insert(0);
+        if *used + mib as usize > MAX_UPLOAD_MEMORY_PER_IP_MIB {
+            return Err(json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Muitos envios deste endereço ao mesmo tempo. Espere um instante e tente de novo."));
+        }
+        *used += mib as usize;
+    }
+    let memory = match state.upload_memory_permits.clone()
         .try_acquire_many_owned(mib)
-        .map_err(|_| json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Muitos envios ao mesmo tempo. Espere um instante e tente de novo."))?;
+    {
+        Ok(m) => m,
+        Err(_) => {
+            let mut map = lock_std(&state.upload_memory_by_ip);
+            if let Some(n) = map.get_mut(ip) {
+                *n = n.saturating_sub(mib as usize);
+                if *n == 0 { map.remove(ip); }
+            }
+            return Err(json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Muitos envios ao mesmo tempo. Espere um instante e tente de novo."));
+        }
+    };
     let quota_bytes = if declared.map(|d| d > max_bytes).unwrap_or(false) {
         0
     } else {
@@ -11702,12 +12120,19 @@ async fn begin_upload_reservation(
     };
     if quota_bytes > 0 {
         if let Err(msg) = reserve_upload_quota(state, quota_bytes).await {
+            let mut map = lock_std(&state.upload_memory_by_ip);
+            if let Some(n) = map.get_mut(ip) {
+                *n = n.saturating_sub(mib as usize);
+                if *n == 0 { map.remove(ip); }
+            }
             return Err(json_error(StatusCode::PAYLOAD_TOO_LARGE, &msg));
         }
     }
     Ok(UploadReservation {
         state: state.clone(),
         quota_bytes,
+        ip: ip.to_string(),
+        memory_mib: mib as usize,
         _memory: memory,
     })
 }
@@ -11728,10 +12153,12 @@ fn upload_rate_key(name: &str, ip: &str) -> String {
 
 /// Reserva uma vaga do teto de uploads/minuto (2.18.0, item 36).
 /// A vaga é segurada durante leitura/validação (rajada paralela não
-/// passa toda de uma vez), mas upload que FALHA devolve a vaga com
-/// refund_upload_rate: arquivo inválido/grande demais/cota estourada
-/// não consome o teto de quem só errou o arquivo. Devolve o carimbo
-/// da reserva, ou None se o teto já estourou.
+/// passa toda de uma vez). Item 12 (pós-2.21.2): falha DEPOIS de
+/// ler/validar o corpo CONSOME a vaga — devolver na falha deixava
+/// repetir arquivo inválido/grande sem teto, queimando CPU/banda.
+/// Só falha antes de ler (memória/cota) e erro do servidor ao
+/// gravar devolvem com refund_upload_rate. Devolve o carimbo da
+/// reserva, ou None se o teto já estourou.
 async fn reserve_upload_rate(state: &SharedState, name: &str, ip: &str) -> Option<i64> {
     let now = now_ms();
     let mut log = state.upload_log.lock().await;
@@ -11930,8 +12357,9 @@ async fn handle_upload_kind(
     }
     // anti-spam: teto de uploads por minuto, por apelido+IP (item
     // 42); a vaga é reservada antes de ler o corpo, p/ rajada
-    // paralela não passar toda de uma vez — e devolvida se falhar
-    // (2.18.0, item 36)
+    // paralela não passar toda de uma vez. Falha depois de ler/
+    // validar consome a vaga (item 12); só falha antes de ler e
+    // erro de gravação devolvem.
     let rate_token = match reserve_upload_rate(state, &name, ip).await {
         Some(token) => token,
         None => return json_error(
@@ -11947,32 +12375,29 @@ async fn handle_upload_kind(
     // item 10: cota + memória reservadas ANTES de ler o corpo —
     // rajada paralela não ocupa RAM nem estoura a cota p/ só depois
     // descobrir. Drop da reserva devolve tudo em qualquer falha.
-    let mut reservation = match begin_upload_reservation(state, headers, max_bytes).await {
+    let mut reservation = match begin_upload_reservation(state, ip, headers, max_bytes).await {
         Ok(r) => r,
         Err(e) => {
             refund_upload_rate(state, &name, ip, rate_token).await;
             return e;
         }
     };
+    // item 12: daqui em diante a vaga fica consumida mesmo se
+    // falhar (corpo grande/inválido repetido não é de graça)
     let body = match read_body_after_auth(headers, body, max_bytes).await {
         Ok(b) => b,
-        Err(e) => {
-            refund_upload_rate(state, &name, ip, rate_token).await;
-            return e;
-        }
+        Err(e) => return e,
     };
     if let Err(msg) = reservation.adjust_to(body.len()).await {
-        refund_upload_rate(state, &name, ip, rate_token).await;
         return json_error(StatusCode::PAYLOAD_TOO_LARGE, &msg);
     }
     let original = sanitize_original_name(&pct_decode(&header_str(headers, "x-fst-filename")));
     let content_type = header_str(headers, header::CONTENT_TYPE.as_str());
-    let (ext, mime, kind) = match validate_upload(&original, &content_type, &body, avatar || banner) {
+    let (ext, mime, kind) = match validate_upload_async(
+        original.clone(), content_type, body.clone(), avatar || banner,
+    ).await {
         Ok(x) => x,
-        Err(msg) => {
-            refund_upload_rate(state, &name, ip, rate_token).await;
-            return json_error(StatusCode::BAD_REQUEST, &msg);
-        }
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, &msg),
     };
 
     let id = Uuid::new_v4().to_string();
@@ -12133,30 +12558,31 @@ async fn upload_server_icon(
             "Este servidor não tem senha de dono configurada."),
     };
     let key = auth_key("dono", &ip, &name);
-    if let Some(retry) = auth_blocked_for(&state, &key, now_ms()) {
-        return json_error(StatusCode::TOO_MANY_REQUESTS,
-            &format!("Muitas tentativas de senha de dono. Aguarde {}s.", retry));
-    }
     let given = pct_decode(&header_str(&headers, "x-fst-dono-senha"));
     if given.is_empty() {
         return json_error(StatusCode::UNAUTHORIZED, "Digite a senha de dono.");
     }
-    let dono_check = verify_credential_async_prio(&state, &dono_cred, &given, true).await;
+    let reservation = match auth_reserve(&state, &key, now_ms()) {
+        Ok(r) => r,
+        Err(retry) => return json_error(StatusCode::TOO_MANY_REQUESTS,
+            &format!("Muitas tentativas de senha de dono. Aguarde {}s.", retry)),
+    };
+    let dono_check = verify_credential_async_prio(&state, &ip, &dono_cred, &given, true).await;
     if dono_check.is_none() {
         return json_error(StatusCode::TOO_MANY_REQUESTS,
             "Servidor ocupado conferindo senhas. Aguarde um instante e tente de novo.");
     }
     let dono_ok = dono_check == Some(true);
     if !dono_ok {
-        let msg = match auth_failed(&state, &key, now_ms()) {
+        let msg = match reservation.fail(now_ms()) {
             Some(secs) => format!(
                 "Senha de dono incorreta. Muitas tentativas: aguarde {}s.", secs),
             None => "Senha de dono incorreta.".to_string(),
         };
         return json_error(StatusCode::UNAUTHORIZED, &msg);
     }
-    auth_succeeded(&state, &key);
-    upgrade_panel_credential(&state, true, &given, &dono_cred).await;
+    reservation.succeed();
+    upgrade_panel_credential(&state, &ip, true, &given, &dono_cred).await;
     let rate_token = match reserve_upload_rate(&state, &name, &ip).await {
         Some(token) => token,
         None => return json_error(StatusCode::TOO_MANY_REQUESTS,
@@ -12164,7 +12590,7 @@ async fn upload_server_icon(
     };
     // item 10: reserva antes de ler, igual ao upload comum
     let mut reservation = match begin_upload_reservation(
-        &state, &headers, MAX_AVATAR_BYTES + 1024).await
+        &state, &ip, &headers, MAX_AVATAR_BYTES + 1024).await
     {
         Ok(r) => r,
         Err(e) => {
@@ -12172,26 +12598,22 @@ async fn upload_server_icon(
             return e;
         }
     };
-    // corpo só depois de autenticar dono (item 42)
+    // corpo só depois de autenticar dono (item 42); falha depois
+    // de ler/validar consome a vaga (item 12, igual ao upload comum)
     let body = match read_body_after_auth(&headers, body, MAX_AVATAR_BYTES + 1024).await {
         Ok(b) => b,
-        Err(e) => {
-            refund_upload_rate(&state, &name, &ip, rate_token).await;
-            return e;
-        }
+        Err(e) => return e,
     };
     if let Err(msg) = reservation.adjust_to(body.len()).await {
-        refund_upload_rate(&state, &name, &ip, rate_token).await;
         return json_error(StatusCode::PAYLOAD_TOO_LARGE, &msg);
     }
     let original = sanitize_original_name(&pct_decode(&header_str(&headers, "x-fst-filename")));
     let content_type = header_str(&headers, header::CONTENT_TYPE.as_str());
-    let (ext, mime, _kind) = match validate_upload(&original, &content_type, &body, true) {
+    let (ext, mime, _kind) = match validate_upload_async(
+        original.clone(), content_type, body.clone(), true,
+    ).await {
         Ok(x) => x,
-        Err(msg) => {
-            refund_upload_rate(&state, &name, &ip, rate_token).await;
-            return json_error(StatusCode::BAD_REQUEST, &msg);
-        }
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, &msg),
     };
     let id = Uuid::new_v4().to_string();
     let disk_name = format!("server-icon/{}.{}", id, ext);
@@ -12324,17 +12746,303 @@ fn parse_range_header(value: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
     Some(Ok((start, end)))
 }
 
+
+// ---------------------------------------------------------------------------
+// Sessão de anexo (item 24): link /uploads/<id> sozinho NÃO entrega
+// mais nada (só o ícone atual do servidor, que aparece na tela de
+// entrada). Quem entrou recebe no welcome/owner_ok um token de uso
+// único, troca por cookie HttpOnly (Path=/uploads) e o download
+// confere identidade + autorização do contexto (canal visível,
+// participante da DM, foto de perfil referenciada, quem subiu/dono).
+// ---------------------------------------------------------------------------
+
+fn upload_session_fingerprints(
+    data: &PersistedData,
+    name: &str,
+    user_id: &str,
+) -> (String, String) {
+    let pin = data.profiles.get(&profile_key(name))
+        .and_then(|p| p.pin_hash.as_deref()).unwrap_or("");
+    let device = data.device_secrets.get(user_id)
+        .map(|d| d.hash.as_str()).unwrap_or("");
+    (
+        hex_encode(&sha256(pin.as_bytes())),
+        hex_encode(&sha256(device.as_bytes())),
+    )
+}
+
+fn prune_upload_sessions(
+    map: &mut HashMap<String, UploadSession>,
+    now: i64,
+) {
+    map.retain(|_, s| s.expires_at_ms > now);
+    while map.len() >= MAX_UPLOAD_SESSIONS {
+        // sai a que vence primeiro
+        let oldest = map.iter()
+            .min_by_key(|(_, s)| s.expires_at_ms)
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => { map.remove(&k); }
+            None => break,
+        }
+    }
+}
+
+/// Token de uso único p/ o cliente trocar pelo cookie de anexo.
+/// Só o hash fica guardado; vale UPLOAD_SESSION_TOKEN_TTL_MS.
+async fn issue_upload_session_token(
+    state: &SharedState,
+    name: &str,
+    user_id: &str,
+    is_owner: bool,
+) -> String {
+    let (pin_fingerprint, device_fingerprint) = {
+        let data = state.data.lock().await;
+        upload_session_fingerprints(&data, name, user_id)
+    };
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let now = now_ms();
+    let mut map = lock_std(&state.upload_session_tokens);
+    prune_upload_sessions(&mut map, now);
+    map.insert(
+        hex_encode(&sha256(token.as_bytes())),
+        UploadSession {
+            name: name.to_string(),
+            user_id: user_id.to_string(),
+            is_owner,
+            expires_at_ms: now + UPLOAD_SESSION_TOKEN_TTL_MS,
+            senha_epoch: state.senha_epoch.load(Ordering::Relaxed),
+            dono_epoch: state.dono_epoch.load(Ordering::Relaxed),
+            pin_fingerprint,
+            device_fingerprint,
+        },
+    );
+    token
+}
+
+/// Sessão ainda vale contra as credenciais vigentes? Troca de
+/// senha/código/segredo de aparelho invalida token e cookie.
+fn upload_session_still_valid(
+    state: &SharedState,
+    data: &PersistedData,
+    session: &UploadSession,
+    now: i64,
+) -> bool {
+    if session.expires_at_ms <= now
+        || session.senha_epoch != state.senha_epoch.load(Ordering::Relaxed)
+        || session.dono_epoch != state.dono_epoch.load(Ordering::Relaxed)
+    {
+        return false;
+    }
+    let (pin, device) =
+        upload_session_fingerprints(data, &session.name, &session.user_id);
+    pin == session.pin_fingerprint && device == session.device_fingerprint
+}
+
+fn upload_cookie_value(headers: &HeaderMap) -> String {
+    let raw = header_str(headers, "cookie");
+    for part in raw.split(';') {
+        if let Some(value) = part.trim().strip_prefix("fst_upload_session=") {
+            return value.trim().to_string();
+        }
+    }
+    String::new()
+}
+
+fn upload_session_from_cookie(
+    state: &SharedState,
+    data: &PersistedData,
+    headers: &HeaderMap,
+) -> Option<UploadSession> {
+    let value = upload_cookie_value(headers);
+    if value.is_empty() || value.len() > 128 {
+        return None;
+    }
+    let session = lock_std(&state.upload_sessions)
+        .get(&hex_encode(&sha256(value.as_bytes()))).cloned()?;
+    if upload_session_still_valid(state, data, &session, now_ms()) {
+        Some(session)
+    } else {
+        None
+    }
+}
+
+/// POST /api/upload-session: troca o token de uso único (header,
+/// nunca URL) pelo cookie HttpOnly que <img>/<video>/download
+/// mandam sozinhos em /uploads.
+async fn upload_session_exchange(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if !request_origin_ok(&headers) {
+        return (StatusCode::FORBIDDEN, "Origem não permitida.")
+            .into_response();
+    }
+    let token = header_str(&headers, "x-fst-upload-token");
+    if token.is_empty() || token.len() > 128 {
+        return (StatusCode::UNAUTHORIZED, "Sessão de anexo inválida.")
+            .into_response();
+    }
+    // uso único: sai do mapa na conferência, acerte ou não
+    let session = lock_std(&state.upload_session_tokens)
+        .remove(&hex_encode(&sha256(token.as_bytes())));
+    let Some(mut session) = session else {
+        return (StatusCode::UNAUTHORIZED, "Sessão de anexo inválida.")
+            .into_response();
+    };
+    let now = now_ms();
+    {
+        let data = state.data.lock().await;
+        if !upload_session_still_valid(&state, &data, &session, now) {
+            return (StatusCode::UNAUTHORIZED, "Sessão de anexo vencida.")
+                .into_response();
+        }
+    }
+    session.expires_at_ms = now + UPLOAD_SESSION_TTL_MS;
+    let cookie_value =
+        format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    {
+        let mut map = lock_std(&state.upload_sessions);
+        prune_upload_sessions(&mut map, now);
+        map.insert(
+            hex_encode(&sha256(cookie_value.as_bytes())), session);
+    }
+    let https = header_str(&headers, "x-forwarded-proto")
+        .eq_ignore_ascii_case("https")
+        || header_str(&headers, "origin")
+            .to_lowercase().starts_with("https://");
+    let cookie = format!(
+        "fst_upload_session={}; HttpOnly; SameSite=Lax; Path=/uploads; \
+         Max-Age={}{}",
+        cookie_value,
+        UPLOAD_SESSION_TTL_MS / 1000,
+        if https { "; Secure" } else { "" },
+    );
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie),
+         (header::CACHE_CONTROL, "no-store".to_string())],
+        "ok",
+    ).into_response()
+}
+
+fn upload_uploader_matches(meta: &UploadMeta, session: &UploadSession) -> bool {
+    (!meta.uploader_id.is_empty() && meta.uploader_id == session.user_id)
+        || (!meta.uploader.is_empty()
+            && profile_key(&meta.uploader) == profile_key(&session.name))
+}
+
+/// Quem pode baixar este arquivo? Ícone atual é público (tela de
+/// entrada); o resto exige sessão de anexo e autorização do
+/// contexto. DM é só dos participantes — nem o dono baixa anexo
+/// de DM alheia pelo link.
+fn upload_authorized(
+    data: &PersistedData,
+    meta: &UploadMeta,
+    session: Option<&UploadSession>,
+) -> bool {
+    let url = format!("/uploads/{}", meta.id);
+    if data.server.icon.as_deref() == Some(url.as_str()) {
+        return true;
+    }
+    let Some(session) = session else { return false };
+    if !session.is_owner
+        && find_ban(data, &session.name, &session.user_id).is_some()
+    {
+        return false;
+    }
+    let mine = upload_uploader_matches(meta, session);
+    let profile_referenced = data.profiles.values().any(|p| {
+        p.avatar.as_deref() == Some(url.as_str())
+            || p.banner.as_deref() == Some(url.as_str())
+    });
+    match meta.context_kind.as_str() {
+        "avatar" | "banner" => profile_referenced || mine || session.is_owner,
+        "server_icon" => session.is_owner,
+        "channel" => {
+            let referenced = data.messages.get(&meta.context_id)
+                .map(|list| list.iter().any(|m| {
+                    m.attachment.as_ref()
+                        .map(|a| a.id == meta.id).unwrap_or(false)
+                })).unwrap_or(false);
+            if !referenced {
+                return mine || session.is_owner;
+            }
+            data.channels.iter().find(|c| c.id == meta.context_id)
+                .map(|ch| can_view_channel(
+                    data, ch, &session.name, session.is_owner))
+                .unwrap_or(false)
+        }
+        "dm" => {
+            let Some(conv) = data.dms.get(&meta.context_id) else {
+                return mine;
+            };
+            let participant = conv.participants.iter().any(|p| {
+                profile_key(p) == profile_key(&session.name)
+            });
+            if !participant {
+                return false;
+            }
+            let referenced = conv.messages.iter().any(|m| {
+                m.attachment.as_ref()
+                    .map(|a| a.id == meta.id).unwrap_or(false)
+            });
+            referenced || mine
+        }
+        // legado sem contexto: vale a referência atual, se houver
+        _ => {
+            if profile_referenced {
+                return true;
+            }
+            for (channel_id, list) in &data.messages {
+                if list.iter().any(|m| {
+                    m.attachment.as_ref()
+                        .map(|a| a.id == meta.id).unwrap_or(false)
+                }) {
+                    return data.channels.iter()
+                        .find(|c| &c.id == channel_id)
+                        .map(|ch| can_view_channel(
+                            data, ch, &session.name, session.is_owner))
+                        .unwrap_or(false);
+                }
+            }
+            for conv in data.dms.values() {
+                if conv.messages.iter().any(|m| {
+                    m.attachment.as_ref()
+                        .map(|a| a.id == meta.id).unwrap_or(false)
+                }) {
+                    return conv.participants.iter().any(|p| {
+                        profile_key(p) == profile_key(&session.name)
+                    });
+                }
+            }
+            mine || session.is_owner
+        }
+    }
+}
+
 /// Entrega um arquivo de uploads/ pelo id. O id precisa existir no
 /// registro: caminho do cliente nunca é usado (sem path traversal).
 /// Aceita Range de um trecho (vídeo busca sem baixar tudo de novo).
 async fn serve_upload(
     State(state): State<SharedState>,
     Path(id): Path<String>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     // item 24: download segura vaga do teto HTTP durante TODO o
     // stream (antes o permit caía ao criar a resposta e o download
     // escapava do teto e do prazo do http_guard)
+    // item 4: download também segura a vaga do IP durante o stream
+    let ip = request_ip(&state, peer.ip(), &headers);
+    let ip_slot = match acquire_http_ip_slot(&state, &ip) {
+        Some(slot) => slot,
+        None => {
+            return (StatusCode::SERVICE_UNAVAILABLE,
+                    "Servidor ocupado no momento. Tente de novo em instantes.")
+                .into_response();
+        }
+    };
     let permit = match state.http_permits.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -12356,7 +13064,21 @@ async fn serve_upload(
     }
     let meta = {
         let data = state.data.lock().await;
-        data.uploads.get(&id).cloned()
+        match data.uploads.get(&id).cloned() {
+            Some(m) => {
+                // item 24: link sozinho não entrega — sessão de
+                // anexo (cookie) + autorização do contexto; sem
+                // isso, mesmo 404 de arquivo inexistente
+                let session =
+                    upload_session_from_cookie(&state, &data, &headers);
+                if upload_authorized(&data, &m, session.as_ref()) {
+                    Some(m)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
     };
     let meta = match meta {
         Some(m) => m,
@@ -12406,8 +13128,8 @@ async fn serve_upload(
     let deadline = tokio::time::Instant::now()
         + Duration::from_secs(DOWNLOAD_TIMEOUT_SECS);
     let stream = futures_util::stream::unfold(
-        (file, permit, 0u64),
-        move |(mut file, permit, sent)| async move {
+        (file, permit, ip_slot, 0u64),
+        move |(mut file, permit, ip_slot, sent)| async move {
             use tokio::io::AsyncReadExt;
             if sent >= range_len {
                 return None;
@@ -12419,9 +13141,9 @@ async fn serve_upload(
                     let n = n.min((range_len - sent) as usize);
                     buf.truncate(n);
                     Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
-                          (file, permit, sent + n as u64)))
+                          (file, permit, ip_slot, sent + n as u64)))
                 }
-                Ok(Err(e)) => Some((Err(e), (file, permit, sent))),
+                Ok(Err(e)) => Some((Err(e), (file, permit, ip_slot, sent))),
                 Err(_) => None, // prazo total do download estourou
             }
         });
@@ -12835,11 +13557,24 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
     {
         let mut total = lock_std(&state.conn_total);
         let mut unauthed = lock_std(&state.conn_unauthed);
-        if *total >= MAX_CONNECTIONS || *unauthed >= MAX_UNAUTHED_CONNECTIONS {
+        // justiça por IP (item 4): um IP não ocupa todas as vagas
+        // sem login nem todas as conexões do servidor
+        let mut by_ip = lock_std(&state.ws_by_ip);
+        let mine = by_ip.entry(ip.clone()).or_insert((0, 0));
+        if *total >= MAX_CONNECTIONS
+            || *unauthed >= MAX_UNAUTHED_CONNECTIONS
+            || mine.0 >= MAX_WS_PER_IP
+            || mine.1 >= MAX_WS_UNAUTHED_PER_IP
+        {
+            if mine.0 == 0 && mine.1 == 0 {
+                by_ip.remove(&ip);
+            }
             return;
         }
         *total += 1;
         *unauthed += 1;
+        mine.0 += 1;
+        mine.1 += 1;
     }
     let connected_at_ms = now_ms();
     let authed_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -12955,6 +13690,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
     // Tarefa de recebimento.
     let state2 = state.clone();
     let cid2 = client_id.clone();
+    let ip_recv = ip.clone();
     let authed_recv = authed_flag.clone();
     let rules_pending_recv = rules_pending_flag.clone();
     let rules_seen_recv = rules_seen_flag.clone();
@@ -12963,7 +13699,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
             client_id: cid2.clone(),
             user_id: String::new(),
             name: String::new(),
-            ip,
+            ip: ip_recv,
             user_agent,
             authed: false,
             is_owner: false,
@@ -12997,6 +13733,11 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
                     {
                         let mut unauthed = lock_std(&state2.conn_unauthed);
                         *unauthed = unauthed.saturating_sub(1);
+                        drop(unauthed);
+                        let mut by_ip = lock_std(&state2.ws_by_ip);
+                        if let Some(mine) = by_ip.get_mut(&session.ip) {
+                            mine.1 = mine.1.saturating_sub(1);
+                        }
                     }
                     if !keep {
                         break;
@@ -13036,9 +13777,21 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
     {
         let mut total = lock_std(&state.conn_total);
         *total = total.saturating_sub(1);
-        if !authed_flag.load(Ordering::Relaxed) {
+        let was_unauthed = !authed_flag.load(Ordering::Relaxed);
+        if was_unauthed {
             let mut unauthed = lock_std(&state.conn_unauthed);
             *unauthed = unauthed.saturating_sub(1);
+        }
+        drop(total);
+        let mut by_ip = lock_std(&state.ws_by_ip);
+        if let Some(mine) = by_ip.get_mut(&ip) {
+            mine.0 = mine.0.saturating_sub(1);
+            if was_unauthed {
+                mine.1 = mine.1.saturating_sub(1);
+            }
+            if mine.0 == 0 && mine.1 == 0 {
+                by_ip.remove(&ip);
+            }
         }
     }
     if let Some(name) = gone_name {
@@ -13087,7 +13840,7 @@ fn flood_record_accepted(
 }
 
 /// Depois de postar (canal ou DM): registra no anti-flood e, se
-/// disparou, liga a pausa e registra no log. Dono/moderador isentos.
+/// disparou, liga a pausa e registra no log. Só o dono é isento.
 async fn flood_after_accepted(state: &SharedState, s: &mut Session) {
     let now = now_ms();
     let (automod, exempt) = {
@@ -13140,7 +13893,7 @@ async fn flood_after_accepted(state: &SharedState, s: &mut Session) {
 
 /// Castigo + automod para quem vai postar/editar (canal ou DM). Castigo
 /// vale para todo mundo menos o dono (moderador inclusive); automod e
-/// pausa anti-flood isentam dono e moderador. Esta conferência NÃO
+/// pausa anti-flood também só isentam o dono. Esta conferência NÃO
 /// conta a mensagem no anti-flood — quem conta é flood_after_accepted,
 /// só depois que ela entrou. Err = mensagem de erro para mostrar à
 /// pessoa (nada é postado). Tudo que o automod barra — ou só registra,
@@ -13632,6 +14385,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         if s.authed {
             return true; // hello repetido de sessão já dentro: ignora
         }
+        if is_shutting_down(state) {
+            return false; // item 23: ninguém entra no encerramento
+        }
         let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
         let name = match sanitize_name(name) {
             Some(n) => n,
@@ -13669,14 +14425,17 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     false // campo opcional vazio não é tentativa
                 } else {
                     let key = auth_key("dono", &s.ip, &name);
-                    if let Some(retry) = auth_blocked_for(state, &key, now) {
-                        dono_blocked_until = Some(now + retry * 1000);
-                        false
-                    } else {
-                        match verify_credential_async_prio(state, expected, given, true).await {
+                    // item 3: reserva antes de conferir
+                    match auth_reserve(state, &key, now) {
+                        Err(retry) => {
+                            dono_blocked_until = Some(now + retry * 1000);
+                            false
+                        }
+                        Ok(reservation) => {
+                        match verify_credential_async_prio(state, &s.ip, expected, given, true).await {
                             Some(true) => {
-                                auth_succeeded(state, &key);
-                                upgrade_panel_credential(state, true, given, expected).await;
+                                reservation.succeed();
+                                upgrade_panel_credential(state, &s.ip, true, given, expected).await;
                                 true
                             }
                             None => {
@@ -13686,11 +14445,12 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 false
                             }
                             Some(false) => {
-                                if let Some(secs) = auth_failed(state, &key, now) {
+                                if let Some(secs) = reservation.fail(now) {
                                     dono_blocked_until = Some(now + secs * 1000);
                                 }
                                 false
                             }
+                        }
                         }
                     }
                 }
@@ -13711,26 +14471,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         // de aparelho — convite não pula nenhum dos três, e uso só
         // consome de quem realmente entra, com o user_id final.
         let mut invite_pending: Option<String> = None;
+        // item 3: reserva segurada até o convite resolver no commit
+        let mut invite_reservation: Option<AuthReservation> = None;
         if let Some(senha) = current_senha(state).await {
             let key = auth_key("servidor", &s.ip, &name);
-            if !is_owner {
-                if let Some(retry) = auth_blocked_for(state, &key, now) {
-                    send_and_close(
-                        state,
-                        &s.client_id,
-                        err_json_code(
-                            &format!(
-                                "Muitas tentativas de senha. Aguarde {}s e tente de novo.",
-                                retry
-                            ),
-                            "rate_limited",
-                            Some(retry),
-                        ),
-                    )
-                    .await;
-                    return false;
-                }
-            }
             let given = v.get("senha").and_then(|x| x.as_str()).unwrap_or("");
             if given.is_empty() {
                 // item 22: campo vazio não é tentativa errada — pede
@@ -13747,7 +14491,33 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 .await;
                 return false;
             }
-            let senha_check = verify_credential_async(state, &senha, given).await;
+            // dono provado não fica trancado (reserva se der; sem
+            // vaga segue e o erro conta igual); os demais reservam
+            // antes de conferir — lote paralelo não fura (item 3)
+            let mut reservation = if is_owner {
+                auth_reserve(state, &key, now).ok()
+            } else {
+                match auth_reserve(state, &key, now) {
+                    Ok(r) => Some(r),
+                    Err(retry) => {
+                        send_and_close(
+                            state,
+                            &s.client_id,
+                            err_json_code(
+                                &format!(
+                                    "Muitas tentativas de senha. Aguarde {}s e tente de novo.",
+                                    retry
+                                ),
+                                "rate_limited",
+                                Some(retry),
+                            ),
+                        )
+                        .await;
+                        return false;
+                    }
+                }
+            };
+            let senha_check = verify_credential_async(state, &s.ip, &senha, given).await;
             if senha_check.is_none() && !looks_like_invite_code(given) {
                 send_and_close(
                     state,
@@ -13762,15 +14532,20 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 return false;
             }
             if senha_check == Some(true) {
-                auth_succeeded(state, &key);
-                upgrade_panel_credential(state, false, given, &senha).await;
+                if let Some(r) = reservation.take() { r.succeed(); }
+                upgrade_panel_credential(state, &s.ip, false, given, &senha).await;
             } else if looks_like_invite_code(given) {
                 invite_pending = Some(given.to_string());
+                invite_reservation = reservation.take();
                 pending_update(state, &s.client_id, |p| {
                     p.invite_hash = invite_code_hash(given);
                 });
             } else {
-                let payload = match auth_failed(state, &key, now) {
+                let failed = match reservation.take() {
+                    Some(r) => r.fail(now),
+                    None => auth_failed(state, &key, now),
+                };
+                let payload = match failed {
                     Some(secs) => err_json_code(
                         &format!(
                             "Senha do servidor incorreta. Muitas tentativas: aguarde {}s.",
@@ -13795,6 +14570,30 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             // como antes.
             let given = v.get("senha").and_then(|x| x.as_str()).unwrap_or("");
             if looks_like_invite_code(given) {
+                // convite sem senha do servidor também tem limite:
+                // reserva antes e segura até o commit (item 3)
+                let key = auth_key("servidor", &s.ip, &name);
+                if !is_owner {
+                    match auth_reserve(state, &key, now) {
+                        Ok(r) => invite_reservation = Some(r),
+                        Err(retry) => {
+                            send_and_close(
+                                state,
+                                &s.client_id,
+                                err_json_code(
+                                    &format!(
+                                        "Muitas tentativas de senha. Aguarde {}s e tente de novo.",
+                                        retry
+                                    ),
+                                    "rate_limited",
+                                    Some(retry),
+                                ),
+                            )
+                            .await;
+                            return false;
+                        }
+                    }
+                }
                 invite_pending = Some(given.to_string());
                 pending_update(state, &s.client_id, |p| {
                     p.invite_hash = invite_code_hash(given);
@@ -13821,24 +14620,6 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             // aparelho — pular o bloqueio com o segredo transformava
             // um segredo vazado em força bruta sem limite contra o
             // código. A espera é de no máximo 60s.
-            {
-                if let Some(retry) = auth_blocked_for(state, &key, now) {
-                send_and_close(
-                    state,
-                    &s.client_id,
-                    err_json_code(
-                        &format!(
-                            "Muitas tentativas de código pessoal. Aguarde {}s e tente de novo.",
-                            retry
-                        ),
-                        "pin_rate_limited",
-                        Some(retry),
-                    ),
-                )
-                    .await;
-                return false;
-                }
-            }
             let given = v.get("pin_code").and_then(|x| x.as_str()).unwrap_or("");
             if given.is_empty() {
                 // sem código digitado não é "tentativa errada": só pede
@@ -13857,7 +14638,27 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 .await;
                 return false;
             }
-            let pin_check = verify_pin_hash_async(state, &stored, given).await;
+            // item 3: reserva antes de conferir (lote paralelo)
+            let reservation = match auth_reserve(state, &key, now) {
+                Ok(r) => r,
+                Err(retry) => {
+                    send_and_close(
+                        state,
+                        &s.client_id,
+                        err_json_code(
+                            &format!(
+                                "Muitas tentativas de código pessoal. Aguarde {}s e tente de novo.",
+                                retry
+                            ),
+                            "pin_rate_limited",
+                            Some(retry),
+                        ),
+                    )
+                    .await;
+                    return false;
+                }
+            };
+            let pin_check = verify_pin_hash_async(state, &s.ip, &stored, given).await;
             if pin_check.is_none() {
                 send_and_close(
                     state,
@@ -13872,7 +14673,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 return false;
             }
             if pin_check != Some(true) {
-                let payload = match auth_failed(state, &key, now) {
+                let payload = match reservation.fail(now) {
                     Some(secs) => err_json_code(
                         &format!(
                             "Código pessoal incorreto. Muitas tentativas: aguarde {}s.",
@@ -13890,8 +14691,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 send_and_close(state, &s.client_id, payload).await;
                 return false;
             }
-            auth_succeeded(state, &key);
-            upgrade_pin_hash(state, &name, given, &stored).await;
+            reservation.succeed();
+            upgrade_pin_hash(state, &s.ip, &name, given, &stored).await;
         }
 
         // banido/expulso não entra (mensagem distingue os dois). Quem
@@ -13986,7 +14787,11 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             };
             if let Err((err_code, msg)) = checked {
                 let key = auth_key("servidor", &s.ip, &name);
-                let payload = match auth_failed(state, &key, now) {
+                let failed = match invite_reservation.take() {
+                    Some(r) => r.fail(now),
+                    None => auth_failed(state, &key, now),
+                };
+                let payload = match failed {
                     Some(secs) => err_json_code(
                         &format!("{} Muitas tentativas: aguarde {}s.", msg, secs),
                         err_code,
@@ -14451,8 +15256,12 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             match commit {
                 Ok((msg, entry)) => {
                     if invite_pending.is_some() {
-                        let key = auth_key("servidor", &s.ip, &s.name);
-                        auth_succeeded(state, &key);
+                        if let Some(r) = invite_reservation.take() {
+                            r.succeed();
+                        } else {
+                            let key = auth_key("servidor", &s.ip, &s.name);
+                            auth_succeeded(state, &key);
+                        }
                     }
                     welcome_msg = msg;
                     login_entry = Some(entry);
@@ -14476,7 +15285,11 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         }).to_string(),
                         CommitFail::Invite(err_code, msg) => {
                             let key = auth_key("servidor", &s.ip, &s.name);
-                            match auth_failed(state, &key, now) {
+                            let failed = match invite_reservation.take() {
+                                Some(r) => r.fail(now),
+                                None => auth_failed(state, &key, now),
+                            };
+                            match failed {
                                 Some(secs) => err_json_code(
                                     &format!("{} Muitas tentativas: aguarde {}s.", msg, secs),
                                     err_code, Some(secs)),
@@ -14612,6 +15425,11 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         if let Some(until) = dono_blocked_until {
             welcome["owner_blocked_until_ms"] = serde_json::json!(until);
         }
+        // item 24: token de uso único p/ o cookie de anexo — só
+        // nesta sessão autenticada, nunca em presença/config
+        welcome["upload_session_token"] = serde_json::json!(
+            issue_upload_session_token(
+                state, &s.name, &s.user_id, s.is_owner).await);
         // 2.16.0 (item 16): welcome primeiro, depois o que chegou
         // ao vivo durante o snapshot — tudo sob a trava do hold p/
         // nenhum evento pular na frente (enqueue espera a trava)
@@ -16416,21 +17234,6 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             if let Some(stored) = &stored {
                 let key = auth_key("codigo", &s.ip, &s.name);
                 let now = now_ms();
-                if let Some(retry) = auth_blocked_for(state, &key, now) {
-                    send_direct(
-                        state,
-                        &s.client_id,
-                        err_json_code(
-                            &format!(
-                                "Muitas tentativas de código pessoal. Aguarde {}s e tente de novo.",
-                                retry
-                            ),
-                            "pin_rate_limited",
-                            Some(retry),
-                        ),
-                    );
-                    return true;
-                }
                 if current.is_empty() {
                     // item 22: vazio não conta como código errado
                     send_direct(state, &s.client_id, err_json_code(
@@ -16438,8 +17241,26 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         "pin_wrong", None));
                     return true;
                 }
+                let reservation = match auth_reserve(state, &key, now) {
+                    Ok(r) => r,
+                    Err(retry) => {
+                        send_direct(
+                            state,
+                            &s.client_id,
+                            err_json_code(
+                                &format!(
+                                    "Muitas tentativas de código pessoal. Aguarde {}s e tente de novo.",
+                                    retry
+                                ),
+                                "pin_rate_limited",
+                                Some(retry),
+                            ),
+                        );
+                        return true;
+                    }
+                };
                 let pin_check =
-                    verify_pin_hash_async(state, stored, current).await;
+                    verify_pin_hash_async(state, &s.ip, stored, current).await;
                 if pin_check.is_none() {
                     send_direct(
                         state,
@@ -16453,7 +17274,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     return true;
                 }
                 if pin_check != Some(true) {
-                    let payload = match auth_failed(state, &key, now) {
+                    let payload = match reservation.fail(now) {
                         Some(secs) => err_json_code(
                             &format!(
                                 "Código atual incorreto. Muitas tentativas: aguarde {}s.",
@@ -16471,12 +17292,12 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     send_direct(state, &s.client_id, payload);
                     return true;
                 }
-                auth_succeeded(state, &key);
+                reservation.succeed();
             }
             let has_pin = !new_code.is_empty();
             // Argon2 fora do worker e da trava de dados (17)
             let new_hash = if has_pin {
-                match make_pin_hash_async(state, new_code).await {
+                match make_pin_hash_async(state, &s.ip, new_code).await {
                     Some(h) => Some(h),
                     None => {
                         send_direct(state, &s.client_id, err_json_code(
@@ -16527,11 +17348,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     profile_key(&p.name) == my_key && !p.is_owner
                 }).await;
             }
+            let upload_token = issue_upload_session_token(
+                state, &s.name, &s.user_id, s.is_owner).await;
             send_direct(
                 state,
                 &s.client_id,
                 serde_json::json!({
                     "event": "pin_updated",
+                    "upload_session_token": upload_token,
                     "has_pin": has_pin,
                     "message": if has_pin {
                         "🔐 Código pessoal definido. A partir de agora, entrar com seu apelido pede o código."
@@ -16568,11 +17392,19 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     // troca de senha no meio invalida este login
                     let dono_epoch_at_start =
                         state.dono_epoch.load(Ordering::Relaxed);
-                    let blocked_retry = auth_blocked_for(state, &key, now);
-                    let check = if given.is_empty() || blocked_retry.is_some() {
-                        None // item 22: vazio não é tentativa errada
+                    // item 3: reserva antes de conferir
+                    let (mut reservation, blocked_retry) = if given.is_empty() {
+                        (None, None) // item 22: vazio não é tentativa
                     } else {
-                        verify_credential_async_prio(state, expected, given, true).await
+                        match auth_reserve(state, &key, now) {
+                            Ok(r) => (Some(r), None),
+                            Err(retry) => (None, Some(retry)),
+                        }
+                    };
+                    let check = if given.is_empty() || blocked_retry.is_some() {
+                        None
+                    } else {
+                        verify_credential_async_prio(state, &s.ip, expected, given, true).await
                     };
                     if given.is_empty() {
                         send_direct(state, &s.client_id, err_json_code(
@@ -16600,8 +17432,8 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             == dono_epoch_at_start
                         && !session_revoked(state, &s.client_id)
                     {
-                        auth_succeeded(state, &key);
-                        upgrade_panel_credential(state, true, given, expected).await;
+                        if let Some(r) = reservation.take() { r.succeed(); }
+                        upgrade_panel_credential(state, &s.ip, true, given, expected).await;
                         s.is_owner = true;
                         s.rules_pending.store(false, Ordering::Relaxed);
                         {
@@ -16625,11 +17457,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 pin_nicknames(&data),
                             )
                         };
+                        let upload_token = issue_upload_session_token(
+                            state, &s.name, &s.user_id, true).await;
                         send_direct(
                             state,
                             &s.client_id,
                             serde_json::json!({
                                 "event": "owner_ok",
+                                "upload_session_token": upload_token,
                                 "is_owner": true,
                                 "rules_pending": false,
                                 "bans": bans,
@@ -16647,7 +17482,11 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             "A senha de dono foi trocada enquanto conferia. Entre com a senha nova.",
                             "wrong_password", None));
                     } else {
-                        let payload = match auth_failed(state, &key, now) {
+                        let failed = match reservation.take() {
+                            Some(r) => r.fail(now),
+                            None => auth_failed(state, &key, now),
+                        };
+                        let payload = match failed {
                             Some(secs) => err_json_code(
                                 &format!(
                                     "Senha de dono incorreta. Muitas tentativas: aguarde {}s.",
@@ -17160,7 +17999,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             };
             let query: String = v.get("query").and_then(|x| x.as_str()).unwrap_or("")
                 .chars().take(200).collect();
-            let (nick, messages) = {
+            // item 13: sob a trava só clona a conversa; dobrar texto,
+            // filtrar e serializar vão p/ fora da trava e do worker
+            let (nick, snapshot) = {
                 let data = state.data.lock().await;
                 let key = dm_key(&s.name, &to);
                 match data.dms.get(&key) {
@@ -17168,19 +18009,25 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         Some((_mine, other))
                             if profile_key(&other) == profile_key(&to) =>
                         {
-                            (other, search_dm_messages(&conv.messages, &query))
+                            (other, conv.messages.clone())
                         }
                         _ => (to.clone(), Vec::new()),
                     },
                     None => (to.clone(), Vec::new()),
                 }
             };
-            send_direct(state, &s.client_id, serde_json::json!({
-                "event": "dm_search_results",
-                "nick": nick,
-                "query": query,
-                "messages": messages,
-            }).to_string());
+            let reply = tokio::task::spawn_blocking(move || {
+                let messages = search_dm_messages(&snapshot, &query);
+                serde_json::json!({
+                    "event": "dm_search_results",
+                    "nick": nick,
+                    "query": query,
+                    "messages": messages,
+                }).to_string()
+            }).await;
+            if let Ok(reply) = reply {
+                send_direct(state, &s.client_id, reply);
+            }
         }
 
         // silenciar (2.7.0): estado completo, substitui o anterior;
@@ -17699,33 +18546,44 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         "request_history" => {
             let channel_id = v.get("channel_id").and_then(|x| x.as_str())
                 .unwrap_or("").to_string();
-            let reply = {
+            // item 13: sob a trava só o snapshot; serializar o
+            // histórico inteiro vai p/ fora da trava e do worker
+            let snapshot = {
                 let data = state.data.lock().await;
                 let chan = data.channels.iter().find(|c| c.id == channel_id);
                 match chan {
                     Some(ch) if can_view_channel(&data, ch, &s.name, s.is_owner) => {
-                        Some(serde_json::json!({
-                            "event": "history",
-                            "channel_id": channel_id,
-                            "messages": data.messages.get(&channel_id)
+                        Some((
+                            data.messages.get(&channel_id)
                                 .cloned().unwrap_or_default(),
-                            "pins": data.pins.get(&channel_id)
+                            data.pins.get(&channel_id)
                                 .cloned().unwrap_or_default(),
-                            "pin_messages":
-                                pinned_channel_messages(&data, &channel_id),
-                        }).to_string())
+                            pinned_channel_messages(&data, &channel_id),
+                        ))
                     }
                     _ => None,
                 }
             };
-            if let Some(reply) = reply {
-                send_direct(state, &s.client_id, reply);
+            if let Some((messages, pins, pin_messages)) = snapshot {
+                let reply = tokio::task::spawn_blocking(move || {
+                    serde_json::json!({
+                        "event": "history",
+                        "channel_id": channel_id,
+                        "messages": messages,
+                        "pins": pins,
+                        "pin_messages": pin_messages,
+                    }).to_string()
+                }).await;
+                if let Ok(reply) = reply {
+                    send_direct(state, &s.client_id, reply);
+                }
             }
         }
         "request_dm_history" => {
             let nick = v.get("nick").and_then(|x| x.as_str()).unwrap_or("");
             if let Some(other) = sanitize_name(nick) {
-                let reply = {
+                // item 13: idem — snapshot sob a trava, JSON fora
+                let snapshot = {
                     let data = state.data.lock().await;
                     let key = dm_key(&s.name, &other);
                     data.dms.get(&key)
@@ -17733,13 +18591,26 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         .filter(|conv| dm_participants(conv, &s.name)
                             .map(|(_mine, o)| profile_key(&o) == profile_key(&other))
                             .unwrap_or(false))
-                        .map(|conv| serde_json::json!({
-                            "event": "dm_history",
-                            "nick": other,
-                            "messages": conv.messages,
-                            "pins": conv.pins,
-                            "pin_messages": pinned_dm_messages(conv),
-                        }).to_string())
+                        .map(|conv| (
+                            conv.messages.clone(),
+                            conv.pins.clone(),
+                            pinned_dm_messages(conv),
+                        ))
+                };
+                let reply = match snapshot {
+                    Some((messages, pins, pin_messages)) => {
+                        let other2 = other.clone();
+                        tokio::task::spawn_blocking(move || {
+                            serde_json::json!({
+                                "event": "dm_history",
+                                "nick": other2,
+                                "messages": messages,
+                                "pins": pins,
+                                "pin_messages": pin_messages,
+                            }).to_string()
+                        }).await.ok()
+                    }
+                    None => None,
                 };
                 // sem conversa ainda: responde vazio p/ o cliente
                 // marcar como carregado e sair do "carregando"
@@ -18938,18 +19809,6 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     };
                     let key = auth_key("dono", &s.ip, &s.name);
                     let now = now_ms();
-                    if let Some(retry) = auth_blocked_for(state, &key, now) {
-                        send_direct(
-                            state,
-                            &s.client_id,
-                            err_json_code(
-                                &format!("Muitas tentativas de senha de dono. Aguarde {}s.", retry),
-                                "rate_limited",
-                                Some(retry),
-                            ),
-                        );
-                        return true;
-                    }
                     if current.is_empty() {
                         // item 22: vazio não conta como senha errada
                         send_direct(state, &s.client_id, err_json_code(
@@ -18957,8 +19816,23 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             "wrong_password", None));
                         return true;
                     }
+                    let reservation = match auth_reserve(state, &key, now) {
+                        Ok(r) => r,
+                        Err(retry) => {
+                            send_direct(
+                                state,
+                                &s.client_id,
+                                err_json_code(
+                                    &format!("Muitas tentativas de senha de dono. Aguarde {}s.", retry),
+                                    "rate_limited",
+                                    Some(retry),
+                                ),
+                            );
+                            return true;
+                        }
+                    };
                     let dono_check =
-                        verify_credential_async_prio(state, &dono_cred, current, true).await;
+                        verify_credential_async_prio(state, &s.ip, &dono_cred, current, true).await;
                     if dono_check.is_none() {
                         send_direct(state, &s.client_id, err_json_code(
                             "Servidor ocupado conferindo senhas. Aguarde um instante e tente de novo.",
@@ -18966,7 +19840,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         return true;
                     }
                     if dono_check != Some(true) {
-                        let payload = match auth_failed(state, &key, now) {
+                        let payload = match reservation.fail(now) {
                             Some(secs) => err_json_code(
                                 &format!("Senha de dono atual incorreta. Muitas tentativas: aguarde {}s.", secs),
                                 "rate_limited",
@@ -18977,7 +19851,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         send_direct(state, &s.client_id, payload);
                         return true;
                     }
-                    auth_succeeded(state, &key);
+                    reservation.succeed();
                     let existing = if is_owner_password {
                         current_dono_senha(state).await
                     } else {
@@ -19029,7 +19903,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         let mut same = false;
                         let mut equality_busy = false;
                         if let Some(c) = &other {
-                            match verify_credential_async(state, c, new_password).await {
+                            match verify_credential_async(state, &s.ip, c, new_password).await {
                                 Some(v) => same = v,
                                 // item 22: ocupado NÃO é "diferente" —
                                 // igualdade não conferida não passa
@@ -19038,7 +19912,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         }
                         if !same && !equality_busy {
                             if let Some(h) = other_saved.as_deref() {
-                                match verify_pin_hash_async(state, h, new_password).await {
+                                match verify_pin_hash_async(state, &s.ip, h, new_password).await {
                                     Some(v) => same = v,
                                     None => equality_busy = true,
                                 }
@@ -19062,7 +19936,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     let hash = if new_password.is_empty() {
                         None
                     } else {
-                        match make_pin_hash_async(state, new_password).await {
+                        match make_pin_hash_async(state, &s.ip, new_password).await {
                             Some(h) => Some(h),
                             None => {
                                 send_direct(state, &s.client_id, err_json_code(
@@ -19152,12 +20026,17 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         ).await;
                     }
                     broadcast_owner_log(state).await;
+                    // item 24: a geração subiu e o cookie velho
+                    // morreu; quem trocou recebe token novo
+                    let upload_token = issue_upload_session_token(
+                        state, &s.name, &s.user_id, s.is_owner).await;
                     send_direct(
                         state,
                         &s.client_id,
                         serde_json::json!({
                             "event": "owner_action_ok",
                             "action": action,
+                            "upload_session_token": upload_token,
                             "message": if env_manda {
                                 if is_owner_password {
                                     "Senha de dono salva no painel. Atenção: o .bat (FST_DONO_SENHA) continua mandando enquanto a variável existir; a nova vale quando tirar a variável e reiniciar. Ninguém caiu agora.".to_string()
@@ -20917,6 +21796,8 @@ async fn main() {
         channel_create_log: std::sync::Mutex::new(HashMap::new()),
         hash_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HASHES)),
         hash_attempts: std::sync::Mutex::new(Vec::new()),
+        hash_running_by_ip: std::sync::Mutex::new(HashMap::new()),
+        hash_ip_notify: Notify::new(),
         signal_log: std::sync::Mutex::new(HashMap::new()),
         preview_room_last: std::sync::Mutex::new(HashMap::new()),
         yt_title_permits: Arc::new(tokio::sync::Semaphore::new(YT_TITLE_MAX_CONCURRENT)),
@@ -20938,6 +21819,12 @@ async fn main() {
         presence_coalesce: std::sync::Mutex::new((0, false)),
         snapshot_last: std::sync::Mutex::new(HashMap::new()),
         save_flush_lock: Mutex::new(()),
+        http_by_ip: std::sync::Mutex::new(HashMap::new()),
+        upload_memory_by_ip: std::sync::Mutex::new(HashMap::new()),
+        ws_by_ip: std::sync::Mutex::new(HashMap::new()),
+        upload_session_tokens: std::sync::Mutex::new(HashMap::new()),
+        upload_sessions: std::sync::Mutex::new(HashMap::new()),
+        shutting_down: AtomicBool::new(false),
     });
 
     // chave VAPID gerada na subida (item 81): /api/config público
@@ -20945,9 +21832,10 @@ async fn main() {
     let _ = ensure_vapid(&state).await;
 
     // vigia do AFK (mudo por 1 hora -> sala AFK; ver afk_watch_loop)
-    tokio::spawn(afk_watch_loop(state.clone()));
+    // item 23: handles guardados p/ aquietar no encerramento
+    let afk_task = tokio::spawn(afk_watch_loop(state.clone()));
     // salvamento em lote do data.json (leveza L2; ver save_loop)
-    tokio::spawn(save_loop(state.clone()));
+    let mut save_task = tokio::spawn(save_loop(state.clone()));
 
     let state_shutdown = state.clone();
     let app = Router::new()
@@ -20980,6 +21868,7 @@ async fn main() {
             "/api/banner",
             post(upload_banner).layer(DefaultBodyLimit::max(MAX_AVATAR_BYTES + 1024)),
         )
+        .route("/api/upload-session", post(upload_session_exchange))
         .route("/api/admin/backup", post(admin_backup))
         .route(
             "/api/admin/server-icon",
@@ -21048,7 +21937,8 @@ async fn main() {
         use hyper::server::conn::http1::Builder as ConnBuilder;
         use hyper_util::service::TowerToHyperService;
         use tower::ServiceExt as _;
-        let shutdown = async {
+        let shutdown_state = state_shutdown.clone();
+        let shutdown = async move {
             // Ctrl+C e SIGTERM (item 50: docker stop / systemd)
             #[cfg(unix)]
             {
@@ -21064,6 +21954,11 @@ async fn main() {
             {
                 let _ = tokio::signal::ctrl_c().await;
             }
+            // item 23: aquieta JÁ no sinal — tarefa de fundo nova
+            // não nasce e resultado atrasado não aplica efeito
+            shutdown_state.shutting_down
+                .store(true, Ordering::Relaxed);
+            shutdown_state.save_notify.notify_waiters();
             println!("Encerrando com calma e gravando o histórico...");
         };
         tokio::pin!(shutdown);
@@ -21129,6 +22024,16 @@ async fn main() {
             while conns.join_next().await.is_some() {}
         }).await;
         conns.abort_all();
+    }
+    // item 23: aquieta os loops ANTES do flush final — AFK aborta
+    // (dorme 30s), save_loop sai sozinho ao ver a flag (sem abortar
+    // no meio de uma escrita); só então grava a última vez
+    afk_task.abort();
+    state_shutdown.save_notify.notify_waiters();
+    if tokio::time::timeout(Duration::from_secs(5), &mut save_task)
+        .await.is_err()
+    {
+        save_task.abort();
     }
     flush_save(&state_shutdown).await;
     release_instance_lock(&instance_lock);
@@ -22643,6 +23548,8 @@ mod tests {
             channel_create_log: std::sync::Mutex::new(HashMap::new()),
             hash_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HASHES)),
             hash_attempts: std::sync::Mutex::new(Vec::new()),
+            hash_running_by_ip: std::sync::Mutex::new(HashMap::new()),
+            hash_ip_notify: Notify::new(),
             signal_log: std::sync::Mutex::new(HashMap::new()),
             preview_room_last: std::sync::Mutex::new(HashMap::new()),
             yt_title_permits: Arc::new(tokio::sync::Semaphore::new(YT_TITLE_MAX_CONCURRENT)),
@@ -22664,6 +23571,12 @@ mod tests {
         presence_coalesce: std::sync::Mutex::new((0, false)),
         snapshot_last: std::sync::Mutex::new(HashMap::new()),
         save_flush_lock: Mutex::new(()),
+        http_by_ip: std::sync::Mutex::new(HashMap::new()),
+        upload_memory_by_ip: std::sync::Mutex::new(HashMap::new()),
+        ws_by_ip: std::sync::Mutex::new(HashMap::new()),
+        upload_session_tokens: std::sync::Mutex::new(HashMap::new()),
+        upload_sessions: std::sync::Mutex::new(HashMap::new()),
+        shutting_down: AtomicBool::new(false),
         })
     }
 
@@ -22683,7 +23596,7 @@ mod tests {
         assert!(!flood_record_accepted(&mut msgs, &settings, 100_000));
         let off = AutomodSettings { flood_count: 0, ..Default::default() };
         assert!(!flood_record_accepted(&mut msgs, &off, 100_100));
-        // castigo: só dono isento; automod: dono e moderador isentos
+        // castigo e automod: só o dono é isento (moderador não)
         assert_eq!(moderation_exempt(true, false), (true, true));
         assert_eq!(moderation_exempt(false, true), (false, false)); // Etapa C 51
         assert_eq!(moderation_exempt(false, false), (false, false));
@@ -24594,7 +25507,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::CONTENT_LENGTH, "500".parse().unwrap());
         let mut reservation =
-            begin_upload_reservation(&state, &headers, 1_000)
+            begin_upload_reservation(&state, "127.0.0.1", &headers, 1_000)
                 .await.unwrap();
         assert_eq!(*lock_std(&state.uploads_reserved_bytes), 500);
         // ajuste p/ tamanho real menor devolve a diferença
@@ -24606,7 +25519,7 @@ mod tests {
         assert_eq!(*lock_std(&state.uploads_reserved_bytes), 0);
         // sem commit: drop devolve
         let reservation =
-            begin_upload_reservation(&state, &headers, 1_000)
+            begin_upload_reservation(&state, "127.0.0.1", &headers, 1_000)
                 .await.unwrap();
         assert_eq!(*lock_std(&state.uploads_reserved_bytes), 500);
         drop(reservation);
@@ -24964,12 +25877,16 @@ mod tests {
     fn etapa_c_hash_orcamento_global() {
         // 17: limite global de conferências por minuto
         let state = test_state(default_data(), "data.json".into());
-        for _ in 0..HASH_ATTEMPTS_PER_MINUTE {
-            assert!(hash_budget_ok(&state, 1_000_000));
+        // IPs variados: o teto GLOBAL é que barra (o por IP é
+        // testado em tetos_globais_tem_justica_por_ip)
+        for i in 0..HASH_ATTEMPTS_PER_MINUTE {
+            let ip = format!("10.0.0.{}", i % 250);
+            assert!(hash_budget_ok(&state, &ip, 1_000_000));
         }
-        assert!(!hash_budget_ok(&state, 1_000_000));
+        assert!(!hash_budget_ok(&state, "10.9.9.9", 1_000_000));
         // janela nova libera
-        assert!(hash_budget_ok(&state, 1_000_000 + 61_000));
+        assert!(hash_budget_ok(
+            &state, "10.9.9.9", 1_000_000 + 61_000));
     }
 
     #[test]
@@ -25209,5 +26126,189 @@ mod tests {
             &state, &actor, "Rafa", "u-dono2").await;
         assert!(refusal.is_some(),
             "outra sessão de dono com mesmo apelido é protegida");
+    }
+
+    #[test]
+    fn lote_paralelo_nao_fura_bloqueio_de_senha() {
+        // item 3: 5 reservas paralelas passam, a 6ª nem confere;
+        // resolver as 5 como erro gera o bloqueio
+        let state = test_state(default_data(), "data.json".into());
+        let now = 1_000_000;
+        let mut lote = Vec::new();
+        for _ in 0..5 {
+            lote.push(auth_reserve(&state, "senha|1.2.3.4|bia", now)
+                .expect("reserva dentro do teto"));
+        }
+        assert!(auth_reserve(&state, "senha|1.2.3.4|bia", now).is_err(),
+            "6ª tentativa paralela não confere a senha");
+        for r in lote {
+            r.fail(now);
+        }
+        assert!(auth_reserve(&state, "senha|1.2.3.4|bia", now).is_err(),
+            "bloqueado depois dos 5 erros");
+        // bloqueio venceu (5s): só 1 por vez
+        let depois = now + 6_000;
+        let uma = auth_reserve(&state, "senha|1.2.3.4|bia", depois)
+            .expect("uma tentativa após o bloqueio");
+        assert!(auth_reserve(&state, "senha|1.2.3.4|bia", depois).is_err(),
+            "segunda paralela pós-bloqueio não passa");
+        // Drop devolve a vaga sem contar erro
+        drop(uma);
+        let outra = auth_reserve(&state, "senha|1.2.3.4|bia", depois)
+            .expect("vaga devolvida no Drop");
+        outra.succeed();
+        // acerto limpa: lote novo inteiro pode reservar
+        let mut lote = Vec::new();
+        for _ in 0..5 {
+            lote.push(auth_reserve(&state, "senha|1.2.3.4|bia", depois)
+                .expect("lote após acerto"));
+        }
+        // acerto de uma não apaga a reserva das outras: erro
+        // posterior ainda conta
+        lote.remove(0).succeed();
+        lote.remove(0).fail(depois);
+        assert_eq!(
+            lock_std(&state.auth_attempts)["senha|1.2.3.4|bia"].failures,
+            1);
+    }
+
+    #[test]
+    fn tetos_globais_tem_justica_por_ip() {
+        // item 4: um IP esgota o próprio subteto, não o dos outros
+        let state = test_state(default_data(), "data.json".into());
+        let now = 2_000_000;
+        for _ in 0..HASH_ATTEMPTS_PER_IP_MINUTE {
+            assert!(hash_budget_ok(&state, "1.1.1.1", now));
+        }
+        assert!(!hash_budget_ok(&state, "1.1.1.1", now),
+            "subteto comum do IP");
+        assert!(hash_budget_ok(&state, "2.2.2.2", now),
+            "outro IP continua conferindo");
+        for _ in 0..HASH_PRIORITY_ATTEMPTS_PER_IP_MINUTE {
+            assert!(hash_budget_ok_prio(&state, "1.1.1.1", now, true));
+        }
+        assert!(!hash_budget_ok_prio(&state, "1.1.1.1", now, true),
+            "subteto prioritário do IP");
+        // HTTP simultâneo por IP
+        let mut slots = Vec::new();
+        for _ in 0..MAX_HTTP_PER_IP {
+            slots.push(acquire_http_ip_slot(&state, "1.1.1.1")
+                .expect("vaga HTTP do IP"));
+        }
+        assert!(acquire_http_ip_slot(&state, "1.1.1.1").is_none());
+        assert!(acquire_http_ip_slot(&state, "2.2.2.2").is_some());
+        drop(slots.pop());
+        assert!(acquire_http_ip_slot(&state, "1.1.1.1").is_some(),
+            "vaga devolvida no Drop");
+    }
+
+    #[tokio::test]
+    async fn validacao_upload_async_e_caches() {
+        // item 12: validação fora do worker continua recusando
+        // inválido e aceitando válido
+        let png = b64url_decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC")
+            .unwrap();
+        assert!(validate_upload_async(
+            "foto.png".into(), "image/png".into(),
+            Bytes::from(png), false).await.is_ok());
+        assert!(validate_upload_async(
+            "foto.png".into(), "image/png".into(),
+            Bytes::from_static(b"nao e png"), false).await.is_err());
+        // item 25: -q é o primeiro argumento do curl de push
+        let args = push_curl_args("https://push.exemplo.com/x", &[]);
+        assert_eq!(args[0], "-q");
+        // item 26: ETag cacheado igual ao calculado; VAPID estável
+        static ASSET: &[u8] = b"conteudo embutido de teste";
+        assert_eq!(asset_etag_cached(ASSET), asset_etag(ASSET));
+        assert_eq!(asset_etag_cached(ASSET), asset_etag_cached(ASSET));
+    }
+
+    #[test]
+    fn anexo_exige_sessao_e_autorizacao_do_contexto() {
+        // item 24: link sozinho não entrega; DM só participante
+        let mut data = default_data();
+        let meta = |context_kind: &str, context_id: &str| UploadMeta {
+            id: "anexo1".into(),
+            disk_name: "anexo1.png".into(),
+            original_name: "foto.png".into(),
+            size: 10,
+            mime: "image/png".into(),
+            kind: "image".into(),
+            uploader: "Bia".into(),
+            created_at: 0,
+            context_kind: context_kind.into(),
+            context_id: context_id.into(),
+            uploader_id: "u-bia".into(),
+        };
+        let session = |name: &str, is_owner: bool| UploadSession {
+            name: name.into(),
+            user_id: format!("u-{}", profile_key(name)),
+            is_owner,
+            expires_at_ms: i64::MAX,
+            senha_epoch: 0,
+            dono_epoch: 0,
+            pin_fingerprint: String::new(),
+            device_fingerprint: String::new(),
+        };
+        let attachment = Attachment {
+            id: "anexo1".into(), name: "foto.png".into(), size: 10,
+            mime: "image/png".into(), kind: "image".into(),
+            url: "/uploads/anexo1".into(),
+        };
+        // DM Bia<->Leo com o anexo referenciado
+        let key = dm_key("Bia", "Leo");
+        data.dms.insert(key.clone(), DmConversation {
+            participants: vec!["Bia".into(), "Leo".into()],
+            messages: vec![DmMessage {
+                id: "m1".into(), from: "Bia".into(),
+                from_id: "u-bia".into(), to: "Leo".into(),
+                content: String::new(), timestamp: 0,
+                attachment: Some(attachment.clone()),
+                link_preview: None, edited: false,
+                reactions: vec![], reply_to: None,
+            }],
+            pins: vec![],
+        });
+        let dm_meta = meta("dm", &key);
+        assert!(!upload_authorized(&data, &dm_meta, None),
+            "sem sessão, link não entrega");
+        assert!(upload_authorized(
+            &data, &dm_meta, Some(&session("Leo", false))),
+            "participante baixa");
+        assert!(!upload_authorized(
+            &data, &dm_meta, Some(&session("Ana", false))),
+            "terceiro autenticado não baixa DM alheia");
+        assert!(!upload_authorized(
+            &data, &dm_meta, Some(&session("Rafa", true))),
+            "nem o dono baixa anexo de DM alheia pelo link");
+        // canal público referenciado: membro baixa, sem sessão não
+        data.messages.entry("geral".into()).or_default().push(ChatMessage {
+            id: "m2".into(), channel_id: "geral".into(),
+            author: "Bia".into(), author_id: "u-bia".into(),
+            content: String::new(), timestamp: 0, edited: false,
+            reactions: vec![], reply_to: None,
+            attachment: Some(attachment),
+            system: false, link_preview: None,
+            mention_everyone: false, mention_role_ids: vec![],
+        });
+        let chan_meta = meta("channel", "geral");
+        assert!(!upload_authorized(&data, &chan_meta, None));
+        assert!(upload_authorized(
+            &data, &chan_meta, Some(&session("Ana", false))));
+        // órfão sem referência: só quem subiu ou o dono
+        let orphan = meta("channel", "geral");
+        let mut data2 = default_data();
+        data2.messages.clear();
+        assert!(upload_authorized(
+            &data2, &orphan, Some(&session("Bia", false))));
+        assert!(!upload_authorized(
+            &data2, &orphan, Some(&session("Ana", false))));
+        assert!(upload_authorized(
+            &data2, &orphan, Some(&session("Rafa", true))));
+        // ícone atual do servidor é público (tela de entrada)
+        data2.server.icon = Some("/uploads/anexo1".into());
+        assert!(upload_authorized(
+            &data2, &meta("server_icon", "server_icon"), None));
     }
 }

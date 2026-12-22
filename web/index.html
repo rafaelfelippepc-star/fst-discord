@@ -61,7 +61,7 @@ try {
       </div>
     </div>
     <div id="user-panel">
-      <span class="avatar-wrap"><div class="avatar" id="my-avatar">?</div><span class="status-dot online" id="my-status-dot"></span></span>
+      <span class="avatar-wrap"><div class="avatar clickable-profile" id="my-avatar" tabindex="0" role="button" aria-haspopup="dialog" aria-label="Ver meu perfil" title="Ver meu perfil">?</div><span class="status-dot online" id="my-status-dot"></span></span>
       <div class="who"><b id="my-name">Convidado</b><span id="my-status">Online</span></div>
       <button class="icon-btn" id="btn-mic" title="Mutar microfone" data-tip="Mutar microfone" aria-label="Mutar microfone"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><line x1="12" y1="17.5" x2="12" y2="21"/></svg></button>
       <button class="icon-btn" id="btn-deafen" title="Ensurdecer" data-tip="Ensurdecer" aria-label="Ensurdecer"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="2.5" y="14" width="4.5" height="7" rx="1.8"/><rect x="17" y="14" width="4.5" height="7" rx="1.8"/></svg></button>
@@ -737,7 +737,7 @@ try {
           <p class="set-sub">Precedência: se o .bat define FST_SENHA / FST_DONO_SENHA, a variável manda enquanto existir; a senha salva nesta tela fica guardada (só hash, nunca texto puro) e passa a valer quando você tirar a variável do .bat e reiniciar o servidor. Sem a variável, a troca aqui vale na hora para as próximas entradas. Quem já está dentro continua dentro.</p>
 
           <h4>🤖 Automod (moderação automática)</h4>
-          <p class="set-sub">Vale para todo mundo, menos dono e moderadores (cargo com alguma permissão). Tudo que ele barrar fica no <b>Registro</b> — nada é apagado em silêncio.</p>
+          <p class="set-sub">Vale para todo mundo, menos o dono — moderador também é barrado (palavra, link e anti-flood). Tudo que ele barrar fica no <b>Registro</b> — nada é apagado em silêncio.</p>
           <label class="set-label">Palavras/frases proibidas (uma por linha; ignora maiúsculas e acentos)
             <textarea id="admin-automod-words" aria-label="Palavras proibidas, uma por linha" rows="4" maxlength="6000" placeholder="Ex.:&#10;palavra proibida&#10;frase inteira proibida"></textarea>
           </label>

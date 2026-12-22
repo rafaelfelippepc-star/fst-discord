@@ -138,6 +138,10 @@ BIN_CLOUDFLARED=""
 PASTA_CLOUDFLARED_TMP=""
 preparar_cloudflared() {
   mkdir -p "$PASTA_FERRAMENTAS"
+  # Limpeza de orfaos (29): temporario de ligacao morta a forca
+  # (kill -9/queda) nao acumula em ferramentas/.
+  rm -rf "$PASTA_FERRAMENTAS"/.cloudflared-bin.* \
+    "$PASTA_FERRAMENTAS"/.download-* 2>/dev/null || true
   local asset esperado
   asset="$(asset_cloudflared "$(uname -s)" "$(uname -m)")"
   if [ -z "$asset" ]; then
@@ -204,12 +208,17 @@ baixar_cloudflared() {
   echo "Baixando o cloudflared oficial $CLOUDFLARED_VERSAO:"
   echo "  $url"
   tmp="$(mktemp "$PASTA_FERRAMENTAS/.download-$asset.XXXXXX")" || return 1
+  # Timeout de download (30): conexao morta nao pendura a ligacao.
   if command -v curl >/dev/null 2>&1; then
-    curl -fL --progress-bar -o "$tmp" "$url" || { rm -f "$tmp"; return 1; }
+    curl -q -fL --progress-bar --connect-timeout 10 \
+      --speed-limit 1024 --speed-time 30 --max-time 600 \
+      -o "$tmp" "$url" || { rm -f "$tmp"; return 1; }
   elif command -v wget >/dev/null 2>&1; then
-    wget -O "$tmp" "$url" || { rm -f "$tmp"; return 1; }
+    wget --timeout=30 --tries=3 -O "$tmp" "$url" \
+      || { rm -f "$tmp"; return 1; }
   else
     echo "[AVISO] Nem curl nem wget encontrados para baixar o cloudflared."
+    rm -f "$tmp"
     return 1
   fi
   baixado="$(sha256_de "$tmp")"
@@ -368,6 +377,14 @@ main() {
     echo "       (quem tem a dos amigos viraria dono). Escolha outra."
     exit 1
   fi
+  # Senha fraca definida na mao (30): link publico na internet;
+  # avisa sem ecoar e sem bloquear (a escolha e do dono).
+  if [ "${#FST_SENHA}" -lt 12 ]; then
+    echo "[AVISO] A senha do servidor tem menos de 12 caracteres e o link fica publico na internet. Considere uma senha longa (ou nao defina FST_SENHA p/ gerar uma forte a cada ligacao)."
+  fi
+  if [ -n "${FST_DONO_SENHA:-}" ] && [ "${#FST_DONO_SENHA}" -lt 12 ]; then
+    echo "[AVISO] A senha de DONO tem menos de 12 caracteres (poderes de moderacao). Considere uma senha longa e diferente da do servidor."
+  fi
 
   echo "Compilando o servidor (na primeira vez demora alguns minutos)..."
   if ! cargo build --release --locked; then
@@ -429,7 +446,7 @@ main() {
       echo "       Feche o outro programa ou use FST_PORT=3001."
       exit 1
     fi
-    if curl -fsS --max-time 2 -o /dev/null "http://127.0.0.1:$PORTA/api/health" 2>/dev/null; then
+    if curl -q -fsS --max-time 2 -o /dev/null "http://127.0.0.1:$PORTA/api/health" 2>/dev/null; then
       saude_ok=1
       break
     fi
@@ -464,7 +481,7 @@ main() {
   if [ -n "$link" ]; then
     local link_ok=0
     for i in $(seq 1 15); do
-      if curl -fsS --max-time 3 -o /dev/null "$link/api/health" 2>/dev/null; then
+      if curl -q -fsS --max-time 3 -o /dev/null "$link/api/health" 2>/dev/null; then
         link_ok=1
         break
       fi

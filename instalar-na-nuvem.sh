@@ -89,7 +89,24 @@ ipv4_valido() {
 }
 
 validar_env_existente() {
-  local domain senha dono turn ip perm
+  local domain senha dono turn ip perm chave repetidas
+  # Chave duplicada no .env (pos-2.21.2 item 28): env_get le a
+  # PRIMEIRA e o Compose pode ler a ULTIMA — validar um valor e
+  # subir com outro (dominio/senha/IP diferentes). Recusa alto,
+  # so com o nome da chave (nunca o valor).
+  repetidas=""
+  for chave in DOMAIN FST_SENHA FST_DONO_SENHA TURN_USER TURN_PASS \
+      TURN_EXTERNAL_IP; do
+    if [ "$(grep -c "^${chave}=" .env || true)" -gt 1 ]; then
+      repetidas="$repetidas $chave"
+    fi
+  done
+  if [ -n "$repetidas" ]; then
+    echo "ERRO: .env com chave duplicada:$repetidas."
+    echo "Deixe uma linha de cada e rode de novo (o Compose e este"
+    echo "script precisam enxergar o mesmo valor)."
+    exit 1
+  fi
   domain="$(env_get DOMAIN)"
   if [[ ! "$domain" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || [ "${#domain}" -gt 253 ]; then
     echo "ERRO: DOMAIN do .env invalido. Corrija o .env ou apague-o e rode de novo."
@@ -136,7 +153,24 @@ gerar_coturn_conf() {
   printf 'static-auth-secret=%s\n' "$turn" > "$tmp_conf"
   chmod 600 "$tmp_conf"
   mv "$tmp_conf" coturn.conf
-  chmod 600 coturn.conf
+  # Item 10: a imagem coturn roda como nobody (65534). Conf 600 do
+  # usuario do host era ILEGIVEL p/ ela: coturn morria/sem segredo
+  # e a voz nao conectava, com o instalador anunciando sucesso.
+  # Dono nobody + 600: so o coturn le, ninguem mais no host.
+  sudo chown 65534:65534 coturn.conf
+}
+
+# Versao candidata exata de um pacote (item 30: nada de pacote
+# flutuando livre — instala a versao resolvida agora, registrada
+# na tela, e um update do repositorio no meio nao mistura conjunto).
+versao_candidata() {
+  local v
+  v="$(apt-cache policy "$1" 2>/dev/null | awk '/Candidate:/ {print $2}')"
+  if [ -z "$v" ] || [ "$v" = "(none)" ]; then
+    echo "ERRO: pacote $1 sem versao candidata no apt." >&2
+    exit 1
+  fi
+  printf '%s' "$v"
 }
 
 # Etapa D (59): nada de "curl | sudo sh" sem pin — Docker vem do
@@ -146,32 +180,55 @@ gerar_coturn_conf() {
 # docker-ce> (ex.: DOCKER_VERSION=5:29.0.0-1~ubuntu.24.04~noble).
 if ! command -v docker >/dev/null 2>&1; then
   echo "Instalando Docker (repositorio APT oficial assinado)..."
-  sudo apt-get update
-  sudo apt-get install -y ca-certificates curl gnupg
+  sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 update
+  sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 install -y \
+    "ca-certificates=$(versao_candidata ca-certificates)" \
+    "curl=$(versao_candidata curl)" \
+    "gnupg=$(versao_candidata gnupg)"
   sudo install -m 0755 -d /etc/apt/keyrings
-  curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+  curl -q -fsSL --connect-timeout 10 --max-time 60 --retry 3 \
+    https://download.docker.com/linux/ubuntu/gpg \
     | sudo gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
   sudo chmod a+r /etc/apt/keyrings/docker.gpg
   # shellcheck disable=SC1091
   . /etc/os-release
   echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu ${VERSION_CODENAME} stable" \
     | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
-  sudo apt-get update
-  if [ -n "${DOCKER_VERSION:-}" ]; then
-    sudo apt-get install -y \
-      "docker-ce=$DOCKER_VERSION" "docker-ce-cli=$DOCKER_VERSION" \
-      containerd.io docker-buildx-plugin docker-compose-plugin
-  else
-    sudo apt-get install -y docker-ce docker-ce-cli containerd.io \
-      docker-buildx-plugin docker-compose-plugin
-  fi
-  sudo usermod -aG docker "$USER" || true
+  sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 update
+  # Conjunto pinado (30): DOCKER_VERSION manda no ce/cli se dado;
+  # containerd/buildx/compose tambem vao em versao exata resolvida
+  # (ou CONTAINERD_VERSION/BUILDX_VERSION/COMPOSE_VERSION), nunca
+  # flutuando no meio da instalacao.
+  versao_ce="${DOCKER_VERSION:-$(versao_candidata docker-ce)}"
+  echo "Instalando Docker pinado: docker-ce=$versao_ce"
+  sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 install -y \
+    "docker-ce=$versao_ce" "docker-ce-cli=$versao_ce" \
+    "containerd.io=${CONTAINERD_VERSION:-$(versao_candidata containerd.io)}" \
+    "docker-buildx-plugin=${BUILDX_VERSION:-$(versao_candidata docker-buildx-plugin)}" \
+    "docker-compose-plugin=${COMPOSE_VERSION:-$(versao_candidata docker-compose-plugin)}"
   docker --version
 fi
 if ! sudo docker compose version >/dev/null 2>&1; then
   echo "Instalando o plugin 'docker compose' (repositorio oficial)..."
-  sudo apt-get update
-  sudo apt-get install -y docker-compose-plugin || true
+  sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 update
+  sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 install -y \
+    "docker-compose-plugin=${COMPOSE_VERSION:-$(versao_candidata docker-compose-plugin)}" || true
+fi
+# Grupo docker (item 28): vale tambem p/ Docker JA instalado (antes
+# so quem instalava por aqui entrava no grupo). Sem grupo, todo
+# comando manual precisa de sudo. Aviso honesto: grupo docker =
+# acesso equivalente a root nesta maquina.
+usuario_docker="${SUDO_USER:-$USER}"
+if [ "$usuario_docker" != "root" ] && id "$usuario_docker" >/dev/null 2>&1; then
+  getent group docker >/dev/null 2>&1 || sudo groupadd docker
+  case " $(id -nG "$usuario_docker") " in
+    *" docker "*) ;;
+    *)
+      sudo usermod -aG docker "$usuario_docker"
+      echo "Usuario $usuario_docker adicionado ao grupo docker"
+      echo "(vale no proximo login; grupo docker equivale a root aqui)."
+      ;;
+  esac
 fi
 if ! sudo docker compose version >/dev/null 2>&1; then
   echo "ERRO: plugin 'docker compose' nao encontrado. Instale o docker-compose-plugin e rode de novo."
@@ -184,12 +241,12 @@ fi
 # interno em silencio).
 detectar_ip_publico() {
   local ip=""
-  ip="$(curl -fsS --max-time 3 -H 'Authorization: Bearer Oracle' \
+  ip="$(curl -q -fsS --max-time 3 -H 'Authorization: Bearer Oracle' \
     http://169.254.169.254/opc/v2/vnics/ 2>/dev/null \
     | grep -Eo '"publicIp"[^,]*' | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' \
     | head -n 1 || true)"
   if [ -z "$ip" ]; then
-    ip="$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+    ip="$(curl -q -fsS --max-time 5 https://api.ipify.org 2>/dev/null || true)"
   fi
   printf '%s' "$ip" | tr -d '[:space:]'
 }
@@ -210,9 +267,16 @@ if [ ! -f .env ]; then
   echo "As senhas nao aparecem enquanto voce digita."
   read_secret "Senha do servidor (amigos digitam ao entrar): "
   FST_SENHA="$REPLY_SECRET"
+  if [ "${#FST_SENHA}" -lt 12 ]; then
+    echo "[AVISO] Senha do servidor com menos de 12 caracteres num"
+    echo "        endereco publico permanente. Considere uma longa."
+  fi
   while true; do
     read_secret "Senha de dono/moderacao (so sua; Enter vazio = sem dono): " vazia-ok
     FST_DONO_SENHA="$REPLY_SECRET"
+    if [ -n "$FST_DONO_SENHA" ] && [ "${#FST_DONO_SENHA}" -lt 12 ]; then
+      echo "[AVISO] Senha de dono com menos de 12 caracteres (moderacao)."
+    fi
     if [ -n "$FST_DONO_SENHA" ] && [ "$FST_DONO_SENHA" = "$FST_SENHA" ]; then
       echo "A senha de dono nao pode ser igual a do servidor (quem tem a do servidor viraria dono)."
       continue
@@ -240,7 +304,7 @@ if [ ! -f .env ]; then
   echo "IP publico do TURN: $TURN_EXTERNAL_IP"
 
   umask 077
-  tmp_env=".env.tmp.$$"
+  tmp_env="$(mktemp .env.tmp.XXXXXX)"
   trap 'rm -f "$tmp_env"' EXIT
   {
     # DOMAIN ja validado (so [a-z0-9.-]) e TURN_PASS e hex: sem aspas.
@@ -275,11 +339,17 @@ else
     done
     # Substitui linha vazia/duplicada em vez de anexar outra (o
     # env_get le a primeira e o compose pode ler a ultima: os dois
-    # tem que enxergar o mesmo IP).
-    grep -v '^TURN_EXTERNAL_IP=' .env > .env.tmp.$$ || true
-    printf 'TURN_EXTERNAL_IP=%s\n' "$TURN_EXTERNAL_IP" >> .env.tmp.$$
-    chmod 600 .env.tmp.$$
-    mv .env.tmp.$$ .env
+    # tem que enxergar o mesmo IP). Temporario imprevisivel 600
+    # (29): copia do .env com segredos nunca fica legivel p/ todos
+    # nem p/ tras se o script morrer no meio.
+    umask 077
+    tmp_env="$(mktemp .env.tmp.XXXXXX)"
+    trap 'rm -f "$tmp_env"' EXIT
+    grep -v '^TURN_EXTERNAL_IP=' .env > "$tmp_env" || true
+    printf 'TURN_EXTERNAL_IP=%s\n' "$TURN_EXTERNAL_IP" >> "$tmp_env"
+    chmod 600 "$tmp_env"
+    mv "$tmp_env" .env
+    trap - EXIT
     chmod 600 .env
     echo "TURN_EXTERNAL_IP gravado no .env ($TURN_EXTERNAL_IP)."
     unset TURN_EXTERNAL_IP
@@ -308,7 +378,10 @@ if ! command -v netfilter-persistent >/dev/null 2>&1; then
   echo "Instalando iptables-persistent (firewall sobrevive ao reboot)..."
   echo "iptables-persistent iptables-persistent/autosave_v4 boolean false" | sudo debconf-set-selections
   echo "iptables-persistent iptables-persistent/autosave_v6 boolean false" | sudo debconf-set-selections
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iptables-persistent
+  sudo DEBIAN_FRONTEND=noninteractive apt-get \
+    -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
+    -o Acquire::Retries=3 install -y \
+    "iptables-persistent=$(versao_candidata iptables-persistent)"
 fi
 persistir_regras_fst() {
   local arquivo="$1"
@@ -349,7 +422,7 @@ sudo docker compose up -d --build
 echo "Aguardando o servidor responder..."
 saude_ok=0
 for _ in $(seq 1 30); do
-  if sudo docker compose exec -T fst curl -fsS --max-time 3 \
+  if sudo docker compose exec -T fst curl -q -fsS --max-time 3 \
        http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
     saude_ok=1
     break
@@ -362,6 +435,24 @@ if [ "$saude_ok" != "1" ]; then
   sudo docker compose logs --tail 50 fst || true
   exit 1
 fi
+# TURN de verdade (item 10): coturn morto = voz de quem esta atras
+# de NAT nao conecta. So anuncia sucesso com ele ouvindo em 3478.
+echo "Aguardando o TURN (coturn) ouvir em 3478..."
+turn_ok=0
+for _ in $(seq 1 15); do
+  if timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/3478' 2>/dev/null; then
+    turn_ok=1
+    break
+  fi
+  sleep 2
+done
+if [ "$turn_ok" != "1" ]; then
+  echo "ERRO: o coturn nao esta ouvindo em 3478 (voz nao conectaria)."
+  echo "Estado e logs:"
+  sudo docker compose ps || true
+  sudo docker compose logs --tail 50 coturn || true
+  exit 1
+fi
 sudo docker compose ps
 DOMAIN="$(env_get DOMAIN)"
 # So anuncia HTTPS depois de conferir de FORA (51): health interno
@@ -369,7 +460,7 @@ DOMAIN="$(env_get DOMAIN)"
 echo "Conferindo o HTTPS de fora (https://$DOMAIN/api/health)..."
 https_ok=0
 for _ in $(seq 1 15); do
-  if curl -fsS --max-time 5 "https://$DOMAIN/api/health" >/dev/null 2>&1; then
+  if curl -q -fsS --max-time 5 "https://$DOMAIN/api/health" >/dev/null 2>&1; then
     https_ok=1
     break
   fi

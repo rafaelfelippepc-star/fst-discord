@@ -5,6 +5,9 @@ cd /d "%~dp0"
 setlocal EnableDelayedExpansion
 rem git nunca pede credencial no meio da ligacao (travaria a janela)
 set "GIT_TERMINAL_PROMPT=0"
+rem Rede travada nao pendura fetch/push do link p/ sempre (30)
+set "GIT_HTTP_LOW_SPEED_LIMIT=1"
+set "GIT_HTTP_LOW_SPEED_TIME=20"
 
 rem ============================================================
 rem  FST - MODO LINK: servidor + tunel HTTPS em 1 clique
@@ -102,10 +105,12 @@ if not defined FST_DONO_SENHA (
   rem Etapa D (57): leitura OCULTA via PowerShell SecureString -
   rem a senha de dono nao aparece na tela/print enquanto digita.
   set "DONO_TMP="
-  rem Prefixo OK: + eol= : senha comecando com ; ou espaco nao some
-  rem na captura do for /f (47), e digitou-mas-perdeu vira erro,
+  rem Prefixo OK: + delims= (SO delims, por ultimo): senha comecando
+  rem com ; ou espaco nao some na captura do for /f (47) e nada
+  rem trunca no meio ("delims= eol=" cortava no 1o espaco/e/o/l/=,
+  rem auditoria pos-2.21.2 grave); digitou-mas-perdeu vira erro,
   rem nunca "segue sem dono" em silencio.
-  for /f "delims= eol=" %%S in ('powershell -NoProfile -Command "$s=Read-Host 'Quer definir senha de dono agora? Digite (oculto) e Enter (ou so Enter para pular)' -AsSecureString; 'OK:' + [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))"') do set "DONO_TMP=%%S"
+  for /f "delims=" %%S in ('powershell -NoProfile -Command "$s=Read-Host 'Quer definir senha de dono agora? Digite (oculto) e Enter (ou so Enter para pular)' -AsSecureString; 'OK:' + [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))"') do set "DONO_TMP=%%S"
   if not defined DONO_TMP (
     echo [ERRO] Nao consegui ler a senha de dono ^(PowerShell indisponivel^).
     echo        Nao vou seguir sem dono em silencio: defina
@@ -135,6 +140,15 @@ if defined FST_DONO_SENHA (
     pause
     exit /b 1
   )
+)
+
+rem Senha fraca definida na mao (30): o link e publico na internet;
+rem avisa sem ecoar a senha e sem bloquear (a escolha e do dono).
+powershell -NoProfile -Command "if ($env:FST_SENHA.Length -lt 12) { exit 1 }"
+if errorlevel 1 echo [AVISO] A senha do servidor tem menos de 12 caracteres e o link fica publico na internet. Considere uma senha longa ^(ou apague FST_SENHA p/ gerar uma forte a cada ligacao^).
+if defined FST_DONO_SENHA (
+  powershell -NoProfile -Command "if ($env:FST_DONO_SENHA.Length -lt 12) { exit 1 }"
+  if errorlevel 1 echo [AVISO] A senha de DONO tem menos de 12 caracteres ^(poderes de moderacao^). Considere uma senha longa e diferente da do servidor.
 )
 
 echo Compilando o servidor ^(na primeira vez demora alguns minutos^)...
@@ -173,7 +187,7 @@ if "!CF_HASH_ATUAL!"=="!CF_SHA256!" (
   )
   set "CF_URL=https://github.com/cloudflare/cloudflared/releases/download/!CF_VERSAO!/cloudflared-windows-amd64.exe"
   if exist "ferramentas\cloudflared.exe.tmp" del "ferramentas\cloudflared.exe.tmp"
-  powershell -NoProfile -Command "try { Invoke-WebRequest -Uri $env:CF_URL -OutFile 'ferramentas\cloudflared.exe.tmp' -UseBasicParsing } catch { exit 1 }"
+  powershell -NoProfile -Command "try { Invoke-WebRequest -Uri $env:CF_URL -OutFile 'ferramentas\cloudflared.exe.tmp' -UseBasicParsing -TimeoutSec 120 } catch { exit 1 }"
   if errorlevel 1 set "TUNEL_OK=0"
   if not exist "ferramentas\cloudflared.exe.tmp" set "TUNEL_OK=0"
   set "CF_HASH_BAIXADO="
@@ -218,7 +232,7 @@ rem processo chamado fst", que podia ser outro e ser morto no lugar.
 set "SERVIDOR_OK=0"
 for /L %%i in (1,1,30) do (
   if "!SERVIDOR_OK!"=="0" (
-    curl -fs --max-time 2 -o nul "http://127.0.0.1:%PORTA%/api/health" && set "SERVIDOR_OK=1"
+    curl -q -fs --max-time 2 -o nul "http://127.0.0.1:%PORTA%/api/health" && set "SERVIDOR_OK=1"
     if "!SERVIDOR_OK!"=="0" timeout /t 1 /nobreak >nul
   )
 )
@@ -310,7 +324,7 @@ if defined LINK (
   set "LINK_OK=0"
   for /L %%i in (1,1,15) do (
     if "!LINK_OK!"=="0" (
-      curl -fs --max-time 3 -o nul "!LINK!/api/health" && set "LINK_OK=1"
+      curl -q -fs --max-time 3 -o nul "!LINK!/api/health" && set "LINK_OK=1"
       if "!LINK_OK!"=="0" timeout /t 1 /nobreak >nul
     )
   )

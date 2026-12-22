@@ -66,7 +66,7 @@ if not exist package-lock.json (
   pause
   exit /b 1
 )
-call npm ci
+call npm ci --fetch-timeout=120000 --fetch-retries=2
 if errorlevel 1 (
   echo.
   echo [ERRO] O npm ci falhou. Copie as mensagens acima e mande

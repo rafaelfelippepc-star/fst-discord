@@ -4,6 +4,9 @@ title FST - preparar GitHub
 cd /d "%~dp0"
 setlocal EnableDelayedExpansion
 set "GIT_TERMINAL_PROMPT=0"
+rem Rede travada nao pendura ls-remote/fetch/push p/ sempre (30)
+set "GIT_HTTP_LOW_SPEED_LIMIT=1"
+set "GIT_HTTP_LOW_SPEED_TIME=20"
 
 echo ==================================================
 echo   FST no GitHub + atualizacao automatica do app
@@ -59,7 +62,7 @@ if not exist "%CHAVE_DIR%\updater.key" (
   pushd desktop
   if not exist node_modules (
     rem npm ci: exatamente o package-lock.json (item 84)
-    call npm ci
+    call npm ci --fetch-timeout=120000 --fetch-retries=2
     if errorlevel 1 (
       echo [ERRO] Nao consegui instalar as dependencias do app.
       popd

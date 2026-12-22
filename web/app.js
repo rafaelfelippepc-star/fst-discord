@@ -99,7 +99,7 @@ function avatarUrlFor(name) {
 function avatarHtml(name, cls = "avatar", avatarUrl) {
   const url = safeMediaUrl(avatarUrl || avatarUrlFor(name), "image");
   if (url) return `<div class="${cls}"><img src="${escapeHtml(url)}" alt=""></div>`;
-  const initial = escapeHtml(String(name || "?").trim().charAt(0) || "?");
+  const initial = escapeHtml(avatarInitial(name)); // pós-2.21.2 (18)
   return `<div class="${cls}" style="background:${colorFor(name)}">${initial}</div>`;
 }
 function statusDotHtml(status) {
@@ -293,6 +293,9 @@ function askText(title, initial = "", hint = "") {
     const box = $("ask-modal"), input = $("ask-input");
     if (!box || !input) { resolve(null); return; }
     $("ask-title").textContent = title;
+    // pós-2.21.2 (20): campo dinâmico com o rótulo da pergunta
+    input.setAttribute("aria-label",
+      String(title || "Resposta").replace(/:\s*$/, ""));
     const hintEl = $("ask-hint");
     hintEl.textContent = hint || "";
     hintEl.classList.toggle("hidden", !hint);
@@ -527,6 +530,172 @@ function dmSearchAcceptPlan(current, msg) {
   return String(current.nick || "").toLowerCase() ===
       String(msg.nick || "").toLowerCase() &&
     String(current.query || "") === String(msg.query || "");
+}
+// Auditoria pós-2.21.2 (2): espaço com ação local (botão, link,
+// linha/mensagem/quadro focável, campo…) NÃO alterna o YouTube
+// junto — antes só BUTTON/campo eram excluídos e o espaço fazia as
+// duas coisas (ex.: abria ações da mensagem E pausava p/ todos).
+const SPACE_LOCAL_ACTION_SELECTOR =
+  "button, a[href], input, textarea, select, summary, label, " +
+  "[role='button'], [role='tab'], [role='menuitem'], " +
+  "[role='checkbox'], [role='radio'], [role='switch'], " +
+  "[role='slider'], [tabindex], [contenteditable]";
+function ytSpaceShouldToggle(opts = {}) {
+  if (opts.code !== "Space" || opts.repeat || opts.ctrlKey ||
+      opts.metaKey || opts.altKey) return false;
+  if (!opts.hasCurrent || !opts.watching) return false;
+  // espaço já é atalho da pessoa (PTT/mutar/ensurdecer): é dele
+  return !opts.localAction && !opts.shortcutSpace;
+}
+// Auditoria pós-2.21.2 (16): Home/End do seletor de emoji são da
+// linha da GRADE atual (categoria), não do índice global — as
+// categorias não têm múltiplo das colunas e o Home/End caía no
+// meio da linha/categoria anterior. Setas/Page seguem globais.
+function emojiPanelNextIndex(current, key, cols, total,
+    gridStart, gridCount) {
+  const start = Math.max(0, Math.floor(Number(gridStart) || 0));
+  const count = Math.max(0, Math.floor(Number(gridCount) || 0));
+  if ((key === "Home" || key === "End") && count > 0) {
+    const local = Math.min(count - 1,
+      Math.max(0, Math.floor(Number(current) || 0) - start));
+    return start + emojiGridNextIndex(local, key, cols, count);
+  }
+  return emojiGridNextIndex(current, key, cols, total);
+}
+// Auditoria pós-2.21.2 (18): inicial do avatar é o primeiro
+// grafema inteiro — charAt(0) partia emoji (surrogate/ZWJ) no meio.
+function avatarInitial(name) {
+  const text = String(name || "").trim();
+  if (!text) return "?";
+  let first = "";
+  try {
+    if (typeof Intl !== "undefined" && Intl.Segmenter) {
+      const seg = new Intl.Segmenter(undefined,
+        { granularity: "grapheme" });
+      first = seg.segment(text)[Symbol.iterator]().next().value.segment;
+    }
+  } catch { first = ""; }
+  if (!first) first = [...text][0] || "?";
+  return first.toUpperCase();
+}
+// Auditoria pós-2.21.2 (15): canais do admin na ordem da barra
+// lateral (tipo, categoria pela POSIÇÃO dela, posição do canal) —
+// antes ordenava pelo UUID da categoria, ordem sem sentido.
+function adminChannelsOrdered(channels, categories) {
+  const cats = [...(categories || [])].sort((a, b) =>
+    (a.position || 0) - (b.position || 0) ||
+    String(a.name || "").localeCompare(String(b.name || "")));
+  const rank = new Map(cats.map((c, i) => [c.id, i]));
+  const catRank = (c) => rank.has(c.category_id)
+    ? rank.get(c.category_id) : -1; // sem categoria/desconhecida: antes
+  return [...(channels || [])].sort((a, b) =>
+    String(a.type || "").localeCompare(String(b.type || "")) ||
+    catRank(a) - catRank(b) ||
+    (a.position || 0) - (b.position || 0) ||
+    String(a.name || "").localeCompare(String(b.name || "")));
+}
+// Auditoria pós-2.21.2 (22): aplicar-na-hora das configurações só
+// p/ ajuste de verdade. Senha de dono, código pessoal e arquivo
+// (foto/banner) têm fluxo/botão próprios — o change deles rodava o
+// aplicar inteiro (mic, dispositivos, "Aplicado") à toa.
+const SETTINGS_INSTANT_EXCLUDED = new Set([
+  "set-nick", "set-activity", "set-bio", "set-game-extra",
+  "set-dono-senha", "set-pin-current", "set-pin-new",
+  "set-avatar-input", "set-banner-input",
+]);
+function settingsInstantApply(id) {
+  return typeof id === "string" && id.startsWith("set-") &&
+    !SETTINGS_INSTANT_EXCLUDED.has(id);
+}
+// Auditoria pós-2.21.2 (11): foto/banner/ícone decodificavam sem
+// limite nenhum (arquivo gigante ou imagem-bomba travava a aba
+// antes de reduzir p/ 256px). Teto do arquivo de origem, das
+// dimensões lidas do CABEÇALHO (antes de decodificar) e conferência
+// de novo já decodificada (cabeçalho ilegível não passa direto).
+const PROFILE_IMAGE_SOURCE_MAX_BYTES = 32 * 1024 * 1024;
+const PROFILE_IMAGE_MAX_SIDE = 12000;
+const PROFILE_IMAGE_MAX_PIXELS = 40 * 1000 * 1000;
+function profileImageSourceCheck(file) {
+  const name = String((file && file.name) || "");
+  const ext = name.includes(".")
+    ? name.split(".").pop().toLowerCase() : "";
+  if (!["png", "jpg", "jpeg", "webp"].includes(ext))
+    return { ok: false,
+      error: "A imagem precisa ser png, jpg ou webp." };
+  const size = Number(file && file.size) || 0;
+  if (!size) return { ok: false, error: `"${name}" está vazio.` };
+  if (size > PROFILE_IMAGE_SOURCE_MAX_BYTES)
+    return { ok: false, error: `"${name}" tem ${formatBytes(size)} — ` +
+      "o limite para foto/banner/ícone é 32 MB." };
+  return { ok: true };
+}
+function decodedImageSizeCheck(width, height) {
+  const w = Math.floor(Number(width) || 0);
+  const h = Math.floor(Number(height) || 0);
+  if (w <= 0 || h <= 0)
+    return { ok: false, error: "Não consegui ler essa imagem." };
+  if (w > PROFILE_IMAGE_MAX_SIDE || h > PROFILE_IMAGE_MAX_SIDE ||
+      w * h > PROFILE_IMAGE_MAX_PIXELS)
+    return { ok: false, error: `Essa imagem é grande demais ` +
+      `(${w}×${h}) — escolha uma de até ` +
+      `${PROFILE_IMAGE_MAX_SIDE}px por lado e 40 megapixels.` };
+  return { ok: true };
+}
+// Dimensões do cabeçalho PNG/JPEG/WebP sem decodificar a imagem.
+// null = não deu p/ ler (quem chama confere após decodificar).
+function imageHeaderSize(bytes) {
+  const b = bytes instanceof Uint8Array ? bytes
+    : new Uint8Array(bytes || []);
+  const u16be = (o) => (b[o] << 8) | b[o + 1];
+  const u32be = (o) => ((b[o] << 24) | (b[o + 1] << 16) |
+    (b[o + 2] << 8) | b[o + 3]) >>> 0;
+  const u16le = (o) => b[o] | (b[o + 1] << 8);
+  const u24le = (o) => b[o] | (b[o + 1] << 8) | (b[o + 2] << 16);
+  const u32le = (o) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) |
+    (b[o + 3] << 24)) >>> 0;
+  const ascii = (o, n) => String.fromCharCode(...b.slice(o, o + n));
+  // PNG: assinatura + IHDR (largura/altura BE nos bytes 16..24)
+  if (b.length >= 24 && b[0] === 0x89 && ascii(1, 3) === "PNG" &&
+      ascii(12, 4) === "IHDR")
+    return { width: u32be(16), height: u32be(20) };
+  // WebP: RIFF....WEBP + VP8X/VP8L/VP8
+  if (b.length >= 30 && ascii(0, 4) === "RIFF" &&
+      ascii(8, 4) === "WEBP") {
+    const kind = ascii(12, 4);
+    if (kind === "VP8X")
+      return { width: u24le(24) + 1, height: u24le(27) + 1 };
+    if (kind === "VP8L" && b[20] === 0x2f) {
+      const bits = u32le(21);
+      return { width: (bits & 0x3fff) + 1,
+               height: ((bits >> 14) & 0x3fff) + 1 };
+    }
+    if (kind === "VP8 " && b[23] === 0x9d && b[24] === 0x01 &&
+        b[25] === 0x2a)
+      return { width: u16le(26) & 0x3fff,
+               height: u16le(28) & 0x3fff };
+    return null;
+  }
+  // JPEG: anda pelos marcadores até um SOF (não é DHT/JPG/DAC)
+  if (b.length >= 4 && b[0] === 0xff && b[1] === 0xd8) {
+    let o = 2;
+    while (o + 9 <= b.length) {
+      if (b[o] !== 0xff) return null;
+      let marker = b[o + 1];
+      while (marker === 0xff && o + 2 < b.length) {
+        o++; marker = b[o + 1];
+      }
+      if (marker === 0xd8 || marker === 0x01 ||
+          (marker >= 0xd0 && marker <= 0xd7)) { o += 2; continue; }
+      if (marker === 0xd9 || marker === 0xda) return null;
+      const len = u16be(o + 2);
+      if (len < 2) return null;
+      if (marker >= 0xc0 && marker <= 0xcf &&
+          marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc)
+        return { width: u16be(o + 7), height: u16be(o + 5) };
+      o += 2 + len;
+    }
+  }
+  return null;
 }
 // 2.20.0 (60): geração de upload — só a tentativa mais recente do
 // mesmo apelido aplica foto/banner; limpar/trocar invalida as velhas.
@@ -1260,6 +1429,24 @@ function screenCardShape({ isMe, presenceScreen, hasStream, notWatching, pending
   if (hasStream) return (!isMe && notWatching) ? "not" : "video";
   if (!isMe && presenceScreen) return pending ? "pending" : "not";
   return "avatar";
+}
+// Barra flutuante "localhost:3000 está compartilhando uma janela.
+// Parar compartilhamento / Ocultar": é do Chromium (Chrome no
+// navegador, WebView2 no app de PC), desenhada FORA da página — nem
+// a página nem o app conseguem removê-la por API suportada (no
+// Windows o getDisplayMedia nem passa pelo handler de permissão do
+// Tauri/wry: o WebView2 não tem kind de captura de tela; mexer na
+// janela dela na mão já derrubou app alheio). O caminho honesto:
+// "Ocultar" recolhe a barra e o parar mora no FST — o botão de tela
+// vira "Parar transmissão" e o próprio quadro tem botão Parar.
+// Parar pela barra também sincroniza (vtrack.onended -> stopScreen).
+function screenButtonLabel({ sharing, canScreen }) {
+  if (sharing) return "Parar transmissão";
+  return canScreen ? "Compartilhar tela"
+    : "Sem permissão de compartilhar tela nesta sala";
+}
+function screenBarHint() {
+  return "A barrinha \"está compartilhando\" é do Chrome/WebView2 e o FST não consegue tirar ela da tela: clique em Ocultar nela p/ recolher. P/ parar, use o botão Parar no seu quadro ou o botão de tela (agora \"Parar transmissão\"); parar pela barrinha também funciona e sincroniza.";
 }
 // YouTube fechado localmente NÃO pode manter player vivo: só carrega/
 // cria o iframe quando a pessoa quer ver e há vídeo no servidor.
@@ -5317,6 +5504,33 @@ async function fetchJsonComPrazo(url, opts, kind, sinalExterno) {
   }, sinalExterno);
 }
 
+// Sessão de anexo (item 24): o link /uploads/<id> sozinho não
+// entrega mais nada. O welcome/owner_ok traz token de uso único;
+// aqui ele vira cookie HttpOnly que <img>/<video>/download mandam
+// sozinhos. Imagem do welcome que pediu antes do cookie existir
+// tenta de novo uma vez depois da troca.
+let uploadSessionReady = null;
+function refreshUploadSession(token) {
+  if (!token) return uploadSessionReady;
+  uploadSessionReady = fetchComPrazo("/api/upload-session", {
+    method: "POST",
+    headers: { "X-FST-Upload-Token": String(token) },
+    credentials: "same-origin",
+  }, "config").then((r) => r.ok).catch(() => false);
+  return uploadSessionReady;
+}
+document.addEventListener("error", (ev) => {
+  const el = ev.target;
+  if (!el || el.tagName !== "IMG" || !uploadSessionReady) return;
+  const src = el.getAttribute("src") || "";
+  if (!src.startsWith("/uploads/") || el.dataset.fstUploadRetry) return;
+  el.dataset.fstUploadRetry = "1";
+  uploadSessionReady.then((ok) => {
+    if (ok && el.isConnected)
+      el.src = src + (src.includes("?") ? "&" : "?") + "fst_retry=1";
+  });
+}, true);
+
 async function loadConfig() {
   try {
     const { data: cfg } = await fetchJsonComPrazo("/api/config", {}, "config");
@@ -5486,6 +5700,7 @@ function handleServerEvent(msg) {
   switch (msg.event) {
     case "welcome": {
       state.authed = true;
+      refreshUploadSession(msg.upload_session_token);
       lastWatchSent = ""; // watch_state vai de novo para a sessão nova
       ensureOwnerState(msg.name); // rascunho/leitura deste apelido (64)
       if (pendingLogin) {
@@ -5892,6 +6107,7 @@ function handleServerEvent(msg) {
       renderOwnerAdmin();
       break;
     case "pin_updated":
+      refreshUploadSession(msg.upload_session_token);
       state.hasPin = !!msg.has_pin;
       if (pendingPinUpdate !== null) {
         finishPinUpdate(true); // confirmação chegou: agora sim grava
@@ -6483,6 +6699,7 @@ function handleServerEvent(msg) {
         playSoundboard(msg.sound, msg.from_name, msg.from_id === state.clientId);
       break;
     case "owner_ok":
+      refreshUploadSession(msg.upload_session_token);
       if (pendingOwnerLogin !== null) {
         state.donoSenha = pendingOwnerLogin;
         try { fstSessionStorage.setItem("fst-dono-senha", pendingOwnerLogin); } catch {}
@@ -6503,6 +6720,7 @@ function handleServerEvent(msg) {
       renderMessages(false); // preserva rolagem/edição/spoiler (2.7.0)
       break;
     case "owner_action_ok":
+      refreshUploadSession(msg.upload_session_token);
       if (msg.message) toast("👑 " + msg.message);
       applyPendingFieldClears(msg.action); // item 79
       if (msg.action === "set_server_password" && pendingServerPassword !== null) {
@@ -6803,7 +7021,7 @@ function updateMyPanel() {
     av.innerHTML = `<img src="${escapeHtml(safeMediaUrl(prof.avatar, "image"))}" alt="">`;
     av.style.background = "transparent";
   } else {
-    av.textContent = (state.name || "?").charAt(0).toUpperCase();
+    av.textContent = avatarInitial(state.name); // pós-2.21.2 (18)
     av.style.background = colorFor(state.name);
   }
   $("my-name").innerHTML = nameHtml(state.name || "Convidado", state.isOwner);
@@ -8224,7 +8442,7 @@ function startEditMessage(div, m, restore = null) {
   const lines = String(initial).split("\n").length;
   div.dataset.editOriginal = m.content || "";
   body.innerHTML = `<div class="msg-edit-box">
-      <textarea rows="${Math.min(8, Math.max(2, lines))}"></textarea>
+      <textarea rows="${Math.min(8, Math.max(2, lines))}" aria-label="Editar mensagem"></textarea>
       <div class="msg-edit-actions">
         <button class="btn-small" data-save>Salvar</button>
         <button class="btn-small" data-cancel>Cancelar</button>
@@ -9322,7 +9540,7 @@ function renderSearchPanel(forceRefresh = false) {
             <div class="p-head"><b>${escapeHtml(messageAuthorName(m))}</b> · ${formatTime(m.timestamp)}</div>
             <div class="p-text">${m.content ? highlightSnippet(m.content, query)
               : escapeHtml(m.attachment ? "[anexo: " + m.attachment.name + "]" : "")}</div>
-          </div>
+          </div></button>
         </div>`).join("")
         : `<p class="panel-empty">Nada encontrado nesta conversa para “${escapeHtml(query)}”.</p>`);
     panel.classList.remove("hidden");
@@ -9867,7 +10085,10 @@ function openEmojiPanel(x, y, onPick) {
       const firstTop = gridBtns[0] ? gridBtns[0].offsetTop : btn.offsetTop;
       const cols = Math.max(1,
         gridBtns.filter((b) => b.offsetTop === firstTop).length);
-      const next = emojiGridNextIndex(i, e.key, cols, btns.length);
+      // pós-2.21.2 (16): Home/End dentro desta grade/categoria
+      const next = emojiPanelNextIndex(i, e.key, cols, btns.length,
+        gridBtns.length ? btns.indexOf(gridBtns[0]) : 0,
+        gridBtns.length);
       if (next < 0) return;
       e.preventDefault();
       const target = btns[next];
@@ -10771,17 +10992,44 @@ function renderSoundboard() {
 // aplica no perfil se o apelido trocou no meio.
 const avatarUploadGate = createGenerationGate();
 const bannerUploadGate = createGenerationGate();
-async function uploadAvatarFile(file) {
-  const generation = avatarUploadGate.begin();
-  const nickAtStart = state.name;
+// pós-2.21.2 (11): confere origem e dimensões do cabeçalho ANTES
+// de decodificar; já decodificada, confere de novo.
+async function loadProfileImage(file) {
+  const check = profileImageSourceCheck(file);
+  if (!check.ok) throw new Error(check.error);
+  try {
+    const head = new Uint8Array(
+      await file.slice(0, 262144).arrayBuffer());
+    const size = imageHeaderSize(head);
+    if (size) {
+      const dimCheck = decodedImageSizeCheck(size.width, size.height);
+      if (!dimCheck.ok) throw new Error(dimCheck.error);
+    }
+  } catch (e) {
+    if (e && /grande demais/.test(e.message || "")) throw e;
+    // cabeçalho ilegível: a conferência pós-decode abaixo decide
+  }
   const url = URL.createObjectURL(file);
   try {
     const img = await new Promise((res, rej) => {
       const i = new Image();
       i.onload = () => res(i);
-      i.onerror = rej;
+      i.onerror = () => rej(new Error("Não consegui ler essa imagem."));
       i.src = url;
     });
+    const dimCheck = decodedImageSizeCheck(
+      img.naturalWidth, img.naturalHeight);
+    if (!dimCheck.ok) throw new Error(dimCheck.error);
+    return img;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+async function uploadAvatarFile(file) {
+  const generation = avatarUploadGate.begin();
+  const nickAtStart = state.name;
+  try {
+    const img = await loadProfileImage(file); // pós-2.21.2 (11)
     const side = Math.min(img.naturalWidth, img.naturalHeight);
     const canvas = document.createElement("canvas");
     canvas.width = 256; canvas.height = 256;
@@ -10803,21 +11051,13 @@ async function uploadAvatarFile(file) {
     if (avatarUploadGate.isCurrent(generation) &&
         state.name === nickAtStart)
       toast("📸 " + (e.message || "Não consegui enviar a foto."), 6000);
-  } finally {
-    URL.revokeObjectURL(url);
   }
 }
 async function uploadBannerFile(file) {
   const generation = bannerUploadGate.begin();
   const nickAtStart = state.name;
-  const url = URL.createObjectURL(file);
   try {
-    const img = await new Promise((res, rej) => {
-      const i = new Image();
-      i.onload = () => res(i);
-      i.onerror = rej;
-      i.src = url;
-    });
+    const img = await loadProfileImage(file); // pós-2.21.2 (11)
     // recorta no formato do banner (800x240) e reduz aqui no navegador
     const targetRatio = 800 / 240;
     const ratio = img.naturalWidth / img.naturalHeight;
@@ -10848,24 +11088,23 @@ async function uploadBannerFile(file) {
     if (bannerUploadGate.isCurrent(generation) &&
         state.name === nickAtStart)
       toast("🖼️ " + (e.message || "Não consegui enviar o banner."), 6000);
-  } finally {
-    URL.revokeObjectURL(url);
   }
 }
 function refreshBannerPreview() {
   const el = $("set-banner-preview");
   if (!el) return;
-  const url = state.profile && state.profile.banner;
+  // pós-2.21.2 (19): prévia também passa pelo safeMediaUrl
+  const url = safeMediaUrl(state.profile && state.profile.banner, "image");
   el.innerHTML = url ? `<img src="${escapeHtml(url)}" alt="">` : "";
   el.classList.toggle("empty", !url);
 }
 function refreshAvatarPreview() {
   const el = $("set-avatar-preview");
   if (!el) return;
-  const url = state.profile && state.profile.avatar;
+  const url = safeMediaUrl(state.profile && state.profile.avatar, "image");
   if (url) { el.innerHTML = `<img src="${escapeHtml(url)}" alt="">`; el.style.background = "transparent"; }
   else {
-    el.textContent = (state.name || "?").charAt(0).toUpperCase();
+    el.textContent = avatarInitial(state.name); // pós-2.21.2 (18)
     el.style.background = colorFor(state.name);
   }
 }
@@ -11358,7 +11597,7 @@ function renderAdminPeople(snap) {
         : `<button class="btn-small" data-admin-act="server_deafen" data-person="${index}">Ensurdecer</button>`);
       if (p.voice_channels && p.voice_channels.length) {
         if (moveOptions) actions.push(
-          `<select data-admin-move-target="${index}" title="Mover para outra sala">${moveOptions}</select>` +
+          `<select data-admin-move-target="${index}" title="Mover para outra sala" aria-label="Mover ${escapeHtml(p.name)} para outra sala">${moveOptions}</select>` +
           `<button class="btn-small" data-admin-act="move" data-person="${index}">Mover</button>`);
         actions.push(`<button class="btn-small" data-admin-act="disconnect_voice" data-person="${index}">Sair da voz</button>`);
       }
@@ -11385,7 +11624,7 @@ function renderAdminPeople(snap) {
         <small>${escapeHtml(p.activity || statusLabel(p.status || "offline"))}${where}${seen}${banInfo}</small>
       </div>
       <div class="admin-actions">
-        ${state.isOwner ? `<select data-admin-role="${index}" title="Cargo de ${escapeHtml(p.name)}">${roleOptions}</select>` : ""}
+        ${state.isOwner ? `<select data-admin-role="${index}" title="Cargo de ${escapeHtml(p.name)}" aria-label="Cargo de ${escapeHtml(p.name)}">${roleOptions}</select>` : ""}
         ${actions.join("")}</div>
     </div>`;
   }).join("");
@@ -11437,9 +11676,9 @@ function renderAdminRoles(snap) {
         ${permCheckboxesHtml("role", index, perms, !state.isOwner)}
       </div>
       ${state.isOwner ? `<div class="admin-actions">
-        <input type="text" maxlength="24" value="${escapeHtml(r.name)}" data-role-name="${index}" title="Nome do cargo">
-        <input type="color" value="${escapeHtml(r.color)}" data-role-color="${index}" title="Cor do cargo">
-        <input type="number" min="-1000" max="1000" step="1" value="${r.position || 0}" data-role-position="${index}" title="Posição na hierarquia (maior = mais alto)" style="width:6.5em">
+        <input type="text" maxlength="24" value="${escapeHtml(r.name)}" data-role-name="${index}" title="Nome do cargo" aria-label="Nome do cargo ${escapeHtml(r.name)}">
+        <input type="color" value="${escapeHtml(r.color)}" data-role-color="${index}" title="Cor do cargo" aria-label="Cor do cargo ${escapeHtml(r.name)}">
+        <input type="number" min="-1000" max="1000" step="1" value="${r.position || 0}" data-role-position="${index}" title="Posição na hierarquia (maior = mais alto)" aria-label="Posição do cargo ${escapeHtml(r.name)} na hierarquia (maior = mais alto)" style="width:6.5em">
         <button class="btn-small" data-role-save="${index}">Salvar</button>
         <button class="btn-small danger" data-role-delete="${index}">🗑️ Apagar</button>
       </div>` : ""}
@@ -11668,6 +11907,7 @@ function renderAdminChannels(snap) {
   let html = `<h4>Categorias</h4>
     ${manage ? `<div class="admin-row-form">
       <input id="admin-new-category-name" type="text" maxlength="32"
+        aria-label="Nome da categoria nova"
         placeholder="Nome da categoria (ex.: Jogos, Conversa)" autocomplete="off">
       <button class="btn-small" id="admin-create-category">＋ Criar categoria</button>
     </div>` : ""}
@@ -11683,10 +11923,8 @@ function renderAdminChannels(snap) {
       </div>
     </div>`).join("");
   html += `<h4>Canais</h4>`;
-  const ordered = [...snap.channels].sort((a, b) =>
-    a.type.localeCompare(b.type) ||
-    String(a.category_id || "").localeCompare(String(b.category_id || "")) ||
-    (a.position || 0) - (b.position || 0));
+  // pós-2.21.2 (15): ordem da barra lateral, não UUID da categoria
+  const ordered = adminChannelsOrdered(snap.channels, snap.categories);
   html += ordered.map((c) => {
     const index = snap.channels.indexOf(c);
     const info = c.type === "text"
@@ -11705,7 +11943,7 @@ function renderAdminChannels(snap) {
       <div class="admin-actions">${manage ? `
         <button class="btn-small" data-admin-chan="up" data-channel="${index}" ${gi <= 0 ? "disabled" : ""} title="Mover para cima">⬆️</button>
         <button class="btn-small" data-admin-chan="down" data-channel="${index}" ${gi >= group.length - 1 ? "disabled" : ""} title="Mover para baixo">⬇️</button>
-        <select data-admin-chan-cat="${index}" title="Categoria do canal">
+        <select data-admin-chan-cat="${index}" title="Categoria do canal" aria-label="Categoria do canal ${escapeHtml(c.name)}">
           <option value="" ${!c.category_id ? "selected" : ""}>Sem categoria</option>
           ${cats.map((cat) => `<option value="${escapeHtml(cat.id)}" ${c.category_id === cat.id ? "selected" : ""}>📁 ${escapeHtml(cat.name)}</option>`).join("")}
         </select>
@@ -12000,14 +12238,8 @@ async function uploadServerIconFile(file) {
     toast("Entre como dono com a senha para trocar o ícone (Configurações → Dono do servidor).", 6000);
     return;
   }
-  const url = URL.createObjectURL(file);
   try {
-    const img = await new Promise((res, rej) => {
-      const i = new Image();
-      i.onload = () => res(i);
-      i.onerror = rej;
-      i.src = url;
-    });
+    const img = await loadProfileImage(file); // pós-2.21.2 (11)
     const side = Math.min(img.naturalWidth, img.naturalHeight);
     const canvas = document.createElement("canvas");
     canvas.width = 256; canvas.height = 256;
@@ -12030,8 +12262,6 @@ async function uploadServerIconFile(file) {
     if (adminIsOpen()) setTimeout(requestAdminSnapshot, 350);
   } catch (e) {
     toast("🖼️ " + (e.message || "Não consegui enviar o ícone."), 6000);
-  } finally {
-    URL.revokeObjectURL(url);
   }
 }
 function submitAdminPassword(kind, remove) {
@@ -12952,9 +13182,10 @@ function updateVoiceButtons() {
     const el = $(id);
     el.classList.toggle("on", !!voice.screenStream);
     el.disabled = !canScreen && !voice.screenStream;
-    setTip(el, canScreen || voice.screenStream
-      ? "Compartilhar tela"
-      : "Sem permissão de compartilhar tela nesta sala");
+    // transmitindo, o mesmo botão é o parar (a barra do
+    // Chrome/WebView2 não sai da tela; ver screenBarHint)
+    setTip(el, screenButtonLabel(
+      { sharing: !!voice.screenStream, canScreen }));
   }
   const prof = state.profile || {};
   $("my-status").textContent = voice.channelId
@@ -14058,10 +14289,12 @@ async function toggleScreen() {
   startPreviewLoop();
   voice.screenBitrateApplied = null;
   applyScreenBitrateBudget();
-  toast(`Transmitindo tela em ${$("screen-quality").value.replace("p", "p · ")}fps. Só recebe o vídeo quem clicar Assistir (a sala vê a prévia); cada espectador consome seu upload.`, 6000);
+  toast(`Transmitindo tela em ${$("screen-quality").value.replace("p", "p · ")}fps. Só recebe o vídeo quem clicar Assistir (a sala vê a prévia); cada espectador consome seu upload. ` +
+    screenBarHint(), 9000);
   const echoWarning = screenEchoWarning(
     voice.screenStream.getAudioTracks().length > 0);
-  if (echoWarning) setTimeout(() => toast(echoWarning, 9000), 6500);
+  // depois do toast de início (9s, com a dica da barrinha)
+  if (echoWarning) setTimeout(() => toast(echoWarning, 9000), 9500);
 }
 function stopScreen(notify) {
   voice.screenGen++; // abertura em voo não ressuscita a tela
@@ -14530,7 +14763,7 @@ function updateTileEl(el, c, shape) {
   if (previewImg) {
     const preview = layout.previews[c.peerId];
     const fresh = preview && Date.now() - preview.at < 12000;
-    const previewUrl = safeMediaUrl(preview.image, "image");
+    const previewUrl = safeMediaUrl(preview && preview.image, "image");
     if (fresh && previewUrl && previewImg.src !== previewUrl)
       previewImg.src = previewUrl;
     previewImg.classList.toggle("hidden", !fresh);
@@ -15653,7 +15886,7 @@ function refreshSettingsMobileProfile() {
   box.innerHTML =
     `<span class="settings-mobile-avatar">${safeMediaUrl(prof.avatar, "image")
       ? `<img src="${escapeHtml(safeMediaUrl(prof.avatar, "image"))}" alt="">`
-      : escapeHtml(name.charAt(0).toUpperCase())}</span>
+      : escapeHtml(avatarInitial(name))}</span>
      <span class="settings-mobile-who"><b>${escapeHtml(name)}</b><small class="status-${escapeHtml(statusClass)}">${escapeHtml(status)}</small></span>`;
 }
 
@@ -16345,7 +16578,7 @@ function callAvatarHtml(nick) {
   const prof = state.profiles[nick.toLowerCase()] || {};
   return safeMediaUrl(prof.avatar, "image")
     ? `<img src="${escapeHtml(safeMediaUrl(prof.avatar, "image"))}" alt="">`
-    : escapeHtml(nick.charAt(0).toUpperCase());
+    : escapeHtml(avatarInitial(nick));
 }
 function showCallModal(title, subtitle, incoming) {
   closeDrawerForOverlay("call");
@@ -17490,8 +17723,8 @@ function init() {
   // e campos de texto livre só no botão, p/ não trocar no meio.
   $("settings-modal").addEventListener("change", (e) => {
     const id = e.target && e.target.id;
-    if (!id || !id.startsWith("set-")) return;
-    if (["set-nick", "set-activity", "set-bio", "set-game-extra"].includes(id)) return;
+    // pós-2.21.2 (22): senha/código/arquivo têm fluxo próprio
+    if (!settingsInstantApply(id)) return;
     // 2.17.0 (item 27): falhou no meio, avisa — sem "Aplicado ✓"
     saveAndApplySettings({ instant: true, fromId: id }).catch((e) =>
       reportClientError("aplicar configurações", e));
@@ -17633,6 +17866,7 @@ function init() {
     const el = e.target.closest?.(
       ".channel[tabindex],.member[tabindex],[data-occupant][tabindex]," +
       "[data-cat-head][tabindex],.clickable-profile[tabindex]," +
+      "#my-avatar[tabindex]," + // pós-2.21.2 (21)
       "[data-spoiler][tabindex],.reply-quote[tabindex]," +
       ".panel-item[tabindex]");
     if (el && e.target === el) { e.preventDefault(); el.click(); }
@@ -17890,14 +18124,23 @@ function init() {
   // item 61: clique é o gesto que libera o autoplay; retoma na
   // posição do servidor e o aviso some quando tocar (PLAYING)
   $("yt-playpause").addEventListener("click", toggleYtPlayPause);
-  // espaço alterna p/ todos quando o YouTube está aberto e a pessoa
-  // não está digitando (nem num botão, onde espaço já clica)
+  // espaço alterna p/ todos quando o YouTube está aberto e o foco
+  // não está em nada com ação local própria (pós-2.21.2 (2): campo,
+  // botão/link e focáveis como mensagem/membro/quadro já usam o
+  // espaço — antes fazia a ação local E pausava o vídeo junto)
   document.addEventListener("keydown", (e) => {
-    if (e.code !== "Space" || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
-    if (!yt.server || !yt.server.current || !layout.ytWatching) return;
     const t = e.target;
-    if (t && (t.isContentEditable ||
-        ["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(t.tagName))) return;
+    const localAction = !!(t && (t.isContentEditable ||
+      (t.closest && t.closest(SPACE_LOCAL_ACTION_SELECTOR))));
+    if (!ytSpaceShouldToggle({
+      code: e.code, repeat: e.repeat, ctrlKey: e.ctrlKey,
+      metaKey: e.metaKey, altKey: e.altKey,
+      hasCurrent: !!(yt.server && yt.server.current),
+      watching: !!layout.ytWatching, localAction,
+      shortcutSpace: settings.muteCode === "Space" ||
+        settings.deafenCode === "Space" ||
+        (settings.mode === "ptt" && settings.pttCode === "Space"),
+    })) return;
     e.preventDefault();
     toggleYtPlayPause();
   });

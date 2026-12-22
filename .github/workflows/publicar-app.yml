@@ -36,8 +36,13 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 120
     steps:
+      # Pos-2.21.2 item 6: workflow_dispatch testa a TAG do input
+      # (a que compilar/assinar publicam), nao a branch escolhida
+      # na tela do dispatch — antes testava um commit e publicava
+      # outro. Push/PR seguem no ref padrao do checkout.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -58,12 +63,27 @@ jobs:
           if ($conf -ne $pkg -or $conf -ne $cargo -or $conf -ne $cargoApp) {
             throw "Versoes divergentes entre os arquivos"
           }
-          if ($env:GITHUB_REF -like 'refs/tags/v*') {
-            $tag = $env:GITHUB_REF_NAME.TrimStart('v')
+          if ($env:GITHUB_REF -like 'refs/tags/v*' -or
+              $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            if ($env:TAG_RELEASE -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+              throw "Tag invalida: $env:TAG_RELEASE"
+            }
+            $tag = $env:TAG_RELEASE.TrimStart('v')
             if ($tag -ne $conf) { throw "Tag v$tag nao bate com a versao $conf dos arquivos" }
           }
-      - name: Conferir updater (pubkey/endpoint, sem placeholder)
-        run: node PUBLICAR-VERSAO.mjs validar-updater
+      - name: Conferir updater (pubkey/endpoint x este repo, sem placeholder)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Item 7: endpoint/link-atual tem que apontar p/ ESTE repo
+          # (senao a release sai aqui e os apps buscam em outro).
+          # PR de fork nao publica release: so formato/chave.
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            node PUBLICAR-VERSAO.mjs validar-updater
+          } else {
+            node PUBLICAR-VERSAO.mjs validar-updater "${{ github.repository }}"
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Updater invalido" }
       - name: Lint de scripts (Node e PowerShell)
         shell: pwsh
         run: |
@@ -90,7 +110,7 @@ jobs:
           node testes-integracao.mjs
       - name: Instalar dependencias do app (npm ci)
         working-directory: desktop
-        run: npm ci
+        run: npm ci --fetch-timeout=120000 --fetch-retries=2
       - name: Conferir e testar o app de PC (cargo check/test --locked)
         working-directory: desktop/src-tauri
         run: |
@@ -106,6 +126,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
           persist-credentials: false
       - name: Lint de scripts shell
         run: |
@@ -129,6 +150,59 @@ jobs:
           # validate (a imagem nao tem entrypoint; repetir "caddy"
           # como comando vira "caddy caddy validate" e falha).
           docker compose run --rm --no-deps --entrypoint caddy caddy validate --config /etc/caddy/Caddyfile
+      - name: Subir fst+coturn do compose e conferir saude/TURN
+        env:
+          DOMAIN: fst.exemplo.invalid
+          FST_SENHA: senha-de-teste-ci
+          FST_DONO_SENHA: ""
+          TURN_PASS: "0000000000000000000000000000000000000000000000000000000000000000"
+          TURN_EXTERNAL_IP: 203.0.113.10
+        run: |
+          set -euo pipefail
+          # coturn.conf como o instalador gera: segredo 600 dono
+          # nobody (65534), usuario da imagem coturn. Sem isto o
+          # coturn nao le o segredo e a voz morre em silencio —
+          # config/build nao pegavam (pos-2.21.2 item 10).
+          printf 'static-auth-secret=%s\n' "$TURN_PASS" > coturn.conf
+          sudo chown 65534:65534 coturn.conf
+          chmod 600 coturn.conf
+          docker compose up -d --build fst coturn
+          saude=0
+          for i in $(seq 1 30); do
+            if docker compose exec -T fst curl -q -fsS --max-time 3 \
+                 http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
+              saude=1; break
+            fi
+            sleep 2
+          done
+          if [ "$saude" != "1" ]; then
+            docker compose ps; docker compose logs --tail 50 fst
+            echo "fst nao respondeu no compose"; exit 1
+          fi
+          # TURN ouvindo em TCP 3478 (network_mode host)
+          turn=0
+          for i in $(seq 1 15); do
+            if timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/3478' 2>/dev/null; then
+              turn=1; break
+            fi
+            sleep 2
+          done
+          if [ "$turn" != "1" ]; then
+            docker compose ps; docker compose logs --tail 50 coturn
+            echo "coturn nao ouve em 3478"; exit 1
+          fi
+          docker compose ps
+      - name: Derrubar compose de teste (limpeza)
+        if: always()
+        env:
+          DOMAIN: fst.exemplo.invalid
+          FST_SENHA: senha-de-teste-ci
+          FST_DONO_SENHA: ""
+          TURN_PASS: "0000000000000000000000000000000000000000000000000000000000000000"
+          TURN_EXTERNAL_IP: 203.0.113.10
+        run: |
+          docker compose down -v --remove-orphans || true
+          sudo rm -f coturn.conf
 
   compilar:
     # Build da release: SEM segredo de assinatura neste job.
@@ -164,7 +238,7 @@ jobs:
           if ($env:TAG_RELEASE.TrimStart('v') -ne $conf) {
             throw "Tag $env:TAG_RELEASE nao bate com a versao $conf dos arquivos"
           }
-          node PUBLICAR-VERSAO.mjs validar-updater
+          node PUBLICAR-VERSAO.mjs validar-updater "${{ github.repository }}"
           if ($LASTEXITCODE -ne 0) { throw "Updater invalido; nada compilado" }
       - name: Estado da release (retomada idempotente)
         id: estado
@@ -201,7 +275,7 @@ jobs:
       - name: Instalar dependencias do app (npm ci)
         if: steps.estado.outputs.ja_publicada != 'true'
         working-directory: desktop
-        run: npm ci
+        run: npm ci --fetch-timeout=120000 --fetch-retries=2
       - name: Compilar instalador NSIS (sem assinar)
         id: bundle
         if: steps.estado.outputs.ja_publicada != 'true'
@@ -268,10 +342,27 @@ jobs:
             --pattern "${{ needs.compilar.outputs.instalador }}" `
             --dir release-tmp --clobber
           if ($LASTEXITCODE -ne 0) { throw "Download do instalador da draft falhou" }
+      - name: Baixar release ja completa p/ conferir (retomada)
+        if: needs.compilar.outputs.ja_publicada == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Item 7: retomada "ja completa" tambem confere conteudo
+          # (assinatura x pubkey x bytes, latest.json x release),
+          # nao so os nomes dos assets.
+          New-Item -ItemType Directory -Force release-tmp | Out-Null
+          $versao = $env:TAG_RELEASE.TrimStart('v')
+          $instalador = "FST_${versao}_x64-setup.exe"
+          gh release download $env:TAG_RELEASE `
+            --pattern $instalador --pattern "$instalador.sig" `
+            --pattern 'latest.json' --dir release-tmp --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Download da release completa falhou" }
       - name: Instalar dependencias do app (npm ci)
         if: needs.compilar.outputs.ja_publicada != 'true'
         working-directory: desktop
-        run: npm ci
+        run: npm ci --fetch-timeout=120000 --fetch-retries=2
       - name: Assinar instalador (segredo so neste passo)
         if: needs.compilar.outputs.ja_publicada != 'true'
         shell: pwsh
@@ -306,6 +397,16 @@ jobs:
             "release-tmp/${{ needs.compilar.outputs.instalador }}.sig" `
             release-tmp/latest.json --clobber
           if ($LASTEXITCODE -ne 0) { throw "Upload de assinatura/latest.json falhou" }
+      - name: Conferir release ponta a ponta (assinatura/latest)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $versao = $env:TAG_RELEASE.TrimStart('v')
+          node PUBLICAR-VERSAO.mjs conferir-release $versao `
+            "${{ github.repository }}" release-tmp
+          if ($LASTEXITCODE -ne 0) {
+            throw "Release nao conferiu ponta a ponta; segue draft, nao vira latest"
+          }
       - name: Conferir release completa e promover a latest
         shell: pwsh
         env:
@@ -320,6 +421,17 @@ jobs:
           foreach ($esperado in $instalador, "$instalador.sig", 'latest.json') {
             if ($nomes -notcontains $esperado) {
               throw "Release incompleta (falta $esperado); segue draft, nao vira latest"
+            }
+          }
+          # Limpeza (item 29): asset estranho/velho (MSI antigo,
+          # instalador de outra versao) nao vai junto p/ latest.
+          foreach ($nome in $nomes) {
+            if ($nome -notin $instalador, "$instalador.sig", 'latest.json') {
+              Write-Host "Removendo asset estranho da release: $nome"
+              gh release delete-asset $env:TAG_RELEASE $nome --yes
+              if ($LASTEXITCODE -ne 0) {
+                throw "Nao consegui remover asset estranho $nome; segue draft"
+              }
             }
           }
           # Retomada de versao ANTIGA nao rebaixa o latest: se ja

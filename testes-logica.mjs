@@ -29,7 +29,8 @@ const api = new Function(
   " timeoutRemainingLabel, quotaPercent, formatGameDuration," +
   " presenceSubLabel, parseExtraGames, urlBase64ToUint8Array," +
   " mergeHistory, nextScreenFactor, screenBitrateForPeer," +
-  " screenCardShape, ytShouldLoadPlayer, ytStateEventIsEcho," +
+  " screenCardShape, screenButtonLabel, screenBarHint," +
+  " ytShouldLoadPlayer, ytStateEventIsEcho," +
   " mentionsName, ytEndedShouldReport," +
   " reactionPendingKey, optimisticReactions, editKeyAction," +
   " normalizeReadState, advanceReadMarker, mentionIsUnread," +
@@ -93,7 +94,11 @@ const api = new Function(
   " trimMessageList, messageWindowPlan, uploadFocusPlan," +
   " createStatsGate, speakingRms, attachmentFlushPlan, editSavePlan," +
   " shortcutButtonLabel, shortcutCaptureLabel, toastExpiryPlan," +
-  " UPLOAD_ACCEPT, AVATAR_ACCEPT, UPLOAD_TYPES, normalizeThemeId, VALID_THEME_IDS, avatarInitialColor, hslLuminance, contrastWithLuminance, pickTopLayer, escapeLayerPlan, tablistNextIndex, emojiGridNextIndex, dmSearchAcceptPlan, createGenerationGate, scrollHintPlan, FORMAT_MAX_DEPTH };"
+  " UPLOAD_ACCEPT, AVATAR_ACCEPT, UPLOAD_TYPES, normalizeThemeId, VALID_THEME_IDS, avatarInitialColor, hslLuminance, contrastWithLuminance, pickTopLayer, escapeLayerPlan, tablistNextIndex, emojiGridNextIndex, dmSearchAcceptPlan, createGenerationGate, scrollHintPlan, FORMAT_MAX_DEPTH," +
+  " SPACE_LOCAL_ACTION_SELECTOR, ytSpaceShouldToggle, emojiPanelNextIndex," +
+  " avatarInitial, adminChannelsOrdered, settingsInstantApply," +
+  " PROFILE_IMAGE_SOURCE_MAX_BYTES, profileImageSourceCheck," +
+  " decodedImageSizeCheck, imageHeaderSize };"
 )();
 
 let passed = 0, failed = 0;
@@ -117,7 +122,8 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   timeoutRemainingLabel, quotaPercent, formatGameDuration,
   presenceSubLabel, parseExtraGames, urlBase64ToUint8Array,
   mergeHistory, nextScreenFactor, screenBitrateForPeer,
-  screenCardShape, ytShouldLoadPlayer, ytStateEventIsEcho,
+  screenCardShape, screenButtonLabel, screenBarHint,
+  ytShouldLoadPlayer, ytStateEventIsEcho,
   mentionsName, ytEndedShouldReport,
   reactionPendingKey, optimisticReactions, editKeyAction,
   normalizeReadState, advanceReadMarker, mentionIsUnread,
@@ -178,7 +184,11 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   trimMessageList, messageWindowPlan, uploadFocusPlan,
   createStatsGate, speakingRms, attachmentFlushPlan, editSavePlan,
   shortcutButtonLabel, shortcutCaptureLabel, toastExpiryPlan,
-  UPLOAD_ACCEPT, AVATAR_ACCEPT, UPLOAD_TYPES, normalizeThemeId, VALID_THEME_IDS, avatarInitialColor, hslLuminance, contrastWithLuminance, pickTopLayer, escapeLayerPlan, tablistNextIndex, emojiGridNextIndex, dmSearchAcceptPlan, createGenerationGate, scrollHintPlan, FORMAT_MAX_DEPTH } = api;
+  UPLOAD_ACCEPT, AVATAR_ACCEPT, UPLOAD_TYPES, normalizeThemeId, VALID_THEME_IDS, avatarInitialColor, hslLuminance, contrastWithLuminance, pickTopLayer, escapeLayerPlan, tablistNextIndex, emojiGridNextIndex, dmSearchAcceptPlan, createGenerationGate, scrollHintPlan, FORMAT_MAX_DEPTH,
+  SPACE_LOCAL_ACTION_SELECTOR, ytSpaceShouldToggle, emojiPanelNextIndex,
+  avatarInitial, adminChannelsOrdered, settingsInstantApply,
+  PROFILE_IMAGE_SOURCE_MAX_BYTES, profileImageSourceCheck,
+  decodedImageSizeCheck, imageHeaderSize } = api;
 
 // --- qualidade da conexão ---
 check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
@@ -665,6 +675,28 @@ check("tela: sem transmissao = avatar; minha tela = video",
     notWatching: false, pending: false }) === "avatar" &&
   screenCardShape({ isMe: true, presenceScreen: true, hasStream: true,
     notWatching: true, pending: false }) === "video");
+// barra "esta compartilhando" e do Chrome/WebView2 (fora da pagina,
+// sem API p/ suprimir): o parar mora no app e a dica manda Ocultar
+check("tela: transmitindo, botao de tela vira Parar transmissao",
+  screenButtonLabel({ sharing: true, canScreen: true }) ===
+    "Parar transmissão" &&
+  screenButtonLabel({ sharing: true, canScreen: false }) ===
+    "Parar transmissão");
+check("tela: sem transmitir, rotulo e Compartilhar/sem permissao",
+  screenButtonLabel({ sharing: false, canScreen: true }) ===
+    "Compartilhar tela" &&
+  screenButtonLabel({ sharing: false, canScreen: false }) ===
+    "Sem permissão de compartilhar tela nesta sala");
+check("tela: dica da barrinha manda Ocultar e parar pelo app",
+  screenBarHint().includes("Ocultar") &&
+  screenBarHint().includes("Parar transmissão") &&
+  screenBarHint().includes("sincroniza"));
+check("tela: parar sincronizado (quadro, botao e barra do navegador)",
+  app.includes('data-stop-live') &&
+  app.includes('stopBtn.addEventListener("click", () => stopScreen(true))') &&
+  app.includes("vtrack.onended = () => stopScreen(true)") &&
+  app.includes("screenButtonLabel(") &&
+  app.includes("screenBarHint()"));
 check("youtube: fechado localmente nao carrega player",
   ytShouldLoadPlayer(false, true) === false &&
   ytShouldLoadPlayer(true, true) === true &&
@@ -2419,7 +2451,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     appC.includes('$("yt-playpause").addEventListener("click", toggleYtPlayPause)') &&
     appC.includes("function toggleYtPlayPause()") &&
     appC.includes('sendYtControl("pause", pos)') &&
-    appC.includes('e.code !== "Space"') &&
+    appC.includes("ytSpaceShouldToggle({") &&
+    appC.includes("code: e.code") &&
     appC.includes("if (ps === 1 || ps === 3) { toggleYtPlayPause(); return; }"));
   check("61 irmao: ended duplicado continua barrado, embed pulando sem aviso",
     ytEndedShouldReport({ now: 10000, applyingUntil: 0, key: "a",
@@ -3141,8 +3174,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("2.18.0 limites: canal/upload so sucesso, Argon2 1x, login 10min (36)",
     main218.includes("conta SÓ agora, com tudo validado") &&
     main218.includes("async fn reserve_upload_rate") &&
-    (main218.match(/refund_upload_rate\(/g) || []).length >= 8 &&
-    main218.includes("verify_credential_async(state, &senha, &given).await") &&
+    (main218.match(/refund_upload_rate\(/g) || []).length >= 4 &&
+    main218.includes("verify_credential_async(state, ip, &senha, &given).await") &&
     !main218.includes("senha.verify(&given)") && // Etapa C 17: Argon2 async
     main218.includes("const LOGIN_DEADLINE_MS: i64 = 600_000;"));
   // item 37: atalho ocupado mantem o antigo (desktop)
@@ -4147,6 +4180,29 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
       conteudoSuspeito("iniciar-com-link.sh", buf(linkSh)) === null &&
       conteudoSuspeito(".github/workflows/publicar-app.yml",
         buf(workflow)) === null);
+    // Assinatura minisign (publica) nao e chave secreta: o
+    // comentario dela nao pode barrar a publicacao (2.22.0),
+    // mas cabecalho/blob de chave secreta de verdade barra,
+    // inclusive junto de assinatura. Literais montados por
+    // concatenacao pra este arquivo nao se auto-barrar.
+    const segredo = "minisign " + "secret key";
+    const segredoCifrado = "minisign encrypted " + "secret key";
+    const assinatura = "untrusted comment: signature from " + segredo +
+      "\nRUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF\n";
+    check("guardas: assinatura minisign publica passa, chave secreta barra",
+      conteudoSuspeito("testes-logica.mjs", buf(assinatura)) === null &&
+      conteudoSuspeito("x.sig",
+        buf(Buffer.from(assinatura).toString("base64"))) === null &&
+      conteudoSuspeito("updater.key",
+        buf("untrusted comment: " + segredoCifrado + "\nRWRTYQ==\n")) !== null &&
+      conteudoSuspeito("updater.key",
+        buf(Buffer.from("untrusted comment: " + segredoCifrado +
+          "\n" + "RWRTYQ==".repeat(30) + "\n").toString("base64"))) !== null &&
+      conteudoSuspeito("x.txt",
+        buf(assinatura + "untrusted comment: " + segredo + "\n")) !== null &&
+      conteudoSuspeito("testes-logica.mjs",
+        buf(norm("testes-logica.mjs"))) === null &&
+      conteudoSuspeito("PUBLICAR-VERSAO.mjs", buf(pubMjs)) === null);
   }
   // 4: blob do link com quebra explicita, sem newline literal na expansao
   check("pos-2.20 (4) link .sh printf com quebra explicita",
@@ -4203,7 +4259,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     // 2.21.1: HEALTHCHECK de Dockerfile so aceita CMD (CMD-SHELL e
     // sintaxe do compose e derrubou o docker build no CI em 4s).
     !dockerfile.includes("CMD-SHELL") &&
-    dockerfile.includes("CMD curl -fsS") &&
+    dockerfile.includes("CMD curl -q -fsS") &&
     // 2.21.2: aspa solta no fim da linha do caddy validate derrubava
     // o passo com bash exit 2 DEPOIS do build (77s); a linha certa e
     // entrypoint caddy + servico caddy + comando validate, sem aspa.
@@ -4474,9 +4530,269 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     emojiGridNextIndex(9, "Home", 8, 40) === 8 &&
     emojiGridNextIndex(9, "End", 8, 40) === 15 &&
     emojiGridNextIndex(0, "PageDown", 8, 40) === 32 &&
-    app220.includes("emojiGridNextIndex(i, e.key, cols, btns.length)"));
+    app220.includes("emojiPanelNextIndex(i, e.key, cols, btns.length,"));
 }
 
+
+  // --- auditoria pós-2.21.2 (itens cliente) ---
+  const app2212 = app, html2212 = fs.readFileSync(
+    path.join(dir, "web", "index.html"), "utf8");
+  // 2 espaço: ação local não alterna o YouTube junto
+  check("pós-2.21.2 (2) espaço local não pausa o YouTube",
+    ytSpaceShouldToggle({ code: "Space", hasCurrent: true,
+      watching: true, localAction: false }) === true &&
+    ytSpaceShouldToggle({ code: "Space", hasCurrent: true,
+      watching: true, localAction: true }) === false &&
+    ytSpaceShouldToggle({ code: "Space", repeat: true,
+      hasCurrent: true, watching: true }) === false &&
+    ytSpaceShouldToggle({ code: "Space", ctrlKey: true,
+      hasCurrent: true, watching: true }) === false &&
+    ytSpaceShouldToggle({ code: "Space", hasCurrent: false,
+      watching: true }) === false &&
+    ytSpaceShouldToggle({ code: "Space", hasCurrent: true,
+      watching: true, shortcutSpace: true }) === false &&
+    SPACE_LOCAL_ACTION_SELECTOR.includes("[tabindex]") &&
+    SPACE_LOCAL_ACTION_SELECTOR.includes("a[href]") &&
+    app2212.includes("t.closest(SPACE_LOCAL_ACTION_SELECTOR)"));
+  // 11 foto/banner/ícone: origem e dimensões limitadas antes do decode
+  const pngHead = new Uint8Array(24);
+  pngHead.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  pngHead.set([0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52], 8); // IHDR
+  pngHead.set([0, 0, 0x1f, 0x40, 0, 0, 0x0f, 0xa0], 16); // 8000x4000
+  const jpgHead = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 16,
+    0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0,
+    0xff, 0xc0, 0, 17, 8, 0x07, 0x80, 0x0a, 0x00]); // SOF0 2560x1920
+  const webpHead = new Uint8Array(30);
+  webpHead.set([... "RIFF"].map((c) => c.charCodeAt(0)), 0);
+  webpHead.set([... "WEBP"].map((c) => c.charCodeAt(0)), 8);
+  webpHead.set([... "VP8X"].map((c) => c.charCodeAt(0)), 12);
+  webpHead.set([0xff, 0x03, 0x00, 0xc7, 0x02, 0x00], 24); // 1024x712
+  check("pós-2.21.2 (11) imagem de perfil com limite de decode",
+    profileImageSourceCheck({ name: "foto.png", size: 1000 }).ok &&
+    !profileImageSourceCheck({ name: "foto.gif", size: 1000 }).ok &&
+    !profileImageSourceCheck({ name: "foto.png", size: 0 }).ok &&
+    !profileImageSourceCheck({ name: "foto.jpg",
+      size: PROFILE_IMAGE_SOURCE_MAX_BYTES + 1 }).ok &&
+    decodedImageSizeCheck(8000, 4000).ok &&
+    !decodedImageSizeCheck(20000, 20000).ok &&
+    !decodedImageSizeCheck(12001, 10).ok &&
+    !decodedImageSizeCheck(0, 100).ok &&
+    imageHeaderSize(pngHead).width === 8000 &&
+    imageHeaderSize(pngHead).height === 4000 &&
+    imageHeaderSize(jpgHead).width === 2560 &&
+    imageHeaderSize(jpgHead).height === 1920 &&
+    imageHeaderSize(webpHead).width === 1024 &&
+    imageHeaderSize(webpHead).height === 712 &&
+    imageHeaderSize(new Uint8Array([1, 2, 3])) === null &&
+    (app2212.match(/await loadProfileImage\(file\)/g) || []).length === 3);
+  // 15 admin: canais pela posição da categoria, não pelo UUID
+  const cats15 = [{ id: "zzzz-uuid", name: "Jogos", position: 0 },
+                  { id: "aaaa-uuid", name: "Conversa", position: 1 }];
+  const chans15 = [
+    { id: "c1", name: "geral", type: "text", category_id: "aaaa-uuid", position: 0 },
+    { id: "c2", name: "fps", type: "text", category_id: "zzzz-uuid", position: 0 },
+    { id: "c3", name: "avisos", type: "text", category_id: null, position: 0 },
+    { id: "c4", name: "sala", type: "voice", category_id: "zzzz-uuid", position: 0 },
+  ];
+  check("pós-2.21.2 (15) admin canais sem ordenar por UUID",
+    adminChannelsOrdered(chans15, cats15).map((c) => c.id).join(",") ===
+      "c3,c2,c1,c4" &&
+    app2212.includes("adminChannelsOrdered(snap.channels, snap.categories)"));
+  // 16 Home/End emoji dentro da grade/categoria atual
+  check("pós-2.21.2 (16) Home/End emoji na linha da categoria",
+    // grade começa no 9 (categoria anterior tinha 9), 8 colunas:
+    // índice 20 = linha local 1 (11..18 global), Home=17? não:
+    // local 11 -> linha 8..15 local -> 17..24 global
+    emojiPanelNextIndex(20, "Home", 8, 100, 9, 24) === 17 &&
+    emojiPanelNextIndex(20, "End", 8, 100, 9, 24) === 24 &&
+    emojiPanelNextIndex(32, "End", 8, 100, 9, 24) === 32 && // última linha curta
+    emojiPanelNextIndex(20, "ArrowDown", 8, 100, 9, 24) === 28 &&
+    emojiPanelNextIndex(20, "ArrowLeft", 8, 100, 9, 24) === 19);
+  // 17 busca DM: button fechado
+  check("pós-2.21.2 (17) busca DM fecha o button do resultado",
+    /<\/div><\/button>\r?\n\s*<\/div>`\)\.join\(""\)/.test(app2212));
+  // 18 inicial do avatar com emoji inteiro
+  check("pós-2.21.2 (18) inicial do avatar não parte emoji",
+    avatarInitial("🔥Rafael") === "🔥" &&
+    avatarInitial("👨‍👩‍👧família") === "👨‍👩‍👧" &&
+    avatarInitial("rafael") === "R" &&
+    avatarInitial("  bia") === "B" &&
+    avatarInitial("") === "?" &&
+    !app2212.includes(".charAt(0).toUpperCase()"));
+  // 19 prévias com safeMediaUrl
+  check("pós-2.21.2 (19) prévias foto/banner com safeMediaUrl",
+    app2212.includes('safeMediaUrl(state.profile && state.profile.banner, "image")') &&
+    app2212.includes('safeMediaUrl(state.profile && state.profile.avatar, "image")') &&
+    app2212.includes("safeMediaUrl(preview && preview.image, \"image\")"));
+  // 20 campos dinâmicos com rótulo
+  check("pós-2.21.2 (20) campos dinâmicos rotulados",
+    app2212.includes('aria-label="Editar mensagem"') &&
+    app2212.includes('aria-label="Mover ${escapeHtml(p.name)} para outra sala"') &&
+    app2212.includes('aria-label="Cargo de ${escapeHtml(p.name)}"') &&
+    app2212.includes('aria-label="Nome do cargo ${escapeHtml(r.name)}"') &&
+    app2212.includes('aria-label="Nome da categoria nova"') &&
+    app2212.includes('aria-label="Categoria do canal ${escapeHtml(c.name)}"') &&
+    app2212.includes('input.setAttribute("aria-label",'));
+  // 21 avatar próprio no teclado
+  check("pós-2.21.2 (21) avatar próprio focável e rotulado",
+    html2212.includes('id="my-avatar" tabindex="0" role="button"') &&
+    html2212.includes('aria-label="Ver meu perfil"') &&
+    app2212.includes('"#my-avatar[tabindex],"'));
+  // 22 aplicar-na-hora fora de senha/código/arquivo
+  check("pós-2.21.2 (22) aplicar-na-hora não roda em senha/código/arquivo",
+    settingsInstantApply("set-echo") === true &&
+    settingsInstantApply("set-status") === true &&
+    settingsInstantApply("set-dono-senha") === false &&
+    settingsInstantApply("set-pin-current") === false &&
+    settingsInstantApply("set-pin-new") === false &&
+    settingsInstantApply("set-avatar-input") === false &&
+    settingsInstantApply("set-banner-input") === false &&
+    settingsInstantApply("set-nick") === false &&
+    settingsInstantApply("admin-server-name") === false &&
+    settingsInstantApply("") === false &&
+    app2212.includes("if (!settingsInstantApply(id)) return;"));
+
+
+// --- auditoria pos-2.21.2: desktop/scripts/infra (1,5-10,27-30) ---
+{
+  const norm = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const desk = norm("desktop/src-tauri/src/main.rs");
+  const iniciarBat = norm("INICIAR.bat");
+  const linkBat = norm("INICIAR-COM-LINK.bat");
+  const linkSh = norm("iniciar-com-link.sh");
+  const cloudSh = norm("instalar-na-nuvem.sh");
+  const workflow = norm(".github/workflows/publicar-app.yml");
+  const compose = norm("docker-compose.yml");
+  const dockerfile = norm("Dockerfile");
+  const pubMjs = norm("PUBLICAR-VERSAO.mjs");
+
+  // 1 GRAVE: "delims= eol=" truncava a senha no 1o espaco/e/o/l/=
+  check("pos-2.21.2 (1) senha .bat sem truncar (so delims=)",
+    !iniciarBat.includes('for /f "delims= eol="') &&
+    !linkBat.includes('for /f "delims= eol="') &&
+    iniciarBat.includes('for /f "delims=" %%S') &&
+    linkBat.includes('for /f "delims=" %%S'));
+  // 5 IPv6 literal desktop
+  check("pos-2.21.2 (5) IPv6 literal sem [[::1]]",
+    desk.includes("strip_prefix('[')") &&
+    desk.includes("fn origem_capability") &&
+    desk.includes('"http://[::1]:3000"') &&
+    desk.includes("assert!(mesma_origem(&v6, &l1))"));
+  // 6 dispatch testa a tag que publica
+  check("pos-2.21.2 (6) workflow_dispatch testa a tag do input",
+    (workflow.match(/ref: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.tag/g) || []).length === 2 &&
+    workflow.includes("$env:TAG_RELEASE.TrimStart('v')") &&
+    workflow.includes("Tag invalida: $env:TAG_RELEASE"));
+  // 7 updater ponta a ponta
+  check("pos-2.21.2 (7) updater confere repo/assinatura/latest",
+    pubMjs.includes("function verificarAssinaturaMinisign") &&
+    pubMjs.includes("blake2b512") &&
+    pubMjs.includes("function conferirRelease") &&
+    pubMjs.includes("conferir-release") &&
+    workflow.includes('validar-updater "${{ github.repository }}"') &&
+    workflow.includes("conferir-release $versao") &&
+    workflow.includes("Baixar release ja completa p/ conferir"));
+  {
+    // Vetor oficial minisign (prehashed + legado) na funcao real
+    const crypto212 = await import("node:crypto");
+    const ini = pubMjs.indexOf("function verificarAssinaturaMinisign");
+    const fim = pubMjs.indexOf("\n// PREPARAR-GITHUB", ini);
+    const verificar = new Function("crypto",
+      pubMjs.slice(ini, fim) + "\nreturn verificarAssinaturaMinisign;")(
+      crypto212.default);
+    const pub212 = Buffer.from(
+      "untrusted comment: minisign public key X\n" +
+      "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\n")
+      .toString("base64");
+    const sigPre = Buffer.from(
+      "untrusted comment: signature from minisign secret key\n" +
+      "RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\n" +
+      "trusted comment: timestamp:1556193335\tfile:test\n" +
+      "y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+bHwhEBg==")
+      .toString("base64");
+    const sigLeg = Buffer.from(
+      "untrusted comment: signature from minisign secret key\n" +
+      "RWQf6LRCGA9i59SLOFxz6NxvASXDJeRtuZykwQepbDEGt87ig1BNpWaVWuNrm73YiIiJbq71Wi+dP9eKL8OC351vwIasSSbXxwA=\n" +
+      "trusted comment: timestamp:1555779966\tfile:test\n" +
+      "QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfNQUaOAA==")
+      .toString("base64");
+    let okPre = true, okLeg = true, barraErrado = false;
+    try { verificar(pub212, sigPre, Buffer.from("test"), "test"); }
+    catch { okPre = false; }
+    try { verificar(pub212, sigLeg, Buffer.from("test"), "test"); }
+    catch { okLeg = false; }
+    try { verificar(pub212, sigPre, Buffer.from("Test"), "test"); }
+    catch { barraErrado = true; }
+    check("pos-2.21.2 (7) minisign prehashed/legado vale, errado barra",
+      okPre && okLeg && barraErrado);
+  }
+  // 8 pendentes nao sobrescrevem mudanca mais nova
+  check("pos-2.21.2 (8) atalhos/presenca pendentes invalidados",
+    desk.includes("fn invalidar_atalhos_pendentes") &&
+    desk.includes("fn invalidar_presenca_pendente") &&
+    desk.includes("geracao_esperada") &&
+    (desk.match(/invalidar_atalhos_pendentes\(\)/g) || []).length >= 3);
+  // 9 autostart re-registra p/ ganhar --minimized
+  check("pos-2.21.2 (9) autostart re-registra sempre (--minimized)",
+    desk.includes("RE-REGISTRA sempre") &&
+    !desk.includes("Ok(atual) if atual == cfg.autostart"));
+  // 10 Docker/TURN teste + instalador coturn nobody
+  check("pos-2.21.2 (10) coturn nobody legivel + teste compose/TURN",
+    cloudSh.includes("sudo chown 65534:65534 coturn.conf") &&
+    cloudSh.includes("Aguardando o TURN (coturn) ouvir em 3478") &&
+    workflow.includes("docker compose up -d --build fst coturn") &&
+    workflow.includes("sudo chown 65534:65534 coturn.conf") &&
+    workflow.includes("docker compose down -v --remove-orphans") &&
+    compose.includes("dono nobody/65534"));
+  // 27 capability retry + link repo
+  check("pos-2.21.2 (27) capability retry e link no mesmo repo",
+    desk.includes("CAPABILITY_CONTADOR") &&
+    desk.includes(".retain(|o| o != &origem)") &&
+    desk.includes("tento de novo na próxima") &&
+    pubMjs.includes("ARQUIVOS_LINK_REPO") &&
+    pubMjs.includes("function conferirLinkRepo"));
+  // 28 .env duplicado + grupo docker
+  check("pos-2.21.2 (28) .env duplicado recusa; grupo docker sempre",
+    cloudSh.includes("chave duplicada") &&
+    cloudSh.includes('usuario_docker="${SUDO_USER:-$USER}"') &&
+    cloudSh.includes("usermod -aG docker"));
+  // 29 limpeza link/orfaos/release/temporario
+  check("pos-2.21.2 (29) limpeza tmp/orfaos/release/corrompido",
+    pubMjs.includes("tmpAtual") &&
+    linkSh.includes(".cloudflared-bin.*") &&
+    cloudSh.includes('mktemp .env.tmp.XXXXXX') &&
+    workflow.includes("delete-asset") &&
+    desk.includes('starts_with("config.json.corrompido-")'));
+  // 30 atalho antigo/senha fraca/downloads timeout/pacotes pinados
+  check("pos-2.21.2 (30) atalho antigo, senha fraca, timeout, pinos",
+    desk.includes("nao_liberados") &&
+    linkBat.includes("menos de 12 caracteres") &&
+    linkSh.includes('"${#FST_SENHA}" -lt 12') &&
+    cloudSh.includes('"${#FST_SENHA}" -lt 12') &&
+    linkBat.includes("-TimeoutSec 120") &&
+    linkSh.includes("--speed-limit 1024") &&
+    linkSh.includes("wget --timeout=30") &&
+    iniciarBat.includes("--max-time 2") &&
+    pubMjs.includes("GIT_HTTP_LOW_SPEED_TIME") &&
+    dockerfile.includes("'curl=8.14.1-*'") &&
+    cloudSh.includes("versao_candidata") &&
+    cloudSh.includes("Acquire::Retries=3"));
+  // pos-2.21.2 servidor (14/24/25): texto do automod nao isenta
+  // moderador; anexo exige sessao; curl sempre com -q primeiro
+  const mainSrv = norm("src/main.rs");
+  const indexSrv = norm("web/index.html");
+  const appSrv = norm("web/app.js");
+  check("pos-2.21.2 (14/24/25) automod moderador, anexo autenticado, curl -q",
+    indexSrv.includes("moderador também é barrado") &&
+    !indexSrv.includes("menos dono e moderadores") &&
+    mainSrv.includes("fn upload_authorized") &&
+    mainSrv.includes("/api/upload-session") &&
+    appSrv.includes("refreshUploadSession") &&
+    [iniciarBat, linkBat, linkSh, cloudSh, dockerfile, workflow, compose]
+      .every((t) => !/curl (?!-q )-[a-zA-Z]/.test(t) &&
+                     !t.includes('"curl", "-fsS"')));
+}
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);

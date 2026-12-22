@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "fst-desktop"
-version = "2.21.2"
+version = "2.22.0"
 dependencies = [
  "serde",
  "serde_json",

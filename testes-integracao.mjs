@@ -27,6 +27,16 @@ const settle = (ms = 400) => sleep(Math.max(ms, 1000));
 async function fetchT(url, opts = {}) {
   return fetch(url, { ...opts, signal: AbortSignal.timeout(20000) });
 }
+// item 24: troca o token de uso único do welcome pelo cookie de
+// anexo; devolve o header Cookie p/ baixar /uploads
+async function uploadCookie(port, welcome) {
+  const r = await fetchT(`http://127.0.0.1:${port}/api/upload-session`, {
+    method: "POST",
+    headers: { "X-FST-Upload-Token": welcome?.upload_session_token || "" },
+  });
+  const setCookie = (r.headers.getSetCookie?.() || [])[0] || "";
+  return { status: r.status, cookie: setCookie.split(";")[0] };
+}
 function spawnServer(port, env = {}, dataFile) {
   const proc = spawn(BIN, [], {
     env: { ...process.env, FST_PORT: String(port), FST_DATA_FILE: dataFile, ...env },
@@ -440,7 +450,16 @@ async function doUpload(pathname, { name = "Rafa", userId = "user-r", filename, 
 // upload válido + servido
 const up1 = await doUpload("/api/upload", { filename: "print <b>.png", type: "image/png", body: PNG });
 check("upload png valido aceito", up1.status === 200 && up1.data.kind === "image" && !!up1.data.id, JSON.stringify(up1));
-const served = await fetchT(`http://127.0.0.1:3202${up1.data.url}`);
+check("anexo sem cookie nao entrega (link-bearer fechado)",
+  (await fetchT(`http://127.0.0.1:3202${up1.data.url}`)).status === 404);
+const cookieR = await uploadCookie(3202, wR);
+check("token do welcome vira cookie de anexo",
+  cookieR.status === 200 && cookieR.cookie.startsWith("fst_upload_session="),
+  JSON.stringify(cookieR));
+check("token de anexo e de uso unico",
+  (await uploadCookie(3202, wR)).status === 401);
+const served = await fetchT(`http://127.0.0.1:3202${up1.data.url}`,
+  { headers: { Cookie: cookieR.cookie } });
 const servedBytes = Buffer.from(await served.arrayBuffer());
 check("anexo servido com content-type e nosniff",
   served.ok && (served.headers.get("content-type") || "").includes("image/png") &&
@@ -514,6 +533,14 @@ const upTxt = await doUpload("/api/upload", { filename: "nota.txt", type: "text/
 B2.clear();
 R.send({ event: "dm_message", to: "Bia", content: "", attachment_id: upTxt.data.id });
 check("DM com anexo", !!(await B2.waitFor(m => m.event === "dm_message" && m.message.attachment?.name === "nota.txt")));
+const cookieB2 = await uploadCookie(3202, wB2);
+const cookieC2 = await uploadCookie(3202, wC2);
+check("anexo de DM baixa p/ participante com cookie",
+  (await fetchT(`http://127.0.0.1:3202${upTxt.data.url}`,
+    { headers: { Cookie: cookieB2.cookie } })).ok);
+check("anexo de DM nao baixa p/ terceiro autenticado",
+  (await fetchT(`http://127.0.0.1:3202${upTxt.data.url}`,
+    { headers: { Cookie: cookieC2.cookie } })).status === 404);
 
 // soundboard: sala recebe, fora não, cooldown
 R.send({ event: "voice_join", channel_id: "voz-geral" });
@@ -634,8 +661,10 @@ const dmHist = await R2.waitFor(m => m.event === "dm_history" && m.nick === "Bia
 check("apos reinicio: historico DM persiste (sob demanda)",
   !!dmHist && dmHist.messages.some(m => m.content === "oi, segredo") &&
   dmHist.messages.some(m => m.attachment?.name === "nota.txt"));
-check("apos reinicio: arquivo continua servido",
-  (await fetchT(`http://127.0.0.1:3202${up1.data.url}`)).ok);
+const cookieR2 = await uploadCookie(3202, wR2);
+check("apos reinicio: arquivo continua servido (com cookie novo)",
+  (await fetchT(`http://127.0.0.1:3202${up1.data.url}`,
+    { headers: { Cookie: cookieR2.cookie } })).ok);
 const B3 = new Client(3202, "Bia", "user-b2"); await B3.open();
 B3.send({ event: "hello", name: "Bia", user_id: "user-b2" });
 const wB3 = await B3.waitFor(m => m.event === "welcome");
@@ -1721,7 +1750,9 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   R.clear();
   R.send({ event: "owner_action", action: "cleanup_orphans", confirm: true });
   await R.waitFor(m => m.event === "owner_action_ok");
-  const ainda = await fetchT(`http://127.0.0.1:3214/uploads/${up2Data.id}`);
+  const cookie212 = await uploadCookie(3214, wR212);
+  const ainda = await fetchT(`http://127.0.0.1:3214/uploads/${up2Data.id}`,
+    { headers: { Cookie: cookie212.cookie } });
   check("2.12.0 cleanup preserva orfao recente", ainda.ok);
   // segunda instancia com mesmo data.json e recusada (item 50)
   const dup = spawnServer(3215, {}, s212.dataFile);
@@ -2101,7 +2132,8 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   check("2.18.0 criacao falha nao conta no limite de canais (36)",
     criado218?.channel?.name === "canal-do-ze218", JSON.stringify(criado218));
 
-  // item 36: upload invalido devolve a vaga (21 invalidos + 1 valido)
+  // item 12 pos-2.21.2: upload invalido CONSOME a vaga (repetir
+  // arquivo invalido/grande tem teto; antes devolvia e nao tinha)
   const PNG218 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC", "base64") // PNG 1x1 válido (Etapa C 83);
   const up218 = async (filename, type, body) => {
     const r = await fetchT("http://127.0.0.1:3219/api/upload", {
@@ -2122,8 +2154,8 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
     if (await up218("x.exe", "application/octet-stream",
         Buffer.from("MZ....")) === 400) invalidos218++;
   const valido218 = await up218("ok.png", "image/png", PNG218);
-  check("2.18.0 upload invalido nao consome vaga do teto (36)",
-    invalidos218 === 21 && valido218 === 200,
+  check("pos-2.21.2 upload invalido consome vaga do teto (12)",
+    invalidos218 === 20 && valido218 === 429,
     JSON.stringify({ invalidos218, valido218 }));
 
   // item 45: digitando no chat da voz sem permissao de falar na voz
@@ -2317,9 +2349,10 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
     body: Buffer.from("0123456789abcdef"),
   });
   const up220data = await up220.json().catch(() => ({}));
+  const cookie220 = await uploadCookie(3222, wBia220);
   const rangeResp = await fetchT(
     `http://127.0.0.1:3222${up220data.url}`,
-    { headers: { Range: "bytes=4-7" } });
+    { headers: { Range: "bytes=4-7", Cookie: cookie220.cookie } });
   const rangeBody = await rangeResp.text();
   check("2.20.0 download Range devolve trecho (70)",
     rangeResp.status === 206 && rangeBody === "4567" &&
@@ -2327,7 +2360,7 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
     `${rangeResp.status} ${rangeBody}`);
   const rangeFora = await fetchT(
     `http://127.0.0.1:3222${up220data.url}`,
-    { headers: { Range: "bytes=9999-" } });
+    { headers: { Range: "bytes=9999-", Cookie: cookie220.cookie } });
   check("2.20.0 download Range fora do arquivo e 416 (70)",
     rangeFora.status === 416, String(rangeFora.status));
 
