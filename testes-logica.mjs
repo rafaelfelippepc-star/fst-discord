@@ -4204,6 +4204,12 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     // sintaxe do compose e derrubou o docker build no CI em 4s).
     !dockerfile.includes("CMD-SHELL") &&
     dockerfile.includes("CMD curl -fsS") &&
+    // 2.21.2: aspa solta no fim da linha do caddy validate derrubava
+    // o passo com bash exit 2 DEPOIS do build (77s); a linha certa e
+    // entrypoint caddy + servico caddy + comando validate, sem aspa.
+    workflow.includes(
+      "docker compose run --rm --no-deps --entrypoint caddy caddy validate --config /etc/caddy/Caddyfile\n") &&
+    !workflow.includes("Caddyfile'") &&
     cloudSh.includes("docker-compose-plugin") &&
     cloudSh.includes("grep -v '^TURN_EXTERNAL_IP='"));
   // 78-81 baixos

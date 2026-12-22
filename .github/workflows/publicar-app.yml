@@ -125,7 +125,10 @@ jobs:
           docker build -t fst-ci .
           docker run --rm --entrypoint sh fst-ci -c 'command -v curl && ls -l /usr/local/bin/fst'
           # Caddyfile de verdade validado pela imagem pinada do compose.
-          docker compose run --rm --no-deps --entrypoint caddy caddy validate --config /etc/caddy/Caddyfile'
+          # Sintaxe: --entrypoint caddy + servico caddy + comando
+          # validate (a imagem nao tem entrypoint; repetir "caddy"
+          # como comando vira "caddy caddy validate" e falha).
+          docker compose run --rm --no-deps --entrypoint caddy caddy validate --config /etc/caddy/Caddyfile
 
   compilar:
     # Build da release: SEM segredo de assinatura neste job.
