@@ -66,7 +66,7 @@ if not exist package-lock.json (
   pause
   exit /b 1
 )
-call npm ci --fetch-timeout=120000 --fetch-retries=2
+call npm ci --ignore-scripts --fetch-timeout=120000 --fetch-retries=2
 if errorlevel 1 (
   echo.
   echo [ERRO] O npm ci falhou. Copie as mensagens acima e mande
@@ -83,7 +83,10 @@ echo https://visualstudio.microsoft.com/pt-br/visual-cpp-build-tools/
 echo.
 rem --no-sign: instalador local nao precisa de assinatura; quem assina
 rem as atualizacoes e o GitHub, com a chave guardada nos secrets.
-call npm run build -- --no-sign --bundles nsis
+rem Marca de tempo + instalador ESPERADO da versao (31): exe de
+rem versao velha sobrando na pasta nao prova build novo.
+powershell -NoProfile -Command "New-Item -ItemType File -Force -Path (Join-Path $env:TEMP 'fst-compilar-inicio.tmp') | Out-Null"
+call npm run build -- --no-sign --bundles nsis -- --locked
 if errorlevel 1 (
   echo.
   echo [ERRO] A compilacao falhou. Copie a mensagem de erro inteira
@@ -99,10 +102,22 @@ echo   src-tauri\target\release\bundle\nsis\
 echo   Abra a pasta, rode o .exe de instalacao e o app FST
 echo   aparece no menu Iniciar.
 echo ==================================================
-if not exist "src-tauri\target\release\bundle\nsis\*.exe" (
-  echo [ERRO] O instalador nao apareceu na pasta esperada.
+for /f "delims=" %%V in ('powershell -NoProfile -Command "(Get-Content -Raw 'src-tauri\tauri.conf.json' | ConvertFrom-Json).version"') do set "VERSAO_APP=%%V"
+set "INSTALADOR=src-tauri\target\release\bundle\nsis\FST_!VERSAO_APP!_x64-setup.exe"
+if not exist "!INSTALADOR!" (
+  echo [ERRO] O instalador da versao !VERSAO_APP! nao apareceu:
+  echo        !INSTALADOR!
+  echo        Instalador de versao velha na pasta nao vale.
   pause
   exit /b 1
 )
+powershell -NoProfile -Command "if ((Get-Item '!INSTALADOR!').LastWriteTime -lt (Get-Item (Join-Path $env:TEMP 'fst-compilar-inicio.tmp')).LastWriteTime) { exit 1 }"
+if errorlevel 1 (
+  echo [ERRO] O instalador !INSTALADOR! e anterior a esta compilacao
+  echo        ^(sobra de build velho^). Apague a pasta bundle\nsis e rode de novo.
+  pause
+  exit /b 1
+)
+echo Instalador conferido: !INSTALADOR!
 start "" "src-tauri\target\release\bundle\nsis"
 pause

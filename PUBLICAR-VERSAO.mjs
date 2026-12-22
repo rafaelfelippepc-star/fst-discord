@@ -99,7 +99,15 @@ function semComentarioAssinaturaMinisign(texto) {
   return texto.replace(/signature from minisign secret key/gi, "");
 }
 function conteudoSuspeito(rel, buf) {
-  const texto = buf.toString("latin1");
+  // UTF-16 (Bloco de Notas "Unicode"): cabecalho de chave com NUL
+  // entre as letras escapava da varredura em latin1.
+  let texto = buf.toString("latin1");
+  if (buf.length >= 2 &&
+      ((buf[0] === 0xff && buf[1] === 0xfe) ||
+       (buf[0] === 0xfe && buf[1] === 0xff) ||
+       buf.subarray(0, Math.min(buf.length, 512)).includes(0))) {
+    texto += "\n" + buf.toString("utf16le").replace(/\0/g, "");
+  }
   if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(texto)) {
     return "cabecalho de chave privada";
   }
@@ -129,6 +137,26 @@ function conteudoSuspeito(rel, buf) {
   }
   if (/\b(?:ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})\b/.test(texto)) {
     return "token do GitHub gravado em arquivo";
+  }
+  // Tokens conhecidos de outros servicos (pos-2.22 item 25): a
+  // varredura so conhecia GitHub/minisign/senha FST; chave AWS,
+  // npm, Slack, Cloudflare/ngrok gravada num arquivo publicavel
+  // (ou num LEIA-ME rastreado) passava direto p/ o repo publico.
+  const TOKENS = [
+    [/\bAKIA[0-9A-Z]{16}\b/, "chave de acesso AWS"],
+    [/\bnpm_[A-Za-z0-9]{30,}\b/, "token do npm"],
+    [/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/, "token do Slack"],
+    [/\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}\b/, "chave de API (sk-)"],
+    [/\bAIza[0-9A-Za-z_-]{30,}\b/, "chave de API do Google"],
+    [/\bglpat-[A-Za-z0-9_-]{20,}\b/, "token do GitLab"],
+    [/\bpypi-[A-Za-z0-9_-]{30,}\b/, "token do PyPI"],
+    [/(?:authtoken|api[_-]?token|cloudflare[_-]?api[_-]?token)\s*[:=]\s*["']?[A-Za-z0-9_-]{32,}/i,
+     "token de servico (authtoken/api-token) gravado"],
+    [/TAURI_SIGNING_PRIVATE_KEY_PASSWORD\s*[:=]\s*["']?(?!\$\{\{)([^\s"']{4,})/,
+     "senha da chave de assinatura gravada"],
+  ];
+  for (const [re, motivo] of TOKENS) {
+    if (re.test(texto)) return motivo;
   }
   // Senha literal em qualquer forma de atribuicao (bat/sh/ps1/env/
   // yaml/json): FST_SENHA=valor, 'valor', "valor", FST_SENHA: valor,
@@ -264,6 +292,38 @@ function tauriMigrado() {
   // sobrescrever o tauri.conf do Rafael (que tem a chave real) com
   // o modelo de placeholder: reparar/publicar/compilar aplicam.
   j.bundle.targets = ["nsis"];
+  // Pos-2.22 (44/45/46): o conf do Rafael NAO e sobrescrito pelo
+  // pacote (tem a chave real), entao as decisoes de instalador/
+  // seguranca sao aplicadas AQUI, na migracao, preservando
+  // pubkey/endpoint/versao/identidade:
+  // - sem withGlobalTauri: a pagina remota so ve o shim minimo
+  //   injetado pelo Rust (core.invoke/app.getVersion), nao a API
+  //   inteira do Tauri;
+  // - CSP da tela local (so vale p/ o conteudo embutido; a pagina
+  //   remota segue a CSP do servidor): script/style so do app,
+  //   connect/img p/ conferir link/servidor (http/https);
+  // - instalador NSIS x64 p/ usuario atual, portugues, WebView2
+  //   com bootstrapper embutido (sem baixar o bootstrapper; o
+  //   runtime ainda baixa se faltar) e sem downgrade silencioso.
+  j.app.withGlobalTauri = false;
+  j.app.security = j.app.security || {};
+  j.app.security.csp =
+    "default-src 'self' tauri: http://tauri.localhost; " +
+    "script-src 'self'; style-src 'self'; " +
+    "img-src 'self' data: blob: http: https:; " +
+    "connect-src 'self' tauri: http://tauri.localhost http: https:; " +
+    "object-src 'none'; base-uri 'none'; form-action 'none'; " +
+    "frame-ancestors 'none'";
+  j.bundle.createUpdaterArtifacts = true;
+  const win = j.bundle.windows || {};
+  win.webviewInstallMode = { type: "embedBootstrapper", silent: true };
+  win.allowDowngrades = false;
+  win.nsis = {
+    ...(win.nsis || {}),
+    installMode: "currentUser",
+    languages: ["PortugueseBR"],
+  };
+  j.bundle.windows = win;
   if (pubAntes && j.plugins?.updater?.pubkey !== pubAntes) {
     throw new Error("A chave do updater mudaria na migracao; parei sem alterar nada.");
   }
@@ -370,6 +430,9 @@ function git(args, { permitirFalha = false } = {}) {
   try {
     return execFileSync("git", args, {
       cwd: raiz, encoding: "utf8", timeout: 10 * 60 * 1000,
+      // ls-files/status de arvore grande nao estoura o teto padrao
+      // de 1 MB do execFileSync (item 25).
+      maxBuffer: 64 * 1024 * 1024,
       env: { ...process.env, ...GIT_ENV },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -408,28 +471,67 @@ function arquivosCandidatos() {
   const soltos = listaZ(git(["ls-files", "--others", "--exclude-standard", "-z"]));
   return [...new Set([...rastreados, ...soltos])];
 }
+// Teto de tamanho de arquivo publicavel (item 25): o maior hoje
+// tem ~1,2 MB. Acima disto e binario/backup disfarcado — e a
+// varredura de conteudo nao pode pular blob grande em silencio
+// (gitBuffer devolve null acima de 64 MB e o segredo passava).
+const TETO_PUBLICAVEL_BYTES = 16 * 1024 * 1024;
 function guardas() {
   const problemas = [];
   const candidatos = arquivosCandidatos();
   for (const rel of candidatos) {
-    if (ignorado(rel)) continue;
+    const p = path.join(raiz, rel);
+    const existe = fs.existsSync(p) && fs.statSync(p).isFile();
+    if (ignorado(rel)) {
+      // Item 1: LEIA-ME/LIMPAR rastreado nao publica e nao trava —
+      // MAS o conteudo e varrido: segredo colado num LEIA-ME ja
+      // commitado escapava de todas as guardas e ia p/ o historico
+      // publico no push (a remocao do indice nao apaga o passado).
+      if (existe) {
+        if (fs.statSync(p).size > TETO_PUBLICAVEL_BYTES) {
+          problemas.push(`${rel} (arquivo ignorado gigante rastreado)`);
+        } else {
+          const motivo = conteudoSuspeito(rel, fs.readFileSync(p));
+          if (motivo) {
+            problemas.push(`${rel} (arquivo ignorado com ${motivo}: ` +
+              "tire o segredo e considere-o vazado se ja foi enviado)");
+          }
+        }
+      }
+      continue;
+    }
     if (!publicavel(rel)) {
       problemas.push(`${rel} (fora da allowlist de publicaveis)`);
       continue;
     }
-    const p = path.join(raiz, rel);
-    if (fs.existsSync(p) && fs.statSync(p).isFile()) {
+    if (existe) {
+      if (fs.statSync(p).size > TETO_PUBLICAVEL_BYTES) {
+        problemas.push(`${rel} (maior que 16 MB: nao e arquivo do ` +
+          "projeto; binario/backup nao publica)");
+        continue;
+      }
       const motivo = conteudoSuspeito(rel, fs.readFileSync(p));
       if (motivo) problemas.push(`${rel} (${motivo})`);
     }
   }
   for (const rel of listaZ(git(["diff", "--cached", "--name-only", "-z"]))) {
-    if (ignorado(rel)) continue;
-    if (!publicavel(rel)) {
+    if (!ignorado(rel) && !publicavel(rel)) {
       problemas.push(`${rel} staged (fora da allowlist)`);
       continue;
     }
+    // Tamanho antes de ler o blob (item 25): blob >64 MB fazia o
+    // gitBuffer devolver null e a varredura pulava em silencio.
+    const tamanho = Number((git(["cat-file", "-s", `:${rel}`],
+      { permitirFalha: true }) || "").trim());
+    if (Number.isFinite(tamanho) && tamanho > TETO_PUBLICAVEL_BYTES) {
+      problemas.push(`${rel} staged (maior que 16 MB; nao publica)`);
+      continue;
+    }
     const blob = gitBuffer(["show", `:${rel}`]);
+    if (blob === null && tamanho > 0) {
+      problemas.push(`${rel} staged (nao consegui ler p/ varrer; nao publica)`);
+      continue;
+    }
     if (blob !== null) {
       const motivo = conteudoSuspeito(rel, blob);
       if (motivo) problemas.push(`${rel} staged (${motivo})`);
@@ -459,17 +561,34 @@ function guardas() {
       for (const entrada of arvore.toString("utf8").split("\0").filter(Boolean)) {
         const tab = entrada.indexOf("\t");
         if (tab < 0) continue;
-        const oid = entrada.slice(0, tab).split(" ")[2];
+        // ls-tree: "<modo> <tipo> <oid>\t<caminho>"; tamanho vem
+        // do cat-file -s ANTES de ler o blob (25: blob >16 MB nao
+        // e lido inteiro p/ descobrir que era grande).
+        const meta = entrada.slice(0, tab).trim().split(/\s+/);
+        const oid = meta[2];
+        const tamanho = oid
+          ? Number(git(["cat-file", "-s", oid], { permitirFalha: true }))
+          : NaN;
         const rel = entrada.slice(tab + 1);
-        if (ignorado(rel)) continue;
-        if (!publicavel(rel)) {
+        if (!ignorado(rel) && !publicavel(rel)) {
           problemas.push(
             `${rel} em commit local ${commit.slice(0, 8)} nao publicado (fora da allowlist)`);
+          continue;
+        }
+        if (Number.isFinite(tamanho) &&
+            tamanho > TETO_PUBLICAVEL_BYTES) {
+          problemas.push(
+            `${rel} em commit local ${commit.slice(0, 8)} nao publicado (maior que 16 MB)`);
           continue;
         }
         if (!oid || blobsVistos.has(oid)) continue;
         blobsVistos.add(oid);
         const blob = gitBuffer(["cat-file", "-p", oid]);
+        if (blob === null && tamanho > 0) {
+          problemas.push(
+            `${rel} em commit local ${commit.slice(0, 8)} nao publicado (nao consegui ler p/ varrer)`);
+          continue;
+        }
         if (blob) {
           const motivo = conteudoSuspeito(rel, blob);
           if (motivo) {
@@ -668,6 +787,17 @@ function publicar(versao, opcoes) {
   if (fora.length) {
     throw new Error(`Commit contem arquivo fora da allowlist: ${fora.join(", ")}. Nada foi enviado; tire do git e rode de novo.`);
   }
+  // Item 1: LEIA-ME rastreado no HEAD so sai no proximo commit de
+  // remocao; se tiver segredo, o push envia o blob mesmo assim.
+  for (const rel of arvore.filter((r) => ignorado(r))) {
+    const blob = gitBuffer(["show", `HEAD:${rel}`]);
+    if (blob && conteudoSuspeito(rel, blob)) {
+      throw new Error(
+        `${rel} rastreado no commit contem segredo detectado. ` +
+        "Nada foi enviado; remova o segredo do arquivo/historico " +
+        "e considere-o vazado se ja foi publicado alguma vez.");
+    }
+  }
   const confHead = parseJson(git(["show", `HEAD:${TAURI}`]), TAURI);
   if (confHead.version !== versao) {
     throw new Error(`Versao no commit e ${confHead.version}, nao ${versao}. Nada foi enviado.`);
@@ -696,9 +826,25 @@ function publicar(versao, opcoes) {
       const tagRemota = git(["ls-remote", "--tags", "origin",
         `refs/tags/v${versao}`], { permitirFalha: true }) || "";
       if (tagRemota.trim()) {
-        console.log(`A tag v${versao} ja esta no GitHub (envio anterior ` +
-          "tinha chegado). Nada a refazer.");
-        return;
+        // Corrida (item 25): tag remota criada no meio so e "nosso
+        // envio anterior" se apontar p/ ESTE commit. Tag de outro
+        // commit (outra maquina/pessoa) nao e sucesso: a versao
+        // publicada nao e esta arvore.
+        const alvo = git(["ls-remote", "origin",
+          `refs/tags/v${versao}^{}`], { permitirFalha: true }) || "";
+        const commitRemoto = (alvo.trim().split(/\s+/)[0] ||
+          tagRemota.trim().split(/\s+/)[0] || "");
+        const headAtual = git(["rev-parse", "HEAD"]).trim();
+        if (commitRemoto === headAtual) {
+          console.log(`A tag v${versao} ja esta no GitHub neste ` +
+            "mesmo commit (envio anterior tinha chegado). Nada a refazer.");
+          return;
+        }
+        throw new Error(
+          `A tag v${versao} ja existe no GitHub apontando p/ outro ` +
+          `commit (${commitRemoto.slice(0, 8)}), nao p/ este ` +
+          `(${headAtual.slice(0, 8)}). Essa versao ja foi publicada ` +
+          "de outra arvore: escolha um numero maior.");
       }
       if (tentativa === 1 && !mainRemota.startsWith(head)) {
         console.log("O GitHub avancou no meio (link publicado?): " +

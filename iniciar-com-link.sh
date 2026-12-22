@@ -168,8 +168,12 @@ preparar_cloudflared() {
         echo "[AVISO] Nao consegui extrair o cloudflared conferido."
         return 1
       fi
-      chmod +x "$destino/cloudflared" 2>/dev/null || true
-      [ -x "$destino/cloudflared" ] || { rm -rf "$destino"; return 1; }
+      if ! chmod +x "$destino/cloudflared" 2>/dev/null \
+         || [ ! -x "$destino/cloudflared" ]; then
+        echo "[AVISO] cloudflared extraido nao ficou executavel."
+        rm -rf "$destino"
+        return 1
+      fi
       BIN_CLOUDFLARED="$destino/cloudflared"
       PASTA_CLOUDFLARED_TMP="$destino"
       ;;
@@ -185,8 +189,11 @@ preparar_cloudflared() {
         echo "versao fixada $CLOUDFLARED_VERSAO: baixando e conferindo de novo..."
       fi
       baixar_cloudflared "$asset" "$esperado" "$BIN_CLOUDFLARED" || return 1
-      chmod +x "$BIN_CLOUDFLARED" 2>/dev/null || true
-      [ -x "$BIN_CLOUDFLARED" ] || return 1
+      if ! chmod +x "$BIN_CLOUDFLARED" 2>/dev/null \
+         || [ ! -x "$BIN_CLOUDFLARED" ]; then
+        echo "[AVISO] cloudflared baixado nao ficou executavel."
+        return 1
+      fi
       # Re-confere depois de gravar (troca no meio nao roda).
       [ "$(sha256_de "$BIN_CLOUDFLARED")" = "$esperado" ] || {
         echo "[ERRO] cloudflared nao conferiu depois de gravar; nao rodo."
@@ -230,7 +237,12 @@ baixar_cloudflared() {
     rm -f "$tmp"
     return 1
   fi
-  mv "$tmp" "$destino"
+  if ! mv "$tmp" "$destino"; then
+    echo "[ERRO] Nao consegui gravar o cloudflared em $destino"
+    echo "       (disco cheio/permissao/binario em uso?). Nao rodo o tunel."
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 # Publica (ou limpa, com $1 vazio) o link-atual.txt no GitHub como
@@ -241,25 +253,59 @@ baixar_cloudflared() {
 # envenena o repo (push falho nao deixa commit local p/ tras).
 # O arquivo local e sempre gravado (o servidor libera o host exato).
 publicar_link() {
-  local novo_link="${1:-}"
+  local novo_link="${1:-}" esperado="${2:-}"
+  # Formato conferido (30): link fora do padrao trycloudflare nao
+  # vai p/ o repo que os apps leem.
+  if [ -n "$novo_link" ]; then
+    case "$novo_link" in
+      https://*.trycloudflare.com) ;;
+      *) echo "[AVISO] Link fora do padrao esperado; nao publico: $novo_link"
+         return 1 ;;
+    esac
+  fi
   if [ -n "$novo_link" ]; then
     printf '%s\n' "$novo_link" > link-atual.txt
   else
     : > link-atual.txt
   fi
-  command -v git >/dev/null 2>&1 || return 0
-  [ -d .git ] || return 0
+  command -v git >/dev/null 2>&1 || return 1
+  [ -d .git ] || return 1
+  # Repo conferido (5): origin tem que ser o repo do endpoint do
+  # updater (o que os apps consultam), senao publica no vazio.
+  local conf_repo origin_repo
+  conf_repo=$(sed -n 's|.*github\.com/\([A-Za-z0-9_.-]*/[A-Za-z0-9_.-]*\)/releases/latest/download/latest\.json.*|\1|p' \
+    desktop/src-tauri/tauri.conf.json 2>/dev/null | head -n 1)
+  if [ -z "$conf_repo" ]; then
+    echo "[AVISO] Updater sem repo configurado (rode o PREPARAR-GITHUB); link nao publicado."
+    return 1
+  fi
+  origin_repo=$(git remote get-url origin 2>/dev/null | sed -E \
+    's#^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)##; s#\.git$##; s#/$##')
+  if [ "$(printf '%s' "$origin_repo" | tr '[:upper:]' '[:lower:]')" \
+       != "$(printf '%s' "$conf_repo" | tr '[:upper:]' '[:lower:]')" ]; then
+    echo "[AVISO] Origin ($origin_repo) nao e o repo dos apps ($conf_repo); link nao publicado."
+    return 1
+  fi
   local _tentativa
   for _tentativa in 1 2; do
     if ! GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=20 git fetch -q origin main 2>/dev/null; then
       echo "[AVISO] Sem contato com o GitHub: link gravado local, nao publicado."
+      return 1
+    fi
+    local atual=""
+    if git cat-file -e origin/main:link-atual.txt 2>/dev/null; then
+      atual="$(git show origin/main:link-atual.txt 2>/dev/null | tr -d '[:space:]')"
+    fi
+    [ "$atual" = "$novo_link" ] && return 0
+    # Limpar so o link DESTA ligacao (5): limpeza atrasada nao
+    # apaga link mais novo de outra ligacao.
+    if [ -z "$novo_link" ] && [ -n "$esperado" ] && [ -n "$atual" ] \
+       && [ "$atual" != "$esperado" ]; then
+      echo "Link publicado ja e outro (mais novo); nao limpo."
       return 0
     fi
-    local atual
-    atual="$(git show origin/main:link-atual.txt 2>/dev/null | tr -d '[:space:]')"
-    [ "$atual" = "$novo_link" ] && return 0
     local indice_tmp blob arvore commit
-    indice_tmp="$(mktemp "${TMPDIR:-/tmp}/fst-link-index.XXXXXX")" || return 0
+    indice_tmp="$(mktemp "${TMPDIR:-/tmp}/fst-link-index.XXXXXX")" || return 1
     # Item 4: quebra de linha DE VERDADE no blob (antes ia o texto
     # literal "\n" colado no link publicado).
     if [ -n "$novo_link" ]; then
@@ -273,24 +319,24 @@ publicar_link() {
             --cacheinfo "100644,$blob,link-atual.txt" 2>/dev/null; then
       rm -f "$indice_tmp"
       echo "[AVISO] Nao consegui preparar o commit do link; amigos colam na mao."
-      return 0
+      return 1
     fi
     arvore="$(GIT_INDEX_FILE="$indice_tmp" git write-tree 2>/dev/null)"
     rm -f "$indice_tmp"
     if [ -z "$arvore" ]; then
       echo "[AVISO] Nao consegui preparar o commit do link; amigos colam na mao."
-      return 0
+      return 1
     fi
     local nome email
-    nome="$(git config user.name 2>/dev/null || echo 'FST (link)')"
-    email="$(git config user.email 2>/dev/null || echo 'fst-link@localhost')"
-    commit="$(GIT_AUTHOR_NAME="$nome" GIT_COMMITTER_NAME="$nome" \
-      GIT_AUTHOR_EMAIL="$email" GIT_COMMITTER_EMAIL="$email" \
+    nome="${GIT_AUTHOR_NAME:-$(git config user.name 2>/dev/null || echo 'FST (link)')}"
+    email="${GIT_AUTHOR_EMAIL:-$(git config user.email 2>/dev/null || echo 'fst-link@localhost')}"
+    commit="$(GIT_AUTHOR_NAME="$nome" GIT_COMMITTER_NAME="${GIT_COMMITTER_NAME:-$nome}" \
+      GIT_AUTHOR_EMAIL="$email" GIT_COMMITTER_EMAIL="${GIT_COMMITTER_EMAIL:-$email}" \
       git commit-tree "$arvore" -p origin/main \
         -m "link atual do servidor" 2>/dev/null)"
     if [ -z "$commit" ]; then
       echo "[AVISO] Nao consegui commitar o link; amigos colam o link na mao."
-      return 0
+      return 1
     fi
     if GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=20 git push -q origin "$commit:main" 2>/dev/null; then
       if [ -n "$novo_link" ]; then
@@ -304,7 +350,7 @@ publicar_link() {
   done
   echo "[AVISO] Nao consegui publicar o link no GitHub - os amigos"
   echo "        com o app vao precisar colar o link na mao desta vez."
-  return 0
+  return 1
 }
 
 main() {
@@ -349,6 +395,12 @@ main() {
   # Modo link: só loopback (item 31); LAN não contorna o túnel.
   export FST_BIND="127.0.0.1"
   unset FST_LAN
+  # Trust proxy herdado nunca vale aqui (26): cliente do tunel
+  # forjaria X-Forwarded-For e furaria rate-limit/IP.
+  if [ -n "${FST_TRUST_PROXY:-}" ]; then
+    echo "[AVISO] FST_TRUST_PROXY do ambiente ignorado neste modo (so vale no kit nuvem atras do Caddy)."
+  fi
+  unset FST_TRUST_PROXY
 
   # Senha de dono: opcional, nunca gerada sozinha.
   if [ -z "${FST_DONO_SENHA:-}" ]; then
@@ -421,8 +473,11 @@ main() {
     [ -n "$pid_servidor" ] && kill -9 "$pid_servidor" 2>/dev/null
     [ -n "$pid_tunel" ] && wait "$pid_tunel" 2>/dev/null
     [ -n "$pid_servidor" ] && wait "$pid_servidor" 2>/dev/null
-    if [ "$link_publicado" = "1" ]; then
-      publicar_link ""
+    if [ "$link_publicado" = "1" ] || [ -n "$link" ]; then
+      # Limpar com retry curto (6): falha de rede nao deixa link
+      # morto publicado; compare-e-limpa protege link mais novo.
+      publicar_link "" "$link" || { sleep 3; publicar_link "" "$link"; } \
+        || { sleep 5; publicar_link "" "$link"; } || true
     else
       : > link-atual.txt
     fi
@@ -462,8 +517,17 @@ main() {
   echo "Servidor no ar em http://localhost:$PORTA (para você, confirmado)."
 
   if preparar_cloudflared; then
+    # Log do tunel com teto (30): anterior grande vira .1 (um so),
+    # nao cresce p/ sempre entre ligacoes.
+    if [ -f "$LOG_TUNEL" ]; then
+      tamanho_log=$(wc -c < "$LOG_TUNEL" 2>/dev/null || echo 0)
+      [ "$tamanho_log" -gt 5242880 ] 2>/dev/null \
+        && mv -f "$LOG_TUNEL" "$LOG_TUNEL.1" 2>/dev/null
+    fi
     : > "$LOG_TUNEL"
-    "$BIN_CLOUDFLARED" tunnel --url "http://localhost:$PORTA" --no-autoupdate \
+    # 127.0.0.1, nao localhost (30): servidor escuta so IPv4
+    # loopback e localhost pode resolver ::1 primeiro.
+    "$BIN_CLOUDFLARED" tunnel --url "http://127.0.0.1:$PORTA" --no-autoupdate \
       >>"$LOG_TUNEL" 2>&1 &
     pid_tunel=$!
     echo "Abrindo o túnel HTTPS (pode levar alguns segundos)..."
@@ -491,11 +555,12 @@ main() {
       echo "[AVISO] Link gerado, mas ainda nao confirmou por fora ($link)."
       echo "        Pode ser propagacao do tunel; teste em instantes."
     fi
-    publicar_link "$link"
-    link_publicado=1
+    if publicar_link "$link"; then link_publicado=1; fi
   else
-    publicar_link ""
-    link_publicado=1
+    # Tunel falhou: limpa link velho (qualquer um, esta ligacao
+    # nao publicou) e marca p/ nao limpar de novo no encerramento
+    # se conseguiu; falhou, supervisao/encerramento tentam de novo.
+    if publicar_link ""; then link_publicado=1; fi
   fi
 
   echo
@@ -531,15 +596,30 @@ main() {
 
   # Supervisiona: se o servidor morrer, encerra o túnel junto; se só o
   # túnel cair, avisa e mantém o servidor local no ar.
-  local tunel_avisado=0
+  local tunel_avisado=0 link_retry=0
   while kill -0 "$pid_servidor" 2>/dev/null; do
     if [ -n "$pid_tunel" ] && ! kill -0 "$pid_tunel" 2>/dev/null \
        && [ "$tunel_avisado" = "0" ]; then
       tunel_avisado=1
       echo "[AVISO] O túnel caiu — o link parou, mas o servidor local"
       echo "        continua em http://localhost:$PORTA. Ctrl+C encerra."
-      publicar_link ""
-      link_publicado=1
+      if publicar_link "" "$link"; then
+        link_publicado=1
+        link=""
+      fi
+    fi
+    # Publicar/limpar que falhou tenta de novo a cada ~30s (6):
+    # falha de rede nao vira link velho/morto p/ sempre.
+    if [ "$link_publicado" = "0" ]; then
+      link_retry=$((link_retry + 1))
+      if [ "$link_retry" -ge 15 ]; then
+        link_retry=0
+        if [ "$tunel_avisado" = "1" ]; then
+          if publicar_link "" "$link"; then link_publicado=1; link=""; fi
+        elif publicar_link "$link"; then
+          link_publicado=1
+        fi
+      fi
     fi
     sleep 2
   done
@@ -547,8 +627,8 @@ main() {
   trap '' INT TERM HUP
   [ -n "$pid_tunel" ] && kill "$pid_tunel" 2>/dev/null
   [ -n "$pid_tunel" ] && wait "$pid_tunel" 2>/dev/null
-  # Servidor morto nao deixa link velho publicado (9).
-  publicar_link ""
+  # Servidor morto nao deixa link velho publicado (9), com retry.
+  publicar_link "" "$link" || { sleep 3; publicar_link "" "$link"; } || true
   [ -n "$PASTA_CLOUDFLARED_TMP" ] && rm -rf "$PASTA_CLOUDFLARED_TMP"
   exit 1
 }

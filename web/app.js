@@ -98,7 +98,7 @@ function avatarUrlFor(name) {
 }
 function avatarHtml(name, cls = "avatar", avatarUrl) {
   const url = safeMediaUrl(avatarUrl || avatarUrlFor(name), "image");
-  if (url) return `<div class="${cls}"><img src="${escapeHtml(url)}" alt=""></div>`;
+  if (url) return `<div class="${cls}"><img src="${escapeHtml(url)}" alt="" decoding="async"></div>`;
   const initial = escapeHtml(avatarInitial(name)); // pós-2.21.2 (18)
   return `<div class="${cls}" style="background:${colorFor(name)}">${initial}</div>`;
 }
@@ -564,19 +564,28 @@ function emojiPanelNextIndex(current, key, cols, total,
 }
 // Auditoria pós-2.21.2 (18): inicial do avatar é o primeiro
 // grafema inteiro — charAt(0) partia emoji (surrogate/ZWJ) no meio.
+let graphemeSegmenter = null;
+const avatarInitialCache = new Map();
 function avatarInitial(name) {
   const text = String(name || "").trim();
   if (!text) return "?";
+  const cached = avatarInitialCache.get(text);
+  if (cached) return cached;
   let first = "";
   try {
     if (typeof Intl !== "undefined" && Intl.Segmenter) {
-      const seg = new Intl.Segmenter(undefined,
-        { granularity: "grapheme" });
-      first = seg.segment(text)[Symbol.iterator]().next().value.segment;
+      if (!graphemeSegmenter)
+        graphemeSegmenter = new Intl.Segmenter(undefined,
+          { granularity: "grapheme" });
+      first = graphemeSegmenter.segment(text)[Symbol.iterator]()
+        .next().value.segment;
     }
   } catch { first = ""; }
   if (!first) first = [...text][0] || "?";
-  return first.toUpperCase();
+  const initial = first.toUpperCase();
+  if (avatarInitialCache.size > 500) avatarInitialCache.clear();
+  avatarInitialCache.set(text, initial);
+  return initial;
 }
 // Auditoria pós-2.21.2 (15): canais do admin na ordem da barra
 // lateral (tipo, categoria pela POSIÇÃO dela, posição do canal) —
@@ -1200,7 +1209,7 @@ function mdInline(text, depth = 0) {
       (m) => /[\p{L}\p{N}_.]/u.test(prevChar)
         ? escapeHtml(m[0])
         : `<span class="mention">@${escapeHtml(m[1])}</span>`],
-    [/^:fst:/, () => `<img class="inline-fst" src="logo.png" alt="FST" title="FST">`],
+    [/^:fst:/, () => `<img class="inline-fst" src="logo.png" alt="FST" title="FST" decoding="async">`],
   ];
   while (rest.length) {
     let matched = false;
@@ -1565,7 +1574,7 @@ function linkPreviewCardHtml(preview) {
   const description = String(preview.description || "").trim();
   const image = String(preview.image || "");
   const imgHtml = /^https?:\/\/[^\s"'<>]+$/i.test(image)
-    ? `<img class="link-preview-img" src="${escapeHtml(image)}" alt="" width="96" height="72" loading="lazy" referrerpolicy="no-referrer">`
+    ? `<img class="link-preview-img" src="${escapeHtml(image)}" alt="" width="96" height="72" loading="lazy" decoding="async" referrerpolicy="no-referrer">`
     : "";
   return `<a class="link-preview" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">
     <span class="link-preview-body">
@@ -4153,21 +4162,12 @@ function setTip(el, text) {
   el.removeAttribute("title");
   el.setAttribute("aria-label", text);
 }
-let tooltipObserver = null;
 function watchTooltips() {
+  // pos-2.22.0 (13): sem observador global — ele acordava a cada
+  // mensagem/presenca p/ procurar [data-tip][title], combinacao que
+  // os templates dinamicos nao geram (data-tip sem title; setTip
+  // remove o title). O HTML inicial e dedupado uma vez aqui.
   dedupeTooltips(document);
-  if (tooltipObserver || typeof MutationObserver !== "function") return;
-  tooltipObserver = new MutationObserver((mutations) => {
-    for (const m of mutations) {
-      if (m.type === "attributes") dedupeTooltips(m.target);
-      else for (const node of m.addedNodes)
-        if (node.nodeType === 1) dedupeTooltips(node);
-    }
-  });
-  tooltipObserver.observe(document.body, {
-    subtree: true, childList: true,
-    attributes: true, attributeFilter: ["title", "data-tip"],
-  });
   // borda da tela: tooltip ancora p/ dentro (cabeçalho à direita,
   // painel do usuário à esquerda) em vez de vazar/cortar
   const placeTip = (e) => {
@@ -4535,12 +4535,12 @@ function rovingPrimary(row) {
     row.querySelector(":scope > button[data-create], " +
       ":scope > button.chan-new-cat") || row;
 }
-function rovingNested(row) {
+function rovingNested(row, visibleOnly = true) {
   const primary = rovingPrimary(row);
   return [...row.querySelectorAll(
     "button, [href], input, select, textarea, [tabindex]")]
     .filter((el) => el !== primary && !primary.contains(el) &&
-      isVisibleFocusable(el));
+      (!visibleOnly || isVisibleFocusable(el)));
 }
 function syncRovingList(container, itemSelector, currentRow) {
   if (!container) return [];
@@ -4555,7 +4555,7 @@ function syncRovingList(container, itemSelector, currentRow) {
     const primary = rovingPrimary(row);
     if (primary !== row) row.tabIndex = -1;
     primary.tabIndex = row === current ? 0 : -1;
-    for (const el of rovingNested(row)) el.tabIndex = -1;
+    for (const el of rovingNested(row, false)) el.tabIndex = -1;
   }
   // botões soltos da lista (criar canal/categoria) também fora do
   // Tab em massa: alcançáveis por seta a partir da linha vizinha
@@ -4662,11 +4662,21 @@ function reconcileKeyedChildren(wrap, html, keyOf) {
   }
   const scrollTop = wrap.scrollTop;
   const ordered = [];
+  const usedKeys = new Set();
   let prevVoiceKey = "";
   fresh.forEach((node, i) => {
     let key = keyOf(node, i, prevVoiceKey);
-    if (node.dataset && node.dataset.voiceChannel)
-      prevVoiceKey = node.dataset.voiceChannel;
+    const vp = node.querySelector &&
+      node.querySelector(":scope > .row-primary[data-voice-channel]");
+    if (vp) prevVoiceKey = vp.dataset.voiceChannel;
+    // chave repetida no mesmo desenho nao reaproveita o no errado:
+    // a 2a ocorrencia ganha sufixo e nasce como no proprio
+    if (key && usedKeys.has(key)) {
+      let n = 2;
+      while (usedKeys.has(key + "#" + n)) n++;
+      key = key + "#" + n;
+    }
+    if (key) usedKeys.add(key);
     if (!key) key = "pos:" + i + ":" + node.className;
     node.dataset.reconcileKey = key;
     let el = existing.get(key);
@@ -4690,8 +4700,9 @@ function reconcileKeyedChildren(wrap, html, keyOf) {
   });
   for (const el of existing.values()) el.remove();
   // nós sem chave conhecida (desenho antigo) saem na primeira passada
+  const orderedSet = new Set(ordered);
   for (const el of [...wrap.children])
-    if (!ordered.includes(el)) el.remove();
+    if (!orderedSet.has(el)) el.remove();
   ordered.forEach((el, i) => {
     if (wrap.children[i] === el) return;
     const ae = document.activeElement;
@@ -6245,9 +6256,7 @@ function handleServerEvent(msg) {
       updateAdminVisibility();
       applyAllVolumes(); // mute forçado do dono cala p/ todos os ouvintes
       syncVoicePeers(); // antes de desenhar: bolinha de qualidade já aparece
-      renderChannels(); renderMembers();
-      renderVoiceTiles();
-      refreshOpenPanels(); // item 79
+      schedulePresenceRender(); // rajada de presença = 1 redesenho/frame
       syncWatchState();
       applyScreenBitrateBudget(); // espectadores mudaram: teto de upload idem
       break;
@@ -7018,7 +7027,7 @@ function updateMyPanel() {
   const prof = state.profile || {};
   const av = $("my-avatar");
   if (safeMediaUrl(prof.avatar, "image")) {
-    av.innerHTML = `<img src="${escapeHtml(safeMediaUrl(prof.avatar, "image"))}" alt="">`;
+    av.innerHTML = `<img src="${escapeHtml(safeMediaUrl(prof.avatar, "image"))}" alt="" decoding="async">`;
     av.style.background = "transparent";
   } else {
     av.textContent = avatarInitial(state.name); // pós-2.21.2 (18)
@@ -7089,6 +7098,20 @@ function sortedChannelsClient(list) {
   return [...list].sort((a, b) =>
     (a.position || 0) - (b.position || 0) || a.name.localeCompare(b.name));
 }
+let presenceRenderQueued = false;
+function schedulePresenceRender() {
+  if (presenceRenderQueued) return;
+  presenceRenderQueued = true;
+  const run = () => {
+    presenceRenderQueued = false;
+    renderChannels(); renderMembers();
+    renderVoiceTiles();
+    refreshOpenPanels(); // item 79
+  };
+  if (typeof requestAnimationFrame === "function")
+    requestAnimationFrame(run);
+  else run();
+}
 function renderChannels() {
   const wrap = $("channel-list");
   const cats = [...(state.categories || [])].sort((a, b) =>
@@ -7138,9 +7161,9 @@ function renderChannels() {
     let html = `<div class="channel ${voice.channelId === c.id ? "active" : ""}${notifyClass(c)}" data-draft-key="voice:${escapeHtml(c.id)}" title="${c.afk ? "Sala AFK: quem fica mudo por " + escapeHtml(afkMinutesLabel(state.server.afk_minutes || 60)) + " cai aqui" : "Clique para entrar na voz"}"${dragAttrs(c)}>
       <button type="button" class="row-primary" tabindex="-1" data-voice-channel="${escapeHtml(c.id)}" aria-label="Canal de voz ${escapeHtml(c.name)}"><span class="hash">${c.private ? icon("lock","ic-chan") : icon("vol","ic-chan")}</span><span class="chan-name" title="${escapeHtml(c.name)}">${escapeHtml(c.name)}</span>${c.afk ? `<span class="afk-tag" title="Sala AFK automática">AFK</span>` : ""}${limitTag}${notifyIndicator(c)}${draftIndicatorHtml("voice:" + c.id)}</button>
       <button tabindex="-1" class="chan-menu-btn voice-chat-btn ${state.voiceChatChannel === c.id ? "on" : ""}" data-voice-chat="${escapeHtml(c.id)}" data-tip="Chat da sala" aria-label="Chat de texto da sala ${escapeHtml(c.name)}">${icon("msg", "ic-inline")}${state.unreadMentions[c.id] ? `<span class="badge mention-badge${muted ? " badge-muted" : ""}">@</span>` : ""}${unread ? `<span class="badge${muted ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}</button>
-      <button class="chan-menu-btn" data-chan-menu="${escapeHtml(c.id)}" data-tip="Opções do canal" aria-label="Opções do canal ${escapeHtml(c.name)}" aria-haspopup="menu">⋯</button></div>`;
+      <button class="chan-menu-btn" tabindex="-1" data-chan-menu="${escapeHtml(c.id)}" data-tip="Opções do canal" aria-label="Opções do canal ${escapeHtml(c.name)}" aria-haspopup="menu">⋯</button></div>`;
     if (occupants.length) {
-      html += `<div class="voice-occupants">` + occupants.map((u) => `
+      html += `<div class="voice-occupants" data-voice-occupants="${escapeHtml(c.id)}">` + occupants.map((u) => `
         <div class="occupant" data-occupant="${escapeHtml(u.id)}" tabindex="-1" role="button" aria-haspopup="menu" aria-label="Opções de ${escapeHtml(u.name)}" title="${escapeHtml(u.name)} — clique para opções">
           ${avatarWithStatusHtml(u)}
           <span class="occ-name" title="${escapeHtml(u.name)}">${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}</span>
@@ -7226,7 +7249,7 @@ function renderChannels() {
     if (pd.dm) return "dm:" + pd.dm.toLowerCase();
     if (pd.catHead) return "cat:" + pd.catHead;
     if (node.classList.contains("voice-occupants"))
-      return "occ:" + prevVoiceKey;
+      return "occ:" + (d.voiceOccupants || prevVoiceKey);
     if (node.classList.contains("chan-group"))
       return "group:" + (d.dropCat || "") + ":" + node.textContent.trim();
     if (node.classList.contains("chan-empty"))
@@ -7732,7 +7755,8 @@ function updateCharCounter() {
   const input = $("msg-input");
   if (!el || !input) return;
   const st = composerCharState(input.value);
-  el.textContent = st.show ? st.label : "";
+  const text = st.show ? st.label : "";
+  if (el.textContent !== text) el.textContent = text;
   el.classList.toggle("hidden", !st.show);
   el.classList.toggle("over", st.over);
   // 2.20.0 (56): anuncia só ao passar do limite (não a cada tecla)
@@ -7740,16 +7764,27 @@ function updateCharCounter() {
     announce("Mensagem acima do limite de caracteres.", true);
   charCounterWasOver = !!st.over;
 }
+let composerOneLinePx = 0;
+let composerLastKey = "";
 function resizeComposer() {
   const input = $("msg-input");
   if (!input) return;
   updateCharCounter();
+  // pos-2.22.0 (15): mesmo texto + mesma largura = mesma altura;
+  // nao forca reflow (height auto + scrollHeight) a cada tecla/chamada
+  const key = input.clientWidth + "|" + settings.fontSize +
+    "|" + settings.density + "\n" + input.value;
+  if (key === composerLastKey) return;
+  composerLastKey = key;
   if (!input.value) {
     // vazia volta a 1 linha (placeholder longo não estica a caixa)
-    const cs = getComputedStyle(input);
-    const oneLine = (parseFloat(cs.lineHeight) || 21) +
-      (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
-    input.style.height = Math.ceil(oneLine) + "px";
+    if (!composerOneLinePx) {
+      const cs = getComputedStyle(input);
+      composerOneLinePx = Math.ceil((parseFloat(cs.lineHeight) || 21) +
+        (parseFloat(cs.paddingTop) || 0) +
+        (parseFloat(cs.paddingBottom) || 0));
+    }
+    input.style.height = composerOneLinePx + "px";
     input.style.overflowY = "hidden";
     return;
   }
@@ -7946,14 +7981,24 @@ function closeDmConversation(nick) {
 // ---------------------------------------------------------------------------
 const REACTION_EMOJIS = ["👍", "❤️", "😂", "😮", "😢", "🔥"];
 
+const timeFmt = new Intl.DateTimeFormat("pt-BR",
+  { hour: "2-digit", minute: "2-digit" });
+const dateFmt = new Intl.DateTimeFormat("pt-BR");
+const dateLongFmt = new Intl.DateTimeFormat("pt-BR",
+  { day: "numeric", month: "long", year: "numeric" });
+const formatTimeCache = new Map(); // minuto -> "HH:MM"
 function formatTime(ts) {
-  const d = new Date(ts);
-  const hm = d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+  const minute = Math.floor(Number(ts) / 60000);
+  let hm = formatTimeCache.get(minute);
+  if (hm === undefined) {
+    hm = timeFmt.format(new Date(ts));
+    if (formatTimeCache.size > 2000) formatTimeCache.clear();
+    formatTimeCache.set(minute, hm);
+  }
   return hm; // 2.9.0: hora curta; a data vai no divisor
 }
 function formatTimeFull(ts) {
-  const d = new Date(ts);
-  return `${d.toLocaleDateString("pt-BR")} às ${formatTime(ts)}`;
+  return `${dateFmt.format(new Date(ts))} às ${formatTime(ts)}`;
 }
 function dateDividerHtml(ts) {
   const d = new Date(ts);
@@ -7961,17 +8006,33 @@ function dateDividerHtml(ts) {
   const yesterday = new Date(today.getTime() - 86400000);
   const label = d.toDateString() === today.toDateString() ? "Hoje"
     : d.toDateString() === yesterday.toDateString() ? "Ontem"
-    : d.toLocaleDateString("pt-BR", { day: "numeric", month: "long", year: "numeric" });
+    : dateLongFmt.format(d);
   return `<div class="date-divider" role="separator" aria-label="${escapeHtml(label)}"><span>${escapeHtml(label)}</span></div>`;
 }
 function unreadDividerHtml() {
   return `<div class="date-divider unread-divider" role="separator" aria-label="Mensagens novas"><span class="novo-badge">NOVO</span><span>Mensagens novas</span></div>`;
 }
 
+// pos-2.22.0 (38): formatContent e pura; o mesmo texto (re-render
+// da conversa, bio, regras) nao e reformatado. LRU simples c/ teto.
+const renderContentCache = new Map();
 function renderContent(content) {
+  const key = String(content ?? "");
+  const hit = renderContentCache.get(key);
+  if (hit !== undefined) {
+    renderContentCache.delete(key);
+    renderContentCache.set(key, hit); // LRU: recente fica
+    return hit;
+  }
   // formatação estilo Discord com escape total do HTML do usuário
   // (ver formatContent na lógica pura; testado contra XSS)
-  return formatContent(content);
+  const html = formatContent(content);
+  if (key.length <= 4000) {
+    renderContentCache.set(key, html);
+    while (renderContentCache.size > 600)
+      renderContentCache.delete(renderContentCache.keys().next().value);
+  }
+  return html;
 }
 // 2.20.0 (16): revelar spoiler também fora da mensagem (regras/bio):
 // clique/Enter revela e só então o texto sai do aria-hidden.
@@ -8027,7 +8088,7 @@ function attachmentHtml(a) {
     const sizeAttrs = dims
       ? ` width="${dims[0]}" height="${dims[1]}" style="aspect-ratio:${dims[0]} / ${dims[1]};width:min(420px,100%,${dims[0]}px)"`
       : "";
-    return `<div class="msg-attachment"><img class="att-img" src="${url}" alt="${name}" title="${name} (${formatBytes(a.size)}) — clique para ampliar" data-lightbox="${url}" data-att-key="${escapeHtml(a.id || a.url)}" loading="lazy" tabindex="-1" role="button" aria-label="Ampliar imagem ${name}"${sizeAttrs}></div>`;
+    return `<div class="msg-attachment"><img class="att-img" src="${url}" alt="${name}" title="${name} (${formatBytes(a.size)}) — clique para ampliar" data-lightbox="${url}" data-att-key="${escapeHtml(a.id || a.url)}" loading="lazy" tabindex="-1" role="button" aria-label="Ampliar imagem ${name}" decoding="async"${sizeAttrs}></div>`;
   }
   const mime = String(a.mime || ""); // Etapa B (77): sem mime não lança
   const icon = mime === "application/pdf" ? "📕"
@@ -8044,7 +8105,7 @@ function attachmentHtml(a) {
 }
 function reactionLabel(emoji) {
   return emoji === "fst-logo"
-    ? `<img src="logo.png" alt="FST" title="FST">`
+    ? `<img src="logo.png" alt="FST" title="FST" decoding="async">`
     : escapeHtml(emoji);
 }
 function reactionEmojiName(emoji) {
@@ -8143,6 +8204,218 @@ function openMsgSheet(m, ctx) {
   if (first) first.focus();
 }
 
+
+// Auditoria pos-2.22.0 (10): a barra de acoes de cada mensagem
+// nascia oculta com ~11 botoes e ~20 listeners por mensagem (300 no
+// DOM). Agora ela so e montada no hover/foco daquela mensagem e os
+// eventos sao delegados uma vez so no #messages. O visual (hover/
+// focus-within, folha no toque, Assistir etc.) nao muda.
+const msgElSource = new WeakMap(); // div -> mensagem (fallback)
+function msgContext(div) {
+  const stored = msgElSource.get(div);
+  const m = stored ? currentMessageVersion(stored) : null;
+  if (!m) return null;
+  const isDm = isDmMessage(m);
+  const otherNick = isDm ? dmOtherNick(m, state.name) : null;
+  const mine = messageAuthorId(m) === myUserId;
+  const canDelete = mine || (!isDm && can("delete_messages"));
+  const canPin = isDm || can("pin_messages") ||
+    !anyRoleHasPerm(state.roles, "pin_messages");
+  const isPinned = isDm
+    ? dmPinsFor(otherNick).includes(m.id)
+    : (state.pins[m.channel_id] || []).includes(m.id);
+  const togglePin = () => {
+    const pinnedNow = isDm
+      ? dmPinsFor(otherNick).includes(m.id)
+      : (state.pins[m.channel_id] || []).includes(m.id);
+    const sent = isDm
+      ? send({ event: pinnedNow ? "dm_unpin_message" : "dm_pin_message",
+               to: otherNick, message_id: m.id })
+      : send({ event: pinnedNow ? "unpin_message" : "pin_message",
+               channel_id: m.channel_id, message_id: m.id });
+    if (!sent) toast("Sem conexão — não deu para fixar/desafixar agora.");
+  };
+  const deleteMessage = () => {
+    if (!confirm("Apagar esta mensagem para todo mundo?")) return;
+    const sent = isDm
+      ? send({ event: "dm_delete_message", to: otherNick, message_id: m.id })
+      : send({ event: "delete_message", channel_id: m.channel_id, message_id: m.id });
+    if (!sent) toast("Sem conexão — a mensagem não foi apagada.");
+  };
+  return { m, isDm, otherNick, mine, canDelete, canPin, isPinned,
+           togglePin, deleteMessage };
+}
+function ensureMsgActions(div) {
+  if (!div || div.dataset.actionsBuilt) return;
+  const bar = div.querySelector(":scope > .msg-actions");
+  const ctx = msgContext(div);
+  if (!bar || !ctx) return;
+  div.dataset.actionsBuilt = "1";
+  bar.innerHTML = `
+      <button data-reply tabindex="-1" title="Responder" aria-label="Responder">${icon("reply")}</button>
+      ${ctx.canPin ? `<button data-pin tabindex="-1" class="${ctx.isPinned ? "pinned" : ""}" title="${ctx.isPinned ? "Desafixar" : "Fixar"} mensagem" aria-label="${ctx.isPinned ? "Desafixar" : "Fixar"} mensagem">${icon("pin")}</button>` : ""}
+      ${REACTION_EMOJIS.map((e) => `<button data-react="${e}" tabindex="-1" title="Reagir com ${e}" aria-label="Reagir com ${e}">${e}</button>`).join("")}
+      <button data-react-logo tabindex="-1" title="Reagir com o logo do FST" aria-label="Reagir com o logo do FST"><img src="logo.png" alt="FST" decoding="async"></button>
+      <button data-react-more tabindex="-1" title="Reagir com outro emoji" aria-label="Reagir com outro emoji">${icon("smile")}</button>
+      ${ctx.mine ? `<button data-edit tabindex="-1" title="Editar" aria-label="Editar mensagem">${icon("edit")}</button>` : ""}
+      ${ctx.canDelete ? `<button data-delete tabindex="-1" title="${ctx.mine ? "Apagar" : "Apagar (moderação)"}" aria-label="${ctx.mine ? "Apagar mensagem" : "Apagar mensagem (moderação)"}">${icon("trash")}</button>` : ""}`;
+}
+let msgPressTimer = null, msgPressStart = null, longPressedMsg = null;
+let reactionPressTimer = null, longPressedReaction = null;
+function wireMessagesDelegation() {
+  const wrap = $("messages");
+  if (!wrap || wrap.dataset.msgDelegated) return;
+  wrap.dataset.msgDelegated = "1";
+  const msgOf = (e) => e.target.closest && e.target.closest(".msg");
+  // hover/foco montam a barra antes da pintura daquele frame
+  wrap.addEventListener("pointerover", (e) => {
+    const div = msgOf(e);
+    if (div) ensureMsgActions(div);
+  }, { passive: true });
+  wrap.addEventListener("focusin", (e) => {
+    const div = msgOf(e);
+    if (div) ensureMsgActions(div);
+  });
+  wrap.addEventListener("click", (e) => {
+    if (longPressedMsg) { // foi segurar p/ folha, nao clique
+      longPressedMsg = null;
+      e.preventDefault(); e.stopPropagation();
+      return;
+    }
+    const div = msgOf(e);
+    if (!div) return;
+    const closest = (sel) => e.target.closest && e.target.closest(sel);
+    let el;
+    if ((el = closest("[data-spoiler]"))) {
+      const spoilers = [...div.querySelectorAll("[data-spoiler]")];
+      const ctx = msgContext(div);
+      revealSpoilerEl(el);
+      if (ctx) {
+        revealedSpoilers.add(
+          spoilerKey(ctx.m.id, spoilers.indexOf(el), el.textContent));
+        while (revealedSpoilers.size > 500)
+          revealedSpoilers.delete(revealedSpoilers.values().next().value);
+      }
+      return;
+    }
+    if ((el = closest("[data-lightbox]"))) {
+      openLightbox(el.dataset.lightbox, el.alt);
+      return;
+    }
+    const ctx = msgContext(div);
+    if (!ctx) return;
+    const { m } = ctx;
+    if ((el = closest("[data-reaction]"))) {
+      if (longPressedReaction === el) {
+        longPressedReaction = null;
+        e.preventDefault(); e.stopPropagation();
+        return;
+      }
+      sendReaction(m, el.dataset.reaction);
+    } else if (closest("[data-msg-dots]")) {
+      e.stopPropagation();
+      openMsgSheet(m, { ...ctx, returnFocus: closest("[data-msg-dots]") });
+    } else if (closest("[data-reply]")) setReply(m);
+    else if (closest("[data-pin]")) ctx.togglePin();
+    else if ((el = closest("[data-react]")))
+      sendReaction(m, el.dataset.react);
+    else if (closest("[data-react-logo]")) sendReaction(m, "fst-logo");
+    else if (closest("[data-react-more]"))
+      openEmojiPanel(e.clientX, e.clientY, Object.assign(
+        (emoji) => sendReaction(m, emoji), { reaction: true }));
+    else if (closest("[data-edit]")) startEditMessage(div, m);
+    else if (closest("[data-delete]")) ctx.deleteMessage();
+    else if (closest("[data-reply-target]")) {
+      if (ctx.isDm) jumpToDmMessage(ctx.otherNick, m.reply_to.id);
+      else jumpToMessage(m.channel_id, m.reply_to.id);
+    } else if ((el = closest("[data-profile-author]")))
+      openProfileCard(el.dataset.profileAuthor);
+  }, true);
+  wrap.addEventListener("keydown", (e) => {
+    const el = e.target.closest && e.target.closest("[data-lightbox]");
+    if (el && (e.key === "Enter" || e.key === " ")) {
+      e.preventDefault();
+      openLightbox(el.dataset.lightbox, el.alt);
+    }
+  });
+  // chip de reacao: segurar 500ms mostra quem reagiu, sem alternar
+  wrap.addEventListener("pointerdown", (e) => {
+    const chip = e.target.closest && e.target.closest("[data-reaction]");
+    if (chip) {
+      longPressedReaction = null;
+      clearTimeout(reactionPressTimer);
+      reactionPressTimer = setTimeout(() => {
+        longPressedReaction = chip;
+        toast(`Quem reagiu com ${reactionEmojiName(chip.dataset.reaction)}: ${chip.dataset.who}`, 6000);
+      }, 500);
+      return;
+    }
+    // toque: segurar a mensagem abre a folha de acoes
+    if (e.pointerType === "mouse") return; // desktop: hover de sempre
+    const div = msgOf(e);
+    if (!div) return;
+    if (e.target.closest("button, a, input, textarea, select, [data-spoiler], .reply-quote, [data-lightbox]")) return;
+    longPressedMsg = null;
+    msgPressStart = { x: e.clientX, y: e.clientY };
+    clearTimeout(msgPressTimer);
+    msgPressTimer = setTimeout(() => {
+      const ctx = msgContext(div);
+      if (!ctx) return;
+      longPressedMsg = div;
+      openMsgSheet(ctx.m, { ...ctx,
+        returnFocus: div.querySelector("[data-msg-dots]") });
+    }, 500);
+  });
+  wrap.addEventListener("pointermove", (e) => {
+    if (msgPressStart &&
+        Math.hypot(e.clientX - msgPressStart.x,
+                   e.clientY - msgPressStart.y) > 10)
+      clearTimeout(msgPressTimer); // rolou a conversa: nao e segurar
+  }, { passive: true });
+  const clearPress = () => {
+    clearTimeout(msgPressTimer);
+    clearTimeout(reactionPressTimer);
+  };
+  wrap.addEventListener("pointerup", clearPress);
+  wrap.addEventListener("pointercancel", clearPress);
+  wrap.addEventListener("pointerout", (e) => {
+    const div = msgOf(e);
+    if (div && !(e.relatedTarget && div.contains(e.relatedTarget)))
+      clearPress();
+  });
+  wrap.addEventListener("contextmenu", (e) => {
+    const chip = e.target.closest && e.target.closest("[data-reaction]");
+    if (chip) {
+      e.preventDefault();
+      clearTimeout(reactionPressTimer);
+      toast(`Quem reagiu com ${reactionEmojiName(chip.dataset.reaction)}: ${chip.dataset.who}`, 6000);
+      return;
+    }
+    if (msgOf(e) && window.matchMedia("(hover: none)").matches)
+      e.preventDefault();
+  });
+  // imagem de anexo/previa: load/error nao borbulham, mas capturam
+  wrap.addEventListener("load", (e) => {
+    const img = e.target;
+    if (!img.classList) return;
+    if (img.classList.contains("att-img"))
+      rememberAttachmentDims(img.dataset.attKey,
+        img.naturalWidth, img.naturalHeight);
+    if ((img.classList.contains("att-img") ||
+         img.classList.contains("link-preview-img")) &&
+        isNearBottom(wrap))
+      scrollMessages(); // carregou estando no fim: continua no fim
+  }, true);
+  wrap.addEventListener("error", (e) => {
+    const img = e.target;
+    if (img.classList && img.classList.contains("link-preview-img")) {
+      // imagem quebrada mantem a caixa reservada (nao pula a rolagem)
+      img.style.visibility = "hidden";
+      img.setAttribute("aria-hidden", "true");
+    }
+  }, true);
+}
+
 function messageEl(m, opts = {}) {
   const isDm = isDmMessage(m); // DM tem from/to, sem channel_id
   const otherNick = isDm ? dmOtherNick(m, state.name) : null;
@@ -8189,10 +8462,8 @@ function messageEl(m, opts = {}) {
     ? `<div class="reply-quote" data-reply-target="${escapeHtml(m.reply_to.id)}" tabindex="-1" role="button" aria-label="Ir até a mensagem original de ${escapeHtml(m.reply_to.author)}" title="Ir até a mensagem original — @${escapeHtml(m.reply_to.author)}: ${escapeHtml(m.reply_to.content)}">↩ <b>@${escapeHtml(m.reply_to.author)}</b> ${escapeHtml(m.reply_to.content)}</div>`
     : "";
   // DM completa (2.7.0): mesmas ações do canal; apagar/editar só a
-  // própria, fixar qualquer um dos dois (o servidor confere tudo).
-  const canDelete = mine || (!isDm && can("delete_messages"));
-  const canPin = isDm || can("pin_messages") ||
-    !anyRoleHasPerm(state.roles, "pin_messages");
+  // própria, fixar qualquer um dos dois (o servidor confere tudo) —
+  // permissões da barra/folha são calculadas em msgContext, na hora.
   // Etapa A (14): sem cargo, nada de cor inline por nome (hsl 45%
   // chegava a 1,37:1); quem manda e o CSS (.plain-name/.msg-author
   // em --text-strong). Com cargo, a cor vai na variavel --role-color.
@@ -8204,7 +8475,7 @@ function messageEl(m, opts = {}) {
     ${grouped
       ? `<span class="msg-grouped-time" title="${formatTimeFull(m.timestamp)}">${formatTime(m.timestamp)}</span>`
       : m.system
-      ? `<div class="avatar"><img src="${escapeHtml(safeMediaUrl(state.server.icon, "image") || "logo.png")}" alt=""></div>`
+      ? `<div class="avatar"><img src="${escapeHtml(safeMediaUrl(state.server.icon, "image") || "logo.png")}" alt="" decoding="async"></div>`
       : avatarHtml(author)}
     <div class="msg-body">
       ${quote}
@@ -8216,178 +8487,42 @@ function messageEl(m, opts = {}) {
       ${reactions ? `<div class="reactions">${reactions}</div>` : ""}
     </div>
     <button type="button" class="msg-dots" data-msg-dots tabindex="-1" aria-label="Ações da mensagem" aria-haspopup="dialog">${icon("dots")}</button>
-    <div class="msg-actions">
-      <button data-reply tabindex="-1" title="Responder" aria-label="Responder">${icon("reply")}</button>
-      ${canPin ? `<button data-pin tabindex="-1" class="${isPinned ? "pinned" : ""}" title="${isPinned ? "Desafixar" : "Fixar"} mensagem" aria-label="${isPinned ? "Desafixar" : "Fixar"} mensagem">${icon("pin")}</button>` : ""}
-      ${REACTION_EMOJIS.map((e) => `<button data-react="${e}" tabindex="-1" title="Reagir com ${e}" aria-label="Reagir com ${e}">${e}</button>`).join("")}
-      <button data-react-logo tabindex="-1" title="Reagir com o logo do FST" aria-label="Reagir com o logo do FST"><img src="logo.png" alt="FST"></button>
-      <button data-react-more tabindex="-1" title="Reagir com outro emoji" aria-label="Reagir com outro emoji">${icon("smile")}</button>
-      ${mine ? `<button data-edit tabindex="-1" title="Editar" aria-label="Editar mensagem">${icon("edit")}</button>` : ""}
-      ${canDelete ? `<button data-delete tabindex="-1" title="${mine ? "Apagar" : "Apagar (moderação)"}" aria-label="${mine ? "Apagar mensagem" : "Apagar mensagem (moderação)"}">${icon("trash")}</button>` : ""}
-    </div>`;
-  // 32: link/spoiler/previa tambem fora do Tab (centenas de paradas
-  // era o defeito); syncMessageRovingTabindex liga os da msg atual
-  div.querySelectorAll("a[href], [data-spoiler]").forEach((el) => {
-    el.tabIndex = -1;
-  });
-  const img = div.querySelector("[data-lightbox]");
-  if (img) {
-    img.addEventListener("click", () =>
-      openLightbox(img.dataset.lightbox, img.alt));
-    img.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault(); openLightbox(img.dataset.lightbox, img.alt);
-      }
-    });
-    const onImgLoad = () => {
-      rememberAttachmentDims(img.dataset.attKey, img.naturalWidth, img.naturalHeight);
-      // carregou estando no fim: continua no fim
-      const wrap = $("messages");
-      if (wrap && wrap.contains(img) && isNearBottom(wrap)) scrollMessages();
-    };
-    if (img.complete && img.naturalWidth)
-      rememberAttachmentDims(img.dataset.attKey, img.naturalWidth, img.naturalHeight);
-    else
-      img.addEventListener("load", onImgLoad);
+    <div class="msg-actions"></div>`;
+  msgElSource.set(div, m);
+  wireMessagesDelegation();
+  // 32: link fora do Tab (centenas de paradas era o defeito);
+  // spoiler ja nasce tabindex=-1 no formatContent
+  if ((m.content && (m.content.includes("http") ||
+        m.content.includes("||"))) || m.attachment || m.link_preview)
+    div.querySelectorAll("a[href], [data-spoiler]")
+      .forEach((el) => { el.tabIndex = -1; });
+  if (m.attachment && m.attachment.kind === "image") {
+    const img = div.querySelector("[data-lightbox]");
+    if (img && img.complete && img.naturalWidth)
+      rememberAttachmentDims(img.dataset.attKey,
+        img.naturalWidth, img.naturalHeight);
   }
-  const previewImg = div.querySelector(".link-preview-img");
-  if (previewImg) {
-    previewImg.addEventListener("load", () => {
-      const wrap = $("messages");
-      if (wrap && wrap.contains(previewImg) && isNearBottom(wrap)) scrollMessages();
+  if (m.content && m.content.includes("||"))
+    div.querySelectorAll("[data-spoiler]").forEach((sp, index) => {
+      if (revealedSpoilers.has(spoilerKey(m.id, index, sp.textContent)))
+        revealSpoilerEl(sp);
     });
-    // imagem quebrada mantém a caixa reservada (não pula a rolagem)
-    previewImg.addEventListener("error", () => {
-      previewImg.style.visibility = "hidden";
-      previewImg.setAttribute("aria-hidden", "true");
-    });
-  }
-  div.querySelectorAll("[data-spoiler]").forEach((sp, index) => {
-    const key = spoilerKey(m.id, index, sp.textContent);
-    const reveal = () => revealSpoilerEl(sp);
-    if (revealedSpoilers.has(key)) reveal();
-    sp.addEventListener("click", () => {
-      reveal();
-      revealedSpoilers.add(key);
-      while (revealedSpoilers.size > 500)
-        revealedSpoilers.delete(revealedSpoilers.values().next().value);
-    });
-  });
-  // clicar no nome/avatar abre o cartão de perfil (não nas mensagens do sistema)
+  // clicar no nome/avatar abre o cartao de perfil (delegado;
+  // nao nas mensagens do sistema)
   if (!m.system) {
     const head = div.querySelector(".msg-author");
     const av = div.querySelector(":scope > .avatar");
     for (const el of [head, av]) {
       if (!el) continue;
       el.classList.add("clickable-profile");
+      el.dataset.profileAuthor = author;
       el.title = "Ver perfil de " + author;
       el.tabIndex = -1; // 32: roving — so a msg atual entra no Tab
       el.setAttribute("role", "button");
       el.setAttribute("aria-label", "Ver perfil de " + author);
       el.setAttribute("aria-haspopup", "dialog");
-      el.addEventListener("click", () => openProfileCard(author));
     }
   }
-  div.querySelector("[data-reply]").addEventListener("click", () => setReply(m));
-  const togglePin = () => {
-    const pinnedNow = isDm
-      ? dmPinsFor(otherNick).includes(m.id)
-      : (state.pins[m.channel_id] || []).includes(m.id);
-    const sent = isDm
-      ? send({ event: pinnedNow ? "dm_unpin_message" : "dm_pin_message",
-               to: otherNick, message_id: m.id })
-      : send({ event: pinnedNow ? "unpin_message" : "pin_message",
-               channel_id: m.channel_id, message_id: m.id });
-    if (!sent) toast("Sem conexão — não deu para fixar/desafixar agora.");
-  };
-  div.querySelector("[data-pin]")?.addEventListener("click", togglePin);
-  const quoteEl = div.querySelector("[data-reply-target]");
-  if (quoteEl) quoteEl.addEventListener("click", () => {
-    if (isDm) jumpToDmMessage(otherNick, m.reply_to.id);
-    else jumpToMessage(m.channel_id, m.reply_to.id);
-  });
-  div.querySelectorAll("[data-react]").forEach((btn) =>
-    btn.addEventListener("click", () => sendReaction(m, btn.dataset.react)));
-  // chip: clique/toque alterna; segurar 500ms (ou botão direito) só
-  // mostra quem reagiu, sem alternar — title/aria-label também levam
-  div.querySelectorAll("[data-reaction]").forEach((btn) => {
-    let pressTimer = null;
-    let longPressed = false;
-    const showWho = () => toast(
-      `Quem reagiu com ${reactionEmojiName(btn.dataset.reaction)}: ${btn.dataset.who}`, 6000);
-    btn.addEventListener("pointerdown", () => {
-      longPressed = false;
-      clearTimeout(pressTimer);
-      pressTimer = setTimeout(() => { longPressed = true; showWho(); }, 500);
-    });
-    for (const ev of ["pointerup", "pointerleave", "pointercancel"])
-      btn.addEventListener(ev, () => clearTimeout(pressTimer));
-    btn.addEventListener("contextmenu", (e) => {
-      e.preventDefault();
-      clearTimeout(pressTimer);
-      showWho();
-    });
-    btn.addEventListener("click", (e) => {
-      if (longPressed) { // foi segurar p/ ver quem reagiu, não alternar
-        e.preventDefault();
-        e.stopPropagation();
-        longPressed = false;
-        return;
-      }
-      sendReaction(m, btn.dataset.reaction);
-    });
-  });
-  div.querySelector("[data-react-logo]").addEventListener("click", () =>
-    sendReaction(m, "fst-logo"));
-  div.querySelector("[data-react-more]").addEventListener("click", (e) =>
-    openEmojiPanel(e.clientX, e.clientY, Object.assign(
-      (emoji) => sendReaction(m, emoji),
-      { reaction: true })));
-  const editBtn = div.querySelector("[data-edit]");
-  if (editBtn) editBtn.addEventListener("click", () => startEditMessage(div, m));
-  const deleteMessage = () => {
-    if (!confirm("Apagar esta mensagem para todo mundo?")) return;
-    const sent = isDm
-      ? send({ event: "dm_delete_message", to: otherNick, message_id: m.id })
-      : send({ event: "delete_message", channel_id: m.channel_id, message_id: m.id });
-    if (!sent) toast("Sem conexão — a mensagem não foi apagada.");
-  };
-  const delBtn = div.querySelector("[data-delete]");
-  if (delBtn) delBtn.addEventListener("click", deleteMessage);
-  // toque: ⋯ único + segurar a mensagem abrem a folha de ações
-  const sheetCtx = { mine, canDelete, canPin, isPinned, togglePin, deleteMessage };
-  const dotsBtn = div.querySelector("[data-msg-dots]");
-  dotsBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    openMsgSheet(m, { ...sheetCtx, returnFocus: dotsBtn });
-  });
-  let pressTimer = null, pressStart = null, longPressed = false;
-  div.addEventListener("pointerdown", (e) => {
-    if (e.pointerType === "mouse") return; // desktop: hover de sempre
-    if (e.target.closest("button, a, input, textarea, select, [data-spoiler], .reply-quote, [data-lightbox]")) return;
-    longPressed = false;
-    pressStart = { x: e.clientX, y: e.clientY };
-    clearTimeout(pressTimer);
-    pressTimer = setTimeout(() => {
-      longPressed = true;
-      openMsgSheet(m, { ...sheetCtx, returnFocus: dotsBtn });
-    }, 500);
-  });
-  div.addEventListener("pointermove", (e) => {
-    if (pressStart && Math.hypot(e.clientX - pressStart.x, e.clientY - pressStart.y) > 10)
-      clearTimeout(pressTimer); // rolou a conversa: não é segurar
-  });
-  for (const ev of ["pointerup", "pointercancel", "pointerleave"])
-    div.addEventListener(ev, () => clearTimeout(pressTimer));
-  div.addEventListener("contextmenu", (e) => {
-    if (window.matchMedia("(hover: none)").matches) e.preventDefault();
-  });
-  div.addEventListener("click", (e) => {
-    if (!longPressed) return;
-    longPressed = false;
-    e.preventDefault();
-    e.stopPropagation();
-  }, true);
   return div;
 }
 
@@ -8442,10 +8577,10 @@ function startEditMessage(div, m, restore = null) {
   const lines = String(initial).split("\n").length;
   div.dataset.editOriginal = m.content || "";
   body.innerHTML = `<div class="msg-edit-box">
-      <textarea rows="${Math.min(8, Math.max(2, lines))}" aria-label="Editar mensagem"></textarea>
+      <textarea rows="${Math.min(8, Math.max(2, lines))}" tabindex="-1" aria-label="Editar mensagem"></textarea>
       <div class="msg-edit-actions">
-        <button class="btn-small" data-save>Salvar</button>
-        <button class="btn-small" data-cancel>Cancelar</button>
+        <button class="btn-small" tabindex="-1" data-save>Salvar</button>
+        <button class="btn-small" tabindex="-1" data-cancel>Cancelar</button>
       </div>
       <span class="msg-edit-counter hidden"></span>
       <small class="msg-edit-hint">Enter salva · Shift+Enter quebra linha · Esc cancela</small></div>`;
@@ -8677,25 +8812,34 @@ function currentMessageList() {
     ? (state.dms[dmListKey(state.dmCurrent)] || [])
     : (state.messages[state.currentChannel] || []);
 }
+// Auditoria pos-2.22.0 (4): antes cada mensagem nova/foco varria as
+// ate 300 mensagens x filhos p/ repor tabindex=-1 que ja nascia assim.
+// Agora so a anterior e a atual trocam; filhos nascem -1 (messageEl,
+// editor) e setas andam dentro da mensagem atual.
+let rovingMsgEl = null;
 function syncMessageRovingTabindex(currentEl) {
   const wrap = $("messages");
   if (!wrap) return;
-  const msgs = [...wrap.querySelectorAll(".msg")];
-  if (!msgs.length) return;
-  const focused = currentEl && msgs.includes(currentEl) ? currentEl
-    : msgs.find((el) => el === document.activeElement ||
-        el.contains(document.activeElement));
-  const current = focused ||
-    msgs.find((el) => el.tabIndex === 0) || msgs[msgs.length - 1];
-  for (const el of msgs) {
-    const on = el === current;
-    el.tabIndex = on ? 0 : -1;
-    // 2.20.0 (15): só a mensagem entra no Tab; ações/links/spoiler
-    // são alcançados com seta direita/esquerda dentro dela.
-    el.querySelectorAll(
-      "button, a[href], [tabindex], input, textarea, select")
-      .forEach((child) => { child.tabIndex = -1; });
+  let current = currentEl && wrap.contains(currentEl) ? currentEl : null;
+  if (!current && rovingMsgEl && wrap.contains(rovingMsgEl))
+    current = rovingMsgEl;
+  if (!current) {
+    const ae = document.activeElement;
+    current = ae && ae.closest ? ae.closest(".msg") : null;
+    if (current && !wrap.contains(current)) current = null;
   }
+  if (!current) { // desenho novo: ultima mensagem e a parada do Tab
+    let el = wrap.lastElementChild;
+    while (el && !el.classList.contains("msg"))
+      el = el.previousElementSibling;
+    current = el;
+  }
+  if (!current) { rovingMsgEl = null; return; }
+  if (rovingMsgEl && rovingMsgEl !== current &&
+      wrap.contains(rovingMsgEl))
+    rovingMsgEl.tabIndex = -1;
+  current.tabIndex = 0;
+  rovingMsgEl = current;
 }
 function revealOlderMessages() {
   const list = currentMessageList();
@@ -8944,11 +9088,12 @@ function renderTyping() {
   // 2.20.0 (56): live region só muda quando o texto muda
   if (typingBar.textContent !== typingText)
     typingBar.textContent = typingText;
-  typingBar.title = names.length > 2 ? names.join(", ") : "";
+  const title = names.length > 2 ? names.join(", ") : "";
+  if (typingBar.title !== title) typingBar.title = title;
 }
 setInterval(() => {
   pruneStaleMaps();
-  renderTyping();
+  if (!document.hidden) renderTyping(); // aba oculta: nada p/ desenhar
 }, 1200);
 // Item 75: mapas de sessão com poda — digitando expirado, prévia
 // velha/fora da sala e carimbos antigos não crescem p/ sempre.
@@ -10042,6 +10187,52 @@ function closeLightbox() {
 // --- seletor de emoji (inserir no texto ou reagir) ---
 let emojiPickCallback = null;
 let emojiReturnFocus = null;
+let emojiPanelBuilt = false;
+function buildEmojiPanelOnce(panel) {
+  if (emojiPanelBuilt) return;
+  emojiPanelBuilt = true;
+  let html = "";
+  for (const cat of EMOJI_CATEGORIES) {
+    html += `<h5>${escapeHtml(cat.label)}</h5><div class="emoji-grid">`;
+    if (cat.id === "fst")
+      html += `<button data-emoji=":fst:" tabindex="-1" title="Logo do FST" aria-label="Logo do FST"><img src="logo.png" alt="FST" decoding="async"></button>`;
+    html += cat.emojis.map((e) =>
+      `<button data-emoji="${e}" tabindex="-1" title="${e}" aria-label="Emoji ${e}">${e}</button>`).join("");
+    html += `</div>`;
+  }
+  panel.innerHTML = html;
+  panel.addEventListener("click", (e) => {
+    const btn = e.target.closest && e.target.closest("[data-emoji]");
+    if (!btn) return;
+    const picked = btn.dataset.emoji;
+    const cb = emojiPickCallback;
+    closeEmojiPanel();
+    if (cb) cb(picked === ":fst:" && cb.reaction ? "fst-logo" : picked);
+  });
+  panel.addEventListener("keydown", (e) => {
+    const btn = e.target.closest && e.target.closest("[data-emoji]");
+    if (!btn) return;
+    const btns = [...panel.querySelectorAll("[data-emoji]")];
+    const i = btns.indexOf(btn);
+    // 2.20.0 (65): colunas reais da grade deste emoji (mesma
+    // linha = mesmo offsetTop), nao estimativa por largura
+    const grid = btn.closest(".emoji-grid");
+    const gridBtns = grid ? [...grid.querySelectorAll("[data-emoji]")] : btns;
+    const firstTop = gridBtns[0] ? gridBtns[0].offsetTop : btn.offsetTop;
+    const cols = Math.max(1,
+      gridBtns.filter((b) => b.offsetTop === firstTop).length);
+    // pos-2.21.2 (16): Home/End dentro desta grade/categoria
+    const next = emojiPanelNextIndex(i, e.key, cols, btns.length,
+      gridBtns.length ? btns.indexOf(gridBtns[0]) : 0,
+      gridBtns.length);
+    if (next < 0) return;
+    e.preventDefault();
+    const target = btns[next];
+    btns.forEach((b) => { b.tabIndex = -1; });
+    target.tabIndex = 0;
+    target.focus();
+  });
+}
 function openEmojiPanel(x, y, onPick) {
   closeDrawerForOverlay("emoji");
   closeStageMoreMenu();
@@ -10052,51 +10243,16 @@ function openEmojiPanel(x, y, onPick) {
   const panel = $("emoji-panel");
   panel.setAttribute("role", "dialog");
   panel.setAttribute("aria-label", "Escolher emoji");
-  let html = "";
-  for (const cat of EMOJI_CATEGORIES) {
-    html += `<h5>${escapeHtml(cat.label)}</h5><div class="emoji-grid">`;
-    if (cat.id === "fst")
-      html += `<button data-emoji=":fst:" tabindex="-1" title="Logo do FST" aria-label="Logo do FST"><img src="logo.png" alt="FST"></button>`;
-    html += cat.emojis.map((e) =>
-      `<button data-emoji="${e}" tabindex="-1" title="${e}" aria-label="Emoji ${e}">${e}</button>`).join("");
-    html += `</div>`;
-  }
-  panel.innerHTML = html;
+  buildEmojiPanelOnce(panel); // pos-2.22.0 (14): nao reconstrói
   // item 6: mede o painel real (com teto e rolagem) e ancora acima
   // do ponto, sempre dentro da tela
   panel.style.width = Math.min(340, Math.max(0, innerWidth - 16)) + "px";
   positionFloating(panel, x + 40, y, { alignRight: true, preferAbove: true });
   const btns = [...panel.querySelectorAll("[data-emoji]")];
-  if (btns[0]) btns[0].tabIndex = 0; // um Tab só p/ a grade (item 14)
+  btns.forEach((b, i) => { b.tabIndex = i === 0 ? 0 : -1; });
   // Etapa A (68): abrir move o foco p/ dentro do painel (setas
   // navegam); fechar devolve (closeEmojiPanel ja fazia o retorno).
   if (btns[0]) btns[0].focus();
-  btns.forEach((btn, i) => {
-    btn.addEventListener("click", () => {
-      const picked = btn.dataset.emoji;
-      closeEmojiPanel();
-      if (emojiPickCallback) emojiPickCallback(picked === ":fst:" && onPick.reaction ? "fst-logo" : picked);
-    });
-    btn.addEventListener("keydown", (e) => {
-      // 2.20.0 (65): colunas reais da grade deste emoji (mesma
-      // linha = mesmo offsetTop), não estimativa por largura
-      const grid = btn.closest(".emoji-grid");
-      const gridBtns = grid ? [...grid.querySelectorAll("[data-emoji]")] : btns;
-      const firstTop = gridBtns[0] ? gridBtns[0].offsetTop : btn.offsetTop;
-      const cols = Math.max(1,
-        gridBtns.filter((b) => b.offsetTop === firstTop).length);
-      // pós-2.21.2 (16): Home/End dentro desta grade/categoria
-      const next = emojiPanelNextIndex(i, e.key, cols, btns.length,
-        gridBtns.length ? btns.indexOf(gridBtns[0]) : 0,
-        gridBtns.length);
-      if (next < 0) return;
-      e.preventDefault();
-      const target = btns[next];
-      btns.forEach((b) => { b.tabIndex = -1; });
-      target.tabIndex = 0;
-      target.focus();
-    });
-  });
 }
 function closeEmojiPanel(opts = {}) {
   const panel = $("emoji-panel");
@@ -10249,6 +10405,7 @@ function memberSinceLabel(name) {
     { day: "2-digit", month: "long", year: "numeric" });
 }
 let profileCardNick = null; // p/ atualizar ao vivo (item 79)
+let profileCardHtml = ""; // pos-2.22.0 (12): assinatura do cartao
 function openProfileCard(name) {
   const nick = String(name || "").trim();
   if (!nick) return;
@@ -10269,9 +10426,9 @@ function openProfileCard(name) {
     ? lastSeenLabel(known.last_seen_at, Date.now() + state.serverOffsetMs)
     : "";
   const mutedPerson = !isMe && isUserMuted(state.notifyPrefs, nick);
-  $("profile-card").innerHTML = `
+  const cardHtml = `
     <div class="pc-banner">${safeMediaUrl(prof.banner, "image")
-      ? `<img src="${escapeHtml(safeMediaUrl(prof.banner, "image"))}" alt="">` : ""}</div>
+      ? `<img src="${escapeHtml(safeMediaUrl(prof.banner, "image"))}" alt="" decoding="async">` : ""}</div>
     <div class="pc-body">
       <div class="pc-avatar">${avatarHtml(nick, "avatar pc-avatar-img", prof.avatar)}${statusDotHtml(status)}</div>
       <div class="pc-name" title="${escapeHtml(nick)}">${nameHtml(nick, !!(online && online.is_owner) || state.knownOwnerNames.has(nick.toLowerCase()))}</div>
@@ -10287,27 +10444,32 @@ function openProfileCard(name) {
         <button class="btn-small" data-pc="close">Fechar</button>
       </div>
     </div>`;
-  wireSpoilers($("profile-card"));
+  // pos-2.22.0 (12): presenca de outra pessoa nao reconstrói o
+  // cartao (banner/avatar recarregavam e o spoiler revelado fechava)
+  if (cardHtml !== profileCardHtml) {
+    profileCardHtml = cardHtml;
+    $("profile-card").innerHTML = cardHtml;
+    wireSpoilers($("profile-card"));
+    $("profile-card").querySelectorAll("[data-pc]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const act = btn.dataset.pc;
+        if (act === "mute") {
+          togglePersonMuted(nick);
+          openProfileCard(nick);
+          return;
+        }
+        $("profile-modal").classList.add("hidden");
+        if (act === "dm") selectDm(nick);
+        else if (act === "edit") openSettings();
+        else if (act === "mention") {
+          const input = $("msg-input");
+          insertAtCursor(input, "@" + nick + " ");
+          if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
+        }
+      }));
+  }
   closeDrawerForOverlay("modal");
   $("profile-modal").classList.remove("hidden");
-  $("profile-card").querySelectorAll("[data-pc]").forEach((btn) =>
-    btn.addEventListener("click", () => {
-      const act = btn.dataset.pc;
-      if (act === "mute") {
-        // silenciar pelo perfil mantém o cartão aberto, já atualizado
-        togglePersonMuted(nick);
-        openProfileCard(nick);
-        return;
-      }
-      $("profile-modal").classList.add("hidden");
-      if (act === "dm") selectDm(nick);
-      else if (act === "edit") openSettings();
-      else if (act === "mention") {
-        const input = $("msg-input");
-        insertAtCursor(input, "@" + nick + " ");
-        if (stageIsActive() && !layout.chatOpen) setChatOpen(true);
-      }
-    }));
 }
 
 // --- regras do servidor (aceite na primeira entrada) ---
@@ -10418,9 +10580,9 @@ function openContextMenu(x, y, headHtml, items, opts = {}) {
   menu.setAttribute("role", "menu");
   menu.innerHTML = headHtml + items.map((it, i) =>
     it.sep ? `<div class="ctx-sep" role="separator"></div>`
-      : it.slider ? `<label class="ctx-slider"><span>${it.slider.label}</span><input type="range" min="0" max="200" step="5" value="${it.slider.value}" data-ctx-slider="${i}" aria-label="${escapeHtml(it.slider.label.replace(/^[^\wÀ-ÿ]+/, ""))}"><b data-ctx-slider-label="${i}">${it.slider.value}%</b></label>`
-      : it.checkbox ? `<label class="ctx-slider ctx-check"><span>${it.checkbox.label}</span><input type="checkbox" ${it.checkbox.checked ? "checked" : ""} data-ctx-check="${i}"></label>`
-      : `<button class="ctx-item ${it.danger ? "danger" : ""}" role="menuitem" tabindex="-1" data-ctx="${i}"${it.title ? ` title="${escapeHtml(it.title)}"` : ""}>${it.label}</button>`
+      : it.slider ? `<label class="ctx-slider"><span>${escapeHtml(it.slider.label)}</span><input type="range" min="0" max="200" step="5" value="${clampUserVolume(it.slider.value)}" data-ctx-slider="${i}" aria-label="${escapeHtml(String(it.slider.label).replace(/^[^\wÀ-ÿ]+/, ""))}"><b data-ctx-slider-label="${i}">${clampUserVolume(it.slider.value)}%</b></label>`
+      : it.checkbox ? `<label class="ctx-slider ctx-check"><span>${escapeHtml(it.checkbox.label)}</span><input type="checkbox" ${it.checkbox.checked ? "checked" : ""} data-ctx-check="${i}"></label>`
+      : `<button class="ctx-item ${it.danger ? "danger" : ""}" role="menuitem" tabindex="-1" data-ctx="${i}"${it.title ? ` title="${escapeHtml(it.title)}"` : ""}>${escapeHtml(it.label)}</button>`
   ).join("");
   menu.querySelectorAll("[data-ctx-slider]").forEach((input) =>
     input.addEventListener("input", () => {
@@ -10639,7 +10801,7 @@ function openMemberMenu(u, x, y) {
         : { label: "🔕 Ensurdecer forçado", fn: () => ownerAction("server_deafen", { target_id: u.id }) });
       if (u.voice_channel) {
         for (const c of state.channels.filter((c) => c.type === "voice" && c.id !== u.voice_channel))
-          items.push({ label: `↪️ Mover para ${c.private ? "🔒" : "🔊"} ${escapeHtml(c.name)}`, fn: () => ownerAction("move", { target_id: u.id, channel_id: c.id }) });
+          items.push({ label: `↪️ Mover para ${c.private ? "🔒" : "🔊"} ${c.name}`, fn: () => ownerAction("move", { target_id: u.id, channel_id: c.id }) });
         items.push({ label: "📞 Desconectar da voz", danger: true, fn: () => ownerAction("disconnect_voice", { target_id: u.id }) });
       }
     }
@@ -10846,7 +11008,7 @@ function openChannelMenu(channelId, x, y) {
       fn: () => promptSlowmode(c) });
   for (const cat of can("manage_channels") ? (state.categories || []) : []) {
     if (cat.id !== c.category_id)
-      items.push({ label: `📁 Mover para a categoria ${escapeHtml(cat.name)}`,
+      items.push({ label: `📁 Mover para a categoria ${cat.name}`,
         fn: () => ownerAction("move_channel", {
           channel_id: c.id, category_id: cat.id, index: 9999 }) });
   }
@@ -15104,8 +15266,7 @@ function renderYtPlayPause() {
   const playing = !!(has && yt.server.playing);
   btn.textContent = playing ? "⏸" : "▶";
   const label = playing ? "Pausar para todos" : "Tocar para todos";
-  btn.title = label; btn.dataset.tip = label;
-  btn.setAttribute("aria-label", label);
+  setTip(btn, label); // data-tip sem title junto (item 12/13)
 }
 // 2.19.3: alterna para todos — funciona mesmo com o overlay de
 // autoplay bloqueado na tela (antes todo clique virava "retomar" e
@@ -15830,10 +15991,8 @@ function attachScrollHint(scroller, host) {
     ro.observe(scroller);
     [...scroller.children].forEach((el) => ro.observe(el));
   }
-  if (window.MutationObserver) {
-    new MutationObserver(queue).observe(scroller,
-      { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
-  }
+  // pos-2.22.0 (13): sem MutationObserver na subarvore — o
+  // ResizeObserver acima ja avisa quando o conteudo muda de altura
   queue();
   host._scrollHintUpdate = queue;
   return queue;
@@ -17085,7 +17244,23 @@ function applyPushDest(dest) {
   if (chan.type === "voice") selectVoiceChat(chan.id);
   else selectTextChannel(chan.id);
 }
+// pos-2.22.0 (15): rajada de resize vira um trabalho por frame
+function onResizeCoalesced(fn) {
+  let queued = false;
+  window.addEventListener("resize", () => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; fn(); });
+  });
+}
 function init() {
+  // pos-2.22.0 (39): instancia os modais grandes que nasceram em
+  // <template> inerte, antes de qualquer fiacao/observador
+  for (const tplId of ["tpl-settings-modal", "tpl-admin-modal"]) {
+    const tpl = $(tplId);
+    if (tpl && tpl.content)
+      tpl.replaceWith(tpl.content.cloneNode(true));
+  }
   // 2.17.0 (item 28): storage barrado não mata mais o app, mas a
   // pessoa precisa saber que nada fica salvo neste aparelho
   if (storageBlocked)
@@ -17135,8 +17310,9 @@ function init() {
     }
   }
   // itens 6/9/10: girar/redimensionar fecha ou reposiciona flutuantes
-  window.addEventListener("resize", () => {
+  onResizeCoalesced(() => {
     safeInsetsCache = null; // orientação nova, safe-area nova
+    composerOneLinePx = 0; composerLastKey = "";
     closeStageMoreMenu();
     const menu = $("context-menu");
     if (menu && !menu.classList.contains("hidden") &&
@@ -17338,7 +17514,7 @@ function init() {
   const stageControlsEl = $("stage-controls");
   const syncStageControlsHeight = () => syncStageControlsReserve();
   if (window.ResizeObserver) new ResizeObserver(syncStageControlsHeight).observe(stageControlsEl);
-  window.addEventListener("resize", syncStageControlsHeight);
+  onResizeCoalesced(syncStageControlsHeight);
   syncStageControlsHeight();
   function setSoundboardOpen(open) {
     // 2.15.0 (item 9): soundboard abrindo fecha os outros
@@ -17430,7 +17606,7 @@ function init() {
     (tab) => setAdminTab(tab.dataset.adminTab)); // 2.20.0 (54)
   document.querySelector(".admin-nav")?.addEventListener("scroll",
     updateAdminTabsHint, { passive: true });
-  window.addEventListener("resize", updateAdminTabsHint);
+  onResizeCoalesced(updateAdminTabsHint);
   $("admin-people-search").addEventListener("input", () => {
     if (state.admin) renderAdminPeople(state.admin);
   });
@@ -18000,7 +18176,7 @@ function init() {
   $("settings-back")?.addEventListener("click", settingsMobileBack);
   // girar/redimensionar: palco/chat, busca e configurações acompanham
   // a largura sem perder voz/YouTube/estado (só exibição muda)
-  window.addEventListener("resize", () => {
+  onResizeCoalesced(() => {
     // item 9: lupa só expande onde ela aparece (estreito); no largo
     // o campo volta ao normal sem perder o texto
     if (innerWidth > 1100 && mobileSearchOpen) setMobileSearchOpen(false);

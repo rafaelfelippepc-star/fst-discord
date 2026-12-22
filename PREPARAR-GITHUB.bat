@@ -60,19 +60,32 @@ if not exist "%CHAVE_DIR%\updater.key" (
   echo Ela vai pedir uma SENHA para a chave: escolha uma e guarde.
   echo Sem essa chave/senha, ninguem recebe atualizacao depois.
   pushd desktop
-  if not exist node_modules (
-    rem npm ci: exatamente o package-lock.json (item 84)
-    call npm ci --fetch-timeout=120000 --fetch-retries=2
-    if errorlevel 1 (
-      echo [ERRO] Nao consegui instalar as dependencias do app.
-      popd
-      pause & exit /b 1
-    )
+  rem npm ci SEMPRE (31): node_modules existente podia estar velho
+  rem ou pela metade (instalacao interrompida) e o signer gerava
+  rem com CLI errada/falhava sem explicar. --ignore-scripts: nenhum
+  rem postinstall roda perto da geracao da chave (24).
+  call npm ci --ignore-scripts --fetch-timeout=120000 --fetch-retries=2
+  if errorlevel 1 (
+    echo [ERRO] Nao consegui instalar as dependencias do app.
+    popd
+    pause & exit /b 1
   )
-  call npm run tauri signer generate -- -w "%CHAVE_DIR%\updater.key"
+  call ".\node_modules\.bin\tauri.cmd" signer generate -w "%CHAVE_DIR%\updater.key"
+  set "SIGNER_CODIGO=!ERRORLEVEL!"
   popd
+  if not "!SIGNER_CODIGO!"=="0" (
+    echo [ERRO] A geracao da chave falhou ^(codigo !SIGNER_CODIGO!^).
+    echo        Se sobrou arquivo parcial em %CHAVE_DIR%, confira antes
+    echo        de rodar de novo: par incompleto nao e reusado.
+    pause & exit /b 1
+  )
   if not exist "%CHAVE_DIR%\updater.key" (
     echo [ERRO] A chave nao foi gerada. Veja as mensagens acima.
+    pause & exit /b 1
+  )
+  if not exist "%CHAVE_DIR%\updater.key.pub" (
+    echo [ERRO] A chave publica nao foi gerada junto da privada.
+    echo        Par incompleto em %CHAVE_DIR%: nao sigo com ele.
     pause & exit /b 1
   )
 ) else (
@@ -152,22 +165,33 @@ if errorlevel 1 (
   pause & exit /b 1
 )
 
-rem --- copia a chave privada p/ a area de transferencia (item 85) ---
-rem NUNCA abrir a chave no Bloco de Notas nem mostrar na tela: ela
-rem vazaria em print/compartilhamento. O caminho e so colar no secret
-rem do GitHub e limpar a area de transferencia logo depois.
-powershell -NoProfile -Command "Set-Clipboard -Value ((Get-Content -LiteralPath '%CHAVE_DIR%\updater.key' -Raw).Trim())"
-if errorlevel 1 type "%CHAVE_DIR%\updater.key" | clip
+rem --- copia a chave privada p/ a area de transferencia (9/85) ---
+rem NUNCA abrir a chave no Bloco de Notas nem mostrar na tela.
+rem Copia com os formatos de EXCLUSAO do Windows (historico Win+V,
+rem nuvem e monitores de clipboard nao recebem a chave) e caminho
+rem por variavel de ambiente (apostrofo no caminho nao quebra o
+rem PowerShell). Um vigia oculto limpa em 2 min se a chave ainda
+rem estiver la, mesmo se esta janela for fechada no meio.
+set "FST_CHAVE_ARQUIVO=%CHAVE_DIR%\updater.key"
+powershell -NoProfile -STA -Command "Add-Type -AssemblyName System.Windows.Forms; $chave=(Get-Content -LiteralPath $env:FST_CHAVE_ARQUIVO -Raw).Trim(); $obj=New-Object System.Windows.Forms.DataObject; $obj.SetData([System.Windows.Forms.DataFormats]::UnicodeText,$chave); foreach($fmt in 'ExcludeClipboardContentFromMonitorProcessing','CanIncludeInClipboardHistory','CanUploadToCloudClipboard'){ $ms=New-Object System.IO.MemoryStream; $ms.Write([BitConverter]::GetBytes([int]0),0,4); $obj.SetData($fmt,$ms) }; [System.Windows.Forms.Clipboard]::SetDataObject($obj,$true)"
+if errorlevel 1 (
+  echo [AVISO] Copia protegida falhou; usando copia comum.
+  echo         Depois, limpe tambem o historico Win+V.
+  type "%CHAVE_DIR%\updater.key" | clip
+)
 if errorlevel 1 (
   echo [ERRO] Nao consegui copiar a chave para a area de transferencia.
   echo Rode manualmente, sem abrir o arquivo:  type "%CHAVE_DIR%\updater.key" ^| clip
   pause & exit /b 1
 )
+start "" powershell -NoProfile -STA -WindowStyle Hidden -Command "Start-Sleep -Seconds 120; Add-Type -AssemblyName System.Windows.Forms; try { $chave=(Get-Content -LiteralPath $env:FST_CHAVE_ARQUIVO -Raw).Trim(); if ([System.Windows.Forms.Clipboard]::GetText().Trim() -eq $chave) { [System.Windows.Forms.Clipboard]::Clear() } } catch {}"
 
 echo.
 echo ==================================================
 echo   ULTIMO PASSO (uma vez, no site do GitHub):
 echo   A chave privada JA ESTA COPIADA (area de transferencia).
+echo   Cole em ate 2 minutos: depois disso ela e limpa sozinha
+echo   por seguranca. Se limpar antes, rode este script de novo.
 echo   Ela nao vai abrir na tela: nao abra o arquivo da chave
 echo   nem tire print dele.
 echo   1. Na pagina que vai abrir: New repository secret
@@ -182,10 +206,11 @@ echo ==================================================
 start "" "%REPO_URL%/settings/secrets/actions"
 pause
 
-rem --- limpa a chave da area de transferencia ---
-powershell -NoProfile -Command "Set-Clipboard -Value 'limpo'"
-if errorlevel 1 echo limpo| clip
-echo Area de transferencia limpa.
+rem --- limpa a chave, SO se ela ainda estiver na area (9) ---
+rem (nao apaga outra coisa que voce tenha copiado depois)
+powershell -NoProfile -STA -Command "Add-Type -AssemblyName System.Windows.Forms; try { $chave=(Get-Content -LiteralPath $env:FST_CHAVE_ARQUIVO -Raw).Trim(); if ([System.Windows.Forms.Clipboard]::GetText().Trim() -eq $chave) { [System.Windows.Forms.Clipboard]::Clear(); 'limpa' } else { 'ja nao estava la' } } catch { exit 1 }"
+if errorlevel 1 echo [AVISO] Nao confirmei a limpeza; o vigia limpa em ate 2 min se a chave ainda estiver la.
+set "FST_CHAVE_ARQUIVO="
 echo Se o historico da area de transferencia (Win+V) estiver
-echo ligado, abra o Win+V e limpe o historico tambem.
+echo ligado, abra o Win+V e confira/limpe o historico tambem.
 pause

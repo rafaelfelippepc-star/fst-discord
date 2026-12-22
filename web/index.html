@@ -39,7 +39,7 @@ try {
   <!-- Barra de servidores -->
   <nav id="server-bar" aria-label="Servidores">
     <button class="server-icon active" id="server-bar-icon" title="FST — Fracos e sem talento" aria-label="FST — Fracos e sem talento">
-      <img src="logo.png" alt="FST" id="server-bar-img">
+      <img src="logo.png" alt="FST" id="server-bar-img" decoding="async">
     </button>
     <div class="server-sep"></div>
     <button class="server-icon yt-server" id="btn-yt-bar" title="YouTube juntos" data-tip="YouTube juntos" aria-label="YouTube juntos"><svg class="ic " viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><path d="M7 4.5v15l13-7.5z"/></svg></button>
@@ -48,7 +48,7 @@ try {
   <!-- Sidebar de canais -->
   <aside id="sidebar">
     <div id="server-name">
-      <img src="logo.png" alt="FST" id="server-name-img">
+      <img src="logo.png" alt="FST" id="server-name-img" decoding="async">
       <div class="server-name-text"><b id="server-name-title">FST</b><small id="server-name-subtitle">Fracos e sem talento</small></div><span class="server-chev" aria-hidden="true"><svg class="ic ic-chan" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></span>
     </div>
     <div id="channel-list" aria-label="Canais e conversas"></div>
@@ -249,7 +249,7 @@ try {
 <!-- Modal: entrada -->
 <div class="modal-backdrop" id="nick-modal">
   <div class="modal" role="dialog" aria-modal="true" aria-label="Entrar no FST">
-    <img class="login-logo" src="logo.png" alt="FST" id="login-logo">
+    <img class="login-logo" src="logo.png" alt="FST" id="login-logo" decoding="async">
     <h3 id="login-title">FST — Fracos e sem talento</h3>
     <p>Escolha seu apelido para entrar. Ele fica salvo neste navegador.</p>
     <label class="field-label" for="nick-input">Apelido</label>
@@ -288,6 +288,8 @@ try {
 </div>
 
 <!-- Modal: configurações -->
+<!-- pos-2.22.0 (39): modal oculto grande em template inerte -->
+<template id="tpl-settings-modal">
 <div class="modal-backdrop hidden" id="settings-modal">
   <div class="modal wide" role="dialog" aria-modal="true" aria-label="Configurações">
     <div class="settings-head"><button class="settings-back hidden" id="settings-back" title="Voltar para a lista" aria-label="Voltar para a lista de configurações"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></svg></button><h3 id="settings-title">Configurações</h3><span class="set-sub">Quase tudo vale na hora; apelido, perfil e código pessoal usam os botões próprios.</span><span class="spacer"></span><span id="settings-applied" class="settings-applied" aria-hidden="true">Aplicado ✓</span><button class="settings-close-x" id="settings-close-x" title="Fechar (Esc)" aria-label="Fechar configurações"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/></svg></button></div>
@@ -526,6 +528,8 @@ try {
   </div>
 </div>
 
+</template>
+
 <!-- Chamada direta pela DM: tocando, ligando ou em andamento -->
 <div class="modal-backdrop hidden" id="call-modal">
   <div class="modal call-modal" role="dialog" aria-modal="true" aria-labelledby="call-title" aria-describedby="call-subtitle" tabindex="-1">
@@ -541,6 +545,7 @@ try {
 </div>
 
 <!-- Modal: painel do admin (dono completo; moderador limitado às permissões) -->
+<template id="tpl-admin-modal">
 <div class="modal-backdrop hidden" id="admin-modal">
   <div class="modal admin-modal" role="dialog" aria-modal="true" aria-label="Painel do admin">
     <div class="admin-head">
@@ -637,7 +642,7 @@ try {
           <h4>Nome e ícone do servidor</h4>
           <p class="set-sub">Vale para todo mundo na hora: barra lateral, tela de entrada e título da aba.</p>
           <div class="profile-row">
-            <div class="avatar big-avatar"><img id="admin-server-icon-preview" src="logo.png" alt="Ícone do servidor"></div>
+            <div class="avatar big-avatar"><img id="admin-server-icon-preview" src="logo.png" alt="Ícone do servidor" decoding="async" loading="lazy"></div>
             <div class="profile-actions">
               <button class="btn-small" id="admin-server-icon-btn">Trocar ícone…</button>
               <button class="btn-small" id="admin-server-icon-clear">Voltar para a logo padrão</button>
@@ -783,6 +788,8 @@ try {
   </div>
 </div>
 
+</template>
+
 <!-- Modal: cartão de perfil -->
 <div class="modal-backdrop hidden" id="profile-modal">
   <div class="modal profile-card-modal" id="profile-card" role="dialog" aria-modal="true" aria-label="Perfil"></div>
@@ -825,7 +832,7 @@ try {
 <div id="lightbox" class="hidden" role="dialog" aria-modal="true" aria-label="Imagem ampliada">
   <button type="button" id="lightbox-close" aria-label="Fechar imagem ampliada" title="Fechar (Esc)">✕</button>
   <figure id="lightbox-figure">
-    <img id="lightbox-img" alt="Imagem ampliada">
+    <img id="lightbox-img" alt="Imagem ampliada" decoding="async">
     <figcaption id="lightbox-caption" class="hidden"></figcaption>
   </figure>
 </div>

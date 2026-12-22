@@ -27,7 +27,11 @@ concurrency:
   # Release (tag ou retomada manual) sempre no MESMO grupo: tag e
   # workflow_dispatch tem refs diferentes e corriam em paralelo
   # disputando a mesma draft/latest.
-  group: ${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && 'fst-release' || format('fst-{0}', github.ref) }}
+  # PR e push da MESMA branch dividem o grupo (head_ref): antes
+  # rodavam a suite inteira em duplicado ao mesmo tempo. Release
+  # nunca cancela; pendente de release substituido por um mais
+  # novo e o comportamento desejado (apps pulam p/ a mais nova).
+  group: ${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && 'fst-release' || format('fst-{0}', github.head_ref || github.ref_name) }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 env:
   TAG_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
@@ -47,10 +51,23 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.22.1
-          package-manager-cache: false
+          # Cache SO no job de testes (42): npm/cargo registry sao
+          # conteudo conferido por integridade/checksum do lock.
+          # Nenhum cache de target/ e nenhum cache nos jobs que
+          # compilam/assinam a release (artefato sempre limpo).
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10 (tag v1)
         with:
           toolchain: 1.100.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: windows-cargo-1.100.1-${{ hashFiles('Cargo.lock', 'desktop/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            windows-cargo-1.100.1-
       - name: Conferir versao (tag x arquivos)
         shell: pwsh
         run: |
@@ -105,12 +122,20 @@ jobs:
       - name: Compilar servidor (release) para os testes de integracao
         run: cargo build --release --locked
       - name: Testes de integracao (servidor real)
+        shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "$env:SystemDrive\tmp" | Out-Null
+          # Caminho de usuario de verdade (43): TEMP com espaco e
+          # acento, como C:\Users\Joao Silva\... — caminho sem
+          # espaco no CI escondia quebra de quoting no PC real.
+          $tmpUsuario = Join-Path $env:RUNNER_TEMP 'pasta com espaco e acento ç'
+          New-Item -ItemType Directory -Force -Path $tmpUsuario | Out-Null
+          $env:TEMP = $tmpUsuario
+          $env:TMP = $tmpUsuario
           node testes-integracao.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Testes de integracao falharam" }
       - name: Instalar dependencias do app (npm ci)
         working-directory: desktop
-        run: npm ci --fetch-timeout=120000 --fetch-retries=2
+        run: npm ci --ignore-scripts --fetch-timeout=120000 --fetch-retries=2
       - name: Conferir e testar o app de PC (cargo check/test --locked)
         working-directory: desktop/src-tauri
         run: |
@@ -118,7 +143,7 @@ jobs:
           cargo test --locked
       - name: Bundle de teste NSIS (sem assinar, sem publicar)
         working-directory: desktop
-        run: npm run build -- --no-sign --bundles nsis
+        run: npm run build -- --no-sign --bundles nsis -- --locked
 
   testes-linux:
     runs-on: ubuntu-24.04
@@ -128,6 +153,10 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
           persist-credentials: false
+      - name: Versoes das ferramentas do runner (evidencia, sem travar)
+        run: |
+          docker --version; docker compose version
+          shellcheck --version | head -n 2
       - name: Lint de scripts shell
         run: |
           bash -n iniciar.sh iniciar-com-link.sh instalar-na-nuvem.sh
@@ -219,12 +248,19 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $versao = $env:TAG_RELEASE.TrimStart('v')
           $instalador = "FST_${versao}_x64-setup.exe"
-          $json = gh release view $env:TAG_RELEASE --json isDraft,assets 2>$null
+          $saida = gh release view $env:TAG_RELEASE --json isDraft,assets 2>&1
           if ($LASTEXITCODE -ne 0) {
-            "ja_publicada=false" >> $env:GITHUB_OUTPUT
-            Write-Host "Sem release ainda; sera criada como draft."
-            exit 0
+            # Falha do gh NAO e "release nao existe" (8): rate
+            # limit/rede/auth tratados como ausencia recompilavam
+            # e davam clobber numa release que ja existia.
+            if ("$saida" -match 'release not found|HTTP 404') {
+              "ja_publicada=false" >> $env:GITHUB_OUTPUT
+              Write-Host "Sem release ainda; sera criada como draft."
+              exit 0
+            }
+            throw "gh release view falhou (nao e ausencia comprovada): $saida"
           }
+          $json = $saida
           $rel = $json | ConvertFrom-Json
           $nomes = @($rel.assets | ForEach-Object { $_.name })
           $completa = ($nomes -contains $instalador) -and
@@ -239,13 +275,16 @@ jobs:
             if (-not $rel.isDraft) {
               Write-Host "Release publicada incompleta: voltando p/ draft ate completar."
               gh release edit $env:TAG_RELEASE --draft=true
+              if ($LASTEXITCODE -ne 0) {
+                throw "Nao consegui voltar a release p/ draft; nada compilado por cima"
+              }
             }
             "ja_publicada=false" >> $env:GITHUB_OUTPUT
           }
       - name: Instalar dependencias do app (npm ci)
         if: steps.estado.outputs.ja_publicada != 'true'
         working-directory: desktop
-        run: npm ci --fetch-timeout=120000 --fetch-retries=2
+        run: npm ci --ignore-scripts --fetch-timeout=120000 --fetch-retries=2
       - name: Compilar instalador NSIS (sem assinar)
         id: bundle
         if: steps.estado.outputs.ja_publicada != 'true'
@@ -253,7 +292,7 @@ jobs:
         working-directory: desktop
         run: |
           $ErrorActionPreference = 'Stop'
-          npm run build -- --no-sign --bundles nsis
+          npm run build -- --no-sign --bundles nsis -- --locked
           if ($LASTEXITCODE -ne 0) { throw "Bundle NSIS falhou" }
           $versao = $env:TAG_RELEASE.TrimStart('v')
           $esperado = "FST_${versao}_x64-setup.exe"
@@ -272,7 +311,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          gh release view $env:TAG_RELEASE >$null 2>$null
+          $saidaView = gh release view $env:TAG_RELEASE 2>&1
+          if ($LASTEXITCODE -ne 0 -and "$saidaView" -notmatch 'release not found|HTTP 404') {
+            throw "gh release view falhou (nao e ausencia comprovada): $saidaView"
+          }
           if ($LASTEXITCODE -ne 0) {
             gh release create $env:TAG_RELEASE --draft `
               --title "FST $env:TAG_RELEASE" `
@@ -332,7 +374,7 @@ jobs:
       - name: Instalar dependencias do app (npm ci)
         if: needs.compilar.outputs.ja_publicada != 'true'
         working-directory: desktop
-        run: npm ci --fetch-timeout=120000 --fetch-retries=2
+        run: npm ci --ignore-scripts --fetch-timeout=120000 --fetch-retries=2
       - name: Assinar instalador (segredo so neste passo)
         if: needs.compilar.outputs.ja_publicada != 'true'
         shell: pwsh
@@ -345,7 +387,10 @@ jobs:
           if (-not $env:TAURI_SIGNING_PRIVATE_KEY) {
             throw "Secret TAURI_SIGNING_PRIVATE_KEY vazio; release segue draft, nada vira latest"
           }
-          npm run tauri -- signer sign "..\release-tmp\${{ needs.compilar.outputs.instalador }}"
+          # Binario direto, sem npm run (24): menos intermediario
+          # com o segredo no ambiente; npm ci foi --ignore-scripts
+          # p/ nenhum postinstall plantar codigo neste job.
+          & ".\node_modules\.bin\tauri.cmd" signer sign "..\release-tmp\${{ needs.compilar.outputs.instalador }}"
           if ($LASTEXITCODE -ne 0) { throw "Assinatura do instalador falhou" }
           if (-not (Test-Path "..\release-tmp\${{ needs.compilar.outputs.instalador }}.sig")) {
             throw "Arquivo .sig nao gerado"
@@ -385,8 +430,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $versao = $env:TAG_RELEASE.TrimStart('v')
           $instalador = "FST_${versao}_x64-setup.exe"
-          $rel = gh release view $env:TAG_RELEASE --json isDraft,assets |
-            ConvertFrom-Json
+          $saidaRel = gh release view $env:TAG_RELEASE --json isDraft,assets 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release view falhou antes de promover: $saidaRel"
+          }
+          $rel = $saidaRel | ConvertFrom-Json
           $nomes = @($rel.assets | ForEach-Object { $_.name })
           foreach ($esperado in $instalador, "$instalador.sig", 'latest.json') {
             if ($nomes -notcontains $esperado) {
@@ -406,9 +454,26 @@ jobs:
           }
           # Retomada de versao ANTIGA nao rebaixa o latest: se ja
           # existe latest mais nova, esta so sai do draft.
-          $latestAtual = gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name 2>$null
+          $saidaLatest = gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name 2>&1
           $promover = $true
-          if ($LASTEXITCODE -eq 0 -and $latestAtual -match '^v([0-9]+)\.([0-9]+)\.([0-9]+)$') {
+          $latestAtual = ""
+          if ($LASTEXITCODE -ne 0) {
+            # 404 = ainda nao ha latest (primeira release): promove.
+            # Qualquer outra falha (rate limit/rede/auth) NAO vira
+            # "sem latest" (8): promover no escuro rebaixava o
+            # latest p/ uma versao antiga numa retomada.
+            if ("$saidaLatest" -match 'HTTP 404|Not Found') {
+              Write-Host "Ainda nao ha release latest; esta sera a primeira."
+            } else {
+              throw "Nao consegui conferir o latest atual: $saidaLatest"
+            }
+          } else {
+            $latestAtual = "$saidaLatest".Trim()
+            if ($latestAtual -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+              throw "Latest atual tem tag fora do padrao ($latestAtual); nao promovo no escuro"
+            }
+          }
+          if ($latestAtual -match '^v([0-9]+)\.([0-9]+)\.([0-9]+)$') {
             $atual = @([int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
             $esta = @($versao.Split('.') | ForEach-Object { [int]$_ })
             for ($i = 0; $i -lt 3; $i++) {

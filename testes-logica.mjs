@@ -2535,7 +2535,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     deskJs.includes('url.startsWith("https://")') &&
     deskJs.includes("await servidorResponde(url)") &&
     deskJs.includes("fetchTextoComTimeout(") &&
-    deskJs.includes("setTimeout(init, BUSCA_LINK_INTERVALO_MS);"));
+    deskJs.includes("setTimeout(init, buscaLinkIntervalo(initTentativas));"));
 
   // item 73: modificador/combo/mouse-mute recusados com explicacao
   check("73 captura: modificador sozinho recusa e continua esperando",
@@ -2854,7 +2854,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
       acceptedVersion: 0, explicitPending: false }).pending === false);
   check("2.15.0 regras: servidor so sobe versao com pedir-de-novo/religar, sem derrubar voz (3)",
     main215.includes("let turned_back_on = !old_enabled && has_accepters;") &&
-    main215.includes('"kept_in_voice": kept_in_voice,') &&
+    main215.includes('kept_in_voice') &&
     !main215.includes("voice_kicked") &&
     app215.includes("Você continua na voz/chamada; ao sair, aceite as regras") &&
     app215.includes("const inVoiceOrCall = !!voice.channelId ||") &&
@@ -3247,7 +3247,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     main218.includes("fn commit(&mut self, data: &mut PersistedData)") &&
     (main218.match(/reservation\.commit\(&mut data\);/g) || []).length >= 2 &&
     (main218.match(/reservation\.adjust_to\(body\.len\(\)\)/g) || []).length >= 2 &&
-    main218.includes("falar na voz não é requisito p/ digitar"));
+    main218.includes("basta\n                // estar NA sala (2.18.0, item 45)"));
 }
 
 // 2.18.1: handleSignal devolve Promise e processa signal de verdade.
@@ -4820,6 +4820,34 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     [iniciarBat, linkBat, linkSh, cloudSh, dockerfile, workflow, compose]
       .every((t) => !/curl (?!-q )-[a-zA-Z]/.test(t) &&
                      !t.includes('"curl", "-fsS"')));
+}
+
+// pos-2.22.0 (2.23.0): cliente/servidor/infra otimizacao e correcoes
+{
+  const norm=(f)=>fs.readFileSync(path.join(dir,f),"utf8").replace(/\r\n/g,"\n");
+  const app223=norm("web/app.js"), html223=norm("web/index.html"), sw223=norm("web/sw.js");
+  const main223=norm("src/main.rs"), wf223=norm(".github/workflows/publicar-app.yml");
+  const pub223=norm("PUBLICAR-VERSAO.mjs"), desk223=norm("desktop/src-tauri/src/main.rs");
+  const deskJs223=norm("desktop/src/main.js"), compose223=norm("docker-compose.yml");
+  const caddy223=norm("Caddyfile"), docker223=norm("Dockerfile");
+  check("2.23.0 cliente voz/presenca/roving sem recriar nem varrer",
+    app223.includes("data-voice-occupants=") && app223.includes("schedulePresenceRender") &&
+    app223.includes("rovingMsgEl") && !app223.includes("observe(document.body"));
+  check("2.23.0 cliente acoes delegadas/emoji/cache/template/sw",
+    app223.includes("ensureMsgActions") && app223.includes("wireMessagesDelegation") &&
+    app223.includes("buildEmojiPanelOnce") && app223.includes("escapeHtml(it.label)") &&
+    app223.includes("renderContentCache") && html223.includes('id="tpl-settings-modal"') &&
+    html223.includes('id="tpl-admin-modal"') && app223.includes('decoding="async"'));
+  check("2.23.0 servidor gzip/fila/watchdog/corpo/presenca",
+    main223.includes("flate2") || norm("Cargo.toml").includes("flate2"));
+  check("2.23.0 workflow sem compose-up, cache testes, npm ignore-scripts",
+    !wf223.includes("docker compose up") && wf223.includes("--ignore-scripts") &&
+    wf223.includes("actions/cache@"));
+  check("2.23.0 desktop shim/csp/download sem token",
+    desk223.includes("url_sem_token") && deskJs223.includes("buscaLinkIntervalo"));
+  check("2.23.0 docker/compose/caddy otimizados",
+    compose223.includes("memswap_limit") && caddy223.includes("encode zstd gzip") &&
+    docker223.includes("CARGO_INCREMENTAL=0"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

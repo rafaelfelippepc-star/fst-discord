@@ -297,6 +297,22 @@ const MAX_WS_UNAUTHED_PER_IP: usize = 12;
 const UPLOAD_SESSION_TOKEN_TTL_MS: i64 = 2 * 60 * 1000;
 const UPLOAD_SESSION_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const MAX_UPLOAD_SESSIONS: usize = 2_000;
+/// Auditoria pós-2.22.0 (servidor): tetos novos.
+/// Corpo HTTP de rota sem upload (item 19): essas rotas não leem
+/// corpo nenhum (token vai no cabeçalho) — corpo grande é só peso.
+const MAX_HTTP_BODY_BYTES: usize = 16 * 1024;
+/// data.json na subida (item 21): arquivo acima disto não é lido
+/// (nem parseado) — o servidor recusa subir e NÃO toca no arquivo,
+/// em vez de estourar a memória lendo/parseando sem teto. Folga
+/// grande sobre o uso real (histórico podado por canal/DM).
+const MAX_DATA_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Snapshot do painel (item 21): espera máxima na fila do limite
+/// de 2/s por pessoa — além disso recusa em vez de acumular
+/// pedidos dormindo (cada um segurava a sessão dele).
+const SNAPSHOT_MAX_WAIT_MS: i64 = 1_500;
+/// Cache do host do link publicado (item 22): reler o arquivo no
+/// máximo a cada tanto (antes: 2-3 leituras por pedido HTTP/WS).
+const LINK_HOST_CACHE_MS: i64 = 500;
 
 // ---------------------------------------------------------------------------
 // Modelos persistidos (data.json)
@@ -1264,46 +1280,72 @@ impl SenderParts {
     fn enqueue(&self, payload: String) -> bool {
         let disposable = payload_is_disposable(&payload);
         let bytes = payload.len();
-        // teto em bytes (item 23): descartável cai cedo; crítico que
-        // estoura fecha p/ ressincronizar (igual fila cheia). Payload
-        // único maior que o teto com fila vazia entra (welcome grande
+        // Item 17 (pós-2.22.0): RESERVA os bytes atomicamente ANTES
+        // de enfileirar. Antes era load-conferir-try_send-fetch_add:
+        // a tarefa de envio podia receber (e subtrair) antes do
+        // fetch_add — o contador saturava em 0 e perdia bytes — e
+        // dois enqueue simultâneos conferiam o mesmo total e
+        // estouravam o teto juntos. Agora quem reserva é dono dos
+        // bytes; se não enfileirar, devolve a reserva.
+        // Teto em bytes: descartável cai cedo; crítico que estoura
+        // fecha p/ ressincronizar (igual fila cheia). Payload único
+        // maior que o teto com fila vazia entra (welcome grande
         // legítimo não pode fechar a sessão que acabou de entrar).
-        let queued = self.queued_bytes.load(Ordering::Relaxed);
-        if disposable && queued.saturating_add(bytes) > DISPOSABLE_QUEUE_BYTES {
+        let reserved = self.queued_bytes.try_update(
+            Ordering::Relaxed, Ordering::Relaxed, |queued| {
+                if disposable
+                    && queued.saturating_add(bytes) > DISPOSABLE_QUEUE_BYTES
+                {
+                    return None;
+                }
+                if !disposable && queued > 0
+                    && queued.saturating_add(bytes) > MAX_SEND_QUEUE_BYTES
+                {
+                    return None;
+                }
+                Some(queued.saturating_add(bytes))
+            }).is_ok();
+        if !reserved {
+            if !disposable {
+                self.close();
+            }
             return false;
         }
-        if !disposable && queued > 0
-            && queued.saturating_add(bytes) > MAX_SEND_QUEUE_BYTES
-        {
-            self.close();
-            return false;
-        }
+        let release = |parts: &SenderParts| {
+            let _ = parts.queued_bytes.try_update(
+                Ordering::Relaxed, Ordering::Relaxed,
+                |q| Some(q.saturating_sub(bytes)));
+        };
         {
             let mut hold = lock_std(&self.hold);
             if let Some(queue) = hold.as_mut() {
                 if disposable {
+                    drop(hold);
+                    release(self);
                     return false; // digitando/prévia durante o welcome: inútil depois
                 }
                 if queue.len() >= SEND_QUEUE_CAP {
                     drop(hold);
+                    release(self);
                     self.close();
                     return false;
                 }
-                self.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
                 queue.push(payload);
                 return true;
             }
             // fora da janela: enfileira ainda sob a trava do hold p/
             // nenhum evento pular na frente dos guardados no drain
             match self.tx.try_send(payload) {
-                Ok(()) => {
-                    self.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
-                    return true;
+                Ok(()) => return true,
+                Err(_) if disposable => {
+                    drop(hold);
+                    release(self);
+                    return false;
                 }
-                Err(_) if disposable => return false,
                 Err(_) => {}
             }
         }
+        release(self);
         // crítico sem lugar: fechar e ressincronizar, nunca divergir
         self.close();
         false
@@ -3414,7 +3456,12 @@ fn client_ip(
 /// exatamente o host do link publicado (túnel Cloudflare do modo
 /// link) — é o que autoriza confiar no Cf-Connecting-Ip (item 79).
 fn request_ip(state: &SharedState, peer: IpAddr, headers: &HeaderMap) -> String {
-    let via_published_link = match (
+    // item 22: o host do link só importa p/ peer loopback sem proxy
+    // confiável e com cabeçalho de IP presente — fora disso nem lê.
+    let may_trust = !state.trust_proxy && peer.is_loopback()
+        && (headers.contains_key("cf-connecting-ip")
+            || headers.contains_key("x-forwarded-for"));
+    let via_published_link = may_trust && match (
         headers.get(header::HOST).and_then(|v| v.to_str().ok())
             .and_then(split_authority),
         published_link_host(),
@@ -4009,21 +4056,6 @@ impl ChannelAccess {
             Some(id) => channel.allowed_role_ids.iter().any(|x| x == id),
             None => false,
         }
-    }
-    fn visible(&self, name: &str, is_owner: bool) -> Vec<Channel> {
-        let mut list: Vec<Channel> = self.channels.iter()
-            .filter(|c| self.can_view(c, name, is_owner)).cloned().collect();
-        list.sort_by(|a, b| {
-            a.kind.cmp(&b.kind)
-                .then(a.category_id.cmp(&b.category_id))
-                .then(a.position.cmp(&b.position))
-                .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
-        list
-    }
-    fn is_afk(&self, channel_id: &str) -> bool {
-        self.afk_channel_id.as_deref() == Some(channel_id)
-            || self.channels.iter().any(|c| c.id == channel_id && c.afk)
     }
     fn can_speak(&self, chan: &Channel, name: &str, is_owner: bool) -> bool {
         role_list_allows_parts(&self.roles, &self.user_roles, &self.pin_names,
@@ -4816,6 +4848,43 @@ fn sorted_channels(data: &PersistedData) -> Vec<Channel> {
             .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     list
+}
+fn sorted_channel_refs(data: &PersistedData) -> Vec<&Channel> {
+    let mut list: Vec<&Channel> = data.channels.iter().collect();
+    list.sort_by(|a, b| {
+        a.kind.cmp(&b.kind)
+            .then(a.category_id.cmp(&b.category_id))
+            .then(a.position.cmp(&b.position))
+            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    list
+}
+fn sorted_category_refs(data: &PersistedData) -> Vec<&ChannelCategory> {
+    let mut list: Vec<&ChannelCategory> = data.categories.iter().collect();
+    list.sort_by(|a, b| a.position.cmp(&b.position)
+        .then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    list
+}
+/// JSON da lista de canais visível p/ esta pessoa, com cache por
+/// (apelido, dono) dentro da mesma difusão (item 22: sessões da
+/// mesma pessoa não remontam/serializam a lista de novo, e nada é
+/// clonado p/ Value).
+fn visible_channels_json(
+    data: &PersistedData,
+    name: &str,
+    is_owner: bool,
+    cache: &mut HashMap<(String, bool), String>,
+) -> String {
+    let key = (profile_key(name), is_owner);
+    if let Some(json) = cache.get(&key) {
+        return json.clone();
+    }
+    let visible: Vec<&Channel> = sorted_channel_refs(data).into_iter()
+        .filter(|c| can_view_channel(data, c, name, is_owner)).collect();
+    let json = serde_json::to_string(&visible)
+        .unwrap_or_else(|_| "[]".into());
+    cache.insert(key, json.clone());
+    json
 }
 fn sorted_categories(data: &PersistedData) -> Vec<ChannelCategory> {
     let mut list = data.categories.clone();
@@ -6189,7 +6258,34 @@ fn load_data(path: &str) -> Result<(PersistedData, bool), String> {
             format!("{} estava ilegível ({}) e não consegui preservar                      o original ({}). NÃO vou subir por cima dele:                      confira a permissão da pasta, renomeie o arquivo                      na mão e abra o FST de novo.", path, why, e)
         })
     };
-    match std::fs::read_to_string(path) {
+    // Item 21 (pós-2.22.0): teto de tamanho ANTES de ler/parsear.
+    // Arquivo acima do teto (adulterado, backup errado, /dev/zero
+    // via symlink) não estoura a memória na subida: o servidor
+    // recusa subir e NÃO toca no arquivo — nada é preservado por
+    // cima nem apagado, o dono decide o que fazer com ele.
+    let read_capped = |path: &str| -> Result<String, std::io::Error> {
+        use std::io::Read;
+        let file = std::fs::File::open(path)?;
+        if let Ok(meta) = file.metadata() {
+            if meta.len() > MAX_DATA_FILE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("arquivo com {} bytes, acima do teto de {}",
+                            meta.len(), MAX_DATA_FILE_BYTES)));
+            }
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_DATA_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_DATA_FILE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("arquivo acima do teto de {} bytes",
+                        MAX_DATA_FILE_BYTES)));
+        }
+        String::from_utf8(bytes).map_err(|e| std::io::Error::new(
+            std::io::ErrorKind::InvalidData, e.to_string()))
+    };
+    match read_capped(path) {
         Ok(text) => match parse_data_partial(&text) {
             Some((mut data, dropped)) => {
                 let mut needs_save = false;
@@ -6224,6 +6320,13 @@ fn load_data(path: &str) -> Result<(PersistedData, bool), String> {
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             Ok((default_data(), false))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData
+            && e.to_string().contains("acima do teto") =>
+        {
+            Err(format!(
+                "{} está grande demais para abrir com segurança ({}).                  O arquivo NÃO foi alterado. Confira se é o data.json                  certo (backup restaurado por engano?) e, se for,                  reduza o histórico ou peça ajuda antes de abrir o FST.",
+                path, e))
         }
         Err(e) => {
             let backup = preserve(&e.to_string())?;
@@ -6457,6 +6560,15 @@ fn save_data(path: &str, data: &PersistedData) -> bool {
 }
 fn save_data_text(path: &str, text: &str) -> bool {
     use std::io::Write;
+    // item 21: nunca grava um data.json que a próxima subida
+    // recusaria pelo teto — o estado em memória continua valendo
+    // e o arquivo anterior fica intacto p/ o dono agir.
+    if text.len() as u64 > MAX_DATA_FILE_BYTES {
+        eprintln!(
+            "AVISO: data.json passaria do teto de {} bytes ({});              NÃO gravei por cima do arquivo atual.",
+            MAX_DATA_FILE_BYTES, text.len());
+        return false;
+    }
     // Etapa C (38): temporário com nome ÚNICO (pid+uuid) — nome fixo
     // colidia com outro processo/usuário local plantando symlink.
     let tmp = format!("{}.tmp-{}-{}", path, std::process::id(), Uuid::new_v4());
@@ -6785,96 +6897,156 @@ fn presence_for(users: &[Presence], viewer_id: &str) -> Vec<Presence> {
 /// Presença vista por uma pessoa: invisível mascarado e quem está em
 /// sala de voz PRIVADA que o espectador não pode ver aparece sem sala
 /// (não vaza nem que a sala existe, nem quem está nela).
-fn presence_for_data(
-    users: &[Presence],
+fn presence_for_data<'a>(
+    users: &'a [Presence],
     viewer_id: &str,
-    data: Option<&ChannelAccess>,
+    data: Option<&'a ChannelAccess>,
 ) -> Vec<Presence> {
+    // Item 20 (pós-2.22.0): índices e caches por chamada. Antes,
+    // p/ cada usuário da lista: busca linear do canal (2x), do alvo
+    // de cada "assistindo" e can_view recalculado (com profile_key
+    // e sanitize_permissions) — e isso p/ CADA espectador, ou seja
+    // O(n³) de CPU segurando a trava de clientes na difusão.
+    // A saída é idêntica; só o caminho até ela ficou linear.
     let viewer = users.iter().find(|u| u.id == viewer_id);
-    users
-        .iter()
-        .filter(|u| !u.name.is_empty())
-        .filter(|u| {
-            u.id == viewer_id || u.status != "invisible" || u.voice_channel.is_some()
-        })
-        .map(|u| {
-            let mut u = u.clone();
-            if u.status == "invisible" && u.id != viewer_id {
-                u.status = "offline".to_string();
-                u.activity = String::new();
-                u.game = String::new();
-                u.game_since_ms = 0;
-            }
-            // sala de chamada DM: só quem está nela vê o outro nela
-            if u.id != viewer_id {
-                if let Some(chan) = &u.voice_channel {
-                    if chan.starts_with("call:") {
-                        let viewer_room = viewer.and_then(|v| v.voice_channel.clone());
-                        if viewer_room.as_deref() != Some(chan.as_str()) {
-                            u.voice_channel = None;
-                            u.camera = false;
-                            u.screen = false;
-                            u.watching.clear();
-                            u.watching_cameras.clear();
-                        }
-                    }
+    let viewer_room = viewer.and_then(|v| v.voice_channel.as_deref());
+    let room_by_id: HashMap<&'a str, Option<&'a str>> = users.iter()
+        .map(|u| (u.id.as_str(), u.voice_channel.as_deref())).collect();
+    let channel_by_id: HashMap<&'a str, &'a Channel> = match data {
+        Some(data) => data.channels.iter()
+            .map(|c| (c.id.as_str(), c)).collect(),
+        None => HashMap::new(),
+    };
+    // espectador pode ver a sala? (cache por sala: a resposta só
+    // depende da sala e de quem olha)
+    let mut room_visible: HashMap<&'a str, bool> = HashMap::new();
+    let mut speak_blocked_cache: HashMap<(&str, String, bool), bool> =
+        HashMap::new();
+    let mut out: Vec<Presence> = Vec::with_capacity(users.len());
+    for original in users {
+        if original.name.is_empty() {
+            continue;
+        }
+        if !(original.id == viewer_id || original.status != "invisible"
+            || original.voice_channel.is_some())
+        {
+            continue;
+        }
+        let is_self = original.id == viewer_id;
+        let chan_id = original.voice_channel.as_deref();
+        let chan = chan_id.and_then(|id| channel_by_id.get(id).copied());
+        // sala de chamada DM: só quem está nela vê o outro nela
+        let hide_call_room = !is_self
+            && chan_id.map(|c| c.starts_with("call:")).unwrap_or(false)
+            && viewer_room != chan_id;
+        // AFK totalmente mutado: estado derivado da sala
+        let afk_muted = match (data, chan_id) {
+            (Some(data), Some(id)) => data.afk_channel_id.as_deref()
+                == Some(id) || chan.map(|c| c.afk).unwrap_or(false),
+            _ => original.afk_muted && chan_id.is_some(),
+        };
+        // sem permissão de falar nesta sala (2.8.0): derivado do
+        // canal; chamada DM nunca bloqueia
+        let speak_blocked = match (data, chan_id, chan) {
+            (Some(data), Some(id), Some(chan)) => {
+                if chan.speak_role_ids.is_empty() || original.is_owner {
+                    false
+                } else {
+                    let key = (id, profile_key(&original.name),
+                               original.is_owner);
+                    *speak_blocked_cache.entry(key).or_insert_with(|| {
+                        !data.can_speak(chan, &original.name,
+                                        original.is_owner)
+                    })
                 }
             }
-            // AFK totalmente mutado: estado derivado da sala, sempre
-            // recalculado na difusão (manual, movido ou caiu pelo tempo)
-            u.afk_muted = match (data, &u.voice_channel) {
-                (Some(data), Some(chan)) => data.is_afk(chan),
-                _ => u.afk_muted && u.voice_channel.is_some(),
+            (Some(_), Some(_), None) => false,
+            _ if chan_id.is_none() => false,
+            _ => original.speak_blocked,
+        };
+        // sala privada que o espectador não pode ver: some a sala
+        let hide_private_room = !is_self && match (data, viewer, chan) {
+            (Some(data), Some(viewer), Some(chan)) => {
+                if !chan.private || viewer.is_owner {
+                    false
+                } else {
+                    let id = chan.id.as_str();
+                    !*room_visible.entry(id).or_insert_with(|| {
+                        data.can_view(chan, &viewer.name, viewer.is_owner)
+                    })
+                }
+            }
+            _ => false,
+        };
+        let mut u = original.clone();
+        if u.status == "invisible" && !is_self {
+            u.status = "offline".to_string();
+            u.activity = String::new();
+            u.game = String::new();
+            u.game_since_ms = 0;
+        }
+        if hide_call_room || hide_private_room {
+            u.voice_channel = None;
+            u.camera = false;
+            u.screen = false;
+            u.watching.clear();
+            u.watching_cameras.clear();
+            if hide_private_room {
+                u.afk_muted = false;
+            }
+        }
+        if !hide_private_room {
+            u.afk_muted = afk_muted;
+        }
+        if u.afk_muted {
+            u.camera = false;
+            u.screen = false;
+            u.watching.clear();
+            u.watching_cameras.clear();
+        }
+        u.speak_blocked = speak_blocked;
+        // assistindo: não entrega id de quem transmite numa sala que
+        // o espectador não pode ver (nem id que já saiu da voz)
+        if !u.watching.is_empty() || !u.watching_cameras.is_empty() {
+            let visible_target = |target_id: &String,
+                                      room_visible: &mut HashMap<&'a str, bool>|
+             -> bool {
+                let Some(room) = room_by_id.get(target_id.as_str())
+                    .copied().flatten() else { return false };
+                if let Some(v) = room_visible.get(room) {
+                    return *v;
+                }
+                let v = if room.starts_with("call:") {
+                    viewer_room == Some(room)
+                } else {
+                    match (data, channel_by_id.get(room).copied()) {
+                        (Some(data), Some(chan)) => match viewer {
+                            Some(viewer) => data.can_view(
+                                chan, &viewer.name, viewer.is_owner),
+                            None => !chan.private,
+                        },
+                        (Some(_), None) => false,
+                        // sem dados (teste puro): sala comum é visível
+                        (None, _) => true,
+                    }
+                };
+                room_visible.insert(room, v);
+                v
             };
-            if u.afk_muted {
-                u.camera = false;
-                u.screen = false;
-                u.watching.clear();
-                u.watching_cameras.clear();
-            }
-            // sem permissão de falar nesta sala (2.8.0): derivado do
-            // canal, igual ao afk_muted; chamada DM nunca bloqueia
-            if let (Some(data), Some(chan_id)) = (data, u.voice_channel.clone()) {
-                u.speak_blocked = data.channels.iter()
-                    .find(|c| c.id == chan_id)
-                    .map(|c| !data.can_speak(c, &u.name, u.is_owner))
-                    .unwrap_or(false);
-            } else if u.voice_channel.is_none() {
-                u.speak_blocked = false;
-            }
-            if let (Some(data), Some(viewer), Some(chan_id)) =
-                (data, viewer, u.voice_channel.clone())
-            {
-                if u.id != viewer_id {
-                    if let Some(chan) = data.channels.iter().find(|c| c.id == chan_id) {
-                        if !data.can_view(chan, &viewer.name, viewer.is_owner) {
-                            u.voice_channel = None;
-                            u.camera = false;
-                            u.screen = false;
-                            u.watching.clear();
-                            u.watching_cameras.clear();
-                            u.afk_muted = false;
-                        }
-                    }
-                }
-            }
-            // assistindo: não entrega id de quem transmite numa sala que
-            // o espectador não pode ver (nem id que já saiu da voz)
-            u.watching.retain(|target_id| {
-                users.iter().find(|t| &t.id == target_id)
-                    .and_then(|t| t.voice_channel.as_deref())
-                    .map(|room| can_view_voice_room(data, viewer, room))
-                    .unwrap_or(false)
-            });
-            u.watching_cameras.retain(|target_id| {
-                users.iter().find(|t| &t.id == target_id)
-                    .and_then(|t| t.voice_channel.as_deref())
-                    .map(|room| can_view_voice_room(data, viewer, room))
-                    .unwrap_or(false)
-            });
-            u
-        })
-        .collect()
+            // closure empresta o cache: filtra com índice p/ não
+            // brigar com o borrow checker em retain
+            let watching: Vec<String> = u.watching.iter()
+                .filter(|t| visible_target(t, &mut room_visible))
+                .cloned().collect();
+            u.watching = watching;
+            let cameras: Vec<String> = u.watching_cameras.iter()
+                .filter(|t| visible_target(t, &mut room_visible))
+                .cloned().collect();
+            u.watching_cameras = cameras;
+        }
+        out.push(u);
+    }
+    out
 }
 
 async fn broadcast_presence(state: &SharedState) {
@@ -6912,26 +7084,43 @@ async fn broadcast_presence_now(state: &SharedState) {
     // permissões/timeout frescos na presença (cargo pode ter mudado)
     refresh_presence_permissions(state).await;
     let data = { ChannelAccess::from_data(&*state.data.lock().await) };
-    let clients = state.clients.lock().await;
-    let users: Vec<Presence> = clients.values().map(|c| c.presence.clone()).collect();
-    for (id, c) in clients.iter() {
-        if c.presence.name.is_empty() {
-            continue;
-        }
-        let visible = presence_for_data(&users, id, Some(&data));
+    // Item 20: sob a trava de clientes só o snapshot (presenças +
+    // destinatários); montar/serializar a lista de cada um (O(n²)
+    // de bytes, inerente ao protocolo) acontece FORA da trava —
+    // antes hello/voz/desconexão esperavam a serialização inteira.
+    let (users, recipients) = {
+        let clients = state.clients.lock().await;
+        let users: Vec<Presence> =
+            clients.values().map(|c| c.presence.clone()).collect();
+        let recipients: Vec<(String, SenderParts, Vec<String>,
+                             Option<String>, bool, i64)> = clients.iter()
+            .filter(|(_, c)| !c.presence.name.is_empty())
+            .map(|(id, c)| (
+                id.clone(),
+                c.sender(),
+                c.presence.permissions.clone(),
+                c.presence.role_id.clone(),
+                c.presence.is_owner,
+                c.presence.timeout_until_ms,
+            )).collect();
+        (users, recipients)
+    };
+    for (id, sender, permissions, role_id, is_owner, timeout) in recipients {
+        let visible = presence_for_data(&users, &id, Some(&data));
         // item 79: além da lista, a permissão/cargo DE QUEM RECEBE vai
         // explícita (já refrescada acima) p/ perfil/menu/busca/painel
         // refletirem a mudança sem depender de derivar do cargo.
         // Dono: my_permissions vazia + my_is_owner true (pode tudo).
-        let _ = c.sender().enqueue(
-            serde_json::json!({
-                "event": "presence", "users": visible,
-                "my_permissions": c.presence.permissions,
-                "my_role_id": c.presence.role_id,
-                "my_is_owner": c.presence.is_owner,
-                "my_timeout_until_ms": c.presence.timeout_until_ms,
-            }).to_string(),
+        // Item 22: serializa direto (json! clonava a lista p/ Value).
+        let payload = format!(
+            "{{\"event\":\"presence\",\"users\":{},\"my_permissions\":{},\"my_role_id\":{},\"my_is_owner\":{},\"my_timeout_until_ms\":{}}}",
+            serde_json::to_string(&visible).unwrap_or_else(|_| "[]".into()),
+            serde_json::to_string(&permissions).unwrap_or_else(|_| "[]".into()),
+            serde_json::to_string(&role_id).unwrap_or_else(|_| "null".into()),
+            is_owner,
+            timeout,
         );
+        let _ = sender.enqueue(payload);
     }
 }
 
@@ -6939,59 +7128,157 @@ async fn broadcast_presence_now(state: &SharedState) {
 /// data.json (cargo atribuído/editado, castigo aplicado/removido).
 async fn refresh_presence_permissions(state: &SharedState) {
     let now = now_ms();
-    let (roles, user_roles, timeouts, afk_rooms, channels, pins) = {
-        let data = state.data.lock().await;
-        let afk_rooms: std::collections::HashSet<String> = data.channels.iter()
-            .filter(|c| is_afk_room(&data, &c.id))
-            .map(|c| c.id.clone()).collect();
-        (data.roles.clone(), data.user_roles.clone(), data.timeouts.clone(),
-         afk_rooms, data.channels.clone(), pin_names(&data))
+    // Item 20/22: antes clonava roles/user_roles/timeouts/channels/
+    // pin_names inteiros a cada difusão de presença e varria
+    // timeouts x clientes com profile_key alocado por registro.
+    // Agora: coleta quem está online, resolve tudo sob a trava de
+    // dados com índices (sem clone de coleção) e aplica sob a trava
+    // de clientes conferindo nome/sala (mudou no meio, não aplica
+    // derivado de sala velha).
+    let online: Vec<(String, String, String, bool, Option<String>)> = {
+        let clients = state.clients.lock().await;
+        clients.values()
+            .filter(|c| !c.presence.name.is_empty())
+            .map(|c| (
+                c.presence.id.clone(),
+                c.presence.name.clone(),
+                c.presence.user_id.clone(),
+                c.presence.is_owner,
+                c.presence.voice_channel.clone(),
+            )).collect()
     };
-    let mut notices: Vec<(String, String)> = Vec::new(); // (client_id, json)
+    if online.is_empty() {
+        return;
+    }
+    // (role_id, permissions, timeout_until, afk_muted, speak_blocked,
+    //  screen_ok)
+    type Derived = (Option<String>, Vec<String>, i64, bool, bool, bool);
+    let derived: HashMap<String, Derived> = {
+        let data = state.data.lock().await;
+        let role_by_id: HashMap<&str, &Role> = data.roles.iter()
+            .map(|r| (r.id.as_str(), r)).collect();
+        let channel_by_id: HashMap<&str, &Channel> = data.channels.iter()
+            .map(|c| (c.id.as_str(), c)).collect();
+        let afk_rooms: HashSet<&str> = data.channels.iter()
+            .filter(|c| data.server.afk_channel_id.as_deref()
+                        == Some(c.id.as_str()) || c.afk)
+            .map(|c| c.id.as_str()).collect();
+        // castigo casa apelido OU aparelho (46): maior prazo por chave
+        let mut timeout_by_name: HashMap<String, i64> = HashMap::new();
+        let mut timeout_by_user: HashMap<&str, i64> = HashMap::new();
+        for rec in data.timeouts.values() {
+            if rec.until_ms <= now {
+                continue;
+            }
+            let slot = timeout_by_name
+                .entry(profile_key(&rec.name)).or_insert(0);
+            *slot = (*slot).max(rec.until_ms);
+            if !rec.user_id.is_empty() {
+                let slot = timeout_by_user
+                    .entry(rec.user_id.as_str()).or_insert(0);
+                *slot = (*slot).max(rec.until_ms);
+            }
+        }
+        let role_list_ok = |role_ids: &[String], key: &str,
+                            is_owner: bool, has_pin: bool| -> bool {
+            if is_owner || role_ids.is_empty() {
+                return true;
+            }
+            // privilégio de cargo exige código pessoal (18)
+            if !has_pin {
+                return false;
+            }
+            match data.user_roles.get(key) {
+                Some(id) => role_by_id.contains_key(id.as_str())
+                    && role_ids.iter().any(|x| x == id),
+                None => false,
+            }
+        };
+        // derivado por (apelido, aparelho, dono, sala): sessões da
+        // mesma pessoa na mesma sala resolvem uma vez só
+        let mut cache: HashMap<(String, String, bool, Option<String>),
+                               Derived> = HashMap::new();
+        let mut out: HashMap<String, Derived> = HashMap::new();
+        for (client_id, name, user_id, is_owner, voice) in &online {
+            let key = profile_key(name);
+            let cache_key = (key.clone(), user_id.clone(), *is_owner,
+                             voice.clone());
+            let value = cache.entry(cache_key).or_insert_with(|| {
+                let role_id = data.user_roles.get(&key).cloned()
+                    .filter(|id| role_by_id.contains_key(id.as_str()));
+                let has_pin = data.profiles.get(&key)
+                    .map(|p| p.pin_hash.is_some()).unwrap_or(false);
+                // privilégio de cargo exige código pessoal (18)
+                let permissions = if has_pin {
+                    role_id.as_ref()
+                        .and_then(|id| role_by_id.get(id.as_str()))
+                        .map(|r| sanitize_permissions(&r.permissions))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let timeout = timeout_by_name.get(&key).copied()
+                    .unwrap_or(0)
+                    .max(timeout_by_user.get(user_id.as_str())
+                         .copied().unwrap_or(0));
+                let afk_muted = voice.as_deref()
+                    .map(|chan| afk_rooms.contains(chan)
+                         || data.server.afk_channel_id.as_deref()
+                            == Some(chan))
+                    .unwrap_or(false);
+                let chan = voice.as_deref()
+                    .and_then(|id| channel_by_id.get(id).copied());
+                let speak_blocked = chan
+                    .map(|ch| !role_list_ok(&ch.speak_role_ids, &key,
+                                            *is_owner, has_pin))
+                    .unwrap_or(false);
+                // chamada DM não tem canal: tela liberada
+                let screen_ok = chan
+                    .map(|ch| role_list_ok(&ch.screen_role_ids, &key,
+                                           *is_owner, has_pin))
+                    .unwrap_or(true);
+                (role_id, permissions, timeout, afk_muted,
+                 speak_blocked, screen_ok)
+            }).clone();
+            out.insert(client_id.clone(), value);
+        }
+        out
+    };
+    let online_by_id: HashMap<&str, &(String, String, String, bool,
+                                      Option<String>)> =
+        online.iter().map(|row| (row.0.as_str(), row)).collect();
+    let mut notices: Vec<(String, String)> = Vec::new();
     let mut purge_ids: Vec<String> = Vec::new();
     {
         let mut clients = state.clients.lock().await;
         for c in clients.values_mut() {
             if c.presence.name.is_empty() { continue; }
-            let key = profile_key(&c.presence.name);
-            c.presence.role_id = user_roles.get(&key).cloned()
-                .filter(|id| roles.iter().any(|r| &r.id == id));
-            // privilégio de cargo exige código pessoal (18)
-            c.presence.permissions = if pins.contains(&key) {
-                c.presence.role_id.as_ref()
-                    .and_then(|id| roles.iter().find(|r| &r.id == id))
-                    .map(|r| sanitize_permissions(&r.permissions))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            // castigo casa apelido OU aparelho (46)
-            c.presence.timeout_until_ms = timeouts.values()
-                .filter(|r| r.until_ms > now
-                    && (profile_key(&r.name) == key
-                        || (!c.presence.user_id.is_empty()
-                            && !r.user_id.is_empty() && r.user_id == c.presence.user_id)))
-                .map(|r| r.until_ms).max().unwrap_or(0);
-            c.presence.afk_muted = c.presence.voice_channel.as_ref()
-                .map(|chan| afk_rooms.contains(chan)).unwrap_or(false);
+            let Some((role_id, permissions, timeout, afk_muted,
+                       speak_blocked, screen_ok)) =
+                derived.get(&c.presence.id) else { continue };
+            let Some(row) = online_by_id.get(c.presence.id.as_str())
+                else { continue };
+            if profile_key(&c.presence.name) != profile_key(&row.1) {
+                continue; // trocou de identidade no meio: próximo ciclo
+            }
+            let same_room = c.presence.voice_channel == row.4;
+            c.presence.role_id = role_id.clone();
+            c.presence.permissions = permissions.clone();
+            c.presence.timeout_until_ms = *timeout;
+            if !same_room {
+                continue;
+            }
+            c.presence.afk_muted = *afk_muted;
             if c.presence.afk_muted {
                 c.presence.camera = false;
                 c.presence.screen = false;
                 c.presence.watching.clear();
                 c.presence.watching_cameras.clear();
             }
-            // permissões por canal (2.8.0): falar/tela derivados da
-            // sala atual a cada difusão — cargo/permissão mudou, vale
-            // na hora, inclusive para quem já está dentro.
-            let chan = c.presence.voice_channel.as_ref()
-                .and_then(|id| channels.iter().find(|ch| &ch.id == id));
-            c.presence.speak_blocked = chan
-                .map(|ch| !role_list_allows_parts(
-                    &roles, &user_roles, &pins, &c.presence.name,
-                    c.presence.is_owner, &ch.speak_role_ids))
-                .unwrap_or(false);
+            c.presence.speak_blocked = *speak_blocked;
             if c.presence.speak_blocked {
-                let room = c.presence.voice_channel.clone().unwrap_or_default();
+                let room = c.presence.voice_channel.clone()
+                    .unwrap_or_default();
                 if c.speak_blocked_room.as_deref() != Some(room.as_str()) {
                     c.speak_blocked_room = Some(room);
                     notices.push((c.presence.id.clone(), err_json(
@@ -7002,18 +7289,11 @@ async fn refresh_presence_permissions(state: &SharedState) {
             }
             // tela sem permissão (entrou transmitindo e a regra mudou,
             // ou foi movido p/ sala restrita): para de transmitir
-            if c.presence.screen {
-                let screen_ok = chan
-                    .map(|ch| role_list_allows_parts(
-                        &roles, &user_roles, &pins, &c.presence.name,
-                        c.presence.is_owner, &ch.screen_role_ids))
-                    .unwrap_or(true); // chamada DM não tem canal: libera
-                if !screen_ok {
-                    c.presence.screen = false;
-                    purge_ids.push(c.presence.id.clone());
-                    notices.push((c.presence.id.clone(), err_json(
-                        "🖥️ Você não tem permissão para transmitir a tela nesta sala: a transmissão foi encerrada.")));
-                }
+            if c.presence.screen && !screen_ok {
+                c.presence.screen = false;
+                purge_ids.push(c.presence.id.clone());
+                notices.push((c.presence.id.clone(), err_json(
+                    "🖥️ Você não tem permissão para transmitir a tela nesta sala: a transmissão foi encerrada.")));
             }
         }
         // quem caiu no AFK / perdeu a tela parou de transmitir: sai
@@ -7033,69 +7313,108 @@ async fn refresh_presence_permissions(state: &SharedState) {
 /// vaza mensagem/typing/pin para quem está fora). Canal apagado ou
 /// desconhecido: não envia para ninguém aqui (quem chama trata).
 async fn send_to_channel_viewers(state: &SharedState, channel_id: &str, payload: &str) {
-    let data = { ChannelAccess::from_data(&*state.data.lock().await) };
-    let channel = match data.channels.iter().find(|c| c.id == channel_id) {
-        Some(c) => c.clone(),
-        None => return,
+    // Item 22: sem clonar ChannelAccess (canais/cargos/user_roles/
+    // pins) a cada mensagem/typing — decide sob as travas
+    // (dados -> clientes, ordem do resto) e enfileira fora delas.
+    let recipients: Vec<SenderParts> = {
+        let data = state.data.lock().await;
+        let Some(channel) = data.channels.iter()
+            .find(|c| c.id == channel_id) else { return };
+        // canal público: todo autenticado vê, sem conferir cargo
+        let clients = state.clients.lock().await;
+        clients.values()
+            .filter(|c| !c.presence.name.is_empty()
+                && can_view_channel(&data, channel, &c.presence.name,
+                                    c.presence.is_owner))
+            .map(|c| c.sender()).collect()
     };
-    let clients = state.clients.lock().await;
-    for c in clients.values() {
-        if c.presence.name.is_empty() { continue; }
-        if data.can_view(&channel, &c.presence.name, c.presence.is_owner) {
-            let _ = c.sender().enqueue(payload.to_string());
-        }
+    for sender in recipients {
+        let _ = sender.enqueue(payload.to_string());
     }
 }
 
 /// Lista de canais filtrada por pessoa (privado some para quem não tem
 /// acesso; quem perdeu acesso recebe a lista nova sem ele).
 async fn broadcast_channels_filtered(state: &SharedState) {
-    let (data, categories) = {
-        let data = state.data.lock().await;
-        (ChannelAccess::from_data(&data), sorted_categories(&data))
+    let recipients: Vec<(SenderParts, String, bool)> = {
+        let clients = state.clients.lock().await;
+        clients.values()
+            .filter(|c| !c.presence.name.is_empty())
+            .map(|c| (c.sender(), c.presence.name.clone(),
+                      c.presence.is_owner)).collect()
     };
-    let clients = state.clients.lock().await;
-    for c in clients.values() {
-        if c.presence.name.is_empty() { continue; }
-        let payload = serde_json::json!({
-            "event": "channels_updated",
-            "channels": data.visible(&c.presence.name, c.presence.is_owner),
-            "categories": categories,
-        }).to_string();
-        let _ = c.sender().enqueue(payload);
+    if recipients.is_empty() {
+        return;
+    }
+    let payloads: Vec<(SenderParts, String)> = {
+        let data = state.data.lock().await;
+        let categories = serde_json::to_string(
+            &sorted_category_refs(&data)).unwrap_or_else(|_| "[]".into());
+        let mut cache: HashMap<(String, bool), String> = HashMap::new();
+        recipients.into_iter().map(|(sender, name, is_owner)| {
+            let channels = visible_channels_json(
+                &data, &name, is_owner, &mut cache);
+            (sender, format!(
+                "{{\"event\":\"channels_updated\",\"channels\":{},\"categories\":{}}}",
+                channels, categories))
+        }).collect()
+    };
+    for (sender, payload) in payloads {
+        let _ = sender.enqueue(payload);
     }
 }
 
 /// Quem perdeu acesso à sala de voz onde está (canal virou privado,
 /// cargo mudou) sai da voz com aviso. Dono nunca sai.
 async fn enforce_voice_access(state: &SharedState) {
-    let data = { ChannelAccess::from_data(&*state.data.lock().await) };
-    let mut kicked: Vec<String> = Vec::new();
+    // Item 22: sem clonar ChannelAccess; decide com snapshot e
+    // confere a sala de novo ao aplicar.
+    let in_voice: Vec<(String, String, String)> = {
+        let clients = state.clients.lock().await;
+        clients.iter()
+            .filter(|(_, c)| !c.presence.name.is_empty()
+                && !c.presence.is_owner)
+            .filter_map(|(id, c)| c.presence.voice_channel.clone()
+                .filter(|room| !room.starts_with("call:"))
+                .map(|room| (id.clone(), c.presence.name.clone(), room)))
+            .collect()
+    };
+    if in_voice.is_empty() {
+        return;
+    }
+    let kicked: Vec<(String, String)> = {
+        let data = state.data.lock().await;
+        in_voice.into_iter().filter(|(_, name, room)| {
+            !data.channels.iter().find(|ch| &ch.id == room)
+                .map(|ch| can_view_channel(&data, ch, name, false))
+                .unwrap_or(false)
+        }).map(|(id, _, room)| (id, room)).collect()
+    };
+    if kicked.is_empty() {
+        return;
+    }
+    let mut removed: Vec<String> = Vec::new();
     {
         let mut clients = state.clients.lock().await;
-        for (id, c) in clients.iter_mut() {
-            if c.presence.name.is_empty() || c.presence.is_owner { continue; }
-            if let Some(chan_id) = c.presence.voice_channel.clone() {
-                if chan_id.starts_with("call:") { continue; } // chamada DM não é canal
-                let allowed = data.channels.iter().find(|ch| ch.id == chan_id)
-                    .map(|ch| data.can_view(ch, &c.presence.name, false))
-                    .unwrap_or(false);
-                if !allowed {
+        for (id, room) in &kicked {
+            if let Some(c) = clients.get_mut(id) {
+                if c.presence.voice_channel.as_deref() == Some(room.as_str())
+                {
                     clear_voice_presence(c);
-                    kicked.push(id.clone());
+                    removed.push(id.clone());
                 }
             }
         }
-        purge_watching(&mut clients, &kicked);
+        purge_watching(&mut clients, &removed);
     }
-    for id in &kicked {
+    for id in &removed {
         send_direct(state, id, serde_json::json!({
             "event": "owner_notice",
             "action": "disconnect_voice",
             "message": "Você saiu da sala de voz: ela virou privada e seu cargo não tem acesso.",
         }).to_string());
     }
-    if !kicked.is_empty() {
+    if !removed.is_empty() {
         broadcast_presence(state).await;
     }
 }
@@ -7103,22 +7422,29 @@ async fn enforce_voice_access(state: &SharedState) {
 /// Envia direto para todas as sessões de um apelido (DM, avisos do dono).
 async fn send_to_name(state: &SharedState, name: &str, text: &str) {
     let key = profile_key(name);
-    let clients = state.clients.lock().await;
-    for c in clients.values() {
-        if profile_key(&c.presence.name) == key && !c.presence.name.is_empty() {
-            let _ = c.sender().enqueue(text.to_string());
-        }
+    let recipients: Vec<SenderParts> = {
+        let clients = state.clients.lock().await;
+        clients.values()
+            .filter(|c| !c.presence.name.is_empty()
+                && profile_key(&c.presence.name) == key)
+            .map(|c| c.sender()).collect()
+    };
+    for sender in recipients {
+        let _ = sender.enqueue(text.to_string());
     }
 }
 
 /// Envia só para sessões autenticadas (com nome, depois do hello):
 /// socket aberto que ainda não entrou não recebe estado do servidor.
 async fn send_to_authed(state: &SharedState, payload: &str) {
-    let clients = state.clients.lock().await;
-    for c in clients.values() {
-        if !c.presence.name.is_empty() {
-            let _ = c.sender().enqueue(payload.to_string());
-        }
+    let recipients: Vec<SenderParts> = {
+        let clients = state.clients.lock().await;
+        clients.values()
+            .filter(|c| !c.presence.name.is_empty())
+            .map(|c| c.sender()).collect()
+    };
+    for sender in recipients {
+        let _ = sender.enqueue(payload.to_string());
     }
 }
 
@@ -7145,115 +7471,150 @@ fn send_direct(state: &SharedState, client_id: &str, text: String) {
 /// Manda só para as sessões de dono online (banidos e registro são
 /// informação do dono; amigo comum nunca recebe).
 async fn send_to_owners(state: &SharedState, text: &str) {
-    let clients = state.clients.lock().await;
-    for c in clients.values() {
-        if c.presence.is_owner && !c.presence.name.is_empty() {
-            let _ = c.sender().enqueue(text.to_string());
-        }
+    let recipients: Vec<SenderParts> = {
+        let clients = state.clients.lock().await;
+        clients.values()
+            .filter(|c| c.presence.is_owner && !c.presence.name.is_empty())
+            .map(|c| c.sender()).collect()
+    };
+    for sender in recipients {
+        let _ = sender.enqueue(text.to_string());
     }
 }
 
 async fn broadcast_bans(state: &SharedState) {
     // lista de banidos (com motivo e user_id) é só do dono (2.6.0);
     // moderador vê apenas o selo "banido" no painel, sem motivo/id
-    let bans = { state.data.lock().await.bans.clone() };
-    send_to_owners(
-        state,
-        &serde_json::json!({ "event": "owner_bans", "bans": bans_for(&bans, true) }).to_string(),
-    )
-    .await;
+    let payload = {
+        let data = state.data.lock().await;
+        format!("{{\"event\":\"owner_bans\",\"bans\":{}}}",
+            serde_json::to_string(&bans_for(&data.bans, true))
+                .unwrap_or_else(|_| "[]".into()))
+    };
+    send_to_owners(state, &payload).await;
 }
 
 /// Apelidos com código pessoal: só donos recebem (resgate de quem
 /// esqueceu o código). Vai só o nome — hash nunca sai do servidor.
 /// Lista de convites (sem código/hash) só para sessões de dono.
 async fn broadcast_invites(state: &SharedState) {
-    let invites = {
+    let payload = {
         let data = state.data.lock().await;
-        invites_public_json(&data, now_ms())
+        format!("{{\"event\":\"invites_updated\",\"invites\":{}}}",
+            serde_json::to_string(&invites_public_json(&data, now_ms()))
+                .unwrap_or_else(|_| "[]".into()))
     };
-    send_to_owners(
-        state,
-        &serde_json::json!({ "event": "invites_updated", "invites": invites }).to_string(),
-    )
-    .await;
+    send_to_owners(state, &payload).await;
 }
 
 async fn broadcast_owner_pins(state: &SharedState) {
-    let nicks = { pin_nicknames(&*state.data.lock().await) };
-    send_to_owners(
-        state,
-        &serde_json::json!({ "event": "owner_pins", "nicks": nicks }).to_string(),
-    )
-    .await;
+    let payload = {
+        let data = state.data.lock().await;
+        format!("{{\"event\":\"owner_pins\",\"nicks\":{}}}",
+            serde_json::to_string(&pin_nicknames(&data))
+                .unwrap_or_else(|_| "[]".into()))
+    };
+    send_to_owners(state, &payload).await;
 }
 
 async fn broadcast_owner_log(state: &SharedState) {
-    let entries = { state.data.lock().await.owner_log.clone() };
-    // dono completo, moderador sem o detalhe (ver owner_log_for)
-    let clients = state.clients.lock().await;
-    for c in clients.values() {
-        if c.presence.name.is_empty()
-            || !(c.presence.is_owner || !c.presence.permissions.is_empty())
-        {
-            continue;
-        }
-        let shown = owner_log_for(&entries, c.presence.is_owner);
-        let _ = c.sender().enqueue(
-            serde_json::json!({ "event": "owner_log", "entries": shown }).to_string(),
-        );
+    // Item 22: dois payloads prontos (dono/moderador), não um clone
+    // + serialização por destinatário.
+    let (owner_payload, mod_payload) = {
+        let data = state.data.lock().await;
+        let make = |is_owner: bool| format!(
+            "{{\"event\":\"owner_log\",\"entries\":{}}}",
+            serde_json::to_string(&owner_log_for(&data.owner_log, is_owner))
+                .unwrap_or_else(|_| "[]".into()));
+        (make(true), make(false))
+    };
+    let recipients: Vec<(SenderParts, bool)> = {
+        let clients = state.clients.lock().await;
+        clients.values()
+            .filter(|c| !c.presence.name.is_empty()
+                && (c.presence.is_owner
+                    || !c.presence.permissions.is_empty()))
+            .map(|c| (c.sender(), c.presence.is_owner)).collect()
+    };
+    for (sender, is_owner) in recipients {
+        let _ = sender.enqueue(
+            if is_owner { owner_payload.clone() }
+            else { mod_payload.clone() });
     }
 }
-
 
 /// Cargos para todo mundo (nome/cor no chat e na lista) + presença com
 /// o role_id atualizado de quem está online.
 async fn broadcast_roles(state: &SharedState) {
-    let (roles, user_roles, pins) = {
-        let data = state.data.lock().await;
-        (data.roles.clone(), data.user_roles.clone(), pin_names(&data))
-    };
-    // item 66 (2.20.0): my_permissions respeita o código pessoal
-    // igual ao resto — cargo com permissão sem código = permissão
-    // suspensa também no roles_updated e na presença (antes o
-    // cliente achava que tinha permissão que o servidor negava).
-    let perms_for = |name: &str| -> Vec<String> {
-        if !pins.contains(&profile_key(name)) {
-            return Vec::new();
-        }
-        user_roles
-            .get(&profile_key(name))
-            .and_then(|id| roles.iter().find(|r| &r.id == id))
-            .map(|r| sanitize_permissions(&r.permissions))
-            .unwrap_or_default()
-    };
-    {
-        let mut clients = state.clients.lock().await;
-        for c in clients.values_mut() {
-            if !c.presence.name.is_empty() {
-                c.presence.role_id = user_roles
-                    .get(&profile_key(&c.presence.name))
-                    .cloned()
-                    .filter(|id| roles.iter().any(|r| &r.id == id));
-                c.presence.permissions = perms_for(&c.presence.name);
-            }
-        }
-    }
-    {
-        // item 79: cada sessão recebe também a própria permissão já
-        // resolvida pelo servidor (cargo atribuído/editado/apagado).
+    let online: Vec<(String, String, bool)> = {
         let clients = state.clients.lock().await;
-        for c in clients.values() {
-            if c.presence.name.is_empty() { continue; }
-            let my_permissions: Vec<String> = perms_for(&c.presence.name);
-            let _ = c.sender().enqueue(serde_json::json!({
-                "event": "roles_updated", "roles": roles,
-                "user_roles": user_roles,
-                "my_permissions": my_permissions,
-                "my_role_id": user_roles.get(&profile_key(&c.presence.name)),
-                "my_is_owner": c.presence.is_owner,
-            }).to_string());
+        clients.values()
+            .filter(|c| !c.presence.name.is_empty())
+            .map(|c| (c.presence.id.clone(), c.presence.name.clone(),
+                      c.presence.is_owner)).collect()
+    };
+    // Item 22: roles/user_roles serializados UMA vez sob a trava de
+    // dados (antes: clone das coleções + clone p/ Value por pessoa).
+    let (roles_json, user_roles_json, per_person) = {
+        let data = state.data.lock().await;
+        let roles_json = serde_json::to_string(&data.roles)
+            .unwrap_or_else(|_| "[]".into());
+        let user_roles_json = serde_json::to_string(&data.user_roles)
+            .unwrap_or_else(|_| "{}".into());
+        let mut cache: HashMap<String, (Option<String>, Vec<String>)> =
+            HashMap::new();
+        let mut per_person: HashMap<String, (Option<String>, Vec<String>)> =
+            HashMap::new();
+        for (client_id, name, _) in &online {
+            let key = profile_key(name);
+            let value = cache.entry(key.clone()).or_insert_with(|| {
+                let role_id = data.user_roles.get(&key).cloned().filter(|id| {
+                    data.roles.iter().any(|r| &r.id == id)
+                });
+                // item 66 (2.20.0): permissão de cargo exige código
+                // pessoal também no roles_updated/presença.
+                let has_pin = data.profiles.get(&key)
+                    .map(|p| p.pin_hash.is_some()).unwrap_or(false);
+                let permissions = if has_pin {
+                    role_id.as_ref()
+                        .and_then(|id| data.roles.iter()
+                            .find(|r| &r.id == id))
+                        .map(|r| sanitize_permissions(&r.permissions))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (role_id, permissions)
+            }).clone();
+            per_person.insert(client_id.clone(), value);
         }
+        (roles_json, user_roles_json, per_person)
+    };
+    let recipients: Vec<(SenderParts, String)> = {
+        let mut clients = state.clients.lock().await;
+        let mut out = Vec::new();
+        for c in clients.values_mut() {
+            if c.presence.name.is_empty() { continue; }
+            let Some((role_id, permissions)) =
+                per_person.get(&c.presence.id) else { continue };
+            c.presence.role_id = role_id.clone();
+            c.presence.permissions = permissions.clone();
+            // item 79: cada sessão recebe também a própria permissão
+            // já resolvida pelo servidor.
+            out.push((c.sender(), format!(
+                "{{\"event\":\"roles_updated\",\"roles\":{},\"user_roles\":{},\"my_permissions\":{},\"my_role_id\":{},\"my_is_owner\":{}}}",
+                roles_json, user_roles_json,
+                serde_json::to_string(permissions)
+                    .unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(role_id)
+                    .unwrap_or_else(|_| "null".into()),
+                c.presence.is_owner,
+            )));
+        }
+        out
+    };
+    for (sender, payload) in recipients {
+        let _ = sender.enqueue(payload);
     }
     // acesso a canal privado pode ter mudado com o cargo
     broadcast_channels_filtered(state).await;
@@ -7264,34 +7625,50 @@ async fn broadcast_roles(state: &SharedState) {
 /// Identidade do servidor para todo mundo (nome/subtítulo/ícone/AFK),
 /// com a lista de canais filtrada por pessoa (privado não vaza).
 async fn broadcast_server(state: &SharedState) {
-    let (data, server, categories, rules) = {
-        let data = state.data.lock().await;
-        (ChannelAccess::from_data(&data), server_public_json(&data),
-         sorted_categories(&data),
-         (data.server.rules_enabled, data.server.rules_text.clone(),
-          data.server.rules_version, data.rules_accepted.clone()))
+    type Recipient = (SenderParts, String, bool,
+                      Arc<AtomicBool>, Arc<AtomicI64>);
+    let recipients: Vec<Recipient> = {
+        let clients = state.clients.lock().await;
+        clients.values()
+            .filter(|c| !c.presence.name.is_empty())
+            .map(|c| (c.sender(), c.presence.name.clone(),
+                      c.presence.is_owner, c.rules_pending.clone(),
+                      c.rules_seen_version.clone())).collect()
     };
-    let clients = state.clients.lock().await;
-    for c in clients.values() {
-        if c.presence.name.is_empty() { continue; }
-        // item 80: a trava da sessão acompanha as regras vigentes em
-        // todo server_updated (ligar/desligar/editar vale ao vivo) e
-        // o cliente recebe o próprio rules_pending p/ abrir/fechar
-        // a tela de aceite sem reconectar.
-        let pending = rules_required_parts(
-            rules.0, &rules.1, rules.2, &rules.3,
-            &c.presence.name, c.presence.is_owner);
-        c.rules_pending.store(pending, Ordering::Relaxed);
-        c.rules_seen_version.store(rules.2, Ordering::Relaxed);
-        let payload = serde_json::json!({
-            "event": "server_updated",
-            "server": server,
-            "channels": data.visible(&c.presence.name, c.presence.is_owner),
-            "categories": categories,
-            "rules_pending": pending,
-            "rules_version": rules.2,
-        }).to_string();
-        let _ = c.sender().enqueue(payload);
+    if recipients.is_empty() {
+        return;
+    }
+    let payloads: Vec<(SenderParts, Arc<AtomicBool>, Arc<AtomicI64>,
+                       bool, i64, String)> = {
+        let data = state.data.lock().await;
+        let server = server_public_json(&data).to_string();
+        let categories = serde_json::to_string(
+            &sorted_category_refs(&data)).unwrap_or_else(|_| "[]".into());
+        let mut cache: HashMap<(String, bool), String> = HashMap::new();
+        recipients.into_iter().map(
+            |(sender, name, is_owner, pending_flag, seen_flag)| {
+                // item 80: a trava da sessão acompanha as regras
+                // vigentes em todo server_updated
+                let pending = rules_required_parts(
+                    data.server.rules_enabled, &data.server.rules_text,
+                    data.server.rules_version, &data.rules_accepted,
+                    &name, is_owner);
+                let channels = visible_channels_json(
+                    &data, &name, is_owner, &mut cache);
+                let payload = format!(
+                    "{{\"event\":\"server_updated\",\"server\":{},\"channels\":{},\"categories\":{},\"rules_pending\":{},\"rules_version\":{}}}",
+                    server, channels, categories, pending,
+                    data.server.rules_version);
+                (sender, pending_flag, seen_flag, pending,
+                 data.server.rules_version, payload)
+            }).collect()
+    };
+    for (sender, pending_flag, seen_flag, pending, version, payload)
+        in payloads
+    {
+        pending_flag.store(pending, Ordering::Relaxed);
+        seen_flag.store(version, Ordering::Relaxed);
+        let _ = sender.enqueue(payload);
     }
 }
 
@@ -7303,37 +7680,48 @@ async fn broadcast_server(state: &SharedState) {
 /// na voz continuam travadas pela flag até aceitar; dono nunca).
 /// Devolve quantas PESSOAS (apelidos) ficaram pendentes agora.
 async fn broadcast_rules(state: &SharedState) -> usize {
-    let (server, enabled, text, version, accepted) = {
-        let data = state.data.lock().await;
-        (server_public_json(&data), data.server.rules_enabled,
-         data.server.rules_text.clone(), data.server.rules_version,
-         data.rules_accepted.clone())
+    type Recipient = (SenderParts, String, bool, bool,
+                      Arc<AtomicBool>, Arc<AtomicI64>);
+    let recipients: Vec<Recipient> = {
+        let clients = state.clients.lock().await;
+        clients.values()
+            .filter(|c| !c.presence.name.is_empty())
+            .map(|c| (c.sender(), c.presence.name.clone(),
+                      c.presence.is_owner,
+                      c.presence.voice_channel.is_some(),
+                      c.rules_pending.clone(),
+                      c.rules_seen_version.clone())).collect()
     };
     let mut pending_people: HashSet<String> = HashSet::new();
+    let payloads: Vec<(SenderParts, Arc<AtomicBool>, Arc<AtomicI64>,
+                       bool, i64, String)> = {
+        let data = state.data.lock().await;
+        let server = server_public_json(&data).to_string();
+        recipients.into_iter().map(
+            |(sender, name, is_owner, in_voice, pending_flag, seen_flag)| {
+                let pending = rules_required_parts(
+                    data.server.rules_enabled, &data.server.rules_text,
+                    data.server.rules_version, &data.rules_accepted,
+                    &name, is_owner);
+                if pending {
+                    pending_people.insert(profile_key(&name));
+                }
+                // pendente DENTRO da voz/chamada: continua lá
+                let kept_in_voice = pending && in_voice;
+                let payload = format!(
+                    "{{\"event\":\"rules_updated\",\"server\":{},\"rules_pending\":{},\"rules_version\":{},\"voice_disconnected\":false,\"kept_in_voice\":{}}}",
+                    server, pending, data.server.rules_version,
+                    kept_in_voice);
+                (sender, pending_flag, seen_flag, pending,
+                 data.server.rules_version, payload)
+            }).collect()
+    };
+    for (sender, pending_flag, seen_flag, pending, version, payload)
+        in payloads
     {
-        let clients = state.clients.lock().await;
-        for c in clients.values() {
-            if c.presence.name.is_empty() { continue; }
-            let pending = rules_required_parts(
-                enabled, &text, version, &accepted,
-                &c.presence.name, c.presence.is_owner);
-            c.rules_pending.store(pending, Ordering::Relaxed);
-            c.rules_seen_version.store(version, Ordering::Relaxed);
-            if pending {
-                pending_people.insert(profile_key(&c.presence.name));
-            }
-            // pendente DENTRO da voz/chamada: continua lá (avisado),
-            // a tela de aceite espera a saída — nada de queda órfã
-            let kept_in_voice = pending && c.presence.voice_channel.is_some();
-            let _ = c.sender().enqueue(serde_json::json!({
-                "event": "rules_updated",
-                "server": server,
-                "rules_pending": pending,
-                "rules_version": version,
-                "voice_disconnected": false,
-                "kept_in_voice": kept_in_voice,
-            }).to_string());
-        }
+        pending_flag.store(pending, Ordering::Relaxed);
+        seen_flag.store(version, Ordering::Relaxed);
+        let _ = sender.enqueue(payload);
     }
     pending_people.len()
 }
@@ -9311,10 +9699,27 @@ async fn link_preview_cached(state: &SharedState, url: &str) -> Option<LinkPrevi
         {
             let mut cache = lock_std(&state.link_preview_cache);
             let now = now_ms(); // carimbo da chegada, não do pedido
-            if cache.len() >= LINK_PREVIEW_CACHE_MAX {
-                cache.retain(|_, (at, _)| now - *at < LINK_PREVIEW_FAIL_TTL_MS);
-                if cache.len() >= LINK_PREVIEW_CACHE_MAX {
-                    cache.clear();
+            if cache.len() >= LINK_PREVIEW_CACHE_MAX
+                && !cache.contains_key(url)
+            {
+                // Item 22: sai só o vencido (TTL de cada tipo) e,
+                // se ainda cheio, os mais antigos até abrir espaço.
+                // Antes retinha só <10min (sucesso vale 6h e caía
+                // junto) e, persistindo cheio, cache.clear() apagava
+                // TUDO — o cache se auto-apagava na rajada.
+                cache.retain(|_, (at, v)| now - *at < if v.is_some() {
+                    LINK_PREVIEW_CACHE_TTL_MS
+                } else {
+                    LINK_PREVIEW_FAIL_TTL_MS
+                });
+                while cache.len() >= LINK_PREVIEW_CACHE_MAX {
+                    let oldest = cache.iter()
+                        .min_by_key(|(_, (at, _))| *at)
+                        .map(|(k, _)| k.clone());
+                    match oldest {
+                        Some(k) => { cache.remove(&k); }
+                        None => break,
+                    }
                 }
             }
             cache.insert(url.to_string(), (now, preview.clone()));
@@ -9666,7 +10071,7 @@ async fn build_admin_snapshot(
     // trava o chat, e nada aqui é quadrático (índices abaixo).
     let (data, upload_files, upload_bytes, message_counts,
          total_dm_messages, message_authors, device_secret_ids,
-         orphan_files, orphan_bytes) = {
+         orphan_files, orphan_bytes, uploads_by_kind) = {
         let data = state.data.lock().await;
         let message_counts: HashMap<String, usize> = data.messages.iter()
             .map(|(id, list)| (id.clone(), list.len())).collect();
@@ -9690,7 +10095,10 @@ async fn build_admin_snapshot(
             pins: HashMap::new(),
             profiles: data.profiles.clone(),
             dms: HashMap::new(),
-            uploads: data.uploads.clone(),
+            // item 22: uploads NÃO são clonados p/ o lite (até
+            // 100 mil registros sob a trava); contadores/órfãos/
+            // por-tipo são calculados na extração, abaixo
+            uploads: HashMap::new(),
             bans: data.bans.clone(),
             owner_log: data.owner_log.clone(),
             known_users: data.known_users.clone(),
@@ -9719,23 +10127,33 @@ async fn build_admin_snapshot(
         // contador persistido (item 43); data antigo ainda não
         // reconciliado cai na soma do registro
         let (files, bytes) = if lite.uploads_total_files > 0
-            || lite.uploads.is_empty()
+            || data.uploads.is_empty()
         {
             (lite.uploads_total_files, lite.uploads_total_bytes)
         } else {
-            (lite.uploads.len() as u64,
-             lite.uploads.values().map(|m| m.size).sum())
+            (data.uploads.len() as u64,
+             data.uploads.values().map(|m| m.size).sum())
         };
         let device_secret_ids: HashSet<String> =
             data.device_secrets.keys().cloned().collect();
         // item 28: órfãos contados nos dados REAIS (mensagens/DMs
         // referenciam anexos) — no lite sem mensagens, anexo
-        // referenciado contava como órfão
-        let orphans = eligible_orphan_uploads(&data, now);
-        let orphan_files = orphans.len();
-        let orphan_bytes: u64 = orphans.iter().map(|m| m.size).sum();
+        // referenciado contava como órfão. Item 22: conta sem
+        // clonar os UploadMeta dos órfãos.
+        let referenced = referenced_upload_ids(&data);
+        let (mut orphan_files, mut orphan_bytes) = (0usize, 0u64);
+        for meta in data.uploads.values() {
+            if !referenced.contains(&meta.id)
+                && orphan_is_eligible(meta, now)
+            {
+                orphan_files += 1;
+                orphan_bytes += meta.size;
+            }
+        }
+        let uploads_by_kind = uploads_by_kind(&data);
         (lite, files, bytes, message_counts, total_dm_messages,
-         message_authors, device_secret_ids, orphan_files, orphan_bytes)
+         message_authors, device_secret_ids, orphan_files, orphan_bytes,
+         uploads_by_kind)
     };
     let access = ChannelAccess::from_data(&data);
 
@@ -10185,7 +10603,7 @@ async fn build_admin_snapshot(
                 "files": upload_files,
                 "bytes": upload_bytes,
                 "quota_bytes": data.uploads_quota_bytes,
-                "by_kind": uploads_by_kind(&data),
+                "by_kind": uploads_by_kind,
                 "orphan_files": orphan_files,
                 "orphan_bytes": orphan_bytes,
             })
@@ -10760,8 +11178,25 @@ async fn http_guard(
                 "Servidor encerrando. Tente de novo em instantes.")
             .into_response();
     }
+    let is_upload = path == "/api/upload" || path == "/api/avatar"
+        || path == "/api/banner" || path == "/api/admin/server-icon";
+    // Item 19 (pós-2.22.0): teto do corpo em TODA rota. Upload já
+    // tinha teto/prazo na leitura (read_body_after_auth); as demais
+    // rotas não leem corpo nenhum (token vai no cabeçalho) e mesmo
+    // assim aceitavam corpo sem teto declarado/chunked, segurando
+    // conexão e vaga. Declarado acima do teto: 413 sem ler.
+    if !is_upload {
+        let declared = request.headers().get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        if declared.map(|len| len > MAX_HTTP_BODY_BYTES).unwrap_or(false) {
+            return (StatusCode::PAYLOAD_TOO_LARGE,
+                    "Corpo do pedido grande demais para esta rota.")
+                .into_response();
+        }
+    }
     // justiça por IP antes da vaga global (item 4)
-    let _ip_slot = match request.extensions()
+    let ip_slot = match request.extensions()
         .get::<ConnectInfo<SocketAddr>>()
     {
         Some(ConnectInfo(peer)) => {
@@ -10783,27 +11218,83 @@ async fn http_guard(
                 .into_response();
         }
     };
-    let timeout_secs = if path.starts_with("/api/upload")
-        || path.starts_with("/api/avatar")
-        || path.starts_with("/api/banner")
-        || path.starts_with("/api/admin/server-icon")
-    {
+    // corpo chunked sem Content-Length: stream com teto de bytes e
+    // prazo total (quem lê além do teto recebe erro; quem não lê
+    // tem a conexão fechada pelo hyper ao descartar o corpo)
+    let request = if is_upload {
+        request
+    } else {
+        let (parts, body) = request.into_parts();
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_secs(HTTP_BODY_TIMEOUT_SECS);
+        let stream = futures_util::stream::unfold(
+            (body.into_data_stream(), MAX_HTTP_BODY_BYTES),
+            move |(mut stream, remaining)| async move {
+                use futures_util::StreamExt;
+                match tokio::time::timeout_at(deadline, stream.next()).await {
+                    Ok(Some(Ok(frame))) => {
+                        if frame.len() > remaining {
+                            Some((Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "corpo acima do teto")),
+                                (stream, 0)))
+                        } else {
+                            let left = remaining - frame.len();
+                            Some((Ok(frame), (stream, left)))
+                        }
+                    }
+                    Ok(Some(Err(e))) => Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData, e.to_string())),
+                        (stream, remaining))),
+                    _ => None,
+                }
+            });
+        axum::extract::Request::from_parts(
+            parts, Body::from_stream(stream))
+    };
+    let timeout_secs = if is_upload {
         HTTP_BODY_TIMEOUT_SECS * 2
     } else {
         HTTP_REQUEST_TIMEOUT_SECS
     };
-    match tokio::time::timeout(
+    let response = match tokio::time::timeout(
         Duration::from_secs(timeout_secs),
         next.run(request),
     ).await {
-        Ok(response) => {
-            drop(permit);
-            response
-        }
-        Err(_) => (StatusCode::REQUEST_TIMEOUT,
+        Ok(response) => response,
+        Err(_) => return (StatusCode::REQUEST_TIMEOUT,
                    "Pedido demorou demais e foi cortado.")
             .into_response(),
-    }
+    };
+    // Item 19: vaga global + vaga do IP valem durante a ENTREGA do
+    // corpo, não só até montar a resposta — antes download/asset/
+    // backup p/ cliente lento escapava do teto e do prazo (o
+    // serve_upload até readquiria vaga própria p/ compensar).
+    // Prazo total da entrega: download/backup longos, resto curto;
+    // estourou, o stream termina (cliente vê corpo incompleto).
+    let deliver_secs = if path.starts_with("/uploads/")
+        || path == "/api/admin/backup"
+    {
+        DOWNLOAD_TIMEOUT_SECS
+    } else if is_upload {
+        HTTP_REQUEST_TIMEOUT_SECS
+    } else {
+        HTTP_BODY_TIMEOUT_SECS
+    };
+    let (parts, body) = response.into_parts();
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_secs(deliver_secs);
+    let stream = futures_util::stream::unfold(
+        (body.into_data_stream(), permit, ip_slot),
+        move |(mut stream, permit, ip_slot)| async move {
+            use futures_util::StreamExt;
+            match tokio::time::timeout_at(deadline, stream.next()).await {
+                Ok(Some(frame)) => Some((frame, (stream, permit, ip_slot))),
+                _ => None,
+            }
+        });
+    axum::response::Response::from_parts(parts, Body::from_stream(stream))
 }
 
 /// Item 83 (Windows): tenta restringir o data.json ao usuário atual
@@ -10867,12 +11358,86 @@ fn asset_etag_cached(bytes: &'static [u8]) -> String {
     etag
 }
 
+/// Aceita gzip? (Accept-Encoding com q: "gzip;q=0" recusa mesmo
+/// com "*" presente; sem cabeçalho, não comprime.)
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok()) else { return false };
+    let mut star = false;
+    for token in raw.split(',') {
+        let mut parts = token.split(';');
+        let name = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let mut q = 1.0f32;
+        for param in parts {
+            if let Some(v) = param.trim().strip_prefix("q=") {
+                q = v.trim().parse().unwrap_or(0.0);
+            }
+        }
+        match name.as_str() {
+            "gzip" => return q > 0.0,
+            "*" => star = q > 0.0,
+            _ => {}
+        }
+    }
+    star
+}
+
+/// Asset comprimido UMA vez e guardado (item 11): app.js/style.css/
+/// index.html/rnnoise somam ~1,3 MB crus e ~310 KB em gzip — atrás
+/// do túnel é a diferença entre abrir na hora e esperar. None =
+/// não vale comprimir (pequeno ou já comprimido, ex.: PNG).
+fn asset_gzip_cached(bytes: &'static [u8]) -> Option<Arc<[u8]>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<(usize, usize), Option<Arc<[u8]>>>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let key = (bytes.as_ptr() as usize, bytes.len());
+    if let Some(hit) = lock_std(cache).get(&key) {
+        return hit.clone();
+    }
+    let compressed = if bytes.len() < 1024 {
+        None
+    } else {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(
+            Vec::new(), flate2::Compression::best());
+        let done = encoder.write_all(bytes).ok()
+            .and_then(|()| encoder.finish().ok())
+            .filter(|gz| gz.len() * 10 < bytes.len() * 9);
+        done.map(|gz| Arc::<[u8]>::from(gz))
+    };
+    // outra thread pode ter comprimido o mesmo asset no meio:
+    // fica com o que já está no cache
+    let mut slot = lock_std(cache);
+    if let Some(hit) = slot.get(&key) {
+        return hit.clone();
+    }
+    slot.insert(key, compressed.clone());
+    compressed
+}
+
 fn asset_response(
     headers: &HeaderMap,
     content_type: &'static str,
     bytes: &'static [u8],
 ) -> axum::response::Response {
-    let etag = asset_etag_cached(bytes);
+    // item 11: gzip só p/ texto/wasm (PNG já é comprimido) e só
+    // p/ quem declarou aceitar; ETag por variante (cache não mistura)
+    let compressible = content_type.starts_with("text/")
+        || content_type.starts_with("application/javascript")
+        || content_type.starts_with("application/manifest+json")
+        || content_type == "application/wasm";
+    let gzip = if compressible && accepts_gzip(headers) {
+        asset_gzip_cached(bytes)
+    } else {
+        None
+    };
+    let base_etag = asset_etag_cached(bytes);
+    let etag = match &gzip {
+        Some(_) => format!("{}-gz\"",
+            base_etag.trim_end_matches('"')),
+        None => base_etag,
+    };
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
@@ -10881,21 +11446,47 @@ fn asset_response(
     let fresh = if_none_match
         .split(',')
         .any(|c| c.trim().trim_start_matches("W/") == etag);
-    let base = [
-        (header::CACHE_CONTROL, "no-cache, must-revalidate".to_string()),
-        (header::ETAG, etag),
-    ];
-    if fresh {
-        (StatusCode::NOT_MODIFIED, base).into_response()
-    } else {
-        (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, content_type.to_string())],
-            base,
-            bytes,
-        )
-            .into_response()
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache, must-revalidate"));
+    if let Ok(value) = header::HeaderValue::from_str(&etag) {
+        response_headers.insert(header::ETAG, value);
     }
+    if compressible {
+        response_headers.insert(header::VARY,
+            header::HeaderValue::from_static("Accept-Encoding"));
+    }
+    if fresh {
+        let mut response = (StatusCode::NOT_MODIFIED, Body::empty())
+            .into_response();
+        *response.headers_mut() = response_headers;
+        return response;
+    }
+    response_headers.insert(header::CONTENT_TYPE,
+        header::HeaderValue::from_static(content_type));
+    let body = match gzip {
+        Some(gz) => {
+            response_headers.insert(header::CONTENT_ENCODING,
+                header::HeaderValue::from_static("gzip"));
+            if let Ok(value) = header::HeaderValue::from_str(
+                &gz.len().to_string())
+            {
+                response_headers.insert(header::CONTENT_LENGTH, value);
+            }
+            Body::from(Bytes::from_owner(gz))
+        }
+        None => {
+            if let Ok(value) = header::HeaderValue::from_str(
+                &bytes.len().to_string())
+            {
+                response_headers.insert(header::CONTENT_LENGTH, value);
+            }
+            Body::from(Bytes::from_static(bytes))
+        }
+    };
+    let mut response = (StatusCode::OK, body).into_response();
+    *response.headers_mut() = response_headers;
+    response
 }
 
 async fn index(headers: HeaderMap) -> axum::response::Response {
@@ -13030,27 +13621,11 @@ async fn serve_upload(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    // item 24: download segura vaga do teto HTTP durante TODO o
-    // stream (antes o permit caía ao criar a resposta e o download
-    // escapava do teto e do prazo do http_guard)
-    // item 4: download também segura a vaga do IP durante o stream
-    let ip = request_ip(&state, peer.ip(), &headers);
-    let ip_slot = match acquire_http_ip_slot(&state, &ip) {
-        Some(slot) => slot,
-        None => {
-            return (StatusCode::SERVICE_UNAVAILABLE,
-                    "Servidor ocupado no momento. Tente de novo em instantes.")
-                .into_response();
-        }
-    };
-    let permit = match state.http_permits.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            return (StatusCode::SERVICE_UNAVAILABLE,
-                    "Servidor ocupado no momento. Tente de novo em instantes.")
-                .into_response();
-        }
-    };
+    // Item 19: quem segura vaga global + vaga do IP durante TODO o
+    // stream é o http_guard (antes o download readquiria vaga aqui
+    // porque a do guard caía ao criar a resposta — contava dobrado
+    // no início e escapava do prazo no fim).
+    let _ = peer;
     let not_found = || {
         (
             StatusCode::NOT_FOUND,
@@ -13128,8 +13703,8 @@ async fn serve_upload(
     let deadline = tokio::time::Instant::now()
         + Duration::from_secs(DOWNLOAD_TIMEOUT_SECS);
     let stream = futures_util::stream::unfold(
-        (file, permit, ip_slot, 0u64),
-        move |(mut file, permit, ip_slot, sent)| async move {
+        (file, 0u64),
+        move |(mut file, sent)| async move {
             use tokio::io::AsyncReadExt;
             if sent >= range_len {
                 return None;
@@ -13141,9 +13716,9 @@ async fn serve_upload(
                     let n = n.min((range_len - sent) as usize);
                     buf.truncate(n);
                     Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
-                          (file, permit, ip_slot, sent + n as u64)))
+                          (file, sent + n as u64)))
                 }
-                Ok(Err(e)) => Some((Err(e), (file, permit, ip_slot, sent))),
+                Ok(Err(e)) => Some((Err(e), (file, sent))),
                 Err(_) => None, // prazo total do download estourou
             }
         });
@@ -13335,10 +13910,10 @@ fn host_allowed(host: &str, allowed_hosts: &[String]) -> bool {
 }
 
 /// Host exato do link publicado (link-atual.txt ao lado de onde o
-/// servidor roda; FST_LINK_FILE muda o caminho). Lido a cada
-/// conferência de origem (só handshake/upload, não por mensagem):
-/// o modo link grava o arquivo depois que o servidor já subiu, e o
-/// host novo precisa valer sem reiniciar. Conteúdo inválido/vazio
+/// servidor roda; FST_LINK_FILE muda o caminho). Cache de meio
+/// segundo (item 22): o modo link grava o arquivo depois que o
+/// servidor já subiu, e o host novo precisa valer sem reiniciar.
+/// Conteúdo inválido/vazio
 /// (link limpo ao encerrar) não libera host nenhum. Só https e só
 /// host com ponto — arquivo adulterado não libera localhost/IP.
 fn published_link_host() -> Option<String> {
@@ -13346,8 +13921,32 @@ fn published_link_host() -> Option<String> {
         .ok()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| "link-atual.txt".to_string());
-    let text = std::fs::read_to_string(path).ok()?;
-    published_link_host_from(&text)
+    // Item 22: cache curto por caminho — antes cada pedido lia o
+    // arquivo 2-3x (request_ip no guard, de novo no handler e na
+    // conferência de origem). O modo link grava o arquivo com o
+    // servidor já de pé; meio segundo de atraso p/ valer é nada.
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(String, i64, Option<String>)>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let now = now_ms();
+    {
+        let slot = lock_std(cache);
+        if let Some((cached_path, at, host)) = &*slot {
+            if *cached_path == path && now - *at < LINK_HOST_CACHE_MS {
+                return host.clone();
+            }
+        }
+    }
+    // leitura com teto: arquivo adulterado gigante não vira alocação
+    let host = std::fs::File::open(&path).ok().and_then(|file| {
+        use std::io::Read;
+        let mut text = String::new();
+        file.take(4096).read_to_string(&mut text).ok()?;
+        published_link_host_from(&text)
+    });
+    *lock_std(cache) = Some((path, now, host.clone()));
+    host
 }
 
 fn published_link_host_from(text: &str) -> Option<String> {
@@ -13376,12 +13975,18 @@ fn allowed_hosts_now() -> Vec<String> {
 }
 
 fn allowed_hosts_from_env() -> Vec<String> {
-    std::env::var("FST_ALLOWED_HOSTS")
-        .unwrap_or_default()
-        .split(',')
-        .map(|h| h.trim().to_string())
-        .filter(|h| !h.is_empty())
-        .collect()
+    // item 22: variável de ambiente não muda com o servidor de pé;
+    // parseia uma vez (antes: a cada conferência de origem)
+    static CACHE: std::sync::OnceLock<Vec<String>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        std::env::var("FST_ALLOWED_HOSTS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .collect()
+    }).clone()
 }
 
 /// Anti-CSWSH (2.9.3, item 30): navegador sempre manda Origin no
@@ -13534,6 +14139,23 @@ fn event_rate_limit(event: &str) -> (&'static str, u32) {
         _ => ("other", 120),
     }
 }
+/// Teto de bytes do quadro por evento (item 21): conferido no
+/// texto cru, ANTES de parsear o JSON — quadro de 256 KiB de
+/// "typing"/"message" não vira parse nem alocação de Value.
+/// Valores folgados sobre o cliente de verdade (mensagem de 2000
+/// caracteres escapada, prévia de 90 KiB, SDP de sinalização).
+fn event_max_bytes(event: &str) -> usize {
+    match event {
+        "screen_preview" => MAX_PREVIEW_BYTES + 4 * 1024,
+        "signal" => MAX_SIGNAL_BYTES,
+        "message" | "dm_message" | "edit_message" | "dm_edit_message" =>
+            32 * 1024,
+        "hello" => 16 * 1024,
+        "typing" | "dm_typing" | "ping" | "voice_state"
+        | "watch_state" | "game_presence" => 8 * 1024,
+        _ => 64 * 1024,
+    }
+}
 /// true = pode processar; false = estourou o teto da categoria.
 fn event_rate_ok(
     rates: &mut HashMap<&'static str, (i64, u32)>,
@@ -13643,17 +14265,53 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
         // também um envio BLOQUEADO (fila cheia costuma ser TCP
         // travado: sem isto o force_close só era visto depois que o
         // envio destravasse, e a sessão divergia em vez de reconectar)
+        // Item 18 (pós-2.22.0): o watchdog de zumbi/prazo de login
+        // também vale DURANTE o envio bloqueado — antes o select do
+        // envio só ouvia o force_close e uma conexão morta com TCP
+        // travado nunca caía pelo zumbi (presença fantasma p/ sempre
+        // e a fila segurando a sessão). O envio é uma future pinada:
+        // acordar p/ conferir o prazo não perde o quadro no meio.
         macro_rules! send_or_close {
-            ($msg:expr) => {
-                tokio::select! {
-                    res = sender.send($msg) => {
-                        if res.is_err() { break; }
+            ($msg:expr, $label:lifetime) => {{
+                let send_fut = sender.send($msg);
+                tokio::pin!(send_fut);
+                loop {
+                    let now = now_ms();
+                    let zombie_at = last_seen_send.load(Ordering::Relaxed)
+                        + ZOMBIE_TIMEOUT_MS + 1;
+                    let login_at = if authed_send.load(Ordering::Relaxed) {
+                        i64::MAX
+                    } else {
+                        connected_at_ms + LOGIN_DEADLINE_MS
+                    };
+                    let wait_ms = (zombie_at.min(login_at) - now)
+                        .clamp(1, 15_000) as u64;
+                    tokio::select! {
+                        res = &mut send_fut => {
+                            if res.is_err() { break $label; }
+                            break;
+                        }
+                        _ = force_close.notified() => break $label,
+                        _ = tokio::time::sleep(
+                            Duration::from_millis(wait_ms)) => {
+                            if closed_send.load(Ordering::Relaxed)
+                                || zombie_due(
+                                    last_seen_send.load(Ordering::Relaxed),
+                                    now_ms())
+                                || (!authed_send.load(Ordering::Relaxed)
+                                    && now_ms() - connected_at_ms
+                                        >= LOGIN_DEADLINE_MS)
+                            {
+                                break $label;
+                            }
+                            // sinal de vida chegou durante o envio:
+                            // recalcula o prazo e continua esperando
+                        }
                     }
-                    _ = force_close.notified() => break,
                 }
-            };
+            }};
         }
-        loop {
+        'send_loop: loop {
             if closed_send.load(Ordering::Relaxed) { break; }
             tokio::select! {
                 maybe = direct_rx.recv() => match maybe {
@@ -13662,12 +14320,12 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
                         let _ = queued_send.try_update(
                             Ordering::Relaxed, Ordering::Relaxed,
                             |q| Some(q.saturating_sub(text.len())));
-                        send_or_close!(WsMessage::Text(text.into()))
+                        send_or_close!(WsMessage::Text(text.into()), 'send_loop)
                     }
                     None => break,
                 },
                 _ = ping.tick() => {
-                    send_or_close!(WsMessage::Ping(Vec::new().into()));
+                    send_or_close!(WsMessage::Ping(Vec::new().into()), 'send_loop);
                 }
                 _ = watchdog.tick() => {
                     if zombie_due(last_seen_send.load(Ordering::Relaxed), now_ms()) {
@@ -13723,11 +14381,54 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
                     if text.len() > MAX_WS_BYTES {
                         continue;
                     }
+                    // Item 21 (pós-2.22.0): categoria, teto de bytes
+                    // e rate-limit conferidos no texto cru, ANTES do
+                    // parse — antes qualquer quadro de 256 KiB virava
+                    // Value completo p/ só depois o rate-limit
+                    // descartar (CPU de graça p/ quem inunda).
+                    // payload_event lê só as chaves do nível de cima.
+                    let event_name = payload_event(&text);
+                    if text.len() > event_max_bytes(event_name) {
+                        continue;
+                    }
+                    let rate_limited = !event_rate_ok(
+                        &mut session.event_rates, event_name, now_ms());
+                    if rate_limited {
+                        // Recusa com campo (restore/código) precisa
+                        // do JSON — mas só parseia quadro pequeno;
+                        // o resto cai aqui com o aviso genérico.
+                        let needs_fields = matches!(event_name,
+                            "voice_join" | "dm_call" | "dm_call_accept"
+                            | "message" | "dm_message" | "edit_message"
+                            | "dm_edit_message" | "yt_play_now"
+                            | "yt_enqueue");
+                        if !needs_fields || text.len() > 32 * 1024 {
+                            let now = now_ms();
+                            if now - session.rate_warned_at_ms
+                                >= EVENT_RATE_WINDOW_MS
+                            {
+                                session.rate_warned_at_ms = now;
+                                send_direct(&state2, &session.client_id,
+                                    err_json("Calma aí! Muitos pedidos seguidos — espere um instante."));
+                            }
+                            continue;
+                        }
+                    }
                     let value: serde_json::Value = match serde_json::from_str(&text) {
                         Ok(v) => v,
                         Err(_) => continue, // entrada malformada: ignora, nunca quebra
                     };
-                    let keep = handle_event(&state2, &mut session, &value).await;
+                    // chave "event" duplicada: o rate-limit leu a
+                    // primeira, o parse fica com a última — divergiu,
+                    // descarta (não fura categoria/teto por duplicata)
+                    if value.get("event").and_then(|x| x.as_str())
+                        .unwrap_or("") != event_name
+                    {
+                        continue;
+                    }
+                    let keep = handle_event(
+                        &state2, &mut session, &value, &text, rate_limited,
+                    ).await;
                     if session.authed
                         && !authed_recv.swap(true, Ordering::Relaxed)
                     {
@@ -14275,7 +14976,13 @@ fn session_revoked(state: &SharedState, client_id: &str) -> bool {
     lock_std(&state.revoked_clients).contains(client_id)
 }
 
-async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Value) -> bool {
+async fn handle_event(
+    state: &SharedState,
+    s: &mut Session,
+    v: &serde_json::Value,
+    raw: &str,
+    rate_limited: bool,
+) -> bool {
     // sessão expulsa/banida pelo dono: qualquer evento fecha a conexão
     if lock_std(&state.revoked_clients).contains(&s.client_id) {
         return false;
@@ -14285,8 +14992,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         None => return true,
     };
     // limite por categoria (item 33): evento acima do teto é
-    // descartado (não fecha a conexão de quem só clicou rápido)
-    if !event_rate_ok(&mut s.event_rates, event, now_ms()) {
+    // descartado (não fecha a conexão de quem só clicou rápido).
+    // Item 21: a contagem já foi feita antes do parse, no
+    // recebimento — aqui só sai a recusa com campo (restore etc.).
+    if rate_limited {
         // 2.15.0 (itens 4/5): entrada na voz e chamada são ações com
         // estado otimista no cliente — a recusa SEMPRE responde (com
         // código), senão a tela fica em voz fantasma / "Ligando…"
@@ -14372,11 +15081,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         return true;
     }
     // sinalização gigante não é repassada (SDP/candidato legítimo
-    // fica bem abaixo disto)
-    if event == "signal"
-        && serde_json::to_string(v).map(|t| t.len()).unwrap_or(usize::MAX)
-            > MAX_SIGNAL_BYTES
-    {
+    // fica bem abaixo disto) — item 22: tamanho do texto cru, sem
+    // resserializar o Value inteiro só p/ medir.
+    if event == "signal" && raw.len() > MAX_SIGNAL_BYTES {
         return true;
     }
 
@@ -15445,24 +16152,54 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 let revoked = lock_std(&state.revoked_clients);
                 let mut hold = lock_std(&sender.hold);
                 let queued = hold.take().unwrap_or_default();
+                // item 17: devolve a reserva dos guardados que não
+                // forem p/ a fila (revogado/fila cheia) — vazamento
+                // deixava o contador cheio p/ sempre.
+                let release_queued = |parts: &SenderParts, list: &[String]| {
+                    let total: usize = list.iter().map(|p| p.len()).sum();
+                    let _ = parts.queued_bytes.try_update(
+                        Ordering::Relaxed, Ordering::Relaxed,
+                        |q| Some(q.saturating_sub(total)));
+                };
                 if revoked.contains(&s.client_id) {
                     welcome_revoked = true;
+                    release_queued(&sender, &queued);
                     drop(hold);
                     drop(revoked);
                     sender.close();
                 } else {
+                    // item 17: o welcome também conta nos bytes da
+                    // fila (é o maior payload da sessão; sem contar,
+                    // o teto só valia depois dele). Reserva antes do
+                    // try_send, igual ao enqueue.
+                    let welcome_text = welcome.to_string();
+                    sender.queued_bytes.fetch_add(
+                        welcome_text.len(), Ordering::Relaxed);
                     let mut ok =
-                        sender.tx.try_send(welcome.to_string()).is_ok();
-                    if ok {
+                        sender.tx.try_send(welcome_text).is_ok();
+                    if !ok {
+                        release_queued(&sender, &queued);
+                    } else {
+                        let queued_total: usize =
+                            queued.iter().map(|p| p.len()).sum();
+                        let mut sent_bytes = 0usize;
                         for payload in queued {
-                            // item 23: guardados na espera já contavam
-                            // bytes; ao entrar na fila de envio, a
-                            // tarefa de envio baixa ao receber — aqui
-                            // não baixa (contaria duas vezes a saída).
+                            // guardados na espera já contavam bytes;
+                            // ao entrar na fila de envio, a tarefa de
+                            // envio baixa ao receber — aqui não baixa
+                            // (contaria duas vezes a saída).
+                            let len = payload.len();
                             if sender.tx.try_send(payload).is_err() {
                                 ok = false;
                                 break;
                             }
+                            sent_bytes += len;
+                        }
+                        if !ok {
+                            let _ = sender.queued_bytes.try_update(
+                                Ordering::Relaxed, Ordering::Relaxed,
+                                |q| Some(q.saturating_sub(
+                                    queued_total - sent_bytes)));
                         }
                     }
                     drop(hold);
@@ -15671,13 +16408,31 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
             }
             // modo lento do canal (dono/moderador isentos)
+            // Item 21 (pós-2.22.0): conferir e RESERVAR na mesma
+            // trava. Antes conferia aqui e só gravava o instante
+            // depois de postar (após awaits): duas sessões da mesma
+            // pessoa postavam juntas furando o modo lento. Recusa
+            // depois da reserva (menção em massa/anexo) devolve o
+            // instante anterior — mensagem recusada não consome.
+            let mut slowmode_reservation: Option<(String, Option<i64>)> =
+                None;
             if let Some(chan) = &channel {
                 if chan.kind == "text" && chan.slowmode_secs > 0
                     && !is_moderator(&data, &s.name, s.is_owner)
                 {
                     let key = format!("{}\n{}", channel_id, profile_key(&s.name));
-                    let last = lock_std(&state.slowmode_last).get(&key).copied();
-                    let wait = slowmode_wait_secs(last, now, chan.slowmode_secs);
+                    let wait = {
+                        let mut map = lock_std(&state.slowmode_last);
+                        let last = map.get(&key).copied();
+                        let wait = slowmode_wait_secs(
+                            last, now, chan.slowmode_secs);
+                        if wait == 0 {
+                            slowmode_reservation =
+                                Some((key.clone(), last));
+                            map.insert(key, now);
+                        }
+                        wait
+                    };
                     if wait > 0 {
                         send_direct(state, &s.client_id, err_json_restore(&format!(
                             "🐌 Modo lento neste canal: espere {} segundo(s) para mandar outra mensagem.",
@@ -15687,6 +16442,19 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     }
                 }
             }
+            let slowmode_rollback = |state: &SharedState,
+                                     reservation: &Option<(String, Option<i64>)>| {
+                if let Some((key, prev)) = reservation {
+                    let mut map = lock_std(&state.slowmode_last);
+                    // só desfaz se a reserva ainda é a vigente
+                    if map.get(key).copied() == Some(now) {
+                        match prev {
+                            Some(prev) => { map.insert(key.clone(), *prev); }
+                            None => { map.remove(key); }
+                        }
+                    }
+                }
+            };
             // comandos da casa: /dado e /moeda viram mensagem do sistema;
             // /shrug e /me viram mensagem normal transformada
             let mut system = false;
@@ -15720,6 +16488,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 && !is_moderator(&data, &s.name, s.is_owner)
                 && v.get("confirm_mass_mention").and_then(|x| x.as_bool()) != Some(true)
             {
+                slowmode_rollback(state, &slowmode_reservation);
                 send_direct(state, &s.client_id, err_json_restore_code(
                     "📣 Esta mensagem menciona muita gente (@todos ou um cargo inteiro). Confirme para enviar assim mesmo.",
                     restore(), "mass_mention_confirm"));
@@ -15735,6 +16504,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         &data, m, "channel", channel_id, &s.name, &s.user_id))
                     .unwrap_or(false);
                 if !ok {
+                    slowmode_rollback(state, &slowmode_reservation);
                     send_direct(state, &s.client_id, err_json_restore(
                         "Anexo não encontrado no servidor. Envie o arquivo de novo.",
                         restore()));
@@ -15780,8 +16550,18 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 mention_everyone,
                 mention_role_ids,
             };
+            let msg_id = msg.id.clone();
+            let msg_content = msg.content.clone();
+            let msg_system = msg.system;
+            let msg_mention_everyone = msg.mention_everyone;
+            let msg_mention_role_ids = msg.mention_role_ids.clone();
+            let msg_reply_to = msg.reply_to.clone();
+            // payload montado antes de mover a mensagem p/ a lista
+            let payload = format!(
+                "{{\"event\":\"message\",\"message\":{}}}",
+                serde_json::to_string(&msg).unwrap_or_else(|_| "{}".into()));
             let list = data.messages.entry(channel_id.to_string()).or_default();
-            list.push(msg.clone());
+            list.push(msg);
             let mut pruned_uploads: Vec<UploadMeta> = Vec::new();
             if list.len() > MAX_HISTORY_PER_CHANNEL {
                 let excess = list.len() - MAX_HISTORY_PER_CHANNEL;
@@ -15795,18 +16575,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             drop(data);
             delete_upload_files(state, pruned_uploads).await;
             s.recent_msgs.push(now);
-            {
-                let key = format!("{}\n{}", channel_id, profile_key(&s.name));
-                lock_std(&state.slowmode_last).insert(key, now);
-            }
-            let payload = serde_json::json!({ "event": "message", "message": msg.clone() }).to_string();
             send_to_channel_viewers(state, channel_id, &payload).await;
             if !client_msg_id.is_empty() {
                 // item 68: confirma p/ quem mandou que ESTE envio postou
                 send_direct(state, &s.client_id, serde_json::json!({
                     "event": "message_ack",
                     "client_msg_id": client_msg_id,
-                    "message_id": msg.id,
+                    "message_id": msg_id,
                 }).to_string());
             }
             // push no celular: mencionado offline recebe (agrupado);
@@ -15814,13 +16589,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             // quem pode ver o canal. Responder avisa o autor da
             // original igual a menção, sem duplicar (2.7.0); o
             // silêncio de quem recebe é conferido no maybe_push.
-            if !msg.system {
+            if !msg_system {
                 let (mentioned, channel_name) = {
                     let data = state.data.lock().await;
                     let chan = data.channels.iter().find(|c| c.id == channel_id);
                     let names = push_mention_targets(
-                        &data, &msg.content, &s.name, msg.reply_to.as_ref(),
-                        msg.mention_everyone, &msg.mention_role_ids)
+                        &data, &msg_content, &s.name, msg_reply_to.as_ref(),
+                        msg_mention_everyone, &msg_mention_role_ids)
                         .into_iter()
                         .filter(|(key, _kind)| chan
                             .map(|c| can_view_channel(&data, c, key, false))
@@ -15828,10 +16603,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         .collect::<Vec<_>>();
                     (names, chan.map(|c| c.name.clone()).unwrap_or_default())
                 };
-                let preview: String = if msg.content.is_empty() {
+                let preview: String = if msg_content.is_empty() {
                     "Enviou um anexo.".to_string()
                 } else {
-                    msg.content.chars().take(120).collect()
+                    msg_content.chars().take(120).collect()
                 };
                 let targets: Vec<(String, String, String)> = mentioned
                     .into_iter()
@@ -15847,9 +16622,9 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     .collect();
                 maybe_push_many(state, targets, "mention", &s.name, channel_id);
             }
-            if !msg.system {
+            if !msg_system {
                 spawn_link_preview(state, Some(channel_id.to_string()), None,
-                    msg.id.clone(), msg.content.clone());
+                    msg_id, msg_content);
             }
             flood_after_accepted(state, s).await;
         }
@@ -16174,41 +16949,60 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         }
 
         "typing" => {
-            // item 3: castigo/regras pendentes não digitam (silencioso)
-            if participation_block(state, s, "digitar").await.is_some() {
+            let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
+            if channel_id.is_empty() || channel_id.len() > 64 {
                 return true;
             }
-            let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
-            // digitando só de quem pode ver o canal; em texto exige
-            // poder enviar, no chat da sala de voz basta estar NA sala
-            // (2.18.0, item 45: falar na voz não é requisito p/ digitar
-            // no chat dela — a mensagem também não exige)
-            let in_room = {
-                let clients = state.clients.lock().await;
-                clients.get(&s.client_id)
-                    .and_then(|c| c.presence.voice_channel.clone())
-            };
-            let can_type = {
+            // Item 22: uma passada só (dados -> clientes) decide e
+            // coleta destinatários; antes eram participation_block
+            // + clientes + dados + send_to_channel_viewers (4
+            // travas e um ChannelAccess clonado) por "digitando".
+            // item 3: castigo/regras pendentes não digitam (silencioso)
+            if s.rules_pending.load(Ordering::Relaxed) && !s.is_owner {
+                return true;
+            }
+            let recipients: Vec<SenderParts> = {
                 let data = state.data.lock().await;
-                data.channels.iter().find(|c| c.id == channel_id)
-                    .map(|c| {
-                        can_view_channel(&data, c, &s.name, s.is_owner)
-                            && if c.kind == "text" {
-                                can_speak_channel(&data, c, &s.name, s.is_owner)
-                            } else {
-                                in_room.as_deref() == Some(channel_id)
-                            }
-                    })
-                    .unwrap_or(false)
+                if !s.is_owner
+                    && timeout_of_identity(&data, &s.name, &s.user_id,
+                                           now_ms()).is_some()
+                {
+                    return true;
+                }
+                let Some(chan) = data.channels.iter()
+                    .find(|c| c.id == channel_id) else { return true };
+                if !can_view_channel(&data, chan, &s.name, s.is_owner) {
+                    return true;
+                }
+                let clients = state.clients.lock().await;
+                // digitando só de quem pode ver o canal; em texto
+                // exige poder enviar, no chat da sala de voz basta
+                // estar NA sala (2.18.0, item 45)
+                let can_type = if chan.kind == "text" {
+                    can_speak_channel(&data, chan, &s.name, s.is_owner)
+                } else {
+                    clients.get(&s.client_id)
+                        .and_then(|c| c.presence.voice_channel.as_deref())
+                        == Some(channel_id)
+                };
+                if !can_type {
+                    return true;
+                }
+                clients.values()
+                    .filter(|c| !c.presence.name.is_empty()
+                        && can_view_channel(&data, chan,
+                                            &c.presence.name,
+                                            c.presence.is_owner))
+                    .map(|c| c.sender()).collect()
             };
-            if can_type && !channel_id.is_empty() && channel_id.len() <= 64 {
-                let payload = serde_json::json!({
-                    "event": "typing",
-                    "channel_id": channel_id,
-                    "client_id": s.client_id,
-                    "name": s.name,
-                }).to_string();
-                send_to_channel_viewers(state, channel_id, &payload).await;
+            let payload = serde_json::json!({
+                "event": "typing",
+                "channel_id": channel_id,
+                "client_id": s.client_id,
+                "name": s.name,
+            }).to_string();
+            for sender in recipients {
+                let _ = sender.enqueue(payload.clone());
             }
         }
 
@@ -16419,6 +17213,23 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 // caíram durante as checagens anteriores não deixam
                 // entrar pela brecha. Limite da sala idem (2.8.0).
                 let refusal: Option<String> = {
+                    // item 21: chamada conferida de novo SOB a trava
+                    // dela, no instante de aplicar
+                    let calls_guard = if channel_id.starts_with("call:") {
+                        Some(state.calls.lock().await)
+                    } else {
+                        None
+                    };
+                    let in_active_call = match &calls_guard {
+                        Some(calls) => calls.values().any(|c| {
+                            c.active && c.room == channel_id
+                                && (profile_key(&c.from)
+                                        == profile_key(&s.name)
+                                    || profile_key(&c.to)
+                                        == profile_key(&s.name))
+                        }),
+                        None => in_active_call,
+                    };
                     let data = state.data.lock().await;
                     let mut clients = state.clients.lock().await;
                     let chan = data.channels.iter().find(|c| {
@@ -16490,6 +17301,12 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                                 "Sala cheia: {}/{} pessoas.",
                                 occupants, user_limit_now));
                         }
+                    }
+                    if refusal.is_none() && channel_id.starts_with("call:")
+                        && !in_active_call
+                    {
+                        refusal = Some(
+                            "Essa chamada já acabou.".to_string());
                     }
                     if refusal.is_none() {
                         if let Some(c) = clients.get_mut(&s.client_id) {
@@ -16885,6 +17702,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             // inventado não vira payload "crítico" na fila do alvo.
             if !matches!(v.get("type").and_then(|x| x.as_str()),
                 Some("description" | "candidate" | "streams" | "request_streams"))
+                // "type" duplicado divergiria da classificação
+                // descartável/crítico da fila (lê a primeira chave)
+                || payload_field(raw, "type")
+                    != v.get("type").and_then(|x| x.as_str()).unwrap_or("")
             {
                 return true;
             }
@@ -16899,8 +17720,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 // sinais e bytes na janela. Excesso é DESCARTADO —
                 // antes 600 sinais de 64 KiB enchiam a fila crítica
                 // do alvo e o servidor FECHAVA a sessão dele.
-                let payload_len = serde_json::to_string(v)
-                    .map(|t| t.len()).unwrap_or(usize::MAX);
+                let payload_len = raw.len();
                 let now = now_ms();
                 let allowed = {
                     let mut log = lock_std(&state.signal_log);
@@ -16921,10 +17741,23 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 };
                 if allowed {
                     if let Some(c) = target {
-                        let mut msg = v.clone();
-                        msg["from"] = serde_json::json!(s.client_id);
-                        msg["from_name"] = serde_json::json!(s.name);
-                        let _ = c.sender().enqueue(msg.to_string());
+                        // Item 22: carimba from/from_name no texto
+                        // cru (sem clonar o Value do SDP inteiro nem
+                        // resserializar). Chave duplicada: a última
+                        // vence no JSON.parse do cliente — a nossa.
+                        let trimmed = raw.trim_end();
+                        let base = trimmed.strip_suffix('}')
+                            .unwrap_or(trimmed).trim_end();
+                        let sep = if base.ends_with('{') { "" } else { "," };
+                        let payload = format!(
+                            "{}{}\"from\":{},\"from_name\":{}}}",
+                            base, sep,
+                            serde_json::to_string(&s.client_id)
+                                .unwrap_or_else(|_| "\"\"".to_string()),
+                            serde_json::to_string(&s.name)
+                                .unwrap_or_else(|_| "\"\"".to_string()),
+                        );
+                        let _ = c.sender().enqueue(payload);
                     }
                 }
             }
@@ -17648,7 +18481,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     reactions: vec![],
                     reply_to,
                 };
-                conv.messages.push(msg.clone());
+                let payload = format!(
+                    "{{\"event\":\"dm_message\",\"message\":{}}}",
+                    serde_json::to_string(&msg)
+                        .unwrap_or_else(|_| "{}".into()));
+                let msg_id = msg.id.clone();
+                let msg_content = msg.content.clone();
+                conv.messages.push(msg);
                 let mut pruned_uploads: Vec<UploadMeta> = Vec::new();
                 if conv.messages.len() > MAX_DM_PER_CONVERSATION {
                     let excess = conv.messages.len() - MAX_DM_PER_CONVERSATION;
@@ -17659,61 +18498,76 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     pruned_uploads = take_unreferenced_uploads(&mut data, &drained_ids);
                 }
                 mark_dirty(state);
-                (msg, pruned_uploads)
+                (payload, msg_id, msg_content, pruned_uploads)
             };
-            let (msg, pruned_uploads) = msg;
+            let (payload, msg_id, msg_content, pruned_uploads) = msg;
             delete_upload_files(state, pruned_uploads).await;
             s.recent_msgs.push(now);
             // só os dois lados recebem (todas as sessões de cada apelido)
-            let payload = serde_json::json!({ "event": "dm_message", "message": msg.clone() }).to_string();
-            send_to_name(state, &msg.to, &payload).await;
-            send_to_name(state, &msg.from, &payload).await;
+            send_to_name(state, &to, &payload).await;
+            send_to_name(state, &s.name, &payload).await;
             if !client_msg_id.is_empty() {
                 send_direct(state, &s.client_id, serde_json::json!({
                     "event": "message_ack",
                     "client_msg_id": client_msg_id,
-                    "message_id": msg.id,
+                    "message_id": msg_id,
                 }).to_string());
             }
-            spawn_link_preview(state, None, Some(dm_key(&msg.from, &msg.to)),
-                msg.id.clone(), msg.content.clone());
+            spawn_link_preview(state, None, Some(dm_key(&s.name, &to)),
+                msg_id, msg_content.clone());
             // push no celular do destinatário offline (agrupado por DM)
-            let preview = if msg.content.is_empty() {
+            let preview = if msg_content.is_empty() {
                 "Enviou um arquivo para você.".to_string()
             } else {
-                msg.content.chars().take(120).collect()
+                msg_content.chars().take(120).collect()
             };
             maybe_push(
                 state,
-                &msg.to,
-                format!("💬 {}", msg.from),
+                &to,
+                format!("💬 {}", s.name),
                 preview,
                 "dm",
-                &msg.from,
+                &s.name,
                 None,
             );
             flood_after_accepted(state, s).await;
         }
 
         "dm_typing" => {
-            if participation_block(state, s, "digitar").await.is_some() {
+            if s.rules_pending.load(Ordering::Relaxed) && !s.is_owner {
                 return true;
             }
             if let Some(to) = v.get("to").and_then(|x| x.as_str()).and_then(sanitize_name) {
-                // item 45: só p/ apelido conhecido (não injeta
-                // "digitando" em qualquer nome inventado)
-                let known = {
+                if profile_key(&to) == profile_key(&s.name) {
+                    return true;
+                }
+                // item 22: castigo + conhecido + destinatários numa
+                // passada só; item 45: só p/ apelido conhecido
+                let recipients: Vec<SenderParts> = {
                     let data = state.data.lock().await;
-                    nickname_already_known(&data, &to)
+                    if !s.is_owner
+                        && timeout_of_identity(&data, &s.name, &s.user_id,
+                                               now_ms()).is_some()
+                    {
+                        return true;
+                    }
+                    if !nickname_already_known(&data, &to) {
+                        return true;
+                    }
+                    let key = profile_key(&to);
+                    let clients = state.clients.lock().await;
+                    clients.values()
+                        .filter(|c| !c.presence.name.is_empty()
+                            && profile_key(&c.presence.name) == key)
+                        .map(|c| c.sender()).collect()
                 };
-                if known && profile_key(&to) != profile_key(&s.name) {
-                    let payload = serde_json::json!({
-                        "event": "dm_typing",
-                        "from": s.name,
-                        "client_id": s.client_id,
-                    })
-                    .to_string();
-                    send_to_name(state, &to, &payload).await;
+                let payload = serde_json::json!({
+                    "event": "dm_typing",
+                    "from": s.name,
+                    "client_id": s.client_id,
+                }).to_string();
+                for sender in recipients {
+                    let _ = sender.enqueue(payload.clone());
                 }
             }
         }
@@ -18355,10 +19209,26 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 return true;
             }
             let call_id = v.get("call_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            // item 21: quem ligou ainda está online? (saiu/caiu no
+            // meio do toque: aceitar criava sala órfã ocupando os dois)
+            let caller_online = {
+                let calls = state.calls.lock().await;
+                match calls.get(&call_id) {
+                    Some(call) => {
+                        let from = call.from.clone();
+                        drop(calls);
+                        let clients = state.clients.lock().await;
+                        clients.values().any(|c|
+                            profile_key(&c.presence.name)
+                                == profile_key(&from))
+                    }
+                    None => false,
+                }
+            };
             let accepted = {
                 let mut calls = state.calls.lock().await;
                 match calls.get_mut(&call_id) {
-                    Some(call) if !call.active
+                    Some(call) if !call.active && caller_online
                         && profile_key(&call.to) == profile_key(&s.name)
                         && now_ms() - call.created_ms <= CALL_RING_TIMEOUT_MS =>
                     {
@@ -19551,6 +20421,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     // pessoa; pedido dentro da janela ESPERA a vez
                     // (descartar deixava o painel desatualizado)
                     {
+                        // Item 21 (pós-2.22.0): cada pedido reserva
+                        // um HORÁRIO (anterior + 500ms), não "agora +
+                        // espera clampada" — antes N abas reservavam
+                        // o mesmo instante e montavam o snapshot
+                        // pesado todas juntas ao acordar. Fila cheia
+                        // além do teto recusa em vez de acumular
+                        // pedidos dormindo segurando a sessão.
                         let wait_ms = {
                             let now = now_ms();
                             let mut last = lock_std(&state.snapshot_last);
@@ -19559,13 +20436,26 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             }
                             let key = profile_key(&s.name);
                             let prev = last.get(&key).copied().unwrap_or(0);
-                            let wait = (500 - (now - prev)).clamp(0, 500);
-                            last.insert(key, now + wait);
-                            wait
+                            let scheduled = (prev + 500).max(now);
+                            let wait = scheduled - now;
+                            if wait > SNAPSHOT_MAX_WAIT_MS {
+                                None
+                            } else {
+                                last.insert(key, scheduled);
+                                Some(wait)
+                            }
                         };
-                        if wait_ms > 0 {
-                            tokio::time::sleep(
-                                Duration::from_millis(wait_ms as u64)).await;
+                        match wait_ms {
+                            None => {
+                                send_direct(state, &s.client_id, err_json(
+                                    "Painel atualizado muitas vezes seguidas. Espere um pouco."));
+                                return true;
+                            }
+                            Some(wait) if wait > 0 => {
+                                tokio::time::sleep(
+                                    Duration::from_millis(wait as u64)).await;
+                            }
+                            _ => {}
                         }
                     }
                     let now = now_ms();
@@ -22021,7 +22911,12 @@ async fn main() {
                         builder
                             .timer(TokioTimer::new())
                             .header_read_timeout(Duration::from_secs(
-                                HTTP_HEADER_TIMEOUT_SECS));
+                                HTTP_HEADER_TIMEOUT_SECS))
+                            // item 19: header gigante/muitos headers
+                            // não inflam o buffer da conexão
+                            .max_headers(64)
+                            .max_header_size(32 * 1024)
+                            .max_buf_size(128 * 1024);
                         // upgrades: WebSocket
                         let _ = builder
                             .serve_connection(

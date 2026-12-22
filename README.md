@@ -1941,3 +1941,21 @@ original). No `data.json`, campos novos opcionais: `profiles`
 (apelido→foto/status/atividade), `dms` (par ordenado→conversa),
 `uploads` (id→metadados) e `attachment` na mensagem. `data.json` antigo
 e configurações antigas do navegador abrem sem migração.
+
+---
+
+### 🩹 Auditoria pós-2.22.0 — tudo arrumado + otimização (2.23.0)
+
+Só correções e otimização, nada novo. Pacote **único e
+cumulativo sobre a 2.22.3**: os 62 itens da auditoria feita
+depois da 2.22.0. Cliente: presença coalescida por frame,
+mensagem sem barra oculta nem listeners próprios (delegação),
+voz sem recriar ocupantes, cache de formatação, logo menor.
+Servidor: assets com gzip em cache (~1,24 MB → ~330 KB sem o
+wasm), fila com reserva atômica, watchdog de zumbi, corpo
+HTTP com teto/prazo, presença sem serializar sob trava.
+App/scripts/infra: guardas de publicação varrem arquivo
+ignorado/commit local, link confere repositório e não apaga
+link novo, workflow com cache só nos testes e sem duplicar
+suíte, assinatura sem npm, Docker/Caddy/compose otimizados.
+O passo `compose up` continua fora do CI (2.22.3).

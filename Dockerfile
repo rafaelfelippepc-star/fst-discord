@@ -7,13 +7,27 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY web ./web
-RUN cargo build --release --locked
+# Cache mounts do BuildKit (35): registry/target sobrevivem entre
+# builds na mesma maquina sem entrar na imagem. O binario sai do
+# cache p/ /app/fst-bin no MESMO RUN (cache mount nao aparece no
+# COPY --from). Strip+LTO fino so no Docker (binario menor/rapido
+# sem penalizar o build local do Windows); incremental desligado.
+RUN --mount=type=cache,id=fst-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=fst-cargo-target,target=/app/target \
+    CARGO_INCREMENTAL=0 \
+    CARGO_PROFILE_RELEASE_STRIP=true \
+    CARGO_PROFILE_RELEASE_LTO=thin \
+    cargo build --release --locked \
+ && cp target/release/fst /app/fst-bin
 
 FROM debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 # curl + ca-certificates sao OBRIGATORIOS na imagem final: o servidor
 # chama o curl do sistema para push, previa de link e titulo do
 # YouTube. Sem eles essas funcoes falham em silencio (item 52).
-# Pacotes pinados por familia (pos-2.21.2 item 30): nada de versao
+# Pacotes pinados por familia (pos-2.21.2 item 30; 35): se o
+# Debian trocar a familia do curl, o build PARA aqui de proposito
+# (nada de fallback silencioso desfazendo o pino): atualizar =
+# trocar familia+base juntos, testar, commitar. Nada de versao
 # flutuando livre a cada build; ponto de seguranca do Debian 13
 # dentro da familia entra, troca de familia e deliberada junto
 # com a imagem base. Timeout/retry p/ download nao pendurar.
@@ -25,7 +39,7 @@ RUN apt-get -o Acquire::http::Timeout=30 \
       'curl=8.14.1-*' 'ca-certificates=202*' \
  && rm -rf /var/lib/apt/lists/*
 RUN useradd -m fst && mkdir -p /dados/uploads && chown -R fst /dados
-COPY --from=build /app/target/release/fst /usr/local/bin/fst
+COPY --from=build /app/fst-bin /usr/local/bin/fst
 USER fst
 ENV FST_PORT=3000 FST_DATA_FILE=/dados/data.json FST_UPLOADS_DIR=/dados/uploads
 VOLUME /dados

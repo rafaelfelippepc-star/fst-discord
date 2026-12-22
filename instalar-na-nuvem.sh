@@ -10,6 +10,21 @@
 set -euo pipefail
 cd "$(dirname "$0")" || exit 1
 
+# Rodando como root sem sudo instalado (29): sudo vira funcao
+# transparente; sem root e sem sudo, para com explicacao.
+if [ "$(id -u)" = "0" ] && ! command -v sudo >/dev/null 2>&1; then
+  sudo() { "$@"; }
+elif ! command -v sudo >/dev/null 2>&1; then
+  echo "ERRO: sudo nao encontrado. Rode como root ou instale o sudo."
+  exit 1
+fi
+
+lembrete_security_list() {
+  echo "Lembre de abrir na Security List da Oracle (senao ninguem"
+  echo "acessa / a voz nao conecta): 80/tcp, 443/tcp, 443/udp,"
+  echo "3478/tcp, 3478/udp e 49152-65535/udp (relay do TURN)."
+}
+
 # Quoting para o .env do Compose:
 # - sem aspas simples no valor: aspas simples = literal no Compose
 #   (sem interpolacao de $, sem comentario com #, espacos preservados);
@@ -157,7 +172,11 @@ gerar_coturn_conf() {
   # usuario do host era ILEGIVEL p/ ela: coturn morria/sem segredo
   # e a voz nao conectava, com o instalador anunciando sucesso.
   # Dono nobody + 600: so o coturn le, ninguem mais no host.
-  sudo chown 65534:65534 coturn.conf
+  if ! sudo chown 65534:65534 coturn.conf; then
+    echo "ERRO: nao consegui dar o coturn.conf p/ o usuario do coturn"
+    echo "(65534:65534). Sem isso ele nao le o segredo e a voz morre."
+    exit 1
+  fi
 }
 
 # Versao candidata exata de um pacote (item 30: nada de pacote
@@ -179,6 +198,23 @@ versao_candidata() {
 # repositorio; p/ pinar, rode com DOCKER_VERSION=<versao do
 # docker-ce> (ex.: DOCKER_VERSION=5:29.0.0-1~ubuntu.24.04~noble).
 if ! command -v docker >/dev/null 2>&1; then
+  # So Ubuntu recebe o repo Ubuntu (29): Debian/outro com codename
+  # daqui quebra o apt. Arquitetura: amd64/arm64 (Oracle ARM).
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  if [ "${ID:-}" != "ubuntu" ]; then
+    echo "ERRO: este instalador automatico e p/ Ubuntu (detectado: ${ID:-desconhecido})."
+    echo "Instale o Docker + plugin compose pela documentacao da sua"
+    echo "distribuicao e rode de novo: com o Docker presente, o resto segue."
+    exit 1
+  fi
+  case "$(dpkg --print-architecture)" in
+    amd64|arm64) ;;
+    *)
+      echo "ERRO: arquitetura $(dpkg --print-architecture) sem Docker oficial aqui (amd64/arm64)."
+      exit 1
+      ;;
+  esac
   echo "Instalando Docker (repositorio APT oficial assinado)..."
   sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 update
   sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 install -y \
@@ -186,6 +222,9 @@ if ! command -v docker >/dev/null 2>&1; then
     "curl=$(versao_candidata curl)" \
     "gnupg=$(versao_candidata gnupg)"
   sudo install -m 0755 -d /etc/apt/keyrings
+  # Chave GPG baixada por HTTPS do dominio oficial (TOFU na
+  # primeira instalacao, 29); depois dela o apt confere a
+  # assinatura de cada pacote do repo.
   curl -q -fsSL --connect-timeout 10 --max-time 60 --retry 3 \
     https://download.docker.com/linux/ubuntu/gpg \
     | sudo gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
@@ -208,11 +247,37 @@ if ! command -v docker >/dev/null 2>&1; then
     "docker-compose-plugin=${COMPOSE_VERSION:-$(versao_candidata docker-compose-plugin)}"
   docker --version
 fi
+# Docker presente mas daemon parado/desabilitado (29): tenta subir
+# pelo systemd antes de qualquer compose; sem daemon, erro claro.
+if ! sudo docker info >/dev/null 2>&1; then
+  echo "Docker instalado mas daemon nao responde; tentando iniciar..."
+  if command -v systemctl >/dev/null 2>&1; then
+    sudo systemctl enable --now docker || true
+  fi
+  for _ in 1 2 3 4 5; do
+    sudo docker info >/dev/null 2>&1 && break
+    sleep 2
+  done
+  if ! sudo docker info >/dev/null 2>&1; then
+    echo "ERRO: daemon do Docker nao subiu. Veja: sudo systemctl status docker"
+    exit 1
+  fi
+fi
 if ! sudo docker compose version >/dev/null 2>&1; then
   echo "Instalando o plugin 'docker compose' (repositorio oficial)..."
   sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 update
+  # Sem mascara (29): se o repo do Docker nao esta configurado
+  # (Docker veio de outra origem), o pacote nao existe no apt e o
+  # erro tem que dizer isso, nao virar compose ausente generico.
+  if ! grep -q 'Candidate: [0-9]' <<<"$(apt-cache policy docker-compose-plugin 2>/dev/null)"; then
+    echo "ERRO: pacote docker-compose-plugin sem candidato no apt."
+    echo "O repositorio oficial do Docker nao parece configurado nesta"
+    echo "maquina. Configure-o (download.docker.com) ou instale o"
+    echo "plugin compose v2 e rode de novo."
+    exit 1
+  fi
   sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 install -y \
-    "docker-compose-plugin=${COMPOSE_VERSION:-$(versao_candidata docker-compose-plugin)}" || true
+    "docker-compose-plugin=${COMPOSE_VERSION:-$(versao_candidata docker-compose-plugin)}"
 fi
 # Grupo docker (item 28): vale tambem p/ Docker JA instalado (antes
 # so quem instalava por aqui entrava no grupo). Sem grupo, todo
@@ -224,9 +289,26 @@ if [ "$usuario_docker" != "root" ] && id "$usuario_docker" >/dev/null 2>&1; then
   case " $(id -nG "$usuario_docker") " in
     *" docker "*) ;;
     *)
+      echo "O usuario $usuario_docker ainda nao esta no grupo docker."
+      echo "Grupo docker equivale a ROOT nesta maquina (quem entra"
+      echo "controla containers e, com isso, o host)."
+      if [ -t 0 ]; then
+        read -rp "Adicionar $usuario_docker ao grupo docker? [s/N] " confirma_grupo
+        case "$confirma_grupo" in
+          s|S|sim|SIM) ;;
+          *)
+            echo "Sem grupo: comandos manuais do docker vao pedir sudo. Seguindo."
+            confirma_grupo=""
+            ;;
+        esac
+      else
+        confirma_grupo="s"
+      fi
+      if [ -n "${confirma_grupo:-}" ]; then
       sudo usermod -aG docker "$usuario_docker"
       echo "Usuario $usuario_docker adicionado ao grupo docker"
       echo "(vale no proximo login; grupo docker equivale a root aqui)."
+      fi
       ;;
   esac
 fi
@@ -246,7 +328,9 @@ detectar_ip_publico() {
     | grep -Eo '"publicIp"[^,]*' | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' \
     | head -n 1 || true)"
   if [ -z "$ip" ]; then
-    ip="$(curl -q -fsS --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+    # -4 forcado (29): sem ele, maquina dual-stack pode devolver
+    # IPv6 e o TURN anunciaria endereco que o relay nao usa.
+    ip="$(curl -q -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null || true)"
   fi
   printf '%s' "$ip" | tr -d '[:space:]'
 }
@@ -374,18 +458,35 @@ for regra in "${regras_fst[@]}"; do
   # shellcheck disable=SC2086
   sudo iptables -C INPUT $regra -j ACCEPT 2>/dev/null || sudo iptables -I INPUT $regra -j ACCEPT
   if command -v ip6tables >/dev/null 2>&1; then
+    # IPv6 ativo e ip6tables falhando NAO e ignorado (29): regra
+    # v6 ausente = site/voz mortos p/ quem chega por IPv6.
     # shellcheck disable=SC2086
-    sudo ip6tables -C INPUT $regra -j ACCEPT 2>/dev/null || sudo ip6tables -I INPUT $regra -j ACCEPT || true
+    if ! sudo ip6tables -C INPUT $regra -j ACCEPT 2>/dev/null; then
+      # shellcheck disable=SC2086
+      if ! sudo ip6tables -I INPUT $regra -j ACCEPT 2>/dev/null; then
+        if [ -s /proc/net/if_inet6 ]; then
+          echo "ERRO: ip6tables falhou com IPv6 ativo (regra: $regra)."
+          echo "Confira o firewall IPv6 e rode de novo."
+          exit 1
+        fi
+        echo "[AVISO] ip6tables nao aplicou ($regra); IPv6 parece desligado aqui."
+      fi
+    fi
   fi
 done
 if ! command -v netfilter-persistent >/dev/null 2>&1; then
   echo "Instalando iptables-persistent (firewall sobrevive ao reboot)..."
   echo "iptables-persistent iptables-persistent/autosave_v4 boolean false" | sudo debconf-set-selections
   echo "iptables-persistent iptables-persistent/autosave_v6 boolean false" | sudo debconf-set-selections
-  sudo DEBIAN_FRONTEND=noninteractive apt-get \
+  sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 update
+  sudo env DEBIAN_FRONTEND=noninteractive apt-get \
     -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
     -o Acquire::Retries=3 install -y \
     "iptables-persistent=$(versao_candidata iptables-persistent)"
+  if command -v systemctl >/dev/null 2>&1; then
+    sudo systemctl enable netfilter-persistent >/dev/null 2>&1 \
+      || echo "[AVISO] nao consegui habilitar o netfilter-persistent no boot; confira com: systemctl status netfilter-persistent"
+  fi
 fi
 persistir_regras_fst() {
   local arquivo="$1"
@@ -397,10 +498,12 @@ persistir_regras_fst() {
   for regra in "${regras_fst[@]}"; do
     local linha="-A INPUT $regra -j ACCEPT"
     if ! sudo grep -qxF "$linha" "$arquivo"; then
-      # Insere antes do COMMIT da tabela *filter (nao do primeiro
-      # COMMIT do arquivo, que pode fechar outra tabela).
+      # Insere como PRIMEIRA regra INPUT da tabela *filter (29):
+      # antes do COMMIT podia ficar depois de um REJECT/DROP ja
+      # existente (padrao Oracle) e a regra morria no reboot.
       sudo awk -v linha="$linha" '
-        /^\*filter$/ { na_filter=1 }
+        /^\*filter$/ { na_filter=1; print; next }
+        na_filter && /^:INPUT / && !feito { print; print linha; feito=1; next }
         na_filter && /^COMMIT$/ && !feito { print linha; feito=1 }
         { print }
         END { if (!feito) { print "*filter"; print ":INPUT ACCEPT [0:0]"; print linha; print "COMMIT" } }
@@ -419,6 +522,12 @@ echo "Conferindo o docker-compose.yml..."
 sudo docker compose config -q
 echo "Compilando e subindo (primeira vez demora alguns minutos)..."
 sudo docker compose up -d --build
+# Config montada mudou (Caddyfile/coturn.conf) nem sempre recria o
+# container no up comum (29): recria Caddy/coturn p/ a config nova
+# valer de verdade. Volumes (certificados/dados) ficam intactos;
+# imagens pinadas por digest nao flutuam sozinhas — atualizar e
+# deliberado, trocando o digest no docker-compose.yml.
+sudo docker compose up -d --no-deps --force-recreate caddy coturn
 
 # Healthcheck de verdade (Etapa D item 59): so anuncia "no ar"
 # depois que o servidor responde dentro do container; se nao
@@ -455,6 +564,7 @@ if [ "$turn_ok" != "1" ]; then
   echo "Estado e logs:"
   sudo docker compose ps || true
   sudo docker compose logs --tail 50 coturn || true
+  lembrete_security_list
   exit 1
 fi
 sudo docker compose ps
@@ -475,6 +585,7 @@ if [ "$https_ok" != "1" ]; then
   echo "nao respondeu de fora. Confira: DNS do dominio apontando p/ esta"
   echo "maquina, Security List da Oracle (80/443 tcp, 443 udp) e aguarde o"
   echo "certificado do Caddy. Logs: sudo docker compose logs caddy"
+  lembrete_security_list
   exit 1
 fi
 echo

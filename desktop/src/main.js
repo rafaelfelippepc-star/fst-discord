@@ -1,7 +1,7 @@
 "use strict";
 // Tela de configuração do FST desktop. Fala com o Rust por comandos Tauri
-// (get_config / save_config / connect). Sem bundler: usa o global
-// window.__TAURI__ (withGlobalTauri no tauri.conf.json).
+// (get_config / save_config / connect). Sem bundler: usa o shim minimo
+// window.__TAURI__ injetado pelo Rust (withGlobalTauri desligado).
 
 const invoke = window.__TAURI__.core.invoke;
 const $ = (id) => document.getElementById(id);
@@ -39,7 +39,19 @@ function renderShortcuts() {
 
 function urlDoCampo() {
   let url = $("server-url").value.trim();
-  if (url && !/^https?:\/\//i.test(url)) url = "http://" + url;
+  if (url && !/^https?:\/\//i.test(url)) {
+    // Dominio pelado (27): publico vira https (senha nunca vai em
+    // HTTP puro por esquecimento do esquema); localhost/IP
+    // privado da rede local continua http, como o servidor local.
+    const host = url.split(/[/?#]/)[0].split("@").pop()
+      .replace(/:\d+$/, "").replace(/^\[|\]$/g, "").toLowerCase();
+    const privado = host === "localhost" || host.endsWith(".local") ||
+      host === "::1" || /^127\./.test(host) || /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      !host.includes(".");
+    url = (privado ? "http://" : "https://") + url;
+  }
   return url;
 }
 const CAMPOS_FORM = {
@@ -168,7 +180,27 @@ async function fetchTextoComTimeout(url, ms) {
   try {
     const r = await fetch(url, { signal: ctrl.signal, cache: "no-store" });
     if (!r.ok) throw new Error("HTTP " + r.status);
-    return await r.text();
+    // Teto de bytes (34): link-atual.txt tem ~50 bytes; corpo
+    // gigante (repo/redirect adulterado) nao enche a memoria.
+    const TETO = 4096;
+    if (!r.body || !r.body.getReader) {
+      const texto = await r.text();
+      if (texto.length > TETO) throw new Error("resposta grande demais");
+      return texto;
+    }
+    const leitor = r.body.getReader();
+    const decodificador = new TextDecoder();
+    let texto = "";
+    for (;;) {
+      const { done, value } = await leitor.read();
+      if (done) break;
+      texto += decodificador.decode(value, { stream: true });
+      if (texto.length > TETO) {
+        try { await leitor.cancel(); } catch { /* ja fechou */ }
+        throw new Error("resposta grande demais");
+      }
+    }
+    return texto + decodificador.decode();
   } finally {
     clearTimeout(timer);
   }
@@ -196,7 +228,12 @@ async function servidorResponde(link) {
   const health = link.replace(/\/+$/, "") + "/api/health";
   try {
     const r = await fetchComTimeout(health, {}, 5000);
-    return r.ok;
+    if (!r.ok) return false;
+    // Corpo legivel tem que ser o health do FST (27): 200 de outro
+    // servico na mesma porta nao prova servidor FST no ar.
+    const corpo = await r.text().catch(() => "");
+    if (corpo) return /"status"\s*:\s*"ok"/.test(corpo);
+    return true;
   } catch {
     // Sem CORS (caso atual) ou rede fora: segue para as provas.
   }
@@ -214,7 +251,14 @@ async function servidorResponde(link) {
 // endereço manual (que nunca é atropelado).
 const BUSCA_LINK_INTERVALO_MS = 20000;
 function buscaLinkIntervalo(tentativa) {
-  return tentativa > 15 ? 60000 : BUSCA_LINK_INTERVALO_MS;
+  // Backoff com teto (34): 20s no comeco (servidor ligando), depois
+  // 60s, 2min e teto de 5min — deixar o app aberto a noite toda
+  // nao martela o GitHub/tunel a cada 20s p/ sempre. Conecta do
+  // mesmo jeito quando o servidor subir, so demora ate o teto.
+  if (tentativa > 60) return 300000;
+  if (tentativa > 30) return 120000;
+  if (tentativa > 15) return 60000;
+  return BUSCA_LINK_INTERVALO_MS;
 }
 let buscaLinkGeracao = 0;
 let buscaLinkTimer = null;
@@ -288,7 +332,7 @@ async function tentarLinkAutomatico(geracao, tentativa) {
     } else if (geracao === buscaLinkGeracao) {
       setStatus("Procurando o servidor… tentativa " + tentativa +
         ": link publicado, mas o servidor ainda não respondeu. " +
-        "Nova busca em 20s.");
+        "Nova busca em breve.");
     }
   } else if (geracao === buscaLinkGeracao) {
     setStatus("Procurando o servidor… tentativa " + tentativa +
@@ -299,18 +343,29 @@ async function tentarLinkAutomatico(geracao, tentativa) {
   agendarBusca(geracao, tentativa + 1);
 }
 
+let initTentativas = 0;
 async function init() {
   try {
     config = await invoke("get_config");
   } catch (e) {
     setStatus("Não consegui ler a configuração: " + e +
-      " Tentando de novo em 20s…", true);
-    setTimeout(init, BUSCA_LINK_INTERVALO_MS);
+      " Tentando de novo em breve…", true);
+    initTentativas++;
+    setTimeout(init, buscaLinkIntervalo(initTentativas));
     return;
   }
   preencherForm(config);
   renderShortcuts();
   ligarBotoes();
+  if (config.server_url && !usaLinkDeTunel(config.server_url)) {
+    // Servidor fixo salvo: o Rust ja provou antes de navegar; se
+    // estamos na tela local, ele nao respondeu (27). Avisa e
+    // reprova com backoff ate voltar, sem trocar p/ outro servidor.
+    const rotuloFixo = window.__TAURI__.window.getCurrentWindow().label;
+    if (rotuloFixo === "main") {
+      reprovarServidorFixo(1);
+    }
+  }
   if (usaLinkDeTunel(config.server_url)) {
     const rotulo = window.__TAURI__.window.getCurrentWindow().label;
     if (rotulo === "main") {
@@ -327,6 +382,23 @@ async function init() {
       }
     }
   }
+}
+
+async function reprovarServidorFixo(tentativa) {
+  const url = config && config.server_url;
+  if (!url || usaLinkDeTunel(url)) return;
+  setStatus("O servidor salvo (" + url + ") ainda não respondeu. " +
+    "Tentativa " + tentativa + ": conecto sozinho quando ele voltar, " +
+    "ou corrija o endereço acima.", true);
+  if (await servidorResponde(url)) {
+    if (enderecoEditadoManual) return;
+    try {
+      await invoke("connect", { url });
+      return;
+    } catch { /* segue reprova */ }
+  }
+  setTimeout(() => reprovarServidorFixo(tentativa + 1),
+    buscaLinkIntervalo(tentativa));
 }
 
 let botoesLigados = false;

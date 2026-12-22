@@ -121,6 +121,27 @@ invoke("avisar_bandeja", { titulo, texto })           // menção -> notificaç�
 invoke("verificar_atualizacao_agora")                 // botão do Sobre
 ```
 
+## Instalador: assinatura, WebView2 e arquitetura
+
+- **Sem assinatura Authenticode** (45): certificado de assinatura de
+  código do Windows é pago e o projeto não tem um. Na primeira
+  instalação o SmartScreen pode mostrar "O Windows protegeu o
+  computador" — clique em **Mais informações → Executar assim mesmo**
+  **só** se o instalador veio da release oficial do repositório do
+  dono. A assinatura que protege as **atualizações** é outra
+  (minisign do updater, conferida pelo app antes de instalar); ela
+  não cobre a primeira instalação baixada na mão.
+- **WebView2**: o instalador embute o bootstrapper oficial
+  (`embedBootstrapper`, silencioso). Se o PC já tem o runtime
+  WebView2 (Windows 10/11 atualizado tem), nada baixa. Se não tiver,
+  o bootstrapper baixa o runtime da Microsoft durante a instalação —
+  nesse caso precisa de internet para instalar.
+- **Só Windows x86_64** (Intel/AMD 64 bits): não há build ARM64.
+  Em Windows ARM, a emulação x64 pode até abrir o app, mas não é
+  suportado nem testado (hook de mouse/atalhos globais podem falhar).
+- Instalação **por usuário** (sem pedir admin), em português, e o
+  instalador recusa instalar versão mais antiga por cima da nova.
+
 ## Limites honestos
 
 - **PTT de mouse é só no Windows** (hook `WH_MOUSE_LL`); fora dele, só
@@ -167,8 +188,8 @@ ferramenta de build do Tauri).
 Na pasta `desktop/`:
 
 ```powershell
-npm ci
-npm run build -- --no-sign --bundles nsis
+npm ci --ignore-scripts
+npm run build -- --no-sign --bundles nsis -- --locked
 ```
 
 `--no-sign`: build local não assina o updater (quem assina é o
@@ -192,8 +213,9 @@ funcionam: ao conectar/salvar, o app registra a origem exata do
 servidor salvo e só essa origem pode usar os comandos do app
 (atalhos, presença, bandeja). Endereço que não responde não é salvo.
 Download de executável/script é bloqueado com aviso.
-Alternativa sem Node: `cargo install tauri-cli --version "^2"` e depois
-`cargo tauri build` (ou `dev`), de dentro de `desktop\`.
+Alternativa sem Node: `cargo install tauri-cli --version "=2.13.1" --locked`
+(mesma versão pinada do `package.json`) e depois `cargo tauri build`
+(ou `dev`), de dentro de `desktop\`.
 
 ## Estrutura
 

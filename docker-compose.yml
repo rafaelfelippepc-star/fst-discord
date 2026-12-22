@@ -6,6 +6,9 @@
 # CPU/memoria/processos, read-only onde da, log com rotacao.
 x-limites: &limites
   mem_limit: 1g
+  # Sem swap alem da memoria (36): estouro mata o container em vez
+  # de arrastar a VM inteira p/ swap.
+  memswap_limit: 1g
   cpus: 1.0
   pids_limit: 256
   security_opt:
@@ -22,6 +25,16 @@ services:
     build: .
     restart: unless-stopped
     <<: *limites
+    # Tetos por servico (36), abaixo do padrao 1g: servidor e
+    # leve (upload teto 10 MB); tmpfs conta p/ o mem_limit, entao
+    # /tmp ja nasce limitado por ele.
+    mem_limit: 512m
+    memswap_limit: 512m
+    stop_grace_period: 30s
+    ulimits:
+      nofile:
+        soft: 8192
+        hard: 8192
     read_only: true
     tmpfs:
       - /tmp
@@ -51,11 +64,19 @@ services:
       interval: 30s
       timeout: 5s
       start_period: 20s
+      start_interval: 5s
       retries: 3
   caddy:
     image: caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
     restart: unless-stopped
     <<: *limites
+    mem_limit: 256m
+    memswap_limit: 256m
+    stop_grace_period: 10s
+    ulimits:
+      nofile:
+        soft: 8192
+        hard: 8192
     read_only: true
     tmpfs:
       - /tmp
@@ -77,11 +98,21 @@ services:
       interval: 30s
       timeout: 5s
       start_period: 15s
+      start_interval: 5s
       retries: 3
   coturn:
     image: coturn/coturn:4.19.2-r0@sha256:ccdbc51e6f072130b0fc9eebda21f8d026d0a25581746c52557e887818011a3f
     restart: unless-stopped
     <<: *limites
+    mem_limit: 512m
+    memswap_limit: 512m
+    stop_grace_period: 10s
+    # Relay UDP de muita gente = muito socket (36); tmpfs abaixo
+    # conta p/ o mem_limit, ja limitado por ele.
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     read_only: true
     tmpfs:
       - /tmp
@@ -146,11 +177,16 @@ services:
       - "--denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--no-multicast-peers"
+    # Imagem coturn/coturn e base Debian (tem bash); o teste so
+    # abre TCP no 3478. Se um dia a base mudar e o bash sumir, o
+    # healthcheck fica unhealthy sem derrubar o relay — o
+    # instalar-na-nuvem.sh tambem confere o TCP do host.
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/3478'"]
       interval: 30s
       timeout: 5s
       start_period: 15s
+      start_interval: 5s
       retries: 3
 volumes:
   dados:

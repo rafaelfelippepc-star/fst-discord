@@ -159,10 +159,10 @@ self.addEventListener("fetch", (event) => {
     })());
     return;
   }
-  // Assets (app.js, style.css, logo, ícones, manifest): rede pura.
-  // O servidor manda no-cache + ETag; o navegador revalida e pega a
-  // versão nova assim que o servidor atualiza.
-  event.respondWith(fetchComPrazo(req, 30000));
+  // Assets estaticos (app.js, style.css, logo/avatar, icones,
+  // manifest, wasm): pos-2.22.0 (41) o worker NAO intercepta — sem
+  // respondWith o navegador busca direto (no-cache + ETag do
+  // servidor revalidam igual), sem o custo do worker por GET.
 });
 
 // Notificação push (menção/DM/chamada com o app fechado): o servidor

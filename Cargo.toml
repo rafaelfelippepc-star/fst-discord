@@ -1,6 +1,6 @@
 [package]
 name = "fst"
-version = "2.22.3"
+version = "2.23.0"
 edition = "2021"
 description = "FST — Discord caseiro (Fracos e sem talento): chat, voz, vídeo, tela e YouTube juntos, em Rust"
 license = "MIT"
@@ -24,6 +24,10 @@ argon2 = "0.5"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["server", "http1", "service", "tokio"] }
 tower = { version = "0.5", features = ["util"] }
+# item 11 (pós-2.22.0): gzip dos assets embutidos (app.js/style.css/
+# index/wasm: ~1,3 MB -> ~310 KB no fio, atrás do túnel). Backend
+# puro Rust (miniz_oxide), sem C; compressão uma vez, em cache.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [profile.release]
 opt-level = 2

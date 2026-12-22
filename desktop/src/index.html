@@ -21,8 +21,10 @@
     Remoto: cole o link HTTPS uma vez — depois o app <strong>detecta o
     link novo sozinho</strong> toda vez que quem hospeda ligar o servidor,
     sem precisar colar de novo. Se o servidor ainda não ligou, pode deixar
-    o app aberto: ele <strong>procura de novo a cada 20 segundos</strong>
-    e conecta sozinho quando o servidor subir.</p>
+    o app aberto: ele <strong>procura de novo sozinho</strong> (a cada
+    20 segundos no começo, espaçando depois) e conecta quando o servidor
+    subir. Domínio público sem esquema vira <code>https://</code>;
+    endereço da rede local continua <code>http://</code>.</p>
     <button id="btn-connect" class="primary">Salvar e conectar</button>
   </section>
 
@@ -67,7 +69,7 @@
       (sem abrir janela)</label>
     <label class="check"><input id="update-defer-voice" type="checkbox">
       Adiar atualização enquanto eu estiver em voz
-      (avisa ao sair da voz/abrir a janela; nunca reinicia na call)</label>
+      (avisa ao sair da voz/abrir a janela; baixa na call, só instala ao sair)</label>
     <p class="hint">Na bandeja: clique para abrir; menu com
     Configurações, Mutar, Ensurdecer, Verificar atualização e Sair.</p>
   </section>
@@ -77,7 +79,7 @@
   <p class="hint">O app também verifica sozinho ao abrir e a cada
   30 minutos: se sair versão nova, o aviso aparece e um clique
   atualiza e reinicia, sem precisar fechar o app. Com o adiamento
-  acima ligado, o aviso espera você sair da voz ou abrir a janela;
+  acima ligado, o aviso e a instalação esperam você sair da voz ou abrir a janela;
   "Verificar atualização" aqui sempre mostra na hora.</p>
   <p id="status" role="status"></p>
 </main>

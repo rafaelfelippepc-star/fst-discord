@@ -4,9 +4,18 @@
 # forjado. O servidor roda com FST_TRUST_PROXY=1 no compose (porta
 # 3000 nao publicada, so o Caddy alcanca) e nesse modo confia SO no
 # X-Forwarded-For daqui — Cf-Connecting-Ip e ignorado no client_ip.
-# Limites/timeouts (54): corpo um pouco acima do teto de upload do
-# servidor (10 MB), cabecalho nao pode pendurar, discagem/resposta
-# com prazo; WebSocket nao tem timeout de ociosidade aqui.
+# Limites/timeouts (54/37): corpo um pouco acima do teto de upload
+# do servidor (10 MB), cabecalho/corpo nao podem pendurar,
+# discagem/resposta com prazo. SEM timeout de escrita/ociosidade
+# de WebSocket (mataria a conexao longa do chat/voz).
+# DNS DIRETO p/ esta VM, sem proxy da Cloudflare na frente (37):
+# com a nuvem laranja, quem conecta aqui e a borda da Cloudflare e
+# o X-Forwarded-For sobrescrito vira IP da borda (rate-limit/IP
+# por pessoa quebram). Registro A/AAAA direto, nuvem cinza.
+# Sem access log: query string pode carregar token e nao vai p/ log.
+# Sem cache longo aqui: HTML/JS nao tem fingerprint no nome e o
+# servidor ja manda Cache-Control; cache agressivo prenderia
+# versao velha do app nos amigos.
 {
 	# Admin so no loopback do container (healthcheck usa); nunca
 	# na rede do compose.
@@ -14,10 +23,14 @@
 	servers {
 		timeouts {
 			read_header 10s
+			read_body 120s
+			idle 5m
 		}
 	}
 }
 {$DOMAIN} {
+	encode zstd gzip
+	header -Server
 	request_body {
 		max_size 12MB
 	}

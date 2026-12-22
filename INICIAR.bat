@@ -41,6 +41,10 @@ if errorlevel 1 (
   )
 )
 
+rem Trust proxy herdado nunca vale aqui (26): cliente da LAN
+rem forjaria X-Forwarded-For e furaria rate-limit/IP.
+if defined FST_TRUST_PROXY echo [AVISO] FST_TRUST_PROXY do ambiente ignorado neste modo (so vale no kit nuvem atras do Caddy).
+set "FST_TRUST_PROXY="
 rem Rede local explicita (2.9.3): este atalho e o modo casa/LAN.
 rem HTTP puro na rede local - so em rede de confianca e com senha.
 if not defined FST_LAN set "FST_LAN=1"
@@ -97,9 +101,21 @@ if defined FST_DONO_SENHA if defined FST_SENHA (
     exit /b 1
   )
 )
-rem Abre o navegador so quando o /api/health responder (64)
-start "" /min cmd /c "for /L %%i in (1,1,240) do (curl -q -fs --connect-timeout 2 --max-time 2 -o nul http://127.0.0.1:%FST_PORT%/api/health && (start http://localhost:%FST_PORT% & exit) || timeout /t 3 >nul)"
-cargo run --release --locked
+rem Compila e roda o exe DIRETO (32): cargo run era um processo
+rem no meio — Ctrl+C/fechar a janela podia matar o cargo e deixar
+rem o fst.exe orfao segurando a porta.
+cargo build --release --locked
+if errorlevel 1 (
+  echo [ERRO] A compilacao falhou. Veja as mensagens acima.
+  pause
+  exit /b 1
+)
+rem Abre o navegador so quando o /api/health responder (64), com
+rem teto curto: servidor ja compilado sobe em segundos; vigia
+rem longo abria o navegador p/ outro servico que pegasse a porta
+rem depois (32).
+start "" /min cmd /c "for /L %%i in (1,1,60) do (curl -q -fs --connect-timeout 2 --max-time 2 -o nul http://127.0.0.1:%FST_PORT%/api/health && (start http://localhost:%FST_PORT% & exit) || timeout /t 2 >nul)"
+target\release\fst.exe
 set "CODIGO_SAIDA=%ERRORLEVEL%"
 
 echo.

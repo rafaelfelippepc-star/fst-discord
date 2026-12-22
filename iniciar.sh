@@ -27,6 +27,12 @@ if ! command -v cargo >/dev/null 2>&1; then
   exit 1
 fi
 
+# Trust proxy herdado nunca vale aqui (26): cliente da LAN
+# forjaria X-Forwarded-For e furaria rate-limit/IP.
+if [ -n "${FST_TRUST_PROXY:-}" ]; then
+  echo "[AVISO] FST_TRUST_PROXY do ambiente ignorado neste modo (so vale no kit nuvem atras do Caddy)."
+fi
+unset FST_TRUST_PROXY
 # Rede local explícita (2.9.3): modo casa/LAN, HTTP puro na rede.
 export FST_LAN="${FST_LAN:-1}"
 export FST_PORT="$PORTA"
@@ -90,6 +96,12 @@ done
 if [ "$saude_ok" != "1" ]; then
   echo "[ERRO] O servidor não respondeu em http://127.0.0.1:$PORTA em 60s."
   kill "$pid_servidor" 2>/dev/null
+  for _ in 1 2 3 4 5; do
+    kill -0 "$pid_servidor" 2>/dev/null || break
+    sleep 1
+  done
+  kill -9 "$pid_servidor" 2>/dev/null
+  wait "$pid_servidor" 2>/dev/null
   exit 1
 fi
 

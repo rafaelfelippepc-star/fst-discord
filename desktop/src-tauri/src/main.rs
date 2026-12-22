@@ -79,6 +79,19 @@ struct Config {
     /// Jogos extras além dos da turma (Nome + processo .exe).
     #[serde(default)]
     game_extra: Vec<GameDef>,
+    /// Tamanho/posicao da janela principal (item 46): restaurado na
+    /// abertura, conferido contra os monitores atuais (monitor que
+    /// saiu nao deixa a janela fora da tela). None = padrao.
+    #[serde(default)]
+    window_width: Option<f64>,
+    #[serde(default)]
+    window_height: Option<f64>,
+    #[serde(default)]
+    window_x: Option<i32>,
+    #[serde(default)]
+    window_y: Option<i32>,
+    #[serde(default)]
+    window_maximized: bool,
 }
 
 /// Um jogo detectável pelo nome do processo.
@@ -110,6 +123,11 @@ impl Default for Config {
             update_defer_voice: true,
             game_presence: false,
             game_extra: Vec::new(),
+            window_width: None,
+            window_height: None,
+            window_x: None,
+            window_y: None,
+            window_maximized: false,
         }
     }
 }
@@ -197,7 +215,15 @@ fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
 
 fn load_config(app: &AppHandle) -> Config {
     if let Ok(path) = config_path(app) {
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        // Symlink plantado no lugar do config nao e seguido:
+        // symlink_metadata ve o link, nao o destino. O salvamento
+        // atomico (rename) substitui o link pelo arquivo de verdade.
+        let eh_link = std::fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if eh_link {
+            log_diag(app, "config.json e um link simbolico; ignorado");
+        } else if let Ok(text) = std::fs::read_to_string(&path) {
             match serde_json::from_str::<Config>(&text) {
                 Ok(mut cfg) => {
                     // Item 75: config gravada/adulterada nao entra
@@ -1002,7 +1028,7 @@ fn show_main(app: &AppHandle) {
     // Item 27: capability que falhou no setup tenta de novo ao
     // abrir a janela (sem isto, so salvar/conectar de novo
     // re-registrava e os comandos da pagina seguiam mortos).
-    if let Ok(url) = config_do_app(app).server_url.trim().parse::<tauri::Url>() {
+    if let Ok(url) = server_url_do_app(app).trim().parse::<tauri::Url>() {
         registrar_capability_servidor(app, &url);
     }
     // Item 12: principal destruida (ex.: fechada com configuracoes
@@ -1011,7 +1037,7 @@ fn show_main(app: &AppHandle) {
     if app.get_webview_window("main").is_none() {
         match criar_janela_principal(app) {
             Ok(window) => {
-                let salvo = config_do_app(app).server_url;
+                let salvo = server_url_do_app(app);
                 if let Ok(url) = salvo.trim().parse::<tauri::Url>() {
                     if !url_eh_tunel(&salvo) {
                         let _ = window.navigate(url);
@@ -1195,6 +1221,17 @@ fn origem_capability(scheme: &str, host: &str, porta: u16) -> String {
 /// comando se não for o servidor salvo atual.
 fn registrar_capability_servidor(app: &AppHandle, url: &tauri::Url) {
     let Some((scheme, host, porta)) = origem_de(url) else { return };
+    // Origem ja coberta pela capability estatica (tunel/localhost):
+    // nao registra dinamica. Capability dinamica nao tem remocao na
+    // API do Tauri; registrar cada link novo de tunel acumulava
+    // permissoes resolvidas na sessao inteira (item 33).
+    let estatica = (scheme == "http"
+        && matches!(host.as_str(), "localhost" | "127.0.0.1"))
+        || (scheme == "https"
+            && [".trycloudflare.com", ".duckdns.org", ".ngrok-free.app",
+                ".ngrok.app", ".ngrok.io"]
+                .iter().any(|sufixo| host.ends_with(sufixo)));
+    if estatica { return; }
     let origem = origem_capability(&scheme, &host, porta);
     {
         let mut lista = CAPABILITY_ORIGENS
@@ -1231,6 +1268,16 @@ fn registrar_capability_servidor(app: &AppHandle, url: &tauri::Url) {
     }
 }
 
+/// So o endereco salvo, sem clonar a config inteira (item 33:
+/// navegacao/download/comando chamam isto a cada evento).
+fn server_url_do_app(app: &AppHandle) -> String {
+    match app.try_state::<AppState>() {
+        Some(state) => state.config.lock()
+            .unwrap_or_else(|e| e.into_inner()).server_url.clone(),
+        None => String::new(),
+    }
+}
+
 /// Configuracao valendo, a partir do AppHandle (handlers/comandos).
 fn config_do_app(app: &AppHandle) -> Config {
     // try_state: handler pode disparar antes do setup registrar o
@@ -1262,7 +1309,7 @@ fn pagina_do_servidor_salvo(
     if url_local_do_app(&atual) {
         return Err("comando só da página do servidor conectado".into());
     }
-    let salvo = config_do_app(app).server_url;
+    let salvo = server_url_do_app(app);
     let salvo_url: tauri::Url = salvo
         .trim()
         .parse()
@@ -1346,7 +1393,11 @@ fn validar_server_url(bruto: &str) -> Result<String, String> {
     if parsed.host_str() == Some("tauri.localhost") {
         return Err("Esse endereço é a tela interna do aplicativo, não um servidor FST.".into());
     }
-    Ok(url.trim_end_matches('/').to_string())
+    // So a ORIGEM fica salva (item 27): caminho/query/fragmento
+    // colados junto (ex.: /login?token=...) nao vao p/ o
+    // config.json nem p/ o log, e a navegacao nasce na raiz.
+    let (scheme, host, porta) = origem_de(&parsed).unwrap();
+    Ok(origem_capability(&scheme, &host, porta))
 }
 
 /// Atalho da janelinha (formato acelerador) valido? Tecla unica
@@ -1416,7 +1467,7 @@ fn externo_rate_ok() -> bool {
 fn abrir_externo(app: &AppHandle, url: &tauri::Url) {
     if !matches!(url.scheme(), "http" | "https" | "mailto" | "tel") {
         log_diag_limitado(app, "externo-recusado",
-            &format!("link externo recusado (esquema {}): {url}", url.scheme()));
+            &format!("link externo recusado (esquema {}): {}", url.scheme(), url_sem_token(url)));
         return;
     }
     if !externo_rate_ok() {
@@ -1442,14 +1493,14 @@ fn abrir_externo(app: &AppHandle, url: &tauri::Url) {
             )
         };
         if (r as isize) <= 32 {
-            log_diag(app, &format!("não consegui abrir o link externo {alvo} (ShellExecute={})", r as isize));
+            log_diag(app, &format!("não consegui abrir o link externo {} (ShellExecute={})", url_sem_token(url), r as isize));
         }
     }
     #[cfg(not(windows))]
     {
         let programa = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
         if let Err(e) = std::process::Command::new(programa).arg(&alvo).spawn() {
-            log_diag(app, &format!("não consegui abrir o link externo {alvo}: {e}"));
+            log_diag(app, &format!("não consegui abrir o link externo {}: {e}", url_sem_token(url)));
         }
     }
 }
@@ -1505,26 +1556,47 @@ fn nome_download_seguro(bruto: &str) -> String {
 }
 
 /// Destino unico na pasta de downloads (nao sobrescreve arquivo).
+/// Reserva o nome com create_new (item 28): conferir-e-depois-usar
+/// tinha corrida — symlink plantado entre a conferencia e a
+/// escrita do WebView fazia o download cair no alvo do link. O
+/// arquivo vazio reservado e o destino; o WebView escreve nele.
 fn destino_download_unico(pasta: &std::path::Path, nome: &str) -> PathBuf {
     let nome = nome_download_seguro(nome);
-    let candidato = pasta.join(&nome);
-    // symlink_metadata: link pendurado tambem esta ocupado (exists()
-    // dizia livre e o download escrevia no alvo do link).
-    if candidato.symlink_metadata().is_err() {
-        return candidato;
-    }
     let (tronco, ext) = match nome.rsplit_once('.') {
         Some((t, e)) if !t.is_empty() && e.len() <= 10 => (t.to_string(), format!(".{e}")),
         _ => (nome.clone(), String::new()),
     };
-    for i in 1..1000 {
-        let candidato = pasta.join(format!("{tronco} ({i}){ext}"));
-        if candidato.symlink_metadata().is_err() {
-            return candidato;
+    for i in 0..1000 {
+        let candidato = if i == 0 {
+            pasta.join(&nome)
+        } else {
+            pasta.join(format!("{tronco} ({i}){ext}"))
+        };
+        match std::fs::OpenOptions::new()
+            .write(true).create_new(true).open(&candidato)
+        {
+            Ok(_) => return candidato,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return candidato,
         }
     }
     pasta.join(format!("{tronco} ({}){ext}", std::process::id()))
 }
+
+/// URL sem query/fragmento p/ log (item 28): link de anexo pode
+/// carregar token na query e o log nao e lugar de token.
+fn url_sem_token(url: &tauri::Url) -> String {
+    let mut limpa = url.clone();
+    limpa.set_query(None);
+    limpa.set_fragment(None);
+    limpa.to_string()
+}
+
+/// Downloads simultaneos/rajada (item 28): pagina nao enche o
+/// disco com dezenas de downloads ao mesmo tempo.
+static DOWNLOADS_ATIVOS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+const DOWNLOADS_TETO_SIMULTANEOS: u32 = 4;
 
 /// Navegacao da janela principal pode ir p/ esta URL? (item 29)
 /// Tela local, blob/data/about e o servidor SALVO: sim. Qualquer
@@ -1533,7 +1605,7 @@ fn destino_download_unico(pasta: &std::path::Path, nome: &str) -> PathBuf {
 /// recusado. O conectar grava o servidor salvo ANTES de navegar,
 /// entao trocar de servidor continua funcionando.
 fn navegacao_permitida(app: &AppHandle, url: &tauri::Url) -> bool {
-    let salvo = config_do_app(app).server_url;
+    let salvo = server_url_do_app(app);
     let salvo_url = salvo.trim().parse::<tauri::Url>().ok();
     if url_navegacao_interna(url, salvo_url.as_ref()) {
         return true;
@@ -1551,7 +1623,7 @@ fn navegacao_permitida(app: &AppHandle, url: &tauri::Url) -> bool {
         abrir_externo(app, url);
     } else {
         log_diag_limitado(app, "navegacao-recusada",
-            &format!("navegação recusada (esquema {}): {url}", url.scheme()));
+            &format!("navegação recusada (esquema {}): {}", url.scheme(), url_sem_token(url)));
     }
     false
 }
@@ -1561,6 +1633,9 @@ fn navegacao_permitida(app: &AppHandle, url: &tauri::Url) -> bool {
 /// alheia nao comeca em silencio dentro do app.
 fn download_permitido(app: &AppHandle, url: &tauri::Url) -> bool {
     if url.scheme() == "data" {
+        // Teto do data: (28): backup/anexo legitimo cabe folgado;
+        // data: de centenas de MB so enche memoria/disco.
+        if url.as_str().len() > 64 * 1024 * 1024 { return false; }
         // Item 28: data: de backup/texto/imagem/pdf/json; data de
         // HTML/script nao baixa (nem com nome inocente — o nome
         // final tambem passa pela extensao perigosa, item 27).
@@ -1579,7 +1654,7 @@ fn download_permitido(app: &AppHandle, url: &tauri::Url) -> bool {
             if url_local_do_app(&interno_url) {
                 return true;
             }
-            let salvo = config_do_app(app).server_url;
+            let salvo = server_url_do_app(app);
             if let Ok(salvo_url) = salvo.trim().parse::<tauri::Url>() {
                 return mesma_origem(&interno_url, &salvo_url);
             }
@@ -1587,7 +1662,7 @@ fn download_permitido(app: &AppHandle, url: &tauri::Url) -> bool {
         return false;
     }
     if matches!(url.scheme(), "http" | "https") {
-        let salvo = config_do_app(app).server_url;
+        let salvo = server_url_do_app(app);
         if let Ok(salvo_url) = salvo.trim().parse::<tauri::Url>() {
             return mesma_origem(url, &salvo_url);
         }
@@ -1676,7 +1751,11 @@ fn extensao_perigosa_download(nome: &str) -> bool {
             | "phar" | "cgi" | "asp" | "aspx" | "jsp" | "svg" | "html"
             | "htm" | "xhtml" | "mht" | "mhtml" | "docm" | "xlsm"
             | "pptm" | "dotm" | "xltm" | "potm" | "ppam" | "xlam"
-            | "sldm" | "vsdm" | "xps" | "oxps")
+            | "sldm" | "vsdm" | "xps" | "oxps" | "pif" | "shb" | "shs"
+            | "sct" | "wsc" | "ins" | "isp" | "iso" | "img" | "vhd"
+            | "vhdx" | "crx" | "xpi" | "desktop" | "flatpakref"
+            | "themepack" | "deskthemepack" | "msstyles" | "xaml"
+            | "deploy" | "sfx" | "torrent" | "dmg" | "mpkg")
     };
     // Sem ponto nao ha extensao (o rsplit devolve o nome inteiro).
     (base.contains('.') && perigosa(&ext))
@@ -1694,22 +1773,74 @@ fn extensao_perigosa_download(nome: &str) -> bool {
 ///   aviso ao terminar; origem alheia nao baixa em silencio.
 /// confirm()/alert() nativos: o Tauri/wry nao expoe handler de
 /// dialogo JS — quem mostra e o WebView2 (comportamento padrao).
+/// Shim minimo do __TAURI__ (item 46): withGlobalTauri desligado,
+/// a pagina (local e remota) so ve core.invoke + app.getVersion +
+/// window.getCurrentWindow().label — o que o cliente usa. A API
+/// inteira do Tauri (window/webview/path/event...) nao fica
+/// exposta p/ pagina remota; quem barra comando e a capability +
+/// a conferencia de origem no Rust, como antes.
+const SHIM_TAURI: &str = r#"
+Object.defineProperty(window, '__TAURI__', { value: Object.freeze({
+  core: Object.freeze({
+    invoke: (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args),
+  }),
+  app: Object.freeze({
+    getVersion: () => window.__TAURI_INTERNALS__.invoke('plugin:app|version'),
+  }),
+  window: Object.freeze({
+    getCurrentWindow: () => ({
+      label: window.__TAURI_INTERNALS__.metadata.currentWindow.label,
+    }),
+  }),
+}) });
+"#;
+
 fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
     let handle_nav = app.clone();
     let handle_new = app.clone();
     let handle_dl = app.clone();
-    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+    // Tamanho/posicao salvos (46), conferidos contra os monitores:
+    // posicao fora de qualquer monitor atual e ignorada (janela
+    // nunca nasce fora da tela porque um monitor saiu).
+    let cfg = config_do_app(app);
+    let largura = cfg.window_width.filter(|v| (800.0..=7680.0).contains(v))
+        .unwrap_or(1280.0);
+    let altura = cfg.window_height.filter(|v| (560.0..=4320.0).contains(v))
+        .unwrap_or(800.0);
+    let posicao_valida = match (cfg.window_x, cfg.window_y) {
+        (Some(x), Some(y)) => app.available_monitors()
+            .map(|monitores| monitores.iter().any(|m| {
+                let pos = m.position();
+                let tam = m.size();
+                x >= pos.x - 100 && y >= pos.y - 50
+                    && x < pos.x + tam.width as i32
+                    && y < pos.y + tam.height as i32
+            }))
+            .unwrap_or(false),
+        _ => false,
+    };
+    let mut builder = WebviewWindowBuilder::new(
+        app, "main", WebviewUrl::App("index.html".into()))
         .title("FST - Discord caseiro")
-        .inner_size(1280.0, 800.0)
+        .initialization_script(SHIM_TAURI)
+        .inner_size(largura, altura)
         .min_inner_size(800.0, 560.0)
-        .visible(false)
+        .visible(false);
+    if posicao_valida {
+        builder = builder.position(
+            cfg.window_x.unwrap() as f64, cfg.window_y.unwrap() as f64);
+    }
+    if cfg.window_maximized {
+        builder = builder.maximized(true);
+    }
+    builder
         .on_navigation(move |url| navegacao_permitida(&handle_nav, url))
         .on_new_window(move |url, _features| {
             // Item 39: _blank da MESMA origem nao fica morto — navega
             // na janela principal (anexo /uploads abre no navegador
             // p/ nao trocar a tela do chat pela foto). Externo vai
             // p/ o navegador com rate limit; resto e negado.
-            let salvo = config_do_app(&handle_new).server_url;
+            let salvo = server_url_do_app(&handle_new);
             let mesma = salvo.trim().parse::<tauri::Url>()
                 .map(|salvo_url| mesma_origem(&url, &salvo_url))
                 .unwrap_or(false);
@@ -1730,9 +1861,16 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
         })
         .on_download(move |_webview, event| match event {
             DownloadEvent::Requested { url, destination } => {
+                if DOWNLOADS_ATIVOS.load(std::sync::atomic::Ordering::SeqCst)
+                    >= DOWNLOADS_TETO_SIMULTANEOS
+                {
+                    log_diag_limitado(&handle_dl, "download-rajada",
+                        "download recusado: teto de simultaneos");
+                    return false;
+                }
                 if !download_permitido(&handle_dl, &url) {
                     log_diag_limitado(&handle_dl, "download-recusado",
-                        &format!("download recusado (origem alheia): {url}"));
+                        &format!("download recusado (origem alheia): {}", url_sem_token(&url)));
                     return false;
                 }
                 // Item 27/38: executavel/script nao baixa em
@@ -1778,14 +1916,20 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                 let _ = std::fs::create_dir_all(&pasta);
                 *destination =
                     destino_download_unico(&pasta, &nome_pedido);
+                DOWNLOADS_ATIVOS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 log_diag(&handle_dl, &format!("download iniciado: {}", destination.display()));
                 true
             }
             DownloadEvent::Finished { url, path, success } => {
+                DOWNLOADS_ATIVOS.fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| Some(n.saturating_sub(1))).ok();
                 log_diag(
                     &handle_dl,
-                    &format!("download {}: {url} -> {path:?}",
-                        if success { "concluído" } else { "falhou" }),
+                    &format!("download {}: {} -> {path:?}",
+                        if success { "concluído" } else { "falhou" },
+                        url_sem_token(&url)),
                 );
                 if success {
                     use tauri_plugin_notification::NotificationExt;
@@ -1821,6 +1965,7 @@ fn open_config_window(app: &AppHandle) -> Result<(), String> {
     let handle_nav = app.clone();
     WebviewWindowBuilder::new(app, "config", WebviewUrl::App("index.html".into()))
         .title("FST — Configurações do aplicativo")
+        .initialization_script(SHIM_TAURI)
         // Configuracoes e tela local: link externo abre no navegador,
         // a janela nunca navega p/ fora (item 29, irmao da principal)
         .on_navigation(move |url| {
@@ -1833,7 +1978,7 @@ fn open_config_window(app: &AppHandle) -> Result<(), String> {
                 false
             } else {
                 log_diag_limitado(&handle_nav, "config-navegacao",
-                    &format!("navegacao recusada nas configuracoes: {url}"));
+                    &format!("navegacao recusada nas configuracoes: {}", url_sem_token(url)));
                 false
             }
         })
@@ -1916,13 +2061,25 @@ fn get_config(
 /// demais atalhos valem — a tela mostra o aviso sem travar o "Salvar e
 /// conectar". Err só quando não conseguiu salvar mesmo (nada aplicado).
 #[tauri::command]
-fn save_config(
+async fn save_config(
     app: AppHandle,
-    state: State<'_, AppState>,
     window: WebviewWindow,
     config: ConfigJanela,
 ) -> Result<String, String> {
+    // Async + spawn_blocking (46): comando sincrono roda na thread
+    // principal e salvar (disco+registro de atalho+autostart)
+    // congelava a janela. O registro de atalho ja despacha p/ a
+    // thread principal por dentro do plugin.
     somente_tela_local(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        save_config_blocking(app, config)
+    }).await.map_err(|e| format!("salvar configuracao falhou: {e}"))?
+}
+
+fn save_config_blocking(
+    app: AppHandle,
+    config: ConfigJanela,
+) -> Result<String, String> {
     let _escrita = travar_escrita_config();
     // Item 8: atalho mexido na janelinha e a mudanca mais nova;
     // pendente antigo da pagina nao sobrescreve ao acordar.
@@ -1932,7 +2089,7 @@ fn save_config(
     {
         invalidar_atalhos_pendentes();
     }
-    let antigo = config_atual(&state);
+    let antigo = config_do_app(&app);
     let mut config = mesclar_config_janela(&antigo, &config);
     // Item 75/6: endereco e atalhos validados antes de gravar/aplicar
     config.server_url = validar_server_url(&config.server_url)?;
@@ -1959,7 +2116,7 @@ fn save_config(
     // Salva primeiro: se o disco falhar, nada foi aplicado e o estado
     // continua o antigo (antes os atalhos mudavam e o arquivo não).
     save_config_file(&app, &config)?;
-    guardar_config(&state, config.clone());
+    guardar_config_app(&app, config.clone());
     let (efetiva, resultado) = register_shortcuts(&app, &config, Some(&antigo));
     let aviso_atalhos = resultado.err().unwrap_or_default();
     // item 37: atalho novo ocupado manteve o antigo — a config que
@@ -1968,7 +2125,7 @@ fn save_config(
         if let Err(e) = save_config_file(&app, &efetiva) {
             log_diag(&app, &format!("config efetiva nao gravada: {e}"));
         }
-        guardar_config(&state, efetiva.clone());
+        guardar_config_app(&app, efetiva.clone());
         efetiva
     } else {
         config
@@ -2034,9 +2191,7 @@ fn servidor_responde_probe(url: &tauri::Url) -> bool {
                 Ok(0) => break,
                 Ok(n) => {
                     resposta.extend_from_slice(&buf[..n]);
-                    if resposta.windows(2).any(|w| w == b"\r\n")
-                        || resposta.len() > 1024
-                    {
+                    if resposta.len() > 4096 {
                         break;
                     }
                 }
@@ -2044,7 +2199,14 @@ fn servidor_responde_probe(url: &tauri::Url) -> bool {
             }
         }
         let texto = String::from_utf8_lossy(&resposta);
-        if texto.starts_with("HTTP/1.1 200") || texto.starts_with("HTTP/1.0 200") {
+        // 200 de qualquer servico nao basta (27): o /api/health do
+        // FST responde {"status":"ok"}; outro programa na porta
+        // nao vira "servidor FST" salvo.
+        if (texto.starts_with("HTTP/1.1 200")
+            || texto.starts_with("HTTP/1.0 200"))
+            && (texto.contains("\"status\":\"ok\"")
+                || texto.contains("\"status\": \"ok\""))
+        {
             return true;
         }
     }
@@ -2171,6 +2333,10 @@ fn acelerador_de_codigo(code: &str) -> Option<String> {
 /// Última sincronização de atalhos aguardando o rate limit (45).
 static ATALHOS_PENDENTES: Mutex<Option<(String, String, String)>> =
     Mutex::new(None);
+/// Uma thread de espera por vez (item 7): rajada de chamadas no
+/// rate limit so troca o pendente, nao spawna mil threads dormindo.
+static ATALHOS_THREAD_ATIVA: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static ATALHOS_GERACAO: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -2184,7 +2350,7 @@ fn invalidar_atalhos_pendentes() {
 }
 
 #[tauri::command]
-fn set_global_shortcuts(
+async fn set_global_shortcuts(
     app: AppHandle,
     window: WebviewWindow,
     ptt: String,
@@ -2193,6 +2359,17 @@ fn set_global_shortcuts(
 ) -> Result<(), String> {
     // Item 6: so a pagina do servidor SALVO sincroniza atalho global
     pagina_do_servidor_salvo(&app, &window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        set_global_shortcuts_blocking(&app, ptt, mute, deafen)
+    }).await.map_err(|e| format!("sincronizar atalhos falhou: {e}"))?
+}
+
+fn set_global_shortcuts_blocking(
+    app: &AppHandle,
+    ptt: String,
+    mute: String,
+    deafen: String,
+) -> Result<(), String> {
     if ptt.len() > 40 || mute.len() > 40 || deafen.len() > 40 {
         return Err("atalho longo demais".into());
     }
@@ -2200,7 +2377,7 @@ fn set_global_shortcuts(
     // mudanca de verdade no maximo 1x/segundo (pagina legitima manda
     // na abertura e quando o usuario troca a tecla).
     {
-        let atual = config_do_app(&app);
+        let atual = config_do_app(app);
         let mesmo_mouse = ptt.trim() == atual.ptt_mouse.trim();
         let mesma_tecla = acelerador_de_codigo(ptt.trim())
             .map(|a| a == atual.ptt_shortcut.trim())
@@ -2228,25 +2405,45 @@ fn set_global_shortcuts(
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         *ATALHOS_PENDENTES.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((ptt, mute, deafen));
-        let app2 = app.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(1100));
-            if ATALHOS_GERACAO.load(std::sync::atomic::Ordering::SeqCst)
-                != geracao { return; }
-            let pendente = ATALHOS_PENDENTES
-                .lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some((ptt, mute, deafen)) = pendente {
-                if let Err(e) = aplicar_global_shortcuts(
-                    &app2, ptt, mute, deafen, Some(geracao)) {
-                    log_diag(&app2,
-                        &format!("atalhos pendentes não aplicados: {e}"));
+        if !ATALHOS_THREAD_ATIVA.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let app2 = app.clone();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(1100));
+                    let geracao_atual = ATALHOS_GERACAO
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    let pendente = ATALHOS_PENDENTES
+                        .lock().unwrap_or_else(|e| e.into_inner()).take();
+                    match pendente {
+                        Some((ptt, mute, deafen)) => {
+                            if let Err(e) = aplicar_global_shortcuts(
+                                &app2, ptt, mute, deafen, Some(geracao_atual)) {
+                                log_diag(&app2,
+                                    &format!("atalhos pendentes não aplicados: {e}"));
+                            }
+                        }
+                        None => {
+                            ATALHOS_THREAD_ATIVA.store(
+                                false, std::sync::atomic::Ordering::SeqCst);
+                            // Pendente que chegou entre o take e o
+                            // store nao fica orfao: se houver, retoma.
+                            if ATALHOS_PENDENTES.lock()
+                                .unwrap_or_else(|e| e.into_inner()).is_none()
+                                || ATALHOS_THREAD_ATIVA.swap(
+                                    true, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                return;
+                            }
+                        }
+                    }
                 }
-            }
-        });
+            });
+        }
+        let _ = geracao;
         return Ok(());
     }
     invalidar_atalhos_pendentes();
-    aplicar_global_shortcuts(&app, ptt, mute, deafen, None)
+    aplicar_global_shortcuts(app, ptt, mute, deafen, None)
 }
 
 fn aplicar_global_shortcuts(
@@ -2387,6 +2584,8 @@ fn pedir_rechecagem_presenca() {
 /// rajada não descarta o último estado, ele é aplicado em seguida.
 static PRESENCA_PENDENTE: Mutex<Option<(bool, Vec<GameDef>)>> =
     Mutex::new(None);
+static PRESENCA_THREAD_ATIVA: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static PRESENCA_GERACAO: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -2398,13 +2597,23 @@ fn invalidar_presenca_pendente() {
 }
 
 #[tauri::command]
-fn set_game_presence(
+async fn set_game_presence(
     app: AppHandle,
     window: WebviewWindow,
     enabled: bool,
     extra: Vec<GameDef>,
 ) -> Result<(), String> {
     pagina_do_servidor_salvo(&app, &window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        set_game_presence_blocking(&app, enabled, extra)
+    }).await.map_err(|e| format!("sincronizar presenca falhou: {e}"))?
+}
+
+fn set_game_presence_blocking(
+    app: &AppHandle,
+    enabled: bool,
+    extra: Vec<GameDef>,
+) -> Result<(), String> {
     if extra.len() > 50 {
         return Err("jogos extras demais".into());
     }
@@ -2413,24 +2622,43 @@ fn set_game_presence(
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         *PRESENCA_PENDENTE.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((enabled, extra));
-        let app2 = app.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            if PRESENCA_GERACAO.load(std::sync::atomic::Ordering::SeqCst)
-                != geracao { return; }
-            let pendente = PRESENCA_PENDENTE
-                .lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some((enabled, extra)) = pendente {
-                if let Err(e) = aplicar_game_presence(
-                    &app2, enabled, extra, Some(geracao)) {
-                    log_diag(&app2, &format!("presença pendente não aplicada: {e}"));
+        if !PRESENCA_THREAD_ATIVA.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let app2 = app.clone();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    let geracao_atual = PRESENCA_GERACAO
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    let pendente = PRESENCA_PENDENTE
+                        .lock().unwrap_or_else(|e| e.into_inner()).take();
+                    match pendente {
+                        Some((enabled, extra)) => {
+                            if let Err(e) = aplicar_game_presence(
+                                &app2, enabled, extra, Some(geracao_atual)) {
+                                log_diag(&app2,
+                                    &format!("presença pendente não aplicada: {e}"));
+                            }
+                        }
+                        None => {
+                            PRESENCA_THREAD_ATIVA.store(
+                                false, std::sync::atomic::Ordering::SeqCst);
+                            if PRESENCA_PENDENTE.lock()
+                                .unwrap_or_else(|e| e.into_inner()).is_none()
+                                || PRESENCA_THREAD_ATIVA.swap(
+                                    true, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                return;
+                            }
+                        }
+                    }
                 }
-            }
-        });
+            });
+        }
+        let _ = geracao;
         return Ok(());
     }
     invalidar_presenca_pendente();
-    aplicar_game_presence(&app, enabled, extra, None)
+    aplicar_game_presence(app, enabled, extra, None)
 }
 
 fn aplicar_game_presence(
@@ -2440,6 +2668,20 @@ fn aplicar_game_presence(
     geracao_esperada: Option<u64>,
 ) -> Result<(), String> {
     let extra = sanitizar_jogos_extra(extra);
+    // Estado identico nao reescreve o config.json (a pagina
+    // sincroniza na abertura e a cada reconexao).
+    {
+        let atual = config_do_app(app);
+        let mesmos_extras = atual.game_extra.len() == extra.len()
+            && atual.game_extra.iter().zip(extra.iter()).all(|(a, b)|
+                a.name == b.name && a.process == b.process);
+        if atual.game_presence == enabled && mesmos_extras
+            && geracao_esperada.is_none()
+        {
+            pedir_rechecagem_presenca();
+            return Ok(());
+        }
+    }
     // Sob a trava de escrita, relendo o estado atual: só presença de
     // jogo muda aqui, o resto (atalhos etc.) fica como está valendo.
     let _escrita = travar_escrita_config();
@@ -2493,23 +2735,65 @@ fn sanitizar_jogos_extra(extra: Vec<GameDef>) -> Vec<GameDef> {
 fn processos_abertos() -> Vec<String> {
     #[cfg(windows)]
     {
+        use std::io::Read;
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = std::process::Command::new("tasklist")
+        // Caminho absoluto do sistema (33): "tasklist" solto segue
+        // a ordem de busca do Windows, que inclui a pasta atual —
+        // um tasklist.exe plantado ali rodaria no lugar do sistema.
+        let system_root = std::env::var("SystemRoot")
+            .unwrap_or_else(|_| "C:\\Windows".into());
+        let exe = format!("{system_root}\\System32\\tasklist.exe");
+        let mut filho = match std::process::Command::new(&exe)
             .args(["/fo", "csv", "/nh"])
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        if let Ok(out) = out {
-            return String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .filter_map(|line| {
-                    let first = line.split(',').next()?;
-                    Some(first.trim_matches('"').trim().to_lowercase())
-                })
-                .filter(|p| p.ends_with(".exe"))
-                .collect();
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(f) => f,
+            Err(_) => return Vec::new(),
+        };
+        // Teto de espera (33): tasklist travado nao congela a
+        // thread de presenca p/ sempre; mata e tenta no proximo ciclo.
+        let mut saida = filho.stdout.take();
+        let leitor = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut stdout) = saida.take() {
+                let _ = stdout.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let limite = std::time::Instant::now()
+            + std::time::Duration::from_secs(5);
+        loop {
+            match filho.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < limite => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                _ => {
+                    let _ = filho.kill();
+                    let _ = filho.wait();
+                    return Vec::new();
+                }
+            }
         }
-        Vec::new()
+        let bytes = leitor.join().unwrap_or_default();
+        return String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter_map(|line| {
+                // CSV: primeiro campo entre aspas (nome pode ter
+                // virgula); sem aspas, ate a primeira virgula.
+                let nome = if let Some(resto) = line.strip_prefix('"') {
+                    resto.split('"').next()?
+                } else {
+                    line.split(',').next()?
+                };
+                Some(nome.trim().to_lowercase())
+            })
+            .filter(|p| p.ends_with(".exe"))
+            .collect();
     }
     #[cfg(not(windows))]
     {
@@ -2640,13 +2924,23 @@ fn open_config(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
 /// (limpar_aviso_bandeja). Nenhuma permissão notification:* é exposta à
 /// página: ela só chama este comando (capability allow-avisar-bandeja).
 #[tauri::command]
-fn avisar_bandeja(
+async fn avisar_bandeja(
     app: AppHandle,
     window: WebviewWindow,
     titulo: String,
     texto: String,
 ) -> Result<(), String> {
     pagina_do_servidor_salvo(&app, &window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        avisar_bandeja_blocking(&app, titulo, texto)
+    }).await.map_err(|e| format!("aviso de mencao falhou: {e}"))?
+}
+
+fn avisar_bandeja_blocking(
+    app: &AppHandle,
+    titulo: String,
+    texto: String,
+) -> Result<(), String> {
     // Item 6/45: mencao em rajada nao vira spam, mas tambem nao
     // some: as suprimidas viram um resumo apos a janela do limite.
     if !comando_rate_ok("avisar_bandeja", 3000) {
@@ -3192,6 +3486,68 @@ async fn verificar_atualizacao_agora(app: AppHandle, window: WebviewWindow) -> b
     executar_verificacao_atualizacao(app, true).await
 }
 
+static JANELA_SALVAR_AGENDADO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static JANELA_ULTIMO_EVENTO: Mutex<Option<std::time::Instant>> =
+    Mutex::new(None);
+
+fn agendar_salvar_janela(app: &AppHandle) {
+    *JANELA_ULTIMO_EVENTO.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(std::time::Instant::now());
+    if JANELA_SALVAR_AGENDADO.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let quieto = JANELA_ULTIMO_EVENTO.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .map(|t| t.elapsed() >= std::time::Duration::from_secs(1))
+                .unwrap_or(true);
+            if !quieto { continue; }
+            JANELA_SALVAR_AGENDADO.store(
+                false, std::sync::atomic::Ordering::SeqCst);
+            let Some(main) = app.get_webview_window("main") else { return };
+            let (Ok(tamanho), Ok(posicao)) =
+                (main.inner_size(), main.outer_position()) else { return };
+            let escala = main.scale_factor().unwrap_or(1.0);
+            let maximizada = main.is_maximized().unwrap_or(false);
+            let _escrita = travar_escrita_config();
+            let mut cfg = config_do_app(&app);
+            let (largura, altura) = (
+                tamanho.width as f64 / escala,
+                tamanho.height as f64 / escala,
+            );
+            // Maximizada: guarda so a marca; tamanho/posicao de
+            // restauracao ficam os de antes de maximizar.
+            let mudou = if maximizada {
+                let m = !cfg.window_maximized;
+                cfg.window_maximized = true;
+                m
+            } else {
+                let m = cfg.window_maximized
+                    || cfg.window_width != Some(largura)
+                    || cfg.window_height != Some(altura)
+                    || cfg.window_x != Some(posicao.x)
+                    || cfg.window_y != Some(posicao.y);
+                cfg.window_maximized = false;
+                cfg.window_width = Some(largura);
+                cfg.window_height = Some(altura);
+                cfg.window_x = Some(posicao.x);
+                cfg.window_y = Some(posicao.y);
+                m
+            };
+            if mudou {
+                if save_config_file(&app, &cfg).is_ok() {
+                    guardar_config_app(&app, cfg);
+                }
+            }
+            return;
+        }
+    });
+}
+
 fn main() {
     // Veio do autostart (--minimized na entrada de início com o
     // Windows): marca já, antes de qualquer conexão automática poder
@@ -3351,7 +3707,24 @@ fn main() {
                     handle.get_webview_window("main"),
                     cfg.server_url.trim().parse::<tauri::Url>(),
                 ) {
-                    let _ = main.navigate(url);
+                    // Servidor salvo morto (27): prova antes de
+                    // navegar, com teto total de 3s (DNS incluso,
+                    // via thread). Morto = fica na tela local, que
+                    // avisa e procura de novo; antes caia na pagina
+                    // de erro do navegador e nunca mais procurava.
+                    let url_probe = url.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(servidor_responde_probe(&url_probe));
+                    });
+                    let responde = rx.recv_timeout(
+                        std::time::Duration::from_secs(3)).unwrap_or(false);
+                    if responde {
+                        let _ = main.navigate(url);
+                    } else {
+                        log_diag(&handle,
+                            "servidor salvo nao respondeu na abertura; tela local procura");
+                    }
                 }
             }
 
@@ -3452,6 +3825,14 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // Persistencia da janela principal (46): resize/move em
+            // rajada so agenda; uma thread grava 1s depois do
+            // ultimo evento, e so se mudou de verdade.
+            if window.label() == "main"
+                && matches!(event, WindowEvent::Resized(_) | WindowEvent::Moved(_))
+            {
+                agendar_salvar_janela(window.app_handle());
+            }
             // Fechar a janela principal esconde na bandeja (se configurado);
             // sair de verdade é pelo menu da bandeja.
             if window.label() == "main" {
@@ -3546,6 +3927,11 @@ mod testes {
                 name: "Jogo X".into(),
                 process: "jogox.exe".into(),
             }],
+            window_width: None,
+            window_height: None,
+            window_x: None,
+            window_y: None,
+            window_maximized: false,
         }
     }
 
@@ -3768,5 +4154,18 @@ mod testes {
         assert_eq!(nome_download_seguro(""), "download");
         assert_eq!(nome_download_seguro("fst-backup-2026-12-22.json"),
                    "fst-backup-2026-12-22.json");
+        // pos-2.22 (27/28): servidor salvo so origem; extensoes novas
+        assert_eq!(validar_server_url(
+            "https://fst.exemplo.com/login?token=abc#x").unwrap(),
+            "https://fst.exemplo.com");
+        assert_eq!(validar_server_url(
+            "http://localhost:3000/").unwrap(), "http://localhost:3000");
+        for nome in ["disco.iso", "atalho.pif", "ext.crx", "app.desktop"] {
+            assert!(extensao_perigosa_download(nome), "{nome}");
+        }
+        let com_token: tauri::Url =
+            "https://exemplo.com/uploads/a.png?token=segredo".parse().unwrap();
+        assert_eq!(url_sem_token(&com_token),
+                   "https://exemplo.com/uploads/a.png");
     }
 }
