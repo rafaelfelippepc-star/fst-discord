@@ -17,6 +17,11 @@ if (-not $node) {
   Write-Host '[ERRO] Node nao encontrado no PATH. Instale o Node (nodejs.org) e tente de novo; nada foi publicado.'
   exit 1
 }
+$nodeVersao = (& node -v 2>$null)
+if ($nodeVersao -notmatch '^v(2[0-9]|[3-9][0-9])\.') {
+  Write-Host "[ERRO] Node $nodeVersao encontrado, mas a publicacao precisa de Node 20 ou mais novo. Nada foi publicado."
+  exit 1
+}
 $extras = @()
 if ($Versao) { $extras += $Versao }
 if ($Argumento2) { $extras += $Argumento2 }

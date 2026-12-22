@@ -1544,6 +1544,84 @@ login em Safari antigo voltou.
 
 ---
 
+### 🩹 Auditoria pós-2.20.0 — tudo arrumado (2.21.0)
+
+Só correções, nada novo. Pacote **único e cumulativo sobre a
+2.20.0**: os 81 itens da auditoria feita depois da 2.20.0, em
+três frentes — servidor; cliente web; app de PC, scripts e
+infra — mais o lint de shell antigo. O `tauri.conf.json`
+continua **fora do pacote** (o seu tem a chave do updater e o
+endereço preenchidos; o da árvore de desenvolvimento é só
+placeholder e sobrescrever quebraria a atualização
+automática). Entram o `Cargo.toml`/`Cargo.lock` novos: o
+servidor passou a aceitar conexão com prazo de headers e teto
+de conexões (dependências `hyper`/`hyper-util`/`tower`, nas
+mesmas versões que o axum já trazia).
+
+- **Servidor (itens 6–11, 20–26, 66–77)** — variar o apelido
+  não contorna mais o limite de tentativas da senha do
+  servidor/dono (balde por IP+escopo; código pessoal segue por
+  apelido+IP); permissões exibidas respeitam o código pessoal
+  suspenso; apelido inventado com foto/banner não escapa da
+  poda de perfis e foto/banner só de identidade conhecida;
+  upload reserva cota e memória **antes** de ler o corpo e
+  ajusta ao tamanho real (commit sem contar duas vezes);
+  push de menção com teto de alvos por mensagem e prioridade;
+  revogar convite/castigar/derrubar sessão conferido sob a
+  mesma trava, derrubando toda sessão do apelido (castigo vale
+  pelo apelido, trocar só o nome não foge); moderador não move
+  nem expulsa quem está em sala privada que ele não vê;
+  sinalização de voz/vídeo não é descartável em bloco (só o
+  que se repete cai); aceite das regras só vale para a versão
+  que a pessoa viu; texto guardado cortado no teto e coleções
+  normalizadas (dado adulterado não infla o welcome); automod
+  em tempo ~linear, sem falso positivo em palavra maior;
+  download com Range, headers com prazo (slowloris) e teto de
+  conexões TCP no accept.
+- **Cliente web (itens 1, 12–19, 54–65)** — **texto legível em
+  todos os temas** (cargo, texto secundário e cores semânticas
+  com contraste ≥ 4,5:1, inclusive degradê/claro/escuro;
+  inicial do avatar sem foto idem); tema salvo inválido vira
+  Ônix em vez de quebrar; Esc age só na camada visual do topo
+  e chamada/regras consomem sem roubar o foco (anunciam por
+  leitor de tela); trava de Tab em lightbox/menu/emoji/painéis;
+  linhas de mensagem sem interativo aninhado, com roving;
+  spoiler escondido do leitor de tela até revelar e teto de
+  aninhamento de formatação; cabeçalho/palco fluidos na faixa
+  901–950px e `forced-colors`; busca de DM só aceita a
+  pendência atual; tablist/autocomplete completos por teclado
+  (setas/Home/End, combobox); aria-live sem repetição; pílula
+  de rolagem fora do Tab quando escondida; painel admin
+  preserva foco/select/rolagem no snapshot; upload de
+  avatar/banner só da tentativa mais recente; detecção de
+  falando econômica (stride + ducking) e grade de emoji com as
+  colunas reais.
+- **App de PC, scripts e infra (itens 2–5, 27–53, 78–81)** —
+  **atualização não corta mais a call**: baixa durante a voz e
+  só instala ao sair; guardas de publicação varrem **cada
+  commit local** não publicado (segredo em commit local barra
+  antes do push, não só o que está staged); link do túnel nos
+  scripts `.sh` (Linux/macOS) gravado certo, com vigia
+  conferindo PID+criação e o conteúdo exato; **primeira
+  abertura sem servidor salvo procura o link atual publicado**
+  em vez de cair em localhost; extensão perigosa normalizada
+  contra contornos e `data:`/`blob:`/`about:` restritos, com
+  `tauri.localhost` estrito; workflow de release sem corrida
+  entre tag e retomada manual e sem rebaixar o latest;
+  porta sem octal/overflow em `.bat` e `.sh`; coturn sem
+  CLI/TLS expostos, admin do Caddy só local e health na porta
+  certa; compilar confere Node/placeholder antes; e o lint de
+  shell (`shellcheck -S warning`) limpo nos três `.sh`.
+
+**Mudanças de comportamento para avisar a turma** — a
+atualização do app baixa em segundo plano e instala ao sair
+da voz (não corta a call); quem abrir o app pela primeira vez
+sem servidor salvo é levado ao link atual sozinho; errar a
+senha do servidor muitas vezes trava por IP mesmo trocando o
+apelido; texto dos temas degradê/claro ficou legível.
+
+---
+
 ## ⚠️ Limites honestos (importante)
 
 1. **Microfone/câmera/tela exigem `localhost` ou HTTPS.** É regra do
@@ -1705,12 +1783,15 @@ release oficial em <https://github.com/cloudflare/cloudflared/releases>.
 
 ## Aplicativo de PC (pasta `desktop/`)
 
-Janela própria estilo Discord instalado, com **atalhos globais de teclado**
-(apertar para falar segurado, mutar, ensurdecer — funcionam com o jogo em
-foco), bandeja do sistema e início com o Windows opcional. Precisa compilar
-uma vez no seu PC (Rust + Node + MSVC/WebView2): passo a passo completo em
-[`desktop/README.md`](desktop/README.md). Limite: botão do **mouse** global
-não é suportado pelo plugin oficial de atalhos (só teclado).
+Janela própria estilo Discord instalado, com **atalhos globais
+de teclado e botão do mouse** (apertar para falar segurado, mutar,
+ensurdecer — funcionam com o jogo em foco), bandeja do sistema,
+início com o Windows opcional e **atualização automática** pelo
+GitHub (adiável em voz: baixa durante a call, só instala ao sair).
+Na primeira abertura, sem servidor salvo, ele **procura o link
+atual publicado** e conecta sozinho. O app é distribuído pronto
+(instalador NSIS); compilar é só para desenvolvimento — passo a
+passo em [`desktop/README.md`](desktop/README.md).
 
 ---
 

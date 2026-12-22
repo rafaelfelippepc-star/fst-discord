@@ -2274,5 +2274,142 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
   try { fs.unlinkSync(sB.dataFile + ".lock"); } catch {}
 }
 
+
+// --- 2.20.0 (auditoria servidor 6-11/20-26/66-77) -------------------
+{
+  const s220 = startServer(3222, { FST_DONO_SENHA: "dono220" });
+  check("2.20.0 servidor sobe", await waitHealth(3222, s220.proc));
+  const DONO = new Client(3222, "Rafa220", "user-rafa220");
+  const BIA = new Client(3222, "Bia220", "user-bia220");
+  await DONO.open(); await BIA.open();
+  DONO.send({ event: "hello", name: "Rafa220", user_id: "user-rafa220" });
+  BIA.send({ event: "hello", name: "Bia220", user_id: "user-bia220" });
+  const wDono220 = await DONO.waitFor(m => m.event === "welcome");
+  const wBia220 = await BIA.waitFor(m => m.event === "welcome");
+  DONO.send({ event: "owner_login", senha: "dono220" });
+  await DONO.waitFor(m => m.event === "owner_ok");
+
+  // 9: avatar de apelido inventado (nunca entrou) recusado
+  const JPG220 = Buffer.from("/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AvwH/2Q==", "base64");
+  const avInv = await fetchT("http://127.0.0.1:3222/api/avatar", {
+    method: "POST",
+    headers: {
+      "X-FST-Name": "Inventado220",
+      "X-FST-User-Id": "user-inventado220",
+      "X-FST-Filename": "foto.jpg",
+      "Content-Type": "image/jpeg",
+    },
+    body: JPG220,
+  });
+  check("2.20.0 avatar de apelido inventado recusado (9)",
+    avInv.status === 403, String(avInv.status));
+
+  // 70: download com Range (206) e fora do arquivo (416)
+  const up220 = await fetchT("http://127.0.0.1:3222/api/upload", {
+    method: "POST",
+    headers: {
+      "X-FST-Name": "Bia220",
+      "X-FST-User-Id": "user-bia220",
+      "X-FST-Device-Secret": wBia220?.device_secret || "",
+      "X-FST-Filename": "nota220.txt",
+      "Content-Type": "text/plain",
+    },
+    body: Buffer.from("0123456789abcdef"),
+  });
+  const up220data = await up220.json().catch(() => ({}));
+  const rangeResp = await fetchT(
+    `http://127.0.0.1:3222${up220data.url}`,
+    { headers: { Range: "bytes=4-7" } });
+  const rangeBody = await rangeResp.text();
+  check("2.20.0 download Range devolve trecho (70)",
+    rangeResp.status === 206 && rangeBody === "4567" &&
+    (rangeResp.headers.get("content-range") || "").startsWith("bytes 4-7/"),
+    `${rangeResp.status} ${rangeBody}`);
+  const rangeFora = await fetchT(
+    `http://127.0.0.1:3222${up220data.url}`,
+    { headers: { Range: "bytes=9999-" } });
+  check("2.20.0 download Range fora do arquivo e 416 (70)",
+    rangeFora.status === 416, String(rangeFora.status));
+
+  // 74: aceite de versao velha nao aceita a vigente
+  DONO.send({ event: "owner_action", action: "set_rules",
+    enabled: true, text: "Regras 220.", ask_again: true });
+  const ru220 = await BIA.waitFor(m => m.event === "rules_updated");
+  BIA.clear();
+  BIA.send({ event: "rules_accept",
+    version: (ru220?.rules_version || 1) - 1 });
+  const stale220 = await BIA.waitFor(m => m.event === "rules_updated");
+  const acceptedStale = await BIA.waitAbsent(
+    m => m.event === "rules_accepted", 1500);
+  check("2.20.0 rules_accept de versao velha nao aceita (74)",
+    !!stale220 && !acceptedStale, JSON.stringify(stale220));
+  BIA.send({ event: "rules_accept", version: ru220?.rules_version });
+  const acc220 = await BIA.waitFor(m => m.event === "rules_accepted");
+  check("2.20.0 rules_accept da versao vista aceita (74)", !!acc220);
+  DONO.send({ event: "owner_action", action: "set_rules",
+    enabled: false, text: "Regras 220.", ask_again: false });
+  await settle(300);
+
+  // 26: castigo so pelo nome tira da voz
+  BIA.send({ event: "voice_join", channel_id: "voz-geral" });
+  await BIA.waitFor(m => m.event === "presence" &&
+    m.users.some(u => u.id === wBia220.client_id &&
+      u.voice_channel === "voz-geral"));
+  BIA.clear(); DONO.clear();
+  DONO.send({ event: "owner_action", action: "timeout", name: "Bia220",
+    duration_minutes: 5, reason: "teste 220" });
+  await DONO.waitFor(m => m.event === "owner_action_ok" &&
+    m.action === "timeout");
+  const pres220 = await DONO.waitFor(m => m.event === "presence" &&
+    m.users.some(u => u.id === wBia220.client_id &&
+      !u.voice_channel));
+  check("2.20.0 castigo por nome tira da voz (26)", !!pres220);
+
+  // 77: headers parados (slowloris) fecham no prazo
+  const net220 = await import("node:net");
+  const slowFechou = await new Promise((resolve) => {
+    const sock = net220.connect(3222, "127.0.0.1", () => {
+      sock.write("GET / HTTP/1.1\r\nHost: x\r\n");
+    });
+    const t = setTimeout(() => { sock.destroy(); resolve(false); }, 16000);
+    sock.on("close", () => { clearTimeout(t); resolve(true); });
+    sock.on("error", () => { clearTimeout(t); resolve(true); });
+  });
+  check("2.20.0 slowloris de headers fecha no prazo (77)", slowFechou);
+
+  DONO.close(); BIA.close();
+  await stopServer(s220);
+  await settle(300);
+  try { fs.unlinkSync(s220.dataFile); } catch {}
+  try { fs.unlinkSync(s220.dataFile + ".lock"); } catch {}
+}
+{
+  // 6: variar o apelido nao contorna o balde da senha do servidor
+  const s220b = startServer(3223, { FST_SENHA: "senha220" });
+  check("2.20.0 servidor com senha sobe", await waitHealth(3223, s220b.proc));
+  for (let i = 0; i < 5; i++) {
+    const c = new Client(3223, "Tentativa" + i, "user-tent" + i);
+    await c.open();
+    c.send({ event: "hello", name: "Tentativa" + i,
+      user_id: "user-tent" + i, senha: "errada" });
+    await c.waitFor(m => m.event === "error");
+    c.close();
+  }
+  const certo = new Client(3223, "OutroNome", "user-outro220");
+  await certo.open();
+  certo.send({ event: "hello", name: "OutroNome",
+    user_id: "user-outro220", senha: "senha220" });
+  const bloqueado = await certo.waitFor(m => m.event === "error");
+  const welcomeBloqueado = await certo.waitAbsent(
+    m => m.event === "welcome", 1500);
+  check("2.20.0 variar apelido nao contorna limite da senha (6)",
+    !!bloqueado && !welcomeBloqueado, JSON.stringify(bloqueado));
+  certo.close();
+  await stopServer(s220b);
+  await settle(300);
+  try { fs.unlinkSync(s220b.dataFile); } catch {}
+  try { fs.unlinkSync(s220b.dataFile + ".lock"); } catch {}
+}
+
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);

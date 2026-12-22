@@ -6,7 +6,14 @@ setlocal EnableDelayedExpansion
 if not defined FST_PORT set "FST_PORT=3000"
 echo !FST_PORT!| findstr /R "^[0-9][0-9]*$" >nul
 if errorlevel 1 ( echo [ERRO] FST_PORT invalida: "!FST_PORT!" ^(numero 1-65535^). & pause & exit /b 1 )
-set /a PORTA_NUM=!FST_PORT! 2>nul
+rem Porta sem octal/overflow: tira zeros a esquerda (03000 = 3000,
+rem 08 nao quebra) e recusa mais de 5 digitos ANTES do set /a
+rem (numero gigante transbordava o 32 bits e podia cair na faixa).
+set "PORTA_TMP=!FST_PORT!"
+:porta_zeros
+if "!PORTA_TMP:~0,1!"=="0" if not "!PORTA_TMP:~1!"=="" ( set "PORTA_TMP=!PORTA_TMP:~1!" & goto porta_zeros )
+if not "!PORTA_TMP:~5!"=="" ( echo [ERRO] FST_PORT fora da faixa 1-65535. & pause & exit /b 1 )
+set /a PORTA_NUM=!PORTA_TMP! 2>nul
 if !PORTA_NUM! LSS 1 ( echo [ERRO] FST_PORT fora da faixa 1-65535. & pause & exit /b 1 )
 if !PORTA_NUM! GTR 65535 ( echo [ERRO] FST_PORT fora da faixa 1-65535. & pause & exit /b 1 )
 set "FST_PORT=!PORTA_NUM!"
@@ -78,8 +85,6 @@ echo Deixe esta janela ABERTA enquanto estiver usando.
 echo Para encerrar o servidor: feche esta janela ou aperte Ctrl+C.
 echo.
 
-rem Abre o navegador so quando o /api/health responder (64)
-start "" /min cmd /c "for /L %%i in (1,1,240) do (curl -fs -o nul http://127.0.0.1:%FST_PORT%/api/health && (start http://localhost:%FST_PORT% & exit) || timeout /t 3 >nul)"
 rem Dono igual ao servidor e barrado (14), sem ecoar senhas
 if defined FST_DONO_SENHA if defined FST_SENHA (
   powershell -NoProfile -Command "if ($env:FST_DONO_SENHA -eq $env:FST_SENHA) { exit 1 } else { exit 0 }"
@@ -89,6 +94,8 @@ if defined FST_DONO_SENHA if defined FST_SENHA (
     exit /b 1
   )
 )
+rem Abre o navegador so quando o /api/health responder (64)
+start "" /min cmd /c "for /L %%i in (1,1,240) do (curl -fs -o nul http://127.0.0.1:%FST_PORT%/api/health && (start http://localhost:%FST_PORT% & exit) || timeout /t 3 >nul)"
 cargo run --release --locked
 set "CODIGO_SAIDA=%ERRORLEVEL%"
 

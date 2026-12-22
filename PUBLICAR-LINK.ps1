@@ -16,6 +16,7 @@ param(
   [Parameter(Mandatory = $true)][ValidateSet('publicar', 'vigia')][string]$Modo,
   [string]$Link = '',
   [int]$PaiPid = 0,
+  [string]$PaiCriado = '', 
   [int]$ServidorPid = 0,
   [int]$TunelPid = 0
 )
@@ -24,6 +25,15 @@ Set-Location $PSScriptRoot
 $env:GIT_TERMINAL_PROMPT = '0'
 
 function Publicar-Link([string]$NovoLink) {
+  # So link de tunel conhecido (ou vazio p/ limpar) e publicado:
+  # texto qualquer nunca vira o endereco que os apps seguem.
+  if ($NovoLink -and $NovoLink -notmatch
+      '^https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$' -and
+      $NovoLink -notmatch
+      '^https://[a-z0-9-]+\.(ngrok-free\.app|ngrok\.app|ngrok\.io)$') {
+    Write-Host '[AVISO] Link em formato desconhecido; nao publico.'
+    return $false
+  }
   # Arquivo local sempre gravado: o servidor libera o host exato dele.
   if ($NovoLink) {
     [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'link-atual.txt'),
@@ -35,7 +45,7 @@ function Publicar-Link([string]$NovoLink) {
   if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return $false }
   if (-not (Test-Path (Join-Path $PSScriptRoot '.git'))) { return $false }
   foreach ($tentativa in 1..2) {
-    git fetch -q origin main 2>$null
+    $env:GIT_HTTP_LOW_SPEED_LIMIT='1'; $env:GIT_HTTP_LOW_SPEED_TIME='20'; git fetch -q origin main 2>$null
     if ($LASTEXITCODE -ne 0) {
       Write-Host '[AVISO] Sem contato com o GitHub: link gravado local, nao publicado.'
       return $false
@@ -49,10 +59,17 @@ function Publicar-Link([string]$NovoLink) {
       $env:GIT_INDEX_FILE = $indiceTmp
       git read-tree origin/main
       if ($LASTEXITCODE -ne 0) { throw 'read-tree falhou' }
-      if ($NovoLink) {
-        $blob = ($NovoLink + "`n") | git hash-object -w --stdin
-      } else {
-        $blob = '' | git hash-object -w --stdin
+      # Bytes exatos via arquivo temporario: string pelo pipeline
+      # do PowerShell ganhava quebra de linha extra no blob.
+      $blobTmp = Join-Path ([IO.Path]::GetTempPath()) `
+        ('fst-link-blob-' + [Guid]::NewGuid().ToString('N'))
+      try {
+        $conteudo = if ($NovoLink) { $NovoLink + "`n" } else { '' }
+        [IO.File]::WriteAllText($blobTmp, $conteudo,
+          (New-Object Text.UTF8Encoding $false))
+        $blob = git hash-object -w -- $blobTmp
+      } finally {
+        Remove-Item $blobTmp -Force -ErrorAction SilentlyContinue
       }
       if ($LASTEXITCODE -ne 0 -or -not $blob) { throw 'hash-object falhou' }
       git update-index --add --cacheinfo "100644,$($blob.Trim()),link-atual.txt"
@@ -124,11 +141,24 @@ if ($Modo -eq 'publicar') {
 }
 
 # --- vigia ---
+function PaiVivo {
+  if ($PaiPid -le 0) { return $false }
+  $proc = Get-Process -Id $PaiPid -ErrorAction SilentlyContinue
+  if (-not $proc) { return $false }
+  if ($proc.ProcessName -ne 'cmd') { return $false }
+  # PID reutilizado: mesmo numero, outra criacao = janela morreu.
+  if ($PaiCriado -and "$($proc.StartTime.Ticks)" -ne $PaiCriado) {
+    return $false
+  }
+  return $true
+}
 $tunelAvisado = $false
 while ($true) {
   Start-Sleep -Seconds 2
-  $paiVivo = Vivo $PaiPid
-  $servidorVivo = Vivo $ServidorPid
+  $paiVivo = PaiVivo
+  # Servidor/tunel vivos = PID ainda e o NOSSO executavel (PID
+  # reutilizado por outro programa nao segura o link no ar).
+  $servidorVivo = ProcessoNosso $ServidorPid 'target\release\fst.exe' 
   if (-not $paiVivo) {
     # Janela fechada / Ctrl+C matou o .bat: encerra orfaos e limpa
     # o link publicado (antes ele ficava no ar apontando p/ nada).
@@ -142,7 +172,9 @@ while ($true) {
     [void](Publicar-Link '')
     exit 0
   }
-  if ($TunelPid -gt 0 -and -not (Vivo $TunelPid) -and -not $tunelAvisado) {
+  if ($TunelPid -gt 0 -and
+      -not (ProcessoNosso $TunelPid 'ferramentas\cloudflared.exe') -and
+      -not $tunelAvisado) {
     $tunelAvisado = $true
     [void](Publicar-Link '')
   }

@@ -24,6 +24,10 @@ echo versao de novo: ela retoma de onde parou, sem duplicar.
 set /p "VERSAO=Nova versao (ex.: 2.19.3): "
 if not defined VERSAO ( echo Sem versao, cancelando. & pause & exit /b 1 )
 
+rem findstr nao entende alternancia/grupo: aqui so digitos e pontos
+rem (barra injecao no -Versao); zero a esquerda quem recusa e o
+rem PUBLICAR-VERSAO.mjs no conferir-publicacao, com a mesma msg.
+set "VERSAO=!VERSAO: =!"
 echo !VERSAO!| findstr /R "^[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$" >nul
 if errorlevel 1 (
   echo [ERRO] Versao invalida: "!VERSAO!"

@@ -90,9 +90,7 @@ window.addEventListener("unhandledrejection", (e) => {
 });
 
 function colorFor(name) {
-  let h = 0;
-  for (const c of String(name)) h = (h * 31 + c.charCodeAt(0)) % 360;
-  return `hsl(${h} 55% 45%)`;
+  return avatarInitialColor(name); // 2.20.0 (58): inicial >=4,5:1
 }
 function avatarUrlFor(name) {
   const prof = state.profiles[String(name || "").trim().toLowerCase()];
@@ -118,7 +116,7 @@ function roleForName(name) {
 function roleBadgeHtml(name) {
   const role = roleForName(name);
   if (!role || !validRoleColor(role.color)) return "";
-  return ` <span class="role-badge" style="--role-color:${readableNameColor(role.color, themeIsLight())}" title="Cargo: ${escapeHtml(role.name)}${role.permissions && role.permissions.length ? " (moderador)" : ""}">${escapeHtml(role.name)}</span>`;
+  return ` <span class="role-badge" style="--role-color:${readableRoleColor(role.color)}" title="Cargo: ${escapeHtml(role.name)}${role.permissions && role.permissions.length ? " (moderador)" : ""}">${escapeHtml(role.name)}</span>`;
 }
 // Nome com coroa/dourado quando é o dono; senão, na cor do cargo (se
 // tiver), sempre com a etiqueta do cargo ao lado.
@@ -128,7 +126,7 @@ function nameHtml(name, isOwner) {
     return `<span class="owner-name" title="${escapeHtml(name)} — dono do servidor">${icon("crown","ic-inline")} ${escapeHtml(name)}</span>${badge}`;
   const role = roleForName(name);
   if (role && validRoleColor(role.color))
-    return `<span class="role-name" style="--role-color:${readableNameColor(role.color, themeIsLight())}" title="${escapeHtml(name)}">${escapeHtml(name)}</span>${badge}`;
+    return `<span class="role-name" style="--role-color:${readableRoleColor(role.color)}" title="${escapeHtml(name)}">${escapeHtml(name)}</span>${badge}`;
   return `<span class="plain-name" title="${escapeHtml(name)}">${escapeHtml(name)}</span>` + badge;
 }
 function can(perm) { return hasPerm(state.myPermissions, state.isOwner, perm); }
@@ -218,6 +216,23 @@ function themeIsLight() {
   const meta = THEMES.find((x) => x.id === resolveTheme(settings.theme));
   return !!(meta && meta.light);
 }
+// 2.20.0 (1): pior fundo onde nome/cargo aparece, por família de
+// tema — degradê usa a parada mais clara/escura sob o vidro e a
+// linha ativa, não o fundo "típico" (cargo sumia no degradê).
+function roleBgLuminance() {
+  const id = resolveTheme(settings.theme);
+  if (["menta", "por-do-sol", "lavanda", "algodao-doce", "limao",
+      "ceu", "areia", "rosa-pastel"].includes(id)) return 0.42;
+  if (id === "claro") return 0.70;
+  if (["crepusculo", "neon", "floresta", "vinho", "oceano",
+      "ametista", "terra", "azul-royal"].includes(id)) return 0.055;
+  if (id === "cinza") return 0.085;
+  if (id === "escuro") return 0.055;
+  return 0.018; // Ônix
+}
+function readableRoleColor(color) {
+  return readableNameColor(color, themeIsLight(), roleBgLuminance());
+}
 
 let toastTimer = null;
 let toastRemainingMs = 0;
@@ -250,7 +265,9 @@ document.addEventListener("visibilitychange", () => {
     armToastTimer(); // voltou: o aviso ainda esta la, prazo retoma
   }
 });
+let toastGeneration = 0;
 function toast(msg, ms = 4200) {
+  const generation = ++toastGeneration; // 2.20.0 (56)
   const el = $("toast");
   // item 7: aviso nunca rouba o clique dos controles atrás dele
   el.style.pointerEvents = "none";
@@ -258,7 +275,9 @@ function toast(msg, ms = 4200) {
   // regiao ja visivel — limpa, mostra e preenche no proximo frame
   el.textContent = "";
   el.classList.remove("hidden");
-  requestAnimationFrame(() => { el.textContent = msg; });
+  requestAnimationFrame(() => {
+    if (generation === toastGeneration) el.textContent = msg;
+  });
   toastRemainingMs = ms;
   armToastTimer();
 }
@@ -393,6 +412,143 @@ function escapeHtml(s) {
   return String(s ?? "")
     .replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+}
+
+// 2.20.0 (61): tema salvo inválido normaliza p/ Ônix (padrão) já na
+// leitura das configurações — picker/label nunca ficam sem seleção.
+const VALID_THEME_IDS = ["claro", "cinza", "escuro", "onix", "dispositivo",
+  "menta", "por-do-sol", "lavanda", "algodao-doce", "limao", "ceu",
+  "areia", "rosa-pastel", "crepusculo", "neon", "floresta", "vinho",
+  "oceano", "ametista", "terra", "azul-royal"];
+function normalizeThemeId(value) {
+  return VALID_THEME_IDS.includes(value) ? value : "onix";
+}
+// Luminância relativa WCAG de uma cor HSL (h em graus, s/l 0..1).
+function hslLuminance(h, s, l) {
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = l - c / 2;
+  const rgb = h < 60 ? [c, x, 0] : h < 120 ? [x, c, 0] :
+    h < 180 ? [0, c, x] : h < 240 ? [0, x, c] :
+    h < 300 ? [x, 0, c] : [c, 0, x];
+  const lin = (v) => {
+    const u = v + m;
+    return u <= 0.03928 ? u / 12.92 : Math.pow((u + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) +
+    0.0722 * lin(rgb[2]);
+}
+function contrastWithLuminance(fgLum, bgLum) {
+  return (Math.max(fgLum, bgLum) + 0.05) /
+    (Math.min(fgLum, bgLum) + 0.05);
+}
+// 2.20.0 (58): inicial branca do avatar sem foto com >=4,5:1 em
+// qualquer matiz — amarelo/verde/ciano a 45% lavavam a letra.
+// Preserva o matiz do apelido e só escurece o fundo até passar.
+function avatarInitialColor(name) {
+  let h = 0;
+  for (const c of String(name ?? ""))
+    h = (h * 31 + c.charCodeAt(0)) % 360;
+  let l = 0.45;
+  while (l > 0.12 &&
+      contrastWithLuminance(1, hslLuminance(h, 0.55, l)) < 4.5)
+    l -= 0.01;
+  return `hsl(${h} 55% ${Math.round(l * 100)}%)`;
+}
+// 2.20.0 (12/14): pilha visual única p/ Esc e trava de Tab — vence
+// o maior z-index; empate, quem abriu por último (seq), depois DOM.
+function pickTopLayer(candidates) {
+  let best = null;
+  for (const c of candidates || []) {
+    if (!c) continue;
+    const item = { id: c.id, kind: c.kind || c.id,
+      z: Number(c.z) || 0, seq: Number(c.seq) || 0,
+      dom: Number(c.dom) || 0 };
+    if (!best || item.z > best.z ||
+        (item.z === best.z && item.seq > best.seq) ||
+        (item.z === best.z && item.seq === best.seq &&
+         item.dom > best.dom))
+      best = item;
+  }
+  return best;
+}
+// O que o Esc faz com a camada do topo: chamada/regras/login são
+// obrigatórias — Esc é consumido nelas e nunca fecha o que está
+// atrás (antes fechava painel/modal de baixo da chamada/regras).
+function escapeLayerPlan(kind) {
+  if (!kind) return "none";
+  if (["call-modal", "rules-modal", "nick-modal"].includes(kind))
+    return "consume";
+  return "close";
+}
+// 2.20.0 (54): setas/Home/End de tablist (roving tabindex).
+// Devolve o próximo índice ou -1 se a tecla não é de navegação.
+function tablistNextIndex(current, key, count, orientation = "horizontal") {
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  if (!n) return -1;
+  const cur = Math.min(n - 1, Math.max(0, Math.floor(Number(current) || 0)));
+  const vertical = orientation === "vertical";
+  if (key === "Home") return 0;
+  if (key === "End") return n - 1;
+  if (key === (vertical ? "ArrowDown" : "ArrowRight"))
+    return (cur + 1) % n;
+  if (key === (vertical ? "ArrowUp" : "ArrowLeft"))
+    return (cur - 1 + n) % n;
+  return -1;
+}
+// 2.20.0 (65): setas da grade de emoji com as colunas REAIS da
+// grade renderizada (antes estimava pela largura e errava a
+// coluna/categoria). Home/End são da linha; PageUp/Down, 4 linhas.
+function emojiGridNextIndex(current, key, cols, count) {
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  const c = Math.max(1, Math.floor(Number(cols) || 1));
+  if (!n) return -1;
+  const cur = Math.min(n - 1, Math.max(0, Math.floor(Number(current) || 0)));
+  const rowStart = Math.floor(cur / c) * c;
+  let next = null;
+  if (key === "ArrowRight") next = cur + 1;
+  else if (key === "ArrowLeft") next = cur - 1;
+  else if (key === "ArrowDown") next = cur + c;
+  else if (key === "ArrowUp") next = cur - c;
+  else if (key === "Home") next = rowStart;
+  else if (key === "End") next = Math.min(n - 1, rowStart + c - 1);
+  else if (key === "PageDown") next = cur + c * 4;
+  else if (key === "PageUp") next = cur - c * 4;
+  if (next === null) return -1;
+  return Math.min(n - 1, Math.max(0, next));
+}
+// 2.20.0 (19): resposta de busca DM só vale p/ a tentativa pendente
+// atual (mesma geração/conversa/consulta). Resposta velha, duplicada
+// ou de painel fechado/trocado é ignorada sem tocar cache nem timer.
+function dmSearchAcceptPlan(current, msg) {
+  if (!current || !current.pending || !msg) return false;
+  if (Number(msg.generation) !== Number(current.generation))
+    return false;
+  return String(current.nick || "").toLowerCase() ===
+      String(msg.nick || "").toLowerCase() &&
+    String(current.query || "") === String(msg.query || "");
+}
+// 2.20.0 (60): geração de upload — só a tentativa mais recente do
+// mesmo apelido aplica foto/banner; limpar/trocar invalida as velhas.
+function createGenerationGate() {
+  let generation = 0;
+  return {
+    begin() { return ++generation; },
+    invalidate() { return ++generation; },
+    isCurrent(gen) { return gen === generation; },
+    get generation() { return generation; },
+  };
+}
+// 2.20.0 (57): pílula "mais opções" só entra no Tab/leitor quando
+// está visível de verdade (inclui display:none do celular); se ela
+// tinha o foco e some, o foco precisa sair dela.
+function scrollHintPlan(opts = {}) {
+  const rest = typeof opts.rest === "number" ? opts.rest
+    : (Number(opts.scrollHeight) || 0) -
+      (Number(opts.clientHeight) || 0) - (Number(opts.scrollTop) || 0);
+  const visible = rest > 24 && !opts.displayNone;
+  return { visible, tabIndex: visible ? 0 : -1,
+    ariaHidden: !visible, moveFocus: !visible && !!opts.focused };
 }
 
 // Qualidade da conexão com uma pessoa, pelo ping (RTT) e perda de pacotes.
@@ -853,7 +1009,9 @@ function trimUrlTail(raw) {
   }
   return { url, tail };
 }
-function mdInline(text) {
+function mdInline(text, depth = 0) {
+  // 2.20.0 (17): teto de aninhamento — além dele, texto literal
+  if (depth >= 6) return escapeHtml(text);
   let html = "";
   let rest = String(text ?? "");
   let prevChar = ""; // p/ não marcar "@dominio" de e-mail como menção
@@ -864,11 +1022,11 @@ function mdInline(text) {
       const { url, tail } = trimUrlTail(m[0]);
       return `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>${escapeHtml(tail)}`;
     }],
-    [/^\*\*([\s\S]+?)\*\*/, (m) => `<b>${mdInline(m[1])}</b>`],
-    [/^__([\s\S]+?)__/, (m) => `<u>${mdInline(m[1])}</u>`],
-    [/^~~([\s\S]+?)~~/, (m) => `<s>${mdInline(m[1])}</s>`],
-    [/^\*([^*\n]+?)\*/, (m) => `<i>${mdInline(m[1])}</i>`],
-    [/^_([^_\n]+?)_(?![\p{L}\p{N}_])/u, (m) => `<i>${mdInline(m[1])}</i>`],
+    [/^\*\*([\s\S]+?)\*\*/, (m) => `<b>${mdInline(m[1], depth + 1)}</b>`],
+    [/^__([\s\S]+?)__/, (m) => `<u>${mdInline(m[1], depth + 1)}</u>`],
+    [/^~~([\s\S]+?)~~/, (m) => `<s>${mdInline(m[1], depth + 1)}</s>`],
+    [/^\*([^*\n]+?)\*/, (m) => `<i>${mdInline(m[1], depth + 1)}</i>`],
+    [/^_([^_\n]+?)_(?![\p{L}\p{N}_])/u, (m) => `<i>${mdInline(m[1], depth + 1)}</i>`],
     [/^@([\p{L}\p{N}_]+(?:[.+\-][\p{L}\p{N}_]+)*)/u,
       (m) => /[\p{L}\p{N}_.]/u.test(prevChar)
         ? escapeHtml(m[0])
@@ -898,7 +1056,8 @@ function mdInline(text) {
   }
   return html;
 }
-function formatContent(content) {
+const FORMAT_MAX_DEPTH = 4; // 2.20.0 (17): teto citação/spoiler
+function formatContent(content, depth = 0) {
   const text = String(content ?? "");
   let html = "";
   let rest = text;
@@ -915,7 +1074,9 @@ function formatContent(content) {
     if (m && rest.startsWith(">")) {
       const inner = m[0].replace(/\n$/, "").split("\n")
         .map((l) => l.replace(/^>[ ]?/, "")).join("\n");
-      html += `<blockquote class="md-quote">${formatContent(inner)}</blockquote>`;
+      html += depth >= FORMAT_MAX_DEPTH
+        ? `<blockquote class="md-quote">${escapeHtml(inner)}</blockquote>`
+        : `<blockquote class="md-quote">${formatContent(inner, depth + 1)}</blockquote>`;
       rest = rest.slice(m[0].length);
       continue;
     }
@@ -928,14 +1089,16 @@ function formatContent(content) {
     }
     m = rest.match(/^\|\|([\s\S]+?)\|\|/);
     if (m) {
-      html += `<span class="md-spoiler" title="Spoiler — clique para revelar" data-spoiler tabindex="0" role="button" aria-expanded="false" aria-label="Spoiler — ativar para revelar">${escapeHtml(m[1])}</span>`;
+      // 2.20.0 (16): conteúdo aria-hidden até revelar — leitor de
+      // tela não lê o spoiler escondido navegando pela mensagem
+      html += `<span class="md-spoiler" title="Spoiler — clique para revelar" data-spoiler tabindex="-1" role="button" aria-expanded="false" aria-label="Spoiler — ativar para revelar"><span class="md-spoiler-text" aria-hidden="true">${escapeHtml(m[1])}</span></span>`;
       rest = rest.slice(m[0].length);
       continue;
     }
     // texto comum até o próximo bloco especial
     const next = rest.slice(1).search(/```|`|\|\||\n>/);
     const take = next < 0 ? rest.length : next + 1;
-    html += mdInline(rest.slice(0, take));
+    html += mdInline(rest.slice(0, take), depth);
     rest = rest.slice(take);
   }
   return html;
@@ -2128,7 +2291,7 @@ function diagReason(d = {}) {
 // Ajusta a luminosidade da cor do cargo até legível no tema: tema
 // escuro clareia (alvo L>=62%), tema claro escurece (alvo L<=38%),
 // preservando o matiz. Aceita #rgb/#rrggbb; inválida volta como veio.
-function readableNameColor(color, lightTheme) {
+function readableNameColor(color, lightTheme, bgLumOverride) {
   const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(color || "").trim());
   if (!m) return color;
   let hex = m[1];
@@ -2165,13 +2328,14 @@ function readableNameColor(color, lightTheme) {
     return 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) +
       0.0722 * lin(rgb[2]);
   };
-  const bgLum = lightTheme ? 0.88 : 0.012; // ~#f2f3f5 / ~#1e1f22
-  const contrast = (ll) => {
-    const fg = lum(h, sat, ll);
-    return (Math.max(fg, bgLum) + 0.05) / (Math.min(fg, bgLum) + 0.05);
-  };
-  for (let i = 0; i < 40 && contrast(l) < 4.5; i++)
-    l = lightTheme ? Math.max(0.08, l - 0.02) : Math.min(0.92, l + 0.02);
+  // 2.20.0 (1): fundo informado é o PIOR da família do tema
+  // (degradê/linha ativa); sem ele, o típico de antes.
+  const bgLum = Number.isFinite(bgLumOverride)
+    ? Math.min(1, Math.max(0, bgLumOverride))
+    : lightTheme ? 0.88 : 0.012;
+  const contrast = (ll) => contrastWithLuminance(lum(h, sat, ll), bgLum);
+  for (let i = 0; i < 60 && contrast(l) < 4.5; i++)
+    l = lightTheme ? Math.max(0.05, l - 0.01) : Math.min(0.95, l + 0.01);
   return `hsl(${Math.round(h)} ${Math.round(sat * 100)}% ${Math.round(l * 100)}%)`;
 }
 // Agrupar com a anterior: mesmo autor, sem sistema/resposta, mesmo
@@ -2965,15 +3129,7 @@ function pruneMapToSize(map, max) {
 // de Tab prendia o foco nas regras, deixando a chamada inalcancavel
 // pelo teclado. Candidatos: [{id, z, dom}].
 function pickTopModal(candidates) {
-  let best = null;
-  for (const c of candidates || []) {
-    if (!c) continue;
-    const z = Number(c.z) || 0;
-    const dom = Number(c.dom) || 0;
-    if (!best || z > best.z || (z === best.z && dom > best.dom))
-      best = { id: c.id, z, dom };
-  }
-  return best;
+  return pickTopLayer(candidates); // 2.20.0 (12/14)
 }
 // 2.18.0 (item 40): ids que sumiram da lista de canais (apagado ou
 // acesso perdido) p/ a limpeza rodar no channels_updated — o evento
@@ -3035,6 +3191,7 @@ function normalizeSettings(saved, defaults) {
   };
   str("nick", 40); str("micId", 200); str("speakerId", 200);
   str("cameraId", 200); str("theme", 40); str("gameExtra", 600);
+  out.theme = normalizeThemeId(out.theme); // 2.20.0 (61)
   str("pttCode", 40); str("pttLabel", 40);
   str("muteCode", 40); str("muteLabel", 40);
   str("deafenCode", 40); str("deafenLabel", 40);
@@ -3292,14 +3449,18 @@ function createStatsGate() {
   };
 }
 // 66: RMS do "falando" sem alocar (quem chama reusa o buffer).
-function speakingRms(data) {
+function speakingRms(data, stride = 1) {
   if (!data || !data.length) return 0;
-  let sum = 0;
-  for (let i = 0; i < data.length; i++) {
+  // 2.20.0 (64): stride amostra 1 a cada N — detecção de voz não
+  // precisa dos 512 pontos a cada 90ms por pessoa.
+  const step = Math.max(1, Math.floor(Number(stride) || 1));
+  let sum = 0, n = 0;
+  for (let i = 0; i < data.length; i += step) {
     const x = (data[i] - 128) / 128;
     sum += x * x;
+    n++;
   }
-  return Math.sqrt(sum / data.length);
+  return n ? Math.sqrt(sum / n) : 0;
 }
 // 35: anexo ja subiu, falta entregar a mensagem. "queued" = nunca
 // saiu pelo WebSocket (seguro reenviar sozinho ao reconectar);
@@ -3385,6 +3546,7 @@ const THEME_COLORS = {
   terra: "#2e2019", "azul-royal": "#0a1638",
 };
 function applyTheme() {
+  settings.theme = normalizeThemeId(settings.theme); // 2.20.0 (61)
   const resolved = resolveTheme(settings.theme);
   document.documentElement.dataset.theme = resolved;
   const meta = THEMES.find((t) => t.id === resolved);
@@ -3394,7 +3556,7 @@ function applyTheme() {
     THEME_COLORS[resolved] || "#000000");
 }
 function selectTheme(id) {
-  settings.theme = THEMES.some((t) => t.id === id) ? id : "onix";
+  settings.theme = normalizeThemeId(id);
   saveSettings();
   applyTheme();
   renderThemePicker();
@@ -3410,6 +3572,7 @@ function applyA11y() {
   document.body.classList.toggle("reduce-motion", !!settings.reduceMotion || systemReduce);
 }
 function renderThemePicker() {
+  settings.theme = normalizeThemeId(settings.theme); // 2.20.0 (61)
   const current = THEMES.find((t) => t.id === settings.theme);
   for (const [gridId, group] of [["theme-default-grid", "padrao"], ["theme-color-grid", "colorido"]]) {
     const grid = $(gridId);
@@ -3439,6 +3602,7 @@ function renderThemePicker() {
     grid.querySelectorAll("[data-theme-id]").forEach((btn) => {
       btn.addEventListener("click", () => selectTheme(btn.dataset.themeId));
     });
+    wireRovingGrid(grid, "[data-theme-id]");
   }
   const label = $("theme-current");
   if (label && current) {
@@ -3618,8 +3782,7 @@ function closeTransientPanels() {
   closeStageMoreMenu();
   closeSoundboardPanel();
   closeHeadPanels();
-  const ac = $("autocomplete-box");
-  if (ac) ac.classList.add("hidden");
+  closeAutocomplete(); // 2.20.0 (55): sincroniza aria-expanded
 }
 // Item 1: modal/menu/painel sempre por cima — e a gaveta fecha ao
 // abrir qualquer um deles (nada nasce atrás dela, inclicável). O
@@ -3876,32 +4039,168 @@ function watchTooltips() {
 // Um observador cobre todos os .modal-backdrop (inclusive os que
 // abrem por evento do servidor: regras, chamada, sessão revogada).
 const modalFocusReturn = new Map(); // modalId -> elemento p/ voltar
+// 2.20.0 (56): anúncio p/ leitor de tela sem mover o foco.
+// Limpa e preenche no próximo frame (repetido também anuncia);
+// geração evita um anúncio velho sobrescrever o novo.
+let announceGen = 0;
+function announce(message, assertive = false) {
+  const el = $(assertive ? "live-assertive" : "live-polite");
+  if (!el || !message) return;
+  const gen = ++announceGen;
+  el.textContent = "";
+  requestAnimationFrame(() => {
+    if (gen === announceGen) el.textContent = String(message);
+  });
+}
+function isVisibleFocusable(el) {
+  if (!el || el.disabled) return false;
+  if (el.getAttribute && el.getAttribute("aria-hidden") === "true")
+    return false;
+  const style = getComputedStyle(el);
+  if (style.display === "none" || style.visibility === "hidden")
+    return false;
+  return el.offsetParent !== null || style.position === "fixed" ||
+    el === document.activeElement;
+}
+function focusablesIn(root, includeRoving = false) {
+  if (!root) return [];
+  const sel = "button:not([disabled]), [href], " +
+    "input:not([disabled]):not([type=hidden]), " +
+    "select:not([disabled]), textarea:not([disabled]), " +
+    (includeRoving ? "[tabindex]" : "[tabindex]:not([tabindex='-1'])");
+  return [...root.querySelectorAll(sel)].filter(isVisibleFocusable);
+}
 function modalFocusables(modal) {
-  return [...modal.querySelectorAll(
-    "button:not([disabled]), [href], input:not([disabled]):not([type=hidden]), " +
-    "select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])")]
-    .filter((el) => el.offsetParent !== null || el === document.activeElement);
+  return focusablesIn(modal);
+}
+// 2.20.0 (12/14): pilha visual única (modal, folha, lightbox, menu,
+// emoji, painéis, soundboard, ⋯ do palco, membros, gaveta). Esc e
+// Tab sempre respeitam a camada do topo de verdade (z + abertura).
+const layerSeq = new Map();
+let layerSeqCounter = 0;
+const layerObserved = new WeakSet();
+let layerObserver = null;
+function noteLayerState(el) {
+  if (!el || !el.id) return;
+  const open = !el.classList.contains("hidden");
+  if (open && !layerSeq.has(el.id))
+    layerSeq.set(el.id, ++layerSeqCounter);
+  if (!open) layerSeq.delete(el.id);
+}
+function observeLayer(el) {
+  if (!el || layerObserved.has(el) ||
+      typeof MutationObserver !== "function") return;
+  layerObserved.add(el);
+  if (!layerObserver) {
+    layerObserver = new MutationObserver((mutations) => {
+      for (const m of mutations) noteLayerState(m.target);
+    });
+  }
+  layerObserver.observe(el,
+    { attributes: true, attributeFilter: ["class"] });
+  noteLayerState(el);
+}
+function layerCandidates() {
+  const out = [];
+  let dom = 0;
+  const add = (el, kind, z, extra = {}) => {
+    if (!el) return;
+    observeLayer(el);
+    out.push({ id: el.id || kind, kind, el, dom: dom++,
+      z, seq: layerSeq.get(el.id) || 0, ...extra });
+  };
+  for (const el of document.querySelectorAll(".modal-backdrop")) {
+    if (el.classList.contains("hidden")) { observeLayer(el); continue; }
+    add(el, el.id, parseInt(getComputedStyle(el).zIndex, 10) || 140,
+      { trap: true, modal: true });
+  }
+  const simple = [
+    ["msg-sheet-wrap", 145], ["lightbox", 155], ["context-menu", 160],
+    ["emoji-panel", 165], ["mentions-panel", 125], ["pins-panel", 125],
+    ["search-panel", 125], ["soundboard-panel", 35],
+    ["autocomplete-box", 60],
+  ];
+  for (const [id, z] of simple) {
+    const el = $(id);
+    if (!el) continue;
+    observeLayer(el);
+    if (!el.classList.contains("hidden"))
+      add(el, id, z, { trap: id !== "autocomplete-box" });
+  }
+  const stageMenu = document.querySelector(".stage-more-menu");
+  if (stageMenu) {
+    observeLayer(stageMenu);
+    if (!stageMenu.classList.contains("hidden"))
+      add(stageMenu, "stage-more-menu", 40, { trap: true });
+  }
+  const members = $("member-list");
+  if (members && isMembersOverlayWidth() &&
+      (document.body.classList.contains("members-overlay-open") ||
+       members.classList.contains("members-overlay")) &&
+      !members.classList.contains("hidden"))
+    add(members, "members-overlay", 118, { trap: true });
+  const sidebar = $("sidebar");
+  if (sidebar && isMobileWidth() &&
+      document.body.classList.contains("drawer-open"))
+    add(sidebar, "drawer", 120, { trap: true });
+  return out;
+}
+function topOpenLayer() {
+  const candidates = layerCandidates();
+  const pick = pickTopLayer(candidates);
+  return candidates.find((c) => c.id === (pick && pick.id) &&
+    c.kind === pick.kind) || null;
 }
 function topOpenModal() {
   const open = [...document.querySelectorAll(".modal-backdrop")]
     .filter((el) => !el.classList.contains("hidden"));
   if (!open.length) return null;
-  // 2.18.0 (item 34): topo visual (z-index), nao ordem do DOM
+  for (const el of open) observeLayer(el);
   const pick = pickTopModal(open.map((el, dom) => ({
-    id: el.id, dom,
+    id: el.id, dom, seq: layerSeq.get(el.id) || 0,
     z: parseInt(getComputedStyle(el).zIndex, 10) || 0,
   })));
-  return open.find((el) => el.id === (pick && pick.id)) || open[open.length - 1];
+  return open.find((el) => el.id === (pick && pick.id)) ||
+    open[open.length - 1];
+}
+function layerFocusables(layer) {
+  if (!layer) return [];
+  const el = layer.el;
+  if (layer.kind === "context-menu")
+    return [...el.querySelectorAll(
+      ".ctx-item, [data-ctx-slider], [data-ctx-check]")]
+      .filter(isVisibleFocusable);
+  if (layer.kind === "emoji-panel")
+    return [...el.querySelectorAll("[data-emoji]")]
+      .filter(isVisibleFocusable);
+  if (layer.kind === "search-panel") {
+    const input = $("search-input");
+    return [input, ...focusablesIn(el)].filter(isVisibleFocusable);
+  }
+  if (layer.kind === "members-overlay")
+    return focusablesIn(el);
+  if (layer.kind === "drawer")
+    return focusablesIn(el);
+  return focusablesIn(el);
+}
+function focusModalContainer(modal) {
+  const box = modal.querySelector(".modal") || modal;
+  box.setAttribute("tabindex", "-1");
+  box.focus();
 }
 function focusModalInitial(modal) {
+  // 2.20.0 (13): chamada/regras nunca focam o botão primário
+  // (Enter acidental atendia/aceitava) — foco vai p/ o diálogo.
+  if (modal.id === "call-modal" || modal.id === "rules-modal") {
+    focusModalContainer(modal);
+    return;
+  }
   const preferred = modal.querySelector("[data-autofocus]") ||
     modal.querySelector("input:not([type=hidden]):not([disabled])") ||
     modal.querySelector(".btn-primary:not([disabled])") ||
     modalFocusables(modal)[0];
   if (preferred) { preferred.focus(); return; }
-  const box = modal.querySelector(".modal") || modal;
-  box.setAttribute("tabindex", "-1");
-  box.focus();
+  focusModalContainer(modal);
 }
 let modalObserver = null;
 function watchModals() {
@@ -3913,22 +4212,33 @@ function watchModals() {
         continue;
       const wasHidden = (m.oldValue || "").split(/\s+/).includes("hidden");
       const isHidden = modal.classList.contains("hidden");
+      noteLayerState(modal);
       if (wasHidden && !isHidden) {
-        // 2.15.0 (item 9): modal/admin/chamada/regras abrindo fecha
-        // menu/emoji/⋯/soundboard — nada flutua sobre o modal nem
-        // fica preso atrás da chamada, inclicável
+        // modal/admin/chamada/regras abrindo fecha menu/emoji/⋯/
+        // soundboard — nada flutua sobre o modal nem fica preso atrás
         closeTransientPanels();
-        // abriu: guarda de onde veio (se o foco já não está dentro)
         const ae = document.activeElement;
         if (ae && ae !== document.body && !modal.contains(ae))
           modalFocusReturn.set(modal.id, ae);
-        // foco inicial só se ninguém focou dentro ainda (o código
-        // que abre às vezes foca um campo específico antes) E este
-        // é o modal do topo: regras abrindo sob a chamada não rouba
-        // o foco p/ baixo dela (2.18.0, item 34)
-        if (topOpenModal() === modal &&
-            !modal.contains(document.activeElement))
+        if (topOpenModal() !== modal ||
+            modal.contains(document.activeElement)) continue;
+        if (modal.id === "call-modal" || modal.id === "rules-modal") {
+          // 2.20.0 (13): evento do servidor não rouba o foco de
+          // quem está digitando/usando a tela; anuncia no lugar.
+          // Sem foco vivo, foca o diálogo (não o botão perigoso).
+          const title = modal.id === "call-modal"
+            ? [$("call-title")?.textContent,
+               $("call-subtitle")?.textContent].filter(Boolean).join(". ")
+            : ($("rules-title")?.textContent || "Regras do servidor") +
+              ". Aceite as regras para continuar.";
+          announce(title, true);
+          const live = document.activeElement;
+          if (!live || live === document.body ||
+              live.offsetParent === null)
+            focusModalContainer(modal);
+        } else {
           focusModalInitial(modal);
+        }
       } else if (!wasHidden && isHidden) {
         const back = modalFocusReturn.get(modal.id);
         modalFocusReturn.delete(modal.id);
@@ -3943,33 +4253,212 @@ function watchModals() {
             (!top || top.contains(back))) {
           back.focus();
         } else if (top) {
-          // fechou o de cima e sobrou outro: foco volta p/ ele,
-          // não p/ a tela atrás dos modais (2.18.0, item 34)
           focusModalInitial(top);
         }
       }
     }
   });
-  for (const modal of document.querySelectorAll(".modal-backdrop"))
+  for (const modal of document.querySelectorAll(".modal-backdrop")) {
+    observeLayer(modal);
     modalObserver.observe(modal,
-      { attributes: true, attributeFilter: ["class"], attributeOldValue: true });
+      { attributes: true, attributeFilter: ["class"],
+        attributeOldValue: true });
+  }
+  // 2.20.0 (14): trava de Tab da camada do topo (não só modal)
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Tab") return;
-    const modal = topOpenModal();
-    if (!modal) return;
-    const items = modalFocusables(modal);
+    const layer = topOpenLayer();
+    if (!layer || !layer.trap) return;
+    const items = layerFocusables(layer);
     if (!items.length) { e.preventDefault(); return; }
     const first = items[0], last = items[items.length - 1];
-    if (!modal.contains(document.activeElement)) {
+    const ae = document.activeElement;
+    const inside = layer.el.contains(ae) || items.includes(ae);
+    if (!inside) {
       e.preventDefault();
       (e.shiftKey ? last : first).focus();
-    } else if (e.shiftKey && document.activeElement === first) {
+    } else if (e.shiftKey && ae === first) {
       e.preventDefault(); last.focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
+    } else if (!e.shiftKey && ae === last) {
       e.preventDefault(); first.focus();
+    } else if (!items.includes(ae)) {
+      // foco no contêiner/rótulo da camada: Tab entra na lista
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
     }
   }, true);
 }
+
+// 2.20.0 (54): tablist completa — roving tabindex, setas conforme
+// a orientação real, Home/End, ativação automática (exceto lista
+// de configurações do celular, onde seta só move o foco).
+function syncTablist(nav, tabSelector) {
+  if (!nav) return [];
+  const tabs = [...nav.querySelectorAll(tabSelector)]
+    .filter((el) => !el.classList.contains("hidden") &&
+      el.offsetParent !== null);
+  const selected = tabs.find((el) =>
+    el.getAttribute("aria-selected") === "true") || tabs[0];
+  for (const tab of nav.querySelectorAll(tabSelector))
+    tab.tabIndex = tab === selected ? 0 : -1;
+  const horizontal = nav.scrollWidth > nav.clientWidth + 8 ||
+    getComputedStyle(nav).flexDirection === "row";
+  nav.setAttribute("aria-orientation",
+    horizontal ? "horizontal" : "vertical");
+  return tabs;
+}
+function wireTablist(nav, tabSelector, activate) {
+  if (!nav || nav.dataset.tablistWired) return;
+  nav.dataset.tablistWired = "1";
+  nav.addEventListener("keydown", (e) => {
+    const tabs = syncTablist(nav, tabSelector);
+    const current = tabs.indexOf(document.activeElement);
+    if (current < 0) return;
+    const orientation = nav.getAttribute("aria-orientation") ||
+      "horizontal";
+    let next = tablistNextIndex(current, e.key, tabs.length, orientation);
+    if (next < 0)
+      next = tablistNextIndex(current, e.key, tabs.length,
+        orientation === "vertical" ? "horizontal" : "vertical");
+    if (next < 0) return;
+    e.preventDefault();
+    const tab = tabs[next];
+    if (activate) activate(tab);
+    syncTablist(nav, tabSelector);
+    tab.focus();
+    tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+  });
+  nav.addEventListener("focusin", () => syncTablist(nav, tabSelector));
+  syncTablist(nav, tabSelector);
+}
+// 2.20.0 (15): lista com UMA parada de Tab. Setas cima/baixo andam
+// pelas linhas; esquerda/direita entram nas ações da linha (⋯,
+// chat, fechar, desafixar) sem virar dezenas de paradas de Tab.
+function rovingItems(container, itemSelector) {
+  return [...container.querySelectorAll(itemSelector)]
+    .filter((el) => !el.classList.contains("hidden") &&
+      el.offsetParent !== null &&
+      (el.querySelector("button, .row-primary") ||
+       el.getAttribute("role") === "button" || el.tabIndex >= -1 &&
+       el.classList.contains("tile")));
+}
+function rovingPrimary(row) {
+  return row.querySelector(":scope > .row-primary") ||
+    row.querySelector(".row-primary") ||
+    row.querySelector(":scope > button[data-create], " +
+      ":scope > button.chan-new-cat") || row;
+}
+function rovingNested(row) {
+  const primary = rovingPrimary(row);
+  return [...row.querySelectorAll(
+    "button, [href], input, select, textarea, [tabindex]")]
+    .filter((el) => el !== primary && !primary.contains(el) &&
+      isVisibleFocusable(el));
+}
+function syncRovingList(container, itemSelector, currentRow) {
+  if (!container) return [];
+  const rows = rovingItems(container, itemSelector);
+  const focusedRow = rows.find((row) =>
+    row === document.activeElement ||
+    row.contains(document.activeElement));
+  const current = (currentRow && rows.includes(currentRow) && currentRow) ||
+    focusedRow ||
+    rows.find((row) => rovingPrimary(row).tabIndex === 0) || rows[0];
+  for (const row of rows) {
+    const primary = rovingPrimary(row);
+    if (primary !== row) row.tabIndex = -1;
+    primary.tabIndex = row === current ? 0 : -1;
+    for (const el of rovingNested(row)) el.tabIndex = -1;
+  }
+  // botões soltos da lista (criar canal/categoria) também fora do
+  // Tab em massa: alcançáveis por seta a partir da linha vizinha
+  return rows;
+}
+function wireRovingList(container, itemSelector) {
+  if (!container) return () => [];
+  const sync = (row) => syncRovingList(container, itemSelector, row);
+  if (!container.dataset.rovingWired) {
+    container.dataset.rovingWired = "1";
+    container.addEventListener("focusin", (e) => {
+      const row = e.target.closest && e.target.closest(itemSelector);
+      if (row && container.contains(row)) sync(row);
+    });
+    container.addEventListener("keydown", (e) => {
+      const row = e.target.closest && e.target.closest(itemSelector);
+      if (!row || !container.contains(row)) return;
+      if (e.target.matches("input, textarea, select")) return;
+      const rows = sync(row);
+      const idx = rows.indexOf(row);
+      const primary = rovingPrimary(row);
+      const nested = rovingNested(row);
+      const focusRow = (target) => {
+        if (!target) return;
+        sync(target);
+        rovingPrimary(target).focus();
+      };
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        focusRow(rows[clamp(idx + (e.key === "ArrowDown" ? 1 : -1),
+          0, rows.length - 1)]);
+      } else if (e.key === "Home" || e.key === "End") {
+        e.preventDefault();
+        focusRow(e.key === "Home" ? rows[0] : rows[rows.length - 1]);
+      } else if (e.key === "PageDown" || e.key === "PageUp") {
+        e.preventDefault();
+        focusRow(rows[clamp(idx + (e.key === "PageDown" ? 10 : -10),
+          0, rows.length - 1)]);
+      } else if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+        const chain = [primary, ...nested];
+        const at = chain.indexOf(document.activeElement);
+        if (at < 0) return;
+        e.preventDefault();
+        const next = chain[at + (e.key === "ArrowRight" ? 1 : -1)];
+        if (next) next.focus();
+        else if (e.key === "ArrowRight")
+          focusRow(rows[Math.min(rows.length - 1, idx + 1)]);
+        else focusRow(rows[Math.max(0, idx - 1)]);
+      }
+    });
+  }
+  sync();
+  return sync;
+}
+// Grade (tema/soundboard): uma parada, setas pelas colunas reais.
+function wireRovingGrid(container, itemSelector) {
+  if (!container) return;
+  const items = () => [...container.querySelectorAll(itemSelector)]
+    .filter(isVisibleFocusable);
+  const sync = (current) => {
+    const list = items();
+    const cur = current && list.includes(current) ? current
+      : list.find((el) => el === document.activeElement) ||
+        list.find((el) => el.getAttribute("aria-pressed") === "true") ||
+        list.find((el) => el.tabIndex === 0) || list[0];
+    for (const el of list) el.tabIndex = el === cur ? 0 : -1;
+    return list;
+  };
+  if (!container.dataset.rovingGridWired) {
+    container.dataset.rovingGridWired = "1";
+    container.addEventListener("focusin", (e) => {
+      if (e.target.matches(itemSelector)) sync(e.target);
+    });
+    container.addEventListener("keydown", (e) => {
+      if (!e.target.matches(itemSelector)) return;
+      const list = sync(e.target);
+      const idx = list.indexOf(e.target);
+      const firstTop = list[0] ? list[0].offsetTop : 0;
+      const cols = Math.max(1,
+        list.filter((el) => el.offsetTop === firstTop).length);
+      const next = emojiGridNextIndex(idx, e.key, cols, list.length);
+      if (next < 0) return;
+      e.preventDefault();
+      sync(list[next]);
+      list[next].focus();
+    });
+  }
+  sync();
+}
+
 // Item 76: reconcilia filhos por chave reaproveitando os elementos —
 // presença nova não derruba foco, rolagem nem arrasto em andamento.
 // Nó igual não é tocado; nó mudado atualiza no lugar e devolve o
@@ -4430,6 +4919,20 @@ function updateLayout() {
     segChat.classList.toggle("on", view === "chat");
     segPalco.setAttribute("aria-selected", view === "stage" ? "true" : "false");
     segChat.setAttribute("aria-selected", view === "chat" ? "true" : "false");
+    // 2.20.0 (54): roving + tabpanel só quando a tablist existe
+    segPalco.tabIndex = view === "stage" ? 0 : -1;
+    segChat.tabIndex = view === "chat" ? 0 : -1;
+    const segVisible = alternate && active;
+    for (const [pane, tabId] of [[$("stage-wrap"), "seg-palco"],
+        [$("chat-panel"), "seg-chat"]]) {
+      if (segVisible) {
+        pane.setAttribute("role", "tabpanel");
+        pane.setAttribute("aria-labelledby", tabId);
+      } else {
+        pane.removeAttribute("role");
+        pane.removeAttribute("aria-labelledby");
+      }
+    }
     const segBadge = $("seg-chat-badge");
     segBadge.textContent = unreadBadgeLabel(layout.chatUnread);
     segBadge.classList.toggle("hidden", !layout.chatUnread || view === "chat");
@@ -4964,13 +5467,19 @@ function connect() {
   ws.onerror = () => { try { ws.close(); } catch {} };
 }
 
+let lastConnAnnounced = null;
 function setConnStatus(on, text) {
   const el = $("conn-status");
   const label = String(text || "").replace(/^●\s*/, "");
-  el.textContent = label;
+  if (el.textContent !== label) el.textContent = label;
   el.className = on ? "conn-on" : "conn-off";
   el.title = "Conexão: " + label; // no celular vira só a bolinha (item 4)
   el.setAttribute("aria-label", "Conexão: " + label);
+  // 2.20.0 (56): anuncia só virar conectado/desconectado, sem o
+  // contador de reconexão falando a cada segundo
+  if (lastConnAnnounced !== null && lastConnAnnounced !== !!on)
+    announce(on ? "Conectado." : "Desconectado. Reconectando…");
+  lastConnAnnounced = !!on;
 }
 
 function handleServerEvent(msg) {
@@ -5939,10 +6448,17 @@ function handleServerEvent(msg) {
       const nick = msg.nick || "";
       const query = String(msg.query || "");
       const messages = Array.isArray(msg.messages) ? msg.messages : [];
-      if (state.dmSearch && state.dmSearch.timer)
-        clearTimeout(state.dmSearch.timer);
-      state.dmSearch = { nick, query, messages, pending: false,
-                         attempt: 1, failed: false, timer: null };
+      // 2.20.0 (19): só a pendência atual aceita; resposta velha/
+      // duplicada não limpa timer, não sobrescreve cache nem mescla.
+      // (Servidor não ecoa request id: duas buscas idênticas ao
+      // mesmo tempo seguem indistinguíveis só no cliente.)
+      const current = state.dmSearch;
+      if (!dmSearchAcceptPlan(current,
+          { nick, query, generation: current && current.generation }))
+        break;
+      if (current.timer) clearTimeout(current.timer);
+      state.dmSearch = { ...current, nick, query, messages,
+                         pending: false, failed: false, timer: null };
       // resultados entram na lista local (dedup por id no merge):
       // clicar num resultado rola até ele mesmo sem histórico aberto
       if (nick && messages.length) {
@@ -6041,7 +6557,8 @@ function handleServerEvent(msg) {
     case "admin_snapshot":
       // captura a edição em andamento ANTES de trocar o snapshot
       // (as chaves usam os ids do snapshot velho) — item 15
-      pendingAdminEdits = captureAdminEdits();
+      // 2.20.0 (59): fechado, snapshot não guarda edição velha
+      pendingAdminEdits = adminIsOpen() ? captureAdminEdits() : null;
       state.admin = msg;
       if (Array.isArray(msg.invites)) state.invites = msg.invites;
       if (Array.isArray(msg.bans)) state.bans = normalizeBans(msg.bans);
@@ -6382,11 +6899,11 @@ function renderChannels() {
     const unread = state.unread[c.id] || 0;
     const mentionUnread = state.unreadMentions[c.id] || 0;
     const muted = channelNotifyMode(state.notifyPrefs, c.id) === "muted";
-    return `<div class="channel ${!state.dmCurrent && !state.voiceChatChannel && c.id === state.currentChannel ? "active" : ""} ${unread ? "unread" : ""} ${mentionUnread && !muted ? "mention-unread" : ""}${notifyClass(c)}" tabindex="0" role="button" data-text-channel="${escapeHtml(c.id)}" data-draft-key="chan:${escapeHtml(c.id)}"${dragAttrs(c)}>
-      <span class="hash">${c.private ? icon("lock","ic-chan") : icon("hash","ic-chan")}</span><span class="chan-name" title="${escapeHtml(c.name)}${c.topic ? " — " + escapeHtml(c.topic) : ""}">${escapeHtml(c.name)}</span>${c.slowmode_secs ? `<span class="slow-tag" title="Modo lento: uma mensagem a cada ${c.slowmode_secs}s por pessoa">🐌 ${c.slowmode_secs}s</span>` : ""}${notifyIndicator(c)}${draftIndicatorHtml("chan:" + c.id)}
+    return `<div class="channel ${!state.dmCurrent && !state.voiceChatChannel && c.id === state.currentChannel ? "active" : ""} ${unread ? "unread" : ""} ${mentionUnread && !muted ? "mention-unread" : ""}${notifyClass(c)}" data-draft-key="chan:${escapeHtml(c.id)}"${dragAttrs(c)}>
+      <button type="button" class="row-primary" tabindex="-1" data-text-channel="${escapeHtml(c.id)}" aria-label="Canal de texto ${escapeHtml(c.name)}${unread ? `, ${unread} não-lida(s)` : ""}"><span class="hash">${c.private ? icon("lock","ic-chan") : icon("hash","ic-chan")}</span><span class="chan-name" title="${escapeHtml(c.name)}${c.topic ? " — " + escapeHtml(c.topic) : ""}">${escapeHtml(c.name)}</span>${c.slowmode_secs ? `<span class="slow-tag" title="Modo lento: uma mensagem a cada ${c.slowmode_secs}s por pessoa">🐌 ${c.slowmode_secs}s</span>` : ""}${notifyIndicator(c)}${draftIndicatorHtml("chan:" + c.id)}
       ${mentionUnread ? `<span class="badge mention-badge${muted ? " badge-muted" : ""}" title="${mentionUnread} menção(ões)/resposta(s) não-lida(s)${muted ? " (canal silenciado)" : ""}">@${unreadBadgeLabel(mentionUnread)}</span>` : ""}
-      ${unread ? `<span class="badge${muted ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}
-      <button class="chan-menu-btn" data-chan-menu="${escapeHtml(c.id)}" data-tip="Opções do canal" aria-label="Opções do canal ${escapeHtml(c.name)}" aria-haspopup="menu">⋯</button></div>`;
+      ${unread ? `<span class="badge${muted ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}</button>
+      <button class="chan-menu-btn" tabindex="-1" data-chan-menu="${escapeHtml(c.id)}" data-tip="Opções do canal" aria-label="Opções do canal ${escapeHtml(c.name)}" aria-haspopup="menu">⋯</button></div>`;
   };
   const voiceRow = (c) => {
     const occupants = state.users.filter((u) => u.voice_channel === c.id);
@@ -6400,13 +6917,13 @@ function renderChannels() {
       : "";
     const unread = state.unread[c.id] || 0;
     const muted = channelNotifyMode(state.notifyPrefs, c.id) === "muted";
-    let html = `<div class="channel ${voice.channelId === c.id ? "active" : ""}${notifyClass(c)}" tabindex="0" role="button" data-voice-channel="${escapeHtml(c.id)}" data-draft-key="voice:${escapeHtml(c.id)}" title="${c.afk ? "Sala AFK: quem fica mudo por " + escapeHtml(afkMinutesLabel(state.server.afk_minutes || 60)) + " cai aqui" : "Clique para entrar na voz"}"${dragAttrs(c)}>
-      <span class="hash">${c.private ? icon("lock","ic-chan") : icon("vol","ic-chan")}</span><span class="chan-name" title="${escapeHtml(c.name)}">${escapeHtml(c.name)}</span>${c.afk ? `<span class="afk-tag" title="Sala AFK automática">AFK</span>` : ""}${limitTag}${notifyIndicator(c)}${draftIndicatorHtml("voice:" + c.id)}
-      <button class="chan-menu-btn voice-chat-btn ${state.voiceChatChannel === c.id ? "on" : ""}" data-voice-chat="${escapeHtml(c.id)}" data-tip="Chat da sala" aria-label="Chat de texto da sala ${escapeHtml(c.name)}">${icon("msg", "ic-inline")}${state.unreadMentions[c.id] ? `<span class="badge mention-badge${muted ? " badge-muted" : ""}">@</span>` : ""}${unread ? `<span class="badge${muted ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}</button>
+    let html = `<div class="channel ${voice.channelId === c.id ? "active" : ""}${notifyClass(c)}" data-draft-key="voice:${escapeHtml(c.id)}" title="${c.afk ? "Sala AFK: quem fica mudo por " + escapeHtml(afkMinutesLabel(state.server.afk_minutes || 60)) + " cai aqui" : "Clique para entrar na voz"}"${dragAttrs(c)}>
+      <button type="button" class="row-primary" tabindex="-1" data-voice-channel="${escapeHtml(c.id)}" aria-label="Canal de voz ${escapeHtml(c.name)}"><span class="hash">${c.private ? icon("lock","ic-chan") : icon("vol","ic-chan")}</span><span class="chan-name" title="${escapeHtml(c.name)}">${escapeHtml(c.name)}</span>${c.afk ? `<span class="afk-tag" title="Sala AFK automática">AFK</span>` : ""}${limitTag}${notifyIndicator(c)}${draftIndicatorHtml("voice:" + c.id)}</button>
+      <button tabindex="-1" class="chan-menu-btn voice-chat-btn ${state.voiceChatChannel === c.id ? "on" : ""}" data-voice-chat="${escapeHtml(c.id)}" data-tip="Chat da sala" aria-label="Chat de texto da sala ${escapeHtml(c.name)}">${icon("msg", "ic-inline")}${state.unreadMentions[c.id] ? `<span class="badge mention-badge${muted ? " badge-muted" : ""}">@</span>` : ""}${unread ? `<span class="badge${muted ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}</button>
       <button class="chan-menu-btn" data-chan-menu="${escapeHtml(c.id)}" data-tip="Opções do canal" aria-label="Opções do canal ${escapeHtml(c.name)}" aria-haspopup="menu">⋯</button></div>`;
     if (occupants.length) {
       html += `<div class="voice-occupants">` + occupants.map((u) => `
-        <div class="occupant" data-occupant="${escapeHtml(u.id)}" tabindex="0" role="button" aria-haspopup="menu" aria-label="Opções de ${escapeHtml(u.name)}" title="${escapeHtml(u.name)} — clique para opções">
+        <div class="occupant" data-occupant="${escapeHtml(u.id)}" tabindex="-1" role="button" aria-haspopup="menu" aria-label="Opções de ${escapeHtml(u.name)}" title="${escapeHtml(u.name)} — clique para opções">
           ${avatarWithStatusHtml(u)}
           <span class="occ-name" title="${escapeHtml(u.name)}">${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}</span>
           ${voice.channelId === c.id && u.id !== state.clientId ? qualityDotHtml(u.id) : ""}
@@ -6425,7 +6942,7 @@ function renderChannels() {
   let html = "";
   const hasCats = cats.length > 0;
   // sem categorias: lista plana de sempre; com categorias: agrupado
-  html += `<div class="chan-group" data-drop-cat=""><span>Canais de texto</span>${canCreate ? `<button data-create="text" data-tip="Criar canal de texto" aria-label="Criar canal de texto">＋</button>` : ""}</div>`;
+  html += `<div class="chan-group" data-drop-cat=""><span>Canais de texto</span>${canCreate ? `<button tabindex="-1" data-create="text" data-tip="Criar canal de texto" aria-label="Criar canal de texto">＋</button>` : ""}</div>`;
   html += groupHtml("text", null);
   for (const cat of cats) {
     const collapsed = !!(settings.collapsedCats || {})[cat.id];
@@ -6436,9 +6953,9 @@ function renderChannels() {
     const catBadge = collapsed && totals.unread
       ? `<span class="badge cat-unread-badge${totals.mentions ? " mention-badge" : ""}" title="${totals.unread} não-lida(s) nesta categoria${totals.mentions ? `, ${totals.mentions} menção(ões)` : ""}">${totals.mentions ? "@" : ""}${unreadBadgeLabel(totals.unread)}</span>`
       : "";
-    html += `<div class="chan-group chan-cat${collapsed && totals.unread ? " has-unread" : ""}" data-cat-head="${escapeHtml(cat.id)}" data-drop-cat="${escapeHtml(cat.id)}" tabindex="0" role="button" aria-expanded="${collapsed ? "false" : "true"}" aria-label="Categoria ${escapeHtml(cat.name)}${collapsed && totals.unread ? `, ${totals.unread} não-lida(s)` : ""}" title="${escapeHtml(cat.name)} — clique para ${collapsed ? "abrir" : "dobrar"} a categoria">
-      <span class="chan-cat-name" title="${escapeHtml(cat.name)}">${collapsed ? "▸" : "▾"} ${escapeHtml(cat.name)}</span>${catBadge}
-      ${canManage ? `<button data-cat-menu="${escapeHtml(cat.id)}" data-tip="Opções da categoria" aria-label="Opções da categoria ${escapeHtml(cat.name)}" aria-haspopup="menu">⋯</button>` : ""}</div>`;
+    html += `<div class="chan-group chan-cat${collapsed && totals.unread ? " has-unread" : ""}" data-drop-cat="${escapeHtml(cat.id)}" title="${escapeHtml(cat.name)} — clique para ${collapsed ? "abrir" : "dobrar"} a categoria">
+      <button type="button" class="row-primary" tabindex="-1" data-cat-head="${escapeHtml(cat.id)}" aria-expanded="${collapsed ? "false" : "true"}" aria-label="Categoria ${escapeHtml(cat.name)}${collapsed && totals.unread ? `, ${totals.unread} não-lida(s)` : ""}"><span class="chan-cat-name" title="${escapeHtml(cat.name)}">${collapsed ? "▸" : "▾"} ${escapeHtml(cat.name)}</span>${catBadge}</button>
+      ${canManage ? `<button tabindex="-1" data-cat-menu="${escapeHtml(cat.id)}" data-tip="Opções da categoria" aria-label="Opções da categoria ${escapeHtml(cat.name)}" aria-haspopup="menu">⋯</button>` : ""}</div>`;
     if (!collapsed) html += inner || `<div class="chan-empty">categoria vazia</div>`;
   }
   // Lista de DMs (item 29): resumo do servidor + conversas
@@ -6464,19 +6981,19 @@ function renderChannels() {
       const mutedPerson = isUserMuted(state.notifyPrefs, nick);
       const preview = dmPreviewLabel(row, state.name);
       const when = relativeTimeLabel(row.last_timestamp, nowMs);
-      html += `<div class="channel dm-row ${state.dmCurrent && state.dmCurrent.toLowerCase() === nick.toLowerCase() ? "active" : ""} ${unread ? "unread" : ""}${mutedPerson ? " notify-muted" : ""}" tabindex="0" role="button" data-dm="${escapeHtml(nick)}" data-draft-key="dm:${escapeHtml(nick.toLowerCase())}" title="${escapeHtml(nick)}${preview ? " — " + escapeHtml(preview) : ""}">
-        ${online ? avatarWithStatusHtml(online) : `<span class="avatar-wrap">${avatarHtml(nick)}${statusDotHtml("offline")}</span>`}
+      html += `<div class="channel dm-row ${state.dmCurrent && state.dmCurrent.toLowerCase() === nick.toLowerCase() ? "active" : ""} ${unread ? "unread" : ""}${mutedPerson ? " notify-muted" : ""}" data-draft-key="dm:${escapeHtml(nick.toLowerCase())}" title="${escapeHtml(nick)}${preview ? " — " + escapeHtml(preview) : ""}">
+        <button type="button" class="row-primary" tabindex="-1" data-dm="${escapeHtml(nick)}" aria-label="Conversa com ${escapeHtml(nick)}${unread ? `, ${unread} não-lida(s)` : ""}">${online ? avatarWithStatusHtml(online) : `<span class="avatar-wrap">${avatarHtml(nick)}${statusDotHtml("offline")}</span>`}
         <span class="dm-info"><span class="dm-name">${nameHtml(nick, !!(online && online.is_owner) || state.knownOwnerNames.has(nick.toLowerCase()))}${mutedPerson ? `<span class="notify-indicator" title="Pessoa silenciada para você: sem som/toast/notificação">${icon("bellOff", "ic-inline")}</span>` : ""}${draftIndicatorHtml("dm:" + nick.toLowerCase())}</span><span class="dm-preview" title="${escapeHtml(preview)}">${escapeHtml(preview)}</span></span>
         ${when ? `<span class="dm-time">${escapeHtml(when)}</span>` : ""}
-        ${unread ? `<span class="badge${mutedPerson ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}
-        <button class="dm-row-btn" data-dm-menu="${escapeHtml(nick)}" data-tip="Opções da conversa" aria-label="Opções da conversa com ${escapeHtml(nick)}" aria-haspopup="menu">⋯</button>
-        <button class="dm-row-btn dm-close-btn" data-dm-close="${escapeHtml(nick)}" data-tip="Fechar conversa" aria-label="Fechar conversa com ${escapeHtml(nick)} neste aparelho">✕</button></div>`;
+        ${unread ? `<span class="badge${mutedPerson ? " badge-muted" : ""}">${unreadBadgeLabel(unread)}</span>` : ""}</button>
+        <button class="dm-row-btn" tabindex="-1" data-dm-menu="${escapeHtml(nick)}" data-tip="Opções da conversa" aria-label="Opções da conversa com ${escapeHtml(nick)}" aria-haspopup="menu">⋯</button>
+        <button class="dm-row-btn dm-close-btn" tabindex="-1" data-dm-close="${escapeHtml(nick)}" data-tip="Fechar conversa" aria-label="Fechar conversa com ${escapeHtml(nick)} neste aparelho">✕</button></div>`;
     }
   }
-  html += `<div class="chan-group" data-drop-cat=""><span>Canais de voz</span>${canCreate ? `<button data-create="voice" data-tip="Criar canal de voz" aria-label="Criar canal de voz">＋</button>` : ""}</div>`;
+  html += `<div class="chan-group" data-drop-cat=""><span>Canais de voz</span>${canCreate ? `<button tabindex="-1" data-create="voice" data-tip="Criar canal de voz" aria-label="Criar canal de voz">＋</button>` : ""}</div>`;
   html += groupHtml("voice", null);
   if (canManage)
-    html += `<div class="chan-group"><button class="chan-new-cat" data-new-category title="Criar categoria para agrupar canais">＋ Nova categoria</button></div>`;
+    html += `<div class="chan-group"><button class="chan-new-cat" tabindex="-1" data-new-category title="Criar categoria para agrupar canais">＋ Nova categoria</button></div>`;
   // item 76: reconcilia por chave (foco/rolagem preservados) e os
   // eventos são delegados uma vez só — presença nova não recria a
   // lista nem duplica listener. Durante um arrasto, o redesenho
@@ -6484,10 +7001,12 @@ function renderChannels() {
   if (dragChannelId) { channelsRenderPending = true; return; }
   reconcileKeyedChildren(wrap, html, (node, i, prevVoiceKey) => {
     const d = node.dataset || {};
-    if (d.textChannel) return "text:" + d.textChannel;
-    if (d.voiceChannel) return "voice:" + d.voiceChannel;
-    if (d.dm) return "dm:" + d.dm.toLowerCase();
-    if (d.catHead) return "cat:" + d.catHead;
+    const primary = node.querySelector && node.querySelector(".row-primary");
+    const pd = (primary && primary.dataset) || {};
+    if (pd.textChannel) return "text:" + pd.textChannel;
+    if (pd.voiceChannel) return "voice:" + pd.voiceChannel;
+    if (pd.dm) return "dm:" + pd.dm.toLowerCase();
+    if (pd.catHead) return "cat:" + pd.catHead;
     if (node.classList.contains("voice-occupants"))
       return "occ:" + prevVoiceKey;
     if (node.classList.contains("chan-group"))
@@ -6497,6 +7016,8 @@ function renderChannels() {
     return null;
   });
   wireChannelListOnce(wrap);
+  wireRovingList(wrap,
+    ".channel, .chan-cat, .chan-group, .occupant");
   updateSpeakingUi();
   updateDrawerBadge();
 }
@@ -6701,7 +7222,7 @@ function renderMembers() {
     const sub = presenceSubLabel(u, vc ? vc.name : null, nowMs);
     const timeoutTag = u.timeout_until_ms > Date.now()
       ? ` <span class="timeout-tag" title="De castigo por mais ${escapeHtml(timeoutRemainingLabel(u.timeout_until_ms))}">castigo</span>` : "";
-    return `<div class="member" tabindex="0" role="button" aria-haspopup="menu" data-member="${escapeHtml(u.id)}" aria-label="${escapeHtml(u.name)}${sub ? " — " + escapeHtml(sub) : ""}" title="${escapeHtml(u.name)}${sub ? " — " + escapeHtml(sub) : ""} · clique para mensagem direta${isMod() ? " e ações de moderação" : ""}">
+    return `<div class="member" tabindex="-1" role="button" aria-haspopup="menu" data-member="${escapeHtml(u.id)}" aria-label="${escapeHtml(u.name)}${sub ? " — " + escapeHtml(sub) : ""}" title="${escapeHtml(u.name)}${sub ? " — " + escapeHtml(sub) : ""} · clique para mensagem direta${isMod() ? " e ações de moderação" : ""}">
       ${avatarWithStatusHtml(u)}
       <div class="m-info"><b title="${escapeHtml(u.name)}">${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}${mutedTag(u.name, u.id === state.clientId)}${timeoutTag}</b>
       <span class="m-activity" title="${escapeHtml(sub)}">${escapeHtml(sub)}</span></div>
@@ -6711,7 +7232,7 @@ function renderMembers() {
     ? `<h4 class="member-section">Offline — ${offline.length}</h4>` +
       offline.map((m) => {
         const seen = lastSeenLabel(m.last_seen_at, nowMs);
-        return `<div class="member offline" tabindex="0" role="button" aria-haspopup="menu" data-offline-member="${escapeHtml(m.name)}" aria-label="${escapeHtml(m.name)} — ${escapeHtml(seen || "Offline")}" title="${escapeHtml(m.name)} — ${escapeHtml(seen || "Offline")} · clique para perfil/mensagem direta">
+        return `<div class="member offline" tabindex="-1" role="button" aria-haspopup="menu" data-offline-member="${escapeHtml(m.name)}" aria-label="${escapeHtml(m.name)} — ${escapeHtml(seen || "Offline")}" title="${escapeHtml(m.name)} — ${escapeHtml(seen || "Offline")} · clique para perfil/mensagem direta">
       <span class="avatar-wrap">${avatarHtml(m.name)}${statusDotHtml("offline")}</span>
       <div class="m-info"><b title="${escapeHtml(m.name)}">${nameHtml(m.name, state.knownOwnerNames.has(m.name.toLowerCase()))}${mutedTag(m.name, false)}</b>
       <span class="m-activity" title="${escapeHtml(seen || "Offline")}">${escapeHtml(seen || "Offline")}</span></div>
@@ -6740,6 +7261,7 @@ function renderMembers() {
       if (off) openOfflineMemberMenu(off.dataset.offlineMember, e.clientX, e.clientY);
     });
   }
+  wireRovingList(wrap, ".member");
   updateSpeakingUi();
 }
 
@@ -6986,6 +7508,7 @@ function pruneDraftsToKnown() {
 }
 // Caixa multilinha: cresce com o texto até o teto e rola por dentro;
 // vazia, volta a 1 linha.
+let charCounterWasOver = false;
 function updateCharCounter() {
   const el = $("char-counter");
   const input = $("msg-input");
@@ -6994,6 +7517,10 @@ function updateCharCounter() {
   el.textContent = st.show ? st.label : "";
   el.classList.toggle("hidden", !st.show);
   el.classList.toggle("over", st.over);
+  // 2.20.0 (56): anuncia só ao passar do limite (não a cada tecla)
+  if (st.over && !charCounterWasOver)
+    announce("Mensagem acima do limite de caracteres.", true);
+  charCounterWasOver = !!st.over;
 }
 function resizeComposer() {
   const input = $("msg-input");
@@ -7228,6 +7755,23 @@ function renderContent(content) {
   // (ver formatContent na lógica pura; testado contra XSS)
   return formatContent(content);
 }
+// 2.20.0 (16): revelar spoiler também fora da mensagem (regras/bio):
+// clique/Enter revela e só então o texto sai do aria-hidden.
+function revealSpoilerEl(sp) {
+  if (!sp) return;
+  sp.classList.add("revealed");
+  sp.setAttribute("aria-expanded", "true");
+  sp.removeAttribute("aria-label");
+  sp.removeAttribute("title");
+  sp.querySelector(".md-spoiler-text")?.removeAttribute("aria-hidden");
+}
+function wireSpoilers(root) {
+  if (!root) return;
+  root.querySelectorAll("[data-spoiler]").forEach((sp) => {
+    sp.tabIndex = 0;
+    sp.addEventListener("click", () => revealSpoilerEl(sp));
+  });
+}
 
 // Dimensões de imagem já vistas neste aparelho: re-render reserva o
 // espaço exato (aspect-ratio) e a rolagem não pula. Sem dimensão
@@ -7436,7 +7980,7 @@ function messageEl(m, opts = {}) {
   // em --text-strong). Com cargo, a cor vai na variavel --role-color.
   const authorRole = m.system ? null : roleForName(author);
   const authorColor = authorRole && validRoleColor(authorRole.color)
-    ? readableNameColor(authorRole.color, themeIsLight()) : null;
+    ? readableRoleColor(authorRole.color) : null;
   const jumbo = !m.attachment && isJumboEmoji(m.content);
   div.innerHTML = `
     ${grouped
@@ -7502,15 +8046,10 @@ function messageEl(m, opts = {}) {
   }
   div.querySelectorAll("[data-spoiler]").forEach((sp, index) => {
     const key = spoilerKey(m.id, index, sp.textContent);
-    if (revealedSpoilers.has(key)) {
-      sp.classList.add("revealed");
-      sp.setAttribute("aria-expanded", "true");
-      sp.removeAttribute("aria-label");
-    }
+    const reveal = () => revealSpoilerEl(sp);
+    if (revealedSpoilers.has(key)) reveal();
     sp.addEventListener("click", () => {
-      sp.classList.add("revealed");
-      sp.setAttribute("aria-expanded", "true");
-      sp.removeAttribute("aria-label");
+      reveal();
       revealedSpoilers.add(key);
       while (revealedSpoilers.size > 500)
         revealedSpoilers.delete(revealedSpoilers.values().next().value);
@@ -7933,12 +8472,11 @@ function syncMessageRovingTabindex(currentEl) {
   for (const el of msgs) {
     const on = el === current;
     el.tabIndex = on ? 0 : -1;
-    // 32: TODOS os focaveis da mensagem acompanham o roving (acoes,
-    // reacoes, links, spoiler, citacao, foto, perfil) — uma parada
-    // de Tab por lista, nao centenas
+    // 2.20.0 (15): só a mensagem entra no Tab; ações/links/spoiler
+    // são alcançados com seta direita/esquerda dentro dela.
     el.querySelectorAll(
       "button, a[href], [tabindex], input, textarea, select")
-      .forEach((child) => { child.tabIndex = on ? 0 : -1; });
+      .forEach((child) => { child.tabIndex = -1; });
   }
 }
 function revealOlderMessages() {
@@ -8185,7 +8723,9 @@ function renderTyping() {
         .filter((t) => t.until > now).map((t) => t.name);
   const typingText = typingLabel(names); // Etapa A (35)
   const typingBar = $("typing-bar");
-  typingBar.textContent = typingText;
+  // 2.20.0 (56): live region só muda quando o texto muda
+  if (typingBar.textContent !== typingText)
+    typingBar.textContent = typingText;
   typingBar.title = names.length > 2 ? names.join(", ") : "";
 }
 setInterval(() => {
@@ -8497,6 +9037,23 @@ function closeHeadPanels() {
   $("pins-panel").classList.add("hidden");
   $("search-panel").classList.add("hidden");
   $("mentions-panel").classList.add("hidden");
+  // 2.20.0 (54/56): expanded/busy acompanham o fechamento
+  $("btn-pins")?.setAttribute("aria-expanded", "false");
+  $("btn-mentions")?.setAttribute("aria-expanded", "false");
+  $("search-input")?.setAttribute("aria-expanded", "false");
+  $("search-panel")?.setAttribute("aria-busy", "false");
+}
+let lastSearchAnnounced = "";
+function syncSearchPanelA11y(busy, announcement) {
+  const panel = $("search-panel");
+  const input = $("search-input");
+  const open = panel && !panel.classList.contains("hidden");
+  if (panel) panel.setAttribute("aria-busy", busy ? "true" : "false");
+  if (input) input.setAttribute("aria-expanded", open ? "true" : "false");
+  if (announcement && announcement !== lastSearchAnnounced) {
+    lastSearchAnnounced = announcement;
+    announce(announcement);
+  }
 }
 // Caixa de menções (2.5.0): últimas menções a mim no histórico do
 // servidor; clicar vai até a mensagem e marca como lida neste aparelho.
@@ -8541,12 +9098,12 @@ function renderMentionsPanel() {
           const isReply = item.is_reply || item.kind === "reply";
           const mutedChan = channelNotifyMode(state.notifyPrefs, item.channel_id) === "muted";
           return `
-      <div class="panel-item ${mentionIsUnread(item, readState) ? "mention-unread-item" : ""}${mutedChan ? " mention-muted-item" : ""}" data-mention-jump="${escapeHtml(item.message_id)}" tabindex="0" role="button" title="Ir até a mensagem — ${escapeHtml(item.author)} em #${escapeHtml(item.channel_name)}: ${escapeHtml(item.content || "[anexo]")}">
-        ${avatarHtml(item.author)}
+      <div class="panel-item ${mentionIsUnread(item, readState) ? "mention-unread-item" : ""}${mutedChan ? " mention-muted-item" : ""}" title="Ir até a mensagem — ${escapeHtml(item.author)} em #${escapeHtml(item.channel_name)}: ${escapeHtml(item.content || "[anexo]")}">
+        <button type="button" class="row-primary" tabindex="-1" data-mention-jump="${escapeHtml(item.message_id)}" aria-label="Ir até a mensagem de ${escapeHtml(item.author)}">${avatarHtml(item.author)}
         <div class="p-body">
           <div class="p-head"><b>${escapeHtml(item.author)}</b> ${isReply ? "respondeu você" : item.kind === "everyone" ? "mencionou @todos" : item.kind === "role" ? "mencionou seu cargo" : "mencionou você"} em ${item.channel_kind === "voice" ? "🔊" : "#"}${escapeHtml(item.channel_name)} · ${formatTime(item.timestamp)}${isReply ? ' <span class="mention-kind">↩ resposta</span>' : ""}${mutedChan ? ' <span class="mention-kind" title="Canal silenciado para você">🔕</span>' : ""}${mentionIsUnread(item, readState) ? ' <span class="mention-new">nova</span>' : ""}</div>
           <div class="p-text">${escapeHtml(item.content || "[anexo]")}</div>
-        </div>
+        </div></button>
       </div>`;
         }).join("")
       : `<div class="empty-state compact panel-empty-state">
@@ -8578,6 +9135,7 @@ function renderMentionsPanel() {
       }
     }));
   restorePanelState(panel, cap); // 2.17.0 (item 24)
+  wireRovingList(panel, ".panel-item");
 }
 function updatePinsUi() {
   const n = state.dmCurrent
@@ -8618,20 +9176,20 @@ function renderPinsPanel() {
     </div>`;
   panel.innerHTML = `<h4>${title}</h4>` +
     (items.length ? items.map(({ id, message: m }) => m ? `
-      <div class="panel-item" data-jump="${escapeHtml(m.id)}" tabindex="0" role="button" title="Ir até a mensagem de ${escapeHtml(messageAuthorName(m))}">
-        ${avatarHtml(messageAuthorName(m))}
+      <div class="panel-item" title="Ir até a mensagem de ${escapeHtml(messageAuthorName(m))}">
+        <button type="button" class="row-primary" tabindex="-1" data-jump="${escapeHtml(m.id)}" aria-label="Ir até a mensagem de ${escapeHtml(messageAuthorName(m))}">${avatarHtml(messageAuthorName(m))}
         <div class="p-body">
           <div class="p-head"><b>${escapeHtml(messageAuthorName(m))}</b> · ${formatTime(m.timestamp)}</div>
           <div class="p-text" title="${escapeHtml(m.content || (m.attachment ? "[anexo: " + m.attachment.name + "]" : ""))}">${escapeHtml(m.content || (m.attachment ? "[anexo: " + m.attachment.name + "]" : ""))}</div>
-        </div>
-        <button class="p-unpin" data-unpin="${escapeHtml(m.id)}" title="Desafixar">✕</button>
+        </div></button>
+        <button class="p-unpin" tabindex="-1" data-unpin="${escapeHtml(m.id)}" title="Desafixar">✕</button>
       </div>` : `
       <div class="panel-item pin-missing">
         <div class="p-body">
           <div class="p-head"><b>Mensagem fixada antiga</b></div>
           <div class="p-text">O conteúdo não está no histórico carregado aqui (servidor antigo ou mensagem fora do histórico guardado). Dá para desafixar pelo ✕.</div>
         </div>
-        <button class="p-unpin" data-unpin="${escapeHtml(id)}" title="Desafixar">✕</button>
+        <button class="p-unpin" tabindex="-1" data-unpin="${escapeHtml(id)}" title="Desafixar">✕</button>
       </div>`).join("")
       : empty);
   panel.querySelectorAll("[data-jump]").forEach((el) =>
@@ -8663,16 +9221,19 @@ function renderPinsPanel() {
       if (!sent) toast("Sem conexão — não deu para desafixar agora.");
     }));
   restorePanelState(panel, cap); // 2.17.0 (item 24)
+  wireRovingList(panel, ".panel-item");
 }
 // Item 67: busca na DM nunca fica "Buscando…" para sempre — prazo de
 // 8s por tentativa, até 3 tentativas, depois aviso com botão. Trocar
 // de conversa/consulta ou fechar o painel cancela o retry.
+let dmSearchGeneration = 0;
 function startDmSearch(nick, query, attempt = 1) {
   const panel = $("search-panel");
   if (state.dmSearch && state.dmSearch.timer)
     clearTimeout(state.dmSearch.timer);
   const entry = { nick, query, messages: [], pending: true,
-                  attempt, failed: false, timer: null };
+                  attempt, failed: false, timer: null,
+                  generation: ++dmSearchGeneration }; // 2.20.0 (19)
   state.dmSearch = entry;
   if (!send({ event: "search_dm", to: nick, query })) {
     entry.pending = false;
@@ -8681,12 +9242,14 @@ function startDmSearch(nick, query, attempt = 1) {
       <p class="panel-empty">Confira a conexão e tente de novo.
       <button class="btn-small" data-search-retry>Tentar de novo</button></p>`;
     panel.classList.remove("hidden");
+    syncSearchPanelA11y(false, "Sem conexão para buscar agora.");
     panel.querySelector("[data-search-retry]")
       ?.addEventListener("click", () => startDmSearch(nick, query, 1));
     return;
   }
   panel.innerHTML = `<h4>🔍 Buscando na conversa com @${escapeHtml(nick)}…${attempt > 1 ? ` (tentativa ${attempt} de ${DM_SEARCH_MAX_ATTEMPTS})` : ""}</h4>`;
   panel.classList.remove("hidden");
+  syncSearchPanelA11y(true, "Buscando na conversa…");
   entry.timer = setTimeout(() => {
     if (state.dmSearch !== entry || !entry.pending) return;
     const stillHere = state.dmCurrent &&
@@ -8705,6 +9268,7 @@ function startDmSearch(nick, query, attempt = 1) {
       <p class="panel-empty">O servidor não devolveu os resultados desta conversa (conexão?). Nada foi perdido.
       <button class="btn-small" data-search-retry>Tentar de novo</button></p>`;
     panel.classList.remove("hidden");
+    syncSearchPanelA11y(false, "A busca não respondeu.");
     panel.querySelector("[data-search-retry]")
       ?.addEventListener("click", () => startDmSearch(nick, query, 1));
   }, DM_SEARCH_TIMEOUT_MS);
@@ -8713,7 +9277,12 @@ function renderSearchPanel(forceRefresh = false) {
   const panel = $("search-panel");
   const cap = capturePanelState(panel); // 2.17.0 (item 24)
   const query = $("search-input").value.trim();
-  if (query.length < 2) { panel.classList.add("hidden"); return; }
+  if (query.length < 2) {
+    panel.classList.add("hidden");
+    lastSearchAnnounced = "";
+    syncSearchPanelA11y(false);
+    return;
+  }
   if (state.dmCurrent) {
     // busca na DM é no servidor (search_dm); cache por conversa+consulta
     const cached = !forceRefresh && state.dmSearch &&
@@ -8727,6 +9296,7 @@ function renderSearchPanel(forceRefresh = false) {
     if (cached.pending) {
       panel.innerHTML = `<h4>🔍 Buscando na conversa com @${escapeHtml(state.dmCurrent)}…${cached.attempt > 1 ? ` (tentativa ${cached.attempt} de ${DM_SEARCH_MAX_ATTEMPTS})` : ""}</h4>`;
       panel.classList.remove("hidden");
+      syncSearchPanelA11y(true, "Buscando na conversa…");
       restorePanelState(panel, cap);
       return;
     }
@@ -8735,6 +9305,7 @@ function renderSearchPanel(forceRefresh = false) {
         <p class="panel-empty">O servidor não devolveu os resultados desta conversa (conexão?). Nada foi perdido.
         <button class="btn-small" data-search-retry>Tentar de novo</button></p>`;
       panel.classList.remove("hidden");
+      syncSearchPanelA11y(false, "A busca não respondeu.");
       panel.querySelector("[data-search-retry]")
         ?.addEventListener("click", () =>
           startDmSearch(state.dmCurrent, query, 1));
@@ -8745,8 +9316,8 @@ function renderSearchPanel(forceRefresh = false) {
     panel.innerHTML =
       `<h4>🔍 ${results.length} resultado(s) na conversa com @${escapeHtml(state.dmCurrent)}</h4>` +
       (results.length ? results.map((m) => `
-        <div class="panel-item" data-jump="${escapeHtml(m.id)}" tabindex="0" role="button" title="Ir até a mensagem de ${escapeHtml(messageAuthorName(m))}">
-          ${avatarHtml(messageAuthorName(m))}
+        <div class="panel-item" title="Ir até a mensagem de ${escapeHtml(messageAuthorName(m))}">
+          <button type="button" class="row-primary" tabindex="-1" data-jump="${escapeHtml(m.id)}" aria-label="Ir até a mensagem de ${escapeHtml(messageAuthorName(m))}">${avatarHtml(messageAuthorName(m))}
           <div class="p-body">
             <div class="p-head"><b>${escapeHtml(messageAuthorName(m))}</b> · ${formatTime(m.timestamp)}</div>
             <div class="p-text">${m.content ? highlightSnippet(m.content, query)
@@ -8755,33 +9326,38 @@ function renderSearchPanel(forceRefresh = false) {
         </div>`).join("")
         : `<p class="panel-empty">Nada encontrado nesta conversa para “${escapeHtml(query)}”.</p>`);
     panel.classList.remove("hidden");
+    syncSearchPanelA11y(false,
+      `${results.length} resultado(s) na conversa.`);
     panel.querySelectorAll("[data-jump]").forEach((el) =>
       el.addEventListener("click", () => {
         closeHeadPanels();
         jumpToDmMessage(state.dmCurrent, el.dataset.jump);
       }));
     restorePanelState(panel, cap); // 2.17.0 (item 24)
+  wireRovingList(panel, ".panel-item");
     return;
   }
   const chan = channelById(state.currentChannel);
   const results = searchMessages(state.messages[state.currentChannel] || [], query);
   panel.innerHTML = `<h4>🔍 ${results.length} resultado(s) em #${escapeHtml(chan ? chan.name : "")}</h4>` +
     (results.length ? results.map((m) => `
-      <div class="panel-item" data-jump="${escapeHtml(m.id)}" tabindex="0" role="button" title="Ir até a mensagem de ${escapeHtml(messageAuthorName(m))}">
-        ${avatarHtml(m.author)}
+      <div class="panel-item" title="Ir até a mensagem de ${escapeHtml(messageAuthorName(m))}">
+        <button type="button" class="row-primary" tabindex="-1" data-jump="${escapeHtml(m.id)}" aria-label="Ir até a mensagem de ${escapeHtml(m.author)}">${avatarHtml(m.author)}
         <div class="p-body">
           <div class="p-head"><b>${escapeHtml(m.author)}</b> · ${formatTime(m.timestamp)}</div>
           <div class="p-text">${highlightSnippet(m.content, query)}</div>
-        </div>
+        </div></button>
       </div>`).join("")
       : `<p class="panel-empty">Nada encontrado neste canal para “${escapeHtml(query)}”.</p>`);
   panel.classList.remove("hidden");
+  syncSearchPanelA11y(false, `${results.length} resultado(s) no canal.`);
   panel.querySelectorAll("[data-jump]").forEach((el) =>
     el.addEventListener("click", () => {
       closeHeadPanels();
       jumpToMessage(state.currentChannel, el.dataset.jump);
     }));
   restorePanelState(panel, cap); // 2.17.0 (item 24)
+  wireRovingList(panel, ".panel-item");
 }
 
 // Recusa do servidor pedindo confirmação de massa (item 48): usa o
@@ -9284,17 +9860,17 @@ function openEmojiPanel(x, y, onPick) {
       if (emojiPickCallback) emojiPickCallback(picked === ":fst:" && onPick.reaction ? "fst-logo" : picked);
     });
     btn.addEventListener("keydown", (e) => {
-      const cols = Math.max(1, Math.round(panel.clientWidth / 44));
-      let next = null;
-      if (e.key === "ArrowRight") next = i + 1;
-      else if (e.key === "ArrowLeft") next = i - 1;
-      else if (e.key === "ArrowDown") next = i + cols;
-      else if (e.key === "ArrowUp") next = i - cols;
-      else if (e.key === "Home") next = 0;
-      else if (e.key === "End") next = btns.length - 1;
-      if (next === null) return;
+      // 2.20.0 (65): colunas reais da grade deste emoji (mesma
+      // linha = mesmo offsetTop), não estimativa por largura
+      const grid = btn.closest(".emoji-grid");
+      const gridBtns = grid ? [...grid.querySelectorAll("[data-emoji]")] : btns;
+      const firstTop = gridBtns[0] ? gridBtns[0].offsetTop : btn.offsetTop;
+      const cols = Math.max(1,
+        gridBtns.filter((b) => b.offsetTop === firstTop).length);
+      const next = emojiGridNextIndex(i, e.key, cols, btns.length);
+      if (next < 0) return;
       e.preventDefault();
-      const target = btns[clamp(next, 0, btns.length - 1)];
+      const target = btns[next];
       btns.forEach((b) => { b.tabIndex = -1; });
       target.tabIndex = 0;
       target.focus();
@@ -9371,6 +9947,11 @@ function closeAutocomplete() {
   autocomplete = null;
   const box = $("autocomplete-box");
   if (box) box.classList.add("hidden");
+  const input = $("msg-input");
+  if (input) {
+    input.setAttribute("aria-expanded", "false");
+    input.setAttribute("aria-activedescendant", "");
+  }
 }
 function updateAutocomplete() {
   const input = $("msg-input");
@@ -9385,10 +9966,14 @@ function updateAutocomplete() {
     ? Math.min(autocomplete.index, items.length - 1) : 0;
   autocomplete = { ctx, items, index: keepIndex };
   box.innerHTML = items.map((it, i) =>
-    `<button type="button" class="ac-item ${i === keepIndex ? "active" : ""}" data-ac="${i}" tabindex="-1">
+    `<div class="ac-item ${i === keepIndex ? "active" : ""}" data-ac="${i}"
+       id="ac-option-${i}" role="option"
+       aria-selected="${i === keepIndex ? "true" : "false"}">
        <span>${escapeHtml(it.label)}</span>${it.hint ? `<small>${escapeHtml(it.hint)}</small>` : ""}
-     </button>`).join("");
+     </div>`).join("");
   box.classList.remove("hidden");
+  input.setAttribute("aria-expanded", "true");
+  input.setAttribute("aria-activedescendant", "ac-option-" + keepIndex);
   box.querySelectorAll("[data-ac]").forEach((btn) =>
     btn.addEventListener("mousedown", (e) => {
       e.preventDefault();
@@ -9481,6 +10066,7 @@ function openProfileCard(name) {
         <button class="btn-small" data-pc="close">Fechar</button>
       </div>
     </div>`;
+  wireSpoilers($("profile-card"));
   closeDrawerForOverlay("modal");
   $("profile-modal").classList.remove("hidden");
   $("profile-card").querySelectorAll("[data-pc]").forEach((btn) =>
@@ -9521,6 +10107,7 @@ function maybeShowRules() {
   closeDrawerForOverlay("rules");
   $("rules-title").textContent = "📜 Regras do " + (srv.name || "servidor");
   $("rules-text").innerHTML = renderContent(srv.rules_text);
+  wireSpoilers($("rules-text"));
   modal.classList.remove("hidden");
   return true;
 }
@@ -10176,10 +10763,17 @@ function renderSoundboard() {
       if (!voice.channelId) { toast("Entre num canal de voz para usar o soundboard."); return; }
       send({ event: "soundboard", sound: btn.dataset.sb });
     }));
+  wireRovingGrid($("soundboard-grid"), "[data-sb]");
 }
 
 // --- foto de perfil: recorta quadrado e reduz p/ 256px no navegador ---
+// 2.20.0 (60): geração — upload velho não sobrescreve o novo nem
+// aplica no perfil se o apelido trocou no meio.
+const avatarUploadGate = createGenerationGate();
+const bannerUploadGate = createGenerationGate();
 async function uploadAvatarFile(file) {
+  const generation = avatarUploadGate.begin();
+  const nickAtStart = state.name;
   const url = URL.createObjectURL(file);
   try {
     const img = await new Promise((res, rej) => {
@@ -10197,6 +10791,8 @@ async function uploadAvatarFile(file) {
     const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.85));
     if (!blob) throw new Error("Não consegui preparar a foto neste navegador.");
     const up = await uploadBlob(blob, "foto.jpg", true);
+    if (!avatarUploadGate.isCurrent(generation) ||
+        state.name !== nickAtStart) return;
     if (!state.profile) state.profile = { avatar: null, status: "online", activity: "" };
     state.profile.avatar = up.url;
     state.profiles[state.name.toLowerCase()] = state.profile;
@@ -10204,12 +10800,16 @@ async function uploadAvatarFile(file) {
     refreshAvatarPreview();
     toast("📸 Foto de perfil atualizada.");
   } catch (e) {
-    toast("📸 " + (e.message || "Não consegui enviar a foto."), 6000);
+    if (avatarUploadGate.isCurrent(generation) &&
+        state.name === nickAtStart)
+      toast("📸 " + (e.message || "Não consegui enviar a foto."), 6000);
   } finally {
     URL.revokeObjectURL(url);
   }
 }
 async function uploadBannerFile(file) {
+  const generation = bannerUploadGate.begin();
+  const nickAtStart = state.name;
   const url = URL.createObjectURL(file);
   try {
     const img = await new Promise((res, rej) => {
@@ -10237,13 +10837,17 @@ async function uploadBannerFile(file) {
       body: blob,
     }, "banner");
     if (!ok) throw new Error(data.error || ("O servidor recusou o banner (erro " + status + ")."));
+    if (!bannerUploadGate.isCurrent(generation) ||
+        state.name !== nickAtStart) return;
     if (!state.profile) state.profile = { avatar: null, status: "online", activity: "" };
     state.profile.banner = data.url;
     state.profiles[state.name.toLowerCase()] = state.profile;
     refreshBannerPreview();
     toast("🖼️ Banner do perfil atualizado.");
   } catch (e) {
-    toast("🖼️ " + (e.message || "Não consegui enviar o banner."), 6000);
+    if (bannerUploadGate.isCurrent(generation) &&
+        state.name === nickAtStart)
+      toast("🖼️ " + (e.message || "Não consegui enviar o banner."), 6000);
   } finally {
     URL.revokeObjectURL(url);
   }
@@ -10419,6 +11023,12 @@ function setAdminTab(tab) {
     if (pane) pane.classList.toggle("hidden", name !== tab);
   }
   if (tab === "log" || tab === "sessions" || tab === "invites") requestAdminSnapshot(); // fresco ao abrir
+  const nav = document.querySelector(".admin-nav");
+  syncTablist(nav, "[data-admin-tab]");
+  const activeBtn = document.querySelector(
+    `[data-admin-tab="${tab}"]`);
+  if (activeBtn)
+    activeBtn.scrollIntoView({ block: "nearest", inline: "nearest" });
   requestAnimationFrame(() => { updateAdminScrollHint(); updateAdminTabsHint(); });
 }
 function clearAdminPasswordFields() {
@@ -10529,10 +11139,33 @@ function adminEditableFields() {
 }
 function captureAdminEdits() {
   const out = new Map();
+  const modal = $("admin-modal");
+  const content = modal && modal.querySelector(".admin-content");
+  const nav = modal && modal.querySelector(".admin-nav");
+  out.scrollTop = content ? content.scrollTop : 0;
+  out.navScrollLeft = nav ? nav.scrollLeft : 0;
+  out.navScrollTop = nav ? nav.scrollTop : 0;
+  // 2.20.0 (59): foco de qualquer focável (botão/select/campo)
+  const active = document.activeElement;
+  if (modal && active && modal.contains(active) && active !== modal) {
+    out.focusDesc = {
+      id: active.id || "",
+      tag: active.tagName,
+      dataset: { ...(active.dataset || {}) },
+      ariaLabel: active.getAttribute && active.getAttribute("aria-label") || "",
+      text: (active.textContent || "").trim().slice(0, 80),
+    };
+  }
   for (const el of adminEditableFields()) {
-    // select de ação imediata (cargo da pessoa, mover, categoria do
-    // canal) não restaura: se o servidor recusou, o valor dele manda
-    if (el.tagName === "SELECT") continue;
+    // select de ação imediata não restaura VALOR (servidor manda),
+    // mas o foco volta para ele (59)
+    if (el.tagName === "SELECT") {
+      if (document.activeElement === el) {
+        const key = adminEditKey(adminFieldDesc(el));
+        if (key) out.set(key, { focused: true, focusOnly: true });
+      }
+      continue;
+    }
     const focused = document.activeElement === el;
     if (!focused && !el.dataset.adminDirty) continue;
     const key = adminEditKey(adminFieldDesc(el));
@@ -10549,11 +11182,15 @@ function captureAdminEdits() {
   return out;
 }
 function restoreAdminEdits(captured) {
-  if (!captured || !captured.size) return;
+  if (!captured) return;
   for (const el of adminEditableFields()) {
     const key = adminEditKey(adminFieldDesc(el));
     if (!key || !captured.has(key)) continue;
     const saved = captured.get(key);
+    if (saved.focusOnly) {
+      if (document.activeElement !== el) el.focus({ preventScroll: true });
+      continue;
+    }
     const decision = adminRestoreDecision(saved,
       { value: el.value, checked: !!el.checked });
     if (decision.restore) {
@@ -10565,11 +11202,48 @@ function restoreAdminEdits(captured) {
       delete el.dataset.adminDirty; // já bate com o servidor
     }
     if (saved.focused && document.activeElement !== el) {
-      el.focus();
+      el.focus({ preventScroll: true });
       if (saved.selectionStart !== null && typeof el.setSelectionRange === "function") {
         try { el.setSelectionRange(saved.selectionStart, saved.selectionEnd); } catch {}
       }
     }
+  }
+}
+function restoreAdminFocusAndScroll(captured) {
+  if (!captured) return;
+  const modal = $("admin-modal");
+  if (!modal) return;
+  const desc = captured.focusDesc;
+  if (desc && !modal.contains(document.activeElement)) {
+    const candidates = [...modal.querySelectorAll(
+      "button, [href], input, select, textarea, [tabindex]")]
+      .filter(isVisibleFocusable);
+    const match = candidates.find((el) => desc.id && el.id === desc.id) ||
+      candidates.find((el) => el.tagName === desc.tag &&
+        Object.entries(desc.dataset || {}).length &&
+        Object.entries(desc.dataset).every(([k, v]) =>
+          el.dataset[k] === v)) ||
+      candidates.find((el) => el.tagName === desc.tag &&
+        desc.ariaLabel &&
+        el.getAttribute("aria-label") === desc.ariaLabel) ||
+      candidates.find((el) => el.tagName === desc.tag && desc.text &&
+        (el.textContent || "").trim().slice(0, 80) === desc.text);
+    if (match) match.focus({ preventScroll: true });
+    else {
+      const pane = modal.querySelector(
+        ".admin-pane:not(.hidden), [role='tabpanel']:not(.hidden)");
+      if (pane) pane.focus({ preventScroll: true });
+    }
+  }
+  const content = modal.querySelector(".admin-content");
+  const nav = modal.querySelector(".admin-nav");
+  if (content && typeof captured.scrollTop === "number")
+    content.scrollTop = captured.scrollTop;
+  if (nav) {
+    if (typeof captured.navScrollLeft === "number")
+      nav.scrollLeft = captured.navScrollLeft;
+    if (typeof captured.navScrollTop === "number")
+      nav.scrollTop = captured.navScrollTop;
   }
 }
 function trackAdminDirty() {
@@ -10587,7 +11261,7 @@ function trackAdminDirty() {
   modal.addEventListener("change", mark);
 }
 function renderAdmin() {
-  if (!adminIsOpen()) return;
+  if (!adminIsOpen()) { pendingAdminEdits = null; return; }
   trackAdminDirty();
   const snap = state.admin;
   // edição em andamento: a captura do handler do snapshot (chaves do
@@ -10606,6 +11280,7 @@ function renderAdmin() {
   renderAdminLog(snap);
   if (state.isOwner) { renderAdminInvites(snap); renderAdminSessions(snap); renderAdminServer(snap); }
   restoreAdminEdits(edits);
+  restoreAdminFocusAndScroll(edits); // 2.20.0 (59)
   updateWelcomePreview();
 }
 function renderAdminOverview(snap) {
@@ -10755,7 +11430,7 @@ function renderAdminRoles(snap) {
       : "só visual — sem permissão";
     return `<div class="admin-row">
       <div class="admin-main">
-        <b style="color:${escapeHtml(r.color)}">${escapeHtml(r.name)}</b>
+        <b style="color:${escapeHtml(readableRoleColor(r.color))}">${escapeHtml(r.name)}</b>
         <span class="admin-tag">${counts[r.id] || 0} pessoa(s)</span>
         <span class="admin-tag" title="Posição na hierarquia: maior = mais alto; moderador só age em quem está abaixo">🪜 posição ${r.position || 0}</span>
         <small>${escapeHtml(permText)}</small>
@@ -10953,7 +11628,7 @@ function chanPermCheckboxesHtml(snap, index, kind, selected) {
   if (!roles.length)
     return `<small class="set-sub">Nenhum cargo criado ainda — crie na aba Cargos para restringir.</small>`;
   return `<div class="perm-grid">` + roles.map((r) =>
-    `<label class="set-check"><input type="checkbox" data-chan-perm="${kind}" data-chan-index="${index}" value="${escapeHtml(r.id)}" ${sel.has(r.id) ? "checked" : ""}> <span style="color:${escapeHtml(r.color)}">${escapeHtml(r.name)}</span></label>`
+    `<label class="set-check"><input type="checkbox" data-chan-perm="${kind}" data-chan-index="${index}" value="${escapeHtml(r.id)}" ${sel.has(r.id) ? "checked" : ""}> <span style="color:${escapeHtml(readableRoleColor(r.color))}">${escapeHtml(r.name)}</span></label>`
   ).join("") + `</div>`;
 }
 function channelPermEditorHtml(snap, c, index) {
@@ -11225,7 +11900,7 @@ function renderAdminSessions(snap) {
       <div class="admin-row${e.new_device ? " login-new-device" : ""}">
         <div class="admin-main"><b>${escapeHtml(e.name)}</b>${e.new_device ? `<span class="admin-tag danger-tag">⚠️ aparelho novo</span>` : ""}
           <small>${escapeHtml(fmtOwnerWhen(e.timestamp))} · ${escapeHtml(e.device || "?")} · IP ${escapeHtml(e.ip_masked || "?")}</small>
-        </div>
+        </div></button>
       </div>`).join("")
       : `<p class="set-sub empty-note">Nenhuma entrada registrada ainda.</p>`;
   }
@@ -11612,13 +12287,14 @@ function setupMicPipeline(rawStream) {
   startMeterLoop();
 }
 
+let micRmsBuffer = null;
 function micRms() {
   if (!voice.micAnalyser) return 0;
-  const data = new Uint8Array(voice.micAnalyser.fftSize);
-  voice.micAnalyser.getByteTimeDomainData(data);
-  let sum = 0;
-  for (const v of data) { const x = (v - 128) / 128; sum += x * x; }
-  return Math.sqrt(sum / data.length);
+  // 2.20.0 (64): buffer reutilizado + stride (sem alocar por tick)
+  if (!micRmsBuffer || micRmsBuffer.length !== voice.micAnalyser.fftSize)
+    micRmsBuffer = new Uint8Array(voice.micAnalyser.fftSize);
+  voice.micAnalyser.getByteTimeDomainData(micRmsBuffer);
+  return speakingRms(micRmsBuffer, 4);
 }
 function vadThreshold() {
   // sensibilidade 0..100 -> limiar de RMS (mais sensível = limiar menor)
@@ -13078,8 +13754,10 @@ function setupRemoteAnalyser(peer, stream) {
     peer.analyser = analyser;
   } catch {}
 }
+let speakingTick = 0;
 setInterval(() => {
   if (!voice.channelId || !voice.peers.size) return; // item 75
+  speakingTick++;
   let changed = false;
   for (const peer of voice.peers.values()) {
     if (!peer.analyser) {
@@ -13091,14 +13769,18 @@ setInterval(() => {
     if (!peer.analyserData ||
         peer.analyserData.length !== peer.analyser.fftSize)
       peer.analyserData = new Uint8Array(peer.analyser.fftSize);
-    peer.analyser.getByteTimeDomainData(peer.analyserData);
-    const rms = speakingRms(peer.analyserData);
-    const speaking = rms > 0.015 && !voice.deafened && !voice.afkMuted &&
-      !isServerSilenced(userById(peer.id));
+    // 2.20.0 (64): ensurdecido nem lê o analisador; stride 4
+    let speaking = false;
+    if (!voice.deafened && !voice.afkMuted &&
+        !isServerSilenced(userById(peer.id))) {
+      peer.analyser.getByteTimeDomainData(peer.analyserData);
+      speaking = speakingRms(peer.analyserData, 4) > 0.015;
+    }
     if (speaking !== peer.speaking) { peer.speaking = speaking; changed = true; }
   }
   if (changed) updateSpeakingUi();
-  updateDucking(); // alguém falando abaixa tela/YouTube (item 49)
+  // 2.20.0 (64): ducking só quando muda ou 1x/s p/ hangover soltar
+  if (changed || speakingTick % 11 === 0) updateDucking();
 }, 90);
 
 // Bolinha de qualidade da conexão com aquela pessoa (verde/amarelo/vermelho;
@@ -13622,6 +14304,7 @@ function renderVoiceTiles() {
   const focusedTile = !!layout.focusedKey && layout.focusedKey !== "yt";
   grid.classList.toggle("focused", focusedTile);
   grid.classList.toggle("focused-solo", focusedTile && cards.length === 1);
+  wireRovingList(grid, ".tile");
   updateLayout();
   updateSpeakingUi();
 }
@@ -13704,29 +14387,29 @@ function createTileEl(c, shape, shapeKey) {
     : shape === "video" ? `<span class="tile-badge">${escapeHtml(c.badge)}</span>` : "";
   // item 5: pílula só nome + parar (quando há) + ⋯ — volumes,
   // diagnóstico e tela cheia moram no menu da pessoa (.tile-menu)
-  const foot = `<div class="tile-foot"><span class="tname" tabindex="0" role="button" aria-haspopup="menu" aria-label="Opções de ${escapeHtml(c.name)}"></span>${
+  const foot = `<div class="tile-foot"><button type="button" class="tname" tabindex="-1" aria-haspopup="menu" aria-label="Opções de ${escapeHtml(c.name)}"></button>${
     shape === "video" && !c.isMe
-      ? `<button class="watch-btn" data-unwatch title="Parar de assistir (só para você; dá para reabrir)" aria-label="Parar de assistir ${escapeHtml(c.name)}">${icon("stop", "ic-inline")} Parar</button>` : ""
+      ? `<button class="watch-btn" tabindex="-1" data-unwatch title="Parar de assistir (só para você; dá para reabrir)" aria-label="Parar de assistir ${escapeHtml(c.name)}">${icon("stop", "ic-inline")} Parar</button>` : ""
   }${
     shape === "video" && c.isMe && c.kind === "screen"
-      ? `<button class="watch-btn stop-live" data-stop-live title="Encerrar sua transmissão de tela para todo mundo" aria-label="Parar transmissão">${icon("stop", "ic-inline")} Parar</button>` : ""
-  }<button class="tile-more-btn tile-menu-btn" data-tile-menu aria-label="Opções de ${escapeHtml(c.name)}" aria-haspopup="menu">⋯</button></div>`;
+      ? `<button class="watch-btn stop-live" tabindex="-1" data-stop-live title="Encerrar sua transmissão de tela para todo mundo" aria-label="Parar transmissão">${icon("stop", "ic-inline")} Parar</button>` : ""
+  }<button class="tile-more-btn tile-menu-btn" tabindex="-1" data-tile-menu aria-label="Opções de ${escapeHtml(c.name)}" aria-haspopup="menu">⋯</button></div>`;
   const iceHtml = `<div class="ice-warn hidden"></div>`;
   if (shape === "not" || shape === "pending") {
     el.innerHTML = `${badgeHtml}<img class="tile-preview hidden" alt="Prévia da transmissão">
       <span class="tile-avatar-slot"></span>
       <div class="not-watching-label"></div>
       ${shape === "pending"
-        ? `<button class="watch-again" data-cancel-watch title="Cancelar: voltar para a prévia sem assistir">⏳ Conectando à transmissão… (clique para cancelar)</button>`
-        : `<button class="watch-again" data-watch>▶ Assistir ${c.kind === "screen" ? "transmissão" : "câmera"}</button>`}
+        ? `<button class="watch-again" tabindex="-1" data-cancel-watch title="Cancelar: voltar para a prévia sem assistir">⏳ Conectando à transmissão… (clique para cancelar)</button>`
+        : `<button class="watch-again" tabindex="-1" data-watch>▶ Assistir ${c.kind === "screen" ? "transmissão" : "câmera"}</button>`}
       ${iceHtml}${foot}`;
   } else if (shape === "video") {
     el.innerHTML = `<video autoplay playsinline muted></video>${badgeHtml}${iceHtml}${foot}`;
   } else {
     el.innerHTML = `<span class="tile-avatar-slot"></span>${iceHtml}${foot}`;
   }
-  el.tabIndex = 0;
-  el.setAttribute("role", "button");
+  el.tabIndex = -1;
+  el.setAttribute("role", "group");
   el.addEventListener("keydown", (e) => {
     if (e.target !== el) return;
     if (e.key !== "Enter" && e.key !== " ") return;
@@ -13806,12 +14489,6 @@ function createTileEl(c, shape, shapeKey) {
   const tnameEl = el.querySelector(".tname");
   if (tnameEl) {
     tnameEl.addEventListener("click", (e) => {
-      e.stopPropagation();
-      openMenuFrom(tnameEl);
-    });
-    tnameEl.addEventListener("keydown", (e) => {
-      if (e.key !== "Enter" && e.key !== " ") return;
-      e.preventDefault();
       e.stopPropagation();
       openMenuFrom(tnameEl);
     });
@@ -14888,10 +15565,23 @@ function attachScrollHint(scroller, host) {
   const update = () => {
     queued = false;
     const rest = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
-    const hasMore = rest > 24;
-    host.classList.toggle("has-more", hasMore);
-    hint.tabIndex = hasMore ? 0 : -1; // invisível não entra no Tab
-    hint.setAttribute("aria-hidden", hasMore ? "false" : "true");
+    // 2.20.0 (57): display:none real (lista do celular) também
+    // tira do Tab/leitor; foco nunca fica no hint invisível
+    const plan = scrollHintPlan({
+      rest,
+      displayNone: getComputedStyle(hint).display === "none",
+      focused: document.activeElement === hint,
+    });
+    host.classList.toggle("has-more", plan.visible);
+    hint.tabIndex = plan.tabIndex;
+    hint.setAttribute("aria-hidden", plan.ariaHidden ? "true" : "false");
+    if (plan.moveFocus) {
+      const target = scroller.querySelector(
+        "button, [href], input, select, textarea, [tabindex='0']");
+      if (target) target.focus();
+      else if (scroller.tabIndex >= 0) scroller.focus();
+      else hint.blur();
+    }
   };
   const queue = () => { if (!queued) { queued = true; requestAnimationFrame(update); } };
   hint.addEventListener("click", () => {
@@ -15020,8 +15710,11 @@ function montarNavConfiguracoesInner(scroll) {
   categorias.forEach(([rotulo, titulos, icone, resumo], i) => {
     const painel = document.createElement("section");
     painel.className = "settings-pane" + (i === 0 ? "" : " hidden");
+    painel.id = "settings-pane-" + i;
+    painel.tabIndex = 0;
     painel.setAttribute("role", "tabpanel"); // Etapa A (68)
     painel.setAttribute("aria-label", rotulo);
+    painel.setAttribute("aria-labelledby", "settings-tab-" + i);
     const titulo = document.createElement("h3");
     titulo.className = "settings-pane-title";
     titulo.textContent = rotulo;
@@ -15076,7 +15769,10 @@ function montarNavConfiguracoesInner(scroll) {
     btn.type = "button";
     btn.className = "settings-nav-item" + (i === 0 ? " active" : "");
     btn.dataset.settingsTab = rotulo;
+    btn.id = "settings-tab-" + i;
+    btn.tabIndex = i === 0 ? 0 : -1;
     btn.setAttribute("role", "tab"); // Etapa A (68)
+    btn.setAttribute("aria-controls", "settings-pane-" + i);
     btn.setAttribute("aria-selected", i === 0 ? "true" : "false");
     // desktop mostra só o rótulo; a lista do celular mostra ícone,
     // resumo e setinha (prévia item 11) — CSS decide
@@ -15093,6 +15789,7 @@ function montarNavConfiguracoesInner(scroll) {
       });
       btn.classList.add("active");
       btn.setAttribute("aria-selected", "true");
+      syncTablist(nav, ".settings-nav-item");
       conteudo.scrollTop = 0;
       settingsMobilePage = rotulo; // celular: lista -> página
       syncSettingsMobile();
@@ -15107,6 +15804,11 @@ function montarNavConfiguracoesInner(scroll) {
   });
   layout.append(nav, conteudo);
   scroll.replaceChildren(layout);
+  // 2.20.0 (54): setas andam; no celular só movem o foco na lista
+  // (Enter abre a página), no desktop ativam a aba.
+  wireTablist(nav, ".settings-nav-item", (tab) => {
+    if (!isMobileWidth()) tab.click();
+  });
   updateSettingsScrollHint = attachScrollHint(conteudo, layout);
 }
 
@@ -15291,13 +15993,12 @@ async function startMicTest(gen) {
     if (micTest && micTest.stream === stream) stopMicTest();
     return;
   }
+  const meterData = new Uint8Array(analyser.fftSize); // 2.20.0 (64)
   const timer = setInterval(() => {
-    const data = new Uint8Array(analyser.fftSize);
-    analyser.getByteTimeDomainData(data);
-    let sum = 0;
-    for (const v of data) { const x = (v - 128) / 128; sum += x * x; }
+    analyser.getByteTimeDomainData(meterData);
     const fill = $("mic-meter-fill");
-    if (fill) fill.style.width = clamp(Math.sqrt(sum / data.length) * 400, 0, 100) + "%";
+    if (fill) fill.style.width =
+      clamp(speakingRms(meterData, 4) * 400, 0, 100) + "%";
   }, 60);
   micTest.timer = timer;
   $("set-test-mic").textContent = "⏹ Parar teste de microfone";
@@ -15324,6 +16025,7 @@ function showSettingsApplied() {
   // cabeçalho no celular
   pill.classList.remove("hidden");
   pill.classList.add("show");
+  announce("Configuração aplicada."); // 2.20.0 (56)
   pill.setAttribute("aria-hidden", "false");
   clearTimeout(settingsAppliedTimer);
   settingsAppliedTimer = setTimeout(() => {
@@ -15651,12 +16353,16 @@ function showCallModal(title, subtitle, incoming) {
   // aceite não fica sobre a chamada; resetDmCall mostra de novo
   if (state.rulesPending) $("rules-modal").classList.add("hidden");
   $("call-avatar").innerHTML = callAvatarHtml(dmCall.peer || "?");
+  const wasOpen = !$("call-modal").classList.contains("hidden");
+  const titleChanged = $("call-title").textContent !== title;
   $("call-title").textContent = title;
   $("call-subtitle").textContent = subtitle;
   $("call-accept").classList.toggle("hidden", !incoming);
   $("call-accept-cam").classList.toggle("hidden", !incoming);
   $("call-hangup").textContent = incoming ? "Recusar" : "Desligar";
   $("call-modal").classList.remove("hidden");
+  // 2.20.0 (13): fase nova com modal já aberto anuncia sem roubar foco
+  if (wasOpen && titleChanged) announce(title + ". " + subtitle, true);
 }
 function hideCallModal() {
   $("call-modal").classList.add("hidden");
@@ -16425,6 +17131,7 @@ function init() {
     e.target.value = "";
   });
   $("set-avatar-clear").addEventListener("click", () => {
+    avatarUploadGate.invalidate(); // 2.20.0 (60)
     send({ event: "profile_update", avatar_clear: true });
     if (state.profile) state.profile.avatar = null;
     updateMyPanel(); refreshAvatarPreview(); renderMembers(); renderChannels();
@@ -16435,6 +17142,7 @@ function init() {
     e.target.value = "";
   });
   $("set-banner-clear").addEventListener("click", () => {
+    bannerUploadGate.invalidate(); // 2.20.0 (60)
     send({ event: "profile_update", banner_clear: true });
     if (state.profile) state.profile.banner = null;
     if (state.profiles[state.name.toLowerCase()])
@@ -16485,6 +17193,8 @@ function init() {
     $("admin-banner").classList.add("hidden"));
   document.querySelectorAll("[data-admin-tab]").forEach((btn) =>
     btn.addEventListener("click", () => setAdminTab(btn.dataset.adminTab)));
+  wireTablist(document.querySelector(".admin-nav"), "[data-admin-tab]",
+    (tab) => setAdminTab(tab.dataset.adminTab)); // 2.20.0 (54)
   document.querySelector(".admin-nav")?.addEventListener("scroll",
     updateAdminTabsHint, { passive: true });
   window.addEventListener("resize", updateAdminTabsHint);
@@ -16702,6 +17412,7 @@ function init() {
       closeDrawerForOverlay("head-panel");
       renderMentionsPanel();
       panel.classList.remove("hidden");
+      $("btn-mentions").setAttribute("aria-expanded", "true");
       if (!state.mentionsItems) requestMentionsWithRetry();
       else send({ event: "request_mentions" });
     }
@@ -16713,6 +17424,7 @@ function init() {
     if (opening) {
       closeDrawerForOverlay("head-panel");
       renderPinsPanel(); panel.classList.remove("hidden");
+      $("btn-pins").setAttribute("aria-expanded", "true");
     }
   });
   $("search-input").addEventListener("input", () => {
@@ -16722,6 +17434,7 @@ function init() {
   $("search-input").addEventListener("focus", () => renderSearchPanel(true));
   $("search-input").addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      e.stopPropagation(); // 2.20.0 (12): não reabre foco no global
       if (mobileSearchOpen) setMobileSearchOpen(false);
       else closeHeadPanels();
       e.target.blur();
@@ -16936,7 +17649,23 @@ function init() {
       });
       wrap.addEventListener("keydown", (e) => {
         const msg = e.target.closest && e.target.closest(".msg");
-        if (!msg || e.target !== msg) return;
+        if (!msg) return;
+        if (e.target.matches("input, textarea, select")) return;
+        if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+          const chain = [msg, ...msg.querySelectorAll(
+            "button, a[href], [tabindex]")]
+            .filter((el) => el === msg || isVisibleFocusable(el));
+          const at = chain.indexOf(document.activeElement);
+          if (at < 0) return;
+          e.preventDefault();
+          const next = chain[at + (e.key === "ArrowRight" ? 1 : -1)];
+          if (next) next.focus();
+          return;
+        }
+        if (!["ArrowDown", "ArrowUp", "Home", "End", "Enter", " "]
+            .includes(e.key)) return;
+        if ((e.key === "Enter" || e.key === " ") && e.target !== msg)
+          return;
         const msgs = [...wrap.querySelectorAll(".msg")];
         const idx = msgs.indexOf(msg);
         if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -17018,6 +17747,8 @@ function init() {
   // abas Palco | Chat do celular (item 2)
   $("seg-palco")?.addEventListener("click", () => setMobileStageChat("stage"));
   $("seg-chat")?.addEventListener("click", () => setMobileStageChat("chat"));
+  wireTablist($("mobile-stage-chat-seg"), "[role='tab']", (tab) =>
+    setMobileStageChat(tab.id === "seg-chat" ? "chat" : "stage"));
   // folha de ações da mensagem (item 8): tocar fora fecha
   $("msg-sheet-scrim")?.addEventListener("click", closeMsgSheet);
   $("msg-sheet-wrap")?.addEventListener("keydown", (e) => {
@@ -17052,56 +17783,66 @@ function init() {
   });
   window.addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || capturingShortcut) return;
-    if (!$("ask-modal").classList.contains("hidden")) {
-      $("ask-cancel").click(); return; // Etapa B (29)
-    }
-    if (!$("msg-sheet-wrap").classList.contains("hidden")) {
-      closeMsgSheet(); return;
-    }
-    if (mobileSearchOpen) { setMobileSearchOpen(false); return; }
-    if (!$("diag-modal").classList.contains("hidden")) {
-      closeVoiceDiag(); return;
-    }
-    if (!$("profile-modal").classList.contains("hidden")) {
-      $("profile-modal").classList.add("hidden"); return;
-    }
-    if (adminIsOpen()) { closeAdmin(); return; }
-    if (!$("settings-modal").classList.contains("hidden")) {
-      // celular: Esc na página volta para a lista antes de fechar
-      if (isMobileWidth() && settingsMobilePage) { settingsMobileBack(); return; }
-      closeSettings(); return;
-    }
-    if (!$("channel-modal").classList.contains("hidden")) { $("channel-modal").classList.add("hidden"); return; }
-    if (!$("soundboard-panel").classList.contains("hidden")) { setSoundboardOpen(false); return; }
-    if (!$("lightbox").classList.contains("hidden")) { closeLightbox(); return; }
-    if (!$("emoji-panel").classList.contains("hidden")) { closeEmojiPanel(); return; }
-    {
-      const stageMenu = document.querySelector(".stage-more-menu");
-      if (stageMenu && !stageMenu.classList.contains("hidden")) {
-        closeStageMoreMenu();
-        const moreBtn = $("vc-more");
-        if (moreBtn) moreBtn.focus();
-        return;
+    // 2.20.0 (12): Esc age só na camada visual do topo. Chamada/
+    // regras/login consomem o Esc — nunca fecha o que está atrás,
+    // nunca desliga chamada nem dispensa aceite obrigatório.
+    const layer = topOpenLayer();
+    if (layer) {
+      e.preventDefault();
+      if (escapeLayerPlan(layer.kind) === "consume") return;
+      switch (layer.kind) {
+        case "ask-modal": $("ask-cancel").click(); return;
+        case "msg-sheet-wrap": closeMsgSheet(); return;
+        case "diag-modal": closeVoiceDiag(); return;
+        case "profile-modal":
+          $("profile-modal").classList.add("hidden"); return;
+        case "admin-modal": closeAdmin(); return;
+        case "settings-modal":
+          if (isMobileWidth() && settingsMobilePage)
+            settingsMobileBack();
+          else closeSettings();
+          return;
+        case "soundboard-panel": {
+          const inside = layer.el.contains(document.activeElement);
+          setSoundboardOpen(false);
+          if (inside) $("vc-soundboard")?.focus();
+          return;
+        }
+        case "lightbox": closeLightbox(); return;
+        case "emoji-panel": closeEmojiPanel(); return;
+        case "stage-more-menu":
+          closeStageMoreMenu(); $("vc-more")?.focus(); return;
+        case "context-menu": closeContextMenu(); return;
+        case "pins-panel": case "search-panel": case "mentions-panel": {
+          const inside = layer.el.contains(document.activeElement) ||
+            document.activeElement === $("search-input");
+          closeHeadPanels();
+          if (inside) {
+            const back = layer.kind === "pins-panel" ? $("btn-pins")
+              : layer.kind === "mentions-panel" ? $("btn-mentions")
+              : $("search-input");
+            back?.focus();
+          }
+          return;
+        }
+        case "drawer": closeDrawer(); return;
+        case "members-overlay":
+          layout.membersMobileOpen = false; updateLayout();
+          $("btn-members")?.focus();
+          return;
+        case "autocomplete-box": closeAutocomplete(); return;
+        default:
+          if (layer.modal) layer.el.classList.add("hidden");
+          else layer.el.classList.add("hidden");
+          return;
       }
     }
-    if (!$("context-menu").classList.contains("hidden")) { closeContextMenu(); return; }
-    if (!$("pins-panel").classList.contains("hidden") ||
-        !$("search-panel").classList.contains("hidden") ||
-        !$("mentions-panel").classList.contains("hidden")) { closeHeadPanels(); return; }
-    if (document.body.classList.contains("drawer-open")) { closeDrawer(); return; }
-    if (layout.membersMobileOpen) {
-      layout.membersMobileOpen = false; updateLayout();
-      $("btn-members").focus();
-      return;
-    }
-    // 60: sem modal/painel por cima (tratados acima), Esc cancela a
-    // edicao aberta e depois a resposta — de qualquer foco, nao so
-    // do compositor
+    if (mobileSearchOpen) { setMobileSearchOpen(false); return; }
+    // sem camada por cima, Esc cancela edição e depois a resposta
     if (openEditor && openEditor.cancel) { openEditor.cancel(); return; }
     if (replyingTo) { clearReply(true); return; }
     if (layout.focusedKey) setFocused(null);
   });
-
   // YouTube: botão sempre (re)abre e foca; ✕ oculta só para mim
   const openYt = () => {
     layout.ytPanelOpen = true;

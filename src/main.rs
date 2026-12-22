@@ -267,6 +267,21 @@ const HASH_PRIORITY_ATTEMPTS_PER_MINUTE: usize = 60;
 const DOWNLOAD_TIMEOUT_SECS: u64 = 180;
 /// Presença: coalesce rajada de broadcast (item 23).
 const PRESENCE_COALESCE_MS: i64 = 150;
+/// Auditoria 2.20.0 (servidor): tetos novos.
+/// Uploads paralelos: orçamento global de memória dos corpos em
+/// leitura (MiB) — reserva antes de ler, não depois (item 10).
+const MAX_UPLOAD_MEMORY_MIB: usize = 48;
+/// Push de menção: alvos por mensagem (item 11) — @todos num servidor
+/// de ~10 pessoas nunca chega perto; rajada inventada não amplifica.
+const MAX_PUSH_TARGETS_PER_MESSAGE: usize = 32;
+/// Headers HTTP: prazo p/ o cliente terminar de mandar os headers
+/// (item 77, slowloris) e teto de conexões TCP simultâneas no accept
+/// (antes dos headers o http_guard nem existe).
+const HTTP_HEADER_TIMEOUT_SECS: u64 = 10;
+const MAX_TCP_CONNECTIONS: usize = 256;
+/// Normalização (item 73): tetos de coleções sem constante própria.
+const MAX_BANS_STORED: usize = 2_000;
+const MAX_UPLOADS_STORED: usize = 100_000;
 
 // ---------------------------------------------------------------------------
 // Modelos persistidos (data.json)
@@ -1139,6 +1154,11 @@ struct SenderParts {
 /// servidor p/ sempre): a sessão fecha e o cliente reconecta e
 /// ressincroniza pelo welcome.
 fn payload_event(payload: &str) -> &str {
+    payload_field(payload, "event")
+}
+/// Valor de uma chave string do nível de cima do JSON (sem parse
+/// completo) — usado p/ classificar o payload sem varrer o texto.
+fn payload_field<'a>(payload: &'a str, wanted: &str) -> &'a str {
     // Lê só as chaves do nível de cima do JSON (sem parse completo):
     // um `"event":"typing"` dentro do TEXTO de uma mensagem não pode
     // classificar a mensagem como descartável.
@@ -1194,7 +1214,7 @@ fn payload_event(payload: &str) -> &str {
         if b.get(i) != Some(&b':') { return ""; }
         i += 1;
         while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
-        if key == "event" {
+        if key == wanted {
             return read_string(b, i).map(|(v, _)| v).unwrap_or("");
         }
         let Some(next) = skip_value(b, i) else { return "" };
@@ -1202,7 +1222,20 @@ fn payload_event(payload: &str) -> &str {
     }
 }
 fn event_is_disposable(event: &str) -> bool {
-    matches!(event, "typing" | "dm_typing" | "screen_preview" | "pong" | "soundboard" | "signal")
+    // item 71 (2.20.0): sinalização NÃO é descartável por padrão —
+    // description (offer/answer) e candidate (ICE) perdidos quebram
+    // a chamada. Só streams/request_streams, que se repetem, caem.
+    matches!(event, "typing" | "dm_typing" | "screen_preview" | "pong" | "soundboard")
+}
+/// Payload descartável? Sinalização crítica (description/candidate)
+/// entra na fila crítica; streams/request_streams são repetíveis.
+fn payload_is_disposable(payload: &str) -> bool {
+    let event = payload_event(payload);
+    if event == "signal" {
+        return matches!(payload_field(payload, "type"),
+            "streams" | "request_streams");
+    }
+    event_is_disposable(event)
 }
 const SEND_QUEUE_CAP: usize = 1024;
 impl SenderParts {
@@ -1214,7 +1247,7 @@ impl SenderParts {
     /// welcome); false = descartável que caiu ou sessão fechando
     /// p/ ressincronizar (crítico sem lugar na fila).
     fn enqueue(&self, payload: String) -> bool {
-        let disposable = event_is_disposable(payload_event(&payload));
+        let disposable = payload_is_disposable(&payload);
         let bytes = payload.len();
         // teto em bytes (item 23): descartável cai cedo; crítico que
         // estoura fecha p/ ressincronizar (igual fila cheia). Payload
@@ -1285,6 +1318,10 @@ struct ClientHandle {
     /// regras novas e a trava valer na hora p/ quem já está dentro,
     /// sem reconectar. Dono nunca fica pendente.
     rules_pending: Arc<AtomicBool>,
+    /// versão das regras que esta sessão já VIU (welcome,
+    /// server_updated, rules_updated): item 74 (2.20.0). Arc
+    /// compartilhado com a Session, igual ao rules_pending.
+    rules_seen_version: Arc<AtomicI64>,
 }
 
 impl ClientHandle {
@@ -1489,6 +1526,10 @@ struct AppState {
     /// Etapa C (21): teto de pedidos HTTP simultâneos (slowloris/
     /// flood não seguram o servidor; WebSocket tem teto próprio).
     http_permits: Arc<tokio::sync::Semaphore>,
+    /// item 10 (2.20.0): orçamento de memória (MiB) dos corpos de
+    /// upload em leitura — rajada paralela não soma 10 MB x N na RAM
+    /// antes de qualquer cota.
+    upload_memory_permits: Arc<tokio::sync::Semaphore>,
     /// Auditoria item 1/2: sessões pendentes (hello em andamento) e
     /// gerações de revogação/credencial. Ban/kick/revoke/troca de
     /// senha sobem a geração e derrubam pendentes; hello/owner_login
@@ -3053,7 +3094,17 @@ struct AuthAttempts {
 }
 
 fn auth_key(scope: &str, ip: &str, name: &str) -> String {
-    format!("{}|{}|{}", scope, ip, profile_key(name))
+    // Item 6 (2.20.0): senha do servidor e senha de dono têm balde
+    // IP+escopo — variar o apelido a cada tentativa NÃO contorna o
+    // limite (antes cada apelido inventado ganhava 5 tentativas
+    // novas). O código pessoal continua por apelido+IP: ele protege
+    // UM apelido, e balde só-IP trancaria todo mundo atrás do mesmo
+    // NAT por erro de uma pessoa.
+    if scope == "servidor" || scope == "dono" {
+        format!("{}|{}", scope, ip)
+    } else {
+        format!("{}|{}|{}", scope, ip, profile_key(name))
+    }
 }
 
 /// Espera após o n-ésimo erro seguido (teto de 60s, nunca permanente).
@@ -3425,11 +3476,19 @@ fn welcome_channel_id(data: &PersistedData) -> Option<String> {
 /// Apelido já conhecido? (known_users, perfil ou autor de mensagem antiga —
 /// assim quem já usava o FST antes desta versão não ganha boas-vindas.)
 fn nickname_already_known(data: &PersistedData, name: &str) -> bool {
+    // item 8 (2.20.0): autores distintos são poucos — cache por
+    // autor em vez de profile_key (aloca) por mensagem do histórico.
     let key = profile_key(name);
-    data.known_users.values().any(|u| profile_key(&u.name) == key)
+    if data.known_users.values().any(|u| profile_key(&u.name) == key)
         || data.profiles.contains_key(&key)
-        || data.messages.values().flatten()
-            .any(|m| !m.system && profile_key(&m.author) == key)
+    {
+        return true;
+    }
+    let mut cache: HashMap<&str, bool> = HashMap::new();
+    data.messages.values().flatten().any(|m| {
+        !m.system && *cache.entry(m.author.as_str())
+            .or_insert_with(|| profile_key(&m.author) == key)
+    })
 }
 /// Registra apelido que provou ser dono (item 44). Teto pequeno:
 /// apelido novo de dono entra, o mais antigo sai.
@@ -4125,25 +4184,31 @@ fn fold_squeezed(s: &str) -> String {
     out
 }
 fn sanitize_automod_words(raw: &[String]) -> Vec<String> {
+    // item 76 (2.20.0): dobra cada palavra uma vez (antes era
+    // quadrático: cada candidata redobrava a lista inteira).
     let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for w in raw {
         let w: String = w.trim().chars()
             .filter(|c| !c.is_control()).take(MAX_AUTOMOD_WORD_LEN).collect();
         let w = w.trim().to_string();
-        if !w.is_empty() && !out.iter().any(|x: &String| fold_simple(x) == fold_simple(&w)) {
+        if !w.is_empty() && seen.insert(fold_simple(&w)) {
             out.push(w);
         }
         if out.len() >= MAX_AUTOMOD_WORDS { break; }
     }
     out
 }
+#[cfg(test)]
 fn content_has_link(content: &str) -> bool {
+    content_has_link_folded(&fold_simple(content))
+}
+fn content_has_link_folded(folded: &str) -> bool {
     // Etapa C (51): link não é só http(s):// e www. — domínio pelado
     // ("exemplo.com", "discord.gg/abc", "bit.ly/x"), esquema com
     // espaço/zero-width e "hxxp" também contam. A dobra tira
     // invisíveis; o domínio pelado exige TLD conhecido para não
     // barrar "versao 2.18.0" nem "arquivo.txt" em conversa normal.
-    let folded = fold_simple(content);
     if folded.contains("http://") || folded.contains("https://")
         || folded.contains("hxxp") || folded.contains("www.")
         || folded.contains("://")
@@ -4196,26 +4261,50 @@ fn contains_whole_word(folded: &str, folded_word: &str) -> bool {
 /// Devolve o motivo se o automod barra esta mensagem (palavra inteira
 /// ou link de quem não tem cargo). Quem chama decide apagar ou só registrar.
 fn automod_violation(settings: &AutomodSettings, content: &str, has_role: bool) -> Option<String> {
+    // item 76 (2.20.0): custo por mensagem ~linear no texto, não
+    // palavras x tokens. Tokens dobrados/espremidos são calculados
+    // UMA vez; palavra simples é consulta em conjunto, frase só
+    // varre se a primeira palavra dela aparece.
     let folded = fold_simple(content);
-    for w in &settings.words {
-        let fw = fold_simple(w.trim());
-        if contains_whole_word(&folded, &fw) {
-            return Some(format!("palavra proibida \"{}\"", w.trim()));
-        }
-        // segunda passada anti-contorno (51): separadores/repetição/
-        // leet. Só para palavra de 4+ letras espremidas, para não
-        // barrar conversa normal com palavra curta escondida.
-        let sw = fold_squeezed(w.trim());
-        // por token: "p.a.l.a.v.r.a.o"/"palaaavrao"/leet caem, mas
-        // "palavrãozinho" (token maior) não é falso positivo
-        if sw.chars().count() >= 4
-            && content.split_whitespace()
-                .any(|tok| fold_squeezed(tok) == sw)
-        {
-            return Some(format!("palavra proibida \"{}\"", w.trim()));
+    if !settings.words.is_empty() {
+        let is_word_char = |c: char| c.is_alphanumeric() || c == '_';
+        let tokens: HashSet<&str> = folded
+            .split(|c: char| !is_word_char(c))
+            .filter(|t| !t.is_empty())
+            .collect();
+        let squeezed: HashSet<String> = content.split_whitespace()
+            .map(fold_squeezed)
+            .filter(|t| t.chars().count() >= 4)
+            .collect();
+        for w in &settings.words {
+            let fw = fold_simple(w.trim());
+            if fw.is_empty() {
+                continue;
+            }
+            let whole = if fw.chars().all(is_word_char) {
+                tokens.contains(fw.as_str())
+            } else {
+                // frase/pontuação: só varre com a 1ª palavra presente
+                let first = fw.split(|c: char| !is_word_char(c))
+                    .find(|t| !t.is_empty()).unwrap_or("");
+                (first.is_empty() || tokens.contains(first))
+                    && contains_whole_word(&folded, &fw)
+            };
+            if whole {
+                return Some(format!("palavra proibida \"{}\"", w.trim()));
+            }
+            // segunda passada anti-contorno (51): separadores/
+            // repetição/leet, por token espremido já calculado.
+            // "palavrãozinho" (token maior) não é falso positivo.
+            let sw = fold_squeezed(w.trim());
+            if sw.chars().count() >= 4 && squeezed.contains(&sw) {
+                return Some(format!("palavra proibida \"{}\"", w.trim()));
+            }
         }
     }
-    if settings.block_links_no_role && !has_role && content_has_link(content) {
+    if settings.block_links_no_role && !has_role
+        && content_has_link_folded(&folded)
+    {
         return Some("link de quem não tem cargo".to_string());
     }
     None
@@ -4681,6 +4770,18 @@ fn rules_version_after_save(
 }
 /// Primeira entrada conhecida por apelido (minúsculas -> epoch ms),
 /// para o "no servidor desde" do cartão de perfil.
+/// Item 74 (2.20.0): aceite só vale p/ a versão que a pessoa VIU.
+/// Cliente novo manda a versão no rules_accept; cliente antigo cai
+/// na versão que a sessão recebeu no welcome/recusa. Versão vista
+/// diferente da vigente = não aceita a nova sem ver: registra no
+/// máximo a vista e a pessoa continua pendente c/ o texto novo.
+fn rules_accept_version(seen: i64, current: i64) -> Option<i64> {
+    if seen > 0 && seen == current {
+        Some(current)
+    } else {
+        None
+    }
+}
 fn member_since_map(data: &PersistedData) -> HashMap<String, i64> {
     let mut out: HashMap<String, i64> = HashMap::new();
     for u in data.known_users.values() {
@@ -5154,6 +5255,44 @@ fn normalize_reactions(reactions: &mut Vec<Reaction>, changed: &mut bool) {
         *changed = true;
     }
 }
+/// Item 73 (2.20.0): corta texto guardado no teto (data adulterado
+/// não infla welcome/snapshot). Devolve true se cortou.
+fn truncate_chars(s: &mut String, max: usize) -> bool {
+    if s.chars().count() > max {
+        *s = s.chars().take(max).collect();
+        true
+    } else {
+        false
+    }
+}
+fn normalize_attachment(a: &mut Attachment, changed: &mut bool) {
+    *changed |= truncate_chars(&mut a.id, 128);
+    let clean = sanitize_original_name(&a.name);
+    if clean != a.name { a.name = clean; *changed = true; }
+    if a.size > MAX_UPLOAD_BYTES as u64 {
+        a.size = MAX_UPLOAD_BYTES as u64;
+        *changed = true;
+    }
+    *changed |= truncate_chars(&mut a.mime, 128);
+    *changed |= truncate_chars(&mut a.kind, 32);
+    let want_url = format!("/uploads/{}", a.id);
+    if a.url != want_url { a.url = want_url; *changed = true; }
+}
+fn normalize_reply(r: &mut ReplyRef, changed: &mut bool) {
+    *changed |= truncate_chars(&mut r.id, 128);
+    *changed |= truncate_chars(&mut r.author, 64);
+    *changed |= truncate_chars(&mut r.content, MAX_REPLY_QUOTE);
+    *changed |= truncate_chars(&mut r.author_id, 128);
+}
+fn normalize_preview(p: &mut LinkPreview, changed: &mut bool) {
+    *changed |= truncate_chars(&mut p.url, 2048);
+    *changed |= truncate_chars(&mut p.title, 160);
+    *changed |= truncate_chars(&mut p.description, 300);
+    *changed |= truncate_chars(&mut p.domain, 255);
+    if let Some(image) = &mut p.image {
+        *changed |= truncate_chars(image, 2048);
+    }
+}
 fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
     let mut changed = false;
     // item 17: anexos de mensagens podadas na normalização
@@ -5180,12 +5319,21 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
         }
     }
     let role_ids: HashSet<String> = data.roles.iter().map(|r| r.id.clone()).collect();
-    // categorias: id único
+    // categorias: id único, nome/posição com teto, lista com teto
     {
         let mut seen: HashSet<String> = HashSet::new();
         let before = data.categories.len();
         data.categories.retain(|c| !c.id.is_empty() && seen.insert(c.id.clone()));
         changed |= data.categories.len() != before;
+        for c in data.categories.iter_mut() {
+            changed |= truncate_chars(&mut c.name, MAX_CATEGORY_NAME);
+            let pos = c.position.clamp(-1000, 1000);
+            if pos != c.position { c.position = pos; changed = true; }
+        }
+        if data.categories.len() > MAX_CATEGORIES {
+            data.categories.truncate(MAX_CATEGORIES);
+            changed = true;
+        }
     }
     let cat_ids: HashSet<String> =
         data.categories.iter().map(|c| c.id.clone()).collect();
@@ -5206,6 +5354,10 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
                 c.name = "canal".into();
                 changed = true;
             }
+            changed |= truncate_chars(&mut c.name, MAX_CHANNEL_NAME);
+            changed |= truncate_chars(&mut c.topic, MAX_TOPIC);
+            let pos = c.position.clamp(-1000, 1000);
+            if pos != c.position { c.position = pos; changed = true; }
             if c.slowmode_secs < 0 || c.slowmode_secs > MAX_SLOWMODE_SECS {
                 c.slowmode_secs = c.slowmode_secs.clamp(0, MAX_SLOWMODE_SECS);
                 changed = true;
@@ -5261,6 +5413,20 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
                 }
                 let ts = sane_timestamp(m.timestamp, now);
                 if ts != m.timestamp { m.timestamp = ts; changed = true; }
+                changed |= truncate_chars(&mut m.author, 64);
+                changed |= truncate_chars(&mut m.author_id, 128);
+                changed |= truncate_chars(&mut m.content, MAX_MESSAGE);
+                if let Some(r) = &mut m.reply_to {
+                    normalize_reply(r, &mut changed);
+                }
+                if let Some(a) = &mut m.attachment {
+                    normalize_attachment(a, &mut changed);
+                }
+                if let Some(p) = &mut m.link_preview {
+                    normalize_preview(p, &mut changed);
+                }
+                changed |= clean_role_id_list(
+                    &mut m.mention_role_ids, &role_ids);
                 normalize_reactions(&mut m.reactions, &mut changed);
             }
             if list.len() > MAX_HISTORY_PER_CHANNEL {
@@ -5334,6 +5500,13 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
                 p.bio = p.bio.chars().take(MAX_BIO).collect();
                 changed = true;
             }
+            changed |= truncate_chars(&mut p.activity, MAX_ACTIVITY);
+            if let Some(avatar) = &mut p.avatar {
+                changed |= truncate_chars(avatar, 256);
+            }
+            if let Some(banner) = &mut p.banner {
+                changed |= truncate_chars(banner, 256);
+            }
         }
     }
     rekey!(data.user_roles);
@@ -5343,8 +5516,25 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
         changed |= data.user_roles.len() != before;
     }
     rekey!(data.notify_prefs);
+    for prefs in data.notify_prefs.values_mut() {
+        let clean = sanitize_notify_prefs(
+            &prefs.muted_channels, &prefs.mentions_only_channels,
+            &prefs.muted_users);
+        if clean != *prefs { *prefs = clean; changed = true; }
+    }
+    data.notify_prefs.retain(|_, p| !p.is_empty());
     rekey!(data.rules_accepted);
+    for v in data.rules_accepted.values_mut() {
+        if *v < 0 { *v = 0; changed = true; }
+    }
     rekey!(data.known_devices);
+    for devices in data.known_devices.values_mut() {
+        let before = devices.len();
+        devices.retain(|d| !d.is_empty() && d.len() <= 128);
+        devices.truncate(MAX_KNOWN_DEVICES);
+        changed |= devices.len() != before;
+    }
+    data.known_devices.retain(|_, d| !d.is_empty());
     rekey!(data.push_subs);
     rekey!(data.timeouts);
     for t in data.timeouts.values_mut() {
@@ -5354,6 +5544,10 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
         let cap = now.saturating_add(MAX_TIMEOUT_MINUTES * 60_000);
         let fixed = ts.min(cap);
         if fixed != t.until_ms { t.until_ms = fixed; changed = true; }
+        changed |= truncate_chars(&mut t.name, 64);
+        changed |= truncate_chars(&mut t.user_id, 128);
+        changed |= truncate_chars(&mut t.reason, MAX_BAN_REASON);
+        changed |= truncate_chars(&mut t.by, 64);
     }
     // conhecidos: chave canônica nome+user_id, carimbos sãos
     {
@@ -5372,6 +5566,17 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
             let key = known_user_key(&u.name, &u.user_id);
             data.known_users.entry(key).or_insert(u);
         }
+    }
+    if data.known_users.len() > MAX_KNOWN_USERS {
+        // teto duro: ficam os vistos mais recentemente
+        let mut entries: Vec<(String, i64)> = data.known_users.iter()
+            .map(|(k, u)| (k.clone(), u.last_seen_at)).collect();
+        entries.sort_by_key(|(_, last)| *last);
+        let excess = data.known_users.len() - MAX_KNOWN_USERS;
+        for (key, _) in entries.into_iter().take(excess) {
+            data.known_users.remove(&key);
+        }
+        changed = true;
     }
     // DMs: exatamente 2 participantes distintos, chave canônica,
     // duplicadas fundidas (41/82)
@@ -5409,6 +5614,19 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
             conv.messages.retain(|m| !m.id.is_empty() && seen.insert(m.id.clone()));
             for m in conv.messages.iter_mut() {
                 m.timestamp = sane_timestamp(m.timestamp, now);
+                changed |= truncate_chars(&mut m.from, 64);
+                changed |= truncate_chars(&mut m.from_id, 128);
+                changed |= truncate_chars(&mut m.to, 64);
+                changed |= truncate_chars(&mut m.content, MAX_MESSAGE);
+                if let Some(r) = &mut m.reply_to {
+                    normalize_reply(r, &mut changed);
+                }
+                if let Some(a) = &mut m.attachment {
+                    normalize_attachment(a, &mut changed);
+                }
+                if let Some(p) = &mut m.link_preview {
+                    normalize_preview(p, &mut changed);
+                }
                 normalize_reactions(&mut m.reactions, &mut changed);
             }
             match data.dms.get_mut(&nk) {
@@ -5449,6 +5667,25 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
             conv.pins.truncate(MAX_PINS_PER_CHANNEL);
             changed |= conv.pins.len() != n;
         }
+    }
+    if data.dms.len() > MAX_DM_CONVERSATIONS {
+        // ficam as conversas com mensagem mais recente (vazia = 0)
+        let mut entries: Vec<(String, i64)> = data.dms.iter()
+            .map(|(k, c)| (k.clone(),
+                c.messages.last().map(|m| m.timestamp).unwrap_or(0)))
+            .collect();
+        entries.sort_by_key(|(_, ts)| *ts);
+        let excess = data.dms.len() - MAX_DM_CONVERSATIONS;
+        for (key, _) in entries.into_iter().take(excess) {
+            if let Some(conv) = data.dms.remove(&key) {
+                for m in conv.messages {
+                    if let Some(a) = m.attachment {
+                        pruned_attachment_ids.push(a.id);
+                    }
+                }
+            }
+        }
+        changed = true;
     }
     // uploads (item 82): metadado consistente — chave é o id,
     // extensão do disk_name manda em mime/kind, prefixo manda no
@@ -5543,6 +5780,16 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
                 changed = true;
             }
         }
+        if data.uploads.len() > MAX_UPLOADS_STORED {
+            let mut entries: Vec<(String, i64)> = data.uploads.iter()
+                .map(|(k, m)| (k.clone(), m.created_at)).collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            let excess = data.uploads.len() - MAX_UPLOADS_STORED;
+            for (key, _) in entries.into_iter().take(excess) {
+                data.uploads.remove(&key);
+            }
+            changed = true;
+        }
         if !pruned_attachment_ids.is_empty() {
             let removed = take_unreferenced_uploads(data, &pruned_attachment_ids);
             if !removed.is_empty() {
@@ -5559,6 +5806,16 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
         changed |= data.bans.len() != before;
         for b in data.bans.iter_mut() {
             b.banned_at = sane_timestamp(b.banned_at, now);
+            changed |= truncate_chars(&mut b.name, 64);
+            changed |= truncate_chars(&mut b.user_id, 128);
+            changed |= truncate_chars(&mut b.banned_by, 64);
+            changed |= truncate_chars(&mut b.reason, MAX_BAN_REASON);
+        }
+        if data.bans.len() > MAX_BANS_STORED {
+            data.bans.sort_by_key(|b| b.banned_at);
+            let excess = data.bans.len() - MAX_BANS_STORED;
+            data.bans.drain(0..excess);
+            changed = true;
         }
         let mut seen: HashSet<String> = HashSet::new();
         let before = data.invites.len();
@@ -5566,10 +5823,39 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
         changed |= data.invites.len() != before;
         for inv in data.invites.iter_mut() {
             let mut useen: HashSet<String> = HashSet::new();
-            inv.bound_user_ids.retain(|u| useen.insert(u.clone()));
+            inv.bound_user_ids.retain(|u| u.len() <= 128 && useen.insert(u.clone()));
             inv.bound_user_ids.truncate(MAX_INVITE_BOUND);
             inv.uses = inv.uses.max(0);
             inv.max_uses = inv.max_uses.clamp(0, MAX_INVITE_USES);
+            changed |= truncate_chars(&mut inv.label, MAX_INVITE_LABEL);
+            changed |= truncate_chars(&mut inv.created_by, 64);
+            inv.created_at = sane_timestamp(inv.created_at, now);
+            if inv.expires_at != 0 {
+                inv.expires_at = sane_timestamp(inv.expires_at, now);
+            }
+        }
+        if data.invites.len() > MAX_INVITES_STORED {
+            // ativos primeiro, depois os mais recentes
+            data.invites.sort_by_key(|i| {
+                (invite_is_active(i, now), i.created_at)
+            });
+            let excess = data.invites.len() - MAX_INVITES_STORED;
+            data.invites.drain(0..excess);
+            changed = true;
+        }
+        for e in data.owner_log.iter_mut() {
+            e.timestamp = sane_timestamp(e.timestamp, now);
+            changed |= truncate_chars(&mut e.actor, 64);
+            changed |= truncate_chars(&mut e.action, 64);
+            changed |= truncate_chars(&mut e.target_name, 64);
+            changed |= truncate_chars(&mut e.target_user_id, 128);
+            changed |= truncate_chars(&mut e.detail, 500);
+        }
+        for e in data.login_history.iter_mut() {
+            e.timestamp = sane_timestamp(e.timestamp, now);
+            changed |= truncate_chars(&mut e.name, 64);
+            changed |= truncate_chars(&mut e.device, 128);
+            changed |= truncate_chars(&mut e.ip_masked, 64);
         }
         if data.owner_log.len() > MAX_OWNER_LOG {
             let excess = data.owner_log.len() - MAX_OWNER_LOG;
@@ -5592,6 +5878,20 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
         for v in data.device_secrets.values_mut() {
             v.created_at = sane_timestamp(v.created_at, now);
             v.last_seen_at = sane_timestamp(v.last_seen_at, now);
+        }
+        if data.device_secrets.len() > MAX_DEVICE_SECRETS {
+            let mut entries: Vec<(String, i64)> = data.device_secrets.iter()
+                .map(|(k, v)| (k.clone(), v.last_seen_at)).collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            let excess = data.device_secrets.len() - MAX_DEVICE_SECRETS;
+            for (key, _) in entries.into_iter().take(excess) {
+                data.device_secrets.remove(&key);
+                let tomb = device_secret_hash(&key);
+                if !data.device_secret_tombstones.contains(&tomb) {
+                    data.device_secret_tombstones.push(tomb);
+                }
+            }
+            changed = true;
         }
         let mut seen: HashSet<String> = HashSet::new();
         data.device_secret_tombstones
@@ -5633,6 +5933,21 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
         if srv.subtitle.chars().count() > MAX_SERVER_SUBTITLE {
             srv.subtitle = srv.subtitle.chars().take(MAX_SERVER_SUBTITLE).collect();
             changed = true;
+        }
+        changed |= truncate_chars(
+            &mut data.server.welcome_message, MAX_WELCOME_MESSAGE);
+        changed |= truncate_chars(&mut data.server.rules_text, MAX_RULES);
+        if data.automod.action != "delete" && data.automod.action != "log" {
+            data.automod.action = "delete".to_string();
+            changed = true;
+        }
+        for (value, lo, hi) in [
+            (&mut data.automod.flood_count, 0, 100),
+            (&mut data.automod.flood_window_secs, 1, 300),
+            (&mut data.automod.flood_pause_secs, 1, 3600),
+        ] {
+            let clamped = (*value).clamp(lo, hi);
+            if clamped != *value { *value = clamped; changed = true; }
         }
         let words = sanitize_automod_words(&data.automod.words);
         if words != data.automod.words {
@@ -6699,9 +7014,23 @@ async fn broadcast_owner_log(state: &SharedState) {
 /// Cargos para todo mundo (nome/cor no chat e na lista) + presença com
 /// o role_id atualizado de quem está online.
 async fn broadcast_roles(state: &SharedState) {
-    let (roles, user_roles) = {
+    let (roles, user_roles, pins) = {
         let data = state.data.lock().await;
-        (data.roles.clone(), data.user_roles.clone())
+        (data.roles.clone(), data.user_roles.clone(), pin_names(&data))
+    };
+    // item 66 (2.20.0): my_permissions respeita o código pessoal
+    // igual ao resto — cargo com permissão sem código = permissão
+    // suspensa também no roles_updated e na presença (antes o
+    // cliente achava que tinha permissão que o servidor negava).
+    let perms_for = |name: &str| -> Vec<String> {
+        if !pins.contains(&profile_key(name)) {
+            return Vec::new();
+        }
+        user_roles
+            .get(&profile_key(name))
+            .and_then(|id| roles.iter().find(|r| &r.id == id))
+            .map(|r| sanitize_permissions(&r.permissions))
+            .unwrap_or_default()
     };
     {
         let mut clients = state.clients.lock().await;
@@ -6711,6 +7040,7 @@ async fn broadcast_roles(state: &SharedState) {
                     .get(&profile_key(&c.presence.name))
                     .cloned()
                     .filter(|id| roles.iter().any(|r| &r.id == id));
+                c.presence.permissions = perms_for(&c.presence.name);
             }
         }
     }
@@ -6720,11 +7050,7 @@ async fn broadcast_roles(state: &SharedState) {
         let clients = state.clients.lock().await;
         for c in clients.values() {
             if c.presence.name.is_empty() { continue; }
-            let my_permissions: Vec<String> = user_roles
-                .get(&profile_key(&c.presence.name))
-                .and_then(|id| roles.iter().find(|r| &r.id == id))
-                .map(|r| sanitize_permissions(&r.permissions))
-                .unwrap_or_default();
+            let my_permissions: Vec<String> = perms_for(&c.presence.name);
             let _ = c.sender().enqueue(serde_json::json!({
                 "event": "roles_updated", "roles": roles,
                 "user_roles": user_roles,
@@ -6761,6 +7087,7 @@ async fn broadcast_server(state: &SharedState) {
             rules.0, &rules.1, rules.2, &rules.3,
             &c.presence.name, c.presence.is_owner);
         c.rules_pending.store(pending, Ordering::Relaxed);
+        c.rules_seen_version.store(rules.2, Ordering::Relaxed);
         let payload = serde_json::json!({
             "event": "server_updated",
             "server": server,
@@ -6796,6 +7123,7 @@ async fn broadcast_rules(state: &SharedState) -> usize {
                 enabled, &text, version, &accepted,
                 &c.presence.name, c.presence.is_owner);
             c.rules_pending.store(pending, Ordering::Relaxed);
+            c.rules_seen_version.store(version, Ordering::Relaxed);
             if pending {
                 pending_people.insert(profile_key(&c.presence.name));
             }
@@ -7186,9 +7514,11 @@ fn prune_persisted_maps(data: &mut PersistedData, now: i64) -> bool {
         let mut set: HashSet<String> = data.owner_names.iter().cloned().collect();
         set.extend(data.user_roles.keys().cloned());
         set.extend(data.bans.iter().map(|b| profile_key(&b.name)));
+        // item 9 (2.20.0): foto/banner/bio NÃO protegem da poda —
+        // apelido inventado com avatar era imortal e o teto de
+        // perfis nunca valia. Código pessoal continua protegido.
         set.extend(data.profiles.iter()
-            .filter(|(_, p)| p.pin_hash.is_some() || p.avatar.is_some()
-                || p.banner.is_some() || !p.bio.is_empty())
+            .filter(|(_, p)| p.pin_hash.is_some())
             .map(|(k, _)| k.clone()));
         set
     };
@@ -7209,15 +7539,21 @@ fn prune_persisted_maps(data: &mut PersistedData, now: i64) -> bool {
         }
     }
     if data.profiles.len() > MAX_PROFILES {
-        // perfil vazio (sem código/foto/banner/bio) de apelido que
-        // ninguém conhece é o primeiro a sair
-        let known: HashSet<String> = data.known_users.values()
-            .map(|u| profile_key(&u.name)).collect();
+        // item 9: teto de verdade — sai primeiro quem ninguém
+        // conhece, depois o conhecido mais antigo; foto/banner/bio
+        // não salvam (o arquivo vira órfão p/ limpeza do dono).
+        // Código/cargo/dono/banido nunca saem por poda.
+        let mut last_seen: HashMap<String, i64> = HashMap::new();
+        for u in data.known_users.values() {
+            let slot = last_seen.entry(profile_key(&u.name)).or_insert(0);
+            *slot = (*slot).max(u.last_seen_at);
+        }
+        let mut keys: Vec<String> = data.profiles.keys()
+            .filter(|k| !protected.contains(*k)).cloned().collect();
+        keys.sort_by_key(|k| last_seen.get(k).copied().unwrap_or(0));
         let mut excess = data.profiles.len() - MAX_PROFILES;
-        let keys: Vec<String> = data.profiles.keys().cloned().collect();
         for key in keys {
             if excess == 0 { break; }
-            if protected.contains(&key) || known.contains(&key) { continue; }
             data.profiles.remove(&key);
             excess -= 1;
             changed = true;
@@ -7345,6 +7681,10 @@ fn sanitized_backup(data: &PersistedData) -> serde_json::Value {
     let mut copy = data.clone();
     for profile in copy.profiles.values_mut() {
         profile.pin_hash = None;
+        // item 72 (2.20.0): liberação de primeiro código também não
+        // vai — backup restaurado não pode deixar qualquer um
+        // definir código no apelido alheio.
+        profile.pin_first_allowed = false;
     }
     copy.server_password_hash = None;
     copy.owner_password_hash = None;
@@ -7793,8 +8133,10 @@ fn mass_mention_is_new(
 /// só. Devolve o tipo p/ a caixa de menções/push, com prioridade
 /// reply > mention > everyone > role. Quem chama já exclui a própria
 /// mensagem e canal privado sem acesso nem entra na varredura.
-fn message_mention_kind(
-    data: &PersistedData,
+/// Com o cargo já resolvido (item 8: varredura não resolve cargo
+/// nem dobra apelido por mensagem).
+fn message_mention_kind_parts(
+    role_id: Option<&str>,
     msg: &ChatMessage,
     name: &str,
     user_id: &str,
@@ -7805,20 +8147,51 @@ fn message_mention_kind(
     if is_reply {
         return Some("reply");
     }
-    if content_mentions_name(&msg.content, name) {
+    if msg.content.contains('@') && content_mentions_name(&msg.content, name) {
         return Some("mention");
     }
     if msg.mention_everyone {
         return Some("everyone");
     }
-    if !msg.mention_role_ids.is_empty() {
-        if let Some(role) = role_of(data, name) {
-            if msg.mention_role_ids.iter().any(|id| id == &role.id) {
-                return Some("role");
-            }
+    if let Some(role_id) = role_id {
+        if msg.mention_role_ids.iter().any(|id| id == role_id) {
+            return Some("role");
         }
     }
     None
+}
+/// Pré-filtro barato (item 8): mensagem sem @, sem @todos, sem
+/// cargo e sem resposta p/ mim nunca menciona — a varredura sob a
+/// trava global só clona candidatas, o resto nem dobra texto.
+fn message_could_mention(
+    msg: &ChatMessage,
+    name: &str,
+    user_id: &str,
+) -> bool {
+    msg.mention_everyone
+        || !msg.mention_role_ids.is_empty()
+        || msg.content.contains('@')
+        || msg.reply_to.as_ref()
+            .map(|r| reply_targets_person(r, name, user_id))
+            .unwrap_or(false)
+}
+/// Autor é a própria pessoa? Cache por autor distinto (item 8).
+fn author_is_me(
+    cache: &mut HashMap<String, bool>,
+    author: &str,
+    author_id: &str,
+    my_key: &str,
+    my_user_id: &str,
+) -> bool {
+    if !my_user_id.is_empty() && author_id == my_user_id {
+        return true;
+    }
+    if let Some(hit) = cache.get(author) {
+        return *hit;
+    }
+    let is_me = profile_key(author) == my_key;
+    cache.insert(author.to_string(), is_me);
+    is_me
 }
 
 /// Quantas mensagens depois do marcador contam como não-lidas e
@@ -7841,11 +8214,20 @@ fn unread_counts(
     };
     let mut unread = 0usize;
     let mut mentions = 0usize;
+    // item 8: cargo resolvido uma vez, autor com cache, e só
+    // candidata a menção dobra o texto.
+    let role_id = role_of(data, my_name).map(|r| r.id.clone());
+    let my_key = profile_key(my_name);
+    let mut author_cache: HashMap<String, bool> = HashMap::new();
     for m in &list[start..] {
-        if m.author_id == my_user_id || profile_key(&m.author) == profile_key(my_name) {
+        if author_is_me(&mut author_cache, &m.author, &m.author_id,
+                        &my_key, my_user_id)
+        {
             continue;
         }
-        let mentioned = message_mention_kind(data, m, my_name, my_user_id).is_some();
+        let mentioned = message_could_mention(m, my_name, my_user_id)
+            && message_mention_kind_parts(
+                role_id.as_deref(), m, my_name, my_user_id).is_some();
         if m.system && !mentioned {
             continue;
         }
@@ -7875,39 +8257,80 @@ fn dm_unread_count(list: &[DmMessage], marker: Option<&ReadMarker>, my_name: &st
 /// primeiro, teto MAX_MENTIONS_LIST. Própria mensagem fora.
 /// Resposta a mensagem da pessoa entra como menção (2.7.0), marcada
 /// com is_reply/kind="reply" (com @ junto continua uma entrada só).
+#[cfg(test)]
 fn mentions_for(
     data: &PersistedData,
     name: &str,
     user_id: &str,
     is_owner: bool,
 ) -> Vec<serde_json::Value> {
-    let mut out: Vec<serde_json::Value> = Vec::new();
+    let (candidates, role_id) =
+        mentions_candidates(data, name, user_id, is_owner);
+    mentions_from_candidates(candidates, role_id.as_deref(), name, user_id)
+}
+/// Candidatas a menção clonadas sob a trava (item 8): pré-filtro
+/// barato por mensagem, no máximo as últimas MAX_MENTIONS_LIST
+/// candidatas por canal. A conferência cara (dobrar texto) roda
+/// FORA da trava em mentions_from_candidates.
+fn mentions_candidates(
+    data: &PersistedData,
+    name: &str,
+    user_id: &str,
+    is_owner: bool,
+) -> (Vec<(Channel, ChatMessage)>, Option<String>) {
+    let my_key = profile_key(name);
+    let mut author_cache: HashMap<String, bool> = HashMap::new();
+    let mut out: Vec<(Channel, ChatMessage)> = Vec::new();
     for chan in visible_channels(data, name, is_owner) {
         let Some(list) = data.messages.get(&chan.id) else { continue };
-        for m in list {
-            if m.author_id == user_id || profile_key(&m.author) == profile_key(name) {
+        let mut channel_hits: Vec<ChatMessage> = Vec::new();
+        for m in list.iter().rev() {
+            if channel_hits.len() >= MAX_MENTIONS_LIST {
+                break;
+            }
+            if author_is_me(&mut author_cache, &m.author, &m.author_id,
+                            &my_key, user_id)
+            {
                 continue;
             }
-            let Some(kind) = message_mention_kind(data, m, name, user_id) else {
-                continue;
-            };
-            let is_reply = kind == "reply";
-            out.push(serde_json::json!({
-                "message_id": m.id,
-                "channel_id": chan.id,
-                "channel_name": chan.name,
-                "channel_kind": chan.kind,
-                "author": m.author,
-                "content": m.content.chars().take(300).collect::<String>(),
-                "timestamp": m.timestamp,
-                "system": m.system,
-                "is_reply": is_reply,
-                "kind": kind,
-                "mention_everyone": m.mention_everyone,
-                "mention_role_ids": m.mention_role_ids,
-                "reply_to": m.reply_to,
-            }));
+            if message_could_mention(m, name, user_id) {
+                channel_hits.push(m.clone());
+            }
         }
+        channel_hits.reverse();
+        out.extend(channel_hits.into_iter().map(|m| (chan.clone(), m)));
+    }
+    (out, role_of(data, name).map(|r| r.id.clone()))
+}
+fn mentions_from_candidates(
+    candidates: Vec<(Channel, ChatMessage)>,
+    role_id: Option<&str>,
+    name: &str,
+    user_id: &str,
+) -> Vec<serde_json::Value> {
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    for (chan, m) in &candidates {
+        let Some(kind) =
+            message_mention_kind_parts(role_id, m, name, user_id)
+        else {
+            continue;
+        };
+        let is_reply = kind == "reply";
+        out.push(serde_json::json!({
+            "message_id": m.id,
+            "channel_id": chan.id,
+            "channel_name": chan.name,
+            "channel_kind": chan.kind,
+            "author": m.author,
+            "content": m.content.chars().take(300).collect::<String>(),
+            "timestamp": m.timestamp,
+            "system": m.system,
+            "is_reply": is_reply,
+            "kind": kind,
+            "mention_everyone": m.mention_everyone,
+            "mention_role_ids": m.mention_role_ids,
+            "reply_to": m.reply_to,
+        }));
     }
     out.sort_by_key(|m| std::cmp::Reverse(m["timestamp"].as_i64().unwrap_or(0)));
     out.truncate(MAX_MENTIONS_LIST);
@@ -8415,7 +8838,11 @@ fn clean_preview_text(raw: &str, max_chars: usize) -> String {
 
 /// Lê um atributo de uma tag (aspas simples, duplas ou sem aspas).
 fn html_attr(tag: &str, attr: &str) -> Option<String> {
-    let lower = tag.to_lowercase();
+    // item 69 (2.20.0): to_ascii_lowercase preserva o comprimento em
+    // bytes — to_lowercase expande caracteres como İ (2 -> 3 bytes)
+    // e os índices da cópia cortavam a string original no meio de um
+    // caractere (panic). Tag/atributo HTML é ASCII.
+    let lower = tag.to_ascii_lowercase();
     let mut search = 0usize;
     while let Some(pos) = lower[search..].find(attr) {
         let start = search + pos;
@@ -8450,7 +8877,8 @@ fn html_attr(tag: &str, attr: &str) -> Option<String> {
 /// meta description). Imagem só http(s) pública plausível; o cliente
 /// carrega direto com no-referrer + lazy (documentado no LEIA-ME).
 fn parse_link_preview_html(html: &str, url: &PreviewUrl) -> Option<LinkPreview> {
-    let lower = html.to_lowercase();
+    // item 69: idem html_attr — índices têm que valer no original.
+    let lower = html.to_ascii_lowercase();
     let mut og_title = None;
     let mut og_desc = None;
     let mut og_image = None;
@@ -8651,6 +9079,11 @@ fn spawn_link_preview(state: &SharedState, channel_id: Option<String>, dm_key: O
         if let Some(channel_id) = channel_id {
             let updated = {
                 let mut data = state.data.lock().await;
+                // item 69: dono desligou a prévia com a busca em
+                // andamento — o resultado não entra mais.
+                if !data.server.link_preview_enabled {
+                    return;
+                }
                 let mut found = None;
                 if let Some(msg) = data
                     .messages
@@ -8675,6 +9108,9 @@ fn spawn_link_preview(state: &SharedState, channel_id: Option<String>, dm_key: O
         } else if let Some(key) = dm_key {
             let updated = {
                 let mut data = state.data.lock().await;
+                if !data.server.link_preview_enabled {
+                    return;
+                }
                 let mut found = None;
                 if let Some(conv) = data.dms.get_mut(&key) {
                     if let Some(msg) = conv.messages.iter_mut().find(|m| m.id == message_id) {
@@ -9260,15 +9696,14 @@ async fn build_admin_snapshot(
         })
     });
 
-    // --- canais com contagens (moderador sem gerenciar canais só vê
-    // os canais que ele pode ver; dono e manage_channels veem todos)
-    let see_all_channels = requester_is_owner
-        || has_permission(&data, requester_name, false, "manage_channels");
+    // --- canais com contagens: item 24 (2.20.0) — sala privada
+    // invisível p/ o moderador não aparece nem no snapshot, mesmo
+    // com manage_channels (ele também não pode editá-la; mostrar
+    // nome/tópico/cargos vazava a existência dela).
     let channels: Vec<serde_json::Value> = data
         .channels
         .iter()
-        .filter(|c| see_all_channels
-            || can_view_channel(&data, c, requester_name, requester_is_owner))
+        .filter(|c| can_view_channel(&data, c, requester_name, requester_is_owner))
         .map(|c| {
             // gerenciar canais mostra o canal, mas quem está dentro (e
             // quantas mensagens tem) só quem pode ver o canal sabe
@@ -9848,23 +10283,44 @@ async fn owner_target_refusal(
     }
     // item 72: NINGUÉM age contra dono — nem outro dono (regra
     // declarada; antes dono kickava/bania outro dono online).
-    // Alvo dono: sessão online de dono com esse apelido/identidade
-    // ou apelido que já provou ser dono. Si mesmo já saiu acima;
-    // mesmo apelido do ator não é "outro dono".
-    if profile_key(target_name) != profile_key(&s.name) {
+    // Item 22 (2.20.0): mesmo apelido do ator NÃO libera — outra
+    // sessão de dono com o mesmo apelido e outro aparelho é outro
+    // dono. Alvo dono: sessão online/pendente de dono com essa
+    // identidade (user_id, ou apelido quando o alvo é só apelido),
+    // ou apelido que já provou ser dono (quando não é o do ator —
+    // o nome conhecido do próprio ator não prova nada do alvo).
+    {
         let clients = state.clients.lock().await;
         if clients.values().any(|c| {
             c.presence.is_owner
-                && (profile_key(&c.presence.name) == profile_key(target_name)
-                    || (!target_user_id.is_empty()
-                        && c.presence.user_id == target_user_id))
+                && c.presence.id != s.client_id
+                && ((!target_user_id.is_empty()
+                        && c.presence.user_id == target_user_id)
+                    || (target_user_id.is_empty()
+                        && profile_key(&c.presence.name)
+                            == profile_key(target_name)))
         }) {
             return Some("Não dá para fazer isso com o dono do servidor.");
         }
         drop(clients);
-        let data = state.data.lock().await;
-        if is_known_owner_name(&data, target_name) {
+        // hello em andamento já provou a senha de dono: também é dono
+        let pending_owner = {
+            let map = lock_std(&state.pending_sessions);
+            map.iter().any(|(id, p)| {
+                id != &s.client_id && p.is_owner_candidate
+                    && ((!target_user_id.is_empty() && p.user_id == target_user_id)
+                        || (target_user_id.is_empty()
+                            && profile_key(&p.name) == profile_key(target_name)))
+            })
+        };
+        if pending_owner {
             return Some("Não dá para fazer isso com o dono do servidor.");
+        }
+        if profile_key(target_name) != profile_key(&s.name) {
+            let data = state.data.lock().await;
+            if is_known_owner_name(&data, target_name) {
+                return Some("Não dá para fazer isso com o dono do servidor.");
+            }
         }
     }
     None
@@ -10655,47 +11111,109 @@ fn maybe_push(
     author: &str,
     channel_id: Option<&str>,
 ) {
+    // item 11 (2.20.0): reserva o agrupamento ANTES de spawnar —
+    // rajada de menções não cria uma task por alvo só p/ descobrir
+    // que estava no cooldown.
+    let reserved_at = now_ms();
+    let key = format!("{}|{}", profile_key(name), tag);
+    {
+        let mut last = lock_std(&state.push_last);
+        if !push_group_reserve(&mut last, &key, reserved_at) {
+            return;
+        }
+    }
     let state = state.clone();
     let name = name.to_string();
     let tag = tag.to_string();
     let author = author.to_string();
     let channel_id = channel_id.map(|c| c.to_string());
     tokio::spawn(async move {
-        {
+        let mut delivered = 0usize;
+        let allowed = {
             let data = state.data.lock().await;
-            let prefs = data.notify_prefs.get(&profile_key(&name));
-            if !push_allowed(prefs, channel_id.as_deref(), &author, true) {
-                return;
-            }
-        }
-        {
-            let clients = state.clients.lock().await;
-            let online = clients
-                .values()
-                .any(|c| profile_key(&c.presence.name) == profile_key(&name));
-            if online {
-                return;
-            }
-        }
-        let reserved_at = now_ms();
-        let key = format!("{}|{}", profile_key(&name), tag);
-        {
-            let mut last = lock_std(&state.push_last);
-            if !push_group_reserve(&mut last, &key, reserved_at) {
-                return;
-            }
-        }
-        // item 70: toque abre a conversa — canal da menção ou DM de
-        // quem mandou/ligou
-        let url = match &channel_id {
-            Some(id) => push_dest_url_channel(id),
-            None => push_dest_url_dm(&author),
+            push_allowed(
+                data.notify_prefs.get(&profile_key(&name)),
+                channel_id.as_deref(), &author, true)
         };
-        let delivered =
-            send_push_to_name(&state, &name, &title, &body_text, &tag, &url).await;
+        let online = {
+            let clients = state.clients.lock().await;
+            clients.values()
+                .any(|c| profile_key(&c.presence.name) == profile_key(&name))
+        };
+        if allowed && !online {
+            // item 70: toque abre a conversa — canal da menção ou DM
+            // de quem mandou/ligou
+            let url = match &channel_id {
+                Some(id) => push_dest_url_channel(id),
+                None => push_dest_url_dm(&author),
+            };
+            delivered =
+                send_push_to_name(&state, &name, &title, &body_text, &tag, &url).await;
+        }
         // agrupamento só fica gravado se entregou para alguém
         let mut last = lock_std(&state.push_last);
         push_group_finish(&mut last, &key, reserved_at, delivered);
+    });
+}
+
+/// Push de menção em lote (item 11): UMA task p/ todos os alvos da
+/// mensagem, presença/preferências lidas uma vez, cooldown reservado
+/// antes do spawn. Alvos já vêm com teto de push_mention_targets.
+fn maybe_push_many(
+    state: &SharedState,
+    targets: Vec<(String, String, String)>, // (apelido, título, corpo)
+    tag: &str,
+    author: &str,
+    channel_id: &str,
+) {
+    let reserved_at = now_ms();
+    let mut reserved: Vec<(String, String, String, String)> = Vec::new();
+    {
+        let mut last = lock_std(&state.push_last);
+        for (name, title, body) in targets {
+            let key = format!("{}|{}", profile_key(&name), tag);
+            if push_group_reserve(&mut last, &key, reserved_at) {
+                reserved.push((name, title, body, key));
+            }
+        }
+    }
+    if reserved.is_empty() {
+        return;
+    }
+    let state = state.clone();
+    let tag = tag.to_string();
+    let author = author.to_string();
+    let channel_id = channel_id.to_string();
+    tokio::spawn(async move {
+        let prefs: HashMap<String, NotifyPrefs> = {
+            let data = state.data.lock().await;
+            reserved.iter()
+                .filter_map(|(name, _, _, _)| {
+                    data.notify_prefs.get(&profile_key(name))
+                        .map(|p| (profile_key(name), p.clone()))
+                })
+                .collect()
+        };
+        let online: HashSet<String> = {
+            let clients = state.clients.lock().await;
+            clients.values()
+                .filter(|c| !c.presence.name.is_empty())
+                .map(|c| profile_key(&c.presence.name))
+                .collect()
+        };
+        let url = push_dest_url_channel(&channel_id);
+        for (name, title, body, key) in reserved {
+            let mut delivered = 0usize;
+            if push_allowed(prefs.get(&profile_key(&name)),
+                            Some(&channel_id), &author, true)
+                && !online.contains(&profile_key(&name))
+            {
+                delivered = send_push_to_name(
+                    &state, &name, &title, &body, &tag, &url).await;
+            }
+            let mut last = lock_std(&state.push_last);
+            push_group_finish(&mut last, &key, reserved_at, delivered);
+        }
     });
 }
 
@@ -10788,31 +11306,79 @@ fn push_mention_targets(
     mention_everyone: bool,
     mention_role_ids: &[String],
 ) -> Vec<(String, &'static str)> {
-    data.push_subs
-        .keys()
-        .filter(|key| *key != &profile_key(author))
-        .filter_map(|key| {
-            let is_reply = reply_to
-                .map(|r| reply_targets_person(r, key, ""))
-                .unwrap_or(false);
-            // fronteira de palavra (2.5.0): "@Rafael2" não acorda o Rafael
-            if is_reply {
-                Some((key.clone(), "reply"))
-            } else if content_mentions_name(content, key) {
-                Some((key.clone(), "mention"))
-            } else if mention_everyone {
-                Some((key.clone(), "everyone"))
-            } else if !mention_role_ids.is_empty()
-                && data.user_roles.get(key)
-                    .map(|rid| mention_role_ids.iter().any(|id| id == rid))
-                    .unwrap_or(false)
-            {
-                Some((key.clone(), "role"))
-            } else {
-                None
+    // item 11 (2.20.0): sem amplificar — teto de alvos por mensagem,
+    // menção direta/resposta tem prioridade sobre @todos/@cargo, e
+    // @apelido é achado pelos prefixos depois de cada @ (não varre
+    // todos os inscritos x texto inteiro sob a trava de dados).
+    let author_key = profile_key(author);
+    let mut keys: Vec<String> = data.push_subs.keys()
+        .filter(|k| **k != author_key).cloned().collect();
+    keys.sort();
+    let key_set: HashSet<&str> = keys.iter().map(|k| k.as_str()).collect();
+    let mut out: Vec<(String, &'static str)> = Vec::new();
+    let push_target = |out: &mut Vec<(String, &'static str)>,
+                           key: &str, kind: &'static str| {
+        if out.len() < MAX_PUSH_TARGETS_PER_MESSAGE
+            && !out.iter().any(|(k, _)| k == key)
+        {
+            out.push((key.to_string(), kind));
+        }
+    };
+    if let Some(reply) = reply_to {
+        let reply_key = profile_key(&reply.author);
+        if key_set.contains(reply_key.as_str())
+            && reply_targets_person(reply, &reply_key, "")
+        {
+            push_target(&mut out, &reply_key, "reply");
+        }
+    }
+    if content.contains('@') {
+        let chars: Vec<char> = content.chars().collect();
+        let mut mentioned: Vec<String> = Vec::new();
+        for (i, c) in chars.iter().enumerate() {
+            if *c != '@' {
+                continue;
             }
-        })
-        .collect()
+            if i > 0 {
+                let prev = chars[i - 1];
+                if prev.is_alphanumeric() || prev == '_' || prev == '.' {
+                    continue;
+                }
+            }
+            let max_len = MAX_NAME.min(chars.len() - i - 1);
+            for len in 1..=max_len {
+                let candidate: String =
+                    chars[i + 1..i + 1 + len].iter().collect();
+                let key = profile_key(candidate.trim());
+                if key_set.contains(key.as_str())
+                    && !mentioned.contains(&key)
+                    && content_mentions_name(content, &key)
+                {
+                    mentioned.push(key);
+                }
+            }
+        }
+        mentioned.sort();
+        for key in mentioned {
+            push_target(&mut out, &key, "mention");
+        }
+    }
+    if mention_everyone || !mention_role_ids.is_empty() {
+        for key in &keys {
+            if out.len() >= MAX_PUSH_TARGETS_PER_MESSAGE {
+                break;
+            }
+            if mention_everyone {
+                push_target(&mut out, key, "everyone");
+            } else if data.user_roles.get(key)
+                .map(|rid| mention_role_ids.iter().any(|id| id == rid))
+                .unwrap_or(false)
+            {
+                push_target(&mut out, key, "role");
+            }
+        }
+    }
+    out
 }
 
 /// Apelidos mencionados num texto (@apelido), entre os conhecidos que
@@ -11067,17 +11633,84 @@ fn release_upload_reservation(state: &SharedState, bytes: usize) {
     let mut reserved = lock_std(&state.uploads_reserved_bytes);
     *reserved = reserved.saturating_sub(bytes as u64);
 }
-/// Confirma a reserva no contador persistido (2.18.0, item 45):
-/// chamado COM a trava de dados segurada, na hora de registrar o
-/// upload — a reserva sai no mesmo instante em que o contador entra.
-/// Antes a reserva só saía depois da escrita no disco e, nesse meio,
-/// contador+reserva contavam o arquivo 2x, recusando upload válido
-/// perto do limite. Se a escrita falhar, o contador é desfeito.
-fn commit_upload_reservation(state: &SharedState, data: &mut PersistedData, bytes: usize) {
-    uploads_counter_add(data, bytes as u64);
-    release_upload_reservation(state, bytes);
-}
 /// Contador persistido acompanha registro/remoção de upload.
+/// Reserva de upload em andamento (item 10): cota + memória
+/// reservadas ANTES de ler o corpo. Drop devolve o que não foi
+/// confirmado; commit troca a reserva pelo contador persistido.
+struct UploadReservation {
+    state: SharedState,
+    quota_bytes: usize,
+    _memory: tokio::sync::OwnedSemaphorePermit,
+}
+impl UploadReservation {
+    /// Ajusta a reserva ao tamanho real lido: devolve o excesso ou
+    /// reserva a diferença (Content-Length menor que o corpo).
+    async fn adjust_to(&mut self, actual: usize) -> Result<(), String> {
+        if actual < self.quota_bytes {
+            release_upload_reservation(
+                &self.state, self.quota_bytes - actual);
+            self.quota_bytes = actual;
+            Ok(())
+        } else if actual > self.quota_bytes {
+            reserve_upload_quota(&self.state, actual - self.quota_bytes).await?;
+            self.quota_bytes = actual;
+            Ok(())
+        } else {
+            Ok(())
+        }
+    }
+    /// Confirma com a trava de dados segurada: contador entra e a
+    /// reserva sai no mesmo instante (sem contar duas vezes).
+    fn commit(&mut self, data: &mut PersistedData) {
+        uploads_counter_add(data, self.quota_bytes as u64);
+        release_upload_reservation(&self.state, self.quota_bytes);
+        self.quota_bytes = 0;
+    }
+}
+impl Drop for UploadReservation {
+    fn drop(&mut self) {
+        if self.quota_bytes > 0 {
+            release_upload_reservation(&self.state, self.quota_bytes);
+        }
+    }
+}
+/// Reserva cota+memória pelo Content-Length declarado (sem ele, o
+/// teto do envio — corpo chunked pequeno perto da cota pode ser
+/// recusado, navegador com Blob sempre declara). Corpo declarado
+/// acima do teto não reserva cota: quem recusa é a leitura (413).
+async fn begin_upload_reservation(
+    state: &SharedState,
+    headers: &HeaderMap,
+    max_bytes: usize,
+) -> Result<UploadReservation, (StatusCode, Json<serde_json::Value>)> {
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    let reserve_bytes = declared.unwrap_or(max_bytes).min(max_bytes);
+    // memória primeiro: sem vaga, nem lê o corpo (503, tenta de novo)
+    let mib = reserve_bytes.div_ceil(1024 * 1024).max(1) as u32;
+    let memory = state.upload_memory_permits.clone()
+        .try_acquire_many_owned(mib)
+        .map_err(|_| json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Muitos envios ao mesmo tempo. Espere um instante e tente de novo."))?;
+    let quota_bytes = if declared.map(|d| d > max_bytes).unwrap_or(false) {
+        0
+    } else {
+        reserve_bytes
+    };
+    if quota_bytes > 0 {
+        if let Err(msg) = reserve_upload_quota(state, quota_bytes).await {
+            return Err(json_error(StatusCode::PAYLOAD_TOO_LARGE, &msg));
+        }
+    }
+    Ok(UploadReservation {
+        state: state.clone(),
+        quota_bytes,
+        _memory: memory,
+    })
+}
 fn uploads_counter_add(data: &mut PersistedData, size: u64) {
     data.uploads_total_bytes = data.uploads_total_bytes.saturating_add(size);
     data.uploads_total_files = data.uploads_total_files.saturating_add(1);
@@ -11206,6 +11839,30 @@ async fn handle_upload_kind(
         Ok(x) => x,
         Err(e) => return e,
     };
+    // item 9 (2.20.0): foto/banner só de identidade conhecida
+    // (sessão online ou aparelho que já entrou com esse apelido).
+    // Apelido inventado não cria perfil/arquivo em massa variando o
+    // nome a cada upload.
+    if avatar || banner {
+        let online = {
+            let clients = state.clients.lock().await;
+            clients.values().any(|c| {
+                profile_key(&c.presence.name) == profile_key(&name)
+                    && c.presence.user_id == user_id
+            })
+        };
+        let known = online || {
+            let data = state.data.lock().await;
+            data.known_users.values().any(|u| {
+                profile_key(&u.name) == profile_key(&name)
+                    && u.user_id == user_id
+            })
+        };
+        if !known {
+            return json_error(StatusCode::FORBIDDEN,
+                "Entre no servidor com esse apelido antes de enviar a foto.");
+        }
+    }
     // permissão de anexar por canal (2.8.0): anexo de canal manda o
     // canal em X-FST-Channel-Id e o upload já é recusado aqui (a
     // mensagem com anexo confere de novo, p/ cliente antigo sem o
@@ -11287,6 +11944,16 @@ async fn handle_upload_kind(
     } else {
         MAX_UPLOAD_BYTES + 1024
     };
+    // item 10: cota + memória reservadas ANTES de ler o corpo —
+    // rajada paralela não ocupa RAM nem estoura a cota p/ só depois
+    // descobrir. Drop da reserva devolve tudo em qualquer falha.
+    let mut reservation = match begin_upload_reservation(state, headers, max_bytes).await {
+        Ok(r) => r,
+        Err(e) => {
+            refund_upload_rate(state, &name, ip, rate_token).await;
+            return e;
+        }
+    };
     let body = match read_body_after_auth(headers, body, max_bytes).await {
         Ok(b) => b,
         Err(e) => {
@@ -11294,6 +11961,10 @@ async fn handle_upload_kind(
             return e;
         }
     };
+    if let Err(msg) = reservation.adjust_to(body.len()).await {
+        refund_upload_rate(state, &name, ip, rate_token).await;
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, &msg);
+    }
     let original = sanitize_original_name(&pct_decode(&header_str(headers, "x-fst-filename")));
     let content_type = header_str(headers, header::CONTENT_TYPE.as_str());
     let (ext, mime, kind) = match validate_upload(&original, &content_type, &body, avatar || banner) {
@@ -11303,10 +11974,6 @@ async fn handle_upload_kind(
             return json_error(StatusCode::BAD_REQUEST, &msg);
         }
     };
-    if let Err(msg) = reserve_upload_quota(state, body.len()).await {
-        refund_upload_rate(state, &name, ip, rate_token).await;
-        return json_error(StatusCode::PAYLOAD_TOO_LARGE, &msg);
-    }
 
     let id = Uuid::new_v4().to_string();
     let disk_name = if avatar {
@@ -11335,7 +12002,7 @@ async fn handle_upload_kind(
     // órfãos nunca enxerga arquivo sem registro no meio do upload
     {
         let mut data = state.data.lock().await;
-        commit_upload_reservation(state, &mut data, body.len());
+        reservation.commit(&mut data);
         data.uploads.insert(id.clone(), meta);
         mark_dirty(state);
     }
@@ -11495,6 +12162,16 @@ async fn upload_server_icon(
         None => return json_error(StatusCode::TOO_MANY_REQUESTS,
             "Muitos arquivos seguidos. Espere um minuto e tente de novo."),
     };
+    // item 10: reserva antes de ler, igual ao upload comum
+    let mut reservation = match begin_upload_reservation(
+        &state, &headers, MAX_AVATAR_BYTES + 1024).await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            refund_upload_rate(&state, &name, &ip, rate_token).await;
+            return e;
+        }
+    };
     // corpo só depois de autenticar dono (item 42)
     let body = match read_body_after_auth(&headers, body, MAX_AVATAR_BYTES + 1024).await {
         Ok(b) => b,
@@ -11503,6 +12180,10 @@ async fn upload_server_icon(
             return e;
         }
     };
+    if let Err(msg) = reservation.adjust_to(body.len()).await {
+        refund_upload_rate(&state, &name, &ip, rate_token).await;
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, &msg);
+    }
     let original = sanitize_original_name(&pct_decode(&header_str(&headers, "x-fst-filename")));
     let content_type = header_str(&headers, header::CONTENT_TYPE.as_str());
     let (ext, mime, _kind) = match validate_upload(&original, &content_type, &body, true) {
@@ -11512,10 +12193,6 @@ async fn upload_server_icon(
             return json_error(StatusCode::BAD_REQUEST, &msg);
         }
     };
-    if let Err(msg) = reserve_upload_quota(&state, body.len()).await {
-        refund_upload_rate(&state, &name, &ip, rate_token).await;
-        return json_error(StatusCode::PAYLOAD_TOO_LARGE, &msg);
-    }
     let id = Uuid::new_v4().to_string();
     let disk_name = format!("server-icon/{}.{}", id, ext);
     let path = state.uploads_dir.join(&disk_name);
@@ -11523,7 +12200,7 @@ async fn upload_server_icon(
     // registro antes da escrita (item 55), contador junto (item 43)
     {
         let mut data = state.data.lock().await;
-        commit_upload_reservation(&state, &mut data, body.len());
+        reservation.commit(&mut data);
         data.uploads.insert(id.clone(), UploadMeta {
             id: id.clone(),
             disk_name: disk_name.clone(),
@@ -11611,11 +12288,49 @@ async fn broadcast_profile(state: &SharedState, name: &str, profile: &Profile) {
     }
 }
 
+/// Range de um download (item 70, 2.20.0): "bytes=a-b", "bytes=a-"
+/// ou "bytes=-n". None = cabeçalho ausente/inválido/multi-range
+/// (serve inteiro, como o HTTP permite); Err = fora do arquivo (416).
+fn parse_range_header(value: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
+    let spec = value.trim().strip_prefix("bytes=")?.trim();
+    if spec.contains(',') {
+        return None; // multi-range: serve inteiro
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    if len == 0 {
+        return Some(Err(()));
+    }
+    if start_s.trim().is_empty() {
+        // sufixo: últimos n bytes
+        let n: u64 = end_s.trim().parse().ok()?;
+        if n == 0 {
+            return Some(Err(()));
+        }
+        let n = n.min(len);
+        return Some(Ok((len - n, len - 1)));
+    }
+    let start: u64 = start_s.trim().parse().ok()?;
+    if start >= len {
+        return Some(Err(()));
+    }
+    let end = if end_s.trim().is_empty() {
+        len - 1
+    } else {
+        end_s.trim().parse::<u64>().ok()?.min(len - 1)
+    };
+    if end < start {
+        return Some(Err(()));
+    }
+    Some(Ok((start, end)))
+}
+
 /// Entrega um arquivo de uploads/ pelo id. O id precisa existir no
 /// registro: caminho do cliente nunca é usado (sem path traversal).
+/// Aceita Range de um trecho (vídeo busca sem baixar tudo de novo).
 async fn serve_upload(
     State(state): State<SharedState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
     // item 24: download segura vaga do teto HTTP durante TODO o
     // stream (antes o permit caía ao criar a resposta e o download
@@ -11662,20 +12377,46 @@ async fn serve_upload(
     // upload, mesmo se o arquivo no disco cresceu por fora
     let byte_cap = file_len.min(MAX_UPLOAD_BYTES as u64)
         .min(if meta.size > 0 { meta.size } else { file_len });
+    // item 70: Range dentro do teto servível
+    let range = headers.get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_range_header(v, byte_cap));
+    let (range_start, range_end, status) = match range {
+        Some(Ok((start, end))) => (start, end, StatusCode::PARTIAL_CONTENT),
+        Some(Err(())) => {
+            return (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [
+                    (header::CONTENT_RANGE, format!("bytes */{}", byte_cap)),
+                    (header::ACCEPT_RANGES, "bytes".to_string()),
+                ],
+                Body::empty(),
+            ).into_response();
+        }
+        None => (0, byte_cap.saturating_sub(1), StatusCode::OK),
+    };
+    let range_len = if byte_cap == 0 { 0 } else { range_end - range_start + 1 };
+    let mut file = file;
+    if range_start > 0 {
+        use tokio::io::AsyncSeekExt;
+        if file.seek(std::io::SeekFrom::Start(range_start)).await.is_err() {
+            return not_found();
+        }
+    }
     let deadline = tokio::time::Instant::now()
         + Duration::from_secs(DOWNLOAD_TIMEOUT_SECS);
     let stream = futures_util::stream::unfold(
         (file, permit, 0u64),
         move |(mut file, permit, sent)| async move {
             use tokio::io::AsyncReadExt;
-            if sent >= byte_cap {
+            if sent >= range_len {
                 return None;
             }
             let mut buf = vec![0u8; 64 * 1024];
             match tokio::time::timeout_at(deadline, file.read(&mut buf)).await {
                 Ok(Ok(0)) => None,
                 Ok(Ok(n)) => {
-                    let n = n.min((byte_cap - sent) as usize);
+                    let n = n.min((range_len - sent) as usize);
                     buf.truncate(n);
                     Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
                           (file, permit, sent + n as u64)))
@@ -11699,18 +12440,27 @@ async fn serve_upload(
             pct_encode(&safe)
         )
     };
-    (
-        StatusCode::OK,
+    let mut response = (
+        status,
         [
             (header::CONTENT_TYPE, meta.mime.clone()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (header::CONTENT_DISPOSITION, disposition),
             (header::CACHE_CONTROL, "private, max-age=86400".to_string()),
-            (header::CONTENT_LENGTH, byte_cap.to_string()),
+            (header::CONTENT_LENGTH, range_len.to_string()),
+            (header::ACCEPT_RANGES, "bytes".to_string()),
         ],
         Body::from_stream(stream),
     )
-        .into_response()
+        .into_response();
+    if status == StatusCode::PARTIAL_CONTENT {
+        if let Ok(value) = header::HeaderValue::from_str(
+            &format!("bytes {}-{}/{}", range_start, range_end, byte_cap))
+        {
+            response.headers_mut().insert(header::CONTENT_RANGE, value);
+        }
+    }
+    response
 }
 
 fn pct_encode(raw: &str) -> String {
@@ -12024,6 +12774,9 @@ struct Session {
     /// Arc compartilhado com o ClientHandle (item 80): salvar regras
     /// novas trava/libera esta sessão ao vivo, sem reconectar.
     rules_pending: Arc<AtomicBool>,
+    /// versão das regras que ESTA sessão viu (welcome ou
+    /// rules_updated); 0 = nenhuma. Item 74 (2.20.0).
+    rules_seen_version: Arc<AtomicI64>,
     /// última miniatura de prévia enviada (limite de frequência)
     last_preview_ms: i64,
     /// automod anti-flood: pausa vigente (instantes sao por
@@ -12101,6 +12854,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
     let (direct_tx, mut direct_rx) =
         mpsc::channel::<String>(SEND_QUEUE_CAP); // fila com teto (item 33)
     let rules_pending_flag = Arc::new(AtomicBool::new(false));
+    let rules_seen_flag = Arc::new(AtomicI64::new(0));
     let hold: HoldQueue = Arc::new(std::sync::Mutex::new(None));
     let closed_flag = Arc::new(AtomicBool::new(false));
     let queued_bytes = Arc::new(AtomicUsize::new(0));
@@ -12133,6 +12887,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
                 speak_blocked_room: None,
                 force_close: force_close.clone(),
                 rules_pending: rules_pending_flag.clone(),
+                rules_seen_version: rules_seen_flag.clone(),
             },
         );
     }
@@ -12202,6 +12957,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
     let cid2 = client_id.clone();
     let authed_recv = authed_flag.clone();
     let rules_pending_recv = rules_pending_flag.clone();
+    let rules_seen_recv = rules_seen_flag.clone();
     let mut recv_task = tokio::spawn(async move {
         let mut session = Session {
             client_id: cid2.clone(),
@@ -12216,6 +12972,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
             recent_admin: Vec::new(),
             recent_announcements: Vec::new(),
             rules_pending: rules_pending_recv,
+            rules_seen_version: rules_seen_recv,
             last_preview_ms: 0,
             flood_pause_until_ms: 0,
             event_rates: HashMap::new(),
@@ -12709,6 +13466,58 @@ async fn handle_invite_revoke(state: &SharedState, s: &Session, v: &serde_json::
 /// Processa um evento do cliente. Retorna false se a conexão deve fechar.
 /// Sessão revogada (banida/expulsa/senha trocada) não conclui
 /// evento que estava esperando trava (item 54).
+/// Registro de chegada do hello (item 20): conhecido, entrada e
+/// boas-vindas — só chamado no commit, com a trava de dados segurada.
+#[allow(clippy::too_many_arguments)]
+fn register_hello_arrival(
+    data: &mut PersistedData,
+    name: &str,
+    user_id: &str,
+    user_agent: &str,
+    ip: &str,
+    now: i64,
+    first_time: bool,
+    is_owner: bool,
+) -> (Option<ChatMessage>, LoginEntry) {
+    remember_known_user(data, name, user_id, now);
+    if is_owner {
+        remember_owner_name(data, name);
+    }
+    let entry = record_login(
+        data, name, user_id, user_agent, ip, now, !first_time);
+    let mut msg = None;
+    if first_time && data.server.welcome_enabled {
+        if let Some(channel_id) = welcome_channel_id(data) {
+            let m = ChatMessage {
+                id: Uuid::new_v4().to_string(),
+                channel_id: channel_id.clone(),
+                author: "Sistema".to_string(),
+                author_id: "fst-system".to_string(),
+                content: welcome_text(
+                    &data.server.welcome_message.clone(), name),
+                timestamp: now,
+                edited: false,
+                reactions: vec![],
+                reply_to: None,
+                attachment: None,
+                system: true,
+                link_preview: None,
+                mention_everyone: false,
+                mention_role_ids: vec![],
+            };
+            // Etapa C (20): canal cheio não expulsa mensagem de
+            // verdade; o aviso vai ao vivo e no welcome de quem
+            // chegou (item 75).
+            let list = data.messages.entry(channel_id.clone()).or_default();
+            if list.len() < MAX_HISTORY_PER_CHANNEL {
+                list.push(m.clone());
+                prune_pins(data, &channel_id);
+            }
+            msg = Some(m);
+        }
+    }
+    (msg, entry)
+}
 fn session_revoked(state: &SharedState, client_id: &str) -> bool {
     lock_std(&state.revoked_clients).contains(client_id)
 }
@@ -12843,7 +13652,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         // hello acham esta sessão e derrubam; gerações capturadas
         // aqui são conferidas na conclusão (item 2).
         pending_begin_hello(state, &s.client_id, &name, &user_id);
-        let (hello_revoke_epoch, hello_senha_epoch, hello_dono_epoch) =
+        let (_hello_revoke_epoch, hello_senha_epoch, hello_dono_epoch) =
             pending_epochs(state);
 
         // dono: só com FST_DONO_SENHA definida E a senha certa no hello.
@@ -13007,23 +13816,12 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         };
         if let Some(stored) = pin_hash {
             let key = auth_key("codigo", &s.ip, &name);
-            // Etapa C (46): atacante no mesmo IP chutando o código
-            // da vítima não tranca a vítima de verdade — quem prova
-            // o segredo do aparelho conhecido pula o BLOQUEIO (o
-            // código continua sendo conferido normalmente).
-            let device_proof = {
-                let presented = v.get("device_secret")
-                    .and_then(|x| x.as_str()).unwrap_or("");
-                let data = state.data.lock().await;
-                data.device_secrets.get(&user_id)
-                    .map(|d| verify_device_secret(&d.hash, presented))
-                    .unwrap_or(false)
-                    && data.known_users.values().any(|u| {
-                        u.user_id == user_id
-                            && profile_key(&u.name) == profile_key(&name)
-                    })
-            };
-            if !device_proof {
+            // Item 7 (2.20.0): o bloqueio do código pessoal vale
+            // para todo mundo, inclusive quem prova o segredo do
+            // aparelho — pular o bloqueio com o segredo transformava
+            // um segredo vazado em força bruta sem limite contra o
+            // código. A espera é de no máximo 60s.
+            {
                 if let Some(retry) = auth_blocked_for(state, &key, now) {
                 send_and_close(
                     state,
@@ -13139,9 +13937,48 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             }
         }
 
-        // convite: confere sem consumir antes do segredo de aparelho
-        // (código inválido/expirado/revogado/esgotado recusa aqui, com
-        // erro claro e contando no limite de tentativas)
+        // Itens 20/21 (2.20.0): NADA é consumido antes de todas as
+        // checagens — convite só resgata e segredo de aparelho só
+        // grava no commit final, depois do snapshot do welcome, sob
+        // a mesma trava e com revogação/ban/gerações reconferidos.
+        // Antes, hello recusado no fim já tinha queimado uso do
+        // convite e reivindicado o user_id.
+        let presented_secret = v
+            .get("device_secret")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let presented_user_id = user_id.clone();
+        // decisão de identidade provisória (só leitura): com segredo
+        // certo assume; sem segredo registrado reivindica no commit;
+        // com prova errada/ausente (ou lápide) entra com id novo.
+        let (user_id, issued_device_secret, identity_reassigned,
+             identity_decision, identity_tombstoned) = {
+            let data = state.data.lock().await;
+            let stored = data
+                .device_secrets
+                .get(&user_id)
+                .map(|d| d.hash.clone());
+            let decision =
+                decide_device_identity(stored.as_deref(), &presented_secret);
+            let tombstoned = decision == DeviceIdentity::Claim
+                && device_identity_tombstoned(&data, &user_id);
+            match decision {
+                DeviceIdentity::Verified => {
+                    (user_id, None, false, decision, false)
+                }
+                DeviceIdentity::Claim if !tombstoned => {
+                    let token = hex_encode(&random_bytes32());
+                    (user_id, Some(token), false, decision, false)
+                }
+                _ => {
+                    let fresh_id = Uuid::new_v4().to_string();
+                    let token = hex_encode(&random_bytes32());
+                    (fresh_id, Some(token), true, decision, tombstoned)
+                }
+            }
+        };
+        // convite: confere sem consumir, já com o user_id final
         if let Some(code) = &invite_pending {
             let checked = {
                 let data = state.data.lock().await;
@@ -13161,97 +13998,10 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 return false;
             }
         }
-
-        // segredo de aparelho (2.6.0): o user_id é público, então ele
-        // sozinho não assume identidade. Com segredo certo, assume;
-        // sem segredo registrado ainda (aparelho antigo), reivindica
-        // e recebe um agora; com segredo registrado e prova errada/
-        // ausente, entra com user_id NOVO (não edita/apaga/reage como
-        // o dono do user_id apresentado, nem pula código pessoal —
-        // o código já foi exigido acima, antes desta etapa).
-        let presented_secret = v
-            .get("device_secret")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
-        let (user_id, issued_device_secret, identity_reassigned) = {
-            let mut data = state.data.lock().await;
-            let stored = data
-                .device_secrets
-                .get(&user_id)
-                .map(|d| d.hash.clone());
-            match decide_device_identity(stored.as_deref(), &presented_secret) {
-                DeviceIdentity::Verified => {
-                    if let Some(rec) = data.device_secrets.get_mut(&user_id) {
-                        if now - rec.last_seen_at >= 3_600_000 {
-                            rec.last_seen_at = now;
-                            mark_dirty(state);
-                        }
-                    }
-                    (user_id, None, false)
-                }
-                DeviceIdentity::Claim if device_identity_tombstoned(&data, &user_id) => {
-                    // Etapa C (45): segredo evictado pelo teto não é
-                    // reivindicável — entra com identidade nova.
-                    let fresh_id = Uuid::new_v4().to_string();
-                    let token = hex_encode(&random_bytes32());
-                    store_device_secret(&mut data, &fresh_id, &token, now);
-                    mark_dirty_now(state);
-                    (fresh_id, Some(token), true)
-                }
-                DeviceIdentity::Claim => {
-                    let token = hex_encode(&random_bytes32());
-                    store_device_secret(&mut data, &user_id, &token, now);
-                    mark_dirty_now(state);
-                    (user_id, Some(token), false)
-                }
-                DeviceIdentity::Reassign => {
-                    let fresh_id = Uuid::new_v4().to_string();
-                    let token = hex_encode(&random_bytes32());
-                    store_device_secret(&mut data, &fresh_id, &token, now);
-                    mark_dirty_now(state);
-                    (fresh_id, Some(token), true)
-                }
-            }
-        };
-        // convite: resgate de verdade, já com o user_id final da
-        // sessão (se o segredo trocou a identidade, vincula a nova).
-        // O lock do data.json serializa a corrida pelo último uso.
-        if let Some(code) = &invite_pending {
-            let redeemed = {
-                let mut data = state.data.lock().await;
-                let result = redeem_invite(&mut data, code, &user_id, now);
-                if result.is_ok() {
-                    mark_dirty_now(state);
-                }
-                result
-            };
-            match redeemed {
-                Ok(_) => {
-                    let key = auth_key("servidor", &s.ip, &name);
-                    auth_succeeded(state, &key);
-                }
-                Err((err_code, msg)) => {
-                    let key = auth_key("servidor", &s.ip, &name);
-                    let payload = match auth_failed(state, &key, now) {
-                        Some(secs) => err_json_code(
-                            &format!("{} Muitas tentativas: aguarde {}s.", msg, secs),
-                            err_code,
-                            Some(secs),
-                        ),
-                        None => err_json_code(&msg, err_code, None),
-                    };
-                    send_and_close(state, &s.client_id, payload).await;
-                    return false;
-                }
-            }
-        }
-        // Itens 1/2: conclusão do hello confere revogação e
-        // gerações — ban/kick/revoke/troca de senha que aconteceram
-        // DURANTE as conferências invalidam este hello, mesmo se a
-        // derrubada da pendente perdeu a corrida por instantes.
+        // pré-checagem de revogação/gerações/ban/kick (a definitiva
+        // é no commit, item 21): barra cedo sem consumir nada.
         {
-            let (revoke_now, senha_now, dono_now) = pending_epochs(state);
+            let (_revoke_now, senha_now, dono_now) = pending_epochs(state);
             let cred_changed = (senha_now != hello_senha_epoch && !is_owner)
                 || (dono_now != hello_dono_epoch && is_owner);
             let banned_or_kicked = if is_owner {
@@ -13259,38 +14009,30 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             } else {
                 let ban = {
                     let data = state.data.lock().await;
-                    find_ban(&data, &name, &user_id).is_some()
+                    find_ban(&data, &name, &presented_user_id).is_some()
+                        || find_ban(&data, &name, &user_id).is_some()
                 };
                 let kicked = {
                     let mut kicked = lock_std(&state.kicked);
-                    active_kick(&mut kicked, &name, &user_id, now_ms()).is_some()
+                    active_kick(&mut kicked, &name, &presented_user_id, now_ms()).is_some()
+                        || active_kick(&mut kicked, &name, &user_id, now_ms()).is_some()
                 };
                 ban || kicked
             };
             if session_revoked(state, &s.client_id)
-                || revoke_now != hello_revoke_epoch
                 || cred_changed
                 || banned_or_kicked
             {
-                // geração de revogação sobe também por ação contra
-                // OUTRA pessoa: nesse caso nada mudou p/ este hello
-                // e ele segue — só barra se foi revogado, a
-                // credencial que ele provou trocou, ou ban/kick
-                // agora vale p/ esta identidade.
-                if session_revoked(state, &s.client_id)
-                    || cred_changed
-                    || banned_or_kicked
-                {
-                    send_and_close(state, &s.client_id, serde_json::json!({
-                        "event": "session_revoked",
-                        "code": "revoked_during_hello",
-                        "message": "Sua entrada foi revogada pelo dono enquanto conectava. Tente entrar de novo.",
-                    }).to_string()).await;
-                    return false;
-                }
+                send_and_close(state, &s.client_id, serde_json::json!({
+                    "event": "session_revoked",
+                    "code": "revoked_during_hello",
+                    "message": "Sua entrada foi revogada pelo dono enquanto conectava. Tente entrar de novo.",
+                }).to_string()).await;
+                return false;
             }
         }
-        clear_pending(state, &s.client_id);
+        // pendente continua registrada até o welcome sair (item 21):
+        // ban/troca de senha no meio do snapshot ainda acha a sessão.
         s.user_id = user_id;
         s.name = name;
         s.authed = true;
@@ -13347,64 +14089,12 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             }
         }
         // primeira vez deste apelido? (antes de registrar como conhecido;
-        // quem já usava o FST não recebe boas-vindas retroativas)
+        // quem já usava o FST não recebe boas-vindas retroativas).
+        // Registro/boas-vindas só no commit (item 20).
         let first_time = {
             let data = state.data.lock().await;
             !nickname_already_known(&data, &s.name)
         };
-        // painel do admin: lembra quem já entrou (aba Pessoas)
-        // + boas-vindas automática na primeira entrada (mensagem do
-        // sistema no canal configurado/#geral; entra no histórico antes
-        // do welcome, então quem chegou já vê, e os outros recebem o
-        // evento logo depois)
-        let mut welcome_msg: Option<ChatMessage> = None;
-        let login_entry: Option<LoginEntry>;
-        {
-            let mut data = state.data.lock().await;
-            remember_known_user(&mut data, &s.name, &s.user_id, now);
-            if s.is_owner {
-                remember_owner_name(&mut data, &s.name);
-            }
-            let mut changed = true; // record_login sempre registra a entrada
-            // registro de entradas + alerta de aparelho novo (S6)
-            let entry = record_login(
-                &mut data, &s.name, &s.user_id, &s.user_agent, &s.ip, now, !first_time,
-            );
-            login_entry = Some(entry);
-            if first_time && data.server.welcome_enabled {
-                if let Some(channel_id) = welcome_channel_id(&data) {
-                    let msg = ChatMessage {
-                        id: Uuid::new_v4().to_string(),
-                        channel_id: channel_id.clone(),
-                        author: "Sistema".to_string(),
-                        author_id: "fst-system".to_string(),
-                        content: welcome_text(&data.server.welcome_message.clone(), &s.name),
-                        timestamp: now,
-                        edited: false,
-                        reactions: vec![],
-                        reply_to: None,
-                        attachment: None,
-                        system: true,
-                        link_preview: None,
-                        mention_everyone: false,
-                        mention_role_ids: vec![],
-                    };
-                    // Etapa C (20): boas-vindas não expulsa
-                    // mensagem de verdade do histórico — canal
-                    // cheio recebe o aviso ao vivo, sem gravar.
-                    let list = data.messages.entry(channel_id.clone()).or_default();
-                    if list.len() < MAX_HISTORY_PER_CHANNEL {
-                        list.push(msg.clone());
-                        prune_pins(&mut data, &channel_id);
-                    }
-                    welcome_msg = Some(msg);
-                    changed = true;
-                }
-            }
-            if changed {
-                mark_dirty(state);
-            }
-        }
 
         // welcome leve (L1): só o histórico do canal/DM aberto no
         // cliente (ou do primeiro canal de texto); o resto vai sob
@@ -13429,34 +14119,167 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 .filter(|s| s.len() <= 64).take(200)
                 .map(|s| s.to_string()).collect())
             .unwrap_or_default();
-        let (channels, messages, pins, pin_messages, profile, profiles, my_dms, bans, owner_log, has_pin, owner_pins, roles, user_roles, server_public, categories, member_since, rules_pending, my_permissions, my_timeout, welcome_extra, hist_meta, unread_json) = {
-            let data = state.data.lock().await;
-            let profile = data
-                .profiles
-                .get(&profile_key(&s.name))
-                .cloned()
-                .unwrap_or_default();
-            // Etapa C (20): welcome enxuto — perfis só de quem
-            // importa agora (eu, autores do histórico inicial e das
-            // fixadas, parceiros de DM, membros conhecidos recentes).
-            // Antes iam TODOS os perfis a cada entrada. O resto o
-            // cliente pede sob demanda (profile_updated/presença).
+        // Item 8 (2.20.0): sob a trava global só clones baratos e
+        // contadores com pré-filtro; varreduras (membros conhecidos,
+        // resumos/pins de DM, perfis relevantes, menções) rodam fora
+        // dela sobre uma cópia lite — hello não trava o chat.
+        let (channels, mut messages, pins, pin_messages, profile, profiles, my_dms, bans, owner_log, has_pin, owner_pins, roles, user_roles, server_public, categories, member_since, rules_pending, my_permissions, my_timeout, welcome_extra, hist_meta, unread_json) = {
+            let (lite, channels, messages, pins, pin_messages, profile,
+                 my_dms, bans, owner_log, has_pin, owner_pins, roles,
+                 user_roles, server_public, categories, rules_pending,
+                 my_permissions, my_timeout, channel_access, notify_prefs,
+                 role_needs, hist_meta, unread_chans, unread_dms,
+                 mention_candidates, mention_role_id) = {
+                let data = state.data.lock().await;
+                let profile = data
+                    .profiles
+                    .get(&profile_key(&s.name))
+                    .cloned()
+                    .unwrap_or_default();
+                let has_pin = profile.pin_hash.is_some();
+                // lite p/ varreduras fora da trava: perfis sem
+                // segredo, conhecidos e só as MINHAS conversas
+                // (fixadas + última mensagem de cada uma).
+                let mut lite_profiles = data.profiles.clone();
+                for p in lite_profiles.values_mut() {
+                    p.pin_hash = None;
+                    p.pin_first_allowed = false;
+                }
+                let mut lite_dms: HashMap<String, DmConversation> =
+                    HashMap::new();
+                let mut my_dms: HashMap<String, Vec<DmMessage>> =
+                    HashMap::new();
+                for (key, conv) in &data.dms {
+                    let Some((_mine, other)) =
+                        dm_participants(conv, &s.name) else { continue };
+                    if !open_dm.is_empty()
+                        && profile_key(&other) == profile_key(&open_dm)
+                    {
+                        my_dms.insert(other.clone(), conv.messages.clone());
+                    }
+                    let mut lite_msgs = pinned_dm_messages(conv);
+                    if let Some(last) = conv.messages.last() {
+                        if lite_msgs.last().map(|m| &m.id) != Some(&last.id) {
+                            lite_msgs.retain(|m| m.id != last.id);
+                            lite_msgs.push(last.clone());
+                        }
+                    }
+                    lite_dms.insert(key.clone(), DmConversation {
+                        participants: conv.participants.clone(),
+                        messages: lite_msgs,
+                        pins: conv.pins.clone(),
+                    });
+                }
+                let lite = PersistedData {
+                    profiles: lite_profiles,
+                    known_users: data.known_users.clone(),
+                    dms: lite_dms,
+                    ..Default::default()
+                };
+                let channels = visible_channels(&data, &s.name, s.is_owner);
+                let visible_ids: HashSet<String> =
+                    channels.iter().map(|c| c.id.clone()).collect();
+                let initial_channel = if visible_ids.contains(&open_channel) {
+                    open_channel.clone()
+                } else {
+                    channels.iter()
+                        .find(|c| c.kind == "text")
+                        .map(|c| c.id.clone()).unwrap_or_default()
+                };
+                let messages: HashMap<String, Vec<ChatMessage>> =
+                    data.messages.iter()
+                        .filter(|(id, _)| **id == initial_channel)
+                        .map(|(k, v)| (k.clone(), v.clone())).collect();
+                let hist_meta = history_meta(&data, &s.name, &visible_ids);
+                // não-lidas: contagem com pré-filtro (item 8)
+                let mut unread_chans = serde_json::Map::new();
+                for (id, list) in &data.messages {
+                    if !visible_ids.contains(id) {
+                        continue;
+                    }
+                    let (unread, mentions) = unread_counts(
+                        &data, list, read_channels.get(id),
+                        &s.name, &s.user_id);
+                    if unread > 0 || mentions > 0 {
+                        unread_chans.insert(id.clone(), serde_json::json!({
+                            "unread": unread, "mentions": mentions,
+                        }));
+                    }
+                }
+                let mut unread_dms = serde_json::Map::new();
+                for conv in data.dms.values() {
+                    if let Some((_mine, other)) =
+                        dm_participants(conv, &s.name)
+                    {
+                        let marker = read_dms.get(&profile_key(&other))
+                            .or_else(|| read_dms.get(other.as_str()));
+                        let unread =
+                            dm_unread_count(&conv.messages, marker, &s.name);
+                        if unread > 0 {
+                            unread_dms.insert(
+                                other.clone(), serde_json::json!(unread));
+                        }
+                    }
+                }
+                let pins: HashMap<String, Vec<String>> = data.pins.iter()
+                    .filter(|(id, _)| visible_ids.contains(*id))
+                    .map(|(k, v)| (k.clone(), v.clone())).collect();
+                let pin_messages: HashMap<String, Vec<ChatMessage>> = pins
+                    .keys()
+                    .map(|id| (id.clone(), pinned_channel_messages(&data, id)))
+                    .collect();
+                let (mention_candidates, mention_role_id) =
+                    mentions_candidates(&data, &s.name, &s.user_id, s.is_owner);
+                (
+                    lite,
+                    channels,
+                    messages,
+                    pins,
+                    pin_messages,
+                    profile_for_others(&profile, true),
+                    my_dms,
+                    data.bans.clone(),
+                    data.owner_log.clone(),
+                    has_pin,
+                    pin_nicknames(&data),
+                    data.roles.clone(),
+                    data.user_roles.clone(),
+                    server_public_json(&data),
+                    sorted_categories(&data),
+                    rules_required(&data, &s.name, s.is_owner),
+                    permissions_of(&data, &s.name),
+                    timeout_of_identity(&data, &s.name, &s.user_id, now),
+                    ChannelAccess::from_data(&data),
+                    data.notify_prefs.get(&profile_key(&s.name))
+                        .cloned().unwrap_or_default(),
+                    role_needs_pin(&data, &s.name),
+                    hist_meta,
+                    unread_chans,
+                    unread_dms,
+                    mention_candidates,
+                    mention_role_id,
+                )
+            };
+            // --- fora da trava global ---
+            let known = known_members(&lite, &s.name);
             let relevant_names: HashSet<String> = {
                 let mut set: HashSet<String> = HashSet::new();
                 set.insert(profile_key(&s.name));
-                for conv in data.dms.values() {
-                    if let Some((_mine, other)) = dm_participants(conv, &s.name) {
+                for conv in lite.dms.values() {
+                    if let Some((_mine, other)) =
+                        dm_participants(conv, &s.name)
+                    {
                         set.insert(profile_key(&other));
                     }
                 }
-                for m in known_members(&data, &s.name) {
+                for m in &known {
                     if let Some(n) = m["name"].as_str() {
                         set.insert(profile_key(n));
                     }
                 }
                 set
             };
-            let profiles: HashMap<String, Profile> = data
+            let profiles: HashMap<String, Profile> = lite
                 .profiles
                 .iter()
                 .filter(|(k, _)| relevant_names.contains(*k))
@@ -13465,141 +14288,220 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     (k.clone(), profile_for_others(p, is_self))
                 })
                 .collect();
-            // DM aberta no cliente (reconexão): só ela vai no welcome;
-            // as outras conversas vão em history_meta e sob demanda
-            let mut my_dms: HashMap<String, Vec<DmMessage>> = HashMap::new();
-            if !open_dm.is_empty() {
-                for conv in data.dms.values() {
-                    let mine = conv.participants.iter()
-                        .any(|n| profile_key(n) == profile_key(&s.name));
-                    let other = conv.participants.iter()
-                        .find(|n| profile_key(n) != profile_key(&s.name));
-                    if mine {
-                        if let Some(other) = other {
-                            if profile_key(other) == profile_key(&open_dm) {
-                                my_dms.insert(other.clone(), conv.messages.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            let has_pin = profile.pin_hash.is_some();
-            let my_permissions = permissions_of(&data, &s.name);
-            let my_timeout = timeout_of_identity(&data, &s.name, &s.user_id, now);
-            // canais privados sem acesso: nem canal, nem mensagens, nem pins
-            let visible_ids: HashSet<String> = visible_channels(&data, &s.name, s.is_owner)
-                .iter().map(|c| c.id.clone()).collect();
-            let initial_channel = if visible_ids.contains(&open_channel) {
-                open_channel.clone()
-            } else {
-                visible_channels(&data, &s.name, s.is_owner).iter()
-                    .find(|c| c.kind == "text")
-                    .map(|c| c.id.clone()).unwrap_or_default()
-            };
-            let messages: HashMap<String, Vec<ChatMessage>> = data.messages.iter()
-                .filter(|(id, _)| **id == initial_channel)
-                .map(|(k, v)| (k.clone(), v.clone())).collect();
-            let hist_meta = history_meta(&data, &s.name, &visible_ids);
-            // contadores de não-lidas/menções desde a última leitura
-            // deste aparelho (canal privado sem acesso não conta nada)
-            let unread_json = {
-                let mut chans = serde_json::Map::new();
-                for (id, list) in &data.messages {
-                    if !visible_ids.contains(id) {
-                        continue;
-                    }
-                    let (unread, mentions) = unread_counts(
-                        &data, list, read_channels.get(id), &s.name, &s.user_id);
-                    if unread > 0 || mentions > 0 {
-                        chans.insert(id.clone(), serde_json::json!({
-                            "unread": unread, "mentions": mentions,
-                        }));
-                    }
-                }
-                let mut dms = serde_json::Map::new();
-                for conv in data.dms.values() {
-                    let mine = conv.participants.iter()
-                        .any(|n| profile_key(n) == profile_key(&s.name));
-                    if !mine { continue; }
-                    if let Some(other) = conv.participants.iter()
-                        .find(|n| profile_key(n) != profile_key(&s.name))
-                    {
-                        let marker = read_dms.get(&profile_key(other))
-                            .or_else(|| read_dms.get(other.as_str()));
-                        let unread = dm_unread_count(&conv.messages, marker, &s.name);
-                        if unread > 0 {
-                            dms.insert(other.clone(), serde_json::json!(unread));
-                        }
-                    }
-                }
-                // menções não-lidas da caixa: desde o relógio do
-                // aparelho; sem relógio (primeira vez) conta as da
-                // lista (teto 100) p/ a pessoa ver o que já chamaram
-                let mentions_unread = mentions_for(&data, &s.name, &s.user_id, s.is_owner)
+            let member_since: HashMap<String, i64> =
+                member_since_map(&lite)
+                    .into_iter()
+                    .filter(|(k, _)| relevant_names.contains(k))
+                    .collect();
+            // menções não-lidas: conferência cara fora da trava e
+            // fora do worker async (item 8)
+            let (m_name, m_user_id) = (s.name.clone(), s.user_id.clone());
+            let mentions_unread = tokio::task::spawn_blocking(move || {
+                mentions_from_candidates(
+                    mention_candidates, mention_role_id.as_deref(),
+                    &m_name, &m_user_id)
                     .iter()
                     .filter(|m| !mentions_read_ids
                         .contains(m["message_id"].as_str().unwrap_or("")))
                     .filter(|m| mentions_seen_ts
                         .map(|ts| m["timestamp"].as_i64().unwrap_or(0) > ts)
                         .unwrap_or(true))
-                    .count();
-                serde_json::json!({
-                    "channels": chans, "dms": dms,
-                    "mentions_unread": mentions_unread,
-                })
-            };
-            let pins: HashMap<String, Vec<String>> = data.pins.iter()
-                .filter(|(id, _)| visible_ids.contains(*id))
-                .map(|(k, v)| (k.clone(), v.clone())).collect();
-            // item 66: conteúdo das fixadas junto (só canal visível)
-            let pin_messages: HashMap<String, Vec<ChatMessage>> = pins
-                .keys()
-                .map(|id| (id.clone(), pinned_channel_messages(&data, id)))
-                .collect();
-            let member_since: HashMap<String, i64> = member_since_map(&data)
-                .into_iter()
-                .filter(|(k, _)| relevant_names.contains(k))
-                .collect();
-            let rules_pending = rules_required(&data, &s.name, s.is_owner);
-            // meu perfil também vai sem o hash (has_pin diz o resto)
-            let profile = profile_for_others(&profile, true);
+                    .count()
+            }).await.unwrap_or(0);
+            let unread_json = serde_json::json!({
+                "channels": unread_chans, "dms": unread_dms,
+                "mentions_unread": mentions_unread,
+            });
             (
-                visible_channels(&data, &s.name, s.is_owner),
+                channels,
                 messages,
                 pins,
                 pin_messages,
                 profile,
                 profiles,
                 my_dms,
-                data.bans.clone(),
-                data.owner_log.clone(),
+                bans,
+                owner_log,
                 has_pin,
-                pin_nicknames(&data),
-                data.roles.clone(),
-                data.user_roles.clone(),
-                server_public_json(&data),
-                sorted_categories(&data),
+                owner_pins,
+                roles,
+                user_roles,
+                server_public,
+                categories,
                 member_since,
                 rules_pending,
                 my_permissions,
                 my_timeout,
-                // item 33: nada de clonar o banco inteiro no hello —
-                // só os extras do welcome + acesso a canais
                 (
-                    ChannelAccess::from_data(&data),
-                    data.notify_prefs.get(&profile_key(&s.name))
-                        .cloned().unwrap_or_default(),
-                    dm_pins_map(&data, &s.name),
-                    dm_pin_messages_map(&data, &s.name),
-                    known_members(&data, &s.name),
-                    dm_summaries(&data, &s.name),
-                    role_needs_pin(&data, &s.name),
+                    channel_access,
+                    notify_prefs,
+                    dm_pins_map(&lite, &s.name),
+                    dm_pin_messages_map(&lite, &s.name),
+                    known,
+                    dm_summaries(&lite, &s.name),
+                    role_needs,
                 ),
                 hist_meta,
                 unread_json,
             )
         };
+        // COMMIT do hello (itens 20/21): só agora convite resgata,
+        // segredo grava, conhecido/entrada/boas-vindas registram —
+        // tudo sob a mesma trava, com revogação, gerações, ban/kick
+        // e a decisão de identidade reconferidos. Qualquer falha
+        // aborta sem consumir nada.
+        let welcome_msg: Option<ChatMessage>;
+        let login_entry: Option<LoginEntry>;
+        {
+            enum CommitFail {
+                Revoked,
+                Invite(&'static str, String),
+            }
+            let commit: Result<(Option<ChatMessage>, LoginEntry), CommitFail> = {
+                let mut data = state.data.lock().await;
+                let (_r, senha_now, dono_now) = pending_epochs(state);
+                let cred_changed =
+                    (senha_now != hello_senha_epoch && !is_owner)
+                        || (dono_now != hello_dono_epoch && is_owner);
+                let banned_or_kicked = if is_owner {
+                    false
+                } else {
+                    let ban = find_ban(&data, &s.name, &presented_user_id).is_some()
+                        || find_ban(&data, &s.name, &s.user_id).is_some();
+                    let kicked = {
+                        let mut kicked = lock_std(&state.kicked);
+                        active_kick(&mut kicked, &s.name,
+                                    &presented_user_id, now_ms()).is_some()
+                            || active_kick(&mut kicked, &s.name,
+                                           &s.user_id, now_ms()).is_some()
+                    };
+                    ban || kicked
+                };
+                // identidade mudou durante o snapshot (segredo
+                // resetado/reivindicado por outro hello): aborta e
+                // a pessoa tenta de novo com a decisão fresca.
+                let stored_now = data.device_secrets
+                    .get(&presented_user_id).map(|d| d.hash.clone());
+                let decision_now = decide_device_identity(
+                    stored_now.as_deref(), &presented_secret);
+                let tombstoned_now =
+                    decision_now == DeviceIdentity::Claim
+                        && device_identity_tombstoned(&data, &presented_user_id);
+                if session_revoked(state, &s.client_id)
+                    || cred_changed
+                    || banned_or_kicked
+                    || decision_now != identity_decision
+                    || tombstoned_now != identity_tombstoned
+                {
+                    Err(CommitFail::Revoked)
+                } else if let Some(code) = &invite_pending {
+                    match check_invite(&data, code, &s.user_id, now) {
+                        Err((code_err, msg)) =>
+                            Err(CommitFail::Invite(code_err, msg)),
+                        Ok(_) => match redeem_invite(
+                            &mut data, code, &s.user_id, now)
+                        {
+                            Ok(_) => Ok(()),
+                            Err((code_err, msg)) =>
+                                Err(CommitFail::Invite(code_err, msg)),
+                        },
+                    }
+                    .map(|()| &mut data)
+                    .and_then(|data| {
+                        // convite resgatado: agora o segredo grava
+                        if let Some(token) = &issued_device_secret {
+                            store_device_secret(
+                                data, &s.user_id, token, now);
+                        } else if let Some(rec) =
+                            data.device_secrets.get_mut(&s.user_id)
+                        {
+                            if now - rec.last_seen_at >= 3_600_000 {
+                                rec.last_seen_at = now;
+                            }
+                        }
+                        mark_dirty_now(state);
+                        Ok(())
+                    })
+                    .map(|()| {
+                        let out = register_hello_arrival(
+                            &mut data, &s.name, &s.user_id,
+                            &s.user_agent, &s.ip, now, first_time, s.is_owner);
+                        mark_dirty(state);
+                        out
+                    })
+                } else {
+                    if let Some(token) = &issued_device_secret {
+                        store_device_secret(&mut data, &s.user_id, token, now);
+                        mark_dirty_now(state);
+                    } else if let Some(rec) =
+                        data.device_secrets.get_mut(&s.user_id)
+                    {
+                        if now - rec.last_seen_at >= 3_600_000 {
+                            rec.last_seen_at = now;
+                            mark_dirty(state);
+                        }
+                    }
+                    let (msg, entry) = register_hello_arrival(
+                        &mut data, &s.name, &s.user_id,
+                        &s.user_agent, &s.ip, now, first_time, s.is_owner);
+                    mark_dirty(state);
+                    Ok((msg, entry))
+                }
+            };
+            match commit {
+                Ok((msg, entry)) => {
+                    if invite_pending.is_some() {
+                        let key = auth_key("servidor", &s.ip, &s.name);
+                        auth_succeeded(state, &key);
+                    }
+                    welcome_msg = msg;
+                    login_entry = Some(entry);
+                }
+                Err(fail) => {
+                    // aborta sem consumir: some da presença/espera
+                    {
+                        let mut clients = state.clients.lock().await;
+                        if let Some(c) = clients.get_mut(&s.client_id) {
+                            *lock_std(&c.hold) = None;
+                            clear_voice_presence(c);
+                            c.presence.name = String::new();
+                        }
+                    }
+                    s.authed = false;
+                    let payload = match fail {
+                        CommitFail::Revoked => serde_json::json!({
+                            "event": "session_revoked",
+                            "code": "revoked_during_hello",
+                            "message": "Sua entrada foi revogada pelo dono enquanto conectava. Tente entrar de novo.",
+                        }).to_string(),
+                        CommitFail::Invite(err_code, msg) => {
+                            let key = auth_key("servidor", &s.ip, &s.name);
+                            match auth_failed(state, &key, now) {
+                                Some(secs) => err_json_code(
+                                    &format!("{} Muitas tentativas: aguarde {}s.", msg, secs),
+                                    err_code, Some(secs)),
+                                None => err_json_code(&msg, err_code, None),
+                            }
+                        }
+                    };
+                    send_and_close(state, &s.client_id, payload).await;
+                    return false;
+                }
+            }
+        }
+        // item 75: boas-vindas em canal cheio (não gravada) entra no
+        // snapshot de quem chegou, igual ao aviso ao vivo dos outros.
+        if let Some(msg) = &welcome_msg {
+            if let Some(list) = messages.get_mut(&msg.channel_id) {
+                if !list.iter().any(|m| m.id == msg.id) {
+                    list.push(msg.clone());
+                }
+            }
+        }
         s.rules_pending.store(rules_pending, Ordering::Relaxed);
+        s.rules_seen_version.store(
+            server_public["rules_version"].as_i64().unwrap_or(0),
+            Ordering::Relaxed);
         {
             let mut clients = state.clients.lock().await;
             if let Some(c) = clients.get_mut(&s.client_id) {
@@ -13713,32 +14615,61 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         // 2.16.0 (item 16): welcome primeiro, depois o que chegou
         // ao vivo durante o snapshot — tudo sob a trava do hold p/
         // nenhum evento pular na frente (enqueue espera a trava)
+        let mut welcome_revoked = false;
         {
             let sender = lock_std(&state.senders).get(&s.client_id).cloned();
             if let Some(sender) = sender {
+                // item 21 (2.20.0): revogação conferida sob a mesma
+                // trava que a registra, no instante de enfileirar o
+                // welcome — ou a revogação já vale (welcome não sai)
+                // ou ela entra depois, com aviso e fechamento atrás
+                // do welcome, nunca no meio.
+                let revoked = lock_std(&state.revoked_clients);
                 let mut hold = lock_std(&sender.hold);
                 let queued = hold.take().unwrap_or_default();
-                let mut ok = sender.tx.try_send(welcome.to_string()).is_ok();
-                if ok {
-                    for payload in queued {
-                        // item 23: guardados na espera já contavam
-                        // bytes; ao entrar na fila de envio, a tarefa
-                        // de envio baixa ao receber — aqui não baixa
-                        // (senão contaria duas vezes a saída).
-                        if sender.tx.try_send(payload).is_err() {
-                            ok = false;
-                            break;
+                if revoked.contains(&s.client_id) {
+                    welcome_revoked = true;
+                    drop(hold);
+                    drop(revoked);
+                    sender.close();
+                } else {
+                    let mut ok =
+                        sender.tx.try_send(welcome.to_string()).is_ok();
+                    if ok {
+                        for payload in queued {
+                            // item 23: guardados na espera já contavam
+                            // bytes; ao entrar na fila de envio, a
+                            // tarefa de envio baixa ao receber — aqui
+                            // não baixa (contaria duas vezes a saída).
+                            if sender.tx.try_send(payload).is_err() {
+                                ok = false;
+                                break;
+                            }
                         }
                     }
-                }
-                drop(hold);
-                if !ok {
-                    // fila cheia já no welcome: fecha e o cliente
-                    // reconecta/ressincroniza (item 14), sem tela
-                    // pela metade divergindo do servidor
-                    sender.close();
+                    drop(hold);
+                    drop(revoked);
+                    if !ok {
+                        // fila cheia já no welcome: fecha e o cliente
+                        // reconecta/ressincroniza (item 14), sem tela
+                        // pela metade divergindo do servidor
+                        sender.close();
+                    }
                 }
             }
+        }
+        // pendente só sai depois do welcome enfileirado (item 21)
+        clear_pending(state, &s.client_id);
+        if welcome_revoked {
+            {
+                let mut clients = state.clients.lock().await;
+                if let Some(c) = clients.get_mut(&s.client_id) {
+                    clear_voice_presence(c);
+                    c.presence.name = String::new();
+                }
+            }
+            s.authed = false;
+            return false;
         }
         if let Some(msg) = welcome_msg {
             // quem já estava dentro recebe a boas-vindas ao vivo
@@ -14079,27 +15010,24 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         .collect::<Vec<_>>();
                     (names, chan.map(|c| c.name.clone()).unwrap_or_default())
                 };
-                for (key, kind) in mentioned {
-                    let preview: String = if msg.content.is_empty() {
-                        "Enviou um anexo.".to_string()
-                    } else {
-                        msg.content.chars().take(120).collect()
-                    };
-                    maybe_push(
-                        state,
-                        &key,
-                        match kind {
+                let preview: String = if msg.content.is_empty() {
+                    "Enviou um anexo.".to_string()
+                } else {
+                    msg.content.chars().take(120).collect()
+                };
+                let targets: Vec<(String, String, String)> = mentioned
+                    .into_iter()
+                    .map(|(key, kind)| {
+                        let title = match kind {
                             "reply" => format!("{} respondeu você no #{}", s.name, channel_name),
                             "everyone" => format!("{} mencionou @todos no #{}", s.name, channel_name),
                             "role" => format!("{} mencionou seu cargo no #{}", s.name, channel_name),
                             _ => format!("{} mencionou você no #{}", s.name, channel_name),
-                        },
-                        preview,
-                        "mention",
-                        &s.name,
-                        Some(channel_id),
-                    );
-                }
+                        };
+                        (key, title, preview.clone())
+                    })
+                    .collect();
+                maybe_push_many(state, targets, "mention", &s.name, channel_id);
             }
             if !msg.system {
                 spawn_link_preview(state, Some(channel_id.to_string()), None,
@@ -14323,14 +15251,25 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             }
             let mut data = state.data.lock().await;
             let mut updated: Option<ChatMessage> = None;
+            let mut refused = false;
             if let Some(msg) = data
                 .messages
                 .get_mut(channel_id)
                 .and_then(|l| l.iter_mut().find(|m| m.id == message_id))
             {
-                // alterna mantendo names paralelo a users (2.7.0)
-                toggle_reaction(&mut msg.reactions, emoji, &s.user_id, &s.name);
-                updated = Some(msg.clone());
+                // alterna mantendo names paralelo a users (2.7.0).
+                // item 67 (2.20.0): reação sem efeito (teto de
+                // emojis/usuários) não difunde nem marca sujo — só
+                // avisa quem clicou.
+                if toggle_reaction(&mut msg.reactions, emoji, &s.user_id, &s.name) {
+                    updated = Some(msg.clone());
+                } else {
+                    refused = true;
+                }
+            }
+            if refused {
+                send_direct(state, &s.client_id, err_json(
+                    "Essa mensagem já tem reações demais para adicionar outra."));
             }
             if let Some(msg) = updated {
                 mark_dirty(state);
@@ -14400,10 +15339,17 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         // caixa de menções (2.5.0): últimas menções a mim no histórico
         // guardado, só de canal que eu posso ver
         "request_mentions" => {
-            let items = {
+            // item 8: candidatas sob a trava, conferência fora dela
+            // (e fora do worker async).
+            let (candidates, role_id) = {
                 let data = state.data.lock().await;
-                mentions_for(&data, &s.name, &s.user_id, s.is_owner)
+                mentions_candidates(&data, &s.name, &s.user_id, s.is_owner)
             };
+            let (name, user_id) = (s.name.clone(), s.user_id.clone());
+            let items = tokio::task::spawn_blocking(move || {
+                mentions_from_candidates(
+                    candidates, role_id.as_deref(), &name, &user_id)
+            }).await.unwrap_or_default();
             send_direct(state, &s.client_id, serde_json::json!({
                 "event": "mentions", "items": items,
             }).to_string());
@@ -14565,7 +15511,7 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             } else {
                 false
             };
-            let (is_voice, exists_voice, afk_id, user_limit, room_is_afk) = {
+            let (is_voice, exists_voice, afk_id, room_is_afk) = {
                 let data = state.data.lock().await;
                 let chan = data.channels.iter().find(|c| {
                     c.id == channel_id && c.kind == "voice"
@@ -14577,7 +15523,6 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         c.id == channel_id && c.kind == "voice"
                     }),
                     data.server.afk_channel_id.clone(),
-                    chan.map(|c| c.user_limit).unwrap_or(0),
                     is_afk_room(&data, channel_id),
                 )
             };
@@ -14649,49 +15594,120 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 return true;
             }
             if is_voice {
-                let mut clients = state.clients.lock().await;
-                // limite da sala (2.8.0): conferido e aplicado sob o
-                // mesmo lock — dois joins disputando a última vaga,
-                // só um entra. AFK e chamada DM são isentos; dono
-                // entra para moderar mesmo com a sala cheia. Recusado
-                // continua onde estava (não sai da sala anterior).
-                let occupants = voice_room_occupants(
-                    clients.values().map(|c| (
-                        c.presence.user_id.as_str(),
-                        c.presence.voice_channel.as_deref(),
-                    )),
-                    channel_id,
-                    &s.user_id,
-                );
-                if !room_is_afk && !channel_id.starts_with("call:") && !s.is_owner
-                    && voice_room_full(user_limit, occupants)
-                {
-                    drop(clients);
+                // Item 25 (2.20.0): reconfere TUDO na hora de
+                // aplicar, com dados+clientes sob trava (ordem
+                // dados -> clientes, igual ao resto): sala apagada/
+                // privatizada, cargo removido, castigo/regras que
+                // caíram durante as checagens anteriores não deixam
+                // entrar pela brecha. Limite da sala idem (2.8.0).
+                let refusal: Option<String> = {
+                    let data = state.data.lock().await;
+                    let mut clients = state.clients.lock().await;
+                    let chan = data.channels.iter().find(|c| {
+                        c.id == channel_id && c.kind == "voice"
+                    });
+                    let room_is_afk_now = is_afk_room(&data, channel_id);
+                    let user_limit_now =
+                        chan.map(|c| c.user_limit).unwrap_or(0);
+                    let still_in_room = clients.get(&s.client_id)
+                        .map(|c| c.presence.voice_channel.as_deref()
+                            == Some(channel_id))
+                        .unwrap_or(false);
+                    let continuation_now = in_active_call || still_in_room
+                        || (room_is_afk_now && clients.get(&s.client_id)
+                            .map(|c| c.presence.voice_channel.is_some())
+                            .unwrap_or(false));
+                    let mut refusal: Option<String> = None;
+                    if session_revoked(state, &s.client_id) {
+                        refusal = Some(
+                            "Sua sessão foi revogada. Entre de novo."
+                                .to_string());
+                    } else if !in_active_call {
+                        match chan {
+                            None => refusal = Some(
+                                "Essa sala de voz não existe mais."
+                                    .to_string()),
+                            Some(c) if !can_view_channel(
+                                &data, c, &s.name, s.is_owner) =>
+                            {
+                                refusal = Some(
+                                    "🔒 Essa sala é privada e seu cargo não tem acesso a ela."
+                                        .to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if refusal.is_none() && !s.is_owner
+                        && !room_is_afk_now && !in_active_call
+                        && timeout_of_identity(
+                            &data, &s.name, &s.user_id, now_ms()).is_some()
+                    {
+                        refusal = Some(
+                            "⏳ Você está de castigo e não pode entrar na voz agora."
+                                .to_string());
+                    }
+                    if refusal.is_none()
+                        && s.rules_pending.load(Ordering::Relaxed)
+                        && !continuation_now
+                    {
+                        refusal = Some(
+                            "Aceite as regras do servidor para entrar na voz."
+                                .to_string());
+                    }
+                    if refusal.is_none() {
+                        let occupants = voice_room_occupants(
+                            clients.values().map(|c| (
+                                c.presence.user_id.as_str(),
+                                c.presence.voice_channel.as_deref(),
+                            )),
+                            channel_id,
+                            &s.user_id,
+                        );
+                        if !room_is_afk_now
+                            && !channel_id.starts_with("call:")
+                            && !s.is_owner
+                            && voice_room_full(user_limit_now, occupants)
+                        {
+                            refusal = Some(format!(
+                                "Sala cheia: {}/{} pessoas.",
+                                occupants, user_limit_now));
+                        }
+                    }
+                    if refusal.is_none() {
+                        if let Some(c) = clients.get_mut(&s.client_id) {
+                            c.presence.voice_channel =
+                                Some(channel_id.to_string());
+                            c.presence.muted = v.get("muted")
+                                .and_then(|x| x.as_bool()).unwrap_or(false)
+                                || c.presence.server_muted
+                                || c.presence.server_deafened;
+                            c.presence.deafened = v.get("deafened")
+                                .and_then(|x| x.as_bool()).unwrap_or(false)
+                                || c.presence.server_deafened;
+                            c.presence.camera = false;
+                            c.presence.screen = false;
+                            c.presence.watching.clear();
+                            c.presence.watching_cameras.clear();
+                            // relógio do AFK: entrou mudo, conta agora
+                            c.muted_since_ms = None;
+                            refresh_muted_since(
+                                c, afk_id.as_deref(), now_ms());
+                        }
+                        // trocou de sala / reentrou sem tela: quem
+                        // assistia a minha tela sai da contagem
+                        purge_watching(
+                            &mut clients,
+                            std::slice::from_ref(&s.client_id));
+                    }
+                    refusal
+                };
+                if let Some(msg) = refusal {
                     send_direct(state, &s.client_id, err_json_code_fields(
-                        &format!("Sala cheia: {}/{} pessoas.", occupants, user_limit),
+                        &msg,
                         "voice_join_refused", serde_json::json!({
                             "channel_id": channel_id, "join_id": join_id })));
                     return true;
                 }
-                if let Some(c) = clients.get_mut(&s.client_id) {
-                    c.presence.voice_channel = Some(channel_id.to_string());
-                    c.presence.muted = v.get("muted").and_then(|x| x.as_bool()).unwrap_or(false)
-                        || c.presence.server_muted
-                        || c.presence.server_deafened;
-                    c.presence.deafened = v.get("deafened").and_then(|x| x.as_bool()).unwrap_or(false)
-                        || c.presence.server_deafened;
-                    c.presence.camera = false;
-                    c.presence.screen = false;
-                    c.presence.watching.clear();
-                    c.presence.watching_cameras.clear();
-                    // relógio do AFK: entrou mudo, começa a contar agora
-                    c.muted_since_ms = None;
-                    refresh_muted_since(c, afk_id.as_deref(), now_ms());
-                }
-                // trocou de sala / reentrou sem tela: quem assistia a
-                // minha tela na sala antiga sai da contagem
-                purge_watching(&mut clients, std::slice::from_ref(&s.client_id));
-                drop(clients);
                 broadcast_presence(state).await;
             }
         }
@@ -14913,13 +15929,46 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
         // Aceite das regras: registra a versão aceita pelo apelido e
         // libera a sessão (dono nunca fica pendente).
         "rules_accept" => {
-            let version = {
+            // item 74: só aceita a versão vista. Se as regras
+            // mudaram com a tela aberta, o clique velho NÃO aceita
+            // a versão nova: devolve o texto vigente e a pessoa
+            // aceita de novo já vendo ele.
+            let seen = v.get("version").and_then(|x| x.as_i64())
+                .filter(|n| *n > 0)
+                .unwrap_or_else(|| s.rules_seen_version
+                    .load(Ordering::Relaxed));
+            let (version, accepted, server_now) = {
                 let mut data = state.data.lock().await;
-                let version = data.server.rules_version;
-                data.rules_accepted.insert(profile_key(&s.name), version);
-                mark_dirty(state);
-                version
+                let current = data.server.rules_version;
+                let decision = if !data.server.rules_enabled || current <= 0 {
+                    Some(current.max(0))
+                } else {
+                    rules_accept_version(seen, current)
+                };
+                match decision {
+                    Some(version) => {
+                        data.rules_accepted
+                            .insert(profile_key(&s.name), version);
+                        mark_dirty(state);
+                        (version, true, None)
+                    }
+                    None => (current, false,
+                             Some(server_public_json(&data))),
+                }
             };
+            if !accepted {
+                s.rules_seen_version.store(version, Ordering::Relaxed);
+                s.rules_pending.store(true, Ordering::Relaxed);
+                send_direct(state, &s.client_id, serde_json::json!({
+                    "event": "rules_updated",
+                    "server": server_now,
+                    "rules_pending": true,
+                    "rules_version": version,
+                    "voice_disconnected": false,
+                    "kept_in_voice": false,
+                }).to_string());
+                return true;
+            }
             // item 80: aceitar numa aba libera as outras sessões do
             // mesmo apelido (flag + tela de aceite) na hora.
             let key = profile_key(&s.name);
@@ -15012,6 +16061,13 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
             }
             let to = v.get("to").and_then(|x| x.as_str()).unwrap_or("");
             if to.is_empty() || to == s.client_id {
+                return true;
+            }
+            // item 71: só tipos conhecidos de sinalização — tipo
+            // inventado não vira payload "crítico" na fila do alvo.
+            if !matches!(v.get("type").and_then(|x| x.as_str()),
+                Some("description" | "candidate" | "streams" | "request_streams"))
+            {
                 return true;
             }
             let clients = state.clients.lock().await;
@@ -15690,6 +16746,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         restore()));
                     return true;
                 }
+                // item 68 (2.20.0): teto de conversas ANTES de
+                // reivindicar o anexo — recusar depois queimava o
+                // vínculo do arquivo sem a mensagem sair.
+                if !data.dms.contains_key(&key) && data.dms.len() >= MAX_DM_CONVERSATIONS {
+                    send_direct(state, &s.client_id, err_json_restore(
+                        "Limite de conversas privadas atingido no servidor.", restore()));
+                    return true;
+                }
                 let attachment = if attachment_id.is_empty() {
                     None
                 } else {
@@ -15715,11 +16779,6 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         url: format!("/uploads/{}", m.id),
                     })
                 };
-                if !data.dms.contains_key(&key) && data.dms.len() >= MAX_DM_CONVERSATIONS {
-                    send_direct(state, &s.client_id, err_json_restore(
-                        "Limite de conversas privadas atingido no servidor.", restore()));
-                    return true;
-                }
                 let conv = data.dms.entry(key).or_insert_with(|| DmConversation {
                     participants: vec![s.name.clone(), to.clone()],
                     messages: Vec::new(),
@@ -15857,10 +16916,14 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                 }
                 let mut updated = None;
                 if let Some(msg) = conv.messages.iter_mut().find(|m| m.id == message_id) {
+                    // item 67: sem efeito = sem difusão p/ os dois lados
                     if toggle_reaction(&mut msg.reactions, emoji, &s.user_id, &s.name) {
                         mark_dirty(state);
+                        updated = Some((mine, other, msg.clone()));
+                    } else {
+                        send_direct(state, &s.client_id, err_json(
+                            "Essa mensagem já tem reações demais para adicionar outra."));
                     }
-                    updated = Some((mine, other, msg.clone()));
                 }
                 updated
             };
@@ -16778,6 +17841,41 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             return true;
                         }
                     }
+                    // item 24 (2.20.0): moderador não move nem
+                    // desconecta quem está numa sala privada que ele
+                    // nem vê, nem move para uma — a sala invisível
+                    // não vaza nem pela ação.
+                    if !s.is_owner
+                        && matches!(action, "move" | "disconnect_voice")
+                    {
+                        let target_room = {
+                            let clients = state.clients.lock().await;
+                            clients.get(target_id)
+                                .and_then(|c| c.presence.voice_channel.clone())
+                        };
+                        let (room_invisible, dest_invisible) = {
+                            let data = state.data.lock().await;
+                            let invisible = |room: &str| {
+                                data.channels.iter().find(|c| c.id == room)
+                                    .map(|c| c.private
+                                        && !can_view_channel(
+                                            &data, c, &s.name, false))
+                                    .unwrap_or(false)
+                            };
+                            (target_room.as_deref().map(invisible).unwrap_or(false),
+                             action == "move" && invisible(dest))
+                        };
+                        if room_invisible {
+                            send_direct(state, &s.client_id, err_json(
+                                "Pessoa não encontrada (talvez tenha saído)."));
+                            return true;
+                        }
+                        if dest_invisible {
+                            send_direct(state, &s.client_id, err_json(
+                                "Canal de voz de destino inválido."));
+                            return true;
+                        }
+                    }
                     // hierarquia (2.8.0): moderador não move/desconecta/
                     // muta quem tem cargo >= o dele (dono sempre pode)
                     if !s.is_owner {
@@ -17545,8 +18643,26 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                             "code": "device_secret_reset",
                             "message": "O dono resetou o segredo deste aparelho. Entre de novo: um segredo novo será emitido para este aparelho.",
                         }).to_string();
-                        let disconnected = disconnect_identity(
-                            state, &target_name, &target_user_id, notice).await;
+                        // item 23 (2.20.0): cai TODA sessão do apelido
+                        // (outro aparelho se passando pela pessoa) e
+                        // toda sessão do user_id (outro apelido com o
+                        // aparelho roubado), inclusive hello em
+                        // andamento — senão o atacante ficava dentro
+                        // e reivindicava o segredo novo. Sessão de
+                        // dono fica (resgate do próprio aparelho).
+                        let disconnected = disconnect_sessions_where_pending(
+                            state,
+                            &s.client_id,
+                            notice,
+                            |p| !p.is_owner
+                                && (profile_key(&p.name) == profile_key(&target_name)
+                                    || (!target_user_id.is_empty()
+                                        && p.user_id == target_user_id)),
+                            |p| !p.is_owner_candidate
+                                && (profile_key(&p.name) == profile_key(&target_name)
+                                    || (!target_user_id.is_empty()
+                                        && p.user_id == target_user_id)),
+                        ).await;
                         broadcast_owner_log(state).await;
                         send_direct(state, &s.client_id, serde_json::json!({
                             "event": "owner_action_ok",
@@ -18894,11 +20010,20 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                     // item 3: castigo tira da voz na hora e encerra
                     // chamada DM (não fica sinalizando mídia)
                     {
+                        // item 26 (2.20.0): castigo só pelo apelido
+                        // (painel do moderador, sem user_id) também
+                        // tira da voz — casa apelido OU aparelho,
+                        // igual ao timeout_of_identity. Dono com o
+                        // mesmo apelido não cai.
                         let mut clients = state.clients.lock().await;
                         let mut gone: Vec<String> = Vec::new();
                         for c in clients.values_mut() {
-                            if identity_matches(&c.presence.name, &c.presence.user_id,
-                                                &target_name, &target_user_id)
+                            if !c.presence.is_owner
+                                && !c.presence.name.is_empty()
+                                && (profile_key(&c.presence.name)
+                                        == profile_key(&target_name)
+                                    || (!target_user_id.is_empty()
+                                        && c.presence.user_id == target_user_id))
                                 && c.presence.voice_channel.is_some()
                             {
                                 gone.push(c.presence.id.clone());
@@ -18937,8 +20062,18 @@ async fn handle_event(state: &SharedState, s: &mut Session, v: &serde_json::Valu
                         let clients = state.clients.lock().await;
                         clients.get(target_id)
                             .filter(|c| !c.presence.name.is_empty())
-                            .map(|c| (c.presence.name.clone(), c.presence.user_id.clone()))
+                            .map(|c| (c.presence.name.clone(),
+                                      c.presence.user_id.clone(),
+                                      c.presence.is_owner))
                     };
+                    // item 22 (2.20.0): derrubar sessão específica
+                    // também não atinge outro dono.
+                    if matches!(&target, Some((_, _, true))) {
+                        send_direct(state, &s.client_id, err_json(
+                            "Não dá para fazer isso com o dono do servidor."));
+                        return true;
+                    }
+                    let target = target.map(|(n, u, _)| (n, u));
                     let (target_name, target_user_id) = match target {
                         Some(x) => x,
                         None => {
@@ -19789,6 +20924,8 @@ async fn main() {
         automod_flood: std::sync::Mutex::new(HashMap::new()),
         last_runtime_prune_ms: std::sync::Mutex::new(0),
         http_permits: Arc::new(tokio::sync::Semaphore::new(MAX_HTTP_CONCURRENT)),
+        upload_memory_permits: Arc::new(
+            tokio::sync::Semaphore::new(MAX_UPLOAD_MEMORY_MIB)),
         pending_sessions: std::sync::Mutex::new(HashMap::new()),
         revoke_epoch: AtomicU64::new(0),
         senha_epoch: AtomicU64::new(0),
@@ -19900,12 +21037,18 @@ async fn main() {
     println!("  Deixe esta janela aberta enquanto estiver usando.");
     println!("  Para encerrar: Ctrl+C");
     println!("==================================================");
-    // with_connect_info: o IP de quem conectou alimenta o limite de
-    // tentativas de senha (atrás do túnel, ver client_ip)
-    // Ctrl+C encerra com calma: para de aceitar, grava o que estiver
-    // pendente no lote e só então sai (nada confirmado se perde).
-    let serve = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(async {
+    // Item 77 (2.20.0): accept próprio em vez de axum::serve —
+    // timeout p/ terminar os headers (slowloris não segura conexão
+    // p/ sempre) e teto de conexões TCP simultâneas. O IP de quem
+    // conectou entra como ConnectInfo (limite de tentativas de
+    // senha; atrás do túnel, ver client_ip). Ctrl+C/SIGTERM para de
+    // aceitar, espera as conexões por até 5s e grava o pendente.
+    {
+        use hyper_util::rt::{TokioIo, TokioTimer};
+        use hyper::server::conn::http1::Builder as ConnBuilder;
+        use hyper_util::service::TowerToHyperService;
+        use tower::ServiceExt as _;
+        let shutdown = async {
             // Ctrl+C e SIGTERM (item 50: docker stop / systemd)
             #[cfg(unix)]
             {
@@ -19922,12 +21065,70 @@ async fn main() {
                 let _ = tokio::signal::ctrl_c().await;
             }
             println!("Encerrando com calma e gravando o histórico...");
-        });
-    if let Err(e) = serve.await {
-        eprintln!("Servidor encerrado com erro: {}", e);
-        flush_save(&state_shutdown).await;
-        release_instance_lock(&instance_lock);
-        std::process::exit(1);
+        };
+        tokio::pin!(shutdown);
+        let tcp_permits = Arc::new(
+            tokio::sync::Semaphore::new(MAX_TCP_CONNECTIONS));
+        let mut conns = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                accepted = listener.accept() => {
+                    let (stream, remote_addr) = match accepted {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            eprintln!("Erro ao aceitar conexão: {}", e);
+                            tokio::time::sleep(
+                                Duration::from_millis(100)).await;
+                            continue;
+                        }
+                    };
+                    // teto de conexões: acima dele, fecha na hora
+                    // (slowloris em massa não esgota descritores)
+                    let permit = match tcp_permits.clone()
+                        .try_acquire_owned()
+                    {
+                        Ok(p) => p,
+                        Err(_) => continue,
+                    };
+                    let app = app.clone();
+                    conns.spawn(async move {
+                        let _permit = permit;
+                        let tower_service = app.map_request(
+                            move |req: axum::http::Request<
+                                hyper::body::Incoming>| {
+                                let mut req = req
+                                    .map(axum::body::Body::new);
+                                req.extensions_mut().insert(
+                                    ConnectInfo(remote_addr));
+                                req
+                            });
+                        let hyper_service =
+                            TowerToHyperService::new(tower_service);
+                        let mut builder =
+                            ConnBuilder::new();
+                        builder
+                            .timer(TokioTimer::new())
+                            .header_read_timeout(Duration::from_secs(
+                                HTTP_HEADER_TIMEOUT_SECS));
+                        // upgrades: WebSocket
+                        let _ = builder
+                            .serve_connection(
+                                TokioIo::new(stream), hyper_service)
+                            .with_upgrades()
+                            .await;
+                    });
+                }
+            }
+            while conns.try_join_next().is_some() {}
+        }
+        drop(listener);
+        // espera curta pelas conexões abertas; depois corta (WS
+        // aberto não segura o encerramento p/ sempre)
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while conns.join_next().await.is_some() {}
+        }).await;
+        conns.abort_all();
     }
     flush_save(&state_shutdown).await;
     release_instance_lock(&instance_lock);
@@ -20330,10 +21531,15 @@ mod tests {
         assert_eq!(register_auth_failure(&mut map, &key, t0 + 4), Some(5));
         assert_eq!(auth_retry_after(&map, &key, t0 + 4), Some(5));
         assert_eq!(auth_retry_after(&map, &key, t0 + 4 + 4000), Some(1));
-        // amigo legítimo no mesmo IP (túnel) com outro apelido: livre.
-        // Mesmo apelido em outro IP: livre. Escopo dono: separado.
+        // item 6 (2.20.0): variar o apelido NÃO contorna o balde da
+        // senha do servidor/dono (IP+escopo). Outro IP: livre.
+        // Escopo dono: separado. Código pessoal: por apelido.
         assert_eq!(
             auth_retry_after(&map, &auth_key("servidor", "203.0.113.7", "Bia"), t0 + 4),
+            Some(5)
+        );
+        assert_eq!(
+            auth_retry_after(&map, &auth_key("codigo", "203.0.113.7", "Bia"), t0 + 4),
             None
         );
         assert_eq!(
@@ -20842,6 +22048,7 @@ mod tests {
             speak_blocked_room: None,
             force_close: Arc::new(Notify::new()),
             rules_pending: Arc::new(AtomicBool::new(false)),
+            rules_seen_version: Arc::new(AtomicI64::new(0)),
             connected_at_ms: 0,
             ip: String::new(),
             user_agent: String::new(),
@@ -21392,6 +22599,7 @@ mod tests {
             speak_blocked_room: None,
             force_close: Arc::new(Notify::new()),
             rules_pending: Arc::new(AtomicBool::new(false)),
+            rules_seen_version: Arc::new(AtomicI64::new(0)),
         }
     }
 
@@ -21442,6 +22650,8 @@ mod tests {
             automod_flood: std::sync::Mutex::new(HashMap::new()),
             last_runtime_prune_ms: std::sync::Mutex::new(0),
             http_permits: Arc::new(tokio::sync::Semaphore::new(MAX_HTTP_CONCURRENT)),
+        upload_memory_permits: Arc::new(
+            tokio::sync::Semaphore::new(MAX_UPLOAD_MEMORY_MIB)),
         pending_sessions: std::sync::Mutex::new(HashMap::new()),
         revoke_epoch: AtomicU64::new(0),
         senha_epoch: AtomicU64::new(0),
@@ -21709,6 +22919,7 @@ mod tests {
             recent_msgs: Vec::new(), recent_admin: Vec::new(),
             recent_announcements: Vec::new(),
             rules_pending: Arc::new(AtomicBool::new(false)),
+            rules_seen_version: Arc::new(AtomicI64::new(0)),
             last_preview_ms: 0, flood_pause_until_ms: 0,
             event_rates: HashMap::new(), rate_warned_at_ms: 0,
         }
@@ -23271,7 +24482,16 @@ mod tests {
         assert!(!event_is_disposable("message"));
         assert!(!event_is_disposable("presence"));
         assert!(!event_is_disposable("yt_state"));
-        assert!(event_is_disposable("signal")); // Etapa C 42
+        // item 71 (2.20.0): sinalização não é descartável em bloco
+        assert!(!event_is_disposable("signal"));
+        assert!(payload_is_disposable(
+            r#"{"event":"signal","type":"streams"}"#));
+        assert!(payload_is_disposable(
+            r#"{"event":"signal","type":"request_streams"}"#));
+        assert!(!payload_is_disposable(
+            r#"{"event":"signal","type":"description"}"#));
+        assert!(!payload_is_disposable(
+            r#"{"event":"signal","type":"candidate"}"#));
         assert!(!event_is_disposable("error"));
 
         let (sender, mut rx) = sender_parts(2);
@@ -23365,19 +24585,32 @@ mod tests {
         assert!(can_set_first_pin(&data, "Bia", "u-novo", false, true));
     }
 
-    #[test]
-    fn cota_upload_commit_nao_conta_duas_vezes() {
-        // reserva confirmada sai da reserva no mesmo instante em que
-        // entra no contador: usado+reservado = tamanho uma vez so
+    #[tokio::test]
+    async fn cota_upload_commit_nao_conta_duas_vezes() {
+        // item 10 (2.20.0): reserva antes da leitura; commit troca
+        // reserva por contador sem contar duas vezes; soltar sem
+        // commit devolve cota e memória.
         let state = test_state(default_data(), "data-teste.json".into());
-        *lock_std(&state.uploads_reserved_bytes) = 500;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_LENGTH, "500".parse().unwrap());
+        let mut reservation =
+            begin_upload_reservation(&state, &headers, 1_000)
+                .await.unwrap();
+        assert_eq!(*lock_std(&state.uploads_reserved_bytes), 500);
+        // ajuste p/ tamanho real menor devolve a diferença
+        reservation.adjust_to(300).await.unwrap();
+        assert_eq!(*lock_std(&state.uploads_reserved_bytes), 300);
         let mut data = default_data();
-        commit_upload_reservation(&state, &mut data, 500);
-        assert_eq!(data.uploads_total_bytes, 500);
+        reservation.commit(&mut data);
+        assert_eq!(data.uploads_total_bytes, 300);
         assert_eq!(*lock_std(&state.uploads_reserved_bytes), 0);
-        assert_eq!(
-            data.uploads_total_bytes + *lock_std(&state.uploads_reserved_bytes),
-            500);
+        // sem commit: drop devolve
+        let reservation =
+            begin_upload_reservation(&state, &headers, 1_000)
+                .await.unwrap();
+        assert_eq!(*lock_std(&state.uploads_reserved_bytes), 500);
+        drop(reservation);
+        assert_eq!(*lock_std(&state.uploads_reserved_bytes), 0);
     }
 
     #[test]
@@ -23767,5 +25000,214 @@ mod tests {
         assert!(parse_link_preview_html(html, &url).unwrap().image.is_none());
         let html2 = "<title>x</title><meta property=\"og:image\" content=\"https://example.com/i.png\">";
         assert!(parse_link_preview_html(html2, &url).unwrap().image.is_some());
+    }
+
+    // --- auditoria 2.20.0 (servidor): regressões 6-11/20-26/66-77 ---
+    #[test]
+    fn range_download_trechos() {
+        // item 70
+        assert_eq!(parse_range_header("bytes=0-99", 1000),
+            Some(Ok((0, 99))));
+        assert_eq!(parse_range_header("bytes=500-", 1000),
+            Some(Ok((500, 999))));
+        assert_eq!(parse_range_header("bytes=-100", 1000),
+            Some(Ok((900, 999))));
+        assert_eq!(parse_range_header("bytes=900-5000", 1000),
+            Some(Ok((900, 999))));
+        assert_eq!(parse_range_header("bytes=1000-", 1000),
+            Some(Err(())));
+        assert_eq!(parse_range_header("bytes=0-1,5-6", 1000), None);
+        assert_eq!(parse_range_header("lixo", 1000), None);
+    }
+
+    #[test]
+    fn previa_nao_panic_com_i_turco() {
+        // item 69: İ minúsculo muda o tamanho em bytes; índices do
+        // HTML original têm que continuar válidos
+        let url = PreviewUrl {
+            scheme: "https".into(), host: "example.com".into(),
+            port: 443, path_query: "/".into(),
+        };
+        let html = "<title>İİİ título</title>\
+            <meta property=\"og:description\" content=\"İ desc\">";
+        let p = parse_link_preview_html(html, &url).unwrap();
+        assert!(p.title.contains("título"));
+    }
+
+    #[test]
+    fn backup_sem_pin_first_allowed() {
+        // item 72
+        let mut data = default_data();
+        let prof = data.profiles.entry("bia".into()).or_default();
+        prof.pin_hash = Some("hash".into());
+        prof.pin_first_allowed = true;
+        let backup = sanitized_backup(&data);
+        let p = &backup["profiles"]["bia"];
+        assert!(p["pin_hash"].is_null());
+        assert_ne!(p["pin_first_allowed"], true);
+    }
+
+    #[test]
+    fn rules_accept_so_versao_vista() {
+        // item 74
+        assert_eq!(rules_accept_version(3, 3), Some(3));
+        assert_eq!(rules_accept_version(2, 3), None);
+        assert_eq!(rules_accept_version(0, 3), None);
+        assert_eq!(rules_accept_version(3, 0), None);
+    }
+
+    #[test]
+    fn push_mencao_teto_e_prioridade() {
+        // item 11: @todos não amplifica sem teto; menção direta entra
+        let mut data = default_data();
+        for i in 0..80 {
+            data.push_subs.insert(
+                format!("pessoa{:02}", i),
+                vec![PushSub {
+                    endpoint: format!("https://push.exemplo/{}", i),
+                    p256dh: "k".into(), auth: "a".into(),
+                    created_at: 0,
+                }]);
+        }
+        let targets = push_mention_targets(
+            &data, "oi @pessoa79 @todos", "Autor", None, true, &[]);
+        assert!(targets.len() <= MAX_PUSH_TARGETS_PER_MESSAGE);
+        assert!(targets.iter().any(|(k, _)| k == "pessoa79"),
+            "menção direta tem prioridade: {:?}", targets);
+        assert!(!targets.iter().any(|(k, _)| k == "autor"));
+    }
+
+    #[test]
+    fn mencoes_candidatos_respeitam_privado_e_teto() {
+        // item 8: pré-filtro + teto por canal, privado invisível fora
+        let mut data = default_data();
+        let mut privado = data.channels[0].clone();
+        privado.id = "secreto".into();
+        privado.private = true;
+        data.channels.push(privado);
+        let msg = |id: &str, chan: &str, content: &str| ChatMessage {
+            id: id.into(), channel_id: chan.into(),
+            author: "Outro".into(), author_id: "u-outro".into(),
+            content: content.into(), timestamp: 1,
+            edited: false, reactions: vec![], reply_to: None,
+            attachment: None, system: false, link_preview: None,
+            mention_everyone: false, mention_role_ids: vec![]
+        };
+        data.messages.insert("geral".into(), (0..300)
+            .map(|i| msg(&format!("m{}", i), "geral", "oi @Rafa"))
+            .collect());
+        data.messages.insert("secreto".into(),
+            vec![msg("s1", "secreto", "oi @Rafa")]);
+        let (candidates, role) =
+            mentions_candidates(&data, "Rafa", "u-rafa", false);
+        assert!(candidates.len() <= MAX_MENTIONS_LIST);
+        assert!(candidates.iter().all(|(c, _)| c.id != "secreto"));
+        let out = mentions_from_candidates(
+            candidates, role.as_deref(), "Rafa", "u-rafa");
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|v| v["channel_id"] != "secreto"));
+    }
+
+    #[test]
+    fn poda_perfil_com_avatar_acima_do_teto() {
+        // item 9: foto/banner/bio não protegem apelido inventado
+        let mut data = default_data();
+        for i in 0..(MAX_PROFILES + 5) {
+            let p = data.profiles
+                .entry(format!("inventado{:04}", i)).or_default();
+            p.avatar = Some(format!("foto{}.png", i));
+            p.banner = Some(format!("banner{}.png", i));
+            p.bio = "oi".into();
+        }
+        prune_persisted_maps(&mut data, now_ms());
+        assert!(data.profiles.len() <= MAX_PROFILES,
+            "sobraram {}", data.profiles.len());
+    }
+
+    #[test]
+    fn normalizacao_tetos_colecoes() {
+        // item 73
+        let mut data = default_data();
+        for i in 0..(MAX_BANS_STORED + 10) {
+            data.bans.push(BanRecord {
+                name: format!("banido{}", i),
+                user_id: format!("u{}", i),
+                banned_by: "dono".into(),
+                banned_at: i as i64,
+                reason: "x".repeat(5_000),
+            });
+        }
+        data.server.welcome_message = "a".repeat(50_000);
+        data.server.rules_text = "r".repeat(50_000);
+        data.automod.flood_count = 99_999;
+        normalize_data(&mut data, now_ms());
+        assert!(data.bans.len() <= MAX_BANS_STORED);
+        assert!(data.bans.iter()
+            .all(|b| b.reason.chars().count() <= 500));
+        assert!(data.server.welcome_message.chars().count()
+            <= MAX_WELCOME_MESSAGE);
+        assert!(data.server.rules_text.chars().count() <= MAX_RULES);
+        assert!(data.automod.flood_count <= 100);
+    }
+
+    #[test]
+    fn automod_detecta_sem_falso_positivo() {
+        // item 76: mesma detecção, custo linear
+        let settings = AutomodSettings {
+            words: vec!["spam".into(), "compre agora".into()],
+            ..Default::default()
+        };
+        assert!(automod_violation(&settings, "isso é SPAM puro", true)
+            .is_some());
+        assert!(automod_violation(&settings, "compre agora mesmo", true)
+            .is_some());
+        assert!(automod_violation(&settings, "spammer profissional", true)
+            .is_none());
+        assert!(automod_violation(&settings, "conversa normal", true)
+            .is_none());
+    }
+
+    #[test]
+    fn boas_vindas_canal_cheio_nao_expulsa() {
+        // item 75: canal cheio gera aviso efêmero sem expulsar
+        // mensagem de verdade do histórico
+        let mut data = default_data();
+        data.server.welcome_enabled = true;
+        let chan = welcome_channel_id(&data).unwrap();
+        let filler: Vec<ChatMessage> = (0..MAX_HISTORY_PER_CHANNEL)
+            .map(|i| ChatMessage {
+                id: format!("m{}", i), channel_id: chan.clone(),
+                author: "Outro".into(), author_id: "u-outro".into(),
+                content: "oi".into(), timestamp: i as i64,
+                edited: false, reactions: vec![], reply_to: None,
+                attachment: None, system: false, link_preview: None,
+                mention_everyone: false, mention_role_ids: vec![],
+            }).collect();
+        data.messages.insert(chan.clone(), filler);
+        let (msg, _entry) = register_hello_arrival(
+            &mut data, "Novo220", "u-novo220", "", "127.0.0.1",
+            now_ms(), true, false);
+        assert!(msg.is_some(), "aviso efêmero existe p/ quem chegou");
+        let list = &data.messages[&chan];
+        assert_eq!(list.len(), MAX_HISTORY_PER_CHANNEL);
+        assert_eq!(list[0].id, "m0", "nenhuma mensagem expulsa");
+    }
+
+    #[tokio::test]
+    async fn disconnect_nao_atinge_outro_dono() {
+        // item 22: mesmo apelido, outro aparelho/sessão de dono
+        let state = test_state(default_data(), "data.json".into());
+        {
+            let mut clients = state.clients.lock().await;
+            let mut dono2 = test_client("c-dono2", "Rafa", None);
+            dono2.presence.is_owner = true;
+            dono2.presence.user_id = "u-dono2".into();
+            clients.insert("c-dono2".into(), dono2);
+        }
+        let actor = test_session("Rafa", "u-dono1", true);
+        let refusal = owner_target_refusal(
+            &state, &actor, "Rafa", "u-dono2").await;
+        assert!(refusal.is_some(),
+            "outra sessão de dono com mesmo apelido é protegida");
     }
 }

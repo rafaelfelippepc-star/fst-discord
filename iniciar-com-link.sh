@@ -20,7 +20,7 @@
 # sha256_esperado_cloudflared pelos da página oficial da release nova
 # ("SHA256 Checksums") — versão e hashes juntos, sempre.
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 export PATH="$HOME/.cargo/bin:$PATH"
 
 PORTA="${FST_PORT:-3000}"
@@ -59,12 +59,21 @@ gerar_senha() {
   printf '%s-%s' "$senha" "$numero"
 }
 
-# Porta valida (47): so numero 1-65535.
-validar_porta() {
+# Porta valida (47): so numero 1-65535. Zeros a esquerda sao
+# removidos antes de comparar (03000 = 3000, nunca octal) e numero
+# gigante e recusado sem erro de "integer expression" do test.
+normalizar_porta() {
   case "$1" in
     ''|*[!0-9]*) return 1 ;;
   esac
-  [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+  local p="$1"
+  while [ "${#p}" -gt 1 ] && [ "${p#0}" != "$p" ]; do p="${p#0}"; done
+  [ "${#p}" -le 5 ] || return 1
+  [ "$p" -ge 1 ] && [ "$p" -le 65535 ] || return 1
+  printf '%s' "$p"
+}
+validar_porta() {
+  normalizar_porta "$1" >/dev/null
 }
 
 # Extrai a URL do quick tunnel do log do cloudflared (arquivo no $1 ou stdin).
@@ -126,6 +135,7 @@ sha256_de() {
 # veio do arquivo cujo hash acabou de conferir.
 # Devolve 0 se o binário conferido está pronto em $BIN_CLOUDFLARED.
 BIN_CLOUDFLARED=""
+PASTA_CLOUDFLARED_TMP=""
 preparar_cloudflared() {
   mkdir -p "$PASTA_FERRAMENTAS"
   local asset esperado
@@ -157,6 +167,7 @@ preparar_cloudflared() {
       chmod +x "$destino/cloudflared" 2>/dev/null || true
       [ -x "$destino/cloudflared" ] || { rm -rf "$destino"; return 1; }
       BIN_CLOUDFLARED="$destino/cloudflared"
+      PASTA_CLOUDFLARED_TMP="$destino"
       ;;
     *)
       BIN_CLOUDFLARED="$PASTA_FERRAMENTAS/cloudflared"
@@ -192,8 +203,7 @@ baixar_cloudflared() {
   url="https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSAO/$asset"
   echo "Baixando o cloudflared oficial $CLOUDFLARED_VERSAO:"
   echo "  $url"
-  tmp="$PASTA_FERRAMENTAS/.download-$asset.$$"
-  rm -f "$tmp"
+  tmp="$(mktemp "$PASTA_FERRAMENTAS/.download-$asset.XXXXXX")" || return 1
   if command -v curl >/dev/null 2>&1; then
     curl -fL --progress-bar -o "$tmp" "$url" || { rm -f "$tmp"; return 1; }
   elif command -v wget >/dev/null 2>&1; then
@@ -230,9 +240,9 @@ publicar_link() {
   fi
   command -v git >/dev/null 2>&1 || return 0
   [ -d .git ] || return 0
-  local tentativa
-  for tentativa in 1 2; do
-    if ! GIT_TERMINAL_PROMPT=0 git fetch -q origin main 2>/dev/null; then
+  local _tentativa
+  for _tentativa in 1 2; do
+    if ! GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=20 git fetch -q origin main 2>/dev/null; then
       echo "[AVISO] Sem contato com o GitHub: link gravado local, nao publicado."
       return 0
     fi
@@ -241,8 +251,13 @@ publicar_link() {
     [ "$atual" = "$novo_link" ] && return 0
     local indice_tmp blob arvore commit
     indice_tmp="$(mktemp "${TMPDIR:-/tmp}/fst-link-index.XXXXXX")" || return 0
-    blob="$(printf '%s' "${novo_link:+$novo_link
-}" | git hash-object -w --stdin 2>/dev/null)"
+    # Item 4: quebra de linha DE VERDADE no blob (antes ia o texto
+    # literal "\n" colado no link publicado).
+    if [ -n "$novo_link" ]; then
+      blob="$(printf '%s\n' "$novo_link" | git hash-object -w --stdin 2>/dev/null)"
+    else
+      blob="$(printf '' | git hash-object -w --stdin 2>/dev/null)"
+    fi
     if [ -z "$blob" ] \
        || ! GIT_INDEX_FILE="$indice_tmp" git read-tree origin/main 2>/dev/null \
        || ! GIT_INDEX_FILE="$indice_tmp" git update-index --add \
@@ -268,7 +283,7 @@ publicar_link() {
       echo "[AVISO] Nao consegui commitar o link; amigos colam o link na mao."
       return 0
     fi
-    if GIT_TERMINAL_PROMPT=0 git push -q origin "$commit:main" 2>/dev/null; then
+    if GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=20 git push -q origin "$commit:main" 2>/dev/null; then
       if [ -n "$novo_link" ]; then
         echo "Link publicado: quem tem o app conecta sozinho ao abrir."
       else
@@ -289,8 +304,13 @@ main() {
   echo "=================================================="
   echo
 
-  if ! validar_porta "$PORTA"; then
-    echo "[ERRO] FST_PORT invalida: '$PORTA' (use um numero 1-65535, ex.: 3000)."
+  if ! PORTA="$(normalizar_porta "$PORTA")"; then
+    echo "[ERRO] FST_PORT invalida (use um numero 1-65535, ex.: 3000)."
+    exit 1
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "[ERRO] O curl nao foi encontrado (ele confirma o servidor/link)."
+    echo "       Instale o curl e rode de novo."
     exit 1
   fi
   if ! command -v cargo >/dev/null 2>&1; then
@@ -373,8 +393,8 @@ main() {
     # segundo sinal no meio orfanava os filhos.
     [ -n "$pid_tunel" ] && kill "$pid_tunel" 2>/dev/null
     [ -n "$pid_servidor" ] && kill "$pid_servidor" 2>/dev/null
-    local espera
-    for espera in 1 2 3 4 5; do
+    local _espera
+    for _espera in 1 2 3 4 5; do
       { [ -z "$pid_tunel" ] || ! kill -0 "$pid_tunel" 2>/dev/null; } \
         && { [ -z "$pid_servidor" ] || ! kill -0 "$pid_servidor" 2>/dev/null; } \
         && break
@@ -389,6 +409,8 @@ main() {
     else
       : > link-atual.txt
     fi
+    # Pasta temporaria do cloudflared (macOS) nao acumula a cada ligacao.
+    [ -n "$PASTA_CLOUDFLARED_TMP" ] && rm -rf "$PASTA_CLOUDFLARED_TMP"
     echo "FST encerrado. O link parou de funcionar."
     exit 0
   }
@@ -510,6 +532,7 @@ main() {
   [ -n "$pid_tunel" ] && wait "$pid_tunel" 2>/dev/null
   # Servidor morto nao deixa link velho publicado (9).
   publicar_link ""
+  [ -n "$PASTA_CLOUDFLARED_TMP" ] && rm -rf "$PASTA_CLOUDFLARED_TMP"
   exit 1
 }
 

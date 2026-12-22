@@ -8,6 +8,9 @@
 # servidor (10 MB), cabecalho nao pode pendurar, discagem/resposta
 # com prazo; WebSocket nao tem timeout de ociosidade aqui.
 {
+	# Admin so no loopback do container (healthcheck usa); nunca
+	# na rede do compose.
+	admin localhost:2019
 	servers {
 		timeouts {
 			read_header 10s

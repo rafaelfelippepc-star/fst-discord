@@ -8,7 +8,7 @@
 # $, #, aspas, barra e espacos nao corrompem o valor). Nunca rode
 # este script com "bash -x": isso imprimiria as senhas.
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 
 # Quoting para o .env do Compose:
 # - sem aspas simples no valor: aspas simples = literal no Compose
@@ -66,15 +66,32 @@ env_get() {
     valor="${valor//\\\\/$'\x01'}"
     valor="${valor//\\\"/\"}"
     valor="${valor//\\\$/$}"
+    valor="${valor//\\t/$'\t'}"
+    valor="${valor//\\r/$'\r'}"
     valor="${valor//$'\x01'/\\}"
   fi
   printf '%s' "$valor"
 }
 
+# IPv4 de verdade: 4 octetos 0-255, sem zero a esquerda (999.1.1.1
+# e 010.0.0.1 nao passam — o coturn anunciaria lixo).
+ipv4_valido() {
+  local ip="$1" octeto
+  [[ "$ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || return 1
+  local IFS='.'
+  # shellcheck disable=SC2206
+  local partes=($ip)
+  for octeto in "${partes[@]}"; do
+    case "$octeto" in 0?*) return 1 ;; esac
+    [ "$octeto" -le 255 ] || return 1
+  done
+  return 0
+}
+
 validar_env_existente() {
   local domain senha dono turn ip perm
   domain="$(env_get DOMAIN)"
-  if ! printf '%s' "$domain" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'; then
+  if [[ ! "$domain" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || [ "${#domain}" -gt 253 ]; then
     echo "ERRO: DOMAIN do .env invalido. Corrija o .env ou apague-o e rode de novo."
     exit 1
   fi
@@ -89,12 +106,12 @@ validar_env_existente() {
     exit 1
   fi
   turn="$(env_get TURN_PASS)"
-  if ! printf '%s' "$turn" | grep -Eq '^[0-9a-f]{64}$'; then
+  if [[ ! "$turn" =~ ^[0-9a-f]{64}$ ]]; then
     echo "ERRO: TURN_PASS do .env nao e o segredo de 64 hex esperado. Apague o .env e rode de novo p/ gerar outro."
     exit 1
   fi
   ip="$(env_get TURN_EXTERNAL_IP)"
-  if [ -n "$ip" ] && ! printf '%s' "$ip" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+  if [ -n "$ip" ] && ! ipv4_valido "$ip"; then
     echo "ERRO: TURN_EXTERNAL_IP do .env nao e um IPv4 valido."
     exit 1
   fi
@@ -109,14 +126,16 @@ validar_env_existente() {
 gerar_coturn_conf() {
   local turn
   turn="$(env_get TURN_PASS)"
-  if ! printf '%s' "$turn" | grep -Eq '^[0-9a-f]{64}$'; then
+  if [[ ! "$turn" =~ ^[0-9a-f]{64}$ ]]; then
     echo "ERRO: TURN_PASS invalido; coturn.conf nao gerado."
     exit 1
   fi
   umask 077
-  printf 'static-auth-secret=%s\n' "$turn" > coturn.conf.tmp.$$
-  chmod 600 coturn.conf.tmp.$$
-  mv coturn.conf.tmp.$$ coturn.conf
+  local tmp_conf
+  tmp_conf="$(mktemp coturn.conf.tmp.XXXXXX)"
+  printf 'static-auth-secret=%s\n' "$turn" > "$tmp_conf"
+  chmod 600 "$tmp_conf"
+  mv "$tmp_conf" coturn.conf
   chmod 600 coturn.conf
 }
 
@@ -148,6 +167,11 @@ if ! command -v docker >/dev/null 2>&1; then
   fi
   sudo usermod -aG docker "$USER" || true
   docker --version
+fi
+if ! sudo docker compose version >/dev/null 2>&1; then
+  echo "Instalando o plugin 'docker compose' (repositorio oficial)..."
+  sudo apt-get update
+  sudo apt-get install -y docker-compose-plugin || true
 fi
 if ! sudo docker compose version >/dev/null 2>&1; then
   echo "ERRO: plugin 'docker compose' nao encontrado. Instale o docker-compose-plugin e rode de novo."
@@ -209,7 +233,7 @@ if [ ! -f .env ]; then
   fi
 
   TURN_EXTERNAL_IP="$(detectar_ip_publico)"
-  while ! printf '%s' "$TURN_EXTERNAL_IP" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; do
+  while ! ipv4_valido "$TURN_EXTERNAL_IP"; do
     read -rp "IP publico desta maquina (p/ o TURN/voz): " TURN_EXTERNAL_IP
     TURN_EXTERNAL_IP="$(printf '%s' "$TURN_EXTERNAL_IP" | tr -d '[:space:]')"
   done
@@ -245,11 +269,17 @@ else
   validar_env_existente
   if ! grep -Eq '^TURN_EXTERNAL_IP=.+' .env; then
     TURN_EXTERNAL_IP="$(detectar_ip_publico)"
-    while ! printf '%s' "$TURN_EXTERNAL_IP" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; do
+    while ! ipv4_valido "$TURN_EXTERNAL_IP"; do
       read -rp "IP publico desta maquina (p/ o TURN/voz): " TURN_EXTERNAL_IP
       TURN_EXTERNAL_IP="$(printf '%s' "$TURN_EXTERNAL_IP" | tr -d '[:space:]')"
     done
-    printf 'TURN_EXTERNAL_IP=%s\n' "$TURN_EXTERNAL_IP" >> .env
+    # Substitui linha vazia/duplicada em vez de anexar outra (o
+    # env_get le a primeira e o compose pode ler a ultima: os dois
+    # tem que enxergar o mesmo IP).
+    grep -v '^TURN_EXTERNAL_IP=' .env > .env.tmp.$$ || true
+    printf 'TURN_EXTERNAL_IP=%s\n' "$TURN_EXTERNAL_IP" >> .env.tmp.$$
+    chmod 600 .env.tmp.$$
+    mv .env.tmp.$$ .env
     chmod 600 .env
     echo "TURN_EXTERNAL_IP gravado no .env ($TURN_EXTERNAL_IP)."
     unset TURN_EXTERNAL_IP
@@ -290,7 +320,15 @@ persistir_regras_fst() {
   for regra in "${regras_fst[@]}"; do
     local linha="-A INPUT $regra -j ACCEPT"
     if ! sudo grep -qxF "$linha" "$arquivo"; then
-      sudo sed -i "0,/^COMMIT$/s|^COMMIT$|$linha\nCOMMIT|" "$arquivo"
+      # Insere antes do COMMIT da tabela *filter (nao do primeiro
+      # COMMIT do arquivo, que pode fechar outra tabela).
+      sudo awk -v linha="$linha" '
+        /^\*filter$/ { na_filter=1 }
+        na_filter && /^COMMIT$/ && !feito { print linha; feito=1 }
+        { print }
+        END { if (!feito) { print "*filter"; print ":INPUT ACCEPT [0:0]"; print linha; print "COMMIT" } }
+      ' "$arquivo" | sudo tee "$arquivo.tmp-fst" >/dev/null
+      sudo mv "$arquivo.tmp-fst" "$arquivo"
     fi
   done
 }

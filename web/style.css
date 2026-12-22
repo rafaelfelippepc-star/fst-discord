@@ -5102,3 +5102,199 @@ span.att-card { cursor: default; opacity: .75; }
   #yt-panel.yt-compact #yt-player-wrap { display: none; }
   .set-check input:disabled { cursor: not-allowed; }
 }
+
+/* =====================================================================
+   2.20.0 — contraste/acessibilidade (itens 1, 18, 54-65).
+   Só correções: Ônix continua o padrão e o desenho não muda além
+   do necessário p/ texto secundário >=4,5:1 em todos os temas.
+   ===================================================================== */
+/* --- 1: texto secundário e semânticos pequenos >=4,5:1 --- */
+/* só Ônix: :root tardio sobrescreveria os temas claros */
+[data-theme="onix"] {
+  --text-faint: #aeb4bd; --accent-soft: rgba(88,101,242,.20);
+  --green-text: #7ed3a0; --red-text: #f7a8ab; --yellow-text: #f0b232;
+}
+[data-theme="escuro"] {
+  --text-dim: #b5bac1; --text-faint: #aeb4bd;
+  --green-text: #7ed3a0; --red-text: #f7a8ab; --yellow-text: #f0b232;
+}
+[data-theme="cinza"] {
+  --bg-3: #51535b; --bg-hover: #4b4d55; --bg-active: #52545d;
+  --text-dim: #dde0e4; --text-faint: #d3d6dc;
+  --mentioned-bg: rgba(240,178,50,.10);
+  --green-text: #9be3b8; --red-text: #ffc2c5; --yellow-text: #ffd166;
+}
+[data-theme="claro"] {
+  --text-dim: #55575f; --text-faint: #595c63;
+  --green-text: #11663d; --red-text: #a61b12; --yellow-text: #7a4a00;
+}
+[data-theme="menta"], [data-theme="por-do-sol"], [data-theme="lavanda"],
+[data-theme="algodao-doce"], [data-theme="limao"], [data-theme="ceu"],
+[data-theme="areia"], [data-theme="rosa-pastel"] {
+  --green-text: #11663d; --red-text: #a61b12; --yellow-text: #7a4a00;
+}
+[data-theme="crepusculo"], [data-theme="neon"], [data-theme="floresta"],
+[data-theme="vinho"], [data-theme="oceano"], [data-theme="ametista"],
+[data-theme="terra"], [data-theme="azul-royal"] {
+  /* hover/ativo escurecem o vidro (branco translúcido lavava o
+     texto claro na parada clara do degradê) */
+  --bg-hover: rgba(0,0,0,.42); --bg-active: rgba(0,0,0,.52);
+  --overlay: rgba(0,0,0,.18); --accent-soft: rgba(0,0,0,.30);
+  --mention-bg: rgba(0,0,0,.35); --mentioned-bg: rgba(240,178,50,.14);
+  --text-faint: #ccd1da;
+  --green-text: #7ee2a8; --red-text: #ff9a9e; --yellow-text: #ffd166;
+}
+.occ-live, .timeout-tag, .voice-limit-tag.full {
+  color: var(--red-text, var(--red));
+}
+.conn-on, #conn-status.conn-on, .vs-head,
+.settings-mobile-who small.status-online,
+.settings-applied, .theme-default-badge {
+  color: var(--green-text, var(--green));
+}
+#conn-status.conn-off, .occ-ice-warn, .admin-tag.danger-tag,
+.settings-mobile-who small.status-away {
+  color: var(--yellow-text, var(--yellow));
+}
+.settings-mobile-who small.status-busy {
+  color: var(--red-text, var(--red));
+}
+/* cargo na pílula escura: menos cor crua, mais branco (4,5:1) */
+.tile-foot .role-name, .tile-foot .role-badge {
+  color: color-mix(in srgb, var(--role-color, #fff) 28%, #fff);
+}
+.tile-foot .role-badge {
+  border-color: color-mix(in srgb, var(--role-color, #fff) 45%, #fff);
+}
+/* spoiler: o texto interno herda o transparente até revelar */
+.md-spoiler .md-spoiler-text { color: inherit; }
+
+/* --- 56: região só p/ leitor de tela --- */
+.sr-only {
+  position: absolute !important; width: 1px; height: 1px;
+  padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0 0 0 0); clip-path: inset(50%);
+  white-space: nowrap; border: 0;
+}
+
+/* --- 15: ação principal da linha é botão de verdade (sem
+   interativo aninhado em role=button); desenho igual ao de antes --- */
+.row-primary {
+  background: none; border: 0; padding: 0; margin: 0;
+  color: inherit; font: inherit; text-align: left;
+  display: flex; align-items: center; gap: 6px;
+  flex: 1 1 auto; min-width: 0; cursor: pointer;
+}
+.chan-group .row-primary { flex: 1 1 auto; }
+.dm-row .row-primary { gap: 8px; }
+.panel-item .row-primary { align-items: flex-start; gap: 10px; }
+.tile-foot .tname {
+  background: none; border: 0; padding: 0; margin: 0;
+  font: inherit; text-align: left; cursor: pointer;
+}
+.channel:focus-visible, .member:focus-visible,
+.occupant:focus-visible, .panel-item:focus-visible,
+.tile:focus-visible, .row-primary:focus-visible,
+.tile-foot .tname:focus-visible, .chan-cat:focus-visible {
+  outline: 2px solid var(--link); outline-offset: -2px;
+}
+
+/* --- 57: pílula escondida não recebe foco nem clique --- */
+.scroll-more-hint[aria-hidden="true"] {
+  opacity: 0 !important; pointer-events: none !important;
+}
+
+/* --- 18: cabeçalho 901-950 sem esmagar/estourar --- */
+@media (min-width: 901px) and (max-width: 950px) {
+  #chat-header { padding-inline: 8px; gap: 3px; overflow: hidden; }
+  #chat-header .hash svg.ic { width: 18px; height: 18px; }
+  #channel-title {
+    flex: 0 1 auto; min-width: 0; max-width: 26%;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #chat-header .topic, #channel-topic { display: none; }
+  #search-input, #search-input:focus { width: 104px; }
+  #chat-header .head-btn { width: 30px; height: 30px; padding-inline: 4px; }
+  #conn-status { font-size: 0; margin-left: 2px; gap: 0; }
+  #conn-status::before { width: 9px; height: 9px; }
+}
+
+/* --- 62: palco sem salto em 1400/1600 — colunas fluidas entre
+   os dois pontos, chegando exatamente nos tamanhos de sempre --- */
+@media (min-width: 1401px) and (max-width: 1600px) {
+  #server-bar {
+    width: clamp(64px, calc(64px + (100vw - 1400px) * 0.04), 72px);
+  }
+  #sidebar {
+    width: clamp(212px, calc(212px + (100vw - 1400px) * 0.14), 240px);
+  }
+  #chat-panel {
+    width: clamp(312px, calc(312px + (100vw - 1400px) * 0.34), 380px);
+  }
+  #member-list, #member-list.members-overlay {
+    width: clamp(150px, calc(150px + (100vw - 1400px) * 0.35), 220px);
+  }
+}
+
+/* --- 63: alvos de 44px restantes (pointer coarse) --- */
+@media (pointer: coarse) {
+  .head-btn, .icon-btn, .tile-more-btn, .tile-menu-btn,
+  .members-overlay-close, .settings-close-x, .settings-back,
+  #lightbox-close, .msg-actions button, .p-unpin {
+    min-width: 44px; min-height: 44px;
+  }
+  .ctx-item, .stage-more-item, #soundboard-grid button,
+  #mobile-stage-chat-seg button, .btn-small, .ac-item,
+  .admin-nav-item, .settings-nav-item, .emoji-grid button {
+    min-height: 44px;
+  }
+  .tile-foot .watch-btn { min-height: 44px; }
+  .chan-menu-btn, .dm-row-btn, .chan-group button {
+    min-height: 44px; min-width: 36px;
+  }
+  #search-input, .modal input[type="text"],
+  .modal input[type="password"], .modal select, .modal textarea {
+    min-height: 44px;
+  }
+}
+
+/* --- 63: forced-colors (Windows Alto Contraste) --- */
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight !important; outline-offset: 2px;
+  }
+  button, .btn-small, .btn-primary, .btn-secondary, .head-btn,
+  .icon-btn, .vc-btn, .ctx-item, .ac-item, .admin-nav-item,
+  .settings-nav-item, .theme-swatch, input, select, textarea,
+  .head-panel, .modal, #context-menu, #emoji-panel,
+  #soundboard-panel, .stage-more-menu, .tile, .panel-item,
+  .channel, .member, .occupant, .avatar, .role-badge {
+    border: 1px solid ButtonText;
+  }
+  .channel.active, .dm-row.active, .admin-nav-item.active,
+  .settings-nav-item.active, .ac-item.active,
+  [role="tab"][aria-selected="true"], .theme-swatch.selected {
+    outline: 2px solid Highlight; outline-offset: -2px;
+    forced-color-adjust: none;
+    background: Highlight; color: HighlightText;
+  }
+  .tile.speaking, .occupant.speaking, .member.speaking {
+    outline: 3px solid Highlight; outline-offset: -3px;
+  }
+  .md-spoiler { border: 1px solid ButtonText; }
+  .md-spoiler:not(.revealed) .md-spoiler-text { color: transparent; }
+  .status-dot, .quality-dot, .conn-on::before, .conn-off::before,
+  #conn-status::before, .badge, .chat-badge {
+    border: 1px solid ButtonText; forced-color-adjust: none;
+  }
+  input[type="checkbox"], input[type="radio"] {
+    forced-color-adjust: auto;
+  }
+  .scroll-more-hint { border: 1px solid ButtonText; }
+}
+.row-primary {
+  display: flex; align-items: center; gap: inherit; flex: 1 1 auto;
+  min-width: 0; text-align: left; color: inherit; font: inherit;
+}
+.chan-cat .row-primary { gap: 6px; }
+.panel-item .row-primary { gap: 8px; }

@@ -51,7 +51,14 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-set /a PORTA_NUM=!FST_PORT! 2>nul
+rem Porta sem octal/overflow: tira zeros a esquerda (03000 = 3000,
+rem 08 nao quebra) e recusa mais de 5 digitos ANTES do set /a
+rem (numero gigante transbordava o 32 bits e podia cair na faixa).
+set "PORTA_TMP=!FST_PORT!"
+:porta_zeros
+if "!PORTA_TMP:~0,1!"=="0" if not "!PORTA_TMP:~1!"=="" ( set "PORTA_TMP=!PORTA_TMP:~1!" & goto porta_zeros )
+if not "!PORTA_TMP:~5!"=="" ( echo [ERRO] FST_PORT fora da faixa 1-65535. & pause & exit /b 1 )
+set /a PORTA_NUM=!PORTA_TMP! 2>nul
 if !PORTA_NUM! LSS 1 ( echo [ERRO] FST_PORT fora da faixa 1-65535. & pause & exit /b 1 )
 if !PORTA_NUM! GTR 65535 ( echo [ERRO] FST_PORT fora da faixa 1-65535. & pause & exit /b 1 )
 set "FST_PORT=!PORTA_NUM!"
@@ -253,14 +260,14 @@ if "!TUNEL_OK!"=="1" (
 if "!TUNEL_OK!"=="1" (
   rem Tunel orfao de ligacao anterior (mesmo exe+porta) e encerrado
   rem antes, p/ o PID novo nao ser confundido com o velho (46).
-  powershell -NoProfile -Command "$exe=(Resolve-Path 'ferramentas\cloudflared.exe').Path; Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.ExecutablePath -eq $exe -and $_.CommandLine -like '*tunnel --url http://127.0.0.1:%PORTA%*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+  powershell -NoProfile -Command "$exe=(Resolve-Path 'ferramentas\cloudflared.exe').Path; Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.ExecutablePath -eq $exe -and $_.CommandLine -like '*tunnel --url http://127.0.0.1:%PORTA% *' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
   if exist "ferramentas\cloudflared.log" del "ferramentas\cloudflared.log"
   if exist "ferramentas\cloudflared-erro.log" del "ferramentas\cloudflared-erro.log"
   start "FST tunel" /min /b ferramentas\cloudflared.exe tunnel --url http://127.0.0.1:%PORTA% --no-autoupdate > ferramentas\cloudflared.log 2> ferramentas\cloudflared-erro.log
   timeout /t 1 /nobreak >nul
   rem PID do tunel: executavel exato + linha de comando desta porta,
   rem o mais novo (56) - nunca o primeiro cloudflared qualquer.
-  for /f "delims=" %%P in ('powershell -NoProfile -Command "$exe=(Resolve-Path 'ferramentas\cloudflared.exe').Path; Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.ExecutablePath -eq $exe -and $_.CommandLine -like '*tunnel --url http://127.0.0.1:%PORTA%*' } | Sort-Object CreationDate -Descending | Select-Object -First 1 -ExpandProperty ProcessId"') do set "TUNEL_PID=%%P"
+  for /f "delims=" %%P in ('powershell -NoProfile -Command "$exe=(Resolve-Path 'ferramentas\cloudflared.exe').Path; Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.ExecutablePath -eq $exe -and $_.CommandLine -like '*tunnel --url http://127.0.0.1:%PORTA% *' } | Sort-Object CreationDate -Descending | Select-Object -First 1 -ExpandProperty ProcessId"') do set "TUNEL_PID=%%P"
   echo Abrindo o tunel HTTPS ^(pode levar alguns segundos^)...
   for /L %%i in (1,1,45) do (
     if not defined LINK (
@@ -321,12 +328,15 @@ rem Vigia (9/46): fechar esta janela/Ctrl+C ou o servidor morrer
 rem limpa o link publicado e encerra orfaos, mesmo que este .bat
 rem nao consiga rodar a limpeza.
 set "PAI_PID="
+set "PAI_CRIADO="
 rem O pai do PowerShell e o cmd /c do for; o avo e o cmd deste .bat.
-for /f "delims=" %%P in ('powershell -NoProfile -Command "$pai=(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId; (Get-CimInstance Win32_Process -Filter \"ProcessId=$pai\").ParentProcessId"') do set "PAI_PID=%%P"
+rem Junto vai o instante de criacao: PID reutilizado por outro
+rem processo nao e confundido com esta janela pelo vigia.
+for /f "tokens=1,2 delims=|" %%P in ('powershell -NoProfile -Command "$pai=(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId; $avo=(Get-CimInstance Win32_Process -Filter \"ProcessId=$pai\").ParentProcessId; $proc=Get-Process -Id $avo -ErrorAction SilentlyContinue; if ($proc) { \"$avo|$($proc.StartTime.Ticks)\" }"') do ( set "PAI_PID=%%P" & set "PAI_CRIADO=%%Q" )
 if defined PAI_PID (
   set "TUNEL_PID_ARG=0"
   if defined TUNEL_PID set "TUNEL_PID_ARG=!TUNEL_PID!"
-  start "" powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -PaiPid !PAI_PID! -ServidorPid !SERVIDOR_PID! -TunelPid !TUNEL_PID_ARG!
+  start "" powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -PaiPid !PAI_PID! -PaiCriado !PAI_CRIADO! -ServidorPid !SERVIDOR_PID! -TunelPid !TUNEL_PID_ARG!
 )
 
 start "" "http://localhost:%PORTA%"
@@ -334,10 +344,10 @@ start "" "http://localhost:%PORTA%"
 rem --- supervisiona: servidor morreu = encerra o tunel junto ---
 set "TUNEL_AVISADO=0"
 :supervisiona
-tasklist /FI "PID eq %SERVIDOR_PID%" 2>nul | findstr /C:"%SERVIDOR_PID%" >nul
+tasklist /FI "PID eq %SERVIDOR_PID%" 2>nul | findstr /R /C:" %SERVIDOR_PID% " >nul
 if errorlevel 1 goto servidor_caiu
 if defined TUNEL_PID (
-  tasklist /FI "PID eq !TUNEL_PID!" 2>nul | findstr /C:"!TUNEL_PID!" >nul
+  tasklist /FI "PID eq !TUNEL_PID!" 2>nul | findstr /R /C:" !TUNEL_PID! " >nul
   if errorlevel 1 (
     if "!TUNEL_AVISADO!"=="0" (
       set "TUNEL_AVISADO=1"

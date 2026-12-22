@@ -51,7 +51,7 @@ try {
       <img src="logo.png" alt="FST" id="server-name-img">
       <div class="server-name-text"><b id="server-name-title">FST</b><small id="server-name-subtitle">Fracos e sem talento</small></div><span class="server-chev" aria-hidden="true"><svg class="ic ic-chan" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></span>
     </div>
-    <div id="channel-list"></div>
+    <div id="channel-list" aria-label="Canais e conversas"></div>
     <div id="voice-status" class="hidden">
       <div class="vs-head"><span class="vs-dot"></span><b id="vs-channel">Voz</b><span class="spacer"></span><span id="ping-indicator" class="ping-indicator" title="Ping: medindo…"></span></div>
       <div class="vs-actions">
@@ -83,20 +83,20 @@ try {
       <button class="head-btn neutral" id="btn-yt" title="YouTube juntos" data-tip="YouTube juntos" aria-label="YouTube juntos"><svg class="ic " viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><path d="M7 4.5v15l13-7.5z"/></svg></button>
       <button class="head-btn neutral" id="btn-chat" title="Mostrar/ocultar o chat de texto" data-tip="Chat" aria-label="Chat"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-8 8H4l2.3-2.9A8 8 0 1 1 21 12z"/></svg><span id="chat-badge" class="chat-badge hidden">0</span></button>
       <button class="head-btn neutral" id="btn-members" title="Mostrar/ocultar membros" data-tip="Membros" aria-label="Membros" aria-expanded="false" aria-controls="member-list"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.3 2.7-5.5 6-5.5s6 2.2 6 5.5"/><path d="M16 5.2a3.5 3.5 0 0 1 0 6.1"/><path d="M17.5 14.8c2.1.7 3.5 2.6 3.5 5.2"/></svg></button>
-      <button class="head-btn neutral" id="btn-mentions" title="Caixa de menções: quem chamou você" data-tip="Menções" aria-label="Menções"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M16 12v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1"/></svg><span id="mentions-count" class="chat-badge hidden">0</span></button>
-      <button class="head-btn neutral" id="btn-pins" title="Mensagens fixadas deste canal" data-tip="Mensagens fixadas" aria-label="Mensagens fixadas"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 3h6l-1 7 3 3H7l3-3z"/></svg><span id="pins-count" class="chat-badge hidden">0</span></button>
+      <button class="head-btn neutral" id="btn-mentions" aria-haspopup="dialog" aria-expanded="false" aria-controls="mentions-panel" title="Caixa de menções: quem chamou você" data-tip="Menções" aria-label="Menções"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M16 12v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1"/></svg><span id="mentions-count" class="chat-badge hidden">0</span></button>
+      <button class="head-btn neutral" id="btn-pins" aria-haspopup="dialog" aria-expanded="false" aria-controls="pins-panel" title="Mensagens fixadas deste canal" data-tip="Mensagens fixadas" aria-label="Mensagens fixadas"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 3h6l-1 7 3 3H7l3-3z"/></svg><span id="pins-count" class="chat-badge hidden">0</span></button>
       <button class="head-btn neutral" id="btn-search-mobile" title="Buscar neste canal" data-tip="Buscar" aria-label="Buscar neste canal" aria-expanded="false" aria-controls="search-input"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg></button>
       <input id="search-input" type="text" placeholder="Buscar neste canal" autocomplete="off"
-        aria-label="Buscar neste canal" title="Busca nas mensagens guardadas deste canal">
+        aria-label="Buscar neste canal" aria-controls="search-panel" aria-expanded="false" title="Busca nas mensagens guardadas deste canal">
       <span id="conn-status" class="conn-off" role="status" title="Conexão: conectando…" aria-label="Conexão: conectando…">conectando…</span>
-      <div id="mentions-panel" class="head-panel hidden"></div>
-      <div id="pins-panel" class="head-panel hidden"></div>
-      <div id="search-panel" class="head-panel hidden"></div>
+      <div id="mentions-panel" class="head-panel hidden" role="dialog" aria-label="Menções"></div>
+      <div id="pins-panel" class="head-panel hidden" role="dialog" aria-label="Mensagens fixadas"></div>
+      <div id="search-panel" class="head-panel hidden" role="dialog" aria-label="Resultados da busca" aria-live="polite" aria-busy="false"></div>
     </header>
 
     <div id="mobile-stage-chat-seg" class="hidden" role="tablist" aria-label="Palco ou chat">
-      <button type="button" id="seg-palco" role="tab" aria-selected="true" aria-controls="stage-wrap">Palco</button>
-      <button type="button" id="seg-chat" role="tab" aria-selected="false" aria-controls="chat-panel">Chat<span id="seg-chat-badge" class="chat-badge hidden">0</span></button>
+      <button type="button" id="seg-palco" role="tab" aria-selected="true" aria-controls="stage-wrap" tabindex="0">Palco</button>
+      <button type="button" id="seg-chat" role="tab" aria-selected="false" aria-controls="chat-panel" tabindex="-1">Chat<span id="seg-chat-badge" class="chat-badge hidden">0</span></button>
     </div>
 
     <div id="admin-banner" class="hidden" role="alert">
@@ -165,12 +165,12 @@ try {
           </section>
         </div>
 
-        <div id="soundboard-panel" class="hidden">
+        <div id="soundboard-panel" class="hidden" role="dialog" aria-label="Soundboard">
           <div class="sb-head"><b>Soundboard</b><span class="muted">toca para toda a sala de voz</span>
             <span class="spacer"></span>
             <button class="vc-btn" id="sb-close" title="Fechar o soundboard" data-tip="Fechar" aria-label="Fechar"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/></svg></button></div>
           <div id="soundboard-grid"></div>
-          <div class="sb-foot muted" id="sb-last"></div>
+          <div class="sb-foot muted" id="sb-last" aria-live="polite"></div>
         </div>
 
         <!-- Controles sempre visíveis, fixos embaixo do palco -->
@@ -212,10 +212,10 @@ try {
       <section id="chat-panel">
         <div id="messages-wrap">
           <div id="messages-scroll-wrap">
-            <div id="messages"></div>
+            <div id="messages" role="log" aria-live="off" aria-label="Mensagens"></div>
             <button id="new-messages-btn" class="hidden" title="Ir para as mensagens novas">Novas mensagens ↓</button>
           </div>
-          <div id="typing-bar"></div>
+          <div id="typing-bar" role="status" aria-live="polite" aria-atomic="true"></div>
           <div id="input-area">
             <div id="reply-bar" class="hidden">
               <span id="reply-bar-text"></span>
@@ -225,8 +225,8 @@ try {
             <div id="autocomplete-box" class="hidden" role="listbox" aria-label="Sugestões"></div>
             <div id="input-box">
               <button id="attach-btn" title="Enviar imagem ou arquivo (ou cole com Ctrl+V, ou arraste para a conversa)" data-tip="Enviar imagem ou arquivo" aria-label="Enviar imagem ou arquivo"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 12.5-8.5 8.5a5.5 5.5 0 0 1-7.8-7.8L13 5a3.7 3.7 0 0 1 5.2 5.2l-8.2 8.2a1.85 1.85 0 0 1-2.6-2.6L14 9.2"/></svg></button>
-              <textarea id="msg-input" rows="1" placeholder="Conversar em #geral — @pessoa, #canal, :emoji, /ajuda" autocomplete="off" aria-label="Mensagem (Enter envia, Shift+Enter quebra linha)" title="Enter envia · Shift+Enter quebra linha"></textarea>
-              <span id="char-counter" class="hidden" aria-live="polite"></span>
+              <textarea id="msg-input" rows="1" placeholder="Conversar em #geral — @pessoa, #canal, :emoji, /ajuda" autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="autocomplete-box" aria-activedescendant="" aria-label="Mensagem (Enter envia, Shift+Enter quebra linha)" title="Enter envia · Shift+Enter quebra linha"></textarea>
+              <span id="char-counter" class="hidden" aria-hidden="true"></span>
               <button id="emoji-btn" title="Emojis" data-tip="Emojis" aria-label="Emojis"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0"/><line x1="9" y1="9.5" x2="9.01" y2="9.5" stroke-width="2.6"/><line x1="15" y1="9.5" x2="15.01" y2="9.5" stroke-width="2.6"/></svg></button>
               <button id="send-btn" title="Enviar (Enter)" data-tip="Enviar (Enter)" aria-label="Enviar"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 3 10.5 13.5"/><path d="M21 3 14 21l-3.5-7.5L3 10z"/></svg></button>
             </div>
@@ -528,7 +528,7 @@ try {
 
 <!-- Chamada direta pela DM: tocando, ligando ou em andamento -->
 <div class="modal-backdrop hidden" id="call-modal">
-  <div class="modal call-modal" role="dialog" aria-modal="true" aria-label="Chamada">
+  <div class="modal call-modal" role="dialog" aria-modal="true" aria-labelledby="call-title" aria-describedby="call-subtitle" tabindex="-1">
     <div class="call-avatar" id="call-avatar">?</div>
     <h3 id="call-title">Chamada</h3>
     <p class="set-sub" id="call-subtitle"></p>
@@ -552,24 +552,24 @@ try {
     </div>
     <div class="admin-layout">
       <nav class="admin-nav" role="tablist" aria-label="Seções do painel">
-        <button class="admin-nav-item active" data-admin-tab="overview" role="tab" aria-selected="true" aria-controls="admin-pane-overview">📊 Visão geral</button>
-        <button class="admin-nav-item" data-admin-tab="people" role="tab" aria-selected="false" aria-controls="admin-pane-people">👥 Pessoas</button>
-        <button class="admin-nav-item" data-admin-tab="roles" role="tab" aria-selected="false" aria-controls="admin-pane-roles">🏷️ Cargos</button>
-        <button class="admin-nav-item" data-admin-tab="channels" role="tab" aria-selected="false" aria-controls="admin-pane-channels">💬 Canais</button>
-        <button class="admin-nav-item hidden" data-admin-tab="invites" id="admin-tab-invites" role="tab" aria-selected="false" aria-controls="admin-pane-invites">🎟️ Convites</button>
-        <button class="admin-nav-item" data-admin-tab="log" role="tab" aria-selected="false" aria-controls="admin-pane-log">📜 Registro</button>
-        <button class="admin-nav-item hidden" data-admin-tab="sessions" id="admin-tab-sessions" role="tab" aria-selected="false" aria-controls="admin-pane-sessions">🖥️ Sessões</button>
-        <button class="admin-nav-item" data-admin-tab="server" role="tab" aria-selected="false" aria-controls="admin-pane-server">🛠️ Servidor</button>
+        <button class="admin-nav-item active" data-admin-tab="overview" id="admin-tab-overview" role="tab" aria-selected="true" tabindex="0" aria-controls="admin-pane-overview">📊 Visão geral</button>
+        <button class="admin-nav-item" data-admin-tab="people" id="admin-tab-people" role="tab" aria-selected="false" tabindex="-1" aria-controls="admin-pane-people">👥 Pessoas</button>
+        <button class="admin-nav-item" data-admin-tab="roles" id="admin-tab-roles" role="tab" aria-selected="false" tabindex="-1" aria-controls="admin-pane-roles">🏷️ Cargos</button>
+        <button class="admin-nav-item" data-admin-tab="channels" id="admin-tab-channels" role="tab" aria-selected="false" tabindex="-1" aria-controls="admin-pane-channels">💬 Canais</button>
+        <button class="admin-nav-item hidden" data-admin-tab="invites" id="admin-tab-invites" role="tab" aria-selected="false" tabindex="-1" aria-controls="admin-pane-invites">🎟️ Convites</button>
+        <button class="admin-nav-item" data-admin-tab="log" id="admin-tab-log" role="tab" aria-selected="false" tabindex="-1" aria-controls="admin-pane-log">📜 Registro</button>
+        <button class="admin-nav-item hidden" data-admin-tab="sessions" id="admin-tab-sessions" role="tab" aria-selected="false" tabindex="-1" aria-controls="admin-pane-sessions">🖥️ Sessões</button>
+        <button class="admin-nav-item" data-admin-tab="server" id="admin-tab-server" role="tab" aria-selected="false" tabindex="-1" aria-controls="admin-pane-server">🛠️ Servidor</button>
       </nav>
       <div class="admin-content">
-        <section class="admin-pane" id="admin-pane-overview" role="tabpanel">
+        <section class="admin-pane" id="admin-pane-overview" role="tabpanel" aria-labelledby="admin-tab-overview" tabindex="0">
           <div id="admin-overview"><p class="set-sub">Pedindo os dados ao servidor…</p></div>
         </section>
-        <section class="admin-pane hidden" id="admin-pane-people" role="tabpanel">
+        <section class="admin-pane hidden" id="admin-pane-people" role="tabpanel" aria-labelledby="admin-tab-people" tabindex="0">
           <input id="admin-people-search" aria-label="Buscar pessoa pelo apelido" type="text" placeholder="🔍 Buscar pessoa pelo apelido" autocomplete="off">
           <div id="admin-people"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
         </section>
-        <section class="admin-pane hidden" id="admin-pane-roles" role="tabpanel">
+        <section class="admin-pane hidden" id="admin-pane-roles" role="tabpanel" aria-labelledby="admin-tab-roles" tabindex="0">
           <p class="set-sub">Cargo tem nome/cor <b>e permissões</b> (marque abaixo). Sem permissão marcada, é só visual. Uma pessoa tem no máximo um cargo; atribua na aba <b>Pessoas</b>. ⚠️ A permissão vale para o <b>apelido</b>: quem tiver cargo com poder deve criar um <b>código pessoal</b> (Configurações → Meu perfil), senão qualquer um pode entrar com o apelido dele e usar o poder. Senhas, backup e configurações do servidor continuam <b>só do dono</b>.</p>
           <p class="set-sub">🪜 <b>Posição (hierarquia):</b> número maior = cargo mais alto. Moderador só consegue agir (castigo, expulsar, mutar…) em quem tem posição <b>menor</b> que a dele — nunca no dono nem em quem está no mesmo nível ou acima. Ex.: Moderador 10, Membro 0, Convidado −10.</p>
           <div class="admin-row-form">
@@ -581,7 +581,7 @@ try {
           <div class="perm-grid" id="admin-new-role-perms"></div>
           <div id="admin-roles"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
         </section>
-        <section class="admin-pane hidden" id="admin-pane-channels" role="tabpanel">
+        <section class="admin-pane hidden" id="admin-pane-channels" role="tabpanel" aria-labelledby="admin-tab-channels" tabindex="0">
           <div class="admin-create-channel">
             <input id="admin-new-channel-name" aria-label="Nome do canal novo" type="text" placeholder="nome-do-canal" maxlength="32" autocomplete="off">
             <select id="admin-new-channel-type" aria-label="Tipo do canal novo">
@@ -592,7 +592,7 @@ try {
           </div>
           <div id="admin-channels"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
         </section>
-        <section class="admin-pane hidden" id="admin-pane-invites" role="tabpanel">
+        <section class="admin-pane hidden" id="admin-pane-invites" role="tabpanel" aria-labelledby="admin-tab-invites" tabindex="0">
           <p class="set-sub">🎟️ <b>Convites</b> deixam uma pessoa nova entrar colando o código no campo de senha da tela de entrada (o código fica lembrado no aparelho dela). ⚠️ <b>Convite só barra quem não tem se houver senha do servidor definida</b> — sem senha do servidor, qualquer um entra com ou sem convite.</p>
           <p class="set-sub invite-warn hidden" id="admin-invite-password-warn">🚨 Este servidor está <b>sem senha</b>: do jeito que está, o convite não barra ninguém. Defina uma senha do servidor na aba <b>Servidor</b> para o convite valer como porta de entrada.</p>
           <div class="admin-row-form">
@@ -622,18 +622,18 @@ try {
           </div>
           <div id="admin-invites"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
         </section>
-        <section class="admin-pane hidden" id="admin-pane-log" role="tabpanel">
+        <section class="admin-pane hidden" id="admin-pane-log" role="tabpanel" aria-labelledby="admin-tab-log" tabindex="0">
           <input id="admin-log-search" aria-label="Buscar no registro" type="text" placeholder="🔍 Buscar no registro (ação, pessoa, motivo…)" autocomplete="off">
           <div id="admin-log"><p class="set-sub">Pedindo o registro ao servidor…</p></div>
         </section>
-        <section class="admin-pane hidden" id="admin-pane-sessions" role="tabpanel">
+        <section class="admin-pane hidden" id="admin-pane-sessions" role="tabpanel" aria-labelledby="admin-tab-sessions" tabindex="0">
           <p class="set-sub">Conexões abertas agora (só o dono vê). Derrubar desconecta só aquela conexão, sem banir — a pessoa pode voltar. IP aparece mascarado.</p>
           <div id="admin-sessions"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
           <h4>Entradas recentes</h4>
           <p class="set-sub">Quem entrou, quando e de qual aparelho (IP mascarado). Apelido conhecido entrando de aparelho novo fica destacado e você recebe aviso na hora. Guardamos as últimas 200 entradas.</p>
           <div id="admin-logins"><p class="set-sub">Pedindo a lista ao servidor…</p></div>
         </section>
-        <section class="admin-pane hidden" id="admin-pane-server" role="tabpanel">
+        <section class="admin-pane hidden" id="admin-pane-server" role="tabpanel" aria-labelledby="admin-tab-server" tabindex="0">
           <h4>Nome e ícone do servidor</h4>
           <p class="set-sub">Vale para todo mundo na hora: barra lateral, tela de entrada e título da aba.</p>
           <div class="profile-row">
@@ -801,11 +801,11 @@ try {
 </div>
 
 <div class="modal-backdrop hidden" id="rules-modal">
-  <div class="modal rules-modal" role="dialog" aria-modal="true" aria-label="Regras do servidor">
+  <div class="modal rules-modal" role="dialog" aria-modal="true" aria-labelledby="rules-title" aria-describedby="rules-accept-note" tabindex="-1">
     <h3 id="rules-title">📜 Regras do servidor</h3>
     <div id="rules-text" class="rules-text"></div>
     <p id="rules-version" class="set-sub hidden"></p>
-    <p class="set-sub">Para conversar e entrar na voz, aceite as regras. O aceite fica registrado pelo seu apelido.</p>
+    <p class="set-sub" id="rules-accept-note">Para conversar e entrar na voz, aceite as regras. O aceite fica registrado pelo seu apelido.</p>
     <button class="btn-primary" id="rules-accept">Entendi e aceito</button>
   </div>
 </div>
@@ -820,8 +820,8 @@ try {
   </div>
 </div>
 <!-- 2.17.0 (item 23): molde empty-state-template removido — era morto, o JS monta os estados vazios direto -->
-<div id="emoji-panel" class="hidden"></div>
-<div id="context-menu" class="hidden"></div>
+<div id="emoji-panel" class="hidden" role="dialog" aria-label="Escolher emoji"></div>
+<div id="context-menu" class="hidden" role="menu" aria-label="Opções"></div>
 <div id="lightbox" class="hidden" role="dialog" aria-modal="true" aria-label="Imagem ampliada">
   <button type="button" id="lightbox-close" aria-label="Fechar imagem ampliada" title="Fechar (Esc)">✕</button>
   <figure id="lightbox-figure">
@@ -842,6 +842,8 @@ try {
 </div>
 
 <div id="toast" class="hidden" role="status" aria-live="polite"></div>
+<div id="live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+<div id="live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
 <script src="app.js"></script>
 </body>
 </html>

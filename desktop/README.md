@@ -14,10 +14,13 @@ automática** pelo GitHub Releases (adiável enquanto estiver em voz).
 
 ## Como usar
 
-1. Abra o app. Na primeira vez aparece a **tela de configuração**.
-2. **Endereço do servidor**: `http://localhost:3000` se o servidor roda no
-   seu PC, ou o link `https://…trycloudflare.com` de quem hospeda
-   (modo link). Clique em **Salvar e conectar**. O endereço fica salvo e
+1. Abra o app. Na primeira vez (sem servidor salvo) ele **procura o
+   link atual publicado** e conecta sozinho quando o servidor ligar —
+   pode deixar aberto procurando. A tela de configuração aparece
+   enquanto procura.
+2. **Endereço do servidor** (se quiser fixar um): `http://localhost:3000`
+   se o servidor roda no seu PC, ou o link `https://…trycloudflare.com`
+   de quem hospeda (modo link). Clique em **Salvar e conectar**. O endereço fica salvo e
    nas próximas aberturas o app já entra direto. Se o endereço salvo for
    um link de túnel (que muda a cada ligação), o app **detecta o link
    atual sozinho** e conecta quando o servidor ligar — pode deixar aberto
@@ -62,10 +65,13 @@ automática** pelo GitHub Releases (adiável enquanto estiver em voz).
 6. **Atualização automática**: o app verifica ao abrir e a cada 30 min
    (e no botão **Verificar atualização** da bandeja/configurações). Com a
    opção **adiar atualização enquanto estiver em voz** ligada (padrão), a
-   verificação automática **não mostra o aviso nem reinicia no meio da
+   verificação automática **não mostra o aviso nem instala no meio da
    call** nem com a janela escondida na bandeja: o aviso aparece ao
    **sair da voz** ou **abrir a janela**. Se você aceitar e estiver em
-   voz ao terminar de baixar, o reinício espera você sair. Clicar
+   voz ao terminar de baixar, a **instalação** espera você sair da voz
+   (baixar não corta a call; instalar, no Windows, fecha o app). Se
+   fechar o app antes de sair da voz, a próxima abertura baixa de
+   novo. Clicar
    **Depois** adia aquela versão pela sessão (só uma verificação manual
    volta a oferecer; versão mais nova avisa normalmente). Verificação
    manual sempre mostra na hora, mesmo em voz.
@@ -144,21 +150,30 @@ invoke("verificar_atualizacao_agora")                 // botão do Sobre
 Pré-requisitos, uma única vez: **Rust** (<https://rustup.rs>),
 **ferramentas de build MSVC** ("Desktop development with C++" do Visual
 Studio Build Tools), **WebView2** (já vem no Windows 10/11 atualizado) e
-**Node.js** LTS (só para a ferramenta de build do Tauri).
+**Node.js 20 ou mais novo** (`.nvmrc`/`engines`; o CI usa 24,
+mas publicar/compilar local não exige a versão exata; só para a
+ferramenta de build do Tauri).
 
 Na pasta `desktop/`:
 
 ```powershell
 npm ci
-npm run build -- --bundles nsis
+npm run build -- --no-sign --bundles nsis
 ```
+
+`--no-sign`: build local não assina o updater (quem assina é o
+GitHub, com a chave nos secrets). Compilar com a chave/endereço do
+updater ainda em placeholder gera instalador que **nunca recebe
+atualização automática** — o `COMPILAR-APP.bat` avisa e pede
+confirmação nesse caso; rode o `PREPARAR-GITHUB.bat` antes de
+distribuir.
 
 Isso gera **um instalador só** (NSIS) em
 `desktop\src-tauri\target\release\bundle\nsis\` (`.exe`). Não há mais
 `.msi`: quem instalou uma versão antiga em MSI deve desinstalar o MSI
 uma vez (Configurações > Aplicativos) e instalar o NSIS, para não
-ficar com duas instalações. Toolchain pinada: Rust em
-`rust-toolchain.toml` e Node em `.nvmrc` (raiz); dependências sempre
+ficar com duas instalações. Toolchain: Rust pinado em
+`rust-toolchain.toml`; Node 20+ (`.nvmrc` na raiz); dependências sempre
 com `npm ci` (exatamente o `package-lock.json`). Para só testar sem
 instalar: `npm run dev`.
 
@@ -179,7 +194,7 @@ desktop/
     index.html  style.css  main.js
   src-tauri/
     Cargo.toml            tauri 2 + plugins oficiais 2 (+ windows-sys p/ o hook)
-    tauri.conf.json       janela (nasce escondida; setup decide mostrar), bundle, updater
+    tauri.conf.json       sem janela declarada (nasce em código), bundle, updater
     build.rs              comandos expostos à página (permissões allow-*)
     capabilities/         permissões da tela local e da página remota do FST
     icons/                gerados da logo FST (web/logo.png)

@@ -40,6 +40,14 @@ if errorlevel 1 (
   pause & exit /b 1
 )
 
+for /f "delims=" %%V in ('node -v 2^>nul') do set "NODE_VERSAO=%%V"
+echo !NODE_VERSAO!| findstr /R "^v[2-9][0-9]\." >nul
+if errorlevel 1 (
+  echo [ERRO] Node !NODE_VERSAO! encontrado, mas o app usa Node 20 ou mais novo.
+  echo Instale o Node 20 ou mais novo em https://nodejs.org e rode de novo.
+  pause & exit /b 1
+)
+
 rem --- chave de assinatura das atualizacoes (fora do repositorio) ---
 set "CHAVE_DIR=%USERPROFILE%\.fst"
 if not exist "%CHAVE_DIR%" mkdir "%CHAVE_DIR%"

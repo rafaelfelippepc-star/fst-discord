@@ -4,12 +4,20 @@
 # anuncia "no ar" (e abre o navegador) depois que /api/health
 # responde — antes anunciava e abria no escuro apos 6s fixos.
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 export PATH="$HOME/.cargo/bin:$PATH"
 PORTA="${FST_PORT:-3000}"
-case "$PORTA" in ''|*[!0-9]*) echo "[ERRO] FST_PORT invalida: '$PORTA' (numero 1-65535)."; exit 1 ;; esac
-if [ "$PORTA" -lt 1 ] || [ "$PORTA" -gt 65535 ]; then
+case "$PORTA" in ''|*[!0-9]*) echo "[ERRO] FST_PORT invalida (numero 1-65535)."; exit 1 ;; esac
+# Zeros a esquerda fora (03000 = 3000) e gigante recusado sem
+# erro do test (porta octal/overflow nao existe aqui).
+while [ "${#PORTA}" -gt 1 ] && [ "${PORTA#0}" != "$PORTA" ]; do PORTA="${PORTA#0}"; done
+if [ "${#PORTA}" -gt 5 ] || [ "$PORTA" -lt 1 ] || [ "$PORTA" -gt 65535 ]; then
   echo "[ERRO] FST_PORT fora da faixa 1-65535."
+  exit 1
+fi
+if ! command -v curl >/dev/null 2>&1; then
+  echo "[ERRO] O curl nao foi encontrado (ele confirma o servidor)."
+  echo "Instale o curl e rode este script de novo."
   exit 1
 fi
 

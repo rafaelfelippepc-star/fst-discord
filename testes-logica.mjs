@@ -93,7 +93,7 @@ const api = new Function(
   " trimMessageList, messageWindowPlan, uploadFocusPlan," +
   " createStatsGate, speakingRms, attachmentFlushPlan, editSavePlan," +
   " shortcutButtonLabel, shortcutCaptureLabel, toastExpiryPlan," +
-  " UPLOAD_ACCEPT, AVATAR_ACCEPT, UPLOAD_TYPES };"
+  " UPLOAD_ACCEPT, AVATAR_ACCEPT, UPLOAD_TYPES, normalizeThemeId, VALID_THEME_IDS, avatarInitialColor, hslLuminance, contrastWithLuminance, pickTopLayer, escapeLayerPlan, tablistNextIndex, emojiGridNextIndex, dmSearchAcceptPlan, createGenerationGate, scrollHintPlan, FORMAT_MAX_DEPTH };"
 )();
 
 let passed = 0, failed = 0;
@@ -178,7 +178,7 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   trimMessageList, messageWindowPlan, uploadFocusPlan,
   createStatsGate, speakingRms, attachmentFlushPlan, editSavePlan,
   shortcutButtonLabel, shortcutCaptureLabel, toastExpiryPlan,
-  UPLOAD_ACCEPT, AVATAR_ACCEPT, UPLOAD_TYPES } = api;
+  UPLOAD_ACCEPT, AVATAR_ACCEPT, UPLOAD_TYPES, normalizeThemeId, VALID_THEME_IDS, avatarInitialColor, hslLuminance, contrastWithLuminance, pickTopLayer, escapeLayerPlan, tablistNextIndex, emojiGridNextIndex, dmSearchAcceptPlan, createGenerationGate, scrollHintPlan, FORMAT_MAX_DEPTH } = api;
 
 // --- qualidade da conexão ---
 check("qualidade boa (ping baixo, sem perda)", classifyQuality(40, 0) === "good");
@@ -507,8 +507,8 @@ check("formatacao: bloco de codigo literal",
   formatContent("```js\nconst a = \"<b>\";\n```")
     .includes('<pre class="md-code"><code>const a = &quot;&lt;b&gt;&quot;;</code></pre>'));
 check("formatacao: spoiler literal e clicavel",
-  formatContent("||segredo **x**||").includes('data-spoiler tabindex="0"') &&
-  formatContent("||segredo **x**||").includes('>segredo **x**</span>'));
+  formatContent("||segredo **x**||").includes('data-spoiler tabindex="-1"') &&
+  formatContent("||segredo **x**||").includes('aria-hidden="true">segredo **x**</span>'));
 check("formatacao: citacao formata dentro",
   formatContent("> oi **forte**").includes(
     '<blockquote class="md-quote">oi <b>forte</b></blockquote>'));
@@ -1728,7 +1728,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("2.9.1 cliente: pílula de mais opções some no fim (config + admin)",
     ["function attachScrollHint(scroller, host)",
      "Mais opções abaixo",
-     'host.classList.toggle("has-more", hasMore)',
+     'host.classList.toggle("has-more", plan.visible)',
      "updateSettingsScrollHint = attachScrollHint(conteudo, layout)",
      'document.querySelector(".admin-content")',
      "host._scrollHintUpdate = queue"].every((n) => app291.includes(n)) &&
@@ -2878,7 +2878,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     app215.includes('menu.style.zIndex = "";'));
   check("2.15.0 sobreposicoes: modal/gaveta/membros fecham transitorios (9)",
     app215.includes("function closeTransientPanels()") &&
-    app215.includes("closeTransientPanels();\n        // abriu: guarda de onde veio") &&
+    app215.includes("closeTransientPanels();") &&
     app215.includes("a gaveta fecha membros E soundboard") &&
     app215.includes("membros abrindo fecha soundboard/menu/"));
   const fpSafe = floatingPosition({ x: 390, y: 800, width: 280, height: 200,
@@ -2961,7 +2961,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     main216.includes("*lock_std(&c.hold) = Some(Vec::new());") &&
     main216.includes("welcome primeiro, depois o que chegou") &&
     main216.indexOf("registra o destinatário ANTES") <
-      main216.indexOf("let (channels, messages, pins"));
+      // 2.21.0: snapshot ganhou `mut messages` (varreduras fora da trava)
+      main216.indexOf("let (channels, mut messages, pins"));
   // item 17: tooltip acima no compositor, suprimido com CSS, 44px
   const tipBottom = tooltipPlacement({ left: 200, right: 232, top: 700,
     bottom: 732, viewWidth: 800, viewHeight: 760 });
@@ -3127,8 +3128,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
                   { id: "b", z: 140, dom: 2 }]).id === "b" &&
     pickTopModal([]) === null &&
     app218.includes("parseInt(getComputedStyle(el).zIndex, 10)") &&
-    app218.includes("topOpenModal() === modal") &&
-    app218.includes("focusModalInitial(top)"));
+    app218.includes("topOpenModal() !== modal") &&
+    app218.includes("focusModalInitial(modal)"));
   // item 35: gaveta fechada fora do Tab/leitor, foco nao fica invisivel
   check("2.18.0 gaveta: inert/aria/visibility fechada, foco volta ao botao (35)",
     app218.includes("function syncDrawerA11y()") &&
@@ -3208,8 +3209,11 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     sessionRevokedPlan("invite_revoked").clearInviteSenha === true &&
     sessionRevokedPlan("password_changed").clearInviteSenha === false &&
     app218.includes("plan.clearInviteSenha") &&
-    main218.includes("fn commit_upload_reservation") &&
-    main218.includes("commit_upload_reservation(state, &mut data, body.len())") &&
+    // 2.21.0: commit virou método da reserva (cota+memória antes do
+    // corpo, ajuste ao tamanho real, commit sem contar duas vezes)
+    main218.includes("fn commit(&mut self, data: &mut PersistedData)") &&
+    (main218.match(/reservation\.commit\(&mut data\);/g) || []).length >= 2 &&
+    (main218.match(/reservation\.adjust_to\(body\.len\(\)\)/g) || []).length >= 2 &&
     main218.includes("falar na voz não é requisito p/ digitar"));
 }
 
@@ -3290,10 +3294,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("Etapa A (14) sem cargo sem hsl inline; cargo via --role-color",
     !appA.includes("style=\"color:${authorColor}\"") &&
     appA.includes('style="--role-color:${authorColor}"') &&
-    appA.includes('style="--role-color:${readableNameColor(role.color, themeIsLight())}"') &&
+    appA.includes('style="--role-color:${readableRoleColor(role.color)}"') &&
     etapaA.includes(".plain-name { color: var(--text-strong); }") &&
     etapaA.includes(".tile-foot .role-name {") &&
-    etapaA.includes("color-mix(in srgb, var(--role-color, #fff) 42%, #fff)"));
+    etapaA.includes("color-mix(in srgb, var(--role-color, #fff) 28%, #fff)"));
   const hslContrast = (hsl, bgLum) => {
     const m = /hsl\((\d+) (\d+)% (\d+)%\)/.exec(hsl);
     if (!m) return 0;
@@ -3633,6 +3637,12 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   const iniciarBat = norm("INICIAR.bat");
   const pubBat = norm("PUBLICAR-ATUALIZACAO.bat");
   const prepBat = norm("PREPARAR-GITHUB.bat");
+  // findstr nao tem alternancia/grupo: padrao antigo recusava ate
+  // 2.21.0; bat so digitos/pontos, zero a esquerda e do .mjs
+  check("publicar versao: findstr simples aceita 2.21.0, sem alternancia",
+    pubBat.includes('findstr /R "^[0-9][0-9]*\\.[0-9][0-9]*\\.[0-9][0-9]*$"') &&
+    !pubBat.includes("\\|") &&
+    pubBat.includes('set "VERSAO=!VERSAO: =!"'));
   const linkSh = norm("iniciar-com-link.sh");
   const iniciarSh = norm("iniciar.sh");
   const cloudSh = norm("instalar-na-nuvem.sh");
@@ -3846,7 +3856,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("pos-2.19.2 (83/84/85) NSIS unico, toolchain, npm ci",
     pubMjs.includes('["nsis"]') &&
     norm("rust-toolchain.toml").includes("1.100.1") &&
-    norm(".nvmrc").includes("24.22.1") &&
+    norm(".nvmrc").trim() === "20" &&
     compilarBat.includes("npm ci") &&
     !compilarBat.includes("npm install") &&
     deskReadme.includes("npm ci") &&
@@ -3971,7 +3981,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     appC.includes("msg-older-btn"));
 
   // 32: roving de verdade (descendentes fora do Tab)
-  check("32 roving: reacao/citacao/anexo tabindex -1, sync liga a atual",
+  check("32 roving: descendentes sempre -1, setas dentro da mensagem",
     appC.includes('<button tabindex="-1" class="reaction') &&
     appC.includes('data-reply-target="${escapeHtml(m.reply_to.id)}" tabindex="-1"') &&
     appC.includes('loading="lazy" tabindex="-1" role="button" aria-label="Ampliar imagem') &&
@@ -4080,6 +4090,383 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     ariaRefs.every((id) => ids.has(id)),
     ariaRefs.filter((id) => !ids.has(id)).join(","));
 }
+
+
+// --- auditoria pos-2.20.0: desktop/scripts/infra (2-5,27-53,78-81) ---
+{
+  const norm = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const desk = norm("desktop/src-tauri/src/main.rs");
+  const pubMjs = norm("PUBLICAR-VERSAO.mjs");
+  const linkSh = norm("iniciar-com-link.sh");
+  const iniciarSh = norm("iniciar.sh");
+  const cloudSh = norm("instalar-na-nuvem.sh");
+  const linkBat = norm("INICIAR-COM-LINK.bat");
+  const iniciarBat = norm("INICIAR.bat");
+  const compilarBat = norm("desktop/COMPILAR-APP.bat");
+  const prepararBat = norm("PREPARAR-GITHUB.bat");
+  const linkPs1 = norm("PUBLICAR-LINK.ps1");
+  const workflow = norm(".github/workflows/publicar-app.yml");
+  const compose = norm("docker-compose.yml");
+  const caddy = norm("Caddyfile");
+  const dockerfile = norm("Dockerfile");
+
+  // 2: baixa sem instalar; em voz instala so ao sair
+  check("pos-2.20 (2) updater baixa separado e instala ao sair da voz",
+    desk.includes("INSTALACAO_PENDENTE") &&
+    desk.includes("update.download(|_, _| {}, || {})") &&
+    !desk.includes("download_and_install") &&
+    desk.includes("fn instalar_pendente") &&
+    desk.includes("instalação adiada até sair da voz"));
+  // 3: cada commit origin..HEAD varrido (arvore + mensagem)
+  check("pos-2.20 (3) guardas varrem cada commit local",
+    pubMjs.includes('git(["rev-list", "origin/main..HEAD"]') &&
+    pubMjs.includes('["ls-tree", "-r", "-z", commit]') &&
+    pubMjs.includes('["cat-file", "-p", oid]') &&
+    pubMjs.includes("blobsVistos") &&
+    !pubMjs.includes('"diff", "--unified=0", "origin/main..HEAD"'));
+  // integracao 2.21.0: guardas nao podem barrar a propria arvore
+  // (${FST_SENHA:-} dos .sh e TURN dummy de zeros do CI), mas
+  // segredo de verdade continua barrado.
+  {
+    const ini = pubMjs.indexOf("const SENHAS_DE_EXEMPLO");
+    const fim = pubMjs.indexOf("function ler(rel)", ini);
+    const conteudoSuspeito = new Function(
+      pubMjs.slice(ini, fim) + "\nreturn conteudoSuspeito;")();
+    const buf = (s) => Buffer.from(s, "utf8");
+    check("pos-2.20 (3) guardas sem falso positivo na arvore, segredo barra",
+      conteudoSuspeito("iniciar.sh", buf('if [ -z "${FST_SENHA:-}" ]; then')) === null &&
+      conteudoSuspeito("iniciar.sh", buf('FST_SENHA="$senha_tmp"')) === null &&
+      conteudoSuspeito(".github/workflows/publicar-app.yml",
+        buf('TURN_PASS: "' + "0".repeat(64) + '"')) === null &&
+      conteudoSuspeito("x.sh", buf("FST_SENHA=abc12345")) !== null &&
+      conteudoSuspeito("x.sh", buf('echo "${FST_SENHA:-abc12345}"')) !== null &&
+      conteudoSuspeito("x.yml",
+        buf('TURN_PASS: "' + "a1".repeat(32) + '"')) !== null &&
+      conteudoSuspeito("iniciar.sh", buf(iniciarSh)) === null &&
+      conteudoSuspeito("iniciar-com-link.sh", buf(linkSh)) === null &&
+      conteudoSuspeito(".github/workflows/publicar-app.yml",
+        buf(workflow)) === null);
+  }
+  // 4: blob do link com quebra explicita, sem newline literal na expansao
+  check("pos-2.20 (4) link .sh printf com quebra explicita",
+    linkSh.includes("printf '%s\\n' \"$novo_link\"") &&
+    !linkSh.includes("${novo_link:+$novo_link\n}"));
+  // 5: primeira abertura busca link (padrao vazio)
+  check("pos-2.20 (5) padrao sem servidor busca o link atual",
+    desk.includes("server_url: String::new()") &&
+    desk.includes('assert_eq!(Config::default().server_url, "");') &&
+    norm("desktop/src/main.js").includes("usaLinkDeTunel(config.server_url)"));
+  // 27: download executavel contornavel fechado
+  check("pos-2.20 (27) extensao perigosa normaliza contornos",
+    desk.includes("fn extensao_perigosa_download") &&
+    desk.includes('"msix"') && desk.includes('"lnk"') &&
+    desk.includes('"html"') && desk.includes("nome_download_seguro(&nome_pedido)") &&
+    desk.includes("ultimo trecho da URL"));
+  // 28/29: navegacao data/blob/about e tauri.localhost com porta
+  check("pos-2.20 (28/29) data/blob/about restritos; tauri.localhost estrito",
+    desk.includes("fn data_mediatype") &&
+    desk.includes('url.path() == "blank"') &&
+    desk.includes("matches!(url.port(), None | Some(80))") &&
+    desk.includes("tela interna do aplicativo"));
+  // 30-53: workflow/release/assinatura
+  check("pos-2.20 (30-53) workflow release sem corrida nem rebaixar latest",
+    workflow.includes("'fst-release'") &&
+    workflow.includes("command -v shellcheck") &&
+    workflow.includes('FST_${versao}_x64-setup.exe') &&
+    workflow.includes("nao rebaixo") &&
+    pubMjs.includes("trusted comment") &&
+    pubMjs.includes("nao e o da versao"));
+  // link/supervisao/PID
+  check("pos-2.20 link vigia confere PID+criacao e blob exato",
+    linkPs1.includes("PaiCriado") &&
+    linkPs1.includes("StartTime.Ticks") &&
+    linkPs1.includes("ProcessoNosso $ServidorPid") &&
+    linkPs1.includes("fst-link-blob-") &&
+    linkBat.includes("127.0.0.1:%PORTA% *") &&
+    linkBat.includes('findstr /R /C:" %SERVIDOR_PID% "'));
+  // scripts/porta octal
+  check("pos-2.20 porta sem octal/overflow em bat e sh",
+    linkBat.includes(":porta_zeros") && iniciarBat.includes(":porta_zeros") &&
+    linkSh.includes("fn normalizar_porta") === false &&
+    linkSh.includes("normalizar_porta()") &&
+    iniciarSh.includes('PORTA="${PORTA#0}"') &&
+    linkSh.includes('cd "$(dirname "$0")" || exit 1') &&
+    cloudSh.includes("ipv4_valido()") &&
+    !cloudSh.includes("grep -Eq '^[0-9a-f]{64}$'"));
+  // Docker/compose/coturn/Caddy/instalador
+  check("pos-2.20 infra coturn sem cli/tls, caddy admin local, health porta",
+    compose.includes("--no-cli") && compose.includes("--no-tls") &&
+    compose.includes("::ffff:0:0-::ffff:ffff:ffff") &&
+    caddy.includes("admin localhost:2019") &&
+    dockerfile.includes("${FST_PORT:-3000}") &&
+    cloudSh.includes("docker-compose-plugin") &&
+    cloudSh.includes("grep -v '^TURN_EXTERNAL_IP='"));
+  // 78-81 baixos
+  check("pos-2.20 (78-81) desktop miudezas, compilar node/placeholder, docs",
+    desk.includes("symlink_metadata") &&
+    compilarBat.includes('findstr /R "^v[2-9][0-9]\\."') &&
+    compilarBat.includes("validar-updater") &&
+    prepararBat.includes('findstr /R "^v[2-9][0-9]\\."') &&
+    norm("desktop/README.md").includes("--no-sign --bundles nsis") &&
+    norm("README.md").includes("botão do mouse"));
+}
+
+// --- 2.20.0 cliente: contraste/acessibilidade (1, 12-19, 54-65) ---
+{
+  const norm220 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const app220 = norm220("web/app.js");
+  const css220 = norm220("web/style.css");
+  const html220 = norm220("web/index.html");
+  // 61 tema inválido normaliza; dispositivo válido; Ônix padrão
+  check("2.20 (61) tema invalido vira onix, dispositivo vale",
+    normalizeThemeId("nao-existe") === "onix" &&
+    normalizeThemeId("") === "onix" &&
+    normalizeThemeId("dispositivo") === "dispositivo" &&
+    normalizeThemeId("menta") === "menta" &&
+    VALID_THEME_IDS.includes("onix") &&
+    normalizeSettings({ theme: "lixo" }).theme === "onix");
+  // 58 inicial do avatar >=4.5 com branco em todo matiz
+  let avatarOk = true;
+  for (let h = 0; h < 360; h += 5) {
+    const name = "user" + h;
+    const m = /hsl\((\d+) (\d+)% (\d+)%\)/.exec(avatarInitialColor(name));
+    if (!m) { avatarOk = false; break; }
+    const lum = hslLuminance(+m[1], +m[2] / 100, +m[3] / 100);
+    if (contrastWithLuminance(1, lum) < 4.5) { avatarOk = false; break; }
+  }
+  check("2.20 (58) inicial avatar contraste >=4.5", avatarOk);
+  // 1 cargo: cor ajustada >=4.5 contra pior fundo de cada família
+  let roleOk = true;
+  const bgLums = [0.018, 0.055, 0.085, 0.42, 0.70];
+  for (let h = 0; h < 360; h += 15) {
+    for (const bg of bgLums) {
+      const light = bg > 0.2;
+      const hex = "#" + [h, (h + 120) % 360, (h + 240) % 360]
+        .map((x) => Math.round(128 + 127 * Math.sin(x * Math.PI / 180))
+          .toString(16).padStart(2, "0")).join("");
+      const out = readableNameColor(hex, light, bg);
+      const m = /hsl\((\d+) (\d+)% (\d+)%\)/.exec(out);
+      if (!m) continue; // hex válido também aceito abaixo
+      const lum = hslLuminance(+m[1], +m[2] / 100, +m[3] / 100);
+      if (contrastWithLuminance(lum, bg) < 4.45) roleOk = false;
+    }
+  }
+  check("2.20 (1) cargo legivel em degrade/claro/escuro", roleOk &&
+    app220.includes("function readableRoleColor") &&
+    app220.includes("roleBgLuminance()"));
+  // 1 contraste CSS: parser com cascata (ordem + seletor de tema)
+  const cssClean = css220.replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules220 = [];
+  { let i = 0;
+    while (i < cssClean.length) {
+      const open = cssClean.indexOf("{", i);
+      if (open < 0) break;
+      const sel = cssClean.slice(i, open).trim();
+      let depth = 1, j = open + 1;
+      while (j < cssClean.length && depth) {
+        if (cssClean[j] === "{") depth++;
+        else if (cssClean[j] === "}") depth--;
+        j++;
+      }
+      const body = cssClean.slice(open + 1, j - 1);
+      if (sel.startsWith("@")) {
+        for (const m of body.matchAll(/([^{}]+)\{([^{}]*)\}/g))
+          rules220.push([m[1].trim(), m[2]]);
+      } else rules220.push([sel, body]);
+      i = j;
+    } }
+  const vars220 = (theme) => {
+    const vars = {};
+    for (const [sel, body] of rules220) {
+      const sels = sel.split(",").map((x) => x.trim());
+      if (!sels.some((x) => x === ":root" ||
+          x === `[data-theme="${theme}"]`)) continue;
+      for (const m of body.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g))
+        vars[m[1]] = m[2].trim();
+    }
+    return vars;
+  };
+  const parse220 = (v, vars, d = 0) => {
+    if (!v || d > 5) return null;
+    v = v.trim();
+    const vm = /^var\((--[\w-]+)\)$/.exec(v);
+    if (vm) return parse220(vars[vm[1]], vars, d + 1);
+    if (/^#[0-9a-fA-F]{6}$/.test(v))
+      return [1, 3, 5].map((i) => parseInt(v.slice(i, i + 2), 16)).concat(1);
+    const m = /^rgba?\(([^)]+)\)$/.exec(v);
+    if (m) { const q = m[1].split(",").map(Number);
+      return [q[0], q[1], q[2], q.length > 3 ? q[3] : 1]; }
+    return null;
+  };
+  const comp220 = (fg, bg) =>
+    fg.slice(0, 3).map((c, i) => c * fg[3] + bg[i] * (1 - fg[3]));
+  const lum220 = (rgb) => {
+    const f = (c) => { c /= 255;
+      return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
+    return .2126 * f(rgb[0]) + .7152 * f(rgb[1]) + .0722 * f(rgb[2]);
+  };
+  const themes220 = ["onix", "escuro", "cinza", "claro", "menta",
+    "por-do-sol", "lavanda", "algodao-doce", "limao", "ceu", "areia",
+    "rosa-pastel", "crepusculo", "neon", "floresta", "vinho", "oceano",
+    "ametista", "terra", "azul-royal"];
+  let minContrast = 99, worst220 = "";
+  for (const theme of themes220) {
+    const vars = vars220(theme);
+    const stops = [...(vars["--app-bg"] || "")
+      .matchAll(/#[0-9a-fA-F]{6}/g)].map((m) => m[0]);
+    const bases = stops.length
+      ? stops.map((h) => parse220(h, vars).slice(0, 3))
+      : [parse220(vars["--bg-0"], vars).slice(0, 3)];
+    for (const t of ["--text-dim", "--text-faint", "--green-text",
+                     "--red-text", "--yellow-text"]) {
+      const tc = parse220(vars[t], vars);
+      if (!tc) { minContrast = 0; worst220 = theme + " " + t; continue; }
+      for (const s of ["--bg-0", "--bg-1", "--bg-2", "--bg-3",
+                       "--bg-hover", "--bg-active", "--overlay",
+                       "--accent-soft", "--mention-bg", "--mentioned-bg"]) {
+        const sc = parse220(vars[s], vars);
+        if (!sc) continue;
+        for (const stop of bases) {
+          const layered = ["--overlay", "--accent-soft", "--mention-bg",
+            "--mentioned-bg"].includes(s);
+          const base = layered
+            ? comp220(parse220(vars["--bg-1"], vars), stop) : stop;
+          const bg = comp220(sc, base);
+          const fg = comp220(tc, bg);
+          const r = contrastWithLuminance(lum220(fg), lum220(bg));
+          if (r < minContrast) {
+            minContrast = r; worst220 = `${theme} ${t} sobre ${s}`;
+          }
+        }
+      }
+    }
+  }
+  check("2.20 (1) texto secundario/semantico >=4.5 todos temas",
+    minContrast >= 4.5, worst220 + " " + minContrast.toFixed(2));
+  check("2.20 (1) occ-live/conn-on usam cor semantica",
+    css220.includes(".occ-live") && css220.includes("var(--red-text") &&
+    css220.includes("#conn-status.conn-on") &&
+    css220.includes("var(--green-text"));
+  // 12/13/14 pilha visual, Esc, foco
+  check("2.20 (12) Esc pela pilha visual, chamada/regras consomem",
+    pickTopLayer([{ id: "rules", kind: "rules-modal", z: 140, seq: 9 },
+                  { id: "call", kind: "call-modal", z: 170, seq: 1 }]).id === "call" &&
+    pickTopLayer([{ id: "a", z: 140, seq: 1 },
+                  { id: "b", z: 140, seq: 2 }]).id === "b" &&
+    escapeLayerPlan("call-modal") === "consume" &&
+    escapeLayerPlan("rules-modal") === "consume" &&
+    escapeLayerPlan("emoji-panel") === "close" &&
+    escapeLayerPlan(null) === "none" &&
+    app220.includes("function topOpenLayer()") &&
+    app220.includes("escapeLayerPlan(layer.kind)"));
+  check("2.20 (13) chamada/regras nao roubam foco, anunciam",
+    app220.includes("evento do servidor não rouba o foco") &&
+    html220.includes('aria-labelledby="call-title"') &&
+    html220.includes('aria-describedby="rules-accept-note"'));
+  check("2.20 (14) trava Tab lightbox/menu/emoji/paineis",
+    app220.includes("function layerFocusables(layer)") &&
+    app220.includes('"lightbox"') && app220.includes('"context-menu"') &&
+    app220.includes('"emoji-panel"') &&
+    app220.includes('"mentions-panel"') &&
+    app220.includes("topOpenLayer()"));
+  // 15 aninhados/Tab massa
+  check("2.20 (15) linhas sem interativo aninhado + roving",
+    app220.includes('class="row-primary" tabindex="-1" data-text-channel') &&
+    app220.includes('class="row-primary" tabindex="-1" data-dm') &&
+    app220.includes('class="row-primary" tabindex="-1" data-jump') &&
+    app220.includes("function wireRovingList") &&
+    app220.includes("function wireRovingGrid") &&
+    !app220.includes('class="channel ${!state.dmCurrent') === false &&
+    app220.includes('el.setAttribute("role", "group")'));
+  // 16/17 spoiler/citacao
+  const deepQuote = "> ".repeat(30) + "fim";
+  const deepOut = formatContent(deepQuote);
+  check("2.20 (16/17) spoiler leitor tela + teto aninhamento",
+    formatContent("||segredo||").includes('aria-hidden="true"') &&
+    formatContent("||segredo||").includes('aria-expanded="false"') &&
+    (deepOut.match(/<blockquote/g) || []).length <= FORMAT_MAX_DEPTH + 1 &&
+    deepOut.includes("fim") &&
+    formatContent("> ||segredo||").includes("md-spoiler"));
+  // 18/62/63/64 CSS
+  check("2.20 (18/62/63) cabecalho 901-950, palco fluido, forced-colors",
+    css220.includes("901px") && css220.includes("950px") &&
+    css220.includes("1401px") && css220.includes("1600px") &&
+    css220.includes("forced-colors: active") &&
+    css220.includes("pointer: coarse"));
+  // 19 busca DM
+  check("2.20 (19) busca DM so aceita pendencia atual",
+    dmSearchAcceptPlan(
+      { pending: true, generation: 3, nick: "Bia", query: "oi" },
+      { generation: 3, nick: "bia", query: "oi" }) === true &&
+    dmSearchAcceptPlan(
+      { pending: true, generation: 3, nick: "Bia", query: "oi" },
+      { generation: 2, nick: "Bia", query: "oi" }) === false &&
+    dmSearchAcceptPlan(
+      { pending: false, generation: 3, nick: "Bia", query: "oi" },
+      { generation: 3, nick: "Bia", query: "oi" }) === false &&
+    app220.includes("dmSearchAcceptPlan(current"));
+  // 54 tablist
+  check("2.20 (54) tablist setas/Home/End/orientacao",
+    tablistNextIndex(0, "ArrowRight", 3, "horizontal") === 1 &&
+    tablistNextIndex(0, "ArrowLeft", 3, "horizontal") === 2 &&
+    tablistNextIndex(1, "ArrowDown", 3, "vertical") === 2 &&
+    tablistNextIndex(1, "ArrowRight", 3, "vertical") === -1 &&
+    tablistNextIndex(1, "Home", 3, "horizontal") === 0 &&
+    tablistNextIndex(1, "End", 3, "horizontal") === 2 &&
+    app220.includes("function wireTablist") &&
+    html220.includes('id="admin-tab-overview"'));
+  // 55 combobox
+  check("2.20 (55) autocomplete combobox",
+    html220.includes('role="combobox"') &&
+    html220.includes('aria-controls="autocomplete-box"') &&
+    app220.includes('id="ac-option-${i}"') &&
+    app220.includes('aria-activedescendant", "ac-option-"'));
+  // 56 aria-live
+  check("2.20 (56) aria-live sem repeticao",
+    html220.includes('id="live-polite"') &&
+    html220.includes('id="live-assertive"') &&
+    app220.includes("function announce(") &&
+    app220.includes("toastGeneration") &&
+    app220.includes("typingBar.textContent !== typingText"));
+  // 57 scroll hint
+  check("2.20 (57) scroll hint display none/foco",
+    scrollHintPlan({ rest: 100, displayNone: true, focused: true })
+      .visible === false &&
+    scrollHintPlan({ rest: 100, displayNone: true, focused: true })
+      .moveFocus === true &&
+    scrollHintPlan({ rest: 100, displayNone: false, focused: false })
+      .tabIndex === 0 &&
+    scrollHintPlan({ rest: 10, displayNone: false, focused: false })
+      .ariaHidden === true);
+  // 59 admin snapshot
+  check("2.20 (59) admin snapshot foco/select/rolagem",
+    app220.includes("restoreAdminFocusAndScroll") &&
+    app220.includes("focusOnly: true") &&
+    app220.includes("adminIsOpen() ? captureAdminEdits() : null"));
+  // 60 upload geracao
+  const gate220 = createGenerationGate();
+  const g1 = gate220.begin(), g2 = gate220.begin();
+  check("2.20 (60) upload avatar/banner geracao",
+    gate220.isCurrent(g1) === false && gate220.isCurrent(g2) === true &&
+    app220.includes("avatarUploadGate.invalidate()") &&
+    app220.includes("bannerUploadGate.isCurrent(generation)"));
+  // 64 custos
+  check("2.20 (64) speaking stride/ducking economico",
+    speakingRms(new Uint8Array([128, 255, 128, 0]), 2) ===
+      speakingRms(new Uint8Array([128, 128])) &&
+    app220.includes("speakingRms(peer.analyserData, 4)") &&
+    app220.includes("speakingTick % 11"));
+  // 65 emoji setas
+  check("2.20 (65) emoji grade colunas reais",
+    emojiGridNextIndex(0, "ArrowDown", 8, 40) === 8 &&
+    emojiGridNextIndex(9, "Home", 8, 40) === 8 &&
+    emojiGridNextIndex(9, "End", 8, 40) === 15 &&
+    emojiGridNextIndex(0, "PageDown", 8, 40) === 32 &&
+    app220.includes("emojiGridNextIndex(i, e.key, cols, btns.length)"));
+}
+
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);

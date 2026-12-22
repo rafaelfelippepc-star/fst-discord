@@ -85,7 +85,7 @@ function ignorado(rel) {
 // e referencias a variavel nao contam.
 const SENHAS_DE_EXEMPLO = new Set([
   "minhasenha", "senhadodono", "segredo", "sua-senha-forte",
-  "sua-senha", "troque-esta-senha", "exemplo",
+  "sua-senha", "troque-esta-senha", "exemplo", "senha-de-teste-ci", "valor",
 ]);
 function conteudoSuspeito(rel, buf) {
   const texto = buf.toString("latin1");
@@ -104,15 +104,36 @@ function conteudoSuspeito(rel, buf) {
     } catch { /* nao e base64 de verdade */ }
   }
   if (/\.(png|ico|wasm)$/i.test(rel)) return null;
-  if (/TAURI_SIGNING_PRIVATE_KEY\s*[:=]\s*(?!\$\{\{)([^\s"']{8,})/.test(texto)) {
+  if (/TAURI_SIGNING_PRIVATE_KEY\s*[:=]\s*["']?(?!\$\{\{)([^\s"']{8,})/.test(texto)) {
     return "valor de TAURI_SIGNING_PRIVATE_KEY gravado";
   }
-  for (const m of texto.matchAll(
-    /(?:^|[\s;])(?:set\s+|export\s+)?"?FST_(?:DONO_)?SENHA\s*=\s*"?([^\s"']+)/gm)) {
-    const valor = m[1];
-    if (/^[!%$(\[]/.test(valor) || valor.includes("%%")) continue;
-    if (SENHAS_DE_EXEMPLO.has(valor.toLowerCase())) continue;
-    return "senha literal (FST_SENHA/FST_DONO_SENHA) gravada em arquivo";
+  // TURN dummy do CI (64 zeros no workflow) nao e segredo; valor
+  // hex de verdade continua barrado.
+  const turn = texto.match(
+    /(?:static-auth-secret\s*=\s*|(?:TURN_PASS|FST_TURN_SECRET)\s*[:=]\s*["']?)([0-9a-f]{32,})\b/i);
+  if (turn && !/^0+$/.test(turn[1])) {
+    return "segredo do TURN gravado em arquivo";
+  }
+  if (/\b(?:ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})\b/.test(texto)) {
+    return "token do GitHub gravado em arquivo";
+  }
+  // Senha literal em qualquer forma de atribuicao (bat/sh/ps1/env/
+  // yaml/json): FST_SENHA=valor, 'valor', "valor", FST_SENHA: valor,
+  // $env:FST_SENHA = "valor". Arquivo de teste usa senha de mentira
+  // de proposito — so este padrao e pulado nele (chave/token nao).
+  if (!/^testes-[a-z0-9-]+\.mjs$/.test(rel)) {
+    for (const m of texto.matchAll(
+      /(?:^|[\s;{,])(?:set\s+|export\s+|\$env:)?["']?FST_(?:DONO_)?SENHA["']?\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|([^\s;"',}]+))/gm)) {
+      const valor = m[1] ?? m[2] ?? m[3] ?? "";
+      // Expansao shell vazia (variavel com operador e default
+      // vazio, como nos .sh) nao e senha literal; default literal
+      // continua barrado: o valor capturado nao e so o operador.
+      if (!valor || /^[!%$(\[{]/.test(valor) || valor.includes("%%") ||
+          valor.includes("${") || valor.includes("$env:") ||
+          /^[-+?=]$/.test(valor)) continue;
+      if (SENHAS_DE_EXEMPLO.has(valor.toLowerCase())) continue;
+      return "senha literal (FST_SENHA/FST_DONO_SENHA) gravada em arquivo";
+    }
   }
   return null;
 }
@@ -171,7 +192,7 @@ function validarEstruturaTauri(j) {
   if (!j || typeof j !== "object") erro("nao e um objeto JSON");
   if (!j.productName || typeof j.productName !== "string") erro("sem productName");
   if (!/^[a-z0-9]+(\.[a-z0-9-]+)+$/i.test(j.identifier || "")) erro("identifier invalido");
-  if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(j.version || "")) erro("version invalida");
+  if (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(j.version || "")) erro("version invalida");
   if (!j.build || typeof j.build.frontendDist !== "string" || !j.build.frontendDist) {
     erro("sem build.frontendDist");
   }
@@ -250,7 +271,7 @@ function preparar(modo, versao) {
   const mudancas = new Map();
   const tauri = tauriMigrado();
   if (modo === "versao") {
-    if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(versao)) throw new Error(`Versao invalida: ${versao}`);
+    if (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(versao)) throw new Error(`Versao invalida: ${versao}`);
     validarUpdaterConf(tauri);
     tauri.version = versao;
     const pkg = parseJson(ler("desktop/package.json"), "desktop/package.json");
@@ -333,6 +354,14 @@ function git(args, { permitirFalha = false } = {}) {
     throw new Error(`git ${args[0]} falhou: ${detalhe}`);
   }
 }
+function gitBuffer(args) {
+  try {
+    return execFileSync("git", args, {
+      cwd: raiz, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024,
+    });
+  } catch { return null; }
+}
 function gitOk(args) {
   try {
     execFileSync("git", args, {
@@ -371,27 +400,56 @@ function guardas() {
       problemas.push(`${rel} staged (fora da allowlist)`);
       continue;
     }
-    const blob = git(["show", `:${rel}`], { permitirFalha: true });
+    const blob = gitBuffer(["show", `:${rel}`]);
     if (blob !== null) {
-      const motivo = conteudoSuspeito(rel, Buffer.from(blob, "utf8"));
+      const motivo = conteudoSuspeito(rel, blob);
       if (motivo) problemas.push(`${rel} staged (${motivo})`);
     }
   }
-  if (gitOk(["rev-parse", "--verify", "-q", "origin/main"])) {
-    for (const rel of listaZ(git(
-      ["diff", "--name-only", "-z", "origin/main..HEAD"]))) {
-      if (ignorado(rel)) continue;
-      if (!publicavel(rel)) {
-        problemas.push(`${rel} em commit local nao publicado (fora da allowlist)`);
+  if (gitOk(["rev-parse", "--verify", "-q", "origin/main"]) &&
+      gitOk(["rev-parse", "--verify", "-q", "HEAD"])) {
+    // Item 3: varre CADA commit local nao publicado, nao so o diff
+    // liquido origin..HEAD — segredo que entrou num commit e saiu
+    // no seguinte some do diff, mas continua no historico que o
+    // push envia. Arvore inteira de cada commit (blob repetido e
+    // conferido uma vez so) + mensagem do commit.
+    const commits = git(["rev-list", "origin/main..HEAD"],
+      { permitirFalha: true }) || "";
+    const blobsVistos = new Set();
+    for (const commit of commits.split("\n").map((c) => c.trim()).filter(Boolean)) {
+      const mensagem = gitBuffer(["log", "-1", "--format=%B", commit]);
+      if (mensagem) {
+        const motivo = conteudoSuspeito("commit", mensagem);
+        if (motivo) {
+          problemas.push(
+            `commit local ${commit.slice(0, 8)} (mensagem: ${motivo})`);
+        }
+      }
+      const arvore = gitBuffer(["ls-tree", "-r", "-z", commit]);
+      if (!arvore) continue;
+      for (const entrada of arvore.toString("utf8").split("\0").filter(Boolean)) {
+        const tab = entrada.indexOf("\t");
+        if (tab < 0) continue;
+        const oid = entrada.slice(0, tab).split(" ")[2];
+        const rel = entrada.slice(tab + 1);
+        if (ignorado(rel)) continue;
+        if (!publicavel(rel)) {
+          problemas.push(
+            `${rel} em commit local ${commit.slice(0, 8)} nao publicado (fora da allowlist)`);
+          continue;
+        }
+        if (!oid || blobsVistos.has(oid)) continue;
+        blobsVistos.add(oid);
+        const blob = gitBuffer(["cat-file", "-p", oid]);
+        if (blob) {
+          const motivo = conteudoSuspeito(rel, blob);
+          if (motivo) {
+            problemas.push(
+              `${rel} em commit local ${commit.slice(0, 8)} nao publicado (${motivo})`);
+          }
+        }
       }
     }
-    const diff = git(["diff", "--unified=0", "origin/main..HEAD"],
-      { permitirFalha: true }) || "";
-    const adicionadas = diff.split("\n")
-      .filter((l) => l.startsWith("+") && !l.startsWith("+++"))
-      .join("\n");
-    const motivo = conteudoSuspeito("diff", Buffer.from(adicionadas, "utf8"));
-    if (motivo) problemas.push(`commits locais nao publicados (${motivo})`);
   }
   if (problemas.length) {
     throw new Error(
@@ -441,7 +499,7 @@ function donoRepoDoRemote(url) {
 }
 
 function estadoPublicacao(versao, { remoteLocalTeste = false } = {}) {
-  if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(versao)) {
+  if (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(versao)) {
     throw new Error(`Versao invalida: ${versao}. Use X.Y.Z numerico.`);
   }
   if (!gitOk(["rev-parse", "--git-dir"])) {
@@ -658,11 +716,14 @@ function prepararGithub(urlRepo, caminhoPub) {
 }
 
 function gerarLatestJson(versao, instalador, caminhoSig, donoRepo, saida) {
-  if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(versao)) {
+  if (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(versao)) {
     throw new Error(`Versao invalida: ${versao}`);
   }
-  if (!/^[A-Za-z0-9_.-]+\.exe$/.test(instalador || "")) {
-    throw new Error(`Nome de instalador invalido: ${instalador}`);
+  if (instalador !== `FST_${versao}_x64-setup.exe`) {
+    throw new Error(
+      `Instalador ${instalador} nao e o da versao ${versao} ` +
+      `(esperado FST_${versao}_x64-setup.exe); nao gero latest.json ` +
+      "apontando p/ instalador velho/trocado.");
   }
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(donoRepo || "")) {
     throw new Error(`Repositorio invalido: ${donoRepo}`);
@@ -670,6 +731,21 @@ function gerarLatestJson(versao, instalador, caminhoSig, donoRepo, saida) {
   const assinatura = fs.readFileSync(caminhoSig, "utf8").trim();
   if (!assinatura || !/^[A-Za-z0-9+/=]+$/.test(assinatura)) {
     throw new Error("Assinatura do instalador vazia/invalida; nao gero latest.json.");
+  }
+  // A .sig tem que ser a assinatura minisign DESTE instalador
+  // (trusted comment traz o nome do arquivo assinado): sig de
+  // outra versao/arquivo promovida no latest.json quebraria a
+  // atualizacao de todo mundo em silencio.
+  const sigDecodificada = Buffer.from(assinatura, "base64").toString("utf8");
+  if (!/^untrusted comment:/m.test(sigDecodificada) ||
+      !/^trusted comment:.*\bfile:\s*\S+/m.test(sigDecodificada)) {
+    throw new Error("Assinatura nao decodifica como .sig minisign do Tauri; nao gero latest.json.");
+  }
+  const arquivoAssinado = (sigDecodificada.match(
+    /^trusted comment:.*\bfile:\s*(\S+)/m) || [])[1];
+  if (arquivoAssinado && arquivoAssinado !== instalador) {
+    throw new Error(
+      `Assinatura e do arquivo ${arquivoAssinado}, nao de ${instalador}; nao gero latest.json.`);
   }
   const dados = {
     version: versao,

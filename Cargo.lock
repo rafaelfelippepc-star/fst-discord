@@ -416,16 +416,19 @@ dependencies = [
 
 [[package]]
 name = "fst"
-version = "2.20.0"
+version = "2.21.0"
 dependencies = [
  "aes-gcm",
  "argon2",
  "axum",
  "futures-util",
+ "hyper",
+ "hyper-util",
  "p256",
  "serde",
  "serde_json",
  "tokio",
+ "tower",
  "uuid",
 ]
 

@@ -96,7 +96,10 @@ fn padrao_true() -> bool {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            server_url: "http://localhost:3000".into(),
+            // Item 5: primeira abertura SEM servidor salvo busca o
+            // link atual publicado (tela local); padrao localhost
+            // navegava direto p/ pagina morta e nunca buscava.
+            server_url: String::new(),
             ptt_shortcut: String::new(),
             ptt_mouse: String::new(),
             mute_shortcut: String::new(),
@@ -204,8 +207,8 @@ fn load_config(app: &AppHandle) -> Config {
                         Ok(v) => cfg.server_url = v,
                         Err(e) => {
                             log_diag(app, &format!(
-                                "server_url salvo inválido ({e}); usando http://localhost:3000"));
-                            cfg.server_url = "http://localhost:3000".into();
+                                "server_url salvo inválido ({e}); buscando o link atual"));
+                            cfg.server_url = String::new();
                         }
                     }
                     for (nome, campo) in [
@@ -315,6 +318,8 @@ fn log_diag(app: &AppHandle, msg: &str) {
             .append(true)
             .open(&caminho)
         {
+            // Titulo/URL vindos da pagina nao forjam linha nova no log.
+            let msg = msg.replace(['\r', '\n'], " ");
             let _ = writeln!(f, "{msg}");
         }
     }
@@ -1044,16 +1049,62 @@ fn mesma_origem(a: &tauri::Url, b: &tauri::Url) -> bool {
 /// navegando p/ um blob/data não pode herdar os comandos locais
 /// (get/save/connect). Só o protocolo do app e tauri.localhost.
 fn url_local_do_app(url: &tauri::Url) -> bool {
-    url.scheme() == "tauri"
-        || (matches!(url.scheme(), "http" | "https")
-            && url.host_str() == Some("tauri.localhost"))
+    // Item 29: tauri.localhost SO na forma que o Tauri serve a tela
+    // embutida (http, sem porta customizada, sem usuario/senha).
+    // http://tauri.localhost:3000 e um servico local qualquer se
+    // passando pela tela do app — nao herda comando local. Idem
+    // https (o Tauri nao serve a tela em https) e tauri:// outro host.
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost") && url.port().is_none(),
+        "http" => {
+            url.host_str() == Some("tauri.localhost")
+                && matches!(url.port(), None | Some(80))
+        }
+        _ => false,
+    }
 }
 
-/// Navegação interna que não é tela confiável (anexo blob, about):
-/// pode navegar, mas não chama comando local nem da página.
-fn url_navegacao_interna(url: &tauri::Url) -> bool {
-    url_local_do_app(url)
-        || matches!(url.scheme(), "blob" | "data" | "about")
+/// Tipo de midia de um data: URL (antes da virgula, sem parametros).
+fn data_mediatype(url: &tauri::Url) -> String {
+    let resto = url.as_str().strip_prefix("data:").unwrap_or("");
+    let cabeca = resto.split(',').next().unwrap_or("");
+    cabeca.split(';').next().unwrap_or("").trim().to_lowercase()
+}
+
+/// Navegação interna que não é tela confiável (item 28): so
+/// about:blank, blob da origem do servidor salvo (ou da tela local)
+/// e data: de midia inerte (imagem/pdf/texto). data:text/html e
+/// blob de origem alheia NAO navegam dentro do app (pagina falsa
+/// com a cara do FST); e nada disso chama comando local/da pagina
+/// (url_local_do_app/pagina_do_servidor_salvo recusam).
+fn url_navegacao_interna(url: &tauri::Url, salvo: Option<&tauri::Url>) -> bool {
+    if url_local_do_app(url) {
+        return true;
+    }
+    match url.scheme() {
+        "about" => url.path() == "blank",
+        "blob" => {
+            let interno = url.as_str().trim_start_matches("blob:");
+            match interno.parse::<tauri::Url>() {
+                Ok(interno_url) => {
+                    url_local_do_app(&interno_url)
+                        || salvo
+                            .map(|s| mesma_origem(&interno_url, s))
+                            .unwrap_or(false)
+                }
+                Err(_) => false,
+            }
+        }
+        "data" => matches!(
+            data_mediatype(url).as_str(),
+            "" | "text/plain" | "application/pdf" | "image/png"
+                | "image/jpeg" | "image/gif" | "image/webp" | "image/avif"
+        ),
+        _ => false,
+    }
 }
 
 /// Host de túnel que muda a cada ligação? Sufixo EXATO do host
@@ -1173,13 +1224,12 @@ fn pagina_do_servidor_salvo(
 /// (janela de configuracoes ou principal ainda na tela local). Pagina
 /// remota nunca le/grava configuracao nem troca o servidor.
 fn somente_tela_local(window: &WebviewWindow) -> Result<(), String> {
-    if window.label() == "config" {
-        return Ok(());
-    }
     let atual = window
         .url()
         .map_err(|_| "não consegui ler o endereço atual da janela".to_string())?;
-    if window.label() == "main" && url_local_do_app(&atual) {
+    // Item 78: nem a janela de configuracoes herda comando local so
+    // pelo rotulo — a URL atual tem que ser a tela embutida.
+    if matches!(window.label(), "main" | "config") && url_local_do_app(&atual) {
         Ok(())
     } else {
         Err("comando só da tela de configurações do aplicativo".into())
@@ -1227,6 +1277,11 @@ fn validar_server_url(bruto: &str) -> Result<String, String> {
             "O endereço precisa ser http:// ou https:// com um host, sem usuário/senha embutidos."
                 .into(),
         );
+    }
+    // Item 29: tauri.localhost e a tela embutida do app, nunca um
+    // servidor — salvar isso confundia pagina remota com tela local.
+    if parsed.host_str() == Some("tauri.localhost") {
+        return Err("Esse endereço é a tela interna do aplicativo, não um servidor FST.".into());
     }
     Ok(url.trim_end_matches('/').to_string())
 }
@@ -1356,8 +1411,21 @@ fn nome_download_seguro(bruto: &str) -> String {
                 c
             }
         })
-        .take(120)
         .collect();
+    // Trunca preservando a extensao (cortar no meio dela mudava o
+    // tipo do arquivo e escondia o que ele e).
+    let limpo = if limpo.chars().count() > 120 {
+        let (tronco, ext) = match limpo.rsplit_once('.') {
+            Some((t, e)) if !t.is_empty() && e.len() <= 10 => {
+                (t.to_string(), format!(".{e}"))
+            }
+            _ => (limpo.clone(), String::new()),
+        };
+        let manter = 120usize.saturating_sub(ext.chars().count());
+        format!("{}{}", tronco.chars().take(manter).collect::<String>(), ext)
+    } else {
+        limpo
+    };
     let limpo = limpo.trim().trim_matches('.').trim().to_string();
     if limpo.is_empty() {
         return "download".into();
@@ -1377,7 +1445,9 @@ fn nome_download_seguro(bruto: &str) -> String {
 fn destino_download_unico(pasta: &std::path::Path, nome: &str) -> PathBuf {
     let nome = nome_download_seguro(nome);
     let candidato = pasta.join(&nome);
-    if !candidato.exists() {
+    // symlink_metadata: link pendurado tambem esta ocupado (exists()
+    // dizia livre e o download escrevia no alvo do link).
+    if candidato.symlink_metadata().is_err() {
         return candidato;
     }
     let (tronco, ext) = match nome.rsplit_once('.') {
@@ -1386,7 +1456,7 @@ fn destino_download_unico(pasta: &std::path::Path, nome: &str) -> PathBuf {
     };
     for i in 1..1000 {
         let candidato = pasta.join(format!("{tronco} ({i}){ext}"));
-        if !candidato.exists() {
+        if candidato.symlink_metadata().is_err() {
             return candidato;
         }
     }
@@ -1400,13 +1470,14 @@ fn destino_download_unico(pasta: &std::path::Path, nome: &str) -> PathBuf {
 /// recusado. O conectar grava o servidor salvo ANTES de navegar,
 /// entao trocar de servidor continua funcionando.
 fn navegacao_permitida(app: &AppHandle, url: &tauri::Url) -> bool {
-    if url_navegacao_interna(url) {
+    let salvo = config_do_app(app).server_url;
+    let salvo_url = salvo.trim().parse::<tauri::Url>().ok();
+    if url_navegacao_interna(url, salvo_url.as_ref()) {
         return true;
     }
     if matches!(url.scheme(), "http" | "https") {
-        let salvo = config_do_app(app).server_url;
-        if let Ok(salvo_url) = salvo.trim().parse::<tauri::Url>() {
-            if mesma_origem(url, &salvo_url) {
+        if let Some(salvo_url) = &salvo_url {
+            if mesma_origem(url, salvo_url) {
                 return true;
             }
         }
@@ -1427,12 +1498,24 @@ fn navegacao_permitida(app: &AppHandle, url: &tauri::Url) -> bool {
 /// alheia nao comeca em silencio dentro do app.
 fn download_permitido(app: &AppHandle, url: &tauri::Url) -> bool {
     if url.scheme() == "data" {
-        return true;
+        // Item 28: data: de backup/texto/imagem/pdf/json; data de
+        // HTML/script nao baixa (nem com nome inocente — o nome
+        // final tambem passa pela extensao perigosa, item 27).
+        return matches!(
+            data_mediatype(url).as_str(),
+            "" | "text/plain" | "application/json" | "application/pdf"
+                | "image/png" | "image/jpeg" | "image/gif"
+                | "image/webp" | "image/avif"
+        );
     }
     if url.scheme() == "blob" {
-        // blob:https://host/id — só o da origem do servidor salvo.
+        // blob:https://host/id — só o da origem do servidor salvo
+        // (ou da tela local, ex.: backup gerado nela).
         let interno = url.as_str().trim_start_matches("blob:");
         if let Ok(interno_url) = interno.parse::<tauri::Url>() {
+            if url_local_do_app(&interno_url) {
+                return true;
+            }
             let salvo = config_do_app(app).server_url;
             if let Ok(salvo_url) = salvo.trim().parse::<tauri::Url>() {
                 return mesma_origem(&interno_url, &salvo_url);
@@ -1454,12 +1537,87 @@ fn download_permitido(app: &AppHandle, url: &tauri::Url) -> bool {
 /// em Downloads em silêncio — é bloqueado com aviso; quem confia
 /// baixa pelo navegador. Anexo comum (foto/pdf/zip) segue normal.
 fn extensao_perigosa_download(nome: &str) -> bool {
-    let ext = nome.rsplit('.').next().unwrap_or("").to_lowercase();
-    matches!(ext.as_str(),
-        "exe" | "msi" | "bat" | "cmd" | "ps1" | "scr" | "com" | "jar"
-        | "hta" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh" | "reg"
-        | "lnk" | "appimage" | "sh" | "dll" | "sys" | "cpl" | "msc"
-        | "gadget" | "application" | "xbap" | "xap" | "scf" | "inf")
+    // Item 27: contornos que o Windows/o navegador normalizam nao
+    // podem esconder a extensao — %2eexe, "jogo.exe.", "jogo.exe ",
+    // "jogo.exe::$DATA" (ADS), caminho e maiusculas.
+    let mut decodificado = nome.to_string();
+    for _ in 0..3 {
+        let mut saida = String::with_capacity(decodificado.len());
+        let bytes = decodificado.as_bytes();
+        let mut i = 0;
+        let mut mudou = false;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && (bytes[i + 1] as char).is_ascii_hexdigit()
+                && (bytes[i + 2] as char).is_ascii_hexdigit()
+            {
+                let hex = &decodificado[i + 1..i + 3];
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    if v.is_ascii() && !v.is_ascii_control() {
+                        saida.push(v as char);
+                        i += 3;
+                        mudou = true;
+                        continue;
+                    }
+                }
+            }
+            // Copia um char UTF-8 inteiro.
+            let resto = &decodificado[i..];
+            let ch = resto.chars().next().unwrap_or(' ');
+            saida.push(ch);
+            i += ch.len_utf8();
+        }
+        decodificado = saida;
+        if !mudou {
+            break;
+        }
+    }
+    let base = decodificado
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches(['.', ' ', '\t'])
+        .to_lowercase();
+    // Nome com ADS no meio ("foto.txt:evil.exe") vira foto.txt_evil.exe
+    // no nome seguro: conferir tambem a forma sanitizada.
+    let sanitizado = nome_download_seguro(nome).to_lowercase();
+    let extensao = |n: &str| {
+        n.trim_end_matches(['.', ' ', '\t'])
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(['.', ' ', '\t', '"', '\'', ')', ']', '}'])
+            .to_string()
+    };
+    let ext = extensao(&base);
+    let ext_sanitizada = extensao(&sanitizado);
+    let perigosa = |e: &str| {
+        matches!(e,
+            "exe" | "msi" | "msix" | "msixbundle" | "appx" | "appxbundle"
+            | "appinstaller" | "bat" | "cmd" | "ps1" | "psm1" | "psd1"
+            | "psc1" | "scr" | "com" | "jar" | "hta" | "vbs" | "vbe"
+            | "js" | "jse" | "mjs" | "wsf" | "wsh" | "reg" | "lnk"
+            | "url" | "website" | "searchconnector-ms" | "library-ms"
+            | "settingcontent-ms" | "diagcab" | "diagcfg" | "diagpack"
+            | "appimage" | "sh" | "bash" | "zsh" | "fish" | "dll"
+            | "sys" | "ocx" | "drv" | "vxd" | "efi" | "cpl" | "msc"
+            | "gadget" | "application" | "xbap" | "xap" | "scf"
+            | "inf" | "chm" | "hlp" | "jnlp" | "air" | "apk" | "dmg"
+            | "pkg" | "deb" | "rpm" | "run" | "command" | "workflow"
+            | "scpt" | "scptd" | "py" | "pyw" | "rb" | "pl" | "php"
+            | "phar" | "cgi" | "asp" | "aspx" | "jsp" | "svg" | "html"
+            | "htm" | "xhtml" | "mht" | "mhtml" | "docm" | "xlsm"
+            | "pptm" | "dotm" | "xltm" | "potm" | "ppam" | "xlam"
+            | "sldm" | "vsdm" | "xps" | "oxps")
+    };
+    // Sem ponto nao ha extensao (o rsplit devolve o nome inteiro).
+    (base.contains('.') && perigosa(&ext))
+        || (sanitizado.contains('.') && perigosa(&ext_sanitizada))
 }
 
 /// Janela principal criada em codigo (nao no tauri.conf) p/ ter os
@@ -1514,12 +1672,27 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                         &format!("download recusado (origem alheia): {url}"));
                     return false;
                 }
-                // Item 38: executavel/script nao baixa em silencio.
+                // Item 27/38: executavel/script nao baixa em
+                // silencio — e a conferencia e no nome FINAL
+                // (destino sugerido OU ultimo trecho da URL quando
+                // o destino vem vazio; antes esse caminho nao era
+                // conferido e um .exe da URL baixava).
                 let nome_pedido = destination
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if extensao_perigosa_download(&nome_pedido) {
+                    .filter(|n| !n.trim().is_empty())
+                    .or_else(|| {
+                        url.path_segments()
+                            .and_then(|mut seg| {
+                                seg.next_back().map(|v| v.to_string())
+                            })
+                            .filter(|n| !n.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| "download".into());
+                if extensao_perigosa_download(&nome_pedido)
+                    || extensao_perigosa_download(
+                        &nome_download_seguro(&nome_pedido))
+                {
                     log_diag_limitado(&handle_dl, "download-executavel",
                         &format!("download de executavel bloqueado: {nome_pedido}"));
                     use tauri_plugin_notification::NotificationExt;
@@ -1540,17 +1713,8 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                             .unwrap_or_else(|_| PathBuf::from("."))
                     });
                 let _ = std::fs::create_dir_all(&pasta);
-                let nome = destination
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .filter(|n| !n.trim().is_empty())
-                    .or_else(|| {
-                        url.path_segments()
-                            .and_then(|mut seg| seg.next_back().map(|v| v.to_string()))
-                            .filter(|n| !n.trim().is_empty())
-                    })
-                    .unwrap_or_else(|| "download".into());
-                *destination = destino_download_unico(&pasta, &nome);
+                *destination =
+                    destino_download_unico(&pasta, &nome_pedido);
                 log_diag(&handle_dl, &format!("download iniciado: {}", destination.display()));
                 true
             }
@@ -1597,7 +1761,9 @@ fn open_config_window(app: &AppHandle) -> Result<(), String> {
         // Configuracoes e tela local: link externo abre no navegador,
         // a janela nunca navega p/ fora (item 29, irmao da principal)
         .on_navigation(move |url| {
-            if url_local_do_app(url) {
+            if url_local_do_app(url)
+                || (url.scheme() == "about" && url.path() == "blank")
+            {
                 true
             } else if matches!(url.scheme(), "http" | "https" | "mailto" | "tel") {
                 abrir_externo(&handle_nav, url);
@@ -1761,32 +1927,54 @@ fn servidor_responde_probe(url: &tauri::Url) -> bool {
     } else {
         format!("{host}:{porta}")
     };
-    let Ok(mut enderecos) = destino.to_socket_addrs() else {
+    let Ok(enderecos) = destino.to_socket_addrs() else {
         return false;
     };
-    let Some(endereco) = enderecos.next() else { return false };
-    let Ok(mut fluxo) = std::net::TcpStream::connect_timeout(
-        &endereco, std::time::Duration::from_secs(3)) else {
-        return false;
-    };
-    if scheme == "https" {
-        return true;
-    }
-    let _ = fluxo.set_read_timeout(Some(std::time::Duration::from_secs(3)));
-    let _ = fluxo.set_write_timeout(Some(std::time::Duration::from_secs(3)));
-    let pedido = format!(
-        "GET /api/health HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-    if fluxo.write_all(pedido.as_bytes()).is_err() {
-        return false;
-    }
-    let mut resposta = [0u8; 256];
-    match fluxo.read(&mut resposta) {
-        Ok(n) if n > 0 => {
-            let texto = String::from_utf8_lossy(&resposta[..n]);
-            texto.starts_with("HTTP/1.1 200") || texto.starts_with("HTTP/1.0 200")
+    // Item 78: tenta TODOS os enderecos resolvidos (IPv6 morto na
+    // frente nao condena um servidor que responde no IPv4).
+    for endereco in enderecos.take(8) {
+        let Ok(mut fluxo) = std::net::TcpStream::connect_timeout(
+            &endereco, std::time::Duration::from_secs(3)) else {
+            continue;
+        };
+        if scheme == "https" {
+            return true;
         }
-        _ => false,
+        let _ = fluxo.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+        let _ = fluxo.set_write_timeout(Some(std::time::Duration::from_secs(3)));
+        let host_header = if host.contains(':') {
+            format!("[{host}]:{porta}")
+        } else {
+            format!("{host}:{porta}")
+        };
+        let pedido = format!(
+            "GET /api/health HTTP/1.0\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
+        if fluxo.write_all(pedido.as_bytes()).is_err() {
+            continue;
+        }
+        // Le ate o fim da linha de status (pode vir em pedacos).
+        let mut resposta = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            match fluxo.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    resposta.extend_from_slice(&buf[..n]);
+                    if resposta.windows(2).any(|w| w == b"\r\n")
+                        || resposta.len() > 1024
+                    {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let texto = String::from_utf8_lossy(&resposta);
+        if texto.starts_with("HTTP/1.1 200") || texto.starts_with("HTTP/1.0 200") {
+            return true;
+        }
     }
+    false
 }
 
 #[tauri::command]
@@ -2464,11 +2652,50 @@ static EM_VOZ: Mutex<Option<bool>> = Mutex::new(None);
 /// aviso ser mostrado/respondido ou não haver mais atualização.
 static ATUALIZACAO_PENDENTE: Mutex<String> = Mutex::new(String::new());
 
-/// Atualização já baixada/instalada cujo reinício foi adiado porque o
-/// usuário entrou (ou estava) em voz: reinicia ao sair da voz. Se ele
-/// fechar o app antes, a próxima abertura já é a versão nova.
-static REINICIAR_APOS_VOZ: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// Atualização já BAIXADA (assinatura conferida no download) cuja
+/// INSTALAÇÃO foi adiada porque o usuário está em voz (item 2).
+/// No Windows, install() encerra o app ao lançar o instalador —
+/// adiar só o reinício depois de instalar cortava a call do mesmo
+/// jeito. Por isso download e install são separados aqui: baixa
+/// durante a call, instala só ao sair da voz. Se fechar o app
+/// antes, os bytes se perdem e a próxima abertura verifica/baixa
+/// de novo (nada fica meio-instalado).
+static INSTALACAO_PENDENTE: Mutex<
+    Option<(tauri_plugin_updater::Update, Vec<u8>)>,
+> = Mutex::new(None);
+
+/// Instala a atualização pendente (baixada em voz), se houver.
+/// Windows: install() encerra o app e o instalador reabre na
+/// versão nova. Fora do Windows: instala e reinicia aqui.
+fn instalar_pendente(app: &AppHandle) -> bool {
+    let pendente = INSTALACAO_PENDENTE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let Some((update, bytes)) = pendente else {
+        return false;
+    };
+    log_diag(
+        app,
+        &format!("updater: instalando a {} agora (fora de voz)", update.version),
+    );
+    match update.install(&bytes) {
+        Ok(()) => {
+            #[cfg(not(windows))]
+            app.restart();
+            true
+        }
+        Err(e) => {
+            log_diag(app, &format!("falha ao instalar atualização pendente: {e}"));
+            // Volta p/ pendencia de aviso: proxima verificacao
+            // oferece/baixa de novo em vez de sumir em silencio.
+            *ATUALIZACAO_PENDENTE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = update.version.clone();
+            false
+        }
+    }
+}
 
 fn em_voz() -> Option<bool> {
     *EM_VOZ.lock().unwrap_or_else(|e| e.into_inner())
@@ -2580,7 +2807,7 @@ fn disparar_atualizacao_pendente(app: &AppHandle) {
 /// não interromper a call: invoke("set_voice_state", { inVoice: true })
 /// ao entrar numa sala de voz e { inVoice: false } ao sair/desconectar.
 /// Ao sair da voz: solta o PTT preventivamente (apertado na saída não
-/// fica preso), reinicia se havia reinício adiado e mostra o aviso de
+/// fica preso), instala se havia instalação adiada e mostra o aviso de
 /// atualização adiada, se houver. Chamadas repetidas com o mesmo valor
 /// são no-op (só a transição p/ fora de voz age, inclusive vindo do
 /// estado zerado por navegação/recarregamento — item 71).
@@ -2605,9 +2832,8 @@ fn set_voice_state(app: AppHandle, window: WebviewWindow, in_voice: bool) {
     }
     log_diag(&app, "página avisou: fora de voz");
     soltar_ptt_preventivo(&app, "saiu da voz");
-    if REINICIAR_APOS_VOZ.swap(false, std::sync::atomic::Ordering::SeqCst) {
-        log_diag(&app, "updater: reiniciando agora que saiu da voz");
-        app.restart();
+    // Item 2: instalacao adiada durante a call acontece agora.
+    if instalar_pendente(&app) {
         return;
     }
     disparar_atualizacao_pendente(&app);
@@ -2634,8 +2860,8 @@ fn tentar_trava_atualizacao() -> Option<TravaAtualizacao> {
 /// aparece ao sair da voz ou abrir a janela. Se a página nunca avisou
 /// o estado de voz, vale a regra da janela + o "Depois" por sessão.
 /// Verificação MANUAL sempre mostra na hora (foi o usuário que pediu).
-/// Aceitou mas está em voz ao terminar de baixar/instalar: o reinício
-/// espera sair da voz (REINICIAR_APOS_VOZ), nunca corta a call.
+/// Aceitou mas está em voz ao terminar de baixar: a INSTALAÇÃO
+/// espera sair da voz (INSTALACAO_PENDENTE), nunca corta a call.
 async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
     use tauri_plugin_updater::UpdaterExt;
@@ -2646,6 +2872,19 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
             return false;
         }
     };
+    // Ja baixada esperando sair da voz: nao verifica/baixa de
+    // novo; fora de voz, instala a pendente direto.
+    if INSTALACAO_PENDENTE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+    {
+        if em_voz() == Some(true) {
+            log_diag(&app, "updater: instalação pendente aguardando sair da voz");
+            return true;
+        }
+        return instalar_pendente(&app);
+    }
     let updater = match app.updater() {
         Ok(u) => u,
         Err(e) => {
@@ -2712,7 +2951,7 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                 .unwrap_or_else(|e| e.into_inner()) = String::new();
             let texto = if cfg.update_defer_voice {
                 format!(
-                    "Nova versão do FST disponível: {}.\nAtualizar agora? O app reinicia sozinho — se você estiver em voz, o reinício espera você sair.",
+                    "Nova versão do FST disponível: {}.\nAtualizar agora? O app reinicia sozinho — se você estiver em voz, baixa agora e só instala quando você sair da voz.",
                     update.version
                 )
             } else {
@@ -2737,20 +2976,45 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
             }
             let aceitou = dialogo.blocking_show();
             if aceitou {
-                match update.download_and_install(|_, _| {}, || {}).await {
-                    Ok(()) => {
-                        if cfg.update_defer_voice && em_voz() == Some(true) {
-                            REINICIAR_APOS_VOZ
-                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                // Item 2: baixa (e confere a assinatura) SEM
+                // instalar. Install no Windows encerra o app na
+                // hora; em voz, ele espera a saida da call.
+                match update.download(|_, _| {}, || {}).await {
+                    Ok(bytes) => {
+                        if cfg.update_defer_voice
+                            && em_voz() == Some(true)
+                        {
+                            *INSTALACAO_PENDENTE
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) =
+                                Some((update.clone(), bytes));
                             log_diag(
                                 &app,
-                                "updater: instalada; reinício adiado até sair da voz",
+                                "updater: baixada; instalação adiada até sair da voz",
                             );
+                            use tauri_plugin_notification::NotificationExt;
+                            let _ = app.notification().builder()
+                                .title("FST — atualização baixada")
+                                .body(format!(
+                                    "A versão {} instala sozinha quando você sair da voz.",
+                                    update.version))
+                                .show();
                         } else {
-                            app.restart();
+                            match update.install(&bytes) {
+                                Ok(()) => {
+                                    #[cfg(not(windows))]
+                                    app.restart();
+                                }
+                                Err(e) => log_diag(
+                                    &app,
+                                    &format!("falha ao instalar atualização: {e}"),
+                                ),
+                            }
                         }
                     }
-                    Err(e) => log_diag(&app, &format!("falha ao atualizar: {e}")),
+                    Err(e) => {
+                        log_diag(&app, &format!("falha ao baixar atualização: {e}"))
+                    }
                 }
             } else {
                 // "Depois": guarda a versão para a checagem automática
@@ -3319,9 +3583,36 @@ mod testes {
         // item 37/40/38: local estrito, tunel por host, executavel
         let blob: tauri::Url = "blob:https://x.trycloudflare.com/1".parse().unwrap();
         assert!(!url_local_do_app(&blob));
-        assert!(url_navegacao_interna(&blob));
+        // item 28: blob so da origem salva; data html nao navega
+        let salvo_tunel: tauri::Url =
+            "https://x.trycloudflare.com".parse().unwrap();
+        assert!(url_navegacao_interna(&blob, Some(&salvo_tunel)));
+        assert!(!url_navegacao_interna(&blob, None));
+        let data_html: tauri::Url =
+            "data:text/html,<h1>oi</h1>".parse().unwrap();
+        assert!(!url_navegacao_interna(&data_html, Some(&salvo_tunel)));
+        let data_img: tauri::Url =
+            "data:image/png;base64,iVBORw==".parse().unwrap();
+        assert!(url_navegacao_interna(&data_img, None));
+        let about: tauri::Url = "about:blank".parse().unwrap();
+        assert!(url_navegacao_interna(&about, None));
+        let about_cfg: tauri::Url = "about:config".parse().unwrap();
+        assert!(!url_navegacao_interna(&about_cfg, None));
+        // item 29: tauri.localhost so na forma da tela embutida
         let local: tauri::Url = "http://tauri.localhost/index.html".parse().unwrap();
         assert!(url_local_do_app(&local));
+        for falsa in [
+            "http://tauri.localhost:3000/index.html",
+            "https://tauri.localhost/index.html",
+            "http://user@tauri.localhost/index.html",
+            "tauri://outro/index.html",
+        ] {
+            let u: tauri::Url = falsa.parse().unwrap();
+            assert!(!url_local_do_app(&u), "{falsa}");
+        }
+        assert!(validar_server_url("http://tauri.localhost:3000").is_err());
+        // item 5: padrao sem servidor = busca o link, nao localhost
+        assert_eq!(Config::default().server_url, "");
         assert!(url_eh_tunel("https://abc-def-ghi.trycloudflare.com"));
         assert!(!url_eh_tunel("https://meu-servidor.example.com/trycloudflare.com"));
         assert!(!url_eh_tunel("https://trycloudflare.com.evil.example"));
@@ -3330,6 +3621,18 @@ mod testes {
         assert!(extensao_perigosa_download("foto.pdf.exe"));
         assert!(!extensao_perigosa_download("foto.png"));
         assert!(!extensao_perigosa_download("backup.zip"));
+        // item 27: contornos de extensao
+        for nome in [
+            "jogo.exe.", "jogo.exe ", "jogo%2eexe", "jogo.EXE",
+            "jogo.exe::$DATA", "foto.txt:evil.exe", "atalho.lnk",
+            "pagina.html", "desenho.svg", "planilha.xlsm",
+            "instalador.msix", "script.ps1", "pasta/jogo.scr",
+        ] {
+            assert!(extensao_perigosa_download(nome), "{nome}");
+        }
+        for nome in ["foto.png", "backup.json", "musica.mp3", "sem-extensao"] {
+            assert!(!extensao_perigosa_download(nome), "{nome}");
+        }
         // download nome seguro (29)
         assert_eq!(nome_download_seguro("../../etc/passwd.txt"), "passwd.txt");
         assert_eq!(nome_download_seguro("a<b>c:d?.png"), "a_b_c_d_.png");

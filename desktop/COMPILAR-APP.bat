@@ -2,6 +2,7 @@
 chcp 65001 >nul
 title FST - compilar aplicativo de PC
 cd /d "%~dp0"
+setlocal EnableDelayedExpansion
 
 echo ==================================================
 echo   FST - aplicativo de PC: compilar e gerar instalador
@@ -18,6 +19,16 @@ if errorlevel 1 (
   exit /b 1
 )
 
+rem Node 20 ou mais novo (engines do package.json): o CI usa 24,
+rem mas publicar/compilar local nao exige essa versao exata.
+for /f "delims=" %%V in ('node -v 2^>nul') do set "NODE_VERSAO=%%V"
+echo !NODE_VERSAO!| findstr /R "^v[2-9][0-9]\." >nul
+if errorlevel 1 (
+  echo [ERRO] Node !NODE_VERSAO! encontrado, mas o app compila com Node 20 ou mais novo.
+  echo Instale o Node 20 ou mais novo em https://nodejs.org e clique de novo.
+  pause
+  exit /b 1
+)
 where cargo >nul 2>nul
 if errorlevel 1 (
   if exist "%USERPROFILE%\.cargo\bin\cargo.exe" (
@@ -34,6 +45,19 @@ rem antigo declarando janela e migrado p/ "windows": [] sem tocar
 rem na chave/endereco do updater ja preenchidos.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\PUBLICAR-VERSAO.ps1" -Modo reparar
 if errorlevel 1 ( pause & exit /b 1 )
+rem Placeholder do updater (79): instalador compilado assim NUNCA
+rem recebe atualizacao automatica. Avisa e so segue com confirmacao.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\PUBLICAR-VERSAO.ps1" -Modo validar-updater
+if errorlevel 1 (
+  echo.
+  echo [AVISO] A chave/endereco de atualizacao ainda nao estao
+  echo configurados ^(placeholder^): o instalador gerado aqui NAO
+  echo vai receber atualizacao automatica. Rode o PREPARAR-GITHUB.bat
+  echo na pasta principal antes de distribuir.
+  set "CONTINUA="
+  set /p "CONTINUA=Compilar assim mesmo, sem atualizacao automatica? Digite S: "
+  if /i not "!CONTINUA!"=="S" if /i not "!CONTINUA!"=="SIM" ( echo Cancelado. & pause & exit /b 1 )
+)
 echo.
 echo Passo 1 de 2: baixando a ferramenta de build ^(so na primeira vez^)...
 rem npm ci: exatamente o package-lock.json (nada de versao flutuante)
@@ -75,5 +99,10 @@ echo   src-tauri\target\release\bundle\nsis\
 echo   Abra a pasta, rode o .exe de instalacao e o app FST
 echo   aparece no menu Iniciar.
 echo ==================================================
+if not exist "src-tauri\target\release\bundle\nsis\*.exe" (
+  echo [ERRO] O instalador nao apareceu na pasta esperada.
+  pause
+  exit /b 1
+)
 start "" "src-tauri\target\release\bundle\nsis"
 pause
