@@ -3,9 +3,15 @@ chcp 65001 >nul
 title FST - Fracos e sem talento (Discord caseiro)
 cd /d "%~dp0"
 setlocal EnableDelayedExpansion
-rem FST_PORT definida mas vazia (item 8, irmao das senhas):
-rem "if not defined" nao dispara e a validacao recusava a subida.
-if defined FST_PORT if "!FST_PORT!"=="" set "FST_PORT="
+rem FST_PORT vazia/so-espacos (item 21, irmao das senhas):
+rem "if not defined" nao dispara e a validacao recusava a subida
+rem sem explicar. Vazia/so-espacos = nao definida: avisa e vale
+rem o padrao 3000 (igual ao INICIAR-COM-LINK.bat). Espacos nas
+rem bordas de um numero sao aparados pelo :apara.
+if defined FST_PORT (
+  call :apara FST_PORT
+  if not defined FST_PORT echo [AVISO] FST_PORT estava definida mas vazia/so-espacos; ignorando ^(vale 3000^).
+)
 if not defined FST_PORT set "FST_PORT=3000"
 echo !FST_PORT!| findstr /R "^[0-9][0-9]*$" >nul
 if errorlevel 1 ( echo [ERRO] FST_PORT invalida: "!FST_PORT!" ^(numero 1-65535^). & pause & exit /b 1 )
@@ -33,6 +39,26 @@ where powershell >nul 2>nul
 if errorlevel 1 (
   echo [ERRO] O PowerShell nao foi encontrado neste Windows.
   echo        Ele e necessario p/ este script funcionar direito.
+  pause
+  exit /b 1
+)
+
+rem Trava de instancia (item 7): segunda ligacao na mesma porta
+rem avisa e sai com pause, sem tocar servidor/link da primeira.
+call :pega_trava_ligacao %FST_PORT%
+if not defined TRAVA_OK (
+  if defined TRAVA_ERRO (
+    echo [ERRO] Nao consegui criar a trava de ligacao em ferramentas\.
+    echo        Sem trava, duas ligacoes na mesma porta se
+    echo        atropelam: nao subo. Confira permissao/disco.
+  ) else (
+    echo [ERRO] Ja tem uma ligacao do FST na porta %FST_PORT% ^(outra
+    echo        janela aberta, compilando ou no ar^). Nao vou tocar
+    echo        no servidor nem no link dela. Feche a outra ligacao
+    echo        ou defina outra porta antes: set FST_PORT=3001
+    echo        Se nao tem FST aberto, feche a outra janela dele e
+    echo        tente de novo.
+  )
   pause
   exit /b 1
 )
@@ -73,6 +99,7 @@ if errorlevel 1 (
     echo   3. Aperte Enter nas opcoes padrao e espere terminar
     echo   4. Feche esta janela e clique no INICIAR.bat de novo
     echo.
+    call :libera_trava_ligacao
     pause
     exit /b 1
   )
@@ -82,6 +109,7 @@ where curl >nul 2>nul
 if errorlevel 1 (
   echo [ERRO] O curl nao foi encontrado ^(vem no Windows 10/11^).
   echo        Ele confirma o servidor antes de abrir o navegador.
+  call :libera_trava_ligacao
   pause
   exit /b 1
 )
@@ -160,6 +188,7 @@ if not defined FST_SENHA (
   call :ler_senha_lan
   if not defined SENHA_TMP (
     echo [ERRO] Nao consegui ler a senha ^(PowerShell indisponivel^).
+    call :libera_trava_ligacao
     pause
     exit /b 1
   )
@@ -188,6 +217,7 @@ if not errorlevel 1 (
   echo [ERRO] A porta %FST_PORT% ja esta ocupada - provavelmente ja tem um FST
   echo        ^(ou outro programa^) aberto. Feche o outro e clique de novo,
   echo        ou defina outra porta antes: set FST_PORT=3001
+  call :libera_trava_ligacao
   pause
   exit /b 1
 )
@@ -207,6 +237,7 @@ if defined FST_DONO_SENHA if defined FST_SENHA (
   powershell -NoProfile -Command "if ($env:FST_DONO_SENHA -ceq $env:FST_SENHA) { exit 1 } else { exit 0 }"
   if errorlevel 1 (
     echo [ERRO] A senha de dono nao pode ser igual a senha do servidor.
+    call :libera_trava_ligacao
     pause
     exit /b 1
   )
@@ -231,6 +262,7 @@ rem senhas deste ambiente.
 call :cargo_sem_senha
 if errorlevel 1 (
   echo [ERRO] A compilacao falhou. Veja as mensagens acima.
+  call :libera_trava_ligacao
   pause
   exit /b 1
 )
@@ -247,6 +279,7 @@ set "CODIGO_SAIDA=%ERRORLEVEL%"
 
 echo.
 echo O servidor foi encerrado (codigo %CODIGO_SAIDA%).
+call :libera_trava_ligacao
 pause
 exit /b %CODIGO_SAIDA%
 
@@ -271,6 +304,63 @@ for /f "delims=" %%S in ('powershell -NoProfile -Command "$s=Read-Host 'Senha do
 if not defined SENHA_TMP ( endlocal & exit /b 1 )
 endlocal & set "SENHA_TMP=%SENHA_TMP%"
 exit /b 0
+
+rem --- sub-rotina: trava de instancia por porta (item 7) ---
+rem Duas ligacoes ao mesmo tempo na mesma porta passavam juntas
+rem pela conferencia de porta ocupada (servidor compilando ainda
+rem nao escuta): uma ligava e a outra adotava o servidor alheio
+rem (health ok, senha errada), publicava link p/ ele e ao fechar
+rem matava o servidor da primeira. A trava (pasta criada com
+rem mkdir, atomico) e pega ANTES de senha/compilacao/link: a
+rem segunda avisa, pausa e sai sem tocar em servidor/link.
+rem Dono = este cmd (PID + instante de criacao + token): janela
+rem fechada a forca deixa trava velha, reclamada so se o dono
+rem morreu ou o PID foi reutilizado (ticks divergente).
+:pega_trava_ligacao
+set "TRAVA_OK="
+set "TRAVA_ERRO="
+set "TRAVA_DIR=ferramentas\fst-ligacao-%~1.lock"
+set "TRAVA_DIR_DONO=%TRAVA_DIR%\dono.txt"
+if not exist "ferramentas" mkdir "ferramentas" 2>nul
+set "TRAVA_DONO="
+for /f "tokens=1,2,3 delims=;" %%P in ('powershell -NoProfile -Command "$pai=(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId; $proc=Get-Process -Id $pai -ErrorAction SilentlyContinue; if ($proc) { $ticks=''; try { $ticks=$proc.StartTime.Ticks } catch { $ticks=0 }; \"$pai;$ticks;\" + [Guid]::NewGuid().ToString('N') }"') do set "TRAVA_DONO=%%P;%%Q;%%R"
+if not defined TRAVA_DONO ( set "TRAVA_ERRO=1" & exit /b 0 )
+set "TRAVA_TENT=0"
+:trava_tenta
+set /a TRAVA_TENT+=1
+mkdir "%TRAVA_DIR%" 2>nul
+if not errorlevel 1 (
+  >"%TRAVA_DIR%\dono.txt" echo !TRAVA_DONO!
+  if errorlevel 1 (
+    rmdir /s /q "%TRAVA_DIR%" 2>nul
+    set "TRAVA_ERRO=1"
+    exit /b 0
+  )
+  set "TRAVA_OK=1"
+  exit /b 0
+)
+rem Ocupada ou velha? Dono ilegivel = ocupada (fail-closed: a
+rem outra ligacao pode estar gravando o dono agora).
+set "TRAVA_ESTADO="
+for /f "delims=" %%E in ('powershell -NoProfile -Command "try { $d=(Get-Content -Raw $env:TRAVA_DIR_DONO -ErrorAction Stop).Trim().Split(';'); $p=Get-Process -Id ([int]$d[0]) -ErrorAction SilentlyContinue; if (-not $p) { 'velha' } else { $ticks=''; try { $ticks=$p.StartTime.Ticks.ToString() } catch { }; if ($d[1] -eq '' -or $d[1] -eq '0' -or $ticks -eq '' -or $ticks -eq $d[1]) { 'ocupada' } else { 'velha' } } } catch { 'ocupada' }"') do set "TRAVA_ESTADO=%%E"
+if "!TRAVA_ESTADO!"=="velha" if !TRAVA_TENT! LSS 3 (
+  set "TRAVA_VELHA=fst-ligacao-%~1.lock.velha-!RANDOM!-!RANDOM!"
+  ren "%TRAVA_DIR%" "!TRAVA_VELHA!" 2>nul
+  if not errorlevel 1 (
+    rmdir /s /q "ferramentas\!TRAVA_VELHA!" 2>nul
+    goto trava_tenta
+  )
+)
+goto :eof
+
+rem --- sub-rotina: libera a trava se ela ainda e nossa ---
+:libera_trava_ligacao
+if not defined TRAVA_OK goto :eof
+set "TRAVA_OK="
+set "TRAVA_ATUAL="
+if exist "%TRAVA_DIR%\dono.txt" for /f "delims=" %%D in ('type "%TRAVA_DIR%\dono.txt"') do set "TRAVA_ATUAL=%%D"
+if "!TRAVA_ATUAL!"=="!TRAVA_DONO!" rmdir /s /q "%TRAVA_DIR%" 2>nul
+goto :eof
 
 rem --- sub-rotina: apara espacos das bordas de %1 (item 17) ---
 :apara

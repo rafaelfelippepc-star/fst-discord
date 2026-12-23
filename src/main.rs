@@ -124,6 +124,12 @@ const BACKUP_TOKEN_TTL_MS: i64 = 5 * 60 * 1000;
 /// sem expiracao e quem soubesse a senha do servidor entrava
 /// antes da pessoa, definia o codigo e trancava o apelido.
 const PIN_FIRST_GRANT_TTL_MS: i64 = 15 * 60 * 1000;
+/// Item 9 (pos-2.33.0): reivindicacao pos-reset SEM codigo
+/// pessoal e SEM aparelho conhecido p/ amarrar vale so esta
+/// janela curta (dono reseta com a pessoa na linha e ela entra
+/// ja; passou, dono reseta de novo). Com codigo ou aparelho
+/// conhecido, vale PIN_FIRST_GRANT_TTL_MS.
+const DEVICE_RECLAIM_UNBOUND_TTL_MS: i64 = 5 * 60 * 1000;
 /// Cargos (só visual/organização, sem permissões) e identidade do servidor.
 const MAX_ROLES: usize = 50;
 const MAX_ROLE_NAME: usize = 24;
@@ -831,6 +837,12 @@ pub struct Invite {
     pub revoked: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bound_user_ids: Vec<String>,
+    /// item 1 (pos-2.33.0): a varredura de expiracao ja cortou
+    /// sessao/push deste convite vencido. Sem a marca, a
+    /// varredura cortaria de novo o push de quem reentrou com
+    /// senha/convite valido e reinscreveu o aparelho.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub expiry_swept: bool,
 }
 
 /// Castigo temporário (timeout) por apelido: sem postar, sem DM e sem
@@ -1083,18 +1095,45 @@ struct PersistedData {
     /// resgate (espelho do pin_first_grants); fora da janela ou
     /// com outro apelido, a lapide barra e a pessoa entra com
     /// identidade nova. Nao vai no backup.
+    /// Item 9 (pos-2.33.0): apelido sozinho nao basta — a
+    /// concessao amarra tambem o codigo pessoal vigente (se
+    /// houver) e as impressoes dos aparelhos conhecidos do
+    /// apelido; sem nenhum dos dois, a janela e curta.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     device_reclaim_grants: HashMap<String, DeviceReclaimGrant>,
 }
 
-/// Concessao de reivindicacao apos reset de segredo (item 16):
-/// so o apelido do resgate, so por PIN_FIRST_GRANT_TTL_MS.
+/// Concessao de reivindicacao apos reset de segredo (item 16 +
+/// item 9 pos-2.33.0): apelido do resgate + impressao do codigo
+/// pessoal vigente na concessao + impressoes dos aparelhos
+/// conhecidos do apelido naquele instante. `bound` distingue
+/// concessao nova (sempre amarrada) de concessao legada gravada
+/// antes do item 9 (so apelido): a legada NAO vale — a
+/// normalizacao a descarta e o dono reseta de novo, ja com
+/// vinculo. Tradeoff: janela em andamento atravessando a
+/// atualizacao morre (max. 15 min de inconveniencia, com
+/// resgate do dono) em vez de seguir reivindicavel so pelo
+/// apelido, que era o furo.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct DeviceReclaimGrant {
     #[serde(default)]
     name_key: String,
     #[serde(default)]
     expires_at_ms: i64,
+    /// true = concessao criada ja com os vinculos do item 9
+    #[serde(default, skip_serializing_if = "is_false")]
+    bound: bool,
+    /// SHA-256 do pin_hash vigente na concessao ("" gravado =
+    /// legado; concessao nova grava sempre o hash, mesmo sem
+    /// codigo — hash de "" — p/ codigo que nasce/muda/morre no
+    /// meio da janela invalidar a reivindicacao)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pin_fingerprint: String,
+    /// impressoes (known_devices) do apelido na concessao:
+    /// quem reivindica tem que apresentar o mesmo user_id de
+    /// um navegador/resumo ja conhecido deste apelido
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    device_fingerprints: Vec<String>,
 }
 
 /// Concessao de primeiro codigo pessoal (item 3): expira em
@@ -1128,6 +1167,15 @@ struct PushSub {
     /// false e volta a valer na proxima inscricao como dono.
     #[serde(default, skip_serializing_if = "is_false")]
     owner_proven: bool,
+    /// item 25 (pos-2.33.0): aparelho (user_id) que inscreveu.
+    /// O corte de push por identidade nao depende mais so de
+    /// known_users achar os apelidos do aparelho — apelido
+    /// podado dos conhecidos mantinha a inscricao recebendo
+    /// previa. Inscricao antiga abre "" e o corte a trata como
+    /// orfa se o apelido tambem nao for conhecido (ver
+    /// cut_push_for_identity); reinscrever grava o user_id.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    user_id: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -4359,18 +4407,42 @@ fn device_identity_tombstoned(data: &PersistedData, user_id: &str) -> bool {
     data.device_secret_tombstones.iter().any(|t| t == &hash)
 }
 
-/// Item 16: reset do dono grava lapide + janela vinculada ao
-/// apelido. Sem isto, quem conhece o user_id publico + a senha
-/// reivindicava a identidade antes da vitima (inclusive com
-/// outro apelido), sem prazo nenhum.
+/// Impressao do codigo pessoal vigente do apelido (hash do
+/// pin_hash guardado; sem codigo, hash de ""). Mesmo desenho
+/// de upload_session_fingerprints, sem o segredo de aparelho.
+fn pin_fingerprint_of(data: &PersistedData, name_key: &str) -> String {
+    let pin = data.profiles.get(name_key)
+        .and_then(|p| p.pin_hash.as_deref()).unwrap_or("");
+    hex_encode(&sha256(pin.as_bytes()))
+}
+
+/// Item 16 + item 9 (pos-2.33.0): reset do dono grava lapide +
+/// janela vinculada a MAIS que o apelido. Antes bastava
+/// apelido + user_id publico + senha do servidor dentro de
+/// 15 min p/ reivindicar antes da vitima. Agora a concessao
+/// amarra: (a) o codigo pessoal vigente — havendo codigo, o
+/// hello ja o exige e a impressao garante que ele nao foi
+/// removido/trocado no meio da janela p/ abrir caminho;
+/// (b) as impressoes dos aparelhos conhecidos do apelido —
+/// quem reivindica apresenta o user_id de um navegador ja
+/// conhecido deste apelido (o cenario legitimo e o mesmo
+/// aparelho/navegador que perdeu o segredo). Sem codigo e
+/// sem aparelho conhecido nao ha o que amarrar: a janela
+/// encolhe p/ DEVICE_RECLAIM_UNBOUND_TTL_MS (dono reseta com
+/// a pessoa pronta p/ entrar). Tradeoff assumido: vitima que
+/// trocou de navegador/resumo (ex.: outro navegador no mesmo
+/// PC) nao reivindica nem com reset novo — entra com
+/// identidade nova e o dono a reconhece pelo apelido/codigo;
+/// trancar a reivindicacao e preferivel a entrega-la a quem
+/// so sabe apelido+senha, e nada do historico se perde.
 fn grant_device_reclaim(
     data: &mut PersistedData,
     user_id: &str,
     name: &str,
     now: i64,
-) {
+) -> i64 {
     if !valid_user_id(user_id) {
-        return;
+        return 0;
     }
     let hash = device_secret_hash(user_id);
     if !data.device_secret_tombstones.contains(&hash) {
@@ -4381,38 +4453,75 @@ fn grant_device_reclaim(
             data.device_secret_tombstones.remove(0);
         }
     }
+    let name_key = profile_key(name);
+    let has_pin = data.profiles.get(&name_key)
+        .map(|p| p.pin_hash.is_some()).unwrap_or(false);
+    let mut device_fingerprints: Vec<String> = data.known_devices
+        .get(&name_key).cloned().unwrap_or_default();
+    device_fingerprints.truncate(MAX_KNOWN_DEVICES);
+    let ttl = if has_pin || !device_fingerprints.is_empty() {
+        PIN_FIRST_GRANT_TTL_MS
+    } else {
+        DEVICE_RECLAIM_UNBOUND_TTL_MS
+    };
     data.device_reclaim_grants.insert(hash, DeviceReclaimGrant {
-        name_key: profile_key(name),
-        expires_at_ms: now + PIN_FIRST_GRANT_TTL_MS,
+        name_key: name_key.clone(),
+        expires_at_ms: now + ttl,
+        bound: true,
+        pin_fingerprint: pin_fingerprint_of(data, &name_key),
+        device_fingerprints,
     });
+    ttl
 }
 
-/// Item 16: a reivindicacao pos-reset vale agora p/ este
-/// apelido? Janela vencida ou apelido diferente = nao (a
-/// lapide continua barrando; dono reseta de novo p/ reabrir).
+/// Item 16 + item 9: a reivindicacao pos-reset vale agora p/
+/// este apelido NESTE navegador? Janela vencida, apelido
+/// diferente, concessao legada sem vinculo, codigo que
+/// nasceu/mudou/morreu no meio da janela ou navegador fora
+/// dos conhecidos do apelido = nao (a lapide continua
+/// barrando; dono reseta de novo p/ reabrir).
 fn device_reclaim_allowed(
     data: &PersistedData,
     user_id: &str,
     name: &str,
+    user_agent: &str,
     now: i64,
 ) -> bool {
-    data.device_reclaim_grants
-        .get(&device_secret_hash(user_id))
-        .map(|g| g.expires_at_ms > now
-            && g.name_key == profile_key(name))
-        .unwrap_or(false)
+    let Some(grant) = data.device_reclaim_grants
+        .get(&device_secret_hash(user_id)) else {
+        return false;
+    };
+    if !grant.bound
+        || grant.expires_at_ms <= now
+        || grant.name_key != profile_key(name)
+        || grant.pin_fingerprint
+            != pin_fingerprint_of(data, &grant.name_key)
+    {
+        return false;
+    }
+    if grant.device_fingerprints.is_empty() {
+        return true; // sem aparelho conhecido: vale a janela curta
+    }
+    let presented = device_fingerprint(user_id, user_agent);
+    grant.device_fingerprints.iter().any(|known| {
+        known == &presented
+            // impressao legada curta (16 hex) e prefixo da nova
+            || (known.len() == 16 && presented.starts_with(known.as_str()))
+    })
 }
 
-/// Item 16: user_id com lapide E sem concessao valida p/ este
-/// apelido nao e reivindicavel (entra com identidade nova).
+/// Item 16 + item 9: user_id com lapide E sem concessao valida
+/// p/ este apelido/navegador nao e reivindicavel (entra com
+/// identidade nova).
 fn device_claim_blocked(
     data: &PersistedData,
     user_id: &str,
     name: &str,
+    user_agent: &str,
     now: i64,
 ) -> bool {
     device_identity_tombstoned(data, user_id)
-        && !device_reclaim_allowed(data, user_id, name, now)
+        && !device_reclaim_allowed(data, user_id, name, user_agent, now)
 }
 
 /// Registra o hash de um segredo recém-emitido, com teto: acima dele,
@@ -4557,6 +4666,7 @@ fn create_invite(
         uses: 0,
         revoked: false,
         bound_user_ids: Vec::new(),
+        expiry_swept: false,
     };
     data.invites.push(invite.clone());
     Ok(invite)
@@ -9145,26 +9255,78 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
         }
     }
     {
-        // item 16: concessao de reivindicacao saneada — chave
-        // hash, apelido canonico, prazo no maximo uma janela,
-        // vencida sai (lapide fica)
-        let cap = now + PIN_FIRST_GRANT_TTL_MS;
-        let before = data.device_reclaim_grants.len();
-        data.device_reclaim_grants.retain(|k, g| {
-            if !valid_sha256_hex_hash(k) || g.expires_at_ms <= now {
-                return false;
+        // item 16 + item 9 + item 23 (pos-2.33.0): concessao de
+        // reivindicacao saneada — chave hash, apelido canonico,
+        // prazo no maximo uma janela, vencida sai (lapide fica).
+        // TODA mutacao marca changed: antes o teto de prazo e a
+        // canonizacao aconteciam sem changed, o arquivo nao era
+        // regravado e prazo absurdo renascia a cada restart,
+        // renovando a janela para sempre. Concessao legada sem
+        // vinculo (item 9) sai: dono reseta de novo ja amarrado.
+        let no_pin_fingerprint =
+            hex_encode(&sha256(b""));
+        let keys: Vec<String> =
+            data.device_reclaim_grants.keys().cloned().collect();
+        for key in keys {
+            let drop_it = match data.device_reclaim_grants.get_mut(&key) {
+                Some(grant) => {
+                    if !valid_sha256_hex_hash(&key)
+                        || !grant.bound
+                        || grant.expires_at_ms <= now
+                        || !valid_sha256_hex_hash(
+                            &grant.pin_fingerprint)
+                    {
+                        true
+                    } else {
+                        let name_key = profile_key(&grant.name_key);
+                        if name_key.is_empty() {
+                            true
+                        } else {
+                            if grant.name_key != name_key {
+                                grant.name_key = name_key;
+                                changed = true;
+                            }
+                            let before =
+                                grant.device_fingerprints.len();
+                            let mut seen: HashSet<String> =
+                                HashSet::new();
+                            grant.device_fingerprints.retain(|d| {
+                                (d.len() == 16 || d.len() == 32)
+                                    && d.bytes().all(|b| {
+                                        b.is_ascii_hexdigit()
+                                            && !b.is_ascii_uppercase()
+                                    })
+                                    && seen.insert(d.clone())
+                            });
+                            grant.device_fingerprints
+                                .truncate(MAX_KNOWN_DEVICES);
+                            changed |= grant.device_fingerprints.len()
+                                != before;
+                            // sem codigo e sem aparelho conhecido
+                            // a janela e a curta (item 9)
+                            let cap = if grant.pin_fingerprint
+                                    == no_pin_fingerprint
+                                && grant.device_fingerprints.is_empty()
+                            {
+                                now + DEVICE_RECLAIM_UNBOUND_TTL_MS
+                            } else {
+                                now + PIN_FIRST_GRANT_TTL_MS
+                            };
+                            if grant.expires_at_ms > cap {
+                                grant.expires_at_ms = cap;
+                                changed = true;
+                            }
+                            false
+                        }
+                    }
+                }
+                None => false,
+            };
+            if drop_it {
+                data.device_reclaim_grants.remove(&key);
+                changed = true;
             }
-            if g.expires_at_ms > cap {
-                g.expires_at_ms = cap;
-            }
-            let key = profile_key(&g.name_key);
-            if key.is_empty() {
-                return false;
-            }
-            g.name_key = key;
-            true
-        });
-        changed |= data.device_reclaim_grants.len() != before;
+        }
     }
     rekey!(data.push_subs);
     rekey!(data.timeouts);
@@ -9625,12 +9787,24 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
         list.retain(|sub| sub.endpoint.len() <= MAX_PUSH_ENDPOINT_LEN
             && valid_push_sub_keys(sub)
             && valid_push_endpoint(&sub.endpoint));
-        changed |= list.len() != before;
+        // item 25: user_id da inscricao fora do formato vira ""
+        // (legada/orfa), nunca um vinculo inventado
+        for sub in list.iter_mut() {
+            if !sub.user_id.is_empty() && !valid_user_id(&sub.user_id) {
+                sub.user_id = String::new();
+                changed = true;
+            }
+        }
         let mut seen: HashSet<String> = HashSet::new();
         list.retain(|sub| seen.insert(sub.endpoint.clone()));
         list.truncate(MAX_PUSH_SUBS_PER_USER);
+        changed |= list.len() != before;
     }
-    data.push_subs.retain(|_, list| !list.is_empty());
+    {
+        let before = data.push_subs.len();
+        data.push_subs.retain(|_, list| !list.is_empty());
+        changed |= data.push_subs.len() != before;
+    }
     // servidor/automod/cota: tetos
     {
         let srv = &mut data.server;
@@ -10207,6 +10381,9 @@ async fn save_loop(state: SharedState) {
         if is_shutting_down(&state) {
             return;
         }
+        // item 1: convite vencido encerra sessao/push mesmo de
+        // quem esta ocioso na voz/lendo (varredura ~500 ms)
+        expire_invite_sessions(&state).await;
         prune_runtime_maps(&state).await;
         let due = {
             let s = lock_std(&state.save_state);
@@ -15525,6 +15702,295 @@ where
     targets.len() + pending_dropped
 }
 
+/// Item 1 (pos-2.33.0): estado do convite de uma sessao.
+/// Expired e separado de Invalid (revogado/sumido/desvinculado)
+/// p/ o aviso certo na tela de entrada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InviteSessionState {
+    Valid,
+    Expired,
+    Invalid,
+}
+fn invite_session_state(
+    data: &PersistedData,
+    invite_hash: &str,
+    user_id: &str,
+    require_bound: bool,
+    now: i64,
+) -> InviteSessionState {
+    let Some(invite) = data.invites.iter()
+        .find(|i| stored_hash_eq(&i.code_hash, invite_hash)) else {
+        return InviteSessionState::Invalid;
+    };
+    if invite.revoked {
+        return InviteSessionState::Invalid;
+    }
+    if invite.expires_at != 0 && invite.expires_at <= now {
+        return InviteSessionState::Expired;
+    }
+    if require_bound
+        && !invite.bound_user_ids.iter().any(|id| id == user_id)
+    {
+        return InviteSessionState::Invalid;
+    }
+    InviteSessionState::Valid
+}
+/// Este aparelho tem OUTRO convite vigente vinculado? (reentrar
+/// com convite valido nao perde push/sessao pelo que venceu)
+fn invite_other_valid_bound(
+    data: &PersistedData,
+    user_id: &str,
+    except_hash: &str,
+    now: i64,
+) -> bool {
+    data.invites.iter().any(|i| {
+        !stored_hash_eq(&i.code_hash, except_hash)
+            && !i.revoked
+            && (i.expires_at == 0 || i.expires_at > now)
+            && i.bound_user_ids.iter().any(|id| id == user_id)
+    })
+}
+
+/// Derruba sessoes vivas por client_id EXATO (item 1), reconferindo
+/// apelido/aparelho/dono sob a trava de clientes: sessao que virou
+/// dono (owner_login) ou trocou de identidade no meio nao cai, e
+/// outra sessao do mesmo aparelho com senha normal fica.
+async fn disconnect_clients_by_id(
+    state: &SharedState,
+    targets: &[(String, String, String)], // (client_id, apelido, user_id)
+    notice: String,
+) -> usize {
+    if targets.is_empty() {
+        return 0;
+    }
+    let notice: Arc<String> = Arc::new(notice);
+    let mut senders: Vec<SenderParts> = Vec::new();
+    let mut target_names: Vec<String> = Vec::new();
+    {
+        let mut clients = state.clients.lock().await;
+        let mut gone: Vec<String> = Vec::new();
+        for (client_id, name, user_id) in targets {
+            if let Some(c) = clients.get_mut(client_id) {
+                if !c.presence.is_owner
+                    && !c.presence.name.is_empty()
+                    && profile_key(&c.presence.name)
+                        == profile_key(name)
+                    && &c.presence.user_id == user_id
+                {
+                    senders.push(c.sender());
+                    target_names.push(c.presence.name.clone());
+                    clear_voice_presence(c);
+                    c.presence.name = String::new();
+                    gone.push(client_id.clone());
+                }
+            }
+        }
+        if gone.is_empty() {
+            return 0;
+        }
+        {
+            let mut revoked = lock_std(&state.revoked_clients);
+            for id in &gone {
+                revoked.insert(id.clone());
+                // ficha sai junto: varredura seguinte nao
+                // rederruba nem recorta push de quem reinscreveu
+                clear_pending(state, id);
+            }
+        }
+        purge_watching(&mut clients, &gone);
+    }
+    state.revoke_epoch.fetch_add(1, Ordering::Relaxed);
+    for sender in &senders {
+        let _ = sender.enqueue(notice.clone());
+    }
+    spawn_close_after_notice(senders.clone());
+    end_dm_calls_for_names(state, &target_names, "encerrada").await;
+    broadcast_presence(state).await;
+    senders.len()
+}
+
+/// Item 1 (pos-2.33.0): convite que expira encerra a sessao ja
+/// conectada. Antes so a ESCRITA era barrada no commit —
+/// historico/busca/mencoes, broadcast, presenca, voz/
+/// sinalizacao e push seguiam por tempo indeterminado.
+/// Varredura periodica (save_loop, ~500 ms): sessao viva ou
+/// hello em andamento com convite vencido/revogado/
+/// desvinculado cai com aviso; push dos aparelhos vinculados
+/// e cortado uma vez por convite vencido (expiry_swept),
+/// inclusive de quem esta offline. Nao cai: dono provado,
+/// sessao com senha normal (sem hash de convite) e aparelho
+/// vinculado a outro convite vigente (esse so perde a sessao
+/// do convite morto; push e reentrada ficam). O evento
+/// seguinte de quem venceu tambem encerra na hora, sem
+/// esperar a varredura (handle_event).
+async fn expire_invite_sessions(state: &SharedState) {
+    if is_shutting_down(state) {
+        return;
+    }
+    // candidatas: fichas (vivas ou hello) com convite, sem dono
+    let candidates: Vec<(String, String, String, String, bool)> = {
+        let map = lock_std(&state.pending_sessions);
+        map.iter()
+            .filter(|(_, p)| !p.invite_hash.is_empty()
+                && !p.is_owner_candidate)
+            .map(|(id, p)| (id.clone(), p.name.clone(),
+                            p.user_id.clone(), p.invite_hash.clone(),
+                            p.authed))
+            .collect()
+    };
+    let now = now_ms();
+    let mut dead_authed: Vec<(String, String, String, bool)> = Vec::new();
+    let mut dead_pending: Vec<(String, bool)> = Vec::new();
+    let mut push_user_ids: HashSet<String> = HashSet::new();
+    let mut swept_changed = false;
+    {
+        let mut data = state.data.lock().await;
+        // convite vencido ainda nao varrido: corta push dos
+        // vinculados uma vez (mesmo offline), marca e grava
+        let expired_ids: Vec<String> = data.invites.iter()
+            .filter(|i| !i.expiry_swept
+                && i.expires_at != 0 && i.expires_at <= now)
+            .map(|i| i.id.clone()).collect();
+        if candidates.is_empty() && expired_ids.is_empty() {
+            return;
+        }
+        for (client_id, name, user_id, invite_hash, authed)
+            in &candidates
+        {
+            // hello em andamento ainda nao vinculou: nao exigir
+            // vinculo, so vigencia
+            let st = invite_session_state(
+                &data, invite_hash, user_id, *authed, now);
+            if st == InviteSessionState::Valid {
+                continue;
+            }
+            let expired = st == InviteSessionState::Expired;
+            if *authed {
+                dead_authed.push((client_id.clone(), name.clone(),
+                                  user_id.clone(), expired));
+                if !is_known_owner_name(&data, name)
+                    && !invite_other_valid_bound(
+                        &data, user_id, invite_hash, now)
+                {
+                    push_user_ids.insert(user_id.clone());
+                }
+            } else {
+                dead_pending.push((client_id.clone(), expired));
+            }
+        }
+        for invite_id in expired_ids {
+            let Some(invite) = data.invites.iter_mut()
+                .find(|i| i.id == invite_id) else { continue };
+            invite.expiry_swept = true;
+            swept_changed = true;
+            if invite.revoked {
+                continue; // revogacao ja cortou sessao e push
+            }
+            let code_hash = invite.code_hash.clone();
+            let bound = invite.bound_user_ids.clone();
+            for user_id in bound {
+                let owner_name = data.known_users.values()
+                    .filter(|u| u.user_id == user_id)
+                    .any(|u| is_known_owner_name(&data, &u.name));
+                if !owner_name
+                    && !invite_other_valid_bound(
+                        &data, &user_id, &code_hash, now)
+                {
+                    push_user_ids.insert(user_id);
+                }
+            }
+        }
+        if swept_changed {
+            mark_dirty_now(state);
+        }
+    }
+    if !push_user_ids.is_empty() {
+        // sessao viva protegida (senha normal, dono ou convite
+        // vigente) com o mesmo apelido/aparelho nao perde o
+        // push por causa da sessao morta de outro aparelho
+        let dead_ids: HashSet<&str> = dead_authed.iter()
+            .map(|(id, _, _, _)| id.as_str()).collect();
+        let (protected_names, protected_users):
+            (HashSet<String>, HashSet<String>) = {
+            let map = lock_std(&state.pending_sessions);
+            let mut names = HashSet::new();
+            let mut users = HashSet::new();
+            for (id, p) in map.iter() {
+                if p.authed && !dead_ids.contains(id.as_str())
+                    && (p.invite_hash.is_empty()
+                        || p.is_owner_candidate
+                        || candidates.iter().any(|c| {
+                            &c.0 == id
+                                && !dead_authed.iter()
+                                    .any(|d| &d.0 == id)
+                        }))
+                {
+                    names.insert(profile_key(&p.name));
+                    users.insert(p.user_id.clone());
+                }
+            }
+            (names, users)
+        };
+        let eligible: Vec<String> = {
+            let data = state.data.lock().await;
+            push_user_ids.into_iter().filter(|user_id| {
+                !protected_users.contains(user_id)
+                    && !data.known_users.values()
+                        .filter(|u| &u.user_id == user_id)
+                        .any(|u| protected_names
+                            .contains(&profile_key(&u.name)))
+            }).collect()
+        };
+        if !eligible.is_empty() {
+            let mut data = state.data.lock().await;
+            if cut_push_for_user_ids(&mut data, &eligible) {
+                mark_dirty_now(state);
+            }
+        }
+    }
+    // derruba agrupando pelo motivo do aviso
+    for expired in [true, false] {
+        let notice = if expired {
+            serde_json::json!({
+                "event": "session_revoked",
+                "code": "invite_expired",
+                "message": "O convite deste aparelho expirou. Entre com a senha do servidor ou peça um convite novo.",
+            }).to_string()
+        } else {
+            serde_json::json!({
+                "event": "session_revoked",
+                "code": "invite_revoked",
+                "message": "O convite deste aparelho foi revogado pelo dono. Entre com a senha do servidor ou peça um convite novo.",
+            }).to_string()
+        };
+        let targets: Vec<(String, String, String)> = dead_authed
+            .iter().filter(|(_, _, _, e)| *e == expired)
+            .map(|(id, name, user_id, _)| {
+                (id.clone(), name.clone(), user_id.clone())
+            }).collect();
+        disconnect_clients_by_id(state, &targets, notice.clone()).await;
+        let pending_ids: HashSet<String> = dead_pending.iter()
+            .filter(|(_, e)| *e == expired)
+            .map(|(id, _)| id.clone()).collect();
+        if !pending_ids.is_empty() {
+            // a ficha pendente nao carrega o client_id no
+            // criterio: casa pela identidade exata das mortas
+            // (hello duplicado com o mesmo convite morto cai
+            // junto, que e o desejado)
+            disconnect_pending_where(state, "", &notice, |p| {
+                !p.authed && candidates.iter().any(|c| {
+                    pending_ids.contains(&c.0)
+                        && c.1 == p.name && c.2 == p.user_id
+                        && c.3 == p.invite_hash
+                })
+            });
+            for id in &pending_ids {
+                clear_pending(state, id);
+            }
+        }
+    }
+}
+
 /// Alvo de kick/ban/unban: target_id de uma sessão online (client_id da
 /// presença, como nas outras ações do dono) OU name + user_id direto
 /// (serve para quem está offline, ex.: desbanir). Devolve (apelido, user_id).
@@ -17004,27 +17470,73 @@ fn push_vapid_accepted(client_key: &str, current_key: &str) -> bool {
 fn cut_push_for_name(data: &mut PersistedData, name: &str) -> bool {
     data.push_subs.remove(&profile_key(name)).is_some()
 }
-/// Idem p/ identidade (apelido + apelidos conhecidos do aparelho).
+/// Item 25 (pos-2.33.0): inscricao orfa = apelido sem nenhum
+/// conhecido (known_users) e sem protecao (dono/codigo/cargo —
+/// esses nunca sao podados dos conhecidos; se sumiram, e dado
+/// inconsistente e a inscricao fica). Orfa nao tem dono
+/// identificavel: era assim que apelido podado mantinha push
+/// recebendo previa depois de ban/reset/convite revogado, sem
+/// caminho p/ o corte por identidade acha-la.
+fn cut_orphan_push_subs(data: &mut PersistedData) -> bool {
+    let known: HashSet<String> = data.known_users.values()
+        .map(|u| profile_key(&u.name)).collect();
+    let before = data.push_subs.len();
+    data.push_subs.retain(|key, _| {
+        known.contains(key)
+            || data.owner_names.contains(key)
+            || data.user_roles.contains_key(key)
+            || data.profiles.get(key)
+                .map(|p| p.pin_hash.is_some()).unwrap_or(false)
+    });
+    data.push_subs.len() != before
+}
+
+/// Corte p/ aparelhos (user_ids): apelidos conhecidos deles,
+/// inscricoes gravadas com esse user_id em QUALQUER apelido
+/// (item 25: nao depende de known_users) e inscricoes orfas.
+/// Quem volta legitimamente reinscreve no welcome — inclusive
+/// o dono de uma orfa legitima podada, que so perde o push
+/// ate a proxima entrada (tradeoff do item 25).
+fn cut_push_for_user_ids(
+    data: &mut PersistedData,
+    user_ids: &[String],
+) -> bool {
+    let ids: HashSet<&str> = user_ids.iter()
+        .map(|id| id.as_str()).filter(|id| !id.is_empty()).collect();
+    let mut cut = false;
+    if !ids.is_empty() {
+        let keys: Vec<String> = data.known_users.values()
+            .filter(|u| ids.contains(u.user_id.as_str()))
+            .map(|u| profile_key(&u.name)).collect();
+        for key in &keys {
+            cut |= data.push_subs.remove(key).is_some();
+        }
+        for list in data.push_subs.values_mut() {
+            let before = list.len();
+            list.retain(|sub| !ids.contains(sub.user_id.as_str()));
+            cut |= list.len() != before;
+        }
+        let before = data.push_subs.len();
+        data.push_subs.retain(|_, list| !list.is_empty());
+        cut |= data.push_subs.len() != before;
+    }
+    cut |= cut_orphan_push_subs(data);
+    cut
+}
+
+/// Idem p/ identidade (apelido + aparelho + orfas, item 25).
 fn cut_push_for_identity(
     data: &mut PersistedData,
     name: &str,
     user_id: &str,
 ) -> bool {
-    let mut keys: Vec<String> = vec![profile_key(name)];
-    if !user_id.is_empty() {
-        for u in data.known_users.values() {
-            if u.user_id == user_id {
-                let key = profile_key(&u.name);
-                if !keys.contains(&key) {
-                    keys.push(key);
-                }
-            }
-        }
-    }
     let mut cut = false;
-    for key in &keys {
-        cut |= data.push_subs.remove(key).is_some();
+    let key = profile_key(name);
+    if !key.is_empty() {
+        cut |= data.push_subs.remove(&key).is_some();
     }
+    let ids = [user_id.to_string()];
+    cut |= cut_push_for_user_ids(data, &ids);
     cut
 }
 /// Troca da senha de dono: so inscricao provada de dono cai
@@ -19641,6 +20153,12 @@ struct Session {
     is_owner: bool,
     /// hash do convite usado no hello (vazio = senha/sem senha)
     invite_hash: String,
+    /// item 1 (pos-2.33.0): prazo do convite desta sessao
+    /// (0 = nunca expira/sem convite). O evento seguinte ao
+    /// vencimento encerra a sessao na hora, sem esperar a
+    /// varredura — leitura/busca/voz nao seguem com convite
+    /// vencido so porque a escrita ja era barrada no commit.
+    invite_expires_at_ms: i64,
     /// provou o segredo do aparelho para o user_id desta sessão
     /// (ou acabou de receber um): sem isso, nada de editar/apagar/
     /// reagir como o dono daquele user_id (2.6.0)
@@ -20119,6 +20637,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
             authed: false,
             is_owner: false,
             invite_hash: String::new(),
+            invite_expires_at_ms: 0,
             device_verified: false,
             recent_msgs: Vec::new(),
             recent_admin: Vec::new(),
@@ -20834,16 +21353,12 @@ async fn handle_invite_revoke(state: &SharedState, s: &Session, v: &serde_json::
                 let bound = invite.bound_user_ids.clone();
                 let code_hash = invite.code_hash.clone();
                 let shown = invite_public_json(invite, now);
-                // item 1: push dos aparelhos vinculados cai junto
-                // (revogar de novo tenta de novo, igual as sessoes)
-                let mut push_cut = false;
-                let bound_names: Vec<String> = data.known_users
-                    .values()
-                    .filter(|u| bound.iter().any(|id| id == &u.user_id))
-                    .map(|u| u.name.clone()).collect();
-                for bound_name in &bound_names {
-                    push_cut |= cut_push_for_name(&mut data, bound_name);
-                }
+                // item 1 + item 25: push dos aparelhos vinculados
+                // cai junto, mesmo com apelido podado dos
+                // conhecidos (revogar de novo tenta de novo,
+                // igual as sessoes)
+                let push_cut =
+                    cut_push_for_user_ids(&mut data, &bound);
                 if push_cut {
                     mark_dirty_now(state);
                 }
@@ -21589,10 +22104,12 @@ async fn handle_event(
                 .map(|d| d.hash.clone());
             let decision =
                 decide_device_identity(stored.as_deref(), &presented_secret);
-            // item 16: lapide com concessao valida p/ este
-            // apelido reivindica; sem ela, identidade nova
+            // item 16 + item 9: lapide com concessao valida p/
+            // este apelido NESTE navegador reivindica; sem ela,
+            // identidade nova
             let tombstoned = decision == DeviceIdentity::Claim
-                && device_claim_blocked(&data, &user_id, &name, now);
+                && device_claim_blocked(
+                    &data, &user_id, &name, &s.user_agent, now);
             match decision {
                 DeviceIdentity::Verified => {
                     (user_id, None, false, decision, false)
@@ -21681,6 +22198,16 @@ async fn handle_event(
         s.is_owner = is_owner;
         s.invite_hash = invite_pending.as_deref()
             .map(invite_code_hash).unwrap_or_default();
+        // item 1 (pos-2.33.0): prazo do convite na sessao p/ o
+        // vencimento encerrar esta sessao no evento seguinte
+        s.invite_expires_at_ms = if s.invite_hash.is_empty() {
+            0
+        } else {
+            let data = state.data.lock().await;
+            data.invites.iter()
+                .find(|i| stored_hash_eq(&i.code_hash, &s.invite_hash))
+                .map(|i| i.expires_at).unwrap_or(0)
+        };
         s.device_verified = true;
         s.rules_pending.store(false, Ordering::Relaxed); // recalculado abaixo, já com o apelido
         // 2.16.0 (item 16): registra o destinatário ANTES do snapshot
@@ -22049,6 +22576,20 @@ async fn handle_event(
         // aborta sem consumir nada.
         let welcome_msg: Option<ChatMessage>;
         let login_entry: Option<LoginEntry>;
+        // item 9: reivindicacao pos-reset consumida neste hello
+        // vai p/ o registro do dono (quem/quando/aparelho/IP
+        // mascarado) — se quem reivindicou nao era a vitima, o
+        // dono ve na hora e reseta de novo. Conferido antes do
+        // commit; se o commit falhar, nada e registrado (e se
+        // outro hello consumir a concessao no meio, a decisao
+        // de identidade muda e este commit aborta).
+        let reclaim_consumed_pending = issued_device_secret.is_some()
+            && s.user_id == presented_user_id
+            && {
+                let data = state.data.lock().await;
+                data.device_reclaim_grants.contains_key(
+                    &device_secret_hash(&presented_user_id))
+            };
         {
             enum CommitFail {
                 Revoked,
@@ -22056,6 +22597,11 @@ async fn handle_event(
             }
             let commit: Result<(Option<ChatMessage>, LoginEntry), CommitFail> = {
                 let mut data = state.data.lock().await;
+                // item 1: prazo de convite/concessao conferido
+                // com o relogio do COMMIT, nao o do inicio do
+                // hello — snapshot demorado nao resgata convite
+                // que venceu no meio da entrada
+                let commit_now = now_ms();
                 let (_r, senha_now, dono_now) = pending_epochs(state);
                 let cred_changed =
                     (senha_now != hello_senha_epoch && !is_owner)
@@ -22084,7 +22630,8 @@ async fn handle_event(
                 let tombstoned_now =
                     decision_now == DeviceIdentity::Claim
                         && device_claim_blocked(
-                            &data, &presented_user_id, &s.name, now_ms());
+                            &data, &presented_user_id, &s.name,
+                            &s.user_agent, commit_now);
                 // item 4: pin_hash do commit tem que ser o mesmo
                 // que foi conferido no começo do hello (migração de
                 // formato já atualizou hello_pin_hash)
@@ -22100,11 +22647,11 @@ async fn handle_event(
                 {
                     Err(CommitFail::Revoked)
                 } else if let Some(code) = &invite_pending {
-                    match check_invite(&data, code, &s.user_id, now) {
+                    match check_invite(&data, code, &s.user_id, commit_now) {
                         Err((code_err, msg)) =>
                             Err(CommitFail::Invite(code_err, msg)),
                         Ok(_) => match redeem_invite(
-                            &mut data, code, &s.user_id, now)
+                            &mut data, code, &s.user_id, commit_now)
                         {
                             Ok(_) => Ok(()),
                             Err((code_err, msg)) =>
@@ -22204,6 +22751,16 @@ async fn handle_event(
                     return false;
                 }
             }
+        }
+        if reclaim_consumed_pending {
+            // item 9: consumo da reivindicacao registrado p/ o
+            // dono conferir (ver reclaim_consumed_pending)
+            record_owner_action(state, owner_log_entry(
+                s, "device_reclaim", &s.name.clone(), &s.user_id.clone(),
+                &format!(
+                    "identidade reivindicada apos reset do dono (aparelho {}, IP {})",
+                    summarize_user_agent(&s.user_agent),
+                    mask_ip(&s.ip)))).await;
         }
         // item 75: boas-vindas em canal cheio (não gravada) entra no
         // snapshot de quem chegou, igual ao aviso ao vivo dos outros.
@@ -22560,6 +23117,62 @@ async fn handle_event(
         return true; // qualquer outro evento exige hello antes
     }
 
+    // Item 1 (pos-2.33.0): sessao de convite vencido/revogado/
+    // desvinculado encerra no evento seguinte — leitura,
+    // busca, mencoes, voz e sinalizacao nao seguem so porque
+    // a escrita ja era barrada no commit. Dono provado nao cai
+    // por convite; owner_login passa (provar a senha de dono
+    // resgata a sessao; a varredura continua valendo p/ quem
+    // nao provar). Sessao com senha normal nao tem hash aqui.
+    if !s.is_owner && event != "owner_login"
+        && !s.invite_hash.is_empty()
+    {
+        let now = now_ms();
+        let state_now = if s.invite_expires_at_ms != 0
+            && s.invite_expires_at_ms <= now
+        {
+            InviteSessionState::Expired
+        } else {
+            let data = state.data.lock().await;
+            invite_session_state(
+                &data, &s.invite_hash, &s.user_id, true, now)
+        };
+        if state_now != InviteSessionState::Valid {
+            let expired = state_now == InviteSessionState::Expired;
+            lock_std(&state.revoked_clients)
+                .insert(s.client_id.clone());
+            clear_pending(state, &s.client_id);
+            {
+                let mut clients = state.clients.lock().await;
+                if let Some(c) = clients.get_mut(&s.client_id) {
+                    clear_voice_presence(c);
+                    c.presence.name = String::new();
+                }
+                purge_watching(
+                    &mut clients,
+                    std::slice::from_ref(&s.client_id));
+            }
+            s.authed = false;
+            send_and_close(state, &s.client_id, serde_json::json!({
+                "event": "session_revoked",
+                "code": if expired {
+                    "invite_expired"
+                } else {
+                    "invite_revoked"
+                },
+                "message": if expired {
+                    "O convite deste aparelho expirou. Entre com a senha do servidor ou peça um convite novo."
+                } else {
+                    "O convite deste aparelho foi revogado pelo dono. Entre com a senha do servidor ou peça um convite novo."
+                },
+            }).to_string()).await;
+            end_dm_calls_for_names(
+                state, std::slice::from_ref(&s.name), "encerrada").await;
+            broadcast_presence(state).await;
+            return false;
+        }
+    }
+
     match event {
         "ping" => {
             send_direct(
@@ -22654,6 +23267,16 @@ async fn handle_event(
             };
             if session_commit_revoked(state, &data, s) {
                 return false;
+            }
+            // item 8 (pos-2.33.0): castigo/regras que cairam
+            // entre a moderacao (await) e este commit barram a
+            // mensagem — antes so o inicio conferia e ela
+            // postava atras do castigo. Texto volta no restore.
+            if participation_commit_blocked(&data, s) {
+                send_direct(state, &s.client_id, err_json_restore(
+                    "Você não pode enviar mensagens agora (regras pendentes ou castigo).",
+                    restore()));
+                return true;
             }
             let channel = data.channels.iter()
                 .find(|c| c.id == channel_id).cloned();
@@ -25089,6 +25712,15 @@ async fn handle_event(
                 if session_commit_revoked(state, &data, s) {
                     return false;
                 }
+                // item 8 (pos-2.33.0): idem canal — castigo/
+                // regras entre a moderacao e o commit barram a
+                // DM, com o texto de volta no restore
+                if participation_commit_blocked(&data, s) {
+                    send_direct(state, &s.client_id, err_json_restore(
+                        "Você não pode enviar mensagens agora (regras pendentes ou castigo).",
+                        restore()));
+                    return true;
+                }
                 let key = dm_key(&s.name, &to);
                 if !to_online
                     && !data.dms.contains_key(&key)
@@ -25274,11 +25906,11 @@ async fn handle_event(
                 if session_commit_revoked(state, &data, s) {
                     return false;
                 }
-                // calculado antes do empréstimo mutável; o erro só
+                // item 8 (pos-2.33.0): participacao reconferida
+                // sob a trava do commit, igual canal/DM.
+                // Calculado antes do empréstimo mutável; o erro só
                 // sai depois de confirmar que é participante
-                let timed_out = !s.is_owner
-                    && (s.rules_pending.load(Ordering::Relaxed)
-                        || timeout_of_identity(&data, &s.name, &s.user_id, now_ms()).is_some());
+                let timed_out = participation_commit_blocked(&data, s);
                 let key = dm_key(&s.name, &to);
                 let Some(conv) = data.dms.get_mut(&key) else { return true };
                 let Some((mine, other)) = dm_participants(conv, &s.name) else {
@@ -25626,6 +26258,14 @@ async fn handle_event(
         // Campo ausente = lista vazia. Todas as minhas sessões
         // recebem o estado guardado p/ sincronizar os aparelhos.
         "set_notify_prefs" => {
+            // item 10 (pos-2.33.0): castigo/regras pendentes nao
+            // mexem nas preferencias (antes ignorava os dois)
+            if let Some(msg) = participation_block(
+                state, s, "mudar as notificações").await
+            {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
             let list = |field: &str| -> Vec<String> {
                 v.get(field)
                     .and_then(|x| x.as_array())
@@ -25644,6 +26284,16 @@ async fn handle_event(
             prefs.muted_users.retain(|u| profile_key(u) != profile_key(&s.name));
             {
                 let mut data = state.data.lock().await;
+                // item 10: reconfere no commit (castigo/regras
+                // ou revogacao entre o inicio e aqui)
+                if session_commit_revoked(state, &data, s) {
+                    return false;
+                }
+                if participation_commit_blocked(&data, s) {
+                    send_direct(state, &s.client_id, err_json(
+                        "Você não pode mudar as notificações agora (regras pendentes ou castigo)."));
+                    return true;
+                }
                 if prefs.is_empty() {
                     data.notify_prefs.remove(&profile_key(&s.name));
                 } else {
@@ -25665,6 +26315,29 @@ async fn handle_event(
                 .trim().chars().filter(|c| !c.is_control())
                 .take(MAX_GAME_NAME).collect();
             let game = game.trim().to_string();
+            // item 10 (pos-2.33.0): castigo/regras pendentes nao
+            // anunciam jogo (antes ignorava os dois) — e o jogo
+            // velho sai da presenca, sem aviso em rajada (o app
+            // reenvia sozinho; erro aqui viraria spam)
+            if participation_block(state, s, "anunciar o jogo")
+                .await.is_some()
+            {
+                let changed = {
+                    let mut clients = state.clients.lock().await;
+                    match clients.get_mut(&s.client_id) {
+                        Some(c) if !c.presence.game.is_empty() => {
+                            c.presence.game = String::new();
+                            c.presence.game_since_ms = 0;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if changed {
+                    broadcast_presence(state).await;
+                }
+                return true;
+            }
             // item 41: nome do jogo e presenca publica — automod
             // (palavra/link); barrado nao aplica nem avisa em
             // rajada (o cliente reenvia sozinho)
@@ -25673,9 +26346,25 @@ async fn handle_event(
             {
                 return true;
             }
+            // item 10: commit sob dados -> clientes: castigo/
+            // regras/revogacao entre o inicio e aqui nao aplicam
             let changed = {
+                let data = state.data.lock().await;
+                if session_commit_revoked(state, &data, s) {
+                    return false;
+                }
+                let blocked = participation_commit_blocked(&data, s);
                 let mut clients = state.clients.lock().await;
                 match clients.get_mut(&s.client_id) {
+                    Some(c) if blocked => {
+                        if c.presence.game.is_empty() {
+                            false
+                        } else {
+                            c.presence.game = String::new();
+                            c.presence.game_since_ms = 0;
+                            true
+                        }
+                    }
                     Some(c) if c.presence.game != game => {
                         c.presence.game_since_ms = if game.is_empty() { 0 } else { now_ms() };
                         c.presence.game = game;
@@ -25733,7 +26422,7 @@ async fn handle_event(
                 }
                 let count = upsert_push_sub(&mut data, &s.name, PushSub {
                     endpoint, p256dh, auth, created_at: now_ms(),
-                    owner_proven: s.is_owner,
+                    owner_proven: s.is_owner, user_id: s.user_id.clone(),
                 });
                 mark_dirty(state);
                 count
@@ -27236,23 +27925,12 @@ async fn handle_event(
                                 reason: reason.clone(),
                             },
                         );
-                        // item 16: push nao continua entregando previa
-                        // de DM/mencao no aparelho banido — inscricoes
-                        // do apelido e dos apelidos conhecidos deste
-                        // aparelho saem (voltar/desbanir reinscreve)
-                        let mut push_names: Vec<String> =
-                            vec![profile_key(&target_name)];
-                        for u in data.known_users.values() {
-                            if u.user_id == target_user_id {
-                                let key = profile_key(&u.name);
-                                if !push_names.contains(&key) {
-                                    push_names.push(key);
-                                }
-                            }
-                        }
-                        for key in &push_names {
-                            data.push_subs.remove(key);
-                        }
+                        // item 16 + item 25: push nao continua
+                        // entregando previa de DM/mencao no aparelho
+                        // banido — apelido, aparelhos e orfas saem
+                        // (voltar/desbanir reinscreve)
+                        cut_push_for_identity(
+                            &mut data, &target_name, &target_user_id);
                         push_owner_log(
                             &mut data,
                             owner_log_entry(s, "ban", &target_name, &target_user_id, &reason),
@@ -27554,7 +28232,7 @@ async fn handle_event(
                                 return true;
                             }
                         };
-                    let removed = {
+                    let (removed, reclaim_ttl_ms) = {
                         let mut data = state.data.lock().await;
                         // item 20: revogacao reconferida no commit
                         if session_commit_revoked(state, &data, s)
@@ -27566,11 +28244,11 @@ async fn handle_event(
                             return true;
                         }
                         let had = data.device_secrets.remove(&target_user_id).is_some();
-                        // item 16: lapide + janela de 15 min
-                        // vinculada ao apelido — quem conhece o
-                        // user_id publico nao reivindica antes
-                        // da vitima, nem com outro apelido
-                        grant_device_reclaim(
+                        // item 16 + item 9: lapide + janela
+                        // vinculada a apelido/codigo/aparelho
+                        // conhecido — quem conhece o user_id
+                        // publico nao reivindica antes da vitima
+                        let reclaim_ttl_ms = grant_device_reclaim(
                             &mut data, &target_user_id,
                             &target_name, now_ms());
                         // item 1: push cai junto do segredo —
@@ -27587,7 +28265,7 @@ async fn handle_event(
                                 "resgate sem segredo registrado: sessões derrubadas pelo dono"
                             }));
                         mark_dirty_now(state);
-                        had
+                        (had, reclaim_ttl_ms)
                     };
                     {
                         // item 14: sem segredo registrado tambem
@@ -27626,8 +28304,9 @@ async fn handle_event(
                             "disconnected_sessions": disconnected,
                             "message": if removed {
                                 format!(
-                                    "Segredo do aparelho de {} resetado. A pessoa tem 15 minutos para entrar de novo com o mesmo apelido e receber um novo; depois disso, resete de novo.",
-                                    target_name)
+                                    "Segredo do aparelho de {} resetado. A pessoa tem {} minutos para entrar de novo com o mesmo apelido, no mesmo navegador, e receber um novo; depois disso, resete de novo.",
+                                    target_name,
+                                    (reclaim_ttl_ms / 60_000).max(1))
                             } else {
                                 format!(
                                     "{} não tinha segredo registrado; as sessões do apelido foram derrubadas mesmo assim.",
@@ -29498,38 +30177,70 @@ async fn handle_event(
                             return true;
                         }
                     };
-                    // item 20: revogacao reconferida no commit
-                    {
-                        let data = state.data.lock().await;
-                        if session_commit_revoked(state, &data, s)
-                                || !moderator_action_allowed(
-                            &data, &s.name, s.is_owner, action)
-                        {
-                            send_direct(state, &s.client_id, err_json(
-                                MODERATOR_PERMISSION_LOST));
-                            return true;
-                        }
-                    }
                     let notice = serde_json::json!({
                         "event": "owner_notice", "action": "disconnect",
                         "message": format!("{} (dono) derrubou esta conexão. Você pode entrar de novo.", s.name),
                     }).to_string();
                     let notice: Arc<String> = Arc::new(notice);
                     // derruba só esta sessão (não o apelido inteiro)
+                    // Item 24 (pos-2.33.0): alvo reconferido sob
+                    // as travas do commit (dados -> clientes) —
+                    // antes o snapshot inicial era conferido e a
+                    // aplicacao derrubava quem estivesse no
+                    // client_id ms depois, inclusive quem acabou
+                    // de provar ser dono (owner_login) ou trocou
+                    // de identidade. Recusa aqui nao revoga, nao
+                    // registra e nao responde ok.
                     let mut targets = Vec::new();
-                    {
-                        let mut clients = state.clients.lock().await;
-                        if let Some(c) = clients.get_mut(target_id) {
-                            targets.push(c.sender());
-                            clear_voice_presence(c);
-                            c.presence.name = String::new();
+                    let refusal: Option<&'static str> = {
+                        let data = state.data.lock().await;
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            Some(MODERATOR_PERMISSION_LOST)
+                        } else {
+                            let mut clients =
+                                state.clients.lock().await;
+                            let applied = match clients
+                                .get_mut(target_id)
+                            {
+                                Some(c) if c.presence.is_owner => {
+                                    Err("Não dá para fazer isso com o dono do servidor.")
+                                }
+                                Some(c)
+                                    if !c.presence.name.is_empty()
+                                    && profile_key(&c.presence.name)
+                                        == profile_key(&target_name)
+                                    && c.presence.user_id
+                                        == target_user_id =>
+                                {
+                                    targets.push(c.sender());
+                                    clear_voice_presence(c);
+                                    c.presence.name = String::new();
+                                    Ok(())
+                                }
+                                _ => Err("Sessão não encontrada (talvez já tenha caído)."),
+                            };
+                            match applied {
+                                Ok(()) => {
+                                    purge_watching(
+                                        &mut clients,
+                                        std::slice::from_ref(
+                                            &target_id.to_string()),
+                                    );
+                                    lock_std(&state.revoked_clients)
+                                        .insert(target_id.to_string());
+                                    None
+                                }
+                                Err(msg) => Some(msg),
+                            }
                         }
-                        purge_watching(
-                            &mut clients,
-                            std::slice::from_ref(&target_id.to_string()),
-                        );
+                    };
+                    if let Some(msg) = refusal {
+                        send_direct(state, &s.client_id, err_json(msg));
+                        return true;
                     }
-                    lock_std(&state.revoked_clients).insert(target_id.to_string());
                     for sender in targets {
                         let _ = sender.enqueue(notice.clone());
                         spawn_close_after_notice(vec![sender]);
@@ -32124,7 +32835,7 @@ mod tests {
             endpoint: "https://fcm.googleapis.com/fcm/send/x".into(),
             p256dh: b64url_encode(&ua_public),
             auth: b64url_encode(&auth),
-            created_at: 0, owner_proven: false,
+            created_at: 0, owner_proven: false, user_id: String::new(),
         };
         let payload = br#"{"title":"oi","body":"teste"}"#;
         let body = push_encrypt(&sub, payload).unwrap();
@@ -32161,11 +32872,11 @@ mod tests {
         data.vapid_private = Some("segredo-vapid".into());
         data.push_subs.insert("bia".into(), vec![PushSub {
             endpoint: "https://fcm.googleapis.com/x".into(),
-            p256dh: "chave".into(), auth: "auth".into(), created_at: 0, owner_proven: false,
+            p256dh: "chave".into(), auth: "auth".into(), created_at: 0, owner_proven: false, user_id: String::new(),
         }]);
         data.push_subs.insert("rafa".into(), vec![PushSub {
             endpoint: "https://fcm.googleapis.com/y".into(),
-            p256dh: "chave".into(), auth: "auth".into(), created_at: 0, owner_proven: false,
+            p256dh: "chave".into(), auth: "auth".into(), created_at: 0, owner_proven: false, user_id: String::new(),
         }]);
         let backup = sanitized_backup(&data).to_string();
         assert!(!backup.contains("segredo-vapid"));
@@ -32368,7 +33079,7 @@ mod tests {
         let mut data = default_data();
         let sub = |endpoint: &str| PushSub {
             endpoint: endpoint.into(), p256dh: "x".into(),
-            auth: "y".into(), created_at: 0, owner_proven: false,
+            auth: "y".into(), created_at: 0, owner_proven: false, user_id: String::new(),
         };
         upsert_push_sub(&mut data, "Bia", sub("https://push.example/1"));
         upsert_push_sub(&mut data, "Ze", sub("https://push.example/2"));
@@ -32561,6 +33272,7 @@ mod tests {
             client_id: "c-teste".into(), user_id: user_id.into(),
             name: name.into(), ip: String::new(), user_agent: String::new(),
             authed: true, is_owner, invite_hash: String::new(),
+            invite_expires_at_ms: 0,
             device_verified: true,
             recent_msgs: Vec::new(), recent_admin: Vec::new(),
             recent_announcements: Vec::new(),
@@ -33125,7 +33837,7 @@ mod tests {
         for key in ["rafael", "bia"] {
             data.push_subs.insert(key.into(), vec![PushSub {
                 endpoint: "https://fcm.googleapis.com/x".into(),
-                p256dh: "chave".into(), auth: "auth".into(), created_at: 0, owner_proven: false,
+                p256dh: "chave".into(), auth: "auth".into(), created_at: 0, owner_proven: false, user_id: String::new(),
             }]);
         }
         let reply_rafael = ReplyRef {
@@ -34503,7 +35215,7 @@ mod tests {
         let mut data = default_data();
         let sub = |auth: &str| PushSub {
             endpoint: "https://push.exemplo.com/abc".into(),
-            p256dh: "chave".into(), auth: auth.into(), created_at: 1, owner_proven: false,
+            p256dh: "chave".into(), auth: auth.into(), created_at: 1, owner_proven: false, user_id: String::new(),
         };
         assert_eq!(upsert_push_sub(&mut data, "Bia", sub("a1")), 1);
         assert_eq!(upsert_push_sub(&mut data, "Leo", sub("a2")), 0);
@@ -34742,7 +35454,7 @@ mod tests {
                 vec![PushSub {
                     endpoint: format!("https://push.exemplo/{}", i),
                     p256dh: "k".into(), auth: "a".into(),
-                    created_at: 0, owner_proven: false,
+                    created_at: 0, owner_proven: false, user_id: String::new(),
                 }]);
         }
         let targets = push_mention_targets(
@@ -35880,7 +36592,7 @@ mod tests {
             code_hash: invite_code_hash("FST-TESTE"), created_by: "Rafa".into(),
             created_at: now, expires_at: now + 30 * day,
             max_uses: 0, uses: 0, revoked: false,
-            bound_user_ids: vec![],
+            bound_user_ids: vec![], expiry_swept: false,
         });
         normalize_data(&mut data, now);
         assert_eq!(data.invites[0].expires_at, now + 30 * day);
@@ -36094,7 +36806,7 @@ mod tests {
         let count = upsert_push_sub(&mut data, "Rafa", PushSub {
             endpoint: "https://fcm.googleapis.com/x".into(),
             p256dh: "chave".into(), auth: "auth".into(),
-            created_at: 0, owner_proven: true,
+            created_at: 0, owner_proven: true, user_id: String::new(),
         });
         assert_eq!(count, 1);
         assert!(data.push_subs["rafa"][0].owner_proven);
@@ -36102,7 +36814,7 @@ mod tests {
         upsert_push_sub(&mut data, "Rafa", PushSub {
             endpoint: "https://fcm.googleapis.com/x".into(),
             p256dh: "chave".into(), auth: "auth".into(),
-            created_at: 0, owner_proven: false,
+            created_at: 0, owner_proven: false, user_id: String::new(),
         });
         assert!(!data.push_subs["rafa"][0].owner_proven);
     }
@@ -36838,7 +37550,7 @@ mod tests {
             endpoint: "https://fcm.googleapis.com/fcm/send/x".into(),
             p256dh: b64url_encode(&p256_public_bytes(&secret)),
             auth: b64url_encode(&[7u8; 16]),
-            created_at: 0, owner_proven: false,
+            created_at: 0, owner_proven: false, user_id: String::new(),
         };
         assert!(valid_push_sub_keys(&good));
         // 65 bytes com 0x04 mas fora da curva (0,0) e (>= p, >= p)
@@ -36913,23 +37625,383 @@ mod tests {
 
     #[test]
     fn reset_aparelho_janela_vinculada_ao_apelido() {
-        // item 16
+        // item 16 + item 9: sem codigo e sem aparelho conhecido
+        // a janela e a curta (5 min), nao a de 15
         let mut data = default_data();
         store_device_secret(&mut data, "uid-bia", "token", 1_000);
         data.device_secrets.remove("uid-bia");
-        grant_device_reclaim(&mut data, "uid-bia", "Bia", 2_000);
+        let ttl = grant_device_reclaim(&mut data, "uid-bia", "Bia", 2_000);
+        assert_eq!(ttl, DEVICE_RECLAIM_UNBOUND_TTL_MS);
         assert!(device_identity_tombstoned(&data, "uid-bia"));
-        assert!(!device_claim_blocked(&data, "uid-bia", "Bia", 3_000));
+        assert!(!device_claim_blocked(&data, "uid-bia", "Bia", "", 3_000));
         // outro apelido nao reivindica, mesmo com a senha
-        assert!(device_claim_blocked(&data, "uid-bia", "Ze", 3_000));
-        // janela vencida: lapide barra de novo
+        assert!(device_claim_blocked(&data, "uid-bia", "Ze", "", 3_000));
+        // janela curta vencida: lapide barra de novo
         assert!(device_claim_blocked(
-            &data, "uid-bia", "Bia",
-            2_000 + PIN_FIRST_GRANT_TTL_MS + 1));
+            &data, "uid-bia", "Bia", "",
+            2_000 + DEVICE_RECLAIM_UNBOUND_TTL_MS + 1));
         // reivindicou: lapide e concessao saem juntas
         store_device_secret(&mut data, "uid-bia", "novo", 4_000);
         assert!(!device_identity_tombstoned(&data, "uid-bia"));
         assert!(data.device_reclaim_grants.is_empty());
+    }
+
+    #[test]
+    fn reivindicacao_amarrada_codigo_e_aparelho_conhecido() {
+        // item 9 (pos-2.33.0)
+        let chrome = "Mozilla/5.0 (Windows NT 10.0) Chrome/120.0";
+        let firefox = "Mozilla/5.0 (X11; Linux x86_64) Firefox/121.0";
+        let mut data = default_data();
+        data.known_devices.insert("bia".into(), vec![
+            device_fingerprint("uid-bia", chrome),
+        ]);
+        let ttl = grant_device_reclaim(&mut data, "uid-bia", "Bia", 2_000);
+        assert_eq!(ttl, PIN_FIRST_GRANT_TTL_MS);
+        // mesmo navegador conhecido reivindica; outro, nao —
+        // mesmo sabendo apelido + user_id + senha do servidor
+        assert!(!device_claim_blocked(
+            &data, "uid-bia", "Bia", chrome, 3_000));
+        assert!(device_claim_blocked(
+            &data, "uid-bia", "Bia", firefox, 3_000));
+        // codigo pessoal: concessao amarra a impressao dele;
+        // remover/trocar o codigo no meio da janela invalida
+        let mut data = default_data();
+        data.profiles.entry("bia".into()).or_default()
+            .pin_hash = Some("hash-do-codigo".into());
+        let ttl = grant_device_reclaim(&mut data, "uid-bia", "Bia", 2_000);
+        assert_eq!(ttl, PIN_FIRST_GRANT_TTL_MS);
+        assert!(!device_claim_blocked(
+            &data, "uid-bia", "Bia", firefox, 3_000));
+        data.profiles.get_mut("bia").unwrap().pin_hash = None;
+        assert!(device_claim_blocked(
+            &data, "uid-bia", "Bia", firefox, 3_000));
+        // concessao legada (so apelido, sem vinculo) nao vale
+        let mut data = default_data();
+        data.device_secret_tombstones
+            .push(device_secret_hash("uid-bia"));
+        data.device_reclaim_grants.insert(
+            device_secret_hash("uid-bia"),
+            DeviceReclaimGrant {
+                name_key: "bia".into(),
+                expires_at_ms: 2_000 + PIN_FIRST_GRANT_TTL_MS,
+                ..Default::default()
+            });
+        assert!(device_claim_blocked(
+            &data, "uid-bia", "Bia", chrome, 3_000));
+    }
+
+    #[test]
+    fn normalizacao_reivindicacao_marca_changed_e_nao_renova() {
+        // item 23 (pos-2.33.0): prazo absurdo saneado SEM
+        // changed renascia a cada restart
+        let now = 1_800_000_000_000i64;
+        let mut data = default_data();
+        normalize_data(&mut data, now); // assenta o resto
+        data.device_reclaim_grants.insert(
+            device_secret_hash("uid-bia"),
+            DeviceReclaimGrant {
+                name_key: "BIA".into(), // nao canonico
+                expires_at_ms: now + 365 * 24 * 3_600_000,
+                bound: true,
+                pin_fingerprint: pin_fingerprint_of(&data, "bia"),
+                device_fingerprints: vec![
+                    device_fingerprint("uid-bia", "Chrome Windows"),
+                    "lixo".into(),
+                ],
+            });
+        assert!(normalize_data(&mut data, now),
+            "saneamento da concessao tem que marcar changed");
+        let grant = &data.device_reclaim_grants
+            [&device_secret_hash("uid-bia")];
+        assert_eq!(grant.name_key, "bia");
+        assert_eq!(grant.expires_at_ms, now + PIN_FIRST_GRANT_TTL_MS);
+        assert_eq!(grant.device_fingerprints.len(), 1);
+        // segunda passada: prazo nao renova de novo
+        normalize_data(&mut data, now + 60_000);
+        assert_eq!(
+            data.device_reclaim_grants
+                [&device_secret_hash("uid-bia")].expires_at_ms,
+            now + PIN_FIRST_GRANT_TTL_MS);
+        // legada sem vinculo sai na normalizacao, com changed
+        data.device_reclaim_grants.insert(
+            device_secret_hash("uid-ze"),
+            DeviceReclaimGrant {
+                name_key: "ze".into(),
+                expires_at_ms: now + PIN_FIRST_GRANT_TTL_MS,
+                ..Default::default()
+            });
+        assert!(normalize_data(&mut data, now));
+        assert!(!data.device_reclaim_grants
+            .contains_key(&device_secret_hash("uid-ze")));
+    }
+
+    #[test]
+    fn push_corte_identidade_alcanca_orfa_e_user_id() {
+        // item 25 (pos-2.33.0)
+        let sub = |endpoint: &str, user_id: &str| PushSub {
+            endpoint: endpoint.into(), p256dh: "x".into(),
+            auth: "y".into(), created_at: 0, owner_proven: false,
+            user_id: user_id.into(),
+        };
+        let mut data = default_data();
+        remember_known_user(&mut data, "Bia", "uid-bia", 1_000);
+        remember_known_user(&mut data, "Leo", "uid-leo", 1_000);
+        data.owner_names.push("rafa".into());
+        // bia: conhecida; ze: orfa (podado dos conhecidos);
+        // rafa: orfa mas dono protegido; leo: conhecido, mas a
+        // inscricao e do aparelho da Bia (user_id gravado)
+        data.push_subs.insert("bia".into(),
+            vec![sub("https://push.example/bia", "uid-bia")]);
+        data.push_subs.insert("ze".into(),
+            vec![sub("https://push.example/ze", "")]);
+        data.push_subs.insert("rafa".into(),
+            vec![sub("https://push.example/rafa", "")]);
+        data.push_subs.insert("leo".into(),
+            vec![sub("https://push.example/leo", "uid-bia")]);
+        assert!(cut_push_for_identity(&mut data, "Bia", "uid-bia"));
+        assert!(!data.push_subs.contains_key("bia"));
+        assert!(!data.push_subs.contains_key("ze"),
+            "inscricao orfa tem que cair junto");
+        assert!(!data.push_subs.contains_key("leo"),
+            "inscricao do aparelho em outro apelido cai pelo user_id");
+        assert!(data.push_subs.contains_key("rafa"),
+            "orfa de dono protegido fica");
+    }
+
+    #[tokio::test]
+    async fn convite_expirado_varredura_encerra_sessao_e_push() {
+        // item 1 (pos-2.33.0)
+        let now = now_ms();
+        let mut data = default_data();
+        let hash = invite_code_hash("FST-EXPIRADO");
+        data.invites.push(Invite {
+            id: "i1".into(), code_hash: hash.clone(),
+            expires_at: now - 1_000,
+            bound_user_ids: vec!["uid-ze".into(), "uid-caio".into()],
+            ..Default::default()
+        });
+        // Caio tem outro convite vigente: push dele fica
+        data.invites.push(Invite {
+            id: "i2".into(),
+            code_hash: invite_code_hash("FST-VALIDO"),
+            expires_at: now + 3_600_000,
+            bound_user_ids: vec!["uid-caio".into()],
+            ..Default::default()
+        });
+        remember_known_user(&mut data, "Ze", "uid-ze", now);
+        remember_known_user(&mut data, "Bia", "uid-bia", now);
+        remember_known_user(&mut data, "Caio", "uid-caio", now);
+        let sub = |endpoint: &str, user_id: &str| PushSub {
+            endpoint: endpoint.into(), p256dh: "x".into(),
+            auth: "y".into(), created_at: 0, owner_proven: false,
+            user_id: user_id.into(),
+        };
+        data.push_subs.insert("ze".into(),
+            vec![sub("https://push.example/ze", "uid-ze")]);
+        data.push_subs.insert("bia".into(),
+            vec![sub("https://push.example/bia", "uid-bia")]);
+        data.push_subs.insert("caio".into(),
+            vec![sub("https://push.example/caio", "uid-caio")]);
+        let state = test_state(data, "data.json".into());
+        {
+            let mut clients = state.clients.lock().await;
+            let mut ze = test_client("c-ze", "Ze", Some("voz-geral"));
+            ze.presence.user_id = "uid-ze".into();
+            clients.insert("c-ze".into(), ze);
+            let mut bia = test_client("c-bia", "Bia", Some("voz-geral"));
+            bia.presence.user_id = "uid-bia".into();
+            clients.insert("c-bia".into(), bia);
+            let mut dono = test_client("c-dono", "Rafa", None);
+            dono.presence.user_id = "uid-rafa".into();
+            dono.presence.is_owner = true;
+            clients.insert("c-dono".into(), dono);
+        }
+        for (id, name, uid, invite, owner) in [
+            ("c-ze", "Ze", "uid-ze", hash.as_str(), false),
+            ("c-bia", "Bia", "uid-bia", "", false),
+            ("c-dono", "Rafa", "uid-rafa", hash.as_str(), true),
+        ] {
+            register_pending(&state, id);
+            pending_begin_hello(&state, id, name, uid);
+            pending_update(&state, id, |p| {
+                p.authed = true;
+                p.invite_hash = invite.to_string();
+                p.is_owner_candidate = owner;
+            });
+        }
+        expire_invite_sessions(&state).await;
+        {
+            let clients = state.clients.lock().await;
+            assert!(clients["c-ze"].presence.name.is_empty(),
+                "sessao do convite vencido cai");
+            assert!(clients["c-ze"].presence.voice_channel.is_none());
+            assert_eq!(clients["c-bia"].presence.name, "Bia",
+                "senha normal nao cai");
+            assert_eq!(clients["c-dono"].presence.name, "Rafa",
+                "dono nao cai por convite");
+        }
+        assert!(session_revoked(&state, "c-ze"));
+        assert!(!session_revoked(&state, "c-bia"));
+        {
+            let data = state.data.lock().await;
+            assert!(!data.push_subs.contains_key("ze"),
+                "push do convite vencido e cortado");
+            assert!(data.push_subs.contains_key("bia"));
+            assert!(data.push_subs.contains_key("caio"),
+                "outro convite vigente mantem o push");
+            assert!(data.invites[0].expiry_swept);
+        }
+        // reinscreveu (senha/convite novo): varredura nao recorta
+        {
+            let mut data = state.data.lock().await;
+            data.push_subs.insert("ze".into(),
+                vec![sub("https://push.example/ze2", "uid-ze")]);
+        }
+        expire_invite_sessions(&state).await;
+        assert!(state.data.lock().await.push_subs.contains_key("ze"));
+    }
+
+    #[tokio::test]
+    async fn convite_expirado_evento_encerra_leitura_e_dono_fica() {
+        // item 1: request_history com convite vencido fecha a
+        // sessao; dono com o mesmo convite segue
+        let now = now_ms();
+        let mut data = default_data();
+        let hash = invite_code_hash("FST-EXPIRADO");
+        data.invites.push(Invite {
+            id: "i1".into(), code_hash: hash.clone(),
+            expires_at: now - 1_000,
+            bound_user_ids: vec!["uid-ze".into()],
+            ..Default::default()
+        });
+        let state = test_state(data, "data.json".into());
+        let mut ze = test_session("Ze", "uid-ze", false);
+        ze.invite_hash = hash.clone();
+        ze.invite_expires_at_ms = now - 1_000;
+        let v = serde_json::json!({
+            "event": "request_history", "channel_id": "geral",
+        });
+        assert!(!handle_event(
+            &state, &mut ze, &v, &v.to_string(), false).await);
+        assert!(session_revoked(&state, "c-teste"));
+        let mut dono = test_session("Rafa", "uid-rafa", true);
+        dono.client_id = "c-dono".into();
+        dono.invite_hash = hash;
+        dono.invite_expires_at_ms = now - 1_000;
+        let v = serde_json::json!({ "event": "ping" });
+        assert!(handle_event(
+            &state, &mut dono, &v, &v.to_string(), false).await);
+    }
+
+    #[tokio::test]
+    async fn participacao_commit_e_eventos_ignorados_antes() {
+        // itens 8 + 10 (pos-2.33.0): castigo barra no commit e
+        // game_presence/set_notify_prefs nao ignoram mais
+        let mut data = default_data();
+        data.timeouts.insert("bia".into(), TimeoutRecord {
+            name: "Bia".into(), user_id: "uid-bia".into(),
+            until_ms: now_ms() + 600_000,
+            reason: String::new(), by: String::new(),
+        });
+        // DM existente p/ reacao
+        let mut conv = DmConversation {
+            participants: vec!["Bia".into(), "Ze".into()],
+            messages: vec![DmMessage {
+                id: "m1".into(), from: "Ze".into(),
+                from_id: "uid-ze".into(), to: "Bia".into(),
+                content: "oi".into(), timestamp: 1,
+                attachment: None, link_preview: None,
+                edited: false, reactions: vec![], reply_to: None,
+            }],
+            pins: vec![],
+        };
+        conv.participants.sort();
+        data.dms.insert(dm_key("Bia", "Ze"), conv);
+        let state = test_state(data, "data.json".into());
+        {
+            let data = state.data.lock().await;
+            let bia = test_session("Bia", "uid-bia", false);
+            assert!(participation_commit_blocked(&data, &bia));
+            let dono = test_session("Rafa", "uid-rafa", true);
+            assert!(!participation_commit_blocked(&data, &dono));
+            let regras = test_session("Caio", "uid-caio", false);
+            regras.rules_pending.store(true, Ordering::Relaxed);
+            assert!(participation_commit_blocked(&data, &regras));
+        }
+        {
+            let mut clients = state.clients.lock().await;
+            let mut bia = test_client("c-teste", "Bia", None);
+            bia.presence.user_id = "uid-bia".into();
+            bia.presence.game = "Rust".into();
+            clients.insert("c-teste".into(), bia);
+        }
+        let mut bia = test_session("Bia", "uid-bia", false);
+        // mensagem de canal e DM de castigo nao postam
+        for v in [
+            serde_json::json!({ "event": "message",
+                "channel_id": "geral", "content": "oi" }),
+            serde_json::json!({ "event": "dm_message",
+                "to": "Ze", "content": "oi" }),
+            serde_json::json!({ "event": "dm_reaction",
+                "to": "Ze", "message_id": "m1", "emoji": "👍" }),
+            serde_json::json!({ "event": "set_notify_prefs",
+                "muted_users": ["Ze"] }),
+            serde_json::json!({ "event": "game_presence",
+                "game": "Dota" }),
+        ] {
+            assert!(handle_event(
+                &state, &mut bia, &v, &v.to_string(), false).await);
+        }
+        let data = state.data.lock().await;
+        assert!(!data.messages["geral"].iter()
+            .any(|m| m.author == "Bia"));
+        let conv = &data.dms[&dm_key("Bia", "Ze")];
+        assert_eq!(conv.messages.len(), 1);
+        assert!(conv.messages[0].reactions.is_empty());
+        assert!(!data.notify_prefs.contains_key("bia"),
+            "set_notify_prefs de castigo nao grava");
+        drop(data);
+        let clients = state.clients.lock().await;
+        assert!(clients["c-teste"].presence.game.is_empty(),
+            "game_presence de castigo limpa e nao anuncia");
+    }
+
+    #[tokio::test]
+    async fn disconnect_session_reconfere_alvo_no_commit() {
+        // item 24 (pos-2.33.0): alvo que virou dono nao cai;
+        // alvo comum cai
+        let state = test_state(default_data(), "data.json".into());
+        {
+            let mut clients = state.clients.lock().await;
+            let mut alvo = test_client("c-alvo", "Ze", None);
+            alvo.presence.user_id = "uid-ze".into();
+            alvo.presence.is_owner = true; // provou dono no meio
+            clients.insert("c-alvo".into(), alvo);
+        }
+        let mut dono = test_session("Rafa", "uid-rafa", true);
+        let v = serde_json::json!({ "event": "owner_action",
+            "action": "disconnect_session", "client_id": "c-alvo" });
+        assert!(handle_event(
+            &state, &mut dono, &v, &v.to_string(), false).await);
+        {
+            let clients = state.clients.lock().await;
+            assert_eq!(clients["c-alvo"].presence.name, "Ze",
+                "outro dono nao e derrubado");
+        }
+        assert!(!session_revoked(&state, "c-alvo"));
+        // sem ser dono, derruba normalmente
+        {
+            let mut clients = state.clients.lock().await;
+            clients.get_mut("c-alvo").unwrap()
+                .presence.is_owner = false;
+        }
+        assert!(handle_event(
+            &state, &mut dono, &v, &v.to_string(), false).await);
+        {
+            let clients = state.clients.lock().await;
+            assert!(clients["c-alvo"].presence.name.is_empty());
+        }
+        assert!(session_revoked(&state, "c-alvo"));
     }
 
     #[test]

@@ -723,8 +723,12 @@ while ($true) {
       }
     }
   }
+  # Item 17: health do vigia reconhece ngrok alem do
+  # trycloudflare (mesmos formatos que Publicar-Link aceita) -
+  # link ngrok morto sem PID do tunel ficava publicado p/ sempre.
   if (-not $Subida -and ($TunelPid -le 0 -or $tunelExisteNaoConfirmado) -and -not $tunelAvisado -and
-      $LinkEsperado -match '^https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$') {
+      ($LinkEsperado -match '^https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$' -or
+       $LinkEsperado -match '^https://[a-z0-9-]+\.(ngrok-free\.app|ngrok\.app|ngrok\.io)$')) {
     $ciclosSaudeLink++
     if ($ciclosSaudeLink -ge 15) {
       $ciclosSaudeLink = 0

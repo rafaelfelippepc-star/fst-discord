@@ -442,6 +442,30 @@ const CSP_ESPERADA =
   "connect-src 'self' tauri: http://tauri.localhost http: https:; " +
   "object-src 'none'; base-uri 'none'; form-action 'none'; " +
   "frame-ancestors 'none'";
+// Campos perigosos pinados (item 5): a conferencia antiga so
+// olhava meia duzia de campos — beforeBuildCommand (comando no
+// CI), signCommand/installerHooks (comando na assinatura/
+// instalador), externalBin/resources (binario/arquivo extra no
+// instalador), dangerousRemoteDomainIpcAccess e capability com
+// permissao extra passavam e o CI compilava/assinava o que
+// estivesse la. Agora cada nivel do conf so aceita as chaves
+// conhecidas do app (fail-closed: chave nova legitima entra
+// aqui de proposito, revisando o efeito) e o CONTEUDO das
+// capabilities e conferido contra o esperado exato.
+const TAURI_CHAVES = {
+  raiz: ["$schema", "productName", "version", "identifier",
+    "build", "app", "bundle", "plugins"],
+  build: ["frontendDist"],
+  app: ["withGlobalTauri", "windows", "security"],
+  security: ["assetProtocol", "dangerousDisableAssetCspModification",
+    "csp"],
+  bundle: ["active", "targets", "icon", "createUpdaterArtifacts",
+    "windows"],
+  bundleWindows: ["webviewInstallMode", "allowDowngrades", "nsis"],
+  nsis: ["installMode", "languages"],
+  plugins: ["updater"],
+  updater: ["pubkey", "endpoints"],
+};
 function validarSegurancaTauri(j) {
   const erro = (msg) => {
     throw new Error(
@@ -449,6 +473,54 @@ function validarSegurancaTauri(j) {
       "PUBLICAR-ATUALIZACAO.bat (a migracao forca o seguro " +
       "preservando a chave) ou corrija o conf; nada foi compilado.");
   };
+  const soChaves = (obj, permitidas, onde) => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+      erro(`${onde} nao e um objeto`);
+    }
+    for (const chave of Object.keys(obj)) {
+      if (!permitidas.includes(chave)) {
+        erro(`${onde}.${chave} nao e campo conhecido do app ` +
+          "(beforeBuildCommand/signCommand/installerHooks/" +
+          "externalBin/dangerousRemoteDomainIpcAccess e afins " +
+          "nunca entram sem revisao)");
+      }
+    }
+  };
+  soChaves(j, TAURI_CHAVES.raiz, "conf");
+  if (j.$schema !== undefined &&
+      j.$schema !== "https://schema.tauri.app/config/2") {
+    erro("$schema divergente do schema Tauri v2");
+  }
+  if (j.productName !== "FST" ||
+      j.identifier !== "com.fst.discordcaseiro") {
+    erro("productName/identifier divergentes da identidade do app");
+  }
+  soChaves(j.build, TAURI_CHAVES.build, "build");
+  if (j.build.frontendDist !== "../src") {
+    erro("build.frontendDist divergente de ../src (tela local)");
+  }
+  soChaves(j.app, TAURI_CHAVES.app, "app");
+  soChaves(j.bundle, TAURI_CHAVES.bundle, "bundle");
+  soChaves(j.plugins, TAURI_CHAVES.plugins, "plugins");
+  soChaves(j.plugins.updater, TAURI_CHAVES.updater,
+    "plugins.updater");
+  const iconesEsperados = ["icons/32x32.png", "icons/128x128.png",
+    "icons/128x128@2x.png", "icons/icon.ico"];
+  if (JSON.stringify(j.bundle.icon) !==
+      JSON.stringify(iconesEsperados)) {
+    erro("bundle.icon divergente dos icones do app");
+  }
+  // targets inclui nsis (o instalador que o updater entrega) e
+  // so targets conhecidos: sem nsis a release saia sem o
+  // artefato que o latest.json aponta.
+  const targetsConhecidos = ["nsis", "msi", "app", "dmg", "deb",
+    "rpm", "appimage"];
+  if (!j.bundle.targets.includes("nsis") ||
+      !j.bundle.targets.every((t) => targetsConhecidos.includes(t)) ||
+      new Set(j.bundle.targets).size !== j.bundle.targets.length) {
+    erro("bundle.targets sem nsis, com target desconhecido " +
+      "ou repetido");
+  }
   if (j.app.withGlobalTauri !== false) {
     erro("withGlobalTauri nao esta desligado (pagina remota " +
       "veria a API inteira do Tauri, nao so o shim minimo)");
@@ -461,6 +533,7 @@ function validarSegurancaTauri(j) {
   if (!seg || typeof seg !== "object" || Array.isArray(seg)) {
     erro("sem app.security");
   }
+  soChaves(seg, TAURI_CHAVES.security, "app.security");
   if (seg.csp !== CSP_ESPERADA) {
     erro("CSP da tela local ausente/fraca/divergente da esperada");
   }
@@ -481,13 +554,116 @@ function validarSegurancaTauri(j) {
     erro("createUpdaterArtifacts desligado (updater sem artefato)");
   }
   const win = (j.bundle && j.bundle.windows) || {};
+  soChaves(win, TAURI_CHAVES.bundleWindows, "bundle.windows");
   if (win.allowDowngrades !== false) {
     erro("allowDowngrades nao esta desligado");
+  }
+  const webview = win.webviewInstallMode || {};
+  if (webview.type !== "embedBootstrapper" ||
+      webview.silent !== true ||
+      Object.keys(webview).some((k) =>
+        !["type", "silent"].includes(k))) {
+    erro("webviewInstallMode divergente (embedBootstrapper " +
+      "silencioso e o modo do app)");
+  }
+  const nsis = win.nsis || {};
+  soChaves(nsis, TAURI_CHAVES.nsis, "bundle.windows.nsis");
+  if (nsis.installMode !== "currentUser" ||
+      !Array.isArray(nsis.languages) || !nsis.languages.length ||
+      !nsis.languages.every((l) =>
+        typeof l === "string" && /^[A-Za-z-]+$/.test(l))) {
+    erro("nsis divergente (installMode currentUser + linguagens)");
+  }
+}
+// Conteudo das capabilities conferido (item 5): arquivo novo em
+// capabilities/ ou permissao/remote extra num dos dois era
+// compilado pelo CI sem conferencia — a pagina remota ganhava
+// comando que o Rust nao esperava expor. So os dois arquivos
+// conhecidos, com identifier/windows/remote/permissions exatos
+// (descricao/$schema livres). Conf de plataforma
+// (tauri.windows.conf.json e afins) mescla por cima do
+// principal no Tauri: existindo, tambem barra.
+const CAPABILITIES_ESPERADAS = {
+  "default.json": {
+    identifier: "default",
+    windows: ["main", "config"],
+    remote: null,
+    permissions: ["allow-get-config", "allow-save-config",
+      "allow-connect", "allow-verificar-atualizacao-agora"],
+  },
+  "remote-fst.json": {
+    identifier: "remote-fst",
+    windows: ["main"],
+    remote: ["http://localhost:*/*", "http://127.0.0.1:*/*",
+      "https://*.trycloudflare.com/*",
+      "https://*.duckdns.org/*",
+      "https://*.ngrok-free.app/*", "https://*.ngrok.app/*",
+      "https://*.ngrok.io/*"],
+    permissions: ["allow-set-global-shortcuts",
+      "allow-avisar-bandeja", "allow-verificar-atualizacao-agora",
+      "allow-set-game-presence", "allow-set-voice-state",
+      "core:app:allow-version"],
+  },
+};
+function validarCapabilities() {
+  const erro = (msg) => {
+    throw new Error(
+      `capabilities inseguras: ${msg}. Restaure os arquivos de ` +
+      "desktop/src-tauri/capabilities/ do repositorio; " +
+      "nada foi compilado.");
+  };
+  for (const nome of ["tauri.windows.conf.json",
+      "tauri.linux.conf.json", "tauri.macos.conf.json",
+      "tauri.android.conf.json", "tauri.ios.conf.json",
+      "tauri.conf.json5", "Tauri.toml"]) {
+    if (fs.existsSync(path.join(raiz, "desktop/src-tauri", nome))) {
+      erro(`${nome} presente (conf de plataforma mescla por ` +
+        "cima do tauri.conf.json conferido)");
+    }
+  }
+  const pasta = path.join(raiz, "desktop/src-tauri/capabilities");
+  let arquivos = [];
+  try { arquivos = fs.readdirSync(pasta); } catch { /* abaixo */ }
+  const esperado = Object.keys(CAPABILITIES_ESPERADAS).sort();
+  if (JSON.stringify([...arquivos].sort()) !==
+      JSON.stringify(esperado)) {
+    erro(`arquivos ${arquivos.sort().join(", ") || "(nenhum)"} ` +
+      `divergentes dos esperados (${esperado.join(", ")})`);
+  }
+  const mesmoConjunto = (a, b) => Array.isArray(a) &&
+    a.length === b.length &&
+    [...a].sort().every((v, i) => v === [...b].sort()[i]);
+  for (const [nome, esp] of Object.entries(CAPABILITIES_ESPERADAS)) {
+    const rel = `desktop/src-tauri/capabilities/${nome}`;
+    const cap = parseJson(ler(rel), rel);
+    const chaves = Object.keys(cap).filter((k) =>
+      !["$schema", "identifier", "description", "windows",
+        "remote", "permissions"].includes(k));
+    if (chaves.length) {
+      erro(`${nome} com campo desconhecido: ${chaves.join(", ")}`);
+    }
+    if (cap.identifier !== esp.identifier ||
+        !mesmoConjunto(cap.windows, esp.windows) ||
+        !mesmoConjunto(cap.permissions, esp.permissions)) {
+      erro(`${nome} com identifier/windows/permissions ` +
+        "divergentes do esperado");
+    }
+    if (esp.remote === null) {
+      if (cap.remote !== undefined) {
+        erro(`${nome} com remote (tela local nao expoe comando ` +
+          "p/ pagina remota)");
+      }
+    } else if (!cap.remote ||
+        Object.keys(cap.remote).some((k) => k !== "urls") ||
+        !mesmoConjunto(cap.remote.urls, esp.remote)) {
+      erro(`${nome} com remote.urls divergente do esperado`);
+    }
   }
 }
 function validarUpdaterConf(j, donoRepoEsperado) {
   validarEstruturaTauri(j);
   validarSegurancaTauri(j);
+  validarCapabilities();
   validarPubkey(j.plugins.updater.pubkey);
   const repos = j.plugins.updater.endpoints.map(validarEndpoint);
   // TODOS os endpoints, nao so um (item 11): endpoint extra p/
@@ -529,13 +705,44 @@ function tauriMigrado() {
   const j = repairTauriConf(antes);
   j.app = j.app || {};
   j.app.windows = [];
+  // Item 5: campo perigoso/desconhecido nao sobrevive a
+  // migracao (beforeBuildCommand, signCommand, installerHooks,
+  // externalBin, dangerousRemoteDomainIpcAccess, plugin extra
+  // e afins): poda cada nivel p/ as chaves pinadas de
+  // TAURI_CHAVES, preservando pubkey/endpoint/versao. O
+  // validar-updater do CI recusa o mesmo conteudo em tag
+  // manual (sem migracao), entao os dois caminhos convergem.
+  const podar = (obj, permitidas) => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+      return {};
+    }
+    for (const chave of Object.keys(obj)) {
+      if (!permitidas.includes(chave)) delete obj[chave];
+    }
+    return obj;
+  };
+  podar(j, TAURI_CHAVES.raiz);
+  j.productName = "FST";
+  j.identifier = "com.fst.discordcaseiro";
+  j.build = podar(j.build, TAURI_CHAVES.build);
+  j.build.frontendDist = "../src";
+  podar(j.app, TAURI_CHAVES.app);
+  podar(j.bundle, TAURI_CHAVES.bundle);
+  j.bundle.icon = ["icons/32x32.png", "icons/128x128.png",
+    "icons/128x128@2x.png", "icons/icon.ico"];
+  j.plugins = podar(j.plugins, TAURI_CHAVES.plugins);
+  if (j.plugins.updater) {
+    podar(j.plugins.updater, TAURI_CHAVES.updater);
+  }
   // Item 83/41: NSIS sempre presente (updater); target extra que
   // o dono configurou nao e apagado pela migracao.
-  if (!Array.isArray(j.bundle.targets) || !j.bundle.targets.length) {
-    j.bundle.targets = ["nsis"];
-  } else if (!j.bundle.targets.includes("nsis")) {
-    j.bundle.targets = [...j.bundle.targets, "nsis"];
-  }
+  // Target desconhecido/repetido fora (item 5); nsis sempre.
+  const targetsValidos = [...new Set(
+    (Array.isArray(j.bundle.targets) ? j.bundle.targets : [])
+      .filter((t) => ["nsis", "msi", "app", "dmg", "deb",
+        "rpm", "appimage"].includes(t)))];
+  j.bundle.targets = targetsValidos.includes("nsis")
+    ? targetsValidos : [...targetsValidos, "nsis"];
   // Pos-2.22 (44/45/46): o conf do Rafael NAO e sobrescrito pelo
   // pacote (tem a chave real), entao as decisoes de instalador/
   // seguranca sao aplicadas AQUI, na migracao, preservando
@@ -570,19 +777,33 @@ function tauriMigrado() {
   // (desliga o reforco de CSP do Tauri) tambem nao sobrevivem.
   j.app.security.assetProtocol = { enable: false, scope: [] };
   delete j.app.security.capabilities;
+  // Item 5: poda o resto do security (dangerousRemoteDomain
+  // IpcAccess e afins nao sobrevivem).
+  for (const chave of Object.keys(j.app.security)) {
+    if (!TAURI_CHAVES.security.includes(chave)) {
+      delete j.app.security[chave];
+    }
+  }
   j.app.security.dangerousDisableAssetCspModification = false;
   j.app.security.csp = CSP_ESPERADA;
   j.bundle.createUpdaterArtifacts = true;
   const win = j.bundle.windows || {};
-  if (!win.webviewInstallMode) {
-    win.webviewInstallMode = { type: "embedBootstrapper", silent: true };
+  for (const chave of Object.keys(win)) {
+    if (!TAURI_CHAVES.bundleWindows.includes(chave)) {
+      delete win[chave];
+    }
   }
+  // Pinado (item 5): modo divergente (offlineInstaller com
+  // caminho, downloadBootstrapper) nao e preservado.
+  win.webviewInstallMode = { type: "embedBootstrapper", silent: true };
   win.allowDowngrades = false;
   win.nsis = {
-    ...(win.nsis || {}),
     installMode: "currentUser",
     languages: (win.nsis && Array.isArray(win.nsis.languages) &&
-      win.nsis.languages.length) ? win.nsis.languages : ["PortugueseBR"],
+      win.nsis.languages.length &&
+      win.nsis.languages.every((l) =>
+        typeof l === "string" && /^[A-Za-z-]+$/.test(l)))
+      ? win.nsis.languages : ["PortugueseBR"],
   };
   j.bundle.windows = win;
   if (pubAntes && j.plugins?.updater?.pubkey !== pubAntes) {
@@ -898,6 +1119,17 @@ const ARQUIVOS_OBRIGATORIOS = [
   "web/apple-touch-icon.png", "web/icon-192.png",
   "web/icon-512.png", "web/icon-maskable-512.png",
   "web/style.css",
+  // Item 6: resto da allowlist que faltava — apagar qualquer
+  // um e publicar passava (toolchain/nvmrc mudando o build,
+  // .dockerignore deixando segredo entrar na imagem, testes
+  // sumindo do CI, rnnoise quebrando a supressao de ruido).
+  // Conferido contra PUBLICAVEIS_EXATOS/PADROES: todo arquivo
+  // publicavel existente esta aqui.
+  "rust-toolchain.toml", ".dockerignore", ".nvmrc",
+  ".github/dependabot.yml", "desktop/.gitignore",
+  "desktop/README.md", "testes-logica.mjs",
+  "testes-integracao.mjs", "web/rnnoise-worklet.js",
+  "web/rnnoise.wasm", "web/rnnoise-LICENSE.txt",
 ];
 function guardas() {
   const problemas = [];

@@ -756,7 +756,7 @@ check("yt ended: dentro da janela/destroy/duplicado nao reporta",
   !ytEndedShouldReport({ now: 2000, applyingUntil: 1000, key: "i1", lastKey: "i1", hasPlayer: true }));
 check("cliente: YT seek pendente + controle otimista + trava skip/remove",
   ["yt.pendingSeek = {", "function sendYtControl", "yt.server.playing = action",
-   "function lockYtActions", "unlockYtActions(); // estado novo libera",
+   "function lockYtActions", "unlockYtActions(false); // estado novo libera",
    "payload.item_id = current.id", "ytEndedShouldReport({"]
     .every((n) => app.includes(n)));
 check("cliente: assistir pendente cancelavel e camera sem pendingWatch",
@@ -3935,7 +3935,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     caddy.includes("max_size 12MB") &&
     caddy.includes("read_header 10s"));
   check("pos-2.19.2 (83/84/85) NSIS unico, toolchain, npm ci",
-    pubMjs.includes('["nsis"]') &&
+    pubMjs.includes('includes("nsis")') &&
     norm("rust-toolchain.toml").includes("1.100.1") &&
     norm(".nvmrc").trim() === "20" &&
     compilarBat.includes("npm ci") &&
@@ -5151,7 +5151,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     arvore.includes("em commit ${commit.slice(0, 8)} (link "));
   check("pos-2.26 (7) .env aspas duplas do instalador valida na rodada seguinte",
     inst.includes("aspas duplas com") &&
-    inst.includes('valor_senha="${linha_senha#*=}"'));
+    inst.includes('valor_senha="$(aparar_bordas "${linha_senha#*=}")"'));
   check("pos-2.26 (8) senha .bat sem delayed expansion na captura",
     iniciar.includes("call :ler_senha_lan") &&
     linkBat.includes("call :ler_senha_dono") &&
@@ -5791,7 +5791,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     app229.includes('"admin-welcome-channel", "admin-afk-channel", "admin-automod-action"') &&
     ["admin-welcome-channel", "admin-afk-channel", "admin-automod-action"]
       .every((id) => html229.includes(`id="${id}"`)) &&
-    app229.includes("!ADMIN_SAVE_LATER_SELECTS.has(el.id)") &&
+    app229.includes("const saveLater = ADMIN_SAVE_LATER_SELECTS.has(el.id)") && app229.includes("data-admin-move-target") &&
     app229.includes("out.set(key, { focused: true, focusOnly: true })") &&
     app229.includes("if (!focused && !el.dataset.adminDirty) continue;") &&
     app229.includes('opt.textContent = "(canal removido)";') &&
@@ -6193,7 +6193,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     (link301.match(/^:publica_link\s*$/gm) || []).length === 1 &&
     link301.indexOf("\n:sobe_vigia\n") >
       link301.indexOf(":servidor_caiu") &&
-    link301.includes("if defined LINK_ANTERIOR call :publica_link\n  pause"));
+    link301.includes("if defined LINK_ANTERIOR call :publica_link\n  call :libera_trava_ligacao\n  pause"));
   check("correcao-2.30.1 shellcheck SC1087 e feature Gdi do desktop",
     norm301("iniciar.sh").includes("[:.]${PORTA}[[:space:]]") &&
     !norm301("iniciar.sh").includes("[:.]$PORTA[") &&
@@ -6441,6 +6441,37 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     compose232.includes("3fff::/20") &&
     !compose232.includes("--denied-peer-ip=2001::-2001:ffff") &&
     bat232.includes("git_sem_senha") === false);
+}
+
+
+// Pos-2.33.0 (28 itens): servidor/cliente/desktop-infra.
+{
+  const norm233 = (f) => fs.readFileSync(path.join(dir, f), "utf8").replace(/\r\n/g, "\n");
+  const rs233 = norm233("src/main.rs");
+  const app233 = norm233("web/app.js");
+  const css233 = norm233("web/style.css");
+  const pub233 = norm233("PUBLICAR-VERSAO.mjs");
+  const bat233 = norm233("INICIAR-COM-LINK.bat");
+  const sh233 = norm233("iniciar-com-link.sh");
+  const compose233 = norm233("docker-compose.yml");
+  const desk233 = norm233("desktop/src-tauri/src/main.rs");
+  check("pos-2.33 servidor convite expirado/commit/reclaim/push orfao",
+    rs233.includes("expire_invite_sessions") &&
+    rs233.includes("participation_commit_blocked") &&
+    rs233.includes("DEVICE_RECLAIM_UNBOUND_TTL_MS"));
+  check("pos-2.33 cliente jogos/move/foco/mencao/storage/aria",
+    app233.includes("mergeExternalSettings") &&
+    app233.includes("mentionNameAt") &&
+    app233.includes("captureTileFocus") &&
+    app233.includes("aria-pressed") &&
+    css233.includes("new-messages-btn"));
+  check("pos-2.33 infra capabilities/obrigatorios/trava/coturn/desktop",
+    pub233.includes("validarCapabilities") &&
+    pub233.includes("web/rnnoise.wasm") &&
+    bat233.includes("fst-ligacao") &&
+    sh233.includes("fst-ligacao") &&
+    compose233.includes("--max-bps=1250000") &&
+    desk233.includes("GetWindowThreadProcessId"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

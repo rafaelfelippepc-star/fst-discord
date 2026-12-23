@@ -762,6 +762,38 @@ fn dispatch_to_page(app: &AppHandle, js: &str) {
 /// PTT de teclado apertado (dedupe de auto-repeat, item 86).
 static PTT_TECLA_APERTADO: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Ultimo estado de PTT enviado p/ a pagina (item 20): teclado e
+/// mouse sao DUAS fontes do mesmo apertar-para-falar — segurar os
+/// dois e soltar um NAO fecha o microfone se o outro continua
+/// segurado. Quem vai p/ a pagina e o OU das duas fontes, so na
+/// transicao do combinado.
+static PTT_PAGINA_APERTADO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn ptt_combinado(tecla: bool, mouse: bool) -> bool {
+    tecla || mouse
+}
+
+/// Envia o PTT combinado se ele mudou. Exige a
+/// PTT_DISPATCH_TRAVA ja segurada por quem chama (teclado, thread
+/// do mouse e soltar preventivo serializam nela; Mutex nao e
+/// reentrante).
+fn sincronizar_ptt_pagina_com_trava(app: &AppHandle) {
+    let combinado = ptt_combinado(
+        PTT_TECLA_APERTADO.load(std::sync::atomic::Ordering::SeqCst),
+        ptt_mouse_apertado(),
+    );
+    if PTT_PAGINA_APERTADO.swap(
+        combinado, std::sync::atomic::Ordering::SeqCst) != combinado
+    {
+        dispatch_to_page(
+            app,
+            &format!(
+                "window.dispatchEvent(new CustomEvent('fst-global-ptt', {{ detail: {{ pressed: {combinado} }} }}))"
+            ),
+        );
+    }
+}
 
 fn soltar_ptt_preventivo(app: &AppHandle, motivo: &str) {
     PTT_TECLA_APERTADO.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -772,6 +804,7 @@ fn soltar_ptt_preventivo(app: &AppHandle, motivo: &str) {
     *PTT_MOUSE_APERTADO_DESDE
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
+    PTT_PAGINA_APERTADO.store(false, std::sync::atomic::Ordering::SeqCst);
     log_diag(app, &format!("PTT solto preventivamente ({motivo})"));
     dispatch_to_page(
         app,
@@ -1025,10 +1058,36 @@ unsafe extern "system" fn mouse_hook_proc(
                 && !injetado
                 && EM_VOZ_ATOMICO.load(Ordering::Relaxed)
                 && {
-                    let frente = GetForegroundWindow() as usize;
-                    frente != 0
-                        && frente != JANELA_MAIN_HWND.load(Ordering::Relaxed)
-                        && frente != JANELA_CONFIG_HWND.load(Ordering::Relaxed)
+                    // Item 18: HWND guardado pode ficar VELHO
+                    // (config fechada/recriada) e o Windows
+                    // REUTILIZA o numero p/ janela de outro
+                    // programa — comparar so o numero deixava de
+                    // suprimir no programa alheio (menu abria) ou
+                    // suprimia na nossa janela nova. Quem decide
+                    // e o DONO da janela da frente: processo nosso
+                    // = clique normal; outro processo = suprime.
+                    // Os HWNDs guardados ficam como atalho e sao
+                    // limpos no Destroyed/registrar_hwnds.
+                    let frente = GetForegroundWindow();
+                    if frente.is_null() {
+                        false
+                    } else {
+                        let frente_n = frente as usize;
+                        if frente_n
+                            == JANELA_MAIN_HWND.load(Ordering::Relaxed)
+                            || frente_n
+                                == JANELA_CONFIG_HWND
+                                    .load(Ordering::Relaxed)
+                        {
+                            false
+                        } else {
+                            let mut pid_frente: u32 = 0;
+                            GetWindowThreadProcessId(
+                                frente, &mut pid_frente);
+                            pid_frente != 0
+                                && pid_frente != std::process::id()
+                        }
+                    }
                 };
             if suprimir_mouse2 && pressed {
                 MOUSE2_SUPRIMIDO.store(true, Ordering::SeqCst);
@@ -1149,13 +1208,10 @@ fn processar_eventos_mouse(rx: std::sync::mpsc::Receiver<EventoMouse>) {
                         } else {
                             None
                         };
-                        dispatch_to_page(
-                            app,
-                            &format!(
-                                "window.dispatchEvent(new CustomEvent('fst-global-ptt', {{ detail: {{ pressed: {} }} }}))",
-                                evento.pressed
-                            ),
-                        );
+                        // Item 20: combinado teclado+mouse —
+                        // soltar o mouse com a tecla segurada
+                        // nao fecha o microfone (e vice-versa).
+                        sincronizar_ptt_pagina_com_trava(app);
                     }
                     // Geração antiga: um soltar preventivo já passou por
                     // cima deste evento; descartar é o comportamento certo.
@@ -1274,17 +1330,29 @@ fn iniciar_hook_mouse(app: &AppHandle) {
 /// (item 27) e religa a bandeja se o Explorer reiniciar.
 #[cfg(windows)]
 fn registrar_hwnds(app: &AppHandle) {
-    if let Some(main) = app.get_webview_window("main") {
-        if let Ok(h) = main.hwnd() {
-            JANELA_MAIN_HWND.store(
-                h.0 as usize, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-    if let Some(config) = app.get_webview_window("config") {
-        if let Ok(h) = config.hwnd() {
-            JANELA_CONFIG_HWND.store(
-                h.0 as usize, std::sync::atomic::Ordering::SeqCst);
-        }
+    // Item 18: janela ausente/ilegivel LIMPA o HWND guardado —
+    // antes o numero velho ficava e, reutilizado pelo Windows
+    // p/ outro programa, desligava a supressao do Mouse2 nele.
+    let hwnd_de = |rotulo: &str| -> usize {
+        app.get_webview_window(rotulo)
+            .and_then(|janela| janela.hwnd().ok())
+            .map(|h| h.0 as usize)
+            .unwrap_or(0)
+    };
+    JANELA_MAIN_HWND.store(
+        hwnd_de("main"), std::sync::atomic::Ordering::SeqCst);
+    JANELA_CONFIG_HWND.store(
+        hwnd_de("config"), std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Janela destruida: o HWND dela nao vale mais (item 18).
+#[cfg(windows)]
+fn limpar_hwnd_janela(rotulo: &str) {
+    use std::sync::atomic::Ordering;
+    match rotulo {
+        "main" => JANELA_MAIN_HWND.store(0, Ordering::SeqCst),
+        "config" => JANELA_CONFIG_HWND.store(0, Ordering::SeqCst),
+        _ => {}
     }
 }
 
@@ -2046,7 +2114,61 @@ const DOWNLOADS_TETO_SIMULTANEOS: u32 = 4;
 /// recusa registrada a parte. Antes, Finished sem caminho (o do
 /// download RECUSADO no Requested) liberava vaga de outro e ainda
 /// notificava "download falhou" de um download que nunca comecou.
-static DOWNLOADS_DESTINOS: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
+/// (destino, hash da URL, inicio, vaga ainda ocupada).
+/// Item 19: Finished que nunca vem (WebView morto no meio)
+/// vazava a vaga p/ sempre — 4 vazamentos e nenhum download
+/// novo ate reiniciar o app. A vaga expira por timeout
+/// (DOWNLOAD_VAGA_TIMEOUT): o registro fica p/ um Finished
+/// tardio casar/notificar sem liberar a vaga de novo, e o
+/// vigia de teto continua truncando ate o Finished/12h.
+static DOWNLOADS_DESTINOS: Mutex<Vec<(
+    PathBuf, u64, std::time::Instant, bool)>> =
+    Mutex::new(Vec::new());
+const DOWNLOAD_VAGA_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30 * 60);
+
+fn vaga_download_expirada(
+    inicio: std::time::Instant, agora: std::time::Instant,
+) -> bool {
+    agora.duration_since(inicio) >= DOWNLOAD_VAGA_TIMEOUT
+}
+
+/// Libera a vaga de download sem Finished alem do timeout.
+/// Chamado no Requested (antes de reservar) e pelo vigia de
+/// cada download — vaga vencida nao espera download novo p/
+/// voltar. Registro com mais de 12h (prazo do vigia) sai de
+/// vez, junto do marcador de estourado dele.
+fn expirar_vagas_download() {
+    let agora = std::time::Instant::now();
+    let mut destinos = DOWNLOADS_DESTINOS
+        .lock().unwrap_or_else(|e| e.into_inner());
+    let mut expiradas = 0u32;
+    for (_, _, inicio, vaga) in destinos.iter_mut() {
+        if *vaga && vaga_download_expirada(*inicio, agora) {
+            *vaga = false;
+            expiradas += 1;
+        }
+    }
+    let antes = destinos.len();
+    destinos.retain(|(_, _, inicio, _)| {
+        agora.duration_since(*inicio)
+            < std::time::Duration::from_secs(12 * 60 * 60)
+    });
+    let removidos = antes - destinos.len();
+    drop(destinos);
+    for _ in 0..expiradas {
+        liberar_download(&DOWNLOADS_ATIVOS);
+    }
+    if removidos > 0 {
+        // Marcador de estourado de registro expurgado nao fica.
+        let vivos: Vec<PathBuf> = DOWNLOADS_DESTINOS
+            .lock().unwrap_or_else(|e| e.into_inner())
+            .iter().map(|(d, _, _, _)| d.clone()).collect();
+        DOWNLOADS_ESTOURADOS
+            .lock().unwrap_or_else(|e| e.into_inner())
+            .retain(|d| vivos.contains(d));
+    }
+}
 static DOWNLOADS_RECUSADOS: Mutex<Vec<(u64, std::time::Instant)>> =
     Mutex::new(Vec::new());
 /// Teto de tamanho por download (http/blob; data: ja tinha o
@@ -2073,9 +2195,10 @@ fn vigiar_teto_download(destino: PathBuf) {
             + std::time::Duration::from_secs(12 * 60 * 60);
         loop {
             std::thread::sleep(std::time::Duration::from_millis(200));
+            expirar_vagas_download();
             let reservado = DOWNLOADS_DESTINOS
                 .lock().unwrap_or_else(|e| e.into_inner())
-                .iter().any(|(d, _)| *d == destino);
+                .iter().any(|(d, _, _, _)| *d == destino);
             if !reservado || std::time::Instant::now() > prazo {
                 return;
             }
@@ -2510,6 +2633,9 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
         })
         .on_download(move |webview, event| match event {
             DownloadEvent::Requested { url, destination } => {
+                // Item 19: vaga vencida sem Finished volta
+                // antes de conferir o teto.
+                expirar_vagas_download();
                 // item 20: vaga reservada atomicamente ja na
                 // entrada; toda recusa abaixo devolve a vaga
                 if !reservar_download(&DOWNLOADS_ATIVOS) {
@@ -2585,7 +2711,8 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                 DOWNLOADS_DESTINOS
                     .lock().unwrap_or_else(|e| e.into_inner())
                     .push((destination.clone(),
-                        hash_url_download(&url)));
+                        hash_url_download(&url),
+                        std::time::Instant::now(), true));
                 vigiar_teto_download(destination.clone());
                 log_diag(&handle_dl, &format!("download iniciado: {}", destination.display()));
                 true
@@ -2605,19 +2732,22 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                 let destino_reservado = DOWNLOADS_DESTINOS
                     .lock().unwrap_or_else(|e| e.into_inner())
                     .iter()
-                    .find(|(d, h)| match &path {
+                    .find(|(d, h, _, _)| match &path {
                         Some(caminho) => d == caminho
                             || (*h == hash
                                 && d.file_name() == caminho.file_name()),
                         None => *h == hash,
                     })
-                    .map(|(d, _)| d.clone());
+                    .map(|(d, _, _, _)| d.clone());
+                // Item 19: Some(vaga) — vaga ja expirada pelo
+                // timeout nao e liberada de novo no Finished
+                // tardio (liberar de novo roubava vaga alheia).
                 let reservado = {
-                    let mut achou = false;
+                    let mut achou: Option<bool> = None;
                     {
                         let mut destinos = DOWNLOADS_DESTINOS
                             .lock().unwrap_or_else(|e| e.into_inner());
-                        let pos = destinos.iter().position(|(d, h)| {
+                        let pos = destinos.iter().position(|(d, h, _, _)| {
                             match &path {
                                 Some(caminho) => d == caminho
                                     || (*h == hash
@@ -2627,11 +2757,10 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                             }
                         });
                         if let Some(pos) = pos {
-                            destinos.remove(pos);
-                            achou = true;
+                            achou = Some(destinos.remove(pos).3);
                         }
                     }
-                    if !achou && path.is_none() {
+                    if achou.is_none() && path.is_none() {
                         let recusado = {
                             let agora = std::time::Instant::now();
                             let mut lista = DOWNLOADS_RECUSADOS
@@ -2651,22 +2780,23 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner());
                                 if let Some(pos) = destinos.iter()
-                                    .position(|(_, h)| *h == hash)
+                                    .position(|(_, h, _, _)| *h == hash)
                                 {
-                                    destinos.remove(pos);
-                                    achou = true;
+                                    achou = Some(destinos.remove(pos).3);
                                 }
                             }
                         }
                     }
                     achou
                 };
-                if !reservado {
+                let Some(vaga_ocupada) = reservado else {
                     log_diag_limitado(&handle_dl, "download-finished-estranho",
                         "finished de download recusado/estranho ignorado (sem liberar vaga nem notificar)");
                     return true;
+                };
+                if vaga_ocupada {
+                    liberar_download(&DOWNLOADS_ATIVOS);
                 }
-                liberar_download(&DOWNLOADS_ATIVOS);
                 // Teto estourado (vigia durante, ou tamanho final):
                 // apaga e conta como falha, mesmo com success do
                 // WebView — arquivo truncado/gigante nao fica em
@@ -3575,6 +3705,38 @@ fn invalidar_presenca_pendente() {
     *PRESENCA_PENDENTE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+/// Teto de payload IPC (item 28): a pagina remota mandava
+/// titulo/texto/extra gigantes e o truncamento (chars().take /
+/// sanitizar) so acontecia DEPOIS de clonar, guardar no pendente
+/// e processar o payload inteiro. Recusa pelo tamanho em bytes
+/// na entrada do comando, antes de qualquer truncamento/
+/// armazenamento. Folga larga sobre o uso legitimo (titulo 80
+/// chars, texto 200, ate 50 jogos com nome/processo curtos).
+const IPC_TITULO_MAX_BYTES: usize = 512;
+const IPC_TEXTO_MAX_BYTES: usize = 2048;
+const IPC_EXTRA_MAX_ITENS: usize = 50;
+const IPC_EXTRA_CAMPO_MAX_BYTES: usize = 256;
+const IPC_EXTRA_TOTAL_MAX_BYTES: usize = 16 * 1024;
+
+fn payload_extra_valido(extra: &[GameDef]) -> bool {
+    if extra.len() > IPC_EXTRA_MAX_ITENS {
+        return false;
+    }
+    let mut total = 0usize;
+    for jogo in extra {
+        if jogo.name.len() > IPC_EXTRA_CAMPO_MAX_BYTES
+            || jogo.process.len() > IPC_EXTRA_CAMPO_MAX_BYTES
+        {
+            return false;
+        }
+        total += jogo.name.len() + jogo.process.len();
+        if total > IPC_EXTRA_TOTAL_MAX_BYTES {
+            return false;
+        }
+    }
+    true
+}
+
 #[tauri::command]
 async fn set_game_presence(
     app: AppHandle,
@@ -3583,6 +3745,9 @@ async fn set_game_presence(
     extra: Vec<GameDef>,
 ) -> Result<(), String> {
     pagina_do_servidor_salvo(&app, &window)?;
+    if !payload_extra_valido(&extra) {
+        return Err("payload de presenca grande demais".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         set_game_presence_blocking(&app, enabled, extra)
     }).await.map_err(|e| format!("sincronizar presenca falhou: {e}"))?
@@ -3593,8 +3758,8 @@ fn set_game_presence_blocking(
     enabled: bool,
     extra: Vec<GameDef>,
 ) -> Result<(), String> {
-    if extra.len() > 50 {
-        return Err("jogos extras demais".into());
+    if !payload_extra_valido(&extra) {
+        return Err("payload de presenca grande demais".into());
     }
     if !comando_rate_ok("set_game_presence", 250) {
         let geracao = PRESENCA_GERACAO
@@ -3912,6 +4077,11 @@ async fn avisar_bandeja(
     texto: String,
 ) -> Result<(), String> {
     pagina_do_servidor_salvo(&app, &window)?;
+    if titulo.len() > IPC_TITULO_MAX_BYTES
+        || texto.len() > IPC_TEXTO_MAX_BYTES
+    {
+        return Err("payload de aviso grande demais".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         avisar_bandeja_blocking(&app, titulo, texto)
     }).await.map_err(|e| format!("aviso de mencao falhou: {e}"))?
@@ -3922,6 +4092,11 @@ fn avisar_bandeja_blocking(
     titulo: String,
     texto: String,
 ) -> Result<(), String> {
+    if titulo.len() > IPC_TITULO_MAX_BYTES
+        || texto.len() > IPC_TEXTO_MAX_BYTES
+    {
+        return Err("payload de aviso grande demais".into());
+    }
     // Pos-2.28.0 item 24: foco conferido ANTES do rate limit.
     // Mencao com a janela em foco e no-op e nao pode consumir a
     // janela de 3s — consumindo, a mencao seguinte (ja sem foco,
@@ -4883,6 +5058,12 @@ fn main() {
                         .lock().unwrap_or_else(|e| e.into_inner());
                     if id_ptt == Some(shortcut.id()) {
                         let pressed = event.state() == ShortcutState::Pressed;
+                        // Item 20: sob a mesma trava do mouse, p/
+                        // o combinado nao intercalar com evento
+                        // do mouse no meio da transicao.
+                        let _trava = PTT_DISPATCH_TRAVA
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         // Auto-repeat do sistema nao redispara (86):
                         // so transicoes apertou/soltou vao p/ a pagina.
                         if PTT_TECLA_APERTADO.swap(
@@ -4891,12 +5072,7 @@ fn main() {
                         {
                             return;
                         }
-                        dispatch_to_page(
-                            app,
-                            &format!(
-                                "window.dispatchEvent(new CustomEvent('fst-global-ptt', {{ detail: {{ pressed: {pressed} }} }}))"
-                            ),
-                        );
+                        sincronizar_ptt_pagina_com_trava(app);
                     } else if id_mutar == Some(shortcut.id()) {
                         // Alternância com anti auto-repeat: Pressed
                         // repetido com a tecla segurada não alterna em
@@ -5161,6 +5337,13 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // Item 18: HWND de janela destruida sai do registro
+            // na hora (config fecha e reabre com outro HWND; o
+            // numero velho pode ser reutilizado por outro app).
+            #[cfg(windows)]
+            if let WindowEvent::Destroyed = event {
+                limpar_hwnd_janela(window.label());
+            }
             // Persistencia da janela principal (46): resize/move em
             // rajada so agenda; uma thread grava 1s depois do
             // ultimo evento, e so se mudou de verdade.
@@ -5635,6 +5818,45 @@ mod testes {
             liberar_download(&contador);
         }
         assert_eq!(contador.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn ptt_combinado_teclado_mouse() {
+        // item 20: soltar um com o outro segurado nao fecha
+        assert!(!ptt_combinado(false, false));
+        assert!(ptt_combinado(true, false));
+        assert!(ptt_combinado(false, true));
+        assert!(ptt_combinado(true, true));
+    }
+
+    #[test]
+    fn vaga_download_expira_por_timeout() {
+        // item 19: sem Finished, a vaga vence no timeout
+        let inicio = std::time::Instant::now();
+        assert!(!vaga_download_expirada(inicio, inicio));
+        assert!(!vaga_download_expirada(
+            inicio, inicio + DOWNLOAD_VAGA_TIMEOUT
+                - std::time::Duration::from_secs(1)));
+        assert!(vaga_download_expirada(
+            inicio, inicio + DOWNLOAD_VAGA_TIMEOUT));
+    }
+
+    #[test]
+    fn payload_ipc_teto_antes_de_truncar() {
+        // item 28: campo/item/total gigantes recusados na entrada
+        let jogo = |nome: usize, processo: usize| GameDef {
+            name: "x".repeat(nome),
+            process: "y".repeat(processo),
+        };
+        assert!(payload_extra_valido(&[jogo(40, 80)]));
+        assert!(!payload_extra_valido(
+            &[jogo(IPC_EXTRA_CAMPO_MAX_BYTES + 1, 10)]));
+        assert!(!payload_extra_valido(
+            &vec![jogo(10, 10); IPC_EXTRA_MAX_ITENS + 1]));
+        assert!(!payload_extra_valido(&vec![
+            jogo(IPC_EXTRA_CAMPO_MAX_BYTES,
+                 IPC_EXTRA_CAMPO_MAX_BYTES);
+            IPC_EXTRA_MAX_ITENS]));
     }
 
 }

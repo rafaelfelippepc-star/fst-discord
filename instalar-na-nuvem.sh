@@ -20,6 +20,30 @@ done
 cd "$(dirname "$_fst_script")" || exit 1
 unset _fst_script _fst_dir
 
+# Ambiente Docker/Compose herdado neutralizado (item 15): rodando
+# como root (sudo transparente) ou com env_keep no sudoers, o
+# ambiente de quem chamou chegava inteiro ao `sudo docker
+# compose` — COMPOSE_FILE apontava p/ outro compose,
+# DOCKER_HOST/DOCKER_CONTEXT p/ outro daemon (com privilegio de
+# root!), COMPOSE_PROJECT_NAME/PROFILES/ENV_FILES mudavam o
+# projeto, DOCKER_CONFIG trazia credential helper alheio. E as
+# variaveis interpoladas no compose (DOMAIN/FST_SENHA/...) vindas
+# do shell tem PRECEDENCIA sobre o .env: senha/dominio herdados
+# subiam no lugar dos validados aqui. Tudo fora; so os pinos de
+# versao do apt (DOCKER_VERSION/COMPOSE_VERSION/...) ficam, que
+# sao a entrada documentada deste instalador.
+for _fst_var in $(compgen -e); do
+  case "$_fst_var" in
+    DOCKER_VERSION|COMPOSE_VERSION|CONTAINERD_VERSION|BUILDX_VERSION)
+      ;;
+    COMPOSE_*|DOCKER_*|BUILDKIT_*)
+      unset "$_fst_var" ;;
+  esac
+done
+unset _fst_var
+unset DOMAIN FST_SENHA FST_DONO_SENHA FST_PORT TURN_USER \
+  TURN_PASS TURN_EXTERNAL_IP
+
 # Rodando como root sem sudo instalado (29): sudo vira funcao
 # transparente; sem root e sem sudo, para com explicacao.
 if [ "$(id -u)" = "0" ] && ! command -v sudo >/dev/null 2>&1; then
@@ -324,24 +348,76 @@ validar_env_existente() {
   # # e literal, mas $ SEM escape continua interpolando no
   # Compose: recusa. Aspa nao fechada idem (o valor que o
   # Compose le nao e o que o env_get decodifica).
-  local chave_senha linha_senha valor_senha resto_senha
+  local chave_senha linha_senha valor_senha resto_senha depois_senha
   for chave_senha in FST_SENHA FST_DONO_SENHA; do
     linha_senha="$(grep -E "^${chave_senha}=" .env | head -n 1 || true)"
     [ -n "$linha_senha" ] || continue
-    valor_senha="${linha_senha#*=}"
+    # Item 22: aspas + comentario no fim e .env VALIDO do Compose
+    # ('senha' # nota / "senha" # nota) e era recusado porque a
+    # conferencia exigia a linha terminando na aspa. Separa o
+    # valor entre aspas do resto: depois da aspa de fechamento
+    # so pode vir espaco/comentario (igual ao env_get, que para
+    # na aspa). Espacos nas bordas idem (o Compose apara).
+    valor_senha="$(aparar_bordas "${linha_senha#*=}")"
+    valor_senha="${valor_senha%$'\r'}"
+    valor_senha="$(aparar_bordas "$valor_senha")"
+    depois_senha=""
     case "$valor_senha" in
-      "'"*"'")
-        # Simples: nada de aspa simples no meio (fechava antes).
-        resto_senha="${valor_senha:1:${#valor_senha}-2}"
+      "'"*)
+        resto_senha="${valor_senha:1}"
         case "$resto_senha" in
           *"'"*)
-            echo "ERRO: $chave_senha com aspas simples quebradas no .env."
+            depois_senha="${resto_senha#*"'"}"
+            resto_senha="${resto_senha%%"'"*}"
+            ;;
+          *)
+            echo "ERRO: $chave_senha com aspas simples nao fechadas no .env."
             echo "Corrija a linha (ou apague o .env e rode de novo)."
             exit 1
             ;;
         esac
+        depois_senha="$(aparar_bordas "$depois_senha")"
+        case "$depois_senha" in
+          ''|'#'*) ;;
+          *)
+            echo "ERRO: $chave_senha com texto depois da aspa de"
+            echo "fechamento no .env (so comentario pode vir depois)."
+            exit 1
+            ;;
+        esac
         ;;
-      '"'*'"')
+      '"'*)
+        # Acha a aspa de fechamento NAO escapada; o miolo passa
+        # pela conferencia de escapes abaixo.
+        resto_senha="${valor_senha:1}"
+        local i_fecha=0 c_fecha fechou=0
+        while [ "$i_fecha" -lt "${#resto_senha}" ]; do
+          c_fecha="${resto_senha:i_fecha:1}"
+          if [ "$c_fecha" = '\' ]; then
+            i_fecha=$((i_fecha + 2))
+            continue
+          fi
+          if [ "$c_fecha" = '"' ]; then
+            fechou=1
+            break
+          fi
+          i_fecha=$((i_fecha + 1))
+        done
+        if [ "$fechou" != "1" ]; then
+          echo "ERRO: $chave_senha com aspas duplas nao fechadas no .env."
+          echo "Corrija a linha (ou apague o .env e rode de novo)."
+          exit 1
+        fi
+        depois_senha="$(aparar_bordas "${resto_senha:i_fecha+1}")"
+        resto_senha="${resto_senha:0:i_fecha}"
+        case "$depois_senha" in
+          ''|'#'*) ;;
+          *)
+            echo "ERRO: $chave_senha com texto depois da aspa de"
+            echo "fechamento no .env (so comentario pode vir depois)."
+            exit 1
+            ;;
+        esac
         # Duplas (pos-2.28.0 item 28): SO os escapes que o
         # env_quote grava e o env_get decodifica igual ao Compose
         # (\\, \", \$, \t, \r). Escape fora disso (\n, \a, \x41,
@@ -349,7 +425,6 @@ validar_env_existente() {
         # este parser de outro: validar uma senha e subir com
         # outra. Recusa o ambiguo em vez de adivinhar. $ sem
         # escape interpolaria; aspa crua fecharia antes.
-        resto_senha="${valor_senha:1:${#valor_senha}-2}"
         local i_senha=0 c_senha prox_senha
         while [ "$i_senha" -lt "${#resto_senha}" ]; do
           c_senha="${resto_senha:i_senha:1}"
@@ -374,8 +449,6 @@ validar_env_existente() {
               exit 1
               ;;
             *)
-              # Controle cru (ex.: o placeholder interno do
-              # env_get) tambem diverge entre parsers.
               if [[ "$c_senha" < " " ]]; then
                 echo "ERRO: $chave_senha com caractere de controle cru"
                 echo "no .env. Use aspas simples (ou apague o .env e rode de novo)."
@@ -386,11 +459,20 @@ validar_env_existente() {
           esac
         done
         ;;
-      "'"*|'"'*|*'$'*|*'#'*)
-        echo "ERRO: $chave_senha com \$, # ou aspa nao fechada sem"
-        echo "protecao no .env: o Compose mudaria o valor. Use aspas"
-        echo "simples ao redor da senha (ou apague o .env e rode de novo)."
-        exit 1
+      *)
+        # Sem aspas: comentario " #..." no fim sai (o Compose le
+        # so o valor; item 22) e # colado no valor e valor, nao
+        # comentario. $ continua recusado (interpolacao) e aspa
+        # solta idem (fecha/abre onde o env_get nao ve).
+        resto_senha="$(aparar_bordas "${valor_senha%%[[:space:]]#*}")"
+        case "$resto_senha" in
+          *'$'*|*"'"*|*'"'*)
+            echo "ERRO: $chave_senha com \$ ou aspa sem protecao no"
+            echo ".env: o Compose mudaria o valor. Use aspas simples"
+            echo "ao redor da senha (ou apague o .env e rode de novo)."
+            exit 1
+            ;;
+        esac
         ;;
     esac
   done
@@ -423,12 +505,18 @@ validar_env_existente() {
   porta_env="$(env_get FST_PORT)"
   if [ -n "$porta_env" ]; then
     case "$porta_env" in
-      *[!0-9]*|0*)
+      *[!0-9]*)
         echo "ERRO: FST_PORT do .env nao e um numero de porta valido."
         exit 1
         ;;
     esac
-    if [ "${#porta_env}" -gt 5 ] || [ "$porta_env" -gt 65535 ]; then
+    # 03000 = 3000 (item 22): zero a esquerda e valido p/ o
+    # servidor/Caddy/curl e era recusado aqui. Tira os zeros
+    # antes da faixa (00000 cai no <1 abaixo).
+    while [ "${#porta_env}" -gt 1 ] && [ "${porta_env#0}" != "$porta_env" ]; do
+      porta_env="${porta_env#0}"
+    done
+    if [ "${#porta_env}" -gt 5 ] || [ "$porta_env" -lt 1 ] || [ "$porta_env" -gt 65535 ]; then
       echo "ERRO: FST_PORT do .env fora da faixa 1-65535."
       exit 1
     fi

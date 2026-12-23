@@ -218,8 +218,13 @@ services:
       - "--max-port=65535"
       - "--user-quota=10"
       - "--total-quota=100"
-      - "--max-bps=10000000"
-      - "--bps-capacity=100000000"
+      # ATENCAO unidade (item 16): max-bps/bps-capacity do coturn
+      # sao BYTES por segundo, nao bits — 10000000/100000000 eram
+      # 80/800 Mbps reais, 8x a intencao (tela 1080p60 = 8 Mbps +
+      # audio por sessao; 100 Mbps de relay no total p/ a VM).
+      # 1250000 B/s = 10 Mbps por sessao; 12500000 B/s = 100 Mbps.
+      - "--max-bps=1250000"
+      - "--bps-capacity=12500000"
       - "--denied-peer-ip=0.0.0.0-0.255.255.255"
       - "--denied-peer-ip=10.0.0.0-10.255.255.255"
       - "--denied-peer-ip=100.64.0.0-100.127.255.255"

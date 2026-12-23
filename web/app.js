@@ -43,6 +43,12 @@ function makeSafeStorage(kind) {
       try { if (real) real.removeItem(k); }
       catch { storageBlocked = true; }
     },
+    // outra aba gravou (evento storage): o cache em memória desta
+    // aba precisa acompanhar, senão a próxima leitura/gravação daqui
+    // reverte o que a outra aba acabou de salvar
+    noteExternal(k, v) {
+      mem.set(k, v == null ? null : String(v));
+    },
   };
 }
 const fstStorage = makeSafeStorage("localStorage");
@@ -648,9 +654,16 @@ try {
   // Etapa B (13): normalização completa (ver normalizeSettings)
   settings = normalizeSettings(saved, defaultSettings);
 } catch { /* usa padrão */ }
+// fotografia do último settings GRAVADO: é o que permite saber o
+// que esta aba mexeu e ainda não gravou (slider adiado) quando a
+// outra aba grava por cima (item 26, mergeExternalSettings)
+let lastSavedSettings = JSON.parse(JSON.stringify(settings));
 function saveSettings() {
   clearTimeout(saveSettingsTimer); saveSettingsTimer = null;
-  try { fstStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch {}
+  try {
+    fstStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    lastSavedSettings = JSON.parse(JSON.stringify(settings));
+  } catch {}
 }
 // Pós-2.26.0 (28): slider arrastando disparava JSON+localStorage a
 // cada tick (volume da pessoa/transmissão/YouTube; os das
@@ -1054,14 +1067,46 @@ function adminChannelsOrdered(channels, categories) {
 // p/ ajuste de verdade. Senha de dono, código pessoal e arquivo
 // (foto/banner) têm fluxo/botão próprios — o change deles rodava o
 // aplicar inteiro (mic, dispositivos, "Aplicado") à toa.
+// Item 2: "Outros jogos" SAIU da lista — ele não tinha botão na
+// própria aba (o Salvar mora em Meu perfil) e fechar revertia em
+// silêncio. O change do textarea dispara ao sair do campo (não a
+// cada tecla), então aplicar-na-hora não publica texto meio
+// digitado; fechar com o campo ainda focado grava no closeSettings.
 const SETTINGS_INSTANT_EXCLUDED = new Set([
-  "set-nick", "set-activity", "set-bio", "set-game-extra",
+  "set-nick", "set-activity", "set-bio",
   "set-dono-senha", "set-pin-current", "set-pin-new",
   "set-avatar-input", "set-banner-input",
 ]);
 function settingsInstantApply(id) {
   return typeof id === "string" && id.startsWith("set-") &&
     !SETTINGS_INSTANT_EXCLUDED.has(id);
+}
+// Item 26: settings que a OUTRA aba gravou (evento storage) entram
+// sem reverter o que esta aba mexeu e ainda não gravou (ex.: slider
+// com gravação adiada de 250ms). Campo igual ao último gravado
+// aceita o valor de fora; campo mexido aqui e ainda não gravado
+// fica (dirtyKeys) e quem chama regrava o merge uma vez — a outra
+// aba recebe o merge já sem sujeira e não devolve nada (sem loop).
+function mergeExternalSettings(current, incoming, lastSaved) {
+  const cur = current || {}, inc = incoming || {}, base = lastSaved || {};
+  const out = { ...inc };
+  const dirtyKeys = [];
+  for (const key of Object.keys(cur)) {
+    if (JSON.stringify(cur[key]) !== JSON.stringify(base[key])) {
+      out[key] = cur[key];
+      dirtyKeys.push(key);
+    }
+  }
+  return { settings: out, dirtyKeys };
+}
+// Item 11/4: índice do vizinho que herda o foco quando o item
+// focado some da lista (o próximo ocupa o lugar; se era o último,
+// o anterior; lista vazia = -1, quem chama usa o destino reserva).
+function focusNeighborIndex(oldIndex, newCount) {
+  const count = Math.floor(Number(newCount) || 0);
+  if (count <= 0) return -1;
+  const idx = Math.floor(Number(oldIndex) || 0);
+  return Math.min(Math.max(idx, 0), count - 1);
 }
 // Auditoria pós-2.21.2 (11): foto/banner/ícone decodificavam sem
 // limite nenhum (arquivo gigante ou imagem-bomba travava a aba
@@ -1721,7 +1766,31 @@ const MD_MENTION_PREV_RE = /[\p{L}\p{N}_.]/u;
 // string: o slice(pos+1) antigo copiava o resto a cada token e um
 // flood de "@"/"::" virava O(n²) — ~15ms por mensagem de 20 mil)
 const MD_NEXT_SPECIAL_RE = /[*_~@:\\]|https?:\/\//g;
-function mdInline(text, depth = 0, budget = null) {
+// Item 14: apelido COM ESPAÇO ("João Silva") — a regex de menção
+// parava no espaço e só "@João" destacava, embora mentionsName já
+// reconhecesse o nome inteiro p/ notificar. Com a lista de apelidos
+// conhecidos, o destaque casa o nome inteiro (o mais longo primeiro:
+// "João Silva" vence "João"), sem diferenciar caixa, e exige a
+// mesma fronteira do mentionsName depois do nome ("@João Silva2"
+// não é o João Silva; "@João Silva." continua valendo). Devolve o
+// texto casado como foi digitado, ou "".
+function mentionNameAt(text, pos, names) {
+  const src = String(text ?? "");
+  const candidates = [...new Set((names || [])
+    .map((n) => String(n || "").trim())
+    .filter((n) => n.includes(" ")))]
+    .sort((a, b) => b.length - a.length);
+  const rest = src.slice(pos).toLowerCase();
+  for (const name of candidates) {
+    if (!rest.startsWith(name.toLowerCase())) continue;
+    const after = src.slice(pos + name.length);
+    if (/^[\p{L}\p{N}_]/u.test(after) ||
+        /^\.[\p{L}\p{N}]/u.test(after)) continue;
+    return src.slice(pos, pos + name.length);
+  }
+  return "";
+}
+function mdInline(text, depth = 0, budget = null, mentionNames = null) {
   // 2.20.0 (17): teto de aninhamento — além dele, texto literal
   const src = String(text ?? "");
   if (depth >= 6) return escapeHtml(src);
@@ -1775,47 +1844,56 @@ function mdInline(text, depth = 0, budget = null) {
         MD_TRIPLE_STAR_RE.lastIndex = pos;
         m = MD_TRIPLE_STAR_RE.exec(src);
         if (m) build = () =>
-          `<b><i>${mdInline(m[1], depth + 1, budget)}</i></b>`;
+          `<b><i>${mdInline(m[1], depth + 1, budget, mentionNames)}</i></b>`;
       }
       if (!m && src[pos + 1] === "*" && lastBold > pos + 1) {
         MD_BOLD_RE.lastIndex = pos;
         m = MD_BOLD_RE.exec(src);
-        if (m) build = () => `<b>${mdInline(m[1], depth + 1, budget)}</b>`;
+        if (m) build = () => `<b>${mdInline(m[1], depth + 1, budget, mentionNames)}</b>`;
       }
       if (!m && lastStar > pos + 1) {
         MD_ITALIC_STAR_RE.lastIndex = pos;
         m = MD_ITALIC_STAR_RE.exec(src);
-        if (m) build = () => `<i>${mdInline(m[1], depth + 1, budget)}</i>`;
+        if (m) build = () => `<i>${mdInline(m[1], depth + 1, budget, mentionNames)}</i>`;
       }
     } else if (ch === "_") {
       if (src[pos + 1] === "_" && src[pos + 2] === "_") {
         MD_TRIPLE_UNDER_RE.lastIndex = pos;
         m = MD_TRIPLE_UNDER_RE.exec(src);
         if (m) build = () =>
-          `<u><i>${mdInline(m[1], depth + 1, budget)}</i></u>`;
+          `<u><i>${mdInline(m[1], depth + 1, budget, mentionNames)}</i></u>`;
       }
       if (!m && src[pos + 1] === "_" && lastUnderline > pos + 1) {
         MD_UNDERLINE_RE.lastIndex = pos;
         m = MD_UNDERLINE_RE.exec(src);
-        if (m) build = () => `<u>${mdInline(m[1], depth + 1, budget)}</u>`;
+        if (m) build = () => `<u>${mdInline(m[1], depth + 1, budget, mentionNames)}</u>`;
       }
       if (!m && lastUnder > pos + 1) {
         MD_ITALIC_UNDER_RE.lastIndex = pos;
         m = MD_ITALIC_UNDER_RE.exec(src);
-        if (m) build = () => `<i>${mdInline(m[1], depth + 1, budget)}</i>`;
+        if (m) build = () => `<i>${mdInline(m[1], depth + 1, budget, mentionNames)}</i>`;
       }
     } else if (ch === "~") {
       if (src[pos + 1] === "~" && lastStrike > pos + 1) {
         MD_STRIKE_RE.lastIndex = pos;
         m = MD_STRIKE_RE.exec(src);
-        if (m) build = () => `<s>${mdInline(m[1], depth + 1, budget)}</s>`;
+        if (m) build = () => `<s>${mdInline(m[1], depth + 1, budget, mentionNames)}</s>`;
       }
     } else if (ch === "@") {
-      MD_MENTION_RE.lastIndex = pos;
-      m = MD_MENTION_RE.exec(src);
-      if (m) build = () => MD_MENTION_PREV_RE.test(prevChar)
-        ? escapeHtml(m[0])
-        : `<span class="mention">@${escapeHtml(m[1])}</span>`;
+      // item 14: apelido conhecido com espaço destaca inteiro
+      const spaced = mentionNames && !MD_MENTION_PREV_RE.test(prevChar)
+        ? mentionNameAt(src, pos + 1, mentionNames) : "";
+      if (spaced) {
+        m = ["@" + spaced, spaced];
+        build = () =>
+          `<span class="mention">@${escapeHtml(spaced)}</span>`;
+      } else {
+        MD_MENTION_RE.lastIndex = pos;
+        m = MD_MENTION_RE.exec(src);
+        if (m) build = () => MD_MENTION_PREV_RE.test(prevChar)
+          ? escapeHtml(m[0])
+          : `<span class="mention">@${escapeHtml(m[1])}</span>`;
+      }
     } else if (ch === ":") {
       MD_FST_RE.lastIndex = pos;
       m = MD_FST_RE.exec(src);
@@ -1872,7 +1950,7 @@ const FORMAT_QUOTE_RE = /(?:>[ ]?.*(?:\n|$))+/y;
 const FORMAT_INLINE_CODE_RE = /`([^`\n]+)`/y;
 const FORMAT_SPOILER_RE = /\|\|([\s\S]+?)\|\|/y;
 const FORMAT_NEXT_SPECIAL_RE = /```|`|\|\||\\|\n(?=>)/g;
-function formatContent(content, depth = 0, budget = null) {
+function formatContent(content, depth = 0, budget = null, mentionNames = null) {
   const src = String(content ?? "");
   if (!budget) budget = formatBudget();
   let html = "";
@@ -1916,7 +1994,7 @@ function formatContent(content, depth = 0, budget = null) {
           ? escapeHtml(m[0])
           : depth >= FORMAT_MAX_DEPTH
           ? `<blockquote class="md-quote">${escapeHtml(inner)}</blockquote>`
-          : `<blockquote class="md-quote">${formatContent(inner, depth + 1, budget)}</blockquote>`;
+          : `<blockquote class="md-quote">${formatContent(inner, depth + 1, budget, mentionNames)}</blockquote>`;
         pos += m[0].length;
         continue;
       }
@@ -1950,7 +2028,7 @@ function formatContent(content, depth = 0, budget = null) {
     FORMAT_NEXT_SPECIAL_RE.lastIndex = pos + 1;
     const next = FORMAT_NEXT_SPECIAL_RE.exec(src);
     const take = next ? next.index - pos : src.length - pos;
-    html += mdInline(src.slice(pos, pos + take), depth, budget);
+    html += mdInline(src.slice(pos, pos + take), depth, budget, mentionNames);
     pos += take;
   }
   return html;
@@ -4835,6 +4913,165 @@ if (deviceThemeQuery && deviceThemeQuery.addEventListener) {
 applyTheme();
 applyA11y();
 
+// Item 26: duas abas do mesmo navegador não sincronizavam o estado
+// local — mudar tema/volume/etc. numa aba só valia na outra ao
+// recarregar, e a outra ainda REVERTIA a mudança na próxima
+// gravação dela (settings inteiro velho por cima). O evento
+// storage (só dispara nas OUTRAS abas) traz o settings novo: o
+// merge preserva o que esta aba mexeu e ainda não gravou, aplica
+// ao vivo o que é seguro aplicar e NÃO regrava quando não há
+// sujeira local (sem loop de ida e volta entre as abas).
+// Dispositivo/processamento de mic/câmera NÃO trocam no meio da
+// chamada por causa da outra aba: valem na próxima entrada/aplicar
+// (a escolha fica salva e o formulário aberto acompanha).
+function refreshSettingsFormFromSettings(prev) {
+  const modal = $("settings-modal");
+  if (!modal || modal.classList.contains("hidden")) return;
+  const set = (id, value) => {
+    const el = $(id);
+    if (!el || document.activeElement === el) return;
+    if (el.type === "checkbox" || el.type === "radio")
+      el.checked = !!value;
+    else if (el.tagName === "SELECT") {
+      if ([...el.options].some((o) => o.value === String(value)))
+        el.value = String(value);
+    } else el.value = value;
+  };
+  set("set-input-vol", settings.inputVol);
+  set("set-output-vol", settings.outputVol);
+  set("set-echo", settings.echo);
+  set("set-noise", settings.noise);
+  set("set-noise-strong", settings.noiseStrong);
+  set("set-agc", settings.agc);
+  set("set-game-presence", settings.gamePresence);
+  // texto digitado e ainda não aplicado nesta aba não é apagado
+  const extra = $("set-game-extra");
+  if (extra && document.activeElement !== extra &&
+      extra.value === (prev.gameExtra || ""))
+    extra.value = settings.gameExtra || "";
+  set("set-mode-vad", settings.mode === "vad");
+  set("set-mode-ptt", settings.mode === "ptt");
+  set("set-vad", settings.vadSensitivity);
+  set("set-ptt-delay", settings.pttDelayMs);
+  set("set-screen-quality", settings.screenQuality);
+  set("set-notif", settings.notifications);
+  set("set-sounds", settings.soundsEnabled);
+  set("set-ducking", settings.duckingEnabled);
+  set("set-ducking-intensity", settings.duckingIntensity);
+  set("set-sounds-vol", settings.soundsVolume);
+  set("set-voice-bitrate", settings.voiceBitrateKbps);
+  set("set-voice-stereo", settings.voiceStereo);
+  set("set-screen-stereo", settings.screenAudioStereo);
+  set("set-screen-audio-bitrate", settings.screenAudioBitrateKbps);
+  set("set-soundboard", settings.soundboardEnabled);
+  set("set-soundboard-vol", settings.soundboardVolume);
+  set("set-screen-preview", settings.screenPreview !== false);
+  set("set-font-size", settings.fontSize);
+  set("set-density", settings.density);
+  set("set-reduce-motion", settings.reduceMotion);
+  set("set-mic-id", settings.micId);
+  set("set-speaker-id", settings.speakerId);
+  set("set-camera-id", settings.cameraId);
+  const labels = [
+    ["set-input-vol-label", settings.inputVol + "%"],
+    ["set-output-vol-label", settings.outputVol + "%"],
+    ["set-vad-label", settings.vadSensitivity + "%"],
+    ["set-ptt-delay-label", settings.pttDelayMs + " ms"],
+    ["set-ducking-intensity-label", settings.duckingIntensity + "%"],
+    ["set-sounds-vol-label", settings.soundsVolume + "%"],
+    ["set-soundboard-vol-label", settings.soundboardVolume + "%"],
+    ["set-font-size-label", settings.fontSize + "px"],
+  ];
+  for (const [id, text] of labels) {
+    const el = $(id);
+    if (el) el.textContent = text;
+  }
+  updateSettingsModeRows();
+  refreshShortcutButtons();
+  renderThemePicker();
+  syncRangeValueTexts();
+}
+function applyExternalSettings(prev) {
+  const changed = (k) =>
+    JSON.stringify(prev[k]) !== JSON.stringify(settings[k]);
+  if (changed("theme")) {
+    applyTheme();
+    if ($("theme-default-grid")) renderThemePicker();
+  }
+  applyA11y(); // fonte/densidade/animações (barato e idempotente)
+  if (voice.inputGain)
+    voice.inputGain.gain.value = settings.inputVol / 100;
+  applyAllVolumes(); // voz/transmissão de cada pessoa + saída
+  updateDucking();
+  const ytVol = $("yt-volume");
+  if (ytVol && document.activeElement !== ytVol)
+    ytVol.value = settings.ytVolume;
+  if (yt.ready && yt.player && yt.player.setVolume) {
+    try { yt.player.setVolume(effectiveYtVolume()); } catch {}
+  }
+  if (changed("screenQuality")) {
+    const sel = $("screen-quality");
+    if (sel) sel.value = settings.screenQuality;
+    if (voice.screenStream) onScreenQualityChange().catch(() => {});
+  }
+  if (changed("collapsedCats")) renderChannels();
+  if (changed("speakerId")) {
+    state.effectiveSpeakerId = settings.speakerId || "";
+    applySpeakerEverywhere();
+  }
+  if (changed("mode") || changed("pttCode") ||
+      changed("muteCode") || changed("deafenCode")) {
+    if (settings.mode === "vad") {
+      voice.pttOpen = false; voice.pttDown = false;
+    }
+    updateMicGate();
+    syncGlobalShortcuts();
+  }
+  if (changed("voiceBitrateKbps") || changed("screenAudioBitrateKbps") ||
+      changed("screenAudioStereo"))
+    applyAllAudioBitrates();
+  if (changed("screenPreview")) {
+    sendVoiceState();
+    if (settings.screenPreview && voice.screenStream)
+      startPreviewLoop();
+    else stopPreviewLoop();
+  }
+  if (changed("gamePresence") || changed("gameExtra"))
+    syncGamePresenceToApp();
+  refreshSettingsFormFromSettings(prev);
+}
+window.addEventListener("storage", (e) => {
+  if (!e || !e.key) return;
+  // cache em memória acompanha qualquer chave (senão esta aba
+  // reverte a outra na próxima gravação daquela chave)
+  fstStorage.noteExternal(e.key, e.newValue);
+  if (e.key !== SETTINGS_KEY || e.newValue == null) return;
+  let incoming;
+  try {
+    incoming = normalizeSettings(
+      JSON.parse(e.newValue || "{}"), defaultSettings);
+  } catch { return; }
+  const prev = settings;
+  const merged = mergeExternalSettings(
+    settings, incoming, lastSavedSettings);
+  if (JSON.stringify(merged.settings) === JSON.stringify(prev) &&
+      !merged.dirtyKeys.length)
+    return; // igual ao daqui: nada a fazer (e nada a regravar)
+  settings = merged.settings;
+  // o que veio de fora já está gravado; a sujeira local continua
+  // sendo sujeira até a regravação do merge abaixo
+  lastSavedSettings = JSON.parse(JSON.stringify(incoming));
+  try {
+    applyExternalSettings(prev);
+  } catch (err) {
+    reportClientError("sincronizar configurações de outra aba", err);
+  }
+  // só regrava se esta aba tinha mudança ainda não gravada: o
+  // merge vai p/ a outra aba, que o recebe sem sujeira e não
+  // devolve — uma ida só, sem loop nem reversão
+  if (merged.dirtyKeys.length) saveSettingsDebounced();
+});
+
 // Pós-2.26.0 (3): PIN lembrado amarrado ao apelido (ver
 // normalizeSavedPins). A chave global antiga sai na migração.
 let savedPins = {};
@@ -5002,6 +5239,18 @@ function isStageChatAlternateWidth() {
 // maior (modal, admin, chamada, regras, gaveta, membros) fecha os
 // transitórios antes: nada fica flutuando sobre o modal nem preso
 // atrás da chamada, inclicável. Pilha completa no style.css.
+// Item 11: fechar o soundboard com o foco dentro (✕ pelo teclado
+// OU pelo clique — clique foca o ✕ e o painel some) devolve o foco
+// p/ o botão que abre, em vez de cair no body. Foco já fora do
+// painel (clique em outro controle) não é roubado.
+function restoreSoundboardFocus() {
+  const panel = $("soundboard-panel");
+  const ae = document.activeElement;
+  if (!panel || !ae || !panel.contains(ae)) return;
+  const target = [$("vc-soundboard"), $("vc-mic")]
+    .find((el) => el && elementVisibleForFocus(el));
+  if (target) target.focus({ preventScroll: true });
+}
 function closeSoundboardPanel() {
   const panel = $("soundboard-panel");
   if (!panel || panel.classList.contains("hidden")) return;
@@ -5009,6 +5258,7 @@ function closeSoundboardPanel() {
   const btn = $("vc-soundboard");
   if (btn) btn.setAttribute("aria-expanded", "false");
   syncStageControlsReserve();
+  restoreSoundboardFocus(); // item 11
 }
 function closeTransientPanels() {
   closeContextMenu({ restoreFocus: false });
@@ -9455,6 +9705,14 @@ function selectDm(nick, opts = {}) {
 function closeDmConversation(nick) {
   if (!nick || String(nick).toLowerCase() ===
       String(state.name || "").toLowerCase()) return;
+  // item 11: a linha focada (✕/nome/⋯) some da lista — guarda a
+  // posição p/ o vizinho herdar o foco em vez de cair no body
+  const list = $("channel-list");
+  const ae = document.activeElement;
+  const row = ae && list && list.contains(ae) && ae.closest
+    ? ae.closest(".channel") : null;
+  const rowIndex = row
+    ? [...list.querySelectorAll(".channel")].indexOf(row) : -1;
   setDmClosed(nick, true);
   if (state.dmCurrent &&
       state.dmCurrent.toLowerCase() === String(nick).toLowerCase()) {
@@ -9465,6 +9723,21 @@ function closeDmConversation(nick) {
     else { state.dmCurrent = null; renderChannels(); renderMessages(); }
   } else {
     renderChannels();
+  }
+  if (rowIndex >= 0) {
+    const now = document.activeElement;
+    // selectTextChannel já focou o compositor (desktop): não rouba.
+    // Sem destino (celular não foca compositor; linha sumiu), o
+    // vizinho da lista — se ela está visível — ou o botão da gaveta.
+    if (!now || now === document.body || !document.contains(now)) {
+      const rows = list
+        ? [...list.querySelectorAll(".channel .row-primary")] : [];
+      const neighbor =
+        rows[focusNeighborIndex(rowIndex, rows.length)];
+      const target = [neighbor, $("btn-drawer"), $("msg-input")]
+        .find((el) => el && elementVisibleForFocus(el));
+      if (target) target.focus({ preventScroll: true });
+    }
   }
   toast(`Conversa com ${nick} fechada neste aparelho. Ela volta se chegar mensagem nova ou você abrir a DM de novo.`);
 }
@@ -9507,11 +9780,29 @@ function unreadDividerHtml() {
   return `<div class="date-divider unread-divider" role="separator" aria-label="Mensagens novas"><span class="novo-badge">NOVO</span><span>Mensagens novas</span></div>`;
 }
 
+// Item 14: apelidos conhecidos com espaço (online, conhecidos do
+// welcome, DMs recentes, eu) p/ o destaque da menção casar o nome
+// inteiro. Só os com espaço: o resto a regex já cobre.
+function spacedMentionNames() {
+  const names = [state.name, state.dmCurrent,
+    ...(state.users || []).map((u) => u && u.name),
+    ...(state.knownMembers || []).map((m) => m && m.name),
+    ...(state.dmSummaries || []).map((s) => s && s.nick)];
+  return [...new Set(names.filter((n) =>
+    typeof n === "string" && n.trim().includes(" ")))];
+}
 // pos-2.22.0 (38): formatContent e pura; o mesmo texto (re-render
 // da conversa, bio, regras) nao e reformatado. LRU simples c/ teto.
 const renderContentCache = new Map();
 function renderContent(content) {
-  const key = String(content ?? "");
+  const text = String(content ?? "");
+  // item 14: o destaque depende dos apelidos com espaço conhecidos
+  // agora — eles entram na chave, senão o cache devolvia o destaque
+  // cortado de antes de a pessoa ser conhecida
+  const names = text.includes("@") ? spacedMentionNames() : [];
+  const key = names.length
+    ? names.join("\n").length + ":" + names.join("\n") + "\0" + text
+    : text;
   const hit = renderContentCache.get(key);
   if (hit !== undefined) {
     renderContentCache.delete(key);
@@ -9520,7 +9811,7 @@ function renderContent(content) {
   }
   // formatação estilo Discord com escape total do HTML do usuário
   // (ver formatContent na lógica pura; testado contra XSS)
-  const html = formatContent(content);
+  const html = formatContent(content, 0, null, names);
   if (key.length <= 4000) {
     renderContentCache.set(key, html);
     while (renderContentCache.size > 600)
@@ -9634,6 +9925,22 @@ function reactionLabel(emoji) {
 function reactionEmojiName(emoji) {
   return emoji === "fst-logo" ? "o logo do FST" : emoji;
 }
+// Item 13: emojis com que EU já reagi nesta mensagem (inclui o
+// otimista ainda sem eco do servidor) — é o estado do aria-pressed
+// dos botões de reagir (chip, barra de hover e folha do toque).
+function myReactionEmojis(m) {
+  const mine = new Set();
+  for (const r of (m && m.reactions) || [])
+    if ((r.users || []).includes(myUserId)) mine.add(r.emoji);
+  for (const [key, pending] of pendingReactions) {
+    const [mid, emoji] = key.split("\n");
+    if (m && mid === m.id) {
+      if (pending.wantMine) mine.add(emoji);
+      else mine.delete(emoji);
+    }
+  }
+  return mine;
+}
 
 // --- folha de ações da mensagem no toque (2.10.0 item 8) ---
 // No celular/toque: um ⋯ discreto (ou segurar a mensagem) abre esta
@@ -9676,9 +9983,10 @@ function openMsgSheet(m, ctx) {
   $("msg-sheet-head").innerHTML =
     `<b>${escapeHtml(author)}</b>${preview ? " · " + escapeHtml(preview) : ""}`;
   const reactRow = $("msg-sheet-reactions");
+  const myReacts = myReactionEmojis(m); // item 13: aria-pressed
   reactRow.innerHTML = REACTION_EMOJIS.map((e) =>
-    `<button type="button" data-sheet-react="${e}" aria-label="Reagir com ${e}">${e}</button>`).join("") +
-    `<button type="button" data-sheet-react="fst-logo" aria-label="Reagir com o logo do FST"><img src="logo.png" alt="FST"></button>` +
+    `<button type="button" data-sheet-react="${e}" aria-label="Reagir com ${e}" aria-pressed="${myReacts.has(e)}">${e}</button>`).join("") +
+    `<button type="button" data-sheet-react="fst-logo" aria-label="Reagir com o logo do FST" aria-pressed="${myReacts.has("fst-logo")}"><img src="logo.png" alt="FST"></button>` +
     `<button type="button" data-sheet-react-more aria-label="Reagir com outro emoji">${icon("smile")}</button>`;
   reactRow.querySelectorAll("[data-sheet-react]").forEach((btn) =>
     btn.addEventListener("click", () => {
@@ -9759,6 +10067,10 @@ function messageElSignature(m, grouped, pinned) {
         (role.permissions || []).length > 0] : null,
       m.system ? (state.server && state.server.icon) || "" : "",
       myUserId, state.name || "",
+      // item 14: apelido com espaço que vira conhecido depois
+      // redesenha a mensagem p/ destacar o nome inteiro
+      m.content && m.content.includes("@")
+        ? spacedMentionNames().join("\n") : "",
     ]);
   } catch { return null; } // sem assinatura: sempre refaz
 }
@@ -9802,11 +10114,12 @@ function ensureMsgActions(div) {
   const ctx = msgContext(div);
   if (!bar || !ctx) return;
   div.dataset.actionsBuilt = "1";
+  const myReacts = myReactionEmojis(ctx.m); // item 13: aria-pressed
   bar.innerHTML = `
       <button data-reply tabindex="-1" title="Responder" aria-label="Responder">${icon("reply")}</button>
       ${ctx.canPin ? `<button data-pin tabindex="-1" class="${ctx.isPinned ? "pinned" : ""}" title="${ctx.isPinned ? "Desafixar" : "Fixar"} mensagem" aria-label="${ctx.isPinned ? "Desafixar" : "Fixar"} mensagem">${icon("pin")}</button>` : ""}
-      ${REACTION_EMOJIS.map((e) => `<button data-react="${e}" tabindex="-1" title="Reagir com ${e}" aria-label="Reagir com ${e}">${e}</button>`).join("")}
-      <button data-react-logo tabindex="-1" title="Reagir com o logo do FST" aria-label="Reagir com o logo do FST"><img src="logo.png" alt="FST" decoding="async"></button>
+      ${REACTION_EMOJIS.map((e) => `<button data-react="${e}" tabindex="-1" title="Reagir com ${e}" aria-label="Reagir com ${e}" aria-pressed="${myReacts.has(e)}">${e}</button>`).join("")}
+      <button data-react-logo tabindex="-1" title="Reagir com o logo do FST" aria-label="Reagir com o logo do FST" aria-pressed="${myReacts.has("fst-logo")}"><img src="logo.png" alt="FST" decoding="async"></button>
       <button data-react-more tabindex="-1" title="Reagir com outro emoji" aria-label="Reagir com outro emoji">${icon("smile")}</button>
       ${ctx.mine ? `<button data-edit tabindex="-1" title="Editar" aria-label="Editar mensagem">${icon("edit")}</button>` : ""}
       ${ctx.canDelete ? `<button data-delete tabindex="-1" title="${ctx.mine ? "Apagar" : "Apagar (moderação)"}" aria-label="${ctx.mine ? "Apagar mensagem" : "Apagar mensagem (moderação)"}">${icon("trash")}</button>` : ""}`;
@@ -9990,6 +10303,10 @@ function messageEl(m, opts = {}) {
   // item 14: uma mensagem por vez na ordem do Tab (roving); as ações
   // dela entram no Tab quando ela está focada, não as 11 de todas
   div.tabIndex = -1;
+  // item 27: focável com aria-label precisa de papel — sem ele o
+  // leitor anunciava um genérico. Mensagem é um article (conteúdo
+  // próprio dentro do log), e o aria-label resume autor/hora/texto.
+  div.setAttribute("role", "article");
   let shownReactions = m.reactions || [];
   for (const [key, pending] of pendingReactions.size ? pendingReactions : []) {
     const [mid, emoji] = key.split("\n");
@@ -10003,7 +10320,9 @@ function messageEl(m, opts = {}) {
     const label = `Reagir com ${reactionEmojiName(r.emoji)}: ` +
       `${r.users.length} reação(ões). Quem reagiu: ${who}` +
       (pending ? " (enviando…)" : "");
-    return `<button tabindex="-1" class="reaction ${r.users.includes(myUserId) ? "mine" : ""} ${pending ? "pending" : ""}" data-reaction="${escapeHtml(r.emoji)}" data-who="${escapeHtml(who)}" title="${escapeHtml(label)}" aria-label="${escapeHtml(label)}">${reactionLabel(r.emoji)} ${r.users.length}</button>`;
+    // item 13: alterna a minha reação — estado vai no aria-pressed
+    // (antes só a cor/borda dizia que eu já tinha reagido)
+    return `<button tabindex="-1" class="reaction ${r.users.includes(myUserId) ? "mine" : ""} ${pending ? "pending" : ""}" data-reaction="${escapeHtml(r.emoji)}" data-who="${escapeHtml(who)}" title="${escapeHtml(label)}" aria-label="${escapeHtml(label)}" aria-pressed="${r.users.includes(myUserId)}">${reactionLabel(r.emoji)} ${r.users.length}</button>`;
   }).join("");
   // Etapa B (77): conjunto de fixadas montado 1x por render (opts),
   // não varredura da lista a cada mensagem
@@ -11066,6 +11385,7 @@ function capturePanelState(panel) {
   if (!panel) return null;
   const ae = document.activeElement;
   let focusSel = null;
+  let itemIndex = -1, itemControl = "";
   if (ae && panel.contains(ae) && ae.dataset) {
     for (const [k, v] of Object.entries(ae.dataset)) {
       const attr = "data-" + k.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
@@ -11074,8 +11394,16 @@ function capturePanelState(panel) {
     }
     if (!focusSel && ae.className)
       focusSel = "." + String(ae.className).trim().split(/\s+/).join(".");
+    // item 11: posição na lista p/ o vizinho herdar o foco se o
+    // item focado sumir (desafixar, mensagem apagada, busca nova)
+    const item = ae.closest && ae.closest(".panel-item");
+    if (item) {
+      itemIndex = [...panel.querySelectorAll(".panel-item")]
+        .indexOf(item);
+      itemControl = ae.hasAttribute("data-unpin") ? "unpin" : "primary";
+    }
   }
-  return { scrollTop: panel.scrollTop, focusSel };
+  return { scrollTop: panel.scrollTop, focusSel, itemIndex, itemControl };
 }
 function restorePanelState(panel, cap) {
   if (!panel || !cap) return;
@@ -11083,6 +11411,28 @@ function restorePanelState(panel, cap) {
     const el = panel.querySelector(cap.focusSel);
     if (el && document.activeElement !== el)
       el.focus({ preventScroll: true });
+    else if (!el) {
+      // item 11: o focado sumiu — destino é o vizinho da lista (ou
+      // o 1º botão do painel, ou o próprio painel), nunca o body.
+      // Se o foco já foi p/ fora do painel (busca digitando), não
+      // rouba: só age com foco no body ou ainda dentro do painel.
+      const ae = document.activeElement;
+      if (!ae || ae === document.body || panel.contains(ae)) {
+        const items = [...panel.querySelectorAll(".panel-item")];
+        const neighbor =
+          items[focusNeighborIndex(cap.itemIndex, items.length)];
+        const target = (neighbor && (
+            (cap.itemControl === "unpin" &&
+              neighbor.querySelector("[data-unpin]")) ||
+            neighbor.querySelector(".row-primary, button"))) ||
+          panel.querySelector("button:not([disabled])");
+        if (target) target.focus({ preventScroll: true });
+        else if (!panel.classList.contains("hidden")) {
+          panel.tabIndex = -1;
+          panel.focus({ preventScroll: true });
+        }
+      }
+    }
   }
   panel.scrollTop = cap.scrollTop;
 }
@@ -11309,6 +11659,10 @@ function renderPinsPanel() {
 let dmSearchGeneration = 0;
 function startDmSearch(nick, query, attempt = 1) {
   const panel = $("search-panel");
+  // item 11: "Tentar de novo" focado some no redesenho — o foco
+  // volta p/ o campo de busca em vez de cair no body
+  if (panel.contains(document.activeElement))
+    $("search-input").focus({ preventScroll: true });
   if (state.dmSearch && state.dmSearch.timer)
     clearTimeout(state.dmSearch.timer);
   const entry = { nick, query, messages: [], pending: true,
@@ -11358,6 +11712,9 @@ function renderSearchPanel(forceRefresh = false) {
   const cap = capturePanelState(panel); // 2.17.0 (item 24)
   const query = $("search-input").value.trim();
   if (query.length < 2) {
+    // item 11: painel some com o foco dentro — devolve p/ a busca
+    if (panel.contains(document.activeElement))
+      $("search-input").focus({ preventScroll: true });
     panel.classList.add("hidden");
     lastSearchAnnounced = "";
     syncSearchPanelA11y(false);
@@ -12527,12 +12884,24 @@ function openContextMenu(x, y, headHtml, items, opts = {}) {
   const hasFormControl = items.some((it) => it.slider || it.checkbox);
   menu.setAttribute("role", hasFormControl ? "dialog" : "menu");
   menu.setAttribute("aria-label", opts.label || "Opções");
-  menu.innerHTML = headHtml + items.map((it, i) =>
+  // item 27: o cabeçalho (nome/subtítulo) não é item de menu —
+  // dentro de role=menu ele era filho inválido e o leitor tropeçava
+  // nele entre os menuitems. Ele vira só visual (aria-hidden) e o
+  // texto dele entra no nome do menu/diálogo logo abaixo.
+  menu.innerHTML =
+    (headHtml ? `<div class="ctx-head-wrap" aria-hidden="true">${headHtml}</div>` : "") +
+    items.map((it, i) =>
     it.sep ? `<div class="ctx-sep" role="separator"></div>`
       : it.slider ? `<label class="ctx-slider"><span>${escapeHtml(it.slider.label)}</span><input type="range" min="0" max="200" step="5" value="${clampUserVolume(it.slider.value)}" data-ctx-slider="${i}" data-unit="%" aria-valuetext="${clampUserVolume(it.slider.value)}%" aria-label="${escapeHtml(String(it.slider.label).replace(/^[^\wÀ-ÿ]+/, ""))}"><b data-ctx-slider-label="${i}">${clampUserVolume(it.slider.value)}%</b></label>`
       : it.checkbox ? `<label class="ctx-slider ctx-check"><span>${escapeHtml(it.checkbox.label)}</span><input type="checkbox" ${it.checkbox.checked ? "checked" : ""} data-ctx-check="${i}"></label>`
-      : `<button class="ctx-item ${it.danger ? "danger" : ""}" role="menuitem" tabindex="-1" data-ctx="${i}"${it.title ? ` title="${escapeHtml(it.title)}"` : ""}>${escapeHtml(it.label)}</button>`
+      : `<button class="ctx-item ${it.danger ? "danger" : ""}"${hasFormControl ? "" : ' role="menuitem"'} tabindex="-1" data-ctx="${i}"${it.title ? ` title="${escapeHtml(it.title)}"` : ""}>${escapeHtml(it.label)}</button>`
   ).join("");
+  // item 27: nome do menu/diálogo = cabeçalho visual (aria-hidden)
+  if (!opts.label) {
+    const headText = [...menu.querySelectorAll(".ctx-head, .ctx-sub")]
+      .map((el) => el.textContent.trim()).filter(Boolean).join(" — ");
+    if (headText) menu.setAttribute("aria-label", "Opções: " + headText);
+  }
   menu.querySelectorAll("[data-ctx-slider]").forEach((input) =>
     input.addEventListener("input", () => {
       const it = items[Number(input.dataset.ctxSlider)];
@@ -13525,8 +13894,12 @@ function captureAdminEdits() {
     // antes o snapshot de 350ms reconstruía e revertia a escolha
     // antes de a pessoa clicar Salvar. Select de ação imediata
     // continua sem restaurar VALOR (servidor manda), só o foco (59).
-    if (el.tagName === "SELECT" &&
-        !ADMIN_SAVE_LATER_SELECTS.has(el.id)) {
+    // Item 3: "mover para outra sala" também é salvar-depois (só
+    // vale ao clicar Mover) — sem id, ele ficava fora da lista e o
+    // snapshot resetava a sala escolhida p/ a primeira opção.
+    const saveLater = ADMIN_SAVE_LATER_SELECTS.has(el.id) ||
+      el.dataset.adminMoveTarget !== undefined;
+    if (el.tagName === "SELECT" && !saveLater) {
       if (document.activeElement === el) {
         const key = adminEditKey(adminFieldDesc(el));
         if (key) out.set(key, { focused: true, focusOnly: true });
@@ -13557,6 +13930,19 @@ function restoreAdminEdits(captured) {
     if (saved.focusOnly) {
       if (document.activeElement !== el) el.focus({ preventScroll: true });
       continue;
+    }
+    // item 3: mover já aconteceu (a pessoa já está na sala que eu
+    // tinha escolhido): a seleção cumpriu o papel e limpa, em vez
+    // de voltar como "(canal removido)" — a sala só saiu das opções
+    // porque é onde a pessoa está agora
+    if (el.dataset.adminMoveTarget !== undefined && saved.value) {
+      const person = ((state.admin && state.admin.people) || [])
+        .find((p) => p.name ===
+          (adminFieldDesc(el) || {}).personName);
+      if (person && (person.voice_channels || []).includes(saved.value)) {
+        delete el.dataset.adminDirty;
+        continue;
+      }
     }
     const decision = adminRestoreDecision(saved,
       { value: el.value, checked: !!el.checked });
@@ -16606,9 +16992,51 @@ async function onScreenQualityChange() {
 // Cada quadro tem chave estável por transmissão (pessoa + tipo + id do stream).
 // Focar nunca esconde os outros (viram faixa embaixo) e chave velha é limpa,
 // então sair de uma "live" nunca impede abrir de novo.
+// Item 4: Assistir/Parar troca a "forma" do quadro e o elemento é
+// RECRIADO — o botão focado pelo teclado sumia e o foco caía no
+// body. Captura (quadro + controle) antes da reconciliação e
+// restaura no controle equivalente do quadro novo: Assistir vira
+// Parar (ou o cancelar do pendente), Parar vira Assistir.
+function captureTileFocus(grid) {
+  const ae = document.activeElement;
+  if (!ae || !grid.contains(ae)) return null;
+  const tile = ae.closest && ae.closest(".tile");
+  if (!tile) return null;
+  const control = ae.hasAttribute("data-watch") ? "watch"
+    : ae.hasAttribute("data-cancel-watch") ? "cancel"
+    : ae.hasAttribute("data-unwatch") ? "unwatch"
+    : ae.hasAttribute("data-stop-live") ? "stop"
+    : ae.classList.contains("tile-focus-btn") ? "focus"
+    : ae.classList.contains("tname") ? "name"
+    : ae.hasAttribute("data-tile-menu") ? "menu" : "focus";
+  return { el: ae, key: tile.dataset.key, control,
+    index: [...grid.querySelectorAll(".tile")].indexOf(tile) };
+}
+function restoreTileFocus(grid, cap) {
+  if (!cap) return;
+  const ae = document.activeElement;
+  if (ae && ae !== document.body && document.contains(ae)) return;
+  const tiles = [...grid.querySelectorAll(".tile")];
+  const tile = tiles.find((t) => t.dataset.key === cap.key) ||
+    tiles[focusNeighborIndex(cap.index, tiles.length)];
+  const selectors = {
+    watch: "[data-unwatch], [data-cancel-watch], [data-watch], .tile-focus-btn",
+    cancel: "[data-watch], [data-unwatch], .tile-focus-btn",
+    unwatch: "[data-watch], [data-cancel-watch], .tile-focus-btn",
+    stop: ".tile-focus-btn",
+    focus: ".tile-focus-btn",
+    name: ".tname, .tile-focus-btn",
+    menu: "[data-tile-menu], .tile-focus-btn",
+  };
+  const target = (tile && tile.querySelector(selectors[cap.control])) ||
+    $("vc-mic");
+  if (target && elementVisibleForFocus(target))
+    target.focus({ preventScroll: true });
+}
 function renderVoiceTiles() {
   const grid = $("voice-grid");
   if (!voice.channelId) { grid.replaceChildren(); return; }
+  const tileFocusCap = captureTileFocus(grid); // item 4
   const occupants = state.users.filter((u) => u.voice_channel === voice.channelId);
   {
     const room = channelById(voice.channelId);
@@ -16768,6 +17196,7 @@ function renderVoiceTiles() {
   grid.classList.toggle("focused-solo", focusedTile && cards.length === 1);
   wireRovingList(grid, ".tile");
   updateLayout();
+  restoreTileFocus(grid, tileFocusCap); // item 4: depois do layout
   updateSpeakingUi();
 }
 
@@ -17548,7 +17977,7 @@ function ytExpectedPosition(s) {
 
 function applyYtState(s, force, fromServer = false) {
   if (fromServer) {
-    unlockYtActions(); // estado novo libera skip/remove
+    unlockYtActions(false); // estado novo libera; foco é do render
     yt.pendingSubmit = null; // servidor refletiu o envio (62)
   }
   const prevVideoId = yt.currentVideoId;
@@ -17656,10 +18085,41 @@ function sendYtControl(action, positionSecs, playing) {
   renderYtPlayPause();
   return true;
 }
+// Item 11: remover da fila derrubava o foco duas vezes — a trava
+// desabilita o botão focado (foco cai no body na hora) e o estado
+// novo reconstrói a fila sem o item. Guarda a posição antes e
+// devolve p/ o vizinho (ou p/ o campo do link, se a fila esvaziou)
+// quando destravar/redesenhar, só se o foco continua no body.
+let ytQueueFocusCap = null; // {index, id}
+function captureYtQueueFocus() {
+  const ae = document.activeElement;
+  if (!ae || !ae.hasAttribute || !ae.hasAttribute("data-yt-remove"))
+    return;
+  const btns = [...document.querySelectorAll("[data-yt-remove]")];
+  ytQueueFocusCap = { index: btns.indexOf(ae), id: ae.dataset.ytRemove };
+}
+function restoreYtQueueFocus() {
+  if (!ytQueueFocusCap) return;
+  const cap = ytQueueFocusCap;
+  ytQueueFocusCap = null;
+  const ae = document.activeElement;
+  if (ae && ae !== document.body && document.contains(ae)) return;
+  const btns = [...document.querySelectorAll(
+    "[data-yt-remove]:not([disabled])")];
+  const same = btns.find((b) => b.dataset.ytRemove === cap.id);
+  // fila vazia/escondida (layout focado): campo do link, senão o
+  // botão de focar o YouTube no cabeçalho — sempre um destino
+  const target = [same,
+    btns[focusNeighborIndex(cap.index, btns.length)],
+    $("yt-url"), $("yt-enqueue"), $("yt-focus")]
+    .find((el) => el && elementVisibleForFocus(el));
+  if (target) target.focus({ preventScroll: true });
+}
 // Skip/remover: trava até o próximo yt_state (clique duplo não pula
 // dois vídeos nem remove dois itens). Rede de segurança de 6s p/
 // não travar para sempre se o estado não vier.
 function lockYtActions() {
+  captureYtQueueFocus(); // item 11: antes de desabilitar o focado
   if (yt.actionLocked) return false;
   yt.actionLocked = true;
   for (const id of ["yt-skip", "yt-stop"]) { const b = $(id); if (b) b.disabled = true; }
@@ -17668,12 +18128,17 @@ function lockYtActions() {
   yt.actionLockTimer = setTimeout(unlockYtActions, 6000);
   return true;
 }
-function unlockYtActions() {
+function unlockYtActions(restoreFocus = true) {
   yt.actionLocked = false;
   clearTimeout(yt.actionLockTimer);
   yt.actionLockTimer = null;
   for (const id of ["yt-skip", "yt-stop"]) { const b = $(id); if (b) b.disabled = false; }
   document.querySelectorAll("[data-yt-remove]").forEach((b) => { b.disabled = false; });
+  // item 11: destravou sem redesenho (prazo de 6s/sem conexão) —
+  // o foco volta p/ o mesmo ✕. No yt_state quem devolve é o
+  // renderYtQueue logo depois (a fila velha ainda está na tela
+  // aqui; restaurar agora focaria o botão que vai sumir).
+  if (restoreFocus) restoreYtQueueFocus();
 }
 
 function onYtPlayerState(e) {
@@ -17821,12 +18286,14 @@ setInterval(() => {
 function renderYtQueue() {
   const wrap = $("yt-queue");
   const queue = yt.server ? yt.server.queue || [] : [];
+  captureYtQueueFocus(); // item 11: remoção de outra pessoa também
     if (!queue.length) {
       setInnerHtmlIfChanged(wrap,
         `<div class="empty-state compact panel-empty-state">
         <b class="empty-state-title">Fila vazia</b>
         <p class="empty-state-text">Cole um link acima e aperte + Fila para enfileirar o próximo vídeo.</p>
       </div>`);
+      restoreYtQueueFocus(); // fila esvaziou: campo do link
       return;
     }
   if (!setInnerHtmlIfChanged(wrap, queue.map((item, i) => `
@@ -17835,13 +18302,17 @@ function renderYtQueue() {
       <div class="q-info"><b title="${escapeHtml(ytItemLabel(item))}">${i + 1}. ${escapeHtml(ytItemLabel(item))}</b>
       <small title="por ${escapeHtml(item.added_by)}">por ${escapeHtml(item.added_by)}</small></div>
       <button data-yt-remove="${escapeHtml(item.id)}" title="Remover da fila" aria-label="Remover da fila: ${escapeHtml(ytItemLabel(item) || "vídeo")}" ${yt.actionLocked ? "disabled" : ""}>✕</button>
-    </div>`).join(""))) return; // fila igual: foco/rolagem ficam
+    </div>`).join(""))) {
+    restoreYtQueueFocus(); // fila igual: mesmo ✕, se a trava derrubou
+    return;
+  }
   wrap.querySelectorAll("[data-yt-remove]").forEach((btn) =>
     btn.addEventListener("click", () => {
       if (!lockYtActions()) return;
       if (!send({ event: "yt_remove", item_id: btn.dataset.ytRemove }))
         unlockYtActions();
     }));
+  restoreYtQueueFocus(); // item 11: vizinho do removido
 }
 
 function ytSubmit(kind) {
@@ -18447,7 +18918,22 @@ function updateSettingsModeRows() {
   $("set-vad-row").classList.toggle("hidden", ptt);
 }
 function closeSettings() {
-  $("settings-modal")?.classList.add("hidden");
+  // Item 2: fechar (✕/Esc/fora) com "Outros jogos" ainda focado não
+  // disparou o change — grava aqui em vez de reverter em silêncio
+  // na próxima abertura. Só com o modal aberto: campo de modal já
+  // fechado/instanciado tarde não ressuscita valor velho.
+  const modal = $("settings-modal");
+  const extra = $("set-game-extra");
+  if (modal && !modal.classList.contains("hidden") && extra) {
+    const value = cutText(extra.value, 600);
+    if (value !== (settings.gameExtra || "")) {
+      settings.gameExtra = value;
+      saveSettings();
+      syncGamePresenceToApp();
+      toast("🎮 Outros jogos salvos.");
+    }
+  }
+  modal?.classList.add("hidden");
   stopTestStreams();
   capturingShortcut = null;
   refreshShortcutButtons();
@@ -18667,7 +19153,10 @@ async function saveAndApplySettings(opts = {}) {
   settings.agc = $("set-agc").checked;
   settings.gamePresence = $("set-game-presence").checked;
   // Etapa B (26): texto livre meio digitado não publica no instant
-  settings.gameExtra = instant ? prev.gameExtra
+  // de OUTRO campo. Item 2: o change do próprio campo (sair dele)
+  // publica — era o campo que sumia em silêncio ao fechar.
+  settings.gameExtra = instant && opts.fromId !== "set-game-extra"
+    ? prev.gameExtra
     : cutText($("set-game-extra").value, 600);
   settings.mode = $("set-mode-ptt").checked ? "ptt" : "vad";
   settings.vadSensitivity = Number($("set-vad").value);
@@ -20249,6 +20738,7 @@ function init() {
     $("soundboard-panel").classList.toggle("hidden", !open);
     $("vc-soundboard").setAttribute("aria-expanded", open ? "true" : "false");
     syncStageControlsReserve();
+    if (!open) restoreSoundboardFocus(); // item 11: ✕ clique/teclado
   }
   $("vc-soundboard").addEventListener("click", () =>
     setSoundboardOpen($("soundboard-panel").classList.contains("hidden")));

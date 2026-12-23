@@ -5781,3 +5781,26 @@ body.kb-open #input-area {
 /* --- 32: spoiler revelado recolhe no clique/toque/teclado --- */
 .md-spoiler { cursor: pointer; }
 .md-spoiler.revealed { cursor: pointer; }
+
+/* =====================================================================
+   Auditoria pós-2.33.0 — alvos de toque <44px (item 12). Só correções:
+   Ônix padrão e desenho aprovado intactos; ajuste mínimo de área.
+   ===================================================================== */
+/* botão flutuante era ~36px de altura (padding 8px + fonte 13,5px) */
+#new-messages-btn { min-height: 44px; }
+/* cor do cargo: 44x34 (formulário) e 40x30 (linha do cargo) */
+.admin-row-form input[type="color"] { height: 44px; }
+.admin-actions input[type="color"] { width: 44px; height: 44px; }
+/* avatar da mensagem (38px): área invisível de 44px ao redor, sem
+   mudar o desenho nem empurrar o texto (z-index -1: o vizinho
+   real vence onde as áreas se sobrepõem, como nos outros alvos) */
+.msg > .avatar.clickable-profile { position: relative; z-index: 0; }
+.msg > .avatar.clickable-profile::before {
+  content: ""; position: absolute; inset: -3px; z-index: -1;
+}
+/* nome do autor (~21px de altura): padding cresce a área p/ ~45px
+   e a margem negativa devolve o layout — cabeçalho não muda de
+   altura e nada estoura em 320px (o nome já encolhe com ellipsis) */
+.msg-author.clickable-profile {
+  padding: 12px 6px; margin: -12px -6px;
+}

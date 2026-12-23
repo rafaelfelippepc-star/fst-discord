@@ -227,6 +227,89 @@ porta_ocupada() {
     && ss -ltn 2>/dev/null | grep -Eq "[:.]$1[[:space:]]"
 }
 
+# Trava de instancia por porta (item 7): duas ligacoes ao mesmo
+# tempo na mesma porta passavam juntas pela conferencia de porta
+# ocupada (o servidor ainda compilando nao escuta), uma ligava e
+# a outra adotava o servidor alheio (health ok, senha errada) ou
+# apagava o link da vencedora ao morrer. A trava e pega ANTES de
+# senha/compilacao/link: a segunda ligacao avisa e sai sem tocar
+# em servidor/link nenhum. flock no fd 9 (filhos herdam: servidor
+# orfao segurando a porta segura a trava junto); sem flock
+# (macOS), mkdir atomico com dono conferido e trava velha
+# reclamada so se o dono morreu ou o PID foi reutilizado.
+TRAVA_LIGACAO_DIR=""
+TRAVA_LIGACAO_TOKEN=""
+liberar_trava_ligacao() {
+  if [ -n "$TRAVA_LIGACAO_DIR" ] && [ -f "$TRAVA_LIGACAO_DIR/dono" ] \
+     && [ "$(cat "$TRAVA_LIGACAO_DIR/dono" 2>/dev/null)" \
+          = "$$ $TRAVA_LIGACAO_TOKEN" ]; then
+    rm -rf "$TRAVA_LIGACAO_DIR"
+  fi
+  TRAVA_LIGACAO_DIR=""
+}
+pegar_trava_ligacao() {
+  # $1 = porta. 0 = pegou, 1 = outra ligacao viva, 2 = erro.
+  mkdir -p ferramentas 2>/dev/null || return 2
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"ferramentas/.fst-ligacao-$1.lock" || return 2
+    flock -n 9 || return 1
+    return 0
+  fi
+  local dir="ferramentas/fst-ligacao-$1.lock"
+  local dono_pid tentativa cmd_dono
+  TRAVA_LIGACAO_TOKEN="$$-$(date +%s)"
+  for tentativa in 1 2 3; do
+    if mkdir "$dir" 2>/dev/null; then
+      if ! printf '%s %s\n' "$$" "$TRAVA_LIGACAO_TOKEN" \
+           > "$dir/dono"; then
+        rm -rf "$dir"
+        return 2
+      fi
+      TRAVA_LIGACAO_DIR="$dir"
+      trap liberar_trava_ligacao EXIT
+      return 0
+    fi
+    dono_pid=""
+    if [ -f "$dir/dono" ]; then
+      read -r dono_pid _ < "$dir/dono" || dono_pid=""
+    fi
+    case "$dono_pid" in
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    if kill -0 "$dono_pid" 2>/dev/null; then
+      cmd_dono="$(ps -p "$dono_pid" -o command= 2>/dev/null || true)"
+      case "$cmd_dono" in
+        *iniciar*.sh*|'') return 1 ;;
+      esac
+      # PID vivo mas de outro programa: reutilizado, trava velha.
+    fi
+    # Dono morto: renomeia (so um reclamante vence) e tenta de novo.
+    mv "$dir" "$dir.velha-$$" 2>/dev/null || return 1
+    rm -rf "$dir.velha-$$"
+  done
+  return 1
+}
+conferir_trava_ligacao() {
+  # $1 = porta, $2 = como usar outra porta neste modo.
+  pegar_trava_ligacao "$1"
+  case "$?" in
+    0) ;;
+    1)
+      echo "[ERRO] Ja tem uma ligacao do FST na porta $1 (outra"
+      echo "       janela/terminal aberto, compilando ou no ar)."
+      echo "       Nao vou tocar no servidor nem no link dela."
+      echo "       Feche a outra ligacao ou use outra porta: $2"
+      exit 1
+      ;;
+    *)
+      echo "[ERRO] Nao consegui criar a trava de ligacao em"
+      echo "       ferramentas/ (permissao/disco?). Sem trava, duas"
+      echo "       ligacoes na mesma porta se atropelam: nao subo."
+      exit 1
+      ;;
+  esac
+}
+
 abrir_navegador() {
   [ "${FST_LINK_SEM_NAVEGADOR:-}" = "1" ] && return 0
   if command -v xdg-open >/dev/null 2>&1; then
@@ -615,6 +698,8 @@ main() {
     echo "[ERRO] FST_PORT invalida (use um numero 1-65535, ex.: 3000)."
     exit 1
   fi
+  conferir_trava_ligacao "$PORTA" \
+    "FST_PORT=3001 ./iniciar-com-link.sh"
   if ! command -v curl >/dev/null 2>&1; then
     echo "[ERRO] O curl nao foi encontrado (ele confirma o servidor/link)."
     echo "       Instale o curl e rode de novo."

@@ -537,8 +537,9 @@ try {
         <small class="set-sub">Desligado por padrão. Ligando, o aplicativo de PC procura os jogos da turma abertos (Lost Ark, Rust, Dota 2, CS2) e mostra "jogando X há Y" para o grupo. Nada é detectado no navegador/celular, e sua atividade manual continua valendo quando nenhum jogo está aberto.</small>
       </label>
       <label class="set-label">Outros jogos para detectar (opcional, um por linha: Nome=processo.exe)
-        <textarea id="set-game-extra" rows="2" maxlength="600"></textarea>
+        <textarea id="set-game-extra" rows="2" maxlength="600" aria-describedby="set-game-extra-hint"></textarea>
       </label>
+      <small class="set-sub" id="set-game-extra-hint">Vale na hora ao sair do campo (ou ao fechar as configurações) — não precisa de botão salvar.</small>
       <p class="set-sub"><b>🔔 Notificações neste aparelho (push)</b> — menção, DM e chamada chegam mesmo com o FST fechado, enviadas pelo servidor do FST. No iPhone, instale o FST na tela inicial primeiro (Safari → Compartilhar → Adicionar à Tela de Início) e ative por lá. Se o link do servidor mudar, pode precisar ativar de novo neste aparelho.</p>
       <div class="set-test">
         <button class="btn-small" id="btn-push-enable">🔔 Ativar notificações neste aparelho</button>
