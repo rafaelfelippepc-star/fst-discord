@@ -256,9 +256,9 @@ pegar_trava_ligacao() {
     return 0
   fi
   local dir="ferramentas/fst-ligacao-$1.lock"
-  local dono_pid tentativa cmd_dono
+  local dono_pid cmd_dono
   TRAVA_LIGACAO_TOKEN="$$-$(date +%s)"
-  for tentativa in 1 2 3; do
+  for _ in 1 2 3; do
     if mkdir "$dir" 2>/dev/null; then
       if ! printf '%s %s\n' "$$" "$TRAVA_LIGACAO_TOKEN" \
            > "$dir/dono"; then

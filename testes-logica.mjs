@@ -6474,5 +6474,26 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     desk233.includes("GetWindowThreadProcessId"));
 }
 
+// Correcao 2.34.1 (tag 2.34.0 falhou no lint shell): a trava
+// de instancia nova usava "for tentativa in 1 2 3" sem usar a
+// variavel - SC2034 (warning) no shellcheck pinado 0.10.0.
+// Convencao da casa: contador sem uso e "_".
+{
+  const norm341 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const trava341 = (f) => {
+    const txt = norm341(f);
+    const ini = txt.indexOf("pegar_trava_ligacao()");
+    const fim = txt.indexOf("conferir_trava_ligacao()", ini);
+    return ini >= 0 && fim > ini ? txt.slice(ini, fim) : "";
+  };
+  check("correcao-2.34.1 shellcheck SC2034 trava sem variavel morta",
+    ["iniciar.sh", "iniciar-com-link.sh"].every((f) => {
+      const t = trava341(f);
+      return t.includes("for _ in 1 2 3; do") &&
+        !t.includes("tentativa");
+    }));
+}
+
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);
