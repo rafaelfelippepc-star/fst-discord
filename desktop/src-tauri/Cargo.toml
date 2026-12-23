@@ -1,6 +1,6 @@
 [package]
 name = "fst-desktop"
-version = "2.37.1"
+version = "2.38.0"
 edition = "2021"
 description = "FST — aplicativo de PC (Tauri): janela própria + atalhos globais de teclado + bandeja"
 license = "MIT"
@@ -45,6 +45,12 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_SystemInformation",
   # Leitura HKCU/HKLM do autostart (pos-2.35.2 item 9).
   "Win32_System_Registry",
+  # OpenProcess/QueryFullProcessImageNameW (pos-2.37.1
+  # frente B item 34: validar dono da janela vigia).
+  "Win32_System_Threading",
+  # ProcessIdToSessionId (pos-2.37.1 frente C item 41:
+  # presenca so da sessao do proprio usuario).
+  "Win32_System_RemoteDesktop",
 ] }
 
 [profile.release]

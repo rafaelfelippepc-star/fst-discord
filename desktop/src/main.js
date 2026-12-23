@@ -8,8 +8,25 @@
 // bundler: usa o shim minimo window.__TAURI__ injetado pelo Rust
 // (withGlobalTauri desligado).
 
-const invoke = window.__TAURI__.core.invoke;
+// Frente C item 24: shim/ponte ausente nao mata o script
+// na primeira linha (tela estatica, sem busca de rede e
+// sem mensagem). invoke rejeita com erro legivel, a tela
+// mostra o problema com botao de recarregar e a busca de
+// rede do link ainda roda p/ preencher o endereco.
+const ponteTauriOk = !!(window.__TAURI__ && window.__TAURI__.core &&
+  typeof window.__TAURI__.core.invoke === "function");
+const invoke = ponteTauriOk
+  ? window.__TAURI__.core.invoke
+  : () => Promise.reject(new Error(
+      "ponte do aplicativo indisponivel (shim nao carregou)"));
 const $ = (id) => document.getElementById(id);
+function rotuloJanela() {
+  try {
+    return window.__TAURI__.window.getCurrentWindow().label;
+  } catch {
+    return null;
+  }
+}
 
 let config = null;
 let capturingField = null;
@@ -78,7 +95,10 @@ function atualizarTituloSujo() {
     (telaLocalUsada ? "\u200b" : "");
 }
 // Primeira interacao de verdade com a tela local marca uso.
-for (const evento of ["pointerdown", "keydown"]) {
+// Item 33 (frente B): scroll/roda/toque tambem sao uso —
+// lendo e rolando sem clicar nao pode reesconder a janela.
+for (const evento of ["pointerdown", "keydown", "wheel",
+    "touchstart", "scroll"]) {
   window.addEventListener(evento, () => {
     if (!telaLocalUsada) {
       telaLocalUsada = true;
@@ -99,11 +119,7 @@ const BUSCA_TENTATIVAS_ATE_CONFIG = 4;
 let falhaJaRevelouConfig = false;
 
 function janelaPrincipal() {
-  try {
-    return window.__TAURI__.window.getCurrentWindow().label === "main";
-  } catch {
-    return false;
-  }
+  return rotuloJanela() === "main";
 }
 function mostrarCarregando({ foco = true } = {}) {
   // Trocar de tela no meio da captura encerra a captura (e
@@ -220,6 +236,9 @@ async function preencherVersaoApp() {
   const rotulos = ["versao-carregando", "versao-config"]
     .map((id) => $(id)).filter(Boolean);
   try {
+    if (!window.__TAURI__ || !window.__TAURI__.app) {
+      throw new Error("ponte do aplicativo indisponivel");
+    }
     const versao = await window.__TAURI__.app.getVersion();
     if (!/^\d+\.\d+\.\d+/.test(String(versao || ""))) {
       throw new Error("versão vazia ou inválida: " + versao);
@@ -228,6 +247,13 @@ async function preencherVersaoApp() {
       el.textContent = "Versão " + versao;
       el.removeAttribute("title");
     }
+    // Item 3 (2.38.0): sinal de vida da tela local — o Rust grava
+    // "tela local inicializou (janela X, versao Y)" no log uma vez
+    // por janela; o smoke confere essa linha (main.js morto ou
+    // rotulo nao preenchido nao gera a linha). Falha aqui nao
+    // quebra a tela: o rotulo ja esta preenchido.
+    try { await invoke("get_config", { versaoTela: versao }); }
+    catch (e) { console.warn("FST: sinal da tela local falhou", e); }
   } catch (e) {
     console.warn("FST: não consegui ler a versão do aplicativo", e);
     for (const el of rotulos) {
@@ -241,6 +267,35 @@ async function preencherVersaoApp() {
 }
 function ligarTelas() {
   preencherVersaoApp();
+  if (!ponteTauriOk) {
+    // Mensagem visivel + recuperacao (item 24): recarregar
+    // a tela, e a busca de rede preenche o link atual se o
+    // servidor estiver no ar (conectar exige a ponte).
+    mostrarConfig({ foco: false });
+    const detalhe = $("carregando-detalhe");
+    if (detalhe) {
+      detalhe.textContent = "A ponte interna do aplicativo não " +
+        "carregou: não consigo ler a configuração nem conectar " +
+        "sozinho. Recarregue a tela ou feche e abra o FST.";
+    }
+    setStatus("A ponte interna do aplicativo não carregou " +
+      "(shim ausente): configurações e conexão automática " +
+      "estão indisponíveis nesta abertura. Recarregue a tela " +
+      "ou feche e abra o FST de novo.", true);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "Recarregar a tela";
+    btn.addEventListener("click", () => location.reload());
+    $("tela-config").appendChild(btn);
+    detectarLinkAtual().then((link) => {
+      if (link && !$("server-url").value) {
+        $("server-url").value = link;
+        setStatus("Achei o link atual do servidor e preenchi " +
+          "acima, mas sem a ponte interna não consigo conectar " +
+          "por aqui. Recarregue a tela ou reabra o FST.", true);
+      }
+    }).catch(() => {});
+  }
   $("btn-abrir-config").addEventListener("click", () => mostrarConfig());
   $("btn-voltar-carregando").addEventListener("click",
     () => mostrarCarregando());
@@ -729,17 +784,27 @@ async function fetchTextoComTimeout(url, ms) {
 // So marca quando a opaca provou que o servidor responde sem
 // CORS; sucesso legivel limpa a marca.
 const origensSemCors = new Map();
-function origemSemCorsConhecida(origem, caminho) {
-  const chave = origem + caminho;
-  const ate = origensSemCors.get(chave) || 0;
-  if (ate <= Date.now()) {
-    origensSemCors.delete(chave);
-    return false;
+const ORIGENS_SEM_CORS_TETO = 64;
+// Poda periodica (frente C item 46): vencidas saem em toda
+// marcacao/consulta, nao so a chave consultada — sessao
+// longa trocando de link nao acumula origem morta.
+function podarOrigensSemCors() {
+  const agora = Date.now();
+  for (const [chave, ate] of origensSemCors) {
+    if (ate <= agora) origensSemCors.delete(chave);
   }
-  return true;
+  while (origensSemCors.size > ORIGENS_SEM_CORS_TETO) {
+    origensSemCors.delete(origensSemCors.keys().next().value);
+  }
+}
+function origemSemCorsConhecida(origem, caminho) {
+  podarOrigensSemCors();
+  return origensSemCors.has(origem + caminho);
 }
 function marcarOrigemSemCors(origem, caminho) {
+  podarOrigensSemCors();
   origensSemCors.set(origem + caminho, Date.now() + 300000);
+  podarOrigensSemCors();
 }
 // URL final da resposta legivel confere com a origem/caminho
 // pedidos? (item 10) Redirect seguido pelo fetch so vale se
@@ -759,6 +824,16 @@ function urlFinalConfere(r, origem, caminho) {
 function imagemCarrega(url, ms, largura, altura) {
   return new Promise((resolve) => {
     const img = new Image();
+    // Frente C item 16: tamanho esperado declarado antes
+    // de carregar (dica p/ o decodificador nao materializar
+    // gigante) e dimensao natural conferida ANTES do
+    // decode() explicito abaixo. No caminho legivel o IHDR
+    // ja barrou gigante antes de qualquer decode; no
+    // opaco (servidor antigo sem CORS) os bytes nao sao
+    // legiveis — limite honesto, mitigado por prova
+    // sequencial (um icone por vez) e prazo total.
+    if (largura) img.width = largura;
+    if (altura) img.height = altura;
     let resolvido = false;
     const fim = (ok) => {
       if (resolvido) return;
@@ -916,6 +991,21 @@ async function iconeProva(url, ms, origem, caminho, tamanho) {
   return ok;
 }
 
+// Health exato com parse JSON real (item 45): objeto com
+// UMA chave, status === "ok". Espaco dentro da string,
+// chave extra ou tipo errado nao provam nada.
+function corpoHealthOk(corpo) {
+  try {
+    const valor = JSON.parse(corpo);
+    return !!valor && typeof valor === "object" &&
+      !Array.isArray(valor) &&
+      Object.keys(valor).length === 1 &&
+      valor.status === "ok";
+  } catch {
+    return false;
+  }
+}
+
 async function servidorResponde(link, { completa = true } = {}) {
   // IDENTIDADE (pos-2.28.0 item 4) — limite honesto: health e
   // icones sao PUBLICOS e copiaveis; nenhuma combinacao deles
@@ -980,8 +1070,10 @@ async function servidorResponde(link, { completa = true } = {}) {
           // Corpo legivel tem que ser o health EXATO do FST:
           // 200 vazio ou de outro servico nao prova nada. E
           // health legivel certo NAO basta sozinho (item 4):
-          // segue p/ conferir os icones tambem.
-          return corpo.replace(/\s+/g, "") === '{"status":"ok"}';
+          // segue p/ conferir os icones tambem. Parse JSON
+          // de verdade (frente C item 45): tirar espacos
+          // aceitava {"status":"o k"}.
+          return corpoHealthOk(corpo);
         });
       if (!resultado) return false; // legivel e errado: prova contra
       healthLegivelOk = true;
@@ -1030,10 +1122,18 @@ async function servidorResponde(link, { completa = true } = {}) {
     ["/icon-192.png", 192], ["/icon-512.png", 512],
     ["/icon-maskable-512.png", 512], ["/apple-touch-icon.png", 180],
   ];
-  const resultados = await Promise.all(provas.map(([caminho, tamanho]) =>
-    iconeProva(origem + caminho + "?t=" + Date.now(), resta(),
-      origem, caminho, tamanho)));
-  return resultados.every(Boolean);
+  // Sequencial, nao paralelo (frente C item 16): quatro
+  // decodes opacos ao mesmo tempo multiplicavam a memoria
+  // de um PNG gigante disfarcado; um por vez, dentro do
+  // mesmo prazo total, e para na primeira falha.
+  for (const [caminho, tamanho] of provas) {
+    if (!resta()) return false;
+    const ok = await iconeProva(
+      origem + caminho + "?t=" + Date.now(), resta(),
+      origem, caminho, tamanho);
+    if (!ok) return false;
+  }
+  return true;
 }
 
 // Portao das tentativas repetidas (item 17): leve a cada
@@ -1331,13 +1431,13 @@ async function init() {
     // Servidor fixo salvo: o Rust ja provou antes de navegar; se
     // estamos na tela local, ele nao respondeu (27). Avisa e
     // reprova com backoff ate voltar, sem trocar p/ outro servidor.
-    const rotuloFixo = window.__TAURI__.window.getCurrentWindow().label;
+    const rotuloFixo = rotuloJanela();
     if (rotuloFixo === "main") {
       reprovarServidorFixo(1);
     }
   }
   if (usaLinkDeTunel(config.server_url)) {
-    const rotulo = window.__TAURI__.window.getCurrentWindow().label;
+    const rotulo = rotuloJanela();
     if (rotulo === "main") {
       tentarLinkAutomatico(buscaLinkGeracao, 1);
     } else {
@@ -1482,7 +1582,7 @@ function ligarBotoes() {
     // sem esperar o backoff (que pode ser de minutos) nem ficar
     // morto se a busca/reprova tinha pausado pelo manual.
     if (!enderecoEditadoManual && config &&
-        window.__TAURI__.window.getCurrentWindow().label === "main") {
+        rotuloJanela() === "main") {
       if (usaLinkDeTunel(config.server_url)) {
         pararBuscaLink();
         tentarLinkAutomatico(buscaLinkGeracao, 1);
@@ -1510,8 +1610,10 @@ function ligarBotoes() {
       setStatus({
         "ja-aberta": "Já tem uma verificação aberta — feche o aviso para verificar de novo.",
         "rate-limit": "Verificação feita há pouco — tente de novo em alguns minutos.",
+        "rate-limit-curto": "Verificação feita há pouco — tente de novo em alguns segundos.",
         "falha": "Não consegui verificar agora. Tente de novo mais tarde.",
-        "pendente": "Atualização já baixada, aguardando para instalar.",
+        "aguardando-aviso": "Há uma atualização aguardando para ser oferecida de novo.",
+        "baixada-aguardando": "Atualização já baixada, aguardando para instalar.",
         "adiada": "Atualização adiada — ela volta a ser oferecida depois.",
         "sem-atualizacao": "Você já está na versão mais nova.",
         "baixada-aguardando-voz": "Atualização baixada; instala ao sair da voz.",
@@ -1781,6 +1883,23 @@ function ligarBotoes() {
     if (capturingField === "ptt_mouse") return;
     const acelerador = acceleratorFromEvent(e);
     if (!acelerador) return;
+    // Item 20 (frente B): mesma tecla em outra funcao nao
+    // captura — duplicado gravado deixava a segunda funcao
+    // morta. Avisa e segue capturando (Esc cancela).
+    const rotulos = { ptt_shortcut: "apertar para falar",
+      mute_shortcut: "mutar", deafen_shortcut: "ensurdecer" };
+    const normalizar = (t) => String(t || "").trim().toLowerCase()
+      .split("+").map((p) => p.trim()).sort().join("+");
+    for (const campo of Object.keys(rotulos)) {
+      if (campo === capturingField) continue;
+      if (config[campo] &&
+          normalizar(config[campo]) === normalizar(acelerador)) {
+        setStatus("A tecla " + acelerador + " já está em uso para " +
+          rotulos[campo] + ". Aperte outra tecla — ou Esc para " +
+          "cancelar.", true);
+        return;
+      }
+    }
     config[capturingField] = acelerador;
     marcarMexido(atalhosMexidos, capturingField);
     encerrarCaptura();

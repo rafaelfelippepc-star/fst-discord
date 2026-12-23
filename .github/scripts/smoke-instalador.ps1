@@ -29,19 +29,28 @@
 #      (com multibyte) p/ forcar a rotacao. Panic reconhecido
 #      nas formas reais do app: "PANIC em ...", "... panicou
 #      na abertura", "panic durante ..." e o panicked padrao;
-#   4. hermetico (item 28): durante cada abertura, o proxy
-#      do usuario (WinINET, p/ a pagina/WebView2) e o proxy
-#      por ambiente (p/ o updater/reqwest) apontam p/
-#      127.0.0.1:9 (morto), com bypass p/ loopback, e sao
-#      restaurados ao fim. O resultado da verificacao de
-#      atualizacao tem que aparecer no log (ja esta na mais
-#      nova / nao consegui checar / disponivel / adiada);
-#      com o proxy morto o esperado e "nao consegui checar"
-#      -- outro resultado vira aviso de que a rede real
-#      respondeu apesar do proxy (limite registrado, nao
-#      mascarado). Instalador/bootstrapper NAO rodam sob o
-#      proxy morto: se o runtime faltasse, ele precisaria
-#      baixar da Microsoft (ver item 7 abaixo);
+#   4. hermetico (item 28 + 2.38.0 item 4): durante cada
+#      abertura, o proxy do usuario (WinINET, p/ a pagina/
+#      WebView2) e o proxy por ambiente (p/ o updater/
+#      reqwest) apontam p/ 127.0.0.1:9 (morto), com bypass
+#      p/ loopback, e FICAM ate o app fechar (Matar-App
+#      restaura) -- inclusive nos cenarios -ManterAberto e
+#      na segunda abertura, que antes restauravam com o app
+#      ainda aberto. O resultado da verificacao de
+#      atualizacao tem que aparecer no log; com o proxy
+#      morto o esperado e "nao consegui checar" (ou
+#      "updater indisponivel" no bundle de teste com chave
+#      placeholder, que nem monta o updater). Resposta de
+#      rede de verdade (ja esta na mais nova / atualizacao
+#      anunciada) apesar do proxy morto FALHA o smoke: a
+#      rede real foi alcancada e o hermetico vazou.
+#      Instalador/bootstrapper NAO rodam sob o proxy morto:
+#      se o runtime faltasse, ele precisaria baixar da
+#      Microsoft (ver item 7 abaixo) -- por isso o cenario
+#      de instalar com o app aberto restaura o proxy do
+#      AMBIENTE/registro antes do setup (o processo do app
+#      ja herdou o ambiente morto; o que volta e o do
+#      instalador);
 #   5. upgrade/downgrade/instalar-com-app-aberto na medida
 #      viavel no runner (item 6): nao ha instalador antigo
 #      no job e baixar um da release quebraria o hermetico,
@@ -61,7 +70,19 @@
 #      escondido na bandeja, segunda abertura --minimized
 #      nao pipoca, segunda abertura --atualizado traz a
 #      janela visivel (instancia unica);
-#   6. desinstalacao com autostart LIGADO: exe, registro,
+#   6. tela local viva (2.38.0 item 3): cada abertura
+#      visivel exige no log "tela local inicializou (janela
+#      main, versao X)" -- linha que so sai se o main.js
+#      rodou, leu a versao e preencheu o rotulo; e a
+#      segunda abertura --configuracoes abre a janela de
+#      Configuracoes de verdade (titulo exato + linha
+#      "janela config" no log). main.js morto nao passa;
+#   7. metadados (2.38.0 item 27): FileVersion do exe
+#      instalado comeca com a versao, CompanyName=FST e
+#      LegalCopyright contem FST (publisher/copyright
+#      pinados no conf); FileVersion do setup conferido
+#      quando o NSIS o expoe;
+#   8. desinstalacao com autostart LIGADO: exe, registro,
 #      atalhos e entrada Run (autostart orfao) fora, pasta
 #      de instalacao sem residuo, config PRESERVADA.
 #
@@ -342,9 +363,26 @@ function Conferir-WebView2([string]$Etapa) {
   }
   return $v
 }
+# Item 13 (2.38.0): matar a ARVORE, nao so o pai. O NSIS
+# relanca como filho (e o desinstalador idem): Kill() no pai
+# deixava o filho vivo segurando arquivo/pasta e o passo
+# seguinte falhava longe da causa. taskkill /T mata os
+# descendentes; Kill() fica de reserva.
+function Matar-Arvore($Processo) {
+  if (-not $Processo -or $Processo.HasExited) { return }
+  try {
+    & taskkill.exe /PID $Processo.Id /T /F 2>$null | Out-Null
+  } catch { }
+  try {
+    if (-not $Processo.WaitForExit(10000)) {
+      $Processo.Kill()
+      [void]$Processo.WaitForExit(10000)
+    }
+  } catch { }
+}
 function Esperar-Processo($Processo, [int]$Segundos, [string]$Oque) {
   if (-not $Processo.WaitForExit($Segundos * 1000)) {
-    try { $Processo.Kill() } catch { }
+    Matar-Arvore $Processo
     Falhar "$Oque nao terminou em ${Segundos}s"
   }
   if ($Processo.ExitCode -ne 0) {
@@ -379,10 +417,26 @@ function Conferir-Instalado([string]$Etapa) {
     Falhar "${Etapa}: esperava 1 exe do app em $pasta, achei $($exes.Count): $($exes.Name -join ', ')"
   }
   $script:ExeApp = $exes[0].FullName
-  $versaoExe = $exes[0].VersionInfo.FileVersion
-  if ($versaoExe -and -not $versaoExe.StartsWith($Versao)) {
-    Falhar "${Etapa}: FileVersion do exe ($versaoExe) nao comeca com $Versao"
+  # Item 27 (2.38.0): metadados do exe conferidos de
+  # verdade (antes FileVersion vazia passava). Publisher/
+  # copyright pinados no tauri.conf viram CompanyName/
+  # LegalCopyright; sem eles o arquivo saia sem dono.
+  $infoExe = $exes[0].VersionInfo
+  $versaoExe = $infoExe.FileVersion
+  if (-not $versaoExe -or -not $versaoExe.StartsWith($Versao)) {
+    Falhar "${Etapa}: FileVersion do exe ($versaoExe) ausente ou nao comeca com $Versao"
   }
+  if ($infoExe.CompanyName -ne 'FST') {
+    Falhar "${Etapa}: CompanyName do exe ($($infoExe.CompanyName)) != FST (bundle.publisher)"
+  }
+  if ($infoExe.LegalCopyright -notmatch 'FST') {
+    Falhar "${Etapa}: LegalCopyright do exe ($($infoExe.LegalCopyright)) sem FST (bundle.copyright)"
+  }
+  $versaoSetup = (Get-Item $Instalador).VersionInfo.FileVersion
+  if ($versaoSetup -and -not $versaoSetup.StartsWith($Versao)) {
+    Falhar "${Etapa}: FileVersion do instalador ($versaoSetup) nao comeca com $Versao"
+  }
+  Write-Host "Smoke: metadados ok (exe FileVersion=$versaoExe CompanyName=$($infoExe.CompanyName) LegalCopyright=$($infoExe.LegalCopyright); setup FileVersion=$versaoSetup)."
   # Atalho do menu Iniciar tem que existir e apontar p/ o
   # exe instalado (item 18); atalho da area de trabalho e
   # opcional do instalador, so registrado.
@@ -420,7 +474,12 @@ function Matar-App {
   }
   $prazo = (Get-Date).AddSeconds(20)
   while ((Get-Date) -lt $prazo) {
-    if (@(Processos-App).Count -eq 0) { return }
+    if (@(Processos-App).Count -eq 0) {
+      # Item 4 (2.38.0): o proxy morto fica ate o app
+      # fechar de verdade; so agora restaura.
+      Restaurar-Proxy
+      return
+    }
     Start-Sleep -Milliseconds 500
   }
   Falhar 'app nao encerrou p/ o smoke seguir (arquivo travado?)'
@@ -432,16 +491,22 @@ function Matar-App {
 # Tudo restaurado em Restaurar-Proxy (finally).
 function Ativar-ProxyMorto {
   $chave = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
-  $antes = Get-ItemProperty $chave -ErrorAction SilentlyContinue
-  $script:ProxySalvo = @{
-    ProxyEnable = $antes.ProxyEnable
-    ProxyServer = $antes.ProxyServer
-    ProxyOverride = $antes.ProxyOverride
+  # Item 4 (2.38.0): idempotente. Segunda abertura com o
+  # proxy ja morto NAO sobrescreve o estado salvo (antes a
+  # restauracao reaplicava o proprio proxy morto como se
+  # fosse o original). So a primeira ativacao salva.
+  if (-not $script:ProxySalvo) {
+    $antes = Get-ItemProperty $chave -ErrorAction SilentlyContinue
+    $script:ProxySalvo = @{
+      ProxyEnable = $antes.ProxyEnable
+      ProxyServer = $antes.ProxyServer
+      ProxyOverride = $antes.ProxyOverride
     # Chaves de hash sao case-insensitive no PowerShell e as
     # variaveis de ambiente tambem no Windows: guardar so a
     # forma maiuscula (a restauracao reaplica nas duas grafias).
-    HTTPS_PROXY = $env:HTTPS_PROXY; HTTP_PROXY = $env:HTTP_PROXY
-    NO_PROXY = $env:NO_PROXY
+      HTTPS_PROXY = $env:HTTPS_PROXY; HTTP_PROXY = $env:HTTP_PROXY
+      NO_PROXY = $env:NO_PROXY
+    }
   }
   Set-ItemProperty $chave -Name ProxyEnable -Value 1
   Set-ItemProperty $chave -Name ProxyServer -Value '127.0.0.1:9'
@@ -635,26 +700,20 @@ function Abrir-App([string]$Cenario, $ServerUrl,
     @($Opcoes.Argumentos) } else { @() }
   $esperaVisivel = -not $Opcoes.EsperaEscondida
   Ativar-ProxyMorto
-  try {
-    if ($argumentos.Count -gt 0) {
-      $proc = Start-Process $script:ExeApp `
-        -ArgumentList $argumentos -PassThru
-    } else {
-      $proc = Start-Process $script:ExeApp -PassThru
-    }
-  } finally {
-    # O filho ja herdou o ambiente; o registro WinINET
-    # precisa ficar ate a janela nascer (WebView2 le o
-    # proxy na subida do browser), entao so o ambiente
-    # volta ja -- o registro volta no fim do cenario.
-    foreach ($nome in 'HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy',
-        'http_proxy', 'NO_PROXY', 'no_proxy') {
-      $valor = $script:ProxySalvo[$nome]
-      if ($null -eq $valor) {
-        Remove-Item "Env:$nome" -ErrorAction SilentlyContinue
-      } else { Set-Item "Env:$nome" -Value $valor }
-    }
+  # Item 4 (2.38.0): o proxy morto (ambiente + WinINET)
+  # FICA durante todo o cenario, inclusive -ManterAberto;
+  # quem restaura e o Matar-App, com o app ja fechado.
+  # Antes o ambiente voltava logo apos o Start-Process e o
+  # registro no finally, com o app ainda aberto: qualquer
+  # verificacao tardia do updater/pagina alcancava a rede
+  # real e o hermetico vazava sem ninguem ver.
+  if ($argumentos.Count -gt 0) {
+    $proc = Start-Process $script:ExeApp `
+      -ArgumentList $argumentos -PassThru
+  } else {
+    $proc = Start-Process $script:ExeApp -PassThru
   }
+  $cenarioOk = $false
   try {
     $prazo = (Get-Date).AddSeconds(60)
     $abriu = $false
@@ -667,6 +726,16 @@ function Abrir-App([string]$Cenario, $ServerUrl,
       $janela = Info-Janela $proc
       $logOk = $trecho -match [regex]::Escape(
         "abrindo FST desktop v$Versao")
+      # Item 3 (2.38.0): tela local viva. A linha so sai se
+      # o main.js rodou, leu a versao (getVersion) e
+      # preencheu o rotulo -- janela aberta com main.js
+      # morto nao passa mais. Escondida na bandeja
+      # (--minimized) nao exige: o WebView pode adiar o JS
+      # sem janela visivel; quem prova e a abertura visivel.
+      if ($esperaVisivel) {
+        $logOk = $logOk -and ($trecho -match [regex]::Escape(
+          "tela local inicializou (janela main, versao $Versao)"))
+      }
       if ($logOk -and $janela) {
         if ($esperaVisivel -and $janela.Visivel -and
             -not $janela.Minimizada) { $abriu = $true; break }
@@ -740,8 +809,14 @@ function Abrir-App([string]$Cenario, $ServerUrl,
         Falhar "cenario ${Cenario}: verificacao de atualizacao nao reportou resultado em 90s"
       }
       Write-Host "Smoke: updater reportou: $resultado."
-      if ($resultado -notlike '*hermetico*') {
-        Write-Warning "Smoke: updater respondeu '$resultado' apesar do proxy morto -- a rede real pode ter sido alcancada (limite do hermetico registrado)."
+      # Item 4 (2.38.0): resposta de rede de verdade apesar
+      # do proxy morto FALHA (antes era so aviso e o vazamento
+      # do hermetico passava verde). 'updater indisponivel'
+      # nao e resposta de rede: e o bundle de teste com chave
+      # placeholder, que nem monta o updater.
+      if ($resultado -eq 'ja esta na mais nova' -or
+          $resultado -eq 'atualizacao anunciada/adiada') {
+        Falhar "cenario ${Cenario}: updater respondeu '$resultado' apesar do proxy morto -- a rede real foi alcancada (hermetico vazou)"
       }
     }
     $trecho = Trecho-LogDesde $marcador
@@ -757,6 +832,7 @@ function Abrir-App([string]$Cenario, $ServerUrl,
       Write-Host 'Smoke: rotacao do log provada (marcador no .1, abertura no log novo).'
     }
     Write-Host "Smoke: cenario $Cenario abriu (janela visivel=$esperaVisivel, titulo, retangulo, log sem panic)."
+    $cenarioOk = $true
     if ($Opcoes.ManterAberto) {
       return [pscustomobject]@{
         Processo = $proc; Marcador = $marcador }
@@ -764,7 +840,13 @@ function Abrir-App([string]$Cenario, $ServerUrl,
     Matar-App
     return $null
   } finally {
-    Restaurar-Proxy
+    # Item 4 (2.38.0): -ManterAberto com sucesso devolve o
+    # app aberto SOB o proxy morto (Matar-App restaura ao
+    # fechar). Falha no cenario restaura aqui; o finally
+    # externo + limpeza sao a rede de seguranca.
+    if (-not ($cenarioOk -and $Opcoes.ManterAberto)) {
+      Restaurar-Proxy
+    }
   }
 }
 # Segunda abertura (instancia unica): lanca o exe de novo
@@ -773,11 +855,12 @@ function Abrir-App([string]$Cenario, $ServerUrl,
 function Segunda-Abertura($Aberto, [string[]]$Argumentos,
     [bool]$DeveMostrar, [string]$Cenario) {
   $marcador = Marcar-Log
+  # Item 4 (2.38.0): proxy morto mantido (idempotente) --
+  # a instancia original segue aberta sob ele; restaurar
+  # aqui vazava o hermetico p/ ela. Matar-App restaura.
   Ativar-ProxyMorto
-  try {
-    $segundo = Start-Process $script:ExeApp `
-      -ArgumentList $Argumentos -PassThru
-  } finally { Restaurar-Proxy }
+  $segundo = Start-Process $script:ExeApp `
+    -ArgumentList $Argumentos -PassThru
   # O segundo processo sai sozinho (single-instance) ou
   # fica como instancia se a primeira morreu -- o que nao
   # pode e a primeira morrer nem janela duplicar visivel.
@@ -802,7 +885,7 @@ function Segunda-Abertura($Aberto, [string[]]$Argumentos,
   if (-not $segundo.HasExited) {
     # Instancia unica: o segundo processo tem que sair.
     if (-not $segundo.WaitForExit(15000)) {
-      try { $segundo.Kill() } catch { }
+      Matar-Arvore $segundo
       Falhar "cenario ${Cenario}: segundo processo nao saiu (instancia unica quebrada?)"
     }
   }
@@ -811,6 +894,48 @@ function Segunda-Abertura($Aberto, [string[]]$Argumentos,
     Conferir-Renderizado $Aberto.Processo $Cenario
   }
   Write-Host "Smoke: cenario $Cenario ok (segunda abertura $($Argumentos -join ' '), mostrar=$DeveMostrar)."
+}
+# Configuracoes de verdade (item 3, 2.38.0): segunda
+# abertura --configuracoes abre a janela de Configuracoes
+# da instancia viva (titulo exato, visivel) e a tela local
+# dela inicializa com a versao no log (main.js vivo na
+# janela config, rotulo preenchido). Sem isto, o smoke
+# nunca abria Configuracoes e um main.js quebrado so nela
+# passava verde.
+function Abrir-Configuracoes($Aberto, [string]$Cenario) {
+  $marcador = Marcar-Log
+  Ativar-ProxyMorto
+  $segundo = Start-Process $script:ExeApp `
+    -ArgumentList @('--configuracoes') -PassThru
+  $prazo = (Get-Date).AddSeconds(60)
+  $abriu = $false
+  while ((Get-Date) -lt $prazo) {
+    if ($Aberto.Processo.HasExited) {
+      Falhar "cenario ${Cenario}: instancia original morreu ao abrir Configuracoes"
+    }
+    $trecho = Trecho-LogDesde $marcador
+    Conferir-SemPanic $trecho $Cenario
+    $hwnd = [FstSmokeWin32]::JanelaDoProcesso(
+      $Aberto.Processo.Id, 'FST — Configurações do aplicativo')
+    $logOk = $trecho -match [regex]::Escape(
+      "tela local inicializou (janela config, versao $Versao)")
+    if ($hwnd -ne 0 -and
+        [FstSmokeWin32]::IsWindowVisible($hwnd) -and $logOk) {
+      $abriu = $true; break
+    }
+    Start-Sleep -Milliseconds 500
+  }
+  if (-not $abriu) {
+    Falhar "cenario ${Cenario}: Configuracoes nao abriram/inicializaram em 60s (titulo/log da tela local)"
+  }
+  if (-not $segundo.HasExited) {
+    if (-not $segundo.WaitForExit(15000)) {
+      Matar-Arvore $segundo
+      Falhar "cenario ${Cenario}: segundo processo (--configuracoes) nao saiu (instancia unica quebrada?)"
+    }
+  }
+  Conferir-SemPanic (Trecho-LogDesde $marcador) $Cenario
+  Write-Host "Smoke: cenario $Cenario ok (Configuracoes abertas, tela local config v$Versao no log)."
 }
 function Adulterar-DisplayVersion([string]$Valor) {
   if (-not $script:ChaveRegistro) {
@@ -888,8 +1013,10 @@ function Tentar-DowngradeInterativo {
       Start-Sleep -Milliseconds 900
     }
     if (-not $proc.HasExited) {
-      Write-Warning 'Smoke: downgrade interativo nao completou em 120s; matando o instalador e provando o caminho silencioso.'
-      try { $proc.Kill() } catch { }
+      Write-Warning 'Smoke: downgrade interativo nao completou em 120s; matando o instalador (arvore) e provando o caminho silencioso.'
+      # Item 13 (2.38.0): arvore inteira -- o NSIS relanca
+      # como filho e matar so o pai deixava o filho vivo.
+      Matar-Arvore $proc
       return $false
     }
     if ($proc.ExitCode -ne 0) {
@@ -905,7 +1032,7 @@ function Tentar-DowngradeInterativo {
     return $false
   } catch {
     Write-Warning "Smoke: downgrade interativo falhou na automacao ($_); provando o caminho silencioso."
-    try { if ($proc -and -not $proc.HasExited) { $proc.Kill() } } catch { }
+    Matar-Arvore $proc
     return $false
   }
 }
@@ -1142,6 +1269,11 @@ try {
     'http://localhost:3000' `
     @{ ConfigCompleta = $true; Autostart = $false;
        ManterAberto = $true }
+  # Item 4 (2.38.0): instalador nao roda sob proxy morto
+  # (bootstrapper precisaria baixar o runtime). Restaurar
+  # aqui so afeta o ambiente/registro do smoke e do setup;
+  # o processo do app ja herdou o ambiente morto.
+  Restaurar-Proxy
   Instalar-Silencioso @('/S', '/UPDATE') `
     'instalador por cima com app aberto (/S /UPDATE)'
   Conferir-Instalado 'instalacao com app aberto'
@@ -1164,6 +1296,8 @@ try {
     'segunda abertura --minimized nao pipoca'
   Segunda-Abertura $aberto @('--minimized', '--atualizado') $true `
     'segunda abertura --atualizado mostra'
+  # Item 3 (2.38.0): Configuracoes abertas de verdade.
+  Abrir-Configuracoes $aberto 'segunda abertura --configuracoes'
   Matar-App
 
   # 7. Desinstala com autostart LIGADO (item 18): exe,

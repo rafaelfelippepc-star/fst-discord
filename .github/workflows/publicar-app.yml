@@ -654,8 +654,17 @@ jobs:
                   # smoke-instalador.ps1 pulava o bundle e o
                   # script novo so rodava na proxima mudanca
                   # do desktop (ou na tag, tarde demais).
-                  if ! printf '%s\n' "$arquivos" | grep -Eq \
-                     '^(desktop/|web/|src/main\.rs|\.github/workflows/publicar-app\.yml|\.github/scripts/smoke-instalador\.ps1|.*\.ps1|PUBLICAR-VERSAO\.mjs|rust-toolchain\.toml)'; then
+                  # Item 25 (2.38.0): .bat de publicacao
+                  # (PUBLICAR-ATUALIZACAO.bat e afins) dispara
+                  # bundle -- antes so .ps1 disparava e um .bat
+                  # quebrado so aparecia na publicacao. E doc
+                  # do desktop (desktop/README.md, *.md) NAO
+                  # dispara bundle+smoke caros: filtrado antes
+                  # da decisao (push misto README+servidor nao
+                  # compila o app a toa).
+                  if ! printf '%s\n' "$arquivos" | grep -Ev \
+                       '^desktop/.*\.md$' | grep -Eq \
+                     '^(desktop/|web/|src/main\.rs|\.github/workflows/publicar-app\.yml|.*\.ps1|.*\.bat|PUBLICAR-VERSAO\.mjs|rust-toolchain\.toml)'; then
                     bundle=false
                     echo "Sem mudanca no desktop neste push/PR: bundle de teste pulado."
                   fi
@@ -797,7 +806,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "node --check falhou: $js" }
           }
           foreach ($f in 'PUBLICAR-VERSAO.ps1','PUBLICAR-LINK.ps1',
-              '.github/scripts/smoke-instalador.ps1') {
+              '.github/scripts/smoke-instalador.ps1',
+              '.github/scripts/smoke-updater-e2e.ps1') {
             $erros = $null
             [void][System.Management.Automation.PSParser]::Tokenize(
               (Get-Content -Raw $f), [ref]$erros)
@@ -889,6 +899,18 @@ jobs:
             throw "Instalador do bundle de teste nao encontrado: $instalador"
           }
           & .github/scripts/smoke-instalador.ps1 -Instalador $instalador -Versao $versao -PastaDiagnostico "$env:RUNNER_TEMP/smoke-fst-diagnostico"
+      # Item 1 (2.38.0): updater PONTA A PONTA com chave
+      # sintetica e endpoint local (check + download
+      # assinado + install NSIS + relancamento --atualizado).
+      # Sem segredo real: a chave e gerada e apagada no job.
+      - name: Smoke do updater ponta a ponta (chave sintetica, endpoint local)
+        timeout-minutes: 60
+        if: needs.preparar.outputs.bundle == 'true' && !startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $versao = (Get-Content -Raw desktop/src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          & .github/scripts/smoke-updater-e2e.ps1 -Versao $versao -PastaDiagnostico "$env:RUNNER_TEMP/smoke-fst-diagnostico"
       # Item 31: falha do smoke (ou de passo anterior com
       # diagnostico ja coletado) sobe resumo/log/config como
       # artefato -- sem isso o diagnostico morria no runner.
@@ -1506,9 +1528,7 @@ jobs:
       # subir/assinar/promover: instala, abre (vazia/
       # localhost/tunel), instala por cima e desinstala
       # conferindo a config. Falhou = nada sobe, latest
-      # anterior segue intacto. Retomada ja_publicada pula:
-      # aquele instalador ja passou pelo smoke quando foi
-      # compilado e o conteudo e reconferido ponta a ponta.
+      # anterior segue intacto.
       - name: Smoke do instalador da release (instala e abre de verdade)
         timeout-minutes: 30
         if: steps.estado.outputs.ja_publicada != 'true'
@@ -1520,6 +1540,43 @@ jobs:
             -Instalador "${{ steps.bundle.outputs.caminho }}" `
             -Versao $versao `
             -PastaDiagnostico "$env:RUNNER_TEMP/smoke-fst-diagnostico"
+      # Item 2 (2.38.0): retomada ja_publicada NAO pula o
+      # smoke sem prova. Antes assumia-se que o instalador
+      # ja tinha passado quando compilado -- sem marcador
+      # nenhum, uma release completa montada por outro
+      # caminho promovia sem nunca instalar/abrir. Agora o
+      # smoke roda no asset JA BAIXADO em release-estado
+      # (o mesmo que sera promovido) antes de assinar/
+      # promover.
+      - name: Smoke do instalador ja publicado (retomada, asset baixado)
+        timeout-minutes: 30
+        if: steps.estado.outputs.ja_publicada == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $versao = $env:TAG_RELEASE.TrimStart('v')
+          $instalador = "release-estado/FST_${versao}_x64-setup.exe"
+          if (-not (Test-Path $instalador)) {
+            throw "Instalador ja publicado nao encontrado em $instalador; nao promovo sem smoke."
+          }
+          & .github/scripts/smoke-instalador.ps1 `
+            -Instalador $instalador `
+            -Versao $versao `
+            -PastaDiagnostico "$env:RUNNER_TEMP/smoke-fst-diagnostico"
+      # Item 1 (2.38.0): updater ponta a ponta tambem na
+      # tag, antes de subir draft/assinar/promover (chave
+      # sintetica local; o segredo real so entra no job de
+      # assinar). Retomada ja_publicada nao recompila
+      # variantes: o asset baixado ja passou pelo smoke
+      # acima e pelo conferir-release.
+      - name: Smoke do updater ponta a ponta da release (chave sintetica)
+        timeout-minutes: 60
+        if: steps.estado.outputs.ja_publicada != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $versao = $env:TAG_RELEASE.TrimStart('v')
+          & .github/scripts/smoke-updater-e2e.ps1 -Versao $versao -PastaDiagnostico "$env:RUNNER_TEMP/smoke-fst-diagnostico"
       - name: Artefato de diagnostico do smoke da release (falha)
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1696,8 +1753,14 @@ jobs:
           # apagar texto que ja esteja nas notas.
           $corpoLinhas = @(gh release view $env:TAG_RELEASE --json body --jq .body 2>&1)
           $corpoAtual = $corpoLinhas -join "`n"
-          if ($LASTEXITCODE -eq 0 -and
-              "$corpoAtual" -notmatch 'fst-instrucoes-instalacao') {
+          # Item 29 (2.38.0): falha ao LER o corpo barra a
+          # promocao. Antes o passo seguia em silencio e a
+          # release virava latest sem as instrucoes de
+          # instalacao (SmartScreen/downgrade/WebView2).
+          if ($LASTEXITCODE -ne 0) {
+            throw "Nao consegui ler as notas da release (gh release view body): $corpoAtual; segue draft, nao promovo sem conferir as instrucoes."
+          }
+          if ("$corpoAtual" -notmatch 'fst-instrucoes-instalacao') {
             node PUBLICAR-VERSAO.mjs notas-release $versao notas-release.md
             if ($LASTEXITCODE -ne 0) { throw "Nao consegui gerar as notas da release" }
             $secao = Get-Content -Raw -Encoding utf8 notas-release.md

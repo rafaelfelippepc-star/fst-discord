@@ -3946,7 +3946,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     caddy.includes("max_size 12MB") &&
     caddy.includes("read_header 10s"));
   check("pos-2.19.2 (83/84/85) NSIS unico, toolchain, npm ci",
-    pubMjs.includes('includes("nsis")') &&
+    // 2.38.0 item 26: targets EXATO ["nsis"] (extra recusado)
+    pubMjs.includes('JSON.stringify(["nsis"])') &&
     norm("rust-toolchain.toml").includes("1.100.1") &&
     norm(".nvmrc").trim() === "20" &&
     compilarBat.includes("npm ci") &&
@@ -5259,7 +5260,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   // Pos-2.35.2 item 13: troca de tela gerencia foco (carga
   // inicial sem roubar foco: { foco: false }).
   check("desktop carregando: principal carrega, janela config abre config",
-    js.includes('getCurrentWindow().label === "main"') &&
+    js.includes('rotuloJanela() === "main"') &&
     js.includes("if (janelaPrincipal()) mostrarCarregando({ foco: false });") &&
     js.includes("else mostrarConfig({ foco: false });") &&
     // ligado na carga do script, nao so no init/get_config
@@ -6171,7 +6172,9 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     wf229.includes("a main testa em vez de pular") &&
     wf229.includes("nunca pula no escuro") &&
     wf229.includes(
-      "'^(desktop/|web/|src/main\\.rs|\\.github/workflows/publicar-app\\.yml|\\.github/scripts/smoke-instalador\\.ps1|.*\\.ps1|PUBLICAR-VERSAO\\.mjs|rust-toolchain\\.toml)'") &&
+      // 2.38.0 item 25: .bat dispara, desktop/*.md filtrado
+      "'^(desktop/|web/|src/main\\.rs|\\.github/workflows/publicar-app\\.yml|.*\\.ps1|.*\\.bat|PUBLICAR-VERSAO\\.mjs|rust-toolchain\\.toml)'") &&
+    wf229.includes("'^desktop/.*\\.md$'") &&
     wf229.includes("Tag do dispatch invalida") &&
     wf229.indexOf("Tag do dispatch invalida") <
       wf229.indexOf("arquivos=\"\"") &&
@@ -6789,7 +6792,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     readme237.includes("instale o setup") &&
     readme237.includes("Quem nunca rebaixa é a **atualização automática**"));
   check("pos-2.36 frente2 (4) Enter/Esc nao aceitam atualizacao",
-    desk237.includes("OkCancelCustom(\n            seguro, aceitar.clone())") &&
+    desk237.includes("OkCancelCustom(\n                seguro, aceitar.clone())") &&
     desk237.includes("blocking_show_with_result()") &&
     desk237.includes("fn dialogo_aceitou") &&
     desk237.includes("dialogo_update_enter_e_esc_nao_aceitam") &&
@@ -6894,7 +6897,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     deskF1.includes("fn espera_respawn_vigia") &&
     deskF1.includes("GetLastError() == 1410") &&
     deskF1.includes("fn ajustar_minimo_janela") &&
-    deskF1.includes("ajustar_minimo_janela(window);") &&
+    deskF1.includes("ajustar_minimo_janela(&webview);") &&
     deskF1.includes("fn geometria_ajustada") &&
     deskF1.includes("window_max_x") &&
     deskF1.includes("(280.0..=7680.0).contains(v)"));
@@ -6947,6 +6950,291 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     desk237.includes("fn sanitizar_args_log") &&
     desk237.includes("async fn set_voice_state") &&
     desk237.includes("-> Result<String, String>"));
+}
+
+// Pos-2.37.1 frente A (2.38.0 itens 1-6,13,14,22,23,25-29):
+// updater ponta a ponta no CI, retomada com smoke, tela
+// local provada, hermetico sem vazar, descarte antes de
+// instalar, dialogos informativos sem travar/empilhar,
+// matar arvore, download cancelavel com clamp, notes
+// reais, status honestos, gating, validacao estrita,
+// metadados, mesma versao no .bat, notas sem silencio.
+{
+  const norm238 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const desk238 = norm238("desktop/src-tauri/src/main.rs");
+  const js238 = norm238("desktop/src/main.js");
+  const web238 = norm238("web/app.js");
+  const html238 = norm238("desktop/src/index.html");
+  const pub238 = norm238("PUBLICAR-VERSAO.mjs");
+  const wf238 = norm238(".github/workflows/publicar-app.yml");
+  const smoke238 = norm238(".github/scripts/smoke-instalador.ps1");
+  const e2e238 = norm238(".github/scripts/smoke-updater-e2e.ps1");
+  const nov238 = norm238("NOVIDADES.md");
+  const conf238 = JSON.parse(
+    norm238("desktop/src-tauri/tauri.conf.json"));
+  const bat238 = fs.readFileSync(
+    path.join(dir, "desktop/COMPILAR-APP.bat"), "utf8");
+
+  check("pos-2.37.1 frenteA (1) updater E2E chave sintetica local",
+    e2e238.includes("signer generate --ci") &&
+    e2e238.includes("dangerousInsecureTransportProtocol") &&
+    e2e238.includes("127.0.0.1") &&
+    e2e238.includes("signer sign --app-version") &&
+    e2e238.includes("GET /latest\\.json") &&
+    e2e238.includes("--atualizado") &&
+    e2e238.includes("Get-FileHash") &&
+    !e2e238.includes("secrets.") &&
+    wf238.includes("smoke-updater-e2e.ps1") &&
+    pub238.includes('".github/scripts/smoke-updater-e2e.ps1"'));
+  check("pos-2.37.1 frenteA (2) retomada ja_publicada com smoke do asset",
+    wf238.includes("Smoke do instalador ja publicado") &&
+    wf238.includes("release-estado/FST_${versao}_x64-setup.exe") &&
+    wf238.includes("steps.estado.outputs.ja_publicada == 'true'") &&
+    !wf238.includes("Retomada ja_publicada pula"));
+  check("pos-2.37.1 frenteA (3) tela local viva e Configuracoes",
+    desk238.includes("tela local inicializou (janela") &&
+    desk238.includes("versao_tela") &&
+    desk238.includes("abertura_pede_configuracoes") &&
+    desk238.includes('"--configuracoes"') &&
+    js238.includes('invoke("get_config", { versaoTela: versao })') &&
+    smoke238.includes(
+      "tela local inicializou (janela main, versao $Versao)") &&
+    smoke238.includes(
+      "tela local inicializou (janela config, versao $Versao)") &&
+    smoke238.includes("function Abrir-Configuracoes") &&
+    smoke238.includes("'--configuracoes'"));
+  check("pos-2.37.1 frenteA (4) hermetico ate fechar, resposta falha",
+    smoke238.includes("idempotente") &&
+    smoke238.includes("if (-not $script:ProxySalvo)") &&
+    smoke238.includes(
+      "if (-not ($cenarioOk -and $Opcoes.ManterAberto))") &&
+    smoke238.includes("hermetico vazou") &&
+    !smoke238.includes("apesar do proxy morto -- a rede real pode"));
+  check("pos-2.37.1 frenteA (5) descarte antes de instalar",
+    desk238.includes("fn confirmar_descartar_para_instalar") &&
+    desk238.includes("Descartar e instalar") &&
+    desk238.includes("Voltar e salvar") &&
+    desk238.includes("alteracoes_pendentes_alguma_janela") &&
+    desk238.indexOf("confirmar_descartar_para_instalar(app") <
+      desk238.indexOf("update.install(&bytes)") &&
+    html238.includes("nada é descartado em silêncio"));
+  check("pos-2.37.1 frenteA (6) informativos coalescem sem travar",
+    desk238.includes("fn mostrar_dialogo_informativo") &&
+    desk238.includes("fn fechar_dialogo_por_titulo") &&
+    desk238.includes("fn fechar_dialogo_informativo_para_decisao") &&
+    desk238.includes("mostrar_dialogo_info_atualizacao") &&
+    // so o coalescedor chama blocking_show puro
+    (desk238.match(/\.blocking_show\(\)/g) || []).length === 1);
+  check("pos-2.37.1 frenteA (13) downgrade mata arvore",
+    smoke238.includes("function Matar-Arvore") &&
+    smoke238.includes("taskkill.exe /PID") &&
+    smoke238.includes("Matar-Arvore $proc") &&
+    !smoke238.includes("$proc.Kill()"));
+  check("pos-2.37.1 frenteA (14) download clamp/cancelar/honesto",
+    desk238.includes("fn progresso_download_pct") &&
+    desk238.includes(".min(100)") &&
+    desk238.includes("fn cancelar_download_atualizacao") &&
+    desk238.includes('"cancelar-download"') &&
+    desk238.includes("Cancelar download da atualização") &&
+    html238.includes("Cancelar download da atualização") &&
+    html238.includes("dá para cancelar pelo menu da bandeja"));
+  check("pos-2.37.1 frenteA (22) notes reais do NOVIDADES.md",
+    nov238.includes("## v2.38.0") &&
+    pub238.includes("function novidadesDaVersao") &&
+    pub238.includes("notes: novidadesDaVersao(versao, true)") &&
+    pub238.includes("novidadesDaVersao(versao, true);") &&
+    !pub238.includes("Nova versao do aplicativo FST. Quem ja tem") &&
+    pub238.includes('"NOVIDADES.md"'));
+  check("pos-2.37.1 frenteA (23) status honestos tela local/pagina",
+    desk238.includes('RateLimitCurto => "rate-limit-curto"') &&
+    desk238.includes('AguardandoAviso => "aguardando-aviso"') &&
+    desk238.includes('BaixadaAguardando =>') &&
+    !desk238.includes('Pendente => "pendente"') &&
+    js238.includes('"rate-limit-curto"') &&
+    js238.includes('"aguardando-aviso"') &&
+    js238.includes('"baixada-aguardando"') &&
+    !js238.includes('"pendente":') &&
+    web238.includes('"aguardando-aviso"') &&
+    !web238.includes('"pendente":'));
+  check("pos-2.37.1 frenteA (25) gating bat dispara, README nao",
+    wf238.includes(".*\\.bat") &&
+    wf238.includes("'^desktop/.*\\.md$'") &&
+    wf238.includes("Item 25 (2.38.0)"));
+  check("pos-2.37.1 frenteA (26) validarSegurancaTauri estrito",
+    pub238.includes('JSON.stringify(["nsis"])') &&
+    pub238.includes('JSON.stringify(["PortugueseBR"])') &&
+    pub238.includes("endpoints com endereco repetido") &&
+    pub238.includes('j.bundle.targets = ["nsis"];') &&
+    pub238.includes('languages: ["PortugueseBR"]') &&
+    conf238.bundle.targets.length === 1 &&
+    conf238.bundle.windows.nsis.languages[0] === "PortugueseBR");
+  check("pos-2.37.1 frenteA (27) publisher/copyright/FileVersion",
+    conf238.bundle.publisher === "FST" &&
+    conf238.bundle.copyright === "© FST" &&
+    pub238.includes('"publisher", "copyright"') &&
+    pub238.includes('j.bundle.publisher = "FST";') &&
+    smoke238.includes("CompanyName") &&
+    smoke238.includes("LegalCopyright") &&
+    smoke238.includes("FileVersion do exe"));
+  check("pos-2.37.1 frenteA (28) COMPILAR-APP mesma versao CRLF",
+    bat238.includes("ja esta instalada neste PC") &&
+    bat238.includes("so instala versao MAIOR") &&
+    bat238.includes("CONTINUA_MESMA") &&
+    bat238.includes("\r\n") &&
+    !/(?<!\r)\n/.test(bat238));
+  // Tag #128 (2.37.1): job testes, passo cargo test do app
+  // falhou com 3 erros de compilacao no main.rs novo (main
+  // verde era deduplicacao: commit da tag pula). Regressao:
+  check("tag128 cargo test compila (3 erros main.rs)",
+    !desk238.includes(
+      "VOZ_THREAD_ATIVA.swap(true, std::sync::atomic::Ordering::SeqCst)\n                        {\n                            return Ok(());") &&
+    desk238.includes("get_webview_window(window.label())") &&
+    desk238.includes(
+      "let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool"));
+  check("pos-2.37.1 frenteA (29) falha leitura body barra promocao",
+    wf238.includes("Nao consegui ler as notas da release") &&
+    wf238.includes("nao promovo sem conferir as instrucoes") &&
+    !wf238.includes("if ($LASTEXITCODE -eq 0 -and\n              \"$corpoAtual\""));
+  // Frente B (2.38.0): bandeja/PTT/atalhos pos-2.37.1.
+  check("pos-2.37.1 frenteB (7) reabrir reposiciona fora da tela",
+    desk238.includes("fn reposicao_janela_fora_da_tela") &&
+    desk238.includes("fn garantir_janela_na_tela") &&
+    desk238.includes("garantir_janela_na_tela(app, &window)") &&
+    desk238.includes("janela_na_tela(app, &window)"));
+  check("pos-2.37.1 frenteB (8) Explorer sem icone recria bandeja",
+    desk238.includes("mostrar o icone falhou") &&
+    desk238.includes("remove_tray_by_id") &&
+    desk238.includes("BANDEJA_CRIADA.store(false"));
+  check("pos-2.37.1 frenteB (9) PTT confirmado/retry/reconcilia",
+    desk238.includes("fn decidir_reenvio_ptt_pagina") &&
+    desk238.includes("confirmar_ptt_pagina") &&
+    desk238.includes("reaplicar_ptt_pagina(webview.app_handle(), true)") &&
+    web238.includes('invoke("confirmar_ptt_pagina"'));
+  check("pos-2.37.1 frenteB (18) soltar preventivo por fonte",
+    desk238.includes("enum FontePtt") &&
+    desk238.includes("FontePtt::Mouse") &&
+    desk238.includes("FontePtt::Tecla") &&
+    !desk238.includes(
+      'soltar_ptt_preventivo(app, "hook do mouse encerrou")'));
+  check("pos-2.37.1 frenteB (19) suspensao sem aviso espurio",
+    desk238.includes("let inalterados = antigo.map") &&
+    desk238.includes("ATALHOS_PENDENTE_VALIDACAO") &&
+    desk238.includes("atalho não registrou"));
+  check("pos-2.37.1 frenteB (20) duplicado/ocupado nao grava morto",
+    desk238.includes("fn decidir_reversao_atalho") &&
+    desk238.includes("fn atalho_duplicado") &&
+    desk238.includes("nada foi salvo") &&
+    js238.includes("já está em uso para"));
+  check("pos-2.37.1 frenteB (21) flag descarte one-shot, hide conferido",
+    desk238.includes("let fechar_confirmado = CONFIG_FECHAR_CONFIRMADO") &&
+    desk238.includes(".swap(false, std::sync::atomic::Ordering::SeqCst)") &&
+    desk238.includes("esconder falhou"));
+  check("pos-2.37.1 frenteB (31) NumpadEqual com VK",
+    desk238.includes('"NumpadEqual" => 0x92'));
+  check("pos-2.37.1 frenteB (33) retry nao reesconde lendo",
+    desk238.includes("fn uso_na_abertura") &&
+    desk238.includes("idle < 120") &&
+    js238.includes('"wheel"'));
+  check("pos-2.37.1 frenteB (34) vigia validada e nome derivado",
+    desk238.includes("fn nomes_vigia") &&
+    desk238.includes("fn remetente_vigia_valido") &&
+    desk238.includes("imagem_processo_igual") &&
+    !desk238.includes(
+      'let nome_classe: Vec<u16> = "FstTaskbarWatcher\\0"'));
+  check("pos-2.37.1 frenteB (35) bandeja sem pagina avisa, config persiste",
+    desk238.includes("fn acao_voz_bandeja") &&
+    desk238.includes("ainda não conectado") &&
+    desk238.includes("config_width") &&
+    desk238.includes("salvar_geometria_config_snapshot"));
+  check("pos-2.37.1 frenteB (36) tooltip dedupe/coalescido",
+    desk238.includes("TOOLTIP_APLICADO") &&
+    desk238.includes("fn agendar_aplicar_tooltip_bandeja") &&
+    desk238.includes("agendar_aplicar_tooltip_bandeja(app)"));
+  // Frente C (2.38.0): orcamentos/gesto/presenca/log/health.
+  const srv238 = norm238("src/main.rs");
+  const cap238 = norm238("desktop/src-tauri/capabilities/default.json");
+  const build238 = norm238("desktop/src-tauri/build.rs");
+  check("pos-2.37.1 frenteC (10/11) download bytes+clique",
+    desk238.includes("DOWNLOAD_BYTES_POR_MINUTO") &&
+    desk238.includes("DOWNLOAD_BYTES_SESSAO") &&
+    desk238.includes("fn reservar_bytes_download") &&
+    desk238.includes("fn reconciliar_bytes_download") &&
+    desk238.includes("fn consumir_intencao_download") &&
+    desk238.includes("download recusado sem clique") &&
+    desk238.includes("isTrusted") &&
+    desk238.includes("registrar_gesto_usuario") &&
+    build238.includes('"registrar_gesto_usuario"') &&
+    cap238.includes("allow-registrar-gesto-usuario") &&
+    pub238.includes("allow-registrar-gesto-usuario"));
+  check("pos-2.37.1 frenteC (12) suspensao teto+coalesce",
+    desk238.includes("SUSPENSAO_TETO_CONTINUO_SECS") &&
+    desk238.includes("SUSPENSAO_RESFRIAMENTO_SECS") &&
+    desk238.includes("fn prazo_suspensao") &&
+    desk238.includes("fn suspensao_pedido_coalescivel") &&
+    desk238.includes("suspensao_pedido_coalescivel(janela, suspender)"));
+  check("pos-2.37.1 frenteC (15/41) presenca rate+sessao+consumidor",
+    desk238.includes("PRESENCA_RECHECAGEM_MIN_SECS") &&
+    desk238.includes("fn presenca_identica") &&
+    desk238.includes("fn processos_da_sessao") &&
+    desk238.includes("ProcessIdToSessionId") &&
+    desk238.includes("fn presenca_tem_consumidor") &&
+    desk238.includes("presenca_tem_consumidor(&app)"));
+  check("pos-2.37.1 frenteC (16) icone IHDR antes decode+CORS prova",
+    js238.includes("pngDimensoesConfere(bytes, tamanho, tamanho)") &&
+    js238.includes("Sequencial, nao paralelo") &&
+    srv238.includes("ACCESS_CONTROL_ALLOW_ORIGIN") &&
+    srv238.includes("fn com_cors_prova"));
+  check("pos-2.37.1 frenteC (17) externo sem gesto backoff",
+    desk238.includes("EXTERNO_SEM_GESTO_POR_MINUTO") &&
+    desk238.includes("EXTERNO_SEM_GESTO_SESSAO") &&
+    desk238.includes("fn externo_decidir") &&
+    desk238.includes("gesto_recente()"));
+  check("pos-2.37.1 frenteC (24) tela local sem shim nao morre",
+    js238.includes("ponteTauriOk") &&
+    js238.includes("Recarregar a tela") &&
+    !js238.includes("const invoke = window.__TAURI__.core.invoke;") &&
+    desk238.includes("ponte do aplicativo indisponivel"));
+  check("pos-2.37.1 frenteC (30) autostart tipo respeitado",
+    desk238.includes("REG_EXPAND_SZ_TIPO") &&
+    desk238.includes("fn expandir_variaveis_ambiente") &&
+    desk238.includes("manuais_nao_atuais") &&
+    desk238.includes("entrada manual no HKCU preservada"));
+  check("pos-2.37.1 frenteC (32) connect reverte sem navegar",
+    desk238.includes("reverter_endereco") &&
+    desk238.includes("voltei p/ o endereço salvo anterior") &&
+    desk238.includes("endereco_anterior"));
+  check("pos-2.37.1 frenteC (37/38) log coalesce+mascara",
+    desk238.includes("fn decidir_linha_log") &&
+    desk238.includes("fn mascarar_log") &&
+    desk238.includes("fst-desktop.log.2") &&
+    !desk238.includes("destination.display()") &&
+    !desk238.includes("-> {path:?}"));
+  check("pos-2.37.1 frenteC (39/40/42) download conferido honesto",
+    desk238.includes("fn arquivo_download_conferido") &&
+    desk238.includes("placeholder_modificado") &&
+    desk238.includes("fn nome_download_exibicao") &&
+    desk238.includes("fn texto_pasta_download") &&
+    desk238.includes("pasta de downloads nao encontrada"));
+  check("pos-2.37.1 frenteC (43) CSP estreitada",
+    conf238.app.security.csp.includes("frame-src 'none'") &&
+    conf238.app.security.csp.includes("worker-src 'none'") &&
+    conf238.app.security.csp.includes("media-src 'none'") &&
+    !conf238.app.security.csp.includes("img-src 'self' data:"));
+  check("pos-2.37.1 frenteC (44) orcamento central comandos",
+    desk238.includes("fn orcamento_comando_ok") &&
+    desk238.includes("fn custo_comando_ipc") &&
+    desk238.includes("orcamento de comandos do aplicativo esgotado"));
+  check("pos-2.37.1 frenteC (45) health JSON real",
+    desk238.includes("fn corpo_health_ok") &&
+    js238.includes("function corpoHealthOk") &&
+    js238.includes("JSON.parse(corpo)") &&
+    !js238.includes('corpo.replace(/\\s+/g, "")'));
+  check("pos-2.37.1 frenteC (46) poda sessao",
+    js238.includes("function podarOrigensSemCors") &&
+    js238.includes("ORIGENS_SEM_CORS_TETO") &&
+    desk238.includes("CAPABILITY_TETO_AVISADO") &&
+    desk238.includes("Poda periodica (item 46)"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

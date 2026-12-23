@@ -18371,7 +18371,23 @@ const handleGlobalShortcut = createGlobalShortcutHandler({
 });
 syncGlobalShortcuts();
 for (const nome of ["fst-global-ptt", "fst-global-mute", "fst-global-deafen", "fst-global-shortcut"])
-  window.addEventListener(nome, (e) => handleGlobalShortcut(nome, e.detail));
+  window.addEventListener(nome, (e) => {
+    handleGlobalShortcut(nome, e.detail);
+    // Item 9 (frente B): confirma o PTT p/ o app — sem ack
+    // ele reenvia o estado desejado (soltou perdido nao
+    // deixa a pagina falando). Ack mesmo fora do modo PTT:
+    // o estado foi recebido e tratado.
+    if (nome === "fst-global-ptt" && e.detail &&
+        typeof e.detail.seq === "number") {
+      try {
+        const invoke = window.__TAURI__ && window.__TAURI__.core &&
+          window.__TAURI__.core.invoke;
+        if (invoke) invoke("confirmar_ptt_pagina", {
+          pressed: !!e.detail.pressed, seq: e.detail.seq,
+        }).catch(() => {});
+      } catch {}
+    }
+  });
 
 window.addEventListener("blur", () => {
   // perdeu o foco com a tecla/botão apertado: fecha após o atraso
@@ -19560,8 +19576,10 @@ function montarNavConfiguracoesInner(scroll) {
           st.textContent = {
             "ja-aberta": "Já tem uma verificação aberta — feche o aviso para verificar de novo.",
             "rate-limit": "Verificação feita há pouco — tente de novo em alguns minutos.",
+            "rate-limit-curto": "Verificação feita há pouco — tente de novo em alguns segundos.",
             "falha": "Não consegui verificar agora. Tente de novo mais tarde.",
-            "pendente": "Atualização já baixada, aguardando para instalar.",
+            "aguardando-aviso": "Há uma atualização aguardando para ser oferecida de novo.",
+            "baixada-aguardando": "Atualização já baixada, aguardando para instalar.",
             "adiada": "Atualização adiada — ela volta a ser oferecida depois.",
             "sem-atualizacao": "Você já está na versão mais nova.",
             "baixada-aguardando-voz": "Atualização baixada; instala ao sair da voz.",

@@ -1,0 +1,78 @@
+# Novidades do FST
+
+Texto mostrado no aviso de atualização do app (campo `notes` do
+`latest.json`) e na página da release. Uma seção por versão, a mais
+nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
+o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
+confere que o `latest.json` leva exatamente este texto.
+
+## v2.38.0
+
+- O aviso de atualização mostra as novidades de verdade.
+- Atualizar não descarta alterações não salvas das
+  Configurações: o app pergunta antes de instalar.
+- Dá para cancelar o download da atualização pelo menu da bandeja, e
+  o progresso do download não passa mais de 100%.
+- Avisos de atualização não empilham mais nem ficam presos: um por
+  vez, e o que ninguém responde fecha sozinho no prazo.
+- O status da verificação de atualização ficou mais honesto
+  (aguardando aviso, já baixada aguardando, tente em alguns segundos).
+- Instalador e aplicativo trazem editor e copyright nas
+  propriedades do arquivo.
+- Monitor desconectado com o FST escondido: clicar no ícone
+  da bandeja traz a janela de volta para a tela visível.
+- Se o Explorer reiniciar e o ícone da bandeja não voltar,
+  o FST recria o ícone.
+- O apertar-para-falar ficou mais confiável: o aplicativo
+  confirma que a página recebeu o apertar/soltar, reenvia se
+  algo se perder e re-sincroniza ao recarregar a página com a
+  tecla ou o botão ainda segurado. Soltar uma fonte (tecla ou
+  mouse) não fecha mais o microfone se a outra continuar
+  segurada, inclusive quando o botão do mouse é trocado ou o
+  monitoramento dele falha.
+- Salvar só o endereço durante a captura de atalho não mostra
+  mais aviso indevido; se a tecla escolhida estiver ocupada
+  por outro programa, o aviso aparece de verdade ao terminar
+  a captura e o atalho anterior é mantido.
+- Atalho repetido em duas funções é barrado na captura e ao
+  salvar, e atalho que não registra (tecla ocupada) não fica
+  gravado morto: volta o anterior e o FST avisa, inclusive na
+  abertura. A tecla "=" do teclado numérico agora também tem
+  a vigilância do apertar-para-falar.
+- Fechar as Configurações com alterações não salvas pede
+  confirmação uma vez por fechamento, sem reaproveitar uma
+  confirmação antiga.
+- A janela inicial não some mais enquanto você lê ou mexe nela.
+- Mutar/ensurdecer pelo menu da bandeja sem estar conectado
+  agora avisa e abre a janela, em vez de não fazer nada. As
+  Configurações lembram onde ficaram e reabrem no mesmo
+  monitor e tamanho.
+- Avisos de menção em rajada pesam menos no aplicativo.
+- Download agora só começa com clique seu no FST: prévia ou
+  conteúdo embutido não baixa arquivo sozinho, e há um limite
+  de tamanho baixado por minuto e por abertura do aplicativo
+  para uma página fora de controle não encher o disco. O aviso
+  de download concluído confere o arquivo de verdade e diz a
+  pasta certa onde ele caiu.
+- Link que abre sozinho (sem clique) tem limite bem menor e
+  espaça as tentativas; clicar em links continua normal.
+- Suspender os atalhos globais para capturar tecla tem teto de
+  tempo: se ficar suspenso tempo demais, eles voltam sozinhos
+  e o aplicativo pede uma pausa antes de capturar de novo.
+- A presença de jogo só olha os programas da sua sessão do
+  Windows, não roda enquanto você está desconectado e não
+  fica conferindo sem parar quando nada mudou.
+- Se a tela inicial do aplicativo tiver um problema interno,
+  ela mostra o erro e oferece recarregar, em vez de ficar
+  parada sem explicação.
+- Entrada manual de "iniciar com o Windows" criada fora do
+  FST é respeitada e não é apagada nem sobrescrita.
+- Se conectar falhar bem na hora de abrir o servidor, o
+  endereço salvo volta para o anterior e o aplicativo avisa,
+  em vez de guardar o endereço novo em silêncio.
+- O registro de diagnóstico não guarda mais o link completo
+  do túnel nem o caminho com seu nome de usuário, e repetição
+  em rajada não apaga o histórico útil.
+- Conferência do servidor mais rigorosa e proteções internas
+  reforçadas. Trocar de endereço muitas vezes sem fechar o
+  FST agora avisa para reiniciar.

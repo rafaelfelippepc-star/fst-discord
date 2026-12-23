@@ -101,7 +101,9 @@
       nunca pipoca com a janela escondida ou o jogo na frente:
       espera você abrir a janela)</label>
     <p class="hint">Na bandeja: clique para abrir; menu com
-    Configurações, Mutar, Ensurdecer, Verificar atualização e Sair.</p>
+    Configurações, Mutar, Ensurdecer, Verificar atualização,
+    Cancelar download da atualização (só durante um download) e
+    Sair.</p>
   </section>
 
   <button id="btn-save" class="primary" type="button">Salvar configurações</button>
@@ -109,9 +111,13 @@
   <p class="hint">O app também verifica sozinho ao abrir e a cada
   30 minutos: se sair versão nova, o aviso aparece (com as notas
   da versão) e um clique atualiza e reinicia, sem precisar fechar
-  o app; o download avisa por notificação e o progresso fica no
-  tooltip do ícone da bandeja. Com o adiamento acima ligado, o
-  aviso e a instalação esperam você sair da voz ou abrir a janela.
+  o app; o download só começa depois que você aceita no aviso,
+  avisa por notificação, o progresso fica no tooltip do ícone da
+  bandeja e dá para cancelar pelo menu da bandeja. Se houver
+  alterações não salvas aqui, ele pergunta antes de instalar
+  (descartar ou voltar e salvar) — nada é descartado em silêncio.
+  Com o adiamento acima ligado, o aviso e a instalação esperam
+  você sair da voz ou abrir a janela.
   "Depois" no aviso adia por algumas horas e a bandeja mostra a
   versão esperando; "Verificar atualização" aqui sempre mostra
   na hora. Enter no aviso nunca aceita: o botão padrão é o

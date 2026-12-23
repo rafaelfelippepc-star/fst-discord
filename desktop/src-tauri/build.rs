@@ -11,6 +11,8 @@ fn main() {
                 "verificar_atualizacao_agora",
                 "avisar_bandeja",
                 "suspender_atalhos_globais",
+                "confirmar_ptt_pagina",
+                "registrar_gesto_usuario",
             ]),
         ),
     )

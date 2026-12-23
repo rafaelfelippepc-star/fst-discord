@@ -73,7 +73,8 @@ automática** pelo GitHub Releases (adiável enquanto estiver em voz).
 4. **Bandeja**: fechar a janela esconde o app na bandeja (perto do
    relógio), sem encerrar — a voz continua. Clique no ícone para abrir;
    botão direito tem **Abrir FST**, **Configurações**, **Mutar**,
-   **Ensurdecer**, **Verificar atualização** e **Sair** (sair de verdade
+   **Ensurdecer**, **Verificar atualização**, **Cancelar download da
+   atualização** (só habilitado durante um download) e **Sair** (sair de verdade
    é por ali). Menção com a janela escondida/sem foco gera notificação do
    sistema, marca o tooltip da bandeja e pisca na barra de tarefas até
    você voltar. Dá para desligar o "fechar esconde na bandeja" na tela de
@@ -86,10 +87,15 @@ automática** pelo GitHub Releases (adiável enquanto estiver em voz).
    complemento, ele inicia com a janela aberta.
 6. **Atualização automática**: o app verifica ao abrir e a cada 30 min
    (e no botão **Verificar atualização** da bandeja/configurações). O
-   aviso traz o número **e as notas da versão**, e o botão padrão é o
-   **Depois** — Enter nunca aceita sem querer. Aceitando, o download
-   avisa por notificação e o progresso fica no tooltip do ícone da
-   bandeja. Com a opção **adiar atualização enquanto estiver em voz**
+   aviso traz o número **e as notas reais da versão** (seção da versão
+   no `NOVIDADES.md` da raiz, a mesma que vai no `latest.json`), e
+   o botão padrão é o **Depois** — Enter nunca aceita sem querer. O
+   download só começa depois de aceitar: avisa por notificação, o
+   progresso fica no tooltip do ícone da bandeja e dá para **cancelar
+   pelo menu da bandeja**. Se houver alterações não salvas nas
+   Configurações, ele pergunta antes de instalar (descartar ou voltar
+   e salvar) — nada é descartado em silêncio. Avisos informativos não
+   empilham: um por vez, e o que ninguém responde fecha no prazo. Com a opção **adiar atualização enquanto estiver em voz**
    ligada (padrão), a verificação automática **não mostra o aviso nem
    instala no meio da call**: o aviso aparece ao **sair da voz**. Com a
    janela escondida/minimizada ou o jogo na frente, o aviso automático
@@ -188,13 +194,25 @@ invoke("verificar_atualizacao_agora")                 // botão do Sobre
   conferidos (não só processo vivo), config vazia, `localhost` (com
   rotação do log forçada), túnel e config completa semeada
   (geometria/atalhos/autostart/`[::1]:3000` com prova de leitura),
-  tudo hermético (proxy morto durante as aberturas; o resultado da
-  verificação de atualização tem que aparecer no log), upgrade
+  tudo hermético (proxy morto até o app fechar, inclusive com ele
+  mantido aberto; resposta de rede apesar do proxy morto falha o
+  smoke), tela local provada no log (janela principal e
+  Configurações abertas de verdade, com a versão), metadados do
+  executável conferidos, upgrade
   simulado, downgrade manual (tentativa interativa clicando nos
   botões; se a UI não completar no runner, o caminho silencioso é
   provado e o limite fica registrado no log), instalação com o app
   aberto, `--minimized` × `--atualizado` e desinstalação sem resíduo
-  nem autostart órfão, conferindo a config preservada. Mudar o
+  nem autostart órfão, conferindo a config preservada. Retomada de
+  release já completa roda o smoke no instalador baixado antes de
+  promover (sem prova, não promove). E o **updater ponta a ponta**
+  roda no CI com chave sintética descartável e endpoint local:
+  compila a versão atual e uma fictícia maior do mesmo código, assina
+  a maior, serve `latest.json` + instalador localmente, instala a
+  atual, clica **Atualizar agora** no diálogo de verdade e prova
+  download assinado (`requireSignedVersion`), instalação e
+  relançamento `--atualizado` — sem tocar no segredo real, que só
+  entra no passo de assinar. Mudar o
   script do smoke dispara bundle+smoke no CI. Falha do smoke sobe
   resumo/log/config como artefato do job. Compilar verde não basta:
   tem que abrir. Limites do smoke, sem fingimento: não há instalador
@@ -269,7 +287,9 @@ GitHub, com a chave nos secrets). Compilar com a chave/endereço do
 updater ainda em placeholder gera instalador que **nunca recebe
 atualização automática** — o `COMPILAR-APP.bat` avisa e pede
 confirmação nesse caso; rode o `PREPARAR-GITHUB.bat` antes de
-distribuir.
+distribuir. Ele também avisa se a **mesma versão já está instalada**
+neste PC: instalar por cima não faz o app receber essa versão pela
+atualização automática de novo (ela só instala versão maior).
 
 Isso gera **um instalador só** (NSIS) em
 `desktop\src-tauri\target\release\bundle\nsis\` (`.exe`). Não há mais

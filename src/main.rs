@@ -16876,7 +16876,15 @@ async fn health() -> impl IntoResponse {
     // serve health/config velhos (config tem horário do servidor,
     // chave VAPID e se senha é exigida).
     (
-        [(header::CACHE_CONTROL, "no-store")],
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            // Prova do app de PC (pos-2.37.1 frente C item
+            // 16): health e publico e sem credencial; CORS
+            // legivel deixa a tela local conferir o corpo
+            // (e o IHDR dos icones) ANTES de decodificar,
+            // em vez da prova opaca sem teto de bytes.
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        ],
         Json(serde_json::json!({ "status": "ok" })),
     )
 }
@@ -18032,10 +18040,21 @@ async fn style_css(
 ) -> axum::response::Response {
     versioned_asset(&headers, &uri, "text/css; charset=utf-8", style_css_bytes())
 }
+/// CORS legivel so nos icones publicos da prova do app de
+/// PC (frente C item 16): sem credencial, conteudo ja
+/// publico; permite conferir IHDR/tamanho antes do decode.
+fn com_cors_prova(
+    mut resposta: axum::response::Response,
+) -> axum::response::Response {
+    resposta.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        header::HeaderValue::from_static("*"));
+    resposta
+}
 async fn logo_png(
     headers: HeaderMap, uri: axum::http::Uri,
 ) -> axum::response::Response {
-    versioned_asset(&headers, &uri, "image/png", LOGO_PNG)
+    com_cors_prova(versioned_asset(&headers, &uri, "image/png", LOGO_PNG))
 }
 // PWA instalável no celular: manifest, service worker e ícones gerados
 // da logo. O service worker NÃO cacheia a página (ver web/sw.js) e
@@ -18076,22 +18095,22 @@ async fn rnnoise_license(
 async fn icon_192(
     headers: HeaderMap, uri: axum::http::Uri,
 ) -> axum::response::Response {
-    versioned_asset(&headers, &uri, "image/png", ICON_192)
+    com_cors_prova(versioned_asset(&headers, &uri, "image/png", ICON_192))
 }
 async fn icon_512(
     headers: HeaderMap, uri: axum::http::Uri,
 ) -> axum::response::Response {
-    versioned_asset(&headers, &uri, "image/png", ICON_512)
+    com_cors_prova(versioned_asset(&headers, &uri, "image/png", ICON_512))
 }
 async fn icon_maskable(
     headers: HeaderMap, uri: axum::http::Uri,
 ) -> axum::response::Response {
-    versioned_asset(&headers, &uri, "image/png", ICON_MASKABLE)
+    com_cors_prova(versioned_asset(&headers, &uri, "image/png", ICON_MASKABLE))
 }
 async fn apple_touch_icon(
     headers: HeaderMap, uri: axum::http::Uri,
 ) -> axum::response::Response {
-    versioned_asset(&headers, &uri, "image/png", APPLE_TOUCH_ICON)
+    com_cors_prova(versioned_asset(&headers, &uri, "image/png", APPLE_TOUCH_ICON))
 }
 /// /assets/<fingerprint>/<arquivo> (item 19): forma em caminho do
 /// mesmo fingerprint, p/ quem preferir URL versionada sem query.

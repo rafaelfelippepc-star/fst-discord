@@ -82,6 +82,25 @@ if errorlevel 1 (
   set /p "CONTINUA=Compilar assim mesmo, sem atualizacao automatica? Digite S: "
   if /i not "!CONTINUA!"=="S" if /i not "!CONTINUA!"=="SIM" ( echo Cancelado. & pause & exit /b 1 )
 )
+rem Mesma versao ja instalada (item 28, 2.38.0): compilar e
+rem instalar por cima a MESMA versao que ja esta neste PC nao
+rem faz o app receber essa versao pela atualizacao automatica
+rem de novo -- o updater so instala versao MAIOR. Quem compila
+rem p/ testar a atualizacao precisa saber disso antes, nao
+rem depois de esperar o aviso que nunca vem.
+set "VERSAO_CONF="
+set "VERSAO_INSTALADA="
+for /f "tokens=1,2 delims=|" %%A in ('powershell -NoProfile -Command "$v=(Get-Content -Raw 'src-tauri\tauri.conf.json' | ConvertFrom-Json).version; $i=''; foreach ($h in 'HKCU:','HKLM:') { $k=Get-ChildItem ($h + '\Software\Microsoft\Windows\CurrentVersion\Uninstall') -ErrorAction SilentlyContinue | ForEach-Object { Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue } | Where-Object { $_.DisplayName -eq 'FST' } | Select-Object -First 1; if ($k) { $i=$k.DisplayVersion; break } }; Write-Output ($v + '|' + $i)"') do (set "VERSAO_CONF=%%A" & set "VERSAO_INSTALADA=%%B")
+if defined VERSAO_INSTALADA if "!VERSAO_INSTALADA!"=="!VERSAO_CONF!" (
+  echo.
+  echo [AVISO] A versao !VERSAO_CONF! ja esta instalada neste PC.
+  echo Instalar este instalador por cima NAO faz o app receber
+  echo a versao !VERSAO_CONF! pela atualizacao automatica de novo:
+  echo ela so instala versao MAIOR que a instalada.
+  set "CONTINUA_MESMA="
+  set /p "CONTINUA_MESMA=Compilar assim mesmo? Digite S: "
+  if /i not "!CONTINUA_MESMA!"=="S" if /i not "!CONTINUA_MESMA!"=="SIM" ( echo Cancelado. & pause & exit /b 1 )
+)
 echo.
 echo Passo 1 de 2: baixando a ferramenta de build ^(so na primeira vez^)...
 rem npm ci: exatamente o package-lock.json (nada de versao flutuante)
@@ -223,6 +242,9 @@ echo   PRONTO! Instalador gerado e conferido:
 echo   !INSTALADOR!
 echo   Abra a pasta, rode o .exe de instalacao e o app FST
 echo   aparece no menu Iniciar.
+echo   Nota: instalar a mesma versao por cima nao dispara a
+echo   atualizacao automatica dela de novo ^(so versao maior
+echo   atualiza^).
 echo ==================================================
 start "" "src-tauri\target\release\bundle\nsis"
 pause

@@ -122,6 +122,18 @@ struct Config {
     window_max_x: Option<i32>,
     #[serde(default)]
     window_max_y: Option<i32>,
+    /// Geometria da janela de Configuracoes (pos-2.37.1
+    /// frente B item 35): antes ela sempre nascia centrada no
+    /// monitor principal, perdendo onde a pessoa a deixou.
+    /// Logicos, restaurados com clamp na work area atual.
+    #[serde(default)]
+    config_width: Option<f64>,
+    #[serde(default)]
+    config_height: Option<f64>,
+    #[serde(default)]
+    config_x: Option<f64>,
+    #[serde(default)]
+    config_y: Option<f64>,
 }
 
 /// Um jogo detectável pelo nome do processo.
@@ -164,6 +176,10 @@ impl Default for Config {
             window_phys_h: None,
             window_max_x: None,
             window_max_y: None,
+            config_width: None,
+            config_height: None,
+            config_x: None,
+            config_y: None,
         }
     }
 }
@@ -320,6 +336,10 @@ fn config_de_json(valor: &serde_json::Value) -> (Config, Vec<&'static str>) {
     campo_f64!("window_height", window_height);
     campo_f64!("window_x", window_x);
     campo_f64!("window_y", window_y);
+    campo_f64!("config_width", config_width);
+    campo_f64!("config_height", config_height);
+    campo_f64!("config_x", config_x);
+    campo_f64!("config_y", config_y);
     if let Some(v) = obj.get("window_phys_x") {
         if v.is_null() { cfg.window_phys_x = None; }
         else if let Some(n) = v.as_i64()
@@ -674,6 +694,165 @@ fn sanitizar_log(msg: &str) -> String {
     }
 }
 
+/// Coalescencia/rate do log (pos-2.37.1 frente C item 37):
+/// pagina em churn alternando voz/suspensao gerava linha a
+/// cada transicao e girava o log em minutos, apagando o
+/// historico util. Agora: mesma mensagem repetida em 60s e
+/// suprimida (com contagem no resumo da proxima que passar)
+/// e ha um balde global de linhas (rajada de abertura cabe;
+/// sustentado fica em ~30/min). Linha suprimida nao e erro
+/// escondido: o resumo diz quantas repetidas cairam.
+struct EstadoLogCoalescido {
+    recentes: Vec<(String, std::time::Instant, u32)>,
+    fichas: f64,
+    ultimo_refill: Option<std::time::Instant>,
+    suprimidas_rate: u32,
+}
+static LOG_COALESCIDO: Mutex<EstadoLogCoalescido> =
+    Mutex::new(EstadoLogCoalescido {
+        recentes: Vec::new(),
+        fichas: 120.0,
+        ultimo_refill: None,
+        suprimidas_rate: 0,
+    });
+const LOG_REPETIDA_JANELA_SECS: u64 = 60;
+const LOG_LINHAS_CAPACIDADE: f64 = 120.0;
+const LOG_LINHAS_REFILL_POR_SEG: f64 = 0.5;
+/// Decide a linha (pura o bastante p/ teste via instantes):
+/// Some(texto final) grava, None suprime. `agora` injetado.
+fn decidir_linha_log(
+    estado: &mut EstadoLogCoalescido,
+    msg: &str,
+    agora: std::time::Instant,
+) -> Option<String> {
+    // Poda das vencidas (item 46 irmao): lista nao cresce.
+    estado.recentes.retain(|(_, ultimo, _)| {
+        agora.duration_since(*ultimo)
+            < std::time::Duration::from_secs(LOG_REPETIDA_JANELA_SECS)
+    });
+    if let Some((_, _, suprimidas)) =
+        estado.recentes.iter_mut().find(|(m, _, _)| m == msg)
+    {
+        *suprimidas += 1;
+        return None;
+    }
+    // Balde global de linhas distintas.
+    let decorrido = estado.ultimo_refill
+        .map(|u| agora.duration_since(u).as_millis() as u64)
+        .unwrap_or(0);
+    estado.fichas = (estado.fichas
+        + decorrido as f64 / 1000.0 * LOG_LINHAS_REFILL_POR_SEG)
+        .min(LOG_LINHAS_CAPACIDADE);
+    estado.ultimo_refill = Some(agora);
+    if estado.fichas < 1.0 {
+        estado.suprimidas_rate += 1;
+        return None;
+    }
+    estado.fichas -= 1.0;
+    // Resumo das repetidas suprimidas de OUTRAS mensagens
+    // vencidas nao existe (foram podadas); as desta mensagem
+    // entram quando ela voltar depois da janela — guardadas
+    // abaixo com a contagem herdada.
+    let mut texto = msg.to_string();
+    if estado.suprimidas_rate > 0 {
+        texto = format!(
+            "{texto} (+{} linha(s) de log suprimida(s) pelo limite)",
+            estado.suprimidas_rate);
+        estado.suprimidas_rate = 0;
+    }
+    if estado.recentes.len() >= 64 {
+        estado.recentes.remove(0);
+    }
+    estado.recentes.push((msg.to_string(), agora, 0));
+    Some(texto)
+}
+/// Aplica a coalescencia a uma mensagem ja sanitizada.
+/// Repetida que volta depois da janela carrega o resumo:
+/// a contagem fica na entrada vencida ate ela ser podada na
+/// chamada seguinte — por isso a poda acima preserva a
+/// contagem da propria mensagem antes de decidir.
+fn coalescer_log(msg: &str) -> Option<String> {
+    let agora = std::time::Instant::now();
+    let mut estado = LOG_COALESCIDO
+        .lock().unwrap_or_else(|e| e.into_inner());
+    let herdadas = estado.recentes.iter()
+        .find(|(m, ultimo, _)| m == msg
+            && agora.duration_since(*ultimo)
+                >= std::time::Duration::from_secs(
+                    LOG_REPETIDA_JANELA_SECS))
+        .map(|(_, _, n)| *n)
+        .unwrap_or(0);
+    let texto = decidir_linha_log(&mut estado, msg, agora)?;
+    if herdadas > 0 {
+        Some(format!(
+            "{texto} (+{herdadas} repetida(s) suprimida(s))"))
+    } else {
+        Some(texto)
+    }
+}
+
+/// Mascara credencial de tunel e caminho pessoal numa linha
+/// de log (frente C item 38), defesa central: subdominio de
+/// tunel e a credencial de acesso ao servidor (quem tem o
+/// link entra na tela de login) e caminho completo de
+/// download carrega o nome de usuario do Windows. Vale p/
+/// qualquer linha, mesmo as que montam URL/caminho na mao.
+/// Pura p/ teste.
+fn mascarar_log(msg: &str) -> String {
+    let mut saida = msg.to_string();
+    for sufixo in [".trycloudflare.com", ".ngrok-free.app",
+        ".ngrok.app", ".ngrok.io"]
+    {
+        loop {
+            let Some(pos) = saida.to_lowercase().find(sufixo)
+            else { break };
+            // Inicio do rotulo do subdominio: anda p/ tras
+            // enquanto for caractere de host.
+            let bytes = saida.as_bytes();
+            let mut inicio = pos;
+            while inicio > 0 {
+                let c = bytes[inicio - 1] as char;
+                // Rotulos compostos tambem somem (a.b.tunel).
+                if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                    inicio -= 1;
+                } else {
+                    break;
+                }
+            }
+            while inicio < pos && bytes[inicio] == b'.' {
+                inicio += 1;
+            }
+            if inicio == pos {
+                break; // sem rotulo: nada a mascarar
+            }
+            saida.replace_range(inicio..pos, "***");
+        }
+    }
+    // C:\Users\<nome>\... e /home/<nome>/... viram ***.
+    for marcador in ["\\Users\\", "/home/"] {
+        loop {
+            let Some(pos) = saida.find(marcador) else { break };
+            let resto = &saida[pos + marcador.len()..];
+            // Nome pode ter espaco: so barra/aspas fecham;
+            // sem barra depois, espaco fecha (fim do caminho).
+            let fim = resto.find(['\\', '/', '"', '\''])
+                .unwrap_or_else(|| resto.find(' ')
+                    .unwrap_or(resto.len()));
+            if fim == 0 {
+                break;
+            }
+            let nome = &resto[..fim];
+            if nome == "***" {
+                break;
+            }
+            let (ini, fim_abs) = (pos + marcador.len(),
+                pos + marcador.len() + fim);
+            saida.replace_range(ini..fim_abs, "***");
+        }
+    }
+    saida
+}
+
 /// Gira o log: atual vira .1 (substituindo o anterior).
 /// Devolve se girou de verdade (item 31/38: rename falhando —
 /// processo irmao segurando o arquivo — nao pode virar
@@ -689,7 +868,11 @@ fn girar_log(dir: &std::path::Path) -> bool {
     {
         return std::fs::remove_file(&caminho).is_ok();
     }
-    let _ = std::fs::remove_file(&antigo);
+    // Frente C item 37: dois backups (.1 e .2) — girar nao
+    // apaga o historico util de uma vez; teto total ~3 MiB.
+    let mais_antigo = dir.join("fst-desktop.log.2");
+    let _ = std::fs::remove_file(&mais_antigo);
+    let _ = std::fs::rename(&antigo, &mais_antigo);
     std::fs::rename(&caminho, &antigo).is_ok()
 }
 
@@ -799,7 +982,8 @@ fn log_diag(app: &AppHandle, msg: &str) {
     // Trava envenenada não pode derrubar quem chamou (hook do mouse etc.):
     // segue com o conteúdo mesmo assim, é só um log.
     let _trava = LOG_TRAVA.lock().unwrap_or_else(|e| e.into_inner());
-    let msg = sanitizar_log(msg);
+    let msg = mascarar_log(&sanitizar_log(msg));
+    let Some(msg) = coalescer_log(&msg) else { return };
     // Timestamp em cada linha (item 39): sem ele nao da p/
     // correlacionar o log com o que aconteceu na tela.
     // Segundos desde a epoch (UTC), sem dependencia nova.
@@ -822,7 +1006,7 @@ fn log_diag(app: &AppHandle, msg: &str) {
 fn sanitizar_args_log(args: &[String]) -> String {
     args.iter()
         .map(|a| match a.as_str() {
-            "--minimized" | "--atualizado" => a.clone(),
+            "--minimized" | "--atualizado" | "--configuracoes" => a.clone(),
             outro if outro.starts_with("--") => {
                 let nome = outro.split('=').next().unwrap_or("--");
                 if nome.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
@@ -945,6 +1129,36 @@ fn fallback_atalho(
     Some(texto.to_string())
 }
 
+/// Reversao sem fallback (pos-2.37.1 frente B item 20):
+/// atalho novo que nao registrou e sem antigo valendo nao
+/// fica gravado morto — a config efetiva volta p/ o texto
+/// anterior (vazio = sem atalho) e quem chamou grava a
+/// efetiva + avisa. Nao reverte na abertura (antigo None:
+/// config fica p/ tentar de novo no proximo boot, com
+/// aviso), nem quando o pedido e o mesmo texto de antes
+/// (restauracao), nem p/ tecla que outra funcao ja pegou
+/// (criaria duplicado gravado). Pura p/ teste.
+#[allow(dead_code)]
+fn decidir_reversao_atalho(
+    texto: &str,
+    texto_antigo: &str,
+    antigo_id: Option<u32>,
+    valendo_ids: &[u32],
+    tem_antigo: bool,
+) -> Option<String> {
+    if !tem_antigo || texto_antigo == texto {
+        return None;
+    }
+    if let Some(id) = antigo_id {
+        if valendo_ids.contains(&id) {
+            return None;
+        }
+    } else if !texto_antigo.is_empty() {
+        return None; // antigo ilegivel: nao grava lixo de volta
+    }
+    Some(texto_antigo.to_string())
+}
+
 /// Registra os atalhos globais da configuração de forma robusta:
 /// - os novos são registrados ANTES de soltar os antigos que saíram;
 /// - se um falhar (tecla ocupada por outro programa, inválida ou repetida
@@ -1009,8 +1223,28 @@ fn register_shortcuts(
                 "atalho(s) não registrado(s): {}. Os demais atalhos foram mantidos.",
                 falhas.join("; "))));
         }
+        // Item 19 (frente B): atalhos INALTERADOS durante a
+        // suspensao (ex.: Enter no campo de endereco salva
+        // so o endereco) nao geram aviso espurio de "captura
+        // em andamento" — nada novo p/ registrar, a
+        // restauracao registra os mesmos de antes.
+        let inalterados = antigo.map(|a| {
+            a.ptt_shortcut.trim() == cfg.ptt_shortcut.trim()
+                && a.mute_shortcut.trim() == cfg.mute_shortcut.trim()
+                && a.deafen_shortcut.trim()
+                    == cfg.deafen_shortcut.trim()
+        }).unwrap_or(false);
+        if inalterados {
+            return (cfg.clone(), Ok(()));
+        }
+        // Atalho mudou durante a captura: ocupado so se
+        // descobre registrando na restauracao. Marca a
+        // pendencia p/ a falha real ser MOSTRADA la (dialogo),
+        // nao so logada (item 19).
+        ATALHOS_PENDENTE_VALIDACAO.store(
+            true, std::sync::atomic::Ordering::SeqCst);
         return (cfg.clone(), Err(
-            "atalho(s) salvo(s), mas a captura de atalho está em andamento: eles só registram ao terminar a captura — se a tecla estiver ocupada, o aviso aparece na restauração e o atalho antigo é mantido"
+            "atalho(s) salvo(s) durante a captura: eles só registram ao terminar a captura — se a tecla estiver ocupada por outro programa, o aviso aparece na restauração e o atalho antigo é mantido"
                 .to_string()));
     }
     let gs = app.global_shortcut();
@@ -1079,7 +1313,7 @@ fn register_shortcuts(
         }
     }
     for (i, falha) in pendentes_fallback {
-        let (nome, _texto, texto_antigo) = desejados[i];
+        let (nome, texto, texto_antigo) = desejados[i];
         let antigo_id = Shortcut::from_str(texto_antigo)
             .ok().map(|s| s.id());
         match fallback_atalho(
@@ -1094,6 +1328,19 @@ fn register_shortcuts(
                         || gs.register(s).is_ok())
                     .unwrap_or(false);
                 if !registrado {
+                    // Item 20 (frente B): nem o antigo
+                    // registrou — efetiva reverte p/ ele em
+                    // vez de gravar o novo morto.
+                    if let Some(revertido) = decidir_reversao_atalho(
+                        texto, texto_antigo, antigo_id,
+                        &valendo_ids, antigo.is_some())
+                    {
+                        match i {
+                            0 => efetiva.ptt_shortcut = revertido,
+                            1 => efetiva.mute_shortcut = revertido,
+                            _ => efetiva.deafen_shortcut = revertido,
+                        }
+                    }
                     falhas.push(format!(
                         "{falha}; o atalho antigo \"{mantido}\" tambem nao registrou"));
                     continue;
@@ -1110,7 +1357,33 @@ fn register_shortcuts(
                 falhas.push(format!(
                     "{falha}; mantido o atalho antigo \"{mantido}\""));
             }
-            None => falhas.push(falha),
+            None => {
+                // Item 20 (frente B): sem fallback, reverte
+                // p/ o anterior (ou limpa) — mutar/ensurdecer/
+                // PTT nao fica gravado morto em silencio; a
+                // falha segue devolvida p/ quem chamou avisar.
+                match decidir_reversao_atalho(
+                    texto, texto_antigo, antigo_id,
+                    &valendo_ids, antigo.is_some())
+                {
+                    Some(revertido) => {
+                        let aviso = if revertido.is_empty() {
+                            format!(
+                                "{falha}; sem atalho anterior p/ manter, {nome} ficou sem atalho em vez de gravado morto")
+                        } else {
+                            format!(
+                                "{falha}; revertido p/ o atalho anterior \"{revertido}\"")
+                        };
+                        match i {
+                            0 => efetiva.ptt_shortcut = revertido,
+                            1 => efetiva.mute_shortcut = revertido,
+                            _ => efetiva.deafen_shortcut = revertido,
+                        }
+                        falhas.push(aviso);
+                    }
+                    None => falhas.push(falha),
+                }
+            }
         }
     }
 
@@ -1283,6 +1556,10 @@ fn vk_do_codigo_tecla(codigo: &str) -> Option<i32> {
         "NumpadSubtract" => 0x6D,
         "NumpadDecimal" => 0x6E,
         "NumpadDivide" => 0x6F,
+        // Item 31 (frente B): era a unica tecla aceita sem
+        // VK — PTT nela nao tinha vigia fisico e um "soltou"
+        // perdido prendia o mic. VK_OEM_NEC_EQUAL.
+        "NumpadEqual" => 0x92,
         _ => return None,
     })
 }
@@ -1310,6 +1587,12 @@ fn atalhos_diferem(a: &Config, b: &Config) -> bool {
 /// PTT tem que seguir valendo.
 static ATALHOS_SUSPENSOS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const ATALHOS_SUSPENSAO_TETO_SECS: u64 = 180;
+/// Atalho alterado durante a suspensao aguardando registro
+/// na restauracao (pos-2.37.1 frente B item 19): se la a
+/// tecla estiver ocupada, o erro e MOSTRADO (dialogo), nao
+/// so logado — quem salvou ja saiu da tela da captura.
+static ATALHOS_PENDENTE_VALIDACAO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Ordem das travas dos atalhos (pos-2.36.0 item 2, deadlock):
 /// FLUXO > CONFIG_ESCRITA (breve) > REGISTRO > PTT_DISPATCH.
@@ -1364,6 +1647,15 @@ struct EstadoSuspensao {
     /// esta suspendendo).
     main_ate: Option<std::time::Instant>,
     config_ate: Option<std::time::Instant>,
+    /// Inicio da suspensao continua de cada janela (frente
+    /// C item 12): renovacao infinita mantinha atalho morto
+    /// p/ sempre; ha teto total continuo por janela e, ao
+    /// bater nele, um resfriamento antes de suspender de
+    /// novo (heartbeat da pagina nao reabre na hora).
+    main_desde: Option<std::time::Instant>,
+    config_desde: Option<std::time::Instant>,
+    main_bloqueado_ate: Option<std::time::Instant>,
+    config_bloqueado_ate: Option<std::time::Instant>,
     pendente_main: Option<(bool, u64)>,
     pendente_config: Option<(bool, u64)>,
     maior_gen_pedido: u64,
@@ -1381,6 +1673,10 @@ static SUSPENSAO_ESTADO: Mutex<EstadoSuspensao> = Mutex::new(EstadoSuspensao {
     geracao: 0,
     main_ate: None,
     config_ate: None,
+    main_desde: None,
+    config_desde: None,
+    main_bloqueado_ate: None,
+    config_bloqueado_ate: None,
     pendente_main: None,
     pendente_config: None,
     maior_gen_pedido: 0,
@@ -1403,6 +1699,29 @@ const SUSPENSAO_INTERVALO_MS: u64 = 100;
 /// cabe na capacidade; churn sustentado fica no refill.
 const SUSPENSAO_FICHAS_CAPACIDADE: f64 = 20.0;
 const SUSPENSAO_FICHAS_REFILL: f64 = 2.0;
+/// Teto continuo de suspensao por janela (frente C item
+/// 12): captura/campo focado legitimo cabe com folga;
+/// pagina renovando p/ sempre bate no teto, os atalhos
+/// voltam e a janela espera o resfriamento p/ suspender
+/// de novo.
+const SUSPENSAO_TETO_CONTINUO_SECS: u64 = 30 * 60;
+const SUSPENSAO_RESFRIAMENTO_SECS: u64 = 120;
+/// Prazo de uma contribuicao: agora+180s, nunca alem do
+/// teto continuo desde o inicio. None = teto ja batido.
+/// Pura p/ teste.
+fn prazo_suspensao(
+    agora: std::time::Instant,
+    desde: std::time::Instant,
+) -> Option<std::time::Instant> {
+    let teto = desde
+        + std::time::Duration::from_secs(SUSPENSAO_TETO_CONTINUO_SECS);
+    if agora >= teto {
+        return None;
+    }
+    Some((agora
+        + std::time::Duration::from_secs(ATALHOS_SUSPENSAO_TETO_SECS))
+        .min(teto))
+}
 
 fn estado_suspensao() -> std::sync::MutexGuard<'static, EstadoSuspensao> {
     SUSPENSAO_ESTADO.lock().unwrap_or_else(|e| e.into_inner())
@@ -1420,6 +1739,41 @@ impl EstadoSuspensao {
         } else {
             self.main_ate = ate;
         }
+    }
+    fn desde(&self, janela: &str) -> Option<std::time::Instant> {
+        if janela == "config" { self.config_desde } else { self.main_desde }
+    }
+    fn definir_desde(
+        &mut self, janela: &str, desde: Option<std::time::Instant>,
+    ) {
+        if janela == "config" {
+            self.config_desde = desde;
+        } else {
+            self.main_desde = desde;
+        }
+    }
+    fn bloqueado_ate(&self, janela: &str)
+        -> Option<std::time::Instant>
+    {
+        if janela == "config" {
+            self.config_bloqueado_ate
+        } else {
+            self.main_bloqueado_ate
+        }
+    }
+    fn definir_bloqueado_ate(
+        &mut self, janela: &str, ate: Option<std::time::Instant>,
+    ) {
+        if janela == "config" {
+            self.config_bloqueado_ate = ate;
+        } else {
+            self.main_bloqueado_ate = ate;
+        }
+    }
+    /// Limpa contribuicao + inicio (restaurar/fechar/navegar).
+    fn limpar_janela(&mut self, janela: &str) {
+        self.definir_contribuicao(janela, None);
+        self.definir_desde(janela, None);
     }
     fn pendente(&self, janela: &str) -> Option<(bool, u64)> {
         if janela == "config" {
@@ -1545,7 +1899,22 @@ fn garantir_vigia_suspensao(app: &AppHandle) {
                 }
                 if !vencidas.is_empty() {
                     for janela in &vencidas {
-                        estado.definir_contribuicao(janela, None);
+                        // Bateu no teto continuo (item 12):
+                        // resfriamento antes de suspender de
+                        // novo; prazo comum vencido nao bloqueia.
+                        let teto_batido = estado.desde(janela)
+                            .map(|desde| agora >= desde
+                                + std::time::Duration::from_secs(
+                                    SUSPENSAO_TETO_CONTINUO_SECS))
+                            .unwrap_or(false);
+                        if teto_batido {
+                            estado.definir_bloqueado_ate(
+                                janela,
+                                Some(agora
+                                    + std::time::Duration::from_secs(
+                                        SUSPENSAO_RESFRIAMENTO_SECS)));
+                        }
+                        estado.limpar_janela(janela);
                         estado.cancelar_pendente(janela);
                     }
                     break vencidas;
@@ -1678,6 +2047,19 @@ fn sincronizar_suspensao(app: &AppHandle, motivo: &str) -> Result<(), String> {
             }
         }
         log_diag(app, &format!("atalhos globais restaurados ({motivo})"));
+        // Item 19 (frente B): falha real de atalho salvo
+        // durante a captura e mostrada, nao so logada.
+        if ATALHOS_PENDENTE_VALIDACAO
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            if let Err(e) = &resultado {
+                mostrar_dialogo_informativo(
+                    app, "FST — atalho não registrou",
+                    &format!(
+                        "{e} Confira em Configurações e escolha outra tecla se precisar."),
+                    false);
+            }
+        }
         resultado
     }
 }
@@ -1688,13 +2070,27 @@ fn aplicar_contribuicao_suspensao(
 ) -> Result<(), String> {
     {
         let mut estado = estado_suspensao();
-        estado.definir_contribuicao(janela, if suspender {
-            Some(std::time::Instant::now()
-                + std::time::Duration::from_secs(
-                    ATALHOS_SUSPENSAO_TETO_SECS))
+        if suspender {
+            let agora = std::time::Instant::now();
+            let desde = estado.desde(janela).unwrap_or(agora);
+            match prazo_suspensao(agora, desde) {
+                Some(prazo) => {
+                    estado.definir_desde(janela, Some(desde));
+                    estado.definir_contribuicao(janela, Some(prazo));
+                }
+                None => {
+                    // Teto continuo batido na aplicacao:
+                    // limpa + resfriamento (vigia pode nao
+                    // ter prazo p/ acordar).
+                    estado.limpar_janela(janela);
+                    estado.definir_bloqueado_ate(janela, Some(
+                        agora + std::time::Duration::from_secs(
+                            SUSPENSAO_RESFRIAMENTO_SECS)));
+                }
+            }
         } else {
-            None
-        });
+            estado.limpar_janela(janela);
+        }
     }
     SUSPENSAO_MUDOU.notify_all();
     if suspender {
@@ -1716,8 +2112,8 @@ fn restaurar_atalhos(app: &AppHandle, motivo: &str) -> Result<(), String> {
     {
         let mut estado = estado_suspensao();
         estado.cancelar_pendentes();
-        estado.main_ate = None;
-        estado.config_ate = None;
+        estado.limpar_janela("main");
+        estado.limpar_janela("config");
     }
     SUSPENSAO_MUDOU.notify_all();
     sincronizar_suspensao(app, motivo)
@@ -1733,7 +2129,10 @@ fn limpar_suspensao_janela(app: &AppHandle, janela: &str, motivo: &str)
     {
         let mut estado = estado_suspensao();
         estado.cancelar_pendente(janela);
-        estado.definir_contribuicao(janela, None);
+        estado.limpar_janela(janela);
+        // Janela fechou/navegou: pagina nova nao herda o
+        // resfriamento da antiga (item 12).
+        estado.definir_bloqueado_ate(janela, None);
     }
     SUSPENSAO_MUDOU.notify_all();
     sincronizar_suspensao(app, motivo)
@@ -1763,7 +2162,8 @@ fn restaurar_atalhos_apos_navegacao(app: &AppHandle) {
                 return; // renovada/limpa depois: nao mexe
             }
             estado.cancelar_pendente("main");
-            estado.main_ate = None;
+            estado.limpar_janela("main");
+            estado.definir_bloqueado_ate("main", None);
         }
         SUSPENSAO_MUDOU.notify_all();
         if let Err(e) = sincronizar_suspensao(
@@ -1850,6 +2250,18 @@ fn garantir_trabalhador_suspensao(app: &AppHandle) {
 fn pedir_suspensao_atalhos(
     app: &AppHandle, janela: &'static str, suspender: bool,
 ) -> Result<(), String> {
+    // Resfriamento pos-teto continuo (item 12): suspender
+    // de novo na hora nao vale; restaurar sempre vale.
+    if suspender {
+        let bloqueado = estado_suspensao().bloqueado_ate(janela);
+        if let Some(ate) = bloqueado {
+            if std::time::Instant::now() < ate {
+                return Err(
+                    "atalhos ficaram suspensos por muito tempo e foram restaurados; espere um pouco antes de capturar de novo"
+                        .to_string());
+            }
+        }
+    }
     let (geracao, aplicar_agora) = {
         let mut estado = estado_suspensao();
         // Idempotente: ja contribuindo (renova o prazo) ou ja
@@ -1864,13 +2276,35 @@ fn pedir_suspensao_atalhos(
             && (!suspender || estado.suspenso)
         {
             if suspender {
-                estado.definir_contribuicao(janela, Some(
-                    std::time::Instant::now()
-                        + std::time::Duration::from_secs(
-                            ATALHOS_SUSPENSAO_TETO_SECS)));
-                drop(estado);
-                SUSPENSAO_MUDOU.notify_all();
-                garantir_vigia_suspensao(app);
+                // Renovacao respeita o teto continuo
+                // (item 12): nao estende alem dele. No teto,
+                // restaura de verdade + resfriamento e avisa
+                // (nunca Ok com edge suspenso orfao).
+                let agora = std::time::Instant::now();
+                let desde = estado.desde(janela).unwrap_or(agora);
+                match prazo_suspensao(agora, desde) {
+                    Some(prazo) => {
+                        estado.definir_desde(janela, Some(desde));
+                        estado.definir_contribuicao(
+                            janela, Some(prazo));
+                        drop(estado);
+                        SUSPENSAO_MUDOU.notify_all();
+                        garantir_vigia_suspensao(app);
+                    }
+                    None => {
+                        estado.limpar_janela(janela);
+                        estado.definir_bloqueado_ate(janela, Some(
+                            agora + std::time::Duration::from_secs(
+                                SUSPENSAO_RESFRIAMENTO_SECS)));
+                        drop(estado);
+                        SUSPENSAO_MUDOU.notify_all();
+                        let _ = sincronizar_suspensao(
+                            app, "teto continuo de suspensao");
+                        return Err(
+                            "atalhos ficaram suspensos por muito tempo e foram restaurados; espere um pouco antes de capturar de novo"
+                                .to_string());
+                    }
+                }
             }
             return Ok(());
         }
@@ -1963,6 +2397,37 @@ fn pedir_suspensao_atalhos(
     }
 }
 
+/// Pedido ja satisfeito/coalescivel (frente C item 12):
+/// rajada identica nao ocupa thread do spawn_blocking
+/// esperando — estado ja valendo (com prazo folgado, p/
+/// renovacao de verdade nao se perder) ou pendente igual
+/// ja na fila (o trabalhador aplica o estado final).
+fn suspensao_pedido_coalescivel(janela: &str, suspender: bool) -> bool {
+    let estado = estado_suspensao();
+    if estado.pendente(janela)
+        .map(|(s, _)| s == suspender).unwrap_or(false)
+    {
+        return true;
+    }
+    let contribuindo = estado.contribuicao(janela).is_some();
+    if contribuindo != suspender
+        || estado.pendente(janela).is_some()
+        || (suspender && !estado.suspenso)
+    {
+        return false;
+    }
+    if !suspender {
+        return true;
+    }
+    // Suspenso valendo: so coalesce se o prazo ainda esta
+    // folgado (>60s); perto de vencer, a renovacao roda.
+    estado.contribuicao(janela)
+        .map(|prazo| prazo.saturating_duration_since(
+            std::time::Instant::now())
+            > std::time::Duration::from_secs(60))
+        .unwrap_or(false)
+}
+
 /// Comando p/ a tela (configuracoes local ou pagina do
 /// servidor salvo): invoke("suspender_atalhos_globais",
 /// { suspender: true|false }). True ao comecar a captura de
@@ -1986,6 +2451,11 @@ async fn suspender_atalhos_globais(
     } else {
         "main"
     };
+    // Item 12: idempotente/coalescivel responde sem ocupar
+    // thread; transicao de verdade segue o caminho normal.
+    if suspensao_pedido_coalescivel(janela, suspender) {
+        return Ok(());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         pedir_suspensao_atalhos(&app, janela, suspender)
     })
@@ -1994,16 +2464,63 @@ async fn suspender_atalhos_globais(
 }
 
 /// Injeta um evento na página do FST (janela principal).
-fn dispatch_to_page(app: &AppHandle, js: &str) {
+/// Devolve se o eval foi aceito (pos-2.37.1 frente B
+/// itens 9/35: quem precisa confirmar/avisar confere).
+fn dispatch_to_page(app: &AppHandle, js: &str) -> bool {
     // Item 75: sem log por evento (PTT apertar/soltar enchia o log e
     // fazia I/O no caminho do atalho); so falha fica registrada.
     match app.get_webview_window("main") {
-        Some(window) => {
-            if let Err(e) = window.eval(js) {
+        Some(window) => match window.eval(js) {
+            Ok(()) => true,
+            Err(e) => {
                 log_diag(app, &format!("dispatch para a página falhou: {e}"));
+                false
             }
+        },
+        None => {
+            log_diag(app, "dispatch: janela principal não encontrada");
+            false
         }
-        None => log_diag(app, "dispatch: janela principal não encontrada"),
+    }
+}
+
+/// Acao de voz pela bandeja (item 35 frente B): sem pagina
+/// do servidor na janela principal (tela local, principal
+/// destruida), Mutar/Ensurdecer era clique morto em
+/// silencio. Agora abre a janela e avisa; com pagina,
+/// despacha e falha de eval tambem avisa.
+fn acao_voz_bandeja(app: &AppHandle, evento: &str, rotulo: &str) {
+    let na_pagina = app.get_webview_window("main")
+        .and_then(|w| w.url().ok())
+        .map(|url| {
+            !url_local_do_app(&url)
+                && server_url_do_app(app).trim()
+                    .parse::<tauri::Url>()
+                    .map(|salvo| mesma_origem(&url, &salvo))
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if !na_pagina {
+        log_diag(app, &format!(
+            "{rotulo} pela bandeja sem pagina do servidor aberta; abrindo a janela"));
+        show_main(app);
+        use tauri_plugin_notification::NotificationExt;
+        let _ = app.notification().builder()
+            .title("FST — ainda não conectado")
+            .body(format!(
+                "{rotulo} só funciona com o FST conectado. Abra a janela, conecte e tente de novo."))
+            .show();
+        return;
+    }
+    if !dispatch_to_page(app, &format!(
+        "window.dispatchEvent(new CustomEvent('{evento}'))"))
+    {
+        use tauri_plugin_notification::NotificationExt;
+        let _ = app.notification().builder()
+            .title("FST — ação não chegou à página")
+            .body(format!(
+                "Não consegui {rotulo} agora. Abra a janela do FST e tente de novo."))
+            .show();
     }
 }
 
@@ -2129,57 +2646,277 @@ fn garantir_vigia_ptt_tecla(app: &AppHandle) {
             apertado_ha,
             ptt_tecla_fisica_apertada(),
         ) {
-            soltar_ptt_preventivo(
+            soltar_ptt_preventivo_fonte(
                 &app,
                 "tecla do PTT fisica solta com estado apertado (soltou perdido)",
+                FontePtt::Tecla,
             );
         }
     });
 }
 
-/// Ultimo estado de PTT enviado p/ a pagina (item 20): teclado e
-/// mouse sao DUAS fontes do mesmo apertar-para-falar — segurar os
-/// dois e soltar um NAO fecha o microfone se o outro continua
-/// segurado. Quem vai p/ a pagina e o OU das duas fontes, so na
-/// transicao do combinado.
-static PTT_PAGINA_APERTADO: std::sync::atomic::AtomicBool =
+/// Estado do PTT na pagina (item 20 + pos-2.37.1 frente B
+/// item 9): teclado e mouse sao DUAS fontes do mesmo
+/// apertar-para-falar — quem vai p/ a pagina e o OU das
+/// duas. Antes o estado trocava ANTES do eval e falha so
+/// logava: "soltou" perdido deixava a pagina falando, e
+/// recarregar com a tecla segurada nao re-sincronizava.
+/// Agora desejado x confirmado pela pagina (comando
+/// confirmar_ptt_pagina com seq): sem confirmacao, o vigia
+/// reenvia com espera crescente; pagina que (re)carrega e
+/// heartbeat de voz reaplicam o desejado.
+struct PttPagina {
+    desejado: bool,
+    confirmado: Option<bool>,
+    seq: u64,
+    tentativas: u32,
+    ultimo_envio: Option<std::time::Instant>,
+    desistiu_logado: bool,
+}
+static PTT_PAGINA: Mutex<PttPagina> = Mutex::new(PttPagina {
+    desejado: false,
+    confirmado: Some(false),
+    seq: 0,
+    tentativas: 0,
+    ultimo_envio: None,
+    desistiu_logado: false,
+});
+static PTT_PAGINA_MUDOU: std::sync::Condvar = std::sync::Condvar::new();
+static PTT_PAGINA_VIGIA_INICIADO: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Reenvios sem confirmacao antes de desistir ate a
+/// proxima reconciliacao (carga da pagina/heartbeat):
+/// pagina antiga sem ack nao recebe eval p/ sempre.
+const PTT_PAGINA_TETO_TENTATIVAS: u32 = 6;
 
 fn ptt_combinado(tecla: bool, mouse: bool) -> bool {
     tecla || mouse
 }
 
-/// Envia o PTT combinado se ele mudou. Exige a
-/// PTT_DISPATCH_TRAVA ja segurada por quem chama (teclado, thread
-/// do mouse e soltar preventivo serializam nela; Mutex nao e
-/// reentrante).
-fn sincronizar_ptt_pagina_com_trava(app: &AppHandle) {
-    let combinado = ptt_combinado(ptt_tecla_apertado(), ptt_mouse_apertado());
-    if PTT_PAGINA_APERTADO.swap(combinado, std::sync::atomic::Ordering::SeqCst) != combinado {
-        dispatch_to_page(
-            app,
-            &format!(
-                "window.dispatchEvent(new CustomEvent('fst-global-ptt', {{ detail: {{ pressed: {combinado} }} }}))"
-            ),
-        );
+/// Espera antes do reenvio n (pura p/ teste): 300ms
+/// dobrando, teto 5s.
+#[allow(dead_code)]
+fn espera_reenvio_ptt_pagina(tentativas: u32) -> u64 {
+    300u64
+        .saturating_mul(1u64 << tentativas.min(4))
+        .min(5000)
+}
+
+/// Precisa (re)enviar o desejado p/ a pagina? (pura)
+#[allow(dead_code)]
+fn decidir_reenvio_ptt_pagina(
+    desejado: bool,
+    confirmado: Option<bool>,
+    tentativas: u32,
+    ms_desde_ultimo_envio: Option<u64>,
+) -> bool {
+    if confirmado == Some(desejado) {
+        return false;
+    }
+    if tentativas >= PTT_PAGINA_TETO_TENTATIVAS {
+        return false;
+    }
+    match ms_desde_ultimo_envio {
+        None => true,
+        Some(ms) => ms >= espera_reenvio_ptt_pagina(tentativas),
     }
 }
 
-fn soltar_ptt_preventivo(app: &AppHandle, motivo: &str) {
-    let _trava = PTT_DISPATCH_TRAVA.lock().unwrap_or_else(|e| e.into_inner());
-    // Geracao nova dos DOIS (item 7): apertou enfileirado de
-    // antes deste soltar nao reaperta depois dele.
-    ptt_tecla_soltar_geracao();
-    ptt_mouse_soltar_geracao();
-    *PTT_MOUSE_APERTADO_DESDE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
-    PTT_PAGINA_APERTADO.store(false, std::sync::atomic::Ordering::SeqCst);
-    log_diag(app, &format!("PTT solto preventivamente ({motivo})"));
+/// Envia o desejado atual (com seq p/ a pagina confirmar).
+/// Exige PTT_DISPATCH_TRAVA de quem chama. Registra a
+/// tentativa mesmo se o eval falhar — o vigia reenvia.
+fn enviar_ptt_pagina_com_trava(app: &AppHandle) {
+    let (desejado, seq) = {
+        let mut estado = PTT_PAGINA.lock().unwrap_or_else(|e| e.into_inner());
+        estado.tentativas = estado.tentativas.saturating_add(1);
+        estado.ultimo_envio = Some(std::time::Instant::now());
+        (estado.desejado, estado.seq)
+    };
     dispatch_to_page(
         app,
-        "window.dispatchEvent(new CustomEvent('fst-global-ptt', { detail: { pressed: false } }))",
+        &format!(
+            "window.dispatchEvent(new CustomEvent('fst-global-ptt', {{ detail: {{ pressed: {desejado}, seq: {seq} }} }}))"
+        ),
     );
+    PTT_PAGINA_MUDOU.notify_all();
+}
+
+/// Vigia UNICO de confirmacao do PTT (item 9): dorme no
+/// condvar; desejado sem confirmacao reenvia no prazo da
+/// espera crescente, sob a trava de dispatch e reconferindo
+/// o seq (transicao nova nao e atropelada por reenvio velho).
+fn garantir_vigia_ptt_pagina(app: &AppHandle) {
+    if PTT_PAGINA_VIGIA_INICIADO
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || loop {
+        let seq_reenviar = {
+            let mut estado =
+                PTT_PAGINA.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let ms = estado.ultimo_envio
+                    .map(|t| t.elapsed().as_millis() as u64);
+                if decidir_reenvio_ptt_pagina(
+                    estado.desejado, estado.confirmado,
+                    estado.tentativas, ms)
+                {
+                    break Some(estado.seq);
+                }
+                if estado.confirmado != Some(estado.desejado)
+                    && estado.tentativas >= PTT_PAGINA_TETO_TENTATIVAS
+                    && !estado.desistiu_logado
+                {
+                    estado.desistiu_logado = true;
+                    log_diag(&app, &format!(
+                        "PTT na pagina sem confirmacao apos {} envios (desejado={}); reaplico ao recarregar a pagina ou no heartbeat de voz",
+                        estado.tentativas, estado.desejado));
+                }
+                let espera = if estado.confirmado
+                    == Some(estado.desejado)
+                {
+                    std::time::Duration::from_secs(30)
+                } else {
+                    std::time::Duration::from_millis(
+                        espera_reenvio_ptt_pagina(estado.tentativas))
+                };
+                estado = PTT_PAGINA_MUDOU
+                    .wait_timeout(estado, espera)
+                    .unwrap_or_else(|e| e.into_inner()).0;
+            }
+        };
+        if let Some(seq) = seq_reenviar {
+            let _trava = PTT_DISPATCH_TRAVA
+                .lock().unwrap_or_else(|e| e.into_inner());
+            let ainda = {
+                let estado =
+                    PTT_PAGINA.lock().unwrap_or_else(|e| e.into_inner());
+                estado.seq == seq
+                    && estado.confirmado != Some(estado.desejado)
+            };
+            if ainda {
+                enviar_ptt_pagina_com_trava(&app);
+            }
+        }
+    });
+}
+
+/// Reconciliacao forcada (item 9): pagina (re)carregou ou
+/// heartbeat provou pagina viva — confirmado volta a
+/// desconhecido e o desejado reaplica ja (tecla segurada
+/// durante o reload volta a falar; solto limpa pagina que
+/// ficou falando). Sem mudanca se ja confirmado igual e
+/// nao forcado.
+fn reaplicar_ptt_pagina(app: &AppHandle, forcado: bool) {
+    {
+        let mut estado = PTT_PAGINA.lock().unwrap_or_else(|e| e.into_inner());
+        if !forcado && estado.confirmado == Some(estado.desejado) {
+            return;
+        }
+        estado.confirmado = None;
+        estado.tentativas = 0;
+        estado.ultimo_envio = None;
+        estado.desistiu_logado = false;
+        estado.seq = estado.seq.wrapping_add(1);
+    }
+    garantir_vigia_ptt_pagina(app);
+    PTT_PAGINA_MUDOU.notify_all();
+}
+
+/// Confirmacao da pagina (comando confirmar_ptt_pagina):
+/// so o seq atual confirma; ack velho nao confirma estado
+/// novo.
+fn confirmar_ptt_pagina_estado(pressed: bool, seq: u64) {
+    let mut estado = PTT_PAGINA.lock().unwrap_or_else(|e| e.into_inner());
+    if seq == estado.seq && pressed == estado.desejado {
+        estado.confirmado = Some(pressed);
+        estado.tentativas = 0;
+        estado.desistiu_logado = false;
+        drop(estado);
+        PTT_PAGINA_MUDOU.notify_all();
+    }
+}
+
+/// Atualiza o desejado (OU das fontes) e envia na transicao
+/// ou se o confirmado diverge. Exige PTT_DISPATCH_TRAVA.
+fn sincronizar_ptt_pagina_com_trava(app: &AppHandle) {
+    let combinado = ptt_combinado(ptt_tecla_apertado(), ptt_mouse_apertado());
+    let enviar = {
+        let mut estado = PTT_PAGINA.lock().unwrap_or_else(|e| e.into_inner());
+        if estado.desejado != combinado {
+            estado.desejado = combinado;
+            estado.seq = estado.seq.wrapping_add(1);
+            estado.tentativas = 0;
+            estado.ultimo_envio = None;
+            estado.desistiu_logado = false;
+            true
+        } else {
+            estado.confirmado != Some(combinado)
+                && estado.tentativas == 0
+        }
+    };
+    garantir_vigia_ptt_pagina(app);
+    if enviar {
+        enviar_ptt_pagina_com_trava(app);
+    } else {
+        PTT_PAGINA_MUDOU.notify_all();
+    }
+}
+
+/// Fonte do PTT p/ soltar preventivo (pos-2.37.1 frente B
+/// item 18): hook que morre/troca de botao com a TECLA
+/// segurada matava as duas fontes e o mic fechava ate
+/// soltar/reapertar a tecla. Soltar so a fonte afetada; a
+/// outra segurada mantem o combinado apertado.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FontePtt {
+    Tecla,
+    Mouse,
+    Ambas,
+}
+
+fn soltar_ptt_preventivo(app: &AppHandle, motivo: &str) {
+    soltar_ptt_preventivo_fonte(app, motivo, FontePtt::Ambas);
+}
+
+fn soltar_ptt_preventivo_fonte(
+    app: &AppHandle, motivo: &str, fonte: FontePtt,
+) {
+    let _trava = PTT_DISPATCH_TRAVA.lock().unwrap_or_else(|e| e.into_inner());
+    // Geracao nova da fonte afetada (item 7): apertou
+    // enfileirado de antes deste soltar nao reaperta depois.
+    if matches!(fonte, FontePtt::Tecla | FontePtt::Ambas) {
+        ptt_tecla_soltar_geracao();
+    }
+    if matches!(fonte, FontePtt::Mouse | FontePtt::Ambas) {
+        ptt_mouse_soltar_geracao();
+        *PTT_MOUSE_APERTADO_DESDE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    log_diag(app, &format!(
+        "PTT solto preventivamente ({motivo}; fonte: {})",
+        match fonte {
+            FontePtt::Tecla => "tecla",
+            FontePtt::Mouse => "mouse",
+            FontePtt::Ambas => "tecla+mouse",
+        }));
+    // Combinado recalculado: outra fonte segurada mantem
+    // apertado (item 18); solto de verdade envia o false
+    // com confirmacao/retry (item 9).
+    sincronizar_ptt_pagina_com_trava(app);
+    // Mesmo sem transicao (ja estava solto), a pagina pode
+    // estar falando por um soltar perdido anterior: forca
+    // reconciliacao se o confirmado nao e o desejado.
+    let divergente = {
+        let estado = PTT_PAGINA.lock().unwrap_or_else(|e| e.into_inner());
+        estado.confirmado != Some(estado.desejado)
+    };
+    if divergente {
+        reaplicar_ptt_pagina(app, false);
+    }
 }
 
 /// Estado anti auto-repeat de um atalho de alternância (mutar/ensurdecer).
@@ -2437,7 +3174,7 @@ fn aplicar_ptt_mouse(texto: &str) {
     if antigo != btn && ptt_mouse_apertado() {
         #[cfg(windows)]
         if let Some(app) = APP_GLOBAL.get() {
-            soltar_ptt_preventivo(app, "troca do botão do mouse com ele apertado");
+            soltar_ptt_preventivo_fonte(app, "troca do botão do mouse com ele apertado", FontePtt::Mouse);
             sincronizar_hook_mouse();
             return;
         }
@@ -2913,7 +3650,7 @@ fn processar_eventos_mouse(rx: std::sync::mpsc::Receiver<EventoMouse>) {
                     PTT_MOUSE_BTN.load(Ordering::SeqCst))
                     == Some(false))
         {
-            soltar_ptt_preventivo(app, "\"soltou\" do mouse descartado por fila cheia");
+            soltar_ptt_preventivo_fonte(app, "\"soltou\" do mouse descartado por fila cheia", FontePtt::Mouse);
         }
         // Item 23: estado/relogio/pagina reconciliados a cada
         // volta — fila cheia nao deixa apertado sem relogio
@@ -2956,8 +3693,9 @@ fn processar_eventos_mouse(rx: std::sync::mpsc::Receiver<EventoMouse>) {
             botao_mouse_fisico_apertado(btn),
         );
         if soltou_pelo_fisico {
-            soltar_ptt_preventivo(
-                app, "botao do mouse fisico solto com PTT apertado (hook removido?)");
+            soltar_ptt_preventivo_fonte(
+                app, "botao do mouse fisico solto com PTT apertado (hook removido?)",
+                FontePtt::Mouse);
         }
         // Item 1: supressao pendente com o direito fisico solto
         // ha mais de 2s = soltar nunca chegou (hook morto);
@@ -2990,7 +3728,7 @@ fn processar_eventos_mouse(rx: std::sync::mpsc::Receiver<EventoMouse>) {
         if !soltou_pelo_fisico
             && apertado_ha.map(|d| d > PTT_MOUSE_TETO_APERTADO).unwrap_or(false)
         {
-            soltar_ptt_preventivo(app, "botão do mouse apertado além do teto (preso?)");
+            soltar_ptt_preventivo_fonte(app, "botão do mouse apertado além do teto (preso?)", FontePtt::Mouse);
         }
     }
 }
@@ -3127,7 +3865,7 @@ fn iniciar_hook_mouse(app: &AppHandle) {
                             app,
                             &format!("FALHA ao instalar o hook global do mouse (erro {erro})"),
                         );
-                        soltar_ptt_preventivo(app, "hook do mouse não instalou");
+                        soltar_ptt_preventivo_fonte(app, "hook do mouse não instalou", FontePtt::Mouse);
                     }
                 } else {
                     if let Some(app) = APP_GLOBAL.get() {
@@ -3177,7 +3915,7 @@ fn iniciar_hook_mouse(app: &AppHandle) {
                                 "hook global do mouse encerrou (GetMessageW={retorno}); vou reinstalar"
                             ),
                         );
-                        soltar_ptt_preventivo(app, "hook do mouse encerrou");
+                        soltar_ptt_preventivo_fonte(app, "hook do mouse encerrou", FontePtt::Mouse);
                     }
                 }
                 if !HOOK_DESEJADO.load(Ordering::SeqCst) {
@@ -3239,6 +3977,96 @@ fn espera_respawn_vigia(tentativa: usize) -> u64 {
     [1u64, 2, 5, 15, 60][tentativa.min(4)]
 }
 
+/// Nomes da janela vigia derivados do caminho do exe
+/// (pos-2.37.1 frente B item 34): classe+titulo+mensagem
+/// fixos eram identificaveis/falsificaveis por qualquer
+/// processo local (janela falsa plantada recebia o
+/// "mostrar" da segunda abertura; postar na verdadeira
+/// pipocava a janela). O sufixo e hash do caminho do exe:
+/// as duas instancias do mesmo exe derivam igual, outro
+/// programa nao adivinha sem saber o caminho — e a
+/// validacao de processo abaixo e a defesa de verdade.
+/// Pura p/ teste.
+#[allow(dead_code)]
+fn nomes_vigia(caminho_exe: &str) -> (String, String, String) {
+    // FNV-1a 64 sobre o caminho normalizado (caixa/barras).
+    let normalizado = caminho_exe.replace('/', "\\").to_lowercase();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in normalizado.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let sufixo = format!("{hash:012x}");
+    (
+        format!("FstTaskbarWatcher-{sufixo}"),
+        format!("FST Taskbar Watcher {sufixo}"),
+        format!("FSTShowMainWindow-{sufixo}"),
+    )
+}
+
+fn nomes_vigia_atual() -> (String, String, String) {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    nomes_vigia(&exe)
+}
+
+/// Remetente do "mostrar" e outra instancia deste exe?
+/// (item 34) PID proprio/zero nao vale (processo local
+/// forjando com o PID do FST nao passa); imagem precisa
+/// ser o mesmo exe. Pura p/ teste.
+#[allow(dead_code)]
+fn remetente_vigia_valido(
+    pid_remetente: u32,
+    pid_proprio: u32,
+    imagem_igual: Option<bool>,
+) -> bool {
+    pid_remetente != 0
+        && pid_remetente != pid_proprio
+        && imagem_igual == Some(true)
+}
+
+/// Imagem do processo `pid` e o mesmo exe desta instancia?
+/// None = nao deu p/ consultar (processo sumiu/sem acesso).
+/// PROCESS_QUERY_LIMITED_INFORMATION atravessa integridade
+/// (instancia elevada consultada pela abertura normal).
+#[cfg(windows)]
+fn imagem_processo_igual(pid: u32) -> Option<bool> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let processo = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if processo.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut tamanho = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            processo, PROCESS_NAME_WIN32,
+            buf.as_mut_ptr(), &mut tamanho);
+        CloseHandle(processo);
+        if ok == 0 || tamanho == 0 {
+            return None;
+        }
+        let imagem = String::from_utf16_lossy(
+            &buf[..tamanho as usize]);
+        let exe = std::env::current_exe().ok()?;
+        Some(imagem.replace('/', "\\").to_lowercase()
+            == exe.to_string_lossy().replace('/', "\\").to_lowercase())
+    }
+}
+#[cfg(not(windows))]
+fn imagem_processo_igual(_pid: u32) -> Option<bool> {
+    None
+}
+
 fn vigiar_bandeja_explorer(app: AppHandle) {
     static INICIADO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if INICIADO.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -3270,6 +4098,21 @@ fn vigiar_bandeja_explorer(app: AppHandle) {
             if bruto != 0 {
                 let dados = &*(bruto as *const (AppHandle, u32, u32));
                 if msg == dados.1 {
+                    // Item 34 (frente B): TaskbarCreated nao
+                    // traz remetente — broadcast forjado por
+                    // processo local no maximo readiciona o
+                    // icone, e coalescido (5s) nao vira churn
+                    // de esconde+mostra na thread principal.
+                    static ULTIMO_TASKBAR: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let agora = agora_unix_secs();
+                    let ultimo = ULTIMO_TASKBAR.load(
+                        std::sync::atomic::Ordering::SeqCst);
+                    if agora.saturating_sub(ultimo) < 5 && ultimo != 0 {
+                        return 0;
+                    }
+                    ULTIMO_TASKBAR.store(
+                        agora, std::sync::atomic::Ordering::SeqCst);
                     // Itens 2/15: Explorer voltou — se a bandeja
                     // nunca nasceu, tenta criar agora; se existe,
                     // readiciona o icone E reaplica o tooltip com
@@ -3280,19 +4123,63 @@ fn vigiar_bandeja_explorer(app: AppHandle) {
                     let app = dados.0.clone();
                     let _ =
                         dados.0.run_on_main_thread(move || {
+                            // Item 8 (frente B): resultado do
+                            // esconde+mostra conferido — antes
+                            // set_visible(true) falhando deixava
+                            // a bandeja "viva" sem icone e fechar
+                            // escondia a janela sem jeito de
+                            // reabrir. Falhou mostrar: marca
+                            // nao-viva, remove o objeto morto e
+                            // recria; se nem recriar der, fechar
+                            // nao esconde (decidir_fechamento) e
+                            // o retry segue tentando.
                             if let Some(tray) = app.tray_by_id("fst-tray") {
-                                let _ = tray.set_visible(false);
-                                let _ = tray.set_visible(true);
-                                aplicar_tooltip_bandeja(&app);
-                            } else {
-                                tentar_criar_bandeja(&app, "Explorer reiniciou");
+                                if let Err(e) = tray.set_visible(false) {
+                                    log_diag(&app, &format!(
+                                        "Explorer voltou: esconder icone p/ readicionar falhou: {e}"));
+                                }
+                                match tray.set_visible(true) {
+                                    Ok(()) => {
+                                        invalidar_tooltip_cache();
+                                        aplicar_tooltip_bandeja(&app);
+                                        log_diag(&app,
+                                        "Explorer reiniciou (TaskbarCreated): icone da bandeja readicionado");
+                                    }
+                                    Err(e) => {
+                                        log_diag(&app, &format!(
+                                            "Explorer voltou, mas mostrar o icone falhou: {e}; recriando a bandeja"));
+                                        BANDEJA_CRIADA.store(false,
+                                            std::sync::atomic::Ordering::SeqCst);
+                                        let _ = app.remove_tray_by_id("fst-tray");
+                                        if !tentar_criar_bandeja(
+                                            &app, "Explorer reiniciou (icone morto)")
+                                        {
+                                            agendar_retry_bandeja(&app, false);
+                                        }
+                                    }
+                                }
+                            } else if !tentar_criar_bandeja(&app, "Explorer reiniciou") {
+                                agendar_retry_bandeja(&app, false);
                             }
-                            log_diag(&app,
-                            "Explorer reiniciou (TaskbarCreated): icone da bandeja readicionado");
                         });
                     return 0;
                 }
                 if dados.2 != 0 && msg == dados.2 {
+                    // Item 34 (frente B): wparam = PID da
+                    // segunda abertura; so age se for outra
+                    // instancia DESTE exe (processo local
+                    // forjando a mensagem nao pipoca a janela).
+                    let pid_remetente = wparam as u32;
+                    if !remetente_vigia_valido(
+                        pid_remetente,
+                        std::process::id(),
+                        imagem_processo_igual(pid_remetente),
+                    ) {
+                        log_diag_limitado(&dados.0, "vigia-remetente",
+                            &format!(
+                                "mensagem de mostrar ignorada: remetente pid={pid_remetente} nao e outra instancia do FST"));
+                        return 0;
+                    }
                     let app = dados.0.clone();
                     let _ = dados.0.run_on_main_thread(move || {
                         log_diag(&app,
@@ -3310,7 +4197,11 @@ fn vigiar_bandeja_explorer(app: AppHandle) {
         let mut tentativa = 0usize;
         loop {
             let nasceu_em = std::time::Instant::now();
-            let nome_classe: Vec<u16> = "FstTaskbarWatcher\0".encode_utf16().collect();
+            // Item 34 (frente B): nomes derivados do exe.
+            let (classe_vigia, titulo_vigia_txt, msg_mostrar_txt) =
+                nomes_vigia_atual();
+            let nome_classe: Vec<u16> =
+                format!("{classe_vigia}\0").encode_utf16().collect();
             let nome_msg: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
             let msg_taskbar = RegisterWindowMessageW(nome_msg.as_ptr());
             // Item 21: segunda abertura normal com a instancia
@@ -3320,7 +4211,8 @@ fn vigiar_bandeja_explorer(app: AppHandle) {
             // liberada no filtro UIPI (abaixo): a segunda abertura
             // posta nela antes do builder e a janela vem p/ frente
             // mesmo elevada x normal.
-            let nome_mostrar: Vec<u16> = "FSTShowMainWindow\0".encode_utf16().collect();
+            let nome_mostrar: Vec<u16> =
+                format!("{msg_mostrar_txt}\0").encode_utf16().collect();
             let msg_mostrar = RegisterWindowMessageW(nome_mostrar.as_ptr());
             let classe = WNDCLASSW {
                 style: 0,
@@ -3341,9 +4233,12 @@ fn vigiar_bandeja_explorer(app: AppHandle) {
             // WS_POPUP + TOOLWINDOW/NOACTIVATE = fora da barra de
             // tarefas e do Alt-Tab, sem roubar foco; pai nulo e o
             // que a coloca na lista de broadcast do TaskbarCreated.
-            // Titulo fixo: a segunda abertura acha esta janela por
-            // classe+titulo (FindWindowW) p/ postar o "mostrar".
-            let titulo_vigia: Vec<u16> = "FST Taskbar Watcher\0".encode_utf16().collect();
+            // Titulo derivado do exe (item 34): a segunda
+            // abertura acha esta janela por classe+titulo
+            // (FindWindowW) e confere o processo dono antes
+            // de postar o "mostrar".
+            let titulo_vigia: Vec<u16> =
+                format!("{titulo_vigia_txt}\0").encode_utf16().collect();
             let hwnd = if msg_taskbar != 0 && classe_ok {
                 CreateWindowExW(
                     WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -3466,6 +4361,18 @@ fn tooltip_bandeja(pendentes: u32, aviso_atualizacao: &str) -> String {
     texto
 }
 
+/// Ultimo tooltip aplicado (pos-2.37.1 frente B item 36):
+/// mencao com orcamento estourado chamava set_tooltip por
+/// chamada (trabalho na thread principal) mesmo com o texto
+/// identico (teto 99+). Dedupe pelo texto; bandeja
+/// (re)criada invalida o cache (icone novo nasce com o
+/// tooltip padrao).
+static TOOLTIP_APLICADO: Mutex<Option<String>> = Mutex::new(None);
+
+fn invalidar_tooltip_cache() {
+    *TOOLTIP_APLICADO.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// Reaplica o tooltip a partir da contagem guardada. Sem
 /// bandeja, nao faz nada — a contagem fica e a criacao da
 /// bandeja reaplica (tentar_criar_bandeja).
@@ -3475,9 +4382,42 @@ fn aplicar_tooltip_bandeja(app: &AppHandle) {
             .load(std::sync::atomic::Ordering::Relaxed);
         let aviso = AVISO_ATUALIZACAO_TOOLTIP
             .lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let _ = tray.set_tooltip(
-            Some(tooltip_bandeja(pendentes, &aviso).as_str()));
+        let texto = tooltip_bandeja(pendentes, &aviso);
+        {
+            let aplicado = TOOLTIP_APLICADO
+                .lock().unwrap_or_else(|e| e.into_inner());
+            if aplicado.as_deref() == Some(texto.as_str()) {
+                return;
+            }
+        }
+        match tray.set_tooltip(Some(texto.as_str())) {
+            Ok(()) => {
+                *TOOLTIP_APLICADO
+                    .lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(texto);
+            }
+            Err(e) => log_diag_limitado(app, "tooltip-bandeja",
+                &format!("tooltip da bandeja nao aplicado: {e}")),
+        }
     }
+}
+
+/// Tooltip coalescido fora da thread de quem chamou
+/// (item 36): rajada de mencoes suprimidas agenda UMA
+/// aplicacao com o texto mais novo, em vez de trabalho na
+/// thread principal por chamada.
+fn agendar_aplicar_tooltip_bandeja(app: &AppHandle) {
+    static PENDENTE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if PENDENTE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        PENDENTE.store(false, std::sync::atomic::Ordering::SeqCst);
+        aplicar_tooltip_bandeja(&app);
+    });
 }
 
 /// Bandeja criada de verdade nesta sessao (item 2). O objeto
@@ -3509,6 +4449,7 @@ fn tentar_criar_bandeja(app: &AppHandle, motivo: &str) -> bool {
     match criar_bandeja(app) {
         Ok(()) => {
             BANDEJA_CRIADA.store(true, std::sync::atomic::Ordering::SeqCst);
+            invalidar_tooltip_cache();
             aplicar_tooltip_bandeja(app);
             log_diag(app, &format!("bandeja criada ({motivo})"));
             true
@@ -3552,6 +4493,27 @@ fn decidir_reesconder_retry(
     usuario_usou: bool,
 ) -> bool {
     tentativa < 3 && abertura_minimizada && autostart_minimized && janela_visivel && !usuario_usou
+}
+
+/// Uso da janela na abertura (pos-2.37.1 frente B item 33):
+/// lendo a janela sem input por mais de 15s o retry
+/// reescondia na cara da pessoa (focada + idle 16s nao era
+/// "uso"). Agora foco com atividade recente (mouse/teclado/
+/// scroll em qualquer lugar nos ultimos 120s — GetLastInput
+/// conta os tres) impede reesconder; so reesconde intocada
+/// de verdade (sem foco, ou focada e idle alem de 120s).
+/// Marcador da tela local (pointerdown/keydown/wheel/scroll/
+/// touch) e flag de eventos seguem valendo sozinhos. Pura.
+#[allow(dead_code)]
+fn uso_na_abertura(
+    flag_eventos: bool,
+    marcador_tela: bool,
+    focada: bool,
+    idle_secs: Option<u64>,
+) -> bool {
+    flag_eventos
+        || marcador_tela
+        || (focada && idle_secs.map(|idle| idle < 120).unwrap_or(false))
 }
 
 /// Segundos desde o ultimo input do usuario (teclado/mouse) no
@@ -3612,12 +4574,15 @@ fn agendar_retry_bandeja(app: &AppHandle, reesconder_se_minimizado: bool) {
                     .title()
                     .map(|t| t.ends_with('\u{200b}'))
                     .unwrap_or(false);
-                let focada_com_input = main.is_focused().unwrap_or(false)
-                    && segundos_desde_ultimo_input()
-                        .map(|idle| idle < 15)
-                        .unwrap_or(false);
-                let usuario_usou =
-                    ABERTURA_USUARIO_USOU.load(Ordering::SeqCst) || titulo_usou || focada_com_input;
+                // Item 33 (frente B): foco + atividade
+                // recente (120s) e uso — lendo sem tocar por
+                // 16s nao reesconde mais.
+                let usuario_usou = uso_na_abertura(
+                    ABERTURA_USUARIO_USOU.load(Ordering::SeqCst),
+                    titulo_usou,
+                    main.is_focused().unwrap_or(false),
+                    segundos_desde_ultimo_input(),
+                );
                 if decidir_reesconder_retry(
                     tentativa,
                     ABERTURA_MINIMIZADA.load(Ordering::SeqCst),
@@ -3821,6 +4786,12 @@ fn show_main(app: &AppHandle) {
     let mut apareceu = false;
     let mut falha: Option<String> = None;
     if let Some(window) = app.get_webview_window("main") {
+        // Item 7 (frente B): monitor que saiu com o app
+        // escondido deixava a janela fora da tela — clique
+        // na bandeja mostrava/focava no vazio e a mencao
+        // limpava sem ninguem ver. Reposiciona ANTES de
+        // mostrar e so conta como "abriu" na tela.
+        let na_tela = garantir_janela_na_tela(app, &window);
         // Desminimiza antes de mostrar/focar: show() em janela
         // minimizada nem sempre restaura no Windows.
         for (passo, resultado) in [
@@ -3832,7 +4803,14 @@ fn show_main(app: &AppHandle) {
                 falha = Some(format!("{passo}: {e}"));
             }
         }
-        apareceu = window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
+        apareceu = na_tela
+            && janela_na_tela(app, &window)
+            && window.is_visible().unwrap_or(false)
+            && !window.is_minimized().unwrap_or(false);
+        if !na_tela && falha.is_none() {
+            falha = Some(
+                "janela fora da area visivel dos monitores atuais".into());
+        }
         if !apareceu && falha.is_none() {
             falha = Some("janela segue invisivel/minimizada apos mostrar".into());
         }
@@ -4028,7 +5006,16 @@ static CAPABILITY_CONTADOR: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 /// Origens cujo registro ja falhou/panicou nesta sessao
 /// (2.35.2): nao tenta de novo a cada abrir/conectar.
-static CAPABILITY_RECUSADAS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Com instante p/ poda periodica (frente C item 46):
+/// recusada vencida sai da lista (o panic trava o registro
+/// da sessao de qualquer jeito; a lista nao cresce).
+static CAPABILITY_RECUSADAS: Mutex<Vec<(String, std::time::Instant)>> =
+    Mutex::new(Vec::new());
+/// Aviso de teto de capability ja mostrado (item 46): no
+/// teto, comando da pagina morre — usuario precisa saber
+/// que reiniciar resolve, nao so o log.
+static CAPABILITY_TETO_AVISADO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 /// Teto de origens na capability dinamica (auditoria
 /// pos-2.35.2 item 16): a API do Tauri nao remove capability
 /// registrada, entao cada link novo de tunel numa sessao
@@ -4172,12 +5159,25 @@ fn registrar_capability_servidor(app: &AppHandle, url: &tauri::Url) {
         let Some(padrao) = padrao_remote_capability(&scheme, &host, porta)
         else {
             log_diag(app, &format!(
-                "capability nao registrada p/ {origem}: host fora do padrao aceito"));
+                "capability nao registrada p/ {}: host fora do padrao aceito",
+                mascarar_log(&origem)));
             continue;
         };
-        let recusada = CAPABILITY_RECUSADAS
-            .lock().unwrap_or_else(|e| e.into_inner())
-            .contains(&origem);
+        let recusada = {
+            let mut lista = CAPABILITY_RECUSADAS
+                .lock().unwrap_or_else(|e| e.into_inner());
+            // Poda periodica (item 46): recusada com mais
+            // de 1h sai; teto duro de entradas tambem.
+            lista.retain(|(_, quando)| {
+                quando.elapsed()
+                    < std::time::Duration::from_secs(3600)
+            });
+            if lista.len() > 128 {
+                let excesso = lista.len() - 128;
+                lista.drain(..excesso);
+            }
+            lista.iter().any(|(o, _)| o == &origem)
+        };
         let registrada = CAPABILITY_ORIGENS
             .lock().unwrap_or_else(|e| e.into_inner())
             .contains(&origem);
@@ -4192,9 +5192,21 @@ fn registrar_capability_servidor(app: &AppHandle, url: &tauri::Url) {
     let registradas = CAPABILITY_ORIGENS
         .lock().unwrap_or_else(|e| e.into_inner()).len();
     if !capability_cabe(registradas, candidatas.len(), CAPABILITY_MAX_ORIGENS) {
+        // Item 46: a API do Tauri nao remove capability —
+        // poda de verdade so reiniciando. Avisa UMA vez na
+        // tela (comando da pagina novo nao vai funcionar),
+        // nao so no log.
         log_diag(app, &format!(
             "capability nao registrada p/ {}: teto de {CAPABILITY_MAX_ORIGENS} origens da sessao atingido ({registradas} registradas); reinicie o FST p/ liberar",
-            candidatas[0].0));
+            mascarar_log(&candidatas[0].0)));
+        if !CAPABILITY_TETO_AVISADO.swap(
+            true, std::sync::atomic::Ordering::SeqCst)
+        {
+            mostrar_dialogo_informativo(
+                app, "FST — reinicie o aplicativo",
+                "O FST trocou de endereço muitas vezes nesta abertura e atingiu o limite interno de endereços liberados: atalhos globais, avisos de menção e presença podem parar de funcionar neste servidor. Feche e abra o FST de novo para liberar.",
+                false);
+        }
         return;
     }
     if registradas + candidatas.len() >= CAPABILITY_MAX_ORIGENS * 3 / 4 {
@@ -4220,7 +5232,9 @@ fn registrar_capability_servidor(app: &AppHandle, url: &tauri::Url) {
             .permission("allow-verificar-atualizacao-agora")
             .permission("allow-set-game-presence")
             .permission("allow-set-voice-state")
+            .permission("allow-confirmar-ptt-pagina")
             .permission("allow-suspender-atalhos-globais")
+            .permission("allow-registrar-gesto-usuario")
             .permission("core:app:allow-version");
         // Ultima defesa (2.35.2): mesmo validado, panic do
         // Tauri aqui nao derruba o app; a origem entra na
@@ -4229,7 +5243,8 @@ fn registrar_capability_servidor(app: &AppHandle, url: &tauri::Url) {
             std::panic::AssertUnwindSafe(|| app.add_capability(capability)));
         match resultado {
             Ok(Ok(())) => log_diag(app, &format!(
-                "capability remota registrada p/ o servidor salvo {origem}")),
+                "capability remota registrada p/ o servidor salvo {}",
+                mascarar_log(&origem))),
             Ok(Err(e)) => {
                 // Item 27: falha NAO marca a origem como liberada — tira
                 // da lista p/ a proxima chamada (conectar/salvar/abrir)
@@ -4239,7 +5254,8 @@ fn registrar_capability_servidor(app: &AppHandle, url: &tauri::Url) {
                     .lock().unwrap_or_else(|e| e.into_inner())
                     .retain(|o| o != &origem);
                 log_diag(app, &format!(
-                    "não consegui registrar capability p/ {origem}: {e} (tento de novo na próxima)"));
+                    "não consegui registrar capability p/ {}: {e} (tento de novo na próxima)",
+                    mascarar_log(&origem)));
             }
             Err(_) => {
                 CAPABILITY_ORIGENS
@@ -4247,22 +5263,19 @@ fn registrar_capability_servidor(app: &AppHandle, url: &tauri::Url) {
                     .retain(|o| o != &origem);
                 CAPABILITY_RECUSADAS
                     .lock().unwrap_or_else(|e| e.into_inner())
-                    .push(origem.clone());
+                    .push((origem.clone(), std::time::Instant::now()));
                 // Item 26: para de registrar na sessao e avisa
                 // — o IPC pode ter morrido com a trava do ACL
                 // envenenada, e so reiniciar recupera.
                 CAPABILITY_PANICOU.store(
                     true, std::sync::atomic::Ordering::SeqCst);
                 log_diag(app, &format!(
-                    "capability p/ {origem} panicou no Tauri; nenhum registro novo nesta sessao, reinicie o FST se os atalhos/avisos pararem"));
-                let app_aviso = app.clone();
-                std::thread::spawn(move || {
-                    use tauri_plugin_dialog::DialogExt;
-                    app_aviso.dialog()
-                        .message("O FST teve um erro interno ao liberar os comandos da pagina (atalhos globais, avisos de mencao e estado de voz podem parar de funcionar). Feche e abra o FST de novo p/ recuperar.")
-                        .title("FST — reinicie o aplicativo")
-                        .blocking_show();
-                });
+                    "capability p/ {} panicou no Tauri; nenhum registro novo nesta sessao, reinicie o FST se os atalhos/avisos pararem",
+                    mascarar_log(&origem)));
+                mostrar_dialogo_informativo(
+                    app, "FST — reinicie o aplicativo",
+                    "O FST teve um erro interno ao liberar os comandos da pagina (atalhos globais, avisos de mencao e estado de voz podem parar de funcionar). Feche e abra o FST de novo p/ recuperar.",
+                    false);
                 return;
             }
         }
@@ -4528,6 +5541,35 @@ static ORCAMENTO_ESCRITA: Mutex<BaldeFichas> = Mutex::new(BaldeFichas {
 fn orcamento_escrita_ok() -> bool {
     balde_tentar(&ORCAMENTO_ESCRITA, 1.0, 12.0, 0.2)
 }
+/// Orcamento CENTRAL de comandos (pos-2.37.1 frente C
+/// item 44): o shim nao e fronteira — __TAURI_INTERNALS__
+/// direto fura o teto dele. Capability + origem ja barram
+/// quem nao e tela local/servidor salvo; o resíduo e a
+/// pagina salva (ou tela local comprometida) em churn
+/// chamando qualquer comando sem teto conjunto. Balde
+/// unico no wrapper do invoke_handler, custo por comando
+/// (escrita/rede pesam mais), conferido ANTES de
+/// desserializar/spawn_blocking. Uso legitimo (heartbeat,
+/// foco, captura, salvar) fica muito abaixo do refill.
+fn custo_comando_ipc(comando: &str) -> f64 {
+    match comando {
+        "get_config" | "set_voice_state"
+        | "confirmar_ptt_pagina" | "registrar_gesto_usuario" => 1.0,
+        "suspender_atalhos_globais" | "avisar_bandeja" => 2.0,
+        "set_global_shortcuts" | "set_game_presence" => 3.0,
+        "verificar_atualizacao_agora" => 10.0,
+        "save_config" | "connect" => 20.0,
+        _ => 5.0,
+    }
+}
+static ORCAMENTO_COMANDOS: Mutex<BaldeFichas> = Mutex::new(BaldeFichas {
+    fichas: 300.0,
+    ultimo: None,
+});
+fn orcamento_comando_ok(comando: &str) -> bool {
+    balde_tentar(&ORCAMENTO_COMANDOS,
+        custo_comando_ipc(comando), 300.0, 50.0)
+}
 
 /// Valida/normaliza o endereco do servidor (item 75): http/https com
 /// host, sem usuario/senha embutidos, sem espaco/controle, tamanho
@@ -4576,6 +5618,40 @@ fn validar_server_url(bruto: &str) -> Result<String, String> {
 /// usuario que escolhe na tela local/pagina do servidor salvo (o
 /// padrao do PTT e a tecla V) — o que o item 6 fecha e pagina
 /// alheia registrando, nao a escolha do dono.
+/// Duplicidade entre funcoes (pos-2.37.1 frente B item 20):
+/// mesma tecla em duas funcoes nao registra p/ a segunda —
+/// conferir ANTES de gravar, comparando pelo id do
+/// acelerador (ordem de modificadores/caixa nao enganam).
+/// Devolve (funcao, outra funcao, tecla).
+fn atalho_duplicado(
+    ptt: &str, mute: &str, deafen: &str,
+) -> Option<(&'static str, &'static str, String)> {
+    let campos = [
+        ("apertar para falar", ptt.trim()),
+        ("mutar", mute.trim()),
+        ("ensurdecer", deafen.trim()),
+    ];
+    for i in 0..campos.len() {
+        for j in (i + 1)..campos.len() {
+            let (nome_a, texto_a) = campos[i];
+            let (nome_b, texto_b) = campos[j];
+            if texto_a.is_empty() || texto_b.is_empty() {
+                continue;
+            }
+            let id_a = Shortcut::from_str(texto_a).ok().map(|s| s.id());
+            let id_b = Shortcut::from_str(texto_b).ok().map(|s| s.id());
+            let igual = match (id_a, id_b) {
+                (Some(a), Some(b)) => a == b,
+                _ => texto_a.eq_ignore_ascii_case(texto_b),
+            };
+            if igual {
+                return Some((nome_a, nome_b, texto_b.to_string()));
+            }
+        }
+    }
+    None
+}
+
 fn atalho_acelerador_valido(texto: &str) -> bool {
     let texto = texto.trim();
     if texto.is_empty() {
@@ -4620,21 +5696,158 @@ fn ptt_mouse_valido(texto: &str) -> bool {
     matches!(texto.trim(), "" | "Mouse2" | "Mouse3" | "Mouse4" | "Mouse5")
 }
 
+/// Gesto do usuario no frame principal (pos-2.37.1 frente C
+/// itens 10/11/17): o shim (so frame principal) escuta
+/// pointerdown/keydown/click CONFIADOS (isTrusted — script
+/// nao forja evento confiado) e avisa por comando proprio,
+/// cuja origem o Rust confere (tela local ou servidor
+/// salvo; iframe de terceiro nao tem capability nem passa
+/// na origem). E o que distingue clique de verdade de
+/// embed/previa/pagina em churn disparando download ou
+/// abertura externa sozinha. Limite honesto: a pagina do
+/// servidor salvo comprometida pode chamar o comando na
+/// mao e fingir gesto — contra ela valem os orcamentos de
+/// bytes/sessao e de aberturas, nao o gesto.
+static GESTO_ULTIMO: Mutex<Option<std::time::Instant>> =
+    Mutex::new(None);
+/// Intencoes de download (clique em link/botao/download):
+/// cada uma autoriza UM download e expira. Longa (link de
+/// download/botao: o anexo e buscado antes e o blob baixa
+/// depois do fetch) vale 10 min; imediata (link comum que
+/// vira download, menu de contexto) vale 30s.
+static GESTO_INTENCOES_DOWNLOAD: Mutex<Vec<std::time::Instant>> =
+    Mutex::new(Vec::new());
+const GESTO_JANELA_SECS: u64 = 15;
+const INTENCAO_DOWNLOAD_LONGA_SECS: u64 = 600;
+const INTENCAO_DOWNLOAD_IMEDIATA_SECS: u64 = 120;
+const INTENCOES_DOWNLOAD_TETO: usize = 8;
+
+fn gesto_recente() -> bool {
+    GESTO_ULTIMO.lock().unwrap_or_else(|e| e.into_inner())
+        .map(|t| t.elapsed()
+            < std::time::Duration::from_secs(GESTO_JANELA_SECS))
+        .unwrap_or(false)
+}
+/// Consome uma intencao valida (a que vence primeiro).
+fn consumir_intencao_download() -> bool {
+    let agora = std::time::Instant::now();
+    let mut lista = GESTO_INTENCOES_DOWNLOAD
+        .lock().unwrap_or_else(|e| e.into_inner());
+    lista.retain(|expira| *expira > agora);
+    if lista.is_empty() {
+        return false;
+    }
+    let pos = lista.iter().enumerate()
+        .min_by_key(|(_, expira)| **expira)
+        .map(|(i, _)| i).unwrap_or(0);
+    lista.remove(pos);
+    true
+}
+fn devolver_intencao_download() {
+    let mut lista = GESTO_INTENCOES_DOWNLOAD
+        .lock().unwrap_or_else(|e| e.into_inner());
+    if lista.len() < INTENCOES_DOWNLOAD_TETO {
+        lista.push(std::time::Instant::now()
+            + std::time::Duration::from_secs(
+                INTENCAO_DOWNLOAD_LONGA_SECS));
+    }
+}
+
+/// Comando do shim: gesto confiado no frame principal.
+/// intencao_download = clique em link/botao/download ou
+/// menu de contexto; longa = o download pode vir depois de
+/// um fetch (anexo/backup). Sem spawn_blocking: so marca
+/// instantes sob trava breve (rajada nao ocupa threads).
+#[tauri::command]
+async fn registrar_gesto_usuario(
+    app: AppHandle,
+    window: WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+    intencao_download: bool,
+    longa: bool,
+) -> Result<(), String> {
+    if somente_tela_local(&window, &request).is_err() {
+        pagina_do_servidor_salvo(&app, &window, &request)?;
+    }
+    *GESTO_ULTIMO.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(std::time::Instant::now());
+    if intencao_download {
+        let mut lista = GESTO_INTENCOES_DOWNLOAD
+            .lock().unwrap_or_else(|e| e.into_inner());
+        let agora = std::time::Instant::now();
+        lista.retain(|expira| *expira > agora);
+        if lista.len() < INTENCOES_DOWNLOAD_TETO {
+            lista.push(agora + std::time::Duration::from_secs(
+                if longa {
+                    INTENCAO_DOWNLOAD_LONGA_SECS
+                } else {
+                    INTENCAO_DOWNLOAD_IMEDIATA_SECS
+                }));
+        }
+    }
+    Ok(())
+}
+
 /// Abre link externo no navegador do sistema (item 29): so
 /// http/https/mailto/tel, sem shell (argumento unico; no Windows,
 /// ShellExecute). Link da pagina nunca navega a janela do FST p/ fora.
-/// Janela de aberturas externas (item 39): página em rajada não
-/// abre dezenas de abas/programas no sistema.
-static EXTERNOS_RECENTES: Mutex<Vec<std::time::Instant>> = Mutex::new(Vec::new());
-fn externo_rate_ok() -> bool {
-    let agora = std::time::Instant::now();
-    let mut lista = EXTERNOS_RECENTES.lock().unwrap_or_else(|e| e.into_inner());
-    lista.retain(|t| agora.duration_since(*t) < std::time::Duration::from_secs(10));
-    if lista.len() >= 5 {
+/// Orcamento de aberturas externas (item 39 + frente C
+/// item 17): com gesto recente, 5 em 10s (clicar em varios
+/// links); SEM gesto (pagina/embed abrindo sozinha), 2 por
+/// minuto, teto de sessao e backoff crescente a cada
+/// recusa — loop nao abre abas/programas indefinidamente.
+struct EstadoExternos {
+    com_gesto: Vec<u64>,
+    sem_gesto: Vec<u64>,
+    sem_gesto_sessao: u32,
+    bloqueado_ate: u64,
+    recusas_seguidas: u32,
+}
+static EXTERNOS_ESTADO: Mutex<EstadoExternos> =
+    Mutex::new(EstadoExternos {
+        com_gesto: Vec::new(),
+        sem_gesto: Vec::new(),
+        sem_gesto_sessao: 0,
+        bloqueado_ate: 0,
+        recusas_seguidas: 0,
+    });
+const EXTERNO_SEM_GESTO_POR_MINUTO: usize = 2;
+const EXTERNO_SEM_GESTO_SESSAO: u32 = 12;
+/// Decisao pura (segundos unix injetados) p/ teste.
+fn externo_decidir(
+    estado: &mut EstadoExternos,
+    agora: u64,
+    com_gesto: bool,
+) -> bool {
+    if com_gesto {
+        estado.com_gesto.retain(|t| agora.saturating_sub(*t) < 10);
+        if estado.com_gesto.len() >= 5 {
+            return false;
+        }
+        estado.com_gesto.push(agora);
+        return true;
+    }
+    estado.sem_gesto.retain(|t| agora.saturating_sub(*t) < 60);
+    if agora < estado.bloqueado_ate
+        || estado.sem_gesto.len() >= EXTERNO_SEM_GESTO_POR_MINUTO
+        || estado.sem_gesto_sessao >= EXTERNO_SEM_GESTO_SESSAO
+    {
+        estado.recusas_seguidas =
+            estado.recusas_seguidas.saturating_add(1);
+        let espera = (60u64 << estado.recusas_seguidas.min(4))
+            .min(900);
+        estado.bloqueado_ate = agora.saturating_add(espera);
         return false;
     }
-    lista.push(agora);
+    estado.recusas_seguidas = 0;
+    estado.sem_gesto.push(agora);
+    estado.sem_gesto_sessao += 1;
     true
+}
+fn externo_rate_ok() -> bool {
+    let mut estado = EXTERNOS_ESTADO
+        .lock().unwrap_or_else(|e| e.into_inner());
+    externo_decidir(&mut estado, agora_unix_secs(), gesto_recente())
 }
 
 fn abrir_externo(app: &AppHandle, url: &tauri::Url) {
@@ -4696,7 +5909,8 @@ fn nome_download_seguro(bruto: &str) -> String {
         // fora do nome final, igual a controle.
         .filter(|c| !matches!(c,
             '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-            | '\u{200e}' | '\u{200f}' | '\u{feff}'))
+            | '\u{200b}'..='\u{200f}' | '\u{feff}'
+            | '\u{061c}' | '\u{180e}' | '\u{2060}'))
         .map(|c| {
             if c.is_control() || "<>:\"/\\|?*".contains(c) {
                 '_'
@@ -4799,6 +6013,15 @@ fn url_sem_token(url: &tauri::Url) -> String {
     }
     limpa.set_query(None);
     limpa.set_fragment(None);
+    // Tunel: subdominio e credencial (item 38) — mascara
+    // aqui tambem, nao so no mascarar_log central.
+    if eh_host_tunel(&limpa) {
+        if let Some(host) = limpa.host_str().map(|h| h.to_string()) {
+            if let Some((_, sufixo)) = host.split_once('.') {
+                let _ = limpa.set_host(Some(&format!("***.{sufixo}")));
+            }
+        }
+    }
     // Userinfo tambem fora (item 29): https://user:senha@host
     // negado nao pode gravar a senha no log.
     let _ = limpa.set_username("");
@@ -4840,6 +6063,17 @@ struct RegistroDownload {
     hash_url: u64,
     inicio: std::time::Instant,
     vaga_ocupada: bool,
+    /// Onde caiu de verdade (frente C item 42): "downloads",
+    /// "configuracao" ou "atual" — notificacao/log honestos
+    /// quando a pasta de downloads nao existe.
+    pasta_tipo: &'static str,
+    /// Bytes reservados no orcamento (frente C item 10),
+    /// reconciliados com o tamanho real no Finished.
+    reserva_bytes: u64,
+    /// mtime do placeholder vazio reservado (item 39):
+    /// sucesso sem escrever nada mantem este mtime e
+    /// tamanho 0 — nao e arquivo conferido.
+    placeholder_modificado: Option<std::time::SystemTime>,
 }
 static DOWNLOADS_DESTINOS: Mutex<Vec<RegistroDownload>> = Mutex::new(Vec::new());
 static DOWNLOAD_PROXIMO_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -5078,6 +6312,120 @@ fn orcamento_download_devolver() {
     let mut balde = ORCAMENTO_DOWNLOADS
         .lock().unwrap_or_else(|e| e.into_inner());
     balde.fichas = (balde.fichas + 1.0).min(20.0);
+}
+
+/// Orcamento de BYTES de download (pos-2.37.1 frente C
+/// item 10): contagem sozinha (20/min) com teto de 64 MiB
+/// por arquivo permitia ~1,25 GiB/min sem gesto nenhum.
+/// Agora cada download RESERVA bytes (data: pelo tamanho
+/// da URL; blob/http pela estimativa de anexo+folga) contra
+/// um teto por minuto e um teto total da sessao, e o
+/// Finished reconcilia com o tamanho real (reserva maior
+/// que o real devolve a diferenca; real maior cobra a
+/// diferenca da sessao e bloqueia os proximos). Download
+/// sem intencao de clique nem chega aqui (item 11).
+const DOWNLOAD_BYTES_POR_MINUTO: u64 = 256 * 1024 * 1024;
+const DOWNLOAD_BYTES_SESSAO: u64 = 2 * 1024 * 1024 * 1024;
+const DOWNLOAD_RESERVA_ESTIMADA: u64 = 16 * 1024 * 1024;
+struct OrcamentoBytesDownload {
+    /// (id, segundo unix, bytes reservados/reais)
+    eventos: Vec<(u64, u64, u64)>,
+    sessao_bytes: u64,
+}
+static DOWNLOAD_BYTES: Mutex<OrcamentoBytesDownload> =
+    Mutex::new(OrcamentoBytesDownload {
+        eventos: Vec::new(),
+        sessao_bytes: 0,
+    });
+/// Reserva cabe? Pura p/ teste (segundos injetados).
+fn download_bytes_cabe(
+    eventos: &[(u64, u64, u64)],
+    sessao_bytes: u64,
+    agora: u64,
+    reserva: u64,
+) -> bool {
+    let no_minuto: u64 = eventos.iter()
+        .filter(|(_, t, _)| agora.saturating_sub(*t) < 60)
+        .map(|(_, _, b)| *b)
+        .sum();
+    no_minuto.saturating_add(reserva) <= DOWNLOAD_BYTES_POR_MINUTO
+        && sessao_bytes.saturating_add(reserva)
+            <= DOWNLOAD_BYTES_SESSAO
+}
+fn reservar_bytes_download(id: u64, reserva: u64) -> bool {
+    let agora = agora_unix_secs();
+    let mut orc = DOWNLOAD_BYTES
+        .lock().unwrap_or_else(|e| e.into_inner());
+    orc.eventos.retain(|(_, t, _)| agora.saturating_sub(*t) < 3600);
+    if !download_bytes_cabe(&orc.eventos, orc.sessao_bytes,
+        agora, reserva)
+    {
+        return false;
+    }
+    orc.eventos.push((id, agora, reserva));
+    orc.sessao_bytes = orc.sessao_bytes.saturating_add(reserva);
+    true
+}
+fn devolver_bytes_download(id: u64) {
+    let mut orc = DOWNLOAD_BYTES
+        .lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = orc.eventos.iter().position(|(i, _, _)| *i == id) {
+        let (_, _, reserva) = orc.eventos.remove(pos);
+        orc.sessao_bytes = orc.sessao_bytes.saturating_sub(reserva);
+    }
+}
+/// Finished: troca a reserva pelo real no evento e na
+/// sessao (real maior que a reserva cobra a diferenca).
+fn reconciliar_bytes_download(id: u64, reserva: u64, real: u64) {
+    let mut orc = DOWNLOAD_BYTES
+        .lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(evento) =
+        orc.eventos.iter_mut().find(|(i, _, _)| *i == id)
+    {
+        evento.2 = real;
+    }
+    orc.sessao_bytes = orc.sessao_bytes
+        .saturating_sub(reserva)
+        .saturating_add(real);
+}
+/// Reserva estimada pelo tipo de URL (pura p/ teste).
+fn reserva_bytes_download(url: &tauri::Url) -> u64 {
+    if url.scheme() == "data" {
+        // base64: ~3/4 do texto; teto do data: e 16 MiB.
+        ((url.as_str().len() as u64) * 3 / 4)
+            .clamp(1, DOWNLOAD_TETO_BYTES)
+    } else {
+        DOWNLOAD_RESERVA_ESTIMADA
+    }
+}
+/// Arquivo de download conferido de verdade (item 39):
+/// tamanho > 0, ou vazio MAS com mtime diferente do
+/// placeholder reservado (download legitimo de 0 byte
+/// reescreve o arquivo). Placeholder intacto = o WebView
+/// disse sucesso sem escrever nada.
+fn arquivo_download_conferido(
+    tamanho: u64,
+    modificado: Option<std::time::SystemTime>,
+    placeholder: Option<std::time::SystemTime>,
+) -> bool {
+    tamanho > 0
+        || (modificado.is_some() && placeholder.is_some()
+            && modificado != placeholder)
+}
+/// Nome p/ notificacao/log (item 40): seguro (sem bidi/
+/// controle/zero-width/caminho) e curto.
+fn nome_download_exibicao(nome: &str) -> String {
+    let seguro = nome_download_seguro(nome);
+    let curto = sanitizar_texto_exibicao(&seguro, 120);
+    if curto.is_empty() { "arquivo".into() } else { curto }
+}
+/// Texto honesto do destino (item 42).
+fn texto_pasta_download(pasta_tipo: &str) -> &'static str {
+    match pasta_tipo {
+        "downloads" => "na pasta de downloads",
+        "configuracao" => "na pasta de configuração do FST             (não achei a pasta de downloads)",
+        _ => "na pasta atual do aplicativo             (não achei a pasta de downloads)",
+    }
 }
 
 /// Reserva uma vaga de download atomicamente (item 20): conferir
@@ -5322,6 +6670,16 @@ fn extensao_perigosa_download(nome: &str) -> bool {
 ///   aviso ao terminar; origem alheia nao baixa em silencio.
 /// confirm()/alert() nativos: o Tauri/wry nao expoe handler de
 /// dialogo JS — quem mostra e o WebView2 (comportamento padrao).
+/// CSP da tela local (tauri.conf, frente C item 43):
+/// script/style/font/manifest so 'self'; frame/worker/
+/// media/object 'none'; img sem data:. O resíduo
+/// connect-src/img-src http:/https: e necessario: a prova
+/// do servidor (health + icones) e a busca do link falam
+/// com origem arbitraria digitada/salva/publicada (tunel,
+/// LAN, localhost) que nao da p/ listar na CSP estatica.
+/// JS local comprometido ainda poderia sondar a LAN por
+/// fetch/img — mitigado por script-src 'self' (nada
+/// externo executa) e pelos tetos de comando no Rust.
 /// Shim minimo do __TAURI__ (item 46): withGlobalTauri desligado,
 /// a pagina (local e remota) so ve core.invoke + app.getVersion +
 /// window.getCurrentWindow().label — o que o cliente usa. A API
@@ -5339,6 +6697,17 @@ const SHIM_TAURI: &str = r#"
 // continua exigindo capability da origem EXATA salva +
 // pagina/origem do servidor salvo no Rust (item 10).
 if (window.top === window.self) {
+// Frente C item 24 (irmao): ponte interna ausente nao mata
+// o script com TypeError sincrono — invoke/getVersion
+// rejeitam com erro legivel e o rotulo volta null.
+const invocarInterno = (cmd, args) => {
+  const internos = window.__TAURI_INTERNALS__;
+  if (!internos || typeof internos.invoke !== 'function') {
+    return Promise.reject(
+      new Error('ponte do aplicativo indisponivel'));
+  }
+  return internos.invoke(cmd, args);
+};
 Object.defineProperty(window, '__TAURI__', { value: Object.freeze({
   core: Object.freeze({
     invoke: (cmd, args) => {
@@ -5349,18 +6718,59 @@ Object.defineProperty(window, '__TAURI__', { value: Object.freeze({
           return Promise.reject(new Error('payload grande demais'));
         }
       } catch (e) { return Promise.reject(e); }
-      return window.__TAURI_INTERNALS__.invoke(cmd, args);
+      return invocarInterno(cmd, args);
     },
   }),
   app: Object.freeze({
-    getVersion: () => window.__TAURI_INTERNALS__.invoke('plugin:app|version'),
+    getVersion: () => invocarInterno('plugin:app|version'),
   }),
   window: Object.freeze({
     getCurrentWindow: () => ({
-      label: window.__TAURI_INTERNALS__.metadata.currentWindow.label,
+      label: (window.__TAURI_INTERNALS__ &&
+        window.__TAURI_INTERNALS__.metadata &&
+        window.__TAURI_INTERNALS__.metadata.currentWindow &&
+        window.__TAURI_INTERNALS__.metadata.currentWindow.label)
+        || null,
     }),
   }),
 }) });
+// Gesto confiado (frente C itens 10/11/17): so evento
+// isTrusted no frame principal conta; script nao forja.
+// Clique em link/botao/download/menu de contexto registra
+// intencao de UM download no Rust (que confere a origem).
+let ultimoGestoEm = 0;
+const registrarGesto = (intencaoDownload, longa) => {
+  try {
+    invocarInterno('registrar_gesto_usuario', {
+      intencaoDownload: !!intencaoDownload, longa: !!longa,
+    }).catch(() => {});
+  } catch (e) { /* sem ponte: download/abertura sem gesto */ }
+};
+const gestoGenerico = (e) => {
+  if (!e.isTrusted || e.repeat) return;
+  const agora = Date.now();
+  if (agora - ultimoGestoEm < 2000) return;
+  ultimoGestoEm = agora;
+  registrarGesto(false, false);
+};
+window.addEventListener('pointerdown', gestoGenerico, true);
+window.addEventListener('keydown', gestoGenerico, true);
+window.addEventListener('click', (e) => {
+  if (!e.isTrusted || !e.target || !e.target.closest) return;
+  ultimoGestoEm = Date.now();
+  if (e.target.closest(
+      'a[download], button, input[type="button"], ' +
+      'input[type="submit"], [role="button"]')) {
+    registrarGesto(true, true);
+  } else if (e.target.closest('a[href]')) {
+    registrarGesto(true, false);
+  } else {
+    registrarGesto(false, false);
+  }
+}, true);
+window.addEventListener('contextmenu', (e) => {
+  if (e.isTrusted) registrarGesto(true, false);
+}, true);
 }
 "#;
 
@@ -5443,6 +6853,132 @@ fn geometria_ajustada_moldura(
     let largura = (externa_w - moldura_w.max(0.0)).max(1.0);
     let altura = (externa_h - moldura_h.max(0.0)).max(1.0);
     Some((novo_x, novo_y, largura, altura, (ax, ay, aw, ah)))
+}
+
+/// Reposicao de janela EXISTENTE fora da tela (pos-2.37.1
+/// frente B item 7): retangulo EXTERNO atual contra as work
+/// areas atuais. Intersecao suficiente = clamp p/ caber
+/// inteira na area de maior intersecao; fora de tudo
+/// (monitor desconectado com o app escondido) = centro da
+/// area principal (a que contem a origem, senao a primeira),
+/// tamanho cortado p/ caber. Sem areas legiveis = None
+/// (nao mexe: nao da p/ provar que esta fora). Pura p/ teste.
+#[allow(dead_code)]
+fn reposicao_janela_fora_da_tela(
+    x: f64, y: f64, largura_externa: f64, altura_externa: f64,
+    areas: &[(f64, f64, f64, f64)],
+) -> Option<(f64, f64, f64, f64)> {
+    if areas.is_empty()
+        || !x.is_finite() || !y.is_finite()
+        || !(largura_externa > 0.0) || !(altura_externa > 0.0)
+    {
+        return None;
+    }
+    if let Some((nx, ny, nw, nh, _)) = geometria_ajustada(
+        x, y, largura_externa, altura_externa, areas)
+    {
+        return Some((nx, ny, nw, nh));
+    }
+    let &(ax, ay, aw, ah) = areas.iter()
+        .find(|(ax, ay, aw, ah)| {
+            *ax <= 0.0 && 0.0 < ax + aw && *ay <= 0.0 && 0.0 < ay + ah
+        })
+        .or_else(|| areas.first())?;
+    if !(aw > 0.0 && ah > 0.0) {
+        return None;
+    }
+    let nw = largura_externa.min(aw);
+    let nh = altura_externa.min(ah);
+    Some((
+        ax + ((aw - nw) / 2.0).max(0.0),
+        ay + ((ah - nh) / 2.0).max(0.0),
+        nw,
+        nh,
+    ))
+}
+
+/// Janela esta alcancavel numa work area atual? (item 7:
+/// visivel/focada fora da tela nao e "abriu" — a mencao nao
+/// limpa e o clique na bandeja nao parece morto.)
+fn janela_na_tela(app: &AppHandle, window: &WebviewWindow) -> bool {
+    if window.is_maximized().unwrap_or(false) {
+        return true;
+    }
+    let (Ok(posicao), Ok(externo)) =
+        (window.outer_position(), window.outer_size())
+    else {
+        return false;
+    };
+    let (_, areas_fisicas, _) = areas_monitores(app);
+    if areas_fisicas.is_empty() {
+        return true; // sem leitura de monitor, nao condena
+    }
+    geometria_ajustada(
+        posicao.x as f64, posicao.y as f64,
+        externo.width as f64, externo.height as f64,
+        &areas_fisicas,
+    ).is_some()
+}
+
+/// Antes de mostrar janela existente (principal ou
+/// configuracoes), confere a geometria contra os monitores
+/// DE AGORA e reposiciona/clampa se preciso (item 7:
+/// monitor desconectado com o app escondido fazia o clique
+/// na bandeja "nao fazer nada" — janela visivel fora da
+/// tela, mencao limpa). Maximizada nao mexe. Devolve se a
+/// janela ficou alcancavel.
+fn garantir_janela_na_tela(
+    app: &AppHandle, window: &WebviewWindow,
+) -> bool {
+    if window.is_maximized().unwrap_or(false) {
+        return true;
+    }
+    let (Ok(posicao), Ok(externo), Ok(interno)) = (
+        window.outer_position(),
+        window.outer_size(),
+        window.inner_size(),
+    ) else {
+        return janela_na_tela(app, window);
+    };
+    let (_, areas_fisicas, _) = areas_monitores(app);
+    let Some((nx, ny, nw, nh)) = reposicao_janela_fora_da_tela(
+        posicao.x as f64, posicao.y as f64,
+        externo.width as f64, externo.height as f64,
+        &areas_fisicas,
+    ) else {
+        return janela_na_tela(app, window);
+    };
+    let delta_w = externo.width.saturating_sub(interno.width) as f64;
+    let delta_h = externo.height.saturating_sub(interno.height) as f64;
+    let mudou_pos = (nx - posicao.x as f64).abs() > 1.0
+        || (ny - posicao.y as f64).abs() > 1.0;
+    let mudou_tam = (nw - externo.width as f64).abs() > 1.0
+        || (nh - externo.height as f64).abs() > 1.0;
+    if mudou_pos || mudou_tam {
+        log_diag(app, &format!(
+            "janela {} fora da area visivel: reposicionada de ({}, {}) {}x{} p/ ({:.0}, {:.0}) {:.0}x{:.0} (monitor saiu?)",
+            window.label(), posicao.x, posicao.y,
+            externo.width, externo.height, nx, ny, nw, nh));
+        if mudou_tam {
+            if let Err(e) = window.set_size(tauri::PhysicalSize::new(
+                (nw - delta_w).max(1.0).round() as u32,
+                (nh - delta_h).max(1.0).round() as u32,
+            )) {
+                log_diag(app, &format!(
+                    "reposicionar janela {}: tamanho falhou: {e}",
+                    window.label()));
+            }
+        }
+        if let Err(e) = window.set_position(
+            tauri::PhysicalPosition::new(
+                nx.round() as i32, ny.round() as i32))
+        {
+            log_diag(app, &format!(
+                "reposicionar janela {}: posicao falhou: {e}",
+                window.label()));
+        }
+    }
+    janela_na_tela(app, window)
 }
 
 /// Janela principal degradada em uso (auditoria pos-2.35.2
@@ -5765,8 +7301,13 @@ fn criar_janela_principal_com(
                 // conferido e um .exe da URL baixava).
                 if extensao_perigosa_download(&nome_pedido) {
                     registrar_recusa_download(&url, &nome_pedido);
+                    // Item 40: nome cru (bidi/controle/
+                    // zero-width/tamanho) nao vai p/ log nem
+                    // notificacao.
+                    let nome_exibicao =
+                        nome_download_exibicao(&nome_pedido);
                     log_diag_limitado(&handle_dl, "download-executavel",
-                        &format!("download de executavel bloqueado: {nome_pedido}"));
+                        &format!("download de executavel bloqueado: {nome_exibicao}"));
                     // Item 32: notificacao com rate — spam de
                     // .exe nao vira enxurrada de notificacao.
                     if comando_rate_ok("download-executavel-aviso", 60_000) {
@@ -5774,7 +7315,7 @@ fn criar_janela_principal_com(
                         if let Err(e) = handle_dl.notification().builder()
                             .title("FST — download bloqueado")
                             .body(format!(
-                                "{nome_pedido} e executavel/script e nao foi baixado. Se voce confia, baixe pelo navegador."))
+                                "{nome_exibicao} e executavel/script e nao foi baixado. Se voce confia, baixe pelo navegador."))
                             .show()
                         {
                             log_diag(&handle_dl, &format!(
@@ -5783,10 +7324,32 @@ fn criar_janela_principal_com(
                     }
                     return false;
                 }
+                // Frente C item 11: download exige intencao
+                // de clique no frame principal (link/botao/
+                // download/menu de contexto, gesto confiado
+                // do shim). Iframe de terceiro/embed/previa
+                // disparando download (blob/data/http da
+                // origem salva) sem clique nao baixa. Recusa
+                // abaixo devolve a intencao.
+                if !consumir_intencao_download() {
+                    registrar_recusa_download(&url, &nome_pedido);
+                    log_diag_limitado(&handle_dl, "download-sem-clique",
+                        &format!("download recusado sem clique no FST (embed/previa nao baixa sozinho): {}",
+                            url_sem_token(&url)));
+                    if comando_rate_ok("download-sem-clique-aviso", 60_000) {
+                        use tauri_plugin_notification::NotificationExt;
+                        let _ = handle_dl.notification().builder()
+                            .title("FST — download bloqueado")
+                            .body("Um download sem clique seu foi bloqueado. Se era voce, clique no anexo de novo.")
+                            .show();
+                    }
+                    return false;
+                }
                 // item 20: vaga reservada atomicamente; recusa
                 // abaixo devolve a vaga (e a ficha, item 32)
                 if !reservar_download(&DOWNLOADS_ATIVOS) {
                     registrar_recusa_download(&url, &nome_pedido);
+                    devolver_intencao_download();
                     log_diag_limitado(&handle_dl, "download-rajada",
                         "download recusado: teto de simultaneos");
                     return false;
@@ -5796,51 +7359,96 @@ fn criar_janela_principal_com(
                 if !orcamento_download_ok() {
                     registrar_recusa_download(&url, &nome_pedido);
                     liberar_download(&DOWNLOADS_ATIVOS);
+                    devolver_intencao_download();
                     log_diag_limitado(&handle_dl, "download-orcamento",
                         "download recusado: orcamento de downloads esgotado");
                     return false;
                 }
-                let pasta = handle_dl
-                    .path()
-                    .download_dir()
-                    .unwrap_or_else(|_| {
-                        handle_dl
-                            .path()
-                            .app_config_dir()
-                            .unwrap_or_else(|_| PathBuf::from("."))
-                    });
-                let _ = std::fs::create_dir_all(&pasta);
+                // Orcamento de BYTES (frente C item 10).
+                let id_download = DOWNLOAD_PROXIMO_ID.fetch_add(
+                    1, std::sync::atomic::Ordering::SeqCst);
+                let reserva_bytes = reserva_bytes_download(&url);
+                if !reservar_bytes_download(id_download, reserva_bytes) {
+                    registrar_recusa_download(&url, &nome_pedido);
+                    liberar_download(&DOWNLOADS_ATIVOS);
+                    orcamento_download_devolver();
+                    devolver_intencao_download();
+                    log_diag_limitado(&handle_dl, "download-orcamento-bytes",
+                        "download recusado: orcamento de bytes (minuto/sessao) esgotado");
+                    if comando_rate_ok("download-bytes-aviso", 60_000) {
+                        use tauri_plugin_notification::NotificationExt;
+                        let _ = handle_dl.notification().builder()
+                            .title("FST — download bloqueado")
+                            .body("Baixou muita coisa em pouco tempo; espere um minuto e tente de novo.")
+                            .show();
+                    }
+                    return false;
+                }
+                // Pasta de destino (frente C item 42):
+                // fallback nao e silencioso — log + registro
+                // dizem onde caiu de verdade.
+                let (pasta, pasta_tipo) = match handle_dl
+                    .path().download_dir()
+                {
+                    Ok(pasta) => (pasta, "downloads"),
+                    Err(e) => {
+                        log_diag(&handle_dl, &format!(
+                            "pasta de downloads nao encontrada ({e}); download vai p/ a pasta de configuracao"));
+                        match handle_dl.path().app_config_dir() {
+                            Ok(pasta) => (pasta, "configuracao"),
+                            Err(e2) => {
+                                log_diag(&handle_dl, &format!(
+                                    "pasta de configuracao tambem nao encontrada ({e2}); download vai p/ a pasta atual"));
+                                (PathBuf::from("."), "atual")
+                            }
+                        }
+                    }
+                };
+                if let Err(e) = std::fs::create_dir_all(&pasta) {
+                    log_diag_limitado(&handle_dl, "download-pasta",
+                        &format!("nao consegui criar a pasta de destino ({pasta_tipo}): {e}"));
+                }
                 match destino_download_unico(&pasta, &nome_pedido) {
                     Some(destino) => *destination = destino,
                     None => {
                         registrar_recusa_download(&url, &nome_pedido);
                         liberar_download(&DOWNLOADS_ATIVOS);
                         orcamento_download_devolver();
+                        devolver_bytes_download(id_download);
+                        devolver_intencao_download();
                         log_diag_limitado(&handle_dl, "download-sem-destino",
                             "download recusado: nao consegui reservar destino seguro");
                         return false;
                     }
                 }
+                let placeholder_modificado =
+                    std::fs::metadata(&*destination)
+                        .and_then(|m| m.modified()).ok();
                 // Trava envenenada recupera (item 27): pular o
                 // registro vazava a vaga e o Finished virava
                 // "estranho" p/ sempre.
                 DOWNLOADS_DESTINOS
                     .lock().unwrap_or_else(|e| e.into_inner())
                     .push(RegistroDownload {
-                        id: DOWNLOAD_PROXIMO_ID.fetch_add(
-                            1, std::sync::atomic::Ordering::SeqCst),
+                        id: id_download,
                         destino: destination.clone(),
                         nome_pedido: nome_pedido.clone(),
                         hash_url: hash_url_download(&url),
                         inicio: std::time::Instant::now(),
                         vaga_ocupada: true,
+                        pasta_tipo,
+                        reserva_bytes,
+                        placeholder_modificado,
                     });
                 iniciar_vigia_downloads();
-                // Item 38: Requested aceito nao e download
-                // comecado/concluido — o log diz o que conferiu.
+                // Item 38 + frente C item 38: Requested aceito
+                // nao e download comecado/concluido, e o log
+                // nao guarda caminho completo (nome de
+                // usuario) — so nome seguro + tipo de pasta.
                 log_diag(&handle_dl, &format!(
-                    "download aceito (destino reservado): {}",
-                    destination.display()));
+                    "download aceito (destino reservado): {} {}",
+                    nome_download_exibicao(&nome_pedido),
+                    texto_pasta_download(pasta_tipo)));
                 true
             }
             DownloadEvent::Finished { url, path, success } => {
@@ -5912,13 +7520,35 @@ fn criar_janela_principal_com(
                     .any(|c| std::fs::metadata(c)
                         .map(|m| m.len() > DOWNLOAD_TETO_BYTES)
                         .unwrap_or(false));
-                // Item 38: success do WebView sem arquivo no
-                // disco nao e "concluido" — confere o destino
-                // (ou o path reportado) antes de afirmar.
+                // Item 38 + frente C item 39: success do
+                // WebView sem arquivo de verdade no disco nao
+                // e "concluido" — o placeholder vazio
+                // reservado sempre existia e is_file() sempre
+                // passava. Confere tamanho/mtime real.
+                let tamanho_real = [&destino_reservado]
+                    .into_iter().chain(path.iter())
+                    .filter_map(|c| std::fs::metadata(c).ok())
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len())
+                    .max().unwrap_or(0);
                 let arquivo_presente = [&destino_reservado]
                     .into_iter().chain(path.iter())
                     .any(|c| std::fs::metadata(c)
-                        .map(|m| m.is_file()).unwrap_or(false));
+                        .map(|m| m.is_file()
+                            && arquivo_download_conferido(
+                                m.len(),
+                                m.modified().ok(),
+                                registro.placeholder_modificado))
+                        .unwrap_or(false));
+                // Orcamento de bytes reconciliado com o real
+                // (estourado cobra pelo menos o teto).
+                reconciliar_bytes_download(
+                    registro.id, registro.reserva_bytes,
+                    if estourou {
+                        tamanho_real.max(DOWNLOAD_TETO_BYTES)
+                    } else {
+                        tamanho_real
+                    });
                 let sucesso = success && !estourou && arquivo_presente;
                 // Falha (pos-2.34.1 item 29): limpa destino
                 // reservado E path reportado (parcial de
@@ -5942,39 +7572,46 @@ fn criar_janela_principal_com(
                         }
                     }
                 }
+                // Frente C item 38: sem caminho completo no
+                // log (nome de usuario) — nome seguro + pasta.
                 log_diag(
                     &handle_dl,
-                    &format!("download {}: {} -> {path:?}",
+                    &format!("download {}: {} {} ({tamanho_real} bytes)",
                         if sucesso { "concluido (arquivo conferido no disco)" }
                         else if estourou { "recusado (teto de tamanho)" }
                         else if success && !arquivo_presente {
-                            "falhou (WebView disse sucesso, mas nao ha arquivo no destino)"
+                            "falhou (WebView disse sucesso, mas nao ha arquivo de verdade no destino)"
                         }
                         else { "falhou" },
-                        url_sem_token(&url)),
+                        nome_download_exibicao(&registro.nome_pedido),
+                        texto_pasta_download(registro.pasta_tipo)),
                 );
                 {
                     use tauri_plugin_notification::NotificationExt;
-                    let nome = destino_reservado.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "arquivo".into());
+                    // Item 40/42: nome seguro/curto e destino
+                    // real (fallback nao mente "downloads").
+                    let nome = nome_download_exibicao(
+                        &destino_reservado.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "arquivo".into()));
+                    let onde = texto_pasta_download(registro.pasta_tipo);
                     let resultado = if sucesso {
                         handle_dl.notification().builder()
                             .title("FST — download concluído")
-                            .body(format!("{nome} salvo na pasta de downloads."))
+                            .body(format!("{nome} salvo {onde}."))
                             .show()
                     } else {
                         handle_dl.notification().builder()
                             .title("FST — download falhou")
                             .body(if falhou_apagar {
                                 format!(
-                                    "{nome} nao foi baixado e nao consegui apagar o arquivo parcial da pasta de downloads; apague {nome} na mao antes de tentar de novo.")
+                                    "{nome} nao foi baixado e nao consegui apagar o arquivo parcial {onde}; apague {nome} na mao antes de tentar de novo.")
                             } else if estourou {
                                 format!(
                                     "{nome} passou do teto de 64 MiB e foi apagado (anexo do FST tem no maximo 10 MB).")
                             } else {
                                 format!(
-                                    "{nome} nao foi baixado. Tente de novo; nenhum arquivo vazio/parcial ficou na pasta de downloads.")
+                                    "{nome} nao foi baixado. Tente de novo; nenhum arquivo vazio/parcial ficou {onde}.")
                             })
                             .show()
                     };
@@ -6057,6 +7694,10 @@ fn open_config_window(app: &AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("config") {
         #[cfg(windows)]
         registrar_hwnds(app);
+        // Item 7 (frente B): idem principal — configuracoes
+        // existentes fora da tela (monitor saiu) reposicionam
+        // antes de mostrar.
+        let na_tela = garantir_janela_na_tela(app, &window);
         // Item 26: conferir show/foco — falha nao vira Ok
         // silencioso nem dispara pendente atras do jogo.
         let mut falha: Option<String> = None;
@@ -6069,7 +7710,9 @@ fn open_config_window(app: &AppHandle) -> Result<(), String> {
                 falha = Some(format!("{passo}: {e}"));
             }
         }
-        let visivel = window.is_visible().unwrap_or(false)
+        let visivel = na_tela
+            && janela_na_tela(app, &window)
+            && window.is_visible().unwrap_or(false)
             && !window.is_minimized().unwrap_or(false);
         if !visivel {
             return Err(format!(
@@ -6085,15 +7728,44 @@ fn open_config_window(app: &AppHandle) -> Result<(), String> {
         disparar_atualizacao_pendente(app);
         return Ok(());
     }
+    // Item 21 (frente B): janela nova nao herda confirmacao
+    // de descarte de uma anterior.
+    CONFIG_FECHAR_CONFIRMADO.store(
+        false, std::sync::atomic::Ordering::SeqCst);
     let handle_nav = app.clone();
     let handle_dl_cfg = app.clone();
-    let (_, _, work_principal) = areas_monitores(app);
+    let (areas_logicas, _, work_principal) = areas_monitores(app);
+    // Item 35 (frente B): geometria salva das configuracoes
+    // restaurada com clamp na work area atual (monitor que
+    // saiu nao deixa a janela fora; sem salvo, centro do
+    // monitor principal como antes).
+    let cfg_salva = config_do_app(app);
+    let geometria_salva = match (
+        cfg_salva.config_x, cfg_salva.config_y,
+        cfg_salva.config_width, cfg_salva.config_height,
+    ) {
+        (Some(x), Some(y), Some(w), Some(h))
+            if (280.0..=7680.0).contains(&w)
+                && (200.0..=4320.0).contains(&h) =>
+        {
+            geometria_ajustada_moldura(
+                x, y, w, h, &areas_logicas, 16.0, 40.0, 8.0)
+                .map(|(ax, ay, aw, ah, area)| (ax, ay, aw, ah, area))
+        }
+        _ => None,
+    };
+    let work_janela = geometria_salva
+        .map(|(_, _, _, _, area)| (area.2, area.3))
+        .unwrap_or(work_principal);
     let (cfg_min_w, cfg_min_h) = tamanho_minimo_adaptado(
-        420.0, 520.0, work_principal.0, work_principal.1);
+        420.0, 520.0, work_janela.0, work_janela.1);
     let (cfg_w, cfg_h) = tamanho_inicial_adaptado(
-        560.0, 760.0, 420.0, 520.0,
-        work_principal.0, work_principal.1);
-    WebviewWindowBuilder::new(app, "config", WebviewUrl::App("index.html".into()))
+        geometria_salva.map(|(_, _, w, _, _)| w).unwrap_or(560.0),
+        geometria_salva.map(|(_, _, _, h, _)| h).unwrap_or(760.0),
+        420.0, 520.0,
+        work_janela.0, work_janela.1);
+    let mut builder_config =
+        WebviewWindowBuilder::new(app, "config", WebviewUrl::App("index.html".into()))
         .title("FST — Configurações do aplicativo")
         .initialization_script(SHIM_TAURI)
         // Configuracoes e tela local: link externo abre no navegador,
@@ -6128,8 +7800,14 @@ fn open_config_window(app: &AppHandle) -> Result<(), String> {
         .background_color(tauri::window::Color(0x1e, 0x1f, 0x22, 0xff))
         .inner_size(cfg_w, cfg_h)
         .min_inner_size(cfg_min_w, cfg_min_h)
-        .resizable(true)
-        .center()
+        .resizable(true);
+    builder_config = match geometria_salva {
+        Some((pos_x, pos_y, _, _, _)) => {
+            builder_config.position(pos_x, pos_y)
+        }
+        None => builder_config.center(),
+    };
+    builder_config
         .build()
         .map_err(|e| format!("não consegui abrir as configurações: {e}"))?;
     #[cfg(windows)]
@@ -6186,6 +7864,66 @@ struct EntradaAutostart {
     hive: &'static str,
     nome: &'static str,
     comando: String,
+    /// Tipo do valor no registro (frente C item 30):
+    /// 1 = REG_SZ (o que o plugin grava), 2 =
+    /// REG_EXPAND_SZ (manual, com %VAR%), outro = nao e
+    /// texto. Entrada que nao e REG_SZ nao foi criada pelo
+    /// app: expande p/ conferir se e a atual e NUNCA e
+    /// apagada como velha.
+    tipo: u32,
+}
+const REG_SZ_TIPO: u32 = 1;
+const REG_EXPAND_SZ_TIPO: u32 = 2;
+impl EntradaAutostart {
+    fn manual(&self) -> bool {
+        self.tipo != REG_SZ_TIPO
+    }
+    /// Comando com %VAR% expandido se for EXPAND_SZ.
+    fn comando_efetivo(&self) -> String {
+        if self.tipo == REG_EXPAND_SZ_TIPO {
+            expandir_variaveis_ambiente(&self.comando, |nome| {
+                std::env::var(nome).ok()
+            })
+        } else {
+            self.comando.clone()
+        }
+    }
+    fn atual(&self, exe: &str) -> bool {
+        entrada_autostart_atual(&self.comando_efetivo(), exe)
+    }
+}
+/// Expande %VAR% (sintaxe do REG_EXPAND_SZ). Variavel
+/// desconhecida fica como esta. Pura p/ teste.
+fn expandir_variaveis_ambiente(
+    texto: &str,
+    buscar: impl Fn(&str) -> Option<String>,
+) -> String {
+    let mut saida = String::with_capacity(texto.len());
+    let mut resto = texto;
+    while let Some(inicio) = resto.find('%') {
+        saida.push_str(&resto[..inicio]);
+        let depois = &resto[inicio + 1..];
+        match depois.find('%') {
+            Some(fim) if fim > 0 => {
+                let nome = &depois[..fim];
+                match buscar(nome) {
+                    Some(valor) => saida.push_str(&valor),
+                    None => {
+                        saida.push('%');
+                        saida.push_str(nome);
+                        saida.push('%');
+                    }
+                }
+                resto = &depois[fim + 1..];
+            }
+            _ => {
+                saida.push('%');
+                resto = depois;
+            }
+        }
+    }
+    saida.push_str(resto);
+    saida
 }
 #[derive(Clone, Default)]
 struct EntradasAutostart {
@@ -6202,15 +7940,22 @@ impl EntradasAutostart {
         self.lista.iter().any(|e| e.hive == "HKLM")
     }
     fn tem_atual(&self, exe: &str) -> bool {
-        self.lista
-            .iter()
-            .any(|e| entrada_autostart_atual(&e.comando, exe))
+        self.lista.iter().any(|e| e.atual(exe))
     }
-    /// Entradas que nao sao este exe com --minimized.
+    /// Entradas DO APP (REG_SZ) que nao sao este exe com
+    /// --minimized: so essas sao apagaveis como velhas.
     fn velhas(&self, exe: &str) -> Vec<&EntradaAutostart> {
         self.lista
             .iter()
-            .filter(|e| !entrada_autostart_atual(&e.comando, exe))
+            .filter(|e| !e.manual() && !e.atual(exe))
+            .collect()
+    }
+    /// Entradas manuais (nao REG_SZ) que nao sao a atual:
+    /// preservadas, com aviso (item 30).
+    fn manuais_nao_atuais(&self, exe: &str) -> Vec<&EntradaAutostart> {
+        self.lista
+            .iter()
+            .filter(|e| e.manual() && !e.atual(exe))
             .collect()
     }
 }
@@ -6265,19 +8010,30 @@ fn ler_entradas_autostart() -> EntradasAutostart {
                     continue;
                 }
                 buf.truncate(tamanho as usize);
-                let unidades: Vec<u16> = buf
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .collect();
-                let texto = String::from_utf16_lossy(&unidades)
-                    .trim_end_matches('\0')
-                    .trim()
-                    .to_string();
-                if !texto.is_empty() {
+                // Item 30: tipo manda. REG_SZ/EXPAND_SZ sao
+                // texto UTF-16; outro tipo nao e comando
+                // nosso — entra como manual sem texto p/
+                // nao ser apagado nem contado como atual.
+                let texto = if matches!(tipo,
+                    REG_SZ_TIPO | REG_EXPAND_SZ_TIPO)
+                {
+                    let unidades: Vec<u16> = buf
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    String::from_utf16_lossy(&unidades)
+                        .trim_end_matches('\0')
+                        .trim()
+                        .to_string()
+                } else {
+                    String::new()
+                };
+                if !texto.is_empty() || tipo != REG_SZ_TIPO {
                     lista.push(EntradaAutostart {
                         hive,
                         nome,
                         comando: texto,
+                        tipo,
                     });
                 }
             }
@@ -6332,7 +8088,12 @@ fn apagar_entrada_autostart(_entrada: &EntradaAutostart) -> bool {
 fn limpar_entradas_autostart_velhas(app: &AppHandle, exe: &str, desejado: bool) {
     let entradas = ler_entradas_autostart();
     for entrada in &entradas.lista {
-        if desejado && entrada_autostart_atual(&entrada.comando, exe) {
+        // Item 30: entrada manual (EXPAND_SZ/outro tipo)
+        // nunca e apagada — nao foi o app que criou.
+        if entrada.manual() {
+            continue;
+        }
+        if desejado && entrada.atual(exe) {
             continue;
         }
         if apagar_entrada_autostart(entrada) {
@@ -6390,6 +8151,16 @@ fn divergencia_autostart(
     exe: &str,
 ) -> Option<String> {
     let velhas = entradas.velhas(exe);
+    // Item 30: manual nao-atual preservada vira aviso
+    // proprio (nao some nem e afirmada apagada).
+    let manuais = entradas.manuais_nao_atuais(exe);
+    if !manuais.is_empty() && velhas.is_empty() {
+        let onde = manuais.iter()
+            .map(|e| format!("{}/{}", e.hive, e.nome))
+            .collect::<Vec<_>>().join(", ");
+        return Some(format!(
+            "sobrou uma entrada manual de iniciar com o Windows ({onde}) que nao foi criada pelo FST (tipo diferente no registro); preservei ela sem apagar. Se ela apontar p/ uma versao antiga, remova em Configuracoes do Windows > Aplicativos > Inicializacao"));
+    }
     let aviso_velha = |contexto: &str| -> String {
         let onde = velhas
             .iter()
@@ -6453,6 +8224,21 @@ fn aplicar_autostart(
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string()).unwrap_or_default();
     let mut religou_explicito = false;
+    // Item 30: entrada manual no HKCU com o nosso nome nao
+    // e sobrescrita/apagada pelo plugin — avisa e preserva.
+    {
+        let entradas = ler_entradas_autostart();
+        let manual_hkcu = entradas.lista.iter().any(|e| {
+            e.hive == "HKCU" && e.manual() && !e.atual(&exe)
+        });
+        if manual_hkcu {
+            log_diag(app,
+                "autostart: entrada manual no HKCU preservada sem sobrescrever");
+            return Some(
+                "ha uma entrada manual de iniciar com o Windows criada fora do FST; preservei ela sem sobrescrever. Remova em Configuracoes do Windows > Aplicativos > Inicializacao se quiser que o FST gerencie isso"
+                    .to_string());
+        }
+    }
     if cfg.autostart {
         let entradas = ler_entradas_autostart();
         let ja_atual = entradas.tem_atual(&exe);
@@ -6535,13 +8321,49 @@ fn aplicar_autostart(
     aviso
 }
 
+/// Tela local viva de verdade (pos-2.37.1 item 3): o smoke
+/// so provava janela+pixel -- main.js morto (erro de sintaxe/
+/// IPC) renderizava a tela estatica e passava. Agora, depois
+/// de preencher o rotulo de versao, a tela chama get_config
+/// com versaoTela e o Rust grava UMA linha por janela no log
+/// ("tela local inicializou (janela main, versao X)"); o
+/// smoke exige a linha com a versao do instalador. Versao
+/// divergente tambem loga (uma vez) com o nome do problema.
+static TELA_LOCAL_SINALIZADA_MAIN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static TELA_LOCAL_SINALIZADA_CONFIG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[tauri::command]
 fn get_config(
     state: State<'_, AppState>,
     window: WebviewWindow,
+    versao_tela: Option<String>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<Config, String> {
     somente_tela_local(&window, &request)?;
+    if let Some(versao_tela) = versao_tela {
+        let sinalizada = if window.label() == "config" {
+            &TELA_LOCAL_SINALIZADA_CONFIG
+        } else {
+            &TELA_LOCAL_SINALIZADA_MAIN
+        };
+        if !sinalizada.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            // Versao do conf compilado (package_info), nao a
+            // do Cargo.toml: e a mesma fonte do getVersion da
+            // tela e do DisplayVersion do instalador.
+            let versao_app = window.app_handle().package_info().version.to_string();
+            if versao_tela == versao_app {
+                log_diag(window.app_handle(), &format!(
+                    "tela local inicializou (janela {}, versao {})",
+                    window.label(), versao_tela));
+            } else {
+                log_diag(window.app_handle(), &format!(
+                    "tela local inicializou com versao divergente (janela {}, tela {}, app {})",
+                    window.label(), versao_tela, versao_app));
+            }
+        }
+    }
     Ok(config_atual(&state))
 }
 
@@ -6585,10 +8407,11 @@ fn save_config_blocking(
     let _escrita = travar_escrita_config();
     // Item 8: atalho mexido na janelinha e a mudanca mais nova;
     // pendente antigo da pagina nao sobrescreve ao acordar.
-    if config.ptt_shortcut.is_some() || config.ptt_mouse.is_some()
+    let atalhos_mexidos = config.ptt_shortcut.is_some()
+        || config.ptt_mouse.is_some()
         || config.mute_shortcut.is_some()
-        || config.deafen_shortcut.is_some()
-    {
+        || config.deafen_shortcut.is_some();
+    if atalhos_mexidos {
         invalidar_atalhos_pendentes();
     }
     let antigo = config_do_app(&app);
@@ -6607,13 +8430,31 @@ fn save_config_blocking(
     if !ptt_mouse_valido(&config.ptt_mouse) {
         return Err(format!("Botão do mouse inválido: \"{}\"", config.ptt_mouse));
     }
-    // Trocou a tecla/botão do PTT: solta antes de aplicar, para não
-    // ficar preso falando se o antigo estava apertado (ver
-    // soltar_ptt_preventivo). Salvar sem trocar o PTT não mexe em nada.
-    if antigo.ptt_shortcut.trim() != config.ptt_shortcut.trim()
-        || antigo.ptt_mouse.trim() != config.ptt_mouse.trim()
-    {
-        soltar_ptt_preventivo(&app, "troca de tecla/botão do PTT na janelinha");
+    // Item 20 (frente B): duplicado entre funcoes barra
+    // ANTES de gravar (nada aplicado), em vez de gravar e a
+    // segunda funcao ficar morta. So quando atalho foi
+    // mexido nesta janela: salvar so o endereco nao trava
+    // por duplicado pre-existente sincronizado da pagina.
+    if atalhos_mexidos {
+        if let Some((nome_a, nome_b, tecla)) = atalho_duplicado(
+            &config.ptt_shortcut, &config.mute_shortcut,
+            &config.deafen_shortcut)
+        {
+            return Err(format!(
+                "A tecla \"{tecla}\" está repetida em {nome_a} e {nome_b}. Escolha teclas diferentes — nada foi salvo."));
+        }
+    }
+    // Trocou a tecla/botão do PTT: solta SO a fonte trocada
+    // antes de aplicar (item 18 frente B — a outra segurada
+    // mantem falando), para não ficar preso se o antigo
+    // estava apertado. Salvar sem trocar o PTT não mexe.
+    if antigo.ptt_shortcut.trim() != config.ptt_shortcut.trim() {
+        soltar_ptt_preventivo_fonte(
+            &app, "troca de tecla do PTT na janelinha", FontePtt::Tecla);
+    }
+    if antigo.ptt_mouse.trim() != config.ptt_mouse.trim() {
+        soltar_ptt_preventivo_fonte(
+            &app, "troca de botão do PTT na janelinha", FontePtt::Mouse);
     }
     // Salva primeiro: se o disco falhar, nada foi aplicado e o estado
     // continua o antigo (antes os atalhos mudavam e o arquivo não).
@@ -6920,14 +8761,28 @@ fn analisar_resposta_health(texto: &str, fim: bool) -> RespostaHealth {
             }
             resto.to_string()
         };
-        let corpo_limpo: String = corpo.chars()
-            .filter(|c| !c.is_whitespace()).collect();
-        return if corpo_limpo == "{\"status\":\"ok\"}" {
+        // Frente C item 45: parse JSON de verdade — tirar
+        // todo espaco aceitava {"status":"o k"} como ok.
+        // Vale so objeto com UMA chave, status == "ok".
+        return if corpo_health_ok(&corpo) {
             RespostaHealth::Ok
         } else {
             RespostaHealth::Invalida
         };
     }
+}
+
+/// Corpo do /api/health e exatamente {"status":"ok"}?
+/// Parse JSON real (item 45): espaco dentro da string,
+/// chave extra ou tipo errado nao provam nada.
+fn corpo_health_ok(corpo: &str) -> bool {
+    let Ok(valor) = serde_json::from_str::<serde_json::Value>(corpo)
+    else {
+        return false;
+    };
+    let Some(objeto) = valor.as_object() else { return false };
+    objeto.len() == 1
+        && objeto.get("status").and_then(|v| v.as_str()) == Some("ok")
 }
 
 /// Compat: resposta completa e o health exato?
@@ -7019,7 +8874,13 @@ fn resolver_enderecos(
     if !enderecos.is_empty() {
         let mut cache = DNS_CACHE.lock()
             .unwrap_or_else(|e| e.into_inner());
-        cache.retain(|(h, p, _, _)| !(h == host && *p == porta));
+        // Poda das vencidas junto (item 46): cache nao
+        // guarda host morto p/ sempre.
+        cache.retain(|(h, p, _, quando)| {
+            !(h == host && *p == porta)
+                && quando.elapsed()
+                    < std::time::Duration::from_secs(300)
+        });
         cache.push((host.to_string(), porta,
             enderecos.clone(), std::time::Instant::now()));
         if cache.len() > 16 {
@@ -7285,6 +9146,7 @@ async fn connect(
     // todo comando dela (atalho/presenca/bandeja) era recusado por
     // nao ser o servidor salvo, sem explicacao na tela. Erro claro
     // aqui, antes de navegar, e nada muda de estado.
+    let endereco_anterior = config_atual(&state).server_url.clone();
     {
         let _escrita = travar_escrita_config();
         let mut cfg = config_atual(&state);
@@ -7297,10 +9159,44 @@ async fn connect(
         guardar_config(&state, cfg);
     }
     registrar_capability_servidor(&app, &parsed);
+    // Frente C item 32: endereco ja salvo, mas navegar/
+    // recriar a janela falhou — reverte o salvo anterior
+    // (se ninguem trocou no meio) e DIZ isso, em vez de
+    // deixar o endereco novo salvo em silencio com a tela
+    // no servidor antigo.
+    let reverter_endereco = |app: &AppHandle| -> String {
+        let _escrita = travar_escrita_config();
+        let mut cfg = config_atual(&state);
+        if cfg.server_url.trim() != url.trim() {
+            return "o endereço salvo mudou no meio e foi mantido como esta".to_string();
+        }
+        cfg.server_url = endereco_anterior.clone();
+        match save_config_file(app, &cfg) {
+            Ok(()) => {
+                guardar_config(&state, cfg);
+                if endereco_anterior.trim().is_empty() {
+                    "o endereço novo nao ficou salvo".to_string()
+                } else {
+                    "voltei p/ o endereço salvo anterior".to_string()
+                }
+            }
+            Err(e) => format!(
+                "o endereço novo CONTINUA salvo (nao consegui reverter: {e}); confira em Configurações"),
+        }
+    };
     // Item 12: principal destruida e recriada, nao erro morto
     let main = match app.get_webview_window("main") {
         Some(w) => w,
-        None => criar_janela_principal(&app)?,
+        None => match criar_janela_principal(&app) {
+            Ok(w) => w,
+            Err(e) => {
+                let desfecho = reverter_endereco(&app);
+                log_diag(&app, &format!(
+                    "conectar: janela principal nao recriada ({e}); {desfecho}"));
+                return Err(format!(
+                    "O servidor respondeu, mas não consegui abrir a janela principal ({e}) — {desfecho}. Tente de novo."));
+            }
+        },
     };
     zerar_estado_voz("conectar em outro endereço");
     {
@@ -7308,8 +9204,14 @@ async fn connect(
         let _trava = NAVEGACAO_TRAVA
             .lock().unwrap_or_else(|e| e.into_inner());
         invalidar_probe_navegacao();
-        main.navigate(parsed)
-            .map_err(|e| format!("não consegui abrir o endereço: {e}"))?;
+        if let Err(e) = main.navigate(parsed) {
+            drop(_trava);
+            let desfecho = reverter_endereco(&app);
+            log_diag(&app, &format!(
+                "conectar: navegar falhou ({e}); {desfecho}"));
+            return Err(format!(
+                "O servidor respondeu, mas não consegui abrir o endereço ({e}) — {desfecho}. Tente de novo."));
+        }
     }
     // Conexão automática na abertura minimizada (autostart na bandeja)
     // não pipoca a janela ao ligar o PC; conectar pela janelinha ou já
@@ -7641,6 +9543,49 @@ fn aplicar_global_shortcuts(
     }
     cfg.mute_shortcut = converter("mutar", &mute, &antigo.mute_shortcut);
     cfg.deafen_shortcut = converter("ensurdecer", &deafen, &antigo.deafen_shortcut);
+    // Item 20 (frente B): duplicado vindo da pagina nao
+    // grava morto — a funcao repetida (mutar/ensurdecer,
+    // nessa ordem) volta p/ o atalho anterior dela (ou
+    // limpa, se o anterior tambem duplicava) e o aviso vai
+    // p/ a pagina mostrar.
+    for (nome, campo, anterior) in [
+        ("mutar", 1usize, antigo.mute_shortcut.clone()),
+        ("ensurdecer", 2usize, antigo.deafen_shortcut.clone()),
+    ] {
+        let duplicado = atalho_duplicado(
+            &cfg.ptt_shortcut, &cfg.mute_shortcut,
+            &cfg.deafen_shortcut);
+        let Some((nome_a, nome_b, tecla)) = duplicado else {
+            break;
+        };
+        if nome_a != nome && nome_b != nome {
+            continue;
+        }
+        let revertido = {
+            let (p, m, d) = match campo {
+                1 => (cfg.ptt_shortcut.clone(), anterior.clone(),
+                      cfg.deafen_shortcut.clone()),
+                _ => (cfg.ptt_shortcut.clone(),
+                      cfg.mute_shortcut.clone(), anterior.clone()),
+            };
+            if atalho_duplicado(&p, &m, &d).is_some() {
+                String::new()
+            } else {
+                anterior.clone()
+            }
+        };
+        invalidos.push(format!(
+            "{nome} (\"{tecla}\") usa a mesma tecla de outra função; {}",
+            if revertido.is_empty() {
+                format!("{nome} ficou sem atalho em vez de gravado morto")
+            } else {
+                format!("mantido o atalho antigo \"{revertido}\"")
+            }));
+        match campo {
+            1 => cfg.mute_shortcut = revertido,
+            _ => cfg.deafen_shortcut = revertido,
+        }
+    }
     // Pendente que ja e o estado valendo (coalescido no
     // orcamento, item 12) nao reescreve config nem re-registra.
     if invalidos.is_empty()
@@ -7651,12 +9596,19 @@ fn aplicar_global_shortcuts(
     {
         return Ok(());
     }
-    // Trocou a tecla/botão do PTT (talvez com ele apertado): solta na
-    // página antes de aplicar, para não ficar preso falando.
-    if antigo.ptt_shortcut.trim() != cfg.ptt_shortcut.trim()
-        || antigo.ptt_mouse.trim() != cfg.ptt_mouse.trim()
-    {
-        soltar_ptt_preventivo(app, "troca de tecla/botão do PTT sincronizada da página");
+    // Trocou a tecla/botão do PTT (talvez com ele apertado):
+    // solta SO a fonte trocada antes de aplicar (item 18
+    // frente B), para não ficar preso falando nem fechar a
+    // outra fonte segurada.
+    if antigo.ptt_shortcut.trim() != cfg.ptt_shortcut.trim() {
+        soltar_ptt_preventivo_fonte(
+            app, "troca de tecla do PTT sincronizada da página",
+            FontePtt::Tecla);
+    }
+    if antigo.ptt_mouse.trim() != cfg.ptt_mouse.trim() {
+        soltar_ptt_preventivo_fonte(
+            app, "troca de botão do PTT sincronizada da página",
+            FontePtt::Mouse);
     }
     // Salva (atômico) antes de aplicar: se o disco falhar, nada muda.
     // Depois registra mantendo os que funcionarem; se algum falhar
@@ -7742,8 +9694,41 @@ const JOGOS_DA_TURMA: [(&str, &str); 4] = [
 /// se for igual ao último (força o reenvio, como se tivesse mudado).
 static PRESENCA_RECHECAR: Mutex<bool> = Mutex::new(false);
 static PRESENCA_ACORDAR: std::sync::Condvar = std::sync::Condvar::new();
-
+/// Rate da rechecagem (pos-2.37.1 frente C item 15):
+/// presenca identica repetida acordava a thread e spawnava
+/// tasklist a cada chamada (~6,6/s no orcamento da pagina).
+/// Rechecagem comum coalesce em 10s; mudanca de estado
+/// (religar) forca, mas tambem marca o relogio.
+static PRESENCA_ULTIMA_RECHECAGEM: Mutex<Option<std::time::Instant>> =
+    Mutex::new(None);
+const PRESENCA_RECHECAGEM_MIN_SECS: u64 = 10;
+fn rechecagem_presenca_aceita(
+    ultima: Option<std::time::Instant>,
+    agora: std::time::Instant,
+    forcada: bool,
+) -> bool {
+    forcada || ultima
+        .map(|t| agora.duration_since(t)
+            >= std::time::Duration::from_secs(
+                PRESENCA_RECHECAGEM_MIN_SECS))
+        .unwrap_or(true)
+}
 fn pedir_rechecagem_presenca() {
+    pedir_rechecagem_presenca_com(false);
+}
+fn pedir_rechecagem_presenca_forcada() {
+    pedir_rechecagem_presenca_com(true);
+}
+fn pedir_rechecagem_presenca_com(forcada: bool) {
+    let agora = std::time::Instant::now();
+    {
+        let mut ultima = PRESENCA_ULTIMA_RECHECAGEM
+            .lock().unwrap_or_else(|e| e.into_inner());
+        if !rechecagem_presenca_aceita(*ultima, agora, forcada) {
+            return;
+        }
+        *ultima = Some(agora);
+    }
     *PRESENCA_RECHECAR.lock().unwrap_or_else(|e| e.into_inner()) = true;
     PRESENCA_ACORDAR.notify_all();
 }
@@ -7813,6 +9798,8 @@ fn teto_payload_ipc(comando: &str) -> usize {
     match comando {
         "get_config" | "set_voice_state"
         | "verificar_atualizacao_agora"
+        | "confirmar_ptt_pagina"
+        | "registrar_gesto_usuario"
         | "suspender_atalhos_globais" => 1024,
         "set_global_shortcuts" => 1024,
         "connect" => 4096,
@@ -7890,6 +9877,14 @@ async fn set_game_presence(
     if !payload_extra_valido(&extra) {
         return Err("payload de presenca grande demais".into());
     }
+    // Identica a valendo: no-op sem spawn_blocking (frente
+    // C item 15 — churn identico nao ocupa thread nem
+    // acorda tasklist fora do rate da rechecagem).
+    if presenca_identica(&app, enabled, &extra) {
+        invalidar_presenca_pendente();
+        pedir_rechecagem_presenca();
+        return Ok(());
+    }
     // Orcamento global (item 12) antes do spawn_blocking.
     if !orcamento_pagina_ok(3.0) {
         enfileirar_presenca_pendente(&app, enabled, extra);
@@ -7898,6 +9893,17 @@ async fn set_game_presence(
     tauri::async_runtime::spawn_blocking(move || set_game_presence_blocking(&app, enabled, extra))
         .await
         .map_err(|e| format!("sincronizar presenca falhou: {e}"))?
+}
+
+fn presenca_identica(app: &AppHandle, enabled: bool, extra: &[GameDef])
+    -> bool
+{
+    let atual = config_do_app(app);
+    let limpos = sanitizar_jogos_extra(extra.to_vec());
+    atual.game_presence == enabled
+        && atual.game_extra.len() == limpos.len()
+        && atual.game_extra.iter().zip(limpos.iter())
+            .all(|(a, b)| a.name == b.name && a.process == b.process)
 }
 
 fn set_game_presence_blocking(
@@ -7910,21 +9916,10 @@ fn set_game_presence_blocking(
     }
     // Identico ao valendo e no-op sem custo de orcamento
     // (item 12): a pagina sincroniza na abertura/reconexao.
-    {
-        let atual = config_do_app(app);
-        let limpos = sanitizar_jogos_extra(extra.clone());
-        let mesmos = atual.game_presence == enabled
-            && atual.game_extra.len() == limpos.len()
-            && atual
-                .game_extra
-                .iter()
-                .zip(limpos.iter())
-                .all(|(a, b)| a.name == b.name && a.process == b.process);
-        if mesmos {
-            invalidar_presenca_pendente();
-            pedir_rechecagem_presenca();
-            return Ok(());
-        }
+    if presenca_identica(app, enabled, &extra) {
+        invalidar_presenca_pendente();
+        pedir_rechecagem_presenca();
+        return Ok(());
     }
     if !comando_rate_ok("set_game_presence", 250) || !orcamento_escrita_ok() {
         enfileirar_presenca_pendente(app, enabled, extra);
@@ -8039,7 +10034,8 @@ fn aplicar_game_presence(
     // próximo ciclo, até 60s depois) e o reenvio é forçado mesmo se o
     // jogo for o mesmo de antes de desligar. Desligar também acorda,
     // para a thread limpar o último jogo guardado na hora.
-    pedir_rechecagem_presenca();
+    // Mudanca de estado forca (item 15): rate e so p/ identica.
+    pedir_rechecagem_presenca_forcada();
     Ok(())
 }
 
@@ -8078,6 +10074,68 @@ fn sanitizar_jogos_extra(extra: Vec<GameDef>) -> Vec<GameDef> {
 /// timeout, saida nao-zero ou vazia) — diferente de "nenhum
 /// jogo": quem chama mantem o ultimo estado conhecido em vez
 /// de apagar a presenca por erro transitorio.
+/// Campos de uma linha CSV do tasklist (aspas com virgula
+/// e "" escapado dentro). Pura p/ teste.
+fn campos_csv_tasklist(linha: &str) -> Vec<String> {
+    let mut campos = Vec::new();
+    let mut atual = String::new();
+    let mut entre_aspas = false;
+    let mut chars = linha.chars().peekable();
+    while let Some(c) = chars.next() {
+        if entre_aspas {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    atual.push('"');
+                    chars.next();
+                } else {
+                    entre_aspas = false;
+                }
+            } else {
+                atual.push(c);
+            }
+        } else if c == '"' && atual.is_empty() {
+            entre_aspas = true;
+        } else if c == ',' {
+            campos.push(std::mem::take(&mut atual));
+        } else {
+            atual.push(c);
+        }
+    }
+    campos.push(atual);
+    campos
+}
+/// Processos .exe da sessao dada na saida /v do tasklist:
+/// campo 0 = imagem, campo 3 = numero da sessao. Linha sem
+/// sessao legivel nao entra (item 41). Pura p/ teste.
+fn processos_da_sessao(saida: &str, sessao: u32) -> Vec<String> {
+    saida.lines()
+        .filter_map(|linha| {
+            let campos = campos_csv_tasklist(linha);
+            let nome = campos.first()?.trim().to_lowercase();
+            let sessao_linha: u32 =
+                campos.get(3)?.trim().parse().ok()?;
+            if sessao_linha == sessao && nome.ends_with(".exe") {
+                Some(nome)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+/// Ha consumidor da presenca? (frente C item 41) So a
+/// pagina do servidor salvo na janela principal recebe
+/// fst-game-presence; desconectado/tela local nao coleta
+/// processo nenhum.
+fn presenca_tem_consumidor(app: &AppHandle) -> bool {
+    let Some(salvo) = servidor_salvo_parseado(app) else {
+        return false;
+    };
+    app.get_webview_window("main")
+        .and_then(|janela| janela.url().ok())
+        .map(|atual| mesma_origem(&atual, &salvo))
+        .unwrap_or(false)
+}
+
 fn processos_abertos() -> Option<Vec<String>> {
     #[cfg(windows)]
     {
@@ -8114,8 +10172,23 @@ fn processos_abertos() -> Option<Vec<String>> {
                     pasta.trim_end_matches('\\'))
             }
         };
+        // Frente C item 41: /v traz o numero da sessao de
+        // cada processo — presenca so enxerga a sessao
+        // DESTE usuario, nao a de outra sessao do Windows
+        // (jogo de outro usuario nao vaza p/ o grupo).
+        let sessao_propria = {
+            use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+            let mut sessao: u32 = 0;
+            let ok = unsafe {
+                ProcessIdToSessionId(std::process::id(), &mut sessao)
+            };
+            if ok == 0 {
+                return None;
+            }
+            sessao
+        };
         let mut filho = match std::process::Command::new(&exe)
-            .args(["/fo", "csv", "/nh"])
+            .args(["/v", "/fo", "csv", "/nh"])
             .creation_flags(CREATE_NO_WINDOW)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -8171,20 +10244,8 @@ fn processos_abertos() -> Option<Vec<String>> {
             // saida vazia e falha, nao "nenhum jogo".
             return None;
         }
-        return Some(String::from_utf8_lossy(&bytes)
-            .lines()
-            .filter_map(|line| {
-                // CSV: primeiro campo entre aspas (nome pode ter
-                // virgula); sem aspas, ate a primeira virgula.
-                let nome = if let Some(resto) = line.strip_prefix('"') {
-                    resto.split('"').next()?
-                } else {
-                    line.split(',').next()?
-                };
-                Some(nome.trim().to_lowercase())
-            })
-            .filter(|p| p.ends_with(".exe"))
-            .collect());
+        return Some(processos_da_sessao(
+            &String::from_utf8_lossy(&bytes), sessao_propria));
     }
     #[cfg(not(windows))]
     {
@@ -8268,6 +10329,15 @@ fn iniciar_presenca_jogo(app: AppHandle) {
                         "window.dispatchEvent(new CustomEvent('fst-game-presence', { detail: { game: '' } }))",
                     );
                 }
+                continue;
+            }
+            // Item 41: sem pagina do servidor salvo nao ha
+            // quem receba a presenca — nao roda tasklist
+            // desconectado. Ao conectar, a pagina sincroniza
+            // a presenca e a rechecagem acorda a thread.
+            if !presenca_tem_consumidor(&app) {
+                espera_secs = 60;
+                ultimo = String::new();
                 continue;
             }
             avisou_desligado = false;
@@ -8590,7 +10660,9 @@ fn registrar_mencao_suprimida(app: &AppHandle) {
         (espera, agendar)
     };
     somar_avisos_pendentes();
-    aplicar_tooltip_bandeja(app);
+    // Item 36 (frente B): coalescido + dedupe — orcamento
+    // estourado nao vira set_tooltip por chamada.
+    agendar_aplicar_tooltip_bandeja(app);
     if agendar {
         agendar_resumo_mencoes(app, espera);
     }
@@ -8788,16 +10860,28 @@ static INSTALACAO_PENDENTE: Mutex<
     Option<(tauri_plugin_updater::Update, Vec<u8>)>,
 > = Mutex::new(None);
 
+/// Resultado de tentar instalar a baixada (pos-2.37.1
+/// itens 5/23): bool escondia o motivo e a tela dizia
+/// "pendente" p/ tudo. Quem chama traduz p/ status honesto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultadoInstalarPendente {
+    Instalando,
+    SemPendente,
+    AguardandoVoz,
+    AguardandoDescarte,
+    Falha,
+}
+
 /// Instala a atualização pendente (baixada em voz), se houver.
 /// Windows: install() encerra o app e o instalador reabre na
 /// versão nova. Fora do Windows: instala e reinicia aqui.
-fn instalar_pendente(app: &AppHandle) -> bool {
+fn instalar_pendente(app: &AppHandle) -> ResultadoInstalarPendente {
     let pendente = INSTALACAO_PENDENTE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
     let Some((update, bytes)) = pendente else {
-        return false;
+        return ResultadoInstalarPendente::SemPendente;
     };
     // Reconferencia final (pos-2.35.2 itens 28/25): entrou
     // em voz entre a conferencia de quem chamou e o install
@@ -8812,7 +10896,7 @@ fn instalar_pendente(app: &AppHandle) -> bool {
         *INSTALACAO_PENDENTE
             .lock().unwrap_or_else(|e| e.into_inner()) =
             Some((update, bytes));
-        return false;
+        return ResultadoInstalarPendente::AguardandoVoz;
     }
     if versao_maior_que(&update.version, &update.current_version)
         != Some(true)
@@ -8822,7 +10906,24 @@ fn instalar_pendente(app: &AppHandle) -> bool {
             update.version, update.current_version));
         *ATUALIZACAO_PENDENTE
             .lock().unwrap_or_else(|e| e.into_inner()) = String::new();
-        return false;
+        return ResultadoInstalarPendente::Falha;
+    }
+    // Descarte antes do install (pos-2.37.1 item 5):
+    // instalar fecha o app e descartava alteracao nao salva
+    // das Configuracoes em silencio. Consulta o mesmo
+    // contrato do fechar (titulo sujo): confirmar descarta
+    // e instala; voltar/sem resposta mantem a baixada
+    // pendente e a instalacao espera salvar/descartar.
+    if !confirmar_descartar_para_instalar(app, &update.version) {
+        log_diag(app,
+            "updater: instalacao adiada p/ nao descartar alteracoes nao salvas");
+        definir_aviso_atualizacao_tooltip(app, &format!(
+            "atualização {} baixada; salve as configurações p/ instalar",
+            update.version));
+        *INSTALACAO_PENDENTE
+            .lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((update, bytes));
+        return ResultadoInstalarPendente::AguardandoDescarte;
     }
     // Geometria gravada antes de o instalador fechar o app
     // (item 22: install no Windows encerra sem ExitRequested).
@@ -8835,7 +10936,7 @@ fn instalar_pendente(app: &AppHandle) -> bool {
         Ok(()) => {
             #[cfg(not(windows))]
             app.restart();
-            true
+            ResultadoInstalarPendente::Instalando
         }
         Err(e) => {
             log_diag(app, &format!("falha ao instalar atualização pendente: {e}"));
@@ -8854,7 +10955,7 @@ fn instalar_pendente(app: &AppHandle) -> bool {
             definir_aviso_atualizacao_tooltip(app, &format!(
                 "atualização {} disponível (não instalou; verifique de novo)",
                 update.version));
-            false
+            ResultadoInstalarPendente::Falha
         }
     }
 }
@@ -8952,7 +11053,9 @@ fn iniciar_vigia_voz(app: AppHandle) {
                     "em voz sem prova ha 12h: estado zerado (aviso de saida perdido?)");
                 zerar_estado_voz("TTL de voz expirado sem prova");
                 soltar_ptt_preventivo(&app, "TTL de voz expirado");
-                if !instalar_pendente(&app) {
+                if instalar_pendente(&app)
+                    != ResultadoInstalarPendente::Instalando
+                {
                     disparar_atualizacao_pendente(&app);
                 }
             }
@@ -9158,6 +11261,24 @@ fn reagir_atualizacao_apos_config(app: &AppHandle, motivo: &str) {
     });
 }
 
+/// Confirmacao do PTT pela pagina (pos-2.37.1 frente B
+/// item 9): a pagina confirma {pressed, seq} depois de
+/// tratar o 'fst-global-ptt'. Sem confirmacao, o vigia
+/// reenvia o desejado — "soltou" perdido nao deixa a
+/// pagina falando em silencio.
+#[tauri::command]
+async fn confirmar_ptt_pagina(
+    app: AppHandle,
+    window: WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+    pressed: bool,
+    seq: u64,
+) -> Result<(), String> {
+    pagina_do_servidor_salvo(&app, &window, &request)?;
+    confirmar_ptt_pagina_estado(pressed, seq);
+    Ok(())
+}
+
 /// A página do FST avisa se o usuário está em voz, p/ a atualização
 /// não interromper a call: invoke("set_voice_state", { inVoice: true })
 /// ao entrar numa sala de voz e { inVoice: false } ao sair/desconectar.
@@ -9200,6 +11321,10 @@ async fn set_voice_state(
         // Mesmo estado: so a prova (acima) importa; pendente
         // contrario mais velho nao aplica por cima deste.
         *VOZ_PENDENTE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // Item 9 (frente B): heartbeat prova pagina viva —
+        // PTT desejado sem confirmacao reaplica aqui
+        // (reconciliacao periodica em voz).
+        reaplicar_ptt_pagina(&app, false);
         return Ok(());
     }
     let rapido_demais = {
@@ -9236,7 +11361,10 @@ async fn set_voice_state(
                             .is_none()
                             || VOZ_THREAD_ATIVA.swap(true, std::sync::atomic::Ordering::SeqCst)
                         {
-                            return Ok(());
+                            // Tag #128: a closure devolve ();
+                            // return Ok(()) quebrava a
+                            // compilacao (E0282) no CI Windows.
+                            return;
                         }
                     }
                 }
@@ -9275,7 +11403,9 @@ fn aplicar_estado_voz(app: &AppHandle, in_voice: bool) {
     log_diag(app, "página avisou: fora de voz");
     soltar_ptt_preventivo(app, "saiu da voz");
     // Item 2: instalacao adiada durante a call acontece agora.
-    if instalar_pendente(app) {
+    if instalar_pendente(app)
+        == ResultadoInstalarPendente::Instalando
+    {
         return;
     }
     disparar_atualizacao_pendente(app);
@@ -9350,6 +11480,49 @@ fn download_updater_expirado(
     sem_progresso_secs >= 120 || decorrido_secs >= 600
 }
 
+/// Progresso do download em % (pos-2.37.1 item 14): total
+/// anunciado menor que os bytes reais (redirect/CDN com
+/// Content-Length errado) mostrava 130% no tooltip/log.
+/// Clamp em 100; os bytes no log seguem os reais. Pura.
+fn progresso_download_pct(baixado: u64, total: u64) -> u64 {
+    if total == 0 {
+        return 0;
+    }
+    (baixado.saturating_mul(100) / total).min(100)
+}
+
+/// Cancelamento do download pelo usuario (item 14): a API
+/// do plugin nao cancela, mas a supervisao aborta a tarefa
+/// (mesmo caminho do teto/expiracao). O item da bandeja so
+/// fica habilitado durante o download.
+static DOWNLOAD_EM_ANDAMENTO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DOWNLOAD_CANCELAR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static ITEM_CANCELAR_DOWNLOAD: Mutex<Option<MenuItem<tauri::Wry>>> =
+    Mutex::new(None);
+
+fn definir_item_cancelar_download(habilitado: bool) {
+    let item = ITEM_CANCELAR_DOWNLOAD
+        .lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(item) = item {
+        let _ = item.set_enabled(habilitado);
+    }
+}
+
+/// Pede p/ cancelar o download em andamento. False = nao
+/// havia download (clique fora de hora nao arma cancelamento
+/// p/ o proximo).
+fn cancelar_download_atualizacao() -> bool {
+    if !DOWNLOAD_EM_ANDAMENTO
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return false;
+    }
+    DOWNLOAD_CANCELAR.store(true, std::sync::atomic::Ordering::SeqCst);
+    true
+}
+
 /// Janela pai do dialogo de atualizacao (pos-2.35.2
 /// item 10): a VISIVEL (principal, senao configuracoes).
 /// Antes o pai era sempre a principal: so configuracoes
@@ -9384,12 +11557,23 @@ fn dialogo_aceitou(rotulo_escolhido: Option<&str>, rotulo_aceitar: &str) -> bool
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StatusVerificacao {
     JaAberta,
+    // Orcamento longo (pagina 10 min / automatico 5 min).
     RateLimit,
+    // Rate limit curto da tela local (5s): a tela dizia
+    // "alguns minutos" p/ uma espera de 5 segundos.
+    RateLimitCurto,
     Falha,
-    Pendente,
+    // Oferta adiada (voz/janela escondida): NADA baixado
+    // ainda -- antes virava "pendente" e a tela afirmava
+    // "ja baixada, aguardando para instalar".
+    AguardandoAviso,
     Adiada,
     SemAtualizacao,
+    // Baixada de verdade, instalacao esperando sair da voz.
     BaixadaAguardandoVoz,
+    // Baixada de verdade, instalacao esperando outra coisa
+    // (salvar/descartar configuracoes, item 5).
+    BaixadaAguardando,
     Instalando,
 }
 impl StatusVerificacao {
@@ -9397,23 +11581,29 @@ impl StatusVerificacao {
         match self {
             StatusVerificacao::JaAberta => "ja-aberta",
             StatusVerificacao::RateLimit => "rate-limit",
+            StatusVerificacao::RateLimitCurto => "rate-limit-curto",
             StatusVerificacao::Falha => "falha",
-            StatusVerificacao::Pendente => "pendente",
+            StatusVerificacao::AguardandoAviso => "aguardando-aviso",
             StatusVerificacao::Adiada => "adiada",
             StatusVerificacao::SemAtualizacao => "sem-atualizacao",
             StatusVerificacao::BaixadaAguardandoVoz => {
                 "baixada-aguardando-voz"
+            }
+            StatusVerificacao::BaixadaAguardando => {
+                "baixada-aguardando"
             }
             StatusVerificacao::Instalando => "instalando",
         }
     }
 }
 
-/// Prazo do dialogo de atualizacao (pos-2.37.0 item 29):
-/// dialogo esquecido aberto nao segura a trava de
-/// verificacao p/ sempre. Vencido, vale "Depois" (adia e
-/// reoferece ao abrir a janela); clique tardio no dialogo
-/// que ficou na tela nao instala nada sozinho.
+/// Prazo dos dialogos (pos-2.37.0 item 29 + pos-2.37.1
+/// item 6): dialogo esquecido nao segura a trava de
+/// verificacao nem fica na tela p/ sempre. Vencido, o
+/// vigia FECHA o dialogo nativo (WM_CLOSE no titulo, so
+/// janela deste processo) -- antes o prazo so liberava a
+/// trava e o dialogo ficava aberto, empilhando com o
+/// proximo aviso e aceitando clique tardio visual.
 const DIALOGO_ATUALIZACAO_PRAZO_SECS: u64 = 600;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DecisaoDialogo {
@@ -9422,8 +11612,229 @@ enum DecisaoDialogo {
     Expirou,
 }
 
-/// Dialogo de atualizacao sempre com pai visivel (item 10).
-/// Devolve true = botao de aceitar (ex.: "Atualizar agora").
+/// Fecha dialogo nativo deste processo pelo titulo exato
+/// (item 6). So Windows tem o problema (dialogo modal do
+/// plugin); fora dele o prazo do recv continua valendo.
+#[cfg(windows)]
+fn fechar_dialogo_por_titulo(titulo: &str) {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId,
+        PostMessageW, WM_CLOSE,
+    };
+    struct Alvo {
+        titulo: Vec<u16>,
+        pid: u32,
+    }
+    unsafe extern "system" fn enumerar(
+        hwnd: HWND, lparam: LPARAM,
+    ) -> BOOL {
+        let alvo = &*(lparam as *const Alvo);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != alvo.pid {
+            return 1;
+        }
+        let mut buf = [0u16; 256];
+        let n = GetWindowTextW(
+            hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if n > 0 && buf[..n as usize] == alvo.titulo[..] {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        1
+    }
+    let alvo = Alvo {
+        titulo: titulo.encode_utf16().collect(),
+        pid: std::process::id(),
+    };
+    unsafe {
+        EnumWindows(
+            Some(enumerar),
+            &alvo as *const Alvo as LPARAM);
+    }
+}
+#[cfg(not(windows))]
+fn fechar_dialogo_por_titulo(_titulo: &str) {}
+
+/// Janela visivel p/ pai de dialogo informativo (sem
+/// mostrar janela escondida: informativo nao pipoca a
+/// principal por cima do jogo; quem precisa mostrar e o
+/// dialogo de decisao/manual, via janela_para_dialogo).
+fn janela_visivel_para_dialogo(
+    app: &AppHandle,
+) -> Option<WebviewWindow> {
+    for label in ["main", "config"] {
+        if let Some(w) = app.get_webview_window(label) {
+            if w.is_visible().unwrap_or(false)
+                && !w.is_minimized().unwrap_or(false)
+            {
+                return Some(w);
+            }
+        }
+    }
+    None
+}
+
+/// Dialogos INFORMATIVOS coalescidos (pos-2.37.1 item 6):
+/// antes cada aviso (falha de download, ja esta na mais
+/// nova, autostart, capability...) era um blocking_show
+/// proprio: segurava a trava de verificacao por ate
+/// 10 min (o recv_timeout do updater) e empilhava janela
+/// atras de janela se ninguem clicasse. Agora: um por vez,
+/// quem chama NAO espera (trava livre na hora), aviso novo
+/// com um aberto vira o pendente (so o mais recente fica;
+/// o anterior e registrado no log) e o prazo fecha o
+/// dialogo esquecido de verdade.
+struct EstadoDialogoInfo {
+    aberto: bool,
+    geracao: u64,
+    titulo_atual: String,
+    pendente: Option<(String, String, bool)>,
+}
+static DIALOGO_INFO: Mutex<EstadoDialogoInfo> =
+    Mutex::new(EstadoDialogoInfo {
+        aberto: false,
+        geracao: 0,
+        titulo_atual: String::new(),
+        pendente: None,
+    });
+
+fn mostrar_dialogo_informativo(
+    app: &AppHandle, titulo: &str, texto: &str,
+    mostrar_janela: bool,
+) {
+    let (geracao, atual) = {
+        let mut estado = DIALOGO_INFO
+            .lock().unwrap_or_else(|e| e.into_inner());
+        if estado.aberto {
+            let substituido = estado.pendente.replace((
+                titulo.to_string(), texto.to_string(),
+                mostrar_janela));
+            drop(estado);
+            log_diag(app, &format!(
+                "dialogo informativo coalescido ({titulo}){}",
+                if substituido.is_some() {
+                    "; pendente anterior substituido"
+                } else {
+                    "; aparece quando o atual fechar"
+                }));
+            return;
+        }
+        estado.aberto = true;
+        estado.geracao += 1;
+        estado.titulo_atual = titulo.to_string();
+        (estado.geracao, (
+            titulo.to_string(), texto.to_string(),
+            mostrar_janela))
+    };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        use tauri_plugin_dialog::DialogExt;
+        let mut geracao = geracao;
+        let mut atual = atual;
+        loop {
+            // Vigia do prazo (item 6): fecha SO este dialogo
+            // (geracao+titulo conferidos; dialogo novo com o
+            // mesmo titulo nao e fechado pelo vigia velho).
+            let titulo_vigia = atual.0.clone();
+            let geracao_vigia = geracao;
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(
+                    DIALOGO_ATUALIZACAO_PRAZO_SECS));
+                let fechar = {
+                    let estado = DIALOGO_INFO
+                        .lock().unwrap_or_else(|e| e.into_inner());
+                    estado.aberto
+                        && estado.geracao == geracao_vigia
+                        && estado.titulo_atual == titulo_vigia
+                };
+                if fechar {
+                    fechar_dialogo_por_titulo(&titulo_vigia);
+                }
+            });
+            let mut dialogo = app.dialog()
+                .message(atual.1.clone())
+                .title(atual.0.clone());
+            let pai = if atual.2 {
+                janela_para_dialogo(&app)
+            } else {
+                janela_visivel_para_dialogo(&app)
+            };
+            if let Some(pai) = pai {
+                dialogo = dialogo.parent(&pai);
+            }
+            dialogo.blocking_show();
+            let proximo = {
+                let mut estado = DIALOGO_INFO
+                    .lock().unwrap_or_else(|e| e.into_inner());
+                match estado.pendente.take() {
+                    Some(pendente) => {
+                        estado.geracao += 1;
+                        estado.titulo_atual = pendente.0.clone();
+                        Some((estado.geracao, pendente))
+                    }
+                    None => {
+                        estado.aberto = false;
+                        estado.titulo_atual.clear();
+                        None
+                    }
+                }
+            };
+            match proximo {
+                Some((nova_geracao, pendente)) => {
+                    geracao = nova_geracao;
+                    atual = pendente;
+                }
+                None => break,
+            }
+        }
+    });
+}
+
+/// Aviso informativo do updater (nao segura a trava).
+fn mostrar_dialogo_info_atualizacao(
+    app: &AppHandle, texto: &str,
+) {
+    mostrar_dialogo_informativo(
+        app, "FST — atualização", texto, true);
+}
+
+/// Dialogo de decisao tem prioridade (item 6): fecha o
+/// informativo aberto (e descarta o pendente dele) antes
+/// de mostrar, p/ nunca empilhar os dois -- inclusive
+/// porque os dois usam o mesmo titulo no updater.
+fn fechar_dialogo_informativo_para_decisao() {
+    let titulo = {
+        let mut estado = DIALOGO_INFO
+            .lock().unwrap_or_else(|e| e.into_inner());
+        estado.pendente = None;
+        if estado.aberto {
+            Some(estado.titulo_atual.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(titulo) = titulo {
+        fechar_dialogo_por_titulo(&titulo);
+        for _ in 0..20 {
+            if !DIALOGO_INFO
+                .lock().unwrap_or_else(|e| e.into_inner())
+                .aberto
+            {
+                break;
+            }
+            std::thread::sleep(
+                std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+static DIALOGO_DECISAO: Mutex<(bool, u64)> =
+    Mutex::new((false, 0));
+
+/// Dialogo de DECISAO sempre com pai visivel (item 10).
+/// Devolve a decisao; prazo vencido fecha o dialogo e
+/// vale Expirou (clique tardio nao instala nada).
 ///
 /// Item 4 (Enter nao aceita): o dialogo nativo poe o foco/
 /// padrao no PRIMEIRO botao e o plugin nao expoe trocar o
@@ -9436,29 +11847,49 @@ enum DecisaoDialogo {
 /// nao e o rotulo de aceitar — inverter o bool do
 /// blocking_show aceitaria no Esc, por isso nao e usado aqui.
 fn mostrar_dialogo_atualizacao(
-    app: &AppHandle, texto: &str, botoes: Option<(&str, &str)>,
+    app: &AppHandle, texto: &str, aceitar: &str, seguro: &str,
 ) -> DecisaoDialogo {
+    fechar_dialogo_informativo_para_decisao();
+    let geracao = {
+        let mut estado = DIALOGO_DECISAO
+            .lock().unwrap_or_else(|e| e.into_inner());
+        estado.0 = true;
+        estado.1 += 1;
+        estado.1
+    };
+    let expirado = std::sync::Arc::new(
+        std::sync::atomic::AtomicBool::new(false));
+    {
+        let expirado = expirado.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(
+                DIALOGO_ATUALIZACAO_PRAZO_SECS));
+            let fechar = {
+                let estado = DIALOGO_DECISAO
+                    .lock().unwrap_or_else(|e| e.into_inner());
+                estado.0 && estado.1 == geracao
+            };
+            if fechar {
+                expirado.store(
+                    true, std::sync::atomic::Ordering::SeqCst);
+                fechar_dialogo_por_titulo("FST — atualização");
+            }
+        });
+    }
     let (tx, rx) = std::sync::mpsc::channel::<DecisaoDialogo>();
     let app2 = app.clone();
     let texto = texto.to_string();
-    let botoes = botoes.map(|(a, b)| (a.to_string(), b.to_string()));
+    let aceitar = aceitar.to_string();
+    let seguro = seguro.to_string();
     std::thread::spawn(move || {
         use tauri_plugin_dialog::{
             DialogExt, MessageDialogButtons, MessageDialogResult,
         };
         let mut dialogo = app2.dialog()
             .message(texto)
-            .title("FST — atualização");
-        let Some((aceitar, seguro)) = botoes else {
-            if let Some(pai) = janela_para_dialogo(&app2) {
-                dialogo = dialogo.parent(&pai);
-            }
-            dialogo.blocking_show();
-            let _ = tx.send(DecisaoDialogo::Recusou);
-            return;
-        };
-        dialogo = dialogo.buttons(MessageDialogButtons::OkCancelCustom(
-            seguro, aceitar.clone()));
+            .title("FST — atualização")
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                seguro, aceitar.clone()));
         if let Some(pai) = janela_para_dialogo(&app2) {
             dialogo = dialogo.parent(&pai);
         }
@@ -9472,20 +11903,59 @@ fn mostrar_dialogo_atualizacao(
             }
             _ => DecisaoDialogo::Recusou,
         };
-        // Canal fechado = prazo venceu e a verificacao ja
-        // seguiu como "Depois": clique tardio nao instala.
         let _ = tx.send(decisao);
     });
-    match rx.recv_timeout(std::time::Duration::from_secs(
-        DIALOGO_ATUALIZACAO_PRAZO_SECS))
+    // Folga curta alem do prazo p/ o fechamento do vigia
+    // devolver a decisao; expirado marcado = Expirou mesmo
+    // se um clique entrou na corrida do fechamento.
+    let decisao = match rx.recv_timeout(
+        std::time::Duration::from_secs(
+            DIALOGO_ATUALIZACAO_PRAZO_SECS + 10))
     {
         Ok(decisao) => decisao,
-        Err(_) => {
-            log_diag(app,
-                "updater: dialogo sem resposta no prazo; adiado e trava liberada (clique tardio nao instala)");
-            DecisaoDialogo::Expirou
+        Err(_) => DecisaoDialogo::Expirou,
+    };
+    {
+        let mut estado = DIALOGO_DECISAO
+            .lock().unwrap_or_else(|e| e.into_inner());
+        if estado.1 == geracao {
+            estado.0 = false;
         }
     }
+    if expirado.load(std::sync::atomic::Ordering::SeqCst) {
+        log_diag(app,
+            "updater: dialogo sem resposta no prazo; fechado, adiado e trava liberada");
+        return DecisaoDialogo::Expirou;
+    }
+    decisao
+}
+
+/// Descarte antes de instalar (pos-2.37.1 item 5): sem
+/// alteracao pendente, instala direto. Com pendente,
+/// pergunta com o botao seguro primeiro (Enter/Esc/prazo
+/// = nao instala); confirmacao ja aberta (fechar config)
+/// nao empilha outro dialogo -- adia a instalacao.
+fn confirmar_descartar_para_instalar(
+    app: &AppHandle, versao: &str,
+) -> bool {
+    if !alteracoes_pendentes_alguma_janela(app) {
+        return true;
+    }
+    if CONFIG_CONFIRMACAO_ABERTA.swap(
+        true, std::sync::atomic::Ordering::SeqCst)
+    {
+        log_diag(app,
+            "updater: confirmacao de descarte ja aberta; instalacao adiada sem empilhar dialogo");
+        return false;
+    }
+    let decisao = mostrar_dialogo_atualizacao(
+        app,
+        &format!(
+            "Há alterações não salvas nas Configurações. Instalar a versão {versao} agora fecha o app e descarta essas alterações. Descartar e instalar, ou voltar e salvar primeiro?"),
+        "Descartar e instalar", "Voltar e salvar");
+    CONFIG_CONFIRMACAO_ABERTA.store(
+        false, std::sync::atomic::Ordering::SeqCst);
+    decisao == DecisaoDialogo::Aceitou
 }
 
 /// Espera assincrona sem tokio::time (nao e dependencia
@@ -9575,21 +12045,32 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
         .unwrap_or_else(|e| e.into_inner())
         .is_some()
     {
-        if em_voz() == Some(true) {
+        if em_voz() == Some(true)
+            && config_do_app(&app).update_defer_voice
+        {
             log_diag(&app, "updater: instalação pendente aguardando sair da voz");
             // Item 10: verificacao MANUAL em voz nao some sem
             // dialogo — quem clicou merece a resposta.
             if manual {
-                mostrar_dialogo_atualizacao(&app,
-                    "A atualização já foi baixada e instala sozinha quando você sair da voz (instalar agora fecharia o app no meio da call).",
-                    None);
+                mostrar_dialogo_info_atualizacao(&app,
+                    "A atualização já foi baixada e instala sozinha quando você sair da voz (instalar agora fecharia o app no meio da call).");
             }
-            return StatusVerificacao::Pendente;
+            return StatusVerificacao::BaixadaAguardandoVoz;
         }
-        return if instalar_pendente(&app) {
-            StatusVerificacao::Instalando
-        } else {
-            StatusVerificacao::Pendente
+        return match instalar_pendente(&app) {
+            ResultadoInstalarPendente::Instalando => {
+                StatusVerificacao::Instalando
+            }
+            ResultadoInstalarPendente::AguardandoVoz => {
+                StatusVerificacao::BaixadaAguardandoVoz
+            }
+            ResultadoInstalarPendente::AguardandoDescarte => {
+                StatusVerificacao::BaixadaAguardando
+            }
+            ResultadoInstalarPendente::SemPendente
+            | ResultadoInstalarPendente::Falha => {
+                StatusVerificacao::Falha
+            }
         };
     }
     // Orcamento de checks (pos-2.37.0 item 9): automatico
@@ -9650,9 +12131,8 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
         Err(e) => {
             log_diag(&app, &format!("updater indisponível: {e}"));
             if manual {
-                mostrar_dialogo_atualizacao(&app,
-                    "Não consegui verificar a atualização agora. Tente de novo daqui a pouco.",
-                    None);
+                mostrar_dialogo_info_atualizacao(&app,
+                    "Não consegui verificar a atualização agora. Tente de novo daqui a pouco.");
             }
             return StatusVerificacao::Falha;
         }
@@ -9674,9 +12154,8 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
                     String::new();
                 definir_aviso_atualizacao_tooltip(&app, "");
                 if manual {
-                    mostrar_dialogo_atualizacao(&app,
-                        "Você já está na versão mais nova do FST.",
-                        None);
+                    mostrar_dialogo_info_atualizacao(&app,
+                        "Você já está na versão mais nova do FST.");
                 }
                 return StatusVerificacao::SemAtualizacao;
             }
@@ -9743,7 +12222,7 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
                             update.version
                         ),
                     );
-                    return StatusVerificacao::Pendente;
+                    return StatusVerificacao::AguardandoAviso;
                 }
             }
             // Vai mostrar o aviso: a pendência desta versão se resolve
@@ -9770,7 +12249,8 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
             } else {
                 texto.push_str("\nAtualizar agora? O app reinicia sozinho.");
             }
-            texto.push_str("\n\"Depois\" adia o aviso por algumas horas (a bandeja mostra a versão esperando; Verificar atualização oferece na hora). Sem resposta em 10 minutos, adio e ofereço de novo ao abrir a janela.");
+            texto.push_str("\nAceitando, o download começa na hora; dá para cancelar pelo menu da bandeja (Cancelar download da atualização). Se houver alterações não salvas nas Configurações, pergunto antes de instalar.");
+            texto.push_str("\n\"Depois\" adia o aviso por algumas horas (a bandeja mostra a versão esperando; Verificar atualização oferece na hora). Sem resposta em 10 minutos, fecho este aviso, adio e ofereço de novo ao abrir a janela.");
             definir_aviso_atualizacao_tooltip(&app, "");
             if manual {
                 show_main(&app);
@@ -9779,7 +12259,7 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
             // visivel + principal na bandeja nao gera mais
             // dialogo modal invisivel segurando a trava.
             let decisao = mostrar_dialogo_atualizacao(
-                &app, &texto, Some(("Atualizar agora", "Depois")));
+                &app, &texto, "Atualizar agora", "Depois");
             if decisao == DecisaoDialogo::Expirou {
                 // Item 29: sem resposta no prazo = adiada com
                 // pendencia p/ reoferecer ao abrir a janela;
@@ -9821,14 +12301,31 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
                 // tooltip da bandeja a cada ~10%.
                 {
                     use tauri_plugin_notification::NotificationExt;
+                    // Texto honesto (item 14): em voz com
+                    // adiamento, terminar de baixar NAO
+                    // reinicia -- instala ao sair da voz.
+                    let espera_voz = config_do_app(&app)
+                        .update_defer_voice
+                        && em_voz() == Some(true);
                     let _ = app.notification().builder()
                         .title("FST — baixando atualização")
-                        .body(format!(
-                            "Baixando a versão {}… o progresso fica no ícone da bandeja; o app reinicia sozinho ao terminar.",
-                            update.version))
+                        .body(if espera_voz {
+                            format!(
+                                "Baixando a versão {}… o progresso fica no ícone da bandeja; instala sozinha quando você sair da voz. Para cancelar, menu da bandeja → Cancelar download da atualização.",
+                                update.version)
+                        } else {
+                            format!(
+                                "Baixando a versão {}… o progresso fica no ícone da bandeja; ao terminar, instala e reinicia o app. Para cancelar, menu da bandeja → Cancelar download da atualização.",
+                                update.version)
+                        })
                         .show();
                     definir_aviso_atualizacao_tooltip(&app, &format!(
                         "baixando atualização {}…", update.version));
+                    DOWNLOAD_CANCELAR.store(
+                        false, std::sync::atomic::Ordering::SeqCst);
+                    DOWNLOAD_EM_ANDAMENTO.store(
+                        true, std::sync::atomic::Ordering::SeqCst);
+                    definir_item_cancelar_download(true);
                 }
                 let progresso_app = app.clone();
                 let versao_progresso = update.version.clone();
@@ -9863,8 +12360,8 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
                                         &format!("updater: total anunciado {total} bytes acima do teto; abortando o download"));
                                 }
                                 if total > 0 {
-                                    let pct = soma.saturating_mul(100)
-                                        / total;
+                                    let pct =
+                                        progresso_download_pct(soma, total);
                                     let anterior = ultimo_pct.swap(
                                         pct / 10,
                                         std::sync::atomic::Ordering::SeqCst);
@@ -9883,10 +12380,19 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
                 });
                 let mut estourou_teto = false;
                 let mut expirou_download = false;
+                let mut cancelado_download = false;
                 let inicio_download = std::time::Instant::now();
                 let mut ultimo_progresso = inicio_download;
                 let mut baixado_anterior = 0u64;
                 let resultado_download = loop {
+                    if DOWNLOAD_CANCELAR
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        cancelado_download = true;
+                        tarefa_download.abort();
+                        let _ = tarefa_download.await;
+                        break Err("cancelado".to_string());
+                    }
                     if updater_teto_estourado(
                         baixado.load(std::sync::atomic::Ordering::SeqCst),
                         total_anunciado.load(std::sync::atomic::Ordering::SeqCst),
@@ -9924,6 +12430,11 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
                     }
                     dormir_async(100).await;
                 };
+                DOWNLOAD_EM_ANDAMENTO.store(
+                    false, std::sync::atomic::Ordering::SeqCst);
+                DOWNLOAD_CANCELAR.store(
+                    false, std::sync::atomic::Ordering::SeqCst);
+                definir_item_cancelar_download(false);
                 match resultado_download {
                     Ok(bytes) => {
                         if bytes.len() as u64 > UPDATER_TETO_BYTES {
@@ -9931,9 +12442,8 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
                             log_diag(&app, &format!(
                                 "updater: {} bytes acima do teto de {UPDATER_TETO_BYTES}; nao instala",
                                 bytes.len()));
-                            mostrar_dialogo_atualizacao(&app,
-                                "A atualização baixada é grande demais para ser o instalador do FST e não foi instalada. Baixe o instalador na página de releases do GitHub.",
-                                None);
+                            mostrar_dialogo_info_atualizacao(&app,
+                                "A atualização baixada é grande demais para ser o instalador do FST e não foi instalada. Baixe o instalador na página de releases do GitHub.");
                             return StatusVerificacao::Falha;
                         }
                         log_diag(&app, &format!(
@@ -9974,11 +12484,10 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
                                     update.version))
                                 .show();
                             if manual {
-                                mostrar_dialogo_atualizacao(&app,
+                                mostrar_dialogo_info_atualizacao(&app,
                                     &format!(
                                         "A versão {} foi baixada e instala sozinha quando você sair da voz.",
-                                        update.version),
-                                    None);
+                                        update.version));
                             }
                         } else {
                             // Ultima reconferencia colada no
@@ -9998,6 +12507,21 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
                                     update.version));
                                 return StatusVerificacao::BaixadaAguardandoVoz;
                             }
+                            if !confirmar_descartar_para_instalar(
+                                &app, &update.version)
+                            {
+                                *INSTALACAO_PENDENTE
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) =
+                                    Some((update.clone(), bytes));
+                                log_diag(&app,
+                                    "updater: baixada; instalacao adiada p/ nao descartar alteracoes nao salvas");
+                                definir_aviso_atualizacao_tooltip(
+                                    &app, &format!(
+                                        "atualização {} baixada; salve as configurações p/ instalar",
+                                        update.version));
+                                return StatusVerificacao::BaixadaAguardando;
+                            }
                             salvar_geometria_janela(&app);
                             match update.install(&bytes) {
                                 Ok(()) => {
@@ -10016,42 +12540,70 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
                                         &app,
                                         &format!("falha ao instalar atualização: {e}"),
                                     );
-                                    mostrar_dialogo_atualizacao(&app,
-                                        "A atualização baixou, mas não conseguiu instalar. Feche e abra o app e verifique de novo; se repetir, baixe o instalador na página de releases do GitHub.",
-                                        None);
+                                    mostrar_dialogo_info_atualizacao(&app,
+                                        "A atualização baixou, mas não conseguiu instalar. Feche e abra o app e verifique de novo; se repetir, baixe o instalador na página de releases do GitHub.");
                                 }
                             }
                         }
                     }
                     Err(e) => {
-                        status_final = StatusVerificacao::Falha;
-                        definir_aviso_atualizacao_tooltip(&app, &format!(
-                            "atualização {} disponível (download falhou; verifique de novo)",
-                            update.version));
-                        if estourou_teto {
+                        if cancelado_download {
+                            status_final = StatusVerificacao::Adiada;
+                            *ATUALIZACAO_ADIADA
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) =
+                                Some((update.version.clone(),
+                                    std::time::Instant::now()));
+                            definir_aviso_atualizacao_tooltip(
+                                &app, &format!(
+                                    "atualização {} disponível (download cancelado; Verificar atualização na bandeja)",
+                                    update.version));
+                            log_diag(&app, &format!(
+                                "updater: download da {} cancelado pelo usuario; nada instalado",
+                                update.version));
+                            use tauri_plugin_notification::NotificationExt;
+                            let _ = app.notification().builder()
+                                .title("FST — download cancelado")
+                                .body(format!(
+                                    "O download da versão {} foi cancelado; nada foi instalado. Verificar atualização oferece de novo.",
+                                    update.version))
+                                .show();
+                        } else if estourou_teto {
+                            status_final = StatusVerificacao::Falha;
+                            definir_aviso_atualizacao_tooltip(
+                                &app, &format!(
+                                    "atualização {} disponível (download falhou; verifique de novo)",
+                                    update.version));
                             log_diag(&app, &format!(
                                 "updater: download abortado pelo teto de {UPDATER_TETO_BYTES} bytes (baixado {}, total anunciado {}); nao instala",
                                 baixado.load(
                                     std::sync::atomic::Ordering::SeqCst),
                                 total_anunciado.load(
                                     std::sync::atomic::Ordering::SeqCst)));
-                            mostrar_dialogo_atualizacao(&app,
-                                "A atualização anunciada é grande demais para ser o instalador do FST e o download foi interrompido. Baixe o instalador na página de releases do GitHub.",
-                                None);
+                            mostrar_dialogo_info_atualizacao(&app,
+                                "A atualização anunciada é grande demais para ser o instalador do FST e o download foi interrompido. Baixe o instalador na página de releases do GitHub.");
                         } else if expirou_download {
+                            status_final = StatusVerificacao::Falha;
+                            definir_aviso_atualizacao_tooltip(
+                                &app, &format!(
+                                    "atualização {} disponível (download falhou; verifique de novo)",
+                                    update.version));
                             log_diag(&app, &format!(
                                 "updater: download interrompido por falta de progresso/prazo (baixado {} bytes em {}s); nada instalado, trava liberada",
                                 baixado.load(
                                     std::sync::atomic::Ordering::SeqCst),
                                 inicio_download.elapsed().as_secs()));
-                            mostrar_dialogo_atualizacao(&app,
-                                "O download da atualização parou de andar e foi interrompido. Nada foi instalado; tente de novo daqui a pouco.",
-                                None);
+                            mostrar_dialogo_info_atualizacao(&app,
+                                "O download da atualização parou de andar e foi interrompido. Nada foi instalado; tente de novo daqui a pouco.");
                         } else {
+                            status_final = StatusVerificacao::Falha;
+                            definir_aviso_atualizacao_tooltip(
+                                &app, &format!(
+                                    "atualização {} disponível (download falhou; verifique de novo)",
+                                    update.version));
                             log_diag(&app, &format!("falha ao baixar atualização: {e}"));
-                            mostrar_dialogo_atualizacao(&app,
-                                "Não consegui baixar a atualização (sem internet ou o GitHub não respondeu). Nada foi instalado; tente de novo daqui a pouco.",
-                                None);
+                            mostrar_dialogo_info_atualizacao(&app,
+                                "Não consegui baixar a atualização (sem internet ou o GitHub não respondeu). Nada foi instalado; tente de novo daqui a pouco.");
                         }
                     }
                 }
@@ -10081,18 +12633,16 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
                 .lock().unwrap_or_else(|e| e.into_inner()) = None;
             definir_aviso_atualizacao_tooltip(&app, "");
             if manual {
-                mostrar_dialogo_atualizacao(&app,
-                    "Você já está na versão mais nova do FST.",
-                    None);
+                mostrar_dialogo_info_atualizacao(&app,
+                    "Você já está na versão mais nova do FST.");
             }
         }
         Err(e) => {
             status_final = StatusVerificacao::Falha;
             log_diag(&app, &format!("updater: não consegui checar: {e}"));
             if manual {
-                mostrar_dialogo_atualizacao(&app,
-                    "Não consegui verificar agora (sem internet?). Tente de novo daqui a pouco.",
-                    None);
+                mostrar_dialogo_info_atualizacao(&app,
+                    "Não consegui verificar agora (sem internet?). Tente de novo daqui a pouco.");
             }
         }
     }
@@ -10124,7 +12674,8 @@ async fn verificar_atualizacao_agora(
 ) -> Result<String, String> {
     if somente_tela_local(&window, &request).is_ok() {
         if !comando_rate_ok("verificar_atualizacao_manual", 5000) {
-            return Ok(StatusVerificacao::RateLimit.codigo().into());
+            return Ok(
+                StatusVerificacao::RateLimitCurto.codigo().into());
         }
         let status = executar_verificacao_atualizacao(app, true).await;
         return Ok(status.codigo().into());
@@ -10172,7 +12723,13 @@ struct GeometriaJanela {
 }
 
 fn capturar_geometria_janela(app: &AppHandle) -> Option<GeometriaJanela> {
-    let main = app.get_webview_window("main")?;
+    capturar_geometria_rotulo(app, "main")
+}
+
+fn capturar_geometria_rotulo(
+    app: &AppHandle, rotulo: &str,
+) -> Option<GeometriaJanela> {
+    let main = app.get_webview_window(rotulo)?;
     // Minimizada (item 39): tamanho/posicao sao lixo
     // (0/-32000) e gravados apagavam o tamanho de
     // restauracao. Nao grava nada minimizada.
@@ -10261,6 +12818,48 @@ fn salvar_geometria_janela(app: &AppHandle) {
     if let Some(foto) = capturar_geometria_janela(app) {
         salvar_geometria_snapshot(app, foto);
     }
+    // Item 35 (frente B): configuracoes tambem persistem.
+    if let Some(foto) = capturar_geometria_rotulo(app, "config") {
+        salvar_geometria_config_snapshot(app, foto);
+    }
+}
+
+/// Grava a geometria das configuracoes (item 35): logicos,
+/// so se mudou; maximizada/minimizada nao grava (foto ja
+/// exclui minimizada; maximizada nao vira tamanho salvo).
+fn salvar_geometria_config_snapshot(
+    app: &AppHandle, foto: GeometriaJanela,
+) {
+    if foto.maximizada {
+        return;
+    }
+    let escala = if foto.escala > 0.0 { foto.escala } else { 1.0 };
+    let (largura, altura) = (
+        foto.largura_fisica as f64 / escala,
+        foto.altura_fisica as f64 / escala,
+    );
+    let (pos_x, pos_y) = (
+        foto.pos_x_fisico as f64 / escala,
+        foto.pos_y_fisico as f64 / escala,
+    );
+    let _escrita = travar_escrita_config();
+    let mut cfg = config_do_app(app);
+    if cfg.config_width == Some(largura)
+        && cfg.config_height == Some(altura)
+        && cfg.config_x == Some(pos_x)
+        && cfg.config_y == Some(pos_y)
+    {
+        return;
+    }
+    cfg.config_width = Some(largura);
+    cfg.config_height = Some(altura);
+    cfg.config_x = Some(pos_x);
+    cfg.config_y = Some(pos_y);
+    match save_config_file(app, &cfg) {
+        Ok(()) => guardar_config_app(app, cfg),
+        Err(e) => log_diag(app, &format!(
+            "geometria das configuracoes nao gravada: {e}")),
+    }
 }
 
 fn agendar_salvar_janela(app: &AppHandle) {
@@ -10320,7 +12919,7 @@ fn instalar_hook_panic() {
 /// abertura): mesmo fst-desktop.log do log_diag.
 fn log_sem_app(msg: &str) {
     let secs = agora_unix_secs();
-    let msg = sanitizar_log(msg);
+    let msg = mascarar_log(&sanitizar_log(msg));
     eprintln!("FST desktop: {msg}");
     escrever_log_sem_app(&format!("[{secs}] {msg}"));
 }
@@ -10332,7 +12931,7 @@ fn log_sem_app(msg: &str) {
 /// log_diag de proposito: panic pode vir com ela segurada.
 fn escrever_log_sem_app(linha: &str) {
     let Some(dir) = pasta_config_sem_app() else { return };
-    let linha = format!("{}\n", sanitizar_log(linha));
+    let linha = format!("{}\n", mascarar_log(&sanitizar_log(linha)));
     // Mesmo handle/rotacao do log_diag (item 37), sem
     // open/close por linha. try_lock: panic pode vir com a
     // trava segurada — nesse caso append direto, SEM girar
@@ -10365,8 +12964,21 @@ fn escrever_log_sem_app(linha: &str) {
 /// outra abertura, sim. Um lugar so p/ main, single-instance
 /// e o aviso pela janela vigia (item 21).
 fn segunda_abertura_deve_mostrar(args: &[String]) -> bool {
+    // --configuracoes e pedido explicito (item 3): abre a
+    // janela de configuracoes mesmo vindo com --minimized.
+    if args.iter().any(|a| a == "--configuracoes") {
+        return true;
+    }
     !(args.iter().any(|a| a == "--minimized")
         && !args.iter().any(|a| a == "--atualizado"))
+}
+
+/// Abertura pediu as configuracoes (--configuracoes)? Pura
+/// p/ teste. Vale p/ a primeira abertura e p/ a instancia
+/// unica; o smoke usa p/ provar a janela de configuracoes
+/// de verdade (item 3), e serve de atalho p/ o usuario.
+fn abertura_pede_configuracoes(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--configuracoes")
 }
 
 /// Item 21: avisa a instancia ja aberta pela janela vigia
@@ -10382,23 +12994,56 @@ fn avisar_instancia_existente(args: &[String]) {
         return;
     }
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, PostMessageW, RegisterWindowMessageW,
+        FindWindowW, GetWindowThreadProcessId, PostMessageW,
+        RegisterWindowMessageW,
     };
-    let classe: Vec<u16> = "FstTaskbarWatcher\0".encode_utf16().collect();
-    let titulo: Vec<u16> = "FST Taskbar Watcher\0".encode_utf16().collect();
-    let nome_msg: Vec<u16> = "FSTShowMainWindow\0".encode_utf16().collect();
+    // Item 34 (frente B): nomes derivados do exe; nome
+    // antigo (versao anterior ainda aberta apos atualizar)
+    // como reserva. Nos dois, o processo DONO da janela e
+    // conferido antes de postar — janela falsa plantada
+    // com classe+titulo nao recebe o "mostrar".
+    let (classe_nova, titulo_novo, msg_nova) = nomes_vigia_atual();
+    let candidatos = [
+        (classe_nova, titulo_novo, msg_nova),
+        ("FstTaskbarWatcher".to_string(),
+         "FST Taskbar Watcher".to_string(),
+         "FSTShowMainWindow".to_string()),
+    ];
     unsafe {
-        let hwnd = FindWindowW(classe.as_ptr(), titulo.as_ptr());
-        if hwnd.is_null() {
+        for (classe_txt, titulo_txt, msg_txt) in candidatos {
+            let classe: Vec<u16> =
+                format!("{classe_txt}\0").encode_utf16().collect();
+            let titulo: Vec<u16> =
+                format!("{titulo_txt}\0").encode_utf16().collect();
+            let hwnd = FindWindowW(classe.as_ptr(), titulo.as_ptr());
+            if hwnd.is_null() {
+                continue;
+            }
+            let mut pid_dono: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid_dono);
+            if !remetente_vigia_valido(
+                pid_dono, std::process::id(),
+                imagem_processo_igual(pid_dono))
+            {
+                log_sem_app(&format!(
+                    "segunda abertura: janela vigia achada mas dono pid={pid_dono} nao e outra instancia do FST; nao postei (janela falsa?)"));
+                continue;
+            }
+            let nome_msg: Vec<u16> =
+                format!("{msg_txt}\0").encode_utf16().collect();
+            let msg = RegisterWindowMessageW(nome_msg.as_ptr());
+            // wparam = nosso PID: a instancia existente
+            // confere o remetente do mesmo jeito (item 34).
+            if msg != 0 && PostMessageW(
+                hwnd, msg, std::process::id() as usize, 0) != 0
+            {
+                log_sem_app(
+                    "segunda abertura: instancia existente avisada pela janela vigia");
+            } else {
+                log_sem_app(
+                    "segunda abertura: nao consegui avisar a instancia existente pela janela vigia");
+            }
             return;
-        }
-        let msg = RegisterWindowMessageW(nome_msg.as_ptr());
-        if msg != 0 && PostMessageW(hwnd, msg, 0, 0) != 0 {
-            log_sem_app(
-                "segunda abertura: instancia existente avisada pela janela vigia");
-        } else {
-            log_sem_app(
-                "segunda abertura: nao consegui avisar a instancia existente pela janela vigia");
         }
     }
 }
@@ -10473,6 +13118,20 @@ fn criar_bandeja(app: &AppHandle) -> Result<(), String> {
     ).map_err(erro)?;
     let atualizar =
         MenuItem::with_id(app, "atualizar", "Verificar atualização", true, None::<&str>).map_err(erro)?;
+    // Cancelar download da atualizacao (item 14): nasce
+    // desabilitado, so habilita durante o download.
+    let cancelar_download = MenuItem::with_id(
+        app, "cancelar-download",
+        "Cancelar download da atualização", false,
+        None::<&str>).map_err(erro)?;
+    *ITEM_CANCELAR_DOWNLOAD
+        .lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(cancelar_download.clone());
+    if DOWNLOAD_EM_ANDAMENTO
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        let _ = cancelar_download.set_enabled(true);
+    }
     let sair = MenuItem::with_id(app, "sair", "Sair", true, None::<&str>).map_err(erro)?;
     let menu = Menu::with_items(
         app,
@@ -10483,6 +13142,7 @@ fn criar_bandeja(app: &AppHandle) -> Result<(), String> {
             &mutar,
             &ensurdecer,
             &atualizar,
+            &cancelar_download,
             &PredefinedMenuItem::separator(app).map_err(erro)?,
             &sair,
         ],
@@ -10497,26 +13157,24 @@ fn criar_bandeja(app: &AppHandle) -> Result<(), String> {
                 if let Err(e) = open_config_window(app) {
                     log_diag(app, &format!(
                         "nao consegui abrir as configuracoes pela bandeja: {e}"));
-                    let app_aviso = app.clone();
-                    std::thread::spawn(move || {
-                        use tauri_plugin_dialog::DialogExt;
-                        app_aviso.dialog()
-                            .message(format!(
-                                "Nao consegui abrir as configuracoes: {e}"))
-                            .title("FST — configuracoes")
-                            .blocking_show();
-                    });
+                    mostrar_dialogo_informativo(
+                        app, "FST — configuracoes",
+                        &format!(
+                            "Nao consegui abrir as configuracoes: {e}"),
+                        false);
                 }
             }
-            "mutar" => dispatch_to_page(
-                app,
-                "window.dispatchEvent(new CustomEvent('fst-global-mute'))",
-            ),
-            "ensurdecer" => dispatch_to_page(
-                app,
-                "window.dispatchEvent(new CustomEvent('fst-global-deafen'))",
-            ),
+            "mutar" => acao_voz_bandeja(
+                app, "fst-global-mute", "Mutar/desmutar"),
+            "ensurdecer" => acao_voz_bandeja(
+                app, "fst-global-deafen", "Ensurdecer/desensurdecer"),
             "atualizar" => verificar_atualizacao(app.clone(), true),
+            "cancelar-download" => {
+                if cancelar_download_atualizacao() {
+                    log_diag(app,
+                        "updater: cancelamento do download pedido pela bandeja");
+                }
+            }
             "sair" => app.exit(0),
             _ => {}
         })
@@ -10575,31 +13233,76 @@ fn decidir_fechar_config_apos_conectar(
     }
 }
 
-fn config_com_alteracoes_pendentes(app: &AppHandle) -> bool {
-    app.get_webview_window("config")
+/// Titulo sujo da tela local (contrato main.js x Rust):
+/// alteracao nao salva marca "• " no inicio do titulo.
+/// Pura p/ teste.
+fn titulo_sujo(titulo: &str) -> bool {
+    titulo.starts_with("\u{2022} ")
+}
+
+fn janela_com_alteracoes_pendentes(
+    app: &AppHandle, label: &str,
+) -> bool {
+    app.get_webview_window(label)
         .and_then(|w| w.title().ok())
-        .map(|t| t.starts_with("\u{2022} "))
+        .map(|t| titulo_sujo(&t))
         .unwrap_or(false)
+}
+
+fn config_com_alteracoes_pendentes(app: &AppHandle) -> bool {
+    janela_com_alteracoes_pendentes(app, "config")
+}
+
+/// Alguma janela com alteracao nao salva (pos-2.37.1
+/// item 5): a tela de configuracoes tambem vive na janela
+/// principal -- instalar/sair so olhando a "config"
+/// descartava a edicao feita na principal em silencio.
+fn alteracoes_pendentes_alguma_janela(app: &AppHandle) -> bool {
+    janela_com_alteracoes_pendentes(app, "config")
+        || janela_com_alteracoes_pendentes(app, "main")
 }
 
 /// Dialogo de descarte (SO de thread separada: blocking_show
 /// na principal travaria o registro de atalho de um salvar
 /// concorrente — item 2). True = descartar e fechar/sair.
 fn confirmar_descartar_config(app: &AppHandle) -> bool {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    use tauri_plugin_dialog::{
+        DialogExt, MessageDialogButtons, MessageDialogResult,
+    };
+    // Botao seguro primeiro (Enter/Esc = Voltar, nao
+    // descarta) e prazo que fecha (item 6): dialogo
+    // esquecido nao segura a saida p/ sempre nem empilha
+    // com o proximo -- vencido vale Voltar.
+    static GERACAO: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let geracao = GERACAO
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(
+            DIALOGO_ATUALIZACAO_PRAZO_SECS));
+        if GERACAO.load(std::sync::atomic::Ordering::SeqCst)
+            == geracao
+        {
+            fechar_dialogo_por_titulo(
+                "FST — alteracoes nao salvas");
+        }
+    });
     let mut dialogo = app.dialog()
         .message(
-            "As configuracoes tem alteracoes nao salvas.              Descartar e fechar mesmo assim?")
+            "As configuracoes tem alteracoes nao salvas. Descartar e fechar mesmo assim?")
         .title("FST — alteracoes nao salvas")
         .buttons(MessageDialogButtons::OkCancelCustom(
-            "Descartar alteracoes".to_string(),
-            "Voltar".to_string()));
-    if let Some(config) = app.get_webview_window("config") {
-        if config.is_visible().unwrap_or(false) {
-            dialogo = dialogo.parent(&config);
-        }
+            "Voltar".to_string(),
+            "Descartar alteracoes".to_string()));
+    if let Some(pai) = janela_visivel_para_dialogo(app) {
+        dialogo = dialogo.parent(&pai);
     }
-    dialogo.blocking_show()
+    match dialogo.blocking_show_with_result() {
+        MessageDialogResult::Custom(rotulo) => {
+            dialogo_aceitou(Some(&rotulo), "Descartar alteracoes")
+        }
+        _ => false,
+    }
 }
 
 /// Limpar a suspensao de uma janela fora da thread
@@ -10663,6 +13366,17 @@ fn main() {
                 // visivel — ver restaurar_atalhos_apos_navegacao).
                 restaurar_atalhos_apos_navegacao(webview.app_handle());
             }
+            // Item 9 (frente B): pagina (re)carregou —
+            // reaplica o PTT desejado (tecla segurada durante
+            // o reload volta a falar; solto limpa pagina que
+            // ficou falando). Listener da pagina nasce no
+            // fim do app.js; o retry com confirmacao cobre a
+            // janela ate ele existir.
+            if webview.label() == "main"
+                && payload.event() == PageLoadEvent::Finished
+            {
+                reaplicar_ptt_pagina(webview.app_handle(), true);
+            }
         })
         // Instância única PRIMEIRO (exigência do plugin no Tauri v2):
         // abrir o app de novo não abre outra janela — traz a existente
@@ -10673,6 +13387,14 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if !segunda_abertura_deve_mostrar(&args) {
                 log_diag(app, "abertura do autostart com o app já aberto; segue na bandeja");
+                return;
+            }
+            if abertura_pede_configuracoes(&args) {
+                log_diag(app, "segunda abertura pediu as configuracoes");
+                if let Err(e) = open_config_window(app) {
+                    log_diag(app, &format!(
+                        "nao consegui abrir as configuracoes (--configuracoes): {e}"));
+                }
                 return;
             }
             log_diag(app, "segunda abertura detectada; trazendo a janela p/ frente");
@@ -10811,15 +13533,11 @@ fn main() {
                 if let Err(e2) = criar_janela_principal_com(&handle, true) {
                     log_diag(&handle, &format!(
                         "janela simples tambem falhou: {e2}"));
-                    let handle_aviso = handle.clone();
-                    std::thread::spawn(move || {
-                        use tauri_plugin_dialog::DialogExt;
-                        handle_aviso.dialog()
-                            .message(format!(
-                                "O FST nao conseguiu abrir a janela ({e2}). Confira o Microsoft Edge WebView2 Runtime (Configuracoes do Windows > Aplicativos > reparar) e abra de novo pelo icone da bandeja."))
-                            .title("FST — janela nao abriu")
-                            .blocking_show();
-                    });
+                    mostrar_dialogo_informativo(
+                        &handle, "FST — janela nao abriu",
+                        &format!(
+                            "O FST nao conseguiu abrir a janela ({e2}). Confira o Microsoft Edge WebView2 Runtime (Configuracoes do Windows > Aplicativos > reparar) e abra de novo pelo icone da bandeja."),
+                        false);
                 }
             }
             // Item 2: bandeja ANTES de decidir esconder — sem
@@ -10856,6 +13574,17 @@ fn main() {
                 registrar_hwnds(&handle);
                 vigiar_bandeja_explorer(handle.clone());
             }
+            // --configuracoes na primeira abertura (item 3):
+            // pedido explicito abre as configuracoes ja na
+            // subida (o smoke prova a janela; atalho util).
+            if abertura_pede_configuracoes(
+                &std::env::args().collect::<Vec<_>>())
+            {
+                if let Err(e) = open_config_window(&handle) {
+                    log_diag(&handle, &format!(
+                        "nao consegui abrir as configuracoes (--configuracoes): {e}"));
+                }
+            }
             // Item 3: vigia/heartbeat do estado de voz.
             iniciar_vigia_voz(handle.clone());
             // Item 7: daqui p/ frente, nada derruba o app —
@@ -10865,6 +13594,29 @@ fn main() {
                 if let Err(e) = register_shortcuts(&handle, &cfg, None).1 {
                     log_diag(&handle, &format!("registro de atalhos no início falhou: {e}"));
                     eprintln!("FST desktop: {e}");
+                    // Item 20 (frente B): atalho gravado que
+                    // nao registrou na abertura (ocupado) nao
+                    // morre em silencio — aviso visivel
+                    // (notificacao se minimizado, dialogo se
+                    // janela na frente), config mantida p/
+                    // tentar de novo no proximo boot.
+                    let minimizada = ABERTURA_MINIMIZADA
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        && bandeja_viva(&handle);
+                    if minimizada {
+                        use tauri_plugin_notification::NotificationExt;
+                        let _ = handle.notification().builder()
+                            .title("FST — atalho não registrou")
+                            .body(format!(
+                                "{e} Confira em Configurações e escolha outra tecla se precisar."))
+                            .show();
+                    } else {
+                        mostrar_dialogo_informativo(
+                            &handle, "FST — atalho não registrou",
+                            &format!(
+                                "{e} Confira em Configurações e escolha outra tecla se precisar."),
+                            false);
+                    }
                 }
             });
             executar_sem_panico(&handle, "PTT de mouse/hook", || {
@@ -10906,24 +13658,12 @@ fn main() {
                                 "autostart (abertura minimizada, sem dialogo): {aviso}"));
                             return;
                         }
-                        use tauri_plugin_dialog::DialogExt;
-                        let mut dialogo = handle_aviso.dialog()
-                            .message(format!(
-                                "Aviso: {aviso}. Confira em Configurações \
-                                 (iniciar com o Windows) ou abra o app \
-                                 manualmente no próximo boot."))
-                            .title("FST — iniciar com o Windows");
-                        if let Some(main) =
-                            handle_aviso.get_webview_window("main")
-                        {
-                            if main.is_visible().unwrap_or(false)
-                                && !main.is_minimized()
-                                    .unwrap_or(false)
-                            {
-                                dialogo = dialogo.parent(&main);
-                            }
-                        }
-                        dialogo.blocking_show();
+                        mostrar_dialogo_informativo(
+                            &handle_aviso,
+                            "FST — iniciar com o Windows",
+                            &format!(
+                                "Aviso: {aviso}. Confira em Configurações (iniciar com o Windows) ou abra o app manualmente no próximo boot."),
+                            false);
                     });
                 }
             });
@@ -10987,13 +13727,31 @@ fn main() {
                         true, std::sync::atomic::Ordering::SeqCst);
                 }
             }
+            // Item 35 (frente B): geometria das configuracoes
+            // persiste igual a principal (agenda 1s quieto).
+            if window.label() == "config"
+                && matches!(event, WindowEvent::Resized(_)
+                    | WindowEvent::Moved(_)
+                    | WindowEvent::ScaleFactorChanged { .. })
+            {
+                agendar_salvar_janela(window.app_handle());
+            }
             // Item 21: minimo acompanha o monitor (principal e
             // configuracoes) ao mover/trocar de escala.
             if matches!(event, WindowEvent::Moved(_)
                 | WindowEvent::Resized(_)
                 | WindowEvent::ScaleFactorChanged { .. })
             {
-                ajustar_minimo_janela(window);
+                // Tag #128: on_window_event entrega &Window,
+                // nao &WebviewWindow (E0308 quebrava o cargo
+                // test no CI). Busca a WebviewWindow pelo
+                // rotulo e ajusta nela.
+                if let Some(webview) = window
+                    .app_handle()
+                    .get_webview_window(window.label())
+                {
+                    ajustar_minimo_janela(&webview);
+                }
             }
             // Fechar as configuracoes encerra qualquer captura:
             // atalhos restaurados no Destroyed, fora da thread
@@ -11003,10 +13761,29 @@ fn main() {
             // confirmacao em vez de descartar em silencio.
             if window.label() == "config" {
                 if let WindowEvent::CloseRequested { api, .. } = event {
+                    // Item 21 (frente B): confirmacao de descarte
+                    // vale p/ UM fechamento so — consumida aqui,
+                    // em todo caminho. Antes a flag vazava p/ o
+                    // proximo fechamento se o close() confirmado
+                    // falhasse/nao achasse a janela (fechava sem
+                    // confirmar com edicao nova pendente).
+                    let fechar_confirmado = CONFIG_FECHAR_CONFIRMADO
+                        .swap(false, std::sync::atomic::Ordering::SeqCst);
+                    // Item 35 (frente B): geometria dos ultimos
+                    // instantes gravada ja (foto aqui, escrita
+                    // fora da principal, igual a principal).
+                    let foto_config = capturar_geometria_rotulo(
+                        window.app_handle(), "config");
+                    if let Some(foto_config) = foto_config {
+                        let app_config = window.app_handle().clone();
+                        std::thread::spawn(move || {
+                            salvar_geometria_config_snapshot(
+                                &app_config, foto_config);
+                        });
+                    }
                     if config_com_alteracoes_pendentes(
                         window.app_handle())
-                        && !CONFIG_FECHAR_CONFIRMADO
-                            .load(std::sync::atomic::Ordering::SeqCst)
+                        && !fechar_confirmado
                     {
                         api.prevent_close();
                         if !CONFIG_CONFIRMACAO_ABERTA.swap(
@@ -11023,10 +13800,25 @@ fn main() {
                                     CONFIG_FECHAR_CONFIRMADO.store(
                                         true,
                                         std::sync::atomic::Ordering::SeqCst);
-                                    if let Some(config) =
-                                        app.get_webview_window("config")
-                                    {
-                                        let _ = config.close();
+                                    // Item 21 (frente B): close()
+                                    // que falha/nao acha a janela
+                                    // limpa a flag — ela nao vaza
+                                    // p/ o proximo fechamento.
+                                    match app.get_webview_window("config") {
+                                        Some(config) => {
+                                            if let Err(e) = config.close() {
+                                                CONFIG_FECHAR_CONFIRMADO.store(
+                                                    false,
+                                                    std::sync::atomic::Ordering::SeqCst);
+                                                log_diag(&app, &format!(
+                                                    "fechar configuracoes apos confirmar descarte falhou: {e}"));
+                                            }
+                                        }
+                                        None => {
+                                            CONFIG_FECHAR_CONFIRMADO.store(
+                                                false,
+                                                std::sync::atomic::Ordering::SeqCst);
+                                        }
                                     }
                                 }
                             });
@@ -11060,15 +13852,34 @@ fn main() {
                     // reesconde a janela.
                     if ABERTURA_MINIMIZADA
                         .load(std::sync::atomic::Ordering::SeqCst)
-                        && JANELA_DESFOCADA_NA_ABERTURA
+                        && (JANELA_DESFOCADA_NA_ABERTURA
                             .load(std::sync::atomic::Ordering::SeqCst)
+                            // Item 33 (frente B): foco que chega
+                            // depois da graca da criacao (clique
+                            // na janela que apareceu) tambem e
+                            // uso, mesmo sem desfocar antes.
+                            || ABERTURA_INSTANTE.get()
+                                .map(|t| t.elapsed()
+                                    > std::time::Duration::from_secs(5))
+                                .unwrap_or(false))
                     {
                         ABERTURA_USUARIO_USOU.store(
                             true, std::sync::atomic::Ordering::SeqCst);
                         ABERTURA_MINIMIZADA.store(
                             false, std::sync::atomic::Ordering::SeqCst);
                     }
-                    limpar_aviso_bandeja(window.app_handle());
+                    // Item 7 (frente B): foco fora da tela
+                    // (Alt-Tab com monitor que saiu) reposiciona
+                    // e so limpa a mencao se ficou visivel.
+                    if let Some(main) = window
+                        .app_handle().get_webview_window("main")
+                    {
+                        if garantir_janela_na_tela(
+                            window.app_handle(), &main)
+                        {
+                            limpar_aviso_bandeja(window.app_handle());
+                        }
+                    }
                     // Voltou p/ a janela (inclusive restaurar da barra
                     // de tarefas, sem passar pelo show_main): aviso de
                     // atualização adiado pode aparecer agora — se
@@ -11116,11 +13927,26 @@ fn main() {
                     {
                         FechamentoPrincipal::EsconderBandeja => {
                             api.prevent_close();
-                            let _ = window.hide();
+                            // Item 21 (frente B): hide() conferido
+                            // — falhando, minimiza p/ a barra
+                            // (alcancavel) em vez de fingir que
+                            // escondeu; minimizando tambem falha,
+                            // janela fica visivel e o log diz.
+                            if let Err(e) = window.hide() {
+                                log_diag(window.app_handle(), &format!(
+                                    "fechar p/ bandeja: esconder falhou: {e}; minimizando"));
+                                if let Err(e2) = window.minimize() {
+                                    log_diag(window.app_handle(), &format!(
+                                        "fechar p/ bandeja: minimizar tambem falhou: {e2}; janela segue visivel"));
+                                }
+                            }
                         }
                         FechamentoPrincipal::MinimizarBarra => {
                             api.prevent_close();
-                            let _ = window.minimize();
+                            if let Err(e) = window.minimize() {
+                                log_diag(window.app_handle(), &format!(
+                                    "fechar sem bandeja: minimizar falhou: {e}; janela segue visivel"));
+                            }
                             log_diag(window.app_handle(),
                                 "fechar sem bandeja viva: janela minimizada p/ a barra de tarefas");
                             use tauri_plugin_notification::NotificationExt;
@@ -11164,7 +13990,11 @@ fn main() {
         .invoke_handler({
             // Item 29: teto de payload antes de desserializar
             // os argumentos de qualquer comando.
-            let handler = tauri::generate_handler![
+            // Tag #128: sem a anotacao, o generate_handler
+            // nao inferia o Runtime (E0282) e o cargo test
+            // do Windows nao compilava.
+            let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool =
+                tauri::generate_handler![
                 get_config,
                 save_config,
                 connect,
@@ -11173,7 +14003,9 @@ fn main() {
                 set_voice_state,
                 verificar_atualizacao_agora,
                 avisar_bandeja,
-                suspender_atalhos_globais
+                suspender_atalhos_globais,
+                confirmar_ptt_pagina,
+                registrar_gesto_usuario
             ];
             move |invoke| {
                 if !payload_ipc_ok(
@@ -11181,6 +14013,14 @@ fn main() {
                     invoke.message.payload(),
                 ) {
                     invoke.resolver.reject("payload grande demais");
+                    return true;
+                }
+                // Item 44: teto conjunto de TODOS os
+                // comandos no Rust, mesmo via
+                // __TAURI_INTERNALS__ direto.
+                if !orcamento_comando_ok(invoke.message.command()) {
+                    invoke.resolver.reject(
+                        "orcamento de comandos do aplicativo esgotado; tente em alguns segundos");
                     return true;
                 }
                 handler(invoke)
@@ -11255,7 +14095,7 @@ fn main() {
                     // ele decidir em vez de abrir outro (item
                     // 16); se ainda sujo depois, confirma aqui.
                     loop {
-                        if !config_com_alteracoes_pendentes(&app) {
+                        if !alteracoes_pendentes_alguma_janela(&app) {
                             break;
                         }
                         if CONFIG_CONFIRMACAO_ABERTA.load(
@@ -11357,6 +14197,10 @@ mod testes {
             window_phys_h: None,
             window_max_x: None,
             window_max_y: None,
+            config_width: None,
+            config_height: None,
+            config_x: None,
+            config_y: None,
         }
     }
 
@@ -12078,7 +14922,7 @@ mod testes {
         // Item 9: desligar sem elevacao com HKLM sobrando avisa.
         let entrada = |hive: &'static str, nome: &'static str,
                        comando: &str| EntradaAutostart {
-            hive, nome, comando: comando.into(),
+            hive, nome, comando: comando.into(), tipo: REG_SZ_TIPO,
         };
         let so_hklm = EntradasAutostart { lista: vec![
             entrada("HKLM", "FST", "\"C:\\FST\\fst.exe\" --minimized"),
@@ -12319,6 +15163,9 @@ mod testes {
                 nome_pedido: nome.into(), hash_url: hash,
                 inicio: std::time::Instant::now(),
                 vaga_ocupada: true,
+                pasta_tipo: "downloads",
+                reserva_bytes: 0,
+                placeholder_modificado: None,
             }
         };
         let registros = vec![
@@ -12460,8 +15307,64 @@ mod testes {
     fn status_verificacao_codigos_30() {
         assert_eq!(StatusVerificacao::RateLimit.codigo(), "rate-limit");
         assert_eq!(StatusVerificacao::Falha.codigo(), "falha");
-        assert_eq!(StatusVerificacao::Pendente.codigo(), "pendente");
         assert_eq!(StatusVerificacao::Adiada.codigo(), "adiada");
+        // Item 23 (2.38.0): codigos honestos -- o antigo
+        // "pendente" misturava oferta adiada sem download com
+        // baixada aguardando instalar, e o rate-limit de 5s
+        // da tela local dizia "alguns minutos".
+        assert_eq!(StatusVerificacao::RateLimitCurto.codigo(),
+            "rate-limit-curto");
+        assert_eq!(StatusVerificacao::AguardandoAviso.codigo(),
+            "aguardando-aviso");
+        assert_eq!(StatusVerificacao::BaixadaAguardando.codigo(),
+            "baixada-aguardando");
+        assert_eq!(StatusVerificacao::BaixadaAguardandoVoz.codigo(),
+            "baixada-aguardando-voz");
+        assert_eq!(StatusVerificacao::SemAtualizacao.codigo(),
+            "sem-atualizacao");
+        assert_eq!(StatusVerificacao::Instalando.codigo(),
+            "instalando");
+        assert_eq!(StatusVerificacao::JaAberta.codigo(),
+            "ja-aberta");
+    }
+
+    #[test]
+    fn progresso_download_clamp_e_cancelar_14() {
+        // Item 14 (2.38.0): progresso nunca passa de 100%
+        // (total menor que o baixado em redirect/resume) e
+        // total desconhecido nao inventa porcentagem.
+        assert_eq!(progresso_download_pct(0, 0), 0);
+        assert_eq!(progresso_download_pct(50, 0), 0);
+        assert_eq!(progresso_download_pct(0, 200), 0);
+        assert_eq!(progresso_download_pct(50, 200), 25);
+        assert_eq!(progresso_download_pct(200, 200), 100);
+        assert_eq!(progresso_download_pct(300, 200), 100);
+        assert_eq!(progresso_download_pct(u64::MAX, 200), 100);
+        // Sem download em andamento, cancelar nao arma nada
+        // (o proximo download nao nasce cancelado).
+        assert!(!cancelar_download_atualizacao());
+    }
+
+    #[test]
+    fn titulo_sujo_e_configuracoes_3_5() {
+        // Item 5 (2.38.0): o contrato do descarte le o titulo;
+        // so o prefixo exato marca alteracao pendente.
+        assert!(titulo_sujo("• FST — Configurações do aplicativo"));
+        assert!(!titulo_sujo("FST — Configurações do aplicativo"));
+        assert!(!titulo_sujo("FST - Discord caseiro"));
+        assert!(!titulo_sujo(""));
+        // Item 3 (2.38.0): --configuracoes pede a janela de
+        // Configuracoes e vence o --minimized na segunda
+        // abertura (pedido explicito nao fica escondido).
+        let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(abertura_pede_configuracoes(&v(&["--configuracoes"])));
+        assert!(!abertura_pede_configuracoes(&v(&["--minimized"])));
+        assert!(!abertura_pede_configuracoes(&v(&[])));
+        assert!(segunda_abertura_deve_mostrar(
+            &v(&["--minimized", "--configuracoes"])));
+        // O sinal da tela local nao vaza segredo no log de args.
+        let limpo = sanitizar_args_log(&v(&["--configuracoes"]));
+        assert!(limpo.contains("--configuracoes"));
     }
 
     #[test]
@@ -12471,6 +15374,10 @@ mod testes {
             geracao: 0,
             main_ate: None,
             config_ate: None,
+            main_desde: None,
+            config_desde: None,
+            main_bloqueado_ate: None,
+            config_bloqueado_ate: None,
             pendente_main: None,
             pendente_config: Some((true, 5)),
             maior_gen_pedido: 5,
@@ -12495,5 +15402,308 @@ mod testes {
         estado.cancelar_pendente("config");
         assert_eq!(estado.pendente_config, None);
         assert_eq!(estado.aplicada_gen, 5);
+    }
+
+    #[test]
+    fn frente_b_reposicao_fora_da_tela_7() {
+        let areas = [(0.0, 0.0, 1920.0, 1040.0)];
+        // Monitor que saiu: janela inteira fora -> centro da
+        // area principal.
+        let (x, y, w, h) = reposicao_janela_fora_da_tela(
+            3000.0, 200.0, 800.0, 600.0, &areas).unwrap();
+        assert_eq!((w, h), (800.0, 600.0));
+        assert!(x >= 0.0 && x + w <= 1920.0);
+        assert!(y >= 0.0 && y + h <= 1040.0);
+        // Parcialmente fora: clamp p/ caber inteira.
+        let (x, y, _, _) = reposicao_janela_fora_da_tela(
+            1800.0, 900.0, 800.0, 600.0, &areas).unwrap();
+        assert_eq!((x, y), (1120.0, 440.0));
+        // Ja dentro: nao mexe.
+        let (x, y, w, h) = reposicao_janela_fora_da_tela(
+            100.0, 100.0, 800.0, 600.0, &areas).unwrap();
+        assert_eq!((x, y, w, h), (100.0, 100.0, 800.0, 600.0));
+        // Sem areas legiveis: nao condena.
+        assert!(reposicao_janela_fora_da_tela(
+            3000.0, 0.0, 800.0, 600.0, &[]).is_none());
+    }
+
+    #[test]
+    fn frente_b_ptt_pagina_confirmacao_9_18() {
+        // Confirmado igual: nao reenvia.
+        assert!(!decidir_reenvio_ptt_pagina(
+            false, Some(false), 0, None));
+        // Desejado sem confirmacao: envia ja.
+        assert!(decidir_reenvio_ptt_pagina(
+            true, None, 0, None));
+        // Soltou perdido (confirmado apertado, desejado
+        // solto): reenvia apos a espera.
+        assert!(!decidir_reenvio_ptt_pagina(
+            false, Some(true), 1, Some(100)));
+        assert!(decidir_reenvio_ptt_pagina(
+            false, Some(true), 1, Some(10_000)));
+        // Teto de tentativas: desiste ate reconciliar.
+        assert!(!decidir_reenvio_ptt_pagina(
+            false, Some(true), PTT_PAGINA_TETO_TENTATIVAS,
+            Some(60_000)));
+        // Espera dobra com teto.
+        assert_eq!(espera_reenvio_ptt_pagina(0), 300);
+        assert_eq!(espera_reenvio_ptt_pagina(1), 600);
+        assert_eq!(espera_reenvio_ptt_pagina(99), 4800);
+        // Combinado: soltar uma fonte mantem a outra (18).
+        assert!(ptt_combinado(true, false));
+        assert!(ptt_combinado(false, true));
+        assert!(!ptt_combinado(false, false));
+    }
+
+    #[test]
+    fn frente_b_atalho_reversao_e_duplicado_20() {
+        // Novo ocupado sem fallback: reverte p/ anterior.
+        assert_eq!(
+            decidir_reversao_atalho("F9", "F10", Some(1), &[], true),
+            Some("F10".to_string()));
+        // Sem anterior: limpa em vez de gravar morto.
+        assert_eq!(
+            decidir_reversao_atalho("F9", "", None, &[], true),
+            Some(String::new()));
+        // Abertura (sem antigo): mantem p/ tentar de novo.
+        assert_eq!(
+            decidir_reversao_atalho("F9", "", None, &[], false),
+            None);
+        // Mesmo texto (restauracao): nao reverte.
+        assert_eq!(
+            decidir_reversao_atalho("F9", "F9", Some(1), &[], true),
+            None);
+        // Anterior ja pego por outra funcao: nao duplica.
+        assert_eq!(
+            decidir_reversao_atalho("F9", "F10", Some(1), &[1], true),
+            None);
+        // Duplicado detectado entre funcoes, vazio nao conta.
+        assert!(atalho_duplicado("F9", "F9", "").is_some());
+        assert!(atalho_duplicado("F9", "", "F10").is_none());
+        assert!(atalho_duplicado("", "", "").is_none());
+    }
+
+    #[test]
+    fn frente_b_numpad_equal_vk_31() {
+        assert_eq!(vk_do_codigo_tecla("NumpadEqual"), Some(0x92));
+    }
+
+    #[test]
+    fn frente_b_uso_na_abertura_33() {
+        // Lendo focada sem input ha 16s/60s: uso, nao
+        // reesconde.
+        assert!(uso_na_abertura(false, false, true, Some(16)));
+        assert!(uso_na_abertura(false, false, true, Some(60)));
+        // Focada e idle alem de 120s: intocada, reesconde.
+        assert!(!uso_na_abertura(false, false, true, Some(121)));
+        // Input em outro programa sem foco: nao e uso dela.
+        assert!(!uso_na_abertura(false, false, false, Some(5)));
+        // Marcador/flag valem sozinhos.
+        assert!(uso_na_abertura(false, true, false, None));
+        assert!(uso_na_abertura(true, false, false, None));
+    }
+
+    #[test]
+    fn frente_b_vigia_nomes_e_remetente_34() {
+        let a = nomes_vigia("C:\\Apps\\FST\\fst-desktop.exe");
+        let b = nomes_vigia("c:/apps/fst/fst-desktop.exe");
+        assert_eq!(a, b);
+        let c = nomes_vigia("C:\\Outro\\fst-desktop.exe");
+        assert_ne!(a, c);
+        assert!(a.0.starts_with("FstTaskbarWatcher-"));
+        // Remetente: outra instancia do mesmo exe passa;
+        // proprio/zero/outra imagem nao.
+        assert!(remetente_vigia_valido(200, 100, Some(true)));
+        assert!(!remetente_vigia_valido(100, 100, Some(true)));
+        assert!(!remetente_vigia_valido(0, 100, Some(true)));
+        assert!(!remetente_vigia_valido(200, 100, Some(false)));
+        assert!(!remetente_vigia_valido(200, 100, None));
+    }
+
+    #[test]
+    fn frente_c_download_bytes_e_gesto_10_11() {
+        // Orcamento de bytes: minuto e sessao.
+        let mib = 1024 * 1024;
+        let eventos = vec![(1u64, 1000u64, 200 * mib)];
+        assert!(download_bytes_cabe(&eventos, 200 * mib, 1000, 16 * mib));
+        assert!(!download_bytes_cabe(&eventos, 200 * mib, 1000, 100 * mib));
+        // Evento fora do minuto nao conta no minuto, mas a
+        // sessao continua contando.
+        assert!(download_bytes_cabe(&eventos, 200 * mib, 2000, 100 * mib));
+        assert!(!download_bytes_cabe(
+            &[], DOWNLOAD_BYTES_SESSAO, 1000, 1));
+        // Reserva: data: pelo tamanho, blob/http estimativa.
+        let data: tauri::Url =
+            "data:text/plain;base64,QUJD".parse().unwrap();
+        assert!(reserva_bytes_download(&data) <= 64);
+        let blob: tauri::Url =
+            "blob:https://exemplo.com/abc".parse().unwrap();
+        assert_eq!(reserva_bytes_download(&blob),
+            DOWNLOAD_RESERVA_ESTIMADA);
+    }
+
+    #[test]
+    fn frente_c_externo_sem_gesto_17() {
+        let mut estado = EstadoExternos {
+            com_gesto: Vec::new(), sem_gesto: Vec::new(),
+            sem_gesto_sessao: 0, bloqueado_ate: 0,
+            recusas_seguidas: 0,
+        };
+        // Sem gesto: 2/min, depois backoff.
+        assert!(externo_decidir(&mut estado, 1000, false));
+        assert!(externo_decidir(&mut estado, 1001, false));
+        assert!(!externo_decidir(&mut estado, 1002, false));
+        assert!(estado.bloqueado_ate > 1002);
+        // Com gesto nao e afetado pelo bloqueio sem gesto.
+        assert!(externo_decidir(&mut estado, 1003, true));
+        // Teto de sessao sem gesto.
+        estado.bloqueado_ate = 0;
+        estado.sem_gesto.clear();
+        estado.sem_gesto_sessao = EXTERNO_SEM_GESTO_SESSAO;
+        assert!(!externo_decidir(&mut estado, 5000, false));
+    }
+
+    #[test]
+    fn frente_c_suspensao_teto_continuo_12() {
+        let desde = std::time::Instant::now();
+        let prazo = prazo_suspensao(desde, desde).unwrap();
+        assert_eq!(prazo.duration_since(desde).as_secs(),
+            ATALHOS_SUSPENSAO_TETO_SECS);
+        // Perto do teto continuo, renovacao nao passa dele.
+        let quase = desde + std::time::Duration::from_secs(
+            SUSPENSAO_TETO_CONTINUO_SECS - 10);
+        let prazo = prazo_suspensao(quase, desde).unwrap();
+        assert_eq!(prazo.duration_since(desde).as_secs(),
+            SUSPENSAO_TETO_CONTINUO_SECS);
+        // No teto: sem prazo (vigia restaura + resfriamento).
+        let no_teto = desde + std::time::Duration::from_secs(
+            SUSPENSAO_TETO_CONTINUO_SECS);
+        assert!(prazo_suspensao(no_teto, desde).is_none());
+    }
+
+    #[test]
+    fn frente_c_presenca_sessao_e_rate_15_41() {
+        let saida = "\"LostArk.exe\",\"100\",\"Console\",\"1\",\"1.000 K\",\"Running\",\"PC\\\\rafael\",\"0:00:01\",\"Lost Ark\"\n\
+                     \"RustClient.exe\",\"200\",\"RDP-Tcp#1\",\"2\",\"1.000 K\",\"Running\",\"PC\\\\outro\",\"0:00:01\",\"Rust, o jogo\"\n\
+                     \"dota2.exe\",\"300\",\"Console\",\"1\",\"1.000 K\",\"Running\",\"PC\\\\rafael\",\"0:00:01\",\"Dota\"\n\
+                     \"sem-sessao.exe\",\"400\"";
+        assert_eq!(processos_da_sessao(saida, 1),
+            vec!["lostark.exe".to_string(), "dota2.exe".to_string()]);
+        assert_eq!(processos_da_sessao(saida, 2),
+            vec!["rustclient.exe".to_string()]);
+        let agora = std::time::Instant::now();
+        assert!(rechecagem_presenca_aceita(None, agora, false));
+        assert!(!rechecagem_presenca_aceita(Some(agora), agora, false));
+        assert!(rechecagem_presenca_aceita(Some(agora), agora, true));
+        let depois = agora + std::time::Duration::from_secs(
+            PRESENCA_RECHECAGEM_MIN_SECS);
+        assert!(rechecagem_presenca_aceita(Some(agora), depois, false));
+    }
+
+    #[test]
+    fn frente_c_autostart_tipo_30() {
+        // Expansao %VAR% pura.
+        assert_eq!(expandir_variaveis_ambiente(
+            "\"%APPDATA%\\\\FST\\\\fst.exe\" --minimized",
+            |n| (n == "APPDATA").then(|| "C:\\\\Users\\\\x".to_string())),
+            "\"C:\\\\Users\\\\x\\\\FST\\\\fst.exe\" --minimized");
+        assert_eq!(expandir_variaveis_ambiente("%NADA%\\\\a", |_| None),
+            "%NADA%\\\\a");
+        // Manual EXPAND_SZ atual nao e velha; manual nao-atual
+        // nao e apagavel (vai p/ manuais_nao_atuais).
+        let entradas = EntradasAutostart { lista: vec![
+            EntradaAutostart { hive: "HKCU", nome: "FST",
+                comando: "\"C:\\\\FST\\\\fst.exe\" --minimized".into(),
+                tipo: REG_EXPAND_SZ_TIPO },
+            EntradaAutostart { hive: "HKCU", nome: "fst-desktop",
+                comando: "\"C:\\\\Velho\\\\fst.exe\" --minimized".into(),
+                tipo: REG_EXPAND_SZ_TIPO },
+            EntradaAutostart { hive: "HKLM", nome: "FST",
+                comando: String::new(), tipo: 3 },
+        ]};
+        assert!(entradas.tem_atual("C:\\\\FST\\\\fst.exe"));
+        assert!(entradas.velhas("C:\\\\FST\\\\fst.exe").is_empty());
+        assert_eq!(
+            entradas.manuais_nao_atuais("C:\\\\FST\\\\fst.exe").len(), 2);
+        let aviso = divergencia_autostart(
+            true, Some(true), &entradas, "C:\\\\FST\\\\fst.exe")
+            .expect("aviso manual");
+        assert!(aviso.contains("manual"));
+        assert!(aviso.contains("preservei"));
+    }
+
+    #[test]
+    fn frente_c_log_coalesce_e_mascara_37_38() {
+        let agora = std::time::Instant::now();
+        let mut estado = EstadoLogCoalescido {
+            recentes: Vec::new(), fichas: 2.0,
+            ultimo_refill: Some(agora), suprimidas_rate: 0,
+        };
+        assert!(decidir_linha_log(&mut estado, "entrou em voz", agora)
+            .is_some());
+        // Repetida e alternada dentro da janela: suprimidas.
+        assert!(decidir_linha_log(&mut estado, "entrou em voz", agora)
+            .is_none());
+        assert!(decidir_linha_log(&mut estado, "saiu de voz", agora)
+            .is_some());
+        assert!(decidir_linha_log(&mut estado, "entrou em voz", agora)
+            .is_none());
+        // Linha distinta sem ficha: rate suprime com contagem.
+        assert!(decidir_linha_log(&mut estado, "outra coisa", agora)
+            .is_none());
+        assert_eq!(estado.suprimidas_rate, 1);
+        // Mascaras: tunel e caminho pessoal.
+        let mascarado = mascarar_log(
+            "capability p/ https://palavra-secreta-abc.trycloudflare.com \
+             destino C:\\\\Users\\\\rafael\\\\Downloads\\\\foto.png");
+        assert!(!mascarado.contains("palavra-secreta"));
+        assert!(mascarado.contains("***.trycloudflare.com"));
+        assert!(!mascarado.contains("rafael"));
+        assert!(mascarado.contains("Downloads"));
+    }
+
+    #[test]
+    fn frente_c_download_conferido_nome_pasta_39_40_42() {
+        let t0 = std::time::SystemTime::UNIX_EPOCH;
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        // Placeholder intacto nao e arquivo conferido.
+        assert!(!arquivo_download_conferido(0, Some(t0), Some(t0)));
+        assert!(!arquivo_download_conferido(0, None, Some(t0)));
+        // Vazio reescrito e conteudo real passam.
+        assert!(arquivo_download_conferido(0, Some(t1), Some(t0)));
+        assert!(arquivo_download_conferido(10, Some(t0), Some(t0)));
+        // Nome: zero-width/bidi fora, curto.
+        let nome = nome_download_exibicao(
+            "foto\u{200b}\u{202e}gnp.exe");
+        assert!(!nome.contains('\u{200b}'));
+        assert!(!nome.contains('\u{202e}'));
+        let longo = nome_download_exibicao(&"a".repeat(500));
+        assert!(longo.chars().count() <= 120);
+        assert_eq!(texto_pasta_download("downloads"),
+            "na pasta de downloads");
+        assert!(texto_pasta_download("configuracao")
+            .contains("configuração"));
+        assert!(texto_pasta_download("atual").contains("atual"));
+    }
+
+    #[test]
+    fn frente_c_health_json_e_custo_comando_44_45() {
+        assert!(corpo_health_ok("{\"status\":\"ok\"}"));
+        assert!(corpo_health_ok(" { \"status\" : \"ok\" } "));
+        assert!(!corpo_health_ok("{\"status\":\"o k\"}"));
+        assert!(!corpo_health_ok("{\"status\":\"ok\",\"x\":1}"));
+        assert!(!corpo_health_ok("{\"status\":true}"));
+        assert!(!corpo_health_ok("ok"));
+        // Todo comando conhecido tem custo; escrita pesa mais.
+        for comando in ["get_config", "save_config", "connect",
+            "set_global_shortcuts", "set_game_presence",
+            "set_voice_state", "verificar_atualizacao_agora",
+            "avisar_bandeja", "suspender_atalhos_globais",
+            "confirmar_ptt_pagina", "registrar_gesto_usuario"]
+        {
+            assert!(custo_comando_ipc(comando) > 0.0, "{comando}");
+        }
+        assert!(custo_comando_ipc("save_config")
+            > custo_comando_ipc("get_config"));
     }
 }

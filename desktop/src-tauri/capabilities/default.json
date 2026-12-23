@@ -12,6 +12,7 @@
     "allow-connect",
     "allow-verificar-atualizacao-agora",
     "allow-suspender-atalhos-globais",
+    "allow-registrar-gesto-usuario",
     "core:app:allow-version"
   ]
 }

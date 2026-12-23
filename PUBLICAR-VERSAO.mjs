@@ -46,6 +46,7 @@ const PUBLICAVEIS_EXATOS = new Set([
   ".dockerignore", ".gitattributes", ".gitignore", ".nvmrc",
   ".github/workflows/publicar-app.yml", ".github/dependabot.yml",
   ".github/scripts/smoke-instalador.ps1",
+  ".github/scripts/smoke-updater-e2e.ps1", "NOVIDADES.md",
   "Caddyfile", "Cargo.lock", "Cargo.toml", "Dockerfile",
   "INICIAR-COM-LINK.bat", "INICIAR.bat", "PREPARAR-GITHUB.bat",
   "PUBLICAR-ATUALIZACAO.bat", "PUBLICAR-LINK.ps1",
@@ -141,8 +142,22 @@ function conteudoSuspeito(rel, buf) {
   }
   // Binario NAO pula o resto da varredura (item 41): token/senha
   // colado num .png/.ico/.wasm ia p/ o repo publico sem ninguem ver.
-  if (/TAURI_SIGNING_PRIVATE_KEY\s*[:=]\s*["']?(?!\$\{\{)([^\s"']{8,})/.test(texto)) {
+  // Valor lido de arquivo/variavel (smoke E2E com chave sintetica
+  // gerada no job: "= Get-Content -Raw $chave") nao e segredo
+  // gravado; literal de verdade barra. Idem senha vazia abaixo.
+  for (const m of texto.matchAll(
+      /TAURI_SIGNING_PRIVATE_KEY(?!_PASSWORD)\s*[:=]\s*["']?([^\s"']{8,})/g)) {
+    const valor = m[1];
+    if (/^(\$|Get-Content|\$\{\{|process\.env|os\.environ)/.test(valor)) {
+      continue;
+    }
     return "valor de TAURI_SIGNING_PRIVATE_KEY gravado";
+  }
+  for (const m of texto.matchAll(
+      /TAURI_SIGNING_PRIVATE_KEY_PASSWORD\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|([^\s"']+))/g)) {
+    const valor = m[1] ?? m[2] ?? m[3] ?? "";
+    if (valor.length < 4 || /^(\$|Get-Content|\$\{\{)/.test(valor)) continue;
+    return "senha da chave de assinatura gravada";
   }
   // TURN dummy do CI (64 zeros no workflow) nao e segredo; valor
   // literal de verdade barra em QUALQUER formato (item 21: so
@@ -279,8 +294,7 @@ function conteudoSuspeito(rel, buf) {
     [/\bpypi-[A-Za-z0-9_-]{30,}\b/, "token do PyPI"],
     [/(?:authtoken|api[_-]?token|cloudflare[_-]?api[_-]?token)\s*[:=]\s*["']?[A-Za-z0-9_-]{32,}/i,
      "token de servico (authtoken/api-token) gravado"],
-    [/TAURI_SIGNING_PRIVATE_KEY_PASSWORD\s*[:=]\s*["']?(?!\$\{\{)([^\s"']{4,})/,
-     "senha da chave de assinatura gravada"],
+
   ];
   for (const [re, motivo] of TOKENS) {
     if (re.test(textoSemPublico)) return motivo;
@@ -437,11 +451,17 @@ function validarEstruturaTauri(j) {
 // local. validar-updater (que o CI roda em tag/dispatch/main)
 // agora recusa o conf inseguro em vez de so conferir o
 // caminho feliz (pubkey/endpoint).
+// Frente C (2.38.0 item 43): CSP estreitada — img sem
+// data:, font/manifest so 'self', frame/worker/media
+// 'none'. connect/img http:/https: ficam: a prova do
+// servidor fala com origem arbitraria digitada/salva.
 const CSP_ESPERADA =
   "default-src 'self' tauri: http://tauri.localhost; " +
   "script-src 'self'; style-src 'self'; " +
-  "img-src 'self' data: blob: http: https:; " +
+  "img-src 'self' blob: http: https:; " +
   "connect-src 'self' tauri: http://tauri.localhost http: https:; " +
+  "font-src 'self'; media-src 'none'; frame-src 'none'; " +
+  "worker-src 'none'; manifest-src 'self'; " +
   "object-src 'none'; base-uri 'none'; form-action 'none'; " +
   "frame-ancestors 'none'";
 // WebView2 minimo (pos-2.36.0 item 25): sem minimum, runtime
@@ -470,7 +490,7 @@ const TAURI_CHAVES = {
   security: ["assetProtocol", "dangerousDisableAssetCspModification",
     "csp"],
   bundle: ["active", "targets", "icon", "createUpdaterArtifacts",
-    "windows"],
+    "publisher", "copyright", "windows"],
   bundleWindows: ["webviewInstallMode", "allowDowngrades",
     "minimumWebview2Version", "nsis"],
   nsis: ["installMode", "languages"],
@@ -522,16 +542,37 @@ function validarSegurancaTauri(j) {
       JSON.stringify(iconesEsperados)) {
     erro("bundle.icon divergente dos icones do app");
   }
-  // targets inclui nsis (o instalador que o updater entrega) e
-  // so targets conhecidos: sem nsis a release saia sem o
-  // artefato que o latest.json aponta.
-  const targetsConhecidos = ["nsis", "msi", "app", "dmg", "deb",
-    "rpm", "appimage"];
-  if (!j.bundle.targets.includes("nsis") ||
-      !j.bundle.targets.every((t) => targetsConhecidos.includes(t)) ||
-      new Set(j.bundle.targets).size !== j.bundle.targets.length) {
-    erro("bundle.targets sem nsis, com target desconhecido " +
-      "ou repetido");
+  // Item 26 (2.38.0): targets EXATO ["nsis"]. Antes target
+  // extra conhecido (msi/app/dmg/...) passava: o CI compilava
+  // artefato que ninguem assina/confere/publica e a release
+  // podia sair com instalador a mais (ou o smoke olhar o
+  // errado). O app e Windows/NSIS; target novo entra aqui de
+  // proposito, com smoke/assinatura proprios.
+  if (JSON.stringify(j.bundle.targets) !==
+      JSON.stringify(["nsis"])) {
+    erro("bundle.targets divergente de [\"nsis\"] (so o " +
+      "instalador NSIS que o updater entrega e a release assina)");
+  }
+  // Item 27 (2.38.0): metadados do executavel/instalador
+  // pinados. Sem publisher o Tauri usava o 2o elemento do
+  // identifier ("fst") como CompanyName e sem copyright o
+  // LegalCopyright saia vazio — Propriedades do arquivo sem
+  // dono. "FST" mantem a mesma chave de registro do NSIS
+  // (so muda a caixa do padrao) e o smoke confere os tres
+  // campos no exe instalado.
+  if (j.bundle.publisher !== "FST" ||
+      j.bundle.copyright !== "© FST") {
+    erro("bundle.publisher/copyright divergentes de " +
+      "\"FST\"/\"© FST\" (metadados do instalador/executavel)");
+  }
+  // Item 26 (2.38.0): endpoint repetido recusado. Duplicado
+  // passava (todos do mesmo repo) e o updater tentava o mesmo
+  // endereco duas vezes, mascarando endpoint de reserva que
+  // alguem achou que existia.
+  const endpoints = j.plugins.updater.endpoints;
+  if (!Array.isArray(endpoints) ||
+      new Set(endpoints).size !== endpoints.length) {
+    erro("plugins.updater.endpoints com endereco repetido");
   }
   if (j.app.withGlobalTauri !== false) {
     erro("withGlobalTauri nao esta desligado (pagina remota " +
@@ -609,11 +650,15 @@ function validarSegurancaTauri(j) {
   }
   const nsis = win.nsis || {};
   soChaves(nsis, TAURI_CHAVES.nsis, "bundle.windows.nsis");
+  // Item 26 (2.38.0): languages EXATO ["PortugueseBR"]. Antes
+  // qualquer lista bem formada passava — inclusive sem
+  // portugues, e o instalador abria em outro idioma p/ todo
+  // mundo sem ninguem conferir.
   if (nsis.installMode !== "currentUser" ||
-      !Array.isArray(nsis.languages) || !nsis.languages.length ||
-      !nsis.languages.every((l) =>
-        typeof l === "string" && /^[A-Za-z-]+$/.test(l))) {
-    erro("nsis divergente (installMode currentUser + linguagens)");
+      JSON.stringify(nsis.languages) !==
+        JSON.stringify(["PortugueseBR"])) {
+    erro("nsis divergente (installMode currentUser + " +
+      "languages [\"PortugueseBR\"])");
   }
 }
 // Conteudo das capabilities conferido (item 5): arquivo novo em
@@ -637,6 +682,9 @@ const CAPABILITIES_ESPERADAS = {
     permissions: ["allow-get-config", "allow-save-config",
       "allow-connect", "allow-verificar-atualizacao-agora",
       "allow-suspender-atalhos-globais",
+      // Frente C (2.38.0): gesto confiado do shim (clique
+      // p/ download/abertura externa); Rust confere origem.
+      "allow-registrar-gesto-usuario",
       "core:app:allow-version"],
   },
   // Sem remote-fst.json estatico (pos-2.34.1 item 10): sufixo
@@ -832,15 +880,14 @@ function tauriMigrado() {
   if (j.plugins.updater) {
     podar(j.plugins.updater, TAURI_CHAVES.updater);
   }
-  // Item 83/41: NSIS sempre presente (updater); target extra que
-  // o dono configurou nao e apagado pela migracao.
-  // Target desconhecido/repetido fora (item 5); nsis sempre.
-  const targetsValidos = [...new Set(
-    (Array.isArray(j.bundle.targets) ? j.bundle.targets : [])
-      .filter((t) => ["nsis", "msi", "app", "dmg", "deb",
-        "rpm", "appimage"].includes(t)))];
-  j.bundle.targets = targetsValidos.includes("nsis")
-    ? targetsValidos : [...targetsValidos, "nsis"];
+  // Item 26 (2.38.0): targets forcado p/ ["nsis"] — target
+  // extra nao sobrevive a migracao (o validarSegurancaTauri
+  // recusa o mesmo conteudo em tag manual; os dois caminhos
+  // convergem). Item 27: publisher/copyright pinados aqui
+  // tambem, preservando pubkey/endpoint/versao.
+  j.bundle.targets = ["nsis"];
+  j.bundle.publisher = "FST";
+  j.bundle.copyright = "© FST";
   // Pos-2.22 (44/45/46): o conf do Rafael NAO e sobrescrito pelo
   // pacote (tem a chave real), entao as decisoes de instalador/
   // seguranca sao aplicadas AQUI, na migracao, preservando
@@ -859,8 +906,7 @@ function tauriMigrado() {
   // migracao forca o seguro (withGlobalTauri ligado, CSP nula/
   // fraca, updater rebaixando e artefato de updater desligado
   // sobreviviam a cada reparar). Preserva pubkey/endpoint/
-  // versao/identidade e o que nao e seguranca (linguagens do
-  // NSIS, targets extras). windows=[] e nsis presente tambem
+  // versao/identidade. windows=[] e nsis presente tambem
   // sao estruturais (janela nasce em codigo; updater precisa).
   j.app.withGlobalTauri = false;
   if (!j.app.security || typeof j.app.security !== "object" ||
@@ -893,6 +939,12 @@ function tauriMigrado() {
   if (j.plugins.updater) {
     j.plugins.updater.requireSignedVersion = true;
     j.plugins.updater.allowDowngrades = false;
+    // Item 26 (2.38.0): endpoint repetido sai na migracao
+    // (o validador recusa duplicado em tag manual).
+    if (Array.isArray(j.plugins.updater.endpoints)) {
+      j.plugins.updater.endpoints =
+        [...new Set(j.plugins.updater.endpoints)];
+    }
   }
   const win = j.bundle.windows || {};
   for (const chave of Object.keys(win)) {
@@ -908,13 +960,11 @@ function tauriMigrado() {
   // de WebView2; o automatico segue barrado no updater.
   win.allowDowngrades = true;
   win.minimumWebview2Version = MINIMUM_WEBVIEW2_VERSION;
+  // Item 26 (2.38.0): languages forcado p/ ["PortugueseBR"]
+  // (lista divergente nao sobrevive; ver validarSegurancaTauri).
   win.nsis = {
     installMode: "currentUser",
-    languages: (win.nsis && Array.isArray(win.nsis.languages) &&
-      win.nsis.languages.length &&
-      win.nsis.languages.every((l) =>
-        typeof l === "string" && /^[A-Za-z-]+$/.test(l)))
-      ? win.nsis.languages : ["PortugueseBR"],
+    languages: ["PortugueseBR"],
   };
   j.bundle.windows = win;
   if (pubAntes && j.plugins?.updater?.pubkey !== pubAntes) {
@@ -972,6 +1022,10 @@ function preparar(modo, versao) {
   validarConfMigrado(tauri);
   if (modo === "versao") {
     if (!/^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$/.test(versao)) throw new Error(`Versao invalida: ${versao}`);
+    // Item 22 (2.38.0): novidades da versao exigidas JA no
+    // preparar (antes de gravar qualquer arquivo), nao so no
+    // latest-json do CI depois de compilar/assinar.
+    novidadesDaVersao(versao, true);
     // Modo versao e passo de publicacao: placeholder nao
     // passa aqui (so o reparar local tolera os dois lados).
     validarUpdaterConf(tauri, undefined, { permitirObsoleta: true });
@@ -1313,6 +1367,7 @@ const ARQUIVOS_OBRIGATORIOS = [
   // publicavel existente esta aqui.
   "rust-toolchain.toml", ".dockerignore", ".nvmrc",
   ".github/dependabot.yml", ".github/scripts/smoke-instalador.ps1",
+  ".github/scripts/smoke-updater-e2e.ps1", "NOVIDADES.md",
   "desktop/.gitignore",
   "desktop/README.md", "testes-logica.mjs",
   "testes-integracao.mjs", "web/rnnoise-worklet.js",
@@ -2316,6 +2371,45 @@ function prepararGithub(urlRepo, caminhoPub) {
   console.log(`Chave publica e endereco do GitHub (${dono}/${repo}) gravados e conferidos no app (updater + link atual).`);
 }
 
+// Item 22 (2.38.0): notas REAIS da versao, da secao
+// "## vX.Y.Z" do NOVIDADES.md (raiz). Antes o latest.json
+// levava texto generico fixo e o dialogo de atualizacao nao
+// dizia o que mudou. Teto p/ o dialogo nao virar parede de
+// texto; secao ausente/vazia barra a geracao e o preparar
+// versao (descobrir no CI, depois de assinar, era tarde).
+// Retomada de release antiga (sem NOVIDADES.md/secao) segue
+// aceita no conferirRelease com notes legadas nao vazias.
+const NOVIDADES_TETO = 4000;
+function novidadesDaVersao(versao, exigir = false) {
+  let texto = "";
+  try { texto = ler("NOVIDADES.md"); } catch { /* ausente */ }
+  const linhas = texto.split(/\r?\n/);
+  const inicio = linhas.findIndex((l) =>
+    l.trim() === `## v${versao}`);
+  let secao = null;
+  if (inicio >= 0) {
+    const resto = linhas.slice(inicio + 1);
+    const fim = resto.findIndex((l) => /^##\s/.test(l));
+    secao = (fim >= 0 ? resto.slice(0, fim) : resto)
+      .join("\n").trim();
+    if (!secao) secao = null;
+  }
+  if (!secao && exigir) {
+    throw new Error(
+      `NOVIDADES.md sem secao "## v${versao}" com as novidades ` +
+      "da versao; escreva a secao (o que mudou, em linguagem " +
+      "do usuario) antes de publicar — o dialogo de " +
+      "atualizacao mostra esse texto. Nada foi gravado/gerado.");
+  }
+  if (secao && secao.length > NOVIDADES_TETO) {
+    throw new Error(
+      `Secao "## v${versao}" do NOVIDADES.md tem ` +
+      `${secao.length} caracteres (teto ${NOVIDADES_TETO}); ` +
+      "resuma p/ o dialogo de atualizacao. Nada foi gerado.");
+  }
+  return secao;
+}
+
 function gerarLatestJson(versao, instalador, caminhoSig, donoRepo, saida) {
   if (!/^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$/.test(versao)) {
     throw new Error(`Versao invalida: ${versao}`);
@@ -2379,7 +2473,7 @@ function gerarLatestJson(versao, instalador, caminhoSig, donoRepo, saida) {
     fs.readFileSync(caminhoInstalador), instalador);
   const dados = {
     version: versao,
-    notes: "Nova versao do aplicativo FST. Quem ja tem o app recebe a atualizacao automatica ao abrir.",
+    notes: novidadesDaVersao(versao, true),
     pub_date: new Date().toISOString(),
     platforms: {
       "windows-x86_64": {
@@ -2430,13 +2524,21 @@ function conferirRelease(versao, donoRepo, pasta) {
     `https://github.com/${donoRepo}/releases/download/v${versao}/`,
   ].map((base) => base + encodeURIComponent(instalador));
   // item 27: pub_date valida e plausivel; so a plataforma
-  // windows; notes texto (latest adulterado nao promove)
+  // windows; notes texto (latest adulterado nao promove).
+  // Item 22 (2.38.0): notes nao vazias e dentro do teto; com
+  // secao no NOVIDADES.md, notes tem que ser EXATAMENTE ela
+  // (o que o gerarLatestJson grava) — notes trocadas/genericas
+  // nao promovem. Sem secao (release antiga retomada), notes
+  // legadas nao vazias seguem aceitas.
   const pubDate = Date.parse(latest.pub_date || "");
+  const novidades = novidadesDaVersao(versao);
   if (!Number.isFinite(pubDate) ||
       pubDate < Date.parse("2020-01-01T00:00:00Z") ||
       pubDate > Date.now() + 24 * 60 * 60 * 1000 ||
-      (latest.notes !== undefined &&
-        typeof latest.notes !== "string") ||
+      typeof latest.notes !== "string" ||
+      !latest.notes.trim() ||
+      latest.notes.length > NOVIDADES_TETO ||
+      (novidades !== null && latest.notes.trim() !== novidades) ||
       Object.keys(latest.platforms || {}).length !== 1) {
     throw new Error(
       "latest.json nao confere (pub_date/plataformas/notes); " +
@@ -2471,9 +2573,16 @@ function notasRelease(versao, saida) {
   if (!saida) {
     throw new Error("notas-release exige o arquivo de saida.");
   }
+  // Item 22 (2.38.0): novidades reais tambem na pagina da
+  // release (mesma secao do NOVIDADES.md que vai no
+  // latest.json); sem secao (release antiga), so instrucoes.
+  const novidades = novidadesDaVersao(versao);
   const texto = [
     `Nova versão do aplicativo FST (v${versao}). Quem já tem o app recebe a atualização automática ao abrir; o instalador abaixo é para a primeira instalação ou para recuperação manual.`,
     "",
+    ...(novidades
+      ? ["## Novidades", "", novidades, ""]
+      : []),
     MARCADOR_NOTAS_RELEASE,
     "## Instalação manual (Windows x86_64)",
     "",
