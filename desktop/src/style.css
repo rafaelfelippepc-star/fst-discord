@@ -11,8 +11,17 @@ h1 { margin: 0 0 4px; font-size: 28px; }
 #titulo-config:focus { outline: none; }
 h1 span { font-size: 15px; font-weight: normal; color: #b5bac1; }
 .sub { color: #b5bac1; margin: 0 0 20px; }
-/* Versao do app (item 23): discreta nas duas telas locais. */
-.versao-app { color: #b5bac1; font-size: 13px; margin: 0; }
+/* Versao do app (item 23): discreta nas duas telas locais.
+   Altura minima p/ o rotulo (placeholder/versao/nao
+   identificada, item 5) nao empurrar o layout ao preencher. */
+.versao-app { color: #b5bac1; font-size: 13px; margin: 0; min-height: 1.2em; }
+/* So p/ leitor de tela (item 27): anuncio da captura sem
+   mudar o visual Ônix/tela local. */
+.sr-only {
+  position: absolute; width: 1px; height: 1px; margin: -1px;
+  padding: 0; overflow: hidden; clip: rect(0 0 0 0);
+  clip-path: inset(50%); border: 0; white-space: nowrap;
+}
 h1 .versao-app { font-size: 13px; font-weight: normal; }
 section {
   background: #2b2d31; border: 1px solid #3f4147; border-radius: 10px;
@@ -52,7 +61,7 @@ button.primary { background: #5865f2; width: 100%; margin-top: 8px; }
 button.capture { min-width: 170px; font-family: Consolas, monospace; }
 button.capture.capturing { background: #5865f2; }
 label.check { display: flex; gap: 8px; align-items: center; padding: 6px 0; cursor: pointer; }
-#status { min-height: 20px; font-size: 14px; }
+#status { min-height: 20px; font-size: 14px; scroll-margin-block: 12px; }
 #status.ok { color: #57f287; }
 #status.erro { color: #ff7a7d; } /* 5,47:1 na secao, 6,54:1 no fundo (item 13) */
 

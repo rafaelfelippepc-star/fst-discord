@@ -730,26 +730,23 @@ struct LogHandle {
 }
 static LOG_HANDLE: Mutex<Option<LogHandle>> = Mutex::new(None);
 
-fn log_diag(app: &AppHandle, msg: &str) {
-    // Trava envenenada não pode derrubar quem chamou (hook do mouse etc.):
-    // segue com o conteúdo mesmo assim, é só um log.
-    let _trava = LOG_TRAVA.lock().unwrap_or_else(|e| e.into_inner());
-    use std::io::Write;
-    let msg = sanitizar_log(msg);
-    // Timestamp em cada linha (item 39): sem ele nao da p/
-    // correlacionar o log com o que aconteceu na tela.
-    // Segundos desde a epoch (UTC), sem dependencia nova.
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let linha = format!("[{secs}] {msg}\n");
-    let Ok(dir) = app.path().app_config_dir() else {
-        return;
-    };
+/// Nucleo da escrita do log (pos-2.37.0 item 37): UM handle e
+/// UMA rotacao p/ log_diag e p/ o log sem AppHandle
+/// (zerar_estado_voz a cada navegacao, segunda abertura).
+/// Antes o caminho sem app fazia open/close por linha e
+/// girava o arquivo por fora do handle aberto — no Windows o
+/// rename falhava (handle aberto) ou o handle seguia
+/// escrevendo no arquivo girado e as linhas sumiam do log
+/// atual. Quem chama ja segura LOG_TRAVA (ou o try_lock do
+/// caminho sem app).
+fn escrever_log_dir(dir: &std::path::Path, linha: &str) {
     let mut handle = LOG_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(h) = handle.as_mut() {
-        if std::time::Instant::now() >= h.proxima_conferencia {
+        // Handle de OUTRA pasta (caminho sem app divergindo do
+        // app_config_dir): fecha e reabre na pasta pedida.
+        if h.caminho.parent() != Some(dir) {
+            *handle = None;
+        } else if std::time::Instant::now() >= h.proxima_conferencia {
             h.proxima_conferencia = std::time::Instant::now() + std::time::Duration::from_secs(5);
             if !h.caminho.exists() {
                 *handle = None; // apagado na mao: reabre abaixo
@@ -757,7 +754,7 @@ fn log_diag(app: &AppHandle, msg: &str) {
         }
     }
     if handle.is_none() {
-        match abrir_log(&dir) {
+        match abrir_log(dir) {
             Some(f) => {
                 let inicial = f.metadata().map(|m| m.len()).unwrap_or(0);
                 *handle = Some(LogHandle {
@@ -771,6 +768,7 @@ fn log_diag(app: &AppHandle, msg: &str) {
             None => return,
         }
     }
+    use std::io::Write;
     let Some(h) = handle.as_mut() else { return };
     if h.arquivo.write_all(linha.as_bytes()).is_err() {
         *handle = None;
@@ -780,11 +778,11 @@ fn log_diag(app: &AppHandle, msg: &str) {
     if h.escritos > LOG_TETO_BYTES {
         // Fecha antes de girar (Windows nao renomeia aberto).
         *handle = None;
-        if !girar_log(&dir) {
+        if !girar_log(dir) {
             // Irmao segurando o arquivo: reabre e so tenta
             // girar de novo depois de mais 256 KB, em vez de
             // remove/rename a cada linha de log.
-            if let Some(f) = abrir_log(&dir) {
+            if let Some(f) = abrir_log(dir) {
                 *handle = Some(LogHandle {
                     arquivo: f,
                     caminho: dir.join("fst-desktop.log"),
@@ -795,6 +793,48 @@ fn log_diag(app: &AppHandle, msg: &str) {
             }
         }
     }
+}
+
+fn log_diag(app: &AppHandle, msg: &str) {
+    // Trava envenenada não pode derrubar quem chamou (hook do mouse etc.):
+    // segue com o conteúdo mesmo assim, é só um log.
+    let _trava = LOG_TRAVA.lock().unwrap_or_else(|e| e.into_inner());
+    let msg = sanitizar_log(msg);
+    // Timestamp em cada linha (item 39): sem ele nao da p/
+    // correlacionar o log com o que aconteceu na tela.
+    // Segundos desde a epoch (UTC), sem dependencia nova.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let linha = format!("[{secs}] {msg}\n");
+    let Ok(dir) = app.path().app_config_dir() else {
+        return;
+    };
+    escrever_log_dir(&dir, &linha);
+}
+
+/// Args de abertura p/ o log (pos-2.37.0 item 37): so as
+/// flags conhecidas do app vao inteiras; qualquer outro arg
+/// (caminho, --chave=valor, token colado por engano) vira
+/// marcador — o log nao e lugar de segredo nem de caminho
+/// pessoal. Pura p/ teste.
+fn sanitizar_args_log(args: &[String]) -> String {
+    args.iter()
+        .map(|a| match a.as_str() {
+            "--minimized" | "--atualizado" => a.clone(),
+            outro if outro.starts_with("--") => {
+                let nome = outro.split('=').next().unwrap_or("--");
+                if nome.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                    format!("{nome}=[omitido]")
+                } else {
+                    "[arg omitido]".to_string()
+                }
+            }
+            _ => "[arg omitido]".to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Escrita atômica: grava num arquivo temporário na mesma pasta,
@@ -933,15 +973,45 @@ fn register_shortcuts(
     // suspensao e a tecla atual dispararia na captura. A
     // restauracao registra a config vigente e reporta falha.
     if ATALHOS_SUSPENSOS.load(std::sync::atomic::Ordering::SeqCst) {
-        let valendo: Vec<String> = [
-            cfg.ptt_shortcut.trim(), cfg.mute_shortcut.trim(),
-            cfg.deafen_shortcut.trim(),
-        ].into_iter().filter(|t| !t.is_empty())
-            .map(|t| t.to_string()).collect();
-        *ATALHOS_REGISTRADOS
-            .lock().unwrap_or_else(|e| e.into_inner()) = valendo;
-        atualizar_ids_atalhos(cfg);
-        return (cfg.clone(), Ok(()));
+        // Pos-2.37.0 item 13: salvar/sincronizar durante a
+        // captura NAO anuncia "ja valendo" sem registrar —
+        // antes devolvia Ok, a tela dizia valendo e a falha
+        // (tecla ocupada) so aparecia ao desfocar/terminar a
+        // captura, quando ninguem mais olhava. Agora: valida
+        // o que da p/ validar sem registrar (parse/duplicado),
+        // MANTEM a lista dos registrados antigos (o fallback
+        // da restauracao precisa dela p/ manter o antigo se o
+        // novo estiver ocupado) e devolve aviso de pendencia.
+        // O registro de verdade acontece na restauracao, que
+        // reporta a falha p/ quem pediu restaurar.
+        let mut falhas: Vec<String> = Vec::new();
+        let mut ids: Vec<u32> = Vec::new();
+        for (nome, texto) in [
+            ("apertar para falar", cfg.ptt_shortcut.trim()),
+            ("mutar", cfg.mute_shortcut.trim()),
+            ("ensurdecer", cfg.deafen_shortcut.trim()),
+        ] {
+            if texto.is_empty() {
+                continue;
+            }
+            match Shortcut::from_str(texto) {
+                Ok(shortcut) if ids.contains(&shortcut.id()) => {
+                    falhas.push(format!(
+                        "{nome} (\"{texto}\") usa a mesma tecla de outra função"));
+                }
+                Ok(shortcut) => ids.push(shortcut.id()),
+                Err(_) => falhas.push(format!(
+                    "{nome} (\"{texto}\") é um atalho inválido")),
+            }
+        }
+        if !falhas.is_empty() {
+            return (cfg.clone(), Err(format!(
+                "atalho(s) não registrado(s): {}. Os demais atalhos foram mantidos.",
+                falhas.join("; "))));
+        }
+        return (cfg.clone(), Err(
+            "atalho(s) salvo(s), mas a captura de atalho está em andamento: eles só registram ao terminar a captura — se a tecla estiver ocupada, o aviso aparece na restauração e o atalho antigo é mantido"
+                .to_string()));
     }
     let gs = app.global_shortcut();
     let desejados: [(&str, &str, &str); 3] = [
@@ -1140,6 +1210,9 @@ fn atualizar_ids_atalhos(cfg: &Config) {
         .and_then(|s| vk_do_codigo_tecla(&format!("{:?}", s.key)))
         .unwrap_or(0);
     PTT_TECLA_VK.store(vk, std::sync::atomic::Ordering::SeqCst);
+    // Item 24: conjunto registrado trocou — evento que entrou
+    // no handler com o conjunto antigo nao age com o novo.
+    virar_epoca_atalhos();
 }
 
 /// Nome do Code (keyboard_types, via Debug) -> virtual-key do
@@ -1266,35 +1339,57 @@ fn travar_registro_atalhos() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// Estado da suspensao (itens 2/3/5/26): um mutex so, segurado
-/// so p/ virar estado/prazo/pendente — nunca durante plugin,
-/// disco ou dispatch. O condvar acorda vigia do prazo,
-/// trabalhador do rate limit e quem espera a transicao.
+/// Estado da suspensao (pos-2.37.0 itens 4/11/12/21):
+/// contribuicao POR JANELA (main/config): capturar numa
+/// janela e restaurar na outra nao devolve os atalhos no
+/// meio da captura alheia (antes um bool so: fechar as
+/// configuracoes restaurava com a pagina capturando, e
+/// vice-versa). Cada contribuicao tem prazo proprio (vigia
+/// limpa so a vencida). Pendente do rate limit/orcamento e
+/// POR JANELA e cancelavel: fechar a janela ou restaurar
+/// forcado cancela o pendente — ele nunca aplica depois
+/// (antes um suspender pendente aplicava apos o fechar/
+/// restaurar e o PTT morria orfao ate o vigia de 3 min).
+/// Timeout de quem espera CANCELA o pendente ainda nao
+/// aplicado e devolve Err honesto (antes devolvia Err mas
+/// a transicao aplicava em seguida, orfa). Orcamento de
+/// transicoes aplicadas (balde) limita register/unregister
+/// em churn sem descartar o estado final: o pendente espera
+/// a ficha, e quem pediu espera junto (ou o timeout cancela).
 struct EstadoSuspensao {
+    /// Edge aplicado no sistema (desregistrado ou nao).
     suspenso: bool,
-    /// Sobe a cada transicao e a cada renovacao: vigia e
-    /// restauracao-pos-navegacao so agem na geracao capturada.
     geracao: u64,
-    prazo: Option<std::time::Instant>,
-    /// Transicao aguardando o rate limit (item 5): a ultima
-    /// pedida vale; nenhuma e descartada em silencio.
-    pendente: Option<(bool, u64)>,
+    /// Prazo da contribuicao de cada janela (None = nao
+    /// esta suspendendo).
+    main_ate: Option<std::time::Instant>,
+    config_ate: Option<std::time::Instant>,
+    pendente_main: Option<(bool, u64)>,
+    pendente_config: Option<(bool, u64)>,
     maior_gen_pedido: u64,
     aplicada_gen: u64,
+    aplicando_gen: Option<u64>,
     resultado: Option<(u64, Result<(), String>)>,
     ultimo_aplicado: Option<std::time::Instant>,
+    fichas: f64,
+    fichas_ultimo: Option<std::time::Instant>,
     vigia_iniciado: bool,
     trabalhador_iniciado: bool,
 }
 static SUSPENSAO_ESTADO: Mutex<EstadoSuspensao> = Mutex::new(EstadoSuspensao {
     suspenso: false,
     geracao: 0,
-    prazo: None,
-    pendente: None,
+    main_ate: None,
+    config_ate: None,
+    pendente_main: None,
+    pendente_config: None,
     maior_gen_pedido: 0,
     aplicada_gen: 0,
+    aplicando_gen: None,
     resultado: None,
     ultimo_aplicado: None,
+    fichas: 20.0,
+    fichas_ultimo: None,
     vigia_iniciado: false,
     trabalhador_iniciado: false,
 });
@@ -1303,15 +1398,129 @@ static SUSPENSAO_MUDOU: std::sync::Condvar = std::sync::Condvar::new();
 /// rajada da pagina nao vira register/unregister em loop, mas
 /// a transicao final aguarda e aplica — nao some.
 const SUSPENSAO_INTERVALO_MS: u64 = 100;
+/// Orcamento de transicoes (item 21): rajada legitima
+/// (foco no endereco + captura + salvar nas duas janelas)
+/// cabe na capacidade; churn sustentado fica no refill.
+const SUSPENSAO_FICHAS_CAPACIDADE: f64 = 20.0;
+const SUSPENSAO_FICHAS_REFILL: f64 = 2.0;
 
 fn estado_suspensao() -> std::sync::MutexGuard<'static, EstadoSuspensao> {
     SUSPENSAO_ESTADO.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Vigia UNICO do prazo (item 26): antes cada suspender=true
-/// spawnava uma thread dormindo 180s (captura/foco repetidos =
-/// dezenas de threads). Agora uma thread so espera no condvar
-/// ate o prazo vigente; renovar so muda o prazo e acorda.
+impl EstadoSuspensao {
+    fn contribuicao(&self, janela: &str) -> Option<std::time::Instant> {
+        if janela == "config" { self.config_ate } else { self.main_ate }
+    }
+    fn definir_contribuicao(
+        &mut self, janela: &str, ate: Option<std::time::Instant>,
+    ) {
+        if janela == "config" {
+            self.config_ate = ate;
+        } else {
+            self.main_ate = ate;
+        }
+    }
+    fn pendente(&self, janela: &str) -> Option<(bool, u64)> {
+        if janela == "config" {
+            self.pendente_config
+        } else {
+            self.pendente_main
+        }
+    }
+    fn definir_pendente(&mut self, janela: &str, valor: Option<(bool, u64)>) {
+        if janela == "config" {
+            self.pendente_config = valor;
+        } else {
+            self.pendente_main = valor;
+        }
+    }
+    fn desejado_suspenso(&self) -> bool {
+        self.main_ate.is_some() || self.config_ate.is_some()
+    }
+    /// Cancela o pendente da janela (fechar/restaurar/timeout):
+    /// quem esperava ele acorda como substituido, e o
+    /// trabalhador nunca o aplica depois (item 4).
+    fn cancelar_pendente(&mut self, janela: &str) {
+        if let Some((_, gen)) = self.pendente(janela) {
+            self.definir_pendente(janela, None);
+            self.aplicada_gen = self.aplicada_gen.max(gen);
+        }
+    }
+    fn cancelar_pendentes(&mut self) {
+        self.cancelar_pendente("main");
+        self.cancelar_pendente("config");
+    }
+    /// Fichas disponiveis agora (com refill), sem consumir.
+    fn fichas_agora(&self, agora: std::time::Instant) -> f64 {
+        let decorrido = self.fichas_ultimo
+            .map(|u| agora.duration_since(u).as_millis() as u64)
+            .unwrap_or(0);
+        (self.fichas
+            + decorrido as f64 / 1000.0 * SUSPENSAO_FICHAS_REFILL)
+            .min(SUSPENSAO_FICHAS_CAPACIDADE)
+    }
+    fn consumir_ficha(&mut self, agora: std::time::Instant) -> bool {
+        match balde_consumir(
+            self.fichas,
+            self.fichas_ultimo
+                .map(|u| agora.duration_since(u).as_millis() as u64)
+                .unwrap_or(0),
+            1.0,
+            SUSPENSAO_FICHAS_CAPACIDADE,
+            SUSPENSAO_FICHAS_REFILL,
+        ) {
+            Some(restam) => {
+                self.fichas = restam;
+                self.fichas_ultimo = Some(agora);
+                true
+            }
+            None => false,
+        }
+    }
+    /// Espera ate a proxima transicao poder aplicar (rate
+    /// limit + orcamento). Zero = pode ja.
+    fn espera_transicao(&self, agora: std::time::Instant)
+        -> std::time::Duration
+    {
+        let mut espera = std::time::Duration::ZERO;
+        if let Some(t) = self.ultimo_aplicado {
+            let livre = t
+                + std::time::Duration::from_millis(SUSPENSAO_INTERVALO_MS);
+            espera = espera.max(livre.saturating_duration_since(agora));
+        }
+        let fichas = self.fichas_agora(agora);
+        if fichas < 1.0 {
+            let falta = (1.0 - fichas) / SUSPENSAO_FICHAS_REFILL;
+            espera = espera.max(
+                std::time::Duration::from_secs_f64(falta));
+        }
+        espera
+    }
+}
+
+/// Epoca dos atalhos (pos-2.37.0 item 24): sobe a cada
+/// suspender/restaurar e a cada troca do conjunto registrado.
+/// O handler global captura a epoca AO ENTRAR e reconfere sob
+/// a trava de dispatch antes de agir — evento que entrou
+/// antes da suspensao e esperou a trava nao dispara PTT/
+/// mutar/ensurdecer no meio da captura.
+static ATALHOS_EPOCA: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn virar_epoca_atalhos() {
+    // Sob a trava de dispatch: serializa contra o handler
+    // conferindo a epoca (ou ele age inteiro antes, ou ve a
+    // epoca nova e descarta).
+    let _trava = PTT_DISPATCH_TRAVA
+        .lock().unwrap_or_else(|e| e.into_inner());
+    ATALHOS_EPOCA.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Vigia UNICO dos prazos (item 26 + 11): uma thread so
+/// espera no condvar ate o prazo mais proximo; vencida uma
+/// contribuicao, limpa SO ela (a outra janela pode estar
+/// capturando de verdade) e sincroniza o edge.
 fn garantir_vigia_suspensao(app: &AppHandle) {
     {
         let mut estado = estado_suspensao();
@@ -1322,39 +1531,45 @@ fn garantir_vigia_suspensao(app: &AppHandle) {
     }
     let app = app.clone();
     std::thread::spawn(move || loop {
-        let geracao_vencida = {
+        let vencidas = {
             let mut estado = estado_suspensao();
             loop {
-                if estado.suspenso {
-                    if let Some(prazo) = estado.prazo {
-                        let agora = std::time::Instant::now();
+                let agora = std::time::Instant::now();
+                let mut vencidas: Vec<&'static str> = Vec::new();
+                for janela in ["main", "config"] {
+                    if let Some(prazo) = estado.contribuicao(janela) {
                         if agora >= prazo {
-                            estado.prazo = None;
-                            break Some(estado.geracao);
+                            vencidas.push(janela);
                         }
-                        let (nova, _) = SUSPENSAO_MUDOU
-                            .wait_timeout(estado, prazo - agora)
-                            .unwrap_or_else(|e| e.into_inner());
-                        estado = nova;
-                        continue;
                     }
                 }
-                estado = SUSPENSAO_MUDOU
-                    .wait(estado)
-                    .unwrap_or_else(|e| e.into_inner());
+                if !vencidas.is_empty() {
+                    for janela in &vencidas {
+                        estado.definir_contribuicao(janela, None);
+                        estado.cancelar_pendente(janela);
+                    }
+                    break vencidas;
+                }
+                let proximo = [estado.main_ate, estado.config_ate]
+                    .into_iter().flatten().min();
+                estado = match proximo {
+                    Some(prazo) => SUSPENSAO_MUDOU
+                        .wait_timeout(estado,
+                            prazo.saturating_duration_since(agora))
+                        .unwrap_or_else(|e| e.into_inner()).0,
+                    None => SUSPENSAO_MUDOU
+                        .wait(estado)
+                        .unwrap_or_else(|e| e.into_inner()),
+                };
             }
         };
-        if let Some(geracao) = geracao_vencida {
-            log_diag(
-                &app,
-                "suspensao de atalhos venceu o prazo; restaurando sozinho",
-            );
-            if let Err(e) = restaurar_atalhos_geracao(&app, "prazo da suspensao", Some(geracao)) {
-                log_diag(
-                    &app,
-                    &format!("restauracao automatica de atalhos falhou: {e}"),
-                );
-            }
+        SUSPENSAO_MUDOU.notify_all();
+        log_diag(&app, &format!(
+            "suspensao de atalhos venceu o prazo ({}); restaurando sozinho",
+            vencidas.join("/")));
+        if let Err(e) = sincronizar_suspensao(&app, "prazo da suspensao") {
+            log_diag(&app, &format!(
+                "restauracao automatica de atalhos falhou: {e}"));
         }
     });
 }
@@ -1381,35 +1596,39 @@ fn gravar_efetiva_atalhos(app: &AppHandle, foto: &Config, efetiva: &Config) -> R
     Ok(())
 }
 
-/// Aplica a transicao de verdade (quem chama ja decidiu o rate
-/// limit). FLUXO serializa com salvar/sincronizar; o estado so
-/// vira sob o mutex breve; plugin/disco fora dele.
-fn aplicar_transicao_suspensao(
-    app: &AppHandle,
-    suspender: bool,
-    motivo: &str,
-    geracao_esperada: Option<u64>,
-) -> Result<(), String> {
+/// Sincroniza o edge aplicado com as contribuicoes vigentes
+/// (item 11): so desregistra na transicao p/ suspenso e so
+/// registra na transicao p/ restaurado. FLUXO serializa com
+/// salvar/sincronizar; o estado so vira sob o mutex breve;
+/// plugin/disco fora dele.
+fn sincronizar_suspensao(app: &AppHandle, motivo: &str) -> Result<(), String> {
     let _fluxo = travar_fluxo_atalhos();
-    if suspender {
-        let ja_suspenso = {
-            let mut estado = estado_suspensao();
+    let (suspender, ja) = {
+        let mut estado = estado_suspensao();
+        let desejado = estado.desejado_suspenso();
+        let ja = estado.suspenso;
+        if desejado != ja {
             estado.geracao = estado.geracao.wrapping_add(1);
-            estado.prazo = Some(
-                std::time::Instant::now()
-                    + std::time::Duration::from_secs(ATALHOS_SUSPENSAO_TETO_SECS),
-            );
-            let ja = estado.suspenso;
-            estado.suspenso = true;
-            ATALHOS_SUSPENSOS.store(true, std::sync::atomic::Ordering::SeqCst);
-            ja
-        };
+            estado.suspenso = desejado;
+        }
+        (desejado, ja)
+    };
+    if suspender == ja {
+        return Ok(());
+    }
+    if suspender {
+        // Epoca + flag sob a trava de dispatch (item 24):
+        // handler que entrou antes ve a epoca nova e descarta.
+        {
+            let _trava = PTT_DISPATCH_TRAVA
+                .lock().unwrap_or_else(|e| e.into_inner());
+            ATALHOS_EPOCA.fetch_add(
+                1, std::sync::atomic::Ordering::SeqCst);
+            ATALHOS_SUSPENSOS.store(
+                true, std::sync::atomic::Ordering::SeqCst);
+        }
         SUSPENSAO_MUDOU.notify_all();
         garantir_vigia_suspensao(app);
-        if ja_suspenso {
-            // Ja suspenso: so renova o prazo do vigia.
-            return Ok(());
-        }
         soltar_ptt_preventivo(app, "suspensao de atalhos p/ captura");
         // Desregistra sob REGISTRO, reconferindo o estado: uma
         // restauracao que ja passou nao e desfeita por um
@@ -1440,21 +1659,12 @@ fn aplicar_transicao_suspensao(
         Ok(())
     } else {
         {
-            let mut estado = estado_suspensao();
-            // Renovada depois que o vigia/navegacao capturou a
-            // geracao: nao restaura por cima da captura nova.
-            if let Some(geracao) = geracao_esperada {
-                if estado.geracao != geracao {
-                    return Ok(());
-                }
-            }
-            if !estado.suspenso {
-                return Ok(());
-            }
-            estado.geracao = estado.geracao.wrapping_add(1);
-            estado.prazo = None;
-            estado.suspenso = false;
-            ATALHOS_SUSPENSOS.store(false, std::sync::atomic::Ordering::SeqCst);
+            let _trava = PTT_DISPATCH_TRAVA
+                .lock().unwrap_or_else(|e| e.into_inner());
+            ATALHOS_EPOCA.fetch_add(
+                1, std::sync::atomic::Ordering::SeqCst);
+            ATALHOS_SUSPENSOS.store(
+                false, std::sync::atomic::Ordering::SeqCst);
         }
         SUSPENSAO_MUDOU.notify_all();
         let cfg = config_do_app(app);
@@ -1472,62 +1682,103 @@ fn aplicar_transicao_suspensao(
     }
 }
 
+/// Aplica a contribuicao de uma janela e sincroniza o edge.
+fn aplicar_contribuicao_suspensao(
+    app: &AppHandle, janela: &str, suspender: bool, motivo: &str,
+) -> Result<(), String> {
+    {
+        let mut estado = estado_suspensao();
+        estado.definir_contribuicao(janela, if suspender {
+            Some(std::time::Instant::now()
+                + std::time::Duration::from_secs(
+                    ATALHOS_SUSPENSAO_TETO_SECS))
+        } else {
+            None
+        });
+    }
+    SUSPENSAO_MUDOU.notify_all();
+    if suspender {
+        garantir_vigia_suspensao(app);
+    }
+    sincronizar_suspensao(app, motivo)
+}
+
 #[allow(dead_code)]
 fn suspender_atalhos(app: &AppHandle, motivo: &str) {
-    let _ = aplicar_transicao_suspensao(app, true, motivo, None);
+    let _ = aplicar_contribuicao_suspensao(app, "main", true, motivo);
 }
 
-/// Restaura os atalhos da config vigente. No-op se nao estava
-/// suspenso. Err = algum atalho nao registrou (ocupado etc.),
-/// p/ a tela mostrar quando ela pediu a restauracao.
+/// Restaura forcado (fechar principal sem bandeja/sair):
+/// cancela pendentes e limpa as contribuicoes das DUAS
+/// janelas. No-op se nao estava suspenso. Err = algum atalho
+/// nao registrou (ocupado etc.).
 fn restaurar_atalhos(app: &AppHandle, motivo: &str) -> Result<(), String> {
-    restaurar_atalhos_geracao(app, motivo, None)
+    {
+        let mut estado = estado_suspensao();
+        estado.cancelar_pendentes();
+        estado.main_ate = None;
+        estado.config_ate = None;
+    }
+    SUSPENSAO_MUDOU.notify_all();
+    sincronizar_suspensao(app, motivo)
 }
 
-fn restaurar_atalhos_geracao(
-    app: &AppHandle,
-    motivo: &str,
-    geracao_esperada: Option<u64>,
-) -> Result<(), String> {
-    aplicar_transicao_suspensao(app, false, motivo, geracao_esperada)
+/// Limpa a contribuicao de UMA janela (item 4/11): fechar as
+/// configuracoes nao restaura por cima da captura da pagina
+/// e vice-versa; pendente da janela fechada e cancelado e
+/// nunca aplica depois.
+fn limpar_suspensao_janela(app: &AppHandle, janela: &str, motivo: &str)
+    -> Result<(), String>
+{
+    {
+        let mut estado = estado_suspensao();
+        estado.cancelar_pendente(janela);
+        estado.definir_contribuicao(janela, None);
+    }
+    SUSPENSAO_MUDOU.notify_all();
+    sincronizar_suspensao(app, motivo)
 }
 
-/// Restauracao apos navegacao da janela principal (item 3):
-/// quem suspendeu (captura na pagina ou campo de endereco da
-/// tela local) morreu na navegacao e ninguem mandava o
-/// suspender=false — atalhos mortos ate o vigia de 3 min.
-/// Espera curta e so restaura na mesma geracao (captura nova
-/// na pagina nova renova a geracao e nao e desfeita) e sem a
-/// janela de configuracoes visivel (captura la nao e da
-/// pagina que navegou).
+/// Restauracao apos navegacao da janela principal (item 3 +
+/// 11): quem suspendeu na pagina morreu na navegacao. Limpa
+/// SO a contribuicao da principal, e so se o prazo nao foi
+/// renovado depois da captura (captura nova na pagina nova
+/// renova o prazo e nao e desfeita). A contribuicao das
+/// configuracoes fica intacta — sem precisar conferir se a
+/// janela esta visivel.
 fn restaurar_atalhos_apos_navegacao(app: &AppHandle) {
-    let geracao = {
+    let prazo_capturado = {
         let estado = estado_suspensao();
-        if !estado.suspenso {
-            return;
+        match estado.main_ate {
+            Some(prazo) => prazo,
+            None => return,
         }
-        estado.geracao
     };
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(300));
-        let config_visivel = app
-            .get_webview_window("config")
-            .map(|w| w.is_visible().unwrap_or(false))
-            .unwrap_or(false);
-        if config_visivel {
-            return;
+        {
+            let mut estado = estado_suspensao();
+            if estado.main_ate != Some(prazo_capturado) {
+                return; // renovada/limpa depois: nao mexe
+            }
+            estado.cancelar_pendente("main");
+            estado.main_ate = None;
         }
-        if let Err(e) = restaurar_atalhos_geracao(&app, "pagina principal navegou", Some(geracao)) {
-            log_diag(
-                &app,
-                &format!("restaurar atalhos apos navegacao falhou: {e}"),
-            );
+        SUSPENSAO_MUDOU.notify_all();
+        if let Err(e) = sincronizar_suspensao(
+            &app, "pagina principal navegou")
+        {
+            log_diag(&app, &format!(
+                "restaurar atalhos apos navegacao falhou: {e}"));
         }
     });
 }
 
-/// Trabalhador UNICO das transicoes no rate limit (item 5/26).
+/// Trabalhador UNICO das transicoes no rate limit/orcamento
+/// (item 5/21/26): aplica o pendente mais antigo quando a
+/// janela libera, um por vez, reconferindo que ele nao foi
+/// cancelado/substituido enquanto esperava (item 4).
 fn garantir_trabalhador_suspensao(app: &AppHandle) {
     {
         let mut estado = estado_suspensao();
@@ -1538,37 +1789,48 @@ fn garantir_trabalhador_suspensao(app: &AppHandle) {
     }
     let app = app.clone();
     std::thread::spawn(move || loop {
-        let (suspender, geracao) = {
+        let (janela, suspender, geracao) = {
             let mut estado = estado_suspensao();
             loop {
-                if let Some((suspender, geracao)) = estado.pendente {
-                    // Espera o fim da janela do rate limit sem
-                    // segurar o mutex (condvar com prazo).
-                    let espera = estado
-                        .ultimo_aplicado
-                        .map(|t| {
-                            (t + std::time::Duration::from_millis(SUSPENSAO_INTERVALO_MS))
-                                .saturating_duration_since(std::time::Instant::now())
-                        })
-                        .unwrap_or_default();
-                    if espera.is_zero() {
-                        estado.pendente = None;
-                        estado.ultimo_aplicado = Some(std::time::Instant::now());
-                        break (suspender, geracao);
-                    }
+                let pendentes: Vec<(&'static str, bool, u64)> =
+                    [("main", estado.pendente_main),
+                     ("config", estado.pendente_config)]
+                    .into_iter()
+                    .filter_map(|(j, p)| p.map(|(s, g)| (j, s, g)))
+                    .collect();
+                if pendentes.is_empty() {
+                    estado = SUSPENSAO_MUDOU
+                        .wait(estado)
+                        .unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                let espera = estado.espera_transicao(
+                    std::time::Instant::now());
+                if !espera.is_zero() {
                     let (nova, _) = SUSPENSAO_MUDOU
                         .wait_timeout(estado, espera)
                         .unwrap_or_else(|e| e.into_inner());
                     estado = nova;
                     continue;
                 }
-                estado = SUSPENSAO_MUDOU
-                    .wait(estado)
-                    .unwrap_or_else(|e| e.into_inner());
+                // Mais antigo primeiro; consome a ficha e marca
+                // aplicando (timeout de quem espera distingue
+                // cancelavel de ja-aplicando, item 12).
+                let (janela, suspender, geracao) = pendentes
+                    .into_iter().min_by_key(|(_, _, g)| *g).unwrap();
+                estado.definir_pendente(janela, None);
+                estado.ultimo_aplicado =
+                    Some(std::time::Instant::now());
+                let _ = estado.consumir_ficha(
+                    std::time::Instant::now());
+                estado.aplicando_gen = Some(geracao);
+                break (janela, suspender, geracao);
             }
         };
-        let resultado = aplicar_transicao_suspensao(&app, suspender, "captura na tela", None);
+        let resultado = aplicar_contribuicao_suspensao(
+            &app, janela, suspender, "captura na tela");
         let mut estado = estado_suspensao();
+        estado.aplicando_gen = None;
         estado.aplicada_gen = estado.aplicada_gen.max(geracao);
         estado.resultado = Some((geracao, resultado));
         drop(estado);
@@ -1576,34 +1838,67 @@ fn garantir_trabalhador_suspensao(app: &AppHandle) {
     });
 }
 
-/// Pedido de suspender/restaurar vindo da tela (item 5): fora
-/// do rate limit aplica na hora; dentro, a transicao fica
-/// pendente (a ultima pedida vale) e quem pediu ESPERA ela
-/// aplicar ou ser substituida por pedido mais novo — antes o
-/// rate limit devolvia Ok descartando a transicao e a captura
-/// terminava com atalhos suspensos por 3 min (ou comecava sem
-/// suspender e a tecla atual disparava).
-fn pedir_suspensao_atalhos(app: &AppHandle, suspender: bool) -> Result<(), String> {
+/// Pedido de suspender/restaurar vindo da tela (item 5 + 11
+/// + 12 + 21): idempotente sem custo; fora do rate limit/
+/// orcamento aplica na hora; dentro, fica pendente POR
+/// JANELA (o ultimo da janela vale) e quem pediu ESPERA ele
+/// aplicar, ser substituido/cancelado, ou o timeout — que
+/// CANCELA o pendente nao aplicado e devolve Err (a
+/// transicao nao aplica orfa depois do Err). Se ja estiver
+/// aplicando, espera o resultado um pouco mais; estourado
+/// tambem esse teto, o Err diz que pode aplicar em seguida.
+fn pedir_suspensao_atalhos(
+    app: &AppHandle, janela: &'static str, suspender: bool,
+) -> Result<(), String> {
     let (geracao, aplicar_agora) = {
         let mut estado = estado_suspensao();
-        estado.maior_gen_pedido = estado.maior_gen_pedido.wrapping_add(1);
+        // Idempotente: ja contribuindo (renova o prazo) ou ja
+        // fora, sem pendente contrario — sem custo de rate/
+        // orcamento e sem esperar.
+        let contribuindo = estado.contribuicao(janela).is_some();
+        if contribuindo == suspender
+            && estado.pendente(janela).is_none()
+            // Suspender so e idempotente com o edge ja
+            // aplicado; contribuicao posta com sincronizacao
+            // ainda na fila espera ela (contrato do item 12).
+            && (!suspender || estado.suspenso)
+        {
+            if suspender {
+                estado.definir_contribuicao(janela, Some(
+                    std::time::Instant::now()
+                        + std::time::Duration::from_secs(
+                            ATALHOS_SUSPENSAO_TETO_SECS)));
+                drop(estado);
+                SUSPENSAO_MUDOU.notify_all();
+                garantir_vigia_suspensao(app);
+            }
+            return Ok(());
+        }
+        estado.maior_gen_pedido =
+            estado.maior_gen_pedido.wrapping_add(1);
         let geracao = estado.maior_gen_pedido;
-        let janela_livre = estado.pendente.is_none()
-            && estado
-                .ultimo_aplicado
-                .map(|t| t.elapsed() >= std::time::Duration::from_millis(SUSPENSAO_INTERVALO_MS))
-                .unwrap_or(true);
+        let agora = std::time::Instant::now();
+        let janela_livre = estado.pendente_main.is_none()
+            && estado.pendente_config.is_none()
+            && estado.espera_transicao(agora).is_zero();
         if janela_livre {
-            estado.ultimo_aplicado = Some(std::time::Instant::now());
+            estado.ultimo_aplicado = Some(agora);
+            let _ = estado.consumir_ficha(agora);
+            estado.aplicando_gen = Some(geracao);
             (geracao, true)
         } else {
-            estado.pendente = Some((suspender, geracao));
+            // Substituido o pendente anterior da janela: quem
+            // esperava ele acorda como substituido.
+            estado.cancelar_pendente(janela);
+            estado.definir_pendente(janela, Some((suspender, geracao)));
             (geracao, false)
         }
     };
     if aplicar_agora {
-        let resultado = aplicar_transicao_suspensao(app, suspender, "captura na tela", None);
+        let resultado = aplicar_contribuicao_suspensao(
+            app, janela, suspender, "captura na tela");
         let mut estado = estado_suspensao();
+        estado.aplicando_gen = None;
         estado.aplicada_gen = estado.aplicada_gen.max(geracao);
         estado.resultado = Some((geracao, resultado.clone()));
         drop(estado);
@@ -1612,26 +1907,55 @@ fn pedir_suspensao_atalhos(app: &AppHandle, suspender: bool) -> Result<(), Strin
     }
     garantir_trabalhador_suspensao(app);
     SUSPENSAO_MUDOU.notify_all();
-    let prazo = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let prazo = std::time::Instant::now()
+        + std::time::Duration::from_secs(3);
     let mut estado = estado_suspensao();
     loop {
         if estado.aplicada_gen >= geracao {
             return match &estado.resultado {
-                Some((gen, resultado)) if *gen == geracao => resultado.clone(),
-                // Substituida por pedido mais novo ja aplicado.
+                Some((gen, resultado)) if *gen == geracao => {
+                    resultado.clone()
+                }
+                // Substituida/cancelada por pedido mais novo ou
+                // pelo fechar da janela: nao aplicou por cima.
                 _ => Ok(()),
             };
         }
-        if estado.maior_gen_pedido > geracao {
-            // Pedido mais novo manda; este foi substituido.
-            return Ok(());
-        }
-        let resta = prazo.saturating_duration_since(std::time::Instant::now());
-        if resta.is_zero() {
+        let agora = std::time::Instant::now();
+        if agora >= prazo {
+            if estado.pendente(janela)
+                == Some((suspender, geracao))
+            {
+                // Item 12: timeout cancela — Err honesto, a
+                // transicao nao aplica depois.
+                estado.cancelar_pendente(janela);
+                drop(estado);
+                SUSPENSAO_MUDOU.notify_all();
+                log_diag(app,
+                    "transicao de suspensao de atalhos cancelada pelo timeout (nao aplicada)");
+                return Err(
+                    "suspender/restaurar atalhos demorou demais e nao foi aplicado; tente de novo"
+                        .to_string());
+            }
+            if estado.aplicando_gen == Some(geracao)
+                && agora < prazo + std::time::Duration::from_secs(7)
+            {
+                // Ja aplicando (plugin/dispatch): espera o
+                // resultado em vez de fingir que cancelou.
+                let (nova, _) = SUSPENSAO_MUDOU
+                    .wait_timeout(estado,
+                        std::time::Duration::from_millis(250))
+                    .unwrap_or_else(|e| e.into_inner());
+                estado = nova;
+                continue;
+            }
             log_diag(app,
-                "transicao de suspensao de atalhos demorou alem do teto; ela ainda aplica em seguida");
-            return Err("suspender/restaurar atalhos demorou demais; tente de novo".to_string());
+                "transicao de suspensao de atalhos demorou alem do teto aplicando; ela ainda pode concluir");
+            return Err(
+                "suspender/restaurar atalhos demorou demais; confira o estado e tente de novo"
+                    .to_string());
         }
+        let resta = prazo.saturating_duration_since(agora);
         let (nova, _) = SUSPENSAO_MUDOU
             .wait_timeout(estado, resta)
             .unwrap_or_else(|e| e.into_inner());
@@ -1643,8 +1967,9 @@ fn pedir_suspensao_atalhos(app: &AppHandle, suspender: bool) -> Result<(), Strin
 /// servidor salvo): invoke("suspender_atalhos_globais",
 /// { suspender: true|false }). True ao comecar a captura de
 /// tecla/botao ou focar o campo de endereco; false ao
-/// terminar/cancelar/desfocar. Restaurar devolve Err se
-/// algum atalho nao registrou (mostrar na tela).
+/// terminar/cancelar/desfocar. A contribuicao e da JANELA
+/// chamadora (item 11). Restaurar devolve Err se algum
+/// atalho nao registrou (mostrar na tela).
 #[tauri::command]
 async fn suspender_atalhos_globais(
     app: AppHandle,
@@ -1656,7 +1981,14 @@ async fn suspender_atalhos_globais(
         pagina_do_servidor_salvo(&app, &window, &request)?;
         renovar_prova_voz();
     }
-    tauri::async_runtime::spawn_blocking(move || pedir_suspensao_atalhos(&app, suspender))
+    let janela: &'static str = if window.label() == "config" {
+        "config"
+    } else {
+        "main"
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        pedir_suspensao_atalhos(&app, janela, suspender)
+    })
         .await
         .map_err(|e| format!("suspender/restaurar atalhos falhou: {e}"))?
 }
@@ -2063,6 +2395,30 @@ fn vigia_deve_soltar_ptt(
     apertado && apertado_ha_secs >= 2 && fisico_apertado == Some(false)
 }
 
+/// Reconciliacao do PTT de mouse apos fila cheia
+/// (pos-2.37.0 item 23), pura p/ teste: evento descartado
+/// deixava estado apertado sem relogio (vigia fisico e teto
+/// nunca disparavam, pois os dois leem o relogio que so o
+/// evento processado ligava) e a pagina sem o apertou.
+/// Devolve (ligar relogio agora, sincronizar pagina).
+/// Fisico ja solto nao sincroniza apertou (o soltar se
+/// perdeu; quem resolve e o vigia/pendente), mas o relogio
+/// liga p/ o vigia ter de onde contar.
+#[allow(dead_code)]
+fn decidir_reconciliacao_mouse(
+    apertado: bool, tem_relogio: bool, fisico: Option<bool>,
+) -> (bool, bool) {
+    if !apertado {
+        // Soltou descartado com relogio ligado: limpa e
+        // sincroniza (pagina nao fica falando).
+        return (false, tem_relogio);
+    }
+    if tem_relogio {
+        return (false, false);
+    }
+    (true, fisico != Some(false))
+}
+
 fn aplicar_ptt_mouse(texto: &str) {
     let btn = botao_mouse_numero(texto);
     let antigo = PTT_MOUSE_BTN.swap(btn, std::sync::atomic::Ordering::SeqCst);
@@ -2072,6 +2428,7 @@ fn aplicar_ptt_mouse(texto: &str) {
     #[cfg(windows)]
     if btn != 2 {
         MOUSE2_SUPRIMIDO.store(false, std::sync::atomic::Ordering::SeqCst);
+        MOUSE2_SOLTAR_LIVRE.store(false, std::sync::atomic::Ordering::SeqCst);
     }
     // Trocou o botão com o antigo apertado (ou apertado bem na janela
     // entre o soltar preventivo de quem chamou e esta troca): o
@@ -2210,6 +2567,16 @@ static JANELA_CONFIG_HWND: std::sync::atomic::AtomicUsize =
 #[cfg(windows)]
 static MOUSE2_SUPRIMIDO: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Apertar do Mouse2 DURANTE a suspensao (pos-2.37.0 item
+/// 25): nao foi suprimido (captura), entao o soltar dele —
+/// mesmo ja fora da suspensao — tambem nao suprime. Sem
+/// isto, capturar o Mouse2 comia o menu de contexto no
+/// soltar, e o soltar de um apertar suprimido que caia na
+/// suspensao nunca consumia o pendente (o proximo soltar
+/// era suprimido sem motivo).
+#[cfg(windows)]
+static MOUSE2_SOLTAR_LIVRE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 #[cfg(windows)]
 static MOUSE_DESCARTADOS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -2222,10 +2589,35 @@ unsafe extern "system" fn mouse_hook_proc(
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     // Captura de atalho (item 6): botao do PTT nao dispara
-    // nem suprime enquanto suspenso.
-    if code >= 0
-        && !ATALHOS_SUSPENSOS.load(Ordering::Relaxed)
-    {
+    // nem suprime enquanto suspenso. Item 25: o Mouse2 ainda
+    // e acompanhado suspenso — soltar consome o pendente de
+    // um apertar suprimido antes da suspensao (e suprime so
+    // esse soltar), e apertar suspenso marca o soltar como
+    // livre p/ ele nao ser suprimido depois da restauracao.
+    if code >= 0 && ATALHOS_SUSPENSOS.load(Ordering::Relaxed) {
+        let xbutton = {
+            let info = &*(lparam as *const MSLLHOOKSTRUCT);
+            (info.mouseData >> 16) & 0xffff
+        };
+        let (btn, pressed) = mapear_mensagem_mouse(wparam as u32, xbutton);
+        let injetado = btn != 0 && {
+            let info = &*(lparam as *const MSLLHOOKSTRUCT);
+            info.flags & 0x3 != 0
+        };
+        if btn == 2 && !injetado {
+            if pressed {
+                MOUSE2_SUPRIMIDO.store(false, Ordering::SeqCst);
+                MOUSE2_SOLTAR_LIVRE.store(true, Ordering::SeqCst);
+            } else if MOUSE2_SUPRIMIDO.swap(false, Ordering::SeqCst) {
+                return 1;
+            } else {
+                MOUSE2_SOLTAR_LIVRE.store(false, Ordering::SeqCst);
+            }
+        }
+        return CallNextHookEx(
+            std::ptr::null_mut(), code, wparam, lparam);
+    }
+    if code >= 0 {
         let btn_alvo = PTT_MOUSE_BTN.load(Ordering::Relaxed);
         if btn_alvo != 0 {
             // Item 15: DBLCLK e nao-cliente tambem sao apertar/
@@ -2302,15 +2694,27 @@ unsafe extern "system" fn mouse_hook_proc(
             // (swap antes de qualquer curto-circuito); injetado
             // nao consome nem suprime. Ver decidir_supressao_mouse2.
             let suprimir = if btn == 2 && !injetado {
-                let pendente = if pressed {
-                    MOUSE2_SUPRIMIDO.load(Ordering::SeqCst)
+                if !pressed
+                    && MOUSE2_SOLTAR_LIVRE.swap(false, Ordering::SeqCst)
+                {
+                    // Apertar foi na suspensao (item 25): soltar
+                    // livre, e nenhum pendente sobrevive a ele.
+                    MOUSE2_SUPRIMIDO.store(false, Ordering::SeqCst);
+                    false
                 } else {
-                    MOUSE2_SUPRIMIDO.swap(false, Ordering::SeqCst)
-                };
-                let (suprimir, depois) =
-                    decidir_supressao_mouse2(suprimir_mouse2, pressed, pendente);
-                MOUSE2_SUPRIMIDO.store(depois, Ordering::SeqCst);
-                suprimir
+                    if pressed {
+                        MOUSE2_SOLTAR_LIVRE.store(false, Ordering::SeqCst);
+                    }
+                    let pendente = if pressed {
+                        MOUSE2_SUPRIMIDO.load(Ordering::SeqCst)
+                    } else {
+                        MOUSE2_SUPRIMIDO.swap(false, Ordering::SeqCst)
+                    };
+                    let (suprimir, depois) =
+                        decidir_supressao_mouse2(suprimir_mouse2, pressed, pendente);
+                    MOUSE2_SUPRIMIDO.store(depois, Ordering::SeqCst);
+                    suprimir
+                }
             } else {
                 false
             };
@@ -2500,9 +2904,43 @@ fn processar_eventos_mouse(rx: std::sync::mpsc::Receiver<EventoMouse>) {
         if MOUSE_SOLTAR_PENDENTE.swap(false, Ordering::SeqCst)
             && MOUSE_SOLTAR_PENDENTE_GERACAO.load(Ordering::SeqCst)
                 == ptt_mouse_geracao()
-            && !ptt_mouse_apertado()
+            && (!ptt_mouse_apertado()
+                // Item 23: apertou novo tambem descartado e o
+                // botao fisico ja soltou — o estado apertado e
+                // orfao da fila cheia, solta ja em vez de
+                // descartar o pendente e esperar o vigia.
+                || botao_mouse_fisico_apertado(
+                    PTT_MOUSE_BTN.load(Ordering::SeqCst))
+                    == Some(false))
         {
             soltar_ptt_preventivo(app, "\"soltou\" do mouse descartado por fila cheia");
+        }
+        // Item 23: estado/relogio/pagina reconciliados a cada
+        // volta — fila cheia nao deixa apertado sem relogio
+        // (vigia/teto cegos) nem pagina sem o apertou.
+        {
+            let tem_relogio = PTT_MOUSE_APERTADO_DESDE
+                .lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            let (ligar_relogio, sincronizar) =
+                decidir_reconciliacao_mouse(
+                    ptt_mouse_apertado(), tem_relogio,
+                    botao_mouse_fisico_apertado(
+                        PTT_MOUSE_BTN.load(Ordering::SeqCst)));
+            if ligar_relogio {
+                *PTT_MOUSE_APERTADO_DESDE
+                    .lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(std::time::Instant::now());
+            }
+            if sincronizar {
+                if !ptt_mouse_apertado() {
+                    *PTT_MOUSE_APERTADO_DESDE
+                        .lock().unwrap_or_else(|e| e.into_inner()) =
+                        None;
+                }
+                let _trava = PTT_DISPATCH_TRAVA
+                    .lock().unwrap_or_else(|e| e.into_inner());
+                sincronizar_ptt_pagina_com_trava(app);
+            }
         }
         let apertado_ha = PTT_MOUSE_APERTADO_DESDE
             .lock()
@@ -3398,6 +3836,19 @@ fn show_main(app: &AppHandle) {
         if !apareceu && falha.is_none() {
             falha = Some("janela segue invisivel/minimizada apos mostrar".into());
         }
+        // Item 22: visivel atras do jogo (foco falhou) nao e
+        // "abriu": nao limpa a mencao nem dispara a
+        // atualizacao pendente p/ tras do jogo.
+        if apareceu
+            && !window.is_focused().unwrap_or(false)
+            && !janela_nossa_na_frente(app)
+        {
+            apareceu = false;
+            if falha.is_none() {
+                falha = Some(
+                    "janela visivel mas sem foco (jogo na frente?)".into());
+            }
+        }
     } else if falha.is_none() {
         falha = Some("janela principal nao existe".into());
     }
@@ -3820,6 +4271,30 @@ fn registrar_capability_servidor(app: &AppHandle, url: &tauri::Url) {
 
 /// So o endereco salvo, sem clonar a config inteira (item 33:
 /// navegacao/download/comando chamam isto a cada evento).
+/// Parse do servidor salvo cacheado (pos-2.37.0 item 21):
+/// heartbeat/comando da pagina conferia origem parseando a
+/// URL salva toda vez. Cache por texto: trocou o salvo,
+/// reparseia uma vez.
+static SERVIDOR_SALVO_PARSEADO: Mutex<Option<(String, tauri::Url)>> =
+    Mutex::new(None);
+fn servidor_salvo_parseado(app: &AppHandle) -> Option<tauri::Url> {
+    let salvo = server_url_do_app(app);
+    let texto = salvo.trim().to_string();
+    if texto.is_empty() {
+        return None;
+    }
+    let mut cache = SERVIDOR_SALVO_PARSEADO
+        .lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((guardado, url)) = cache.as_ref() {
+        if guardado == &texto {
+            return Some(url.clone());
+        }
+    }
+    let url = texto.parse::<tauri::Url>().ok()?;
+    *cache = Some((texto, url.clone()));
+    Some(url)
+}
+
 fn server_url_do_app(app: &AppHandle) -> String {
     match app.try_state::<AppState>() {
         Some(state) => state.config.lock()
@@ -3888,11 +4363,8 @@ fn pagina_do_servidor_salvo(
     if url_local_do_app(&atual) {
         return Err("comando só da página do servidor conectado".into());
     }
-    let salvo = server_url_do_app(app);
-    let salvo_url: tauri::Url = salvo
-        .trim()
-        .parse()
-        .map_err(|_| "nenhum servidor salvo para conferir a origem".to_string())?;
+    let salvo_url = servidor_salvo_parseado(app)
+        .ok_or_else(|| "nenhum servidor salvo para conferir a origem".to_string())?;
     if let Some(origem) = origem_do_chamador(request) {
         let origem = origem?;
         if !mesma_origem(&origem, &salvo_url) {
@@ -4600,6 +5072,13 @@ static ORCAMENTO_DOWNLOADS: Mutex<BaldeFichas> = Mutex::new(BaldeFichas {
 fn orcamento_download_ok() -> bool {
     balde_tentar(&ORCAMENTO_DOWNLOADS, 1.0, 20.0, 20.0 / 60.0)
 }
+/// Devolve a ficha (item 32): recusa depois do orcamento
+/// (sem destino seguro) nao consome o download legitimo.
+fn orcamento_download_devolver() {
+    let mut balde = ORCAMENTO_DOWNLOADS
+        .lock().unwrap_or_else(|e| e.into_inner());
+    balde.fichas = (balde.fichas + 1.0).min(20.0);
+}
 
 /// Reserva uma vaga de download atomicamente (item 20): conferir
 /// o teto e ocupar a vaga e UM passo — antes era load() p/
@@ -4915,17 +5394,38 @@ fn geometria_ajustada(
     x: f64, y: f64, largura: f64, altura: f64,
     areas: &[(f64, f64, f64, f64)],
 ) -> Option<(f64, f64, f64, f64, (f64, f64, f64, f64))> {
+    geometria_ajustada_moldura(x, y, largura, altura, areas, 0.0, 0.0, 0.0)
+}
+
+/// Geometria com moldura (pos-2.37.0 item 14): posicao e a
+/// EXTERNA (outer_position) e tamanho e o INTERNO
+/// (inner_size) — clamp direto misturava os dois e a janela
+/// nascia transbordando a work area pela moldura (titulo +
+/// bordas, ~16x40 logicos) ou deslocada do snap. Aqui o
+/// retangulo externo (posicao + interno + moldura) e que
+/// cabe na area, com tolerancia de borda p/ o snap do
+/// Windows (retangulo externo snapado passa ~8px da work
+/// area pelas bordas invisiveis; clamp duro deslocava a
+/// janela snapada). Devolve posicao externa e tamanho
+/// interno ajustados. Pura p/ teste.
+fn geometria_ajustada_moldura(
+    x: f64, y: f64, largura: f64, altura: f64,
+    areas: &[(f64, f64, f64, f64)],
+    moldura_w: f64, moldura_h: f64, borda_snap: f64,
+) -> Option<(f64, f64, f64, f64, (f64, f64, f64, f64))> {
     if !x.is_finite() || !y.is_finite()
         || !largura.is_finite() || !altura.is_finite()
         || largura <= 0.0 || altura <= 0.0
     {
         return None;
     }
+    let externa_w = largura + moldura_w.max(0.0);
+    let externa_h = altura + moldura_h.max(0.0);
     let mut melhor: Option<((f64, f64, f64, f64), f64)> = None;
     for &(ax, ay, aw, ah) in areas {
         if !(aw > 0.0 && ah > 0.0) { continue; }
-        let vis_w = (x + largura).min(ax + aw) - x.max(ax);
-        let vis_h = (y + altura).min(ay + ah) - y.max(ay);
+        let vis_w = (x + externa_w).min(ax + aw) - x.max(ax);
+        let vis_h = (y + externa_h).min(ay + ah) - y.max(ay);
         if vis_w < 160.0 || vis_h < 80.0 { continue; }
         let area_vis = vis_w * vis_h;
         if melhor.map(|(_, a)| area_vis > a).unwrap_or(true) {
@@ -4933,10 +5433,15 @@ fn geometria_ajustada(
         }
     }
     let ((ax, ay, aw, ah), _) = melhor?;
-    let largura = largura.min(aw);
-    let altura = altura.min(ah);
-    let novo_x = x.clamp(ax, ax + aw - largura);
-    let novo_y = y.clamp(ay, ay + ah - altura);
+    let borda = borda_snap.max(0.0);
+    let externa_w = externa_w.min(aw + 2.0 * borda);
+    let externa_h = externa_h.min(ah + 2.0 * borda);
+    let novo_x = x.clamp(
+        ax - borda, (ax + aw - externa_w + borda).max(ax - borda));
+    let novo_y = y.clamp(
+        ay - borda, (ay + ah - externa_h + borda).max(ay - borda));
+    let largura = (externa_w - moldura_w.max(0.0)).max(1.0);
+    let altura = (externa_h - moldura_h.max(0.0)).max(1.0);
     Some((novo_x, novo_y, largura, altura, (ax, ay, aw, ah)))
 }
 
@@ -5049,23 +5554,40 @@ fn ajustar_minimo_janela(window: &WebviewWindow) {
     );
     let (min_w, min_h) =
         tamanho_minimo_adaptado(base_w, base_h, work_w, work_h);
-    static MINIMO_APLICADO: Mutex<Vec<(String, i64, i64)>> =
-        Mutex::new(Vec::new());
     let chave = (
         window.label().to_string(),
         (min_w * 100.0).round() as i64,
         (min_h * 100.0).round() as i64,
     );
     {
-        let mut aplicados = MINIMO_APLICADO
+        let aplicados = MINIMO_APLICADO
             .lock().unwrap_or_else(|e| e.into_inner());
         if aplicados.contains(&chave) {
             return;
         }
+    }
+    // Item 15: so cacheia se aplicou de verdade.
+    if window.set_min_size(
+        Some(tauri::LogicalSize::new(min_w, min_h))).is_ok()
+    {
+        let mut aplicados = MINIMO_APLICADO
+            .lock().unwrap_or_else(|e| e.into_inner());
         aplicados.retain(|(rotulo, _, _)| rotulo != window.label());
         aplicados.push(chave);
     }
-    let _ = window.set_min_size(Some(tauri::LogicalSize::new(min_w, min_h)));
+}
+
+/// Cache do minimo aplicado por rotulo (item 21 + pos-2.37.0
+/// item 15): janela destruida/recriada nasce com o minimo do
+/// builder, nao o do cache — invalidar no Destroyed e na
+/// criacao, senao o ajuste p/ o monitor atual era pulado
+/// como "ja aplicado" numa janela que nunca o recebeu.
+static MINIMO_APLICADO: Mutex<Vec<(String, i64, i64)>> =
+    Mutex::new(Vec::new());
+fn invalidar_minimo_aplicado(rotulo: &str) {
+    MINIMO_APLICADO
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .retain(|(r, _, _)| r != rotulo);
 }
 
 fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
@@ -5130,8 +5652,9 @@ fn criar_janela_principal_com(
     } else {
         (cfg.window_x, cfg.window_y)
     } {
-        (Some(x), Some(y)) => geometria_ajustada(
-            x, y, largura, altura, &areas_logicas)
+        (Some(x), Some(y)) => geometria_ajustada_moldura(
+            x, y, largura, altura, &areas_logicas,
+            16.0, 40.0, 8.0)
             .map(|(ax, ay, aw, ah, area)| {
                 let (novo_min_w, novo_min_h) = tamanho_minimo_adaptado(
                     800.0, 560.0, area.2, area.3);
@@ -5167,9 +5690,15 @@ fn criar_janela_principal_com(
                     altura = altura.min(ah.max(min_h));
                     let (px, py) = posicao_ajustada
                         .unwrap_or((ax + 40.0, ay + 40.0));
+                    // Item 14: retangulo externo (interno +
+                    // moldura) dentro do monitor da maximizada.
                     posicao_ajustada = Some((
-                        px.clamp(ax, (ax + aw - largura).max(ax)),
-                        py.clamp(ay, (ay + ah - altura).max(ay)),
+                        px.clamp(ax - 8.0,
+                            (ax + aw - largura - 16.0 + 8.0)
+                                .max(ax - 8.0)),
+                        py.clamp(ay - 8.0,
+                            (ay + ah - altura - 40.0 + 8.0)
+                                .max(ay - 8.0)),
                     ));
                 }
             }
@@ -5195,23 +5724,13 @@ fn criar_janela_principal_com(
     let janela = builder
         .on_navigation(move |url| navegacao_permitida(&handle_nav, url))
         .on_new_window(move |url, _features| {
-            // Item 39: _blank da MESMA origem nao fica morto — navega
-            // na janela principal (anexo /uploads abre no navegador
-            // p/ nao trocar a tela do chat pela foto). Externo vai
-            // p/ o navegador com rate limit; resto e negado.
-            let salvo = server_url_do_app(&handle_new);
-            let mesma = salvo.trim().parse::<tauri::Url>()
-                .map(|salvo_url| mesma_origem(&url, &salvo_url))
-                .unwrap_or(false);
-            if mesma && !url.path().starts_with("/uploads/") {
-                if let Some(main) = handle_new.get_webview_window("main") {
-                    if let Err(e) = main.navigate(url) {
-                        log_diag_limitado(&handle_new,
-                            "nova-janela-navegar",
-                            &format!("_blank da mesma origem: navegar falhou: {e}"));
-                    }
-                }
-            } else if matches!(url.scheme(), "http" | "https" | "mailto" | "tel") {
+            // Pos-2.37.0 item 35: _blank NUNCA navega a janela
+            // principal — nem mesma origem, nem /uploads/ em
+            // qualquer variante de prefixo (sem barra, caixa
+            // alta, %2f, barra dupla...): navegar derrubava a
+            // call/tela do chat. Link web abre no navegador do
+            // sistema (com rate limit); resto e negado.
+            if matches!(url.scheme(), "http" | "https" | "mailto" | "tel") {
                 abrir_externo(&handle_new, &url);
             } else {
                 log_diag_limitado(
@@ -5228,25 +5747,13 @@ fn criar_janela_principal_com(
                 // antes de conferir o teto.
                 expirar_vagas_download();
                 let nome_pedido = nome_pedido_download(destination, &url);
-                // Orcamento de rajada sequencial (item 12/30).
-                if !orcamento_download_ok() {
-                    registrar_recusa_download(&url, &nome_pedido);
-                    log_diag_limitado(&handle_dl, "download-orcamento",
-                        "download recusado: orcamento de downloads esgotado");
-                    return false;
-                }
-                // item 20: vaga reservada atomicamente ja na
-                // entrada; toda recusa abaixo devolve a vaga
-                if !reservar_download(&DOWNLOADS_ATIVOS) {
-                    registrar_recusa_download(&url, &nome_pedido);
-                    log_diag_limitado(&handle_dl, "download-rajada",
-                        "download recusado: teto de simultaneos");
-                    return false;
-                }
+                // Pos-2.37.0 item 32: recusa barata (origem/
+                // executavel) ANTES de orcamento e vaga — spam
+                // de download recusado nao queima o orcamento
+                // do download legitimo seguinte.
                 if !download_permitido(
                     &handle_dl, &url, webview.url().ok().as_ref()) {
                     registrar_recusa_download(&url, &nome_pedido);
-                    liberar_download(&DOWNLOADS_ATIVOS);
                     log_diag_limitado(&handle_dl, "download-recusado",
                         &format!("download recusado (origem alheia): {}", url_sem_token(&url)));
                     return false;
@@ -5258,19 +5765,39 @@ fn criar_janela_principal_com(
                 // conferido e um .exe da URL baixava).
                 if extensao_perigosa_download(&nome_pedido) {
                     registrar_recusa_download(&url, &nome_pedido);
-                    liberar_download(&DOWNLOADS_ATIVOS);
                     log_diag_limitado(&handle_dl, "download-executavel",
                         &format!("download de executavel bloqueado: {nome_pedido}"));
-                    use tauri_plugin_notification::NotificationExt;
-                    if let Err(e) = handle_dl.notification().builder()
-                        .title("FST — download bloqueado")
-                        .body(format!(
-                            "{nome_pedido} e executavel/script e nao foi baixado. Se voce confia, baixe pelo navegador."))
-                        .show()
-                    {
-                        log_diag(&handle_dl, &format!(
-                            "FALHA ao avisar download bloqueado: {e}"));
+                    // Item 32: notificacao com rate — spam de
+                    // .exe nao vira enxurrada de notificacao.
+                    if comando_rate_ok("download-executavel-aviso", 60_000) {
+                        use tauri_plugin_notification::NotificationExt;
+                        if let Err(e) = handle_dl.notification().builder()
+                            .title("FST — download bloqueado")
+                            .body(format!(
+                                "{nome_pedido} e executavel/script e nao foi baixado. Se voce confia, baixe pelo navegador."))
+                            .show()
+                        {
+                            log_diag(&handle_dl, &format!(
+                                "FALHA ao avisar download bloqueado: {e}"));
+                        }
                     }
+                    return false;
+                }
+                // item 20: vaga reservada atomicamente; recusa
+                // abaixo devolve a vaga (e a ficha, item 32)
+                if !reservar_download(&DOWNLOADS_ATIVOS) {
+                    registrar_recusa_download(&url, &nome_pedido);
+                    log_diag_limitado(&handle_dl, "download-rajada",
+                        "download recusado: teto de simultaneos");
+                    return false;
+                }
+                // Orcamento de rajada sequencial (item 12/30),
+                // so p/ download que passou nas recusas.
+                if !orcamento_download_ok() {
+                    registrar_recusa_download(&url, &nome_pedido);
+                    liberar_download(&DOWNLOADS_ATIVOS);
+                    log_diag_limitado(&handle_dl, "download-orcamento",
+                        "download recusado: orcamento de downloads esgotado");
                     return false;
                 }
                 let pasta = handle_dl
@@ -5288,6 +5815,7 @@ fn criar_janela_principal_com(
                     None => {
                         registrar_recusa_download(&url, &nome_pedido);
                         liberar_download(&DOWNLOADS_ATIVOS);
+                        orcamento_download_devolver();
                         log_diag_limitado(&handle_dl, "download-sem-destino",
                             "download recusado: nao consegui reservar destino seguro");
                         return false;
@@ -5474,16 +6002,34 @@ fn criar_janela_principal_com(
             // (minimo adaptado em escala alta); posicao e
             // tamanho ajustados juntos a mesma area.
             if (200..=15360).contains(&pw) && (150..=8640).contains(&ph) {
+                // Item 14: fisico salvo e o retangulo EXTERNO;
+                // set_size pede o INTERNO — desconta a moldura
+                // real da janela criada (externo - interno).
+                let (delta_w, delta_h) = match (
+                    janela.outer_size(), janela.inner_size(),
+                ) {
+                    (Ok(externo), Ok(interno)) => (
+                        externo.width.saturating_sub(interno.width)
+                            as f64,
+                        externo.height.saturating_sub(interno.height)
+                            as f64,
+                    ),
+                    _ => (16.0, 40.0),
+                };
                 if let Some((ax, ay, aw, ah, _area)) =
-                    geometria_ajustada(
-                        px as f64, py as f64, pw as f64, ph as f64,
-                        &areas_fisicas)
+                    geometria_ajustada_moldura(
+                        px as f64, py as f64,
+                        (pw as f64 - delta_w).max(1.0),
+                        (ph as f64 - delta_h).max(1.0),
+                        &areas_fisicas, delta_w, delta_h,
+                        (delta_w / 2.0).max(0.0))
                 {
                     let _ = janela.set_position(
                         tauri::PhysicalPosition::new(
                             ax.round() as i32, ay.round() as i32));
                     let _ = janela.set_size(tauri::PhysicalSize::new(
-                        aw.round() as u32, ah.round() as u32));
+                        aw.round().max(1.0) as u32,
+                        ah.round().max(1.0) as u32));
                 }
             }
         }
@@ -5500,6 +6046,8 @@ fn criar_janela_principal_com(
     // Mouse2 comparava com HWND velho/zero.
     #[cfg(windows)]
     registrar_hwnds(app);
+    invalidar_minimo_aplicado("main");
+    ajustar_minimo_janela(&janela);
     Ok(janela)
 }
 
@@ -5509,9 +6057,29 @@ fn open_config_window(app: &AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("config") {
         #[cfg(windows)]
         registrar_hwnds(app);
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+        // Item 26: conferir show/foco — falha nao vira Ok
+        // silencioso nem dispara pendente atras do jogo.
+        let mut falha: Option<String> = None;
+        for (passo, resultado) in [
+            ("desminimizar", window.unminimize()),
+            ("mostrar", window.show()),
+            ("focar", window.set_focus()),
+        ] {
+            if let Err(e) = resultado {
+                falha = Some(format!("{passo}: {e}"));
+            }
+        }
+        let visivel = window.is_visible().unwrap_or(false)
+            && !window.is_minimized().unwrap_or(false);
+        if !visivel {
+            return Err(format!(
+                "não consegui trazer as configurações para a frente{}",
+                falha.map(|f| format!(" ({f})")).unwrap_or_default()));
+        }
+        if let Some(falha) = falha {
+            log_diag(app, &format!(
+                "configuracoes visiveis, mas um passo falhou: {falha}"));
+        }
         // Abriu janela visivel: atualizacao adiada pode
         // aparecer agora (item 29).
         disparar_atualizacao_pendente(app);
@@ -5566,6 +6134,20 @@ fn open_config_window(app: &AppHandle) -> Result<(), String> {
         .map_err(|e| format!("não consegui abrir as configurações: {e}"))?;
     #[cfg(windows)]
     registrar_hwnds(app);
+    invalidar_minimo_aplicado("config");
+    if let Some(config) = app.get_webview_window("config") {
+        ajustar_minimo_janela(&config);
+    }
+    // Item 26: nasceu visivel de verdade? Sem isso, pendente
+    // nao dispara e quem chamou recebe o erro.
+    let visivel = app.get_webview_window("config")
+        .map(|w| w.is_visible().unwrap_or(false)
+            && !w.is_minimized().unwrap_or(false))
+        .unwrap_or(false);
+    if !visivel {
+        return Err(
+            "as configurações foram criadas, mas não apareceram".into());
+    }
     disparar_atualizacao_pendente(app);
     Ok(())
 }
@@ -5864,10 +6446,13 @@ fn divergencia_autostart(
 /// + StartupApproved, e a entrada Run das duas hives) — disable
 /// sem elevacao nao apaga HKLM e devolvia Ok em silencio.
 /// Item 23: estado ja certo nao reescreve o registro a cada boot.
-fn aplicar_autostart(app: &AppHandle, cfg: &Config) -> Option<String> {
+fn aplicar_autostart(
+    app: &AppHandle, cfg: &Config, explicito: bool,
+) -> Option<String> {
     let autolaunch = app.autolaunch();
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string()).unwrap_or_default();
+    let mut religou_explicito = false;
     if cfg.autostart {
         let entradas = ler_entradas_autostart();
         let ja_atual = entradas.tem_atual(&exe);
@@ -5877,10 +6462,27 @@ fn aplicar_autostart(app: &AppHandle, cfg: &Config) -> Option<String> {
         // desligar futuro funciona sem administrador).
         // is_enabled false com entrada presente =
         // StartupApproved desligado no Gerenciador de
-        // Tarefas: enable reescreve o override p/ ligado
-        // (a config manda), pos-conferencia confirma.
+        // Tarefas (pos-2.37.0 item 38): na ABERTURA isso e
+        // escolha do usuario no Windows — nao religa em
+        // silencio; respeita e avisa. Salvando nas
+        // configuracoes (explicito), religa e avisa que
+        // religou. Antes todo boot reescrevia o override.
+        let desativado_no_windows = ja_atual
+            && autolaunch.is_enabled().ok() == Some(false);
+        if desativado_no_windows && !explicito {
+            log_diag(app,
+                "autostart desativado no Gerenciador de Tarefas (Inicializacao); respeitado na abertura, sem religar");
+            return Some(
+                "iniciar com o Windows esta registrado, mas desativado no Gerenciador de Tarefas (Inicializacao) — respeitei e nao religuei. Ative o FST la, ou salve as configuracoes do app p/ religar"
+                    .to_string());
+        }
         let precisa = !ja_atual || !entradas.tem_hkcu()
             || autolaunch.is_enabled().ok() == Some(false);
+        if desativado_no_windows && explicito {
+            religou_explicito = true;
+            log_diag(app,
+                "autostart estava desativado no Gerenciador de Tarefas; religado pelo salvamento explicito");
+        }
         #[cfg(not(windows))]
         let precisa = true;
         if precisa {
@@ -5918,6 +6520,12 @@ fn aplicar_autostart(app: &AppHandle, cfg: &Config) -> Option<String> {
     let entradas = ler_entradas_autostart();
     let aviso = divergencia_autostart(
         cfg.autostart, registrado, &entradas, &exe);
+    let aviso = match aviso {
+        None if religou_explicito => Some(
+            "iniciar com o Windows estava desativado no Gerenciador de Tarefas (Inicializacao) e foi religado porque voce salvou as configuracoes"
+                .to_string()),
+        outro => outro,
+    };
     if let Some(aviso) = &aviso {
         log_diag(app, &format!(
             "autostart divergente (desejado={}, registrado={registrado:?}, hkcu={}, hklm={}): {aviso}",
@@ -6043,7 +6651,7 @@ fn save_config_blocking(
     }
     let desligou_adiamento =
         antigo.update_defer_voice && !config.update_defer_voice;
-    let aviso_autostart = aplicar_autostart(&app, &config);
+    let aviso_autostart = aplicar_autostart(&app, &config, true);
     aplicar_ptt_mouse(&config.ptt_mouse);
     if let Ok(url) = config.server_url.trim().parse::<tauri::Url>() {
         registrar_capability_servidor(&app, &url);
@@ -6633,6 +7241,14 @@ async fn connect(
     request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
     somente_tela_local(&window, &request)?;
+    // Item 3: titulo sujo das configuracoes NO INICIO do
+    // conectar. O fluxo legitimo salva os outros campos antes
+    // (save excluirServidor) e o sujo restante e o proprio
+    // endereco, que este connect grava — fechar nao pode
+    // pedir descarte dele. Sujo que APARECE durante a prova
+    // e edicao nova: nao fecha nem descarta.
+    let config_suja_inicio = window.label() == "config"
+        && config_com_alteracoes_pendentes(&app);
     // Item 27: connect (manual ou reprova do JS) e a navegacao
     // mais nova — prova automatica anterior nao navega depois.
     invalidar_probe_navegacao();
@@ -6706,9 +7322,31 @@ async fn connect(
         // Item 38: navigate aceito nao e pagina carregada.
         log_diag(&app, "navegacao pedida na abertura minimizada (carregamento nao conferido); janela segue na bandeja");
     }
-    // Se quem chamou foi a janelinha de configurações, ela fecha.
+    // Se quem chamou foi a janelinha de configurações, ela
+    // fecha — sem dialogo de descarte indevido (item 3): o
+    // sujo do inicio era o endereco recem-gravado (limpa a
+    // marca antes de fechar); sujo novo durante a prova
+    // mantem a janela aberta p/ salvar/descartar na mao.
     if window.label() == "config" {
-        let _ = window.close();
+        match decidir_fechar_config_apos_conectar(
+            config_suja_inicio,
+            config_com_alteracoes_pendentes(&app),
+        ) {
+            FecharConfigAposConectar::Fechar => {
+                if config_suja_inicio {
+                    let _ = window.set_title(
+                        "FST — Configurações do aplicativo");
+                }
+                let _ = window.close();
+            }
+            FecharConfigAposConectar::ManterAberta => {
+                log_diag(&app,
+                    "conectar: configuracoes ganharam alteracao nao salva durante a prova; janela mantida aberta");
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }
     }
     // Item 9: conectar em outro endereco tambem destrava a
     // pendente (a pagina nova pode nunca avisar o estado de
@@ -6776,7 +7414,7 @@ fn acelerador_de_codigo(code: &str) -> Option<String> {
 /// Se alguma tecla estiver ocupada, as outras valem e o comando rejeita
 /// com mensagem listando o que falhou (p/ a pagina avisar o usuario).
 /// Última sincronização de atalhos aguardando o rate limit (45).
-static ATALHOS_PENDENTES: Mutex<Option<(String, String, String)>> =
+static ATALHOS_PENDENTES: Mutex<Option<(String, String, String, String)>> =
     Mutex::new(None);
 /// Uma thread de espera por vez (item 7): rajada de chamadas no
 /// rate limit so troca o pendente, nao spawna mil threads dormindo.
@@ -6867,7 +7505,8 @@ fn set_global_shortcuts_blocking(
         return Ok(());
     }
     invalidar_atalhos_pendentes();
-    aplicar_global_shortcuts(app, ptt, mute, deafen, None)
+    let servidor = server_url_do_app(app);
+    aplicar_global_shortcuts(app, ptt, mute, deafen, None, Some(&servidor))
 }
 
 /// Guarda o estado final de atalhos p/ aplicar quando o rate
@@ -6875,7 +7514,11 @@ fn set_global_shortcuts_blocking(
 /// thread so; pendente mais novo substitui o antigo.
 fn enfileirar_atalhos_pendentes(app: &AppHandle, ptt: String, mute: String, deafen: String) {
     ATALHOS_GERACAO.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    *ATALHOS_PENDENTES.lock().unwrap_or_else(|e| e.into_inner()) = Some((ptt, mute, deafen));
+    // Item 20: servidor salvo capturado — pendente de um
+    // servidor nao aplica depois de conectar em outro.
+    let servidor = server_url_do_app(app);
+    *ATALHOS_PENDENTES.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((ptt, mute, deafen, servidor));
     if ATALHOS_THREAD_ATIVA.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
@@ -6896,9 +7539,10 @@ fn enfileirar_atalhos_pendentes(app: &AppHandle, ptt: String, mute: String, deaf
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
             match pendente {
-                Some((ptt, mute, deafen)) => {
-                    if let Err(e) =
-                        aplicar_global_shortcuts(&app2, ptt, mute, deafen, Some(geracao_atual))
+                Some((ptt, mute, deafen, servidor)) => {
+                    if let Err(e) = aplicar_global_shortcuts(
+                        &app2, ptt, mute, deafen,
+                        Some(geracao_atual), Some(&servidor))
                     {
                         log_diag(&app2, &format!("atalhos pendentes não aplicados: {e}"));
                     }
@@ -6927,6 +7571,7 @@ fn aplicar_global_shortcuts(
     mute: String,
     deafen: String,
     geracao_esperada: Option<u64>,
+    servidor_esperado: Option<&str>,
 ) -> Result<(), String> {
     // FLUXO serializa com salvar/suspender/restaurar (item 2);
     // CONFIG so na mescla/escrita abaixo, nunca durante o
@@ -6938,6 +7583,15 @@ fn aplicar_global_shortcuts(
         if ATALHOS_GERACAO.load(std::sync::atomic::Ordering::SeqCst)
             != geracao
         {
+            return Ok(());
+        }
+    }
+    // Item 20: servidor trocou desde o pedido — pendente da
+    // pagina antiga nao sobrescreve o estado do novo.
+    if let Some(servidor) = servidor_esperado {
+        if server_url_do_app(app).trim() != servidor.trim() {
+            log_diag(app,
+                "atalhos pendentes descartados: servidor salvo trocou desde o pedido");
             return Ok(());
         }
     }
@@ -7099,7 +7753,7 @@ fn pedir_rechecagem_presenca() {
 /// rechecar/reenviar já, sem esperar o próximo ciclo dela.
 /// Estado final de presença aguardando o rate limit (item 45):
 /// rajada não descarta o último estado, ele é aplicado em seguida.
-static PRESENCA_PENDENTE: Mutex<Option<(bool, Vec<GameDef>)>> =
+static PRESENCA_PENDENTE: Mutex<Option<(bool, Vec<GameDef>, String)>> =
     Mutex::new(None);
 static PRESENCA_THREAD_ATIVA: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -7277,14 +7931,18 @@ fn set_game_presence_blocking(
         return Ok(());
     }
     invalidar_presenca_pendente();
-    aplicar_game_presence(app, enabled, extra, None)
+    let servidor = server_url_do_app(app);
+    aplicar_game_presence(app, enabled, extra, None, Some(&servidor))
 }
 
 /// Guarda o estado final de presenca p/ aplicar quando o
 /// rate/orcamento de escrita liberar (45 + item 12).
 fn enfileirar_presenca_pendente(app: &AppHandle, enabled: bool, extra: Vec<GameDef>) {
     PRESENCA_GERACAO.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    *PRESENCA_PENDENTE.lock().unwrap_or_else(|e| e.into_inner()) = Some((enabled, extra));
+    // Item 20: idem atalhos — servidor capturado no pedido.
+    let servidor = server_url_do_app(app);
+    *PRESENCA_PENDENTE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((enabled, extra, servidor));
     if PRESENCA_THREAD_ATIVA.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
@@ -7304,8 +7962,10 @@ fn enfileirar_presenca_pendente(app: &AppHandle, enabled: bool, extra: Vec<GameD
             .unwrap_or_else(|e| e.into_inner())
             .take();
         match pendente {
-            Some((enabled, extra)) => {
-                if let Err(e) = aplicar_game_presence(&app2, enabled, extra, Some(geracao_atual)) {
+            Some((enabled, extra, servidor)) => {
+                if let Err(e) = aplicar_game_presence(
+                    &app2, enabled, extra, Some(geracao_atual),
+                    Some(&servidor)) {
                     log_diag(&app2, &format!("presença pendente não aplicada: {e}"));
                 }
             }
@@ -7329,6 +7989,7 @@ fn aplicar_game_presence(
     enabled: bool,
     extra: Vec<GameDef>,
     geracao_esperada: Option<u64>,
+    servidor_esperado: Option<&str>,
 ) -> Result<(), String> {
     let extra = sanitizar_jogos_extra(extra);
     // Estado identico nao reescreve o config.json (a pagina
@@ -7352,6 +8013,14 @@ fn aplicar_game_presence(
         if PRESENCA_GERACAO.load(std::sync::atomic::Ordering::SeqCst)
             != geracao
         {
+            return Ok(());
+        }
+    }
+    // Item 20: reconfere o servidor salvo sob a trava.
+    if let Some(servidor) = servidor_esperado {
+        if server_url_do_app(app).trim() != servidor.trim() {
+            log_diag(app,
+                "presenca pendente descartada: servidor salvo trocou desde o pedido");
             return Ok(());
         }
     }
@@ -7395,7 +8064,9 @@ fn sanitizar_jogos_extra(extra: Vec<GameDef>) -> Vec<GameDef> {
         })
         .take(20)
         .map(|g| GameDef {
-            name: g.name.trim().chars().take(40).collect(),
+            // Item 34: nome sem bidi/controle (presenca nao
+            // forja identidade na tela do grupo).
+            name: sanitizar_texto_exibicao(&g.name, 40),
             process: g.process.trim().to_lowercase(),
         })
         .collect()
@@ -7456,12 +8127,20 @@ fn processos_abertos() -> Option<Vec<String>> {
         // Teto de espera (33): tasklist travado nao congela a
         // thread de presenca p/ sempre; mata e tenta no proximo ciclo.
         let mut saida = filho.stdout.take();
-        let leitor = std::thread::spawn(move || {
+        // Item 34: leitura com teto (tasklist legitimo tem
+        // KBs; saida gigante nao enche a memoria) e entrega
+        // por canal p/ o join ter prazo — pipe segurado por
+        // processo filho nao prende a thread de presenca.
+        let (tx_leitor, rx_leitor) =
+            std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
             let mut buf = Vec::new();
-            if let Some(mut stdout) = saida.take() {
-                let _ = stdout.read_to_end(&mut buf);
+            if let Some(stdout) = saida.take() {
+                let _ = stdout
+                    .take(4 * 1024 * 1024 + 1)
+                    .read_to_end(&mut buf);
             }
-            buf
+            let _ = tx_leitor.send(buf);
         });
         let limite = std::time::Instant::now()
             + std::time::Duration::from_secs(5);
@@ -7481,7 +8160,12 @@ fn processos_abertos() -> Option<Vec<String>> {
         if !status.success() {
             return None;
         }
-        let bytes = leitor.join().unwrap_or_default();
+        let bytes = match rx_leitor.recv_timeout(
+            std::time::Duration::from_secs(2))
+        {
+            Ok(bytes) if bytes.len() <= 4 * 1024 * 1024 => bytes,
+            _ => return None,
+        };
         if bytes.is_empty() {
             // tasklist de verdade sempre lista processos;
             // saida vazia e falha, nao "nenhum jogo".
@@ -7683,6 +8367,32 @@ fn iniciar_presenca_jogo(app: AppHandle) {
 /// da bandeja marca a menção pendente até abrir/focar a janela
 /// (limpar_aviso_bandeja). Nenhuma permissão notification:* é exposta à
 /// página: ela só chama este comando (capability allow-avisar-bandeja).
+/// Texto de exibicao vindo da pagina (pos-2.37.0 itens
+/// 33/34): titulo/texto de mencao e nome de jogo sem
+/// controle, bidi/isolates nem zero-width — nao inverte a
+/// leitura da notificacao nem forja linha/identidade — com
+/// espacos colapsados e teto de chars. Pura p/ teste.
+fn sanitizar_texto_exibicao(texto: &str, max_chars: usize) -> String {
+    let limpo: String = texto
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{feff}' | '\u{061c}')
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    limpo.split_whitespace().collect::<Vec<_>>().join(" ")
+        .chars().take(max_chars).collect::<String>()
+        .trim().to_string()
+}
+
 /// Backoff das notificacoes de mencao (item 13): janela fixa
 /// de 3s virava notificacao a cada 3s para sempre numa rajada
 /// sustentada (grupo agitado/spam). Agora o intervalo entre
@@ -7730,17 +8440,28 @@ fn decidir_mencao(estado: &mut MencoesBackoff, agora: std::time::Instant) -> Dec
         None => {
             estado.nivel = 1;
             estado.ultima_exibicao = Some(agora);
+            // Item 33: exibicao dobra as suprimidas e cancela
+            // o resumo agendado — resumo depois duplicava o
+            // aviso da mesma rajada.
+            estado.suprimidas = 0;
+            estado.resumo_agendado = false;
+            estado.geracao += 1;
             DecisaoMencao::Exibir
         }
         Some(d) if d >= std::time::Duration::from_secs(180) => {
             estado.nivel = 1;
             estado.ultima_exibicao = Some(agora);
             estado.suprimidas = 0;
+            estado.resumo_agendado = false;
+            estado.geracao += 1;
             DecisaoMencao::Exibir
         }
         Some(d) if d >= std::time::Duration::from_secs(intervalo_mencao_secs(estado.nivel)) => {
             estado.nivel = (estado.nivel + 1).min(6);
             estado.ultima_exibicao = Some(agora);
+            estado.suprimidas = 0;
+            estado.resumo_agendado = false;
+            estado.geracao += 1;
             DecisaoMencao::Exibir
         }
         Some(d) => {
@@ -7765,8 +8486,10 @@ fn resetar_backoff_mencoes() {
     estado.nivel = 0;
     estado.suprimidas = 0;
     estado.geracao += 1;
-    // resumo_agendado fica: a thread dormindo acorda, ve a
-    // geracao trocada e nao dispara o resumo da rajada velha.
+    // Item 33: libera o agendamento — a thread velha acorda,
+    // ve a geracao trocada e nao dispara nem segura a vaga
+    // do resumo da rajada nova.
+    estado.resumo_agendado = false;
 }
 fn somar_avisos_pendentes() {
     AVISOS_PENDENTES
@@ -7790,14 +8513,19 @@ fn agendar_resumo_mencoes(app: &AppHandle, espera_secs: u64) {
         std::thread::sleep(std::time::Duration::from_secs(espera_secs));
         let (n, reagendar) = {
             let mut estado = MENCOES_BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
-            estado.resumo_agendado = false;
             if estado.geracao != geracao {
-                let reagendar = estado.suprimidas > 0;
+                // Rajada velha cancelada (foco/exibicao): nao
+                // dispara, nao limpa a vaga da nova e so
+                // reagenda se a nova tem suprimida SEM resumo
+                // agendado (item 33).
+                let reagendar = estado.suprimidas > 0
+                    && !estado.resumo_agendado;
                 if reagendar {
                     estado.resumo_agendado = true;
                 }
                 (0, reagendar)
             } else {
+                estado.resumo_agendado = false;
                 let n = estado.suprimidas;
                 estado.suprimidas = 0;
                 if n > 0 {
@@ -7935,13 +8663,13 @@ fn avisar_bandeja_blocking(app: &AppHandle, titulo: String, texto: String) -> Re
     }
     use tauri_plugin_notification::NotificationExt;
     // Título/texto vêm da página remota: limita o tamanho por segurança.
-    let titulo: String = titulo.trim().chars().take(80).collect();
+    let titulo = sanitizar_texto_exibicao(&titulo, 80);
     let titulo = if titulo.is_empty() {
         "FST".to_string()
     } else {
         titulo
     };
-    let texto: String = texto.trim().chars().take(200).collect();
+    let texto = sanitizar_texto_exibicao(&texto, 200);
     let texto = if texto.is_empty() {
         "Você foi mencionado no FST.".to_string()
     } else {
@@ -8247,9 +8975,42 @@ fn zerar_estado_voz(motivo: &str) {
         anterior
     };
     if anterior.is_some() {
-        // Item 39: eprintln some no app de bandeja sem
-        // console; o diagnostico e o arquivo de log.
-        log_sem_app(&format!("estado de voz zerado ({motivo})"));
+        // Item 37: navegacao/recarregamento em rajada zerava
+        // (e logava com open/close) a cada Started. O estado
+        // zera sempre; o LOG e limitado a 1/min com o resumo
+        // das suprimidas, pelo handle compartilhado.
+        static ULTIMO_LOG: Mutex<Option<std::time::Instant>> =
+            Mutex::new(None);
+        static SUPRIMIDOS: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+        let agora = std::time::Instant::now();
+        let pode = {
+            let mut ultimo = ULTIMO_LOG
+                .lock().unwrap_or_else(|e| e.into_inner());
+            let pode = ultimo
+                .map(|t| agora.duration_since(t)
+                    >= std::time::Duration::from_secs(60))
+                .unwrap_or(true);
+            if pode {
+                *ultimo = Some(agora);
+            }
+            pode
+        };
+        if pode {
+            let suprimidos = SUPRIMIDOS.swap(
+                0, std::sync::atomic::Ordering::SeqCst);
+            let extra = if suprimidos > 0 {
+                format!(" (+{suprimidos} zeramento(s) sem log)")
+            } else {
+                String::new()
+            };
+            escrever_log_sem_app(&format!(
+                "[{}] estado de voz zerado ({motivo}){extra}",
+                agora_unix_secs()));
+        } else {
+            SUPRIMIDOS.fetch_add(
+                1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -8406,15 +9167,19 @@ fn reagir_atualizacao_apos_config(app: &AppHandle, motivo: &str) {
 /// são no-op (só a transição p/ fora de voz age, inclusive vindo do
 /// estado zerado por navegação/recarregamento — item 71).
 #[tauri::command]
-fn set_voice_state(
+async fn set_voice_state(
     app: AppHandle,
     window: WebviewWindow,
     request: tauri::ipc::Request<'_>,
     in_voice: bool,
-) {
+) -> Result<(), String> {
+    // Item 21: async = fora da thread principal (comando
+    // sincrono rodava nela, parse de origem incluso, a cada
+    // heartbeat). Parse do salvo cacheado em
+    // servidor_salvo_parseado.
     // Item 6: pagina alheia nao adia atualizacao nem solta PTT
     if pagina_do_servidor_salvo(&app, &window, &request).is_err() {
-        return;
+        return Ok(());
     }
     // Item 3: aviso da pagina e a prova mais forte — renova
     // mesmo repetido/heartbeat, antes do dedupe abaixo.
@@ -8435,7 +9200,7 @@ fn set_voice_state(
         // Mesmo estado: so a prova (acima) importa; pendente
         // contrario mais velho nao aplica por cima deste.
         *VOZ_PENDENTE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        return;
+        return Ok(());
     }
     let rapido_demais = {
         let mut ultima = ULTIMA_TRANSICAO.lock().unwrap_or_else(|e| e.into_inner());
@@ -8471,16 +9236,17 @@ fn set_voice_state(
                             .is_none()
                             || VOZ_THREAD_ATIVA.swap(true, std::sync::atomic::Ordering::SeqCst)
                         {
-                            return;
+                            return Ok(());
                         }
                     }
                 }
             });
         }
-        return;
+        return Ok(());
     }
     *VOZ_PENDENTE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     aplicar_estado_voz(&app, in_voice);
+    Ok(())
 }
 
 /// Aplica a transicao de voz ja decidida (item 12 separou a
@@ -8611,6 +9377,51 @@ fn dialogo_aceitou(rotulo_escolhido: Option<&str>, rotulo_aceitar: &str) -> bool
     rotulo_escolhido == Some(rotulo_aceitar)
 }
 
+/// Status honesto da verificacao (pos-2.37.0 item 30):
+/// antes tudo virava bool e a tela dizia "ja tem verificacao
+/// aberta" p/ rate limit, falha de rede e pendencia alike.
+/// O codigo vai p/ a tela (verificar_atualizacao_agora).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusVerificacao {
+    JaAberta,
+    RateLimit,
+    Falha,
+    Pendente,
+    Adiada,
+    SemAtualizacao,
+    BaixadaAguardandoVoz,
+    Instalando,
+}
+impl StatusVerificacao {
+    fn codigo(&self) -> &'static str {
+        match self {
+            StatusVerificacao::JaAberta => "ja-aberta",
+            StatusVerificacao::RateLimit => "rate-limit",
+            StatusVerificacao::Falha => "falha",
+            StatusVerificacao::Pendente => "pendente",
+            StatusVerificacao::Adiada => "adiada",
+            StatusVerificacao::SemAtualizacao => "sem-atualizacao",
+            StatusVerificacao::BaixadaAguardandoVoz => {
+                "baixada-aguardando-voz"
+            }
+            StatusVerificacao::Instalando => "instalando",
+        }
+    }
+}
+
+/// Prazo do dialogo de atualizacao (pos-2.37.0 item 29):
+/// dialogo esquecido aberto nao segura a trava de
+/// verificacao p/ sempre. Vencido, vale "Depois" (adia e
+/// reoferece ao abrir a janela); clique tardio no dialogo
+/// que ficou na tela nao instala nada sozinho.
+const DIALOGO_ATUALIZACAO_PRAZO_SECS: u64 = 600;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecisaoDialogo {
+    Aceitou,
+    Recusou,
+    Expirou,
+}
+
 /// Dialogo de atualizacao sempre com pai visivel (item 10).
 /// Devolve true = botao de aceitar (ex.: "Atualizar agora").
 ///
@@ -8626,30 +9437,54 @@ fn dialogo_aceitou(rotulo_escolhido: Option<&str>, rotulo_aceitar: &str) -> bool
 /// blocking_show aceitaria no Esc, por isso nao e usado aqui.
 fn mostrar_dialogo_atualizacao(
     app: &AppHandle, texto: &str, botoes: Option<(&str, &str)>,
-) -> bool {
-    use tauri_plugin_dialog::{
-        DialogExt, MessageDialogButtons, MessageDialogResult,
-    };
-    let mut dialogo = app.dialog()
-        .message(texto.to_string())
-        .title("FST — atualização");
-    let Some((aceitar, seguro)) = botoes else {
-        if let Some(pai) = janela_para_dialogo(app) {
+) -> DecisaoDialogo {
+    let (tx, rx) = std::sync::mpsc::channel::<DecisaoDialogo>();
+    let app2 = app.clone();
+    let texto = texto.to_string();
+    let botoes = botoes.map(|(a, b)| (a.to_string(), b.to_string()));
+    std::thread::spawn(move || {
+        use tauri_plugin_dialog::{
+            DialogExt, MessageDialogButtons, MessageDialogResult,
+        };
+        let mut dialogo = app2.dialog()
+            .message(texto)
+            .title("FST — atualização");
+        let Some((aceitar, seguro)) = botoes else {
+            if let Some(pai) = janela_para_dialogo(&app2) {
+                dialogo = dialogo.parent(&pai);
+            }
+            dialogo.blocking_show();
+            let _ = tx.send(DecisaoDialogo::Recusou);
+            return;
+        };
+        dialogo = dialogo.buttons(MessageDialogButtons::OkCancelCustom(
+            seguro, aceitar.clone()));
+        if let Some(pai) = janela_para_dialogo(&app2) {
             dialogo = dialogo.parent(&pai);
         }
-        dialogo.blocking_show();
-        return false;
-    };
-    dialogo = dialogo.buttons(MessageDialogButtons::OkCancelCustom(
-        seguro.to_string(), aceitar.to_string()));
-    if let Some(pai) = janela_para_dialogo(app) {
-        dialogo = dialogo.parent(&pai);
-    }
-    match dialogo.blocking_show_with_result() {
-        MessageDialogResult::Custom(rotulo) => {
-            dialogo_aceitou(Some(&rotulo), aceitar)
+        let decisao = match dialogo.blocking_show_with_result() {
+            MessageDialogResult::Custom(rotulo) => {
+                if dialogo_aceitou(Some(&rotulo), &aceitar) {
+                    DecisaoDialogo::Aceitou
+                } else {
+                    DecisaoDialogo::Recusou
+                }
+            }
+            _ => DecisaoDialogo::Recusou,
+        };
+        // Canal fechado = prazo venceu e a verificacao ja
+        // seguiu como "Depois": clique tardio nao instala.
+        let _ = tx.send(decisao);
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(
+        DIALOGO_ATUALIZACAO_PRAZO_SECS))
+    {
+        Ok(decisao) => decisao,
+        Err(_) => {
+            log_diag(app,
+                "updater: dialogo sem resposta no prazo; adiado e trava liberada (clique tardio nao instala)");
+            DecisaoDialogo::Expirou
         }
-        _ => dialogo_aceitou(None, aceitar),
     }
 }
 
@@ -8724,13 +9559,13 @@ async fn dormir_async(ms: u64) {
     }).await;
 }
 
-async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool {
+async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> StatusVerificacao {
     use tauri_plugin_updater::UpdaterExt;
     let _trava = match tentar_trava_atualizacao() {
         Some(t) => t,
         None => {
             log_diag(&app, "updater: verificação já aberta; clique ignorado");
-            return false;
+            return StatusVerificacao::JaAberta;
         }
     };
     // Ja baixada esperando sair da voz: nao verifica/baixa de
@@ -8749,9 +9584,51 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                     "A atualização já foi baixada e instala sozinha quando você sair da voz (instalar agora fecharia o app no meio da call).",
                     None);
             }
-            return true;
+            return StatusVerificacao::Pendente;
         }
-        return instalar_pendente(&app);
+        return if instalar_pendente(&app) {
+            StatusVerificacao::Instalando
+        } else {
+            StatusVerificacao::Pendente
+        };
+    }
+    // Orcamento de checks (pos-2.37.0 item 9): automatico
+    // nao bate na rede a cada foco/disparo — minimo de 5 min
+    // entre checks de rede, com retry agendado p/ a pendente
+    // nao ficar esquecida. Manual (tela local/bandeja) tem o
+    // rate limit do chamador e sempre checa.
+    static ULTIMA_CHECAGEM_REDE: Mutex<Option<std::time::Instant>> =
+        Mutex::new(None);
+    static RETRY_CHECAGEM_AGENDADO: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    {
+        let mut ultima = ULTIMA_CHECAGEM_REDE
+            .lock().unwrap_or_else(|e| e.into_inner());
+        let agora = std::time::Instant::now();
+        if !manual {
+            if let Some(t) = *ultima {
+                let janela = std::time::Duration::from_secs(5 * 60);
+                let decorrido = agora.duration_since(t);
+                if decorrido < janela {
+                    if !RETRY_CHECAGEM_AGENDADO.swap(
+                        true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let app_retry = app.clone();
+                        let espera = janela - decorrido
+                            + std::time::Duration::from_secs(1);
+                        std::thread::spawn(move || {
+                            std::thread::sleep(espera);
+                            RETRY_CHECAGEM_AGENDADO.store(
+                                false,
+                                std::sync::atomic::Ordering::SeqCst);
+                            disparar_atualizacao_pendente(&app_retry);
+                        });
+                    }
+                    return StatusVerificacao::RateLimit;
+                }
+            }
+        }
+        *ultima = Some(agora);
     }
     // Timeouts explicitos (item 12 + pos-2.35.2 item 4): o
     // timeout do builder vale SO p/ o check (fonte do
@@ -8777,9 +9654,10 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                     "Não consegui verificar a atualização agora. Tente de novo daqui a pouco.",
                     None);
             }
-            return true;
+            return StatusVerificacao::Falha;
         }
     };
+    let mut status_final = StatusVerificacao::Falha;
     match updater.check().await {
         Ok(Some(update)) => {
             // Defesa de versao (item 25): anunciada <= atual
@@ -8800,7 +9678,7 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                         "Você já está na versão mais nova do FST.",
                         None);
                 }
-                return true;
+                return StatusVerificacao::SemAtualizacao;
             }
             log_diag(&app, &format!("atualização disponível: {}", update.version));
             let cfg = app
@@ -8830,7 +9708,7 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                     &app,
                     "updater: versão adiada com Depois; reoferece apos o prazo ou na verificacao manual",
                 );
-                return true;
+                return StatusVerificacao::Adiada;
             }
             // Adiamento automatico (pos-2.36.0 item 22): em voz
             // so adia com a opcao ligada, mas janela escondida/
@@ -8865,7 +9743,7 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                             update.version
                         ),
                     );
-                    return true;
+                    return StatusVerificacao::Pendente;
                 }
             }
             // Vai mostrar o aviso: a pendência desta versão se resolve
@@ -8892,7 +9770,7 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
             } else {
                 texto.push_str("\nAtualizar agora? O app reinicia sozinho.");
             }
-            texto.push_str("\n\"Depois\" adia o aviso por algumas horas (a bandeja mostra a versão esperando; Verificar atualização oferece na hora).");
+            texto.push_str("\n\"Depois\" adia o aviso por algumas horas (a bandeja mostra a versão esperando; Verificar atualização oferece na hora). Sem resposta em 10 minutos, adio e ofereço de novo ao abrir a janela.");
             definir_aviso_atualizacao_tooltip(&app, "");
             if manual {
                 show_main(&app);
@@ -8900,9 +9778,21 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
             // Pai = janela visivel (item 10): so config
             // visivel + principal na bandeja nao gera mais
             // dialogo modal invisivel segurando a trava.
-            let aceitou = mostrar_dialogo_atualizacao(
+            let decisao = mostrar_dialogo_atualizacao(
                 &app, &texto, Some(("Atualizar agora", "Depois")));
-            if aceitou {
+            if decisao == DecisaoDialogo::Expirou {
+                // Item 29: sem resposta no prazo = adiada com
+                // pendencia p/ reoferecer ao abrir a janela;
+                // a trava ja liberou.
+                *ATUALIZACAO_PENDENTE
+                    .lock().unwrap_or_else(|e| e.into_inner()) =
+                    update.version.clone();
+                definir_aviso_atualizacao_tooltip(&app, &format!(
+                    "atualização {} disponível (aviso sem resposta; reoferece ao abrir a janela)",
+                    update.version));
+                return StatusVerificacao::Adiada;
+            }
+            if decisao == DecisaoDialogo::Aceitou {
                 // Item 2: baixa (e confere a assinatura) SEM
                 // instalar. Install no Windows encerra o app na
                 // hora; em voz, ele espera a saida da call.
@@ -9044,7 +9934,7 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                             mostrar_dialogo_atualizacao(&app,
                                 "A atualização baixada é grande demais para ser o instalador do FST e não foi instalada. Baixe o instalador na página de releases do GitHub.",
                                 None);
-                            return true;
+                            return StatusVerificacao::Falha;
                         }
                         log_diag(&app, &format!(
                             "updater: download concluido ({} bytes)",
@@ -9063,6 +9953,8 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                             config_do_app(&app).update_defer_voice
                             && em_voz() == Some(true);
                         if adiar_agora {
+                            status_final =
+                                StatusVerificacao::BaixadaAguardandoVoz;
                             *INSTALACAO_PENDENTE
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner()) =
@@ -9104,11 +9996,13 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                                 definir_aviso_atualizacao_tooltip(&app, &format!(
                                     "atualização {} baixada; instala ao sair da voz",
                                     update.version));
-                                return true;
+                                return StatusVerificacao::BaixadaAguardandoVoz;
                             }
                             salvar_geometria_janela(&app);
                             match update.install(&bytes) {
                                 Ok(()) => {
+                                    status_final =
+                                        StatusVerificacao::Instalando;
                                     #[cfg(not(windows))]
                                     app.restart();
                                 }
@@ -9130,6 +10024,7 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                         }
                     }
                     Err(e) => {
+                        status_final = StatusVerificacao::Falha;
                         definir_aviso_atualizacao_tooltip(&app, &format!(
                             "atualização {} disponível (download falhou; verifique de novo)",
                             update.version));
@@ -9161,6 +10056,7 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
                     }
                 }
             } else {
+                status_final = StatusVerificacao::Adiada;
                 // "Depois" (item 35): guarda versao+hora p/ nao
                 // repromptar a cada 30 min, mas reoferece depois
                 // do prazo; tooltip deixa o rastro na bandeja.
@@ -9176,6 +10072,7 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
             }
         }
         Ok(None) => {
+            status_final = StatusVerificacao::SemAtualizacao;
             log_diag(&app, "updater: já está na versão mais nova");
             *ATUALIZACAO_PENDENTE
                 .lock()
@@ -9190,6 +10087,7 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
             }
         }
         Err(e) => {
+            status_final = StatusVerificacao::Falha;
             log_diag(&app, &format!("updater: não consegui checar: {e}"));
             if manual {
                 mostrar_dialogo_atualizacao(&app,
@@ -9198,7 +10096,7 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
             }
         }
     }
-    true
+    status_final
 }
 
 fn verificar_atualizacao(app: AppHandle, manual: bool) {
@@ -9207,38 +10105,43 @@ fn verificar_atualizacao(app: AppHandle, manual: bool) {
     });
 }
 
-/// Botão "Verificar atualização" (Sobre/configurações): assíncrono de
-/// propósito — a promessa no cliente só resolve quando a verificação e
-/// o diálogo terminam, então o botão fica desabilitado o tempo todo.
-/// Ok(false) = já havia uma verificação aberta (nada foi empilhado)
-/// ou chamador recusado/rate limit. O retorno e Result porque a
-/// macro do Tauri exige Result de comando async com referencia na
-/// entrada (request: Request<'_>): devolver bool puro virava
-/// compile_error e derrubou o cargo test do CI na v2.35.0. P/ o
-/// JS nada muda: a promessa resolve com o bool do Ok.
+/// Botão "Verificar atualização" (Sobre/configurações):
+/// assíncrono de propósito — a promessa no cliente só
+/// resolve quando a verificação e o diálogo terminam.
+/// Pos-2.37.0 itens 9/30: quem chama da PAGINA do servidor
+/// nao e "manual" — pagina (mesmo a salva) nao traz janela
+/// p/ frente, nao fura o "Depois" de 4h nem o adiamento em
+/// voz, e tem orcamento proprio de checks (1/10 min); so a
+/// tela local do app (configuracoes) e manual de verdade.
+/// Devolve o codigo de status honesto (StatusVerificacao),
+/// nao bool: rate-limit/falha/pendente/adiada sao coisas
+/// diferentes na tela.
 #[tauri::command]
 async fn verificar_atualizacao_agora(
     app: AppHandle,
     window: WebviewWindow,
     request: tauri::ipc::Request<'_>,
-) -> Result<bool, String> {
-    // Item 6: tela local (configuracoes) ou pagina do servidor salvo;
-    // pagina alheia nao dispara dialogo de atualizacao. Rate limit
-    // alem da trava de verificacao aberta.
-    if somente_tela_local(&window, &request).is_err() {
-        if pagina_do_servidor_salvo(&app, &window, &request).is_err() {
-            return Ok(false);
+) -> Result<String, String> {
+    if somente_tela_local(&window, &request).is_ok() {
+        if !comando_rate_ok("verificar_atualizacao_manual", 5000) {
+            return Ok(StatusVerificacao::RateLimit.codigo().into());
         }
-        renovar_prova_voz();
-        // Orcamento global da pagina (item 12).
-        if !orcamento_pagina_ok(10.0) {
-            return Ok(false);
-        }
+        let status = executar_verificacao_atualizacao(app, true).await;
+        return Ok(status.codigo().into());
     }
-    if !comando_rate_ok("verificar_atualizacao_agora", 5000) {
-        return Ok(false);
+    if pagina_do_servidor_salvo(&app, &window, &request).is_err() {
+        return Ok(StatusVerificacao::Falha.codigo().into());
     }
-    Ok(executar_verificacao_atualizacao(app, true).await)
+    renovar_prova_voz();
+    // Orcamento da pagina (item 9 + 12): check de rede da
+    // pagina no maximo 1/10 min, alem do balde global.
+    if !orcamento_pagina_ok(10.0)
+        || !comando_rate_ok("verificar_atualizacao_pagina", 600_000)
+    {
+        return Ok(StatusVerificacao::RateLimit.codigo().into());
+    }
+    let status = executar_verificacao_atualizacao(app, false).await;
+    Ok(status.codigo().into())
 }
 
 static JANELA_SALVAR_AGENDADO: std::sync::atomic::AtomicBool =
@@ -9260,6 +10163,8 @@ static JANELA_ULTIMO_EVENTO: Mutex<Option<std::time::Instant>> =
 struct GeometriaJanela {
     largura_fisica: u32,
     altura_fisica: u32,
+    largura_externa: u32,
+    altura_externa: u32,
     pos_x_fisico: i32,
     pos_y_fisico: i32,
     escala: f64,
@@ -9274,9 +10179,14 @@ fn capturar_geometria_janela(app: &AppHandle) -> Option<GeometriaJanela> {
     if main.is_minimized().unwrap_or(false) { return None; }
     let (Ok(tamanho), Ok(posicao)) =
         (main.inner_size(), main.outer_position()) else { return None };
+    // Item 14: externo junto — fisico salvo e o retangulo
+    // externo inteiro (posicao externa + tamanho externo).
+    let externo = main.outer_size().unwrap_or(tamanho);
     Some(GeometriaJanela {
         largura_fisica: tamanho.width,
         altura_fisica: tamanho.height,
+        largura_externa: externo.width,
+        altura_externa: externo.height,
         pos_x_fisico: posicao.x,
         pos_y_fisico: posicao.y,
         escala: main.scale_factor().unwrap_or(1.0),
@@ -9303,12 +10213,19 @@ fn salvar_geometria_snapshot(app: &AppHandle, foto: GeometriaJanela) {
     // (item 32, escolhe o monitor ao reabrir); tamanho/posicao
     // de restauracao ficam os de antes de maximizar.
     let mudou = if foto.maximizada {
+        // Item 14: ponto da maximizada e o CENTRO — o canto
+        // externo maximizado fica ~8px fora do monitor e, com
+        // monitor vizinho, escolhia o monitor errado ao reabrir.
+        let centro_x = foto.pos_x_fisico
+            + (foto.largura_externa / 2) as i32;
+        let centro_y = foto.pos_y_fisico
+            + (foto.altura_externa / 2) as i32;
         let m = !cfg.window_maximized
-            || cfg.window_max_x != Some(foto.pos_x_fisico)
-            || cfg.window_max_y != Some(foto.pos_y_fisico);
+            || cfg.window_max_x != Some(centro_x)
+            || cfg.window_max_y != Some(centro_y);
         cfg.window_maximized = true;
-        cfg.window_max_x = Some(foto.pos_x_fisico);
-        cfg.window_max_y = Some(foto.pos_y_fisico);
+        cfg.window_max_x = Some(centro_x);
+        cfg.window_max_y = Some(centro_y);
         m
     } else {
         let m = cfg.window_maximized
@@ -9318,8 +10235,8 @@ fn salvar_geometria_snapshot(app: &AppHandle, foto: GeometriaJanela) {
             || cfg.window_y != Some(pos_y)
             || cfg.window_phys_x != Some(foto.pos_x_fisico)
             || cfg.window_phys_y != Some(foto.pos_y_fisico)
-            || cfg.window_phys_w != Some(foto.largura_fisica)
-            || cfg.window_phys_h != Some(foto.altura_fisica);
+            || cfg.window_phys_w != Some(foto.largura_externa)
+            || cfg.window_phys_h != Some(foto.altura_externa);
         cfg.window_maximized = false;
         cfg.window_width = Some(largura);
         cfg.window_height = Some(altura);
@@ -9327,8 +10244,8 @@ fn salvar_geometria_snapshot(app: &AppHandle, foto: GeometriaJanela) {
         cfg.window_y = Some(pos_y);
         cfg.window_phys_x = Some(foto.pos_x_fisico);
         cfg.window_phys_y = Some(foto.pos_y_fisico);
-        cfg.window_phys_w = Some(foto.largura_fisica);
-        cfg.window_phys_h = Some(foto.altura_fisica);
+        cfg.window_phys_w = Some(foto.largura_externa);
+        cfg.window_phys_h = Some(foto.altura_externa);
         m
     };
     if mudou {
@@ -9414,10 +10331,31 @@ fn log_sem_app(msg: &str) {
 /// sem teto nenhum e seguia symlink plantado. Sem a trava do
 /// log_diag de proposito: panic pode vir com ela segurada.
 fn escrever_log_sem_app(linha: &str) {
-    if let Some(dir) = pasta_config_sem_app() {
-        use std::io::Write;
-        if let Some(mut f) = abrir_log(&dir) {
-            let _ = writeln!(f, "{}", sanitizar_log(linha));
+    let Some(dir) = pasta_config_sem_app() else { return };
+    let linha = format!("{}\n", sanitizar_log(linha));
+    // Mesmo handle/rotacao do log_diag (item 37), sem
+    // open/close por linha. try_lock: panic pode vir com a
+    // trava segurada — nesse caso append direto, SEM girar
+    // por fora do handle (a rotacao fica p/ proxima linha
+    // com a trava livre).
+    match LOG_TRAVA.try_lock() {
+        Ok(_trava) => escrever_log_dir(&dir, &linha),
+        Err(_) => {
+            use std::io::Write;
+            let caminho = dir.join("fst-desktop.log");
+            if std::fs::symlink_metadata(&caminho)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return;
+            }
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&caminho)
+            {
+                let _ = f.write_all(linha.as_bytes());
+            }
         }
     }
 }
@@ -9606,12 +10544,36 @@ static CONFIG_FECHAR_CONFIRMADO: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static CONFIG_CONFIRMACAO_ABERTA: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-/// Saida em andamento (item 2): ExitRequested vira limpeza
-/// assincrona + exit; a segunda vez deixa sair.
-static SAINDO: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// Saida em andamento (item 2 + pos-2.37.0 item 16):
+/// 0 = livre, 1 = confirmando/limpando, 2 = liberada (a
+/// limpeza confirmada chamou exit). Segundo Sair/fechar
+/// durante a confirmacao de descarte NAO sai sem confirmar
+/// — antes o SAINDO booleano deixava a segunda saida passar
+/// direto com o dialogo aberto. Geracao invalida o vigia
+/// de uma tentativa cancelada.
+static SAIDA_ESTADO: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+static SAIDA_GERACAO: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 static ABERTURA_INSTANTE: std::sync::OnceLock<std::time::Instant> =
     std::sync::OnceLock::new();
+
+#[derive(Debug, PartialEq, Eq)]
+enum FecharConfigAposConectar {
+    Fechar,
+    ManterAberta,
+}
+
+/// Decisao pura do item 3 (testavel).
+fn decidir_fechar_config_apos_conectar(
+    suja_no_inicio: bool, suja_agora: bool,
+) -> FecharConfigAposConectar {
+    if suja_agora && !suja_no_inicio {
+        FecharConfigAposConectar::ManterAberta
+    } else {
+        FecharConfigAposConectar::Fechar
+    }
+}
 
 fn config_com_alteracoes_pendentes(app: &AppHandle) -> bool {
     app.get_webview_window("config")
@@ -9640,11 +10602,15 @@ fn confirmar_descartar_config(app: &AppHandle) -> bool {
     dialogo.blocking_show()
 }
 
-/// Restaurar atalhos fora da thread principal (item 2).
-fn restaurar_atalhos_async(app: &AppHandle, motivo: &'static str) {
+/// Limpar a suspensao de uma janela fora da thread
+/// principal (item 2 + 11): fechar uma janela nao restaura
+/// por cima da captura da outra.
+fn limpar_suspensao_janela_async(
+    app: &AppHandle, janela: &'static str, motivo: &'static str,
+) {
     let app = app.clone();
     std::thread::spawn(move || {
-        if let Err(e) = restaurar_atalhos(&app, motivo) {
+        if let Err(e) = limpar_suspensao_janela(&app, janela, motivo) {
             log_diag(&app, &format!(
                 "restaurar atalhos ({motivo}) falhou: {e}"));
         }
@@ -9726,6 +10692,17 @@ fn main() {
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
+                    // Item 24: epoca + geracao do PTT capturadas
+                    // AO ENTRAR, antes de qualquer espera. Antes
+                    // a geracao era lida depois da conferencia de
+                    // suspensao e o apertou que entrou antes de
+                    // suspender (esperando a trava enquanto o
+                    // soltar preventivo passava) reapertava no
+                    // meio da captura; mutar/ensurdecer nem
+                    // geracao tinham.
+                    let epoca_entrada = ATALHOS_EPOCA
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    let geracao_entrada = ptt_tecla_geracao();
                     // Captura de atalho (item 6): suspenso nao
                     // dispara, mesmo se um unregister falhou.
                     if ATALHOS_SUSPENSOS
@@ -9739,18 +10716,23 @@ fn main() {
                     // clonar config/reparsear por evento/auto-repeat.
                     let (id_ptt, id_mutar, id_ensurdecer) = *ATALHO_IDS
                         .lock().unwrap_or_else(|e| e.into_inner());
+                    let pressed =
+                        event.state() == ShortcutState::Pressed;
+                    // Sob a trava de dispatch (a mesma do mouse e
+                    // do virar de epoca): conferir epoca/
+                    // suspensao e agir sao atomicos contra
+                    // suspender/restaurar/trocar o conjunto.
+                    let _trava = PTT_DISPATCH_TRAVA
+                        .lock().unwrap_or_else(|e| e.into_inner());
+                    if ATALHOS_EPOCA
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                            != epoca_entrada
+                        || ATALHOS_SUSPENSOS
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return;
+                    }
                     if id_ptt == Some(shortcut.id()) {
-                        let pressed = event.state() == ShortcutState::Pressed;
-                        // Item 7: geracao capturada ao entrar;
-                        // apertou que esperou a trava e um soltar
-                        // preventivo passou no meio e velho.
-                        let geracao_entrada = ptt_tecla_geracao();
-                        // Item 20: sob a mesma trava do mouse, p/
-                        // o combinado nao intercalar com evento
-                        // do mouse no meio da transicao.
-                        let _trava = PTT_DISPATCH_TRAVA
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
                         if pressed
                             && geracao_entrada != ptt_tecla_geracao()
                         {
@@ -9770,10 +10752,7 @@ fn main() {
                         // Alternância com anti auto-repeat: Pressed
                         // repetido com a tecla segurada não alterna em
                         // rajada (ver toggle_global_aceito).
-                        if toggle_global_aceito(
-                            &TOGGLE_MUTAR,
-                            event.state() == ShortcutState::Pressed,
-                        ) {
+                        if toggle_global_aceito(&TOGGLE_MUTAR, pressed) {
                             renovar_prova_voz();
                             dispatch_to_page(
                                 app,
@@ -9782,9 +10761,8 @@ fn main() {
                         }
                     } else if id_ensurdecer == Some(shortcut.id()) {
                         if toggle_global_aceito(
-                            &TOGGLE_ENSURDECER,
-                            event.state() == ShortcutState::Pressed,
-                        ) {
+                            &TOGGLE_ENSURDECER, pressed)
+                        {
                             renovar_prova_voz();
                             dispatch_to_page(
                                 app,
@@ -9812,7 +10790,8 @@ fn main() {
             log_diag(&handle, &format!(
                 "abrindo FST desktop v{} (args: {})",
                 env!("CARGO_PKG_VERSION"),
-                std::env::args().skip(1).collect::<Vec<_>>().join(" ")));
+                sanitizar_args_log(
+                    &std::env::args().skip(1).collect::<Vec<_>>())));
             let minimizado = ABERTURA_MINIMIZADA
                 .load(std::sync::atomic::Ordering::SeqCst)
                 && cfg.autostart_minimized;
@@ -9857,8 +10836,19 @@ fn main() {
                     ABERTURA_MINIMIZADA.store(false, std::sync::atomic::Ordering::SeqCst);
                 }
                 if let Some(main) = handle.get_webview_window("main") {
-                    let _ = main.show();
-                    let _ = main.set_focus();
+                    // Item 26: conferir show/foco na abertura.
+                    if let Err(e) = main.show() {
+                        log_diag(&handle, &format!(
+                            "abertura: mostrar a janela falhou: {e}"));
+                    }
+                    if let Err(e) = main.set_focus() {
+                        log_diag(&handle, &format!(
+                            "abertura: focar a janela falhou: {e}"));
+                    }
+                    if !main.is_visible().unwrap_or(false) {
+                        log_diag(&handle,
+                            "abertura: janela segue invisivel apos mostrar (bandeja/retry assumem)");
+                    }
                 }
             }
             #[cfg(windows)]
@@ -9892,19 +10882,48 @@ fn main() {
                 if !autostart_confiavel {
                     log_diag(&handle,
                         "autostart nao sincronizado na abertura: config ilegivel (registro mantido como esta)");
-                } else if let Some(aviso) = aplicar_autostart(&handle, &cfg) {
+                } else if let Some(aviso) = aplicar_autostart(&handle, &cfg, false) {
+                    // Item 26: abertura minimizada na bandeja
+                    // nao pipoca dialogo sem dono — notificacao
+                    // + log; dialogo so com janela visivel, e
+                    // com pai nela.
+                    let minimizada = ABERTURA_MINIMIZADA
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        && bandeja_viva(&handle);
                     let handle_aviso = handle.clone();
                     std::thread::spawn(move || {
                         std::thread::sleep(
                             std::time::Duration::from_millis(1500));
+                        if minimizada {
+                            use tauri_plugin_notification::NotificationExt;
+                            let _ = handle_aviso.notification()
+                                .builder()
+                                .title("FST — iniciar com o Windows")
+                                .body(format!(
+                                    "Aviso: {aviso}. Confira em Configurações (iniciar com o Windows)."))
+                                .show();
+                            log_diag(&handle_aviso, &format!(
+                                "autostart (abertura minimizada, sem dialogo): {aviso}"));
+                            return;
+                        }
                         use tauri_plugin_dialog::DialogExt;
-                        handle_aviso.dialog()
+                        let mut dialogo = handle_aviso.dialog()
                             .message(format!(
                                 "Aviso: {aviso}. Confira em Configurações \
                                  (iniciar com o Windows) ou abra o app \
                                  manualmente no próximo boot."))
-                            .title("FST — iniciar com o Windows")
-                            .blocking_show();
+                            .title("FST — iniciar com o Windows");
+                        if let Some(main) =
+                            handle_aviso.get_webview_window("main")
+                        {
+                            if main.is_visible().unwrap_or(false)
+                                && !main.is_minimized()
+                                    .unwrap_or(false)
+                            {
+                                dialogo = dialogo.parent(&main);
+                            }
+                        }
+                        dialogo.blocking_show();
                     });
                 }
             });
@@ -9939,6 +10958,9 @@ fn main() {
             if let WindowEvent::Destroyed = event {
                 limpar_hwnd_janela(window.label());
             }
+            if let WindowEvent::Destroyed = event {
+                invalidar_minimo_aplicado(window.label());
+            }
             // Persistencia da janela principal (46): resize/move em
             // rajada so agenda; uma thread grava 1s depois do
             // ultimo evento, e so se mudou de verdade.
@@ -9968,6 +10990,7 @@ fn main() {
             // Item 21: minimo acompanha o monitor (principal e
             // configuracoes) ao mover/trocar de escala.
             if matches!(event, WindowEvent::Moved(_)
+                | WindowEvent::Resized(_)
                 | WindowEvent::ScaleFactorChanged { .. })
             {
                 ajustar_minimo_janela(window);
@@ -10013,8 +11036,9 @@ fn main() {
                 if let WindowEvent::Destroyed = event {
                     CONFIG_FECHAR_CONFIRMADO.store(
                         false, std::sync::atomic::Ordering::SeqCst);
-                    restaurar_atalhos_async(
-                        window.app_handle(), "configuracoes fecharam");
+                    limpar_suspensao_janela_async(
+                        window.app_handle(), "config",
+                        "configuracoes fecharam");
                 }
             }
             // Fechar a janela principal esconde na bandeja (se configurado);
@@ -10066,8 +11090,8 @@ fn main() {
                         if let Some(foto) = foto {
                             salvar_geometria_snapshot(&app, foto);
                         }
-                        if let Err(e) = restaurar_atalhos(
-                            &app, "janela principal fechou")
+                        if let Err(e) = limpar_suspensao_janela(
+                            &app, "main", "janela principal fechou")
                         {
                             log_diag(&app, &format!(
                                 "restaurar atalhos ao fechar falhou: {e}"));
@@ -10122,6 +11146,11 @@ fn main() {
                     }
                 }
                 if let WindowEvent::Destroyed = event {
+                    // Item 4/11: principal destruida cancela o
+                    // pendente/contribuicao dela.
+                    limpar_suspensao_janela_async(
+                        window.app_handle(), "main",
+                        "janela principal destruida");
                     // Fora da principal (item 2): soltar espera a
                     // trava de dispatch do mouse/salvar.
                     let app = window.app_handle().clone();
@@ -10192,20 +11221,68 @@ fn main() {
                     });
                     return;
                 }
-                if SAINDO.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    return; // limpeza ja pediu a saida: deixa sair
+                // Item 16: liberada = a propria limpeza
+                // confirmada pediu; confirmando/limpando =
+                // segundo Sair nao atropela a confirmacao.
+                match SAIDA_ESTADO.load(
+                    std::sync::atomic::Ordering::SeqCst)
+                {
+                    2 => return,
+                    1 => {
+                        api.prevent_exit();
+                        log_diag(app,
+                            "segunda saida durante confirmacao/limpeza ignorada (aguardando a decisao)");
+                        return;
+                    }
+                    _ => {}
                 }
+                if SAIDA_ESTADO.compare_exchange(
+                    0, 1,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                ).is_err() {
+                    api.prevent_exit();
+                    return;
+                }
+                let geracao = SAIDA_GERACAO.fetch_add(
+                    1, std::sync::atomic::Ordering::SeqCst) + 1;
                 api.prevent_exit();
                 let app = app.clone();
                 let codigo = code.unwrap_or(0);
                 std::thread::spawn(move || {
-                    if config_com_alteracoes_pendentes(&app)
-                        && !confirmar_descartar_config(&app)
-                    {
+                    // Confirmacao de descarte: se o fechar das
+                    // configuracoes ja abriu o dialogo, espera
+                    // ele decidir em vez de abrir outro (item
+                    // 16); se ainda sujo depois, confirma aqui.
+                    loop {
+                        if !config_com_alteracoes_pendentes(&app) {
+                            break;
+                        }
+                        if CONFIG_CONFIRMACAO_ABERTA.load(
+                            std::sync::atomic::Ordering::SeqCst)
+                        {
+                            std::thread::sleep(
+                                std::time::Duration::from_millis(250));
+                            continue;
+                        }
+                        if CONFIG_CONFIRMACAO_ABERTA.swap(
+                            true, std::sync::atomic::Ordering::SeqCst)
+                        {
+                            continue;
+                        }
+                        let descartar =
+                            confirmar_descartar_config(&app);
+                        CONFIG_CONFIRMACAO_ABERTA.store(
+                            false, std::sync::atomic::Ordering::SeqCst);
+                        if descartar {
+                            break;
+                        }
                         // Cancelou: app segue aberto, configuracoes
                         // na frente p/ salvar.
-                        SAINDO.store(
-                            false, std::sync::atomic::Ordering::SeqCst);
+                        SAIDA_GERACAO.fetch_add(
+                            1, std::sync::atomic::Ordering::SeqCst);
+                        SAIDA_ESTADO.store(
+                            0, std::sync::atomic::Ordering::SeqCst);
                         let app2 = app.clone();
                         let _ = app.run_on_main_thread(move || {
                             if let Err(e) = open_config_window(&app2) {
@@ -10217,16 +11294,23 @@ fn main() {
                     }
                     // Vigia da limpeza: se algo travar alem do
                     // teto, sai mesmo assim (nunca processo
-                    // zumbi segurando a bandeja).
+                    // zumbi segurando a bandeja). So vale p/
+                    // esta geracao confirmada.
                     let app_vigia = app.clone();
                     std::thread::spawn(move || {
                         std::thread::sleep(
                             std::time::Duration::from_secs(5));
-                        if SAINDO.load(
-                            std::sync::atomic::Ordering::SeqCst)
+                        if SAIDA_GERACAO.load(
+                                std::sync::atomic::Ordering::SeqCst)
+                                == geracao
+                            && SAIDA_ESTADO.load(
+                                std::sync::atomic::Ordering::SeqCst)
+                                == 1
                         {
                             log_diag(&app_vigia,
                                 "limpeza de saida passou do teto; encerrando mesmo assim");
+                            SAIDA_ESTADO.store(
+                                2, std::sync::atomic::Ordering::SeqCst);
                             app_vigia.exit(codigo);
                         }
                     });
@@ -10234,6 +11318,8 @@ fn main() {
                         salvar_geometria_snapshot(&app, foto);
                     }
                     soltar_ptt_preventivo(&app, "app encerrando");
+                    SAIDA_ESTADO.store(
+                        2, std::sync::atomic::Ordering::SeqCst);
                     app.exit(codigo);
                 });
             }
@@ -11281,4 +12367,133 @@ mod testes {
             &tauri::ipc::InvokeBody::Json(pequeno)));
     }
 
+    #[test]
+    fn conectar_config_suja_3() {
+        // Sujo do inicio (endereco recem-gravado) fecha sem
+        // descarte; sujo novo durante a prova mantem aberta.
+        assert_eq!(decidir_fechar_config_apos_conectar(true, true),
+            FecharConfigAposConectar::Fechar);
+        assert_eq!(decidir_fechar_config_apos_conectar(false, false),
+            FecharConfigAposConectar::Fechar);
+        assert_eq!(decidir_fechar_config_apos_conectar(false, true),
+            FecharConfigAposConectar::ManterAberta);
+    }
+
+    #[test]
+    fn args_log_sanitizados_37() {
+        let args: Vec<String> = [
+            "--minimized", "--token=segredo", "C:\\Users\\x\\f.txt",
+            "--atualizado",
+        ].into_iter().map(|a| a.to_string()).collect();
+        let limpo = sanitizar_args_log(&args);
+        assert!(limpo.contains("--minimized"));
+        assert!(limpo.contains("--atualizado"));
+        assert!(!limpo.contains("segredo"));
+        assert!(!limpo.contains("C:\\"));
+    }
+
+    #[test]
+    fn geometria_moldura_snap_14() {
+        let areas = [(0.0, 0.0, 1920.0, 1040.0)];
+        // Snap metade esquerda: externo x=-8, interno 944
+        // (externo 960) nao desloca nem encolhe.
+        let (x, y, w, h, _) = geometria_ajustada_moldura(
+            -8.0, 0.0, 944.0, 1000.0, &areas, 16.0, 40.0, 8.0)
+            .unwrap();
+        assert_eq!((x, y, w, h), (-8.0, 0.0, 944.0, 1000.0));
+        // Interno do tamanho da work area: externo nao cabe,
+        // interno encolhe pela moldura (menos tolerancia).
+        let (x, _, w, _, _) = geometria_ajustada_moldura(
+            0.0, 0.0, 1920.0, 800.0, &areas, 16.0, 40.0, 8.0)
+            .unwrap();
+        assert!(x + w + 16.0 <= 1920.0 + 8.0);
+        // Moldura invisivel passa 8px de cada lado (snap):
+        // interno cheio com x=-8 e o encaixe correto.
+        assert_eq!((x, w), (-8.0, 1920.0));
+    }
+
+    #[test]
+    fn reconciliacao_mouse_fila_cheia_23() {
+        // Apertado sem relogio: liga relogio e sincroniza.
+        assert_eq!(decidir_reconciliacao_mouse(true, false, Some(true)),
+            (true, true));
+        // Fisico solto: relogio p/ vigia, sem apertou falso.
+        assert_eq!(decidir_reconciliacao_mouse(true, false, Some(false)),
+            (true, false));
+        // Solto com relogio: sincroniza o soltar perdido.
+        assert_eq!(decidir_reconciliacao_mouse(false, true, Some(false)),
+            (false, true));
+        assert_eq!(decidir_reconciliacao_mouse(true, true, Some(true)),
+            (false, false));
+    }
+
+    #[test]
+    fn mencao_exibir_cancela_resumo_33() {
+        let t0 = std::time::Instant::now();
+        let mut estado = MencoesBackoff {
+            ultima_exibicao: Some(t0),
+            nivel: 1,
+            suprimidas: 3,
+            resumo_agendado: true,
+            geracao: 7,
+        };
+        // Intervalo vencido: exibe, dobra suprimidas e cancela
+        // o resumo (geracao troca p/ thread velha nao disparar).
+        let depois = t0 + std::time::Duration::from_secs(10);
+        assert!(matches!(decidir_mencao(&mut estado, depois),
+            DecisaoMencao::Exibir));
+        assert_eq!(estado.suprimidas, 0);
+        assert!(!estado.resumo_agendado);
+        assert_eq!(estado.geracao, 8);
+    }
+
+    #[test]
+    fn texto_exibicao_sem_bidi_33_34() {
+        assert_eq!(
+            sanitizar_texto_exibicao("oi\u{202e}gnp\n\u{200b} mundo", 80),
+            "oi gnp mundo");
+        assert_eq!(sanitizar_texto_exibicao("\u{2066}\u{1b}[31m", 80),
+            "[31m");
+    }
+
+    #[test]
+    fn status_verificacao_codigos_30() {
+        assert_eq!(StatusVerificacao::RateLimit.codigo(), "rate-limit");
+        assert_eq!(StatusVerificacao::Falha.codigo(), "falha");
+        assert_eq!(StatusVerificacao::Pendente.codigo(), "pendente");
+        assert_eq!(StatusVerificacao::Adiada.codigo(), "adiada");
+    }
+
+    #[test]
+    fn suspensao_contribuicao_por_janela_11() {
+        let mut estado = EstadoSuspensao {
+            suspenso: false,
+            geracao: 0,
+            main_ate: None,
+            config_ate: None,
+            pendente_main: None,
+            pendente_config: Some((true, 5)),
+            maior_gen_pedido: 5,
+            aplicada_gen: 0,
+            aplicando_gen: None,
+            resultado: None,
+            ultimo_aplicado: None,
+            fichas: 20.0,
+            fichas_ultimo: None,
+            vigia_iniciado: false,
+            trabalhador_iniciado: false,
+        };
+        let prazo = std::time::Instant::now()
+            + std::time::Duration::from_secs(180);
+        estado.definir_contribuicao("config", Some(prazo));
+        assert!(estado.desejado_suspenso());
+        // Limpar a main nao derruba a contribuicao da config.
+        estado.definir_contribuicao("main", None);
+        assert!(estado.desejado_suspenso());
+        // Cancelar pendente marca aplicada (quem esperava
+        // acorda) e ele nao aplica depois (item 4).
+        estado.cancelar_pendente("config");
+        assert_eq!(estado.pendente_config, None);
+        assert_eq!(estado.aplicada_gen, 5);
+    }
 }

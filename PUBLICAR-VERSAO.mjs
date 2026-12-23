@@ -11,6 +11,7 @@
 //   node PUBLICAR-VERSAO.mjs publicar 2.19.1
 //   node PUBLICAR-VERSAO.mjs latest-json <versao> <instalador> <sig> <dono/repo> <saida>
 //   node PUBLICAR-VERSAO.mjs conferir-release <versao> <dono/repo> <pasta>
+//   node PUBLICAR-VERSAO.mjs notas-release <versao> <arquivo-saida>
 //
 // Auditoria pos-2.19.2 (4,5,7,49,50): placeholder/chave vazia do
 // updater nao chega a publicacao; PREPARAR sempre atualiza repo e
@@ -628,9 +629,15 @@ const CAPABILITIES_ESPERADAS = {
     identifier: "default",
     windows: ["main", "config"],
     remote: null,
+    // core:app:allow-version (pos-2.37.0 item 5): o rotulo
+    // de versao da tela local usa getVersion do shim; sem a
+    // permissao ele ficava vazio em silencio. So a tela
+    // local (default.json, sem remote): a pagina do servidor
+    // nao ganha comando core nenhum.
     permissions: ["allow-get-config", "allow-save-config",
       "allow-connect", "allow-verificar-atualizacao-agora",
-      "allow-suspender-atalhos-globais"],
+      "allow-suspender-atalhos-globais",
+      "core:app:allow-version"],
   },
   // Sem remote-fst.json estatico (pos-2.34.1 item 10): sufixo
   // de tunel liberava qualquer subdominio; a capability remota
@@ -2449,6 +2456,37 @@ function conferirRelease(versao, donoRepo, pasta) {
     "assinatura (pubkey x bytes) e latest.json batem.");
 }
 
+// Notas da release no lugar do download (pos-2.37.0 item
+// 19): quem baixa o setup na mao ve SmartScreen/downgrade/
+// WebView2 NA PAGINA da release, nao so no README do repo.
+// Fonte unica aqui; o workflow grava o arquivo e usa
+// --notes-file na criacao e garante a secao ao promover
+// (release antiga retomada ganha as instrucoes tambem).
+// O marcador permite nao duplicar a secao em rerun.
+const MARCADOR_NOTAS_RELEASE = "<!-- fst-instrucoes-instalacao -->";
+function notasRelease(versao, saida) {
+  if (!/^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$/.test(versao)) {
+    throw new Error(`Versao invalida: ${versao}`);
+  }
+  if (!saida) {
+    throw new Error("notas-release exige o arquivo de saida.");
+  }
+  const texto = [
+    `Nova versão do aplicativo FST (v${versao}). Quem já tem o app recebe a atualização automática ao abrir; o instalador abaixo é para a primeira instalação ou para recuperação manual.`,
+    "",
+    MARCADOR_NOTAS_RELEASE,
+    "## Instalação manual (Windows x86_64)",
+    "",
+    "- Baixe o `FST_" + versao + "_x64-setup.exe` desta página e execute. A instalação é por usuário, sem pedir administrador.",
+    "- **SmartScreen**: o instalador não tem assinatura Authenticode (certificado pago; o projeto não tem um). O Windows pode mostrar \"O Windows protegeu o computador\" — clique em **Mais informações → Executar assim mesmo** somente se o arquivo veio desta release oficial. As atualizações automáticas são protegidas por outra assinatura (minisign, conferida pelo app antes de instalar); ela não cobre a primeira instalação baixada na mão.",
+    "- **WebView2**: o instalador embute o bootstrapper oficial da Microsoft e exige o runtime 120 ou mais novo. Num Windows 10/11 atualizado ele já está presente e nada baixa; se faltar ou for velho demais, o instalador baixa/atualiza o runtime durante a instalação (precisa de internet nesse caso).",
+    "- **Recuperação/downgrade manual**: se esta versão quebrar, baixe o setup oficial da versão anterior e instale **por cima** (sem desinstalar antes; a configuração fica). Quem nunca rebaixa é a atualização automática: ela só instala versão maior, com assinatura amarrada à versão.",
+    "",
+  ].join("\n");
+  fs.writeFileSync(saida, texto, "utf8");
+  console.log(`Notas da release v${versao} gravadas em ${saida}.`);
+}
+
 try {
   const [modo, a1 = "", a2 = "", a3 = "", a4 = "", a5 = ""] =
     process.argv.slice(2);
@@ -2495,6 +2533,8 @@ try {
     gerarLatestJson(a1, a2, a3, a4, a5);
   } else if (modo === "conferir-release") {
     conferirRelease(a1, a2, a3);
+  } else if (modo === "notas-release") {
+    notasRelease(a1, a2);
   } else {
     throw new Error(`Modo desconhecido: ${modo}`);
   }

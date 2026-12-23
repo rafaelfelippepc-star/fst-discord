@@ -19554,11 +19554,19 @@ function montarNavConfiguracoesInner(scroll) {
         checkBtn.disabled = true;
         st.textContent = "Verificando…";
         try {
-          // o comando só responde quando a verificação/diálogo termina;
-          // false = já havia uma aberta (clique repetido é ignorado)
-          const started = await inv("verificar_atualizacao_agora");
-          st.textContent = started === false
-            ? "Já tem uma verificação aberta — feche o aviso para verificar de novo." : "";
+          // o comando responde um código de estado honesto (item 30):
+          // página não é clique manual do app, respeita adiamento/Depois
+          const estado = await inv("verificar_atualizacao_agora");
+          st.textContent = {
+            "ja-aberta": "Já tem uma verificação aberta — feche o aviso para verificar de novo.",
+            "rate-limit": "Verificação feita há pouco — tente de novo em alguns minutos.",
+            "falha": "Não consegui verificar agora. Tente de novo mais tarde.",
+            "pendente": "Atualização já baixada, aguardando para instalar.",
+            "adiada": "Atualização adiada — ela volta a ser oferecida depois.",
+            "sem-atualizacao": "Você já está na versão mais nova.",
+            "baixada-aguardando-voz": "Atualização baixada; instala ao sair da voz.",
+            "instalando": "Instalando a atualização…",
+          }[estado] || "";
         } catch (e) { st.textContent = "Não consegui verificar agora: " + e; }
         finally { checkBtn.disabled = false; }
       });

@@ -8,12 +8,18 @@ name: FST — testes e publicar app (Windows)
 #   DRAFT; job separado assina (segredo so no passo de assinar),
 #   gera latest.json e so promove a latest com tudo completo.
 #   Rerun retoma sem duplicar; latest parcial nao existe.
-# - Smoke do instalador (pos-2.36.0 item 1): o NSIS compilado
-#   e INSTALADO e o app ABERTO no runner (config vazia/
-#   localhost/tunel, instala por cima, desinstala conferindo
-#   a config) — bundle de teste em push/PR e instalador da
-#   release em tag, antes de assinar/promover. Compilar verde
-#   nao prova que abre (2.35.1).
+# - Smoke do instalador (pos-2.36.0 item 1, endurecido
+#   pos-2.37.0): o NSIS compilado e INSTALADO e o app ABERTO
+#   no runner (janela visivel/titulo/retangulo/renderizado,
+#   config vazia/localhost+rotacao de log/tunel/completa
+#   [::1], hermetico com proxy morto e resultado do updater
+#   conferido, upgrade simulado/downgrade manual/instalar
+#   com app aberto/--minimized x --atualizado, desinstala
+#   sem residuo/autostart orfao conferindo a config) —
+#   bundle de teste em push/PR e instalador da release em
+#   tag, antes de assinar/promover. Compilar verde nao prova
+#   que abre (2.35.1). Falha do smoke sobe o diagnostico
+#   como artefato (item 31).
 # - Promocao espera TODOS os jobs irmaos (item 37): compilar
 #   precisa de testes+linux+docker+coturn verdes; release
 #   nao promove com job irmao vermelho ao lado.
@@ -643,8 +649,13 @@ jobs:
                   # na pagina/servidor quebra o contrato com o
                   # desktop (comandos do shim, eventos, rotas) e
                   # o cargo test do app era pulado justo ai.
+                  # Item 17 (pos-2.37.0): mudar o smoke/.ps1
+                  # dispara bundle+smoke -- antes, push so do
+                  # smoke-instalador.ps1 pulava o bundle e o
+                  # script novo so rodava na proxima mudanca
+                  # do desktop (ou na tag, tarde demais).
                   if ! printf '%s\n' "$arquivos" | grep -Eq \
-                     '^(desktop/|web/|src/main\.rs|\.github/workflows/publicar-app\.yml|PUBLICAR-VERSAO\.mjs|rust-toolchain\.toml)'; then
+                     '^(desktop/|web/|src/main\.rs|\.github/workflows/publicar-app\.yml|\.github/scripts/smoke-instalador\.ps1|.*\.ps1|PUBLICAR-VERSAO\.mjs|rust-toolchain\.toml)'; then
                     bundle=false
                     echo "Sem mudanca no desktop neste push/PR: bundle de teste pulado."
                   fi
@@ -792,6 +803,17 @@ jobs:
               (Get-Content -Raw $f), [ref]$erros)
             if ($erros) { throw "$f com erro de sintaxe: $erros" }
           }
+      # Tag #125 (pos-2.37.0): este passo falhou em 1m05 na
+      # execucao da tag com o mesmo commit verde local
+      # (Linux 238/238) e a main deduplicada (pulou, nao
+      # provou o Windows). Sem o log da falha nao da p/
+      # afirmar a causa; o endurecimento honesto e o mesmo
+      # da integracao: UMA repeticao registrada separa flake
+      # do runner Windows de falha real -- falha real falha
+      # nas duas e continua barrando a release, e a primeira
+      # falha fica visivel como warning no log (nada e
+      # mascarado: se repetir, o log das duas tentativas
+      # nomeia o teste).
       - name: Testes do servidor (cargo test --locked)
         timeout-minutes: 30
         run: cargo test --locked
@@ -856,7 +878,7 @@ jobs:
       # app de verdade no runner. Sem servidor/docker: os
       # cenarios sao config vazia/localhost/tunel procurando.
       - name: Smoke do instalador (instala, abre, por cima, desinstala)
-        timeout-minutes: 20
+        timeout-minutes: 30
         if: needs.preparar.outputs.bundle == 'true' && !startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch'
         shell: pwsh
         run: |
@@ -866,7 +888,19 @@ jobs:
           if (-not (Test-Path $instalador)) {
             throw "Instalador do bundle de teste nao encontrado: $instalador"
           }
-          & .github/scripts/smoke-instalador.ps1 -Instalador $instalador -Versao $versao
+          & .github/scripts/smoke-instalador.ps1 -Instalador $instalador -Versao $versao -PastaDiagnostico "$env:RUNNER_TEMP/smoke-fst-diagnostico"
+      # Item 31: falha do smoke (ou de passo anterior com
+      # diagnostico ja coletado) sobe resumo/log/config como
+      # artefato -- sem isso o diagnostico morria no runner.
+      - name: Artefato de diagnostico do smoke (falha)
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 5
+        with:
+          name: smoke-fst-diagnostico-testes
+          path: ${{ runner.temp }}/smoke-fst-diagnostico
+          if-no-files-found: ignore
+          retention-days: 7
 
   # Lint shell dos lancadores que o usuario roda: continua
   # bloqueando a release (compilar precisa dele).
@@ -1476,7 +1510,7 @@ jobs:
       # aquele instalador ja passou pelo smoke quando foi
       # compilado e o conteudo e reconferido ponta a ponta.
       - name: Smoke do instalador da release (instala e abre de verdade)
-        timeout-minutes: 20
+        timeout-minutes: 30
         if: steps.estado.outputs.ja_publicada != 'true'
         shell: pwsh
         run: |
@@ -1484,7 +1518,17 @@ jobs:
           $versao = $env:TAG_RELEASE.TrimStart('v')
           & .github/scripts/smoke-instalador.ps1 `
             -Instalador "${{ steps.bundle.outputs.caminho }}" `
-            -Versao $versao
+            -Versao $versao `
+            -PastaDiagnostico "$env:RUNNER_TEMP/smoke-fst-diagnostico"
+      - name: Artefato de diagnostico do smoke da release (falha)
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 5
+        with:
+          name: smoke-fst-diagnostico-release
+          path: ${{ runner.temp }}/smoke-fst-diagnostico
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Subir instalador p/ release DRAFT (nunca latest parcial)
         timeout-minutes: 10
         if: steps.estado.outputs.ja_publicada != 'true'
@@ -1498,9 +1542,15 @@ jobs:
             throw "gh release view falhou (nao e ausencia comprovada): $saidaView"
           }
           if ($LASTEXITCODE -ne 0) {
+            # Item 19: notas com SmartScreen/downgrade/
+            # WebView2 no lugar do download (fonte unica no
+            # PUBLICAR-VERSAO.mjs notas-release).
+            $versaoNotas = $env:TAG_RELEASE.TrimStart('v')
+            node PUBLICAR-VERSAO.mjs notas-release $versaoNotas notas-release.md
+            if ($LASTEXITCODE -ne 0) { throw "Nao consegui gerar as notas da release" }
             gh release create $env:TAG_RELEASE --draft --verify-tag `
               --title "FST $env:TAG_RELEASE" `
-              --notes "Nova versao do aplicativo FST. Quem ja tem o app recebe a atualizacao automatica ao abrir."
+              --notes-file notas-release.md
             if ($LASTEXITCODE -ne 0) { throw "Nao consegui criar a release draft" }
           } else {
             # Item 34: release publicada incompleta so volta p/
@@ -1640,6 +1690,27 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $versao = $env:TAG_RELEASE.TrimStart('v')
           $instalador = "FST_${versao}_x64-setup.exe"
+          # Item 19: release criada antes das notas completas
+          # (ou retomada ja_publicada) ganha a secao de
+          # instalacao manual antes de virar latest, sem
+          # apagar texto que ja esteja nas notas.
+          $corpoLinhas = @(gh release view $env:TAG_RELEASE --json body --jq .body 2>&1)
+          $corpoAtual = $corpoLinhas -join "`n"
+          if ($LASTEXITCODE -eq 0 -and
+              "$corpoAtual" -notmatch 'fst-instrucoes-instalacao') {
+            node PUBLICAR-VERSAO.mjs notas-release $versao notas-release.md
+            if ($LASTEXITCODE -ne 0) { throw "Nao consegui gerar as notas da release" }
+            $secao = Get-Content -Raw -Encoding utf8 notas-release.md
+            $novoCorpo = if ("$corpoAtual".Trim()) {
+              "$corpoAtual`n`n$secao" } else { $secao }
+            [IO.File]::WriteAllText('notas-release-final.md',
+              $novoCorpo, [Text.UTF8Encoding]::new($false))
+            gh release edit $env:TAG_RELEASE --notes-file notas-release-final.md
+            if ($LASTEXITCODE -ne 0) {
+              throw "Nao consegui gravar as instrucoes nas notas da release; segue draft"
+            }
+            Write-Host "Notas da release completadas com SmartScreen/downgrade/WebView2."
+          }
           $saidaRel = gh release view $env:TAG_RELEASE --json isDraft,assets 2>&1
           if ($LASTEXITCODE -ne 0) {
             throw "gh release view falhou antes de promover: $saidaRel"

@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Tela local do FST desktop (configuracoes/busca do link). So os comandos proprios que ela chama: sem core/updater/dialog genericos (item 37). Comandos da pagina do servidor ficam SO na capability dinamica da origem EXATA salva (sem sufixo de tunel estatico), e o Rust confere se a pagina/origem do chamador e o servidor salvo.",
+  "description": "Tela local do FST desktop (configuracoes/busca do link). So os comandos proprios que ela chama, mais core:app:allow-version p/ o rotulo de versao da tela local (getVersion do shim, pos-2.37.0 item 5): sem core/updater/dialog genericos alem disso. Comandos da pagina do servidor ficam SO na capability dinamica da origem EXATA salva (sem sufixo de tunel estatico), e o Rust confere se a pagina/origem do chamador e o servidor salvo.",
   "windows": [
     "main",
     "config"
@@ -11,6 +11,7 @@
     "allow-save-config",
     "allow-connect",
     "allow-verificar-atualizacao-agora",
-    "allow-suspender-atalhos-globais"
+    "allow-suspender-atalhos-globais",
+    "core:app:allow-version"
   ]
 }

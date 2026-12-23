@@ -16,10 +16,28 @@ let capturingField = null;
 // Suspensao dos atalhos globais (pos-2.35.2 item 6): motivos
 // ativos ("captura" / "endereco"); suspenso enquanto houver
 // algum. Fila serializa os invoke p/ um true/false rapido nao
-// chegar fora de ordem no Rust.
+// chegar fora de ordem no Rust. Contrato com o Rust (auditoria
+// pos-2.37.0 itens 12/21): o vigia dele restaura sozinho em
+// 180s sem renovacao, e um pedido que estoura o rate limit
+// espera ate 3s e devolve erro MAS a transicao pendente ainda
+// pode aplicar depois — por isso aqui a suspensao ativa renova
+// a cada 60s (heartbeat unico, coalescido na mesma fila) e,
+// num erro de prazo, o estado desejado ATUAL e reenviado como
+// pedido novo (que substitui o pendente no Rust): transicao
+// velha nunca aplica depois do erro sem o pedido novo mandar
+// restaurar/suspender conforme os motivos de agora.
+const SUSPENSAO_RENOVAR_MS = 60000;
+const SUSPENSAO_INVOKE_TIMEOUT_MS = 5000;
+const SUSPENSAO_RESTAURAR_COALESCE_MS = 120;
 const motivosSuspensao = new Set();
+// true/false = confirmado pelo Rust; null = divergente (erro
+// de prazo: nao sei se a transicao aplicou) — proxima chamada
+// sempre reenvia o estado desejado.
 let suspensaoAplicada = false;
 let suspensaoFila = Promise.resolve();
+let suspensaoAcordarCoalesce = null;
+let suspensaoRenovarTimer = null;
+let suspensaoUltimoInvokeEm = 0;
 // Atalhos/campos que o usuário realmente mexeu NESTA janela desde
 // que ela abriu (ou desde o último salvar), com contador de edição.
 // Só esses vão no save_config: os demais podem ter sido
@@ -38,8 +56,19 @@ function marcarMexido(mapa, campo) {
 // silencio. O Rust confere o titulo ao fechar e confirma antes
 // de descartar; salvar limpa a marca (save() chama de novo).
 let telaLocalUsada = false;
+// Alteracao pendente nesta janela (item 3/20): conectar
+// automatico nao navega por cima dela descartando em silencio,
+// e o titulo sujo e o contrato com o Rust p/ confirmar antes
+// de fechar as Configuracoes.
+function temAlteracoesPendentes({ excetoEndereco = false } = {}) {
+  if (atalhosMexidos.size > 0) return true;
+  for (const campo of camposMexidos.keys()) {
+    if (!excetoEndereco || campo !== "server_url") return true;
+  }
+  return false;
+}
 function atualizarTituloSujo() {
-  const sujo = camposMexidos.size > 0 || atalhosMexidos.size > 0;
+  const sujo = temAlteracoesPendentes();
   const base = janelaPrincipal()
     ? "FST" : "FST — Configurações do aplicativo";
   // Marcador invisivel de uso no fim do titulo (item 6): o
@@ -134,7 +163,11 @@ function tituloCarregando(texto, erro) {
 // Ultimo erro ja rolado p/ vista (sem os numeros: "tentativa 5"
 // e "tentativa 6" sao o mesmo erro repetido da busca).
 let ultimoStatusErroRolado = "";
-function setStatus(texto, erro) {
+// rolar=true: sucesso que a pessoa precisa ver (item 27:
+// atalho definido/apagado na captura) rola p/ vista igual ao
+// erro. Sem rolar, status de sucesso da busca automatica nao
+// arranca a pagina de quem esta lendo/editando.
+function setStatus(texto, erro, { rolar = false } = {}) {
   const el = $("status");
   el.textContent = texto || "";
   el.className = erro ? "erro" : "ok";
@@ -144,16 +177,19 @@ function setStatus(texto, erro) {
   // distinto, sem arrancar a pagina de quem esta editando um
   // campo nem a cada repeticao da busca automatica. O
   // aria-live do #status anuncia p/ leitor de tela.
-  if (erro && texto && !$("tela-config").hidden) {
-    const chave = texto.replace(/\d+/g, "#");
+  if (texto && (erro || rolar) && !$("tela-config").hidden) {
+    const chave = (erro ? "erro:" : "ok:") +
+      texto.replace(/\d+/g, "#");
     const ativo = document.activeElement;
     const editando = ativo &&
       /^(INPUT|TEXTAREA|SELECT)$/.test(ativo.tagName);
-    if (chave !== ultimoStatusErroRolado && !editando) {
+    // Erro repetido da busca rola uma vez; sucesso de captura
+    // (rolar) rola sempre — foi acao da pessoa agora.
+    if ((rolar || chave !== ultimoStatusErroRolado) && !editando) {
       ultimoStatusErroRolado = chave;
       el.scrollIntoView({ block: "nearest" });
     }
-  } else if (!erro) {
+  } else if (!erro && !rolar) {
     ultimoStatusErroRolado = "";
   }
   // Espelha na tela de carregando: e ela que esta visivel enquanto
@@ -172,16 +208,36 @@ function setStatus(texto, erro) {
 // isto, conferir se atualizou/recuperou uma versao velha
 // exigia abrir o Sobre da pagina do servidor (que nem sempre
 // esta no ar). Fonte: getVersion do shim (versao do
-// tauri.conf compilado). Falhou = campo vazio, sem erro na tela.
+// tauri.conf compilado; a permissao na capability e da outra
+// frente). Auditoria pos-2.37.0 item 5: falhar NAO some em
+// silencio — o rotulo diz honestamente que nao identificou
+// (em vez de campo vazio parecendo que nao ha versao), o erro
+// vai p/ o console e ha uma unica nova tentativa (falha
+// transitoria de IPC nao condena o rotulo da sessao).
+let versaoAppTentativas = 0;
 async function preencherVersaoApp() {
+  versaoAppTentativas++;
+  const rotulos = ["versao-carregando", "versao-config"]
+    .map((id) => $(id)).filter(Boolean);
   try {
     const versao = await window.__TAURI__.app.getVersion();
-    if (!versao) return;
-    for (const id of ["versao-carregando", "versao-config"]) {
-      const el = $(id);
-      if (el) el.textContent = "Versão " + versao;
+    if (!/^\d+\.\d+\.\d+/.test(String(versao || ""))) {
+      throw new Error("versão vazia ou inválida: " + versao);
     }
-  } catch { /* tela local segue sem o rotulo */ }
+    for (const el of rotulos) {
+      el.textContent = "Versão " + versao;
+      el.removeAttribute("title");
+    }
+  } catch (e) {
+    console.warn("FST: não consegui ler a versão do aplicativo", e);
+    for (const el of rotulos) {
+      el.textContent = "Versão não identificada";
+      el.title = "Não consegui ler a versão do aplicativo nesta abertura.";
+    }
+    if (versaoAppTentativas < 2) {
+      setTimeout(preencherVersaoApp, 3000);
+    }
+  }
 }
 function ligarTelas() {
   preencherVersaoApp();
@@ -232,27 +288,102 @@ function renderShortcuts() {
 // desfocar/salvar. Rejeicao vira aviso no status (nunca
 // silencio: sem suspender, a tecla atual dispara no meio da
 // captura; sem restaurar, o vigia do Rust devolve em ate
-// 3 minutos ou ao fechar a janela). Limite conhecido: a
-// captura na PAGINA do servidor (configuracoes de voz dentro
-// do FST) ainda nao pede suspensao — falta a permissao na
-// capability dinamica da origem salva (main.rs); la, apertar
-// a tecla atual ainda dispara ate essa fiacao entrar.
-function atualizarSuspensaoAtalhos() {
-  suspensaoFila = suspensaoFila.then(async () => {
+// 3 minutos ou ao fechar a janela). A captura na PAGINA do
+// servidor pede suspensao pelo mesmo comando (web/app.js);
+// aqui so os motivos da tela local sao contados.
+function dormirSuspensao(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+// Heartbeat unico da suspensao (itens 12/21): enquanto houver
+// motivo, renova o vigia de 180s do Rust a cada 60s — captura
+// ou campo de endereco focado por mais de 3 minutos nao perde
+// a suspensao no meio. Um timer so, calculado do ultimo invoke
+// (motivo repetido nao adia a renovacao p/ sempre nem gera
+// chamada nova: foco/blur em rajada coalesce na fila).
+function agendarRenovacaoSuspensao() {
+  if (suspensaoRenovarTimer) {
+    clearTimeout(suspensaoRenovarTimer);
+    suspensaoRenovarTimer = null;
+  }
+  if (!motivosSuspensao.size || suspensaoAplicada === false) return;
+  const espera = Math.max(0,
+    suspensaoUltimoInvokeEm + SUSPENSAO_RENOVAR_MS - Date.now());
+  suspensaoRenovarTimer = setTimeout(() => {
+    suspensaoRenovarTimer = null;
+    atualizarSuspensaoAtalhos({ renovar: true });
+  }, espera);
+}
+async function aplicarTransicaoSuspensao() {
+  // Reconciliacao (item 12): erro de prazo (Rust esperou 3s no
+  // rate limit, ou o invoke nao respondeu em 5s) nao prova que
+  // a transicao nao aplicou — ela pode aplicar depois. Reenvia
+  // o estado desejado de AGORA como pedido novo (substitui o
+  // pendente no Rust), ate 2 reconciliacoes; so o erro final
+  // vira aviso. Erro que nao e de prazo (atalho ocupado ao
+  // restaurar) nao reconcilia: o estado ja e o desejado.
+  for (let tentativa = 0; tentativa <= 2; tentativa++) {
     const quer = motivosSuspensao.size > 0;
-    if (quer === suspensaoAplicada) return;
-    suspensaoAplicada = quer;
-    try {
-      await invoke("suspender_atalhos_globais", { suspender: quer });
-    } catch (e) {
-      suspensaoAplicada = !quer;
-      setStatus(quer
-        ? "Não consegui suspender os atalhos globais: " + e +
-          " A tecla/botão atual pode disparar durante a captura."
-        : "Não consegui restaurar os atalhos globais: " + e +
-          " Eles voltam sozinhos em até 3 minutos ou ao fechar " +
-          "esta janela.", true);
+    if (quer === suspensaoAplicada &&
+        !(quer && tentativa === 0 &&
+          Date.now() - suspensaoUltimoInvokeEm >=
+            SUSPENSAO_RENOVAR_MS - 1000)) {
+      agendarRenovacaoSuspensao();
+      return;
     }
+    suspensaoUltimoInvokeEm = Date.now();
+    try {
+      await Promise.race([
+        invoke("suspender_atalhos_globais", { suspender: quer }),
+        dormirSuspensao(SUSPENSAO_INVOKE_TIMEOUT_MS).then(() => {
+          throw new Error("suspender/restaurar atalhos demorou " +
+            "demais (sem resposta do aplicativo)");
+        }),
+      ]);
+      suspensaoAplicada = quer;
+      agendarRenovacaoSuspensao();
+      return;
+    } catch (e) {
+      suspensaoAplicada = null; // divergente ate reconciliar
+      const prazo = /demorou demais/.test(String(e && e.message || e));
+      if (prazo && tentativa < 2) {
+        await dormirSuspensao(400 * (tentativa + 1));
+        continue;
+      }
+      setStatus(motivosSuspensao.size > 0
+        ? "Não consegui suspender os atalhos globais: " + e +
+          " A tecla/botão atual pode disparar durante a captura " +
+          "ou ao digitar o endereço."
+        : "Não consegui confirmar a restauração dos atalhos " +
+          "globais: " + e + " Se ainda estiverem suspensos, eles " +
+          "voltam sozinhos em até 3 minutos ou ao fechar esta " +
+          "janela.", true);
+      agendarRenovacaoSuspensao();
+      return;
+    }
+  }
+}
+function atualizarSuspensaoAtalhos({ renovar = false } = {}) {
+  // Suspender e imediato; restaurar coalesce por 120ms dentro
+  // da fila (item 21): terminar uma captura e comecar outra (ou
+  // foco/blur em rajada) nao vira par restaurar+suspender no
+  // Rust. Motivo novo acorda a espera e a restauracao some.
+  if (motivosSuspensao.size > 0 && suspensaoAcordarCoalesce) {
+    suspensaoAcordarCoalesce();
+  }
+  suspensaoFila = suspensaoFila.then(async () => {
+    if (!motivosSuspensao.size && suspensaoAplicada !== false &&
+        !renovar) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve,
+          SUSPENSAO_RESTAURAR_COALESCE_MS);
+        suspensaoAcordarCoalesce = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+      suspensaoAcordarCoalesce = null;
+    }
+    await aplicarTransicaoSuspensao();
   });
   return suspensaoFila;
 }
@@ -268,10 +399,31 @@ function botaoCaptura(campo) {
   return document.querySelector(
     '.capture[data-field="' + campo + '"]');
 }
+// Anuncio da captura p/ leitor de tela (item 27): o botao
+// perde o foco ao capturar e so mudar o aria-label nao anuncia
+// nada; a regiao viva dedicada anuncia comeco/cancelamento sem
+// sobrescrever o #status (resultado) nem o detalhe da procura.
+let anuncioCapturaTimer = null;
+function anunciarCaptura(texto) {
+  const el = $("anuncio-captura");
+  if (!el) return;
+  if (anuncioCapturaTimer) clearTimeout(anuncioCapturaTimer);
+  el.textContent = "";
+  anuncioCapturaTimer = setTimeout(() => {
+    anuncioCapturaTimer = null;
+    el.textContent = texto;
+  }, 30);
+}
 function iniciarCaptura(btn) {
   capturingField = btn.dataset.field;
   renderShortcuts();
   suspenderAtalhosPor("captura");
+  const rotulo = ROTULOS_ATALHO[capturingField] || "Atalho";
+  anunciarCaptura("Capturando atalho de " + rotulo + ": " +
+    (capturingField === "ptt_mouse"
+      ? "aperte o botão do mouse agora, em qualquer lugar " +
+        "desta janela, ou Esc para cancelar."
+      : "aperte a tecla agora, ou Esc para cancelar."));
   // Blur durante a captura: Espaco/Enter capturados nao podem
   // reativar o botao focado. O foco volta no encerrarCaptura.
   btn.blur();
@@ -280,11 +432,19 @@ function iniciarCaptura(btn) {
 // apagar, salvar, trocar de tela, janela desfocou): restaura
 // os atalhos e devolve o foco ao botao do campo (item 13 —
 // antes o blur deixava o foco no body e o teclado se perdia).
-function encerrarCaptura({ foco = true } = {}) {
+// anunciarCancelamento so no Esc (item 27): trocar de tela/
+// salvar nao anuncia cancelamento por cima do outro estado.
+function encerrarCaptura({ foco = true,
+    anunciarCancelamento = false } = {}) {
   const campo = capturingField;
   capturingField = null;
   renderShortcuts();
   liberarSuspensaoAtalhos("captura");
+  if (campo && anunciarCancelamento) {
+    const rotulo = ROTULOS_ATALHO[campo] || "Atalho";
+    anunciarCaptura("Captura cancelada. Atalho de " + rotulo +
+      " mantido: " + (config && config[campo] || "nenhum") + ".");
+  }
   if (foco && campo) {
     const btn = botaoCaptura(campo);
     if (btn) btn.focus();
@@ -499,35 +659,100 @@ async function fetchComTimeout(url, opcoes, ms) {
     clearTimeout(timer);
   }
 }
-async function fetchTextoComTimeout(url, ms) {
+// Fetch + leitura do corpo dentro do MESMO prazo (item 36):
+// desligar o timer nos headers deixava corpo gotejando fora
+// do teto. processar(response) roda com o abort ainda armado.
+async function comPrazoFetch(url, opcoes, ms, processar) {
+  if (ms <= 0) throw new Error("prazo da prova esgotado");
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), ms);
   try {
-    const r = await fetch(url, { signal: ctrl.signal, cache: "no-store" });
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    // Teto de bytes (34): link-atual.txt tem ~50 bytes; corpo
-    // gigante (repo/redirect adulterado) nao enche a memoria.
-    const TETO = 4096;
-    if (!r.body || !r.body.getReader) {
-      const texto = await r.text();
-      if (texto.length > TETO) throw new Error("resposta grande demais");
-      return texto;
-    }
-    const leitor = r.body.getReader();
-    const decodificador = new TextDecoder();
-    let texto = "";
-    for (;;) {
-      const { done, value } = await leitor.read();
-      if (done) break;
-      texto += decodificador.decode(value, { stream: true });
-      if (texto.length > TETO) {
-        try { await leitor.cancel(); } catch { /* ja fechou */ }
-        throw new Error("resposta grande demais");
-      }
-    }
-    return texto + decodificador.decode();
+    const r = await fetch(url,
+      { ...opcoes, signal: ctrl.signal, cache: "no-store" });
+    return await processar(r);
   } finally {
     clearTimeout(timer);
+  }
+}
+// Corpo que nao sera lido (no-cors opaco, erro, redirect
+// recusado) e cancelado na hora (item 36): sem isto a conexao
+// ficava segurando o download ate o servidor/timeout fechar.
+// Nao espera o cancelamento p/ nao travar a prova nele.
+function cancelarCorpo(r) {
+  try {
+    if (r && r.body && r.body.cancel) {
+      const promessa = r.body.cancel();
+      if (promessa && promessa.catch) promessa.catch(() => {});
+    }
+  } catch { /* corpo ja fechado */ }
+}
+// Le texto com teto de BYTES de verdade (item 36): contar
+// caracteres deixava corpo multibyte passar do teto.
+async function lerTextoComTeto(r, tetoBytes) {
+  if (!r.body || !r.body.getReader) {
+    const texto = await r.text();
+    if (new TextEncoder().encode(texto).length > tetoBytes) {
+      throw new Error("resposta grande demais");
+    }
+    return texto;
+  }
+  const leitor = r.body.getReader();
+  const decodificador = new TextDecoder();
+  let texto = "";
+  let bytes = 0;
+  for (;;) {
+    const { done, value } = await leitor.read();
+    if (done) break;
+    bytes += value.byteLength;
+    if (bytes > tetoBytes) {
+      try { await leitor.cancel(); } catch { /* ja fechou */ }
+      throw new Error("resposta grande demais");
+    }
+    texto += decodificador.decode(value, { stream: true });
+  }
+  return texto + decodificador.decode();
+}
+async function fetchTextoComTimeout(url, ms) {
+  // Teto de bytes (34): link-atual.txt tem ~50 bytes; corpo
+  // gigante (repo/redirect adulterado) nao enche a memoria.
+  return comPrazoFetch(url, {}, ms, async (r) => {
+    if (!r.ok) {
+      cancelarCorpo(r);
+      throw new Error("HTTP " + r.status);
+    }
+    return lerTextoComTeto(r, 4096);
+  });
+}
+// Origem sem CORS conhecida nesta sessao (item 21): repetir a
+// tentativa legivel (que o navegador baixa e bloqueia) a cada
+// prova e chamada a toa; pula direto p/ a opaca por 5 minutos.
+// So marca quando a opaca provou que o servidor responde sem
+// CORS; sucesso legivel limpa a marca.
+const origensSemCors = new Map();
+function origemSemCorsConhecida(origem, caminho) {
+  const chave = origem + caminho;
+  const ate = origensSemCors.get(chave) || 0;
+  if (ate <= Date.now()) {
+    origensSemCors.delete(chave);
+    return false;
+  }
+  return true;
+}
+function marcarOrigemSemCors(origem, caminho) {
+  origensSemCors.set(origem + caminho, Date.now() + 300000);
+}
+// URL final da resposta legivel confere com a origem/caminho
+// pedidos? (item 10) Redirect seguido pelo fetch so vale se
+// pousar na MESMA origem e no mesmo caminho (mesmo host como
+// a prova http do Rust, que so segue redirect mesmo-host/
+// mesmo-caminho) — pousar em outra origem nao prova ESTE
+// servidor e nao promove/salva/navega a origem pedida.
+function urlFinalConfere(r, origem, caminho) {
+  try {
+    const final = new URL(r.url);
+    return final.origin === origem && final.pathname === caminho;
+  } catch {
+    return false;
   }
 }
 
@@ -545,11 +770,150 @@ function imagemCarrega(url, ms, largura, altura) {
     const timer = setTimeout(() => { img.src = ""; fim(false); }, ms);
     // Dimensao EXATA (item 11): logo.png de outro servico
     // qualquer carregava e provava "FST no ar" sem ser o FST.
-    img.onload = () => fim(!largura ||
-      (img.naturalWidth === largura && img.naturalHeight === altura));
+    // decode() completo (item 36): onload sozinho aceitava PNG
+    // truncado/corrompido depois do cabecalho.
+    img.onload = async () => {
+      if (largura &&
+          (img.naturalWidth !== largura ||
+           img.naturalHeight !== altura)) {
+        fim(false);
+        return;
+      }
+      try {
+        if (img.decode) await img.decode();
+        fim(true);
+      } catch {
+        fim(false);
+      }
+    };
     img.onerror = () => fim(false);
     img.src = url;
   });
+}
+
+// Teto de bytes do icone legivel (item 36): o maior icone real
+// tem ~63 KB; 1 MiB da folga p/ redesenho sem aceitar download
+// gigante como "prova". A dimensao e conferida no cabecalho
+// PNG (IHDR) ANTES de decodificar: PNG pequeno declarando
+// gigapixels nao vira alocacao gigante no decode.
+const TETO_ICONE_BYTES = 1024 * 1024;
+async function lerBytesComTeto(r, tetoBytes) {
+  if (!r.body || !r.body.getReader) {
+    const buf = await r.arrayBuffer();
+    if (buf.byteLength > tetoBytes) {
+      throw new Error("resposta grande demais");
+    }
+    return new Uint8Array(buf);
+  }
+  const leitor = r.body.getReader();
+  const pedacos = [];
+  let bytes = 0;
+  for (;;) {
+    const { done, value } = await leitor.read();
+    if (done) break;
+    bytes += value.byteLength;
+    if (bytes > tetoBytes) {
+      try { await leitor.cancel(); } catch { /* ja fechou */ }
+      throw new Error("resposta grande demais");
+    }
+    pedacos.push(value);
+  }
+  const tudo = new Uint8Array(bytes);
+  let pos = 0;
+  for (const pedaco of pedacos) {
+    tudo.set(pedaco, pos);
+    pos += pedaco.byteLength;
+  }
+  return tudo;
+}
+function pngDimensoesConfere(bytes, largura, altura) {
+  // Assinatura PNG + primeiro chunk IHDR com largura/altura.
+  if (bytes.length < 24) return false;
+  const assinatura = [137, 80, 78, 71, 13, 10, 26, 10];
+  if (!assinatura.every((b, i) => bytes[i] === b)) return false;
+  if (String.fromCharCode(bytes[12], bytes[13], bytes[14],
+        bytes[15]) !== "IHDR") return false;
+  const vista = new DataView(bytes.buffer, bytes.byteOffset,
+    bytes.byteLength);
+  return vista.getUint32(16) === largura &&
+    vista.getUint32(20) === altura;
+}
+async function decodificarPng(bytes, largura, altura, ms) {
+  const blob = new Blob([bytes], { type: "image/png" });
+  if (typeof createImageBitmap === "function") {
+    let bitmap = null;
+    try {
+      bitmap = await Promise.race([
+        createImageBitmap(blob),
+        new Promise((_, reject) => setTimeout(
+          () => reject(new Error("decode demorou demais")), ms)),
+      ]);
+      const ok = bitmap.width === largura &&
+        bitmap.height === altura;
+      if (bitmap.close) bitmap.close();
+      return ok;
+    } catch {
+      if (bitmap && bitmap.close) bitmap.close();
+      return false;
+    }
+  }
+  const urlObjeto = URL.createObjectURL(blob);
+  try {
+    return await imagemCarrega(urlObjeto, ms, largura, altura);
+  } finally {
+    URL.revokeObjectURL(urlObjeto);
+  }
+}
+// Prova de UM icone (itens 10/36): legivel (CORS) confere URL
+// final, teto de bytes, IHDR e decode — resposta legivel
+// errada e prova contra definitiva. Ilegivel (sem CORS, caso
+// atual): fetch no-cors com redirect MANUAL barra qualquer
+// redirect (destino opaco nao da p/ conferir mesmo-host; o
+// FST serve os icones direto, sem redirect) e cancela o
+// corpo; depois a imagem decodifica com dimensao exata.
+// Limite honesto: no caminho opaco os bytes nao sao contaveis
+// (corpo opaco nao e legivel) — o teto ali e o prazo total +
+// dimensao/decode; teto de bytes de verdade no opaco exigiria
+// CORS nos icones/health do servidor (outra frente/Rust).
+async function iconeProva(url, ms, origem, caminho, tamanho) {
+  if (ms <= 0) return false;
+  const prazo = Date.now() + ms;
+  const resta = () => Math.max(0, prazo - Date.now());
+  if (!origemSemCorsConhecida(origem, caminho)) {
+    try {
+      const ok = await comPrazoFetch(url, { redirect: "follow" },
+        resta(), async (r) => {
+          if (!urlFinalConfere(r, origem, caminho) || !r.ok) {
+            cancelarCorpo(r);
+            return false;
+          }
+          const bytes = await lerBytesComTeto(r, TETO_ICONE_BYTES);
+          if (!pngDimensoesConfere(bytes, tamanho, tamanho)) {
+            return false;
+          }
+          return decodificarPng(bytes, tamanho, tamanho, resta());
+        });
+      if (ok) origensSemCors.delete(origem + caminho);
+      return ok;
+    } catch (e) {
+      if (e && e.message === "resposta grande demais") return false;
+      if (!resta()) return false;
+      // CORS/rede: inconclusivo, segue p/ a prova opaca.
+    }
+  }
+  try {
+    const r = await fetchComTimeout(url,
+      { mode: "no-cors", redirect: "manual" }, resta());
+    cancelarCorpo(r);
+    if (r.type === "opaqueredirect") return false;
+    if (r.type !== "opaque" && !r.ok) return false;
+  } catch {
+    return false;
+  }
+  if (!resta()) return false;
+  const ok = await imagemCarrega(url, resta(), tamanho, tamanho);
+  if (ok) marcarOrigemSemCors(origem, caminho);
+  return ok;
 }
 
 async function servidorResponde(link, { completa = true } = {}) {
@@ -569,6 +933,12 @@ async function servidorResponde(link, { completa = true } = {}) {
   // explicita do usuario. Senha digitada numa pagina falsa
   // continua sendo o risco residual de qualquer tunel reusado
   // que copie tudo E ainda esteja publicado como atual.
+  // REDIRECT (auditoria pos-2.37.0 item 10): health/icone que
+  // redireciona p/ outra origem NAO prova a origem pedida —
+  // legivel confere a URL final (mesma origem/caminho, como o
+  // Rust) e opaco usa redirect manual (qualquer redirect
+  // barra). So a origem provada aqui e salva/navegada por quem
+  // chama (snapshot do endereco, sem reler o campo depois).
   // Prova LEVE (pos-2.35.2 item 17, completa=false): health +
   // UM icone (logo) com cache-bust. E so o portao das
   // tentativas repetidas (servidor fora a noite toda baixava
@@ -582,59 +952,87 @@ async function servidorResponde(link, { completa = true } = {}) {
   // por clique manual).
   // Prazo TOTAL da prova (item 6): resposta que goteja nao trava
   // a tela — cada camada recebe so o tempo que resta, e a leitura
-  // do corpo tambem esta dentro do prazo (fetchTextoComTimeout
-  // so desliga o timer depois de ler o corpo inteiro).
-  const prazo = Date.now() + 12000;
-  const resta = () => Math.max(0, prazo - Date.now());
-  const health = link.replace(/\/+$/, "") + "/api/health";
+  // do corpo tambem esta dentro do prazo.
+  let origem;
   try {
-    const corpo = await fetchTextoComTimeout(health, Math.min(5000, resta()));
-    // Corpo legivel tem que ser o health EXATO do FST (27/11):
-    // 200 vazio ou de outro servico nao prova nada. E health
-    // legivel certo NAO basta mais sozinho (item 4): segue p/
-    // conferir os icones tambem — antes, copiar so o health
-    // (com CORS liberado) passava sem nenhum icone.
-    if (corpo.replace(/\s+/g, "") !== '{"status":"ok"}') return false;
-  } catch (e) {
-    // Resposta LEGIVEL de erro (HTTP nao-2xx ou corpo gigante)
-    // e prova contra: o health do FST e 200 com corpo minimo.
-    // Antes caia nas provas opacas e um servico qualquer com os
-    // icones copiados passava mesmo com health quebrado.
-    if (e && /^HTTP \d+$/.test(e.message || "")) return false;
-    if (e && e.message === "resposta grande demais") return false;
-    // Sem CORS (caso atual) ou rede fora: ilegivel, segue para
-    // as provas opacas abaixo, dentro do mesmo prazo.
-    if (!resta()) return false;
-  }
-  try {
-    await fetchComTimeout(health, { mode: "no-cors" },
-      Math.min(4000, resta()));
+    const parsed = new URL(link);
+    if (parsed.protocol !== "http:" &&
+        parsed.protocol !== "https:") return false;
+    origem = parsed.origin;
   } catch {
     return false;
   }
+  const prazo = Date.now() + 12000;
+  const resta = () => Math.max(0, prazo - Date.now());
+  const health = origem + "/api/health";
+  let healthLegivelOk = false;
+  let healthIlegivel = false;
+  if (!origemSemCorsConhecida(origem, "/api/health")) {
+    try {
+      const resultado = await comPrazoFetch(health,
+        { redirect: "follow" }, Math.min(5000, resta()),
+        async (r) => {
+          if (!urlFinalConfere(r, origem, "/api/health") || !r.ok) {
+            cancelarCorpo(r);
+            return false;
+          }
+          const corpo = await lerTextoComTeto(r, 4096);
+          // Corpo legivel tem que ser o health EXATO do FST:
+          // 200 vazio ou de outro servico nao prova nada. E
+          // health legivel certo NAO basta sozinho (item 4):
+          // segue p/ conferir os icones tambem.
+          return corpo.replace(/\s+/g, "") === '{"status":"ok"}';
+        });
+      if (!resultado) return false; // legivel e errado: prova contra
+      healthLegivelOk = true;
+      origensSemCors.delete(origem + "/api/health");
+    } catch (e) {
+      if (e && e.message === "resposta grande demais") return false;
+      // Sem CORS (caso atual) ou rede fora: ilegivel, segue
+      // para a prova opaca abaixo, dentro do mesmo prazo.
+      if (!resta()) return false;
+      healthIlegivel = true;
+    }
+  }
+  if (!healthLegivelOk) {
+    // Opaco com redirect manual (item 10) + corpo cancelado
+    // (item 36). Health legivel certo dispensa esta camada
+    // (item 21: uma chamada a menos por prova).
+    try {
+      const r = await fetchComTimeout(health,
+        { mode: "no-cors", redirect: "manual" },
+        Math.min(4000, resta()));
+      cancelarCorpo(r);
+      if (r.type === "opaqueredirect") return false;
+      if (r.type !== "opaque" && !r.ok) return false;
+      if (healthIlegivel) marcarOrigemSemCors(origem, "/api/health");
+    } catch {
+      return false;
+    }
+  }
   if (!resta()) return false;
-  const base = link.replace(/\/+$/, "");
   // Icone-portao (item 17): o logo com dimensao exata e
   // cache-bust decide a prova leve e barra a completa cedo —
   // pagina de erro do tunel/servico qualquer morre aqui com
-  // UM download, nao cinco.
-  const logoOk = await imagemCarrega(
-    base + "/logo.png?t=" + Date.now(), resta(), 256, 256);
+  // UM icone, nao cinco.
+  const logoOk = await iconeProva(
+    origem + "/logo.png?t=" + Date.now(), resta(), origem,
+    "/logo.png", 256);
   if (!logoOk) return false;
   if (!completa) return true;
   if (!resta()) return false;
-  // Prova opaca completa (item 11 + 4): os outros QUATRO
-  // icones que o FST serve (o logo acabou de provar acima),
-  // dimensoes exatas, todos ao mesmo tempo dentro do prazo.
-  // Um servico qualquer com logo.png nao passa; copia completa
-  // dos assets publicos ainda passa (limite acima).
+  // Prova completa (item 11 + 4): os outros QUATRO icones que
+  // o FST serve (o logo acabou de provar acima), dimensoes
+  // exatas, todos ao mesmo tempo dentro do prazo. Um servico
+  // qualquer com logo.png nao passa; copia completa dos
+  // assets publicos ainda passa (limite acima).
   const provas = [
     ["/icon-192.png", 192], ["/icon-512.png", 512],
     ["/icon-maskable-512.png", 512], ["/apple-touch-icon.png", 180],
   ];
   const resultados = await Promise.all(provas.map(([caminho, tamanho]) =>
-    imagemCarrega(base + caminho + "?t=" + Date.now(),
-      resta(), tamanho, tamanho)));
+    iconeProva(origem + caminho + "?t=" + Date.now(), resta(),
+      origem, caminho, tamanho)));
   return resultados.every(Boolean);
 }
 
@@ -720,6 +1118,45 @@ function retomarBuscaLink(motivo) {
   agendarBusca(geracao, 2);
 }
 
+// Pendente local x servidor antigo (auditoria pos-2.37.0
+// itens 3/20): conectar automatico nao navega por cima de
+// alteracao nao salva nesta janela (descartaria em silencio),
+// nem conecta no endereco proposto se o endereco SALVO mudou
+// no meio da prova (outra janela/pagina trocou o servidor —
+// pendente/prova do servidor antigo nao aplica no novo).
+// Endereco digitado manual tem fluxo proprio (enderecoEditado
+// Manual), por isso a guarda exclui server_url.
+function pendenteImpedeAutomatico() {
+  return temAlteracoesPendentes({ excetoEndereco: true });
+}
+const AVISO_PENDENTE_AUTOMATICO =
+  "Há alterações não salvas nas Configurações: não conecto " +
+  "sozinho por cima delas. Salve as configurações (ou clique " +
+  "em \"Salvar e conectar\") para eu conectar.";
+async function enderecoSalvoAindaVale(linkProposto) {
+  let atual;
+  try {
+    atual = await invoke("get_config");
+  } catch {
+    return false; // sem conferir, automatico nao promove nada
+  }
+  const salvoAtual = atual.server_url || "";
+  if (salvoAtual === linkProposto ||
+      salvoAtual === ((config && config.server_url) || "")) {
+    if (config) config.server_url = salvoAtual;
+    return true;
+  }
+  const mexidos = {};
+  for (const campo of atalhosMexidos.keys()) {
+    mexidos[campo] = config && config[campo];
+  }
+  config = { ...atual, ...mexidos };
+  preencherForm(config, { soNaoMexidos: true });
+  renderShortcuts();
+  atualizarTituloSujo();
+  return false;
+}
+
 async function tentarLinkAutomatico(geracao, tentativa) {
   if (geracao !== buscaLinkGeracao) return;
   buscaLinkAtiva = true;
@@ -739,6 +1176,14 @@ async function tentarLinkAutomatico(geracao, tentativa) {
   const linkPublicado = !!link;
   if (!link && config.server_url && usaLinkDeTunel(config.server_url)) {
     link = config.server_url;
+  }
+  if (link && linkPublicado && !enderecoEditadoManual &&
+      pendenteImpedeAutomatico()) {
+    setStatus(AVISO_PENDENTE_AUTOMATICO, true);
+    if (geracao === buscaLinkGeracao) {
+      agendarBusca(geracao, tentativa + 1);
+    }
+    return;
   }
   if (link) {
     if (!enderecoEditadoManual) $("server-url").value = link;
@@ -764,6 +1209,32 @@ async function tentarLinkAutomatico(geracao, tentativa) {
         setStatus("O servidor já ligou (" + link + "), mas você digitou " +
           "um endereço manual. Clique em \"Salvar e conectar\" para usar " +
           "o seu, ou apague o campo para eu conectar no automático.", true);
+      } else if (pendenteImpedeAutomatico()) {
+        // Editou durante a prova: nao descarta navegando.
+        setStatus(AVISO_PENDENTE_AUTOMATICO, true);
+        agendarBusca(geracao, tentativa + 1);
+        return;
+      } else if (!(await enderecoSalvoAindaVale(link))) {
+        if (geracao !== buscaLinkGeracao) return;
+        setStatus("O endereço salvo mudou enquanto eu conferia " +
+          "o servidor: não conectei no endereço antigo.", true);
+        if (config.server_url && !usaLinkDeTunel(config.server_url)) {
+          pararBuscaLink();
+          reprovarServidorFixo(1);
+        } else {
+          agendarBusca(geracao, tentativa + 1);
+        }
+        return;
+      } else if (geracao !== buscaLinkGeracao) {
+        return;
+      } else if (enderecoEditadoManual) {
+        // Digitou manual durante a conferencia: busca segue
+        // atras sem atropelar o endereco da pessoa.
+        setStatus("O servidor já ligou (" + link + "), mas você digitou " +
+          "um endereço manual. Clique em \"Salvar e conectar\" para usar " +
+          "o seu, ou apague o campo para eu conectar no automático.", true);
+        agendarBusca(geracao, tentativa + 1);
+        return;
       } else {
         pararBuscaLink();
         setStatus("Servidor encontrado. Conectando…");
@@ -774,6 +1245,7 @@ async function tentarLinkAutomatico(geracao, tentativa) {
           if (geracaoConnect !== buscaLinkGeracao) return;
           await invoke("connect", { url: link });
           config.server_url = link;
+          atualizarTituloSujo();
           return;
         } catch (e) {
           setStatus("Achei o servidor, mas não consegui conectar: " + e +
@@ -893,14 +1365,40 @@ async function reprovarServidorFixo(tentativa) {
   // Servidor fixo fora do ar apos a busca inicial: configuracao
   // aparece p/ corrigir o endereco; a reprova continua atras dela.
   revelarConfigSeBuscaFalhou(tentativa);
+  if (!enderecoEditadoManual && pendenteImpedeAutomatico()) {
+    setStatus(AVISO_PENDENTE_AUTOMATICO, true);
+    setTimeout(() => reprovarServidorFixo(tentativa + 1),
+      buscaLinkIntervalo(tentativa));
+    return;
+  }
   // Leve nas reprovas, completa antes de reconectar (item 17).
   if ((await servidorRespondeParaConectar(url)) === true) {
     if (enderecoEditadoManual) { reprovaFixoAtiva = false; return; }
-    try {
-      await invoke("connect", { url });
+    if (pendenteImpedeAutomatico()) {
+      setStatus(AVISO_PENDENTE_AUTOMATICO, true);
+    } else if (!(await enderecoSalvoAindaVale(url))) {
+      // Endereco salvo trocou no meio da prova: a reprova do
+      // servidor antigo morre e quem manda e o endereco novo.
+      reprovaFixoAtiva = false;
+      setStatus("O endereço salvo mudou enquanto eu conferia " +
+        "o servidor: não conectei no endereço antigo.", true);
+      if (config.server_url && usaLinkDeTunel(config.server_url)) {
+        tentarLinkAutomatico(buscaLinkGeracao, 1);
+      } else if (config.server_url) {
+        reprovarServidorFixo(1);
+      }
+      return;
+    } else if (enderecoEditadoManual) {
       reprovaFixoAtiva = false;
       return;
-    } catch { /* segue reprova */ }
+    } else {
+      try {
+        await invoke("connect", { url });
+        reprovaFixoAtiva = false;
+        atualizarTituloSujo();
+        return;
+      } catch { /* segue reprova */ }
+    }
   }
   // Item 27: digitou manual no meio — a reprova pausa, mas apagar
   // o campo retoma (o listener de input chama de novo); sem isto
@@ -916,20 +1414,43 @@ function ligarBotoes() {
   botoesLigados = true;
   // Voltou p/ esta janela: mostra o que está valendo agora, sem
   // atropelar campo mexido aqui e ainda não salvo (42).
-  window.addEventListener("focus", async () => {
+  // Coalescido (item 21): rajada de foco (alt-tab rapido, foco
+  // da janela + do campo) nao vira um get_config por evento —
+  // um em voo por vez, no maximo 1/s, com uma sincronizacao
+  // final se o foco voltou durante a espera/em voo.
+  let syncConfigEmVoo = null;
+  let syncConfigPendente = false;
+  let syncConfigUltimaEm = 0;
+  function sincronizarConfigAoFocar() {
     if (!config || capturingField) return;
-    try {
-      const atual = await invoke("get_config");
-      for (const campo of ["ptt_shortcut", "ptt_mouse", "mute_shortcut",
-                           "deafen_shortcut"]) {
-        if (!atalhosMexidos.has(campo)) config[campo] = atual[campo];
-      }
-      config = { ...atual, ...Object.fromEntries(
-        [...atalhosMexidos.keys()].map((c) => [c, config[c]])) };
-      preencherForm(config, { soNaoMexidos: true });
-      renderShortcuts();
-    } catch { /* mantém o que está na tela */ }
-  });
+    if (syncConfigEmVoo) {
+      syncConfigPendente = true;
+      return;
+    }
+    syncConfigEmVoo = (async () => {
+      try {
+        for (;;) {
+          const espera = Math.max(0,
+            syncConfigUltimaEm + 1000 - Date.now());
+          if (espera) {
+            await new Promise((r) => setTimeout(r, espera));
+          }
+          syncConfigPendente = false;
+          if (!config || capturingField) return;
+          syncConfigUltimaEm = Date.now();
+          const atual = await invoke("get_config");
+          config = { ...atual, ...Object.fromEntries(
+            [...atalhosMexidos.keys()].map((c) => [c, config[c]])) };
+          preencherForm(config, { soNaoMexidos: true });
+          renderShortcuts();
+          atualizarTituloSujo();
+          if (!syncConfigPendente) return;
+        }
+      } catch { /* mantém o que está na tela */ }
+      finally { syncConfigEmVoo = null; }
+    })();
+  }
+  window.addEventListener("focus", sincronizarConfigAoFocar);
 
   // Campo de endereco focado suspende os atalhos globais
   // (item 6): digitar a tecla do PTT/mutar no endereco nao
@@ -985,10 +1506,17 @@ function ligarBotoes() {
     btn.disabled = true;
     setStatus("Verificando atualização…");
     try {
-      const started = await invoke("verificar_atualizacao_agora");
-      setStatus(started === false
-        ? "Já tem uma verificação aberta — feche o aviso para verificar de novo."
-        : "Verificação concluída.");
+      const estado = await invoke("verificar_atualizacao_agora");
+      setStatus({
+        "ja-aberta": "Já tem uma verificação aberta — feche o aviso para verificar de novo.",
+        "rate-limit": "Verificação feita há pouco — tente de novo em alguns minutos.",
+        "falha": "Não consegui verificar agora. Tente de novo mais tarde.",
+        "pendente": "Atualização já baixada, aguardando para instalar.",
+        "adiada": "Atualização adiada — ela volta a ser oferecida depois.",
+        "sem-atualizacao": "Você já está na versão mais nova.",
+        "baixada-aguardando-voz": "Atualização baixada; instala ao sair da voz.",
+        "instalando": "Instalando a atualização…",
+      }[estado] || "Verificação concluída.");
     } catch (e) { setStatus(String(e), true); }
     finally { btn.disabled = false; }
   });
@@ -1096,11 +1624,21 @@ function ligarBotoes() {
   async function conectarManual() {
     // Manual pausa a busca; se falhar, ela RETOMA (72). Endereço
     // morto não é salvo nem navegado (43): https provado aqui
-    // (health+logo), http provado no Rust (connect) antes de salvar.
+    // (health+icones, so a origem provada), http provado no
+    // Rust (connect) antes de salvar. Snapshot do endereco
+    // (itens 3/10/20): editar o campo durante a prova/salvar
+    // nao conecta no endereco antigo nem limpa o pendente do
+    // novo — aborta e pede clique de novo no endereco atual.
     const buscaEstavaAtiva = buscaLinkAtiva;
     pararBuscaLink();
+    const url = urlDoCampo();
+    const contadorEndereco = camposMexidos.get("server_url") || 0;
+    let aviso = "";
+    let tituloLimpoProvisorio = false;
+    const enderecoMudouNoMeio = () =>
+      (camposMexidos.get("server_url") || 0) !== contadorEndereco ||
+      urlDoCampo() !== url;
     try {
-      const url = urlDoCampo();
       if (!url) {
         throw "Digite o endereço do servidor — ou clique em " +
           "\"Salvar configurações\" com o campo vazio para apagar " +
@@ -1111,13 +1649,53 @@ function ligarBotoes() {
         throw "O servidor não respondeu nesse endereço. Confira se " +
           "ele está ligado e se o endereço está certo. Nada foi salvo.";
       }
-      const aviso = await save({ excluirServidor: true });
+      if (enderecoMudouNoMeio()) {
+        throw "O endereço foi alterado enquanto eu conferia o " +
+          "servidor: não salvei nem conectei no endereço antigo. " +
+          "Confira o endereço atual e clique em \"Salvar e " +
+          "conectar\" de novo.";
+      }
+      aviso = await save({ excluirServidor: true });
+      if (enderecoMudouNoMeio()) {
+        throw "O endereço foi alterado enquanto eu salvava: não " +
+          "conectei no endereço antigo. Confira o endereço atual " +
+          "e clique em \"Salvar e conectar\" de novo.";
+      }
       setStatus((aviso ? aviso + " " : "") +
         "Conectando em " + url + " …", !!aviso);
+      // Titulo sujo x fechar ao conectar (item 3): o connect do
+      // Rust salva o endereco e FECHA a janela de Configuracoes
+      // antes de este invoke resolver — com o "• " ainda no
+      // titulo (server_url ficou fora do save acima), o fechar
+      // abria "descartar alteracoes?" indevidamente e, se a
+      // pessoa voltasse, o titulo ficava sujo p/ sempre mesmo
+      // com tudo salvo. Limpa o pendente do endereco ANTES do
+      // invoke (so ele: pendente editado durante a prova segue
+      // sujo e o dialogo dele e devido); se o connect falhar,
+      // o catch devolve o pendente. Contrato: Rust le o titulo
+      // ao fechar (config_com_alteracoes_pendentes).
+      if (contadorEndereco > 0) {
+        camposMexidos.delete("server_url");
+        tituloLimpoProvisorio = true;
+        atualizarTituloSujo();
+      }
       await invoke("connect", { url });
       config.server_url = url;
-      camposMexidos.delete("server_url");
+      if (urlDoCampo() === url) enderecoEditadoManual = false;
+      if (!enderecoMudouNoMeio()) {
+        camposMexidos.delete("server_url");
+      }
+      atualizarTituloSujo();
+      setStatus((aviso ? aviso + " " : "") +
+        "Conectado em " + url + ".", !!aviso);
     } catch (e) {
+      if (tituloLimpoProvisorio &&
+          !camposMexidos.has("server_url") &&
+          urlDoCampo() === url) {
+        // Connect falhou: endereco nao foi salvo, pendente volta.
+        camposMexidos.set("server_url", contadorEndereco);
+      }
+      atualizarTituloSujo();
       if (buscaEstavaAtiva) retomarBuscaLink(String(e));
       else setStatus(String(e), true);
     }
@@ -1129,25 +1707,43 @@ function ligarBotoes() {
       // suspenderia os atalhos no meio do save_config.
       if (!salvando) iniciarCaptura(btn);
     });
-    btn.addEventListener("mousedown", (e) => {
-      if (capturingField !== btn.dataset.field || e.button === 0) return;
-      e.preventDefault();
-      if (btn.dataset.field === "ptt_mouse") {
-        const nome = { 1: "Mouse3", 2: "Mouse2", 3: "Mouse4", 4: "Mouse5" }[e.button];
-        if (!nome) return;
-        config.ptt_mouse = nome;
-        marcarMexido(atalhosMexidos, "ptt_mouse");
-        encerrarCaptura();
-        setStatus("Botão do mouse definido: " + nome + ". Clique em Salvar para valer.");
-      } else {
-        setStatus("Esse atalho é de teclado. Para o mouse, use o campo " +
-          "\"Apertar para falar (mouse)\".", true);
-      }
-    });
-    btn.addEventListener("contextmenu", (e) => {
-      if (capturingField === btn.dataset.field) e.preventDefault();
-    });
   });
+  // Mouse captura em qualquer lugar da janela (item 27): antes
+  // so o mousedown EM CIMA do botao valia — apertar o botao
+  // lateral com o cursor fora dele (o gesto natural) nao fazia
+  // nada e a captura ficava esperando. Botao esquerdo nao
+  // captura (e o clique de navegar/cancelar); direito/meio/
+  // laterais definem o ptt_mouse ou avisam no campo de teclado.
+  // O mouseup/auxclick seguinte e suprimido p/ Mouse4/5 nao
+  // virarem voltar/avancar do WebView e o direito nao abrir menu.
+  let suprimirMouseAte = 0;
+  window.addEventListener("mousedown", (e) => {
+    if (!capturingField || e.button === 0) return;
+    const nome = { 1: "Mouse3", 2: "Mouse2", 3: "Mouse4",
+      4: "Mouse5" }[e.button];
+    if (!nome) return;
+    e.preventDefault();
+    suprimirMouseAte = Date.now() + 1000;
+    if (capturingField === "ptt_mouse") {
+      config.ptt_mouse = nome;
+      marcarMexido(atalhosMexidos, "ptt_mouse");
+      encerrarCaptura();
+      setStatus("Botão do mouse definido: " + nome +
+        ". Clique em Salvar para valer.", false, { rolar: true });
+    } else {
+      setStatus("Esse atalho é de teclado. Para o mouse, use o campo " +
+        "\"Apertar para falar (mouse)\".", true);
+    }
+  }, true);
+  for (const evento of ["mouseup", "auxclick", "contextmenu"]) {
+    window.addEventListener(evento, (e) => {
+      if (capturingField || Date.now() < suprimirMouseAte) {
+        if (evento === "contextmenu" || e.button !== 0) {
+          e.preventDefault();
+        }
+      }
+    }, true);
+  }
 
   window.addEventListener("keydown", (e) => {
     if (!capturingField) return;
@@ -1161,7 +1757,7 @@ function ligarBotoes() {
     const semModificador = !e.ctrlKey && !e.altKey && !e.shiftKey &&
       !e.metaKey;
     if (e.key === "Escape" && semModificador) {
-      encerrarCaptura();
+      encerrarCaptura({ anunciarCancelamento: true });
       return;
     }
     if ((e.key === "Backspace" || e.key === "Delete") &&
@@ -1178,7 +1774,8 @@ function ligarBotoes() {
       config[capturingField] = "";
       marcarMexido(atalhosMexidos, capturingField);
       encerrarCaptura();
-      setStatus("Atalho apagado. Clique em Salvar para valer.");
+      setStatus("Atalho apagado. Clique em Salvar para valer.",
+        false, { rolar: true });
       return;
     }
     if (capturingField === "ptt_mouse") return;
@@ -1187,7 +1784,8 @@ function ligarBotoes() {
     config[capturingField] = acelerador;
     marcarMexido(atalhosMexidos, capturingField);
     encerrarCaptura();
-    setStatus("Atalho definido: " + acelerador + ". Clique em Salvar para valer.");
+    setStatus("Atalho definido: " + acelerador +
+      ". Clique em Salvar para valer.", false, { rolar: true });
   }, true);
 }
 

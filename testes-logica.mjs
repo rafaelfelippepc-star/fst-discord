@@ -6171,7 +6171,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     wf229.includes("a main testa em vez de pular") &&
     wf229.includes("nunca pula no escuro") &&
     wf229.includes(
-      "'^(desktop/|web/|src/main\\.rs|\\.github/workflows/publicar-app\\.yml|PUBLICAR-VERSAO\\.mjs|rust-toolchain\\.toml)'") &&
+      "'^(desktop/|web/|src/main\\.rs|\\.github/workflows/publicar-app\\.yml|\\.github/scripts/smoke-instalador\\.ps1|.*\\.ps1|PUBLICAR-VERSAO\\.mjs|rust-toolchain\\.toml)'") &&
     wf229.includes("Tag do dispatch invalida") &&
     wf229.indexOf("Tag do dispatch invalida") <
       wf229.indexOf("arquivos=\"\"") &&
@@ -6616,7 +6616,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     man235.includes("navigate-existing"));
   check("pos-2.35 infra github/taskkill/marcador/capability/cron",
     // Erro da tag v2.35.0: async com Request<'_> precisa Result.
-    desk235.includes("-> Result<bool, String>") &&
+    desk235.includes("-> Result<String, String>") &&
     !/^\s*taskkill\s/m.test(bat235) &&
     bat235.includes('"!TASKKILL_EXE!"') &&
     bat235.includes("MARCADOR_LIDO") &&
@@ -6643,10 +6643,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     desk252.includes('"--atualizado"') &&
     desk252.includes('.installer_arg("--atualizado")') &&
     !desk252.includes('.expect("erro ao montar o aplicativo FST")') &&
-    setup252.indexOf("criar_bandeja(&handle)") <
+    setup252.indexOf("tentar_criar_bandeja(&handle") <
       setup252.indexOf("registrar_capability_servidor(&handle, &url)") &&
     setup252.indexOf("criar_janela_principal(&handle)") <
-      setup252.indexOf("aplicar_autostart(&handle, &cfg)"));
+      setup252.indexOf("aplicar_autostart(&handle, &cfg, false)"));
 }
 
 // Pos-2.35.2 (auditoria app de PC, itens 6/13/17/18/24/25):
@@ -6668,7 +6668,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   const trechoCap236 = pub236.slice(
     pub236.indexOf("const CAPABILITIES_ESPERADAS"),
     pub236.indexOf("const CAPABILITY_OBSOLETA"));
-  const permissoesPub236 = [...trechoCap236.matchAll(/"(allow-[a-z-]+)"/g)]
+  const permissoesPub236 = [...trechoCap236.matchAll(/"((?:core:app:)?allow-[a-z-]+)"/g)]
     .map((m) => m[1]).sort();
   check("pos-2.35.2 (6) fiacao suspender: build.rs/capability/publicador/main.js",
     build236.includes('"suspender_atalhos_globais"') &&
@@ -6687,7 +6687,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     (js236.match(/encerrarCaptura\(/g) || []).length >= 8 &&
     js236.includes("await suspensaoFila;") &&
     js236.includes("Não consegui suspender os atalhos globais") &&
-    js236.includes("Não consegui restaurar os atalhos globais"));
+    js236.includes("Não consegui confirmar a restauração dos atalhos"));
   const passoAssinar236 = wf236.slice(
     wf236.indexOf("Assinar instalador (segredo so neste passo)"),
     wf236.indexOf("Gerar latest.json e subir assinatura"));
@@ -6789,7 +6789,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     readme237.includes("instale o setup") &&
     readme237.includes("Quem nunca rebaixa é a **atualização automática**"));
   check("pos-2.36 frente2 (4) Enter/Esc nao aceitam atualizacao",
-    desk237.includes("OkCancelCustom(\n        seguro.to_string(), aceitar.to_string())") &&
+    desk237.includes("OkCancelCustom(\n            seguro, aceitar.clone())") &&
     desk237.includes("blocking_show_with_result()") &&
     desk237.includes("fn dialogo_aceitou") &&
     desk237.includes("dialogo_update_enter_e_esc_nao_aceitam") &&
@@ -6863,13 +6863,13 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     deskF1.includes("salvar_geometria_snapshot(&app, foto)") &&
     deskF1.includes("api.prevent_exit();") &&
     deskF1.includes("tauri::RESTART_EXIT_CODE") &&
-    deskF1.includes("restaurar_atalhos_async(") &&
+    deskF1.includes("pedir_suspensao_atalhos(") &&
     !deskF1.includes("salvar_geometria_janela(window.app_handle());\n                    if let Err(e) = restaurar_atalhos("));
   check("pos-2.36 frente1 (3/5/26) suspensao navega/rate/vigia unica",
     deskF1.includes("fn restaurar_atalhos_apos_navegacao") &&
     deskF1.includes("restaurar_atalhos_apos_navegacao(webview.app_handle())") &&
     deskF1.includes("fn pedir_suspensao_atalhos") &&
-    deskF1.includes("pendente: Option<(bool, u64)>") &&
+    deskF1.includes("pendente_main: Option<(bool, u64)>") && deskF1.includes("pendente_config: Option<(bool, u64)>") &&
     deskF1.includes("fn garantir_vigia_suspensao") &&
     deskF1.includes("fn garantir_trabalhador_suspensao") &&
     !deskF1.includes("fn agendar_restauracao_atalhos") &&
@@ -6909,6 +6909,44 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     !htmlF1.includes("aria-pressed") &&
     cssF1.includes(":focus-visible") &&
     cssF1.includes("button:disabled"));
+}
+
+
+// Pos-2.37.0 (2.37.1, erro tag #125 + 38 itens app de PC).
+{
+  const norm237 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const smoke237 = norm237(".github/scripts/smoke-instalador.ps1");
+  const wf237 = norm237(".github/workflows/publicar-app.yml");
+  const pub237 = norm237("PUBLICAR-VERSAO.mjs");
+  const cap237 = norm237("desktop/src-tauri/capabilities/default.json");
+  const js237 = norm237("desktop/src/main.js");
+  const html237 = norm237("desktop/src/index.html");
+  const desk237 = norm237("desktop/src-tauri/src/main.rs");
+  const web237 = norm237("web/app.js");
+  check("pos-2.37 smoke panic/janela/config/hermetico/diagnostico",
+    smoke237.includes("PANIC em") && smoke237.includes("EnumWindows") &&
+    smoke237.includes("PastaDiagnostico") &&
+    smoke237.includes("[::1]:3000") &&
+    wf237.includes("upload-artifact") &&
+    wf237.includes("smoke-instalador") &&
+    pub237.includes("notas-release") &&
+    cap237.includes("core:app:allow-version") &&
+    pub237.includes('"core:app:allow-version"'));
+  check("pos-2.37 tela local versao/redirect/captura/status",
+    js237.includes("Versão não identificada") &&
+    js237.includes("opaqueredirect") &&
+    html237.includes('id="anuncio-captura"') &&
+    js237.includes('"ja-aberta"') && web237.includes('"ja-aberta"') &&
+    !js237.includes("started === false") &&
+    !web237.includes("started === false"));
+  check("pos-2.37 nucleo suspensao/updater/ptt/logs",
+    desk237.includes("fn cancelar_pendente") &&
+    desk237.includes("pendente_config") &&
+    desk237.includes('StatusVerificacao::JaAberta => "ja-aberta"') &&
+    desk237.includes("fn sanitizar_args_log") &&
+    desk237.includes("async fn set_voice_state") &&
+    desk237.includes("-> Result<String, String>"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

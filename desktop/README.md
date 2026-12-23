@@ -167,7 +167,10 @@ invoke("verificar_atualizacao_agora")                 // botão do Sobre
   faixa (Windows 10/11 atualizado tem, bem acima), nada baixa. Se
   não tiver — ou tiver um runtime velho demais —, o bootstrapper
   baixa/atualiza o runtime da Microsoft durante a instalação; nesse
-  caso precisa de internet para instalar.
+  caso precisa de internet para instalar. As instruções de
+  instalação manual (SmartScreen, WebView2 e downgrade) vão também
+  nas **notas de cada release** do GitHub, no lugar do download —
+  não só neste README.
 - **Só Windows x86_64** (Intel/AMD 64 bits): não há build ARM64.
   Em Windows ARM, a emulação x64 pode até abrir o app, mas não é
   suportado nem testado (hook de mouse/atalhos globais podem falhar).
@@ -181,9 +184,27 @@ invoke("verificar_atualizacao_agora")                 // botão do Sobre
   sozinho para uma versão antiga.
 - **Smoke no CI**: cada instalador compilado (bundle de teste e o da
   release, antes de assinar/promover) é instalado e aberto no runner
-  Windows — config vazia, `localhost` e túnel, instalação por cima e
-  desinstalação conferindo a config preservada. Compilar verde não
-  basta: tem que abrir.
+  Windows — janela visível com título/retângulo/conteúdo renderizado
+  conferidos (não só processo vivo), config vazia, `localhost` (com
+  rotação do log forçada), túnel e config completa semeada
+  (geometria/atalhos/autostart/`[::1]:3000` com prova de leitura),
+  tudo hermético (proxy morto durante as aberturas; o resultado da
+  verificação de atualização tem que aparecer no log), upgrade
+  simulado, downgrade manual (tentativa interativa clicando nos
+  botões; se a UI não completar no runner, o caminho silencioso é
+  provado e o limite fica registrado no log), instalação com o app
+  aberto, `--minimized` × `--atualizado` e desinstalação sem resíduo
+  nem autostart órfão, conferindo a config preservada. Mudar o
+  script do smoke dispara bundle+smoke no CI. Falha do smoke sobe
+  resumo/log/config como artefato do job. Compilar verde não basta:
+  tem que abrir. Limites do smoke, sem fingimento: não há instalador
+  antigo no job (baixar um quebraria o hermético), então
+  upgrade/downgrade provam a **decisão** do instalador diante da
+  versão registrada, não um binário antigo de verdade; e o caminho
+  do bootstrapper do WebView2 (baixar o runtime) não é exercitado —
+  exigiria remover o runtime do runner. O smoke registra a versão
+  do runtime presente (≥ mínimo) antes/depois e prova que a
+  instalação com ele presente não o altera.
 
 ## Limites honestos
 
