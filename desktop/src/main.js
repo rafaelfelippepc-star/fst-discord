@@ -13,6 +13,13 @@ const $ = (id) => document.getElementById(id);
 
 let config = null;
 let capturingField = null;
+// Suspensao dos atalhos globais (pos-2.35.2 item 6): motivos
+// ativos ("captura" / "endereco"); suspenso enquanto houver
+// algum. Fila serializa os invoke p/ um true/false rapido nao
+// chegar fora de ordem no Rust.
+const motivosSuspensao = new Set();
+let suspensaoAplicada = false;
+let suspensaoFila = Promise.resolve();
 // Atalhos/campos que o usuário realmente mexeu NESTA janela desde
 // que ela abriu (ou desde o último salvar), com contador de edição.
 // Só esses vão no save_config: os demais podem ter sido
@@ -44,15 +51,39 @@ function janelaPrincipal() {
     return false;
   }
 }
-function mostrarCarregando() {
+function mostrarCarregando({ foco = true } = {}) {
+  // Trocar de tela no meio da captura encerra a captura (e
+  // restaura os atalhos): campo escondido nao pode seguir
+  // sequestrando o teclado na tela de procura (item 13/6).
+  if (capturingField) encerrarCaptura({ foco: false });
   $("tela-carregando").hidden = false;
   $("tela-config").hidden = true;
+  // Foco no unico controle da tela (item 13): sem isto o foco
+  // caia no body ao esconder o botao clicado e o teclado/leitor
+  // de tela perdia onde estava. Na carga inicial foco=false:
+  // abrir o app nao rouba o foco p/ o botao. So move se o foco
+  // estava na tela que sumiu (ou em lugar nenhum).
+  const ativo = document.activeElement;
+  if (foco && (!ativo || ativo === document.body ||
+      $("tela-config").contains(ativo))) {
+    $("btn-abrir-config").focus();
+  }
 }
-function mostrarConfig() {
+function mostrarConfig({ foco = true } = {}) {
   $("tela-carregando").hidden = true;
   $("tela-config").hidden = false;
   // Voltar so faz sentido na principal (na "config" nao ha procura).
   $("btn-voltar-carregando").hidden = !janelaPrincipal();
+  // Foco no titulo (item 13): anuncia a tela nova sem focar o
+  // campo de endereco (focar ele suspende os atalhos globais,
+  // item 6 — so quando a pessoa clica no campo de verdade) e
+  // sem deixar o foco no botao escondido da tela de procura.
+  // Config ja aberta com a pessoa editando: nao rouba o foco.
+  const ativo = document.activeElement;
+  if (foco && (!ativo || ativo === document.body ||
+      $("tela-carregando").contains(ativo))) {
+    $("titulo-config").focus();
+  }
 }
 // Falha de verdade: depois de algumas tentativas sem servidor (ou
 // erro repetido), mostra a configuracao p/ conferir o endereco —
@@ -75,10 +106,31 @@ function tituloCarregando(texto, erro) {
   if (/configuração/.test(texto)) return "Carregando…";
   return erro ? "Ainda procurando o servidor…" : "Procurando o servidor…";
 }
+// Ultimo erro ja rolado p/ vista (sem os numeros: "tentativa 5"
+// e "tentativa 6" sao o mesmo erro repetido da busca).
+let ultimoStatusErroRolado = "";
 function setStatus(texto, erro) {
   const el = $("status");
   el.textContent = texto || "";
   el.className = erro ? "erro" : "ok";
+  // Erro fora da vista nao avisa ninguem (item 13): o #status
+  // fica no fim da configuracao e erro de captura/salvar podia
+  // nascer abaixo da dobra. Rola p/ vista uma vez por erro
+  // distinto, sem arrancar a pagina de quem esta editando um
+  // campo nem a cada repeticao da busca automatica. O
+  // aria-live do #status anuncia p/ leitor de tela.
+  if (erro && texto && !$("tela-config").hidden) {
+    const chave = texto.replace(/\d+/g, "#");
+    const ativo = document.activeElement;
+    const editando = ativo &&
+      /^(INPUT|TEXTAREA|SELECT)$/.test(ativo.tagName);
+    if (chave !== ultimoStatusErroRolado && !editando) {
+      ultimoStatusErroRolado = chave;
+      el.scrollIntoView({ block: "nearest" });
+    }
+  } else if (!erro) {
+    ultimoStatusErroRolado = "";
+  }
   // Espelha na tela de carregando: e ela que esta visivel enquanto
   // procura/conecta, entao o estado tem que aparecer nela.
   const detalhe = $("carregando-detalhe");
@@ -92,10 +144,11 @@ function setStatus(texto, erro) {
 // o get_config): Configuracoes funciona mesmo se ler a config
 // falhar, e a janela "config" nao pisca a tela de carregando.
 function ligarTelas() {
-  $("btn-abrir-config").addEventListener("click", mostrarConfig);
-  $("btn-voltar-carregando").addEventListener("click", mostrarCarregando);
-  if (janelaPrincipal()) mostrarCarregando();
-  else mostrarConfig();
+  $("btn-abrir-config").addEventListener("click", () => mostrarConfig());
+  $("btn-voltar-carregando").addEventListener("click",
+    () => mostrarCarregando());
+  if (janelaPrincipal()) mostrarCarregando({ foco: false });
+  else mostrarConfig({ foco: false });
 }
 ligarTelas();
 
@@ -123,6 +176,73 @@ function renderShortcuts() {
       : rotulo + ": " + (valor || "nenhum") +
         ". Clique para trocar o atalho.");
   });
+}
+
+// --- Suspensao dos atalhos globais (pos-2.35.2 item 6) --------
+// Capturar apertando a tecla ATUAL do PTT/mutar disparava de
+// verdade, e digitar essa tecla no campo de endereco tambem.
+// A tela pede suspender ao comecar a captura e ao focar o
+// campo de endereco, e restaurar ao terminar/cancelar/
+// desfocar/salvar. Rejeicao vira aviso no status (nunca
+// silencio: sem suspender, a tecla atual dispara no meio da
+// captura; sem restaurar, o vigia do Rust devolve em ate
+// 3 minutos ou ao fechar a janela). Limite conhecido: a
+// captura na PAGINA do servidor (configuracoes de voz dentro
+// do FST) ainda nao pede suspensao — falta a permissao na
+// capability dinamica da origem salva (main.rs); la, apertar
+// a tecla atual ainda dispara ate essa fiacao entrar.
+function atualizarSuspensaoAtalhos() {
+  suspensaoFila = suspensaoFila.then(async () => {
+    const quer = motivosSuspensao.size > 0;
+    if (quer === suspensaoAplicada) return;
+    suspensaoAplicada = quer;
+    try {
+      await invoke("suspender_atalhos_globais", { suspender: quer });
+    } catch (e) {
+      suspensaoAplicada = !quer;
+      setStatus(quer
+        ? "Não consegui suspender os atalhos globais: " + e +
+          " A tecla/botão atual pode disparar durante a captura."
+        : "Não consegui restaurar os atalhos globais: " + e +
+          " Eles voltam sozinhos em até 3 minutos ou ao fechar " +
+          "esta janela.", true);
+    }
+  });
+  return suspensaoFila;
+}
+function suspenderAtalhosPor(motivo) {
+  motivosSuspensao.add(motivo);
+  return atualizarSuspensaoAtalhos();
+}
+function liberarSuspensaoAtalhos(motivo) {
+  motivosSuspensao.delete(motivo);
+  return atualizarSuspensaoAtalhos();
+}
+function botaoCaptura(campo) {
+  return document.querySelector(
+    '.capture[data-field="' + campo + '"]');
+}
+function iniciarCaptura(btn) {
+  capturingField = btn.dataset.field;
+  renderShortcuts();
+  suspenderAtalhosPor("captura");
+  // Blur durante a captura: Espaco/Enter capturados nao podem
+  // reativar o botao focado. O foco volta no encerrarCaptura.
+  btn.blur();
+}
+// Fim da captura por qualquer caminho (definido, Esc,
+// apagar, salvar, trocar de tela, janela desfocou): restaura
+// os atalhos e devolve o foco ao botao do campo (item 13 —
+// antes o blur deixava o foco no body e o teclado se perdia).
+function encerrarCaptura({ foco = true } = {}) {
+  const campo = capturingField;
+  capturingField = null;
+  renderShortcuts();
+  liberarSuspensaoAtalhos("captura");
+  if (foco && campo) {
+    const btn = botaoCaptura(campo);
+    if (btn) btn.focus();
+  }
 }
 
 // Host alcancavel so pela rede local/privada (pos-2.23.0 item
@@ -385,22 +505,34 @@ function imagemCarrega(url, ms, largura, altura) {
   });
 }
 
-async function servidorResponde(link) {
+async function servidorResponde(link, { completa = true } = {}) {
   // IDENTIDADE (pos-2.28.0 item 4) — limite honesto: health e
   // icones sao PUBLICOS e copiaveis; nenhuma combinacao deles
   // prova criptograficamente que o outro lado e o servidor do
   // Rafael (um subdominio de tunel morto reusado por terceiro
-  // pode servir copias exatas). O que esta prova faz e exigir
-  // TODOS os sinais consistentes ao mesmo tempo — health exato
-  // quando legivel E os cinco icones com dimensao exata — em vez
-  // de aceitar o primeiro sinal fraco que aparecer. A protecao
-  // contra promover origem errada em silencio esta em quem chama:
-  // link so vira servidor salvo sozinho se veio publicado no
-  // repositorio (tentarLinkAutomatico); link velho salvo sem
-  // publicacao atual pede clique manual, e endereco digitado e
-  // escolha explicita do usuario. Senha digitada numa pagina
-  // falsa continua sendo o risco residual de qualquer tunel
-  // reusado que copie tudo E ainda esteja publicado como atual.
+  // pode servir copias exatas). O que a prova COMPLETA faz e
+  // exigir TODOS os sinais consistentes ao mesmo tempo —
+  // health exato quando legivel E os cinco icones com dimensao
+  // exata — em vez de aceitar o primeiro sinal fraco que
+  // aparecer. A protecao contra promover origem errada em
+  // silencio esta em quem chama: link so vira servidor salvo
+  // sozinho se veio publicado no repositorio
+  // (tentarLinkAutomatico); link velho salvo sem publicacao
+  // atual pede clique manual, e endereco digitado e escolha
+  // explicita do usuario. Senha digitada numa pagina falsa
+  // continua sendo o risco residual de qualquer tunel reusado
+  // que copie tudo E ainda esteja publicado como atual.
+  // Prova LEVE (pos-2.35.2 item 17, completa=false): health +
+  // UM icone (logo) com cache-bust. E so o portao das
+  // tentativas repetidas (servidor fora a noite toda baixava
+  // os 5 icones com cache-bust a cada tentativa atras de uma
+  // pagina de erro do tunel que responde opaca): leve sozinha
+  // NUNCA conecta nem promove origem — quem chama roda a
+  // completa antes de conectar (servidorRespondeParaConectar)
+  // e o conectar manual sempre usa a completa. Cache-bust so
+  // onde a frescura decide: no icone-portao da leve e nos
+  // icones da completa (que so roda quando a leve passou ou
+  // por clique manual).
   // Prazo TOTAL da prova (item 6): resposta que goteja nao trava
   // a tela — cada camada recebe so o tempo que resta, e a leitura
   // do corpo tambem esta dentro do prazo (fetchTextoComTimeout
@@ -434,13 +566,23 @@ async function servidorResponde(link) {
     return false;
   }
   if (!resta()) return false;
-  // Prova opaca (item 11 + 4): os CINCO icones que o FST serve,
-  // dimensoes exatas, todos ao mesmo tempo dentro do prazo. Um
-  // servico qualquer com logo.png nao passa; copia completa dos
-  // assets publicos ainda passa (limite acima, documentado).
   const base = link.replace(/\/+$/, "");
+  // Icone-portao (item 17): o logo com dimensao exata e
+  // cache-bust decide a prova leve e barra a completa cedo —
+  // pagina de erro do tunel/servico qualquer morre aqui com
+  // UM download, nao cinco.
+  const logoOk = await imagemCarrega(
+    base + "/logo.png?t=" + Date.now(), resta(), 256, 256);
+  if (!logoOk) return false;
+  if (!completa) return true;
+  if (!resta()) return false;
+  // Prova opaca completa (item 11 + 4): os outros QUATRO
+  // icones que o FST serve (o logo acabou de provar acima),
+  // dimensoes exatas, todos ao mesmo tempo dentro do prazo.
+  // Um servico qualquer com logo.png nao passa; copia completa
+  // dos assets publicos ainda passa (limite acima).
   const provas = [
-    ["/logo.png", 256], ["/icon-192.png", 192], ["/icon-512.png", 512],
+    ["/icon-192.png", 192], ["/icon-512.png", 512],
     ["/icon-maskable-512.png", 512], ["/apple-touch-icon.png", 180],
   ];
   const resultados = await Promise.all(provas.map(([caminho, tamanho]) =>
@@ -449,18 +591,51 @@ async function servidorResponde(link) {
   return resultados.every(Boolean);
 }
 
+// Portao das tentativas repetidas (item 17): leve a cada
+// tentativa; completa so quando a leve passa. Se a leve passa
+// e a completa falha (algo responde, mas nao prova ser o
+// FST), a completa nao repete a cada tentativa: espera
+// crescente com teto (5 min dobrando ate 30 min) enquanto a
+// leve seguir passando no mesmo link; leve falhando zera a
+// espera (o estado do outro lado mudou). Devolve true (pode
+// conectar), false (nao respondeu) ou "incompleta" (respondeu
+// sem provar identidade — nao conecta, avisa diferente).
+let provaCompletaFalha = { link: "", ate: 0, espera: 0 };
+async function servidorRespondeParaConectar(link) {
+  if (!(await servidorResponde(link, { completa: false }))) {
+    provaCompletaFalha = { link: "", ate: 0, espera: 0 };
+    return false;
+  }
+  const agora = Date.now();
+  if (provaCompletaFalha.link === link && agora < provaCompletaFalha.ate) {
+    return "incompleta";
+  }
+  if (await servidorResponde(link)) {
+    provaCompletaFalha = { link: "", ate: 0, espera: 0 };
+    return true;
+  }
+  const espera = provaCompletaFalha.link === link
+    ? Math.min(provaCompletaFalha.espera * 2, 1800000)
+    : 300000;
+  provaCompletaFalha = { link, ate: agora + espera, espera };
+  return "incompleta";
+}
+
 // Busca insistente do link (só na janela main): repete a cada ~20s
 // até conectar. Para ao conectar ou quando o usuário conecta um
 // endereço manual (que nunca é atropelado).
 const BUSCA_LINK_INTERVALO_MS = 20000;
 function buscaLinkIntervalo(tentativa) {
-  // Backoff com teto (34): 20s no comeco (servidor ligando), depois
-  // 60s, 2min e teto de 5min — deixar o app aberto a noite toda
-  // nao martela o GitHub/tunel a cada 20s p/ sempre. Conecta do
-  // mesmo jeito quando o servidor subir, so demora ate o teto.
-  if (tentativa > 60) return 300000;
-  if (tentativa > 30) return 120000;
-  if (tentativa > 15) return 60000;
+  // Backoff crescente com teto (34 + pos-2.35.2 item 17): 20s
+  // no comeco (servidor ligando, ~3 min), depois 60s, 2min e
+  // teto de 5min — deixar o app aberto a noite toda com o
+  // servidor fora nao martela o GitHub/tunel a cada 20s p/
+  // sempre (no teto sao ~12 provas leves por hora). Nunca
+  // abandona: conecta do mesmo jeito quando o servidor
+  // voltar, com demora de no maximo o teto.
+  if (tentativa > 40) return 300000;
+  if (tentativa > 20) return 120000;
+  if (tentativa > 8) return 60000;
   return BUSCA_LINK_INTERVALO_MS;
 }
 let buscaLinkGeracao = 0;
@@ -520,7 +695,12 @@ async function tentarLinkAutomatico(geracao, tentativa) {
   }
   if (link) {
     if (!enderecoEditadoManual) $("server-url").value = link;
-    if (await servidorResponde(link)) {
+    // Prova leve nas tentativas, completa antes de conectar
+    // (item 17): "incompleta" = algo responde sem provar ser
+    // o FST; nao conecta nem promove, e a completa espera
+    // crescer antes de repetir (servidorRespondeParaConectar).
+    const prova = await servidorRespondeParaConectar(link);
+    if (prova === true) {
       if (geracao !== buscaLinkGeracao) return;
       if (!linkPublicado && !enderecoEditadoManual) {
         if (!confirmacaoLinkSalvoMostrada) {
@@ -562,14 +742,22 @@ async function tentarLinkAutomatico(geracao, tentativa) {
         }
       }
     } else if (geracao === buscaLinkGeracao) {
-      setStatus("Procurando o servidor… tentativa " + tentativa +
-        ": link publicado, mas o servidor ainda não respondeu. " +
-        "Nova busca em breve.");
-      if (revelarConfigSeBuscaFalhou(tentativa)) {
-        setStatus("Ainda não encontrei o servidor depois de " + tentativa +
-          " tentativas (link publicado, mas ele não respondeu). " +
-          "Continuo procurando sozinho e conecto quando ele ligar; " +
-          "se quiser, confira o endereço abaixo.", true);
+      if (prova === "incompleta") {
+        setStatus("Algo respondeu no link (" + link + "), mas não " +
+          "consegui confirmar que é o servidor FST. Por segurança " +
+          "não conecto sozinho; continuo procurando e tento " +
+          "confirmar de novo mais tarde.", true);
+        revelarConfigSeBuscaFalhou(tentativa);
+      } else {
+        setStatus("Procurando o servidor… tentativa " + tentativa +
+          ": link publicado, mas o servidor ainda não respondeu. " +
+          "Nova busca em breve.");
+        if (revelarConfigSeBuscaFalhou(tentativa)) {
+          setStatus("Ainda não encontrei o servidor depois de " + tentativa +
+            " tentativas (link publicado, mas ele não respondeu). " +
+            "Continuo procurando sozinho e conecto quando ele ligar; " +
+            "se quiser, confira o endereço abaixo.", true);
+        }
       }
     }
   } else if (geracao === buscaLinkGeracao) {
@@ -658,7 +846,8 @@ async function reprovarServidorFixo(tentativa) {
   // Servidor fixo fora do ar apos a busca inicial: configuracao
   // aparece p/ corrigir o endereco; a reprova continua atras dela.
   revelarConfigSeBuscaFalhou(tentativa);
-  if (await servidorResponde(url)) {
+  // Leve nas reprovas, completa antes de reconectar (item 17).
+  if ((await servidorRespondeParaConectar(url)) === true) {
     if (enderecoEditadoManual) { reprovaFixoAtiva = false; return; }
     try {
       await invoke("connect", { url });
@@ -695,6 +884,29 @@ function ligarBotoes() {
     } catch { /* mantém o que está na tela */ }
   });
 
+  // Campo de endereco focado suspende os atalhos globais
+  // (item 6): digitar a tecla do PTT/mutar no endereco nao
+  // pode disparar de verdade. Desfocar restaura (se a captura
+  // nao estiver segurando a suspensao pelo motivo dela).
+  $("server-url").addEventListener("focus", () =>
+    suspenderAtalhosPor("endereco"));
+  $("server-url").addEventListener("blur", () =>
+    liberarSuspensaoAtalhos("endereco"));
+  // Janela desfocou (alt-tab p/ o jogo): captura em andamento
+  // cancela e os atalhos restauram na hora — captura esquecida
+  // nao deixa o PTT morto no jogo (o vigia de 3 min do Rust e
+  // so a rede de seguranca). Voltou com o endereco ainda
+  // focado: suspende de novo.
+  window.addEventListener("blur", () => {
+    if (capturingField) encerrarCaptura({ foco: false });
+    liberarSuspensaoAtalhos("endereco");
+  });
+  window.addEventListener("focus", () => {
+    if (document.activeElement === $("server-url")) {
+      suspenderAtalhosPor("endereco");
+    }
+  });
+
   $("server-url").addEventListener("input", (e) => {
     enderecoEditadoManual = e.target.value.trim() !== "";
     marcarMexido(camposMexidos, "server_url");
@@ -722,6 +934,7 @@ function ligarBotoes() {
   $("btn-update").addEventListener("click", async () => {
     const btn = $("btn-update");
     if (btn.disabled) return;
+    if (capturingField) encerrarCaptura({ foco: false });
     btn.disabled = true;
     setStatus("Verificando atualização…");
     try {
@@ -736,6 +949,14 @@ function ligarBotoes() {
   let salvando = false;
   async function comTravaSalvar(acao) {
     if (salvando) return;
+    // Salvar encerra captura em andamento e espera a
+    // restauracao dos atalhos (item 6): o save_config
+    // re-registra os atalhos no Rust e nao pode correr contra
+    // a suspensao. O motivo "endereco" fica se o campo segue
+    // focado (Enter no endereco): continua digitando, continua
+    // suspenso; clicar no botao desfoca o campo antes.
+    if (capturingField) encerrarCaptura({ foco: false });
+    await suspensaoFila;
     salvando = true;
     $("btn-save").disabled = true;
     $("btn-connect").disabled = true;
@@ -748,6 +969,40 @@ function ligarBotoes() {
     }
   }
 
+  // Apagar o endereco e Salvar (pos-2.35.2 item 24): antes
+  // gravava vazio em silencio — a pagina aberta na janela
+  // principal perdia os comandos (atalhos sincronizados e
+  // afins so valem p/ o servidor salvo) sem ninguem avisar, e
+  // nada voltava p/ a busca do link. Agora: grava vazio (foi
+  // escolha explicita), AVISA, e na janela principal volta p/
+  // a tela de procura/busca automatica na hora. Na janela
+  // "config" nao ha como navegar a principal daqui (sem
+  // comando p/ isso): o aviso diz o que para de valer e como
+  // voltar (conectar de novo ou reabrir o app).
+  async function apagarEnderecoSalvo() {
+    const aviso = await save();
+    enderecoEditadoManual = false;
+    const extra = aviso ? " Mas: " + aviso : "";
+    if (janelaPrincipal()) {
+      reprovaFixoAtiva = false;
+      mostrarCarregando();
+      pararBuscaLink();
+      tentarLinkAutomatico(buscaLinkGeracao, 1);
+      // Depois de iniciar a busca: o status dela nao apaga o
+      // aviso antes de a pessoa ler.
+      setStatus("Endereço apagado e salvo vazio." + extra +
+        " Voltei para a busca automática do link: conecto " +
+        "sozinho quando o servidor ligar.", true);
+    } else {
+      setStatus("Endereço apagado e salvo vazio." + extra +
+        " A página aberta na janela principal não foi fechada, " +
+        "mas os comandos dela (atalhos sincronizados, presença) " +
+        "param de valer até conectar de novo: digite um endereço " +
+        "e clique em \"Salvar e conectar\", ou feche e abra o app " +
+        "para ele buscar o link automático.", true);
+    }
+  }
+
   $("btn-save").addEventListener("click", () => comTravaSalvar(async () => {
     // Item 28: salvar SO o endereco trocava o servidor salvo sem
     // navegar/provar — a janela seguia no antigo e a proxima
@@ -756,6 +1011,16 @@ function ligarBotoes() {
     const urlNova = camposMexidos.has("server_url") ? urlDoCampo() : "";
     if (urlNova && urlNova !== (config.server_url || "")) {
       await conectarManual();
+      return;
+    }
+    // Item 24: apagou um endereco que existia e salvou vazio.
+    if (camposMexidos.has("server_url") && !urlNova &&
+        (config.server_url || "")) {
+      try {
+        await apagarEnderecoSalvo();
+      } catch (e) {
+        setStatus(String(e), true);
+      }
       return;
     }
     try {
@@ -785,7 +1050,11 @@ function ligarBotoes() {
     pararBuscaLink();
     try {
       const url = urlDoCampo();
-      if (!url) throw "Digite o endereço do servidor.";
+      if (!url) {
+        throw "Digite o endereço do servidor — ou clique em " +
+          "\"Salvar configurações\" com o campo vazio para apagar " +
+          "o endereço salvo e voltar à busca automática do link.";
+      }
       setStatus("Conferindo se o servidor responde em " + url + " …");
       if (url.startsWith("https://") && !(await servidorResponde(url))) {
         throw "O servidor não respondeu nesse endereço. Confira se " +
@@ -804,11 +1073,7 @@ function ligarBotoes() {
   }
 
   document.querySelectorAll(".capture").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      capturingField = btn.dataset.field;
-      renderShortcuts();
-      btn.blur();
-    });
+    btn.addEventListener("click", () => iniciarCaptura(btn));
     btn.addEventListener("mousedown", (e) => {
       if (capturingField !== btn.dataset.field || e.button === 0) return;
       e.preventDefault();
@@ -817,8 +1082,7 @@ function ligarBotoes() {
         if (!nome) return;
         config.ptt_mouse = nome;
         marcarMexido(atalhosMexidos, "ptt_mouse");
-        capturingField = null;
-        renderShortcuts();
+        encerrarCaptura();
         setStatus("Botão do mouse definido: " + nome + ". Clique em Salvar para valer.");
       } else {
         setStatus("Esse atalho é de teclado. Para o mouse, use o campo " +
@@ -842,8 +1106,7 @@ function ligarBotoes() {
     const semModificador = !e.ctrlKey && !e.altKey && !e.shiftKey &&
       !e.metaKey;
     if (e.key === "Escape" && semModificador) {
-      capturingField = null;
-      renderShortcuts();
+      encerrarCaptura();
       return;
     }
     if ((e.key === "Backspace" || e.key === "Delete") &&
@@ -859,8 +1122,7 @@ function ligarBotoes() {
       }
       config[capturingField] = "";
       marcarMexido(atalhosMexidos, capturingField);
-      capturingField = null;
-      renderShortcuts();
+      encerrarCaptura();
       setStatus("Atalho apagado. Clique em Salvar para valer.");
       return;
     }
@@ -869,8 +1131,7 @@ function ligarBotoes() {
     if (!acelerador) return;
     config[capturingField] = acelerador;
     marcarMexido(atalhosMexidos, capturingField);
-    capturingField = null;
-    renderShortcuts();
+    encerrarCaptura();
     setStatus("Atalho definido: " + acelerador + ". Clique em Salvar para valer.");
   }, true);
 }

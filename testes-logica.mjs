@@ -3833,12 +3833,16 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     linkSh.includes("hash confere a cada uso") || linkSh.includes("confere a cada uso") || linkSh.includes("sha256") &&
     linkBat.includes("SHA-256 ok"));
   // 75: menores desktop
+  // Pos-2.35.2 item 14: minimo da config virou adaptado a work
+  // area (tamanho_minimo_adaptado(420,520,...) + variaveis), o
+  // literal .min_inner_size(420.0, 520.0) nao existe mais.
   check("Etapa D (75) update throttle/log/autostart/url/janela config",
     desk.includes("ULTIMA_VERIFICACAO_AUTO") &&
     desk.includes("sem log por evento") &&
     desk.includes("entrada orfa") &&
     desk.includes("fn validar_server_url") &&
-    desk.includes(".min_inner_size(420.0, 520.0)") &&
+    desk.includes("tamanho_minimo_adaptado(\n        420.0, 520.0") &&
+    desk.includes(".min_inner_size(cfg_min_w, cfg_min_h)") &&
     desk.includes(".resizable(true)"));
 
   // Auditoria pos-2.19.2 desktop/scripts/infra (4-15, 36-54, 83-87)
@@ -4815,8 +4819,14 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     desk.includes("geracao_esperada") &&
     (desk.match(/invalidar_atalhos_pendentes\(\)/g) || []).length >= 3);
   // 9 autostart re-registra p/ ganhar --minimized
-  check("pos-2.21.2 (9) autostart re-registra sempre (--minimized)",
-    desk.includes("RE-REGISTRA sempre") &&
+  // Pos-2.35.2 itens 9/23: nao re-registra SEMPRE mais — so se
+  // a entrada falta/diverge (caminho velho, sem --minimized,
+  // so HKLM), com pos-conferencia do registro real. O check
+  // antigo pinava o comportamento anterior.
+  check("pos-2.21.2 (9) autostart re-registra se falta/diverge (--minimized)",
+    desk.includes("Re-registra so se falta/diverge") &&
+    desk.includes("fn entrada_autostart_atual") &&
+    desk.includes("fn divergencia_autostart") &&
     !desk.includes("Ok(atual) if atual == cfg.autostart"));
   // 10 Docker/TURN teste + instalador coturn nobody
   check("pos-2.21.2 (10) coturn nobody legivel + instalador confere TURN",
@@ -5064,8 +5074,12 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     !wf.includes('"**/*.md"') &&
     !wf.includes("docker compose up") && !wf.includes("[int]$Matches") &&
     wf.includes("LASTEXITCODE"));
+  // Pos-2.35.2 item 4: timeout do builder virou 60s (so cobre
+  // o check); os 600s foram p/ o download do Update
+  // (from_secs(600) sem .timeout() do builder).
   check("2.26.0 (12/13/14/39) desktop timeout/download/mouse/strip",
-    desk.includes(".timeout(std::time::Duration::from_secs(600))") &&
+    desk.includes(".timeout(std::time::Duration::from_secs(60))") &&
+    desk.includes("Some(std::time::Duration::from_secs(600))") &&
     desk.includes("info.flags & 0x3 != 0") && desk.includes('"CONIN$"') &&
     desk.includes('"appref-ms"') && deskCargo.includes("strip = true"));
   check("2.26.0 (15/16) lancador vigia e instalador ip/firewall",
@@ -5239,14 +5253,16 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     css.includes("@keyframes girar") &&
     css.includes("prefers-reduced-motion") &&
     css.includes("button.link-discreto"));
+  // Pos-2.35.2 item 13: troca de tela gerencia foco (carga
+  // inicial sem roubar foco: { foco: false }).
   check("desktop carregando: principal carrega, janela config abre config",
     js.includes('getCurrentWindow().label === "main"') &&
-    js.includes("if (janelaPrincipal()) mostrarCarregando();") &&
-    js.includes("else mostrarConfig();") &&
+    js.includes("if (janelaPrincipal()) mostrarCarregando({ foco: false });") &&
+    js.includes("else mostrarConfig({ foco: false });") &&
     // ligado na carga do script, nao so no init/get_config
     js.indexOf("ligarTelas();") < js.indexOf("async function init()") &&
-    js.includes('$("btn-abrir-config").addEventListener("click", mostrarConfig)') &&
-    js.includes('$("btn-voltar-carregando").addEventListener("click", mostrarCarregando)'));
+    js.includes('$("btn-abrir-config").addEventListener("click", () => mostrarConfig())') &&
+    js.includes("() => mostrarCarregando())"));
   check("desktop carregando: config so apos falha repetida, uma vez so",
     js.includes("const BUSCA_TENTATIVAS_ATE_CONFIG = 4;") &&
     js.includes("tentativa < BUSCA_TENTATIVAS_ATE_CONFIG") &&
@@ -6619,6 +6635,105 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
       setup252.indexOf("registrar_capability_servidor(&handle, &url)") &&
     setup252.indexOf("criar_janela_principal(&handle)") <
       setup252.indexOf("aplicar_autostart(&handle, &cfg)"));
+}
+
+// Pos-2.35.2 (auditoria app de PC, itens 6/13/17/18/24/25):
+// fiacao da suspensao de atalhos, foco/status, prova leve,
+// hint do Mouse2, apagar endereco e assinatura com versao.
+{
+  const norm236 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const js236 = norm236("desktop/src/main.js");
+  const html236 = norm236("desktop/src/index.html");
+  const css236 = norm236("desktop/src/style.css");
+  const build236 = norm236("desktop/src-tauri/build.rs");
+  const cap236 = JSON.parse(
+    norm236("desktop/src-tauri/capabilities/default.json"));
+  const pub236 = norm236("PUBLICAR-VERSAO.mjs");
+  const wf236 = norm236(".github/workflows/publicar-app.yml");
+  const conf236 = norm236("desktop/src-tauri/tauri.conf.json");
+  // Permissoes pinadas no publicador = as do default.json.
+  const trechoCap236 = pub236.slice(
+    pub236.indexOf("const CAPABILITIES_ESPERADAS"),
+    pub236.indexOf("const CAPABILITY_OBSOLETA"));
+  const permissoesPub236 = [...trechoCap236.matchAll(/"(allow-[a-z-]+)"/g)]
+    .map((m) => m[1]).sort();
+  check("pos-2.35.2 (6) fiacao suspender: build.rs/capability/publicador/main.js",
+    build236.includes('"suspender_atalhos_globais"') &&
+    cap236.permissions.includes("allow-suspender-atalhos-globais") &&
+    JSON.stringify([...cap236.permissions].sort()) ===
+      JSON.stringify(permissoesPub236) &&
+    js236.includes(
+      'invoke("suspender_atalhos_globais", { suspender: quer })') &&
+    js236.includes('suspenderAtalhosPor("captura")') &&
+    js236.includes('liberarSuspensaoAtalhos("captura")') &&
+    js236.includes('$("server-url").addEventListener("focus"') &&
+    js236.includes('suspenderAtalhosPor("endereco")') &&
+    js236.includes('$("server-url").addEventListener("blur"') &&
+    js236.includes('liberarSuspensaoAtalhos("endereco")') &&
+    // fim/cancelar/blur/salvar restauram; rejeicao avisa
+    (js236.match(/encerrarCaptura\(/g) || []).length >= 8 &&
+    js236.includes("await suspensaoFila;") &&
+    js236.includes("Não consegui suspender os atalhos globais") &&
+    js236.includes("Não consegui restaurar os atalhos globais"));
+  const passoAssinar236 = wf236.slice(
+    wf236.indexOf("Assinar instalador (segredo so neste passo)"),
+    wf236.indexOf("Gerar latest.json e subir assinatura"));
+  check("pos-2.35.2 (25) signer manual com --app-version, sem tauri-action/compose-up",
+    passoAssinar236.includes(
+      "$versao = $env:TAG_RELEASE.TrimStart('v')") &&
+    passoAssinar236.includes("signer sign --app-version $versao") &&
+    passoAssinar236.indexOf("$versao =") <
+      passoAssinar236.indexOf("signer sign") &&
+    (wf236.match(/signer sign/g) || []).length === 1 &&
+    !wf236.includes("tauri-action") &&
+    !wf236.includes("docker compose up") &&
+    conf236.includes('"requireSignedVersion": true'));
+  check("pos-2.35.2 (13) foco troca de tela/captura e status de erro a vista",
+    js236.includes('$("titulo-config").focus()') &&
+    js236.includes('$("btn-abrir-config").focus()') &&
+    js236.includes("mostrarCarregando({ foco: false })") &&
+    js236.includes("function encerrarCaptura") &&
+    js236.includes("const btn = botaoCaptura(campo);") &&
+    js236.includes("if (btn) btn.focus();") &&
+    js236.includes("el.scrollIntoView({ block: \"nearest\" })") &&
+    js236.includes("ultimoStatusErroRolado") &&
+    html236.includes('id="titulo-config" tabindex="-1"') &&
+    html236.includes('id="status" role="status" aria-live="polite"') &&
+    css236.includes("#titulo-config:focus"));
+  check("pos-2.35.2 (17) prova leve 1 icone, completa antes de conectar, backoff com teto",
+    js236.includes("async function servidorResponde(link, { completa = true } = {})") &&
+    js236.includes("servidorResponde(link, { completa: false })") &&
+    js236.includes("async function servidorRespondeParaConectar(link)") &&
+    js236.includes('return "incompleta";') &&
+    js236.includes("Math.min(provaCompletaFalha.espera * 2, 1800000)") &&
+    // portao de 1 icone antes dos outros quatro da completa
+    js236.indexOf('"/logo.png?t="') < js236.indexOf('"/icon-192.png"') &&
+    js236.includes('if (!completa) return true;') &&
+    // busca/reprova usam o portao; manual segue completa direta
+    js236.includes("await servidorRespondeParaConectar(link)") &&
+    js236.includes("await servidorRespondeParaConectar(url)") &&
+    js236.includes(
+      'url.startsWith("https://") && !(await servidorResponde(url))') &&
+    js236.includes("if (tentativa > 8) return 60000;") &&
+    js236.includes("if (tentativa > 20) return 120000;") &&
+    js236.includes("if (tentativa > 40) return 300000;"));
+  check("pos-2.35.2 (18) hint conta a excecao do Mouse2 em voz",
+    html236.includes("exceto o Mouse 2") &&
+    html236.includes("o clique direito fica bloqueado nos outros programas") &&
+    html236.includes("fora de voz, o clique direito") &&
+    !html236.includes("bloquear o clique no jogo"));
+  check("pos-2.35.2 (24) apagar endereco e salvar avisa e volta p/ busca",
+    js236.includes("async function apagarEnderecoSalvo()") &&
+    js236.includes('camposMexidos.has("server_url") && !urlNova') &&
+    js236.includes("await apagarEnderecoSalvo();") &&
+    js236.includes("Endereço apagado e salvo vazio.") &&
+    js236.includes("Voltei para a busca automática do link") &&
+    js236.includes("param de valer até conectar de novo") &&
+    js236.indexOf("async function apagarEnderecoSalvo()") <
+      js236.indexOf("tentarLinkAutomatico(buscaLinkGeracao, 1);",
+        js236.indexOf("async function apagarEnderecoSalvo()")) &&
+    js236.includes("para apagar \" +\n          \"o endereço salvo e voltar à busca automática do link."));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

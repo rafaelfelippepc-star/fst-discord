@@ -7,6 +7,8 @@ body {
 }
 main { max-width: 520px; margin: 0 auto; }
 h1 { margin: 0 0 4px; font-size: 28px; }
+/* Foco programatico na troca de tela (item 13): sem anel. */
+#titulo-config:focus { outline: none; }
 h1 span { font-size: 15px; font-weight: normal; color: #b5bac1; }
 .sub { color: #b5bac1; margin: 0 0 20px; }
 section {

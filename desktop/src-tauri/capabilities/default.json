@@ -10,6 +10,7 @@
     "allow-get-config",
     "allow-save-config",
     "allow-connect",
-    "allow-verificar-atualizacao-agora"
+    "allow-verificar-atualizacao-agora",
+    "allow-suspender-atalhos-globais"
   ]
 }

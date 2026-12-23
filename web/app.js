@@ -19120,8 +19120,20 @@ function refreshShortcutButtons() {
     btn.textContent = shortcutButtonLabel(kind, settings[meta.labelKey]);
   }
 }
+// pos-2.35.2 (6): capturar atalho suspende o global vigente no app
+// de PC — apertar a tecla atual durante a captura nao dispara
+// PTT/mutar de verdade. No navegador comum, nao faz nada; o vigia
+// do app restaura em ate 3 min se o fim se perder.
+function suspendAppShortcuts(suspender) {
+  try {
+    const invoke = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
+    if (!invoke) return;
+    invoke("suspender_atalhos_globais", { suspender: !!suspender }).catch(() => {});
+  } catch {}
+}
 function startShortcutCapture(kind) {
   capturingShortcut = kind;
+  suspendAppShortcuts(true);
   const btn = $(SHORTCUTS[kind].btnId);
   btn.textContent = shortcutCaptureLabel(kind);
   btn.classList.add("capturing");
@@ -19129,6 +19141,7 @@ function startShortcutCapture(kind) {
 }
 function finishShortcutCapture() {
   capturingShortcut = null;
+  suspendAppShortcuts(false);
   refreshShortcutButtons();
 }
 // Salva o atalho se não repetir outro; em conflito avisa e NÃO salva.
@@ -19691,8 +19704,8 @@ function closeSettings() {
   }
   modal?.classList.add("hidden");
   stopTestStreams();
-  capturingShortcut = null;
-  refreshShortcutButtons();
+  if (capturingShortcut) finishShortcutCapture();
+  else refreshShortcutButtons();
 }
 function stopMicTest() {
   micTestGen++; // abertura em andamento é invalidada

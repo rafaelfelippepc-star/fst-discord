@@ -1,6 +1,6 @@
 [package]
 name = "fst-desktop"
-version = "2.35.2"
+version = "2.36.0"
 edition = "2021"
 description = "FST — aplicativo de PC (Tauri): janela própria + atalhos globais de teclado + bandeja"
 license = "MIT"
@@ -43,6 +43,8 @@ windows-sys = { version = "0.59", features = [
   # GetSystemDirectoryW (tasklist sem %SystemRoot% forjavel,
   # pos-2.34.1 item 34).
   "Win32_System_SystemInformation",
+  # Leitura HKCU/HKLM do autostart (pos-2.35.2 item 9).
+  "Win32_System_Registry",
 ] }
 
 [profile.release]

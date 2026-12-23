@@ -10,6 +10,7 @@ fn main() {
                 "set_voice_state",
                 "verificar_atualizacao_agora",
                 "avisar_bandeja",
+                "suspender_atalhos_globais",
             ]),
         ),
     )

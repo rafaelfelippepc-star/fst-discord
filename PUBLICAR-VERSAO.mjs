@@ -464,7 +464,7 @@ const TAURI_CHAVES = {
   bundleWindows: ["webviewInstallMode", "allowDowngrades", "nsis"],
   nsis: ["installMode", "languages"],
   plugins: ["updater"],
-  updater: ["pubkey", "endpoints"],
+  updater: ["pubkey", "endpoints", "requireSignedVersion"],
 };
 function validarSegurancaTauri(j) {
   const erro = (msg) => {
@@ -558,6 +558,16 @@ function validarSegurancaTauri(j) {
   if (win.allowDowngrades !== false) {
     erro("allowDowngrades nao esta desligado");
   }
+  // Assinatura amarra a versao (pos-2.35.2 item 25): sem
+  // requireSignedVersion, manifesto adulterado pareia numero
+  // novo com instalador velho assinado (downgrade forcado).
+  // Ligado aqui, o app so aceita assinatura cujo trusted
+  // comment traz version: igual a anunciada — o signer do CI
+  // precisa de --app-version (conferido na assinatura abaixo).
+  if (j.plugins.updater.requireSignedVersion !== true) {
+    erro("requireSignedVersion nao esta ligado (assinatura " +
+      "sem amarra de versao permite downgrade forcado)");
+  }
   const webview = win.webviewInstallMode || {};
   if (webview.type !== "embedBootstrapper" ||
       webview.silent !== true ||
@@ -589,7 +599,8 @@ const CAPABILITIES_ESPERADAS = {
     windows: ["main", "config"],
     remote: null,
     permissions: ["allow-get-config", "allow-save-config",
-      "allow-connect", "allow-verificar-atualizacao-agora"],
+      "allow-connect", "allow-verificar-atualizacao-agora",
+      "allow-suspender-atalhos-globais"],
   },
   // Sem remote-fst.json estatico (pos-2.34.1 item 10): sufixo
   // de tunel liberava qualquer subdominio; a capability remota
@@ -837,6 +848,11 @@ function tauriMigrado() {
   j.app.security.dangerousDisableAssetCspModification = false;
   j.app.security.csp = CSP_ESPERADA;
   j.bundle.createUpdaterArtifacts = true;
+  // Item 25: migracao liga o requireSignedVersion no conf
+  // existente (preservando pubkey/endpoint).
+  if (j.plugins.updater) {
+    j.plugins.updater.requireSignedVersion = true;
+  }
   const win = j.bundle.windows || {};
   for (const chave of Object.keys(win)) {
     if (!TAURI_CHAVES.bundleWindows.includes(chave)) {
@@ -2072,6 +2088,27 @@ function verificarAssinaturaMinisign(pubkey, assinatura, bytes, instalador) {
     erro("assinatura e de OUTRA chave (key id diferente da publica)");
   }
   const trusted = linhas[2].slice("trusted comment: ".length);
+  // Item 25: trusted comment tem que amarrar a VERSAO
+  // (version:X.Y.Z, gravado pelo signer com --app-version) e
+  // ela tem que ser a do instalador. Sem isto o app com
+  // requireSignedVersion rejeita a atualizacao — melhor
+  // barrar aqui, na publicacao, que no PC de todo mundo.
+  // Assinatura antiga sem version: nao promove mais.
+  const versaoAssinada =
+    (trusted.match(/(?:^|\t)version:\s*([^\t]+)/) || [])[1];
+  const versaoInstalador = instalador
+    ? (instalador.match(/^FST_(\d+\.\d+\.\d+)_/) || [])[1]
+    : null;
+  if (versaoInstalador && !versaoAssinada) {
+    erro("assinatura sem version: no trusted comment " +
+      "(signer sem --app-version); o app rejeitaria esta " +
+      "atualizacao com requireSignedVersion");
+  }
+  if (versaoInstalador && versaoAssinada &&
+      versaoAssinada.trim().replace(/^v/, "") !== versaoInstalador) {
+    erro(`assinatura amarra a versao ${versaoAssinada}, ` +
+      `nao a ${versaoInstalador} do instalador`);
+  }
   const arquivoAssinado = (trusted.match(/\bfile:\s*(\S+)/) || [])[1];
   // item 27 (pos-2.26.0): trusted comment sem file: nao confere
   if (instalador && !arquivoAssinado) {

@@ -1543,7 +1543,14 @@ jobs:
           # Binario direto, sem npm run (24): menos intermediario
           # com o segredo no ambiente; npm ci foi --ignore-scripts
           # p/ nenhum postinstall plantar codigo neste job.
-          & ".\node_modules\.bin\tauri.cmd" signer sign "..\release-tmp\${{ needs.compilar.outputs.instalador }}"
+          # --app-version (pos-2.35.2 item 25): amarra a versao no
+          # trusted comment da assinatura; sem ele o
+          # requireSignedVersion do app recusa a atualizacao e o
+          # conferir-release barra a promocao. $versao nao existia
+          # NESTE passo (cada passo e um pwsh novo): deriva da tag
+          # igual aos passos vizinhos.
+          $versao = $env:TAG_RELEASE.TrimStart('v')
+          & ".\node_modules\.bin\tauri.cmd" signer sign --app-version $versao "..\release-tmp\${{ needs.compilar.outputs.instalador }}"
           if ($LASTEXITCODE -ne 0) { throw "Assinatura do instalador falhou" }
           if (-not (Test-Path "..\release-tmp\${{ needs.compilar.outputs.instalador }}.sig")) {
             throw "Arquivo .sig nao gerado"

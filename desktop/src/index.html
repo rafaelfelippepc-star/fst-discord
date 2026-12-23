@@ -25,7 +25,7 @@
 <main id="tela-config" hidden>
   <button id="btn-voltar-carregando" class="link-discreto" type="button" hidden>
     ← Voltar para a tela de procura</button>
-  <h1>FST <span>aplicativo de PC</span></h1>
+  <h1 id="titulo-config" tabindex="-1">FST <span>aplicativo de PC</span></h1>
   <p class="sub">Janela própria para o seu servidor FST, com atalhos
   <strong>globais</strong> de teclado e mouse — funcionam com o jogo em foco.</p>
 
@@ -71,8 +71,11 @@
     <em>apertar para falar</em> dentro do FST.</p>
     <p class="hint">O <strong>mouse</strong> também funciona global: clique
     no botão do mouse acima e aperte o botão lateral (Mouse 4/5), o do meio
-    (Mouse 3) ou o direito (Mouse 2). Ele fala com o jogo em foco, sem
-    bloquear o clique no jogo.</p>
+    (Mouse 3) ou o direito (Mouse 2). Ele fala com o jogo em foco sem
+    bloquear o clique — exceto o Mouse 2: enquanto você estiver em voz,
+    o clique direito fica bloqueado nos outros programas (é assim que
+    ele vira apertar-para-falar); fora de voz, o clique direito
+    funciona normal.</p>
   </section>
 
   <section>
@@ -98,7 +101,7 @@
   atualiza e reinicia, sem precisar fechar o app. Com o adiamento
   acima ligado, o aviso e a instalação esperam você sair da voz ou abrir a janela;
   "Verificar atualização" aqui sempre mostra na hora.</p>
-  <p id="status" role="status"></p>
+  <p id="status" role="status" aria-live="polite" aria-atomic="true"></p>
 </main>
 <script src="main.js"></script>
 </body>
