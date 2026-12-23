@@ -880,7 +880,21 @@ fn girar_log(dir: &std::path::Path) -> bool {
     let mais_antigo = dir.join("fst-desktop.log.2");
     let _ = std::fs::remove_file(&mais_antigo);
     let _ = std::fs::rename(&antigo, &mais_antigo);
-    std::fs::rename(&caminho, &antigo).is_ok()
+    // Rename pode falhar por lock transitorio (antivirus,
+    // visualizador de log, smoke do CI lendo o arquivo sem
+    // FileShare.Delete -- tag v2.38.2 #137: log de 1,36 MB
+    // nao girou). Retenta por ~1s antes de desistir; quem
+    // chama ja adia a proxima tentativa se mesmo assim falhar.
+    for tentativa in 0..10 {
+        if std::fs::rename(&caminho, &antigo).is_ok() {
+            return true;
+        }
+        if tentativa < 9 {
+            std::thread::sleep(
+                std::time::Duration::from_millis(100));
+        }
+    }
+    false
 }
 
 /// Abre o log p/ append conferindo tamanho/rotacao/symlink.
@@ -970,13 +984,13 @@ fn escrever_log_dir(dir: &std::path::Path, linha: &str) {
         *handle = None;
         if !girar_log(dir) {
             // Irmao segurando o arquivo: reabre e so tenta
-            // girar de novo depois de mais 256 KB, em vez de
+            // girar de novo depois de mais 16 KB, em vez de
             // remove/rename a cada linha de log.
             if let Some(f) = abrir_log(dir) {
                 *handle = Some(LogHandle {
                     arquivo: f,
                     caminho: dir.join("fst-desktop.log"),
-                    escritos: LOG_TETO_BYTES - 256 * 1024,
+                    escritos: LOG_TETO_BYTES - 16 * 1024,
                     proxima_conferencia: std::time::Instant::now()
                         + std::time::Duration::from_secs(5),
                 });

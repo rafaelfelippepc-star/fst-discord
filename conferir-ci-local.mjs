@@ -80,7 +80,12 @@ passo("testes-logica", process.execPath, ["testes-logica.mjs"]);
 // (compila cfg(windows) e os testes; link MSVC so no CI).
 passo("cargo test desktop", cargo,
   ["test", "--locked", "--manifest-path",
-   "desktop/src-tauri/Cargo.toml"]);
+   "desktop/src-tauri/Cargo.toml"],
+  // Linux: rust-lld nao acha as libs GTK/WebKit do sistema
+  // (link falha mesmo com .so presente); cc acha. Sem isto o
+  // passo falhava local por ambiente, nao por codigo.
+  process.platform === "linux"
+    ? { env: { RUSTFLAGS: "-C linker=cc" } } : {});
 // Toolchain pinada (rust-toolchain.toml) nao traz o alvo
 // Windows; a stable local traz. Sem ela, aviso nomeado.
 passo("cargo check desktop alvo Windows (testes)", cargo,

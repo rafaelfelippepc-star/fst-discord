@@ -7040,7 +7040,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     html238.includes("Cancelar download da atualização") &&
     html238.includes("dá para cancelar pelo menu da bandeja"));
   check("pos-2.37.1 frenteA (22) notes reais do NOVIDADES.md",
-    nov238.includes("## v2.38.2") &&
+    nov238.includes("## v2.38.3") &&
     pub238.includes("function novidadesDaVersao") &&
     pub238.includes("notes: novidadesDaVersao(versao, true)") &&
     pub238.includes("novidadesDaVersao(versao, true);") &&
@@ -7259,6 +7259,15 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     ciLocal.includes("copia CRLF") &&
     ciLocal.includes("SO no Windows/GitHub") &&
     pub238.includes('"conferir-ci-local.mjs"'));
+  // Correcao GitHub v2.38.2 tag #137: smoke lia o log sem
+  // FileShare.Delete e bloqueava o rename da rotacao
+  // (log 1,36 MB nao girou, artefato de diagnostico provou).
+  check("pos-2.38.2 correcao tag137 FileShare.Delete+retry girar",
+    smoke238.includes("[IO.FileShare]'ReadWrite, Delete'") &&
+    e2e238.includes("[IO.FileShare]'ReadWrite, Delete'") &&
+    desk238.includes("for tentativa in 0..10") &&
+    desk238.includes("LOG_TETO_BYTES - 16 * 1024") &&
+    smoke238.includes("window_phys_w - 920.0"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

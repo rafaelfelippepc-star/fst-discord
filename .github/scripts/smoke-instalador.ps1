@@ -246,8 +246,14 @@ public static class FstSmokeWin32 {
 
 function Ler-ArquivoCompartilhado([string]$Caminho) {
   if (-not (Test-Path $Caminho)) { return '' }
+  # FileShare.Delete e essencial: sem ele, o smoke lendo o
+  # log a cada 500ms bloqueia o rename da rotacao do app
+  # (sharing violation) e o .1 nunca nasce (tag v2.38.2
+  # #137: log de 1,36 MB sem girar). ReadWrite sozinho nao
+  # permite renomear/apagar com o handle aberto.
   $fluxo = [IO.File]::Open($Caminho, [IO.FileMode]::Open,
-    [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    [IO.FileAccess]::Read,
+    [IO.FileShare]'ReadWrite, Delete')
   try {
     $leitor = [IO.StreamReader]::new($fluxo, [Text.Encoding]::UTF8)
     return $leitor.ReadToEnd()
@@ -1210,8 +1216,15 @@ try {
       $cfg.mute_shortcut -ne 'Ctrl+Shift+F14' -or
       $cfg.deafen_shortcut -ne 'Ctrl+Shift+F15' -or
       $cfg.autostart -ne $true -or
-      [Math]::Abs([double]$cfg.window_width - 920.0) -gt 2 -or
-      [Math]::Abs([double]$cfg.window_height - 640.0) -gt 2) {
+      # Fisico semeado e o retangulo EXTERNO e manda: o
+      # logico regravado e externo-moldura (~904x601), nao
+      # 920x640. Assertar logico +-2 reprovaria sempre.
+      [Math]::Abs([double]$cfg.window_phys_w - 920.0) -gt 2 -or
+      [Math]::Abs([double]$cfg.window_phys_h - 640.0) -gt 2 -or
+      [double]$cfg.window_width -lt 880 -or
+      [double]$cfg.window_width -gt 922 -or
+      [double]$cfg.window_height -lt 576 -or
+      [double]$cfg.window_height -gt 642) {
     Falhar "config completa: campos semeados nao preservados apos abrir ($($cfg | ConvertTo-Json -Compress -Depth 5))"
   }
   Write-Host 'Smoke: config completa lida de verdade (atalhos, geometria, autostart Run, [::1] preservado).'

@@ -146,9 +146,11 @@ function Registro-FST {
 }
 function Ler-Log {
   if (-not (Test-Path $ArquivoLog)) { return '' }
+  # FileShare.Delete: ler o log nao pode bloquear o rename
+  # da rotacao do app (tag v2.38.2 #137).
   $fluxo = [IO.FileStream]::new($ArquivoLog,
     [IO.FileMode]::Open, [IO.FileAccess]::Read,
-    [IO.FileShare]::ReadWrite)
+    [IO.FileShare]'ReadWrite, Delete')
   try {
     $leitor = [IO.StreamReader]::new($fluxo,
       [Text.Encoding]::UTF8)
