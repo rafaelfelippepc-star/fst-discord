@@ -31,6 +31,31 @@ const atalhosMexidos = new Map();
 const camposMexidos = new Map();
 function marcarMexido(mapa, campo) {
   mapa.set(campo, (mapa.get(campo) || 0) + 1);
+  atualizarTituloSujo();
+}
+// Alteracao nao salva marcada no titulo com "• " (item 24):
+// fechar as configuracoes com edicao pendente descartava em
+// silencio. O Rust confere o titulo ao fechar e confirma antes
+// de descartar; salvar limpa a marca (save() chama de novo).
+let telaLocalUsada = false;
+function atualizarTituloSujo() {
+  const sujo = camposMexidos.size > 0 || atalhosMexidos.size > 0;
+  const base = janelaPrincipal()
+    ? "FST" : "FST — Configurações do aplicativo";
+  // Marcador invisivel de uso no fim do titulo (item 6): o
+  // retry da bandeja nao reesconde a janela do autostart se a
+  // pessoa ja interagiu com a tela local.
+  document.title = (sujo ? "• " : "") + base +
+    (telaLocalUsada ? "\u200b" : "");
+}
+// Primeira interacao de verdade com a tela local marca uso.
+for (const evento of ["pointerdown", "keydown"]) {
+  window.addEventListener(evento, () => {
+    if (!telaLocalUsada) {
+      telaLocalUsada = true;
+      atualizarTituloSujo();
+    }
+  }, { capture: true });
 }
 
 // --- Tela de carregando x configuracao ---------------------------
@@ -143,7 +168,23 @@ function setStatus(texto, erro) {
 // Troca de tela ligada ja na carga do script (nao espera o init nem
 // o get_config): Configuracoes funciona mesmo se ler a config
 // falhar, e a janela "config" nao pisca a tela de carregando.
+// Versao do app nas telas locais (pos-2.36.0 item 23): sem
+// isto, conferir se atualizou/recuperou uma versao velha
+// exigia abrir o Sobre da pagina do servidor (que nem sempre
+// esta no ar). Fonte: getVersion do shim (versao do
+// tauri.conf compilado). Falhou = campo vazio, sem erro na tela.
+async function preencherVersaoApp() {
+  try {
+    const versao = await window.__TAURI__.app.getVersion();
+    if (!versao) return;
+    for (const id of ["versao-carregando", "versao-config"]) {
+      const el = $(id);
+      if (el) el.textContent = "Versão " + versao;
+    }
+  } catch { /* tela local segue sem o rotulo */ }
+}
 function ligarTelas() {
+  preencherVersaoApp();
   $("btn-abrir-config").addEventListener("click", () => mostrarConfig());
   $("btn-voltar-carregando").addEventListener("click",
     () => mostrarCarregando());
@@ -165,14 +206,19 @@ function renderShortcuts() {
   document.querySelectorAll(".capture").forEach((btn) => {
     const valor = config[btn.dataset.field];
     const capturando = capturingField === btn.dataset.field;
+    // Item 11: captura do mouse pede o BOTAO, nao a tecla.
+    const ehMouse = btn.dataset.field === "ptt_mouse";
     btn.textContent = capturando
-      ? "aperte a tecla… (Esc cancela)"
+      ? (ehMouse
+          ? "aperte o botão do mouse… (Esc cancela)"
+          : "aperte a tecla… (Esc cancela)")
       : (valor || "nenhum");
     btn.classList.toggle("capturing", capturando);
-    btn.setAttribute("aria-pressed", capturando ? "true" : "false");
     const rotulo = ROTULOS_ATALHO[btn.dataset.field] || "Atalho";
     btn.setAttribute("aria-label", capturando
-      ? rotulo + ": aperte a tecla agora, ou Esc para cancelar."
+      ? rotulo + (ehMouse
+          ? ": aperte o botão do mouse agora, ou Esc para cancelar."
+          : ": aperte a tecla agora, ou Esc para cancelar.")
       : rotulo + ": " + (valor || "nenhum") +
         ". Clique para trocar o atalho.");
   });
@@ -400,6 +446,7 @@ async function save(opcoes) {
   }
   preencherForm(config, { soNaoMexidos: true });
   renderShortcuts();
+  atualizarTituloSujo();
   return aviso || "";
 }
 
@@ -948,19 +995,23 @@ function ligarBotoes() {
 
   let salvando = false;
   async function comTravaSalvar(acao) {
+    // Trava e botoes desabilitados SINCRONOS, antes de qualquer
+    // await (item 24): antes o salvando so ligava depois de
+    // esperar a fila de suspensao, e clique duplo (ou Enter +
+    // clique) nesse intervalo salvava duas vezes.
     if (salvando) return;
-    // Salvar encerra captura em andamento e espera a
-    // restauracao dos atalhos (item 6): o save_config
-    // re-registra os atalhos no Rust e nao pode correr contra
-    // a suspensao. O motivo "endereco" fica se o campo segue
-    // focado (Enter no endereco): continua digitando, continua
-    // suspenso; clicar no botao desfoca o campo antes.
-    if (capturingField) encerrarCaptura({ foco: false });
-    await suspensaoFila;
     salvando = true;
     $("btn-save").disabled = true;
     $("btn-connect").disabled = true;
     try {
+      // Salvar encerra captura em andamento e espera a
+      // restauracao dos atalhos (item 6): o save_config
+      // re-registra os atalhos no Rust e nao pode correr contra
+      // a suspensao. O motivo "endereco" fica se o campo segue
+      // focado (Enter no endereco): continua digitando, continua
+      // suspenso; clicar no botao desfoca o campo antes.
+      if (capturingField) encerrarCaptura({ foco: false });
+      await suspensaoFila;
       await acao();
     } finally {
       salvando = false;
@@ -1073,7 +1124,11 @@ function ligarBotoes() {
   }
 
   document.querySelectorAll(".capture").forEach((btn) => {
-    btn.addEventListener("click", () => iniciarCaptura(btn));
+    btn.addEventListener("click", () => {
+      // Durante o salvar nao comeca captura (item 24): ela
+      // suspenderia os atalhos no meio do save_config.
+      if (!salvando) iniciarCaptura(btn);
+    });
     btn.addEventListener("mousedown", (e) => {
       if (capturingField !== btn.dataset.field || e.button === 0) return;
       e.preventDefault();

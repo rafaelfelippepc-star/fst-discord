@@ -44,6 +44,7 @@ const TAURI = "desktop/src-tauri/tauri.conf.json";
 const PUBLICAVEIS_EXATOS = new Set([
   ".dockerignore", ".gitattributes", ".gitignore", ".nvmrc",
   ".github/workflows/publicar-app.yml", ".github/dependabot.yml",
+  ".github/scripts/smoke-instalador.ps1",
   "Caddyfile", "Cargo.lock", "Cargo.toml", "Dockerfile",
   "INICIAR-COM-LINK.bat", "INICIAR.bat", "PREPARAR-GITHUB.bat",
   "PUBLICAR-ATUALIZACAO.bat", "PUBLICAR-LINK.ps1",
@@ -442,6 +443,14 @@ const CSP_ESPERADA =
   "connect-src 'self' tauri: http://tauri.localhost http: https:; " +
   "object-src 'none'; base-uri 'none'; form-action 'none'; " +
   "frame-ancestors 'none'";
+// WebView2 minimo (pos-2.36.0 item 25): sem minimum, runtime
+// velho (Chromium de anos atras, sem correcoes) abria o app
+// em silencio. Com o minimo, o instalador dispara a
+// atualizacao do runtime pelo bootstrapper embutido quando o
+// instalado e mais velho. 120 = dez/2023: piso conservador
+// (Win10/11 atualizado ja esta muito acima; so PC parado no
+// tempo baixa o runtime na instalacao, com internet).
+const MINIMUM_WEBVIEW2_VERSION = "120.0.2210.91";
 // Campos perigosos pinados (item 5): a conferencia antiga so
 // olhava meia duzia de campos — beforeBuildCommand (comando no
 // CI), signCommand/installerHooks (comando na assinatura/
@@ -461,10 +470,12 @@ const TAURI_CHAVES = {
     "csp"],
   bundle: ["active", "targets", "icon", "createUpdaterArtifacts",
     "windows"],
-  bundleWindows: ["webviewInstallMode", "allowDowngrades", "nsis"],
+  bundleWindows: ["webviewInstallMode", "allowDowngrades",
+    "minimumWebview2Version", "nsis"],
   nsis: ["installMode", "languages"],
   plugins: ["updater"],
-  updater: ["pubkey", "endpoints", "requireSignedVersion"],
+  updater: ["pubkey", "endpoints", "requireSignedVersion",
+    "allowDowngrades"],
 };
 function validarSegurancaTauri(j) {
   const erro = (msg) => {
@@ -555,8 +566,27 @@ function validarSegurancaTauri(j) {
   }
   const win = (j.bundle && j.bundle.windows) || {};
   soChaves(win, TAURI_CHAVES.bundleWindows, "bundle.windows");
-  if (win.allowDowngrades !== false) {
-    erro("allowDowngrades nao esta desligado");
+  // Recuperacao manual (pos-2.36.0 item 1): bundle
+  // allowDowngrades LIGADO de proposito — versao nova
+  // quebrada se recupera instalando o setup oficial anterior
+  // POR CIMA, na mao, sem desinstalar antes (config fica).
+  // Quem NAO pode rebaixar e o updater automatico:
+  // plugins.updater.allowDowngrades desligado logo abaixo +
+  // requireSignedVersion + o comparador de versao no Rust.
+  // Sao dois campos homonimos com efeitos opostos; nao
+  // "corrigir" um pelo outro.
+  if (win.allowDowngrades !== true) {
+    erro("bundle.windows.allowDowngrades nao esta ligado " +
+      "(recuperacao manual instalando setup anterior por cima)");
+  }
+  if (win.minimumWebview2Version !== MINIMUM_WEBVIEW2_VERSION) {
+    erro("minimumWebview2Version ausente/divergente de " +
+      MINIMUM_WEBVIEW2_VERSION +
+      " (runtime WebView2 velho abriria sem atualizar)");
+  }
+  if (j.plugins.updater.allowDowngrades !== false) {
+    erro("plugins.updater.allowDowngrades nao esta desligado " +
+      "(updater automatico nunca rebaixa; so o setup manual)");
   }
   // Assinatura amarra a versao (pos-2.35.2 item 25): sem
   // requireSignedVersion, manifesto adulterado pareia numero
@@ -816,10 +846,11 @@ function tauriMigrado() {
   //   connect/img p/ conferir link/servidor (http/https);
   // - instalador NSIS x64 p/ usuario atual, portugues, WebView2
   //   com bootstrapper embutido (sem baixar o bootstrapper; o
-  //   runtime ainda baixa se faltar) e sem downgrade silencioso.
+  //   runtime ainda baixa se faltar/for velho demais), downgrade
+  //   manual liberado p/ recuperacao e automatico barrado.
   // Item 10: valor INSEGURO existente NAO e preservado — a
   // migracao forca o seguro (withGlobalTauri ligado, CSP nula/
-  // fraca, downgrade liberado e artefato de updater desligado
+  // fraca, updater rebaixando e artefato de updater desligado
   // sobreviviam a cada reparar). Preserva pubkey/endpoint/
   // versao/identidade e o que nao e seguranca (linguagens do
   // NSIS, targets extras). windows=[] e nsis presente tambem
@@ -849,9 +880,12 @@ function tauriMigrado() {
   j.app.security.csp = CSP_ESPERADA;
   j.bundle.createUpdaterArtifacts = true;
   // Item 25: migracao liga o requireSignedVersion no conf
-  // existente (preservando pubkey/endpoint).
+  // existente (preservando pubkey/endpoint). Pos-2.36.0
+  // item 1: updater allowDowngrades desligado EXPLICITO no
+  // conf migrado (automatico nunca rebaixa).
   if (j.plugins.updater) {
     j.plugins.updater.requireSignedVersion = true;
+    j.plugins.updater.allowDowngrades = false;
   }
   const win = j.bundle.windows || {};
   for (const chave of Object.keys(win)) {
@@ -862,7 +896,11 @@ function tauriMigrado() {
   // Pinado (item 5): modo divergente (offlineInstaller com
   // caminho, downloadBootstrapper) nao e preservado.
   win.webviewInstallMode = { type: "embedBootstrapper", silent: true };
-  win.allowDowngrades = false;
+  // Pos-2.36.0 itens 1/25: downgrade MANUAL liberado
+  // (recuperacao instalando setup anterior por cima) e piso
+  // de WebView2; o automatico segue barrado no updater.
+  win.allowDowngrades = true;
+  win.minimumWebview2Version = MINIMUM_WEBVIEW2_VERSION;
   win.nsis = {
     installMode: "currentUser",
     languages: (win.nsis && Array.isArray(win.nsis.languages) &&
@@ -878,6 +916,36 @@ function tauriMigrado() {
   return j;
 }
 
+// Conf migrado conferido ANTES de gravar (pos-2.36.0
+// item 10): reparar/preparar gravavam o resultado da
+// migracao sem validar nada — pubkey/endpoint quebrados ou
+// campo inseguro que a migracao nao forcou saiam com "ok" e
+// so quebravam no CI/publicacao, longe da causa. Regra:
+// estrutura+seguranca+capabilities sempre; pubkey/endpoint
+// de verdade validados por inteiro; placeholder dos DOIS
+// lados e o conf de desenvolvimento (compilar local avisa) e
+// passa so na estrutura/seguranca; placeholder de UM lado so
+// e conf meio-preparado e barra aqui, sem gravar.
+function validarConfMigrado(j) {
+  validarEstruturaTauri(j);
+  validarSegurancaTauri(j);
+  validarCapabilities(true);
+  const up = j.plugins.updater;
+  const ehPlaceholder = (v) => /__[A-Z_]+__/.test(v || "");
+  const pubPlaceholder = ehPlaceholder(up.pubkey);
+  const endpointPlaceholder = up.endpoints.some(ehPlaceholder);
+  if (pubPlaceholder && endpointPlaceholder) return;
+  if (pubPlaceholder !== endpointPlaceholder) {
+    throw new Error(
+      "tauri.conf.json meio-preparado: " +
+      (pubPlaceholder
+        ? "endpoint real com chave publica ainda em placeholder"
+        : "chave publica real com endpoint ainda em placeholder") +
+      ". Rode o PREPARAR-GITHUB.bat; nada foi gravado.");
+  }
+  validarUpdaterConf(j, undefined, { permitirObsoleta: true });
+}
+
 function versaoToml(texto, rel, versao) {
   if (!/^version\s*=\s*"[0-9.]+"/m.test(texto)) throw new Error(`Padrao de versao nao encontrado em ${rel}`);
   return texto.replace(/^version\s*=\s*"[0-9.]+"/m, `version = "${versao}"`);
@@ -891,8 +959,14 @@ function versaoLock(texto, rel, nome, versao) {
 function preparar(modo, versao) {
   const mudancas = new Map();
   const tauri = tauriMigrado();
+  // Item 10: reparar tambem valida o migrado antes de
+  // qualquer gravacao (antes so o modo versao validava, e
+  // o reparar dizia ok com conf quebrado).
+  validarConfMigrado(tauri);
   if (modo === "versao") {
     if (!/^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$/.test(versao)) throw new Error(`Versao invalida: ${versao}`);
+    // Modo versao e passo de publicacao: placeholder nao
+    // passa aqui (so o reparar local tolera os dois lados).
     validarUpdaterConf(tauri, undefined, { permitirObsoleta: true });
     tauri.version = versao;
     const pkg = parseJson(ler("desktop/package.json"), "desktop/package.json");
@@ -1231,7 +1305,8 @@ const ARQUIVOS_OBRIGATORIOS = [
   // Conferido contra PUBLICAVEIS_EXATOS/PADROES: todo arquivo
   // publicavel existente esta aqui.
   "rust-toolchain.toml", ".dockerignore", ".nvmrc",
-  ".github/dependabot.yml", "desktop/.gitignore",
+  ".github/dependabot.yml", ".github/scripts/smoke-instalador.ps1",
+  "desktop/.gitignore",
   "desktop/README.md", "testes-logica.mjs",
   "testes-integracao.mjs", "web/rnnoise-worklet.js",
   "web/rnnoise.wasm", "web/rnnoise-LICENSE.txt",
@@ -2274,6 +2349,19 @@ function gerarLatestJson(versao, instalador, caminhoSig, donoRepo, saida) {
   // com caixa canonica diferente da gravada; o app busca no
   // endpoint, entao latest.json segue a mesma caixa dele.
   const destino = validarUpdaterConf(conf, donoRepo);
+  // Versao do conf x latest.json (pos-2.36.0 item 33): o
+  // conferir-release ja barrava, mas gerar antes dele
+  // produzia latest.json anunciando versao que o app dentro
+  // do instalador nao tem (tag manual sem bump) — updater em
+  // loop/rejeitado pelo requireSignedVersion no PC de todo
+  // mundo. Barra na geracao, com a causa nomeada.
+  if (conf.version !== versao) {
+    throw new Error(
+      `Versao do tauri.conf.json e ${conf.version}, nao ${versao}; ` +
+      "nao gero latest.json anunciando versao diferente da do " +
+      "app compilado. Publique pelo PUBLICAR-ATUALIZACAO.bat " +
+      "(ele grava a versao nos arquivos antes da tag).");
+  }
   const caminhoInstalador = path.join(path.dirname(caminhoSig), instalador);
   if (!fs.existsSync(caminhoInstalador)) {
     throw new Error(
@@ -2366,9 +2454,20 @@ try {
     process.argv.slice(2);
   if (modo === "reparar") {
     const gravados = gravar(preparar("reparar", ""), { backupTauri: true });
-    if (gravados.length) console.log("tauri.conf.json ok: windows vazio (janela nasce em codigo), chave do updater preservada.");
+    // Item 10: reler do disco e revalidar (gravacao conferida,
+    // nao presumida — mesmo padrao do preparar-github).
+    validarConfMigrado(parseJson(ler(TAURI), TAURI));
+    if (gravados.length) console.log("tauri.conf.json ok: windows vazio (janela nasce em codigo), chave do updater preservada e conf migrado validado.");
+    else console.log("tauri.conf.json ja estava migrado e validado; nada gravado.");
   } else if (modo === "versao") {
     gravar(preparar("versao", a1), { backupTauri: true });
+    const relido = parseJson(ler(TAURI), TAURI);
+    validarConfMigrado(relido);
+    if (relido.version !== a1) {
+      throw new Error(
+        `Versao relida do tauri.conf.json e ${relido.version}, ` +
+        `nao ${a1}; confira os arquivos antes de publicar.`);
+    }
     console.log(`Versao ${a1} gravada e conferida nos arquivos.`);
   } else if (modo === "validar-updater") {
     const conf = parseJson(ler(TAURI), TAURI);

@@ -3744,7 +3744,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     desk.includes("fn eh_host_tunel("));
   // 12: fechar principal sem bandeja encerra mesmo com config aberta
   check("Etapa D (12) fechar sem bandeja encerra; show_main recria",
-    desk.includes("janela principal fechando") &&
+    desk.includes("confirmar_descartar_config") &&
     desk.includes('get_webview_window("config")') &&
     desk.includes("window.app_handle().exit(0)") &&
     desk.includes("fn criar_janela_principal") &&
@@ -4287,7 +4287,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("pos-2.20 (27) extensao perigosa normaliza contornos",
     desk.includes("fn extensao_perigosa_download") &&
     desk.includes('"msix"') && desk.includes('"lnk"') &&
-    desk.includes('"html"') && desk.includes("nome_download_seguro(&nome_pedido)") &&
+    desk.includes('"html"') && desk.includes("extensao_perigosa_download(&nome_pedido)") &&
     desk.includes("ultimo trecho da URL"));
   // 28/29: navegacao data/blob/about e tauri.localhost com porta
   check("pos-2.20 (28/29) data/blob/about restritos; tauri.localhost estrito",
@@ -5059,7 +5059,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("2.26.0 (7/10/41) publicar pushurls, conf seguro, dependabot",
     pub.includes('"remote", "get-url", "--push", "--all", "origin"') &&
     pub.includes("j.app.withGlobalTauri = false;") &&
-    pub.includes("win.allowDowngrades = false;") &&
+    // pos-2.36.0 item 1: downgrade MANUAL liberado no bundle,
+    // automatico barrado no updater (campos homonimos).
+    pub.includes("win.allowDowngrades = true;") &&
+    pub.includes("j.plugins.updater.allowDowngrades = false;") &&
     pub.includes('installMode: "currentUser"') &&
     pub.includes(".github/dependabot.yml"));
   check("2.26.0 (8/38) compose proxy pinado e caddy sem esperar healthy",
@@ -5237,7 +5240,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     html.indexOf('id="tela-carregando"') < html.indexOf('id="tela-config"') &&
     html.includes('<main id="tela-config" hidden>') &&
     html.includes('src="logo.png"') &&
-    html.includes('id="carregando-estado">Procurando o servidor…') &&
+    html.includes('id="carregando-estado" role="status"') &&
     html.includes('id="carregando-detalhe"') &&
     html.includes('class="spinner"') &&
     html.includes('id="btn-abrir-config"') &&
@@ -5672,7 +5675,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     nuvem228.includes("--force-recreate") &&
     nuvem228.includes("9DC858229FC7DD38854AE2D88D81803C0EBFCD88"));
   check("pos-2.28 (13) casca desktop aria e contraste",
-    shellHtml.includes('aria-pressed="false"') &&
+    !shellHtml.includes('aria-pressed') &&
+    norm("desktop/src/style.css").includes(":focus-visible") &&
     shellHtml.includes("aria-label=") && norm("desktop/src/style.css").includes("#ff7a7d"));
   check("pos-2.28 (18) PUBLICAR-LINK falha nao mata vigia",
     linkPs1.includes("try") && linkPs1.includes("Publicar-Link"));
@@ -5913,7 +5917,14 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
       j.app.security.assetProtocol = { enable: true, scope: ["**"] }; }) &&
     recusa((j) => { j.app.security.capabilities = ["default"]; }) &&
     recusa((j) => { j.bundle.createUpdaterArtifacts = false; }) &&
-    recusa((j) => { j.bundle.windows.allowDowngrades = true; }) &&
+    // pos-2.36.0 itens 1/25: bundle sem downgrade manual,
+    // updater rebaixando e WebView2 sem piso sao recusados.
+    recusa((j) => { j.bundle.windows.allowDowngrades = false; }) &&
+    recusa((j) => { j.plugins.updater.allowDowngrades = true; }) &&
+    recusa((j) => { delete j.plugins.updater.allowDowngrades; }) &&
+    recusa((j) => { delete j.bundle.windows.minimumWebview2Version; }) &&
+    recusa((j) => {
+      j.bundle.windows.minimumWebview2Version = "90.0.0.0"; }) &&
     pub229.includes("validarSegurancaTauri(j);") &&
     (wf229.match(/validar-updater/g) || []).length >= 4);
 
@@ -6020,7 +6031,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   // panic com log, lock envenenado recupera, config viva sem leitura.
   check("pos-2.29 (27) desktop DPI/mouse2/bandeja/panic/locks/config",
     desk229.includes("window_phys_x: Option<i32>") &&
-    desk229.includes("tauri::PhysicalSize::new(pw, ph)") &&
+    desk229.includes("tauri::PhysicalSize::new(") &&
+    desk229.includes("fn geometria_ajustada") &&
     desk229.includes("tauri::PhysicalPosition::new(") &&
     desk229.includes("static MOUSE2_SUPRIMIDO") &&
     desk229.includes("EM_VOZ_ATOMICO.load(Ordering::Relaxed)") &&
@@ -6734,6 +6746,169 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
       js236.indexOf("tentarLinkAutomatico(buscaLinkGeracao, 1);",
         js236.indexOf("async function apagarEnderecoSalvo()")) &&
     js236.includes("para apagar \" +\n          \"o endereço salvo e voltar à busca automática do link."));
+}
+
+// Pos-2.36.0 frente 2 (auditoria app PC itens 1,4,8,9,10,22,
+// 23,25,33,35,36,37): updater/instalador/CI smoke/recuperacao.
+{
+  const norm237 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const desk237 = norm237("desktop/src-tauri/src/main.rs");
+  const js237 = norm237("desktop/src/main.js");
+  const html237 = norm237("desktop/src/index.html");
+  const pub237 = norm237("PUBLICAR-VERSAO.mjs");
+  const wf237 = norm237(".github/workflows/publicar-app.yml");
+  const conf237 = JSON.parse(norm237("desktop/src-tauri/tauri.conf.json"));
+  const smoke237 = norm237(".github/scripts/smoke-instalador.ps1");
+  const readme237 = norm237("desktop/README.md");
+  check("pos-2.36 frente2 (1) smoke CI instala/abre/por cima/desinstala",
+    smoke237.includes("config vazia (primeira abertura)") &&
+    smoke237.includes("localhost sem servidor") &&
+    smoke237.includes("tunel salvo") &&
+    smoke237.includes("'/S', '/UPDATE'") &&
+    smoke237.includes("config.json nao foi preservada") &&
+    smoke237.includes("MainWindowHandle") &&
+    smoke237.includes("abrindo FST desktop v") &&
+    // chamado no bundle de teste E na release, antes do upload
+    (wf237.match(/smoke-instalador\.ps1/g) || []).length >= 3 &&
+    wf237.indexOf("Smoke do instalador da release") <
+      wf237.indexOf("Subir instalador p/ release DRAFT") &&
+    wf237.indexOf("Bundle de teste NSIS") <
+      wf237.indexOf("Smoke do instalador (instala, abre") &&
+    !wf237.includes("docker compose up") &&
+    pub237.includes('".github/scripts/smoke-instalador.ps1"'));
+  check("pos-2.36 frente2 (1/25) recuperacao manual x updater x webview2",
+    conf237.bundle.windows.allowDowngrades === true &&
+    conf237.plugins.updater.allowDowngrades === false &&
+    conf237.plugins.updater.requireSignedVersion === true &&
+    conf237.bundle.windows.minimumWebview2Version ===
+      "120.0.2210.91" &&
+    pub237.includes("win.minimumWebview2Version = " +
+      "MINIMUM_WEBVIEW2_VERSION;") &&
+    pub237.includes("j.plugins.updater.allowDowngrades = false;") &&
+    readme237.includes("instale o setup") &&
+    readme237.includes("Quem nunca rebaixa é a **atualização automática**"));
+  check("pos-2.36 frente2 (4) Enter/Esc nao aceitam atualizacao",
+    desk237.includes("OkCancelCustom(\n        seguro.to_string(), aceitar.to_string())") &&
+    desk237.includes("blocking_show_with_result()") &&
+    desk237.includes("fn dialogo_aceitou") &&
+    desk237.includes("dialogo_update_enter_e_esc_nao_aceitam") &&
+    html237.includes("Enter no aviso nunca aceita"));
+  check("pos-2.36 frente2 (8) download com notificacao e progresso",
+    desk237.includes('title("FST — baixando atualização")') &&
+    desk237.includes("baixando atualização {versao_progresso}: {pct}%") &&
+    desk237.includes("fn definir_aviso_atualizacao_tooltip") &&
+    desk237.includes("fn tooltip_bandeja"));
+  check("pos-2.36 frente2 (9) pendente reage a adiamento/endereco",
+    desk237.includes("fn reagir_atualizacao_apos_config") &&
+    desk237.includes("let desligou_adiamento =") &&
+    desk237.includes('zerar_estado_voz("endereço do servidor trocado/apagado")') &&
+    desk237.includes("disparar_atualizacao_pendente_com(&app, true)") &&
+    desk237.includes("havia uma atualização pendente"));
+  check("pos-2.36 frente2 (10) reparar valida migrado e rele",
+    pub237.includes("function validarConfMigrado(j)") &&
+    pub237.includes("meio-preparado") &&
+    pub237.includes("validarConfMigrado(tauri);") &&
+    pub237.includes("validarConfMigrado(parseJson(ler(TAURI), TAURI));") &&
+    pub237.includes("validarConfMigrado(relido);"));
+  check("pos-2.36 frente2 (22) escondida adia sempre, rotulo honesto",
+    desk237.includes("janela escondida/") &&
+    desk237.includes("cfg.update_defer_voice\n                    && em_voz() == Some(true)") &&
+    html237.includes("nunca pipoca com a janela escondida") &&
+    desk237.includes("o adiamento está desligado: o app fecha"));
+  check("pos-2.36 frente2 (23) versao na tela local",
+    html237.includes('id="versao-carregando"') &&
+    html237.includes('id="versao-config"') &&
+    js237.includes("window.__TAURI__.app.getVersion()") &&
+    js237.includes("preencherVersaoApp();"));
+  check("pos-2.36 frente2 (33) latest-json confere versao do conf",
+    pub237.indexOf("if (conf.version !== versao)", 
+      pub237.indexOf("function gerarLatestJson")) > -1 &&
+    pub237.indexOf("if (conf.version !== versao)",
+      pub237.indexOf("function gerarLatestJson")) <
+      pub237.indexOf("fs.writeFileSync(saida",
+        pub237.indexOf("function gerarLatestJson")));
+  check("pos-2.36 frente2 (35) Depois com prazo, notas e tooltip",
+    desk237.includes("const DEPOIS_REOFERTA_SECS: u64 = 4 * 60 * 60;") &&
+    desk237.includes("fn depois_ainda_cala") &&
+    desk237.includes("fn notas_atualizacao_resumo") &&
+    desk237.includes("notas_atualizacao_resumo(update.body.as_deref())") &&
+    desk237.includes("depois_reoferece_apos_prazo_e_tooltip_mostra") &&
+    !desk237.includes("adiada nesta sessão; sem novo aviso"));
+  check("pos-2.36 frente2 (36/37) README adiamento e needs irmaos",
+    readme237.includes("o botão padrão é o") &&
+    readme237.includes("adia aquela versão por algumas horas") &&
+    readme237.includes("**Smoke no CI**") &&
+    wf237.includes(
+      "needs: [testes, testes-linux, docker-nuvem, coturn-flags]"));
+}
+
+// Pos-2.36 frente1 (2/3/5/6/7/11/15/16/18/19/20/21/24/26/32/34):
+// deadlock fechar/Sair, suspensao (navegacao/rate/vigia unica),
+// retry bandeja, PTT teclado geracao, hook DBLCLK/NC, Mouse2,
+// vigia Explorer respawn, condvar hook, show_main, minimo por
+// monitor, config suja/salvar dobra, geometria, a11y tela local.
+{
+  const normF1 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const deskF1 = normF1("desktop/src-tauri/src/main.rs");
+  const jsF1 = normF1("desktop/src/main.js");
+  const htmlF1 = normF1("desktop/src/index.html");
+  const cssF1 = normF1("desktop/src/style.css");
+  check("pos-2.36 frente1 (2) fechar/Sair nao bloqueiam a principal",
+    deskF1.includes("static ATALHOS_FLUXO_TRAVA") &&
+    deskF1.includes("fn travar_registro_atalhos") &&
+    deskF1.includes("let _fluxo = travar_fluxo_atalhos();") &&
+    deskF1.includes("capturar_geometria_janela(") &&
+    deskF1.includes("salvar_geometria_snapshot(&app, foto)") &&
+    deskF1.includes("api.prevent_exit();") &&
+    deskF1.includes("tauri::RESTART_EXIT_CODE") &&
+    deskF1.includes("restaurar_atalhos_async(") &&
+    !deskF1.includes("salvar_geometria_janela(window.app_handle());\n                    if let Err(e) = restaurar_atalhos("));
+  check("pos-2.36 frente1 (3/5/26) suspensao navega/rate/vigia unica",
+    deskF1.includes("fn restaurar_atalhos_apos_navegacao") &&
+    deskF1.includes("restaurar_atalhos_apos_navegacao(webview.app_handle())") &&
+    deskF1.includes("fn pedir_suspensao_atalhos") &&
+    deskF1.includes("pendente: Option<(bool, u64)>") &&
+    deskF1.includes("fn garantir_vigia_suspensao") &&
+    deskF1.includes("fn garantir_trabalhador_suspensao") &&
+    !deskF1.includes("fn agendar_restauracao_atalhos") &&
+    !deskF1.includes('comando_rate_ok("suspender_atalhos_globais"'));
+  check("pos-2.36 frente1 (6/20) retry nao reesconde usando, show confere",
+    deskF1.includes("fn decidir_reesconder_retry") &&
+    deskF1.includes("ABERTURA_USUARIO_USOU") &&
+    deskF1.includes("segundos_desde_ultimo_input") &&
+    jsF1.includes("telaLocalUsada") &&
+    deskF1.includes("show_main nao trouxe a janela p/ frente") &&
+    deskF1.includes("if apareceu {"));
+  check("pos-2.36 frente1 (7/15/16/19) PTT geracao, hook DBLCLK/NC, Mouse2, condvar",
+    deskF1.includes("static PTT_TECLA_ESTADO") &&
+    deskF1.includes("fn ptt_tecla_transicao") &&
+    deskF1.includes("fn garantir_vigia_ptt_tecla") &&
+    deskF1.includes("fn mapear_mensagem_mouse") &&
+    deskF1.includes("mapear_mensagem_mouse(wparam as u32, xbutton)") &&
+    deskF1.includes("|| MOUSE2_SUPRIMIDO.load(Ordering::SeqCst)") &&
+    deskF1.includes("supressao do Mouse2 pendente limpa junto do soltar fisico") &&
+    (deskF1.match(/Item 19: .*trava \+ notify|Item 19: desejo \+ notify/g) || []).length >= 2);
+  check("pos-2.36 frente1 (18/21/32) vigia respawn, minimo monitor, geometria",
+    deskF1.includes("fn espera_respawn_vigia") &&
+    deskF1.includes("GetLastError() == 1410") &&
+    deskF1.includes("fn ajustar_minimo_janela") &&
+    deskF1.includes("ajustar_minimo_janela(window);") &&
+    deskF1.includes("fn geometria_ajustada") &&
+    deskF1.includes("window_max_x") &&
+    deskF1.includes("(280.0..=7680.0).contains(v)"));
+  check("pos-2.36 frente1 (11/24/34) captura mouse, config suja, a11y",
+    jsF1.includes("aperte o botão do mouse… (Esc cancela)") &&
+    jsF1.includes("function atualizarTituloSujo") &&
+    jsF1.includes("Trava e botoes desabilitados SINCRONOS") &&
+    deskF1.includes("fn confirmar_descartar_config") &&
+    deskF1.includes("config_com_alteracoes_pendentes") &&
+    htmlF1.includes('id="carregando-estado" role="status"') &&
+    htmlF1.includes('aria-describedby="hint-servidor"') &&
+    !htmlF1.includes("aria-pressed") &&
+    cssF1.includes(":focus-visible") &&
+    cssF1.includes("button:disabled"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

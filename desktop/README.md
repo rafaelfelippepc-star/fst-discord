@@ -85,18 +85,26 @@ automática** pelo GitHub Releases (adiável enquanto estiver em voz).
    pipoca — clique no ícone da bandeja quando quiser abrir. Desligando o
    complemento, ele inicia com a janela aberta.
 6. **Atualização automática**: o app verifica ao abrir e a cada 30 min
-   (e no botão **Verificar atualização** da bandeja/configurações). Com a
-   opção **adiar atualização enquanto estiver em voz** ligada (padrão), a
-   verificação automática **não mostra o aviso nem instala no meio da
-   call** nem com a janela escondida na bandeja: o aviso aparece ao
-   **sair da voz** ou **abrir a janela**. Se você aceitar e estiver em
-   voz ao terminar de baixar, a **instalação** espera você sair da voz
-   (baixar não corta a call; instalar, no Windows, fecha o app). Se
-   fechar o app antes de sair da voz, a próxima abertura baixa de
-   novo. Clicar
-   **Depois** adia aquela versão pela sessão (só uma verificação manual
-   volta a oferecer; versão mais nova avisa normalmente). Verificação
-   manual sempre mostra na hora, mesmo em voz.
+   (e no botão **Verificar atualização** da bandeja/configurações). O
+   aviso traz o número **e as notas da versão**, e o botão padrão é o
+   **Depois** — Enter nunca aceita sem querer. Aceitando, o download
+   avisa por notificação e o progresso fica no tooltip do ícone da
+   bandeja. Com a opção **adiar atualização enquanto estiver em voz**
+   ligada (padrão), a verificação automática **não mostra o aviso nem
+   instala no meio da call**: o aviso aparece ao **sair da voz**. Com a
+   janela escondida/minimizada ou o jogo na frente, o aviso automático
+   espera você **abrir a janela** — isso vale mesmo com o adiamento em
+   voz desligado (desligar só faz instalar mesmo em voz; nunca pipoca
+   da bandeja por cima do jogo). Se você aceitar e estiver em voz ao
+   terminar de baixar, a **instalação** espera você sair da voz (baixar
+   não corta a call; instalar, no Windows, fecha o app); desligar o
+   adiamento ou trocar/apagar o endereço do servidor faz a pendente
+   reagir na hora, sem esperar sair da voz. Se fechar o app antes de
+   sair da voz, a próxima abertura baixa de novo. Clicar **Depois**
+   adia aquela versão por algumas horas (a bandeja mostra a versão
+   esperando no tooltip; versão mais nova avisa normalmente).
+   Verificação manual sempre mostra na hora, mesmo em voz. A versão
+   instalada aparece na tela de procura e nas configurações do app.
 
 ## Onde ficam configuração e log
 
@@ -154,15 +162,28 @@ invoke("verificar_atualizacao_agora")                 // botão do Sobre
   (minisign do updater, conferida pelo app antes de instalar); ela
   não cobre a primeira instalação baixada na mão.
 - **WebView2**: o instalador embute o bootstrapper oficial
-  (`embedBootstrapper`, silencioso). Se o PC já tem o runtime
-  WebView2 (Windows 10/11 atualizado tem), nada baixa. Se não tiver,
-  o bootstrapper baixa o runtime da Microsoft durante a instalação —
-  nesse caso precisa de internet para instalar.
+  (`embedBootstrapper`, silencioso) e exige runtime **120 ou mais
+  novo** (`minimumWebview2Version`). Se o PC já tem runtime nessa
+  faixa (Windows 10/11 atualizado tem, bem acima), nada baixa. Se
+  não tiver — ou tiver um runtime velho demais —, o bootstrapper
+  baixa/atualiza o runtime da Microsoft durante a instalação; nesse
+  caso precisa de internet para instalar.
 - **Só Windows x86_64** (Intel/AMD 64 bits): não há build ARM64.
   Em Windows ARM, a emulação x64 pode até abrir o app, mas não é
   suportado nem testado (hook de mouse/atalhos globais podem falhar).
-- Instalação **por usuário** (sem pedir admin), em português, e o
-  instalador recusa instalar versão mais antiga por cima da nova.
+- Instalação **por usuário** (sem pedir admin), em português.
+  **Recuperação**: se uma versão nova quebrar, instale o setup
+  oficial da versão anterior **por cima** (sem desinstalar antes; a
+  configuração fica) — o instalador aceita esse downgrade manual.
+  Quem nunca rebaixa é a **atualização automática**: ela só instala
+  versão maior, com assinatura amarrada à versão
+  (`requireSignedVersion`); nenhum manifesto faz o app voltar
+  sozinho para uma versão antiga.
+- **Smoke no CI**: cada instalador compilado (bundle de teste e o da
+  release, antes de assinar/promover) é instalado e aberto no runner
+  Windows — config vazia, `localhost` e túnel, instalação por cima e
+  desinstalação conferindo a config preservada. Compilar verde não
+  basta: tem que abrir.
 
 ## Limites honestos
 
@@ -175,9 +196,11 @@ invoke("verificar_atualizacao_agora")                 // botão do Sobre
 - **Adiar atualização em voz depende de a página avisar**
   (`set_voice_state`). Se a página não avisar, o app não sabe que você
   está em call: vale então o adiamento com a janela escondida/minimizada
-  e o **Depois** por sessão. E se a página avisar "em voz" e nunca avisar
-  a saída (ex.: fechou sem avisar), o aviso automático fica adiado até
-  uma verificação manual — o log registra o motivo de cada adiamento.
+  ou o jogo na frente, e o **Depois** por algumas horas. E se a página
+  avisar "em voz" e nunca avisar a saída (ex.: fechou sem avisar), o
+  estado preso expira sozinho (vigia com prazo) e a pendente volta a
+  ser oferecida — o log registra o motivo de cada adiamento, e o
+  tooltip da bandeja mostra a versão esperando.
 - O app **não é o servidor**: ele só abre a interface. Alguém precisa estar
   com o servidor ligado (`INICIAR.bat` ou `INICIAR-COM-LINK.bat`).
 - **Endereço sem esquema** (`192.168.0.10:3000`, `meu-pc`, domínio):

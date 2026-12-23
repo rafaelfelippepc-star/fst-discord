@@ -13,11 +13,15 @@
      Na janela "config" (bandeja) o main.js troca p/ a configuracao
      ja na carga do script, antes do primeiro desenho util. -->
 <div id="tela-carregando">
-  <img class="logo-carregando" src="logo.png" alt="FST" width="112" height="112">
+  <!-- Logo decorativa: o h1 logo abaixo ja diz FST (item 34). -->
+  <img class="logo-carregando" src="logo.png" alt="" width="112" height="112">
   <h1 class="titulo-carregando">FST</h1>
+  <p id="versao-carregando" class="versao-app"></p>
   <div class="spinner" aria-hidden="true"></div>
-  <p id="carregando-estado">Procurando o servidor…</p>
-  <p id="carregando-detalhe" aria-live="polite">Pode deixar aberto:
+  <!-- Uma live region so (item 34): o titulo curto anuncia;
+       o detalhe longo muda a cada tentativa e nao repete. -->
+  <p id="carregando-estado" role="status" aria-live="polite">Procurando o servidor…</p>
+  <p id="carregando-detalhe">Pode deixar aberto:
   conecto sozinho quando o servidor ligar.</p>
   <button id="btn-abrir-config" class="link-discreto" type="button">Configurações</button>
 </div>
@@ -25,16 +29,19 @@
 <main id="tela-config" hidden>
   <button id="btn-voltar-carregando" class="link-discreto" type="button" hidden>
     ← Voltar para a tela de procura</button>
-  <h1 id="titulo-config" tabindex="-1">FST <span>aplicativo de PC</span></h1>
+  <h1 id="titulo-config" tabindex="-1">FST <span>aplicativo de PC</span>
+    <span id="versao-config" class="versao-app"></span></h1>
   <p class="sub">Janela própria para o seu servidor FST, com atalhos
   <strong>globais</strong> de teclado e mouse — funcionam com o jogo em foco.</p>
 
-  <section>
-    <h2>Servidor</h2>
+  <section aria-labelledby="titulo-servidor">
+    <h2 id="titulo-servidor">Servidor</h2>
     <label for="server-url">Endereço do servidor FST</label>
     <input id="server-url" type="text" spellcheck="false"
+      inputmode="url" autocomplete="off" autocapitalize="off"
+      aria-describedby="hint-servidor"
       placeholder="http://localhost:3000 ou https://…trycloudflare.com">
-    <p class="hint">Local: <code>http://localhost:3000</code> (servidor neste PC).
+    <p class="hint" id="hint-servidor">Local: <code>http://localhost:3000</code> (servidor neste PC).
     Remoto: cole o link HTTPS uma vez — depois o app <strong>detecta o
     link novo sozinho</strong> toda vez que quem hospeda ligar o servidor,
     sem precisar colar de novo. Se o servidor ainda não ligou, pode deixar
@@ -42,26 +49,26 @@
     20 segundos no começo, espaçando depois) e conecta quando o servidor
     subir. Domínio público sem esquema vira <code>https://</code>;
     endereço da rede local continua <code>http://</code>.</p>
-    <button id="btn-connect" class="primary">Salvar e conectar</button>
+    <button id="btn-connect" class="primary" type="button">Salvar e conectar</button>
   </section>
 
-  <section>
-    <h2>Atalhos globais</h2>
+  <section aria-labelledby="titulo-atalhos">
+    <h2 id="titulo-atalhos">Atalhos globais</h2>
     <div class="row">
       <span>Apertar para falar <small>(segurar)</small></span>
-      <button class="capture" data-field="ptt_shortcut" type="button" aria-pressed="false" aria-label="Apertar para falar (segurar): nenhum. Clique para trocar o atalho.">…</button>
+      <button class="capture" data-field="ptt_shortcut" type="button" aria-label="Apertar para falar (segurar): nenhum. Clique para trocar o atalho.">…</button>
     </div>
     <div class="row">
       <span>Apertar para falar <small>(mouse, segurar)</small></span>
-      <button class="capture" data-field="ptt_mouse" type="button" aria-pressed="false" aria-label="Apertar para falar (mouse, segurar): nenhum. Clique para trocar o botão.">…</button>
+      <button class="capture" data-field="ptt_mouse" type="button" aria-label="Apertar para falar (mouse, segurar): nenhum. Clique para trocar o botão.">…</button>
     </div>
     <div class="row">
       <span>Mutar / desmutar</span>
-      <button class="capture" data-field="mute_shortcut" type="button" aria-pressed="false" aria-label="Mutar ou desmutar: nenhum. Clique para trocar o atalho.">…</button>
+      <button class="capture" data-field="mute_shortcut" type="button" aria-label="Mutar ou desmutar: nenhum. Clique para trocar o atalho.">…</button>
     </div>
     <div class="row">
       <span>Ensurdecer / desensurdecer</span>
-      <button class="capture" data-field="deafen_shortcut" type="button" aria-pressed="false" aria-label="Ensurdecer ou desensurdecer: nenhum. Clique para trocar o atalho.">…</button>
+      <button class="capture" data-field="deafen_shortcut" type="button" aria-label="Ensurdecer ou desensurdecer: nenhum. Clique para trocar o atalho.">…</button>
     </div>
     <p class="hint">Normalmente você não precisa mexer aqui: os atalhos
     escolhidos nas <strong>configurações de voz dentro do FST</strong>
@@ -78,8 +85,8 @@
     funciona normal.</p>
   </section>
 
-  <section>
-    <h2>Comportamento</h2>
+  <section aria-labelledby="titulo-comportamento">
+    <h2 id="titulo-comportamento">Comportamento</h2>
     <label class="check"><input id="minimize-to-tray" type="checkbox">
       Fechar a janela esconde na bandeja do sistema (não encerra)</label>
     <label class="check"><input id="autostart" type="checkbox">
@@ -89,18 +96,26 @@
       (sem abrir janela)</label>
     <label class="check"><input id="update-defer-voice" type="checkbox">
       Adiar atualização enquanto eu estiver em voz
-      (avisa ao sair da voz/abrir a janela; baixa na call, só instala ao sair)</label>
+      (avisa ao sair da voz; baixa na call, só instala ao sair.
+      Desligado, instala mesmo em voz — mas o aviso automático
+      nunca pipoca com a janela escondida ou o jogo na frente:
+      espera você abrir a janela)</label>
     <p class="hint">Na bandeja: clique para abrir; menu com
     Configurações, Mutar, Ensurdecer, Verificar atualização e Sair.</p>
   </section>
 
-  <button id="btn-save" class="primary">Salvar configurações</button>
-  <button id="btn-update">Verificar atualização</button>
+  <button id="btn-save" class="primary" type="button">Salvar configurações</button>
+  <button id="btn-update" type="button">Verificar atualização</button>
   <p class="hint">O app também verifica sozinho ao abrir e a cada
-  30 minutos: se sair versão nova, o aviso aparece e um clique
-  atualiza e reinicia, sem precisar fechar o app. Com o adiamento
-  acima ligado, o aviso e a instalação esperam você sair da voz ou abrir a janela;
-  "Verificar atualização" aqui sempre mostra na hora.</p>
+  30 minutos: se sair versão nova, o aviso aparece (com as notas
+  da versão) e um clique atualiza e reinicia, sem precisar fechar
+  o app; o download avisa por notificação e o progresso fica no
+  tooltip do ícone da bandeja. Com o adiamento acima ligado, o
+  aviso e a instalação esperam você sair da voz ou abrir a janela.
+  "Depois" no aviso adia por algumas horas e a bandeja mostra a
+  versão esperando; "Verificar atualização" aqui sempre mostra
+  na hora. Enter no aviso nunca aceita: o botão padrão é o
+  "Depois".</p>
   <p id="status" role="status" aria-live="polite" aria-atomic="true"></p>
 </main>
 <script src="main.js"></script>

@@ -8,6 +8,15 @@ name: FST — testes e publicar app (Windows)
 #   DRAFT; job separado assina (segredo so no passo de assinar),
 #   gera latest.json e so promove a latest com tudo completo.
 #   Rerun retoma sem duplicar; latest parcial nao existe.
+# - Smoke do instalador (pos-2.36.0 item 1): o NSIS compilado
+#   e INSTALADO e o app ABERTO no runner (config vazia/
+#   localhost/tunel, instala por cima, desinstala conferindo
+#   a config) — bundle de teste em push/PR e instalador da
+#   release em tag, antes de assinar/promover. Compilar verde
+#   nao prova que abre (2.35.1).
+# - Promocao espera TODOS os jobs irmaos (item 37): compilar
+#   precisa de testes+linux+docker+coturn verdes; release
+#   nao promove com job irmao vermelho ao lado.
 # - Placeholder/chave vazia do updater barra antes de compilar.
 # - Actions/toolchain/runner pinados; concorrencia por ref.
 on:
@@ -776,7 +785,8 @@ jobs:
             node --check $js
             if ($LASTEXITCODE -ne 0) { throw "node --check falhou: $js" }
           }
-          foreach ($f in 'PUBLICAR-VERSAO.ps1','PUBLICAR-LINK.ps1') {
+          foreach ($f in 'PUBLICAR-VERSAO.ps1','PUBLICAR-LINK.ps1',
+              '.github/scripts/smoke-instalador.ps1') {
             $erros = $null
             [void][System.Management.Automation.PSParser]::Tokenize(
               (Get-Content -Raw $f), [ref]$erros)
@@ -842,6 +852,21 @@ jobs:
         if: needs.preparar.outputs.bundle == 'true' && !startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch'
         working-directory: desktop
         run: npm run build -- --no-sign --bundles nsis -- --locked
+      # Smoke (item 1): instala o bundle de teste e abre o
+      # app de verdade no runner. Sem servidor/docker: os
+      # cenarios sao config vazia/localhost/tunel procurando.
+      - name: Smoke do instalador (instala, abre, por cima, desinstala)
+        timeout-minutes: 20
+        if: needs.preparar.outputs.bundle == 'true' && !startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $versao = (Get-Content -Raw desktop/src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $instalador = "desktop/src-tauri/target/release/bundle/nsis/FST_${versao}_x64-setup.exe"
+          if (-not (Test-Path $instalador)) {
+            throw "Instalador do bundle de teste nao encontrado: $instalador"
+          }
+          & .github/scripts/smoke-instalador.ps1 -Instalador $instalador -Versao $versao
 
   # Lint shell dos lancadores que o usuario roda: continua
   # bloqueando a release (compilar precisa dele).
@@ -1279,8 +1304,13 @@ jobs:
           echo "Coturn sozinho: STUN ok, CLI/TLS/DTLS desligados provados."
   compilar:
     # Build da release: SEM segredo de assinatura neste job.
+    # Item 37: needs inclui docker-nuvem e coturn-flags —
+    # antes a release compilava/assinava/promovia com esses
+    # jobs irmaos vermelhos ao lado. Em tag/dispatch eles
+    # sempre rodam (preparar nunca pula); se um falhar ou for
+    # pulado, compilar nao roda e nada promove (fail-closed).
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: [testes, testes-linux]
+    needs: [testes, testes-linux, docker-nuvem, coturn-flags]
     runs-on: windows-2022
     timeout-minutes: 120
     permissions:
@@ -1438,6 +1468,23 @@ jobs:
           "instalador=$($exe.Name)" >> $env:GITHUB_OUTPUT
           "caminho=$($exe.FullName)" >> $env:GITHUB_OUTPUT
           Write-Host "Instalador: $($exe.Name)"
+      # Smoke (item 1) no instalador DA RELEASE, antes de
+      # subir/assinar/promover: instala, abre (vazia/
+      # localhost/tunel), instala por cima e desinstala
+      # conferindo a config. Falhou = nada sobe, latest
+      # anterior segue intacto. Retomada ja_publicada pula:
+      # aquele instalador ja passou pelo smoke quando foi
+      # compilado e o conteudo e reconferido ponta a ponta.
+      - name: Smoke do instalador da release (instala e abre de verdade)
+        timeout-minutes: 20
+        if: steps.estado.outputs.ja_publicada != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $versao = $env:TAG_RELEASE.TrimStart('v')
+          & .github/scripts/smoke-instalador.ps1 `
+            -Instalador "${{ steps.bundle.outputs.caminho }}" `
+            -Versao $versao
       - name: Subir instalador p/ release DRAFT (nunca latest parcial)
         timeout-minutes: 10
         if: steps.estado.outputs.ja_publicada != 'true'
