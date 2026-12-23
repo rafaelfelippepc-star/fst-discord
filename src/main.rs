@@ -194,6 +194,38 @@ const MAX_AUTOMOD_WORD_LEN: usize = 80;
 /// Pacote 2.6.0: segredo de aparelho (o user_id é público na presença;
 /// quem prova ser aquele aparelho é o segredo, guardado só como hash).
 const MAX_DEVICE_SECRETS: usize = 2000;
+/// Auditoria pós-2.34.1 (servidor), item 7: identidade nova tem
+/// orçamento por IP e global. Estourar NÃO barra a entrada: a sessão
+/// entra, mas sem boas-vindas persistidas, sem segredo novo gravado/
+/// entregue e sem known_user/login novos até a janela liberar. Assim
+/// rotação de apelido+user_id não enche histórico nem evicta legítimo,
+/// e uma turma atrás do mesmo NAT continua entrando.
+const NEW_IDENTITY_PER_IP_10M: usize = 12;
+const NEW_IDENTITY_PER_IP_HOUR: usize = 30;
+const NEW_IDENTITY_GLOBAL_HOUR: usize = 120;
+/// Reserva dentro do teto de segredos: aparelhos ainda não
+/// estabelecidos ocupam no máximo isto; o restante fica p/ quem já
+/// tem vínculo (dono/código/cargo/convite/push) ou uso estabelecido.
+/// Se só houver protegidos, o segredo novo não é gravado em vez de
+/// evictar um legítimo.
+const DEVICE_SECRET_UNESTABLISHED_CAP: usize = 1_800;
+const DEVICE_SECRET_ESTABLISHED_AGE_MS: i64 = 24 * 60 * 60 * 1000;
+const DEVICE_SECRET_RECENT_USE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+/// Item 7: mesmo flush crítico repetido é coalescido por este
+/// intervalo mínimo (flush final do encerramento ignora).
+const SAVE_MIN_INTERVAL_MS: i64 = 1_000;
+/// Itens 8/9: sucesso prévio do mesmo escopo+IP+apelido ignora só o
+/// balde agregado novo (global/PIN por apelido), nunca o primário/IP.
+const AUTH_TRUSTED_SUCCESS_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+/// Item 13: editar/apagar/reagir (canal+DM) têm teto próprio por
+/// identidade, além de entrar no anti-flood e no teto de mensagens/IP.
+const ACTION_FLOOD_LIMIT: usize = 40;
+const ACTION_FLOOD_WINDOW_MS: i64 = 10_000;
+/// Item 14: credencial TURN efêmera curta + renovação periódica p/
+/// sessões vivas (cliente atual ignora o evento novo; welcome e
+/// request_ice_servers sempre entregam uma fresca).
+const TURN_CREDENTIAL_TTL_SECS: i64 = 2 * 3600;
+const TURN_RENEWAL_INTERVAL_MS: i64 = 30 * 60 * 1000;
 const MIN_AFK_MINUTES: i64 = 1;
 const MAX_AFK_MINUTES: i64 = 24 * 60;
 /// Pacote 2.7.0 (servidor): quem reagiu, resposta que avisa o autor,
@@ -1857,6 +1889,14 @@ struct AppState {
     /// `upload_sessions` é o cookie HttpOnly já trocado.
     upload_session_tokens: std::sync::Mutex<HashMap<String, UploadSession>>,
     upload_sessions: std::sync::Mutex<HashMap<String, UploadSession>>,
+    /// item 7: instantes de identidade nova por IP (+ chave global)
+    new_identity_log: std::sync::Mutex<
+        HashMap<String, std::collections::VecDeque<i64>>>,
+    /// item 13: editar/apagar/reagir por identidade (apelido+user_id)
+    action_flood: std::sync::Mutex<
+        HashMap<String, std::collections::VecDeque<i64>>>,
+    /// item 14: última renovação periódica de credencial TURN
+    last_turn_broadcast_ms: std::sync::Mutex<i64>,
     /// encerramento (item 23): ligado no sinal; tarefas de fundo
     /// aquietam e nada novo nasce depois dele.
     shutting_down: AtomicBool,
@@ -1920,14 +1960,34 @@ struct SaveState {
     /// pós-2.29.0): buffer da próxima serialização já nasce
     /// desse tamanho, sem cópias de crescimento sob a trava
     last_serialized_bytes: usize,
+    /// item 7: último flush que gravou (coalesce flush_now em rajada)
+    last_flush_ms: i64,
 }
 
 /// Decide se já é hora de gravar: pedido crítico grava na hora; mudança
 /// comum espera a janela de lote (rajada vira uma gravação só).
+#[allow(dead_code)] // compat/testes
 fn save_due(dirty_since_ms: Option<i64>, flush_now: bool, now: i64) -> bool {
+    save_due_at(dirty_since_ms, flush_now, now, 0)
+}
+/// Item 7: flush crítico também respeita um intervalo mínimo desde
+/// a última gravação — rajada de hellos/ações críticas vira uma
+/// gravação por segundo no máximo, sem perder o sujo (o save_loop
+/// acorda a cada 500 ms e grava quando o intervalo fecha). Mudança
+/// comum já espera SAVE_DEBOUNCE_MS, maior que o intervalo.
+fn save_due_at(
+    dirty_since_ms: Option<i64>,
+    flush_now: bool,
+    now: i64,
+    last_flush_ms: i64,
+) -> bool {
     match dirty_since_ms {
         None => false,
-        Some(since) => flush_now || now - since >= SAVE_DEBOUNCE_MS,
+        Some(since) => {
+            (flush_now || now - since >= SAVE_DEBOUNCE_MS)
+                && (last_flush_ms <= 0
+                    || now - last_flush_ms >= SAVE_MIN_INTERVAL_MS)
+        }
     }
 }
 
@@ -2047,35 +2107,147 @@ fn sanitize_name(raw: &str) -> Option<String> {
     }
 }
 
-/// Dobra homóglifos comuns (cirílico/grego/fullwidth) para o latim,
-/// só para a CHAVE de identidade — exibição não muda.
-fn confusable_fold_char(c: char) -> char {
-    match c {
-        'а' | 'А' | 'α' | 'Α' => 'a',
-        'е' | 'Е' | 'ε' | 'Ε' => 'e',
-        'о' | 'О' | 'ο' | 'Ο' => 'o',
-        'р' | 'Р' | 'ρ' | 'Ρ' => 'p',
-        'с' | 'С' => 'c',
-        'х' | 'Х' | 'χ' | 'Χ' => 'x',
-        'у' | 'У' => 'y',
-        'к' | 'К' | 'κ' | 'Κ' => 'k',
-        'м' | 'М' => 'm',
-        'н' | 'Н' => 'h',
-        'т' | 'Т' | 'τ' | 'Τ' => 't',
-        'в' | 'В' => 'b',
-        'і' | 'І' | 'ι' | 'Ι' => 'i',
-        'ѕ' | 'Ѕ' => 's',
-        'ј' | 'Ј' => 'j',
-        'һ' | 'Һ' => 'h',
-        'ԁ' => 'd',
-        'ν' | 'Ν' => 'v',
-        'μ' | 'Μ' => 'u',
-        'ω' | 'Ω' => 'w',
-        '０'..='９' => (b'0' + (c as u32 - 0xFF10) as u8) as char,
-        'Ａ'..='Ｚ' => (b'a' + (c as u32 - 0xFF21) as u8) as char,
-        'ａ'..='ｚ' => (b'a' + (c as u32 - 0xFF41) as u8) as char,
-        other => other,
+/// Dobra homóglifos para o latim, só para CHAVE/comparação —
+/// exibição não muda. Item 15 (pós-2.34.1): além de cirílico/grego/
+/// fullwidth, entram os estilos que o NFKC dobraria e que serviam
+/// p/ personificar apelido ou furar o automod: alfanumérico
+/// matemático (negrito/itálico/script/fraktur/double-struck/sans/
+/// mono + dígitos), enclosed/parenthesized/negative/squared,
+/// small caps, sobrescrito/subscrito, ligaduras latinas e numerais
+/// romanos. A dobra é por FORMA VISUAL da mesma letra/dígito:
+/// letras legítimas distintas (æ, œ, ß, acentuadas) NÃO viram
+/// outra letra aqui — acento continua tratado em fold_simple e
+/// profile_key mantém a identidade acentuada separada.
+fn push_confusable_fold(out: &mut String, c: char) {
+    let cp = c as u32;
+    // faixas contíguas A-Z/a-z/0-9 dos estilos matemáticos e
+    // enclosed: (início, tamanho, base) — buracos reservados dos
+    // estilos script/fraktur/double-struck são chars próprios
+    // (ℂ, ℯ, ℭ...) tratados no match abaixo.
+    const RANGES: &[(u32, u32, u8)] = &[
+        // matemático: 13 estilos x (maiúsculas, minúsculas)
+        (0x1D400, 26, b'A'), (0x1D41A, 26, b'a'),
+        (0x1D434, 26, b'A'), (0x1D44E, 26, b'a'),
+        (0x1D468, 26, b'A'), (0x1D482, 26, b'a'),
+        (0x1D49C, 26, b'A'), (0x1D4B6, 26, b'a'),
+        (0x1D4D0, 26, b'A'), (0x1D4EA, 26, b'a'),
+        (0x1D504, 26, b'A'), (0x1D51E, 26, b'a'),
+        (0x1D538, 26, b'A'), (0x1D552, 26, b'a'),
+        (0x1D56C, 26, b'A'), (0x1D586, 26, b'a'),
+        (0x1D5A0, 26, b'A'), (0x1D5BA, 26, b'a'),
+        (0x1D5D4, 26, b'A'), (0x1D5EE, 26, b'a'),
+        (0x1D608, 26, b'A'), (0x1D622, 26, b'a'),
+        (0x1D63C, 26, b'A'), (0x1D656, 26, b'a'),
+        (0x1D670, 26, b'A'), (0x1D68A, 26, b'a'),
+        // dígitos matemáticos: 5 estilos
+        (0x1D7CE, 10, b'0'), (0x1D7D8, 10, b'0'),
+        (0x1D7E2, 10, b'0'), (0x1D7EC, 10, b'0'),
+        (0x1D7F6, 10, b'0'),
+        // enclosed/parenthesized/negative/squared
+        (0x24B6, 26, b'A'), (0x24D0, 26, b'a'),
+        (0x249C, 26, b'a'),
+        (0x1F110, 26, b'A'),
+        (0x1F130, 26, b'A'), (0x1F150, 26, b'A'),
+        (0x1F170, 26, b'A'),
+        (0x2776, 10, b'1'), // ❶-❿ (1..10; 10 vira "10" abaixo)
+        (0x24F5, 10, b'1'), // ⓵-⓾
+        // fullwidth
+        (0xFF10, 10, b'0'), (0xFF21, 26, b'A'), (0xFF41, 26, b'a'),
+        // subscrito dígito
+        (0x2080, 10, b'0'),
+    ];
+    for (start, len, base) in RANGES {
+        if cp >= *start && cp < start + len {
+            let n = (cp - start) as u8;
+            if *base == b'1' && n == 9 {
+                out.push_str("10");
+            } else {
+                out.push((base + n) as char);
+            }
+            return;
+        }
     }
+    // enclosed/parenthesized 1..20 (①-⑳, ⑴-⒇): dois dígitos
+    if (0x2460..=0x2473).contains(&cp) || (0x2474..=0x2487).contains(&cp) {
+        let base = if cp <= 0x2473 { 0x2460 } else { 0x2474 };
+        out.push_str(&(cp - base + 1).to_string());
+        return;
+    }
+    let folded: &str = match c {
+        'а' | 'А' | 'α' | 'Α' => "a",
+        'е' | 'Е' | 'ε' | 'Ε' => "e",
+        'о' | 'О' | 'ο' | 'Ο' => "o",
+        'р' | 'Р' | 'ρ' | 'Ρ' => "p",
+        'с' | 'С' => "c",
+        'х' | 'Х' | 'χ' | 'Χ' => "x",
+        'у' | 'У' => "y",
+        'к' | 'К' | 'κ' | 'Κ' => "k",
+        'м' | 'М' => "m",
+        'н' | 'Н' => "h",
+        'т' | 'Т' | 'τ' | 'Τ' => "t",
+        'в' | 'В' => "b",
+        'і' | 'І' | 'ι' | 'Ι' => "i",
+        'ѕ' | 'Ѕ' => "s",
+        'ј' | 'Ј' => "j",
+        'һ' | 'Һ' => "h",
+        'ԁ' => "d",
+        'ν' | 'Ν' => "v",
+        'μ' | 'Μ' => "u",
+        'ω' | 'Ω' => "w",
+        // buracos dos estilos matemáticos (letras próprias)
+        'ℂ' => "C", 'ℍ' => "H", 'ℕ' => "N", 'ℙ' => "P",
+        'ℚ' => "Q", 'ℝ' => "R", 'ℤ' => "Z",
+        'ℯ' => "e", 'ℊ' => "g", 'ℴ' => "o", 'ℎ' => "h",
+        'ℭ' => "C", 'ℌ' => "H", 'ℑ' => "I", 'ℜ' => "R",
+        'ℨ' => "Z", 'ℬ' => "B", 'ℰ' => "E", 'ℱ' => "F",
+        'ℋ' => "H", 'ℐ' => "I", 'ℒ' => "L", 'ℳ' => "M",
+        '℘' => "P", 'ℛ' => "R",
+        // enclosed zero
+        '⓪' | '⓿' => "0",
+        // small caps (ꞯ = q; x já é a forma comum)
+        'ᴀ' => "a", 'ʙ' => "b", 'ᴄ' => "c", 'ᴅ' => "d",
+        'ᴇ' => "e", 'ꜰ' => "f", 'ɢ' => "g", 'ʜ' => "h",
+        'ɪ' => "i", 'ᴊ' => "j", 'ᴋ' => "k", 'ʟ' => "l",
+        'ᴍ' => "m", 'ɴ' => "n", 'ᴏ' => "o", 'ᴘ' => "p",
+        'ꞯ' => "q", 'ʀ' => "r", 'ꜱ' => "s", 'ᴛ' => "t",
+        'ᴜ' => "u", 'ᴠ' => "v", 'ᴡ' => "w", 'ʏ' => "y",
+        'ᴢ' => "z",
+        // sobrescrito/subscrito letra
+        'ᵃ' | 'ₐ' => "a", 'ᵇ' => "b", 'ᶜ' => "c", 'ᵈ' => "d",
+        'ᵉ' | 'ₑ' => "e", 'ᶠ' => "f", 'ᵍ' => "g", 'ʰ' | 'ₕ' => "h",
+        'ⁱ' | 'ᵢ' => "i", 'ʲ' | 'ⱼ' => "j", 'ᵏ' | 'ₖ' => "k",
+        'ˡ' | 'ₗ' => "l", 'ᵐ' | 'ₘ' => "m", 'ⁿ' | 'ₙ' => "n",
+        'ᵒ' | 'ₒ' => "o", 'ᵖ' | 'ₚ' => "p", 'ʳ' | 'ᵣ' => "r",
+        'ˢ' | 'ₛ' => "s", 'ᵗ' | 'ₜ' => "t", 'ᵘ' | 'ᵤ' => "u",
+        'ᵛ' | 'ᵥ' => "v", 'ʷ' => "w", 'ˣ' | 'ₓ' => "x",
+        'ʸ' => "y", 'ᶻ' => "z",
+        '⁰' => "0", '¹' => "1", '²' => "2", '³' => "3",
+        '⁴' => "4", '⁵' => "5", '⁶' => "6", '⁷' => "7",
+        '⁸' => "8", '⁹' => "9",
+        // ligaduras latinas (NFKC)
+        'ﬀ' => "ff", 'ﬁ' => "fi", 'ﬂ' => "fl", 'ﬃ' => "ffi",
+        'ﬄ' => "ffl", 'ﬅ' | 'ﬆ' => "st",
+        // numerais romanos (NFKC)
+        'Ⅰ' | 'ⅰ' => "i", 'Ⅱ' | 'ⅱ' => "ii", 'Ⅲ' | 'ⅲ' => "iii",
+        'Ⅳ' | 'ⅳ' => "iv", 'Ⅴ' | 'ⅴ' => "v", 'Ⅵ' | 'ⅵ' => "vi",
+        'Ⅶ' | 'ⅶ' => "vii", 'Ⅷ' | 'ⅷ' => "viii",
+        'Ⅸ' | 'ⅸ' => "ix", 'Ⅹ' | 'ⅹ' => "x",
+        'Ⅺ' | 'ⅺ' => "xi", 'Ⅻ' | 'ⅻ' => "xii",
+        'Ⅼ' | 'ⅼ' => "l", 'Ⅽ' | 'ⅽ' => "c", 'Ⅾ' | 'ⅾ' => "d",
+        'Ⅿ' | 'ⅿ' => "m",
+        _ => {
+            out.push(c);
+            return;
+        }
+    };
+    out.push_str(folded);
+}
+fn confusable_folded(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        push_confusable_fold(&mut out, c);
+    }
+    out
 }
 
 fn sanitize_channel_name(raw: &str) -> Option<String> {
@@ -4524,27 +4696,151 @@ fn device_claim_blocked(
         && !device_reclaim_allowed(data, user_id, name, user_agent, now)
 }
 
-/// Registra o hash de um segredo recém-emitido, com teto: acima dele,
-/// sai o aparelho parado há mais tempo (ele recebe identidade nova na
-/// próxima entrada; nada é apagado além do registro do segredo).
-fn store_device_secret(data: &mut PersistedData, user_id: &str, token: &str, now: i64) {
-    if data.device_secrets.len() >= MAX_DEVICE_SECRETS
-        && !data.device_secrets.contains_key(user_id)
-    {
-        if let Some(oldest) = data
-            .device_secrets
-            .iter()
-            .min_by_key(|(_, v)| v.last_seen_at)
-            .map(|(k, _)| k.clone())
+/// Item 7 (pós-2.34.1): nível de proteção de um segredo de
+/// aparelho contra evicção por rotação de identidade.
+/// 2 = protegido (dono conhecido, código pessoal, cargo, push
+/// inscrito ou convite vinculado); 1 = estabelecido (par
+/// conhecido antigo ou segredo antigo com uso recente);
+/// 0 = recém-chegado (é quem gira no churn).
+fn device_secret_tier(
+    data: &PersistedData,
+    user_id: &str,
+    secret: Option<&DeviceSecret>,
+    now: i64,
+) -> u8 {
+    let mut established = false;
+    for known in data.known_users.values() {
+        if known.user_id != user_id {
+            continue;
+        }
+        let key = profile_key(&known.name);
+        if data.owner_names.iter().any(|n| n == &key)
+            || data.user_roles.contains_key(&key)
+            || data.profiles.get(&key)
+                .map(|p| p.pin_hash.is_some()).unwrap_or(false)
         {
-            data.device_secrets.remove(&oldest);
-            // lápide (45): evictado não volta a ser reivindicável
-            let tomb = device_secret_hash(&oldest);
-            if !data.device_secret_tombstones.contains(&tomb) {
-                data.device_secret_tombstones.push(tomb);
-            }
-            while data.device_secret_tombstones.len() > MAX_DEVICE_TOMBSTONES {
-                data.device_secret_tombstones.remove(0);
+            return 2;
+        }
+        if known.first_seen_at > 0
+            && now - known.first_seen_at
+                >= DEVICE_SECRET_ESTABLISHED_AGE_MS
+        {
+            established = true;
+        }
+    }
+    if data.push_subs.values().flatten()
+        .any(|sub| sub.user_id == user_id)
+        || data.invites.iter().any(|i| {
+            i.bound_user_ids.iter().any(|id| id == user_id)
+        })
+    {
+        return 2;
+    }
+    if let Some(secret) = secret {
+        if secret.created_at > 0
+            && now - secret.created_at
+                >= DEVICE_SECRET_ESTABLISHED_AGE_MS
+            && now - secret.last_seen_at
+                <= DEVICE_SECRET_RECENT_USE_MS
+        {
+            established = true;
+        }
+    }
+    if established { 1 } else { 0 }
+}
+
+fn evict_device_secret(data: &mut PersistedData, user_id: &str) {
+    data.device_secrets.remove(user_id);
+    // lápide: evictado não volta a ser reivindicável
+    let tomb = device_secret_hash(user_id);
+    if !data.device_secret_tombstones.contains(&tomb) {
+        data.device_secret_tombstones.push(tomb);
+    }
+    while data.device_secret_tombstones.len() > MAX_DEVICE_TOMBSTONES {
+        data.device_secret_tombstones.remove(0);
+    }
+}
+
+/// Item 7: poda segredos acima dos tetos na subida, do menos
+/// protegido/parado há mais tempo para o mais protegido.
+fn prune_device_secrets(data: &mut PersistedData, now: i64) -> bool {
+    let mut changed = false;
+    loop {
+        let unestablished = data.device_secrets.iter()
+            .filter(|(uid, sec)| {
+                device_secret_tier(data, uid, Some(sec), now) == 0
+            })
+            .count();
+        if data.device_secrets.len() <= MAX_DEVICE_SECRETS
+            && unestablished <= DEVICE_SECRET_UNESTABLISHED_CAP
+        {
+            break;
+        }
+        let victim = data.device_secrets.iter()
+            .map(|(uid, sec)| {
+                (device_secret_tier(data, uid, Some(sec), now),
+                 sec.last_seen_at, uid.clone())
+            })
+            .min()
+            .map(|(_, _, uid)| uid);
+        let Some(victim) = victim else { break };
+        evict_device_secret(data, &victim);
+        changed = true;
+    }
+    changed
+}
+
+/// Registra o hash de um segredo recém-emitido, com teto e
+/// reserva (item 7): recém-chegados ocupam no máximo
+/// DEVICE_SECRET_UNESTABLISHED_CAP vagas — churn entre eles
+/// evicta o recém-chegado mais antigo, nunca quem tem código/
+/// cargo/push/convite/dono nem estabelecido com uso recente.
+/// Se só houver protegido/estabelecido recente, recusa gravar
+/// (false) em vez de evictar legítimo; quem chamou não entrega
+/// o token e a próxima entrada tenta de novo.
+fn store_device_secret(
+    data: &mut PersistedData,
+    user_id: &str,
+    token: &str,
+    now: i64,
+) -> bool {
+    if !data.device_secrets.contains_key(user_id) {
+        let new_tier = device_secret_tier(data, user_id, None, now);
+        let unestablished = data.device_secrets.iter()
+            .filter(|(uid, sec)| {
+                device_secret_tier(data, uid, Some(sec), now) == 0
+            })
+            .count();
+        let need_victim = data.device_secrets.len()
+            >= MAX_DEVICE_SECRETS
+            || (new_tier == 0
+                && unestablished >= DEVICE_SECRET_UNESTABLISHED_CAP);
+        if need_victim {
+            // vítima: recém-chegado mais antigo; sem ele,
+            // estabelecido parado há mais de 30 dias (ou, p/
+            // identidade protegida nova, o estabelecido mais
+            // antigo). Protegido nunca é vítima aqui.
+            let mut candidates: Vec<(u8, i64, String)> = data
+                .device_secrets
+                .iter()
+                .map(|(uid, sec)| {
+                    (device_secret_tier(data, uid, Some(sec), now),
+                     sec.last_seen_at, uid.clone())
+                })
+                .filter(|(tier, last_seen, _)| {
+                    *tier == 0
+                        || (*tier == 1
+                            && (now - last_seen
+                                    > DEVICE_SECRET_RECENT_USE_MS
+                                || new_tier == 2))
+                })
+                .collect();
+            candidates.sort();
+            match candidates.into_iter().next() {
+                Some((_, _, victim)) => {
+                    evict_device_secret(data, &victim);
+                }
+                None => return false,
             }
         }
     }
@@ -4553,14 +4849,65 @@ fn store_device_secret(data: &mut PersistedData, user_id: &str, token: &str, now
     let own = device_secret_hash(user_id);
     data.device_secret_tombstones.retain(|t| t != &own);
     data.device_reclaim_grants.remove(&own);
+    let created_at = data.device_secrets.get(user_id)
+        .map(|d| d.created_at).filter(|t| *t > 0).unwrap_or(now);
     data.device_secrets.insert(
         user_id.to_string(),
         DeviceSecret {
             hash: device_secret_hash(token),
-            created_at: now,
+            created_at,
             last_seen_at: now,
         },
     );
+    true
+}
+
+/// Item 7: orçamento de identidades novas (apelido novo ou
+/// segredo novo) por IP e global. Estourar NÃO barra a
+/// entrada: só não persiste boas-vindas/conhecido/segredo
+/// desta vez (a sessão entra e conversa; reconectar depois,
+/// com orçamento, registra). Dono provado é isento e nem
+/// consome. Retorna true se pode persistir.
+fn new_identity_budget_reserve(
+    log: &mut HashMap<String, std::collections::VecDeque<i64>>,
+    ip: &str,
+    now: i64,
+) -> bool {
+    let hour_ago = now - 3_600_000;
+    let ten_min_ago = now - 600_000;
+    for stamps in log.values_mut() {
+        while stamps.front().map(|t| *t <= hour_ago).unwrap_or(false) {
+            stamps.pop_front();
+        }
+    }
+    log.retain(|_, stamps| !stamps.is_empty());
+    if log.len() > 512 {
+        // mapa não cresce sem teto: fica quem tem registro recente
+        let mut keys: Vec<(i64, String)> = log.iter()
+            .map(|(k, v)| (v.back().copied().unwrap_or(0), k.clone()))
+            .collect();
+        keys.sort();
+        let excess = log.len() - 512;
+        for (_, k) in keys.into_iter().take(excess) {
+            if k != ip && !k.is_empty() {
+                log.remove(&k);
+            }
+        }
+    }
+    let ip_hour = log.get(ip).map(|v| v.len()).unwrap_or(0);
+    let ip_ten = log.get(ip)
+        .map(|v| v.iter().filter(|t| **t > ten_min_ago).count())
+        .unwrap_or(0);
+    let global_hour = log.get("").map(|v| v.len()).unwrap_or(0);
+    if ip_ten >= NEW_IDENTITY_PER_IP_10M
+        || ip_hour >= NEW_IDENTITY_PER_IP_HOUR
+        || global_hour >= NEW_IDENTITY_GLOBAL_HOUR
+    {
+        return false;
+    }
+    log.entry(ip.to_string()).or_default().push_back(now);
+    log.entry(String::new()).or_default().push_back(now);
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -4876,6 +5223,18 @@ fn owner_can_act(actor_is_owner: bool, target_is_owner: bool, same_person: bool)
 // erros fora da janela de 15 min não acumulam. Na prática: força bruta
 // cai para no máximo ~1 tentativa/min por apelido, e um amigo que só
 // digitou errado espera no máximo 60s — e só ele, não o grupo todo.
+//
+// Itens 8/9 (pós-2.34.1): rotacionar IP não ganha balde novo sem teto.
+// Senha do servidor/dono ganha balde GLOBAL (40/30 erros livres, depois
+// 5s/15s/60s = ~1/min sustentado) e código pessoal ganha balde por
+// APELIDO alvo (10 livres, depois o mesmo backoff). Tradeoff de DoS:
+// atacante pode manter o balde agregado quente com ~1 erro/min e quem
+// chega de IP novo, sem histórico, pode esperar ciclos de até 60s —
+// nunca tranca p/ sempre (tentativa bloqueada não prorroga). Quem já
+// acertou daquele IP+apelido nos últimos 30 dias, quem prova o segredo
+// do aparelho conhecido daquele apelido (balde próprio por aparelho,
+// 5 livres) e dono provado na senha do servidor não são punidos pelo
+// agregado; primário e agregado por IP continuam valendo p/ todos.
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default)]
@@ -4887,6 +5246,12 @@ struct AuthAttempts {
     /// paralelo não fura o bloqueio — a vaga é ocupada ANTES de
     /// conferir, não registrada só depois do erro.
     in_flight: u32,
+    /// itens 8/9: último acerto deste balde primário
+    /// (escopo+IP+apelido). Sucesso recente ignora só o balde
+    /// agregado novo (global/PIN por apelido): quem já entrava
+    /// daquele IP não é trancado pelo ataque distribuído, mas
+    /// continua sujeito ao primário e ao agregado por IP.
+    last_success_ms: i64,
 }
 
 /// Chave estruturada com comprimento de cada campo (item 1,
@@ -4915,34 +5280,119 @@ fn auth_key_field(key: &str, pos: usize) -> Option<(&str, usize)> {
     let end = start.checked_add(len)?;
     Some((key.get(start..end)?, end))
 }
+fn auth_key_parts(key: &str) -> Option<(&str, &str, &str)> {
+    let mut pos = key.strip_prefix("v2:").map(|_| 3)?;
+    let (scope, next) = auth_key_field(key, pos)?;
+    if key.as_bytes().get(next) != Some(&b':') {
+        return None;
+    }
+    pos = next.checked_add(1)?;
+    let (ip, next) = auth_key_field(key, pos)?;
+    if key.as_bytes().get(next) != Some(&b':') {
+        return None;
+    }
+    pos = next.checked_add(1)?;
+    let (name, _) = auth_key_field(key, pos)?;
+    Some((scope, ip, name))
+}
 
 /// Baldes de uma tentativa (chave, erros livres antes do bloqueio):
-/// - primário escopo+IP+apelido: 5 erros bloqueiam (como sempre);
-/// - senha do servidor/dono ganha TAMBÉM o agregado escopo+IP com
-///   20: variar o apelido não contorna (o agregado bloqueia), mas
-///   atrás de NAT/túnel — todo mundo no mesmo IP — o erro de uma
-///   pessoa não tranca o grupo inteiro no 5º erro dela (era o
-///   balde só-IP do item 6). Código pessoal: só o primário, ele
-///   protege um apelido.
-fn auth_buckets(key: &str) -> Vec<(String, u32)> {
+/// - primário escopo+IP+apelido: 5 (como sempre);
+/// - servidor/dono: agregado escopo+IP com 20 (variar apelido não
+///   contorna; NAT não tranca no 5º erro de uma pessoa) E global
+///   do escopo com 40 (servidor) / 30 (dono) — item 8: rotacionar
+///   IP não ganha 20 tentativas rápidas por IP sem teto;
+/// - código pessoal: agregado por apelido alvo com 10 — item 9:
+///   rotacionar IP contra um PIN de 4 dígitos cai p/ ~1/min depois
+///   dos 10 livres, em vez de ~33 min teóricos.
+///   `skip_aggregate` (sucesso prévio daquele IP+apelido) tira só o
+///   balde novo (global/PIN); `device_user_id` (segredo provado de
+///   aparelho conhecido do apelido) troca o balde novo por um balde
+///   por aparelho com 5 livres — rotacionar IP com o mesmo aparelho
+///   continua limitado, e a vítima no aparelho dela não é trancada
+///   pelo ataque contra o apelido.
+fn auth_buckets_ex(
+    key: &str,
+    skip_aggregate: bool,
+    device_user_id: Option<&str>,
+) -> Vec<(String, u32)> {
     let mut buckets = vec![(key.to_string(), 5u32)];
-    let parsed = (|| {
-        let mut pos = key.strip_prefix("v2:").map(|_| 3)?;
-        let (scope, next) = auth_key_field(key, pos)?;
-        pos = next.checked_add(1)?; // ':' entre campos
-        if key.as_bytes().get(next) != Some(&b':') {
-            return None;
+    let Some((scope, ip, name)) = auth_key_parts(key) else {
+        return buckets;
+    };
+    if scope == "servidor" || scope == "dono" {
+        buckets.push((format!("v2agg:{}:{}:{}:{}",
+            scope.len(), scope, ip.len(), ip), 20));
+        if let Some(user_id) = device_user_id {
+            buckets.push((format!("v2dev:{}:{}:{}:{}:{}:{}",
+                scope.len(), scope, name.len(), name,
+                user_id.len(), user_id), 5));
+        } else if !skip_aggregate {
+            buckets.push((format!("v2global:{}:{}",
+                scope.len(), scope),
+                if scope == "dono" { 30 } else { 40 }));
         }
-        let (ip, _) = auth_key_field(key, pos)?;
-        Some((scope, ip))
-    })();
-    if let Some((scope, ip)) = parsed {
-        if scope == "servidor" || scope == "dono" {
-            buckets.push((format!("v2agg:{}:{}:{}:{}",
-                scope.len(), scope, ip.len(), ip), 20));
+    } else if scope == "codigo" {
+        if let Some(user_id) = device_user_id {
+            buckets.push((format!("v2dev:{}:{}:{}:{}:{}:{}",
+                scope.len(), scope, name.len(), name,
+                user_id.len(), user_id), 5));
+        } else if !skip_aggregate {
+            buckets.push((format!("v2pinagg:{}:{}",
+                name.len(), name), 10));
         }
     }
     buckets
+}
+fn auth_buckets(key: &str) -> Vec<(String, u32)> {
+    auth_buckets_ex(key, false, None)
+}
+/// Baldes valendo agora p/ esta tentativa: sucesso prévio recente
+/// do primário dispensa o agregado novo (itens 8/9).
+fn auth_buckets_now(
+    map: &HashMap<String, AuthAttempts>,
+    key: &str,
+    now: i64,
+    device_user_id: Option<&str>,
+) -> Vec<(String, u32)> {
+    let trusted = map.get(key).map(|a| {
+        a.last_success_ms > 0
+            && now - a.last_success_ms < AUTH_TRUSTED_SUCCESS_MS
+    }).unwrap_or(false);
+    auth_buckets_ex(key, trusted, device_user_id)
+}
+/// Teto de reservas paralelas por balde: o global/PIN não deixa o
+/// lote inteiro passar antes do primeiro erro (item 8/9).
+fn auth_bucket_inflight_cap(bucket: &str, free: u32) -> u32 {
+    if bucket.starts_with("v2global:") {
+        16
+    } else if bucket.starts_with("v2pinagg:") {
+        8
+    } else {
+        free
+    }
+}
+fn auth_entry_keep(a: &AuthAttempts, now: i64) -> bool {
+    now - a.last_failure_ms < AUTH_WINDOW_MS
+        || a.blocked_until_ms > now
+        || a.in_flight > 0
+        || (a.last_success_ms > 0
+            && now - a.last_success_ms < AUTH_TRUSTED_SUCCESS_MS)
+}
+/// Evicção do teto duro do mapa: sai primeiro quem não tem sucesso
+/// recente (marcador de confiança não é o primeiro a cair).
+fn auth_evict_oldest(
+    map: &HashMap<String, AuthAttempts>,
+    now: i64,
+) -> Option<String> {
+    map.iter()
+        .filter(|(_, a)| a.blocked_until_ms <= now && a.in_flight == 0)
+        .min_by_key(|(_, a)| {
+            let trusted = a.last_success_ms > 0
+                && now - a.last_success_ms < AUTH_TRUSTED_SUCCESS_MS;
+            (trusted, a.last_failure_ms)
+        })
+        .map(|(k, _)| k.clone())
 }
 
 /// Espera após o erro que cruza o limite do balde (teto de 60s,
@@ -4961,27 +5411,36 @@ fn auth_block_delay_secs(failures: u32, free: u32) -> i64 {
 
 /// Segundos que ainda faltam de bloqueio (None = livre): vale o
 /// maior bloqueio entre os baldes da tentativa.
+fn auth_retry_after_ex(
+    map: &HashMap<String, AuthAttempts>,
+    key: &str,
+    now: i64,
+    device_user_id: Option<&str>,
+) -> Option<i64> {
+    auth_buckets_now(map, key, now, device_user_id)
+        .iter().filter_map(|(bucket, _)| {
+            map.get(bucket).and_then(|a| {
+                if a.blocked_until_ms > now {
+                    Some((a.blocked_until_ms - now + 999) / 1000)
+                } else {
+                    None
+                }
+            })
+        }).max()
+}
+#[allow(dead_code)] // compat/testes
 fn auth_retry_after(
     map: &HashMap<String, AuthAttempts>,
     key: &str,
     now: i64,
 ) -> Option<i64> {
-    auth_buckets(key).iter().filter_map(|(bucket, _)| {
-        map.get(bucket).and_then(|a| {
-            if a.blocked_until_ms > now {
-                Some((a.blocked_until_ms - now + 999) / 1000)
-            } else {
-                None
-            }
-        })
-    }).max()
+    auth_retry_after_ex(map, key, now, None)
 }
 
-/// Registra um erro em TODOS os baldes e devolve a maior espera
-/// que ele disparou, se disparou.
-fn register_auth_failure(
+/// Registra um erro nos baldes dados e devolve a maior espera.
+fn register_auth_failure_buckets(
     map: &mut HashMap<String, AuthAttempts>,
-    key: &str,
+    buckets: &[(String, u32)],
     now: i64,
 ) -> Option<i64> {
     // Etapa C (53): poda amortizada — varrer o mapa inteiro a cada
@@ -4989,29 +5448,25 @@ fn register_auth_failure(
     // quando o mapa cresce; a entrada da própria chave é resetada
     // pela janela logo abaixo de qualquer forma.
     if map.len() > 512 {
-        map.retain(|_, a| now - a.last_failure_ms < AUTH_WINDOW_MS
-            || a.blocked_until_ms > now || a.in_flight > 0);
+        map.retain(|_, a| auth_entry_keep(a, now));
     }
     let mut worst: Option<i64> = None;
-    for (bucket, free) in auth_buckets(key) {
-        if !map.contains_key(&bucket) && map.len() >= 4096 {
-            // teto duro: sai o erro mais antigo sem bloqueio vigente
-            if let Some(oldest) = map.iter()
-                .filter(|(_, a)| a.blocked_until_ms <= now && a.in_flight == 0)
-                .min_by_key(|(_, a)| a.last_failure_ms)
-                .map(|(k, _)| k.clone())
-            {
+    for (bucket, free) in buckets {
+        if !map.contains_key(bucket) && map.len() >= 4096 {
+            if let Some(oldest) = auth_evict_oldest(map, now) {
                 map.remove(&oldest);
             }
         }
-        let entry = map.entry(bucket).or_default();
-        if now - entry.last_failure_ms >= AUTH_WINDOW_MS {
+        let entry = map.entry(bucket.clone()).or_default();
+        if entry.last_failure_ms > 0
+            && now - entry.last_failure_ms >= AUTH_WINDOW_MS
+        {
             entry.failures = 0;
             entry.blocked_until_ms = 0;
         }
         entry.failures += 1;
         entry.last_failure_ms = now;
-        let delay = auth_block_delay_secs(entry.failures, free);
+        let delay = auth_block_delay_secs(entry.failures, *free);
         if delay > 0 {
             entry.blocked_until_ms = now + delay * 1000;
             worst = Some(worst.map_or(delay, |w: i64| w.max(delay)));
@@ -5021,21 +5476,43 @@ fn register_auth_failure(
     }
     worst
 }
+fn register_auth_failure_ex(
+    map: &mut HashMap<String, AuthAttempts>,
+    key: &str,
+    now: i64,
+    device_user_id: Option<&str>,
+) -> Option<i64> {
+    let buckets = auth_buckets_now(map, key, now, device_user_id);
+    register_auth_failure_buckets(map, &buckets, now)
+}
+#[allow(dead_code)] // compat/testes
+fn register_auth_failure(
+    map: &mut HashMap<String, AuthAttempts>,
+    key: &str,
+    now: i64,
+) -> Option<i64> {
+    register_auth_failure_ex(map, key, now, None)
+}
 
-fn clear_auth_failures(map: &mut HashMap<String, AuthAttempts>, key: &str) {
-    // acerto limpa o balde primário (IP+apelido), mas NÃO o
-    // agregado do IP: sucesso de um não apaga a força bruta de
-    // outro atrás do mesmo NAT; o agregado decai pela janela.
-    // Também não apaga reservas paralelas ainda conferindo: o
-    // erro delas conta quando resolverem (item 3).
-    if let Some(entry) = map.get_mut(key) {
-        if entry.in_flight == 0 {
-            map.remove(key);
-        } else {
-            entry.failures = 0;
-            entry.blocked_until_ms = 0;
-        }
+fn clear_auth_failures_at(
+    map: &mut HashMap<String, AuthAttempts>,
+    key: &str,
+    now: i64,
+) {
+    // Acerto limpa o primário e grava o marcador de sucesso (itens
+    // 8/9), mas NÃO limpa agregado IP/global/PIN: sucesso de um não
+    // apaga a força bruta de outro; agregado decai pela janela.
+    // Reservas paralelas continuam contando quando resolverem.
+    let entry = map.entry(key.to_string()).or_default();
+    entry.failures = 0;
+    entry.blocked_until_ms = 0;
+    if now > 0 {
+        entry.last_success_ms = now;
     }
+}
+#[allow(dead_code)] // compat/testes
+fn clear_auth_failures(map: &mut HashMap<String, AuthAttempts>, key: &str) {
+    clear_auth_failures_at(map, key, now_ms());
 }
 
 /// Reserva uma tentativa ANTES de conferir (item 3), em todos os
@@ -5045,23 +5522,22 @@ fn clear_auth_failures(map: &mut HashMap<String, AuthAttempts>, key: &str) {
 /// limite do balde; depois do bloqueio vencer, só 1 por vez (a
 /// próxima que errar prorroga a espera, como no sequencial).
 /// Err(segundos) = bloqueado ou lote cheio; nem confere a senha.
-fn reserve_auth_attempt(
+/// Devolve os baldes reservados: resolver usa ESTES, mesmo se um
+/// sucesso paralelo mudar a confiança no meio (sem vazar in_flight).
+fn reserve_auth_attempt_ex(
     map: &mut HashMap<String, AuthAttempts>,
     key: &str,
     now: i64,
-) -> Result<(), i64> {
-    if let Some(retry) = auth_retry_after(map, key, now) {
+    device_user_id: Option<&str>,
+) -> Result<Vec<(String, u32)>, i64> {
+    if let Some(retry) = auth_retry_after_ex(map, key, now, device_user_id) {
         return Err(retry);
     }
-    let buckets = auth_buckets(key);
+    let buckets = auth_buckets_now(map, key, now, device_user_id);
     let mut reserved: Vec<String> = Vec::new();
     for (bucket, free) in &buckets {
         if !map.contains_key(bucket) && map.len() >= 4096 {
-            if let Some(oldest) = map.iter()
-                .filter(|(_, a)| a.blocked_until_ms <= now && a.in_flight == 0)
-                .min_by_key(|(_, a)| a.last_failure_ms)
-                .map(|(k, _)| k.clone())
-            {
+            if let Some(oldest) = auth_evict_oldest(map, now) {
                 map.remove(&oldest);
             } else {
                 for done in reserved {
@@ -5079,7 +5555,8 @@ fn reserve_auth_attempt(
             entry.blocked_until_ms = 0;
         }
         let allowed = if entry.failures < *free {
-            free - entry.failures
+            (free - entry.failures)
+                .min(auth_bucket_inflight_cap(bucket, *free))
         } else {
             1
         };
@@ -5092,7 +5569,15 @@ fn reserve_auth_attempt(
         entry.in_flight += 1;
         reserved.push(bucket.clone());
     }
-    Ok(())
+    Ok(buckets)
+}
+#[allow(dead_code)] // compat/testes
+fn reserve_auth_attempt(
+    map: &mut HashMap<String, AuthAttempts>,
+    key: &str,
+    now: i64,
+) -> Result<(), i64> {
+    reserve_auth_attempt_ex(map, key, now, None).map(|_| ())
 }
 
 fn release_auth_bucket(map: &mut HashMap<String, AuthAttempts>, key: &str) {
@@ -5100,11 +5585,13 @@ fn release_auth_bucket(map: &mut HashMap<String, AuthAttempts>, key: &str) {
         entry.in_flight = entry.in_flight.saturating_sub(1);
         if entry.in_flight == 0 && entry.failures == 0
             && entry.blocked_until_ms == 0
+            && entry.last_success_ms == 0
         {
             map.remove(key);
         }
     }
 }
+#[allow(dead_code)] // compat/testes: produção resolve pelos baldes reservados
 fn release_auth_attempt(map: &mut HashMap<String, AuthAttempts>, key: &str) {
     for (bucket, _) in auth_buckets(key) {
         release_auth_bucket(map, &bucket);
@@ -5117,62 +5604,109 @@ fn release_auth_attempt(map: &mut HashMap<String, AuthAttempts>, key: &str) {
 struct AuthReservation {
     state: SharedState,
     key: String,
+    buckets: Vec<(String, u32)>,
     active: bool,
 }
 impl AuthReservation {
     fn fail(mut self, now: i64) -> Option<i64> {
         self.active = false;
         let mut map = lock_std(&self.state.auth_attempts);
-        for (bucket, _) in auth_buckets(&self.key) {
-            if let Some(entry) = map.get_mut(&bucket) {
+        for (bucket, _) in &self.buckets {
+            if let Some(entry) = map.get_mut(bucket) {
                 entry.in_flight = entry.in_flight.saturating_sub(1);
             }
         }
-        register_auth_failure(&mut map, &self.key, now)
+        register_auth_failure_buckets(&mut map, &self.buckets, now)
     }
     fn succeed(mut self) {
         self.active = false;
         let mut map = lock_std(&self.state.auth_attempts);
-        for (bucket, _) in auth_buckets(&self.key) {
-            if let Some(entry) = map.get_mut(&bucket) {
+        for (bucket, _) in &self.buckets {
+            if let Some(entry) = map.get_mut(bucket) {
                 entry.in_flight = entry.in_flight.saturating_sub(1);
             }
         }
-        clear_auth_failures(&mut map, &self.key);
+        clear_auth_failures_at(&mut map, &self.key, now_ms());
     }
 }
 impl Drop for AuthReservation {
     fn drop(&mut self) {
         if self.active {
-            release_auth_attempt(
-                &mut lock_std(&self.state.auth_attempts), &self.key);
+            let mut map = lock_std(&self.state.auth_attempts);
+            for (bucket, _) in &self.buckets {
+                release_auth_bucket(&mut map, bucket);
+            }
         }
     }
 }
 
+fn auth_reserve_ex(
+    state: &SharedState,
+    key: &str,
+    now: i64,
+    device_user_id: Option<&str>,
+) -> Result<AuthReservation, i64> {
+    let buckets = reserve_auth_attempt_ex(
+        &mut lock_std(&state.auth_attempts), key, now, device_user_id)?;
+    Ok(AuthReservation {
+        state: state.clone(),
+        key: key.to_string(),
+        buckets,
+        active: true,
+    })
+}
+#[allow(dead_code)] // compat/testes
 fn auth_reserve(
     state: &SharedState,
     key: &str,
     now: i64,
 ) -> Result<AuthReservation, i64> {
-    reserve_auth_attempt(&mut lock_std(&state.auth_attempts), key, now)?;
-    Ok(AuthReservation {
-        state: state.clone(),
-        key: key.to_string(),
-        active: true,
-    })
+    auth_reserve_ex(state, key, now, None)
 }
 
 fn lock_std<'a, T>(m: &'a std::sync::Mutex<T>) -> std::sync::MutexGuard<'a, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn auth_failed_ex(
+    state: &SharedState,
+    key: &str,
+    now: i64,
+    device_user_id: Option<&str>,
+) -> Option<i64> {
+    register_auth_failure_ex(
+        &mut lock_std(&state.auth_attempts), key, now, device_user_id)
+}
+#[allow(dead_code)] // compat/testes: produção usa auth_failed_ex
 fn auth_failed(state: &SharedState, key: &str, now: i64) -> Option<i64> {
-    register_auth_failure(&mut lock_std(&state.auth_attempts), key, now)
+    auth_failed_ex(state, key, now, None)
 }
 
 fn auth_succeeded(state: &SharedState, key: &str) {
-    clear_auth_failures(&mut lock_std(&state.auth_attempts), key);
+    clear_auth_failures_at(
+        &mut lock_std(&state.auth_attempts), key, now_ms());
+}
+
+/// Itens 8/9: aparelho que pode trocar o balde agregado novo pelo
+/// balde por aparelho — segredo provado E par apelido+user_id já
+/// conhecido (aparelho próprio com apelido da vítima, sem vínculo
+/// conhecido, não ganha bypass; criar vínculo exige entrar como a
+/// vítima, o que o PIN/senha barram). Devolve o user_id.
+fn device_bypass_user_id(
+    data: &PersistedData,
+    name: &str,
+    user_id: &str,
+    presented_secret: &str,
+) -> Option<String> {
+    if user_id.is_empty() || presented_secret.is_empty() {
+        return None;
+    }
+    let stored = data.device_secrets.get(user_id)?;
+    if !verify_device_secret(&stored.hash, presented_secret) {
+        return None;
+    }
+    data.known_users.contains_key(&known_user_key(name, user_id))
+        .then(|| user_id.to_string())
 }
 
 /// Peer que pode ser o proxy próprio: loopback, rede privada,
@@ -5590,11 +6124,7 @@ fn profile_key(name: &str) -> String {
     // exibido (invisíveis fora, NFD composto) + homóglifos dobrados +
     // minúsculas. Data antigo com chave simples continua achando a
     // mesma pessoa (a normalização na subida re-chaveia os mapas).
-    normalize_name_text(name)
-        .chars()
-        .map(confusable_fold_char)
-        .collect::<String>()
-        .to_lowercase()
+    confusable_folded(&normalize_name_text(name)).to_lowercase()
 }
 
 /// Perfil como os outros veem: invisível vira "offline" para os outros
@@ -6605,8 +7135,9 @@ fn fold_simple(s: &str) -> String {
         if is_invisible_char(c) || ('\u{0300}'..='\u{036f}').contains(&c) {
             continue;
         }
-        let c = confusable_fold_char(c);
-        for lc in c.to_lowercase() {
+        let mut folded = String::new();
+        push_confusable_fold(&mut folded, c);
+        for lc in folded.chars().flat_map(|ch| ch.to_lowercase()) {
             out.push(match lc {
                 'á'|'à'|'â'|'ã'|'ä'|'å'|'ā'|'ă'|'ą' => 'a',
                 'é'|'è'|'ê'|'ë'|'ē'|'ĕ'|'ė'|'ę'|'ě' => 'e',
@@ -8869,51 +9400,58 @@ fn prune_data_to_budget(
 /// contexto gravado; download passa a consultar so aquele
 /// canal/conversa/perfil. Sem referencia, fica sem contexto
 /// (so quem subiu/dono baixa, como antes).
+/// Item 17 (pós-2.34.1): TODOS os contextos que referenciam um
+/// anexo, deduplicados e ordenados — a ordem de iteração do
+/// HashMap não decide mais a autorização. Anexo referenciado
+/// em canal público E em DM/privado é ambíguo e fail-closed.
+fn legacy_upload_contexts(
+    data: &PersistedData,
+    upload_id: &str,
+) -> Vec<(String, String)> {
+    let url = format!("/uploads/{}", upload_id);
+    let mut contexts = std::collections::BTreeSet::new();
+    for (channel_id, list) in &data.messages {
+        if list.iter().any(|m| {
+            m.attachment.as_ref()
+                .map(|a| a.id == upload_id).unwrap_or(false)
+        }) {
+            contexts.insert(("channel".to_string(), channel_id.clone()));
+        }
+    }
+    for (key, conv) in &data.dms {
+        if conv.messages.iter().any(|m| {
+            m.attachment.as_ref()
+                .map(|a| a.id == upload_id).unwrap_or(false)
+        }) {
+            contexts.insert(("dm".to_string(), key.clone()));
+        }
+    }
+    for (key, profile) in &data.profiles {
+        if profile.avatar.as_deref() == Some(url.as_str()) {
+            contexts.insert(("avatar".to_string(), key.clone()));
+        }
+        if profile.banner.as_deref() == Some(url.as_str()) {
+            contexts.insert(("banner".to_string(), key.clone()));
+        }
+    }
+    contexts.into_iter().collect()
+}
+
 fn backfill_legacy_upload_contexts(data: &mut PersistedData) -> bool {
-    let needed: HashSet<String> = data.uploads.values()
+    let needed: Vec<String> = data.uploads.values()
         .filter(|m| m.context_kind.is_empty()
             || (matches!(m.context_kind.as_str(), "avatar" | "banner")
                 && m.context_id.is_empty()))
         .map(|m| m.id.clone()).collect();
-    if needed.is_empty() {
-        return false;
-    }
-    let mut found: HashMap<String, (String, String)> = HashMap::new();
-    for (channel_id, list) in &data.messages {
-        for m in list {
-            if let Some(a) = &m.attachment {
-                if needed.contains(&a.id) && !found.contains_key(&a.id) {
-                    found.insert(a.id.clone(),
-                        ("channel".to_string(), channel_id.clone()));
-                }
-            }
-        }
-    }
-    for (key, conv) in &data.dms {
-        for m in &conv.messages {
-            if let Some(a) = &m.attachment {
-                if needed.contains(&a.id) && !found.contains_key(&a.id) {
-                    found.insert(a.id.clone(),
-                        ("dm".to_string(), key.clone()));
-                }
-            }
-        }
-    }
-    for (key, p) in &data.profiles {
-        for (kind, url) in [("avatar", &p.avatar),
-                            ("banner", &p.banner)] {
-            if let Some(id) = url.as_deref()
-                .and_then(|u| u.strip_prefix("/uploads/"))
-            {
-                if needed.contains(id) && !found.contains_key(id) {
-                    found.insert(id.to_string(),
-                        (kind.to_string(), key.clone()));
-                }
-            }
-        }
-    }
     let mut changed = false;
-    for (id, (kind, context)) in found {
+    for id in needed {
+        let contexts = legacy_upload_contexts(data, &id);
+        let (kind, context) = match contexts.as_slice() {
+            [] => continue,
+            [(kind, context)] => (kind.clone(), context.clone()),
+            // vários contextos: não escolhe o mais permissivo
+            _ => ("ambiguous".to_string(), String::new()),
+        };
         if let Some(m) = data.uploads.get_mut(&id) {
             if m.context_kind != kind || m.context_id != context {
                 m.context_kind = kind;
@@ -9532,7 +10070,14 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
                 m.kind = want_kind.to_string();
                 changed = true;
             }
-            match want_context {
+            if m.context_kind == "ambiguous" {
+                // item 17: ambíguo continua ambíguo (fail-closed),
+                // mesmo com prefixo de avatar/banner no disco
+                if !m.context_id.is_empty() {
+                    m.context_id = String::new();
+                    changed = true;
+                }
+            } else { match want_context {
                 Some(ctx) => {
                     if m.context_kind != ctx {
                         m.context_kind = ctx.to_string();
@@ -9562,7 +10107,7 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
                         }
                     }
                 }
-            }
+            } }
             if m.uploader_id.len() > 128 {
                 m.uploader_id = String::new();
                 changed = true;
@@ -9727,7 +10272,10 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
             v.created_at = sane_timestamp(v.created_at, now);
             v.last_seen_at = sane_timestamp(v.last_seen_at, now);
         }
-        if data.device_secrets.len() > MAX_DEVICE_SECRETS {
+        if prune_device_secrets(data, now) {
+            changed = true;
+        }
+        if false {
             let mut entries: Vec<(String, i64)> = data.device_secrets.iter()
                 .map(|(k, v)| (k.clone(), v.last_seen_at)).collect();
             entries.sort_by_key(|(_, ts)| *ts);
@@ -10236,6 +10784,7 @@ async fn flush_save_inner(state: &SharedState, final_flush: bool) {
         let mut s = lock_std(&state.save_state);
         s.written_generation = s.written_generation.max(generation);
         s.writes += 1;
+        s.last_flush_ms = now_ms();
         s.next_retry_ms = 0;
         if s.generation == generation {
             s.dirty_since_ms = None;
@@ -10308,10 +10857,8 @@ async fn prune_runtime_maps(state: &SharedState) {
             mark_dirty(state);
         }
     }
-    lock_std(&state.auth_attempts).retain(|_, a| {
-        now - a.last_failure_ms < AUTH_WINDOW_MS
-            || a.blocked_until_ms > now || a.in_flight > 0
-    });
+    lock_std(&state.auth_attempts)
+        .retain(|_, a| auth_entry_keep(a, now));
     lock_std(&state.kicked).retain(|_, k| k.until_ms > now);
     lock_std(&state.backup_tokens)
         .retain(|_, expires| *expires > now);
@@ -10339,6 +10886,14 @@ async fn prune_runtime_maps(state: &SharedState) {
     lock_std(&state.signal_log)
         .retain(|_, (start, _, _)| now - *start < EVENT_RATE_WINDOW_MS);
     lock_std(&state.preview_room_last).retain(|_, t| now - *t < 60_000);
+    lock_std(&state.action_flood).retain(|_, slot| {
+        slot.retain(|t| now - *t < ACTION_FLOOD_WINDOW_MS);
+        !slot.is_empty()
+    });
+    lock_std(&state.new_identity_log).retain(|_, slot| {
+        slot.retain(|t| now - *t < 3_600_000);
+        !slot.is_empty()
+    });
     lock_std(&state.automod_flood).retain(|_, (msgs, pause)| {
         *pause > now || msgs.iter().any(|t| now - *t < 300_000)
     });
@@ -10370,6 +10925,39 @@ async fn prune_runtime_maps(state: &SharedState) {
 /// A escrita/fsync acontece fora do lock de dados: quem está
 /// conversando não espera o disco (item 44: serializa sob a trava
 /// em spawn_blocking, sem clone integral).
+/// Item 14: renovação periódica da credencial TURN p/ sessões
+/// autenticadas/nomeadas/não revogadas. Cliente que conhece
+/// ice_servers_updated troca a credencial das próximas
+/// conexões; cliente atual ignora o evento (parcial: a
+/// conexão WebRTC já aberta mantém a allocation até expirar,
+/// e a próxima entrada/voz pega credencial fresca no welcome).
+async fn maybe_broadcast_turn_renewal(state: &SharedState) {
+    if state.turn_secret.is_none() || state.turn_url.is_none() {
+        return;
+    }
+    let now = now_ms();
+    {
+        let mut last = lock_std(&state.last_turn_broadcast_ms);
+        if *last != 0 && now - *last < TURN_RENEWAL_INTERVAL_MS {
+            return;
+        }
+        *last = now;
+    }
+    let payload = serde_json::json!({
+        "event": "ice_servers_updated",
+        "ice_servers": ice_servers_for_session(state),
+    }).to_string();
+    let revoked = lock_std(&state.revoked_clients).clone();
+    let clients = state.clients.lock().await;
+    for c in clients.values() {
+        if !c.presence.name.is_empty()
+            && !revoked.contains(&c.presence.id)
+        {
+            let _ = c.sender().enqueue(payload.clone());
+        }
+    }
+}
+
 async fn save_loop(state: SharedState) {
     loop {
         tokio::select! {
@@ -10385,11 +10973,13 @@ async fn save_loop(state: SharedState) {
         // quem esta ocioso na voz/lendo (varredura ~500 ms)
         expire_invite_sessions(&state).await;
         prune_runtime_maps(&state).await;
+        maybe_broadcast_turn_renewal(&state).await;
         let due = {
             let s = lock_std(&state.save_state);
             let now = now_ms();
             now >= s.next_retry_ms
-                && save_due(s.dirty_since_ms, s.flush_now, now)
+                && save_due_at(
+                    s.dirty_since_ms, s.flush_now, now, s.last_flush_ms)
         };
         if due {
             flush_save(&state).await;
@@ -15530,6 +16120,8 @@ async fn disconnect_identity(
     user_id: &str,
     notice: String,
 ) -> usize {
+    // item 14: token/cookie de anexo da identidade cai junto
+    purge_upload_sessions_for(state, name, user_id);
     let notice: Arc<String> = Arc::new(notice);
     let mut targets: Vec<(String, SenderParts)> = Vec::new();
     let mut target_names: Vec<String> = vec![name.to_string()];
@@ -15596,6 +16188,7 @@ async fn disconnect_identity(
 /// já entra sem código — ou define um novo). Sessões de dono com o mesmo
 /// apelido ficam (o dono resgatando o próprio código não se derruba).
 async fn disconnect_name(state: &SharedState, name: &str, notice: String) -> usize {
+    purge_upload_sessions_for(state, name, "");
     let notice: Arc<String> = Arc::new(notice);
     let key = profile_key(name);
     let mut targets: Vec<(String, SenderParts)> = Vec::new();
@@ -16465,6 +17058,381 @@ const ICON_512: &[u8] = include_bytes!("../web/icon-512.png");
 const ICON_MASKABLE: &[u8] = include_bytes!("../web/icon-maskable-512.png");
 const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../web/apple-touch-icon.png");
 
+/// Payload inicial (pos-2.34.1 item 19): os comentarios da fonte
+/// sao ~103 KB do gzip (app.js ~79 KB, style.css ~23 KB) e iam
+/// p/ todo celular atras do tunel. A fonte continua comentada no
+/// repositorio; o servidor serve app.js/style.css/sw.js com
+/// comentarios e indentacao removidos UMA vez (cacheado), sem
+/// tocar string/template/regex (lexer proprio, com fallback p/
+/// o original se algo nao fechar). Gzip + immutable ja existiam;
+/// isto corta o que o gzip nao conseguia espremer.
+fn strip_js_comments(src: &str) -> Option<String> {
+    #[derive(PartialEq, Clone, Copy)]
+    enum St { Normal, Single, Double, Template, Regex, RegexClass }
+    #[derive(PartialEq, Clone, Copy)]
+    enum Last { Start, Operand, Operator }
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut st = St::Normal;
+    let mut last = Last::Start;
+    // Profundidade de chaves de cada ${ } aberto em template.
+    let mut tpl_stack: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    let peek = |chars: &Vec<char>, i: usize| -> char {
+        chars.get(i).copied().unwrap_or('\0')
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        match st {
+            St::Single | St::Double => {
+                out.push(c);
+                if c == '\\' && i + 1 < chars.len() {
+                    out.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if (st == St::Single && c == '\'')
+                    || (st == St::Double && c == '"') {
+                    st = St::Normal;
+                    last = Last::Operand;
+                }
+                i += 1;
+            }
+            St::Template => {
+                if c == '\\' && i + 1 < chars.len() {
+                    out.push(c);
+                    out.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if c == '`' {
+                    out.push(c);
+                    st = St::Normal;
+                    last = Last::Operand;
+                    i += 1;
+                    continue;
+                }
+                if c == '$' && peek(&chars, i + 1) == '{' {
+                    out.push('$');
+                    out.push('{');
+                    tpl_stack.push(0);
+                    st = St::Normal;
+                    last = Last::Operator;
+                    i += 2;
+                    continue;
+                }
+                out.push(c);
+                i += 1;
+            }
+            St::Regex | St::RegexClass => {
+                out.push(c);
+                if c == '\\' && i + 1 < chars.len() {
+                    out.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if st == St::Regex && c == '[' {
+                    st = St::RegexClass;
+                } else if st == St::RegexClass && c == ']' {
+                    st = St::Regex;
+                } else if st == St::Regex && c == '/' {
+                    // flags
+                    i += 1;
+                    while i < chars.len()
+                        && chars[i].is_ascii_alphabetic() {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                    st = St::Normal;
+                    last = Last::Operand;
+                    continue;
+                } else if c == '\n' {
+                    return None; // regex nao fecha na linha: fallback
+                }
+                i += 1;
+            }
+            St::Normal => {
+                // Comentarios fora.
+                if c == '/' && peek(&chars, i + 1) == '/' {
+                    i += 2;
+                    while i < chars.len() && chars[i] != '\n' {
+                        i += 1;
+                    }
+                    continue; // o \n e tratado no proximo giro
+                }
+                if c == '/' && peek(&chars, i + 1) == '*' {
+                    let mut newlines = 0usize;
+                    i += 2;
+                    let mut closed = false;
+                    while i < chars.len() {
+                        if chars[i] == '\n' { newlines += 1; }
+                        if chars[i] == '*'
+                            && peek(&chars, i + 1) == '/' {
+                            closed = true;
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !closed { return None; }
+                    if newlines > 0 {
+                        if !out.ends_with('\n') && !out.is_empty() {
+                            out.push('\n');
+                        }
+                    } else if !out.ends_with([' ', '\n', '\t'])
+                        && !out.is_empty() {
+                        out.push(' ');
+                    }
+                    continue;
+                }
+                if c == '\n' {
+                    if !out.ends_with('\n') && !out.is_empty() {
+                        // sem espaco pendurado antes do \n
+                        while out.ends_with([' ', '\t']) {
+                            out.pop();
+                        }
+                        out.push('\n');
+                    }
+                    i += 1;
+                    continue;
+                }
+                if c == ' ' || c == '\t' || c == '\r' {
+                    // indentacao e espacos repetidos: um so, e
+                    // nenhum no comeco da linha/antes do \n.
+                    let mut j = i;
+                    while j < chars.len()
+                        && matches!(chars[j], ' ' | '\t' | '\r') {
+                        j += 1;
+                    }
+                    let next = peek(&chars, j);
+                    if !out.is_empty() && !out.ends_with(['\n', ' '])
+                        && next != '\n' && next != '\0' {
+                        out.push(' ');
+                    }
+                    i = j;
+                    continue;
+                }
+                if c == '\'' || c == '"' {
+                    out.push(c);
+                    st = if c == '\'' { St::Single } else { St::Double };
+                    i += 1;
+                    continue;
+                }
+                if c == '`' {
+                    out.push(c);
+                    st = St::Template;
+                    i += 1;
+                    continue;
+                }
+                if c == '/' {
+                    if last == Last::Operand {
+                        // divisao (ou /=)
+                        out.push(c);
+                        i += 1;
+                        if peek(&chars, i) == '=' {
+                            out.push('=');
+                            i += 1;
+                        }
+                        last = Last::Operator;
+                    } else {
+                        out.push(c);
+                        st = St::Regex;
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c.is_alphabetic() || c == '_' || c == '$' {
+                    let start = i;
+                    while i < chars.len()
+                        && (chars[i].is_alphanumeric()
+                            || chars[i] == '_' || chars[i] == '$') {
+                        i += 1;
+                    }
+                    let word: String =
+                        chars[start..i].iter().collect();
+                    out.push_str(&word);
+                    // Propriedade com nome de palavra-chave
+                    // (map.delete) e operando, nao operador.
+                    last = if out.trim_end().ends_with('.') {
+                        Last::Operand
+                    } else { match word.as_str() {
+                        "return" | "typeof" | "case" | "delete"
+                        | "void" | "in" | "of" | "instanceof"
+                        | "new" | "throw" | "else" | "do"
+                        | "yield" | "await" => Last::Operator,
+                        _ => Last::Operand,
+                    } };
+                    continue;
+                }
+                if c.is_ascii_digit() {
+                    while i < chars.len()
+                        && (chars[i].is_alphanumeric()
+                            || chars[i] == '.' || chars[i] == '_') {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                    last = Last::Operand;
+                    continue;
+                }
+                // Pontuacao.
+                if c == '{' {
+                    if let Some(top) = tpl_stack.last_mut() {
+                        *top += 1;
+                    }
+                    out.push(c);
+                    last = Last::Operator;
+                    i += 1;
+                    continue;
+                }
+                if c == '}' {
+                    if let Some(top) = tpl_stack.last_mut() {
+                        if *top == 0 {
+                            tpl_stack.pop();
+                            out.push(c);
+                            st = St::Template;
+                            i += 1;
+                            continue;
+                        }
+                        *top -= 1;
+                    }
+                    out.push(c);
+                    last = Last::Operand;
+                    i += 1;
+                    continue;
+                }
+                out.push(c);
+                last = match c {
+                    ')' | ']' => Last::Operand,
+                    _ => Last::Operator,
+                };
+                // ++/-- posfixo e operando p/ a proxima barra.
+                if (c == '+' || c == '-')
+                    && peek(&chars, i + 1) == c {
+                    out.push(c);
+                    i += 1;
+                    last = Last::Operand;
+                }
+                i += 1;
+            }
+        }
+    }
+    if st != St::Normal || !tpl_stack.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Idem p/ CSS: comentario fora, indentacao/espaco repetido
+/// colapsado (um espaco fica: seletor descendente e calc()
+/// precisam), string intacta.
+fn strip_css_comments(src: &str) -> Option<String> {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            out.push(c);
+            if c == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == q { quote = None; }
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            quote = Some(c);
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            let mut closed = false;
+            let mut newline = false;
+            while i < chars.len() {
+                if chars[i] == '\n' { newline = true; }
+                if chars[i] == '*'
+                    && chars.get(i + 1) == Some(&'/') {
+                    closed = true;
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed { return None; }
+            if newline {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            } else if !out.is_empty()
+                && !out.ends_with([' ', '\n']) {
+                out.push(' ');
+            }
+            continue;
+        }
+        if c == '\n' {
+            if !out.is_empty() && !out.ends_with('\n') {
+                while out.ends_with([' ', '\t']) { out.pop(); }
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(c, ' ' | '\t' | '\r') {
+            let mut j = i;
+            while j < chars.len()
+                && matches!(chars[j], ' ' | '\t' | '\r') {
+                j += 1;
+            }
+            let next = chars.get(j).copied().unwrap_or('\0');
+            if !out.is_empty() && !out.ends_with(['\n', ' '])
+                && next != '\n' && next != '\0' {
+                out.push(' ');
+            }
+            i = j;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    if quote.is_some() { return None; }
+    Some(out)
+}
+
+fn stripped_asset(
+    raw: &'static [u8],
+    strip: fn(&str) -> Option<String>,
+) -> Vec<u8> {
+    let text = String::from_utf8_lossy(raw);
+    match strip(&text) {
+        Some(min) if min.len() < raw.len() => min.into_bytes(),
+        _ => raw.to_vec(),
+    }
+}
+fn app_js_bytes() -> &'static [u8] {
+    static APP: std::sync::OnceLock<Vec<u8>> =
+        std::sync::OnceLock::new();
+    APP.get_or_init(|| stripped_asset(APP_JS, strip_js_comments))
+        .as_slice()
+}
+fn style_css_bytes() -> &'static [u8] {
+    static CSS: std::sync::OnceLock<Vec<u8>> =
+        std::sync::OnceLock::new();
+    CSS.get_or_init(|| stripped_asset(STYLE_CSS, strip_css_comments))
+        .as_slice()
+}
+fn service_worker_bytes() -> &'static [u8] {
+    static SW: std::sync::OnceLock<Vec<u8>> =
+        std::sync::OnceLock::new();
+    SW.get_or_init(|| {
+        stripped_asset(SERVICE_WORKER, strip_js_comments)
+    }).as_slice()
+}
+
 /// Fingerprint do conteúdo (item 19): o mesmo FNV-1a do ETag, em
 /// hex. URL com ?v=<fingerprint> (ou /assets/<fingerprint>/...)
 /// pode ser cacheada p/ sempre (immutable): conteúdo novo tem
@@ -16518,8 +17486,8 @@ fn index_html_bytes() -> &'static [u8] {
     INDEX.get_or_init(|| {
         let html = String::from_utf8_lossy(INDEX_HTML);
         rewrite_index_asset_refs(&html, &[
-            ("app.js", APP_JS),
-            ("style.css", STYLE_CSS),
+            ("app.js", app_js_bytes()),
+            ("style.css", style_css_bytes()),
             ("logo.png", LOGO_PNG),
             ("apple-touch-icon.png", APPLE_TOUCH_ICON),
         ]).into_bytes()
@@ -16531,8 +17499,8 @@ fn index_html_bytes() -> &'static [u8] {
 /// sem versão (o ?v= nele já é aceito na rota normal).
 fn asset_by_name(name: &str) -> Option<(&'static str, &'static [u8])> {
     Some(match name {
-        "app.js" => ("text/javascript; charset=utf-8", APP_JS),
-        "style.css" => ("text/css; charset=utf-8", STYLE_CSS),
+        "app.js" => ("text/javascript; charset=utf-8", app_js_bytes()),
+        "style.css" => ("text/css; charset=utf-8", style_css_bytes()),
         "logo.png" => ("image/png", LOGO_PNG),
         "rnnoise-worklet.js" =>
             ("text/javascript; charset=utf-8", RNNOISE_WORKLET),
@@ -16760,12 +17728,12 @@ async fn app_js(
     headers: HeaderMap, uri: axum::http::Uri,
 ) -> axum::response::Response {
     versioned_asset(&headers, &uri,
-        "text/javascript; charset=utf-8", APP_JS)
+        "text/javascript; charset=utf-8", app_js_bytes())
 }
 async fn style_css(
     headers: HeaderMap, uri: axum::http::Uri,
 ) -> axum::response::Response {
-    versioned_asset(&headers, &uri, "text/css; charset=utf-8", STYLE_CSS)
+    versioned_asset(&headers, &uri, "text/css; charset=utf-8", style_css_bytes())
 }
 async fn logo_png(
     headers: HeaderMap, uri: axum::http::Uri,
@@ -16785,7 +17753,7 @@ async fn service_worker(headers: HeaderMap) -> axum::response::Response {
     asset_response(
         &headers,
         "text/javascript; charset=utf-8",
-        SERVICE_WORKER,
+        service_worker_bytes(),
     )
 }
 // RNNoise local (supressão de ruído forte): worklet + WASM embutidos,
@@ -17245,6 +18213,87 @@ fn push_post_curl(endpoint: &str, headers: &[(String, String)], body: &[u8]) -> 
 
 /// Envia um push para todos os aparelhos de um apelido. Inscrição morta
 /// (404/410 do serviço) é removida. Devolve quantos aparelhos aceitaram.
+/// Item 16 (pós-2.34.1): contexto p/ reconferir a autorização
+/// do push o mais tarde possível (antes de preparar cada
+/// aparelho e de novo antes de disparar cada lote): canal
+/// privatizado/cargo removido/silêncio/inscrição cortada
+/// entre montar os alvos e enviar não entrega a prévia.
+#[derive(Clone)]
+struct PushSendGuard {
+    channel_id: Option<String>,
+    author: String,
+    require_offline: bool,
+}
+
+async fn push_still_allowed(
+    state: &SharedState,
+    name: &str,
+    sub: &PushSub,
+    owner_only: bool,
+    guard: Option<&PushSendGuard>,
+) -> bool {
+    let key = profile_key(name);
+    {
+        let data = state.data.lock().await;
+        if data.bans.iter().any(|b| profile_key(&b.name) == key) {
+            return false;
+        }
+        // inscrição ainda é exatamente esta (corte/reinscrição
+        // no meio invalida o clone montado antes)
+        let still = data.push_subs.get(&key)
+            .map(|list| list.iter().any(|cur| {
+                cur.endpoint == sub.endpoint
+                    && cur.p256dh == sub.p256dh
+                    && cur.auth == sub.auth
+                    && cur.user_id == sub.user_id
+                    && cur.owner_proven == sub.owner_proven
+            }))
+            .unwrap_or(false);
+        if !still {
+            return false;
+        }
+        if owner_only
+            && (!sub.owner_proven || !is_known_owner_name(&data, name))
+        {
+            return false;
+        }
+        if let Some(guard) = guard {
+            if !push_allowed(
+                data.notify_prefs.get(&key),
+                guard.channel_id.as_deref(), &guard.author, true)
+            {
+                return false;
+            }
+            if let Some(channel_id) = &guard.channel_id {
+                let Some(chan) = data.channels.iter()
+                    .find(|c| &c.id == channel_id)
+                else {
+                    return false;
+                };
+                let by_role = can_view_channel(&data, chan, name, false);
+                let owner_device = owner_only && chan.private
+                    && sub.owner_proven
+                    && is_known_owner_name(&data, name);
+                if !by_role && !owner_device {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(guard) = guard {
+        if guard.require_offline {
+            let clients = state.clients.lock().await;
+            if clients.values().any(|c| {
+                !c.presence.name.is_empty()
+                    && profile_key(&c.presence.name) == key
+            }) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 async fn send_push_to_name(
     state: &SharedState,
     name: &str,
@@ -17253,12 +18302,13 @@ async fn send_push_to_name(
     tag: &str,
     url: &str,
 ) -> usize {
-    send_push_to_name_filtered(state, name, title, body_text, tag, url, false)
-        .await
+    send_push_to_name_filtered(
+        state, name, title, body_text, tag, url, false, None).await
 }
 /// owner_only=true: so aparelhos inscritos em sessao de dono
 /// provada recebem (item 15: previa de canal privado pelo
 /// privilegio de dono nao vai p/ inscricao comum do mesmo apelido).
+#[allow(clippy::too_many_arguments)]
 async fn send_push_to_name_filtered(
     state: &SharedState,
     name: &str,
@@ -17267,6 +18317,7 @@ async fn send_push_to_name_filtered(
     tag: &str,
     url: &str,
     owner_only: bool,
+    guard: Option<&PushSendGuard>,
 ) -> usize {
     let key = profile_key(name);
     let subs: Vec<PushSub> = {
@@ -17310,7 +18361,7 @@ async fn send_push_to_name_filtered(
     while index < subs.len() {
         let mut stop_after_lote = false;
         type Job = (
-            String,
+            PushSub,
             tokio::sync::OwnedSemaphorePermit,
             Vec<(String, String)>,
             Vec<u8>,
@@ -17319,6 +18370,12 @@ async fn send_push_to_name_filtered(
         while index < subs.len() && jobs.len() < PUSH_MAX_CONCURRENT {
             let sub = &subs[index];
             index += 1;
+            // item 16: reconfere antes de preparar este aparelho
+            if !push_still_allowed(state, name, sub, owner_only, guard)
+                .await
+            {
+                continue;
+            }
             // valida ANTES de consumir vaga/orçamento: inscrição
             // morta/inválida não queima o teto por minuto de quem
             // tem aparelho válido esperando no mesmo lote
@@ -17373,7 +18430,7 @@ async fn send_push_to_name_filtered(
                 ("Urgency".to_string(), "high".to_string()),
                 ("Topic".to_string(), tag.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(32).collect()),
             ];
-            jobs.push((sub.endpoint.clone(), permit, headers, body));
+            jobs.push((sub.clone(), permit, headers, body));
         }
         if jobs.is_empty() {
             if stop_after_lote {
@@ -17381,8 +18438,18 @@ async fn send_push_to_name_filtered(
             }
             continue;
         }
+        // item 16: reconfere de novo imediatamente antes do lote
+        let mut checked_jobs: Vec<Job> = Vec::new();
+        for job in jobs {
+            if push_still_allowed(state, name, &job.0, owner_only, guard)
+                .await
+            {
+                checked_jobs.push(job);
+            }
+        }
         let mut tasks = tokio::task::JoinSet::new();
-        for (endpoint, permit, headers, body) in jobs {
+        for (sub, permit, headers, body) in checked_jobs {
+            let endpoint = sub.endpoint.clone();
             tasks.spawn(async move {
                 // a vaga global vale durante o curl inteiro
                 let _permit = permit;
@@ -17637,8 +18704,14 @@ fn maybe_push(
                 Some(id) => push_dest_url_channel(id),
                 None => push_dest_url_dm(&author),
             };
-            delivered =
-                send_push_to_name(&state, &name, &title, &body_text, &tag, &url).await;
+            let guard = PushSendGuard {
+                channel_id: channel_id.clone(),
+                author: author.clone(),
+                require_offline: true,
+            };
+            delivered = send_push_to_name_filtered(
+                &state, &name, &title, &body_text, &tag, &url,
+                false, Some(&guard)).await;
         }
         // agrupamento só fica gravado se entregou para alguém
         let mut last = lock_std(&state.push_last);
@@ -17702,9 +18775,14 @@ fn maybe_push_many(
                             Some(&channel_id), &author, true)
                 && !online.contains(&profile_key(&name))
             {
+                let guard = PushSendGuard {
+                    channel_id: Some(channel_id.clone()),
+                    author: author.clone(),
+                    require_offline: true,
+                };
                 delivered = send_push_to_name_filtered(
                     &state, &name, &title, &body, &tag, &url,
-                    owner_only).await;
+                    owner_only, Some(&guard)).await;
             }
             let mut last = lock_std(&state.push_last);
             push_group_finish(&mut last, &key, reserved_at, delivered);
@@ -17976,6 +19054,9 @@ struct UploadIdentity {
     device_fingerprint: String,
     /// hash do convite usado como senha ("" = senha/sem senha)
     invite_hash: String,
+    /// itens 8/9: user_id com segredo provado + par conhecido
+    /// (balde por aparelho em vez do agregado global/PIN)
+    device_bypass: Option<String>,
 }
 
 /// Recusa do commit do upload, se algo revogou desde a identidade.
@@ -18118,6 +19199,7 @@ async fn upload_identity(
     let mut proven_pin_hash = String::new();
     let mut proven_device_hash = String::new();
     let mut device_proven = false;
+    let mut device_bypass: Option<String> = None;
     let mut pin_proven = false;
     let name = sanitize_name(&pct_decode(&header_str(headers, "x-fst-name")))
         .ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "Apelido inválido."))?;
@@ -18138,14 +19220,19 @@ async fn upload_identity(
     // Sem registro ainda, o hello é quem reivindica/emite; aqui só
     // não confiamos no user_id para nada além do anti-spam/banimento.
     {
-        let stored = {
+        let given_secret = header_str(headers, "x-fst-device-secret");
+        let (stored, bypass) = {
             let data = state.data.lock().await;
-            data.device_secrets.get(&user_id).map(|d| d.hash.clone())
+            (
+                data.device_secrets.get(&user_id).map(|d| d.hash.clone()),
+                device_bypass_user_id(&data, &name, &user_id, &given_secret),
+            )
         };
         if let Some(hash) = stored {
-            let given = header_str(headers, "x-fst-device-secret");
+            let given = given_secret;
             proven_device_hash = hash.clone();
             device_proven = true;
+            device_bypass = bypass;
             if !verify_device_secret(&hash, &given) {
                 return Err(json_error(
                     StatusCode::UNAUTHORIZED,
@@ -18162,7 +19249,8 @@ async fn upload_identity(
                 "Este servidor tem senha de entrada. Entre de novo pelo app e tente outra vez."));
         }
         // item 3: reserva antes de conferir (lote paralelo não fura)
-        let reservation = match auth_reserve(state, &key, now_ms()) {
+        let reservation = match auth_reserve_ex(
+            state, &key, now_ms(), device_bypass.as_deref()) {
             Ok(r) => r,
             Err(retry) => return Err(json_error(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -18220,7 +19308,8 @@ async fn upload_identity(
             return Err(json_error(StatusCode::UNAUTHORIZED,
                 "Seu apelido tem código pessoal. Entre de novo pelo app e tente outra vez."));
         }
-        let reservation = match auth_reserve(state, &key, now_ms()) {
+        let reservation = match auth_reserve_ex(
+            state, &key, now_ms(), device_bypass.as_deref()) {
             Ok(r) => r,
             Err(retry) => return Err(json_error(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -18323,6 +19412,7 @@ async fn upload_identity(
         device_fingerprint: hex_encode(
             &sha256(proven_device_hash.as_bytes())),
         invite_hash,
+        device_bypass,
     })
 }
 
@@ -18997,7 +20087,16 @@ async fn upload_server_icon(
     if given.is_empty() {
         return json_error(StatusCode::UNAUTHORIZED, "Digite a senha de dono.");
     }
-    let reservation = match auth_reserve(&state, &key, now_ms()) {
+    let dono_device_bypass = {
+        let data = state.data.lock().await;
+        if is_known_owner_name(&data, &name) {
+            identity.device_bypass.clone()
+        } else {
+            None
+        }
+    };
+    let reservation = match auth_reserve_ex(
+        &state, &key, now_ms(), dono_device_bypass.as_deref()) {
         Ok(r) => r,
         Err(retry) => return json_error(StatusCode::TOO_MANY_REQUESTS,
             &format!("Muitas tentativas de senha de dono. Aguarde {}s.", retry)),
@@ -19254,6 +20353,22 @@ fn prune_upload_sessions(
     }
 }
 
+/// Item 14: revogação/reset/kick/ban apaga token+cookie de
+/// anexo da identidade na hora (fingerprint/época já
+/// invalidava na conferência; isto tira o resíduo do mapa).
+fn purge_upload_sessions_for(
+    state: &SharedState,
+    name: &str,
+    user_id: &str,
+) {
+    for map in [&state.upload_sessions, &state.upload_session_tokens] {
+        lock_std(map).retain(|_, sess| {
+            !(profile_key(&sess.name) == profile_key(name)
+                || (!user_id.is_empty() && sess.user_id == user_id))
+        });
+    }
+}
+
 /// Token de uso único p/ o cliente trocar pelo cookie de anexo.
 /// Só o hash fica guardado; vale UPLOAD_SESSION_TOKEN_TTL_MS.
 async fn issue_upload_session_token(
@@ -19345,6 +20460,61 @@ fn upload_session_still_valid(
     true
 }
 
+/// Item 18 (pós-2.34.1): Secure do cookie de anexo sem confiar
+/// no Origin sozinho. Liga quando: X-Forwarded-Proto https de
+/// proxy confiável; Host é o link publicado (túnel HTTPS por
+/// construção, mesmo sem Origin); ou Origin https com host
+/// igual ao Host, host exato permitido não-local e peer
+/// loopback/proxy confiável. Localhost/IP privado em HTTP
+/// local continua sem Secure (não quebra anexo local).
+fn upload_cookie_secure(
+    state: &SharedState,
+    peer: IpAddr,
+    headers: &HeaderMap,
+) -> bool {
+    if forwarded_proto_https(state, Some(peer), headers) {
+        return true;
+    }
+    let Some((host, _)) = headers.get(header::HOST)
+        .and_then(|v| v.to_str().ok()).and_then(split_authority)
+    else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_string();
+    if published_link_host().as_deref() == Some(host.as_str()) {
+        return true;
+    }
+    let local_host = host == "localhost"
+        || host.ends_with(".localhost")
+        || host.parse::<IpAddr>().map(|ip| {
+            ip.is_loopback()
+                || match ip {
+                    IpAddr::V4(v4) =>
+                        v4.is_private() || v4.is_link_local(),
+                    IpAddr::V6(v6) => v6.is_unique_local()
+                        || v6.is_unicast_link_local(),
+                }
+        }).unwrap_or(false);
+    if local_host
+        || !(peer.is_loopback() || peer_is_trusted_proxy(peer))
+        || !host_allowed(&host, &allowed_hosts_now())
+    {
+        return false;
+    }
+    let origin = header_str(headers, "origin");
+    let Some(authority) = origin.trim().strip_prefix("https://") else {
+        return false;
+    };
+    if authority.contains('/') {
+        return false;
+    }
+    split_authority(authority)
+        .map(|(origin_host, _)| {
+            origin_host.trim_end_matches('.') == host
+        })
+        .unwrap_or(false)
+}
+
 fn upload_cookie_value(headers: &HeaderMap) -> String {
     let raw = header_str(headers, "cookie");
     for part in raw.split(';') {
@@ -19414,15 +20584,10 @@ async fn upload_session_exchange(
         map.insert(
             hex_encode(&sha256(cookie_value.as_bytes())), session);
     }
-    // Item 21 (pós-2.23.0): X-Forwarded-Proto só vale atrás de
-    // proxy confiável (FST_TRUST_PROXY=1), igual ao HSTS — sem isso
-    // qualquer cliente forjava o cabeçalho e decidia o Secure do
-    // próprio cookie. Origin https continua valendo: é o navegador
-    // atestando o esquema da página (túnel Cloudflare chega em
-    // loopback sem trust_proxy e o cookie precisa do Secure).
-    let https = forwarded_proto_https(&state, Some(peer.ip()), &headers)
-        || header_str(&headers, "origin")
-            .to_lowercase().starts_with("https://");
+    // Item 18: Secure sem confiar no Origin sozinho (ver
+    // upload_cookie_secure) — túnel conhecido liga mesmo sem
+    // Origin; localhost/IP privado HTTP não liga.
+    let https = upload_cookie_secure(&state, peer.ip(), &headers);
     let cookie = format!(
         "fst_upload_session={}; HttpOnly; SameSite=Lax; Path=/uploads; \
          Max-Age={}{}",
@@ -19558,42 +20723,45 @@ fn upload_authorized(
             });
             referenced || mine
         }
-        // legado sem contexto: vale a referência atual, se houver.
-        // Varredura de perfis só p/ kind de perfil: anexo de
-        // chat/DM legado não paga O(perfis) a cada download (e
-        // perfil apontando p/ anexo de chat não libera o anexo).
-        _ => {
-            if matches!(meta.kind.as_str(), "avatar" | "banner")
-                && profile_referenced()
-            {
-                return true;
+        // Item 17: legado sem contexto ou ambíguo — coleta TODAS
+        // as referências (determinístico) e exige autorização
+        // para todas. Referência em canal público não libera
+        // anexo que também está em DM/canal privado.
+        _ => { // "ambiguous" e legado sem contexto
+            let contexts = legacy_upload_contexts(data, &meta.id);
+            if contexts.is_empty() {
+                return mine || session.is_owner;
             }
-            for (channel_id, list) in &data.messages {
-                if list.iter().any(|m| {
-                    m.attachment.as_ref()
-                        .map(|a| a.id == meta.id).unwrap_or(false)
-                }) {
-                    return match data.channels.iter()
-                        .find(|c| &c.id == channel_id)
-                    {
-                        Some(ch) => can_view_channel(
-                            data, ch, &session.name, session.is_owner),
-                        // canal sumido: idem acima (item 22)
-                        None => mine || session.is_owner,
-                    };
+            contexts.iter().all(|(kind, context_id)| {
+                match kind.as_str() {
+                    "avatar" | "banner" => {
+                        // perfil referenciando: visível a sessão
+                        // autenticada, como avatar/banner normal
+                        data.profiles.get(context_id).map(|p| {
+                            p.avatar.as_deref() == Some(url.as_str())
+                                || p.banner.as_deref()
+                                    == Some(url.as_str())
+                        }).unwrap_or(false) || mine || session.is_owner
+                    }
+                    "channel" => {
+                        match data.channels.iter()
+                            .find(|c| &c.id == context_id)
+                        {
+                            Some(ch) => can_view_channel(
+                                data, ch, &session.name,
+                                session.is_owner),
+                            None => mine || session.is_owner,
+                        }
+                    }
+                    "dm" => data.dms.get(context_id)
+                        .map(|conv| conv.participants.iter().any(|p| {
+                            profile_key(p)
+                                == profile_key(&session.name)
+                        }))
+                        .unwrap_or(false),
+                    _ => false,
                 }
-            }
-            for conv in data.dms.values() {
-                if conv.messages.iter().any(|m| {
-                    m.attachment.as_ref()
-                        .map(|a| a.id == meta.id).unwrap_or(false)
-                }) {
-                    return conv.participants.iter().any(|p| {
-                        profile_key(p) == profile_key(&session.name)
-                    });
-                }
-            }
-            mine || session.is_owner
+            })
         }
     }
 }
@@ -20185,6 +21353,9 @@ struct Session {
     event_rates: HashMap<&'static str, std::collections::VecDeque<i64>>,
     /// já avisou do limite nesta janela (não vira flood de avisos)
     rate_warned_at_ms: i64,
+    /// item 33: último aviso de voice_state recusado (log/erro
+    /// limitado; estado sem mudança nem difunde presença)
+    last_voice_state_log_ms: i64,
 }
 
 /// Categoria e teto de eventos por janela (10s) por sessão.
@@ -20194,8 +21365,14 @@ fn event_rate_limit(event: &str) -> (&'static str, u32) {
     match event {
         "signal" => ("signal", 600),
         "typing" | "dm_typing" => ("typing", 60),
-        "voice_state" | "watch_state" | "screen_preview"
+        // item 33: voice_state tem categoria própria e teto menor
+        // (60/10s por sessão; agregado IP = 6x) em vez de dividir
+        // 200/10s com watch/preview/game. Uso normal (mute/deafen/
+        // câmera/tela) fica ordens abaixo; flood coalesce no handler.
+        "voice_state" => ("voice_state", 60),
+        "watch_state" | "screen_preview"
         | "game_presence" => ("presence", 200),
+        "request_ice_servers" => ("ice", 12),
         "ping" => ("ping", 40),
         "message" | "dm_message" | "edit_message" | "dm_edit_message"
         | "delete_message" | "dm_delete_message" | "reaction"
@@ -20313,6 +21490,72 @@ fn ip_msg_reserve(
     }
     slot.push_back(now);
     true
+}
+
+/// Item 13 (pós-2.34.1): teto dedicado de editar/apagar/
+/// reagir por identidade (apelido+user_id): 40 em 10s. Uso
+/// normal (reagir rápido, corrigir texto) não encosta; o
+/// broadcast sustentado de ~12/s cai p/ no máximo 4/s aqui,
+/// e ainda passa pelo teto agregado de mensagens do IP e
+/// pela pausa anti-flood do automod.
+fn action_flood_reserve(
+    log: &mut HashMap<String, std::collections::VecDeque<i64>>,
+    key: &str,
+    now: i64,
+) -> bool {
+    if log.len() > 512 {
+        log.retain(|_, slot| {
+            slot.retain(|t| now - *t < ACTION_FLOOD_WINDOW_MS);
+            !slot.is_empty()
+        });
+    }
+    let slot = log.entry(key.to_string()).or_default();
+    while slot.front()
+        .map(|t| now - *t >= ACTION_FLOOD_WINDOW_MS)
+        .unwrap_or(false)
+    {
+        slot.pop_front();
+    }
+    if slot.len() >= ACTION_FLOOD_LIMIT {
+        return false;
+    }
+    slot.push_back(now);
+    true
+}
+
+/// Item 13: guarda antes de editar/apagar/reagir (canal e
+/// DM). Pausa anti-flood vigente barra; reserva no teto
+/// dedicado e no agregado de mensagens do IP (dono isento,
+/// como postar). Some = recusa p/ mostrar. O sucesso ainda
+/// conta no automod via flood_after_accepted (quem chama).
+fn action_flood_block(state: &SharedState, s: &Session) -> Option<String> {
+    if s.is_owner {
+        return None;
+    }
+    let now = now_ms();
+    let flood_pause = {
+        let map = lock_std(&state.automod_flood);
+        let key = format!("{}\n{}", profile_key(&s.name), s.user_id);
+        map.get(&key).map(|(_, pause)| *pause).unwrap_or(0)
+            .max(s.flood_pause_until_ms)
+    };
+    if flood_pause > now {
+        return Some(format!(
+            "🐌 Automod: pausa anti-flood por mais {} segundo(s).",
+            ((flood_pause - now) + 999) / 1000
+        ));
+    }
+    let key = format!("{}\n{}", profile_key(&s.name), s.user_id);
+    if !action_flood_reserve(&mut lock_std(&state.action_flood), &key, now) {
+        return Some(
+            "Calma aí! Muitas edições/reações seguidas — espere um instante."
+                .to_string());
+    }
+    if !ip_msg_reserve(&mut lock_std(&state.ip_msg_log), &s.ip, now) {
+        return Some(
+            "Calma aí! Muitas mensagens seguidas desta rede.".to_string());
+    }
+    None
 }
 
 /// Decisão da guarda de quadros (item 2, pós-2.23.0).
@@ -20648,6 +21891,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
             flood_pause_until_ms: 0,
             event_rates: HashMap::new(),
             rate_warned_at_ms: 0,
+            last_voice_state_log_ms: 0,
         };
         // item 2 (pós-2.23.0): guarda de quadros desta conexão
         let mut frame_guard = FrameGuard::default();
@@ -21381,6 +22625,9 @@ async fn handle_invite_revoke(state: &SharedState, s: &Session, v: &serde_json::
             // Revogar DE NOVO tenta de novo: quem entrou/reconectou
             // depois da primeira revogação também cai (antes a
             // segunda revogação era no-op e a sessão escapava).
+            for bound_id in &bound {
+                purge_upload_sessions_for(state, "", bound_id);
+            }
             {
                 let notice = serde_json::json!({
                     "event": "session_revoked",
@@ -21424,7 +22671,13 @@ fn register_hello_arrival(
     now: i64,
     first_time: bool,
     is_owner: bool,
-) -> (Option<ChatMessage>, LoginEntry) {
+    persist_identity: bool,
+) -> (Option<ChatMessage>, Option<LoginEntry>) {
+    // item 7: orçamento de identidade nova estourado — entra,
+    // mas não registra conhecido/entrada nem boas-vindas
+    if !persist_identity {
+        return (None, None);
+    }
     remember_known_user(data, name, user_id, now);
     if is_owner {
         remember_owner_name(data, name);
@@ -21462,7 +22715,7 @@ fn register_hello_arrival(
             msg = Some(m);
         }
     }
-    (msg, entry)
+    (msg, Some(entry))
 }
 fn session_revoked(state: &SharedState, client_id: &str) -> bool {
     lock_std(&state.revoked_clients).contains(client_id)
@@ -21743,6 +22996,24 @@ async fn handle_event(
         pending_begin_hello(state, &s.client_id, &name, &user_id);
         let (_hello_revoke_epoch, hello_senha_epoch, hello_dono_epoch) =
             pending_epochs(state);
+        // itens 8/9: segredo apresentado é lido já aqui p/ decidir
+        // o balde por aparelho antes de conferir senha/código.
+        let presented_secret = v
+            .get("device_secret")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let (device_bypass, dono_device_bypass) = {
+            let data = state.data.lock().await;
+            let bypass = device_bypass_user_id(
+                &data, &name, &user_id, &presented_secret);
+            let dono_bypass = if is_known_owner_name(&data, &name) {
+                bypass.clone()
+            } else {
+                None
+            };
+            (bypass, dono_bypass)
+        };
 
         // dono: só com FST_DONO_SENHA definida E a senha certa no hello.
         // Senha errada não derruba a entrada — só não vira dono — mas
@@ -21759,7 +23030,8 @@ async fn handle_event(
                 } else {
                     let key = auth_key("dono", &s.ip, &name);
                     // item 3: reserva antes de conferir
-                    match auth_reserve(state, &key, now) {
+                    match auth_reserve_ex(
+                        state, &key, now, dono_device_bypass.as_deref()) {
                         Err(retry) => {
                             dono_blocked_until = Some(now + retry * 1000);
                             false
@@ -21828,9 +23100,10 @@ async fn handle_event(
             // vaga segue e o erro conta igual); os demais reservam
             // antes de conferir — lote paralelo não fura (item 3)
             let mut reservation = if is_owner {
-                auth_reserve(state, &key, now).ok()
+                auth_reserve_ex(state, &key, now, device_bypass.as_deref()).ok()
             } else {
-                match auth_reserve(state, &key, now) {
+                match auth_reserve_ex(
+                    state, &key, now, device_bypass.as_deref()) {
                     Ok(r) => Some(r),
                     Err(retry) => {
                         send_and_close(
@@ -21876,7 +23149,8 @@ async fn handle_event(
             } else {
                 let failed = match reservation.take() {
                     Some(r) => r.fail(now),
-                    None => auth_failed(state, &key, now),
+                    None => auth_failed_ex(
+                        state, &key, now, device_bypass.as_deref()),
                 };
                 let payload = match failed {
                     Some(secs) => err_json_code(
@@ -21907,7 +23181,8 @@ async fn handle_event(
                 // reserva antes e segura até o commit (item 3)
                 let key = auth_key("servidor", &s.ip, &name);
                 if !is_owner {
-                    match auth_reserve(state, &key, now) {
+                    match auth_reserve_ex(
+                        state, &key, now, device_bypass.as_deref()) {
                         Ok(r) => invite_reservation = Some(r),
                         Err(retry) => {
                             send_and_close(
@@ -21977,7 +23252,8 @@ async fn handle_event(
                 return false;
             }
             // item 3: reserva antes de conferir (lote paralelo)
-            let reservation = match auth_reserve(state, &key, now) {
+            let reservation = match auth_reserve_ex(
+                state, &key, now, device_bypass.as_deref()) {
                 Ok(r) => r,
                 Err(retry) => {
                     send_and_close(
@@ -22086,11 +23362,6 @@ async fn handle_event(
         // a mesma trava e com revogação/ban/gerações reconferidos.
         // Antes, hello recusado no fim já tinha queimado uso do
         // convite e reivindicado o user_id.
-        let presented_secret = v
-            .get("device_secret")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
         let presented_user_id = user_id.clone();
         // decisão de identidade provisória (só leitura): com segredo
         // certo assume; sem segredo registrado reivindica no commit;
@@ -22135,7 +23406,8 @@ async fn handle_event(
                 let key = auth_key("servidor", &s.ip, &name);
                 let failed = match invite_reservation.take() {
                     Some(r) => r.fail(now),
-                    None => auth_failed(state, &key, now),
+                    None => auth_failed_ex(
+                        state, &key, now, device_bypass.as_deref()),
                 };
                 let payload = match failed {
                     Some(secs) => err_json_code(
@@ -22576,6 +23848,16 @@ async fn handle_event(
         // aborta sem consumir nada.
         let welcome_msg: Option<ChatMessage>;
         let login_entry: Option<LoginEntry>;
+        // item 7: orçamento de identidade nova + segredo gravado
+        let persist_identity = if is_owner
+            || (issued_device_secret.is_none() && !first_time)
+        {
+            true
+        } else {
+            let mut log = lock_std(&state.new_identity_log);
+            new_identity_budget_reserve(&mut log, &s.ip, now)
+        };
+        let device_secret_stored;
         // item 9: reivindicacao pos-reset consumida neste hello
         // vai p/ o registro do dono (quem/quando/aparelho/IP
         // mascarado) — se quem reivindicou nao era a vitima, o
@@ -22583,7 +23865,8 @@ async fn handle_event(
         // commit; se o commit falhar, nada e registrado (e se
         // outro hello consumir a concessao no meio, a decisao
         // de identidade muda e este commit aborta).
-        let reclaim_consumed_pending = issued_device_secret.is_some()
+        let reclaim_consumed_pending = persist_identity
+            && issued_device_secret.is_some()
             && s.user_id == presented_user_id
             && {
                 let data = state.data.lock().await;
@@ -22595,7 +23878,7 @@ async fn handle_event(
                 Revoked,
                 Invite(&'static str, String),
             }
-            let commit: Result<(Option<ChatMessage>, LoginEntry), CommitFail> = {
+            let commit: Result<(Option<ChatMessage>, Option<LoginEntry>, bool), CommitFail> = {
                 let mut data = state.data.lock().await;
                 // item 1: prazo de convite/concessao conferido
                 // com o relogio do COMMIT, nao o do inicio do
@@ -22658,53 +23941,64 @@ async fn handle_event(
                                 Err(CommitFail::Invite(code_err, msg)),
                         },
                     }
-                    .map(|()| &mut data)
-                    .map(|data| {
+                    .map(|()| {
                         // convite resgatado: agora o segredo grava
-                        if let Some(token) = &issued_device_secret {
-                            store_device_secret(
-                                data, &s.user_id, token, now);
-                        } else if let Some(rec) =
+                        // (item 7: só com orçamento; save coalescido)
+                        let stored = if let Some(token) =
+                            &issued_device_secret
+                        {
+                            persist_identity && store_device_secret(
+                                &mut data, &s.user_id, token, now)
+                        } else {
+                            if let Some(rec) =
+                                data.device_secrets.get_mut(&s.user_id)
+                            {
+                                if now - rec.last_seen_at >= 3_600_000 {
+                                    rec.last_seen_at = now;
+                                }
+                            }
+                            true
+                        };
+                        let first = first_time
+                            && !nickname_already_known(&data, &s.name);
+                        let (msg, entry) = register_hello_arrival(
+                            &mut data, &s.name, &s.user_id,
+                            &s.user_agent, &s.ip, now, first,
+                            s.is_owner, persist_identity);
+                        mark_dirty(state);
+                        (msg, entry, stored)
+                    })
+                } else {
+                    // item 7: segredo só grava com orçamento e
+                    // save é coalescido (mark_dirty), não a cada hello
+                    let stored = if let Some(token) =
+                        &issued_device_secret
+                    {
+                        persist_identity && store_device_secret(
+                            &mut data, &s.user_id, token, now)
+                    } else {
+                        if let Some(rec) =
                             data.device_secrets.get_mut(&s.user_id)
                         {
                             if now - rec.last_seen_at >= 3_600_000 {
                                 rec.last_seen_at = now;
                             }
                         }
-                        mark_dirty_now(state);
-                    })
-                    .map(|()| {
-                        let first = first_time
-                            && !nickname_already_known(&data, &s.name);
-                        let out = register_hello_arrival(
-                            &mut data, &s.name, &s.user_id,
-                            &s.user_agent, &s.ip, now, first, s.is_owner);
-                        mark_dirty(state);
-                        out
-                    })
-                } else {
-                    if let Some(token) = &issued_device_secret {
-                        store_device_secret(&mut data, &s.user_id, token, now);
-                        mark_dirty_now(state);
-                    } else if let Some(rec) =
-                        data.device_secrets.get_mut(&s.user_id)
-                    {
-                        if now - rec.last_seen_at >= 3_600_000 {
-                            rec.last_seen_at = now;
-                            mark_dirty(state);
-                        }
-                    }
+                        true
+                    };
                     let first = first_time
                         && !nickname_already_known(&data, &s.name);
                     let (msg, entry) = register_hello_arrival(
                         &mut data, &s.name, &s.user_id,
-                        &s.user_agent, &s.ip, now, first, s.is_owner);
+                        &s.user_agent, &s.ip, now, first, s.is_owner,
+                        persist_identity);
                     mark_dirty(state);
-                    Ok((msg, entry))
+                    Ok((msg, entry, stored))
                 }
             };
             match commit {
-                Ok((msg, entry)) => {
+                Ok((msg, entry, stored)) => {
+                    device_secret_stored = stored;
                     if invite_pending.is_some() {
                         if let Some(r) = invite_reservation.take() {
                             r.succeed();
@@ -22714,7 +24008,7 @@ async fn handle_event(
                         }
                     }
                     welcome_msg = msg;
-                    login_entry = Some(entry);
+                    login_entry = entry;
                 }
                 Err(fail) => {
                     // aborta sem consumir: some da presença/espera
@@ -22737,7 +24031,9 @@ async fn handle_event(
                             let key = auth_key("servidor", &s.ip, &s.name);
                             let failed = match invite_reservation.take() {
                                 Some(r) => r.fail(now),
-                                None => auth_failed(state, &key, now),
+                                None => auth_failed_ex(
+                                    state, &key, now,
+                                    device_bypass.as_deref()),
                             };
                             match failed {
                                 Some(secs) => err_json_code(
@@ -22866,9 +24162,16 @@ async fn handle_event(
         // segredo de aparelho recém-emitido: entregue UMA vez, só
         // para esta sessão; o aparelho guarda e apresenta no hello.
         // Nunca vai em presença/mensagem/backup.
+        if !device_secret_stored {
+            // item 7: sem segredo gravado, sessão não é aparelho
+            // provado (não edita/apaga como dona do user_id)
+            s.device_verified = false;
+        }
         if let Some(token) = &issued_device_secret {
+            if device_secret_stored {
             welcome["device_secret"] = serde_json::json!(token);
             welcome["identity_reassigned"] = serde_json::json!(identity_reassigned);
+            }
         }
         // registro: dono completo, moderador sem detalhe/user_ids;
         // lista de banidos (motivo/user_id): só dono (2.6.0)
@@ -23606,6 +24909,12 @@ async fn handle_event(
                     err_json_edit(&msg, channel_id, message_id));
                 return true;
             }
+            // item 13: editar entra no anti-flood/teto do IP
+            if let Some(msg) = action_flood_block(state, s) {
+                send_direct(state, &s.client_id,
+                    err_json_edit(&msg, channel_id, message_id));
+                return true;
+            }
             // Ok(Some(msg)) editou; Ok(None) nada a fazer (não é dele/
             // não existe); Err(json) recusa com erro p/ mostrar
             let result: Result<Option<ChatMessage>, String> = {
@@ -23688,6 +24997,7 @@ async fn handle_event(
                     send_to_channel_viewers(state, channel_id, &payload).await;
                     spawn_link_preview(state, Some(channel_id.to_string()), None,
                         updated.id.clone(), updated.content.clone());
+                    flood_after_accepted(state, s).await;
                 }
                 Ok(None) => {}
             }
@@ -23695,6 +25005,10 @@ async fn handle_event(
 
         "delete_message" => {
             if let Some(msg) = participation_block(state, s, "apagar mensagens").await {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
+            if let Some(msg) = action_flood_block(state, s) {
                 send_direct(state, &s.client_id, err_json(&msg));
                 return true;
             }
@@ -23813,6 +25127,7 @@ async fn handle_event(
                     }).to_string();
                     send_to_channel_viewers(state, channel_id, &payload).await;
                 }
+                flood_after_accepted(state, s).await;
             }
         }
 
@@ -23831,6 +25146,10 @@ async fn handle_event(
                 if !can { return true; }
             }
             if let Some(msg) = participation_block(state, s, "reagir").await {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
+            if let Some(msg) = action_flood_block(state, s) {
                 send_direct(state, &s.client_id, err_json(&msg));
                 return true;
             }
@@ -23878,6 +25197,7 @@ async fn handle_event(
                 let payload = serde_json::json!({
                     "event": "message_updated", "message": msg }).to_string();
                 send_to_channel_viewers(state, channel_id, &payload).await;
+                flood_after_accepted(state, s).await;
             }
         }
 
@@ -24412,6 +25732,19 @@ async fn handle_event(
             broadcast_presence(state).await;
         }
 
+        // item 14: credencial TURN fresca sob demanda p/ sessão
+        // autenticada (rate-limit categoria ice, 12/10s)
+        "request_ice_servers" => {
+            if s.authed && !s.name.is_empty()
+                && !session_revoked(state, &s.client_id)
+            {
+                send_direct(state, &s.client_id, serde_json::json!({
+                    "event": "ice_servers_updated",
+                    "ice_servers": ice_servers_for_session(state),
+                }).to_string());
+            }
+        }
+
         "voice_state" => {
             // item 3 + item 22 (pós-2.23.0): castigo não anuncia
             // câmera/tela (mutar/ensurdecer continua — ouvir é
@@ -24424,9 +25757,25 @@ async fn handle_event(
             // resto do servidor) só com referências: AFK da MINHA
             // sala e permissão de tela do MEU cargo.
             let mut screen_refused = false;
+            // item 33: sem mudança de estado, sem broadcast
+            // (rate-limit próprio 60/10s + coalesce de presença
+            // já valiam; repetição idêntica não difunde mais)
+            let voice_changed;
             {
                 let data = state.data.lock().await;
                 let mut clients = state.clients.lock().await;
+                let before = clients.get(&s.client_id).map(|c| {
+                    let p = &c.presence;
+                    (p.muted, p.deafened, p.camera, p.screen,
+                     p.screen_preview, p.watching.clone(),
+                     p.watching_cameras.clone(), p.server_muted,
+                     p.server_deafened, p.afk_muted)
+                });
+                let watchers_before = clients.values().filter(|c| {
+                    c.presence.watching.contains(&s.client_id)
+                        || c.presence.watching_cameras
+                            .contains(&s.client_id)
+                }).count();
                 if let Some(c) = clients.get_mut(&s.client_id) {
                     if let Some(x) = v.get("muted").and_then(|x| x.as_bool()) {
                         // mutado pelo dono: não desmuta sozinho
@@ -24487,12 +25836,34 @@ async fn handle_event(
                         }
                     }
                 }
+                let after = clients.get(&s.client_id).map(|c| {
+                    let p = &c.presence;
+                    (p.muted, p.deafened, p.camera, p.screen,
+                     p.screen_preview, p.watching.clone(),
+                     p.watching_cameras.clone(), p.server_muted,
+                     p.server_deafened, p.afk_muted)
+                });
+                let watchers_after = clients.values().filter(|c| {
+                    c.presence.watching.contains(&s.client_id)
+                        || c.presence.watching_cameras
+                            .contains(&s.client_id)
+                }).count();
+                voice_changed = before != after
+                    || watchers_before != watchers_after;
             }
             if screen_refused {
-                send_direct(state, &s.client_id, err_json(
-                    "🖥️ Você não tem permissão para transmitir a tela nesta sala."));
+                // item 33: aviso de tela recusada no máximo
+                // 1 a cada 5s por sessão (log/erro limitado)
+                let now = now_ms();
+                if now - s.last_voice_state_log_ms >= 5_000 {
+                    s.last_voice_state_log_ms = now;
+                    send_direct(state, &s.client_id, err_json(
+                        "🖥️ Você não tem permissão para transmitir a tela nesta sala."));
+                }
             }
-            broadcast_presence(state).await;
+            if voice_changed {
+                broadcast_presence(state).await;
+            }
         }
 
         // "Estou assistindo a tela/câmera de fulano" (2.6.0): alimenta
@@ -25295,6 +26666,20 @@ async fn handle_event(
             if let Some(stored) = &stored {
                 let key = auth_key("codigo", &s.ip, &s.name);
                 let now = now_ms();
+                // item 9: sessão viva de aparelho conhecido usa o
+                // balde por aparelho, não o agregado do apelido
+                let device_bypass = {
+                    let data = state.data.lock().await;
+                    if s.device_verified
+                        && data.known_users.contains_key(
+                            &known_user_key(&s.name, &s.user_id))
+                        && data.device_secrets.contains_key(&s.user_id)
+                    {
+                        Some(s.user_id.clone())
+                    } else {
+                        None
+                    }
+                };
                 if current.is_empty() {
                     // item 22: vazio não conta como código errado
                     send_direct(state, &s.client_id, err_json_code(
@@ -25302,7 +26687,8 @@ async fn handle_event(
                         "pin_wrong", None));
                     return true;
                 }
-                let reservation = match auth_reserve(state, &key, now) {
+                let reservation = match auth_reserve_ex(
+                    state, &key, now, device_bypass.as_deref()) {
                     Ok(r) => r,
                     Err(retry) => {
                         send_direct(
@@ -25483,10 +26869,23 @@ async fn handle_event(
                     let dono_epoch_at_start =
                         state.dono_epoch.load(Ordering::Relaxed);
                     // item 3: reserva antes de conferir
+                    let device_bypass = {
+                        let data = state.data.lock().await;
+                        if is_known_owner_name(&data, &s.name)
+                            && data.known_users.contains_key(
+                                &known_user_key(&s.name, &s.user_id))
+                            && data.device_secrets.contains_key(&s.user_id)
+                        {
+                            Some(s.user_id.clone())
+                        } else {
+                            None
+                        }
+                    };
                     let (mut reservation, blocked_retry) = if given.is_empty() {
                         (None, None) // item 22: vazio não é tentativa
                     } else {
-                        match auth_reserve(state, &key, now) {
+                        match auth_reserve_ex(
+                            state, &key, now, device_bypass.as_deref()) {
                             Ok(r) => (Some(r), None),
                             Err(retry) => (None, Some(retry)),
                         }
@@ -25612,7 +27011,8 @@ async fn handle_event(
                     } else {
                         let failed = match reservation.take() {
                             Some(r) => r.fail(now),
-                            None => auth_failed(state, &key, now),
+                            None => auth_failed_ex(
+                                state, &key, now, device_bypass.as_deref()),
                         };
                         let payload = match failed {
                             Some(secs) => err_json_code(
@@ -25901,6 +27301,10 @@ async fn handle_event(
             if message_id.is_empty() || message_id.len() > 64 || !valid_reaction(emoji) {
                 return true;
             }
+            if let Some(msg) = action_flood_block(state, s) {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
             let updated = {
                 let mut data = state.data.lock().await;
                 if session_commit_revoked(state, &data, s) {
@@ -25942,6 +27346,7 @@ async fn handle_event(
                     &dm_message_updated_json(&other, &msg)).await;
                 send_to_name(state, &other,
                     &dm_message_updated_json(&mine, &msg)).await;
+                flood_after_accepted(state, s).await;
             }
         }
 
@@ -25997,6 +27402,11 @@ async fn handle_event(
                     err_json_dm_edit(&msg, message_id));
                 return true;
             }
+            if let Some(msg) = action_flood_block(state, s) {
+                send_direct(state, &s.client_id,
+                    err_json_dm_edit(&msg, message_id));
+                return true;
+            }
             let updated = {
                 let mut data = state.data.lock().await;
                 if session_commit_revoked(state, &data, s) {
@@ -26037,11 +27447,16 @@ async fn handle_event(
                     &dm_message_updated_json(&mine, &msg)).await;
                 spawn_link_preview(state, None, Some(dm_key(&mine, &other)),
                     msg.id.clone(), msg.content.clone());
+                flood_after_accepted(state, s).await;
             }
         }
 
         "dm_delete_message" => {
             if let Some(msg) = participation_block(state, s, "apagar mensagens").await {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
+            if let Some(msg) = action_flood_block(state, s) {
                 send_direct(state, &s.client_id, err_json(&msg));
                 return true;
             }
@@ -26129,6 +27544,7 @@ async fn handle_event(
                     send_to_name(state, &other,
                         &dm_pins_updated_json(&mine, &pins_now, &pin_messages_now)).await;
                 }
+                flood_after_accepted(state, s).await;
             }
         }
 
@@ -28682,7 +30098,20 @@ async fn handle_event(
                             "wrong_password", None));
                         return true;
                     }
-                    let reservation = match auth_reserve(state, &key, now) {
+                    let device_bypass = {
+                        let data = state.data.lock().await;
+                        if is_known_owner_name(&data, &s.name)
+                            && data.known_users.contains_key(
+                                &known_user_key(&s.name, &s.user_id))
+                            && data.device_secrets.contains_key(&s.user_id)
+                        {
+                            Some(s.user_id.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    let reservation = match auth_reserve_ex(
+                        state, &key, now, device_bypass.as_deref()) {
                         Ok(r) => r,
                         Err(retry) => {
                             send_direct(
@@ -30863,9 +32292,14 @@ fn b64_encode(bytes: &[u8]) -> String {
 }
 /// Credencial TURN temporária (REST API do coturn): usuário é o
 /// instante de expiração, senha é HMAC-SHA1(segredo, usuário).
-/// Vale 12h — cobre a sessão de voz sem entregar segredo fixo.
+/// Item 14 (pós-2.34.1): vale 2h (era 12h) — revogação/reset
+/// alcança a credencial já entregue no máximo em 2h, e o
+/// servidor renova p/ sessões vivas a cada 30 min
+/// (ice_servers_updated) + request_ice_servers sob demanda.
+/// Parcial honesto: credencial já entregue e allocation já
+/// aberta no coturn não são revogáveis daqui; expiram.
 fn turn_temp_credential(secret: &str, now: i64) -> (String, String) {
-    let username = (now / 1000 + 12 * 3600).to_string();
+    let username = (now / 1000 + TURN_CREDENTIAL_TTL_SECS).to_string();
     let credential = b64_encode(&hmac_sha1(secret.as_bytes(), username.as_bytes()));
     (username, credential)
 }
@@ -31123,6 +32557,13 @@ async fn main() {
             std::process::exit(1);
         }
     }
+    // item 14: TURN fixo (sem FST_TURN_SECRET) não expira nem
+    // revoga por sessão — avisa na subida, sem barrar quem usa
+    if std::env::var("FST_TURN_URL").map(|v| !v.trim().is_empty()).unwrap_or(false)
+        && std::env::var("FST_TURN_SECRET").map(|v| v.trim().is_empty()).unwrap_or(true)
+    {
+        eprintln!("AVISO: TURN com usuário/senha fixos (sem FST_TURN_SECRET): a credencial não expira nem é revogável por sessão. Prefira FST_TURN_SECRET (credencial temporária de 2h).");
+    }
     let senha_source = senha_cred.as_ref().map(|c| c.source());
     let dono_source = dono_cred.as_ref().map(|c| c.source());
     let state = Arc::new(AppState {
@@ -31200,6 +32641,9 @@ async fn main() {
         ws_by_ip: std::sync::Mutex::new(HashMap::new()),
         upload_session_tokens: std::sync::Mutex::new(HashMap::new()),
         upload_sessions: std::sync::Mutex::new(HashMap::new()),
+        new_identity_log: std::sync::Mutex::new(HashMap::new()),
+        action_flood: std::sync::Mutex::new(HashMap::new()),
+        last_turn_broadcast_ms: std::sync::Mutex::new(0),
         shutting_down: AtomicBool::new(false),
     });
 
@@ -33019,6 +34463,9 @@ mod tests {
         ws_by_ip: std::sync::Mutex::new(HashMap::new()),
         upload_session_tokens: std::sync::Mutex::new(HashMap::new()),
         upload_sessions: std::sync::Mutex::new(HashMap::new()),
+        new_identity_log: std::sync::Mutex::new(HashMap::new()),
+        action_flood: std::sync::Mutex::new(HashMap::new()),
+        last_turn_broadcast_ms: std::sync::Mutex::new(0),
         shutting_down: AtomicBool::new(false),
         })
     }
@@ -33280,6 +34727,7 @@ mod tests {
             rules_seen_version: Arc::new(AtomicI64::new(0)),
             last_preview_ms: 0, flood_pause_until_ms: 0,
             event_rates: HashMap::new(), rate_warned_at_ms: 0,
+            last_voice_state_log_ms: 0,
         }
     }
 
@@ -33659,7 +35107,10 @@ mod tests {
         for i in 0..(MAX_DEVICE_SECRETS + 5) {
             store_device_secret(&mut data, &format!("u{i}"), "t", i as i64);
         }
-        assert_eq!(data.device_secrets.len(), MAX_DEVICE_SECRETS);
+        // item 7: recém-chegados param na reserva (1800), o
+        // resto das vagas fica p/ protegido/estabelecido
+        assert_eq!(data.device_secrets.len(),
+                   DEVICE_SECRET_UNESTABLISHED_CAP);
         assert!(!data.device_secrets.contains_key("u0"));
     }
 
@@ -34815,7 +36266,7 @@ mod tests {
         let mac = hmac_sha1(&[0x0b; 20], b"Hi There");
         assert_eq!(b64_encode(&mac), "thcxhlUFcmTii8C2+zeMjvFGvgA=");
         let (user, cred) = turn_temp_credential("segredo", 1_000_000);
-        assert_eq!(user, (1000 + 12 * 3600).to_string());
+        assert_eq!(user, (1000 + TURN_CREDENTIAL_TTL_SECS).to_string());
         assert!(!cred.is_empty() && cred != "segredo");
         // CSP não quebra YouTube nem libera object/frame de terceiro
         assert!(CSP_HEADER.contains("frame-src https://www.youtube.com"));
@@ -35574,7 +37025,7 @@ mod tests {
         data.messages.insert(chan.clone(), filler);
         let (msg, _entry) = register_hello_arrival(
             &mut data, "Novo220", "u-novo220", "", "127.0.0.1",
-            now_ms(), true, false);
+            now_ms(), true, false, true);
         assert!(msg.is_some(), "aviso efêmero existe p/ quem chegou");
         let list = &data.messages[&chan];
         assert_eq!(list.len(), MAX_HISTORY_PER_CHANNEL);
@@ -36063,6 +37514,43 @@ mod tests {
         let gz2 = asset_gzip_cached(APP_JS).unwrap();
         assert_eq!(&*gz1, &*gz2);
         assert!(gz1.len() < APP_JS.len());
+    }
+
+    #[test]
+    fn strip_payload_preserva_string_template_regex() {
+        // pos-2.34.1 (19): comentario sai, conteudo fica.
+        let js = strip_js_comments(
+            "// c\nconst a = 'http://x /* nao */'; /* multi\nlinha */\n"
+        ).unwrap();
+        assert!(js.contains("'http://x /* nao */'"), "{js}");
+        assert!(!js.contains("// c"), "{js}");
+        let js = strip_js_comments(
+            "const t = `a // b ${ {x:1}.x } c /* d */`; // fim\n"
+        ).unwrap();
+        assert!(js.contains("`a // b ${ {x:1}.x } c /* d */`"), "{js}");
+        let js = strip_js_comments(
+            "const r = /a\\/\\/b[/]c/gi; const d = x / y / 2;\n"
+        ).unwrap();
+        assert!(js.contains("/a\\/\\/b[/]c/gi"), "{js}");
+        assert!(js.contains("x / y / 2"), "{js}");
+        // app.js/style.css reais: menor de verdade e marcadores
+        // essenciais sobrevivem (o node --check do servido e
+        // conferido na integracao/manual).
+        let app = app_js_bytes();
+        assert!(app.len() < APP_JS.len() * 4 / 5,
+            "{} vs {}", app.len(), APP_JS.len());
+        let app_txt = String::from_utf8_lossy(app);
+        assert!(app_txt.contains("ice_servers_updated"));
+        assert!(app_txt.contains("handleServerEvent"));
+        let css = style_css_bytes();
+        assert!(css.len() < STYLE_CSS.len() * 9 / 10,
+            "{} vs {}", css.len(), STYLE_CSS.len());
+        let css = strip_css_comments(
+            "/* c */ .a .b { content: '/* x */'; width: calc(1px + 2px); }\n"
+        ).unwrap();
+        assert!(css.contains("'/* x */'"), "{css}");
+        assert!(css.contains("calc(1px + 2px)"), "{css}");
+        assert!(css.contains(".a .b"), "{css}");
     }
 
     #[test]
@@ -36703,6 +38191,7 @@ mod tests {
             pin_fingerprint: empty_fp.clone(),
             device_fingerprint: empty_fp,
             invite_hash: String::new(),
+            device_bypass: None,
         };
         let now = now_ms();
         {
@@ -37009,7 +38498,8 @@ mod tests {
             &map, &auth_key("servidor", "198.51.100.9", "x20|y20"),
             t0 + 19), None);
         // primário continua 5 por apelido, pipe incluído; dono tem
-        // agregado próprio; código pessoal não ganha agregado
+        // agregado próprio; código pessoal ganha agregado por
+        // apelido (item 9): primário + PIN agregado = 2 baldes
         let mut map: HashMap<String, AuthAttempts> = HashMap::new();
         for i in 0..4 {
             assert_eq!(register_auth_failure(&mut map,
@@ -37021,7 +38511,7 @@ mod tests {
             &auth_key("servidor", "203.0.113.7", "a|b"), t0 + 4), None,
             "escopos não se misturam");
         assert_eq!(auth_buckets(
-            &auth_key("codigo", "203.0.113.7", "a|b")).len(), 1);
+            &auth_key("codigo", "203.0.113.7", "a|b")).len(), 2);
         // apelidos que colidiriam na chave velha são baldes distintos
         assert_ne!(auth_key("servidor", "1.2.3.4", "a|b"),
                    auth_key("servidor", "1.2.3.4|a", "b"));
@@ -38151,6 +39641,212 @@ mod tests {
         assert!(validate_upload_structure("png", &build(5), false).is_ok());
         // 6 quadros = 294M somados: bomba de quadros
         assert!(validate_upload_structure("png", &build(6), false).is_err());
+    }
+
+    // --- auditoria pós-2.34.1 (itens 7/8/9/13/15/16/17/18/33) ---
+    #[test]
+    fn item7_orcamento_identidade_e_reserva_segredo() {
+        let mut log: HashMap<String, std::collections::VecDeque<i64>> =
+            HashMap::new();
+        let now = 10_000_000i64;
+        for _ in 0..NEW_IDENTITY_PER_IP_10M {
+            assert!(new_identity_budget_reserve(&mut log, "1.2.3.4", now));
+        }
+        assert!(!new_identity_budget_reserve(&mut log, "1.2.3.4", now));
+        assert!(new_identity_budget_reserve(&mut log, "5.6.7.8", now));
+        // save coalescido: flush crítico espera o intervalo mínimo
+        assert!(!save_due_at(Some(now), true, now + 500, now));
+        assert!(save_due_at(Some(now), true, now + 1_000, now));
+        // protegido (código pessoal) não é evictado pelo churn
+        let mut data = default_data();
+        data.known_users.insert(known_user_key("Bia", "u-bia"),
+            KnownUser { name: "Bia".into(), user_id: "u-bia".into(),
+                first_seen_at: 1, last_seen_at: 1 });
+        data.profiles.insert(profile_key("Bia"), Profile {
+            pin_hash: Some("hash".into()), ..Default::default() });
+        assert!(store_device_secret(&mut data, "u-bia", "tok", 1));
+        for i in 0..(DEVICE_SECRET_UNESTABLISHED_CAP + 50) {
+            store_device_secret(&mut data, &format!("x{i}"), "t",
+                1_000 + i as i64);
+        }
+        assert!(data.device_secrets.contains_key("u-bia"));
+        assert!(data.device_secrets.len()
+            <= DEVICE_SECRET_UNESTABLISHED_CAP + 1);
+    }
+
+    #[test]
+    fn item8_9_global_pin_e_bypass() {
+        let t0 = 20_000_000i64;
+        // global servidor: rotacionar IP/apelido não passa de 40
+        let mut map: HashMap<String, AuthAttempts> = HashMap::new();
+        for i in 0..40 {
+            let key = auth_key("servidor",
+                &format!("203.0.113.{}", i % 250),
+                &format!("nome{i}"));
+            register_auth_failure(&mut map, &key, t0 + i);
+        }
+        let key = auth_key("servidor", "198.51.100.9", "Novo");
+        assert!(auth_retry_after(&map, &key, t0 + 40).is_some());
+        // sucesso prévio do IP+apelido dispensa só o global
+        clear_auth_failures_at(&mut map, &key, t0 + 40);
+        assert_eq!(auth_retry_after(&map, &key, t0 + 40), None);
+        // PIN agregado por apelido: 10 erros entre IPs barra
+        let mut map: HashMap<String, AuthAttempts> = HashMap::new();
+        for i in 0..10 {
+            let key = auth_key("codigo",
+                &format!("203.0.113.{}", i), "Bia");
+            register_auth_failure(&mut map, &key, t0 + i);
+        }
+        let key = auth_key("codigo", "198.51.100.9", "Bia");
+        assert!(auth_retry_after(&map, &key, t0 + 10).is_some());
+        // aparelho conhecido provado usa balde próprio, livre
+        assert_eq!(auth_retry_after_ex(
+            &map, &key, t0 + 10, Some("u-bia")), None);
+        // bypass exige segredo certo + par conhecido
+        let mut data = default_data();
+        store_device_secret(&mut data, "u-bia", "segredo-bia", t0);
+        assert_eq!(device_bypass_user_id(
+            &data, "Bia", "u-bia", "segredo-bia"), None);
+        data.known_users.insert(known_user_key("Bia", "u-bia"),
+            KnownUser { name: "Bia".into(), user_id: "u-bia".into(),
+                ..Default::default() });
+        assert_eq!(device_bypass_user_id(
+            &data, "Bia", "u-bia", "segredo-bia").as_deref(),
+            Some("u-bia"));
+        assert_eq!(device_bypass_user_id(
+            &data, "Bia", "u-bia", "errado"), None);
+    }
+
+    #[test]
+    fn item13_action_flood_e_item33_voice_rate() {
+        let mut log: HashMap<String, std::collections::VecDeque<i64>> =
+            HashMap::new();
+        for _ in 0..ACTION_FLOOD_LIMIT {
+            assert!(action_flood_reserve(&mut log, "bia\nu-bia", 1_000));
+        }
+        assert!(!action_flood_reserve(&mut log, "bia\nu-bia", 1_000));
+        assert!(action_flood_reserve(
+            &mut log, "bia\nu-bia", 1_000 + ACTION_FLOOD_WINDOW_MS));
+        assert_eq!(event_rate_limit("voice_state"), ("voice_state", 60));
+        assert_eq!(event_rate_limit("request_ice_servers"), ("ice", 12));
+    }
+
+    #[test]
+    fn item15_homoglifos_matematicos_enclosed_small_caps() {
+        // 𝐁𝐢𝐚 (bold), Ⓑⓘⓐ (enclosed), ʙɪᴀ (small caps) = bia
+        assert_eq!(profile_key("\u{1D401}\u{1D422}\u{1D41A}"), "bia");
+        assert_eq!(profile_key("\u{24B7}\u{24D8}\u{24D0}"), "bia");
+        assert_eq!(profile_key("\u{0299}\u{026A}\u{1D00}"), "bia");
+        assert_eq!(fold_simple("\u{1D401}\u{1D422}\u{1D41A}"), "bia");
+        // legítimo acentuado continua distinto no profile_key
+        assert_ne!(profile_key("Bía"), profile_key("Bia"));
+        // bandeira (regional indicators) não dobra p/ letras
+        assert_ne!(profile_key("\u{1F1E7}\u{1F1F7}"), "br");
+    }
+
+    #[test]
+    fn item17_legado_ambiguo_fail_closed() {
+        let mut data = default_data();
+        let att = Attachment {
+            id: "a1".into(), name: "x.png".into(), size: 1,
+            mime: "image/png".into(), kind: "image".into(),
+            url: "/uploads/a1".into(),
+        };
+        data.messages.entry("geral".into()).or_default()
+            .push(ChatMessage {
+                id: "m1".into(), channel_id: "geral".into(),
+                author: "Bia".into(), author_id: "u-bia".into(),
+                content: String::new(), timestamp: 0, edited: false,
+                reactions: vec![], reply_to: None,
+                attachment: Some(att.clone()),
+                system: false, link_preview: None,
+                mention_everyone: false, mention_role_ids: vec![],
+            });
+        data.dms.insert(dm_key("Bia", "Ze"), DmConversation {
+            participants: vec!["Bia".into(), "Ze".into()],
+            messages: vec![DmMessage {
+                id: "d1".into(), from: "Bia".into(),
+                from_id: "u-bia".into(), to: "Ze".into(),
+                content: String::new(), timestamp: 0,
+                attachment: Some(att),
+                link_preview: None, edited: false, reactions: vec![],
+                reply_to: None,
+            }],
+            pins: vec![],
+        });
+        data.uploads.insert("a1".into(), UploadMeta {
+            id: "a1".into(), disk_name: "a1.png".into(),
+            original_name: "x.png".into(), size: 1,
+            mime: "image/png".into(), kind: "image".into(),
+            uploader: "Bia".into(), created_at: 0,
+            context_kind: String::new(), context_id: String::new(),
+            uploader_id: "u-bia".into(),
+        });
+        assert!(backfill_legacy_upload_contexts(&mut data));
+        assert_eq!(data.uploads["a1"].context_kind, "ambiguous");
+        let sess = |name: &str, uid: &str| UploadSession {
+            name: name.into(), user_id: uid.into(), is_owner: false,
+            invite_hash: String::new(), expires_at_ms: i64::MAX,
+            senha_epoch: 0, dono_epoch: 0,
+            pin_fingerprint: String::new(),
+            device_fingerprint: String::new(),
+        };
+        let meta = data.uploads["a1"].clone();
+        // terceiro vê o canal público, mas não a DM: negado
+        assert!(!upload_authorized(
+            &data, &meta, Some(&sess("Ana", "u-ana"))));
+        // participante da DM + canal público: liberado
+        assert!(upload_authorized(
+            &data, &meta, Some(&sess("Ze", "u-ze"))));
+    }
+
+    #[tokio::test]
+    async fn item16_push_reconferido_e_item18_cookie_secure() {
+        let mut data = default_data();
+        data.channels.push(Channel {
+            id: "priv".into(), name: "priv".into(), kind: "text".into(),
+            private: true, ..Default::default() });
+        let sub = PushSub {
+            endpoint: "https://push.example/abc".into(),
+            p256dh: "chave".into(), auth: "auth".into(),
+            created_at: 0, owner_proven: false,
+            user_id: "u-bia".into(),
+        };
+        data.push_subs.insert(profile_key("Bia"), vec![sub.clone()]);
+        let state = test_state(data, "data.json".into());
+        let guard = PushSendGuard {
+            channel_id: Some("priv".into()),
+            author: "Ze".into(), require_offline: false,
+        };
+        // canal privado sem cargo: não envia
+        assert!(!push_still_allowed(
+            &state, "Bia", &sub, false, Some(&guard)).await);
+        let guard_pub = PushSendGuard {
+            channel_id: Some("geral".into()),
+            author: "Ze".into(), require_offline: false,
+        };
+        assert!(push_still_allowed(
+            &state, "Bia", &sub, false, Some(&guard_pub)).await);
+        // inscrição cortada depois de montar: não envia
+        {
+            let mut data = state.data.lock().await;
+            data.push_subs.clear();
+        }
+        assert!(!push_still_allowed(
+            &state, "Bia", &sub, false, Some(&guard_pub)).await);
+        // cookie: localhost HTTP sem Secure, mesmo com Origin https
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "localhost:8080".parse().unwrap());
+        headers.insert(header::ORIGIN,
+            "https://localhost:8080".parse().unwrap());
+        assert!(!upload_cookie_secure(
+            &state, "127.0.0.1".parse().unwrap(), &headers));
+        // X-Forwarded-Proto forjado de peer público sem trust: não
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "exemplo.com".parse().unwrap());
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        assert!(!upload_cookie_secure(
+            &state, "203.0.113.7".parse().unwrap(), &headers));
     }
 
 }

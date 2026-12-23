@@ -70,6 +70,13 @@ jobs:
       docker: ${{ steps.decidir.outputs.docker }}
       bundle: ${{ steps.decidir.outputs.bundle }}
     steps:
+      # Checkout so p/ validar o dependabot.yml da arvore
+      # (pos-2.34.1 item 11) sem depender da API de conteudo
+      # (PR de fork: commit do head nao existe no repo base).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
       - name: Este commit ja e uma tag de versao? (deduplicar main x tag)
         timeout-minutes: 4
         id: decidir
@@ -124,47 +131,209 @@ jobs:
                  fi ;;
             esac
           fi
-          # So-link/so-docs/so-dependabot pula a suite (pos-2.30.1
-          # item 19: mudar so o dependabot.yml rodava a suite
-          # inteira). arquivos so e calculado p/ PR/push da main:
-          # tag e dispatch NUNCA pulam. dependabot.yml pulado
-          # exige YAML valido conferido aqui (config quebrada nao
-          # entra verde em silencio); nao deu p/ buscar/validar =
-          # suite roda (nunca pula no escuro).
+          # Dependabot mudou (ou arquivos desconhecido em
+          # push/PR): valida SCHEMA/estrutura, nao so sintaxe
+          # YAML (pos-2.34.1 item 11). Antes, push so de
+          # dependabot.yml pulava a suite conferindo so que era
+          # YAML valido — config semanticamente invalida (interval
+          # errado, ecosystem com typo, sem schedule) entrava
+          # verde e o Dependabot parava em silencio. Vale tambem
+          # p/ push misto (suite roda, mas nada conferia o
+          # dependabot). Sem rede: le o arquivo do checkout.
+          # Tag/dispatch nao validam (release nao trava por
+          # config do Dependabot; ela foi validada no push/PR
+          # que a mudou).
+          validar_dep=false
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] || \
+             { [ "$GITHUB_EVENT_NAME" = "push" ] && \
+               [ "$GITHUB_REF" = "refs/heads/main" ]; }; then
+            if [ -z "$arquivos" ] || printf '%s\n' "$arquivos" | \
+                 grep -qx '.github/dependabot.yml'; then
+              validar_dep=true
+            fi
+          fi
+          if [ "$validar_dep" = "true" ]; then
+            python3 - <<'PYEOF'
+          import re, sys
+          try:
+              import yaml
+          except ImportError:
+              print("::error::sem PyYAML no runner p/ validar o dependabot.yml (fail-closed)")
+              sys.exit(1)
+          erros = []
+          def confere(cond, msg):
+              if not cond: erros.append(msg)
+          try:
+              dados = yaml.safe_load(open(".github/dependabot.yml", encoding="utf-8"))
+          except Exception as e:
+              print(f"::error::.github/dependabot.yml nao e YAML valido: {e}")
+              sys.exit(1)
+          confere(isinstance(dados, dict), "raiz nao e um mapa")
+          if isinstance(dados, dict):
+              confere(set(dados) <= {"version", "updates", "registries",
+                                     "enable-beta-ecosystems"},
+                      f"chave desconhecida na raiz: {sorted(set(dados))}")
+              confere(dados.get("version") == 2, "version tem que ser 2")
+              updates = dados.get("updates")
+              confere(isinstance(updates, list) and len(updates) > 0,
+                      "updates tem que ser lista nao vazia")
+              ecosistemas = {"github-actions", "cargo", "npm", "docker",
+                  "docker-compose", "pip", "bundler", "gomod", "maven",
+                  "gradle", "nuget", "composer", "pub", "swift",
+                  "terraform", "devcontainers", "uv", "bun", "deno",
+                  "elm", "gitsubmodule", "helm", "julia", "mix", "hex",
+                  "conda", "vcpkg", "bazel"}
+              chaves_update = {"package-ecosystem", "directory",
+                  "directories", "schedule", "open-pull-requests-limit",
+                  "groups", "allow", "ignore", "labels", "reviewers",
+                  "assignees", "commit-message", "pull-request-branch-name",
+                  "rebase-strategy", "target-branch", "vendor",
+                  "insecure-external-code-execution", "versioning-strategy",
+                  "registries", "milestone", "cooldown", "multi-ecosystem-groups"}
+              vistos = set()
+              if isinstance(updates, list):
+                  for i, u in enumerate(updates):
+                      onde = f"updates[{i}]"
+                      if not isinstance(u, dict):
+                          erros.append(f"{onde} nao e um mapa"); continue
+                      confere(set(u) <= chaves_update,
+                              f"{onde} chave desconhecida: {sorted(set(u) - chaves_update)}")
+                      eco = u.get("package-ecosystem")
+                      confere(eco in ecosistemas,
+                              f"{onde}.package-ecosystem invalido: {eco!r}")
+                      dirs = []
+                      if "directory" in u: dirs.append(u["directory"])
+                      if "directories" in u:
+                          confere(isinstance(u["directories"], list) and
+                                  len(u["directories"]) > 0,
+                                  f"{onde}.directories tem que ser lista nao vazia")
+                          if isinstance(u["directories"], list):
+                              dirs += u["directories"]
+                      confere(len(dirs) > 0, f"{onde} sem directory/directories")
+                      for d in dirs:
+                          confere(isinstance(d, str) and d.startswith("/"),
+                                  f"{onde}.directory invalido: {d!r} (comeca com /)")
+                          chave = (eco, d)
+                          confere(chave not in vistos,
+                                  f"{onde} duplicado: {eco} em {d}")
+                          vistos.add(chave)
+                      sched = u.get("schedule")
+                      confere(isinstance(sched, dict), f"{onde}.schedule ausente")
+                      if isinstance(sched, dict):
+                          confere(set(sched) <= {"interval", "day", "time", "timezone", "cronjob"},
+                                  f"{onde}.schedule chave desconhecida")
+                          confere(sched.get("interval") in
+                                  {"daily", "weekly", "monthly"},
+                                  f"{onde}.schedule.interval invalido: {sched.get('interval')!r}")
+                          if "day" in sched:
+                              confere(sched["day"] in {"monday", "tuesday",
+                                  "wednesday", "thursday", "friday",
+                                  "saturday", "sunday"},
+                                  f"{onde}.schedule.day invalido: {sched['day']!r}")
+                          if "time" in sched:
+                              confere(isinstance(sched["time"], str) and
+                                  re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d",
+                                               sched["time"]) is not None,
+                                  f"{onde}.schedule.time invalido: {sched['time']!r}")
+                      limite = u.get("open-pull-requests-limit")
+                      if limite is not None:
+                          confere(isinstance(limite, int) and
+                                  not isinstance(limite, bool) and limite >= 0,
+                                  f"{onde}.open-pull-requests-limit invalido: {limite!r}")
+                      grupos = u.get("groups")
+                      if grupos is not None:
+                          confere(isinstance(grupos, dict) and len(grupos) > 0,
+                                  f"{onde}.groups tem que ser mapa nao vazio")
+                          if isinstance(grupos, dict):
+                              for nome, g in grupos.items():
+                                  onde_g = f"{onde}.groups.{nome}"
+                                  if not isinstance(g, dict):
+                                      erros.append(f"{onde_g} nao e um mapa"); continue
+                                  confere(set(g) <= {"patterns", "exclude-patterns",
+                                      "update-types", "dependency-type", "applies-to"},
+                                      f"{onde_g} chave desconhecida")
+                                  padroes = g.get("patterns")
+                                  confere(isinstance(padroes, list) and
+                                          len(padroes) > 0 and
+                                          all(isinstance(x, str) and x for x in padroes),
+                                          f"{onde_g}.patterns invalido")
+                                  tipos = g.get("update-types")
+                                  if tipos is not None:
+                                      confere(isinstance(tipos, list) and
+                                          len(tipos) > 0 and
+                                          set(tipos) <= {"major", "minor", "patch"},
+                                          f"{onde_g}.update-types invalido: {tipos!r}")
+                                  if "applies-to" in g:
+                                      confere(g["applies-to"] in
+                                          {"version-updates", "security-updates"},
+                                          f"{onde_g}.applies-to invalido")
+                      for campo in ("allow", "ignore"):
+                          regras = u.get(campo)
+                          if regras is None: continue
+                          confere(isinstance(regras, list) and len(regras) > 0,
+                                  f"{onde}.{campo} tem que ser lista nao vazia")
+                          if isinstance(regras, list):
+                              for r in regras:
+                                  if not isinstance(r, dict):
+                                      erros.append(f"{onde}.{campo} item nao e mapa")
+                                      continue
+                                  confere(set(r) <= {"dependency-name",
+                                      "dependency-type", "update-types",
+                                      "versions"},
+                                      f"{onde}.{campo} chave desconhecida")
+                                  tipos = r.get("update-types")
+                                  if tipos is not None:
+                                      confere(isinstance(tipos, list) and
+                                          set(tipos) <= {"major", "minor", "patch",
+                                              "version-update:semver-major",
+                                              "version-update:semver-minor",
+                                              "version-update:semver-patch"},
+                                          f"{onde}.{campo}.update-types invalido")
+                      for campo in ("labels", "reviewers", "assignees"):
+                          valor = u.get(campo)
+                          if valor is not None:
+                              confere(isinstance(valor, list) and
+                                      all(isinstance(x, str) and x for x in valor),
+                                      f"{onde}.{campo} invalido")
+                      if "rebase-strategy" in u:
+                          confere(u["rebase-strategy"] in {"auto", "disabled"},
+                                  f"{onde}.rebase-strategy invalido")
+                      if "insecure-external-code-execution" in u:
+                          confere(u["insecure-external-code-execution"] in
+                                  {"allow", "deny"},
+                                  f"{onde}.insecure-external-code-execution invalido")
+                      if "versioning-strategy" in u:
+                          confere(u["versioning-strategy"] in {"auto",
+                              "increase", "increase-if-necessary",
+                              "lockfile-only", "widen"},
+                              f"{onde}.versioning-strategy invalido")
+                      cooldown = u.get("cooldown")
+                      if cooldown is not None:
+                          confere(isinstance(cooldown, dict) and
+                              set(cooldown) <= {"default-days", "semver-major-days",
+                                  "semver-minor-days", "semver-patch-days",
+                                  "include", "exclude"} and
+                              all(isinstance(cooldown[k], int) and
+                                  not isinstance(cooldown[k], bool) and
+                                  cooldown[k] >= 0
+                                  for k in cooldown if k.endswith("-days")),
+                              f"{onde}.cooldown invalido")
+          if erros:
+              for e in erros:
+                  print(f"::error::.github/dependabot.yml: {e}")
+              sys.exit(1)
+          print("dependabot.yml: schema/estrutura ok")
+          PYEOF
+          fi
+          # So-link/so-docs/so-dependabot pula a suite (pos-2.30.1 item 19).
+          # arquivos so e calculado p/ PR/push da main:
+          # tag e dispatch NUNCA pulam. O dependabot.yml ja foi
+          # validado acima (schema), entao o pulo nao deixa config
+          # quebrada entrar verde.
           if [ -n "$arquivos" ] && ! printf '%s\n' "$arquivos" | \
                grep -Ev '^(link-atual\.txt|.*\.md|\.github/dependabot\.yml)$' | grep -q .; then
-            pular=true
-            if printf '%s\n' "$arquivos" | grep -qx '.github/dependabot.yml'; then
-              dep_tmp="$(mktemp)"
-              if gh api "repos/$GITHUB_REPOSITORY/contents/.github/dependabot.yml?ref=$head_cmp" \
-                   --jq '.content' 2>/dev/null | base64 -d > "$dep_tmp" 2>/dev/null \
-                 && [ -s "$dep_tmp" ]; then
-                if command -v ruby >/dev/null 2>&1; then
-                  if ! ruby -ryaml -e 'YAML.safe_load(File.read(ARGV[0]), aliases: true)' "$dep_tmp" 2>/dev/null; then
-                    echo "::error::.github/dependabot.yml nao e YAML valido"
-                    rm -f "$dep_tmp"
-                    exit 1
-                  fi
-                elif python3 -c 'import yaml' 2>/dev/null; then
-                  if ! python3 -c 'import sys,yaml; yaml.safe_load(open(sys.argv[1]))' "$dep_tmp" 2>/dev/null; then
-                    echo "::error::.github/dependabot.yml nao e YAML valido"
-                    rm -f "$dep_tmp"
-                    exit 1
-                  fi
-                else
-                  echo "Sem ruby/pyyaml p/ validar o dependabot.yml: suite roda."
-                  pular=false
-                fi
-              else
-                echo "Nao consegui buscar o dependabot.yml p/ validar: suite roda."
-                pular=false
-              fi
-              rm -f "$dep_tmp"
-            fi
-            if [ "$pular" = "true" ]; then
-              rodar=false; docker=false; bundle=false
-              echo "Push/PR so de link-atual.txt/docs/dependabot.yml: suite pulada (tag/dispatch nunca pulam)."
-            fi
+            rodar=false; docker=false; bundle=false
+            echo "Push/PR so de link-atual.txt/docs/dependabot.yml: suite pulada (tag/dispatch nunca pulam)."
           fi
           if [ "$rodar" = "true" ] && [ "$GITHUB_EVENT_NAME" = "push" ] && \
              [ "$GITHUB_REF" = "refs/heads/main" ]; then
@@ -473,6 +642,14 @@ jobs:
         run: |
           set -euo pipefail
           bash -n iniciar.sh iniciar-com-link.sh instalar-na-nuvem.sh
+          # Bit executavel no indice (pos-2.34.1 item 32): .sh
+          # 100644 quebra o ./iniciar.sh no clone Linux/Mac.
+          git ls-files -s -- '*.sh' | while read -r modo _ _ arquivo; do
+            if [ "$modo" != "100755" ]; then
+              echo "::error::$arquivo com modo $modo no indice (esperado 100755; git update-index --chmod=+x $arquivo)"
+              exit 1
+            fi
+          done
           # Shellcheck PINADO por SHA-256 (item 31), fonte unica
           # no env SHELLCHECK_VERSAO/SHELLCHECK_SHA256: tarball
           # oficial da release, hash conferido antes de rodar
@@ -960,16 +1137,54 @@ jobs:
           }
           $json = $saida
           $rel = $json | ConvertFrom-Json
-          $nomes = @($rel.assets | ForEach-Object { $_.name })
-          $completa = ($nomes -contains $instalador) -and
-            ($nomes -contains "$instalador.sig") -and
-            ($nomes -contains 'latest.json')
+          # Completa nao e so nome (pos-2.34.1 item 30): asset
+          # corrompido/truncado com o nome certo marcava
+          # ja_publicada, a conferencia de conteudo falhava no
+          # job seguinte e a retomada travava p/ sempre sem
+          # recompilar. Tamanho minimo plausivel + state
+          # uploaded + digest sha256 bem formado quando a API
+          # oferece; e o CONTEUDO confere aqui (download +
+          # conferir-release: assinatura x pubkey x bytes).
+          # Nao conferiu = recompila e reenvia por cima
+          # (clobber), destravando a retomada.
+          $minimos = @{ $instalador = 1000000
+                        "$instalador.sig" = 100
+                        'latest.json' = 100 }
+          $completa = $true
+          foreach ($nome in $minimos.Keys) {
+            $asset = $rel.assets |
+              Where-Object { $_.name -eq $nome } |
+              Select-Object -First 1
+            if (-not $asset -or $asset.size -lt $minimos[$nome] -or
+                ($asset.state -and $asset.state -ne 'uploaded') -or
+                ($asset.digest -and
+                 $asset.digest -notmatch '^sha256:[0-9a-f]{64}$')) {
+              $completa = $false
+              Write-Host "Asset $nome ausente/pequeno/incompleto (size=$($asset.size) state=$($asset.state)); nao e release completa."
+            }
+          }
           if ($completa) {
-            # Completa mesmo ainda draft: nao recompila nem reassina;
-            # o job final so confere e promove.
-            "ja_publicada=true" >> $env:GITHUB_OUTPUT
-            Write-Host "Release ja completa; nada a refazer alem de promover."
-          } else {
+            New-Item -ItemType Directory -Force release-estado | Out-Null
+            gh release download $env:TAG_RELEASE `
+              --pattern $instalador --pattern "$instalador.sig" `
+              --pattern 'latest.json' --dir release-estado --clobber
+            $confere = $false
+            if ($LASTEXITCODE -eq 0) {
+              node PUBLICAR-VERSAO.mjs conferir-release $versao `
+                "${{ github.repository }}" release-estado
+              $confere = ($LASTEXITCODE -eq 0)
+            }
+            if ($confere) {
+              # Completa mesmo ainda draft: nao recompila nem
+              # reassina; o job final so confere e promove.
+              "ja_publicada=true" >> $env:GITHUB_OUTPUT
+              Write-Host "Release ja completa e conferida; nada a refazer alem de promover."
+              exit 0
+            }
+            Write-Host "Release com assets completos mas conteudo nao confere (corrompido/trocado): recompilando e reenviando por cima."
+            $completa = $false
+          }
+          if (-not $completa) {
             # Item 34: NAO volta p/ draft aqui. Se a compilacao
             # falhar, a release publicada (mesmo incompleta) nao
             # some do ar; ela so vira draft no passo de upload,
@@ -1158,10 +1373,28 @@ jobs:
           }
           $rel = $saidaRel | ConvertFrom-Json
           $nomes = @($rel.assets | ForEach-Object { $_.name })
+          # Tamanho/state/digest tambem (pos-2.34.1 item 30):
+          # nome certo com asset truncado/upload incompleto nao
+          # promove. Digest conferido contra os bytes baixados
+          # logo abaixo, quando a API o oferece.
+          $minimos = @{ $instalador = 1000000
+                        "$instalador.sig" = 100
+                        'latest.json' = 100 }
+          $assetsPorNome = @{}
           foreach ($esperado in $instalador, "$instalador.sig", 'latest.json') {
-            if ($nomes -notcontains $esperado) {
+            $asset = $rel.assets |
+              Where-Object { $_.name -eq $esperado } |
+              Select-Object -First 1
+            if (-not $asset) {
               throw "Release incompleta (falta $esperado); segue draft, nao vira latest"
             }
+            if ($asset.size -lt $minimos[$esperado] -or
+                ($asset.state -and $asset.state -ne 'uploaded') -or
+                ($asset.digest -and
+                 $asset.digest -notmatch '^sha256:[0-9a-f]{64}$')) {
+              throw "Asset $esperado incompleto/corrompido (size=$($asset.size) state=$($asset.state)); segue draft, nao vira latest"
+            }
+            $assetsPorNome[$esperado] = $asset
           }
           # Item 27 (pos-2.26.0): confere o CONTEUDO remoto antes
           # de promover — upload parcial/trocado deixava asset
@@ -1173,6 +1406,20 @@ jobs:
             --pattern 'latest.json' --dir release-remota --clobber
           if ($LASTEXITCODE -ne 0) {
             throw "Download da release remota p/ conferir falhou; segue draft"
+          }
+          foreach ($esperado in $instalador, "$instalador.sig", 'latest.json') {
+            $local = Get-Item "release-remota/$esperado"
+            $asset = $assetsPorNome[$esperado]
+            if ($local.Length -ne $asset.size) {
+              throw "Asset $esperado baixado tem $($local.Length) bytes, API diz $($asset.size); segue draft"
+            }
+            if ($asset.digest) {
+              $hash = (Get-FileHash $local.FullName `
+                -Algorithm SHA256).Hash.ToLower()
+              if ("sha256:$hash" -ne $asset.digest) {
+                throw "Digest de $esperado nao bate com os bytes baixados; segue draft"
+              }
+            }
           }
           node PUBLICAR-VERSAO.mjs conferir-release $versao `
             "${{ github.repository }}" release-remota

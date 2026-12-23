@@ -38,7 +38,16 @@ param(
   # durante a subida encerra tunel/servidor orfaos e limpa o
   # link (anterior ou o novo ja publicado). O vigia principal
   # assume depois e o .bat encerra este.
-  [switch]$Subida
+  [switch]$Subida,
+  # Token da ligacao (pos-2.34.1 item 6): o .bat grava o token
+  # desta ligacao no marcador (ferramentas\ligacao-atual-
+  # <porta>.txt) ao subir. Vigia orfao de ligacao anterior
+  # (saida de erro + relancar na hora) via o marcador trocado e
+  # NAO mata servidor/tunel por executavel+porta nem limpa o
+  # link da ligacao nova — antes ele matava os processos novos
+  # e adotava o link-atual.txt recem-publicado p/ limpar.
+  [string]$TokenLigacao = '',
+  [string]$MarcadorLigacao = ''
 )
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
@@ -117,6 +126,8 @@ if ($IniciarVigia) {
       '-LinkEsperado', (Citar-Arg $LinkEsperado),
       '-Heartbeat', (Citar-Arg $Heartbeat),
       '-Log', (Citar-Arg $Log),
+      '-TokenLigacao', (Citar-Arg $TokenLigacao),
+      '-MarcadorLigacao', (Citar-Arg $MarcadorLigacao),
       '-Porta', "$Porta")
     if ($Subida) { $partes += '-Subida' }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -393,6 +404,21 @@ function ProcessoNosso([int]$ProcessoPid, [string]$ExeRelativo,
     return ($proc.Path -eq $esperado)
   } catch { return $false }
 }
+function LigacaoAindaNossa {
+  # Sem token/marcador (chamada antiga) = comportamento de
+  # antes. Marcador ilegivel/ausente nao condena (a ligacao
+  # nova grava o dela antes de subir qualquer processo; se o
+  # arquivo sumiu, nao ha prova de outra ligacao). Marcador
+  # com OUTRO token = outra ligacao assumiu esta porta/pasta:
+  # este vigia nao mata nem limpa nada dela.
+  if (-not $TokenLigacao -or -not $MarcadorLigacao) { return $true }
+  try {
+    $atual = (Get-Content -Raw -LiteralPath $MarcadorLigacao `
+      -ErrorAction Stop).Trim()
+  } catch { return $true }
+  if (-not $atual) { return $true }
+  return ($atual -eq $TokenLigacao.Trim())
+}
 function Encerrar-Orfao([int]$ProcessoPid, [string]$ExeRelativo,
     [string]$Criado = '') {
   # So mata se o PID ainda for exatamente o nosso executavel
@@ -405,6 +431,10 @@ function Encerrar-Orfao([int]$ProcessoPid, [string]$ExeRelativo,
   # pode nao achar o PID e o tunel ficava orfao p/ sempre ao
   # fechar a janela. Sem PID, encerra pelo executavel EXATO +
   # linha de comando desta porta (nunca cloudflared alheio).
+  if ($ProcessoPid -le 0 -and -not (LigacaoAindaNossa)) {
+    Log-Vigia 'outra ligacao assumiu (token trocado); nao mato processo por executavel+porta'
+    return
+  }
   if ($ProcessoPid -le 0 -and $Porta -gt 0 -and
       $ExeRelativo -like '*cloudflared.exe') {
     try {
@@ -450,6 +480,10 @@ function Limpar-Link-ComRetry {
   $espera = 20
   $prazo = (Get-Date).AddMinutes(15)
   while ($true) {
+    if (-not (LigacaoAindaNossa)) {
+      Log-Vigia 'outra ligacao assumiu (token trocado); nao limpo o link dela'
+      return
+    }
     $limpou = $false
     try { $limpou = Publicar-Link '' $LinkEsperado } catch {
       Write-Host "[AVISO] Limpeza do link falhou ($($_.Exception.Message)); vigia segue tentando."
@@ -578,6 +612,9 @@ while ($true) {
       $conteudoHb = Get-Content -Raw $Heartbeat -ErrorAction Stop
       if ($conteudoHb -match 'vivo\s+(\d+)' -and
           [int]$Matches[1] -ne $PaiPid) { $paiVivo = $false }
+      if ($TokenLigacao -and
+          $conteudoHb -match 'vivo\s+\d+\s+(\S+)' -and
+          $Matches[1] -ne $TokenLigacao.Trim()) { $paiVivo = $false }
     } catch { }
   }
   # Pai cmd que nunca morre (item 30): .bat rodado de um cmd /k
@@ -648,6 +685,16 @@ while ($true) {
   } else {
     $mortosSeguidos = 0
   }
+  if (-not (LigacaoAindaNossa)) {
+    # Outra ligacao assumiu esta porta/pasta (item 6): este
+    # vigia e orfao da anterior. Sair sem matar servidor/tunel
+    # nem limpar link — sao da ligacao nova.
+    Log-Vigia 'saindo: outra ligacao assumiu (token trocado); nao mato nem limpo nada dela'
+    if ($Heartbeat) {
+      Remove-Item $Heartbeat -Force -ErrorAction SilentlyContinue
+    }
+    exit 0
+  }
   if ($Subida -and -not $paiVivo) {
     # Janela fechada DURANTE a subida (item 18): tunel/servidor
     # orfaos encerrados pelo executavel+porta (ainda nao ha PID
@@ -660,7 +707,8 @@ while ($true) {
     try {
       $localSubida = Get-Content -Raw `
         (Join-Path $PSScriptRoot 'link-atual.txt') -ErrorAction Stop
-      if ($localSubida -and $localSubida.Trim()) {
+      if ($localSubida -and $localSubida.Trim() -and
+          (LigacaoAindaNossa)) {
         $script:LinkEsperado = $localSubida.Trim()
       }
     } catch { }
@@ -757,7 +805,8 @@ while ($true) {
         if ($linkMortoN -ge $limiteMorto -and
             (Get-Date) -ge $proximaLimpeza) {
           $limpouMorto = $false
-          try { $limpouMorto = Publicar-Link '' $LinkEsperado } catch {
+          if (-not (LigacaoAindaNossa)) { $tunelAvisado = $true }
+          try { if (LigacaoAindaNossa) { $limpouMorto = Publicar-Link '' $LinkEsperado } } catch {
             Write-Host "[AVISO] Limpeza do link morto falhou ($($_.Exception.Message)); vigia segue vivo."
           }
           if ($limpouMorto) {
@@ -779,7 +828,8 @@ while ($true) {
     # novo com backoff (item 30: git fetch a cada 2s com o tunel
     # caido martelava o GitHub e a rede a noite toda).
     $limpouTunel = $false
-    try { $limpouTunel = Publicar-Link '' $LinkEsperado } catch {
+    if (-not (LigacaoAindaNossa)) { $tunelAvisado = $true }
+    try { if (LigacaoAindaNossa) { $limpouTunel = Publicar-Link '' $LinkEsperado } } catch {
       Write-Host "[AVISO] Limpeza do link do tunel falhou ($($_.Exception.Message)); vigia segue vivo."
     }
     if ($limpouTunel) {

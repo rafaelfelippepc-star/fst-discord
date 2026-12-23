@@ -250,7 +250,10 @@ self.addEventListener("push", (event) => {
   const options = {
     body: data.body || "Você tem novidade no FST.",
     icon: "/icon-192.png",
-    badge: "/icon-192.png",
+    // 2.35.0 (24): sem badge colorido — o Android mascara o badge
+    // como monocromatico e o icone colorido virava borrao; sem o
+    // campo ele usa o padrao. Badge proprio exige icone novo
+    // monocromatico + entrada na lista embutida do servidor.
     tag: data.tag || "fst",
     renotify: !silent,
     silent,

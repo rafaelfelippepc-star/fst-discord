@@ -591,21 +591,21 @@ const CAPABILITIES_ESPERADAS = {
     permissions: ["allow-get-config", "allow-save-config",
       "allow-connect", "allow-verificar-atualizacao-agora"],
   },
-  "remote-fst.json": {
-    identifier: "remote-fst",
-    windows: ["main"],
-    remote: ["http://localhost:*/*", "http://127.0.0.1:*/*",
-      "https://*.trycloudflare.com/*",
-      "https://*.duckdns.org/*",
-      "https://*.ngrok-free.app/*", "https://*.ngrok.app/*",
-      "https://*.ngrok.io/*"],
-    permissions: ["allow-set-global-shortcuts",
-      "allow-avisar-bandeja", "allow-verificar-atualizacao-agora",
-      "allow-set-game-presence", "allow-set-voice-state",
-      "core:app:allow-version"],
-  },
+  // Sem remote-fst.json estatico (pos-2.34.1 item 10): sufixo
+  // de tunel liberava qualquer subdominio; a capability remota
+  // e dinamica, so da origem exata salva (registrar_capability_
+  // servidor no desktop). Arquivo a mais na pasta barra aqui.
 };
-function validarCapabilities() {
+// Capability estatica obsoleta (pos-2.34.1 item 10): o zip de
+// atualizacao nao apaga arquivo da pasta do Rafael, entao o
+// remote-fst.json antigo continua la na 1a publicacao da
+// 2.35.0. Fluxo LOCAL (estado/preparar/preparar-github) tolera
+// SO esse arquivo conhecido (identifier conferido) e o
+// preparar agenda a remocao no commit; validar-updater do CI
+// e conferirHead continuam estritos — commitado, barra.
+const CAPABILITY_OBSOLETA =
+  "desktop/src-tauri/capabilities/remote-fst.json";
+function validarCapabilities(permitirObsoleta = false) {
   const erro = (msg) => {
     throw new Error(
       `capabilities inseguras: ${msg}. Restaure os arquivos de ` +
@@ -625,7 +625,19 @@ function validarCapabilities() {
   let arquivos = [];
   try { arquivos = fs.readdirSync(pasta); } catch { /* abaixo */ }
   const esperado = Object.keys(CAPABILITIES_ESPERADAS).sort();
-  if (JSON.stringify([...arquivos].sort()) !==
+  const comObsoleta = permitirObsoleta &&
+    JSON.stringify([...arquivos].sort()) ===
+      JSON.stringify([...esperado, "remote-fst.json"].sort());
+  if (comObsoleta) {
+    const velha = parseJson(ler(CAPABILITY_OBSOLETA),
+      CAPABILITY_OBSOLETA);
+    if (velha.identifier !== "remote-fst") {
+      erro("remote-fst.json com identifier divergente do " +
+        "obsoleto conhecido; apague o arquivo na mao");
+    }
+  }
+  if (!comObsoleta &&
+      JSON.stringify([...arquivos].sort()) !==
       JSON.stringify(esperado)) {
     erro(`arquivos ${arquivos.sort().join(", ") || "(nenhum)"} ` +
       `divergentes dos esperados (${esperado.join(", ")})`);
@@ -660,10 +672,10 @@ function validarCapabilities() {
     }
   }
 }
-function validarUpdaterConf(j, donoRepoEsperado) {
+function validarUpdaterConf(j, donoRepoEsperado, opcoes = {}) {
   validarEstruturaTauri(j);
   validarSegurancaTauri(j);
-  validarCapabilities();
+  validarCapabilities(!!opcoes.permitirObsoleta);
   validarPubkey(j.plugins.updater.pubkey);
   const repos = j.plugins.updater.endpoints.map(validarEndpoint);
   // TODOS os endpoints, nao so um (item 11): endpoint extra p/
@@ -827,7 +839,7 @@ function preparar(modo, versao) {
   const tauri = tauriMigrado();
   if (modo === "versao") {
     if (!/^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$/.test(versao)) throw new Error(`Versao invalida: ${versao}`);
-    validarUpdaterConf(tauri);
+    validarUpdaterConf(tauri, undefined, { permitirObsoleta: true });
     tauri.version = versao;
     const pkg = parseJson(ler("desktop/package.json"), "desktop/package.json");
     pkg.version = versao;
@@ -841,8 +853,28 @@ function preparar(modo, versao) {
     }
     {
       const lock = parseJson(ler("desktop/package-lock.json"), "desktop/package-lock.json");
+      // Estrutura do lock conferida AQUI (pos-2.34.1 item 31):
+      // sem packages[""] (lock v1/corrompido/editado na mao) a
+      // versao da raiz nao era gravada e a divergencia so
+      // aparecia tarde (versoesCompletas/npm ci no CI, longe da
+      // causa). Fail-closed com instrucao, nada gravado.
+      const raizLock = lock.packages && lock.packages[""];
+      if (!raizLock || typeof raizLock !== "object" ||
+          !(lock.lockfileVersion >= 2)) {
+        throw new Error(
+          "desktop/package-lock.json sem packages[\"\"] " +
+          "(lockfileVersion " + (lock.lockfileVersion ?? "?") +
+          "): lock velho/corrompido nao publica. Regenere com " +
+          "npm install --package-lock-only na pasta desktop/ " +
+          "(Node 20+) e rode de novo; nada foi gravado.");
+      }
+      if (raizLock.name && pkg.name && raizLock.name !== pkg.name) {
+        throw new Error(
+          `desktop/package-lock.json e de outro pacote ` +
+          `(${raizLock.name} != ${pkg.name}); nada foi gravado.`);
+      }
       lock.version = versao;
-      if (lock.packages && lock.packages[""]) lock.packages[""].version = versao;
+      raizLock.version = versao;
       mudancas.set("desktop/package-lock.json", JSON.stringify(lock, null, 2) + "\n");
     }
     mudancas.set("Cargo.toml", versaoToml(ler("Cargo.toml"), "Cargo.toml", versao));
@@ -853,8 +885,16 @@ function preparar(modo, versao) {
       versaoLock(ler("desktop/src-tauri/Cargo.lock"), "desktop/src-tauri/Cargo.lock", "fst-desktop", versao));
   }
   mudancas.set(TAURI, JSON.stringify(tauri, null, 2) + "\n");
+  // Remocao da capability obsoleta agenda junto (null = apagar
+  // no gravar, com restauracao em erro): o commit da versao
+  // leva a remocao e o CI nunca ve o arquivo.
+  if (fs.existsSync(path.join(raiz, CAPABILITY_OBSOLETA))) {
+    mudancas.set(CAPABILITY_OBSOLETA, null);
+  }
   for (const [rel, conteudo] of mudancas) {
-    if (rel.endsWith(".json")) parseJson(conteudo, rel);
+    if (conteudo !== null && rel.endsWith(".json")) {
+      parseJson(conteudo, rel);
+    }
   }
   return mudancas;
 }
@@ -889,6 +929,15 @@ function gravar(mudancas, { backupTauri = false } = {}) {
       const p = path.join(raiz, rel);
       const atual = fs.existsSync(p) ? fs.readFileSync(p, "utf8") : null;
       originais.set(rel, atual);
+      if (conteudo === null) {
+        // Remocao agendada (capability obsoleta): apaga e entra
+        // nos gravados p/ restauracao atomica em erro.
+        if (atual !== null) {
+          fs.unlinkSync(p);
+          gravados.push(rel);
+        }
+        continue;
+      }
       if (atual === conteudo) continue;
       if (backupTauri && rel === TAURI && atual !== null) {
         gravarAtomico(p + ".bak-fst", atual);
@@ -1074,6 +1123,11 @@ function tamanhosBlobs(oids) {
       ["cat-file", "--batch-check=%(objectname) %(objectsize)"],
       { cwd: raiz, encoding: "utf8", input: unicos.join("\n") + "\n",
         env: ambienteGit(),
+        // Timeout (pos-2.34.1 item 31): era o unico git sem
+        // teto — cat-file travado (repo/objeto pendurado)
+        // pendurava a publicacao p/ sempre. Batch local de
+        // tamanhos responde em segundos; 60s e folga larga.
+        timeout: 60 * 1000,
         stdio: ["pipe", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 });
     for (const linha of saida.split("\n")) {
       const [oid, tamanho] = linha.trim().split(/\s+/);
@@ -1100,7 +1154,6 @@ const ARQUIVOS_OBRIGATORIOS = [
   "desktop/src-tauri/src/main.rs", "desktop/src-tauri/build.rs",
   "desktop/src-tauri/tauri.conf.json",
   "desktop/src-tauri/capabilities/default.json",
-  "desktop/src-tauri/capabilities/remote-fst.json",
   "INICIAR.bat", "INICIAR-COM-LINK.bat", "iniciar.sh",
   "iniciar-com-link.sh", "instalar-na-nuvem.sh",
   "PUBLICAR-VERSAO.mjs", "PUBLICAR-LINK.ps1", "link-atual.txt",
@@ -1131,7 +1184,7 @@ const ARQUIVOS_OBRIGATORIOS = [
   "testes-integracao.mjs", "web/rnnoise-worklet.js",
   "web/rnnoise.wasm", "web/rnnoise-LICENSE.txt",
 ];
-function guardas() {
+function guardas(opcoes = {}) {
   const problemas = [];
   for (const rel of ARQUIVOS_OBRIGATORIOS) {
     if (!fs.existsSync(path.join(raiz, rel))) {
@@ -1200,6 +1253,23 @@ function guardas() {
     const meta = entrada.slice(0, tab).trim().split(/\s+/);
     if (meta[1]) indice.set(entrada.slice(tab + 1),
       { modo: meta[0], oid: meta[1] });
+  }
+  // Bit executavel dos .sh no indice (pos-2.34.1 item 32):
+  // clone no Linux/Mac com .sh 100644 quebra o ./iniciar.sh
+  // (permissao negada) e ninguem conferia o modo — no Windows
+  // ele nem aparece. O repositorio atual esta 100644, entao
+  // barrar aqui travaria a publicacao pedindo comando manual:
+  // o adicionarPublicaveis corrige o modo no indice sozinho e
+  // so a conferencia FINAL (exigirModoSh) barra se nao corrigiu.
+  for (const [rel, entrada] of indice) {
+    if (opcoes.exigirModoSh && /\.sh$/i.test(rel) &&
+        entrada.modo !== "100755") {
+      problemas.push(
+        `${rel} (modo ${entrada.modo} no indice, esperado ` +
+        "100755: rode git update-index --chmod=+x " + rel +
+        " e publique de novo; sem isso o clone no Linux/Mac " +
+        "nao executa o script)");
+    }
   }
   const tamanhosStaged = tamanhosBlobs(
     staged.map((rel) => indice.get(rel)?.oid));
@@ -1386,7 +1456,15 @@ function adicionarPublicaveis() {
   const deletados = publicaveis.filter((rel) =>
     !fs.existsSync(path.join(raiz, rel)));
   if (deletados.length) git(["add", "-u", "--", ...deletados]);
-  guardas();
+  // Modo executavel dos .sh corrigido no indice (item 32): no
+  // Windows o bit nao existe no disco, o git add grava 100644;
+  // update-index --chmod=+x grava 100755 no commit sem o Rafael
+  // rodar comando nenhum.
+  const scriptsSh = existentes.filter((rel) => /\.sh$/i.test(rel));
+  if (scriptsSh.length) {
+    git(["update-index", "--chmod=+x", "--", ...scriptsSh]);
+  }
+  guardas({ exigirModoSh: true });
 }
 
 function compararVersao(a, b) {
@@ -1464,7 +1542,8 @@ function estadoPublicacao(versao) {
     throw new Error(`Branch atual e "${branch || "(destacado, sem branch)"}", nao main. Publicacao so sai da main.`);
   }
   const { conf, atual } = versoesArquivos();
-  const destino = validarUpdaterConf(conf);
+  const destino = validarUpdaterConf(conf, undefined,
+    { permitirObsoleta: true });
   // Arquivos de link conferidos AQUI, na publicacao local (item
   // 11): antes so o validar-updater do CI conferia — link
   // apontando p/ outro repo so falhava depois do push, com a
@@ -1626,28 +1705,14 @@ function sincronizarComOrigin() {
   guardas();
 }
 
-function publicar(versao) {
-  let e = estadoPublicacao(versao);
-  sincronizarComOrigin();
-  e = estadoPublicacao(versao);
-  // Pos-2.28.0 item 34: preparar SEMPRE, inclusive retomada com
-  // versao ja completa nos arquivos. Pular quando completo
-  // pulava tambem a MIGRACAO DE SEGURANCA do tauri.conf
-  // (tauriMigrado: withGlobalTauri/CSP/assetProtocol/NSIS) — conf
-  // antigo/inseguro com a versao certa publicava como estava.
-  // preparar e idempotente e gravar so escreve o que mudou,
-  // preservando a pubkey real (tauriMigrado confere e para se ela
-  // mudaria); lockfile velho de retomada (12) tambem se corrige
-  // aqui, como antes.
-  gravar(preparar("versao", versao), { backupTauri: true });
-  adicionarPublicaveis();
-  const staged = git(["diff", "--cached", "--name-only"]).trim();
-  if (staged) {
-    git(["commit", "-q", "-m", `FST app v${versao}`]);
-    console.log(`Commit da v${versao} feito.`);
-  } else {
-    console.log("Nada novo para commitar (retomada).");
-  }
+// Conferencia do HEAD que vai ser empurrado (extraida p/ o
+// retry pos-rebase reusar, pos-2.34.1 item 36): obrigatorios,
+// allowlist, segredo em ignorado rastreado, modo executavel
+// dos .sh na arvore (item 32), versoes COMPLETAS no commit
+// (conf/package/Cargos/lockfiles) e arquivos de link x repo
+// do updater como estao NO COMMIT (item 11). Qualquer
+// divergencia lanca erro e nada e enviado/taggeado.
+function conferirHeadPublicacao(versao) {
   const arvore = listaZ(
     git(["ls-tree", "-r", "--name-only", "-z", "HEAD"]));
   const faltando = ARQUIVOS_OBRIGATORIOS.filter(
@@ -1693,6 +1758,91 @@ function publicar(versao) {
     conferirLinkRepoTexto(rel, re, esperado,
       textoHead, destinoHead.dono, destinoHead.repo);
   }
+  // Versoes completas NO HEAD (item 36): o retry pos-rebase
+  // recriava a tag sem reconferir — rebase sobre commit que
+  // mexeu em versao/link podia empurrar arvore divergente com
+  // a tag desta versao. Arvore de trabalho nao basta: vale o
+  // que esta no commit.
+  const textoHead = (rel) => {
+    const texto = git(["show", `HEAD:${rel}`],
+      { permitirFalha: true });
+    if (texto === null) {
+      throw new Error(
+        `${rel} nao esta no commit; nada foi enviado.`);
+    }
+    return texto;
+  };
+  const versaoTomlHead = (rel) =>
+    (textoHead(rel).match(/^version = "(.+)"/m) || [])[1];
+  const versaoLockHead = (rel, nome) =>
+    (textoHead(rel).match(new RegExp(
+      `name = "${nome}"\\r?\\nversion = "(.+?)"`)) || [])[1];
+  const pkgHead = parseJson(textoHead("desktop/package.json"),
+    "desktop/package.json");
+  const lockHead = parseJson(textoHead("desktop/package-lock.json"),
+    "desktop/package-lock.json");
+  const versoesHead = {
+    conf: confHead.version,
+    pkg: pkgHead.version,
+    cargo: versaoTomlHead("Cargo.toml"),
+    cargoApp: versaoTomlHead("desktop/src-tauri/Cargo.toml"),
+    pkgLock: lockHead.version,
+    pkgLockRaiz: lockHead.packages && lockHead.packages[""]
+      ? lockHead.packages[""].version : undefined,
+    cargoLock: versaoLockHead("Cargo.lock", "fst"),
+    cargoAppLock: versaoLockHead(
+      "desktop/src-tauri/Cargo.lock", "fst-desktop"),
+  };
+  const divergentes = Object.entries(versoesHead)
+    .filter(([, v]) => v !== versao)
+    .map(([k, v]) => `${k}=${v ?? "(ausente)"}`);
+  if (divergentes.length) {
+    throw new Error(
+      `Versoes no commit divergem de ${versao} ` +
+      `(${divergentes.join(", ")}). Nada foi enviado; ` +
+      "rode o PUBLICAR de novo com a mesma versao p/ " +
+      "regravar ou escolha numero maior se o GitHub avancou.");
+  }
+  // Modo executavel dos .sh na arvore do HEAD (item 32).
+  for (const entrada of listaZ(
+      git(["ls-tree", "-r", "-z", "HEAD"]))) {
+    const tab = entrada.indexOf("\t");
+    if (tab < 0) continue;
+    const modo = entrada.slice(0, tab).trim().split(/\s+/)[0];
+    const rel = entrada.slice(tab + 1);
+    if (/\.sh$/i.test(rel) && modo !== "100755") {
+      throw new Error(
+        `${rel} esta com modo ${modo} no commit (esperado ` +
+        "100755). Nada foi enviado; rode git update-index " +
+        `--chmod=+x ${rel}, commite e publique de novo.`);
+    }
+  }
+  return destinoHead;
+}
+
+function publicar(versao) {
+  let e = estadoPublicacao(versao);
+  sincronizarComOrigin();
+  e = estadoPublicacao(versao);
+  // Pos-2.28.0 item 34: preparar SEMPRE, inclusive retomada com
+  // versao ja completa nos arquivos. Pular quando completo
+  // pulava tambem a MIGRACAO DE SEGURANCA do tauri.conf
+  // (tauriMigrado: withGlobalTauri/CSP/assetProtocol/NSIS) — conf
+  // antigo/inseguro com a versao certa publicava como estava.
+  // preparar e idempotente e gravar so escreve o que mudou,
+  // preservando a pubkey real (tauriMigrado confere e para se ela
+  // mudaria); lockfile velho de retomada (12) tambem se corrige
+  // aqui, como antes.
+  gravar(preparar("versao", versao), { backupTauri: true });
+  adicionarPublicaveis();
+  const staged = git(["diff", "--cached", "--name-only"]).trim();
+  if (staged) {
+    git(["commit", "-q", "-m", `FST app v${versao}`]);
+    console.log(`Commit da v${versao} feito.`);
+  } else {
+    console.log("Nada novo para commitar (retomada).");
+  }
+  conferirHeadPublicacao(versao);
   const tagLocal = git(["rev-list", "-n", "1", `v${versao}`],
     { permitirFalha: true });
   const head = git(["rev-parse", "HEAD"]).trim();
@@ -1745,6 +1895,24 @@ function publicar(versao) {
         console.log("O GitHub avancou no meio (link publicado?): " +
           "sincronizando e tentando de novo, sem perder nada.");
         sincronizarComOrigin();
+        // Reconferir ANTES de recriar a tag (pos-2.34.1 item
+        // 36): o rebase/ff pode ter trazido versao/link/repo
+        // divergentes (outra publicacao no meio) e a tag era
+        // recriada sobre a arvore nova sem conferir nada.
+        // Divergiu = aborta sem recriar tag nem enviar; a
+        // retomada com a mesma versao refaz o caminho inteiro.
+        try {
+          estadoPublicacao(versao);
+          conferirHeadPublicacao(versao);
+        } catch (e2) {
+          throw new Error(
+            `O GitHub avancou e, depois de sincronizar, a ` +
+            `conferencia nao bateu (${e2.message}) Abortei ` +
+            `antes de recriar a tag v${versao}: nada foi ` +
+            "enviado nesta tentativa. Confira o que entrou " +
+            "no GitHub e rode o PUBLICAR de novo (mesma " +
+            "versao p/ retomar, numero maior se ja publicaram).");
+        }
         const novoHead = git(["rev-parse", "HEAD"]).trim();
         if (novoHead !== head) {
           git(["tag", "-d", `v${versao}`], { permitirFalha: true });
@@ -1943,10 +2111,14 @@ function prepararGithub(urlRepo, caminhoPub) {
   j.plugins.updater.pubkey = pubkey;
   j.plugins.updater.endpoints = [
     `https://github.com/${dono}/${repo}/releases/latest/download/latest.json`];
-  validarUpdaterConf(j, `${dono}/${repo}`);
+  validarUpdaterConf(j, `${dono}/${repo}`,
+    { permitirObsoleta: true });
   // Item 27: link atual/releases apontam p/ o MESMO repo, na
   // mesma gravacao atomica (falha restaura tudo).
   const mudancas = new Map([[TAURI, JSON.stringify(j, null, 2) + "\n"]]);
+  if (fs.existsSync(path.join(raiz, CAPABILITY_OBSOLETA))) {
+    mudancas.set(CAPABILITY_OBSOLETA, null);
+  }
   for (const [rel, re, esperado] of ARQUIVOS_LINK_REPO) {
     const texto = ler(rel);
     if (!(texto.match(re) || []).length) {
@@ -1958,7 +2130,8 @@ function prepararGithub(urlRepo, caminhoPub) {
   }
   gravar(mudancas, { backupTauri: true });
   const relido = parseJson(ler(TAURI), TAURI);
-  validarUpdaterConf(relido, `${dono}/${repo}`);
+  validarUpdaterConf(relido, `${dono}/${repo}`,
+    { permitirObsoleta: true });
   if (relido.plugins.updater.pubkey !== pubkey) {
     throw new Error("A chave gravada nao confere com a lida de volta. Nada foi publicado.");
   }

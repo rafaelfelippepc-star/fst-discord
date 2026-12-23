@@ -171,6 +171,16 @@ if "!LAN_ABERTA!"=="1" if defined FST_BIND if "!LAN_ENDERECO!"=="!FST_BIND!" (
   echo !FST_BIND!| findstr /C:":" >nul
   if not errorlevel 1 if not "!LAN_ENDERECO:~0,1!"=="[" set "LAN_ENDERECO=[!LAN_ENDERECO!]"
 )
+rem Health/navegador no endereco que ESCUTA (pos-2.34.1 item
+rem 12): FST_BIND=::1 ou IP especifico da LAN nao escuta em
+rem 127.0.0.1/localhost — o health antigo nunca respondia e o
+rem navegador nunca abria (servidor saudavel). Mapeamento pelo
+rem PowerShell com IPAddress.TryParse (so IP de verdade entra
+rem na URL; bind invalido o servidor recusa e vale loopback):
+rem 0.0.0.0 -> 127.0.0.1, :: -> [::1], ::1 -> [::1], IP
+rem especifico -> ele mesmo (IPv6 entre colchetes).
+set "HEALTH_HOST=127.0.0.1"
+if defined FST_BIND for /f "delims=" %%H in ('powershell -NoProfile -Command "$ip=$null; if ([Net.IPAddress]::TryParse($env:FST_BIND, [ref]$ip)) { if ($ip.Equals([Net.IPAddress]::Any)) { '127.0.0.1' } elseif ($ip.Equals([Net.IPAddress]::IPv6Any)) { '[::1]' } elseif ($ip.AddressFamily -eq 'InterNetworkV6') { '[' + $ip.ToString() + ']' } else { $ip.ToString() } }"') do set "HEALTH_HOST=%%H"
 if "!LAN_ABERTA!"=="1" echo [AVISO] Rede local ABERTA neste modo ^(amigos no Wi-Fi/cabo entram pelo IP local, HTTP puro^). Para amigos de fora, use o INICIAR-COM-LINK.bat ^(HTTPS, rede local fechada^).
 if defined FST_BIND if "!LAN_ABERTA!"=="0" echo [AVISO] FST_BIND=!FST_BIND! herdado do ambiente: rede local FECHADA ^(so este PC^), mesmo neste modo. Apague FST_BIND p/ abrir a LAN.
 rem Senha da LAN (64): sem FST_SENHA, qualquer um no Wi-Fi entra so
@@ -225,7 +235,7 @@ echo.
 echo Compilando e iniciando o servidor na porta %FST_PORT%...
 echo Na primeira vez demora alguns minutos. Nas proximas, abre rapido.
 echo.
-echo   Voce:           http://localhost:%FST_PORT%
+echo   Voce:           http://!HEALTH_HOST!:%FST_PORT%
 if "!LAN_ABERTA!"=="1" echo   Amigos na rede: http://!LAN_ENDERECO!:%FST_PORT%
 echo.
 echo Deixe esta janela ABERTA enquanto estiver usando.
@@ -269,11 +279,14 @@ if errorlevel 1 (
 rem Abre o navegador so quando o /api/health responder (64), com
 rem teto curto: servidor ja compilado sobe em segundos; vigia
 rem longo abria o navegador p/ outro servico que pegasse a porta
-rem depois (32). Health EXATO (32): corpo inteiro ancorado
-rem (^..status...ok..$ = {"status":"ok"} sem espacos), nao
-rem substring solta que qualquer servico com status/ok passava.
-rem --noproxy: 127.0.0.1 nunca vai pelo proxy do ambiente.
-start "" /min cmd /c "for /L %%i in (1,1,30) do (curl -q -fs --noproxy * --connect-timeout 2 --max-time 2 http://127.0.0.1:%FST_PORT%/api/health | findstr /R ^^..status...ok..$ >nul && (start http://localhost:%FST_PORT% & exit) || timeout /t 2 >nul)"
+rem depois (32). Health EXATO de verdade (pos-2.34.1 item 35):
+rem o findstr antigo (^..status...ok..$) tinha os pontos SEM
+rem escapar — cada ponto casava qualquer caractere e um corpo
+rem parecido de outro servico abria o navegador. Agora o corpo
+rem inteiro e comparado com -ceq, igual ao INICIAR-COM-LINK.bat,
+rem no endereco do bind (item 12). --noproxy: health local
+rem nunca vai pelo proxy do ambiente.
+start "" /min powershell -NoProfile -Command "for ($i=0; $i -lt 30; $i++) { try { $c=& curl.exe -q -fs --noproxy '*' --connect-timeout 2 --max-time 2 'http://!HEALTH_HOST!:%FST_PORT%/api/health' 2>$null; if ($LASTEXITCODE -eq 0 -and ([string]$c).Trim() -ceq ('{' + [char]34 + 'status' + [char]34 + ':' + [char]34 + 'ok' + [char]34 + '}')) { Start-Process 'http://!HEALTH_HOST!:%FST_PORT%'; break } } catch { }; Start-Sleep -Seconds 2 }"
 target\release\fst.exe
 set "CODIGO_SAIDA=%ERRORLEVEL%"
 

@@ -2859,7 +2859,9 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   const html215 = norm("web/index.html");
   const main215 = norm("src/main.rs");
   const readme215 = norm("README.md");
-  const cap215 = norm("desktop/src-tauri/capabilities/remote-fst.json");
+  const cap215 = fs.existsSync(path.join(dir,
+    "desktop/src-tauri/capabilities/remote-fst.json"))
+    ? norm("desktop/src-tauri/capabilities/remote-fst.json") : "";
 
   // item 3: editar texto nao pede aceite novo; versao acima, sim
   const rulesPrev = { rules_enabled: true, rules_text: "Sem spam.", rules_version: 2 };
@@ -2960,7 +2962,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     !main215.includes('host.ends_with(".trycloudflare.com")') &&
     !main215.includes('host.ends_with(".duckdns.org")') &&
     main215.includes("fn published_link_host()") &&
-    cap215.includes("https://*.ngrok-free.app/*") &&
+    (cap215 === "" ||
+      cap215.includes('"identifier": "remote-fst"')) &&
     readme215.includes("FST_ALLOWED_HOSTS=abc123.ngrok-free.app"));
 
   // item 12: trava atomica/paciente + orientacao
@@ -3729,7 +3732,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     desk.includes("fn pagina_do_servidor_salvo") &&
     desk.includes("fn somente_tela_local") &&
     desk.includes("fn comando_rate_ok") &&
-    (desk.match(/pagina_do_servidor_salvo\(&app, &window\)/g) || []).length >= 5 &&
+    (desk.match(/pagina_do_servidor_salvo\(&app, &window, &request\)/g) || []).length >= 5 &&
     desk.includes("fn atalho_acelerador_valido") &&
     desk.includes("fn ptt_mouse_valido") &&
     !capDef.includes("allow-set-global-shortcuts") &&
@@ -3843,7 +3846,9 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   const linkPs1 = norm("PUBLICAR-LINK.ps1");
   const gitattrs = norm(".gitattributes");
   const gitign = norm(".gitignore");
-  const capRemote = norm("desktop/src-tauri/capabilities/remote-fst.json");
+  const capRemote = fs.existsSync(path.join(dir,
+    "desktop/src-tauri/capabilities/remote-fst.json"))
+    ? norm("desktop/src-tauri/capabilities/remote-fst.json") : "";
   const compilarBat = norm("desktop/COMPILAR-APP.bat");
   const deskReadme = norm("desktop/README.md");
   check("pos-2.19.2 (4/5) updater placeholder barrado; preparar valida",
@@ -3858,7 +3863,9 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     desk.includes("fn url_local_do_app(") &&
     !capDef.includes("core:default") &&
     !capDef.includes("updater:default") &&
-    capRemote.includes("http://localhost:*/*"));
+    (capRemote === "" ||
+      capRemote.includes('"identifier": "remote-fst"')) &&
+    desk.includes("registrar_capability_servidor"));
   check("pos-2.19.2 (7) allowlist + conteudo suspeito, sem git add -A",
     pubMjs.includes("PUBLICAVEIS") &&
     pubMjs.includes("adicionar-publicaveis") &&
@@ -5516,7 +5523,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     !pub.includes("remote-local-teste") &&
     !pub.includes("remoteLocalTeste"));
   check("pos-2.27 (32) health .bat exato e senha curta avisada",
-    iniciarBat.includes("^^..status...ok..$") &&
+    iniciarBat.includes("-ceq") &&
     linkBat.includes("HEALTH_TMP.Trim() -ceq") &&
     !linkBat.includes('findstr /R "status.:.ok"') &&
     iniciarBat.includes("A senha do servidor tem menos de 12") &&
@@ -5532,7 +5539,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     iniciarSh.includes("--noproxy '*'") &&
     nuvem.includes("Authorization: Bearer Oracle") &&
     (nuvem.match(/--noproxy/g)||[]).length >= 4 &&
-    iniciarBat.includes("--noproxy *") &&
+    iniciarBat.includes("--noproxy '*'") &&
     linkBat.includes('--noproxy "*"') &&
     dockerfile.includes("--noproxy '*'") &&
     compose.includes("--noproxy '*'") &&
@@ -5662,7 +5669,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     !wf228.includes("docker compose up") &&
     wf228.includes("compose config --format json"));
   check("pos-2.28 (31/32) preparar ACL e compilar prova CLI",
-    preparar228.includes("icacls") && compilar228.includes("CreateNew"));
+    preparar228.includes("restringir-acl-chave") &&
+    compilar228.includes("CreateNew"));
   check("pos-2.28 (34) publicador migracao sempre na retomada",
     pub228.includes('gravar(preparar("versao", versao), { backupTauri: true });'));
 }
@@ -5681,7 +5689,9 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     sw229 = norm("web/sw.js"), pub229 = norm("PUBLICAR-VERSAO.mjs"),
     desk229 = norm("desktop/src-tauri/src/main.rs"),
     deskJs229 = norm("desktop/src/main.js"),
-    cap229 = norm("desktop/src-tauri/capabilities/remote-fst.json"),
+    cap229 = fs.existsSync(path.join(dir,
+      "desktop/src-tauri/capabilities/remote-fst.json"))
+      ? norm("desktop/src-tauri/capabilities/remote-fst.json") : "",
     wf229 = norm(".github/workflows/publicar-app.yml"),
     compose229 = norm("docker-compose.yml"), caddy229 = norm("Caddyfile"),
     iniciarSh229 = norm("iniciar.sh"), linkSh229 = norm("iniciar-com-link.sh"),
@@ -5709,7 +5719,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     srv.includes("fn balde_senha_pipe_no_apelido_nao_contorna_agregado()") &&
     srv.includes('auth_key("servidor", "203.0.113.7", "x19|y19")') &&
     srv.includes('assert_ne!(auth_key("servidor", "1.2.3.4", "a|b"),') &&
-    srv.includes('auth_key("codigo", "203.0.113.7", "a|b")).len(), 1)'));
+    srv.includes('auth_key("codigo", "203.0.113.7", "a|b")).len(), 2)'));
 
   // (2) hex_decode total: bytes + nibble, sem fatiar &str por byte.
   check("pos-2.29 (2) hex_decode sem panic em hash adulterado",
@@ -5985,7 +5995,9 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     desk229.includes('"vsix" | "ipa" | "xapk" | "apks" | "mobileconfig"') &&
     desk229.includes('"ahk" | "au3" | "ps2" | "psc2"') &&
     desk229.includes("if (window.top === window.self) {") &&
-    cap229.includes("frame principal (pos-2.29.0 item 19)"));
+    (cap229 === "" ||
+      cap229.includes('"identifier": "remote-fst"')) &&
+    desk229.includes("registrar_capability_servidor"));
   // (27) desktop: DPI fisico, Mouse2 em voz, bandeja pos-Explorer,
   // panic com log, lock envenenado recupera, config viva sem leitura.
   check("pos-2.29 (27) desktop DPI/mouse2/bandeja/panic/locks/config",
@@ -6061,7 +6073,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     linkBat229.includes("Teto de log na sessao (item 29)") &&
     linkBat229.includes("$_.Length -gt 20MB") &&
     linkBat229.includes("Itera TODOS os listeners (item 29)") &&
-    linkBat229.includes("echo vivo !PAI_PID!>") &&
+    linkBat229.includes("echo vivo !PAI_PID! !LOG_SUFIXO!>") &&
     vigia229.includes("[int]$Matches[1] -ne $PaiPid") &&
     vigia229.includes("function CaminhoExe([string]$ExeRelativo)") &&
     vigia229.includes("return [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $ExeRelativo))") &&
@@ -6435,7 +6447,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("pos-2.32 infra vigia/publicacao/acl/nuvem/faixas",
     ps232.includes("$limiar = if ($Subida) { 90 } else { 180 }") &&
     pub232.includes("conferirLinkRepo") &&
-    prep232.includes("S-1-1-0") &&
+    prep232.includes("restringir-acl-chave") &&
     cloud232.includes("SUDO_UID") &&
     compose232.includes("192.31.196.0-192.31.196.255") &&
     compose232.includes("3fff::/20") &&
@@ -6493,6 +6505,56 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
       return t.includes("for _ in 1 2 3; do") &&
         !t.includes("tentativa");
     }));
+}
+
+
+// Pos-2.34.1 (36 itens): servidor/cliente/desktop-infra.
+{
+  const norm234 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const rs234 = norm234("src/main.rs");
+  const app234 = norm234("web/app.js");
+  const css234 = norm234("web/style.css");
+  const html234 = norm234("web/index.html");
+  const man234 = norm234("web/manifest.webmanifest");
+  const pub234 = norm234("PUBLICAR-VERSAO.mjs");
+  const ps234 = norm234("PUBLICAR-VERSAO.ps1");
+  const vigia234 = norm234("PUBLICAR-LINK.ps1");
+  const desk234 = norm234("desktop/src-tauri/src/main.rs");
+  const wf234 = norm234(".github/workflows/publicar-app.yml");
+  const capObsoleta234 = fs.existsSync(path.join(dir,
+    "desktop/src-tauri/capabilities/remote-fst.json"))
+    ? norm234("desktop/src-tauri/capabilities/remote-fst.json")
+      .includes('"identifier": "remote-fst"')
+    : true;
+  check("pos-2.34 servidor identidade/auth/flood/push/anexo/turn",
+    rs234.includes("new_identity_budget_reserve") &&
+    rs234.includes("action_flood_block") &&
+    rs234.includes("push_still_allowed") &&
+    rs234.includes("legacy_upload_contexts") &&
+    rs234.includes("upload_cookie_secure") &&
+    rs234.includes("ice_servers_updated") &&
+    rs234.includes("strip_js_comments"));
+  check("pos-2.34 cliente voltar/inert/atalhos/foco/lightbox",
+    app234.includes("handleLayerPopstate") &&
+    app234.includes("inertedByModal") &&
+    app234.includes("SHORTCUT_RESERVED_CODES") &&
+    app234.includes("shortcutComboBlocked") &&
+    app234.includes("watchCodeBlocks") &&
+    app234.includes("cc_lang_pref") &&
+    app234.includes("ice_servers_updated") &&
+    html234.includes("lightbox-tools") &&
+    css234.includes("any-pointer: coarse") &&
+    man234.includes("launch_handler"));
+  check("pos-2.34 infra acl/vigia/capability/publicador/desktop",
+    ps234.includes("restringir-acl-chave") &&
+    vigia234.includes("TokenLigacao") &&
+    capObsoleta234 &&
+    desk234.includes("registrar_capability_servidor") &&
+    desk234.includes("GetSystemDirectoryW") &&
+    pub234.includes("CAPABILITY_OBSOLETA") &&
+    pub234.includes("100755") &&
+    wf234.includes("100755"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

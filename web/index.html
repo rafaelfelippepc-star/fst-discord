@@ -150,7 +150,7 @@ try {
           <section id="yt-panel" class="hidden">
             <div id="yt-head" title="Clique para focar o YouTube no centro / voltar à grade (Esc volta)">
               <b>YouTube juntos</b>
-              <span id="yt-now" class="yt-now"></span>
+              <span id="yt-now" class="yt-now" role="status" aria-live="polite" aria-atomic="true"></span>
               <span class="spacer"></span>
               <label class="quality-label" title="Este volume é só seu, não muda para os outros">
                 <span class="yt-vol-label">Meu volume</span> <input id="yt-volume" type="range" min="0" max="100" value="80" aria-label="Meu volume do YouTube (só para você)" data-unit="%">
@@ -854,6 +854,12 @@ try {
 <div id="context-menu" class="hidden" role="menu" aria-label="Opções"></div>
 <div id="lightbox" class="hidden" role="dialog" aria-modal="true" aria-label="Imagem ampliada">
   <button type="button" id="lightbox-close" aria-label="Fechar imagem ampliada" title="Fechar (Esc)">✕</button>
+  <div id="lightbox-tools">
+    <button type="button" id="lightbox-zoom-out" aria-label="Diminuir zoom da imagem" title="Diminuir zoom (-)">−</button>
+    <button type="button" id="lightbox-zoom-in" aria-label="Aumentar zoom da imagem" title="Aumentar zoom (+)">+</button>
+    <a id="lightbox-open" target="_blank" rel="noopener noreferrer" title="Abrir a imagem original em outra aba">Abrir original</a>
+    <a id="lightbox-download" download target="_blank" rel="noopener noreferrer" title="Baixar a imagem original">Baixar</a>
+  </div>
   <figure id="lightbox-figure">
     <img id="lightbox-img" alt="Imagem ampliada" decoding="async" referrerpolicy="no-referrer">
     <figcaption id="lightbox-caption" class="hidden"></figcaption>

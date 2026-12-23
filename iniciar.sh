@@ -219,6 +219,34 @@ if [ "$LAN_ABERTA" = "1" ]; then
 elif [ -n "${FST_BIND:-}" ]; then
   echo "[AVISO] FST_BIND=$FST_BIND herdado do ambiente: rede local FECHADA (so este PC), mesmo neste modo. Apague FST_BIND p/ abrir a LAN."
 fi
+# Endereco do health conforme o bind (pos-2.34.1 item 12):
+# FST_BIND=::1 ou IP especifico da LAN nao escuta em 127.0.0.1 —
+# conferir sempre em 127.0.0.1 nunca respondia e este script
+# matava o servidor saudavel apos 60s. Mapeamento: sem bind ou
+# 0.0.0.0 = loopback IPv4; :: = loopback IPv6 (com reserva
+# IPv4, bind :: pode ser dual-stack); ::1 = [::1]; IP
+# especifico = ele mesmo (IPv6 entre colchetes). Bind invalido
+# o servidor recusa na subida; aqui ele so monta a URL.
+HEALTH_HOSTS="127.0.0.1"
+# Bind com caractere fora de IP nao entra na URL (nem expande
+# glob na lista de hosts): o servidor recusa esse bind na
+# subida e o health em loopback so acompanha o erro dele.
+case "${FST_BIND:-}" in
+  *[!0-9A-Fa-f:.\[\]]*) FST_BIND_HEALTH="" ;;
+  *) FST_BIND_HEALTH="${FST_BIND:-}" ;;
+esac
+case "$FST_BIND_HEALTH" in
+  ''|0.0.0.0|127.0.0.1) HEALTH_HOSTS="127.0.0.1" ;;
+  ::) HEALTH_HOSTS="[::1] 127.0.0.1" ;;
+  ::1) HEALTH_HOSTS="[::1]" ;;
+  *:*)
+    case "$FST_BIND_HEALTH" in
+      \[*) HEALTH_HOSTS="$FST_BIND_HEALTH" ;;
+      *) HEALTH_HOSTS="[$FST_BIND_HEALTH]" ;;
+    esac
+    ;;
+  *) HEALTH_HOSTS="$FST_BIND_HEALTH" ;;
+esac
 # Health de verdade (item 35): corpo do FST, nao qualquer 200.
 saude_fst() {
   # --noproxy: health local nunca vai pelo proxy do ambiente.
@@ -332,14 +360,17 @@ for _ in $(seq 1 60); do
     echo "       Feche o outro programa ou use FST_PORT=3001."
     exit 1
   fi
-  if saude_fst "http://127.0.0.1:$PORTA/api/health" 2; then
-    saude_ok=1
-    break
-  fi
+  for health_host in $HEALTH_HOSTS; do
+    if saude_fst "http://$health_host:$PORTA/api/health" 2; then
+      saude_ok=1
+      break
+    fi
+  done
+  [ "$saude_ok" = "1" ] && break
   sleep 1
 done
 if [ "$saude_ok" != "1" ]; then
-  echo "[ERRO] O servidor não respondeu em http://127.0.0.1:$PORTA em 60s."
+  echo "[ERRO] O servidor não respondeu ao health (bind ${FST_BIND:-padrao}, porta $PORTA) em 60s."
   kill "$pid_servidor" 2>/dev/null
   for _ in 1 2 3 4 5; do
     kill -0 "$pid_servidor" 2>/dev/null || break
@@ -352,7 +383,7 @@ fi
 
 echo "=================================================="
 echo "  FST — Discord caseiro v2 (no ar, confirmado)"
-echo "  Você:           http://localhost:$PORTA"
+echo "  Você:           http://${HEALTH_HOSTS%% *}:$PORTA"
 if [ "$LAN_ABERTA" = "1" ]; then
   # IPv6 especifico na URL exige colchetes (item 24):
   # http://fe80::1:3000 nao e endereco valido p/ colar.
@@ -369,9 +400,9 @@ fi
 echo "  Deixe este terminal aberto. Encerrar: Ctrl+C"
 echo "=================================================="
 if command -v xdg-open >/dev/null 2>&1; then
-  xdg-open "http://localhost:$PORTA" >/dev/null 2>&1 || true
+  xdg-open "http://${HEALTH_HOSTS%% *}:$PORTA" >/dev/null 2>&1 || true
 elif command -v open >/dev/null 2>&1; then
-  open "http://localhost:$PORTA" >/dev/null 2>&1 || true
+  open "http://${HEALTH_HOSTS%% *}:$PORTA" >/dev/null 2>&1 || true
 fi
 
 wait "$pid_servidor"

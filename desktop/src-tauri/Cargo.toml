@@ -1,6 +1,6 @@
 [package]
 name = "fst-desktop"
-version = "2.34.1"
+version = "2.35.0"
 edition = "2021"
 description = "FST — aplicativo de PC (Tauri): janela própria + atalhos globais de teclado + bandeja"
 license = "MIT"
@@ -40,6 +40,9 @@ windows-sys = { version = "0.59", features = [
   # sem esta feature o windows-sys nao expoe os dois e o
   # cargo test do desktop quebra no CI Windows (2.30.1).
   "Win32_Graphics_Gdi",
+  # GetSystemDirectoryW (tasklist sem %SystemRoot% forjavel,
+  # pos-2.34.1 item 34).
+  "Win32_System_SystemInformation",
 ] }
 
 [profile.release]

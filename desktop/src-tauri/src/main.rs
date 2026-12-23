@@ -1520,14 +1520,21 @@ fn show_main(app: &AppHandle) {
 // ---------------------------------------------------------------------------
 // Etapa D (6/29/75): quem pode chamar comando do app, navegacao e limites
 // ---------------------------------------------------------------------------
-// A capability remote-fst libera os comandos p/ QUALQUER subdominio de
-// tunel (trycloudflare/ngrok/duckdns): o Tauri nao sabe qual e o
-// servidor do usuario. Quem confere e o Rust, a cada comando vindo da
-// pagina: a URL ATUAL da janela principal tem que ser a do servidor
-// SALVO (config.server_url, gravado pelo conectar/link automatico).
-// Um FST alheio (ou site qualquer num tunel) aberto na janela nao
-// registra atalho global, nao mexe em presenca/voz/bandeja nem pede
-// atualizacao. Comando local (get/save/connect) so da
+// Capability remota SO da origem EXATA do servidor salvo,
+// registrada em tempo de execucao (pos-2.34.1 item 10): a lista
+// estatica antiga liberava QUALQUER subdominio de tunel
+// (trycloudflare/ngrok/duckdns) e um iframe de outro tunel
+// embutido na pagina passava na capability, enquanto o Rust
+// conferia so a URL da janela principal (o servidor salvo).
+// Alem da capability exata, o Rust confere a cada comando a URL
+// ATUAL da janela principal E a origem do frame chamador
+// quando o IPC a traz (header Origin do caminho fetch; o
+// fallback postMessage, caminho normal da pagina remota cuja
+// CSP bloqueia o fetch p/ ipc.localhost, nao traz header e
+// segue valendo a conferencia da janela + capability exata).
+// Um FST alheio (ou site qualquer num tunel) aberto na janela
+// nao registra atalho global, nao mexe em presenca/voz/bandeja
+// nem pede atualizacao. Comando local (get/save/connect) so da
 // tela local do app (tauri:// ou janela de configuracoes).
 
 /// Origem comparavel (esquema, host minusculo, porta efetiva).
@@ -1669,58 +1676,61 @@ fn origem_capability(scheme: &str, host: &str, porta: u16) -> String {
     }
 }
 
-/// Item 6: capability remota p/ a origem EXATA do servidor salvo
-/// (domínio próprio, LAN, porta customizada), registrada em tempo
-/// de execução. A lista fixa de túneis do remote-fst.json é só a
-/// porta de entrada inicial; aqui entra só a origem que o usuário
-/// salvou/conectou — nunca qualquer site. Origem antiga continua
-/// na capability da sessão, mas pagina_do_servidor_salvo recusa
-/// comando se não for o servidor salvo atual.
+/// Item 6 + pos-2.34.1 item 10: capability remota p/ a origem
+/// EXATA do servidor salvo (tunel, dominio proprio, LAN, porta
+/// customizada), registrada em tempo de execucao ANTES de
+/// navegar (conectar/salvar/setup/abrir chamam isto). Nao ha
+/// mais capability estatica de sufixo de tunel: iframe de outro
+/// subdominio de tunel nao passa na capability. Origem antiga
+/// continua na capability da sessao (a API do Tauri nao remove
+/// capability dinamica; cada link novo de tunel soma uma, custo
+/// pequeno e limitado as reconexoes da sessao), mas
+/// pagina_do_servidor_salvo recusa comando se a janela/origem
+/// do chamador nao for o servidor salvo atual. Loopback
+/// registra as tres grafias (localhost/127.0.0.1/[::1]), que
+/// mesma_origem trata como o mesmo servidor.
 fn registrar_capability_servidor(app: &AppHandle, url: &tauri::Url) {
     let Some((scheme, host, porta)) = origem_de(url) else { return };
-    // Origem ja coberta pela capability estatica (tunel/localhost):
-    // nao registra dinamica. Capability dinamica nao tem remocao na
-    // API do Tauri; registrar cada link novo de tunel acumulava
-    // permissoes resolvidas na sessao inteira (item 33).
-    let estatica = (scheme == "http"
-        && matches!(host.as_str(), "localhost" | "127.0.0.1"))
-        || (scheme == "https"
-            && [".trycloudflare.com", ".duckdns.org", ".ngrok-free.app",
-                ".ngrok.app", ".ngrok.io"]
-                .iter().any(|sufixo| host.ends_with(sufixo)));
-    if estatica { return; }
-    let origem = origem_capability(&scheme, &host, porta);
-    {
-        let mut lista = CAPABILITY_ORIGENS
-            .lock().unwrap_or_else(|e| e.into_inner());
-        if lista.contains(&origem) { return; }
-        lista.push(origem.clone());
-    }
-    let id = format!("remote-salvo-{}", CAPABILITY_CONTADOR
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1);
-    let capability = tauri::ipc::CapabilityBuilder::new(id)
-        .local(false)
-        .window("main")
-        .remote(format!("{origem}/*"))
-        .permission("allow-set-global-shortcuts")
-        .permission("allow-avisar-bandeja")
-        .permission("allow-verificar-atualizacao-agora")
-        .permission("allow-set-game-presence")
-        .permission("allow-set-voice-state")
-        .permission("core:app:allow-version");
-    match app.add_capability(capability) {
-        Ok(()) => log_diag(app, &format!(
-            "capability remota registrada p/ o servidor salvo {origem}")),
-        Err(e) => {
-            // Item 27: falha NAO marca a origem como liberada — tira
-            // da lista p/ a proxima chamada (conectar/salvar/abrir)
-            // tentar de novo, em vez de nunca mais registrar nesta
-            // sessao e os comandos da pagina morrerem em silencio.
-            CAPABILITY_ORIGENS
-                .lock().unwrap_or_else(|e| e.into_inner())
-                .retain(|o| o != &origem);
-            log_diag(app, &format!(
-                "não consegui registrar capability p/ {origem}: {e} (tento de novo na próxima)"));
+    let hosts: Vec<&str> = if matches!(
+        host.as_str(), "localhost" | "127.0.0.1" | "::1") {
+        vec!["localhost", "127.0.0.1", "::1"]
+    } else {
+        vec![host.as_str()]
+    };
+    for host in hosts {
+        let origem = origem_capability(&scheme, host, porta);
+        {
+            let mut lista = CAPABILITY_ORIGENS
+                .lock().unwrap_or_else(|e| e.into_inner());
+            if lista.contains(&origem) { continue; }
+            lista.push(origem.clone());
+        }
+        let id = format!("remote-salvo-{}", CAPABILITY_CONTADOR
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1);
+        let capability = tauri::ipc::CapabilityBuilder::new(id)
+            .local(false)
+            .window("main")
+            .remote(format!("{origem}/*"))
+            .permission("allow-set-global-shortcuts")
+            .permission("allow-avisar-bandeja")
+            .permission("allow-verificar-atualizacao-agora")
+            .permission("allow-set-game-presence")
+            .permission("allow-set-voice-state")
+            .permission("core:app:allow-version");
+        match app.add_capability(capability) {
+            Ok(()) => log_diag(app, &format!(
+                "capability remota registrada p/ o servidor salvo {origem}")),
+            Err(e) => {
+                // Item 27: falha NAO marca a origem como liberada — tira
+                // da lista p/ a proxima chamada (conectar/salvar/abrir)
+                // tentar de novo, em vez de nunca mais registrar nesta
+                // sessao e os comandos da pagina morrerem em silencio.
+                CAPABILITY_ORIGENS
+                    .lock().unwrap_or_else(|e| e.into_inner())
+                    .retain(|o| o != &origem);
+                log_diag(app, &format!(
+                    "não consegui registrar capability p/ {origem}: {e} (tento de novo na próxima)"));
+            }
         }
     }
 }
@@ -1749,13 +1759,42 @@ fn config_do_app(app: &AppHandle) -> Config {
     }
 }
 
+/// Origem do frame chamador, quando o IPC a traz (pos-2.34.1
+/// item 10): no caminho fetch o WebView manda o header Origin
+/// do frame que chamou (iframe incluido; JS nao forja header
+/// Origin). Sem header = fallback postMessage (caminho normal
+/// da pagina remota, cuja CSP bloqueia o fetch p/
+/// ipc.localhost): devolve None e quem chama decide pelo resto
+/// (janela + capability exata). Origin "null" (iframe sandbox
+/// de origem opaca) ou ilegivel = Err, nunca passa.
+fn origem_do_chamador(
+    request: &tauri::ipc::Request<'_>,
+) -> Option<Result<tauri::Url, String>> {
+    let valor = request.headers().get("origin")?;
+    let texto = match valor.to_str() {
+        Ok(t) => t.trim(),
+        Err(_) => return Some(Err(
+            "origem do chamador ilegivel".to_string())),
+    };
+    if texto.is_empty() || texto == "null" {
+        return Some(Err(
+            "origem do chamador opaca/ausente".to_string()));
+    }
+    Some(texto.parse::<tauri::Url>()
+        .map_err(|_| "origem do chamador invalida".to_string()))
+}
+
 /// A janela chamadora pode usar comando da PAGINA do servidor?
 /// Janela de configuracoes (local) nao; janela principal so se a URL
-/// atual for a do servidor salvo. Tela local na principal (busca do
-/// link) nao chama esses comandos — recusar e o comportamento certo.
+/// atual for a do servidor salvo e, quando o IPC traz a origem do
+/// frame chamador, ela tambem for o servidor salvo (iframe de
+/// outro tunel embutido na pagina nao chama comando). Tela local
+/// na principal (busca do link) nao chama esses comandos —
+/// recusar e o comportamento certo.
 fn pagina_do_servidor_salvo(
     app: &AppHandle,
     window: &WebviewWindow,
+    request: &tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
     if window.label() != "main" {
         return Err("comando só da janela principal".into());
@@ -1771,6 +1810,22 @@ fn pagina_do_servidor_salvo(
         .trim()
         .parse()
         .map_err(|_| "nenhum servidor salvo para conferir a origem".to_string())?;
+    if let Some(origem) = origem_do_chamador(request) {
+        let origem = origem?;
+        if !mesma_origem(&origem, &salvo_url) {
+            log_diag_limitado(
+                app,
+                "comando-recusado-origem",
+                &format!(
+                    "comando recusado: origem do chamador ({}) nao e o servidor salvo ({})",
+                    origem.origin().ascii_serialization(),
+                    salvo_url.origin().ascii_serialization()
+                ),
+            );
+            return Err(
+                "origem do chamador nao e o servidor salvo".into());
+        }
+    }
     if mesma_origem(&atual, &salvo_url) {
         Ok(())
     } else {
@@ -1790,10 +1845,22 @@ fn pagina_do_servidor_salvo(
 /// Comando LOCAL (configuracao/conectar): so da tela embutida do app
 /// (janela de configuracoes ou principal ainda na tela local). Pagina
 /// remota nunca le/grava configuracao nem troca o servidor.
-fn somente_tela_local(window: &WebviewWindow) -> Result<(), String> {
+fn somente_tela_local(
+    window: &WebviewWindow,
+    request: &tauri::ipc::Request<'_>,
+) -> Result<(), String> {
     let atual = window
         .url()
         .map_err(|_| "não consegui ler o endereço atual da janela".to_string())?;
+    // Origem do chamador quando o IPC a traz (item 10): iframe
+    // embutido na tela local nao herda comando local.
+    if let Some(origem) = origem_do_chamador(request) {
+        let origem = origem?;
+        if !url_local_do_app(&origem) {
+            return Err(
+                "comando só da tela de configurações do aplicativo".into());
+        }
+    }
     // Item 78: nem a janela de configuracoes herda comando local so
     // pelo rotulo — a URL atual tem que ser a tela embutida.
     if matches!(window.label(), "main" | "config") && url_local_do_app(&atual) {
@@ -2501,8 +2568,8 @@ const SHIM_TAURI: &str = r#"
 // e os comandos da pagina, porque a conferencia de origem no
 // Rust olha a URL da JANELA (o servidor salvo), nao a do
 // frame chamador. Iframe nao ganha __TAURI__ nenhum; comando
-// continua exigindo capability (origem salva) + pagina do
-// servidor salvo no Rust, como documentado no remote-fst.json.
+// continua exigindo capability da origem EXATA salva +
+// pagina/origem do servidor salvo no Rust (item 10).
 if (window.top === window.self) {
 Object.defineProperty(window, '__TAURI__', { value: Object.freeze({
   core: Object.freeze({
@@ -2823,6 +2890,34 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                     }
                 }
                 let sucesso = success && !estourou;
+                // Falha sem path (pos-2.34.1 item 29): o Finished
+                // pode vir sem caminho e o arquivo vazio/parcial
+                // reservado ficava em Downloads, enquanto a
+                // notificacao dizia que nenhum arquivo vazio
+                // ficou. Limpa destino reservado E path reportado
+                // (qualquer tamanho: parcial de download falho
+                // nao e o anexo) e a notificacao conta a verdade
+                // conforme a limpeza.
+                let mut falhou_apagar = false;
+                if !sucesso {
+                    let mut alvos: Vec<PathBuf> = Vec::new();
+                    if let Some(caminho) = &path {
+                        alvos.push(caminho.clone());
+                    }
+                    if let Some(destino) = &destino_reservado {
+                        if !alvos.contains(destino) {
+                            alvos.push(destino.clone());
+                        }
+                    }
+                    for alvo in alvos {
+                        if alvo.exists()
+                            && std::fs::remove_file(&alvo).is_err()
+                            && alvo.exists()
+                        {
+                            falhou_apagar = true;
+                        }
+                    }
+                }
                 log_diag(
                     &handle_dl,
                     &format!("download {}: {} -> {path:?}",
@@ -2836,6 +2931,9 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                     let nome = path
                         .as_ref()
                         .and_then(|p| p.file_name())
+                        .or_else(|| destino_reservado
+                            .as_ref()
+                            .and_then(|p| p.file_name()))
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "arquivo".into());
                     if sucesso {
@@ -2846,27 +2944,24 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                             .body(format!("{nome} salvo na pasta de downloads."))
                             .show();
                     } else {
-                        // Item 17: falha avisada (antes so log) e o
-                        // arquivo vazio reservado sai — senao ele
-                        // ficava em Downloads e a nova tentativa
-                        // virava "nome (1)" p/ sempre.
-                        if let Some(caminho) = &path {
-                            let vazio = std::fs::metadata(caminho)
-                                .map(|m| m.len() == 0).unwrap_or(false);
-                            if vazio {
-                                let _ = std::fs::remove_file(caminho);
-                            }
-                        }
+                        // Item 17 + pos-2.34.1 item 29: falha
+                        // avisada e parcial/vazio apagado acima
+                        // (com ou sem path no Finished); a
+                        // notificacao so afirma a limpeza se ela
+                        // aconteceu de verdade.
                         let _ = handle_dl
                             .notification()
                             .builder()
                             .title("FST — download falhou")
-                            .body(if estourou {
+                            .body(if falhou_apagar {
+                                format!(
+                                    "{nome} nao foi baixado e nao consegui apagar o arquivo parcial da pasta de downloads; apague {nome} na mao antes de tentar de novo.")
+                            } else if estourou {
                                 format!(
                                     "{nome} passou do teto de 64 MiB e foi apagado (anexo do FST tem no maximo 10 MB).")
                             } else {
                                 format!(
-                                    "{nome} nao foi baixado. Tente de novo; nenhum arquivo vazio ficou na pasta de downloads.")
+                                    "{nome} nao foi baixado. Tente de novo; nenhum arquivo vazio/parcial ficou na pasta de downloads.")
                             })
                             .show();
                     }
@@ -3031,8 +3126,9 @@ fn aplicar_autostart(app: &AppHandle, cfg: &Config) -> Option<String> {
 fn get_config(
     state: State<'_, AppState>,
     window: WebviewWindow,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<Config, String> {
-    somente_tela_local(&window)?;
+    somente_tela_local(&window, &request)?;
     Ok(config_atual(&state))
 }
 
@@ -3050,13 +3146,14 @@ fn get_config(
 async fn save_config(
     app: AppHandle,
     window: WebviewWindow,
+    request: tauri::ipc::Request<'_>,
     config: ConfigJanela,
 ) -> Result<String, String> {
     // Async + spawn_blocking (46): comando sincrono roda na thread
     // principal e salvar (disco+registro de atalho+autostart)
     // congelava a janela. O registro de atalho ja despacha p/ a
     // thread principal por dentro do plugin.
-    somente_tela_local(&window)?;
+    somente_tela_local(&window, &request)?;
     tauri::async_runtime::spawn_blocking(move || {
         save_config_blocking(app, config)
     }).await.map_err(|e| format!("salvar configuracao falhou: {e}"))?
@@ -3291,8 +3388,9 @@ async fn connect(
     state: State<'_, AppState>,
     window: WebviewWindow,
     url: String,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
-    somente_tela_local(&window)?;
+    somente_tela_local(&window, &request)?;
     // Um connect por vez (18): busca automatica + clique manual
     // simultaneos nao disputam probe/salvar/navegar.
     if CONNECT_EM_ANDAMENTO.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -3444,12 +3542,13 @@ fn invalidar_atalhos_pendentes() {
 async fn set_global_shortcuts(
     app: AppHandle,
     window: WebviewWindow,
+    request: tauri::ipc::Request<'_>,
     ptt: String,
     mute: String,
     deafen: String,
 ) -> Result<(), String> {
     // Item 6: so a pagina do servidor SALVO sincroniza atalho global
-    pagina_do_servidor_salvo(&app, &window)?;
+    pagina_do_servidor_salvo(&app, &window, &request)?;
     tauri::async_runtime::spawn_blocking(move || {
         set_global_shortcuts_blocking(&app, ptt, mute, deafen)
     }).await.map_err(|e| format!("sincronizar atalhos falhou: {e}"))?
@@ -3741,10 +3840,11 @@ fn payload_extra_valido(extra: &[GameDef]) -> bool {
 async fn set_game_presence(
     app: AppHandle,
     window: WebviewWindow,
+    request: tauri::ipc::Request<'_>,
     enabled: bool,
     extra: Vec<GameDef>,
 ) -> Result<(), String> {
-    pagina_do_servidor_salvo(&app, &window)?;
+    pagina_do_servidor_salvo(&app, &window, &request)?;
     if !payload_extra_valido(&extra) {
         return Err("payload de presenca grande demais".into());
     }
@@ -3890,12 +3990,36 @@ fn processos_abertos() -> Vec<String> {
         use std::io::Read;
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        // Caminho absoluto do sistema (33): "tasklist" solto segue
-        // a ordem de busca do Windows, que inclui a pasta atual —
-        // um tasklist.exe plantado ali rodaria no lugar do sistema.
-        let system_root = std::env::var("SystemRoot")
-            .unwrap_or_else(|_| "C:\\Windows".into());
-        let exe = format!("{system_root}\\System32\\tasklist.exe");
+        // Caminho absoluto do sistema (33 + pos-2.34.1 item 34):
+        // "tasklist" solto segue a ordem de busca do Windows, que
+        // inclui a pasta atual — um tasklist.exe plantado ali
+        // rodaria no lugar do sistema. E montar de %SystemRoot%
+        // tambem nao vale: variavel de ambiente pode ser forjada
+        // por quem lancou o app. GetSystemDirectoryW devolve a
+        // pasta de sistema de verdade; reserva so o caminho
+        // absoluto conhecido se a API falhar.
+        let exe = {
+            use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+            let mut buf = vec![0u16; 260];
+            let mut len = unsafe {
+                GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32)
+            };
+            if len as usize > buf.len() {
+                buf.resize(len as usize, 0);
+                len = unsafe {
+                    GetSystemDirectoryW(
+                        buf.as_mut_ptr(), buf.len() as u32)
+                };
+            }
+            if len == 0 || len as usize > buf.len() {
+                "C:\\Windows\\System32\\tasklist.exe".to_string()
+            } else {
+                let pasta = String::from_utf16_lossy(
+                    &buf[..len as usize]);
+                format!("{}\\tasklist.exe",
+                    pasta.trim_end_matches('\\'))
+            }
+        };
         let mut filho = match std::process::Command::new(&exe)
             .args(["/fo", "csv", "/nh"])
             .creation_flags(CREATE_NO_WINDOW)
@@ -4073,10 +4197,11 @@ fn iniciar_presenca_jogo(app: AppHandle) {
 async fn avisar_bandeja(
     app: AppHandle,
     window: WebviewWindow,
+    request: tauri::ipc::Request<'_>,
     titulo: String,
     texto: String,
 ) -> Result<(), String> {
-    pagina_do_servidor_salvo(&app, &window)?;
+    pagina_do_servidor_salvo(&app, &window, &request)?;
     if titulo.len() > IPC_TITULO_MAX_BYTES
         || texto.len() > IPC_TEXTO_MAX_BYTES
     {
@@ -4402,10 +4527,31 @@ fn disparar_atualizacao_pendente(app: &AppHandle) {
 /// são no-op (só a transição p/ fora de voz age, inclusive vindo do
 /// estado zerado por navegação/recarregamento — item 71).
 #[tauri::command]
-fn set_voice_state(app: AppHandle, window: WebviewWindow, in_voice: bool) {
+fn set_voice_state(
+    app: AppHandle,
+    window: WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+    in_voice: bool,
+) {
     // Item 6: pagina alheia nao adia atualizacao nem solta PTT
-    if pagina_do_servidor_salvo(&app, &window).is_err() {
+    if pagina_do_servidor_salvo(&app, &window, &request).is_err() {
         return;
+    }
+    // Pos-2.34.1 (33): aviso repetido com o MESMO estado em rajada
+    // nao reprocessa nem loga de novo; transicao de verdade sempre
+    // passa (o estado guardado so muda nela).
+    {
+        static ULTIMO_AVISO: Mutex<Option<(bool, std::time::Instant)>> =
+            Mutex::new(None);
+        let mut ultimo = ULTIMO_AVISO.lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((estado, quando)) = *ultimo {
+            if estado == in_voice
+                && quando.elapsed() < std::time::Duration::from_secs(1) {
+                return;
+            }
+        }
+        *ultimo = Some((in_voice, std::time::Instant::now()));
     }
     EM_VOZ_ATOMICO.store(in_voice, std::sync::atomic::Ordering::SeqCst);
     let anterior = {
@@ -4844,12 +4990,16 @@ fn verificar_atualizacao(app: AppHandle, manual: bool) {
 /// o diálogo terminam, então o botão fica desabilitado o tempo todo.
 /// false = já havia uma verificação aberta (nada foi empilhado).
 #[tauri::command]
-async fn verificar_atualizacao_agora(app: AppHandle, window: WebviewWindow) -> bool {
+async fn verificar_atualizacao_agora(
+    app: AppHandle,
+    window: WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+) -> bool {
     // Item 6: tela local (configuracoes) ou pagina do servidor salvo;
     // pagina alheia nao dispara dialogo de atualizacao. Rate limit
     // alem da trava de verificacao aberta.
-    if somente_tela_local(&window).is_err()
-        && pagina_do_servidor_salvo(&app, &window).is_err()
+    if somente_tela_local(&window, &request).is_err()
+        && pagina_do_servidor_salvo(&app, &window, &request).is_err()
     {
         return false;
     }

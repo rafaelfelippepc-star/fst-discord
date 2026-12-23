@@ -45,6 +45,16 @@ rem mesmo arquivo; erro fatal do trecho interno volta p/ ca,
 rem mostra o codigo e SEGURA a janela com pause (nunca fecha
 rem em silencio). Saida normal longa nao pausa de novo.
 if not exist "ferramentas" mkdir "ferramentas"
+rem tasklist/taskkill pelo caminho FIXO do Windows (pos-2.34.1
+rem item 34): nome solto segue a ordem de busca do cmd (pasta
+rem atual primeiro — um tasklist.exe plantado aqui rodaria no
+rem lugar do sistema) e %SystemRoot% vem do ambiente, forjavel
+rem por quem lancou o .bat. Caminho absoluto conhecido
+rem primeiro; SystemRoot so como reserva p/ Windows fora do C:.
+set "TASKLIST_EXE=C:\Windows\System32\tasklist.exe"
+if not exist "!TASKLIST_EXE!" set "TASKLIST_EXE=%SystemRoot%\System32\tasklist.exe"
+set "TASKKILL_EXE=C:\Windows\System32\taskkill.exe"
+if not exist "!TASKKILL_EXE!" set "TASKKILL_EXE=%SystemRoot%\System32\taskkill.exe"
 rem Teto do diagnostico (item 31): o log so crescia a cada
 rem ligacao. Acima de 1 MB gira p/ .1 (um so, sobrescreve).
 powershell -NoProfile -Command "try { $f=Get-Item 'ferramentas\ligar-diagnostico.log' -ErrorAction Stop; if ($f.Length -gt 1048576) { Move-Item -LiteralPath $f.FullName -Destination 'ferramentas\ligar-diagnostico.log.1' -Force } } catch { }"
@@ -236,7 +246,14 @@ rem de heartbeat (ate ~30 min na subida). Cmd /k que fica
 rem aberto apos o .bat e coberto pelo heartbeat+filho do vigia.
 for /f "tokens=1,2 delims=;" %%P in ('powershell -NoProfile -Command "$pai=(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId; $proc=Get-Process -Id $pai -ErrorAction SilentlyContinue; if ($proc) { $ticks=''; try { $ticks=$proc.StartTime.Ticks } catch { }; \"$pai;$ticks\" }"') do ( set "PAI_PID=%%P" & set "PAI_CRIADO=%%Q" )
 set "HEARTBEAT=ferramentas\fst-vigia-heartbeat-!LOG_SUFIXO!.txt"
-echo vivo !PAI_PID!> "!HEARTBEAT!"
+rem Token desta ligacao (pos-2.34.1 item 6): o sufixo GUID vira
+rem o token gravado no marcador da porta ANTES do vigia subir.
+rem Vigia orfao da ligacao anterior (saida de erro + relancar
+rem na hora) ve o token trocado e nao mata o servidor/tunel
+rem novos por executavel+porta nem limpa o link novo.
+echo !LOG_SUFIXO!> "ferramentas\ligacao-atual-%PORTA%.txt"
+if errorlevel 1 echo [AVISO] Nao consegui gravar o marcador da ligacao em ferramentas\; vigia orfao antigo pode interferir ao relancar.
+echo vivo !PAI_PID! !LOG_SUFIXO!> "!HEARTBEAT!"
 if errorlevel 1 echo [AVISO] Nao consegui gravar o heartbeat do vigia em !HEARTBEAT! ^(disco/permissao^); fechar a janela pode nao limpar o link.
 set "PAI_PID_ARG=0"
 if defined PAI_PID set "PAI_PID_ARG=!PAI_PID!"
@@ -247,14 +264,14 @@ rem o PID. Antes era Start-Process -ArgumentList com aspas
 rem escapadas dentro de -Command dentro de for /f: o vigia
 rem nao subia (argumento chegava com aspas literais / -File nao
 rem achava o script) e o erro ficava escondido na janela oculta.
-for /f "delims=" %%P in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -IniciarVigia -Subida -PaiPid !PAI_PID_ARG! -PaiCriado "!PAI_CRIADO!" -LinkEsperado "!LINK_ANTERIOR!" -Heartbeat "%~dp0!HEARTBEAT!" -Log "%~dp0ferramentas\vigia-!LOG_SUFIXO!.log" -Porta %PORTA%') do set "VIGIA_SUBIDA_PID=%%P"
+for /f "delims=" %%P in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -IniciarVigia -Subida -PaiPid !PAI_PID_ARG! -PaiCriado "!PAI_CRIADO!" -LinkEsperado "!LINK_ANTERIOR!" -Heartbeat "%~dp0!HEARTBEAT!" -Log "%~dp0ferramentas\vigia-!LOG_SUFIXO!.log" -TokenLigacao "!LOG_SUFIXO!" -MarcadorLigacao "%~dp0ferramentas\ligacao-atual-%PORTA%.txt" -Porta %PORTA%') do set "VIGIA_SUBIDA_PID=%%P"
 if defined VIGIA_SUBIDA_PID for /f "delims=" %%C in ('powershell -NoProfile -Command "try { (Get-Process -Id !VIGIA_SUBIDA_PID! -ErrorAction Stop).StartTime.Ticks } catch { }"') do set "VIGIA_SUBIDA_CRIADO=%%C"
 
 rem Senha do servidor: exigida neste modo; gera uma forte e legivel se nao
 rem houver: 6 palavras de uma lista de 128 + numero de 4 digitos
 rem (128^6 x 9000 = ~55 bits de entropia), sorteados com o RNG
 rem criptografico do .NET (RandomNumberGenerator), nao com Get-Random.
-echo vivo !PAI_PID!> "!HEARTBEAT!"
+echo vivo !PAI_PID! !LOG_SUFIXO!> "!HEARTBEAT!"
 echo [passo 4/6] conferindo as senhas...
 echo [%DATE% %TIME%] passo 4 senhas>> "ferramentas\ligar-diagnostico.log"
 set "SENHA_GERADA=0"
@@ -339,7 +356,7 @@ if defined FST_DONO_SENHA (
   if errorlevel 1 echo [AVISO] A senha de DONO tem menos de 12 caracteres ^(poderes de moderacao^). Considere uma senha longa e diferente da do servidor.
 )
 
-echo vivo !PAI_PID!> "!HEARTBEAT!"
+echo vivo !PAI_PID! !LOG_SUFIXO!> "!HEARTBEAT!"
 echo [passo 5/6] compilando...
 echo [%DATE% %TIME%] passo 5 compilando>> "ferramentas\ligar-diagnostico.log"
 echo Compilando o servidor ^(na primeira vez demora alguns minutos^)...
@@ -440,7 +457,7 @@ if "!TUNEL_OK!"=="0" (
 rem LINK_ANTERIOR ja lido e arquivo local ja limpo no inicio
 rem (vigia de subida, item 18); o publicado e trocado quando o
 rem tunel sobe ou limpo se ele falhar.
-echo vivo !PAI_PID!> "!HEARTBEAT!"
+echo vivo !PAI_PID! !LOG_SUFIXO!> "!HEARTBEAT!"
 
 rem --- sobe o servidor (mesma janela: fechar encerra tudo) ---
 echo Subindo o servidor...
@@ -471,7 +488,7 @@ for /L %%i in (1,1,30) do (
       if not errorlevel 1 set "SERVIDOR_OK=1"
     )
     set "HEALTH_TMP="
-    echo vivo !PAI_PID!> "!HEARTBEAT!"
+    echo vivo !PAI_PID! !LOG_SUFIXO!> "!HEARTBEAT!"
     if "!SERVIDOR_OK!"=="0" timeout /t 1 /nobreak >nul
   )
 )
@@ -556,7 +573,7 @@ if "!TUNEL_OK!"=="1" (
   for /L %%i in (1,1,45) do (
     if not defined LINK (
       for /f "delims=" %%U in ('powershell -NoProfile -Command "$m = Select-String -Path 'ferramentas\cloudflared-!LOG_SUFIXO!.log','ferramentas\cloudflared-erro-!LOG_SUFIXO!.log' -Pattern 'https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($m) { $m.Matches[0].Value }"') do set "LINK=%%U"
-      echo vivo !PAI_PID!> "!HEARTBEAT!"
+      echo vivo !PAI_PID! !LOG_SUFIXO!> "!HEARTBEAT!"
       if not defined LINK timeout /t 1 /nobreak >nul
     )
   )
@@ -622,7 +639,7 @@ rem nao consiga rodar a limpeza.
 rem PAI_PID/HEARTBEAT ja definidos no inicio (vigia de subida,
 rem item 18). Heartbeat com o PID do pai (item 29) e falha de
 rem escrita avisada, nao silenciosa.
-echo vivo !PAI_PID!> "!HEARTBEAT!"
+echo vivo !PAI_PID! !LOG_SUFIXO!> "!HEARTBEAT!"
 if errorlevel 1 echo [AVISO] Nao consegui gravar o heartbeat do vigia; fechar a janela pode nao limpar o link.
 set "TUNEL_PID_ARG=0"
 if defined TUNEL_PID set "TUNEL_PID_ARG=!TUNEL_PID!"
@@ -672,7 +689,7 @@ set "LINK_MORTO_AVISADO=0"
 set "LINK_CONFIRMADO=0"
 if "!LINK_OK!"=="1" set "LINK_CONFIRMADO=1"
 :supervisiona
-tasklist /FI "PID eq %SERVIDOR_PID%" 2>nul | findstr /R /C:" %SERVIDOR_PID% " >nul
+"!TASKLIST_EXE!" /FI "PID eq %SERVIDOR_PID%" 2>nul | findstr /R /C:" %SERVIDOR_PID% " >nul
 if errorlevel 1 goto servidor_caiu
 rem PID reutilizado (item 15): tasklist so ve o numero; a cada
 rem ~10s confere executavel exato + instante de criacao do
@@ -707,7 +724,7 @@ if !CONFERE_PID_N! GEQ 5 (
 set /a HEARTBEAT_N+=1
 if !HEARTBEAT_N! GEQ 5 (
   set "HEARTBEAT_N=0"
-  echo vivo !PAI_PID!> "!HEARTBEAT!"
+  echo vivo !PAI_PID! !LOG_SUFIXO!> "!HEARTBEAT!"
   if errorlevel 1 if not defined HEARTBEAT_AVISADO (
     set "HEARTBEAT_AVISADO=1"
     echo [AVISO] Nao consigo renovar o heartbeat do vigia ^(disco/permissao^); o vigia pode limpar o link achando que a janela fechou.
@@ -738,7 +755,7 @@ if not defined TUNEL_PID if "!TUNEL_OK!"=="1" (
   )
 )
 if defined TUNEL_PID (
-  tasklist /FI "PID eq !TUNEL_PID!" 2>nul | findstr /R /C:" !TUNEL_PID! " >nul
+  "!TASKLIST_EXE!" /FI "PID eq !TUNEL_PID!" 2>nul | findstr /R /C:" !TUNEL_PID! " >nul
   if errorlevel 1 set "TUNEL_CAIU_AGORA=1"
   if defined TUNEL_PID_REUSADO set "TUNEL_CAIU_AGORA=1"
   if defined TUNEL_CAIU_AGORA (
@@ -927,7 +944,7 @@ rem duplicado - call p/ rotulo inexistente encerra o .bat na
 rem hora e a janela fechava sem mensagem, derrubando o FST.)
 :sobe_vigia
 set "VIGIA_PID="
-for /f "delims=" %%P in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -IniciarVigia -PaiPid !PAI_PID_ARG! -PaiCriado "!PAI_CRIADO!" -ServidorPid !SERVIDOR_PID! -TunelPid !TUNEL_PID_ARG! -ServidorCriado "!SERVIDOR_CRIADO!" -TunelCriado "!TUNEL_CRIADO!" -LinkEsperado "!LINK_VIGIA!" -Heartbeat "%~dp0!HEARTBEAT!" -Log "%~dp0ferramentas\vigia-!LOG_SUFIXO!.log" -Porta %PORTA%') do set "VIGIA_PID=%%P"
+for /f "delims=" %%P in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -IniciarVigia -PaiPid !PAI_PID_ARG! -PaiCriado "!PAI_CRIADO!" -ServidorPid !SERVIDOR_PID! -TunelPid !TUNEL_PID_ARG! -ServidorCriado "!SERVIDOR_CRIADO!" -TunelCriado "!TUNEL_CRIADO!" -LinkEsperado "!LINK_VIGIA!" -Heartbeat "%~dp0!HEARTBEAT!" -Log "%~dp0ferramentas\vigia-!LOG_SUFIXO!.log" -TokenLigacao "!LOG_SUFIXO!" -MarcadorLigacao "%~dp0ferramentas\ligacao-atual-%PORTA%.txt" -Porta %PORTA%') do set "VIGIA_PID=%%P"
 goto :eof
 
 rem --- sub-rotina: PID %1 ainda vivo? ---
@@ -992,9 +1009,9 @@ for /f "delims=" %%P in ('powershell -NoProfile -Command "$exe=[IO.Path]::GetFul
   echo !FST_PIDS_ANTES! | findstr /C:" %%P " >nul
   if errorlevel 1 (
     rem Gracioso antes de forcar (item 29)
-    taskkill /PID %%P /T >nul 2>nul
+    "!TASKKILL_EXE!" /PID %%P /T >nul 2>nul
     timeout /t 2 /nobreak >nul
-    taskkill /PID %%P /T /F >nul 2>nul
+    "!TASKKILL_EXE!" /PID %%P /T /F >nul 2>nul
   )
 )
 goto :eof
