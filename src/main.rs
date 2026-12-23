@@ -1970,11 +1970,14 @@ struct SaveState {
 fn save_due(dirty_since_ms: Option<i64>, flush_now: bool, now: i64) -> bool {
     save_due_at(dirty_since_ms, flush_now, now, 0)
 }
-/// Item 7: flush crítico também respeita um intervalo mínimo desde
-/// a última gravação — rajada de hellos/ações críticas vira uma
-/// gravação por segundo no máximo, sem perder o sujo (o save_loop
-/// acorda a cada 500 ms e grava quando o intervalo fecha). Mudança
-/// comum já espera SAVE_DEBOUNCE_MS, maior que o intervalo.
+/// Item 23 (pos-2.35.0): pedido critico (ban, troca de senha)
+/// grava JA — a coalescencia de SAVE_MIN_INTERVAL_MS + o ciclo de
+/// 500 ms do save_loop atrasava o critico em ate ~1,5 s so em
+/// memoria (queda nesse meio perdia o ban/senha nova). Rajada de
+/// criticos continua coalescida pelo proprio flush: marcas que
+/// chegam durante a escrita entram na geracao seguinte, uma
+/// gravacao por vez (save_flush_lock). Mudanca comum mantem o
+/// lote (SAVE_DEBOUNCE_MS) e o intervalo minimo.
 fn save_due_at(
     dirty_since_ms: Option<i64>,
     flush_now: bool,
@@ -1984,9 +1987,11 @@ fn save_due_at(
     match dirty_since_ms {
         None => false,
         Some(since) => {
-            (flush_now || now - since >= SAVE_DEBOUNCE_MS)
-                && (last_flush_ms <= 0
-                    || now - last_flush_ms >= SAVE_MIN_INTERVAL_MS)
+            flush_now
+                || (now - since >= SAVE_DEBOUNCE_MS
+                    && (last_flush_ms <= 0
+                        || now - last_flush_ms
+                            >= SAVE_MIN_INTERVAL_MS))
         }
     }
 }
@@ -2198,6 +2203,32 @@ fn push_confusable_fold(out: &mut String, c: char) {
         'ℂ' => "C", 'ℍ' => "H", 'ℕ' => "N", 'ℙ' => "P",
         'ℚ' => "Q", 'ℝ' => "R", 'ℤ' => "Z",
         'ℯ' => "e", 'ℊ' => "g", 'ℴ' => "o", 'ℎ' => "h",
+        // Item 30 (pos-2.35.0): alfabetos que faltavam — armenio,
+        // copta, cherokee, resto do grego/cirilico e IPA latino.
+        // So forma visual forte da mesma letra; letra legitima
+        // distinta (ø, đ, ł, ð, þ) continua fora, como æ/œ/ß.
+        'օ' | 'Օ' => "o", 'ո' | 'Ո' => "n", 'ս' | 'Ս' => "u",
+        'ց' => "g", 'տ' => "t", 'փ' => "p", 'բ' => "b",
+        'ե' => "e", 'հ' => "h", 'մ' => "m", 'ա' => "a",
+        'ⲁ' | 'Ⲁ' => "a", 'ⲉ' | 'Ⲉ' => "e", 'ⲟ' | 'Ⲟ' => "o",
+        'ⲣ' | 'Ⲣ' => "p", 'ⲥ' | 'Ⲥ' => "c", 'ⲱ' | 'Ⲱ' => "w",
+        'ⲭ' | 'Ⲭ' => "x", 'ⲕ' | 'Ⲕ' => "k", 'ⲙ' | 'Ⲙ' => "m",
+        'ⲛ' | 'Ⲛ' => "n", 'ⲧ' | 'Ⲧ' => "t", 'ⲩ' | 'Ⲩ' => "y",
+        'ⲏ' | 'Ⲏ' => "h", 'ⲃ' | 'Ⲃ' => "b", 'ⲍ' | 'Ⲍ' => "z",
+        'Ꭺ' => "a", 'Ꮯ' => "c", 'Ꭼ' => "e", 'Ꮋ' => "h",
+        'Ꮲ' => "p", 'Ꭲ' => "i", 'Ꭰ' => "d", 'Ꮤ' => "w",
+        'Ꮝ' => "s", 'Ꮐ' => "g", 'Ꮎ' => "o", 'Ꮒ' => "b",
+        'β' | 'Β' => "b", 'γ' => "y", 'δ' => "d", 'η' => "n",
+        'θ' | 'Θ' => "o", 'λ' => "l", 'π' => "n", 'σ' | 'ς' => "o",
+        'υ' | 'Υ' => "u", 'φ' => "o", 'ψ' => "y", 'ζ' => "z",
+        'ξ' => "x",
+        'г' | 'Г' => "r", 'п' | 'П' => "n", 'д' => "d",
+        'з' | 'З' => "3", 'ч' => "4", 'ѵ' | 'Ѵ' => "v",
+        'ѡ' | 'Ѡ' => "w", 'ꙁ' => "z", 'ꙋ' => "u", 'я' | 'Я' => "r",
+        'ɑ' => "a", 'ɡ' => "g", 'ɩ' => "i", 'ʋ' => "v",
+        'ə' => "e", 'ɔ' => "o", 'ɛ' => "e", 'ɣ' => "y",
+        'ŋ' => "n", 'ƒ' => "f", 'ɾ' => "r", 'ʃ' => "s",
+        'ʒ' => "z",
         'ℭ' => "C", 'ℌ' => "H", 'ℑ' => "I", 'ℜ' => "R",
         'ℨ' => "Z", 'ℬ' => "B", 'ℰ' => "E", 'ℱ' => "F",
         'ℋ' => "H", 'ℐ' => "I", 'ℒ' => "L", 'ℳ' => "M",
@@ -4702,39 +4733,73 @@ fn device_claim_blocked(
 /// inscrito ou convite vinculado); 1 = estabelecido (par
 /// conhecido antigo ou segredo antigo com uso recente);
 /// 0 = recém-chegado (é quem gira no churn).
+#[allow(dead_code)] // compat/testes: lote usa device_tier_sets
 fn device_secret_tier(
     data: &PersistedData,
     user_id: &str,
     secret: Option<&DeviceSecret>,
     now: i64,
 ) -> u8 {
-    let mut established = false;
+    // Item 22 (pos-2.35.0): conjuntos montados UMA vez por
+    // operacao em lote (poda/gravacao com mapas cheios era
+    // quadratica: cada segredo varria conhecidos+push+convites,
+    // e a poda repetia isso a cada vitima).
+    let sets = device_tier_sets(data, now);
+    device_tier_from_sets(&sets, user_id, secret, now)
+}
+
+/// Conjuntos de user_ids protegidos/estabelecidos (item 22).
+struct DeviceTierSets {
+    protected: HashSet<String>,
+    established: HashSet<String>,
+}
+fn device_tier_sets(
+    data: &PersistedData,
+    now: i64,
+) -> DeviceTierSets {
+    let mut sets = DeviceTierSets {
+        protected: HashSet::new(),
+        established: HashSet::new(),
+    };
     for known in data.known_users.values() {
-        if known.user_id != user_id {
-            continue;
-        }
         let key = profile_key(&known.name);
         if data.owner_names.iter().any(|n| n == &key)
             || data.user_roles.contains_key(&key)
             || data.profiles.get(&key)
                 .map(|p| p.pin_hash.is_some()).unwrap_or(false)
         {
-            return 2;
+            sets.protected.insert(known.user_id.clone());
         }
         if known.first_seen_at > 0
             && now - known.first_seen_at
                 >= DEVICE_SECRET_ESTABLISHED_AGE_MS
         {
-            established = true;
+            sets.established.insert(known.user_id.clone());
         }
     }
-    if data.push_subs.values().flatten()
-        .any(|sub| sub.user_id == user_id)
-        || data.invites.iter().any(|i| {
-            i.bound_user_ids.iter().any(|id| id == user_id)
-        })
-    {
+    for sub in data.push_subs.values().flatten() {
+        if !sub.user_id.is_empty() {
+            sets.protected.insert(sub.user_id.clone());
+        }
+    }
+    for invite in &data.invites {
+        for id in &invite.bound_user_ids {
+            sets.protected.insert(id.clone());
+        }
+    }
+    sets
+}
+fn device_tier_from_sets(
+    sets: &DeviceTierSets,
+    user_id: &str,
+    secret: Option<&DeviceSecret>,
+    now: i64,
+) -> u8 {
+    if sets.protected.contains(user_id) {
         return 2;
+    }
+    if sets.established.contains(user_id) {
+        return 1;
     }
     if let Some(secret) = secret {
         if secret.created_at > 0
@@ -4743,50 +4808,72 @@ fn device_secret_tier(
             && now - secret.last_seen_at
                 <= DEVICE_SECRET_RECENT_USE_MS
         {
-            established = true;
+            return 1;
         }
     }
-    if established { 1 } else { 0 }
+    0
 }
 
 fn evict_device_secret(data: &mut PersistedData, user_id: &str) {
-    data.device_secrets.remove(user_id);
-    // lápide: evictado não volta a ser reivindicável
-    let tomb = device_secret_hash(user_id);
-    if !data.device_secret_tombstones.contains(&tomb) {
-        data.device_secret_tombstones.push(tomb);
+    evict_device_secrets(data, std::slice::from_ref(
+        &user_id.to_string()));
+}
+/// Eviccao em lote (item 22): lapides deduplicadas com conjunto
+/// e corte do teto uma vez so — contains/remove(0) por vitima
+/// era quadratico com a lista de lapides cheia.
+fn evict_device_secrets(data: &mut PersistedData, user_ids: &[String]) {
+    if user_ids.is_empty() {
+        return;
     }
-    while data.device_secret_tombstones.len() > MAX_DEVICE_TOMBSTONES {
-        data.device_secret_tombstones.remove(0);
+    let mut seen: HashSet<String> = data.device_secret_tombstones
+        .iter().cloned().collect();
+    for user_id in user_ids {
+        data.device_secrets.remove(user_id);
+        // lápide: evictado não volta a ser reivindicável
+        let tomb = device_secret_hash(user_id);
+        if seen.insert(tomb.clone()) {
+            data.device_secret_tombstones.push(tomb);
+        }
+    }
+    if data.device_secret_tombstones.len() > MAX_DEVICE_TOMBSTONES {
+        let excess = data.device_secret_tombstones.len()
+            - MAX_DEVICE_TOMBSTONES;
+        data.device_secret_tombstones.drain(0..excess);
     }
 }
 
 /// Item 7: poda segredos acima dos tetos na subida, do menos
 /// protegido/parado há mais tempo para o mais protegido.
+/// Item 22: niveis calculados uma vez e vitimas ordenadas uma
+/// vez (o nivel de quem fica nao muda ao evictar outro).
 fn prune_device_secrets(data: &mut PersistedData, now: i64) -> bool {
-    let mut changed = false;
-    loop {
-        let unestablished = data.device_secrets.iter()
-            .filter(|(uid, sec)| {
-                device_secret_tier(data, uid, Some(sec), now) == 0
-            })
-            .count();
-        if data.device_secrets.len() <= MAX_DEVICE_SECRETS
+    let sets = device_tier_sets(data, now);
+    let mut ranked: Vec<(u8, i64, String)> = data.device_secrets
+        .iter()
+        .map(|(uid, sec)| {
+            (device_tier_from_sets(&sets, uid, Some(sec), now),
+             sec.last_seen_at, uid.clone())
+        })
+        .collect();
+    ranked.sort();
+    let mut total = data.device_secrets.len();
+    let mut unestablished = ranked.iter()
+        .filter(|(tier, _, _)| *tier == 0).count();
+    let mut victims: Vec<String> = Vec::new();
+    for (tier, _, uid) in ranked {
+        if total <= MAX_DEVICE_SECRETS
             && unestablished <= DEVICE_SECRET_UNESTABLISHED_CAP
         {
             break;
         }
-        let victim = data.device_secrets.iter()
-            .map(|(uid, sec)| {
-                (device_secret_tier(data, uid, Some(sec), now),
-                 sec.last_seen_at, uid.clone())
-            })
-            .min()
-            .map(|(_, _, uid)| uid);
-        let Some(victim) = victim else { break };
-        evict_device_secret(data, &victim);
-        changed = true;
+        victims.push(uid);
+        total -= 1;
+        if tier == 0 {
+            unestablished -= 1;
+        }
     }
+    let changed = !victims.is_empty();
+    evict_device_secrets(data, &victims);
     changed
 }
 
@@ -4805,12 +4892,20 @@ fn store_device_secret(
     now: i64,
 ) -> bool {
     if !data.device_secrets.contains_key(user_id) {
-        let new_tier = device_secret_tier(data, user_id, None, now);
-        let unestablished = data.device_secrets.iter()
-            .filter(|(uid, sec)| {
-                device_secret_tier(data, uid, Some(sec), now) == 0
+        // item 22: niveis de todos uma vez so (mapa cheio nao
+        // varre conhecidos/push/convites por segredo)
+        let sets = device_tier_sets(data, now);
+        let new_tier =
+            device_tier_from_sets(&sets, user_id, None, now);
+        let tiers: Vec<(u8, i64, String)> = data.device_secrets
+            .iter()
+            .map(|(uid, sec)| {
+                (device_tier_from_sets(&sets, uid, Some(sec), now),
+                 sec.last_seen_at, uid.clone())
             })
-            .count();
+            .collect();
+        let unestablished = tiers.iter()
+            .filter(|(tier, _, _)| *tier == 0).count();
         let need_victim = data.device_secrets.len()
             >= MAX_DEVICE_SECRETS
             || (new_tier == 0
@@ -4820,13 +4915,8 @@ fn store_device_secret(
             // estabelecido parado há mais de 30 dias (ou, p/
             // identidade protegida nova, o estabelecido mais
             // antigo). Protegido nunca é vítima aqui.
-            let mut candidates: Vec<(u8, i64, String)> = data
-                .device_secrets
-                .iter()
-                .map(|(uid, sec)| {
-                    (device_secret_tier(data, uid, Some(sec), now),
-                     sec.last_seen_at, uid.clone())
-                })
+            let mut candidates: Vec<(u8, i64, String)> = tiers
+                .into_iter()
                 .filter(|(tier, last_seen, _)| {
                     *tier == 0
                         || (*tier == 1
@@ -5134,6 +5224,33 @@ fn is_own_message(author_id: &str, session_user_id: &str, device_verified: bool)
     device_verified && !author_id.is_empty() && author_id == session_user_id
 }
 
+/// Item 20 (pos-2.35.0): carimbo de autor da mensagem. Sessao
+/// sem segredo gravado (orcamento estourado/mapa cheio) tem
+/// user_id reivindicavel por quem apresentar depois — carimbar
+/// esse id deixava o reivindicante editar/apagar as mensagens
+/// dela. Sem prova, author_id/from_id vazio: ninguem edita como
+/// dono (nem a propria sessao, que ja nao podia), e o apelido
+/// continua identificando a mensagem na tela.
+/// Item 7 (pos-2.35.0): pode criar entrada NOVA por apelido
+/// (perfil, primeiro codigo, conversa DM, push, prefs, regras)?
+/// Entrada que ja existe sempre pode ser usada/atualizada; dono
+/// e isento; identidade fora do orcamento nao cria.
+fn identity_entry_allowed(
+    identity_persisted: bool,
+    is_owner: bool,
+    already_exists: bool,
+) -> bool {
+    already_exists || identity_persisted || is_owner
+}
+
+fn message_author_id(session_user_id: &str, device_verified: bool) -> String {
+    if device_verified {
+        session_user_id.to_string()
+    } else {
+        String::new()
+    }
+}
+
 /// ICE como quem ainda NÃO entrou pode ver (2.6.0): só STUN público.
 /// Credencial TURN (urls turn:/turns:, username/credential) só vai no
 /// welcome, depois do hello autenticado.
@@ -5327,6 +5444,16 @@ fn auth_buckets_ex(
             buckets.push((format!("v2dev:{}:{}:{}:{}:{}:{}",
                 scope.len(), scope, name.len(), name,
                 user_id.len(), user_id), 5));
+            // Item 11 (pos-2.35.0): teto AGREGADO dos aparelhos
+            // conhecidos do apelido — sem ele, N aparelhos
+            // preparados somavam N x 5 tentativas paralelas sem
+            // teto. O limite e folgado (o dono legitimo erra
+            // poucas vezes); quem queima o agregado com aparelhos
+            // preparados deixa o legitimo em ciclos de ate 60 s,
+            // nunca trancado p/ sempre.
+            buckets.push((format!("v2devagg:{}:{}:{}:{}",
+                scope.len(), scope, name.len(), name),
+                if scope == "dono" { 30 } else { 40 }));
         } else if !skip_aggregate {
             buckets.push((format!("v2global:{}:{}",
                 scope.len(), scope),
@@ -5337,6 +5464,10 @@ fn auth_buckets_ex(
             buckets.push((format!("v2dev:{}:{}:{}:{}:{}:{}",
                 scope.len(), scope, name.len(), name,
                 user_id.len(), user_id), 5));
+            // Item 11: agregado dos aparelhos (ver servidor/dono);
+            // 20 = 2x o balde por apelido de quem nao tem aparelho.
+            buckets.push((format!("v2devagg:{}:{}:{}:{}",
+                scope.len(), scope, name.len(), name), 20));
         } else if !skip_aggregate {
             buckets.push((format!("v2pinagg:{}:{}",
                 name.len(), name), 10));
@@ -5364,7 +5495,9 @@ fn auth_buckets_now(
 /// Teto de reservas paralelas por balde: o global/PIN não deixa o
 /// lote inteiro passar antes do primeiro erro (item 8/9).
 fn auth_bucket_inflight_cap(bucket: &str, free: u32) -> u32 {
-    if bucket.starts_with("v2global:") {
+    if bucket.starts_with("v2global:")
+        || bucket.starts_with("v2devagg:")
+    {
         16
     } else if bucket.starts_with("v2pinagg:") {
         8
@@ -5381,16 +5514,31 @@ fn auth_entry_keep(a: &AuthAttempts, now: i64) -> bool {
 }
 /// Evicção do teto duro do mapa: sai primeiro quem não tem sucesso
 /// recente (marcador de confiança não é o primeiro a cair).
+/// Item 10 (pos-2.35.0): balde agregado (global/PIN/aparelhos) e
+/// o ULTIMO a cair — encher o mapa com apelido inventado nao pode
+/// apagar o balde global/PIN e zerar a contagem da forca bruta.
+/// Agregado por IP fica no meio. So se o mapa for so de agregados
+/// (4096 apelidos-alvo de PIN) o agregado mais velho sai.
 fn auth_evict_oldest(
     map: &HashMap<String, AuthAttempts>,
     now: i64,
 ) -> Option<String> {
     map.iter()
         .filter(|(_, a)| a.blocked_until_ms <= now && a.in_flight == 0)
-        .min_by_key(|(_, a)| {
+        .min_by_key(|(k, a)| {
+            let tier = if k.starts_with("v2global:")
+                || k.starts_with("v2pinagg:")
+                || k.starts_with("v2devagg:")
+            {
+                2
+            } else if k.starts_with("v2agg:") {
+                1
+            } else {
+                0
+            };
             let trusted = a.last_success_ms > 0
                 && now - a.last_success_ms < AUTH_TRUSTED_SUCCESS_MS;
-            (trusted, a.last_failure_ms)
+            (tier, trusted, a.last_failure_ms)
         })
         .map(|(k, _)| k.clone())
 }
@@ -10275,20 +10423,6 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
         if prune_device_secrets(data, now) {
             changed = true;
         }
-        if false {
-            let mut entries: Vec<(String, i64)> = data.device_secrets.iter()
-                .map(|(k, v)| (k.clone(), v.last_seen_at)).collect();
-            entries.sort_by_key(|(_, ts)| *ts);
-            let excess = data.device_secrets.len() - MAX_DEVICE_SECRETS;
-            for (key, _) in entries.into_iter().take(excess) {
-                data.device_secrets.remove(&key);
-                let tomb = device_secret_hash(&key);
-                if !data.device_secret_tombstones.contains(&tomb) {
-                    data.device_secret_tombstones.push(tomb);
-                }
-            }
-            changed = true;
-        }
         for tomb in data.device_secret_tombstones.iter_mut() {
             let lower = tomb.to_ascii_lowercase();
             if lower != *tomb {
@@ -10429,28 +10563,31 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
                 .map(|(k, _)| k.clone()));
             set
         };
+        // Item 7 (pos-2.35.0): corte do restart ordenado —
+        // nao-protegido e visto ha mais tempo sai primeiro;
+        // protegido (dono/cargo/codigo) so sai se so houver
+        // protegido acima do teto, e ai o mais antigo. Antes a
+        // ordem do HashMap podia apagar perfil legitimo com
+        // codigo na subida.
+        let mut last_seen: HashMap<String, i64> = HashMap::new();
+        for u in data.known_users.values() {
+            let slot = last_seen
+                .entry(profile_key(&u.name)).or_insert(0);
+            *slot = (*slot).max(u.last_seen_at);
+        }
         macro_rules! hard_cap {
             ($map:expr, $max:expr) => {
                 if $map.len() > $max {
-                    let mut excess = $map.len() - $max;
-                    let keys: Vec<String> = $map.keys()
-                        .filter(|k| !protected.contains(*k))
-                        .cloned().collect();
-                    for key in keys {
-                        if excess == 0 { break; }
+                    let mut keys: Vec<String> =
+                        $map.keys().cloned().collect();
+                    keys.sort_by_key(|k| (
+                        protected.contains(k),
+                        last_seen.get(k).copied().unwrap_or(0),
+                    ));
+                    let excess = $map.len() - $max;
+                    for key in keys.into_iter().take(excess) {
                         $map.remove(&key);
-                        excess -= 1;
                         changed = true;
-                    }
-                    if excess > 0 {
-                        let keys: Vec<String> =
-                            $map.keys().cloned().collect();
-                        for key in keys {
-                            if excess == 0 { break; }
-                            $map.remove(&key);
-                            excess -= 1;
-                            changed = true;
-                        }
                     }
                 }
             };
@@ -10948,9 +11085,20 @@ async fn maybe_broadcast_turn_renewal(state: &SharedState) {
         "ice_servers": ice_servers_for_session(state),
     }).to_string();
     let revoked = lock_std(&state.revoked_clients).clone();
+    // Item 21 (pos-2.35.0): presenca nomeada nao basta — o hello
+    // poe o nome na presenca ANTES do commit (snapshot), e quem
+    // ainda pode falhar no commit (ban/codigo/convite) recebia
+    // credencial TURN de 2h. So ficha authed (welcome entregue)
+    // recebe renovacao.
+    let confirmed: HashSet<String> = lock_std(&state.pending_sessions)
+        .iter()
+        .filter(|(_, p)| p.authed)
+        .map(|(id, _)| id.clone())
+        .collect();
     let clients = state.clients.lock().await;
     for c in clients.values() {
         if !c.presence.name.is_empty()
+            && confirmed.contains(&c.presence.id)
             && !revoked.contains(&c.presence.id)
         {
             let _ = c.sender().enqueue(payload.clone());
@@ -17067,16 +17215,40 @@ const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../web/apple-touch-icon.png");
 /// o original se algo nao fechar). Gzip + immutable ja existiam;
 /// isto corta o que o gzip nao conseguia espremer.
 fn strip_js_comments(src: &str) -> Option<String> {
+    // Item 2 (pos-2.35.0): lexer conservador. A versao anterior
+    // decidia regex x divisao so pelo token anterior e errava em
+    // silencio: propriedade com nome de palavra-chave (map.delete
+    // / 2 lia a barra como regex, porque a checagem do '.' rodava
+    // DEPOIS de empurrar a palavra) e regex logo depois de
+    // if (x) / bloco { } era lida como divisao (comentario dentro
+    // dela podia sumir e mudar a semantica dos bytes servidos).
+    // Agora: pilha de parenteses distingue cabeca de controle
+    // (if/for/while/with/switch/catch: depois do ')' vem comando,
+    // barra e regex) de chamada/agrupamento (barra e divisao);
+    // pilha de chaves distingue bloco (barra e regex) de objeto
+    // (barra e divisao); chave ambigua (depois de ':', rotulo x
+    // valor de objeto) seguida de barra = fallback p/ o original,
+    // nunca chute. Parenteses/chaves desbalanceados idem.
     #[derive(PartialEq, Clone, Copy)]
     enum St { Normal, Single, Double, Template, Regex, RegexClass }
     #[derive(PartialEq, Clone, Copy)]
-    enum Last { Start, Operand, Operator }
+    enum Last { Start, Operand, Operator, AmbiguousBrace }
+    #[derive(PartialEq, Clone, Copy)]
+    enum Brace { Block, Object, Ambiguous, TemplateExpr }
     let chars: Vec<char> = src.chars().collect();
     let mut out = String::with_capacity(src.len());
     let mut st = St::Normal;
     let mut last = Last::Start;
-    // Profundidade de chaves de cada ${ } aberto em template.
-    let mut tpl_stack: Vec<usize> = Vec::new();
+    // ultima palavra significativa e se era propriedade (a.delete):
+    // decide cabeca de controle e tipo da chave seguinte.
+    let mut prev_word: Option<String> = None;
+    let mut prev_word_property = false;
+    // ultimo caractere de pontuacao significativo (e o anterior,
+    // p/ reconhecer '=>' antes de uma chave de corpo de funcao).
+    let mut prev_punct: Option<char> = None;
+    let mut prev_prev_punct: Option<char> = None;
+    let mut parens: Vec<bool> = Vec::new(); // true = cabeca de controle
+    let mut braces: Vec<Brace> = Vec::new();
     let mut i = 0usize;
     let peek = |chars: &Vec<char>, i: usize| -> char {
         chars.get(i).copied().unwrap_or('\0')
@@ -17095,6 +17267,8 @@ fn strip_js_comments(src: &str) -> Option<String> {
                     || (st == St::Double && c == '"') {
                     st = St::Normal;
                     last = Last::Operand;
+                    prev_word = None;
+                    prev_punct = None;
                 }
                 i += 1;
             }
@@ -17109,15 +17283,19 @@ fn strip_js_comments(src: &str) -> Option<String> {
                     out.push(c);
                     st = St::Normal;
                     last = Last::Operand;
+                    prev_word = None;
+                    prev_punct = None;
                     i += 1;
                     continue;
                 }
                 if c == '$' && peek(&chars, i + 1) == '{' {
                     out.push('$');
                     out.push('{');
-                    tpl_stack.push(0);
+                    braces.push(Brace::TemplateExpr);
                     st = St::Normal;
                     last = Last::Operator;
+                    prev_word = None;
+                    prev_punct = Some('$'); // ${ : expressao, { e objeto
                     i += 2;
                     continue;
                 }
@@ -17145,6 +17323,8 @@ fn strip_js_comments(src: &str) -> Option<String> {
                     }
                     st = St::Normal;
                     last = Last::Operand;
+                    prev_word = None;
+                    prev_punct = None;
                     continue;
                 } else if c == '\n' {
                     return None; // regex nao fecha na linha: fallback
@@ -17225,23 +17405,39 @@ fn strip_js_comments(src: &str) -> Option<String> {
                     continue;
                 }
                 if c == '/' {
-                    if last == Last::Operand {
-                        // divisao (ou /=)
-                        out.push(c);
-                        i += 1;
-                        if peek(&chars, i) == '=' {
-                            out.push('=');
+                    match last {
+                        Last::Operand => {
+                            // divisao (ou /=)
+                            out.push(c);
+                            i += 1;
+                            if peek(&chars, i) == '=' {
+                                out.push('=');
+                                i += 1;
+                            }
+                            last = Last::Operator;
+                            prev_word = None;
+                            prev_punct = Some('/');
+                        }
+                        Last::AmbiguousBrace => {
+                            // { } ambiguo + barra: regex ou
+                            // divisao nao da p/ saber sem parsear
+                            // de verdade — serve o original.
+                            return None;
+                        }
+                        _ => {
+                            out.push(c);
+                            st = St::Regex;
                             i += 1;
                         }
-                        last = Last::Operator;
-                    } else {
-                        out.push(c);
-                        st = St::Regex;
-                        i += 1;
                     }
                     continue;
                 }
                 if c.is_alphabetic() || c == '_' || c == '$' {
+                    // propriedade (map.delete, x?.of, this.#delete,
+                    // ...of) e operando, nao operador — a checagem
+                    // e ANTES de empurrar a palavra (item 2).
+                    let property = out.trim_end()
+                        .ends_with(['.', '#']);
                     let start = i;
                     while i < chars.len()
                         && (chars[i].is_alphanumeric()
@@ -17251,17 +17447,19 @@ fn strip_js_comments(src: &str) -> Option<String> {
                     let word: String =
                         chars[start..i].iter().collect();
                     out.push_str(&word);
-                    // Propriedade com nome de palavra-chave
-                    // (map.delete) e operando, nao operador.
-                    last = if out.trim_end().ends_with('.') {
+                    last = if property {
                         Last::Operand
                     } else { match word.as_str() {
                         "return" | "typeof" | "case" | "delete"
                         | "void" | "in" | "of" | "instanceof"
                         | "new" | "throw" | "else" | "do"
-                        | "yield" | "await" => Last::Operator,
+                        | "yield" | "await" | "default"
+                        | "function" | "class" => Last::Operator,
                         _ => Last::Operand,
                     } };
+                    prev_word_property = property;
+                    prev_word = Some(word);
+                    prev_punct = None;
                     continue;
                 }
                 if c.is_ascii_digit() {
@@ -17272,37 +17470,120 @@ fn strip_js_comments(src: &str) -> Option<String> {
                         i += 1;
                     }
                     last = Last::Operand;
+                    prev_word = None;
+                    prev_punct = None;
                     continue;
                 }
                 // Pontuacao.
-                if c == '{' {
-                    if let Some(top) = tpl_stack.last_mut() {
-                        *top += 1;
-                    }
+                if c == '(' {
+                    // cabeca de controle: depois do ')' vem
+                    // comando e barra abre regex (if (x) /a/…).
+                    // obj.if(x) e chamada comum (propriedade).
+                    let control = !prev_word_property
+                        && matches!(prev_word.as_deref(),
+                            Some("if" | "for" | "while" | "with"
+                                 | "switch" | "catch"));
+                    parens.push(control);
                     out.push(c);
                     last = Last::Operator;
+                    prev_word = None;
+                    prev_prev_punct = prev_punct;
+                    prev_punct = Some(c);
+                    i += 1;
+                    continue;
+                }
+                if c == ')' {
+                    let Some(control) = parens.pop() else {
+                        return None; // desbalanceado: fallback
+                    };
+                    out.push(c);
+                    last = if control {
+                        Last::Operator
+                    } else {
+                        Last::Operand
+                    };
+                    prev_word = None;
+                    prev_prev_punct = prev_punct;
+                    prev_punct = Some(c);
+                    i += 1;
+                    continue;
+                }
+                if c == '{' {
+                    // bloco x objeto (item 2): depois de ')' (corpo
+                    // de funcao/if/for/metodo), '=>', else/do/try/
+                    // finally/static, ';', '{', '}' ou inicio e
+                    // bloco; depois de operador de expressao
+                    // (= ( , [ ! ? return…) e objeto; depois de
+                    // ':' e ambiguo (rotulo/case x valor) e depois
+                    // de identificador e corpo de classe (bloco),
+                    // salvo let/var/const (padrao de desestruturacao).
+                    let kind = match prev_word.as_deref() {
+                        Some("else" | "do" | "try" | "finally"
+                             | "static" | "class" | "import"
+                             | "export") if !prev_word_property => {
+                            Brace::Block
+                        }
+                        Some("let" | "var" | "const")
+                            if !prev_word_property => Brace::Object,
+                        Some(_) if last == Last::Operator => {
+                            Brace::Object // return/throw/case {…}
+                        }
+                        Some(_) => Brace::Block, // class Nome {…}
+                        None => match prev_punct {
+                            Some(')') | Some(';') | Some('{')
+                            | Some('}') | Some(']') => Brace::Block,
+                            Some(':') => Brace::Ambiguous,
+                            Some('>') if prev_prev_punct
+                                == Some('=') => Brace::Block, // =>
+                            Some(_) => Brace::Object,
+                            None => {
+                                if last == Last::Start {
+                                    Brace::Block
+                                } else {
+                                    // depois de string/numero/
+                                    // template/regex: bloco
+                                    Brace::Block
+                                }
+                            }
+                        },
+                    };
+                    braces.push(kind);
+                    out.push(c);
+                    last = Last::Operator;
+                    prev_word = None;
+                    prev_prev_punct = prev_punct;
+                    prev_punct = Some(c);
                     i += 1;
                     continue;
                 }
                 if c == '}' {
-                    if let Some(top) = tpl_stack.last_mut() {
-                        if *top == 0 {
-                            tpl_stack.pop();
-                            out.push(c);
-                            st = St::Template;
-                            i += 1;
-                            continue;
-                        }
-                        *top -= 1;
-                    }
+                    let Some(kind) = braces.pop() else {
+                        return None; // desbalanceado: fallback
+                    };
                     out.push(c);
-                    last = Last::Operand;
                     i += 1;
+                    match kind {
+                        Brace::TemplateExpr => {
+                            st = St::Template;
+                        }
+                        Brace::Object => {
+                            last = Last::Operand;
+                        }
+                        Brace::Block => {
+                            last = Last::Operator;
+                        }
+                        Brace::Ambiguous => {
+                            last = Last::AmbiguousBrace;
+                        }
+                    }
+                    prev_word = None;
+                    prev_prev_punct = prev_punct;
+                    prev_punct = Some(c);
                     continue;
                 }
                 out.push(c);
                 last = match c {
-                    ')' | ']' => Last::Operand,
+                    ']' => Last::Operand,
                     _ => Last::Operator,
                 };
                 // ++/-- posfixo e operando p/ a proxima barra.
@@ -17312,11 +17593,14 @@ fn strip_js_comments(src: &str) -> Option<String> {
                     i += 1;
                     last = Last::Operand;
                 }
+                prev_word = None;
+                prev_prev_punct = prev_punct;
+                prev_punct = Some(c);
                 i += 1;
             }
         }
     }
-    if st != St::Normal || !tpl_stack.is_empty() {
+    if st != St::Normal || !braces.is_empty() || !parens.is_empty() {
         return None;
     }
     Some(out)
@@ -17350,6 +17634,12 @@ fn strip_css_comments(src: &str) -> Option<String> {
             continue;
         }
         if c == '/' && chars.get(i + 1) == Some(&'*') {
+            // Item 2 (pos-2.35.0): comentario colado dos dois
+            // lados (.a/**/.b, 1px/**/solid) separa tokens sem
+            // ser espaco: trocar por ' ' viraria seletor
+            // descendente e tirar de vez colaria os tokens.
+            // Ambiguo = fallback p/ o original.
+            let comment_start = i;
             i += 2;
             let mut closed = false;
             let mut newline = false;
@@ -17364,6 +17654,13 @@ fn strip_css_comments(src: &str) -> Option<String> {
                 i += 1;
             }
             if !closed { return None; }
+            let before = if comment_start > 0 {
+                chars[comment_start - 1]
+            } else { ' ' };
+            let after = chars.get(i).copied().unwrap_or(' ');
+            if !before.is_whitespace() && !after.is_whitespace() {
+                return None;
+            }
             if newline {
                 if !out.is_empty() && !out.ends_with('\n') {
                     out.push('\n');
@@ -18348,7 +18645,10 @@ async fn send_push_to_name_filtered(
     .to_string();
     let now_s = now_ms() / 1000;
     let mut delivered = 0usize;
-    let mut dead: Vec<String> = Vec::new();
+    // Item 30 (pos-2.35.0): morta guarda a inscricao INTEIRA —
+    // remover so pelo endpoint apagava a reinscricao feita no
+    // meio do envio (mesmo endpoint, chaves/aparelho novos).
+    let mut dead: Vec<PushSub> = Vec::new();
     // Item 25 (pós-2.23.0): aparelhos em PARALELO com teto — antes
     // era um curl de cada vez (até 5 aparelhos x 15s = ~75s p/
     // entregar p/ todos). Lotes de PUSH_MAX_CONCURRENT (o mesmo
@@ -18380,7 +18680,7 @@ async fn send_push_to_name_filtered(
             // morta/inválida não queima o teto por minuto de quem
             // tem aparelho válido esperando no mesmo lote
             if !valid_push_endpoint(&sub.endpoint) {
-                dead.push(sub.endpoint.clone());
+                dead.push(sub.clone());
                 continue;
             }
             // item 15: inscrição com chave inutilizável (ponto
@@ -18389,7 +18689,7 @@ async fn send_push_to_name_filtered(
             // antes o push_encrypt falhava em silêncio p/ sempre.
             // Falha de JWT/VAPID continua NÃO matando inscrição.
             if !valid_push_sub_keys(sub) {
-                dead.push(sub.endpoint.clone());
+                dead.push(sub.clone());
                 continue;
             }
             // item 22 (pós-2.29.0): JWT/criptografia ANTES de
@@ -18457,18 +18757,18 @@ async fn send_push_to_name_filtered(
                 let status = tokio::task::spawn_blocking(move || {
                     push_post_curl(&curl_endpoint, &headers, &body)
                 }).await.unwrap_or(0);
-                (endpoint, status)
+                (sub, status)
             });
         }
         while let Some(joined) = tasks.join_next().await {
-            let Ok((endpoint, status)) = joined else { continue };
+            let Ok((sub, status)) = joined else { continue };
             match status {
                 200..=299 => delivered += 1,
                 // 404/410: inscrição morta, remove. 401/403 é erro de
                 // configuração/autenticação VAPID (auditoria item 26):
                 // NÃO apaga inscrição boa — mantém e registra, p/ voltar
                 // a entregar quando a chave/configuração se resolver.
-                404 | 410 => dead.push(endpoint),
+                404 | 410 => dead.push(sub),
                 401 | 403 => {
                     eprintln!("AVISO: push recusado com {} (autenticação VAPID?) p/ {}; inscrição mantida.", status, name);
                 }
@@ -18482,7 +18782,15 @@ async fn send_push_to_name_filtered(
     if !dead.is_empty() {
         let mut data = state.data.lock().await;
         if let Some(list) = data.push_subs.get_mut(&key) {
-            list.retain(|s| !dead.contains(&s.endpoint));
+            // item 30: so sai a inscricao exata que morreu;
+            // reinscricao no meio (chaves/aparelho novos) fica
+            list.retain(|s| !dead.iter().any(|d| {
+                d.endpoint == s.endpoint
+                    && d.p256dh == s.p256dh
+                    && d.auth == s.auth
+                    && d.user_id == s.user_id
+                    && d.owner_proven == s.owner_proven
+            }));
             if list.is_empty() {
                 data.push_subs.remove(&key);
             }
@@ -19974,6 +20282,21 @@ async fn handle_upload_kind(
             remove_upload_if_unreferenced(state, &id).await;
             return json_error(status, msg);
         }
+        // item 7 (pos-2.35.0): foto/banner criando perfil novo
+        // exige par apelido+aparelho registrado no hello (dentro
+        // do orcamento) e teto — rotacao nao enche perfis
+        if (avatar || banner)
+            && !proven_owner
+            && !data.profiles.contains_key(&profile_key(&name))
+            && (!data.known_users.contains_key(
+                    &known_user_key(&name, &user_id))
+                || data.profiles.len() >= MAX_PROFILES)
+        {
+            drop(data);
+            remove_upload_if_unreferenced(state, &id).await;
+            return json_error(StatusCode::TOO_MANY_REQUESTS,
+                "Muitas identidades novas agora. Reconecte em alguns minutos para salvar a foto.");
+        }
         if avatar || banner {
             let profile = data.profiles.entry(profile_key(&name)).or_default();
             let old = if avatar {
@@ -20472,7 +20795,28 @@ fn upload_cookie_secure(
     peer: IpAddr,
     headers: &HeaderMap,
 ) -> bool {
-    if forwarded_proto_https(state, Some(peer), headers) {
+    upload_cookie_secure_with(
+        forwarded_proto_https(state, Some(peer), headers),
+        headers,
+        &allowed_hosts_now(),
+        published_link_host().as_deref(),
+    )
+}
+/// Nucleo testavel do item 18 + item 30 (pos-2.35.0): host
+/// customizado exato (FST_ALLOWED_HOSTS) servido em HTTPS por
+/// proxy de outra maquina nao ligava o Secure, porque o peer
+/// nao era loopback/proxy confiavel. Origin https com host
+/// igual ao Host permitido ja prova que a pagina veio em HTTPS
+/// (navegador nao forja Origin; cliente nao-navegador que forja
+/// so restringe o proprio cookie). Peer saiu da decisao; host
+/// local continua sem Secure.
+fn upload_cookie_secure_with(
+    forwarded_https: bool,
+    headers: &HeaderMap,
+    allowed_hosts: &[String],
+    published_host: Option<&str>,
+) -> bool {
+    if forwarded_https {
         return true;
     }
     let Some((host, _)) = headers.get(header::HOST)
@@ -20481,7 +20825,7 @@ fn upload_cookie_secure(
         return false;
     };
     let host = host.trim_end_matches('.').to_string();
-    if published_link_host().as_deref() == Some(host.as_str()) {
+    if published_host == Some(host.as_str()) {
         return true;
     }
     let local_host = host == "localhost"
@@ -20495,10 +20839,7 @@ fn upload_cookie_secure(
                         || v6.is_unicast_link_local(),
                 }
         }).unwrap_or(false);
-    if local_host
-        || !(peer.is_loopback() || peer_is_trusted_proxy(peer))
-        || !host_allowed(&host, &allowed_hosts_now())
-    {
+    if local_host || !host_allowed(&host, allowed_hosts) {
         return false;
     }
     let origin = header_str(headers, "origin");
@@ -21331,6 +21672,12 @@ struct Session {
     /// (ou acabou de receber um): sem isso, nada de editar/apagar/
     /// reagir como o dono daquele user_id (2.6.0)
     device_verified: bool,
+    /// Item 7 (pos-2.35.0): identidade registrada no hello
+    /// (estabelecida, dono ou dentro do orcamento de identidade
+    /// nova). Sem isso, a sessao conversa mas NAO cria entrada
+    /// nova por apelido (perfil/codigo/DM/push/prefs/regras):
+    /// rotacionar apelido depois do hello contornava o orcamento.
+    identity_persisted: bool,
     /// instantes das últimas mensagens de chat (anti-spam simples)
     recent_msgs: Vec<i64>,
     /// pedidos ao painel do admin / avisos gerais (limite por sessão)
@@ -21535,9 +21882,9 @@ fn action_flood_block(state: &SharedState, s: &Session) -> Option<String> {
     let now = now_ms();
     let flood_pause = {
         let map = lock_std(&state.automod_flood);
-        let key = format!("{}\n{}", profile_key(&s.name), s.user_id);
-        map.get(&key).map(|(_, pause)| *pause).unwrap_or(0)
-            .max(s.flood_pause_until_ms)
+        flood_pause_until(
+            &map, &s.name, &s.user_id, &s.ip,
+            s.flood_pause_until_ms)
     };
     if flood_pause > now {
         return Some(format!(
@@ -21882,6 +22229,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
             invite_hash: String::new(),
             invite_expires_at_ms: 0,
             device_verified: false,
+            identity_persisted: false,
             recent_msgs: Vec::new(),
             recent_admin: Vec::new(),
             recent_announcements: Vec::new(),
@@ -22092,18 +22440,53 @@ fn flood_record_accepted(
     settings: &AutomodSettings,
     now: i64,
 ) -> bool {
-    if settings.flood_count <= 0 {
+    flood_record_accepted_limit(
+        msgs, settings, now, settings.flood_count)
+}
+fn flood_record_accepted_limit(
+    msgs: &mut Vec<i64>,
+    settings: &AutomodSettings,
+    now: i64,
+    limit: i64,
+) -> bool {
+    if settings.flood_count <= 0 || limit <= 0 {
         return false;
     }
     let window_ms = settings.flood_window_secs.clamp(1, 300) * 1000;
     msgs.retain(|t| now - *t < window_ms);
     msgs.push(now);
-    if (msgs.len() as i64) > settings.flood_count {
+    if (msgs.len() as i64) > limit {
         msgs.clear();
         true
     } else {
         false
     }
+}
+
+/// Item 30 (pos-2.35.0): anti-flood tambem por IP. A chave por
+/// identidade (apelido+user_id) e resetavel rotacionando os
+/// dois; o IP nao. Teto do IP = 6x o da identidade (casa/NAT
+/// com ~10 amigos nao encosta; rotacao cai na pausa do IP).
+/// Tradeoff: quem inunda pausa a casa inteira pelo mesmo
+/// tempo — e o preco de nao deixar a rotacao livre, e o teto
+/// agregado de mensagens do IP ja existia nessa linha.
+fn flood_ip_key(ip: &str) -> String {
+    // \0 nao entra em apelido sanitizado: nao colide com
+    // chave de identidade "apelido\nuser_id"
+    format!("\0ip\n{}", ip)
+}
+fn flood_pause_until(
+    map: &HashMap<String, (Vec<i64>, i64)>,
+    name: &str,
+    user_id: &str,
+    ip: &str,
+    session_pause: i64,
+) -> i64 {
+    let identity = format!("{}\n{}", profile_key(name), user_id);
+    map.get(&identity).map(|(_, pause)| *pause).unwrap_or(0)
+        .max(map.get(&flood_ip_key(ip))
+            .map(|(_, pause)| *pause).unwrap_or(0))
+        .max(session_pause)
 }
 
 /// Depois de postar (canal ou DM): registra no anti-flood e, se
@@ -22149,20 +22532,36 @@ async fn flood_after_accepted(state: &SharedState, s: &mut Session) {
     // servidor, não por sessão — reconectar não zera a contagem
     // nem a pausa.
     let flood_key = format!("{}\n{}", profile_key(&s.name), s.user_id);
+    // item 30: IP entra junto (rotacionar identidade nao zera)
+    let ip_key = flood_ip_key(&s.ip);
     let triggered = {
         let mut map = lock_std(&state.automod_flood);
         if map.len() > 512 {
             map.retain(|_, (msgs, pause)| *pause > now
                 || msgs.iter().any(|t| now - *t < 300_000));
         }
-        let entry = map.entry(flood_key.clone()).or_default();
-        flood_record_accepted(&mut entry.0, &automod, now)
+        let by_identity = {
+            let entry = map.entry(flood_key.clone()).or_default();
+            flood_record_accepted(&mut entry.0, &automod, now)
+        };
+        let by_ip = {
+            let entry = map.entry(ip_key.clone()).or_default();
+            flood_record_accepted_limit(
+                &mut entry.0, &automod, now,
+                automod.flood_count.saturating_mul(6))
+        };
+        by_identity || by_ip
     };
     if triggered {
         let pause = automod.flood_pause_secs.clamp(1, 3600);
         s.flood_pause_until_ms = now + pause * 1000;
-        lock_std(&state.automod_flood)
-            .entry(flood_key).or_default().1 = s.flood_pause_until_ms;
+        {
+            let mut map = lock_std(&state.automod_flood);
+            map.entry(flood_key).or_default().1 =
+                s.flood_pause_until_ms;
+            map.entry(ip_key).or_default().1 =
+                s.flood_pause_until_ms;
+        }
         record_automod_action(state, OwnerLogEntry {
             id: Uuid::new_v4().to_string(),
             timestamp: now,
@@ -22243,9 +22642,9 @@ async fn moderation_block_excerpt(
     // pausa anti-flood da identidade (51): vale mesmo reconectando
     let flood_pause = {
         let map = lock_std(&state.automod_flood);
-        let key = format!("{}\n{}", profile_key(&s.name), s.user_id);
-        map.get(&key).map(|(_, pause)| *pause).unwrap_or(0)
-            .max(s.flood_pause_until_ms)
+        flood_pause_until(
+            &map, &s.name, &s.user_id, &s.ip,
+            s.flood_pause_until_ms)
     };
     if flood_pause > now {
         return Err(format!(
@@ -23854,8 +24253,11 @@ async fn handle_event(
         {
             true
         } else {
+            // item 30 (pos-2.35.0): relogio do COMMIT, nao o do
+            // inicio do hello — snapshot demorado nao reserva
+            // orcamento com carimbo velho (janela ja vencida)
             let mut log = lock_std(&state.new_identity_log);
-            new_identity_budget_reserve(&mut log, &s.ip, now)
+            new_identity_budget_reserve(&mut log, &s.ip, now_ms())
         };
         let device_secret_stored;
         // item 9: reivindicacao pos-reset consumida neste hello
@@ -24167,6 +24569,9 @@ async fn handle_event(
             // provado (não edita/apaga como dona do user_id)
             s.device_verified = false;
         }
+        // item 7 (pos-2.35.0): orcamento do hello vale p/ sessao
+        // inteira (gates de criacao por apelido)
+        s.identity_persisted = persist_identity;
         if let Some(token) = &issued_device_secret {
             if device_secret_stored {
             welcome["device_secret"] = serde_json::json!(token);
@@ -24683,7 +25088,8 @@ async fn handle_event(
             // /shrug e /me viram mensagem normal transformada
             let mut system = false;
             let mut author = s.name.clone();
-            let mut author_id = s.user_id.clone();
+            let mut author_id =
+                message_author_id(&s.user_id, s.device_verified);
             let content = if attachment_id.is_empty() {
                 let roll = |sides: i64| -> i64 {
                     let seed = Uuid::new_v4().as_u128();
@@ -25997,9 +26403,23 @@ async fn handle_event(
                 };
                 match decision {
                     Some(version) => {
-                        data.rules_accepted
-                            .insert(profile_key(&s.name), version);
-                        mark_dirty(state);
+                        // item 7 (pos-2.35.0): aceite de apelido
+                        // novo fora do orcamento vale na sessao,
+                        // sem criar entrada no mapa
+                        if identity_entry_allowed(
+                                s.identity_persisted, s.is_owner,
+                                data.rules_accepted.contains_key(
+                                    &profile_key(&s.name)))
+                            && (data.rules_accepted.contains_key(
+                                    &profile_key(&s.name))
+                                || data.rules_accepted.len()
+                                    < MAX_RULES_ACCEPTED
+                                || s.is_owner)
+                        {
+                            data.rules_accepted
+                                .insert(profile_key(&s.name), version);
+                            mark_dirty(state);
+                        }
                         (version, true, None)
                     }
                     None => (current, false,
@@ -26539,6 +26959,21 @@ async fn handle_event(
                 }
                 let before = data.profiles
                     .get(&profile_key(&s.name)).cloned();
+                // item 7 (pos-2.35.0): perfil novo so com
+                // identidade registrada e abaixo do teto —
+                // rotacao de apelido nao enche o mapa nem
+                // empurra legitimo p/ poda do restart
+                if !identity_entry_allowed(
+                        s.identity_persisted, s.is_owner,
+                        before.is_some())
+                    || (before.is_none()
+                        && data.profiles.len() >= MAX_PROFILES
+                        && !s.is_owner)
+                {
+                    send_direct(state, &s.client_id, err_json(
+                        "Muitas identidades novas agora. Reconecte em alguns minutos para salvar o perfil."));
+                    return true;
+                }
                 let profile = data.profiles.entry(profile_key(&s.name)).or_default();
                 let mut cleared_urls: Vec<String> = Vec::new();
                 if let Some(status) = v.get("status").and_then(|x| x.as_str()) {
@@ -26786,6 +27221,19 @@ async fn handle_event(
                     send_direct(state, &s.client_id, err_json_code(
                         "O código pessoal foi trocado em outro aparelho agora mesmo. Confira o código atual e tente de novo.",
                         "pin_changed_elsewhere", None));
+                    return true;
+                }
+                // item 7 (pos-2.35.0): primeiro codigo criando
+                // perfil novo exige identidade registrada/teto
+                if !data.profiles.contains_key(&profile_key(&s.name))
+                    && (!identity_entry_allowed(
+                            s.identity_persisted, s.is_owner, false)
+                        || (data.profiles.len() >= MAX_PROFILES
+                            && !s.is_owner))
+                {
+                    send_direct(state, &s.client_id, err_json_code(
+                        "Muitas identidades novas agora. Reconecte em alguns minutos para definir o código pessoal.",
+                        "identity_budget", None));
                     return true;
                 }
                 let profile = data.profiles.entry(profile_key(&s.name)).or_default();
@@ -27139,6 +27587,17 @@ async fn handle_event(
                         "Limite de conversas privadas atingido no servidor.", restore()));
                     return true;
                 }
+                // item 7 (pos-2.35.0): conversa nova so com
+                // identidade registrada — rotacao nao enche as
+                // 500 conversas nem empurra DM legitima p/ poda
+                if !identity_entry_allowed(
+                    s.identity_persisted, s.is_owner,
+                    data.dms.contains_key(&key))
+                {
+                    send_direct(state, &s.client_id, err_json_restore(
+                        "Muitas identidades novas agora. Reconecte em alguns minutos para iniciar uma conversa nova.", restore()));
+                    return true;
+                }
                 let attachment = if attachment_id.is_empty() {
                     None
                 } else {
@@ -27184,7 +27643,8 @@ async fn handle_event(
                 let msg = DmMessage {
                     id: Uuid::new_v4().to_string(),
                     from: s.name.clone(),
-                    from_id: s.user_id.clone(),
+                    from_id: message_author_id(
+                        &s.user_id, s.device_verified),
                     to: to.clone(),
                     content,
                     timestamp: now,
@@ -27712,9 +28172,19 @@ async fn handle_event(
                 }
                 if prefs.is_empty() {
                     data.notify_prefs.remove(&profile_key(&s.name));
-                } else {
+                } else if identity_entry_allowed(
+                        s.identity_persisted, s.is_owner,
+                        data.notify_prefs.contains_key(
+                            &profile_key(&s.name)))
+                    && (data.notify_prefs.contains_key(
+                            &profile_key(&s.name))
+                        || data.notify_prefs.len() < MAX_NOTIFY_PREFS
+                        || s.is_owner)
+                {
                     data.notify_prefs.insert(profile_key(&s.name), prefs.clone());
                 }
+                // item 7: fora do orcamento, prefs valem so na
+                // resposta (nao criam entrada por apelido)
                 mark_dirty(state);
             }
             let payload = serde_json::json!({
@@ -27835,6 +28305,24 @@ async fn handle_event(
                 // espera) nao reinscreve o aparelho cortado
                 if session_commit_revoked(state, &data, s) {
                     return false;
+                }
+                // item 7 (pos-2.35.0): push de apelido novo so
+                // com identidade registrada e abaixo do teto
+                if !identity_entry_allowed(
+                        s.identity_persisted, s.is_owner,
+                        data.push_subs.contains_key(
+                            &profile_key(&s.name)))
+                    || (!data.push_subs.contains_key(
+                            &profile_key(&s.name))
+                        && data.push_subs.len() >= MAX_PUSH_NAMES
+                        && !s.is_owner)
+                {
+                    send_direct(state, &s.client_id, serde_json::json!({
+                        "event": "push_status", "subscribed": false,
+                        "count": 0, "endpoint": endpoint_now,
+                        "reason": "identity_budget",
+                    }).to_string());
+                    return true;
                 }
                 let count = upsert_push_sub(&mut data, &s.name, PushSub {
                     endpoint, p256dh, auth, created_at: now_ms(),
@@ -34721,6 +35209,7 @@ mod tests {
             authed: true, is_owner, invite_hash: String::new(),
             invite_expires_at_ms: 0,
             device_verified: true,
+            identity_persisted: true,
             recent_msgs: Vec::new(), recent_admin: Vec::new(),
             recent_announcements: Vec::new(),
             rules_pending: Arc::new(AtomicBool::new(false)),
@@ -37554,6 +38043,53 @@ mod tests {
     }
 
     #[test]
+    fn strip_lexer_nao_corrompe_regex_nem_divisao() {
+        // item 2 (pos-2.35.0): casos provados da auditoria.
+        // propriedade palavra-chave: barra e divisao, comentario
+        // depois nao pode ser comido como se fosse regex
+        let js = strip_js_comments(
+            "const v = map.delete / 2; // soma\nconst w = x?.of / 3;\n"
+        ).unwrap();
+        assert!(js.contains("map.delete / 2;"), "{js}");
+        assert!(js.contains("x?.of / 3;"), "{js}");
+        assert!(!js.contains("soma"), "{js}");
+        // regex depois de cabeca de controle e de bloco: o
+        // conteudo (com // dentro) fica intacto
+        let js = strip_js_comments(
+            "if (x) /a\\/\\/b/.test(s); { } /c\\/\\/d/.test(s);\n"
+        ).unwrap();
+        assert!(js.contains("/a\\/\\/b/.test(s)"), "{js}");
+        assert!(js.contains("/c\\/\\/d/.test(s)"), "{js}");
+        // divisao depois de chamada/objeto continua divisao
+        let js = strip_js_comments(
+            "const a = f(x) / 2; const b = ({n: 4}).n / 2;\n"
+        ).unwrap();
+        assert!(js.contains("f(x) / 2"), "{js}");
+        assert!(js.contains("}).n / 2"), "{js}");
+        // chave ambigua (valor de objeto depois de ':') seguida
+        // de barra: fallback, nao chute
+        assert!(strip_js_comments(
+            "rotulo: { } /a/.test(s);\n").is_none());
+        // mas objeto aninhado fechando no objeto de fora e
+        // divisao conhecida, sem fallback
+        let js = strip_js_comments(
+            "const o = {a: {b: 2}} / 1;\n").unwrap();
+        assert!(js.contains("}} / 1"), "{js}");
+        // desbalanceado: fallback
+        assert!(strip_js_comments("f(x));\n").is_none());
+        assert!(strip_js_comments("const o = {a: 1;\n").is_none());
+        // CSS: comentario colado nao vira descendente nem cola
+        // token — fallback; com espaco dos lados, sai normal
+        assert!(strip_css_comments(".a/**/.b { color: red; }\n")
+            .is_none());
+        assert!(strip_css_comments(
+            ".a { border: 1px/**/solid red; }\n").is_none());
+        let css = strip_css_comments(
+            ".a /* c */ .b { color: red; }\n").unwrap();
+        assert!(css.contains(".a .b"), "{css}");
+    }
+
+    #[test]
     fn previa_de_link_respeita_regras_e_castigo() {
         // item 26: autor que caiu em regras pendentes/castigo
         // enquanto a prévia buscava não ganha o cartão
@@ -39654,9 +40190,10 @@ mod tests {
         }
         assert!(!new_identity_budget_reserve(&mut log, "1.2.3.4", now));
         assert!(new_identity_budget_reserve(&mut log, "5.6.7.8", now));
-        // save coalescido: flush crítico espera o intervalo mínimo
-        assert!(!save_due_at(Some(now), true, now + 500, now));
-        assert!(save_due_at(Some(now), true, now + 1_000, now));
+        // item 23 (pos-2.35.0): flush critico grava ja, mesmo
+        // logo depois de outra gravacao; comum mantem o lote
+        assert!(save_due_at(Some(now), true, now + 500, now));
+        assert!(!save_due_at(Some(now), false, now + 500, now));
         // protegido (código pessoal) não é evictado pelo churn
         let mut data = default_data();
         data.known_users.insert(known_user_key("Bia", "u-bia"),
@@ -39672,6 +40209,25 @@ mod tests {
         assert!(data.device_secrets.contains_key("u-bia"));
         assert!(data.device_secrets.len()
             <= DEVICE_SECRET_UNESTABLISHED_CAP + 1);
+        // item 7 (pos-2.35.0): gate de criacao por apelido
+        assert!(!identity_entry_allowed(false, false, false));
+        assert!(identity_entry_allowed(false, false, true));
+        assert!(identity_entry_allowed(true, false, false));
+        assert!(identity_entry_allowed(false, true, false));
+        // item 20: sem aparelho provado, mensagem sem carimbo
+        // reivindicavel; com prova, carimbo normal
+        assert_eq!(message_author_id("u-ze", false), "");
+        assert_eq!(message_author_id("u-ze", true), "u-ze");
+        assert!(!is_own_message("", "u-ze", true));
+        // item 30: pausa anti-flood do IP vale p/ identidade
+        // nova do mesmo IP (rotacao nao zera)
+        let mut flood: HashMap<String, (Vec<i64>, i64)> =
+            HashMap::new();
+        flood.insert(flood_ip_key("1.2.3.4"), (Vec::new(), 99_000));
+        assert_eq!(flood_pause_until(
+            &flood, "Novo", "u-novo", "1.2.3.4", 0), 99_000);
+        assert_eq!(flood_pause_until(
+            &flood, "Novo", "u-novo", "5.6.7.8", 0), 0);
     }
 
     #[test]
@@ -39715,6 +40271,32 @@ mod tests {
             Some("u-bia"));
         assert_eq!(device_bypass_user_id(
             &data, "Bia", "u-bia", "errado"), None);
+        // item 11 (pos-2.35.0): aparelhos preparados somam no
+        // agregado — 20 erros de PIN entre aparelhos distintos
+        // barram o proximo aparelho, mesmo com balde proprio livre
+        let mut map: HashMap<String, AuthAttempts> = HashMap::new();
+        for i in 0..20 {
+            let key = auth_key("codigo",
+                &format!("203.0.113.{}", i), "Bia");
+            let buckets = auth_buckets_now(
+                &map, &key, t0 + i, Some(&format!("dev{i}")));
+            register_auth_failure_buckets(&mut map, &buckets, t0 + i);
+        }
+        let key = auth_key("codigo", "198.51.100.9", "Bia");
+        assert!(auth_retry_after_ex(
+            &map, &key, t0 + 20, Some("dev-novo")).is_some());
+        // item 10: eviccao do mapa cheio nao apaga balde agregado
+        let mut map: HashMap<String, AuthAttempts> = HashMap::new();
+        map.insert("v2global:4:dono".into(), AuthAttempts {
+            failures: 29, last_failure_ms: 1, ..Default::default() });
+        map.insert("v2pinagg:3:bia".into(), AuthAttempts {
+            failures: 9, last_failure_ms: 2, ..Default::default() });
+        map.insert(auth_key("dono", "1.2.3.4", "inventado"),
+            AuthAttempts { failures: 1, last_failure_ms: 999_999,
+                ..Default::default() });
+        let victim = auth_evict_oldest(&map, 1_000_000).unwrap();
+        assert!(!victim.starts_with("v2global:"), "{victim}");
+        assert!(!victim.starts_with("v2pinagg:"), "{victim}");
     }
 
     #[test]
@@ -39742,6 +40324,14 @@ mod tests {
         assert_ne!(profile_key("Bía"), profile_key("Bia"));
         // bandeira (regional indicators) não dobra p/ letras
         assert_ne!(profile_key("\u{1F1E7}\u{1F1F7}"), "br");
+        // item 30 (pos-2.35.0): armenio/copta/cherokee/grego/
+        // cirilico/IPA nao personificam mais o apelido latino
+        assert_eq!(profile_key("R\u{561}fa"), "rafa"); // ա armenio
+        assert_eq!(profile_key("R\u{2C81}fa"), "rafa"); // ⲁ copta
+        assert_eq!(profile_key("\u{13DF}ia"), "cia"); // Ꮯ cherokee
+        assert_eq!(profile_key("B\u{3B7}a"), "bna"); // η grego
+        assert_eq!(profile_key("\u{433}afa"), "rafa"); // г cirilico
+        assert_eq!(profile_key("R\u{251}fa"), "rafa"); // ɑ IPA
     }
 
     #[test]
@@ -39847,6 +40437,26 @@ mod tests {
         headers.insert("x-forwarded-proto", "https".parse().unwrap());
         assert!(!upload_cookie_secure(
             &state, "203.0.113.7".parse().unwrap(), &headers));
+        // item 30 (pos-2.35.0): host customizado exato em HTTPS
+        // liga Secure mesmo com proxy em outra maquina; host
+        // fora da lista ou Origin http nao liga
+        let allowed = vec!["chat.exemplo.com".to_string()];
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST,
+            "chat.exemplo.com".parse().unwrap());
+        headers.insert(header::ORIGIN,
+            "https://chat.exemplo.com".parse().unwrap());
+        assert!(upload_cookie_secure_with(
+            false, &headers, &allowed, None));
+        assert!(!upload_cookie_secure_with(
+            false, &headers, &[], None));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST,
+            "chat.exemplo.com".parse().unwrap());
+        headers.insert(header::ORIGIN,
+            "http://chat.exemplo.com".parse().unwrap());
+        assert!(!upload_cookie_secure_with(
+            false, &headers, &allowed, None));
     }
 
 }

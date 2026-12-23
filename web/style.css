@@ -5833,7 +5833,8 @@ body.kb-open #input-area {
 /* --- 25: notebook com toque (hover existe, mas any-pointer é
    coarse) — controles só-no-hover ficam visíveis/clicáveis --- */
 @media (any-pointer: coarse) {
-  .msg-actions { opacity: 1; pointer-events: auto; }
+  /* pós-2.35.0 (9): sem fileira permanente — ela duplicava o ⋯;
+     toque usa o ⋯/folha, mouse/teclado usam hover/foco */
   .msg-dots { display: inline-flex; opacity: .75; }
   .dm-row-btn { opacity: .85; pointer-events: auto; }
   .channel .chan-menu-btn[data-chan-menu],
@@ -5886,3 +5887,38 @@ body.kb-open #input-area {
   #lightbox img { transition: none; }
 }
 body.reduce-motion #lightbox img { transition: none; }
+
+/* =====================================================================
+   Auditoria pós-2.35.0 — cliente web. Só correções.
+   ===================================================================== */
+/* --- 9: controles do palco permanentes no toque (any-pointer)
+   ganham a faixa reservada de verdade — sem ela a barra cobria o
+   rodapé dos quadros e bloqueava o clique, sem reserva no layout.
+   --stage-controls-full-h é a altura real medida no JS. --- */
+@media (any-pointer: coarse) {
+  #stage-wrap:has(> #stage-controls:not(.hidden)) #stage-body {
+    padding-bottom: var(--stage-controls-full-h, 104px);
+  }
+}
+/* --- 6: ferramentas do lightbox cabem em 320px sem quebrar:
+   uma fileira só, links encolhem com reticências, fechar livre --- */
+@media (max-width: 480px) {
+  #lightbox-tools {
+    left: max(8px, var(--safe-left));
+    right: calc(60px + var(--safe-right));
+    max-width: none; flex-wrap: nowrap; gap: 6px;
+  }
+  #lightbox-tools button {
+    flex: none; min-width: 40px; padding: 0 8px;
+  }
+  #lightbox-tools a {
+    flex: 1 1 auto; min-width: 0; padding: 0 8px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+}
+/* --- 19: reserva de altura (fallback sem a estimativa do JS):
+   cartão de anexo/vídeo, prévia e código eram subestimados --- */
+.msg:has(.att-card) { contain-intrinsic-size: auto 132px; }
+.msg.grouped:has(.att-card) { contain-intrinsic-size: auto 104px; }
+.msg:has(.link-preview) { contain-intrinsic-size: auto 176px; }
+.msg:has(.md-code) { contain-intrinsic-size: auto 184px; }

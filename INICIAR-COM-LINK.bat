@@ -252,7 +252,27 @@ rem Vigia orfao da ligacao anterior (saida de erro + relancar
 rem na hora) ve o token trocado e nao mata o servidor/tunel
 rem novos por executavel+porta nem limpa o link novo.
 echo !LOG_SUFIXO!> "ferramentas\ligacao-atual-%PORTA%.txt"
-if errorlevel 1 echo [AVISO] Nao consegui gravar o marcador da ligacao em ferramentas\; vigia orfao antigo pode interferir ao relancar.
+rem Marcador conferido relendo (pos-2.35.0 item 27): se a
+rem gravacao falhar (pasta somente-leitura, arquivo travado),
+rem o marcador fica com o token da ligacao ANTERIOR e os
+rem papeis invertem — o vigia NOVO se comporta como orfao
+rem (nao mata servidor/tunel nem limpa o link ao fechar) e o
+rem vigia antigo continua se achando dono. Seguir com aviso
+rem era subir sem limpeza garantida: sem marcador gravado e
+rem relido igual ao token, nao subo nada (fail-closed, antes
+rem do vigia/servidor/tunel; a trava e liberada).
+set "MARCADOR_LIDO="
+if exist "ferramentas\ligacao-atual-%PORTA%.txt" for /f "delims=" %%M in (ferramentas\ligacao-atual-%PORTA%.txt) do set "MARCADOR_LIDO=%%M"
+if not "!MARCADOR_LIDO!"=="!LOG_SUFIXO!" (
+  echo [ERRO] Nao consegui gravar o marcador da ligacao em ferramentas\ligacao-atual-%PORTA%.txt
+  echo        Sem ele o vigia nao sabe que esta ligacao e a atual e fechar a janela
+  echo        nao limparia servidor/tunel/link. Confira permissao/disco da pasta
+  echo        ferramentas e clique de novo. Nada foi subido.
+  call :libera_trava_ligacao
+  pause
+  exit /b 1
+)
+set "MARCADOR_LIDO="
 echo vivo !PAI_PID! !LOG_SUFIXO!> "!HEARTBEAT!"
 if errorlevel 1 echo [AVISO] Nao consegui gravar o heartbeat do vigia em !HEARTBEAT! ^(disco/permissao^); fechar a janela pode nao limpar o link.
 set "PAI_PID_ARG=0"
@@ -501,9 +521,9 @@ if "!SERVIDOR_OK!"=="0" (
   echo Ultimas linhas do erro dele ^(ferramentas\servidor-erro-!LOG_SUFIXO!.log^):
   powershell -NoProfile -Command "Get-Content 'ferramentas\servidor-erro-!LOG_SUFIXO!.log' -Tail 15 -ErrorAction SilentlyContinue"
   if defined SERVIDOR_PID (
-    taskkill /PID !SERVIDOR_PID! /T >nul 2>nul
+    "!TASKKILL_EXE!" /PID !SERVIDOR_PID! /T >nul 2>nul
     timeout /t 2 /nobreak >nul
-    taskkill /PID !SERVIDOR_PID! /T /F >nul 2>nul
+    "!TASKKILL_EXE!" /PID !SERVIDOR_PID! /T /F >nul 2>nul
   )
   call :mata_fst_novos
   set "LINK="
@@ -864,9 +884,9 @@ rem PID reutilizado por outro programa nunca e morto)
 if defined TUNEL_PID (
   powershell -NoProfile -Command "$exe=[IO.Path]::GetFullPath('ferramentas\cloudflared.exe'); $p=Get-Process -Id !TUNEL_PID! -ErrorAction SilentlyContinue; if ($p -and $p.Path -eq $exe) { exit 0 } else { exit 1 }"
   if not errorlevel 1 (
-    taskkill /PID !TUNEL_PID! /T >nul 2>nul
+    "!TASKKILL_EXE!" /PID !TUNEL_PID! /T >nul 2>nul
     timeout /t 2 /nobreak >nul
-    taskkill /PID !TUNEL_PID! /T /F >nul 2>nul
+    "!TASKKILL_EXE!" /PID !TUNEL_PID! /T /F >nul 2>nul
   )
 ) else if "!TUNEL_OK!"=="1" (
   rem Sem PID conhecido (item 9): encerra o orfao pelo executavel

@@ -605,33 +605,67 @@ const CAPABILITIES_ESPERADAS = {
 // e conferirHead continuam estritos — commitado, barra.
 const CAPABILITY_OBSOLETA =
   "desktop/src-tauri/capabilities/remote-fst.json";
-function validarCapabilities(permitirObsoleta = false) {
+// Agenda a remocao da obsoleta SO se ela for mesmo a conhecida
+// (pos-2.35.0 item 24): o modo reparar chamava preparar sem
+// passar pela conferencia de identifier e apagava qualquer
+// remote-fst.json que estivesse na pasta (arquivo do usuario
+// com esse nome, JSON quebrado, outra capability). Identifier
+// divergente/ilegivel = erro e nada e gravado/apagado.
+function agendarRemocaoObsoleta(mudancas) {
+  if (!fs.existsSync(path.join(raiz, CAPABILITY_OBSOLETA))) return;
+  const velha = parseJson(ler(CAPABILITY_OBSOLETA),
+    CAPABILITY_OBSOLETA);
+  if (!velha || typeof velha !== "object" ||
+      velha.identifier !== "remote-fst") {
+    throw new Error(
+      `${CAPABILITY_OBSOLETA} com identifier divergente do ` +
+      "obsoleto conhecido; nao apago arquivo desconhecido. " +
+      "Confira/apague o arquivo na mao e rode de novo; " +
+      "nada foi gravado.");
+  }
+  mudancas.set(CAPABILITY_OBSOLETA, null);
+}
+// fonte (pos-2.35.0 item 25): sem ela le o DISCO (fluxo local);
+// a conferencia do HEAD passa a arvore do commit — conferir o
+// disco ali aprovava capability extra/alterada COMMITADA
+// (disco limpo, push levava o arquivo e o CI barrava longe da
+// causa) e barrava commit limpo com disco sujo.
+function validarCapabilities(permitirObsoleta = false, fonte = null) {
   const erro = (msg) => {
     throw new Error(
       `capabilities inseguras: ${msg}. Restaure os arquivos de ` +
       "desktop/src-tauri/capabilities/ do repositorio; " +
       "nada foi compilado.");
   };
+  const lerTexto = fonte ? fonte.lerTexto : ler;
   for (const nome of ["tauri.windows.conf.json",
       "tauri.linux.conf.json", "tauri.macos.conf.json",
       "tauri.android.conf.json", "tauri.ios.conf.json",
       "tauri.conf.json5", "Tauri.toml"]) {
-    if (fs.existsSync(path.join(raiz, "desktop/src-tauri", nome))) {
+    const presente = fonte
+      ? fonte.existePlataforma(nome)
+      : fs.existsSync(path.join(raiz, "desktop/src-tauri", nome));
+    if (presente) {
       erro(`${nome} presente (conf de plataforma mescla por ` +
         "cima do tauri.conf.json conferido)");
     }
   }
-  const pasta = path.join(raiz, "desktop/src-tauri/capabilities");
   let arquivos = [];
-  try { arquivos = fs.readdirSync(pasta); } catch { /* abaixo */ }
+  if (fonte) {
+    arquivos = [...fonte.arquivos];
+  } else {
+    const pasta = path.join(raiz, "desktop/src-tauri/capabilities");
+    try { arquivos = fs.readdirSync(pasta); } catch { /* abaixo */ }
+  }
   const esperado = Object.keys(CAPABILITIES_ESPERADAS).sort();
   const comObsoleta = permitirObsoleta &&
     JSON.stringify([...arquivos].sort()) ===
       JSON.stringify([...esperado, "remote-fst.json"].sort());
   if (comObsoleta) {
-    const velha = parseJson(ler(CAPABILITY_OBSOLETA),
+    const velha = parseJson(lerTexto(CAPABILITY_OBSOLETA),
       CAPABILITY_OBSOLETA);
-    if (velha.identifier !== "remote-fst") {
+    if (!velha || typeof velha !== "object" ||
+        velha.identifier !== "remote-fst") {
       erro("remote-fst.json com identifier divergente do " +
         "obsoleto conhecido; apague o arquivo na mao");
     }
@@ -647,7 +681,10 @@ function validarCapabilities(permitirObsoleta = false) {
     [...a].sort().every((v, i) => v === [...b].sort()[i]);
   for (const [nome, esp] of Object.entries(CAPABILITIES_ESPERADAS)) {
     const rel = `desktop/src-tauri/capabilities/${nome}`;
-    const cap = parseJson(ler(rel), rel);
+    const cap = parseJson(lerTexto(rel), rel);
+    if (!cap || typeof cap !== "object" || Array.isArray(cap)) {
+      erro(`${nome} nao e um objeto de capability`);
+    }
     const chaves = Object.keys(cap).filter((k) =>
       !["$schema", "identifier", "description", "windows",
         "remote", "permissions"].includes(k));
@@ -675,7 +712,8 @@ function validarCapabilities(permitirObsoleta = false) {
 function validarUpdaterConf(j, donoRepoEsperado, opcoes = {}) {
   validarEstruturaTauri(j);
   validarSegurancaTauri(j);
-  validarCapabilities(!!opcoes.permitirObsoleta);
+  validarCapabilities(!!opcoes.permitirObsoleta,
+    opcoes.fonteCapabilities || null);
   validarPubkey(j.plugins.updater.pubkey);
   const repos = j.plugins.updater.endpoints.map(validarEndpoint);
   // TODOS os endpoints, nao so um (item 11): endpoint extra p/
@@ -888,9 +926,7 @@ function preparar(modo, versao) {
   // Remocao da capability obsoleta agenda junto (null = apagar
   // no gravar, com restauracao em erro): o commit da versao
   // leva a remocao e o CI nunca ve o arquivo.
-  if (fs.existsSync(path.join(raiz, CAPABILITY_OBSOLETA))) {
-    mudancas.set(CAPABILITY_OBSOLETA, null);
-  }
+  agendarRemocaoObsoleta(mudancas);
   for (const [rel, conteudo] of mudancas) {
     if (conteudo !== null && rel.endsWith(".json")) {
       parseJson(conteudo, rel);
@@ -1742,7 +1778,31 @@ function conferirHeadPublicacao(versao) {
   if (confHead.version !== versao) {
     throw new Error(`Versao no commit e ${confHead.version}, nao ${versao}. Nada foi enviado.`);
   }
-  const destinoHead = validarUpdaterConf(confHead);
+  // Capabilities COMO ESTAO NO COMMIT (pos-2.35.0 item 25):
+  // validarUpdaterConf sem fonte lia a pasta do disco — disco
+  // limpo aprovava remote-fst.json/capability alterada que so
+  // existia no HEAD (push levava, CI barrava), e disco sujo
+  // barrava commit limpo. A fonte aqui e a arvore do HEAD:
+  // lista, conteudo e conf de plataforma vem do commit.
+  const prefixoCaps = "desktop/src-tauri/capabilities/";
+  const fonteHead = {
+    arquivos: arvore
+      .filter((rel) => rel.startsWith(prefixoCaps))
+      .map((rel) => rel.slice(prefixoCaps.length)),
+    lerTexto: (rel) => {
+      const texto = git(["show", `HEAD:${rel}`],
+        { permitirFalha: true });
+      if (texto === null) {
+        throw new Error(
+          `${rel} nao esta no commit; nada foi enviado.`);
+      }
+      return texto.replace(/^\uFEFF/, "");
+    },
+    existePlataforma: (nome) =>
+      arvore.includes(`desktop/src-tauri/${nome}`),
+  };
+  const destinoHead = validarUpdaterConf(confHead, undefined,
+    { fonteCapabilities: fonteHead });
   // E os arquivos de link COMO ESTAO NO COMMIT (item 11): o
   // estadoPublicacao conferiu a arvore de trabalho; o que o CI
   // le e o HEAD empurrado. Divergencia entre os dois (arquivo
@@ -2116,9 +2176,7 @@ function prepararGithub(urlRepo, caminhoPub) {
   // Item 27: link atual/releases apontam p/ o MESMO repo, na
   // mesma gravacao atomica (falha restaura tudo).
   const mudancas = new Map([[TAURI, JSON.stringify(j, null, 2) + "\n"]]);
-  if (fs.existsSync(path.join(raiz, CAPABILITY_OBSOLETA))) {
-    mudancas.set(CAPABILITY_OBSOLETA, null);
-  }
+  agendarRemocaoObsoleta(mudancas);
   for (const [rel, re, esperado] of ARQUIVOS_LINK_REPO) {
     const texto = ler(rel);
     if (!(texto.match(re) || []).length) {

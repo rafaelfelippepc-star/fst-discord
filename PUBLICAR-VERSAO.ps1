@@ -17,13 +17,21 @@ $ErrorActionPreference = 'Stop'
 # usuario local especifico pre-existente sobrevivia e a
 # conferencia (so SIDs amplos) nao detectava — esse usuario
 # continuava lendo a chave privada. Agora: heranca cortada,
-# TODA ACE fora da lista (este usuario + SYSTEM +
-# Administrators, o desenho atual) removida, concessao deste
-# usuario + SYSTEM regravada e conferencia final fail-closed
-# relendo o Get-Acl (ACE de terceiro, ilegivel ou herdada que
-# sobrar = erro, nada segue). Dono terceiro tambem barra:
-# dono pode retomar o DACL quando quiser, entao preservar dono
-# alheio manteria a chave legivel p/ ele.
+# TODA ACE removida exceto Allow deste usuario/SYSTEM (que e
+# regravado FullControl logo abaixo) e conferencia final
+# fail-closed relendo o Get-Acl (ACE de terceiro, ilegivel,
+# herdada ou Deny que sobrar = erro, nada segue). Dono
+# terceiro tambem barra: dono pode retomar o DACL quando
+# quiser, entao preservar dono alheio manteria a chave
+# legivel p/ ele. Administrators so vale como DONO (pasta
+# criada elevada): ACE de Administrators nao fica — Allow
+# alargava p/ qualquer admin local e Deny de Administrators
+# (pos-2.35.0 item 26) sobrevivia a limpeza antiga e negava
+# o acesso efetivo de quem e admin (grupo deny-only no token
+# filtrado do UAC ainda casa com Deny), com a conferencia
+# antiga aprovando so por ver o Allow presente. Tirar Deny +
+# Allow de Administrators juntos nao amplia nada: admin sem
+# ACE continua sem acesso (fora o implicito de dono).
 if ($Modo -eq 'restringir-acl-chave') {
   $caminhos = @()
   if ($Versao) { $caminhos += $Versao }
@@ -36,7 +44,10 @@ if ($Modo -eq 'restringir-acl-chave') {
   }
   try {
     $meuSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $permitidos = @($meuSid, 'S-1-5-18', 'S-1-5-32-544')
+    # Donos aceitos (Administrators incluso, pasta elevada);
+    # ACE aceita so deste usuario + SYSTEM (item 26).
+    $donosPermitidos = @($meuSid, 'S-1-5-18', 'S-1-5-32-544')
+    $acesPermitidas = @($meuSid, 'S-1-5-18')
     foreach ($caminho in $caminhos) {
       $item = Get-Item -LiteralPath $caminho -Force -ErrorAction Stop
       $acl = Get-Acl -LiteralPath $caminho -ErrorAction Stop
@@ -45,7 +56,7 @@ if ($Modo -eq 'restringir-acl-chave') {
         $donoSid = $acl.Owner.Translate(
           [Security.Principal.SecurityIdentifier]).Value
       } catch { $donoSid = '' }
-      if (-not $donoSid -or $permitidos -notcontains $donoSid) {
+      if (-not $donoSid -or $donosPermitidos -notcontains $donoSid) {
         throw ("dono de $caminho e outro usuario ($donoSid); " +
           'nao preservo acesso de terceiro a chave. Apague a ' +
           'pasta/arquivo (com backup da chave, se for a sua) ' +
@@ -58,9 +69,13 @@ if ($Modo -eq 'restringir-acl-chave') {
           $sid = $regra.IdentityReference.Translate(
             [Security.Principal.SecurityIdentifier]).Value
         } catch { $sid = '' }
-        $remover = (-not $sid) -or ($permitidos -notcontains $sid) -or
-          ($regra.AccessControlType -eq 'Deny' -and
-            ($sid -eq $meuSid -or $sid -eq 'S-1-5-18'))
+        # So fica Allow deste usuario/SYSTEM (regravado abaixo);
+        # Deny de qualquer um sai, inclusive Administrators
+        # (item 26: Deny do grupo negava o dono admin e a
+        # conferencia nao media acesso efetivo).
+        $remover = (-not $sid) -or
+          ($acesPermitidas -notcontains $sid) -or
+          ($regra.AccessControlType -eq 'Deny')
         if ($remover) { [void]$acl.RemoveAccessRuleSpecific($regra) }
       }
       $heranca = 'None'
@@ -74,14 +89,22 @@ if ($Modo -eq 'restringir-acl-chave') {
         $acl.SetAccessRule($nova)
       }
       Set-Acl -LiteralPath $caminho -AclObject $acl -ErrorAction Stop
-      # Conferencia fail-closed: rele do disco e exige heranca
-      # protegida, nenhuma ACE herdada/de terceiro/ilegivel e
-      # concessao presente p/ este usuario + SYSTEM.
+      # Conferencia fail-closed do acesso EFETIVO (item 26):
+      # rele do disco e exige heranca protegida, nenhuma ACE
+      # herdada/de terceiro/ilegivel, NENHUM Deny (Deny de
+      # grupo do usuario nega mesmo com Allow presente) e
+      # Allow FullControl de verdade p/ este usuario + SYSTEM
+      # valendo neste objeto (sem InheritOnly) e, em pasta,
+      # herdavel p/ subpasta/arquivo (a chave dentro dela).
       $conferida = Get-Acl -LiteralPath $caminho -ErrorAction Stop
       if (-not $conferida.AreAccessRulesProtected) {
         throw "heranca continua ativa em $caminho"
       }
-      $presentes = @()
+      $completo = [int][Security.AccessControl.FileSystemRights]::FullControl
+      $somenteHerdar = [int][Security.AccessControl.PropagationFlags]::InheritOnly
+      $herdaPasta = [int][Security.AccessControl.InheritanceFlags]::ContainerInherit
+      $herdaArquivo = [int][Security.AccessControl.InheritanceFlags]::ObjectInherit
+      $efetivos = @()
       foreach ($regra in @($conferida.Access)) {
         if ($regra.IsInherited) {
           throw "ACE herdada sobrou em $caminho"
@@ -91,16 +114,26 @@ if ($Modo -eq 'restringir-acl-chave') {
           $sid = $regra.IdentityReference.Translate(
             [Security.Principal.SecurityIdentifier]).Value
         } catch { $sid = '' }
-        if (-not $sid -or $permitidos -notcontains $sid) {
+        if (-not $sid -or $acesPermitidas -notcontains $sid) {
           throw "ACE de terceiro ($sid) sobrou em $caminho"
         }
-        if ($regra.AccessControlType -eq 'Allow') {
-          $presentes += $sid
+        if ($regra.AccessControlType -eq 'Deny') {
+          throw "Deny ($sid) sobrou em $caminho e negaria o acesso efetivo"
+        }
+        $direitos = [int]$regra.FileSystemRights
+        $propagacao = [int]$regra.PropagationFlags
+        $herancaAce = [int]$regra.InheritanceFlags
+        if (($direitos -band $completo) -eq $completo -and
+            ($propagacao -band $somenteHerdar) -eq 0 -and
+            (-not $item.PSIsContainer -or
+              (($herancaAce -band $herdaPasta) -ne 0 -and
+               ($herancaAce -band $herdaArquivo) -ne 0))) {
+          $efetivos += $sid
         }
       }
-      if ($presentes -notcontains $meuSid -or
-          $presentes -notcontains 'S-1-5-18') {
-        throw "concessao deste usuario/SYSTEM nao confirmada em $caminho"
+      if ($efetivos -notcontains $meuSid -or
+          $efetivos -notcontains 'S-1-5-18') {
+        throw "acesso efetivo (FullControl) deste usuario/SYSTEM nao confirmado em $caminho"
       }
     }
     exit 0

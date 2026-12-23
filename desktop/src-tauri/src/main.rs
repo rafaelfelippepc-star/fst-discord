@@ -1654,6 +1654,16 @@ fn url_eh_tunel(texto: &str) -> bool {
 
 /// Origens já liberadas na capability dinâmica desta sessão.
 static CAPABILITY_ORIGENS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Serializa o registro inteiro (pos-2.35.0 item 28): a origem
+/// entrava na lista ANTES do add_capability e a trava era solta
+/// no meio — uma segunda chamada concorrente (conectar + abrir
+/// a janela) via a origem "já registrada", retornava e navegava
+/// antes de a capability existir (comandos da pagina recusados
+/// na abertura); e se o primeiro registro falhasse e tirasse a
+/// origem da lista, o segundo ja tinha desistido. Com o registro
+/// serializado, quem chega depois espera e so ve o resultado
+/// final (registrada de verdade ou fora da lista p/ tentar).
+static CAPABILITY_REGISTRO: Mutex<()> = Mutex::new(());
 /// Contador monotônico de ids de capability (pos-2.21.2 item 27):
 /// id derivado do tamanho da lista repetia após uma falha/remocao e
 /// o add_capability passava a falhar p/ sempre com id duplicado.
@@ -1687,18 +1697,46 @@ fn origem_capability(scheme: &str, host: &str, porta: u16) -> String {
 /// pequeno e limitado as reconexoes da sessao), mas
 /// pagina_do_servidor_salvo recusa comando se a janela/origem
 /// do chamador nao for o servidor salvo atual. Loopback
-/// registra as tres grafias (localhost/127.0.0.1/[::1]), que
-/// mesma_origem trata como o mesmo servidor.
+/// registra as grafias que mesma_origem trata como o mesmo
+/// servidor, e nome ganha tambem a forma com ponto final
+/// (hosts_capability, item 28).
+/// Grafias do host que a capability precisa cobrir (item 28):
+/// loopback nas tres formas que mesma_origem iguala, mais a
+/// forma com ponto final do nome (localhost. / exemplo.com.):
+/// origem_de apara o ponto p/ comparar, mas a URL da pagina
+/// navegada (config manual/antiga com ponto final) mantem o
+/// ponto e o padrao da capability sem ponto nao casava com
+/// ela — mesma_origem aprovava e a capability barrava todo
+/// comando. Ponto final e o MESMO host no DNS, nao alarga a
+/// origem. IP literal nao ganha ponto (127.0.0.1. ja cai no
+/// loopback apos aparar; IPv6 nao tem essa grafia).
+fn hosts_capability(host: &str) -> Vec<String> {
+    if matches!(host, "localhost" | "127.0.0.1" | "::1") {
+        return vec![
+            "localhost".into(),
+            "localhost.".into(),
+            "127.0.0.1".into(),
+            "::1".into(),
+        ];
+    }
+    let mut hosts = vec![host.to_string()];
+    let ip_literal = host.contains(':')
+        || host.chars().all(|c| c.is_ascii_digit() || c == '.');
+    if !ip_literal {
+        hosts.push(format!("{host}."));
+    }
+    hosts
+}
+
 fn registrar_capability_servidor(app: &AppHandle, url: &tauri::Url) {
     let Some((scheme, host, porta)) = origem_de(url) else { return };
-    let hosts: Vec<&str> = if matches!(
-        host.as_str(), "localhost" | "127.0.0.1" | "::1") {
-        vec!["localhost", "127.0.0.1", "::1"]
-    } else {
-        vec![host.as_str()]
-    };
-    for host in hosts {
-        let origem = origem_capability(&scheme, host, porta);
+    // Item 28: registro serializado do comeco ao fim (ver
+    // CAPABILITY_REGISTRO). add_capability so registra no
+    // gerenciador de ACL do Tauri, sem chamar de volta p/ ca.
+    let _registro = CAPABILITY_REGISTRO
+        .lock().unwrap_or_else(|e| e.into_inner());
+    for host in hosts_capability(&host) {
+        let origem = origem_capability(&scheme, &host, porta);
         {
             let mut lista = CAPABILITY_ORIGENS
                 .lock().unwrap_or_else(|e| e.into_inner());
@@ -4988,25 +5026,30 @@ fn verificar_atualizacao(app: AppHandle, manual: bool) {
 /// Botão "Verificar atualização" (Sobre/configurações): assíncrono de
 /// propósito — a promessa no cliente só resolve quando a verificação e
 /// o diálogo terminam, então o botão fica desabilitado o tempo todo.
-/// false = já havia uma verificação aberta (nada foi empilhado).
+/// Ok(false) = já havia uma verificação aberta (nada foi empilhado)
+/// ou chamador recusado/rate limit. O retorno e Result porque a
+/// macro do Tauri exige Result de comando async com referencia na
+/// entrada (request: Request<'_>): devolver bool puro virava
+/// compile_error e derrubou o cargo test do CI na v2.35.0. P/ o
+/// JS nada muda: a promessa resolve com o bool do Ok.
 #[tauri::command]
 async fn verificar_atualizacao_agora(
     app: AppHandle,
     window: WebviewWindow,
     request: tauri::ipc::Request<'_>,
-) -> bool {
+) -> Result<bool, String> {
     // Item 6: tela local (configuracoes) ou pagina do servidor salvo;
     // pagina alheia nao dispara dialogo de atualizacao. Rate limit
     // alem da trava de verificacao aberta.
     if somente_tela_local(&window, &request).is_err()
         && pagina_do_servidor_salvo(&app, &window, &request).is_err()
     {
-        return false;
+        return Ok(false);
     }
     if !comando_rate_ok("verificar_atualizacao_agora", 5000) {
-        return false;
+        return Ok(false);
     }
-    executar_verificacao_atualizacao(app, true).await
+    Ok(executar_verificacao_atualizacao(app, true).await)
 }
 
 static JANELA_SALVAR_AGENDADO: std::sync::atomic::AtomicBool =
@@ -5820,6 +5863,22 @@ mod testes {
             "https://exemplo.com");
         assert_eq!(origem_capability("http", "192.168.0.10", 3000),
             "http://192.168.0.10:3000");
+        // pos-2.35.0 (28): ponto final e o mesmo host — a
+        // capability cobre as duas grafias do nome (e do
+        // localhost), IP literal nao ganha grafia com ponto.
+        let com_ponto: tauri::Url =
+            "https://exemplo.com./chat".parse().unwrap();
+        assert!(mesma_origem(&com_ponto,
+            &"https://exemplo.com".parse::<tauri::Url>().unwrap()));
+        assert_eq!(hosts_capability("exemplo.com"),
+            vec!["exemplo.com".to_string(),
+                 "exemplo.com.".to_string()]);
+        assert!(hosts_capability("localhost")
+            .contains(&"localhost.".to_string()));
+        assert_eq!(hosts_capability("192.168.0.10"),
+            vec!["192.168.0.10".to_string()]);
+        assert_eq!(hosts_capability("2001:db8::1"),
+            vec!["2001:db8::1".to_string()]);
         // server_url validado (75)
         assert_eq!(validar_server_url(" https://x.ngrok-free.app/ ").unwrap(),
                    "https://x.ngrok-free.app");

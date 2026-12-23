@@ -104,9 +104,10 @@ rem 5): /inheritance:r + /grant:r nao removem concessao
 rem explicita pre-existente, e remover so SIDs amplos
 rem (Everyone/Users/etc.) deixava a ACE de OUTRO usuario local
 rem especifico lendo a chave, sem a conferencia detectar. O
-rem modo restringir-acl-chave remove TODA ACE fora de este
-rem usuario + SYSTEM + Administrators, barra dono terceiro e
-rem confere relendo o Get-Acl (fail-closed).
+rem modo restringir-acl-chave remove TODA ACE fora de Allow
+rem deste usuario + SYSTEM (inclusive Deny de Administrators,
+rem que negava o dono admin), barra dono terceiro e confere
+rem o acesso efetivo relendo o Get-Acl (fail-closed).
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-VERSAO.ps1" -Modo restringir-acl-chave -Versao "%CHAVE_DIR%"
 if errorlevel 1 (
   echo [ERRO] Nao consegui restringir as permissoes de %CHAVE_DIR%
@@ -175,7 +176,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-VERSAO.ps1" -
 if errorlevel 1 (
   echo [ERRO] Nao consegui restringir/conferir as permissoes da chave.
   echo        Nada foi enviado nem copiado. Confira %CHAVE_DIR%
-  echo        ^(so o seu usuario + SYSTEM + Administrators^) e rode de novo.
+  echo        ^(so o seu usuario + SYSTEM^) e rode de novo.
   pause & exit /b 1
 )
 set "CHAVE_PUB_ARG="

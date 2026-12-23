@@ -4506,8 +4506,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     escapeLayerPlan(null) === "none" &&
     app220.includes("function topOpenLayer()") &&
     app220.includes("escapeLayerPlan(layer.kind)"));
-  check("2.20 (13) chamada/regras nao roubam foco, anunciam",
-    app220.includes("evento do servidor não rouba o foco") &&
+  check("2.20 (13) chamada/regras foco capturado e devolvido, anunciam",
+    // Pos-2.35.0 (1): com o fundo inert, o dialogo recebe o foco e
+    // o retorno (compositor) e capturado antes e devolvido ao fechar.
+    app220.includes("focusReturnCandidate") &&
     html220.includes('aria-labelledby="call-title"') &&
     html220.includes('aria-describedby="rules-accept-note"'));
   check("2.20 (14) trava Tab lightbox/menu/emoji/paineis",
@@ -6555,6 +6557,47 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     pub234.includes("CAPABILITY_OBSOLETA") &&
     pub234.includes("100755") &&
     wf234.includes("100755"));
+}
+
+// Pos-2.35.0 (30 itens + erro GitHub da tag): servidor/cliente/infra.
+{
+  const norm235 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const rs235 = norm235("src/main.rs");
+  const app235 = norm235("web/app.js");
+  const html235 = norm235("web/index.html");
+  const man235 = norm235("web/manifest.webmanifest");
+  const pub235 = norm235("PUBLICAR-VERSAO.mjs");
+  const ps235 = norm235("PUBLICAR-VERSAO.ps1");
+  const bat235 = norm235("INICIAR-COM-LINK.bat");
+  const desk235 = norm235("desktop/src-tauri/src/main.rs");
+  const wf235 = norm235(".github/workflows/publicar-app.yml");
+  check("pos-2.35 servidor lexer/orcamento/auth/flood/cookie",
+    rs235.includes("strip_lexer_nao_corrompe_regex_nem_divisao") &&
+    rs235.includes("identity_persisted") &&
+    rs235.includes("v2devagg") &&
+    rs235.includes("message_author_id") &&
+    rs235.includes("device_tier_sets") &&
+    !rs235.includes("if false {"));
+  check("pos-2.35 cliente inert-foco/voltar/lightbox/legenda",
+    app235.includes("focusReturnCandidate") &&
+    app235.includes("mobile-search") &&
+    app235.includes("yt.localSuspended") &&
+    app235.includes("ytCaptions") &&
+    html235.includes("lightbox-zoom-live") &&
+    man235.includes("navigate-existing"));
+  check("pos-2.35 infra github/taskkill/marcador/capability/cron",
+    // Erro da tag v2.35.0: async com Request<'_> precisa Result.
+    desk235.includes("-> Result<bool, String>") &&
+    !/^\s*taskkill\s/m.test(bat235) &&
+    bat235.includes('"!TASKKILL_EXE!"') &&
+    bat235.includes("MARCADOR_LIDO") &&
+    desk235.includes("CAPABILITY_REGISTRO") &&
+    desk235.includes("hosts_capability") &&
+    pub235.includes("agendarRemocaoObsoleta") &&
+    pub235.includes("fonteCapabilities: fonteHead") &&
+    ps235.includes("acesPermitidas") &&
+    wf235.includes("cronjob"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

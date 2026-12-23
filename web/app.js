@@ -524,7 +524,9 @@ function askText(title, initial = "", hint = "") {
     $("ask-cancel").onclick = () => done(null);
     box.onclick = (e) => { if (e.target === box) done(null); };
     input.onkeydown = (e) => {
-      if (e.key === "Enter") { e.preventDefault(); done(input.value); }
+      if (e.key === "Enter" && !shortcutComboBlocked(e)) {
+        e.preventDefault(); done(input.value);
+      }
       else if (e.key === "Escape") {
         e.preventDefault(); e.stopPropagation(); done(null);
       }
@@ -627,6 +629,7 @@ const defaultSettings = {
   duckingEnabled: true,   // abaixar tela/YouTube quando alguém fala (padrão ligado)
   duckingIntensity: 50,   // 0..90 (% que abaixa; 50 = metade do volume)
   ytVolume: 80,
+  ytCaptions: true,           // legenda do YouTube juntos (opt-out nas Configurações)
   notifications: true,
   theme: "onix",          // tema visual (só neste navegador)
   soundsEnabled: true,    // sons sintetizados (entrar/sair/mutar/menção…)
@@ -775,12 +778,14 @@ function avatarInitialColor(name) {
 }
 // 2.20.0 (12/14): pilha visual única p/ Esc e trava de Tab — vence
 // o maior z-index; empate, quem abriu por último (seq), depois DOM.
-function pickTopLayer(candidates) {
+function pickTopLayer(candidates, zKey = "z") {
   let best = null;
   for (const c of candidates || []) {
     if (!c) continue;
     const item = { id: c.id, kind: c.kind || c.id,
-      z: Number(c.z) || 0, seq: Number(c.seq) || 0,
+      // pós-2.35.0 (4): "backZ" = prioridade no voltar/Esc, que nem
+      // sempre é o z visual (autocomplete mora embaixo, mas fecha 1º)
+      z: Number(c[zKey] ?? c.z) || 0, seq: Number(c.seq) || 0,
       dom: Number(c.dom) || 0 };
     if (!best || item.z > best.z ||
         (item.z === best.z && item.seq > best.seq) ||
@@ -2287,7 +2292,8 @@ function optimisticReactions(reactions, emoji, myId, wantMine, myName = "") {
   return list.filter((r) => r.users.length > 0);
 }
 // Editor de mensagem: Enter salva, Shift+Enter quebra linha, Esc cancela.
-function editKeyAction(key, shiftKey) {
+function editKeyAction(key, shiftKey, comboBlocked = false) {
+  if (comboBlocked) return null; // pós-2.35.0 (14): Ctrl+Enter não salva
   if (key === "Enter") return shiftKey ? "newline" : "save";
   if (key === "Escape") return "cancel";
   return null;
@@ -2514,8 +2520,9 @@ function mediaSessionPlan(inVoice, muted, roomName, serverName) {
 // Caixa de mensagem: Enter envia, Shift+Enter quebra linha, Esc fecha
 // resposta/autocomplete. Durante composição IME (acentos CJK etc.) o
 // Enter confirma a composição — nunca envia.
-function composerKeyAction(key, shiftKey, isComposing) {
-  if (isComposing) return null;
+function composerKeyAction(key, shiftKey, isComposing,
+    comboBlocked = false) {
+  if (isComposing || comboBlocked) return null; // (14) Ctrl/Alt+Enter não envia
   if (key === "Enter") return shiftKey ? "newline" : "send";
   if (key === "Escape") return "escape";
   return null;
@@ -4251,7 +4258,8 @@ function normalizeSettings(saved, defaults) {
   for (const k of ["echo", "noise", "agc", "duckingEnabled",
       "notifications", "soundsEnabled", "soundboardEnabled",
       "voiceStereo", "screenAudioStereo", "screenPreview",
-      "reduceMotion", "noiseStrong", "gamePresence"]) bool(k);
+      "reduceMotion", "noiseStrong", "gamePresence",
+      "ytCaptions"]) bool(k);
   pick("mode", ["vad", "ptt"]);
   pick("density", ["confortavel", "compacta"]);
   pick("voiceBitrateKbps", [32, 64, 96, 128]);
@@ -4996,6 +5004,7 @@ function refreshSettingsFormFromSettings(prev) {
   set("set-font-size", settings.fontSize);
   set("set-density", settings.density);
   set("set-reduce-motion", settings.reduceMotion);
+  set("set-yt-captions", settings.ytCaptions !== false);
   set("set-mic-id", settings.micId);
   set("set-speaker-id", settings.speakerId);
   set("set-camera-id", settings.cameraId);
@@ -5036,6 +5045,7 @@ function applyExternalSettings(prev) {
   if (yt.ready && yt.player && yt.player.setVolume) {
     try { yt.player.setVolume(effectiveYtVolume()); } catch {}
   }
+  if (changed("ytCaptions")) applyYtCaptionsPref(); // (16)
   if (changed("screenQuality")) {
     const sel = $("screen-quality");
     if (sel) sel.value = settings.screenQuality;
@@ -5415,6 +5425,9 @@ function setMobileSearchOpen(open, opts = {}) {
     if (opts.focusBack !== false && btn &&
         document.activeElement === $("search-input")) btn.focus();
   }
+  // pós-2.35.0 (4): abrir/fechar a busca mexe na sentinela já,
+  // sem esperar observador de classe de outro painel
+  if (typeof syncLayerChrome === "function") syncLayerChrome();
 }
 
 
@@ -5751,65 +5764,124 @@ function observeLayer(el) {
     { attributes: true, attributeFilter: ["class"] });
   noteLayerState(el);
 }
+// Pós-2.35.0 (13): syncLayerChrome roda a cada updateLayout/
+// mutação de camada — nada de varrer o documento nem
+// getComputedStyle por modal a cada vez. Elementos das camadas e
+// o z de cada modal são cacheados (modal preguiçoso entra no
+// cache ao ser observado; elemento desconectado força remontar).
+const layerElCache = new Map(); // id -> elemento
+function cachedLayerEl(id) {
+  let el = layerElCache.get(id);
+  if (!el || !document.contains(el)) {
+    el = document.getElementById(id);
+    if (el) layerElCache.set(id, el);
+    else layerElCache.delete(id);
+  }
+  return el || null;
+}
+let modalElsCache = null;
+function modalEls() {
+  if (!modalElsCache ||
+      modalElsCache.some((el) => !document.contains(el)))
+    modalElsCache = [...document.querySelectorAll(".modal-backdrop")];
+  return modalElsCache;
+}
+const modalZCache = new WeakMap(); // modal -> z (fixo no CSS)
+function modalZ(el) {
+  let z = modalZCache.get(el);
+  if (z === undefined) {
+    z = parseInt(getComputedStyle(el).zIndex, 10) || 140;
+    modalZCache.set(el, z);
+  }
+  return z;
+}
 function layerCandidates() {
   const out = [];
   let dom = 0;
   const add = (el, kind, z, extra = {}) => {
     if (!el) return;
     observeLayer(el);
-    out.push({ id: el.id || kind, kind, el, dom: dom++,
+    out.push({ id: extra.id || el.id || kind, kind, el, dom: dom++,
       z, seq: layerSeq.get(el.id) || 0, ...extra });
   };
-  for (const el of document.querySelectorAll(".modal-backdrop")) {
+  for (const el of modalEls()) {
     if (el.classList.contains("hidden")) { observeLayer(el); continue; }
-    add(el, el.id, parseInt(getComputedStyle(el).zIndex, 10) || 140,
-      { trap: true, modal: true });
+    add(el, el.id, modalZ(el), { trap: true, back: true, modal: true });
   }
   const simple = [
     ["msg-sheet-wrap", 145], ["lightbox", 155], ["context-menu", 160],
     ["emoji-panel", 165], ["mentions-panel", 125], ["pins-panel", 125],
     ["search-panel", 125], ["soundboard-panel", 35],
+    // (4) autocomplete: z visual baixo, mas no voltar/Esc ele é o
+    // topo (senão o voltar fechava gaveta/modal de baixo e ele
+    // ficava órfão). Sem trava de Tab: o foco mora no compositor.
     ["autocomplete-box", 60],
   ];
   for (const [id, z] of simple) {
-    const el = $(id);
+    const el = cachedLayerEl(id);
     if (!el) continue;
     observeLayer(el);
     if (!el.classList.contains("hidden"))
-      add(el, id, z, { trap: id !== "autocomplete-box" });
+      add(el, id, z, id === "autocomplete-box"
+        ? { trap: false, back: true, backZ: 175 }
+        : { trap: true, back: true });
   }
-  const stageMenu = document.querySelector(".stage-more-menu");
+  // (4) busca do celular expandida é camada própria: o voltar
+  // recolhe a busca inteira (antes saía do app / fechava o painel
+  // e a barra ficava). backZ acima do painel de resultados.
+  if (typeof mobileSearchOpen !== "undefined" && mobileSearchOpen) {
+    const input = cachedLayerEl("search-input");
+    if (input)
+      add(input, "mobile-search", 126,
+        { id: "mobile-search", trap: true, back: true, backZ: 126 });
+  }
+  let stageMenu = layerElCache.get("stage-more-menu-el");
+  if (!stageMenu || !document.contains(stageMenu)) {
+    stageMenu = document.querySelector(".stage-more-menu");
+    if (stageMenu) layerElCache.set("stage-more-menu-el", stageMenu);
+  }
   if (stageMenu) {
     observeLayer(stageMenu);
     if (!stageMenu.classList.contains("hidden"))
-      add(stageMenu, "stage-more-menu", 40, { trap: true });
+      add(stageMenu, "stage-more-menu", 40, { trap: true, back: true });
   }
-  const members = $("member-list");
+  const members = cachedLayerEl("member-list");
   if (members && isMembersOverlayWidth() &&
       (document.body.classList.contains("members-overlay-open") ||
        members.classList.contains("members-overlay")) &&
       !members.classList.contains("hidden"))
-    add(members, "members-overlay", 118, { trap: true });
-  const sidebar = $("sidebar");
+    add(members, "members-overlay", 118, { trap: true, back: true });
+  const sidebar = cachedLayerEl("sidebar");
   if (sidebar && isMobileWidth() &&
       document.body.classList.contains("drawer-open"))
-    add(sidebar, "drawer", 120, { trap: true });
+    add(sidebar, "drawer", 120, { trap: true, back: true });
   return out;
 }
-function topOpenLayer() {
-  const candidates = layerCandidates();
-  const pick = pickTopLayer(candidates);
+function pickCandidate(candidates, zKey = "z") {
+  const pick = pickTopLayer(candidates, zKey);
   return candidates.find((c) => c.id === (pick && pick.id) &&
     c.kind === pick.kind) || null;
 }
+function topOpenLayer() {
+  // topo p/ Esc/voltar (backZ), não só o z visual
+  return pickCandidate(layerCandidates(), "backZ");
+}
+function topBackLayer() {
+  return pickCandidate(
+    layerCandidates().filter((c) => c.back), "backZ");
+}
+function topTrapLayer() {
+  // trava de Tab é da camada modal do topo visual — autocomplete
+  // aberto por cima não desliga a trava do modal de baixo
+  return pickCandidate(layerCandidates().filter((c) => c.trap));
+}
 function topOpenModal() {
-  const open = [...document.querySelectorAll(".modal-backdrop")]
+  const open = modalEls()
     .filter((el) => !el.classList.contains("hidden"));
   if (!open.length) return null;
   for (const el of open) observeLayer(el);
   const pick = pickTopModal(open.map((el, dom) => ({
-    id: el.id, dom, seq: layerSeq.get(el.id) || 0,
-    z: parseInt(getComputedStyle(el).zIndex, 10) || 0,
+    id: el.id, dom, seq: layerSeq.get(el.id) || 0, z: modalZ(el),
   })));
   return open.find((el) => el.id === (pick && pick.id)) ||
     open[open.length - 1];
@@ -5830,20 +5902,49 @@ let layerHistoryRemoveTimer = null;
 let layerHistoryNoRepushKey = "";
 let closeTopLayerImpl = null; // definido no init (fecha igual ao Esc)
 const inertedByModal = new Map(); // el -> aria-hidden anterior
+// Pós-2.35.0 (1): quem era o topo modal e a assinatura do último
+// sync — captura/restauração de foco e o atalho sem reflow (13).
+let lastTopModalLayer = null; // candidato anterior (ou null)
+let lastLayerChromeSig = "";
+let modalCoversStage = false; // (12) palco atrás de modal não decodifica
 function layerBackKey(layer) {
   return layer ? layer.kind + ":" + (layer.seq || 0) : "";
+}
+// (1) elemento p/ onde o foco volta: se o foco estava num painel
+// transitório que o modal vai fechar, volta p/ o gatilho dele,
+// não p/ o item que some junto com o painel.
+function focusReturnCandidate(ae) {
+  if (!ae || ae === document.body) return null;
+  const inEl = (id) => {
+    const el = cachedLayerEl(id);
+    return el && el.contains(ae);
+  };
+  if (inEl("context-menu")) return contextMenuReturnFocus || null;
+  if (inEl("emoji-panel")) return emojiReturnFocus || null;
+  if (inEl("soundboard-panel")) return cachedLayerEl("vc-soundboard");
+  if (inEl("pins-panel")) return cachedLayerEl("btn-pins");
+  if (inEl("mentions-panel")) return cachedLayerEl("btn-mentions");
+  if (inEl("search-panel")) return cachedLayerEl("search-input");
+  if (inEl("autocomplete-box")) return cachedLayerEl("msg-input");
+  if (inEl("toast")) return toastReturnFocus || null; // isento
+  return ae;
 }
 function syncLayerChrome() {
   if (typeof document === "undefined" || !document.body) return;
   const candidates = layerCandidates();
-  const backLayers = candidates.filter((c) => c.trap);
+  const backLayers = candidates.filter((c) => c.back);
   const topBack = backLayers.length
-    ? backLayers.find((c) => c.id ===
-        (pickTopLayer(backLayers) || {}).id &&
-        c.kind === (pickTopLayer(backLayers) || {}).kind)
-    : null;
+    ? pickCandidate(backLayers, "backZ") : null;
   if (topBack && layerBackKey(topBack) !== layerHistoryNoRepushKey)
     layerHistoryNoRepushKey = "";
+  // (13) assinatura igual = nada mudou: sem revarrer filhos do
+  // body, sem reescrever inert/aria, sem watchCodeBlocks de novo
+  const sig = candidates.map((c) =>
+    c.kind + ":" + c.id + ":" + c.seq).join("|") +
+    "#" + document.body.children.length +
+    "#" + layerHistoryNoRepushKey;
+  if (sig === lastLayerChromeSig) return;
+  lastLayerChromeSig = sig;
   if (backLayers.length && !layerHistorySentinel &&
       layerBackKey(topBack) !== layerHistoryNoRepushKey) {
     clearTimeout(layerHistoryRemoveTimer);
@@ -5857,9 +5958,10 @@ function syncLayerChrome() {
     layerHistoryRemoveTimer = setTimeout(() => {
       layerHistoryRemoveTimer = null;
       if (!layerHistorySentinel) return; // voltar manual já consumiu
-      if (layerCandidates().some((c) => c.trap)) return;
+      if (layerCandidates().some((c) => c.back)) return;
       layerHistorySentinel = false;
       layerHistorySuppress++;
+      lastLayerChromeSig = ""; // próximo sync reavalia do zero
       try { history.back(); } catch { layerHistorySuppress = 0; }
     }, 350);
   }
@@ -5868,13 +5970,12 @@ function syncLayerChrome() {
   // do Tab e do leitor de tela até fechar, com restauração exata.
   const modalLayers = candidates.filter((c) => c.modal ||
     c.kind === "lightbox" || c.kind === "msg-sheet-wrap");
-  const pick = modalLayers.length ? pickTopLayer(modalLayers) : null;
-  const topModal = pick ? modalLayers.find((c) =>
-    c.id === pick.id && c.kind === pick.kind) : null;
+  const topModal = modalLayers.length
+    ? pickCandidate(modalLayers) : null;
   const desired = new Set();
   if (topModal) {
-    const exempt = new Set([topModal.el, $("toast"),
-      $("live-polite"), $("live-assertive")]);
+    const exempt = new Set([topModal.el, cachedLayerEl("toast"),
+      cachedLayerEl("live-polite"), cachedLayerEl("live-assertive")]);
     for (const c of candidates)
       if (c.z > topModal.z) exempt.add(c.el);
     for (const child of document.body.children) {
@@ -5884,6 +5985,28 @@ function syncLayerChrome() {
       desired.add(child);
     }
   }
+  // (1) ALTO: capturar o foco ANTES de inertar. Elemento focado
+  // que vira inert perde o foco p/ o body na hora — capturar
+  // depois (como o observador de modal fazia) guardava o body e
+  // fechar Config/perfil/chamada nunca devolvia o foco (engrenagem,
+  // compositor). Vale p/ camadas empilhadas: o foco dentro do
+  // modal de baixo é o retorno do modal de cima.
+  if (topModal) {
+    const ae = document.activeElement;
+    if (ae && ae !== document.body && !topModal.el.contains(ae)) {
+      let node = ae;
+      let willInert = false;
+      while (node && node !== document.body) {
+        if (desired.has(node)) { willInert = true; break; }
+        node = node.parentElement;
+      }
+      const existing = modalFocusReturn.get(topModal.el.id);
+      if (willInert &&
+          !(existing && document.contains(existing) &&
+            existing !== document.body))
+        modalFocusReturn.set(topModal.el.id, ae);
+    }
+  }
   for (const [el, prevAria] of [...inertedByModal]) {
     if (desired.has(el)) continue;
     el.inert = false;
@@ -5891,13 +6014,46 @@ function syncLayerChrome() {
     else el.setAttribute("aria-hidden", prevAria);
     inertedByModal.delete(el);
   }
-  if (topModal && typeof watchCodeBlocks === "function")
-    watchCodeBlocks(topModal.el); // 2.35.0 (22)
   for (const el of desired) {
     if (inertedByModal.has(el)) continue;
     inertedByModal.set(el, el.getAttribute("aria-hidden"));
     el.inert = true;
     el.setAttribute("aria-hidden", "true");
+  }
+  const prevTop = lastTopModalLayer;
+  const topChanged = (prevTop && prevTop.el) !==
+    (topModal && topModal.el);
+  lastTopModalLayer = topModal;
+  if (topModal && topChanged &&
+      typeof watchCodeBlocks === "function")
+    watchCodeBlocks(topModal.el); // 2.35.0 (22), só na troca (13)
+  // (12) palco coberto por modal/lightbox/folha pausa o decode
+  const stage = cachedLayerEl("stage-wrap");
+  const covers = !!topModal && !!stage &&
+    !topModal.el.contains(stage);
+  if (covers !== modalCoversStage) {
+    modalCoversStage = covers;
+    if (typeof syncStageVideoDecoding === "function")
+      syncStageVideoDecoding();
+  }
+  // (1) restaurar DEPOIS de remover o inert, e só se o foco se
+  // perdeu (body ou dentro do modal que fechou): foco vivo em
+  // outro lugar (toast, botão clicado) nunca é roubado. Quem
+  // fecha pela tela e já focou algo válido mantém o foco dele.
+  if (prevTop && topChanged) {
+    const back = modalFocusReturn.get(prevTop.el.id);
+    const ae = document.activeElement;
+    const focusLost = !ae || ae === document.body ||
+      prevTop.el.contains(ae) ||
+      (ae.closest && ae.closest(".hidden"));
+    if (back && focusLost && document.contains(back) &&
+        elementVisibleForFocus(back) &&
+        !(topModal && !topModal.el.contains(back) &&
+          back.closest && back.closest("[inert]"))) {
+      back.focus({ preventScroll: true });
+      if (document.activeElement === back)
+        modalFocusReturn.delete(prevTop.el.id);
+    }
   }
 }
 function handleLayerPopstate() {
@@ -5905,15 +6061,19 @@ function handleLayerPopstate() {
   layerHistorySentinel = false;
   clearTimeout(layerHistoryRemoveTimer);
   layerHistoryRemoveTimer = null;
-  const layer = topOpenLayer();
-  if (!layer || !layer.trap) {
-    // sentinela velha (camada já fechou pela tela): o voltar da
-    // pessoa continua voltando de verdade, não morre aqui
-    try { history.back(); } catch {}
+  lastLayerChromeSig = "";
+  const layer = topBackLayer();
+  if (!layer) {
+    // Pós-2.35.0 (3): sentinela velha (fechou pela tela e o voltar
+    // chegou dentro dos 350ms, ou avançar do desktop caiu nela):
+    // este voltar/avançar JÁ consumiu a sentinela — um segundo
+    // history.back() aqui saía do app e fazia o avançar nunca
+    // funcionar. Fica onde está; o próximo voltar sai de verdade.
     return;
   }
   if (escapeLayerPlan(layer.kind) === "consume") {
     layerHistoryNoRepushKey = layerBackKey(layer);
+    lastLayerChromeSig = "";
     return;
   }
   if (closeTopLayerImpl) closeTopLayerImpl(layer);
@@ -5923,22 +6083,34 @@ function handleLayerPopstate() {
 function layerFocusables(layer) {
   if (!layer) return [];
   const el = layer.el;
+  let items;
   if (layer.kind === "context-menu")
-    return [...el.querySelectorAll(
+    items = [...el.querySelectorAll(
       ".ctx-item, [data-ctx-slider], [data-ctx-check]")]
       .filter(isVisibleFocusable);
-  if (layer.kind === "emoji-panel")
-    return [...el.querySelectorAll("[data-emoji]")]
+  else if (layer.kind === "emoji-panel")
+    items = [...el.querySelectorAll("[data-emoji]")]
       .filter(isVisibleFocusable);
-  if (layer.kind === "search-panel") {
-    const input = $("search-input");
-    return [input, ...focusablesIn(el)].filter(isVisibleFocusable);
+  else if (layer.kind === "search-panel") {
+    const input = cachedLayerEl("search-input");
+    items = [input, ...focusablesIn(el)].filter(isVisibleFocusable);
+  } else if (layer.kind === "mobile-search") {
+    const panel = cachedLayerEl("search-panel");
+    items = [cachedLayerEl("btn-search-back"),
+      cachedLayerEl("search-input"),
+      ...(panel && !panel.classList.contains("hidden")
+        ? focusablesIn(panel) : [])].filter(isVisibleFocusable);
+  } else items = focusablesIn(el);
+  // Pós-2.35.0 (18): toast é isento do inert, então o ✕ dele
+  // entra no ciclo de Tab da camada — sem isso era inalcançável
+  // por teclado/leitor com modal aberto (a trava devolvia o foco).
+  const toastEl = cachedLayerEl("toast");
+  if (toastEl && !toastEl.classList.contains("hidden")) {
+    const close = cachedLayerEl("toast-close");
+    if (close && isVisibleFocusable(close) && !items.includes(close))
+      items = [...items, close];
   }
-  if (layer.kind === "members-overlay")
-    return focusablesIn(el);
-  if (layer.kind === "drawer")
-    return focusablesIn(el);
-  return focusablesIn(el);
+  return items;
 }
 function focusModalContainer(modal) {
   const box = modal.querySelector(".modal") || modal;
@@ -5960,11 +6132,18 @@ function focusModalInitial(modal) {
   // 2.35.0 (4): Configurações/admin focam a aba ativa, não o meio
   // do formulário (Atividade, pulando bio/status) nem o ↻ Atualizar
   if (modal.id === "settings-modal" || modal.id === "admin-modal") {
-    const tab = modal.querySelector(
-      ".settings-nav-item.active, [data-admin-tab].active, " +
-      ".settings-nav-item[aria-selected='true'], " +
-      "[data-admin-tab][aria-selected='true']");
-    if (tab && isVisibleFocusable(tab)) { tab.focus(); return; }
+    const tabs = [...modal.querySelectorAll(
+      ".settings-nav-item, [data-admin-tab]")];
+    // pós-2.35.0 (17): aba ativa pode estar escondida (admin que
+    // virou só moderadora perde Servidor/Sessões/Convites) — vale
+    // a ativa VISÍVEL, senão a primeira visível; nunca cair no
+    // meio do formulário por causa da aba escondida
+    const tab = tabs.find((t) =>
+        (t.classList.contains("active") ||
+         t.getAttribute("aria-selected") === "true") &&
+        isVisibleFocusable(t)) ||
+      tabs.find(isVisibleFocusable);
+    if (tab) { tab.focus(); return; }
   }
   // campos na ordem do documento (textarea/select contam: bio e
   // status não são pulados), depois o botão primário
@@ -5987,6 +6166,8 @@ let modalObserver = null;
 // observador (foco inicial/retorno) dos que nascem na página
 function observeModalEl(modal) {
   if (!modal) return;
+  if (modalElsCache && !modalElsCache.includes(modal))
+    modalElsCache.push(modal); // (13) cache acompanha o preguiçoso
   observeLayer(modal);
   if (modalObserver)
     modalObserver.observe(modal,
@@ -6003,20 +6184,30 @@ function watchModals() {
       const wasHidden = (m.oldValue || "").split(/\s+/).includes("hidden");
       const isHidden = modal.classList.contains("hidden");
       noteLayerState(modal);
-      syncLayerChrome(); // 2.35.0 (1/2): inert/sentinela antes do foco
+      if (wasHidden && !isHidden) {
+        // Pós-2.35.0 (1): capturar o retorno ANTES do inert do
+        // syncLayerChrome e antes de fechar os transitórios —
+        // depois do inert o focado já caiu p/ o body e o retorno
+        // se perdia (engrenagem/compositor nunca recebiam de volta)
+        const ae = document.activeElement;
+        const candidate = ae && !modal.contains(ae)
+          ? focusReturnCandidate(ae) : null;
+        if (candidate && document.contains(candidate))
+          modalFocusReturn.set(modal.id, candidate);
+      }
+      syncLayerChrome(); // inert/sentinela (também captura: (1))
       if (wasHidden && !isHidden) {
         // modal/admin/chamada/regras abrindo fecha menu/emoji/⋯/
         // soundboard — nada flutua sobre o modal nem fica preso atrás
         closeTransientPanels();
-        const ae = document.activeElement;
-        if (ae && ae !== document.body && !modal.contains(ae))
-          modalFocusReturn.set(modal.id, ae);
         if (topOpenModal() !== modal ||
             modal.contains(document.activeElement)) continue;
         if (modal.id === "call-modal" || modal.id === "rules-modal") {
-          // 2.20.0 (13): evento do servidor não rouba o foco de
-          // quem está digitando/usando a tela; anuncia no lugar.
-          // Sem foco vivo, foca o diálogo (não o botão perigoso).
+          // 2.20.0 (13): chamada/regras nunca focam o botão
+          // perigoso. Com o fundo inert (2.35.0) o foco do
+          // compositor já caiu — ele foi capturado p/ voltar ao
+          // fechar (pós-2.35.0 (1)) e o diálogo recebe o foco;
+          // anuncia no lugar de qualquer jeito.
           const title = modal.id === "call-modal"
             ? [$("call-title")?.textContent,
                $("call-subtitle")?.textContent].filter(Boolean).join(". ")
@@ -6041,17 +6232,25 @@ function watchModals() {
         const back = modalFocusReturn.get(modal.id);
         modalFocusReturn.delete(modal.id);
         const top = topOpenModal();
-        const focusFree = !document.activeElement ||
-          document.activeElement === document.body ||
-          modal.contains(document.activeElement);
+        const aeNow = document.activeElement;
+        const focusFree = !aeNow || aeNow === document.body ||
+          modal.contains(aeNow) ||
+          (aeNow.closest && aeNow.closest(".hidden"));
         if (!focusFree) {
           // foco vivo fora do modal que fechou: não mexe
         } else if (back && document.contains(back) &&
-            back.offsetParent !== null &&
+            elementVisibleForFocus(back) &&
             (!top || top.contains(back))) {
-          back.focus();
+          back.focus({ preventScroll: true });
         } else if (top) {
           focusModalInitial(top);
+        } else {
+          // (1) retorno sumiu/escondido (gaveta fechada): destino
+          // visível conhecido em vez de foco morto no body
+          const fallback = [$("btn-drawer"), $("msg-input"),
+            $("btn-settings")].find((el) =>
+              el && elementVisibleForFocus(el));
+          if (fallback) fallback.focus({ preventScroll: true });
         }
       }
     }
@@ -6071,13 +6270,15 @@ function watchModals() {
   // 2.20.0 (14): trava de Tab da camada do topo (não só modal)
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Tab") return;
-    const layer = topOpenLayer();
-    if (!layer || !layer.trap) return;
+    const layer = topTrapLayer(); // pós-2.35.0 (4/18)
+    if (!layer) return;
     const items = layerFocusables(layer);
     if (!items.length) { e.preventDefault(); return; }
     const first = items[0], last = items[items.length - 1];
     const ae = document.activeElement;
-    const inside = layer.el.contains(ae) || items.includes(ae);
+    const inside = layer.el.contains(ae) || items.includes(ae) ||
+      (layer.kind === "mobile-search" &&
+        ae === cachedLayerEl("search-input"));
     if (!inside) {
       e.preventDefault();
       (e.shiftKey ? last : first).focus();
@@ -6174,7 +6375,8 @@ function syncRovingList(container, itemSelector, currentRow) {
     const primary = rovingPrimary(row);
     if (primary !== row) row.tabIndex = -1;
     primary.tabIndex = row === current ? 0 : -1;
-    for (const el of rovingNested(row, false)) el.tabIndex = -1;
+    for (const el of rovingNested(row, false))
+      if (!el.classList.contains("md-code")) el.tabIndex = -1;
   }
   // botões soltos da lista (criar canal/categoria) também fora do
   // Tab em massa: alcançáveis por seta a partir da linha vizinha
@@ -6194,6 +6396,11 @@ function wireRovingList(container, itemSelector) {
       const row = e.target.closest && e.target.closest(itemSelector);
       if (!row || !container.contains(row)) return;
       if (e.target.matches("input, textarea, select")) return;
+      // pós-2.35.0 (5): dentro do bloco de código, ←/→/Home/End
+      // rolam o código (nativo), não andam na lista
+      if (e.target.closest && e.target.closest(".md-code") &&
+          ["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key))
+        return;
       const rows = sync(row);
       const idx = rows.indexOf(row);
       const primary = rovingPrimary(row);
@@ -6700,23 +6907,83 @@ function setMobileStageChat(view) {
 // estreito) ou com a aba oculta não decodifica à toa: pausa só o
 // <video> local (mudo; o áudio é elemento separado e continua, a
 // transmissão da pessoa não é encerrada) e retoma ao voltar.
-function syncStageVideoDecoding() {
-  const stage = $("stage-wrap");
-  if (!stage) return;
-  const visible = !document.hidden &&
+// Pós-2.35.0 (12): o mesmo vale p/ quadro fora da área visível da
+// grade (rolagem/foco), palco atrás de modal e YouTube atrás de
+// chat/modal/aba — este último pausa SÓ neste aparelho, sem
+// mandar pause p/ todos, e retoma sincronizado ao voltar.
+const tileVideoVisible = new WeakMap(); // video -> intersectando
+const tileVideoObserved = new WeakSet();
+let tileVideoObserver = null;
+function stageDecodingVisible() {
+  const stage = cachedLayerEl("stage-wrap");
+  return !!stage && !document.hidden &&
     !stage.classList.contains("hidden") &&
-    !document.body.classList.contains("mobile-chat-view");
+    !document.body.classList.contains("mobile-chat-view") &&
+    !modalCoversStage;
+}
+function stageVideoShouldDecode(video) {
+  return stageDecodingVisible() &&
+    tileVideoVisible.get(video) !== false;
+}
+function syncStageVideoDecoding() {
+  const stage = cachedLayerEl("stage-wrap");
+  if (!stage) return;
+  if (!tileVideoObserver &&
+      typeof IntersectionObserver === "function") {
+    tileVideoObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.target.isConnected) {
+          tileVideoObserver.unobserve(entry.target);
+          continue;
+        }
+        tileVideoVisible.set(entry.target, entry.isIntersecting);
+      }
+      syncStageVideoDecoding();
+    }, { threshold: 0.01 });
+  }
+  const visible = stageDecodingVisible();
   for (const video of stage.querySelectorAll("#voice-stage video")) {
-    if (!visible) {
+    if (tileVideoObserver && !tileVideoObserved.has(video)) {
+      tileVideoObserved.add(video);
+      tileVideoObserver.observe(video);
+    }
+    const shouldPlay = visible &&
+      tileVideoVisible.get(video) !== false;
+    if (!shouldPlay) {
       if (!video.paused) {
         video.dataset.pausedBehindChat = "1";
         try { video.pause(); } catch {}
+      } else if (video.srcObject) {
+        // nasceu pausado atrás do chat/modal: marca p/ o render
+        // não religar (era o pisca play->pause a cada render)
+        video.dataset.pausedBehindChat = "1";
       }
     } else if (video.dataset.pausedBehindChat) {
       delete video.dataset.pausedBehindChat;
       const r = video.play && video.play();
       if (r && r.catch) r.catch(() => {});
     }
+  }
+  // YouTube: suspensão local (nunca pause p/ todos)
+  if (typeof yt === "undefined" || !yt) return;
+  const ytPanel = cachedLayerEl("yt-panel");
+  const ytVisible = visible && layout.ytWatching &&
+    ytPanel && !ytPanel.classList.contains("hidden");
+  if (!ytVisible) {
+    if (yt.ready && yt.player && yt.server && yt.server.current &&
+        yt.server.playing && !yt.localSuspended) {
+      yt.localSuspended = true;
+      yt.applyingUntil = Math.max(yt.applyingUntil,
+        Date.now() + 1500); // PAUSED daqui não é da pessoa
+      try { yt.player.pauseVideo(); } catch {}
+    } else if (yt.server && yt.server.current && yt.server.playing) {
+      yt.localSuspended = true; // player nasce suspenso (apply cue)
+    }
+  } else if (yt.localSuspended) {
+    yt.localSuspended = false;
+    if (yt.ready && yt.player && yt.server && yt.server.current &&
+        yt.server.playing && typeof resumeYtSynced === "function")
+      resumeYtSynced(); // volta na posição do servidor, só aqui
   }
 }
 document.addEventListener("visibilitychange",
@@ -10405,6 +10672,7 @@ function wireMessagesDelegation() {
       openProfileCard(el.dataset.profileAuthor);
   }, true);
   wrap.addEventListener("keydown", (e) => {
+    if (shortcutComboBlocked(e)) return; // pós-2.35.0 (14)
     const el = e.target.closest && e.target.closest("[data-lightbox]");
     if (el && (e.key === "Enter" || e.key === " ")) {
       e.preventDefault();
@@ -10569,6 +10837,35 @@ function messageEl(m, opts = {}) {
     <button type="button" class="msg-dots" data-msg-dots tabindex="-1" aria-label="Ações da mensagem" aria-haspopup="dialog">${icon("dots")}</button>
     <div class="msg-actions"></div>`;
   watchCodeBlocks(div); // 2.35.0 (22)
+  // Pós-2.35.0 (19): contain-intrinsic-size pelo conteúdo real —
+  // 52px subestimava texto longo/código/anexo e a rolagem pulava
+  // ao renderizar. Estimativa conservadora (largura estreita).
+  {
+    let estimate = grouped ? 24 : 52;
+    const text = String(m.content || "");
+    if (text) {
+      let lines = 0;
+      for (const line of text.split("\n"))
+        lines += Math.max(1, Math.ceil(line.length / 48));
+      estimate += Math.max(0, Math.min(lines, 60) - 1) * 21;
+      if (text.includes("```")) estimate += 36; // respiro do bloco
+    }
+    if (m.reply_to) estimate += 24;
+    if (shownReactions.length) estimate += 30;
+    if (m.link_preview) estimate += 132;
+    if (m.attachment) {
+      if (m.attachment.kind === "image") {
+        const dims = attachmentDims.get(
+          m.attachment.id || m.attachment.url);
+        estimate += dims
+          ? Math.min(340, Math.max(90,
+              Math.round(400 * dims[1] / Math.max(1, dims[0])))) + 6
+          : 306;
+      } else estimate += 76; // cartão de vídeo/arquivo/áudio
+    }
+    div.style.containIntrinsicSize =
+      "auto " + Math.round(estimate) + "px";
+  }
   msgElSource.set(div, m);
   msgElSignature.set(div, messageElSignature(m, grouped, isPinned));
   wireMessagesDelegation();
@@ -10772,7 +11069,8 @@ function startEditMessage(div, m, restore = null) {
   body.querySelector("[data-cancel]").addEventListener("click", cancel);
   input.addEventListener("keydown", (e) => {
     if (e.isComposing) return; // IME: Enter confirma a composição
-    const action = editKeyAction(e.key, e.shiftKey);
+    const action = editKeyAction(e.key, e.shiftKey,
+      shortcutComboBlocked(e)); // pós-2.35.0 (14)
     if (action === "save") { e.preventDefault(); save(); }
     if (action === "cancel") { e.preventDefault(); cancel(); }
     // "newline" (Shift+Enter): comportamento padrão do textarea
@@ -11761,6 +12059,7 @@ function renderMentionsPanel() {
       }
     }));
   restorePanelState(panel, cap); // 2.17.0 (item 24)
+  watchCodeBlocks(panel); // pós-2.35.0 (13)
   wireRovingList(panel, ".panel-item");
 }
 function updatePinsUi() {
@@ -11856,6 +12155,7 @@ function renderPinsPanel() {
       if (!sent) toast("Sem conexão — não deu para desafixar agora.");
     }));
   restorePanelState(panel, cap); // 2.17.0 (item 24)
+  watchCodeBlocks(panel); // pós-2.35.0 (13)
   wireRovingList(panel, ".panel-item");
 }
 // Item 67: busca na DM nunca fica "Buscando…" para sempre — prazo de
@@ -11982,6 +12282,7 @@ function renderSearchPanel(forceRefresh = false) {
         jumpToDmMessage(state.dmCurrent, el.dataset.jump);
       }));
     restorePanelState(panel, cap); // 2.17.0 (item 24)
+  watchCodeBlocks(panel); // pós-2.35.0 (13)
   wireRovingList(panel, ".panel-item");
     return;
   }
@@ -12015,6 +12316,7 @@ function renderSearchPanel(forceRefresh = false) {
       jumpToMessage(state.currentChannel, el.dataset.jump);
     }));
   restorePanelState(panel, cap); // 2.17.0 (item 24)
+  watchCodeBlocks(panel); // pós-2.35.0 (13)
   wireRovingList(panel, ".panel-item");
 }
 
@@ -12538,6 +12840,7 @@ async function sendFiles(files) {
 // no resize/content-visibility via ResizeObserver); sem rolagem,
 // nenhuma parada de Tab a mais.
 let codeBlockObserver = null;
+const codeBlocksObserved = new Set(); // pós-2.35.0 (13) poda
 function syncCodeBlockTabindex(el) {
   const scrollable = el.clientWidth > 0 &&
     el.scrollWidth > el.clientWidth + 1;
@@ -12552,26 +12855,72 @@ function syncCodeBlockTabindex(el) {
 }
 function watchCodeBlocks(root) {
   if (!root || !root.querySelectorAll) return;
+  // (13) bloco que saiu do DOM (janela de mensagens/painel
+  // redesenhado) sai do observador — antes acumulava p/ sempre
+  if (codeBlockObserver) {
+    for (const el of [...codeBlocksObserved]) {
+      if (!el.isConnected) {
+        codeBlockObserver.unobserve(el);
+        codeBlocksObserved.delete(el);
+      }
+    }
+  }
   const blocks = root.querySelectorAll(".md-code");
   if (!blocks.length) return;
   if (!codeBlockObserver && typeof ResizeObserver === "function")
     codeBlockObserver = new ResizeObserver((entries) => {
-      for (const entry of entries) syncCodeBlockTabindex(entry.target);
+      for (const entry of entries) {
+        if (!entry.target.isConnected) {
+          codeBlockObserver.unobserve(entry.target);
+          codeBlocksObserved.delete(entry.target);
+          continue;
+        }
+        syncCodeBlockTabindex(entry.target);
+      }
     });
   for (const el of blocks) {
     syncCodeBlockTabindex(el);
-    if (codeBlockObserver) codeBlockObserver.observe(el);
+    if (codeBlockObserver && !codeBlocksObserved.has(el)) {
+      codeBlocksObserved.add(el);
+      codeBlockObserver.observe(el);
+    }
   }
 }
 let lightboxReturnFocus = null;
 // 2.35.0 (28): zoom do lightbox (clique/pinça/teclado +/-/0,
 // arrastar p/ mover ampliado) + abrir/baixar o original do anexo.
 const lightboxZoom = { scale: 1, x: 0, y: 0 };
-function applyLightboxZoom() {
+let lightboxZoomAnnounceTimer = null;
+// Pós-2.35.0 (6): % do zoom anunciado p/ leitor de tela (o
+// aria-label do diálogo mudando não anuncia nada). Debounce:
+// pinça/rodinha anunciam o valor final, não cada passo.
+function announceLightboxZoom() {
+  clearTimeout(lightboxZoomAnnounceTimer);
+  lightboxZoomAnnounceTimer = setTimeout(() => {
+    const live = $("lightbox-zoom-live");
+    if (live) live.textContent =
+      "Zoom " + Math.round(lightboxZoom.scale * 100) + "%";
+  }, 350);
+}
+function applyLightboxZoom(opts = {}) {
   const img = $("lightbox-img");
   if (!img) return;
   lightboxZoom.scale = Math.min(5, Math.max(1, lightboxZoom.scale));
   if (lightboxZoom.scale === 1) { lightboxZoom.x = 0; lightboxZoom.y = 0; }
+  else {
+    // (6) pan com limite: a borda da imagem ampliada não passa do
+    // centro da tela (antes dava p/ arrastar a imagem p/ fora e
+    // perder ela). Origem do transform é o centro da imagem.
+    const maxX = Math.max(0,
+      (img.clientWidth * lightboxZoom.scale - innerWidth) / 2);
+    const maxY = Math.max(0,
+      (img.clientHeight * lightboxZoom.scale - innerHeight) / 2);
+    lightboxZoom.x = Math.min(maxX, Math.max(-maxX, lightboxZoom.x));
+    lightboxZoom.y = Math.min(maxY, Math.max(-maxY, lightboxZoom.y));
+  }
+  // (6) durante gesto (pinça/arrasto/rodinha/setas) sem transition:
+  // ela brigava com o dedo e o pan chegava atrasado
+  img.style.transition = opts.instant ? "none" : "";
   img.style.transform = lightboxZoom.scale === 1 ? ""
     : `translate(${lightboxZoom.x}px, ${lightboxZoom.y}px) ` +
       `scale(${lightboxZoom.scale})`;
@@ -12580,10 +12929,11 @@ function applyLightboxZoom() {
   if (box) box.setAttribute("aria-label",
     "Imagem ampliada" + (lightboxZoom.scale > 1
       ? ` — zoom ${Math.round(lightboxZoom.scale * 100)}%` : ""));
+  if (opts.announce) announceLightboxZoom();
 }
-function setLightboxZoom(scale) {
+function setLightboxZoom(scale, opts = {}) {
   lightboxZoom.scale = scale;
-  applyLightboxZoom();
+  applyLightboxZoom({ announce: true, ...opts });
 }
 function wireLightboxOnce() {
   const box = $("lightbox"), img = $("lightbox-img");
@@ -12609,14 +12959,14 @@ function wireLightboxOnce() {
       if (e.key === "ArrowRight") lightboxZoom.x -= step;
       if (e.key === "ArrowUp") lightboxZoom.y += step;
       if (e.key === "ArrowDown") lightboxZoom.y -= step;
-      applyLightboxZoom();
+      applyLightboxZoom({ instant: true }); // (6) sem transition
     }
   });
   box.addEventListener("wheel", (e) => {
     if (e.target !== img) return;
     e.preventDefault();
     setLightboxZoom(lightboxZoom.scale *
-      (e.deltaY < 0 ? 1.15 : 1 / 1.15));
+      (e.deltaY < 0 ? 1.15 : 1 / 1.15), { instant: true });
   }, { passive: false });
   const pointers = new Map();
   let pinchStart = 0, pinchScale = 1, dragMoved = 0;
@@ -12639,17 +12989,20 @@ function wireLightboxOnce() {
     if (pointers.size === 2 && pinchStart > 0) {
       const [a, b] = [...pointers.values()];
       setLightboxZoom(pinchScale *
-        Math.hypot(a.x - b.x, a.y - b.y) / pinchStart);
+        Math.hypot(a.x - b.x, a.y - b.y) / pinchStart,
+        { instant: true }); // (6)
     } else if (pointers.size === 1 && lightboxZoom.scale > 1) {
       lightboxZoom.x += dx; lightboxZoom.y += dy;
-      applyLightboxZoom();
+      applyLightboxZoom({ instant: true }); // (6) clamp no apply
     }
   });
   const endPointer = (e) => {
     const wasClick = pointers.size === 1 && dragMoved < 6;
     pointers.delete(e.pointerId);
+    img.style.transition = ""; // gesto acabou: transition volta
     if (wasClick && e.type === "pointerup")
       setLightboxZoom(lightboxZoom.scale > 1 ? 1 : 2);
+    else if (e.type === "pointerup") announceLightboxZoom();
   };
   img.addEventListener("pointerup", endPointer);
   img.addEventListener("pointercancel", endPointer);
@@ -12678,10 +13031,11 @@ function openLightbox(url, caption) {
     else cap.removeAttribute("title");
     cap.classList.toggle("hidden", !caption);
   }
-  if (!lightboxReturnFocus || !document.contains(lightboxReturnFocus))
+  if ($("lightbox").classList.contains("hidden") ||
+      !lightboxReturnFocus || !document.contains(lightboxReturnFocus))
     lightboxReturnFocus = document.activeElement;
   wireLightboxOnce(); // 2.35.0 (28)
-  setLightboxZoom(1);
+  setLightboxZoom(1, { announce: false });
   const openLink = $("lightbox-open");
   if (openLink) openLink.href = safe;
   const dlLink = $("lightbox-download");
@@ -12707,10 +13061,10 @@ function closeLightbox() {
   }
   const cap = $("lightbox-caption");
   if (cap) { cap.textContent = ""; cap.removeAttribute("title"); }
-  setLightboxZoom(1); // 2.35.0 (28): próxima imagem nasce sem zoom
+  setLightboxZoom(1, { announce: false }); // próxima sem zoom
   if (lightboxReturnFocus && document.contains(lightboxReturnFocus) &&
-      lightboxReturnFocus.offsetParent !== null)
-    lightboxReturnFocus.focus();
+      elementVisibleForFocus(lightboxReturnFocus))
+    lightboxReturnFocus.focus({ preventScroll: true });
   lightboxReturnFocus = null;
 }
 
@@ -12872,9 +13226,12 @@ function autocompleteItems(ctx) {
     }));
 }
 function closeAutocomplete() {
+  const wasOpen = !!autocomplete;
   autocomplete = null;
   const box = $("autocomplete-box");
   if (box) box.classList.add("hidden");
+  if (wasOpen && typeof syncLayerChrome === "function")
+    syncLayerChrome(); // pós-2.35.0 (4)
   const input = $("msg-input");
   if (input) {
     input.setAttribute("aria-expanded", "false");
@@ -12901,6 +13258,8 @@ function updateAutocomplete() {
        <span>${escapeHtml(it.label)}</span>${it.hint ? `<small>${escapeHtml(it.hint)}</small>` : ""}
      </div>`).join("");
   box.classList.remove("hidden");
+  if (typeof syncLayerChrome === "function")
+    syncLayerChrome(); // pós-2.35.0 (4): sentinela já
   input.setAttribute("aria-expanded", "true");
   input.setAttribute("aria-activedescendant", "ac-option-" + keepIndex);
   box.querySelectorAll("[data-ac]").forEach((btn) =>
@@ -13266,6 +13625,7 @@ function openContextMenu(x, y, headHtml, items, opts = {}) {
       if (it && it.fn) it.fn();
     }));
   menu.onkeydown = (e) => {
+    if (shortcutComboBlocked(e)) return; // pós-2.35.0 (14)
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
     if (!focusables.length) return;
     e.preventDefault();
@@ -14044,6 +14404,13 @@ function updateAdminVisibility() {
   if (serverTab) serverTab.classList.toggle("hidden", !state.isOwner);
   const invitesTab = $("admin-tab-invites");
   if (invitesTab) invitesTab.classList.toggle("hidden", !state.isOwner);
+  // pós-2.35.0 (17): aba ativa escondida (perdeu o dono) não pode
+  // continuar ativa com o painel dela aberto p/ moderadora
+  const activeTab = document.querySelector(
+    "[data-admin-tab].active, [data-admin-tab][aria-selected='true']");
+  if (activeTab && activeTab.classList.contains("hidden") &&
+      typeof setAdminTab === "function")
+    setAdminTab("overview");
   if (!isMod() && adminIsOpen()) closeAdmin();
 }
 function openAdmin(tab) {
@@ -14051,6 +14418,7 @@ function openAdmin(tab) {
   if (!ensureLazyModal("admin")) return; // pós-2.23.0 (15)
   closeDrawerForOverlay("modal");
   closeSettings(); // fecha de verdade: para teste de mic/câmera junto
+  updateAdminVisibility(); // (17) aba ativa válida p/ o cargo atual
   $("admin-modal").classList.remove("hidden");
   updateAdminScrollHint = attachScrollHint(
     document.querySelector(".admin-content"),
@@ -14867,7 +15235,7 @@ function renderAdminChannels(snap) {
       toast(`⚙️ Permissões de ${c.name} salvas — valem na hora.`);
     }));
   $("admin-new-category-name")?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") createCat();
+    if (e.key === "Enter" && !shortcutComboBlocked(e)) createCat();
   });
   $("admin-channels").querySelectorAll("[data-admin-cat]").forEach((btn) =>
     btn.addEventListener("click", async () => {
@@ -17765,7 +18133,13 @@ function updateTileEl(el, c, shape) {
     `Vídeo de ${c.name} — ${c.kind === "screen" ? "transmissão de tela" : "câmera"}`);
   if (video && c.stream) {
     if (video.srcObject !== c.stream) video.srcObject = c.stream;
-    if (video.paused) video.play().catch(() => {});
+    // pós-2.35.0 (12): suspenso atrás de chat/modal/aba ou fora da
+    // grade não religa no render (play->pause piscava o decode)
+    if (video.paused && !video.dataset.pausedBehindChat &&
+        stageVideoShouldDecode(video))
+      video.play().catch(() => {});
+    else if (video.paused && !stageVideoShouldDecode(video))
+      video.dataset.pausedBehindChat = "1";
   }
   // avatar: só redesenha se nome/foto mudaram
   const slot = el.querySelector(".tile-avatar-slot");
@@ -18027,6 +18401,22 @@ const yt = {
   lastSubmitUrl: "", lastSubmitAt: 0, pendingSubmit: null,
 };
 
+// Pós-2.35.0 (16): aplicar a preferência de legenda no player
+// que já existe (módulo captions); se a API não aceitar, vale a
+// partir do próximo player/vídeo pelo cc_load_policy.
+function applyYtCaptionsPref() {
+  if (!yt.ready || !yt.player) return;
+  try {
+    if (settings.ytCaptions === false) {
+      if (yt.player.unloadModule) yt.player.unloadModule("captions");
+    } else if (yt.player.loadModule) {
+      yt.player.loadModule("captions");
+      if (yt.player.setOption)
+        yt.player.setOption("captions", "track",
+          { languageCode: "pt-BR" });
+    }
+  } catch { /* próximo vídeo já nasce com a preferência */ }
+}
 function createYtPlayer() {
   if (yt.player || !(window.YT && window.YT.Player)) return;
   const hasCurrent = !!(yt.server && yt.server.current);
@@ -18053,10 +18443,12 @@ function createYtPlayer() {
   yt.player = new YT.Player("yt-player", {
     width: "100%", height: "100%",
     // 2.35.0 (23): interface e legenda em pt-BR quando houver
-    // (cc_load_policy só liga a legenda se o vídeo tiver uma)
+    // (cc_load_policy só liga a legenda se o vídeo tiver uma).
+    // Pós-2.35.0 (16): quem desligou nas Configurações não recebe
+    // legenda forçada (cc_load_policy 0).
     playerVars: { autoplay: 0, rel: 0, modestbranding: 1,
       playsinline: 1, hl: "pt-BR", cc_lang_pref: "pt-BR",
-      cc_load_policy: 1 },
+      cc_load_policy: settings.ytCaptions === false ? 0 : 1 },
     events: {
       onReady: () => {
         // Etapa B (76): onReady de player já destruído/recriado não
@@ -18288,6 +18680,7 @@ function loadYtApi(manual = false) {
 // para os outros continua tocando sincronizado. Reabrir recria o
 // player já no tempo/estado atual (applyYtState no onReady).
 function destroyLocalYtPlayer() {
+  yt.localSuspended = false;
   yt.playerGen++; // Etapa B (76): callbacks do player velho morrem
   yt.applyingUntil = Date.now() + 1500; // eventos do destroy não são do usuário
   yt.pendingSeek = null;
@@ -18337,6 +18730,7 @@ function applyYtState(s, force, fromServer = false) {
     yt.pendingSeek = null;
     yt.lastEndedKey = null;
     yt.playedKey = null;
+    yt.localSuspended = false;
     hideYtTapPlay(); hideYtApiError(); renderYtPlayPause();
     layout.ytWatching = true; // próximo vídeo aparece de novo
     if (layout.focusedKey === "yt") layout.focusedKey = null;
@@ -18383,7 +18777,13 @@ function applyYtState(s, force, fromServer = false) {
       yt.appliedSeekTarget = expected;
       yt.appliedSeekVideoId = s.current.video_id;
       yt.appliedSeekAt = Date.now();
-      yt.player.loadVideoById({ videoId: s.current.video_id, startSeconds: expected });
+      // pós-2.35.0 (12): suspenso atrás de chat/modal/aba só
+      // prepara o vídeo (cue), sem decodificar/tocar aqui
+      if (yt.localSuspended && s.playing &&
+          yt.player.cueVideoById)
+        yt.player.cueVideoById({ videoId: s.current.video_id, startSeconds: expected });
+      else
+        yt.player.loadVideoById({ videoId: s.current.video_id, startSeconds: expected });
       if (!s.playing) {
         const videoId = s.current.video_id;
         setTimeout(() => {
@@ -18405,7 +18805,8 @@ function applyYtState(s, force, fromServer = false) {
         yt.player.seekTo(expected, true);
       }
       const ps = yt.player.getPlayerState ? yt.player.getPlayerState() : -1;
-      if (s.playing && ps !== YT.PlayerState.PLAYING && ps !== YT.PlayerState.BUFFERING)
+      if (s.playing && !yt.localSuspended &&
+          ps !== YT.PlayerState.PLAYING && ps !== YT.PlayerState.BUFFERING)
         yt.player.playVideo();
       if (!s.playing && ps === YT.PlayerState.PLAYING) yt.player.pauseVideo();
     }
@@ -18514,6 +18915,7 @@ function onYtPlayerState(e) {
     yt.playedKey = yt.server.current.id || yt.server.current.video_id;
     hideYtTapPlay();
   }
+  if (e.data === S.PAUSED && yt.localSuspended) return; // (12) só aqui
   if (ytStateEventIsEcho(e.data, yt.appliedPlaying, yt.applyingUntil, Date.now())) return;
   if (e.data === S.PLAYING) {
     yt.playedKey = yt.server.current.id || yt.server.current.video_id;
@@ -18553,6 +18955,7 @@ function updateYtTitle() {
 // Detecção de seek manual (arrastar a barra) + correção de deriva
 setInterval(() => {
   if (!yt.ready || !yt.server || !yt.server.current || !yt.player.getCurrentTime) return;
+  if (yt.localSuspended) return; // pós-2.35.0 (12)
   const now = Date.now();
   let pos;
   try { pos = yt.player.getCurrentTime(); } catch { return; }
@@ -19243,6 +19646,7 @@ async function openSettings() {
   $("set-font-size-label").textContent = $("set-font-size").value + "px";
   $("set-density").value = settings.density === "compacta" ? "compacta" : "confortavel";
   $("set-reduce-motion").checked = !!settings.reduceMotion;
+  $("set-yt-captions").checked = settings.ytCaptions !== false;
   $("set-voice-bitrate").value = String(settings.voiceBitrateKbps);
   $("set-voice-stereo").checked = settings.voiceStereo;
   $("set-screen-stereo").checked = settings.screenAudioStereo;
@@ -19532,6 +19936,8 @@ async function saveAndApplySettings(opts = {}) {
   settings.fontSize = clamp(Number($("set-font-size").value) || 15, 12, 20);
   settings.density = $("set-density").value === "compacta" ? "compacta" : "confortavel";
   settings.reduceMotion = $("set-reduce-motion").checked;
+  settings.ytCaptions = $("set-yt-captions").checked;
+  applyYtCaptionsPref(); // pós-2.35.0 (16) vale na hora
   // perfil (status/atividade) mora no servidor, pelo apelido.
   // Etapa B (26): mexer num interruptor (instant) não publica
   // bio/atividade meio digitadas — só o botão Salvar publica texto
@@ -20317,7 +20723,9 @@ function applyPushDest(dest) {
       selectDm(dest.nick);
     return;
   }
-  const chan = channelById(dest.channelId);
+  let chan = channelById(dest.channelId);
+  if (!chan && dest.channelId === "geral")
+    chan = state.channels.find((c) => c.type !== "voice") || null;
   if (!chan) return; // canal sumiu/sem acesso: fica onde está
   if (chan.type === "voice") selectVoiceChat(chan.id);
   else selectTextChannel(chan.id);
@@ -20402,7 +20810,8 @@ function wireSettingsModal() {
     pendingOwnerLogin = senha;
   });
   $("set-dono-senha").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") $("set-owner-login").click();
+    if (e.key === "Enter" && !shortcutComboBlocked(e))
+      $("set-owner-login").click();
   });
   $("btn-open-admin").addEventListener("click", openAdmin);
   $("set-pin-save").addEventListener("click", () => submitPinUpdate(false));
@@ -20593,7 +21002,8 @@ function wireAdminModal() {
       clearFieldAfterConfirm("create_channel", "admin-new-channel-name");
   });
   $("admin-new-channel-name").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") $("admin-create-channel").click();
+    if (e.key === "Enter" && !shortcutComboBlocked(e))
+      $("admin-create-channel").click();
   });
   $("admin-announce-send").addEventListener("click", () => {
     const message = $("admin-announce-text").value.trim();
@@ -20602,7 +21012,8 @@ function wireAdminModal() {
       clearFieldAfterConfirm("announce", "admin-announce-text");
   });
   $("admin-announce-text").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") $("admin-announce-send").click();
+    if (e.key === "Enter" && !shortcutComboBlocked(e))
+      $("admin-announce-send").click();
   });
   $("admin-server-password-save").addEventListener("click", () =>
     submitAdminPassword("server", false));
@@ -20642,7 +21053,8 @@ function wireAdminModal() {
     }
   });
   $("admin-new-role-name").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") $("admin-create-role").click();
+    if (e.key === "Enter" && !shortcutComboBlocked(e))
+      $("admin-create-role").click();
   });
   $("admin-automod-save").addEventListener("click", () => {
     ownerAction("set_automod", {
@@ -21116,7 +21528,8 @@ function init() {
   $("msg-input").addEventListener("keydown", (e) => {
     if (e.isComposing || e.keyCode === 229) return;
     if (autocompleteKeydown(e)) return;
-    const action = composerKeyAction(e.key, e.shiftKey, e.isComposing);
+    const action = composerKeyAction(e.key, e.shiftKey, e.isComposing,
+      shortcutComboBlocked(e)); // pós-2.35.0 (14)
     if (action === "send") { e.preventDefault(); sendChat(); }
     else if (action === "escape" && replyingTo) {
       e.stopPropagation(); clearReply(true);
@@ -21322,6 +21735,12 @@ function init() {
         const msg = e.target.closest && e.target.closest(".msg");
         if (!msg) return;
         if (e.target.matches("input, textarea, select")) return;
+        // pós-2.35.0 (5): bloco de código focado rola na
+        // horizontal com ←/→/Home/End (nativo) — a lista de
+        // mensagens não sequestra; ↑/↓ continuam andando nela
+        if (e.target.closest && e.target.closest(".md-code") &&
+            ["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key))
+          return;
         if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
           const chain = [msg, ...msg.querySelectorAll(
             "button, a[href], [tabindex]")]
@@ -21511,6 +21930,7 @@ function init() {
           $("btn-members")?.focus();
           return;
         case "autocomplete-box": closeAutocomplete(); return;
+        case "mobile-search": setMobileSearchOpen(false); return;
         default:
           if (layer.modal) layer.el.classList.add("hidden");
           else layer.el.classList.add("hidden");
@@ -21518,7 +21938,7 @@ function init() {
       }
   };
   const closeTopLayer = (layerArg) => {
-    const layer = layerArg || topOpenLayer();
+    const layer = layerArg || topBackLayer(); // pós-2.35.0 (4)
     if (!layer) return false;
     if (escapeLayerPlan(layer.kind) === "consume") return true;
     closeTopLayerInner(layer);
@@ -21578,7 +21998,9 @@ function init() {
   });
   $("yt-play-now").addEventListener("click", () => ytSubmit("now"));
   $("yt-enqueue").addEventListener("click", () => ytSubmit("queue"));
-  $("yt-url").addEventListener("keydown", (e) => { if (e.key === "Enter") ytSubmit("now"); });
+  $("yt-url").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !shortcutComboBlocked(e)) ytSubmit("now");
+  });
   $("yt-skip").addEventListener("click", () => {
     if (!lockYtActions()) return;
     // item_id: clique duplo/atrasado não pula o próximo (62)
@@ -21697,6 +22119,24 @@ function init() {
 // PWA instalável: service worker mínimo, sem cache de página (web/sw.js).
 // No aplicativo de PC não registra (ele já é o app); sem contexto seguro
 // (HTTP fora de localhost) o navegador nem permite.
+// Pós-2.35.0 (15): atalho do manifest ("Geral") com o app já
+// aberto — launch_handler focus-existing só traz a janela p/
+// frente; a URL do atalho chega pelo launchQueue. Consumir e
+// aplicar o destino na janela viva, sem navegar/recarregar.
+if ("launchQueue" in window && window.launchQueue &&
+    window.launchQueue.setConsumer) {
+  try {
+    window.launchQueue.setConsumer((params) => {
+      try {
+        const url = new URL(params && params.targetURL || "",
+          location.origin);
+        if (url.origin !== location.origin) return;
+        const dest = parsePushDest(url.pathname + url.search);
+        if (dest) applyPushDest(dest);
+      } catch { /* URL estranha: só foca, como antes */ }
+    });
+  } catch { /* sem launchQueue: PWA segue igual */ }
+}
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.addEventListener("message", (e) => {
     const data = e.data || {};

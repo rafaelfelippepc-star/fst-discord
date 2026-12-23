@@ -163,6 +163,113 @@ jobs:
           erros = []
           def confere(cond, msg):
               if not cond: erros.append(msg)
+          def texto(v):
+              return isinstance(v, str) and bool(v.strip())
+          def lista_texto(v, vazia_ok=False):
+              return (isinstance(v, list) and (vazia_ok or len(v) > 0)
+                      and all(texto(x) for x in v))
+          def inteiro(v):
+              return isinstance(v, int) and not isinstance(v, bool)
+          # Cron de 5 campos (pos-2.35.0 item 29): interval valido e
+          # "cron" com a expressao em schedule.cronjob (o validador
+          # antigo so aceitava daily/weekly/monthly e recusava cron
+          # valido; quarterly/semiannually/yearly tambem sao intervalos
+          # atuais). Expressao natural ("every day at 5pm") e aceita
+          # pelo GitHub — forma comum conferida por padrao, o resto
+          # tem que ser cron de verdade (campo/faixa/passo conferidos).
+          MESES = {"jan":1,"feb":2,"mar":3,"apr":4,"may":5,"jun":6,
+                   "jul":7,"aug":8,"sep":9,"oct":10,"nov":11,"dec":12}
+          DIAS_CRON = {"sun":0,"mon":1,"tue":2,"wed":3,"thu":4,"fri":5,"sat":6}
+          def valor_cron(tok, nomes):
+              tok = tok.lower()
+              if tok in nomes: return nomes[tok]
+              return int(tok) if tok.isdigit() else None
+          def campo_cron(campo, minimo, maximo, nomes=None):
+              nomes = nomes or {}
+              if not campo: return False
+              for parte in campo.split(","):
+                  base, barra, passo = parte.partition("/")
+                  if barra and (not passo.isdigit() or int(passo) < 1):
+                      return False
+                  if base == "*":
+                      continue
+                  ini, traco, fim = base.partition("-")
+                  a = valor_cron(ini, nomes)
+                  if a is None or not minimo <= a <= maximo:
+                      return False
+                  if traco:
+                      b = valor_cron(fim, nomes)
+                      if b is None or not minimo <= b <= maximo or b < a:
+                          return False
+                  elif barra:
+                      # "2/5" nao e cron padrao (so "*/5" ou faixa/passo)
+                      return False
+              return True
+          def cron_valido(expr):
+              if not texto(expr):
+                  return False
+              expr = expr.strip()
+              natural = re.fullmatch(
+                  r"every (day|week|month|year|monday|tuesday|wednesday|"
+                  r"thursday|friday|saturday|sunday|weekday|weekend)"
+                  r"( at \d{1,2}(:\d{2})?\s*(am|pm)?)?", expr, re.I)
+              if natural:
+                  return True
+              campos = expr.split()
+              if len(campos) != 5:
+                  return False
+              limites = [(0,59,None),(0,23,None),(1,31,None),
+                         (1,12,MESES),(0,7,DIAS_CRON)]
+              return all(campo_cron(c, lo, hi, nomes)
+                         for c, (lo, hi, nomes) in zip(campos, limites))
+          def valida_schedule(sched, onde):
+              confere(isinstance(sched, dict), f"{onde}.schedule ausente")
+              if not isinstance(sched, dict):
+                  return
+              confere(set(sched) <= {"interval", "day", "time",
+                                     "timezone", "cronjob"},
+                      f"{onde}.schedule chave desconhecida")
+              intervalo = sched.get("interval")
+              confere(intervalo in {"daily", "weekly", "monthly",
+                      "quarterly", "semiannually", "yearly", "cron"},
+                      f"{onde}.schedule.interval invalido: {intervalo!r}")
+              if intervalo == "cron":
+                  confere(cron_valido(sched.get("cronjob")),
+                          f"{onde}.schedule.cronjob invalido/ausente p/ "
+                          f"interval cron: {sched.get('cronjob')!r}")
+              elif "cronjob" in sched:
+                  confere(False, f"{onde}.schedule.cronjob so vale com "
+                                 "interval: cron")
+              if "day" in sched:
+                  confere(sched["day"] in {"monday", "tuesday",
+                          "wednesday", "thursday", "friday",
+                          "saturday", "sunday"},
+                          f"{onde}.schedule.day invalido: {sched['day']!r}")
+                  confere(intervalo == "weekly",
+                          f"{onde}.schedule.day so vale com interval: weekly")
+              if "time" in sched:
+                  confere(isinstance(sched["time"], str) and
+                          re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d",
+                                       sched["time"]) is not None,
+                          f"{onde}.schedule.time invalido: {sched['time']!r}")
+              if "timezone" in sched:
+                  tz_ok = texto(sched["timezone"])
+                  if tz_ok:
+                      try:
+                          from zoneinfo import ZoneInfo
+                          ZoneInfo(sched["timezone"])
+                      except Exception:
+                          tz_ok = sched["timezone"] in ("UTC", "Etc/UTC")
+                  confere(tz_ok,
+                          f"{onde}.schedule.timezone invalido: "
+                          f"{sched['timezone']!r} (identificador IANA)")
+          def valida_listas_pr(u, onde):
+              for campo in ("labels", "reviewers", "assignees"):
+                  if campo in u:
+                      # labels: [] desliga os rotulos padrao (valido)
+                      confere(lista_texto(u[campo],
+                                          vazia_ok=(campo == "labels")),
+                              f"{onde}.{campo} invalido")
           try:
               dados = yaml.safe_load(open(".github/dependabot.yml", encoding="utf-8"))
           except Exception as e:
@@ -171,9 +278,72 @@ jobs:
           confere(isinstance(dados, dict), "raiz nao e um mapa")
           if isinstance(dados, dict):
               confere(set(dados) <= {"version", "updates", "registries",
-                                     "enable-beta-ecosystems"},
+                                     "enable-beta-ecosystems",
+                                     "multi-ecosystem-groups"},
                       f"chave desconhecida na raiz: {sorted(set(dados))}")
-              confere(dados.get("version") == 2, "version tem que ser 2")
+              confere(dados.get("version") == 2 and
+                      inteiro(dados.get("version")),
+                      "version tem que ser 2")
+              if "enable-beta-ecosystems" in dados:
+                  confere(isinstance(dados["enable-beta-ecosystems"], bool),
+                          "enable-beta-ecosystems tem que ser true/false")
+              # Registries da raiz (item 29): antes nao eram conferidos
+              # — mapa quebrado/tipo errado passava verde.
+              registries_raiz = dados.get("registries")
+              nomes_registries = set()
+              if registries_raiz is not None:
+                  confere(isinstance(registries_raiz, dict) and
+                          len(registries_raiz) > 0,
+                          "registries da raiz tem que ser mapa nao vazio")
+                  if isinstance(registries_raiz, dict):
+                      tipos_registry = {"composer-repository",
+                          "docker-registry", "git", "hex-organization",
+                          "hex-repository", "maven-repository",
+                          "npm-registry", "nuget-feed", "python-index",
+                          "rubygems-server", "terraform-registry"}
+                      chaves_registry = {"type", "url", "username",
+                          "password", "key", "token", "organization",
+                          "registry", "scope", "replaces-base", "auth-key"}
+                      for nome, reg in registries_raiz.items():
+                          nomes_registries.add(nome)
+                          onde_r = f"registries.{nome}"
+                          if not isinstance(reg, dict):
+                              erros.append(f"{onde_r} nao e um mapa"); continue
+                          confere(set(reg) <= chaves_registry,
+                                  f"{onde_r} chave desconhecida: "
+                                  f"{sorted(set(reg) - chaves_registry)}")
+                          confere(reg.get("type") in tipos_registry,
+                                  f"{onde_r}.type invalido: {reg.get('type')!r}")
+                          for campo in ("url", "username", "password",
+                                        "key", "token", "organization",
+                                        "registry", "scope", "auth-key"):
+                              if campo in reg:
+                                  confere(texto(reg[campo]),
+                                          f"{onde_r}.{campo} invalido")
+                          if "replaces-base" in reg:
+                              confere(isinstance(reg["replaces-base"], bool),
+                                      f"{onde_r}.replaces-base invalido")
+              # Grupos multi-ecossistema da RAIZ (item 29): a chave era
+              # recusada na raiz e aceita no update, onde nao existe —
+              # o nome no update e multi-ecosystem-group (singular).
+              grupos_multi = dados.get("multi-ecosystem-groups")
+              nomes_multi = set()
+              if grupos_multi is not None:
+                  confere(isinstance(grupos_multi, dict) and
+                          len(grupos_multi) > 0,
+                          "multi-ecosystem-groups tem que ser mapa nao vazio")
+                  if isinstance(grupos_multi, dict):
+                      for nome, g in grupos_multi.items():
+                          nomes_multi.add(nome)
+                          onde_m = f"multi-ecosystem-groups.{nome}"
+                          if not isinstance(g, dict):
+                              erros.append(f"{onde_m} nao e um mapa"); continue
+                          confere(set(g) <= {"schedule", "labels",
+                                  "assignees", "open-pull-requests-limit",
+                                  "commit-message", "target-branch"},
+                                  f"{onde_m} chave desconhecida")
+                          valida_schedule(g.get("schedule"), onde_m)
+                          valida_listas_pr(g, onde_m)
               updates = dados.get("updates")
               confere(isinstance(updates, list) and len(updates) > 0,
                       "updates tem que ser lista nao vazia")
@@ -182,14 +352,16 @@ jobs:
                   "gradle", "nuget", "composer", "pub", "swift",
                   "terraform", "devcontainers", "uv", "bun", "deno",
                   "elm", "gitsubmodule", "helm", "julia", "mix", "hex",
-                  "conda", "vcpkg", "bazel"}
+                  "conda", "vcpkg", "bazel", "dotnet-sdk", "nix",
+                  "opentofu", "pre-commit", "rust-toolchain", "sbt"}
               chaves_update = {"package-ecosystem", "directory",
                   "directories", "schedule", "open-pull-requests-limit",
                   "groups", "allow", "ignore", "labels", "reviewers",
                   "assignees", "commit-message", "pull-request-branch-name",
                   "rebase-strategy", "target-branch", "vendor",
                   "insecure-external-code-execution", "versioning-strategy",
-                  "registries", "milestone", "cooldown", "multi-ecosystem-groups"}
+                  "registries", "milestone", "cooldown",
+                  "multi-ecosystem-group"}
               vistos = set()
               if isinstance(updates, list):
                   for i, u in enumerate(updates):
@@ -217,28 +389,10 @@ jobs:
                           confere(chave not in vistos,
                                   f"{onde} duplicado: {eco} em {d}")
                           vistos.add(chave)
-                      sched = u.get("schedule")
-                      confere(isinstance(sched, dict), f"{onde}.schedule ausente")
-                      if isinstance(sched, dict):
-                          confere(set(sched) <= {"interval", "day", "time", "timezone", "cronjob"},
-                                  f"{onde}.schedule chave desconhecida")
-                          confere(sched.get("interval") in
-                                  {"daily", "weekly", "monthly"},
-                                  f"{onde}.schedule.interval invalido: {sched.get('interval')!r}")
-                          if "day" in sched:
-                              confere(sched["day"] in {"monday", "tuesday",
-                                  "wednesday", "thursday", "friday",
-                                  "saturday", "sunday"},
-                                  f"{onde}.schedule.day invalido: {sched['day']!r}")
-                          if "time" in sched:
-                              confere(isinstance(sched["time"], str) and
-                                  re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d",
-                                               sched["time"]) is not None,
-                                  f"{onde}.schedule.time invalido: {sched['time']!r}")
+                      valida_schedule(u.get("schedule"), onde)
                       limite = u.get("open-pull-requests-limit")
                       if limite is not None:
-                          confere(isinstance(limite, int) and
-                                  not isinstance(limite, bool) and limite >= 0,
+                          confere(inteiro(limite) and limite >= 0,
                                   f"{onde}.open-pull-requests-limit invalido: {limite!r}")
                       grupos = u.get("groups")
                       if grupos is not None:
@@ -250,23 +404,32 @@ jobs:
                                   if not isinstance(g, dict):
                                       erros.append(f"{onde_g} nao e um mapa"); continue
                                   confere(set(g) <= {"patterns", "exclude-patterns",
-                                      "update-types", "dependency-type", "applies-to"},
+                                      "update-types", "dependency-type",
+                                      "applies-to", "group-by"},
                                       f"{onde_g} chave desconhecida")
                                   padroes = g.get("patterns")
-                                  confere(isinstance(padroes, list) and
-                                          len(padroes) > 0 and
-                                          all(isinstance(x, str) and x for x in padroes),
+                                  confere(lista_texto(padroes),
                                           f"{onde_g}.patterns invalido")
+                                  if "exclude-patterns" in g:
+                                      confere(lista_texto(g["exclude-patterns"]),
+                                              f"{onde_g}.exclude-patterns invalido")
                                   tipos = g.get("update-types")
                                   if tipos is not None:
                                       confere(isinstance(tipos, list) and
-                                          len(tipos) > 0 and
-                                          set(tipos) <= {"major", "minor", "patch"},
-                                          f"{onde_g}.update-types invalido: {tipos!r}")
+                                              len(tipos) > 0 and
+                                              set(tipos) <= {"major", "minor", "patch"},
+                                              f"{onde_g}.update-types invalido: {tipos!r}")
+                                  if "dependency-type" in g:
+                                      confere(g["dependency-type"] in
+                                              {"production", "development"},
+                                              f"{onde_g}.dependency-type invalido")
                                   if "applies-to" in g:
                                       confere(g["applies-to"] in
-                                          {"version-updates", "security-updates"},
-                                          f"{onde_g}.applies-to invalido")
+                                              {"version-updates", "security-updates"},
+                                              f"{onde_g}.applies-to invalido")
+                                  if "group-by" in g:
+                                      confere(g["group-by"] == "dependency-name",
+                                              f"{onde_g}.group-by invalido")
                       for campo in ("allow", "ignore"):
                           regras = u.get(campo)
                           if regras is None: continue
@@ -281,20 +444,27 @@ jobs:
                                       "dependency-type", "update-types",
                                       "versions"},
                                       f"{onde}.{campo} chave desconhecida")
+                                  if "dependency-name" in r:
+                                      confere(texto(r["dependency-name"]),
+                                              f"{onde}.{campo}.dependency-name invalido")
+                                  if "dependency-type" in r:
+                                      confere(r["dependency-type"] in
+                                              {"direct", "indirect", "all",
+                                               "production", "development"},
+                                              f"{onde}.{campo}.dependency-type invalido")
+                                  if "versions" in r:
+                                      confere(lista_texto(r["versions"]),
+                                              f"{onde}.{campo}.versions invalido")
                                   tipos = r.get("update-types")
                                   if tipos is not None:
                                       confere(isinstance(tipos, list) and
-                                          set(tipos) <= {"major", "minor", "patch",
-                                              "version-update:semver-major",
-                                              "version-update:semver-minor",
-                                              "version-update:semver-patch"},
-                                          f"{onde}.{campo}.update-types invalido")
-                      for campo in ("labels", "reviewers", "assignees"):
-                          valor = u.get(campo)
-                          if valor is not None:
-                              confere(isinstance(valor, list) and
-                                      all(isinstance(x, str) and x for x in valor),
-                                      f"{onde}.{campo} invalido")
+                                              len(tipos) > 0 and
+                                              set(tipos) <= {"major", "minor", "patch",
+                                                  "version-update:semver-major",
+                                                  "version-update:semver-minor",
+                                                  "version-update:semver-patch"},
+                                              f"{onde}.{campo}.update-types invalido")
+                      valida_listas_pr(u, onde)
                       if "rebase-strategy" in u:
                           confere(u["rebase-strategy"] in {"auto", "disabled"},
                                   f"{onde}.rebase-strategy invalido")
@@ -304,20 +474,69 @@ jobs:
                                   f"{onde}.insecure-external-code-execution invalido")
                       if "versioning-strategy" in u:
                           confere(u["versioning-strategy"] in {"auto",
-                              "increase", "increase-if-necessary",
-                              "lockfile-only", "widen"},
-                              f"{onde}.versioning-strategy invalido")
+                                  "increase", "increase-if-necessary",
+                                  "lockfile-only", "widen"},
+                                  f"{onde}.versioning-strategy invalido")
+                      # Campos antes nao conferidos (item 29): tipo errado
+                      # passava verde e o Dependabot parava em silencio.
+                      if "vendor" in u:
+                          confere(isinstance(u["vendor"], bool),
+                                  f"{onde}.vendor tem que ser true/false")
+                      if "target-branch" in u:
+                          confere(texto(u["target-branch"]),
+                                  f"{onde}.target-branch invalido")
+                      if "milestone" in u:
+                          confere(inteiro(u["milestone"]) and u["milestone"] > 0,
+                                  f"{onde}.milestone invalido: {u['milestone']!r}")
+                      if "commit-message" in u:
+                          cm = u["commit-message"]
+                          confere(isinstance(cm, dict) and len(cm) > 0 and
+                                  set(cm) <= {"prefix", "prefix-development",
+                                              "include"},
+                                  f"{onde}.commit-message invalido")
+                          if isinstance(cm, dict):
+                              for campo in ("prefix", "prefix-development"):
+                                  if campo in cm:
+                                      confere(texto(cm[campo]) and
+                                              len(cm[campo]) <= 50,
+                                              f"{onde}.commit-message.{campo} invalido")
+                              if "include" in cm:
+                                  confere(cm["include"] == "scope",
+                                          f"{onde}.commit-message.include invalido")
+                      if "pull-request-branch-name" in u:
+                          prbn = u["pull-request-branch-name"]
+                          confere(isinstance(prbn, dict) and
+                                  set(prbn) <= {"separator"} and
+                                  prbn.get("separator") in {"/", "-", "_"},
+                                  f"{onde}.pull-request-branch-name invalido")
+                      if "registries" in u:
+                          regs = u["registries"]
+                          confere(lista_texto(regs),
+                                  f"{onde}.registries invalido")
+                          if isinstance(regs, list):
+                              for nome in regs:
+                                  confere(nome == "*" or
+                                          nome in nomes_registries,
+                                          f"{onde}.registries: {nome!r} nao "
+                                          "existe nos registries da raiz")
+                      if "multi-ecosystem-group" in u:
+                          confere(u["multi-ecosystem-group"] in nomes_multi,
+                                  f"{onde}.multi-ecosystem-group "
+                                  f"{u['multi-ecosystem-group']!r} nao existe "
+                                  "em multi-ecosystem-groups da raiz")
                       cooldown = u.get("cooldown")
                       if cooldown is not None:
                           confere(isinstance(cooldown, dict) and
-                              set(cooldown) <= {"default-days", "semver-major-days",
-                                  "semver-minor-days", "semver-patch-days",
-                                  "include", "exclude"} and
-                              all(isinstance(cooldown[k], int) and
-                                  not isinstance(cooldown[k], bool) and
-                                  cooldown[k] >= 0
-                                  for k in cooldown if k.endswith("-days")),
-                              f"{onde}.cooldown invalido")
+                                  set(cooldown) <= {"default-days", "semver-major-days",
+                                      "semver-minor-days", "semver-patch-days",
+                                      "include", "exclude"} and
+                                  all(inteiro(cooldown[k]) and
+                                      cooldown[k] >= 0
+                                      for k in cooldown if k.endswith("-days")) and
+                                  all(lista_texto(cooldown[k])
+                                      for k in ("include", "exclude")
+                                      if k in cooldown),
+                                  f"{onde}.cooldown invalido")
           if erros:
               for e in erros:
                   print(f"::error::.github/dependabot.yml: {e}")
