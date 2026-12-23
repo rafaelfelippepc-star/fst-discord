@@ -7040,7 +7040,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     html238.includes("Cancelar download da atualização") &&
     html238.includes("dá para cancelar pelo menu da bandeja"));
   check("pos-2.37.1 frenteA (22) notes reais do NOVIDADES.md",
-    nov238.includes("## v2.38.0") &&
+    nov238.includes("## v2.38.1") &&
     pub238.includes("function novidadesDaVersao") &&
     pub238.includes("notes: novidadesDaVersao(versao, true)") &&
     pub238.includes("novidadesDaVersao(versao, true);") &&
@@ -7235,6 +7235,16 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     js238.includes("ORIGENS_SEM_CORS_TETO") &&
     desk238.includes("CAPABILITY_TETO_AVISADO") &&
     desk238.includes("Poda periodica (item 46)"));
+  // Correcao GitHub v2.38.0 tag #131: o teste de reposicao
+  // esperava clamp com 120px visiveis (limiar 160x80) e o
+  // cfg(windows) deslocado impedia rodar a suite fora do
+  // Windows. Trava os dois p/ nao voltar.
+  check("pos-2.38 correcao tag131 reposicao+cfg vigia",
+    desk238.includes("1700.0, 900.0, 800.0, 600.0") &&
+    desk238.includes("assert_eq!((x, y), (560.0, 220.0))") &&
+    desk238.includes("#[cfg(windows)]\nfn vigiar_bandeja_explorer") &&
+    desk238.includes("trim_start_matches(['\\\\', '/'])") &&
+    !desk238.includes("#[cfg(windows)]\n/// Espera entre respawns"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

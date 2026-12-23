@@ -833,6 +833,13 @@ fn mascarar_log(msg: &str) -> String {
         loop {
             let Some(pos) = saida.find(marcador) else { break };
             let resto = &saida[pos + marcador.len()..];
+            // Separador repetido (caminho escapado em log,
+            // C:\\Users\\nome): pula as barras extras antes
+            // do nome — sem isso o nome comecava vazio e a
+            // mascara desistia (tag v2.38.0 #131).
+            let pulo = resto.len()
+                - resto.trim_start_matches(['\\', '/']).len();
+            let resto = &resto[pulo..];
             // Nome pode ter espaco: so barra/aspas fecham;
             // sem barra depois, espaco fecha (fim do caminho).
             let fim = resto.find(['\\', '/', '"', '\''])
@@ -845,8 +852,8 @@ fn mascarar_log(msg: &str) -> String {
             if nome == "***" {
                 break;
             }
-            let (ini, fim_abs) = (pos + marcador.len(),
-                pos + marcador.len() + fim);
+            let (ini, fim_abs) = (pos + marcador.len() + pulo,
+                pos + marcador.len() + pulo + fim);
             saida.replace_range(ini..fim_abs, "***");
         }
     }
@@ -3970,8 +3977,10 @@ fn limpar_hwnd_janela(rotulo: &str) {
 /// restart do Explorer, com o app escondido na bandeja sem
 /// jeito de reabrir. Ao receber, forca o icone a voltar
 /// (esconde+mostra, tooltip restaurado).
-#[cfg(windows)]
 /// Espera entre respawns da janela vigia (item 18).
+/// Pura p/ teste: sem cfg(windows) — o cfg deslocado p/ ca
+/// (2.38.0) deixava vigiar_bandeja_explorer sem cfg e a
+/// suite desktop nao compilava fora do Windows.
 #[allow(dead_code)]
 fn espera_respawn_vigia(tentativa: usize) -> u64 {
     [1u64, 2, 5, 15, 60][tentativa.min(4)]
@@ -4067,6 +4076,7 @@ fn imagem_processo_igual(_pid: u32) -> Option<bool> {
     None
 }
 
+#[cfg(windows)]
 fn vigiar_bandeja_explorer(app: AppHandle) {
     static INICIADO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if INICIADO.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -15414,10 +15424,18 @@ mod testes {
         assert_eq!((w, h), (800.0, 600.0));
         assert!(x >= 0.0 && x + w <= 1920.0);
         assert!(y >= 0.0 && y + h <= 1040.0);
-        // Parcialmente fora: clamp p/ caber inteira.
+        // Parcialmente fora com intersecao suficiente
+        // (220x140 visiveis, acima do limiar 160x80): clamp
+        // p/ caber inteira. Com 1800.0 so 120px ficavam
+        // visiveis e o helper devolvia o centro — o teste
+        // nasceu errado e derrubou a tag v2.38.0 (#131).
+        let (x, y, _, _) = reposicao_janela_fora_da_tela(
+            1700.0, 900.0, 800.0, 600.0, &areas).unwrap();
+        assert_eq!((x, y), (1120.0, 440.0));
+        // Intersecao pequena demais (120px): centro da area.
         let (x, y, _, _) = reposicao_janela_fora_da_tela(
             1800.0, 900.0, 800.0, 600.0, &areas).unwrap();
-        assert_eq!((x, y), (1120.0, 440.0));
+        assert_eq!((x, y), (560.0, 220.0));
         // Ja dentro: nao mexe.
         let (x, y, w, h) = reposicao_janela_fora_da_tela(
             100.0, 100.0, 800.0, 600.0, &areas).unwrap();
@@ -15660,6 +15678,11 @@ mod testes {
         assert!(mascarado.contains("***.trycloudflare.com"));
         assert!(!mascarado.contains("rafael"));
         assert!(mascarado.contains("Downloads"));
+        // Caminho normal (barra simples) idem.
+        let normal = mascarar_log(
+            "destino C:\\Users\\rafael\\Downloads\\foto.png");
+        assert!(!normal.contains("rafael"));
+        assert!(normal.contains("Downloads"));
     }
 
     #[test]
