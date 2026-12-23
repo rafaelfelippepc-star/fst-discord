@@ -85,6 +85,14 @@ $env:GIT_SEQUENCE_EDITOR = 'true'
 function Log-Vigia([string]$Mensagem) {
   if (-not $Log) { return }
   try {
+    # Teto do log (item 14): log sem trava de "ja avisei" em
+    # algum caminho futuro nao enche o disco a sessao inteira —
+    # passou de 5 MB, gira p/ .1 (um so) e recomeca.
+    $infoLog = Get-Item -LiteralPath $Log -ErrorAction SilentlyContinue
+    if ($infoLog -and $infoLog.Length -gt 5MB) {
+      Move-Item -LiteralPath $Log -Destination "$Log.1" -Force `
+        -ErrorAction SilentlyContinue
+    }
     $linha = '[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Mensagem
     Add-Content -LiteralPath $Log -Value $linha -Encoding utf8 -ErrorAction Stop
   } catch { }
@@ -455,17 +463,55 @@ function Limpar-Link-ComRetry {
 }
 
 # --- vigia ---
-function PaiVivo {
-  # Sem PID do pai (item 15): o heartbeat e a prova de vida —
-  # antes o vigia nem era iniciado nesse caso e fechar a janela
-  # deixava servidor/tunel orfaos com o link publicado.
-  if ($PaiPid -le 0) {
-    if (-not $Heartbeat -or -not (Test-Path $Heartbeat)) {
-      return $false
-    }
+function HeartbeatFresco([int]$LimiarSegundos) {
+  if (-not $Heartbeat -or -not (Test-Path $Heartbeat)) {
+    return $false
+  }
+  try {
     $idade = (Get-Date) - (Get-Item $Heartbeat).LastWriteTime
-    $limiar = if ($Subida) { 1800 } else { 180 }
-    return ($idade.TotalSeconds -le $limiar)
+    return ($idade.TotalSeconds -le $LimiarSegundos)
+  } catch { return $false }
+}
+function PaiTemFilhoTrabalhando {
+  # O .bat esta no meio de um comando longo (cargo compilando,
+  # download do cloudflared, prompt de senha, git publicando):
+  # o cmd pai tem um filho trabalhando que NAO e o servidor nem
+  # o tunel (esses sobrevivem ao .bat e nao provam nada). E a
+  # prova que permite limiar CURTO de heartbeat na subida sem
+  # condenar janela viva compilando (item 4): heartbeat velho +
+  # nenhum filho trabalhando = .bat acabou/abortou num cmd /k.
+  # Leitura que falha nao condena (devolve $true; o teto de
+  # 1800s da guarda principal continua valendo).
+  try {
+    $exeServidor = CaminhoExe 'target\release\fst.exe'
+    $exeTunel = CaminhoExe 'ferramentas\cloudflared.exe'
+    $filhos = @(Get-CimInstance Win32_Process `
+      -Filter "ParentProcessId=$PaiPid" -ErrorAction Stop)
+    foreach ($filho in $filhos) {
+      if ($filho.ProcessId -eq $ServidorPid -or
+          $filho.ProcessId -eq $TunelPid) { continue }
+      if ($filho.ExecutablePath -eq $exeServidor -or
+          $filho.ExecutablePath -eq $exeTunel) { continue }
+      return $true
+    }
+    return $false
+  } catch { return $true }
+}
+function PaiVivo {
+  # Limiar curto (item 4): antes a subida usava 1800s em tudo —
+  # fechar a janela compilando/baixando so limpava link/orfaos
+  # ate ~30 min depois. Agora quem prova janela viva e a
+  # identidade do cmd pai (o .bat passa o PID do cmd, nao o do
+  # avo/explorer: fechar a janela mata o cmd na hora) +
+  # heartbeat fresco (90s na subida, 180s na supervisao, que
+  # renova a cada ~10s) + filho trabalhando nos comandos
+  # longos (guarda no laco principal). 1800s so resta p/ sem
+  # PID nenhum (captura falhou: sem identidade, heartbeat
+  # velho de compilacao nao pode condenar) e como teto anti-
+  # vazamento de cmd /k esquecido.
+  $limiarFresco = if ($Subida) { 90 } else { 180 }
+  if ($PaiPid -le 0) {
+    return (HeartbeatFresco $(if ($Subida) { 1800 } else { 180 }))
   }
   $proc = Get-Process -Id $PaiPid -ErrorAction SilentlyContinue
   if (-not $proc) { return $false }
@@ -473,15 +519,10 @@ function PaiVivo {
   # excecao (item 24) e matavam o vigia sem limpar nada.
   try {
     if ($proc.ProcessName -ne 'cmd') {
-      # Avo pode nao ser cmd (atalho/explorer, pos-2.30.2):
-      # heartbeat fresco prova a janela viva; nome diferente
-      # so condena com heartbeat velho/ausente.
-      if ($Heartbeat -and (Test-Path $Heartbeat)) {
-        $idadeHb = (Get-Date) - (Get-Item $Heartbeat).LastWriteTime
-        $limiarHb = if ($Subida) { 1800 } else { 180 }
-        if ($idadeHb.TotalSeconds -le $limiarHb) { return $true }
-      }
-      return $false
+      # PID reutilizado por outro programa (ou pai que nao e o
+      # cmd do .bat): heartbeat fresco ainda prova a janela
+      # viva; sem ele, condena no limiar curto.
+      return (HeartbeatFresco $limiarFresco)
     }
   } catch { return $false }
   # PID reutilizado: mesmo numero, outra criacao = janela morreu.
@@ -493,17 +534,15 @@ function PaiVivo {
     # formato diferente nao pode declarar a janela morta e
     # limpar link/servidor vivos. Sem heartbeat fresco, o
     # ticks divergente continua condenando (PID reutilizado).
-    if ($Heartbeat -and (Test-Path $Heartbeat)) {
-      $idadeHb2 = (Get-Date) - (Get-Item $Heartbeat).LastWriteTime
-      $limiarHb2 = if ($Subida) { 1800 } else { 180 }
-      if ($idadeHb2.TotalSeconds -le $limiarHb2) { return $true }
-    }
-    return $false
+    return (HeartbeatFresco $limiarFresco)
   }
   return $true
 }
 $tunelAvisado = $false
 $tunelNaoConfirmadoAvisado = $false
+$servidorNaoConfirmadoAvisado = $false
+$proximaConferenciaFilho = [DateTime]::MinValue
+$filhoTrabalhandoCache = $true
 $linkMortoN = 0
 $linkConfirmado = $false
 $ciclosSaudeLink = 0
@@ -549,12 +588,24 @@ while ($true) {
   if ($paiVivo -and $Heartbeat -and (Test-Path $Heartbeat) -and
       $agora -ge $gracaAte) {
     $idade = (Get-Date) - (Get-Item $Heartbeat).LastWriteTime
-    # Subida (item 18): compilar/baixar leva minutos sem
-    # renovar heartbeat (cargo e um comando so) — limiar de
-    # 30 min e a morte de verdade e o PID do pai; o limiar
-    # curto e so p/ nao vazar vigia de cmd /k esquecido.
-    $limiar = if ($Subida) { 1800 } else { 180 }
-    if ($idade.TotalSeconds -gt $limiar) { $paiVivo = $false }
+    # Limiar curto (item 4): heartbeat parado ha 90s na subida
+    # (180s na supervisao) so condena se o cmd pai NAO tem
+    # filho trabalhando — compilacao/download/prompt/git sao
+    # um comando so, sem renovar heartbeat, e nao podem ser
+    # condenados vivos. Filho conferido no maximo a cada ~30s
+    # (CIM nao e de graca a cada ciclo de 2s). Teto de 1800s
+    # continua: cmd /k esquecido com outro programa rodando
+    # nao segura o vigia p/ sempre.
+    $limiar = if ($Subida) { 90 } else { 180 }
+    if ($idade.TotalSeconds -gt 1800) {
+      $paiVivo = $false
+    } elseif ($idade.TotalSeconds -gt $limiar -and $PaiPid -gt 0) {
+      if ($agora -ge $proximaConferenciaFilho) {
+        $proximaConferenciaFilho = $agora.AddSeconds(30)
+        $filhoTrabalhandoCache = PaiTemFilhoTrabalhando
+      }
+      if (-not $filhoTrabalhandoCache) { $paiVivo = $false }
+    }
   }
   # Servidor/tunel vivos = PID ainda e o NOSSO executavel (PID
   # reutilizado por outro programa nao segura o link no ar).
@@ -564,12 +615,28 @@ while ($true) {
     Log-Vigia ("primeiro ciclo: paiVivo={0} servidorVivo={1}" -f $paiVivo, $servidorVivo)
   }
   # Servidor existe mas nao confirmou caminho/ticks (2.31.1):
-  # nao e prova de morte - nao limpa link nem mata tunel por
-  # divergencia de formato. So PID sumido e morte de verdade.
-  if (-not $Subida -and -not $servidorVivo -and $ServidorPid -gt 0 -and
-      (Get-Process -Id $ServidorPid -ErrorAction SilentlyContinue)) {
-    Log-Vigia 'servidor existe mas nao confirmou caminho/ticks; nao vou limpar o link por isso'
-    $servidorVivo = $true
+  # divergencia de FORMATO nao e prova de morte — mas PID
+  # reutilizado por OUTRO programa (caminho legivel e diferente
+  # do nosso fst.exe) E morte: antes qualquer processo vivo no
+  # PID forcava "vivo" p/ sempre, logando a cada ciclo (~2s,
+  # sem trava) e nunca limpando o link (item 14). Mesma guarda
+  # do tunel: so forca vivo com caminho ilegivel ou exato, e
+  # loga uma vez so.
+  if (-not $Subida -and -not $servidorVivo -and $ServidorPid -gt 0) {
+    $procServidor = Get-Process -Id $ServidorPid `
+      -ErrorAction SilentlyContinue
+    if ($procServidor) {
+      $caminhoServidor = ''
+      try { $caminhoServidor = $procServidor.Path } catch { }
+      if (-not $caminhoServidor -or
+          $caminhoServidor -eq (CaminhoExe 'target\release\fst.exe')) {
+        if (-not $servidorNaoConfirmadoAvisado) {
+          $servidorNaoConfirmadoAvisado = $true
+          Log-Vigia 'servidor existe mas nao confirmou caminho/ticks; nao vou limpar o link por isso'
+        }
+        $servidorVivo = $true
+      }
+    }
   }
   # Morte precisa persistir 3 ciclos seguidos (~6s) antes de
   # limpar/matar (2.31.1): falha transitoria de leitura nao

@@ -165,6 +165,13 @@ if [ -z "${FST_SENHA:-}" ] && [ -t 0 ]; then
   senha_tmp=""
   IFS= read -rsp "Senha do servidor na rede local (oculta; Enter = sem senha): " senha_tmp || senha_tmp=""
   echo
+  # So-espacos digitado = vazio (item 26): passava daqui e o
+  # servidor recusava a subida DEPOIS de compilar. Senha com
+  # espacos internos/de borda e de verdade nao e aparada.
+  if [ -n "$senha_tmp" ] && [ -z "${senha_tmp//[[:space:]]/}" ]; then
+    echo "[AVISO] Senha so tinha espacos; vale como sem senha."
+    senha_tmp=""
+  fi
   if [ -n "$senha_tmp" ]; then
     FST_SENHA="$senha_tmp"
     export FST_SENHA
@@ -201,7 +208,10 @@ if (exec 3<>"/dev/tcp/127.0.0.1/$PORTA") 2>/dev/null \
 fi
 
 echo "Compilando o servidor (na primeira vez demora alguns minutos)..."
-if ! cargo build --release --locked; then
+# Cargo SEM as senhas no ambiente (item 13): build script/
+# proc-macro de dependencia herdava FST_SENHA/FST_DONO_SENHA.
+# O servidor abaixo continua recebendo as duas.
+if ! env -u FST_SENHA -u FST_DONO_SENHA cargo build --release --locked; then
   echo "[ERRO] A compilação falhou. Veja as mensagens acima."
   exit 1
 fi

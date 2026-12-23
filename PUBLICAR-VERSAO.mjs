@@ -155,7 +155,23 @@ function conteudoSuspeito(rel, buf) {
         .test(valor)) continue;
     return "segredo do TURN gravado em arquivo";
   }
-  if (/\b(?:ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})\b/.test(texto)) {
+  // Blob base64 da chave PUBLICA/assinatura minisign e publico:
+  // fora da varredura de tokens abaixo p/ um trecho dele com cara
+  // de token (ex.: ASIA...) nao barrar a publicacao. Blob de
+  // chave SECRETA nao e removido aqui sem ja ter barrado acima
+  // (cabecalho/blob secreto retorna antes deste ponto).
+  const textoSemPublico = texto.replace(/[A-Za-z0-9+/=]{80,}/g, (tok) => {
+    try {
+      const dec = Buffer.from(tok, "base64").toString("latin1");
+      if (/minisign public key|signature from minisign/i.test(dec)) {
+        return " ";
+      }
+    } catch { /* nao e base64 de verdade */ }
+    return tok;
+  });
+  // ghp_ (classic) + gho_/ghu_/ghs_/ghr_ (OAuth/app/refresh):
+  // so o ghp_ era conhecido e os outros iam p/ o repo publico.
+  if (/\b(?:gh[opusr]_[A-Za-z0-9_.-]{30,}|github_pat_[A-Za-z0-9_]{30,})/.test(textoSemPublico)) {
     return "token do GitHub gravado em arquivo";
   }
   // Token de tunel da Cloudflare (pos-2.30.1 item 21): o
@@ -246,7 +262,13 @@ function conteudoSuspeito(rel, buf) {
   // npm, Slack, Cloudflare/ngrok gravada num arquivo publicavel
   // (ou num LEIA-ME rastreado) passava direto p/ o repo publico.
   const TOKENS = [
-    [/\bAKIA[0-9A-Z]{16}\b/, "chave de acesso AWS"],
+    // AKIA = chave permanente, ASIA = credencial temporaria STS.
+    [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/, "chave de acesso AWS"],
+    // Stripe secreta/restrita ao vivo (pk_live_ e publica, nao entra).
+    [/\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b/, "chave secreta do Stripe"],
+    // Token de bot do Telegram: <id numerico>:<35 chars>.
+    [/(?<![0-9:])(?:[0-9]{8,10}):[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])/,
+     "token de bot do Telegram gravado"],
     [/\bnpm_[A-Za-z0-9]{30,}\b/, "token do npm"],
     [/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/, "token do Slack"],
     [/\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}\b/, "chave de API (sk-)"],
@@ -259,7 +281,7 @@ function conteudoSuspeito(rel, buf) {
      "senha da chave de assinatura gravada"],
   ];
   for (const [re, motivo] of TOKENS) {
-    if (re.test(texto)) return motivo;
+    if (re.test(textoSemPublico)) return motivo;
   }
   // Senha literal em qualquer forma de atribuicao (bat/sh/ps1/env/
   // yaml/json): FST_SENHA=valor, 'valor', "valor", FST_SENHA: valor,
@@ -468,12 +490,21 @@ function validarUpdaterConf(j, donoRepoEsperado) {
   validarSegurancaTauri(j);
   validarPubkey(j.plugins.updater.pubkey);
   const repos = j.plugins.updater.endpoints.map(validarEndpoint);
-  if (donoRepoEsperado) {
-    const [dono, repo] = donoRepoEsperado.split("/");
-    if (!repos.some((r) => r.dono.toLowerCase() === (dono || "").toLowerCase() &&
-        r.repo.toLowerCase() === (repo || "").toLowerCase())) {
-      throw new Error(`Endpoint do updater aponta p/ ${repos[0].dono}/${repos[0].repo}, nao p/ ${donoRepoEsperado}. Rode o PREPARAR-GITHUB.bat com a URL certa.`);
-    }
+  // TODOS os endpoints, nao so um (item 11): endpoint extra p/
+  // outro repo passava se o primeiro batesse — o updater tenta
+  // todos e o app podia atualizar (ou falhar) pelo repo errado.
+  // Sem esperado, todos tem que ser o MESMO repo entre si.
+  const [donoEsp, repoEsp] = donoRepoEsperado
+    ? donoRepoEsperado.split("/")
+    : [repos[0].dono, repos[0].repo];
+  const divergente = repos.find((r) =>
+    r.dono.toLowerCase() !== (donoEsp || "").toLowerCase() ||
+    r.repo.toLowerCase() !== (repoEsp || "").toLowerCase());
+  if (divergente) {
+    throw new Error(
+      `Endpoint do updater aponta p/ ${divergente.dono}/${divergente.repo}, ` +
+      `nao p/ ${donoEsp}/${repoEsp} (todos os endpoints tem que ser ` +
+      "o mesmo repo). Rode o PREPARAR-GITHUB.bat com a URL certa.");
   }
   return repos[0];
 }
@@ -1202,6 +1233,12 @@ function estadoPublicacao(versao) {
   }
   const { conf, atual } = versoesArquivos();
   const destino = validarUpdaterConf(conf);
+  // Arquivos de link conferidos AQUI, na publicacao local (item
+  // 11): antes so o validar-updater do CI conferia — link
+  // apontando p/ outro repo so falhava depois do push, com a
+  // tag ja queimada. conferirLinkRepo e declaracao hoisted e
+  // ARQUIVOS_LINK_REPO ja esta inicializado quando isto roda.
+  conferirLinkRepo(destino.dono, destino.repo);
   const remoteUrl = git(["remote", "get-url", "origin"],
     { permitirFalha: true });
   if (!remoteUrl || !remoteUrl.trim()) {
@@ -1408,7 +1445,22 @@ function publicar(versao) {
   if (confHead.version !== versao) {
     throw new Error(`Versao no commit e ${confHead.version}, nao ${versao}. Nada foi enviado.`);
   }
-  validarUpdaterConf(confHead);
+  const destinoHead = validarUpdaterConf(confHead);
+  // E os arquivos de link COMO ESTAO NO COMMIT (item 11): o
+  // estadoPublicacao conferiu a arvore de trabalho; o que o CI
+  // le e o HEAD empurrado. Divergencia entre os dois (arquivo
+  // alterado fora do commit) falha aqui, antes da tag/push.
+  for (const [rel, re, esperado] of ARQUIVOS_LINK_REPO) {
+    const textoHead = git(["show", `HEAD:${rel}`],
+      { permitirFalha: true });
+    if (textoHead === null) {
+      throw new Error(
+        `${rel} nao esta no commit; nada foi enviado. ` +
+        "Restaure o arquivo do pacote e rode de novo.");
+    }
+    conferirLinkRepoTexto(rel, re, esperado,
+      textoHead, destinoHead.dono, destinoHead.repo);
+  }
   const tagLocal = git(["rev-list", "-n", "1", `v${versao}`],
     { permitirFalha: true });
   const head = git(["rev-parse", "HEAD"]).trim();
@@ -1501,7 +1553,10 @@ const ARQUIVOS_LINK_REPO = [
 ];
 function conferirLinkRepo(dono, repo) {
   for (const [rel, re, esperado] of ARQUIVOS_LINK_REPO) {
-    const texto = ler(rel);
+    conferirLinkRepoTexto(rel, re, esperado, ler(rel), dono, repo);
+  }
+}
+function conferirLinkRepoTexto(rel, re, esperado, texto, dono, repo) {
     const achados = texto.match(re) || [];
     if (!achados.length) {
       throw new Error(
@@ -1517,7 +1572,6 @@ function conferirLinkRepo(dono, repo) {
         `${rel} aponta p/ outro repositorio (${achados[0]}), nao ` +
         `${dono}/${repo}. Rode o PREPARAR-GITHUB.bat com a URL certa.`);
     }
-  }
 }
 
 // Assinatura minisign conferida DE VERDADE (pos-2.21.2 item 7):

@@ -246,6 +246,10 @@ const HASH_QUEUE_TIMEOUT_MS: u64 = 5_000;
 /// descompressão no navegador de quem abre).
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_IMAGE_PIXELS: u64 = 50_000_000;
+/// Item 43: bomba de quadros animados (GIF/WebP/APNG) — teto
+/// de quadros e de pixels SOMADOS de todos os frames.
+const MAX_ANIMATED_FRAMES: usize = 2_000;
+const MAX_ANIMATED_FRAME_PIXELS: u64 = 250_000_000;
 const MAX_AVATAR_DIMENSION: u32 = 4_096;
 /// Push: strings com teto ANTES de decodificar (47).
 const MAX_PUSH_ENDPOINT_LEN: usize = 2_048;
@@ -332,6 +336,25 @@ const MAX_HTTP_PER_IP: usize = 24;
 const MAX_UPLOAD_MEMORY_PER_IP_MIB: usize = 24;
 const MAX_WS_PER_IP: usize = 48;
 const MAX_WS_UNAUTHED_PER_IP: usize = 12;
+/// Item 1 (pos-2.32.0): tetos AGREGADOS por IP, equivalentes aos
+/// por sessao/identidade. Antes 48 sessoes do mesmo IP (teto de
+/// WS) multiplicavam tudo: 48 identidades x 9 mensagens aceitas
+/// antes da pausa do automod = 432 em ~1,5s, quase substituindo o
+/// historico visivel do canal (500). NAT legitimo de ~10 amigos
+/// nao encosta nestes valores: eventos por categoria = 6x o teto
+/// de UMA sessao na mesma janela de 10s (10 pessoas nao maxam a
+/// mesma categoria ao mesmo tempo; sinalizacao/presenca legitimas
+/// ficam ordens abaixo do teto por sessao), mensagens de chat
+/// (canal+DM) = 90 tentativas/5s por IP (18/s sustentadas de uma
+/// casa inteira; o teto por sessao e 12/5s), uploads = 60/min por
+/// IP (3x o teto por apelido+IP) e criacao de canal = 20/hora por
+/// IP (4x o teto por apelido). Dono provado nao consome o teto de
+/// mensagens/eventos do IP (confianca + nao tranca a casa dele).
+const IP_EVENT_RATE_MULTIPLIER: u32 = 6;
+const MAX_MSGS_PER_IP_WINDOW: usize = 90;
+const MSG_IP_WINDOW_MS: i64 = 5_000;
+const MAX_UPLOADS_PER_IP_MINUTE: usize = 60;
+const MAX_CHANNEL_CREATES_PER_IP_HOUR: usize = 20;
 /// Sessão HTTP de anexos (item 24): token de uso único entregue na
 /// sessão autenticada vira cookie HttpOnly; o link /uploads/<id>
 /// sozinho não entrega mais o arquivo.
@@ -933,6 +956,10 @@ impl Default for ServerSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+// item 15: campo de topo desconhecido (versao mais nova/downgrade)
+// nao entra em silencio pelo caminho rapido — o parse falha e o
+// salvage reporta o nome, preservando o original (.corrompido-*).
+#[serde(deny_unknown_fields)]
 struct PersistedData {
     #[serde(default)]
     channels: Vec<Channel>,
@@ -1050,6 +1077,24 @@ struct PersistedData {
     /// esta que manda quando presente. Nao vai no backup.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pin_first_grants: HashMap<String, PinFirstGrant>,
+    /// Item 16 (pos-2.32.0): reset de segredo de aparelho nao
+    /// deixa o user_id reivindicavel por quem chegar primeiro.
+    /// hash(user_id) -> janela curta vinculada ao apelido do
+    /// resgate (espelho do pin_first_grants); fora da janela ou
+    /// com outro apelido, a lapide barra e a pessoa entra com
+    /// identidade nova. Nao vai no backup.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    device_reclaim_grants: HashMap<String, DeviceReclaimGrant>,
+}
+
+/// Concessao de reivindicacao apos reset de segredo (item 16):
+/// so o apelido do resgate, so por PIN_FIRST_GRANT_TTL_MS.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct DeviceReclaimGrant {
+    #[serde(default)]
+    name_key: String,
+    #[serde(default)]
+    expires_at_ms: i64,
 }
 
 /// Concessao de primeiro codigo pessoal (item 3): expira em
@@ -1738,6 +1783,17 @@ struct AppState {
     /// Presença coalescida (item 23): (último broadcast, trailing
     /// já agendado)
     presence_coalesce: std::sync::Mutex<(i64, bool)>,
+    /// item 40: serializa snapshot+entrega da presenca — dois
+    /// broadcasts concorrentes nao entregam snapshot velho depois
+    /// do novo (a ordem de aquisicao e a ordem dos snapshots).
+    presence_broadcast_lock: Mutex<()>,
+    /// item 1: rate-limit agregado por IP (categoria -> instantes)
+    /// e tentativas de mensagem de chat por IP.
+    ip_event_rates: std::sync::Mutex<
+        HashMap<String, HashMap<&'static str,
+            std::collections::VecDeque<i64>>>>,
+    ip_msg_log: std::sync::Mutex<
+        HashMap<String, std::collections::VecDeque<i64>>>,
     /// Snapshot admin por pessoa: último pedido (item 23).
     snapshot_last: std::sync::Mutex<HashMap<String, i64>>,
     /// Serializa flush_save (item 19): save velho nunca sobrescreve
@@ -2643,7 +2699,8 @@ fn validate_gif_structure(b: &[u8], avatar: bool) -> Result<(), String> {
                 // abre; teto de quadros e de pixels somados
                 total_frame_pixels = total_frame_pixels
                     .saturating_add(iw as u64 * ih as u64);
-                if images >= 2_000 || total_frame_pixels > 250_000_000 {
+                if images >= MAX_ANIMATED_FRAMES
+                    || total_frame_pixels > MAX_ANIMATED_FRAME_PIXELS {
                     return bad("GIF com quadros demais foi recusado.");
                 }
                 let ipacked = b[pos + 9];
@@ -2840,6 +2897,8 @@ fn validate_webp_structure(b: &[u8], avatar: bool) -> Result<(), String> {
     let mut anim_flag = false;
     let mut seen_anim = false;
     let mut anim_frames = 0usize;
+    // item 43: pixels somados dos quadros (igual ao GIF)
+    let mut total_frame_pixels: u64 = 0;
     while pos < b.len() {
         if pos + 8 > b.len() {
             return bad("WebP corrompido.");
@@ -2920,7 +2979,11 @@ fn validate_webp_structure(b: &[u8], avatar: bool) -> Result<(), String> {
                     }
                 }
                 anim_frames += 1;
-                if anim_frames > 2_000 {
+                total_frame_pixels = total_frame_pixels
+                    .saturating_add(fw as u64 * fh as u64);
+                if anim_frames > MAX_ANIMATED_FRAMES
+                    || total_frame_pixels > MAX_ANIMATED_FRAME_PIXELS
+                {
                     return bad("WebP com quadros demais foi recusado.");
                 }
                 let mut p = 16usize;
@@ -3236,6 +3299,132 @@ fn zip_entry_name_ok(name: &str) -> bool {
     true
 }
 
+/// Item 43: nomes PDF escapam bytes com #XX — decodifica e
+/// minusculiza antes de procurar script/acao automatica.
+fn pdf_normalized(b: &[u8]) -> Vec<u8> {
+    let mut decoded: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'#' && i + 2 < b.len() {
+            let hex = |c: u8| -> Option<u8> {
+                match c {
+                    b'0'..=b'9' => Some(c - b'0'),
+                    b'a'..=b'f' => Some(c - b'a' + 10),
+                    b'A'..=b'F' => Some(c - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(hi), Some(lo)) =
+                (hex(b[i + 1]), hex(b[i + 2]))
+            {
+                decoded.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(b[i].to_ascii_lowercase());
+        i += 1;
+    }
+    decoded
+}
+fn pdf_has_name(normalized: &[u8], name: &[u8]) -> bool {
+    // nome curto so conta como token inteiro (/JSON nao e /JS)
+    let mut from = 0usize;
+    while from + name.len() <= normalized.len() {
+        match normalized[from..].windows(name.len())
+            .position(|w| w == name)
+        {
+            Some(pos) => {
+                let end = from + pos + name.len();
+                let next = normalized.get(end).copied()
+                    .unwrap_or(b' ');
+                if !next.is_ascii_alphanumeric()
+                    && !matches!(next, b'-' | b'_' | b'.' | b'+')
+                {
+                    return true;
+                }
+                from = end;
+            }
+            None => return false,
+        }
+    }
+    false
+}
+fn pdf_script_found(b: &[u8]) -> bool {
+    let whole = pdf_normalized(b);
+    let contains = |needle: &[u8]| whole.windows(needle.len())
+        .any(|w| w == needle);
+    contains(b"/javascript") || pdf_has_name(&whole, b"/js")
+        || contains(b"/openaction") || pdf_has_name(&whole, b"/aa")
+        || contains(b"/launch") || contains(b"<script")
+}
+/// Item 43: script dentro de stream FlateDecode (object stream
+/// inclusive) era invisivel. Infla cada stream declarado
+/// FlateDecode com teto por stream/total e varre o conteudo
+/// com a mesma procura. Parcial de proposito, sem parser
+/// completo: outro filtro (ASCII85/LZW/JBIG2...), stream sem
+/// /Filter legivel na janela do dicionario ou "endstream"
+/// dentro dos dados comprimidos continuam fora do alcance —
+/// o que da p/ ver sem parser e conferido aqui.
+fn pdf_compressed_stream_script(b: &[u8]) -> bool {
+    use std::io::Read;
+    const MAX_STREAM_INFLATED: u64 = 8 * 1024 * 1024;
+    const MAX_TOTAL_INFLATED: u64 = 32 * 1024 * 1024;
+    let mut total: u64 = 0;
+    let mut from = 0usize;
+    while from + 6 <= b.len() {
+        let Some(rel) = b[from..].windows(6)
+            .position(|w| w == b"stream")
+        else { break };
+        let at = from + rel;
+        from = at + 6;
+        // "endstream" nao abre stream; keyword isolada
+        if at >= 3 && &b[at - 3..at] == b"end" {
+            continue;
+        }
+        let mut start = at + 6;
+        if b[start..].starts_with(b"\r\n") {
+            start += 2;
+        } else if b.get(start) == Some(&b'\n')
+            || b.get(start) == Some(&b'\r')
+        {
+            start += 1;
+        } else {
+            continue;
+        }
+        let Some(end_rel) = b[start..].windows(9)
+            .position(|w| w == b"endstream")
+        else { break };
+        let end = start + end_rel;
+        // dicionario logo antes: so infla FlateDecode declarado
+        let dict = &b[at.saturating_sub(2048)..at];
+        let dict_norm = pdf_normalized(dict);
+        let flate = dict_norm.windows(12)
+                .any(|w| w == b"/flatedecode")
+            || pdf_has_name(&dict_norm, b"/fl");
+        if !flate {
+            continue;
+        }
+        let budget = MAX_STREAM_INFLATED
+            .min(MAX_TOTAL_INFLATED.saturating_sub(total));
+        if budget == 0 {
+            break;
+        }
+        let mut inflated = Vec::new();
+        let mut decoder = flate2::read::ZlibDecoder::new(&b[start..end]);
+        if decoder.by_ref().take(budget + 1)
+            .read_to_end(&mut inflated).is_err()
+        {
+            continue; // parcial: nao e prova de script
+        }
+        total += inflated.len() as u64;
+        if pdf_script_found(&inflated) {
+            return true;
+        }
+    }
+    false
+}
+
 fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), String> {
     let bad = |msg: &str| Err(msg.to_string());
     if ext != "txt" {
@@ -3249,6 +3438,10 @@ fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), St
             let mut pos = 8usize;
             let mut seen_ihdr = false;
             let mut seen_idat = false;
+            // item 43: APNG — quadros e pixels somados
+            let mut ihdr_dims = (0u32, 0u32);
+            let mut apng_frames = 0usize;
+            let mut apng_pixels: u64 = 0;
             loop {
                 if pos + 8 > b.len() {
                     return bad("PNG incompleto ou corrompido.");
@@ -3270,7 +3463,46 @@ fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), St
                     let w = u32::from_be_bytes([b[pos+8], b[pos+9], b[pos+10], b[pos+11]]);
                     let h = u32::from_be_bytes([b[pos+12], b[pos+13], b[pos+14], b[pos+15]]);
                     check_image_dimensions(w, h, avatar)?;
+                    ihdr_dims = (w, h);
                     seen_ihdr = true;
+                }
+                if kind == b"acTL" {
+                    // APNG: num_frames declarado tambem tem teto
+                    if len != 8 {
+                        return bad("PNG animado corrompido.");
+                    }
+                    let frames = u32::from_be_bytes(
+                        [b[pos+8], b[pos+9], b[pos+10], b[pos+11]]);
+                    if frames == 0
+                        || frames as usize > MAX_ANIMATED_FRAMES
+                    {
+                        return bad("PNG com quadros demais foi recusado.");
+                    }
+                }
+                if kind == b"fcTL" {
+                    if len != 26 {
+                        return bad("PNG animado corrompido.");
+                    }
+                    let rd = |o: usize| u32::from_be_bytes(
+                        [b[pos+o], b[pos+o+1], b[pos+o+2], b[pos+o+3]]);
+                    let (fw, fh) = (rd(12), rd(16));
+                    let (fx, fy) = (rd(20), rd(24));
+                    check_image_dimensions(fw, fh, avatar)?;
+                    if fx.checked_add(fw).map(|e| e > ihdr_dims.0)
+                            .unwrap_or(true)
+                        || fy.checked_add(fh)
+                            .map(|e| e > ihdr_dims.1).unwrap_or(true)
+                    {
+                        return bad("PNG com quadro fora da tela foi recusado.");
+                    }
+                    apng_frames += 1;
+                    apng_pixels = apng_pixels
+                        .saturating_add(fw as u64 * fh as u64);
+                    if apng_frames > MAX_ANIMATED_FRAMES
+                        || apng_pixels > MAX_ANIMATED_FRAME_PIXELS
+                    {
+                        return bad("PNG com quadros demais foi recusado.");
+                    }
                 }
                 if kind == b"IDAT" { seen_idat = true; }
                 pos = end;
@@ -3330,60 +3562,17 @@ fn validate_upload_structure(ext: &str, b: &[u8], avatar: bool) -> Result<(), St
             if !window.contains("xref") && !window.contains(" obj") {
                 return bad("PDF com índice final inconsistente foi recusado.");
             }
-            // nomes PDF escapam bytes com #XX: decodifica antes de
-            // procurar script/ação automática, senão /Java#53cript
-            // passava direto. (Script dentro de stream comprimido
-            // continua invisível sem um parser completo — o que
-            // dá para ver no texto cru é conferido aqui.)
-            let mut decoded: Vec<u8> = Vec::with_capacity(b.len());
-            let mut i = 0usize;
-            while i < b.len() {
-                if b[i] == b'#' && i + 2 < b.len() {
-                    let hex = |c: u8| -> Option<u8> {
-                        match c {
-                            b'0'..=b'9' => Some(c - b'0'),
-                            b'a'..=b'f' => Some(c - b'a' + 10),
-                            b'A'..=b'F' => Some(c - b'A' + 10),
-                            _ => None,
-                        }
-                    };
-                    if let (Some(hi), Some(lo)) =
-                        (hex(b[i + 1]), hex(b[i + 2]))
-                    {
-                        decoded.push((hi << 4) | lo);
-                        i += 3;
-                        continue;
-                    }
-                }
-                decoded.push(b[i].to_ascii_lowercase());
-                i += 1;
-            }
-            let whole = String::from_utf8_lossy(&decoded);
-            // /JS e /AA são nomes curtos: só contam como token
-            // inteiro (/JSON, /Aardvark não são script)
-            let has_name = |name: &str| -> bool {
-                let bytes = whole.as_bytes();
-                let mut from = 0usize;
-                while let Some(pos) = whole[from..].find(name) {
-                    let end = from + pos + name.len();
-                    let next = bytes.get(end).copied().unwrap_or(b' ');
-                    if !next.is_ascii_alphanumeric()
-                        && !matches!(next, b'-' | b'_' | b'.' | b'+')
-                    {
-                        return true;
-                    }
-                    from = end;
-                }
-                false
-            };
-            if whole.contains("/javascript") || has_name("/js")
-                || whole.contains("/openaction") || has_name("/aa")
-                || whole.contains("/launch") || whole.contains("<script")
+            // item 43: script no texto cru (forma escapada
+            // inclusive) E dentro de stream FlateDecode
+            if pdf_script_found(b)
+                || pdf_compressed_stream_script(b)
             {
                 return bad("PDF com script/ação automática foi recusado.");
             }
             // trailer (xref clássico) ou /XRef (xref stream)
-            if !before.contains("trailer") && !whole.contains("/xref") {
+            if !before.contains("trailer")
+                && !pdf_has_name(&pdf_normalized(b), b"/xref")
+            {
                 return bad("PDF sem trailer/índice foi recusado.");
             }
             Ok(())
@@ -4170,6 +4359,62 @@ fn device_identity_tombstoned(data: &PersistedData, user_id: &str) -> bool {
     data.device_secret_tombstones.iter().any(|t| t == &hash)
 }
 
+/// Item 16: reset do dono grava lapide + janela vinculada ao
+/// apelido. Sem isto, quem conhece o user_id publico + a senha
+/// reivindicava a identidade antes da vitima (inclusive com
+/// outro apelido), sem prazo nenhum.
+fn grant_device_reclaim(
+    data: &mut PersistedData,
+    user_id: &str,
+    name: &str,
+    now: i64,
+) {
+    if !valid_user_id(user_id) {
+        return;
+    }
+    let hash = device_secret_hash(user_id);
+    if !data.device_secret_tombstones.contains(&hash) {
+        data.device_secret_tombstones.push(hash.clone());
+        while data.device_secret_tombstones.len()
+            > MAX_DEVICE_TOMBSTONES
+        {
+            data.device_secret_tombstones.remove(0);
+        }
+    }
+    data.device_reclaim_grants.insert(hash, DeviceReclaimGrant {
+        name_key: profile_key(name),
+        expires_at_ms: now + PIN_FIRST_GRANT_TTL_MS,
+    });
+}
+
+/// Item 16: a reivindicacao pos-reset vale agora p/ este
+/// apelido? Janela vencida ou apelido diferente = nao (a
+/// lapide continua barrando; dono reseta de novo p/ reabrir).
+fn device_reclaim_allowed(
+    data: &PersistedData,
+    user_id: &str,
+    name: &str,
+    now: i64,
+) -> bool {
+    data.device_reclaim_grants
+        .get(&device_secret_hash(user_id))
+        .map(|g| g.expires_at_ms > now
+            && g.name_key == profile_key(name))
+        .unwrap_or(false)
+}
+
+/// Item 16: user_id com lapide E sem concessao valida p/ este
+/// apelido nao e reivindicavel (entra com identidade nova).
+fn device_claim_blocked(
+    data: &PersistedData,
+    user_id: &str,
+    name: &str,
+    now: i64,
+) -> bool {
+    device_identity_tombstoned(data, user_id)
+        && !device_reclaim_allowed(data, user_id, name, now)
+}
+
 /// Registra o hash de um segredo recém-emitido, com teto: acima dele,
 /// sai o aparelho parado há mais tempo (ele recebe identidade nova na
 /// próxima entrada; nada é apagado além do registro do segredo).
@@ -4195,8 +4440,10 @@ fn store_device_secret(data: &mut PersistedData, user_id: &str, token: &str, now
         }
     }
     // reivindicou de verdade (dono resetou etc.): lápide sai
+    // junto da concessao de reivindicacao (item 16)
     let own = device_secret_hash(user_id);
     data.device_secret_tombstones.retain(|t| t != &own);
+    data.device_reclaim_grants.remove(&own);
     data.device_secrets.insert(
         user_id.to_string(),
         DeviceSecret {
@@ -5586,12 +5833,17 @@ fn can_set_first_pin(
     // com segredo provado consome. Expirada nao vale mesmo com a
     // flag legada ainda ligada (a poda limpa as duas juntas).
     if let Some(grant) = data.pin_first_grants.get(&key) {
-        return grant.expires_at_ms > now_ms()
-            && (grant.user_ids.is_empty()
+        if grant.expires_at_ms > now_ms() {
+            return grant.user_ids.is_empty()
                 || (device_verified
-                    && grant.user_ids.iter().any(|id| id == user_id)));
-    }
-    if data.profiles.get(&key).map(|p| p.pin_first_allowed).unwrap_or(false) {
+                    && grant.user_ids.iter().any(|id| id == user_id));
+        }
+        // item 42: concessao EXPIRADA nao bloqueia o fallback
+        // (apelido novo / aparelho mais antigo) ate a poda
+        // limpar — ela so nao vale mais como liberacao, e a
+        // flag legada ligada por ela tambem nao (senao expirar
+        // reabriria a janela sem vinculo p/ qualquer aparelho).
+    } else if data.profiles.get(&key).map(|p| p.pin_first_allowed).unwrap_or(false) {
         // flag legada sem concessao (data.json antigo e migrado na
         // subida p/ concessao com prazo; aqui so resta dado em
         // memoria/teste) — comportamento anterior
@@ -7487,6 +7739,7 @@ fn default_data() -> PersistedData {
         uploads_total_files: 0,
         device_secret_tombstones: Vec::new(),
         pin_first_grants: HashMap::new(),
+        device_reclaim_grants: HashMap::new(),
     }
 }
 
@@ -7535,12 +7788,85 @@ fn salvage_lost_fields(
     }
 }
 
+/// Item 15: nomes (caminho) dos campos de `input` que somem no
+/// round-trip, p/ o aviso dizer O QUE caiu, nao so quantos.
+fn salvage_lost_field_names(
+    input: &serde_json::Value,
+    output: &serde_json::Value,
+    prefix: &str,
+    out: &mut Vec<String>,
+) {
+    if out.len() >= 20 {
+        return;
+    }
+    match (input, output) {
+        (serde_json::Value::Object(inp),
+         serde_json::Value::Object(out_map)) => {
+            for (k, v) in inp {
+                match out_map.get(k) {
+                    Some(o) => {
+                        let path = if prefix.is_empty() {
+                            k.clone()
+                        } else {
+                            format!("{}.{}", prefix, k)
+                        };
+                        salvage_lost_field_names(v, o, &path, out);
+                    }
+                    None if salvage_emptyish(v) => {}
+                    None => {
+                        let clean: String = k.chars()
+                            .filter(|c| !c.is_control()).take(64)
+                            .collect();
+                        out.push(if prefix.is_empty() {
+                            clean
+                        } else {
+                            format!("{}.{}", prefix, clean)
+                        });
+                    }
+                }
+                if out.len() >= 20 {
+                    return;
+                }
+            }
+        }
+        (serde_json::Value::Array(inp),
+         serde_json::Value::Array(out_arr))
+            if inp.len() == out_arr.len() =>
+        {
+            for (a, b) in inp.iter().zip(out_arr.iter()) {
+                salvage_lost_field_names(a, b, prefix, out);
+                if out.len() >= 20 {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Item 15: quantos campos desconhecidos um valor que parseia
+/// perderia na proxima gravacao (round-trip de serializacao).
+fn salvage_unknown_count<T: serde::de::DeserializeOwned + Serialize>(
+    v: &serde_json::Value,
+) -> usize {
+    match T::deserialize(v) {
+        Ok(parsed) => {
+            let out = serde_json::to_value(&parsed)
+                .unwrap_or(serde_json::Value::Null);
+            salvage_lost_fields(v, &out)
+        }
+        Err(_) => 0,
+    }
+}
+
 fn salvage_struct_value<T: serde::de::DeserializeOwned + Serialize>(
     v: &serde_json::Value,
     base: serde_json::Value,
 ) -> Option<(serde_json::Value, usize)> {
     if T::deserialize(v).is_ok() {
-        return Some((v.clone(), 0));
+        // item 15: parseia mas pode ter campo desconhecido
+        // aninhado — conta, p/ quem chama preservar/avisar
+        return Some((v.clone(), salvage_unknown_count::<T>(v)));
     }
     let obj = v.as_object()?;
     let mut out = base.as_object()?.clone();
@@ -7606,6 +7932,40 @@ fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
     // clone do objeto + clone p/ from_value, mesmo com o arquivo
     // perfeito). Só arquivo com campo incompatível paga o salvage.
     if let Ok(data) = serde_json::from_str::<PersistedData>(text) {
+        // Item 15: o caminho rapido aceitava campo futuro
+        // ANINHADO (dentro de canal/perfil/mensagem) em silencio
+        // e ele sumia na proxima gravacao, sem aviso nem
+        // .corrompido-*. Round-trip na subida (uma vez): campo
+        // que nao volta na serializacao entra em `dropped` e
+        // load_data preserva o original e avisa. Teto de
+        // tamanho: montar a arvore Value de um arquivo gigante
+        // (adulterado, perto dos 512 MiB) custaria memoria demais
+        // na subida — acima dele, so o topo e conferido (via
+        // deny_unknown_fields, que derruba p/ o salvage); o
+        // aninhado de arquivo gigante continua sem aviso.
+        const ROUND_TRIP_MAX_BYTES: usize = 64 * 1024 * 1024;
+        if text.len() <= ROUND_TRIP_MAX_BYTES {
+            if let (Ok(input), Ok(output)) = (
+                serde_json::from_str::<serde_json::Value>(text),
+                serde_json::to_value(&data),
+            ) {
+                let lost = salvage_lost_fields(&input, &output);
+                if lost > 0 {
+                    let mut names = Vec::new();
+                    salvage_lost_field_names(
+                        &input, &output, "", &mut names);
+                    return Some((data, vec![format!(
+                        "campos desconhecidos: {}{}",
+                        names.join(", "),
+                        if lost > names.len() {
+                            format!(" (+{} outros)",
+                                    lost - names.len())
+                        } else {
+                            String::new()
+                        })]));
+                }
+            }
+        }
         return Some((data, Vec::new()));
     }
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
@@ -7620,6 +7980,13 @@ fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
         ($name:literal, $ty:ty) => {
             if let Some(v) = obj.remove($name) {
                 if <Vec<$ty>>::deserialize(&v).is_ok() {
+                    // item 15: campo desconhecido aninhado conta
+                    let lost = salvage_unknown_count::<Vec<$ty>>(&v);
+                    if lost > 0 {
+                        dropped.push(format!(
+                            "{} ({} campos desconhecidos)",
+                            $name, lost));
+                    }
                     cleaned.insert($name.to_string(), v);
                 } else if let Some(arr) = v.as_array() {
                     let mut kept = Vec::new();
@@ -7643,6 +8010,13 @@ fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
         ($name:literal, $ty:ty) => {
             if let Some(v) = obj.remove($name) {
                 if <HashMap<String, $ty>>::deserialize(&v).is_ok() {
+                    let lost = salvage_unknown_count::<
+                        HashMap<String, $ty>>(&v);
+                    if lost > 0 {
+                        dropped.push(format!(
+                            "{} ({} campos desconhecidos)",
+                            $name, lost));
+                    }
                     cleaned.insert($name.to_string(), v);
                 } else if let Some(map) = v.as_object() {
                     let mut kept = serde_json::Map::new();
@@ -7667,6 +8041,13 @@ fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
         ($name:literal, $ty:ty, $base:expr) => {
             if let Some(v) = obj.remove($name) {
                 if <HashMap<String, Vec<$ty>>>::deserialize(&v).is_ok() {
+                    let lost = salvage_unknown_count::<
+                        HashMap<String, Vec<$ty>>>(&v);
+                    if lost > 0 {
+                        dropped.push(format!(
+                            "{} ({} campos desconhecidos)",
+                            $name, lost));
+                    }
                     cleaned.insert($name.to_string(), v);
                 } else if let Some(map) = v.as_object() {
                     let mut kept = serde_json::Map::new();
@@ -7744,6 +8125,12 @@ fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
     // DMs: conversa a conversa, mensagem a mensagem dentro dela
     if let Some(v) = obj.remove("dms") {
         if <HashMap<String, DmConversation>>::deserialize(&v).is_ok() {
+            let lost = salvage_unknown_count::<
+                HashMap<String, DmConversation>>(&v);
+            if lost > 0 {
+                dropped.push(format!(
+                    "dms ({} campos desconhecidos)", lost));
+            }
             cleaned.insert("dms".to_string(), v);
         } else if let serde_json::Value::Object(map) = v {
             let mut kept = serde_json::Map::new();
@@ -7785,6 +8172,12 @@ fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
     // uploads: UploadMeta sem Default — base manual, essencial exigido
     if let Some(v) = obj.remove("uploads") {
         if <HashMap<String, UploadMeta>>::deserialize(&v).is_ok() {
+            let lost = salvage_unknown_count::<
+                HashMap<String, UploadMeta>>(&v);
+            if lost > 0 {
+                dropped.push(format!(
+                    "uploads ({} campos desconhecidos)", lost));
+            }
             cleaned.insert("uploads".to_string(), v);
         } else if let serde_json::Value::Object(map) = v {
             let mut kept = serde_json::Map::new();
@@ -7853,6 +8246,7 @@ fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
     salvage_plain!("uploads_total_files", u64);
     salvage_plain!("device_secret_tombstones", Vec<String>);
     salvage_map_struct!("pin_first_grants", PinFirstGrant);
+    salvage_map_struct!("device_reclaim_grants", DeviceReclaimGrant);
     // Item 22 (pós-2.29.0): o que sobrou no objeto é campo que
     // esta versão não conhece — antes sumia em silêncio na
     // próxima gravação. Agora entra no relatório de descartados:
@@ -8195,6 +8589,11 @@ fn estimated_data_bytes(data: &PersistedData) -> usize {
             json_string_bytes(key) + 96
                 + json_string_list_bytes(&grant.user_ids));
     }
+    for (key, grant) in &data.device_reclaim_grants {
+        total = total.saturating_add(
+            json_string_bytes(key) + 96
+                + json_string_bytes(&grant.name_key));
+    }
     for (key, p) in &data.notify_prefs {
         total = total.saturating_add(
             json_string_bytes(key) + 128
@@ -8353,6 +8752,69 @@ fn prune_data_to_budget(
     }
     (true, pruned_attachments)
 }
+/// Item 39: upload legado sem contexto fazia cada download
+/// (e cada Range) varrer TODO o historico sob a trava de
+/// dados. Backfill unico na subida: quem referencia o anexo
+/// (mensagem de canal, DM, avatar/banner de perfil) vira o
+/// contexto gravado; download passa a consultar so aquele
+/// canal/conversa/perfil. Sem referencia, fica sem contexto
+/// (so quem subiu/dono baixa, como antes).
+fn backfill_legacy_upload_contexts(data: &mut PersistedData) -> bool {
+    let needed: HashSet<String> = data.uploads.values()
+        .filter(|m| m.context_kind.is_empty()
+            || (matches!(m.context_kind.as_str(), "avatar" | "banner")
+                && m.context_id.is_empty()))
+        .map(|m| m.id.clone()).collect();
+    if needed.is_empty() {
+        return false;
+    }
+    let mut found: HashMap<String, (String, String)> = HashMap::new();
+    for (channel_id, list) in &data.messages {
+        for m in list {
+            if let Some(a) = &m.attachment {
+                if needed.contains(&a.id) && !found.contains_key(&a.id) {
+                    found.insert(a.id.clone(),
+                        ("channel".to_string(), channel_id.clone()));
+                }
+            }
+        }
+    }
+    for (key, conv) in &data.dms {
+        for m in &conv.messages {
+            if let Some(a) = &m.attachment {
+                if needed.contains(&a.id) && !found.contains_key(&a.id) {
+                    found.insert(a.id.clone(),
+                        ("dm".to_string(), key.clone()));
+                }
+            }
+        }
+    }
+    for (key, p) in &data.profiles {
+        for (kind, url) in [("avatar", &p.avatar),
+                            ("banner", &p.banner)] {
+            if let Some(id) = url.as_deref()
+                .and_then(|u| u.strip_prefix("/uploads/"))
+            {
+                if needed.contains(id) && !found.contains_key(id) {
+                    found.insert(id.to_string(),
+                        (kind.to_string(), key.clone()));
+                }
+            }
+        }
+    }
+    let mut changed = false;
+    for (id, (kind, context)) in found {
+        if let Some(m) = data.uploads.get_mut(&id) {
+            if m.context_kind != kind || m.context_id != context {
+                m.context_kind = kind;
+                m.context_id = context;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
     let mut changed = false;
     // item 17: anexos de mensagens podadas na normalização
@@ -8682,6 +9144,28 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
             changed = true;
         }
     }
+    {
+        // item 16: concessao de reivindicacao saneada — chave
+        // hash, apelido canonico, prazo no maximo uma janela,
+        // vencida sai (lapide fica)
+        let cap = now + PIN_FIRST_GRANT_TTL_MS;
+        let before = data.device_reclaim_grants.len();
+        data.device_reclaim_grants.retain(|k, g| {
+            if !valid_sha256_hex_hash(k) || g.expires_at_ms <= now {
+                return false;
+            }
+            if g.expires_at_ms > cap {
+                g.expires_at_ms = cap;
+            }
+            let key = profile_key(&g.name_key);
+            if key.is_empty() {
+                return false;
+            }
+            g.name_key = key;
+            true
+        });
+        changed |= data.device_reclaim_grants.len() != before;
+    }
     rekey!(data.push_subs);
     rekey!(data.timeouts);
     for t in data.timeouts.values_mut() {
@@ -8952,6 +9436,8 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
             }
             changed = true;
         }
+        // item 39: contexto de legado resolvido uma vez aqui
+        changed |= backfill_legacy_upload_contexts(data);
         if !pruned_attachment_ids.is_empty() {
             let removed = take_unreferenced_uploads(data, &pruned_attachment_ids);
             if !removed.is_empty() {
@@ -10443,7 +10929,26 @@ async fn broadcast_presence(state: &SharedState) {
     }
     broadcast_presence_now(state).await;
 }
+/// Item 21: mudanca de sala sensivel (move p/ AFK/restrita,
+/// desconectar da voz) nao espera o coalesce de 150ms — nesse
+/// intervalo o cliente antigo continuava negociando midia/
+/// previa com quem ja saiu da sala. Presenca imediata e o
+/// relogio do coalesce recomeca daqui.
+async fn broadcast_presence_immediate(state: &SharedState) {
+    {
+        let mut slot = lock_std(&state.presence_coalesce);
+        slot.0 = now_ms();
+    }
+    broadcast_presence_now(state).await;
+}
 async fn broadcast_presence_now(state: &SharedState) {
+    // item 40: snapshot+montagem+entrega serializados — sem
+    // isto, dois broadcasts concorrentes podiam entregar o
+    // snapshot VELHO depois do novo (sem sequencia no
+    // protocolo p/ o cliente descartar). Quem pega a trava
+    // depois monta o snapshot depois: ordem de entrega =
+    // ordem dos snapshots, por destinatario.
+    let _presence_guard = state.presence_broadcast_lock.lock().await;
     // permissões/timeout frescos na presença (cargo pode ter mudado)
     refresh_presence_permissions(state).await;
     let data = { ChannelAccess::from_data(&*state.data.lock().await) };
@@ -10779,7 +11284,8 @@ async fn enforce_voice_access(state: &SharedState) {
         }).to_string());
     }
     if !removed.is_empty() {
-        broadcast_presence(state).await;
+        // item 21: saiu de sala restrita — presenca imediata
+        broadcast_presence_immediate(state).await;
     }
 }
 
@@ -11188,7 +11694,8 @@ async fn afk_watch_loop(state: SharedState) {
                 detail: format!("mudo por {} -> {}", afk_minutes_label(minutes), afk_name),
             }).await;
         }
-        broadcast_presence(&state).await;
+        // item 21: caiu p/ AFK — presenca imediata, sem coalesce
+        broadcast_presence_immediate(&state).await;
     }
 }
 
@@ -11623,6 +12130,14 @@ fn prune_persisted_maps(data: &mut PersistedData, now: i64) -> bool {
             changed = true;
         }
     }
+    // item 16: concessao de reivindicacao vencida sai (a
+    // lapide fica: identidade nao volta a ser reivindicavel)
+    {
+        let before = data.device_reclaim_grants.len();
+        data.device_reclaim_grants
+            .retain(|_, g| g.expires_at_ms > now);
+        changed |= data.device_reclaim_grants.len() != before;
+    }
     // castigos vencidos não precisam morar no arquivo
     let before = data.timeouts.len();
     data.timeouts.retain(|_, t| t.until_ms > now);
@@ -11851,6 +12366,7 @@ fn sanitize_backup_copy(copy: &mut PersistedData) {
     copy.device_secrets.clear(); // hash de segredo de aparelho não vai no backup
     copy.device_secret_tombstones.clear(); // lápides também não (45)
     copy.pin_first_grants.clear(); // concessão de código não vai (item 3)
+    copy.device_reclaim_grants.clear(); // idem reivindicacao (item 16)
     copy.notify_prefs.clear(); // quem silenciou quem é assunto de cada um (2.7.0)
     copy.invites.clear(); // convites (hash/código) nunca vão no backup (2.8.0)
     copy.uploads_total_bytes = 0; // contador é medida local (item 43)
@@ -14178,6 +14694,7 @@ async fn build_admin_snapshot(
             uploads_total_files: data.uploads_total_files,
             device_secret_tombstones: Vec::new(),
             pin_first_grants: HashMap::new(),
+            device_reclaim_grants: HashMap::new(),
         };
         let device_secret_ids: HashSet<String> = if requester_is_owner {
             data.device_secrets.keys().cloned().collect()
@@ -17474,6 +17991,15 @@ async fn reserve_upload_rate(state: &SharedState, name: &str, ip: &str) -> Optio
         entries.retain(|t| now - *t < 60_000);
         !entries.is_empty()
     });
+    // item 1: agregado do IP alem do teto por apelido+IP —
+    // trocar de apelido no mesmo IP nao multiplica o teto
+    let ip_suffix = format!("\n{}", ip);
+    let ip_total: usize = log.iter()
+        .filter(|(k, _)| k.ends_with(&ip_suffix))
+        .map(|(_, entries)| entries.len()).sum();
+    if ip_total >= MAX_UPLOADS_PER_IP_MINUTE {
+        return None;
+    }
     let entries = log.entry(upload_rate_key(name, ip)).or_default();
     if entries.len() >= MAX_UPLOADS_PER_MINUTE {
         return None;
@@ -19206,6 +19732,71 @@ fn event_rate_ok(
     true
 }
 
+/// Item 1: o mesmo teto de categoria, agregado por IP (6x o de
+/// uma sessao). Consome so se couber; mapa podado na janela p/
+/// IP inventado nao acumular entrada eterna.
+fn ip_event_rate_ok(
+    rates: &mut HashMap<String,
+        HashMap<&'static str, std::collections::VecDeque<i64>>>,
+    ip: &str,
+    event: &str,
+    now: i64,
+) -> bool {
+    if rates.len() > 512 {
+        rates.retain(|_, cats| {
+            cats.retain(|_, slot| {
+                slot.retain(|t| now - *t < EVENT_RATE_WINDOW_MS);
+                !slot.is_empty()
+            });
+            !cats.is_empty()
+        });
+    }
+    let (category, limit) = event_rate_limit(event);
+    let slot = rates.entry(ip.to_string()).or_default()
+        .entry(category).or_default();
+    while slot.front()
+        .map(|t| now - *t >= EVENT_RATE_WINDOW_MS)
+        .unwrap_or(false)
+    {
+        slot.pop_front();
+    }
+    if (slot.len() as u32) >= limit * IP_EVENT_RATE_MULTIPLIER {
+        return false;
+    }
+    slot.push_back(now);
+    true
+}
+
+/// Item 1: reserva tentativa de mensagem (canal/DM) no teto
+/// agregado do IP. Reserva no cheque (atomico sob a trava):
+/// rajada paralela de 48 sessoes nao passa toda entre o cheque
+/// e o post; tentativa barrada depois (automod/castigo) consome
+/// a vaga, como ja acontece no teto de upload pos-leitura.
+fn ip_msg_reserve(
+    log: &mut HashMap<String, std::collections::VecDeque<i64>>,
+    ip: &str,
+    now: i64,
+) -> bool {
+    if log.len() > 512 {
+        log.retain(|_, slot| {
+            slot.retain(|t| now - *t < MSG_IP_WINDOW_MS);
+            !slot.is_empty()
+        });
+    }
+    let slot = log.entry(ip.to_string()).or_default();
+    while slot.front()
+        .map(|t| now - *t >= MSG_IP_WINDOW_MS)
+        .unwrap_or(false)
+    {
+        slot.pop_front();
+    }
+    if slot.len() >= MAX_MSGS_PER_IP_WINDOW {
+        return false;
+    }
+    slot.push_back(now);
+    true
+}
+
 /// Decisão da guarda de quadros (item 2, pós-2.23.0).
 #[derive(Debug, PartialEq, Eq)]
 enum FrameDecision {
@@ -19591,8 +20182,13 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String, user_a
                         FrameDecision::Drop => continue,
                         FrameDecision::Close => break,
                     }
+                    // item 1: teto da sessao E teto agregado do
+                    // IP (dono provado nao consome o do IP)
                     let rate_limited = !event_rate_ok(
-                        &mut session.event_rates, event_name, now_ms());
+                        &mut session.event_rates, event_name, now_ms())
+                        || (!session.is_owner && !ip_event_rate_ok(
+                            &mut lock_std(&state2.ip_event_rates),
+                            &session.ip, event_name, now_ms()));
                     if !rate_limited {
                         // sinal de vida: texto dentro do teto e do
                         // rate-limit (item 2). Quem está na tela de
@@ -19925,6 +20521,54 @@ async fn moderation_block_excerpt(
     Ok(())
 }
 
+/// Item 41: automod proporcional p/ campo curto publico (bio,
+/// atividade, jogo, nome de canal/categoria, topico) — antes so
+/// mensagem/DM passavam pelo automod e o resto era vitrine
+/// permanente da palavra proibida/link. Palavras valem em
+/// todos; regra de link so onde o campo e presenca efemera
+/// (atividade/jogo) — bio com link de rede social e uso
+/// legitimo e nome/topico nao sao vetor de link. Dono isento,
+/// moderador nao (igual ao conteudo). Modo "log" registra e
+/// deixa passar; "delete" barra a mudanca. Some = erro p/
+/// mostrar (nada foi aplicado).
+async fn automod_short_field_block(
+    state: &SharedState,
+    s: &Session,
+    field: &str,
+    text: &str,
+    check_links: bool,
+) -> Option<String> {
+    if s.is_owner || text.trim().is_empty() {
+        return None;
+    }
+    let automod = automod_settings(state).await;
+    let has_role = {
+        let data = state.data.lock().await;
+        role_of(&data, &s.name).is_some()
+            && nickname_has_pin(&data, &s.name)
+    };
+    let reason = automod_violation_prepared(
+        &automod, text, has_role || !check_links)?;
+    let excerpt: String = text.chars().take(120).collect();
+    record_automod_action(state, OwnerLogEntry {
+        id: Uuid::new_v4().to_string(),
+        timestamp: now_ms(),
+        actor: "Automod".to_string(),
+        actor_user_id: String::new(),
+        action: "automod_block".to_string(),
+        target_name: s.name.clone(),
+        target_user_id: s.user_id.clone(),
+        detail: format!("{} ({}): \"{}\"", reason, field, excerpt),
+    }).await;
+    if automod.action == "log" {
+        None
+    } else {
+        Some(format!(
+            "🤖 Automod barrou {} ({}). Nada foi salvo.",
+            field, reason))
+    }
+}
+
 /// Etapa C (44): quem está com regras pendentes ou de castigo não
 /// participa — vale para editar, reagir, fixar, YouTube e criar
 /// canal, igual já valia para postar. Dono nunca é barrado.
@@ -19965,6 +20609,29 @@ fn media_signal_blocked(
     in_afk_room: bool,
 ) -> bool {
     !is_owner && (timed_out || in_afk_room)
+}
+
+/// Item 21: midia (sinal/previa) nao flui de/para sala AFK nem
+/// sala restrita que a pessoa nao pode ver (movida p/ la sem
+/// acesso, ou a sala virou privada com ela dentro). Sala de
+/// chamada DM nao e canal: so AFK nao se aplica a ela.
+fn room_media_blocked(
+    data: &PersistedData,
+    room: &str,
+    name: &str,
+    is_owner: bool,
+) -> bool {
+    if room.starts_with("call:") {
+        return false;
+    }
+    if is_afk_room(data, room) {
+        return true;
+    }
+    match data.channels.iter().find(|c| c.id == room) {
+        Some(ch) => ch.kind != "voice"
+            || !can_view_channel(data, ch, name, is_owner),
+        None => true,
+    }
 }
 /// Está de castigo agora? (só castigo, sem regras pendentes)
 async fn session_timed_out(state: &SharedState, s: &Session) -> bool {
@@ -20922,8 +21589,10 @@ async fn handle_event(
                 .map(|d| d.hash.clone());
             let decision =
                 decide_device_identity(stored.as_deref(), &presented_secret);
+            // item 16: lapide com concessao valida p/ este
+            // apelido reivindica; sem ela, identidade nova
             let tombstoned = decision == DeviceIdentity::Claim
-                && device_identity_tombstoned(&data, &user_id);
+                && device_claim_blocked(&data, &user_id, &name, now);
             match decision {
                 DeviceIdentity::Verified => {
                     (user_id, None, false, decision, false)
@@ -21414,7 +22083,8 @@ async fn handle_event(
                     stored_now.as_deref(), &presented_secret);
                 let tombstoned_now =
                     decision_now == DeviceIdentity::Claim
-                        && device_identity_tombstoned(&data, &presented_user_id);
+                        && device_claim_blocked(
+                            &data, &presented_user_id, &s.name, now_ms());
                 // item 4: pin_hash do commit tem que ser o mesmo
                 // que foi conferido no começo do hello (migração de
                 // formato já atualizou hello_pin_hash)
@@ -21927,6 +22597,15 @@ async fn handle_event(
             if s.recent_msgs.len() >= 12 {
                 send_direct(state, &s.client_id, err_json_restore(
                     "Calma aí! Muitas mensagens seguidas.", restore()));
+                return true;
+            }
+            // item 1: teto agregado do IP (48 sessoes nao somam
+            // 48x o teto da sessao); dono nao consome
+            if !s.is_owner && !ip_msg_reserve(
+                &mut lock_std(&state.ip_msg_log), &s.ip, now)
+            {
+                send_direct(state, &s.client_id, err_json_restore(
+                    "Calma aí! Muitas mensagens seguidas desta rede.", restore()));
                 return true;
             }
             if s.rules_pending.load(Ordering::Relaxed) {
@@ -22745,6 +23424,13 @@ async fn handle_event(
                     return true;
                 }
             };
+            // item 41: nome curto de canal passa pelo automod
+            if let Some(msg) = automod_short_field_block(
+                state, s, "o nome do canal", &name, false).await
+            {
+                send_direct(state, &s.client_id, err_json(&msg));
+                return true;
+            }
             let mut data = state.data.lock().await;
             if session_commit_revoked(state, &data, s) {
                 return false;
@@ -22797,13 +23483,20 @@ async fn handle_event(
                     entries.retain(|t| now - *t < 3_600_000);
                     !entries.is_empty()
                 });
+                // item 1: agregado do IP (chave propria no
+                // mesmo log) alem do teto por apelido
+                let ip_key = format!("\u{1}ip\n{}", s.ip);
+                let ip_total = log.get(&ip_key)
+                    .map(|e| e.len()).unwrap_or(0);
                 let entries = log.entry(profile_key(&s.name)).or_default();
-                if entries.len() >= MAX_CHANNEL_CREATES_PER_HOUR {
+                if entries.len() >= MAX_CHANNEL_CREATES_PER_HOUR
+                    || ip_total >= MAX_CHANNEL_CREATES_PER_IP_HOUR {
                     send_direct(state, &s.client_id, err_json(
                         "Muitos canais criados seguidos. Espere um pouco e tente de novo."));
                     return true;
                 }
                 entries.push(now);
+                log.entry(ip_key).or_default().push(now);
             }
             let position = next_channel_position(&data, kind, category_id.as_deref());
             let mut channel = Channel {
@@ -23370,6 +24063,10 @@ async fn handle_event(
             if participation_block(state, s, "transmitir").await.is_some() {
                 return true;
             }
+            // item 21: dados -> clientes segurados ate a
+            // entrega; movido p/ AFK/restrita no meio nao
+            // manda previa da sala velha nem p/ a nova
+            let data = state.data.lock().await;
             let clients = state.clients.lock().await;
             let me = clients.get(&s.client_id);
             let (room, ok) = match me {
@@ -23381,6 +24078,9 @@ async fn handle_event(
                 return true;
             }
             let room = match room { Some(r) => r, None => return true };
+            if room_media_blocked(&data, &room, &s.name, s.is_owner) {
+                return true;
+            }
             // Etapa C (42): teto por SALA também — vários
             // transmissores floodando prévia não amplificam sem fim
             {
@@ -23409,6 +24109,14 @@ async fn handle_event(
                 if c.presence.id == s.client_id { continue; }
                 if c.presence.voice_channel.as_deref() != Some(room.as_str()) { continue; }
                 if c.presence.watching.contains(&s.client_id) { continue; }
+                // item 21: ocupante sem acesso a sala restrita
+                // nao recebe previa dela
+                if room_media_blocked(
+                    &data, &room, &c.presence.name,
+                    c.presence.is_owner)
+                {
+                    continue;
+                }
                 let _ = c.sender().enqueue(payload.clone());
             }
         }
@@ -23465,7 +24173,11 @@ async fn handle_event(
             if my_chan.is_some() && my_chan == target_chan {
                 // reconfere as salas no instante da entrega: quem
                 // trocou de sala/caiu no meio não recebe sinal da
-                // sala velha
+                // sala velha. Item 21: dados -> clientes e AFK/
+                // restrita reconferidos aqui — sala que virou
+                // AFK/privada (ou alvo movido sem acesso) entre o
+                // cheque acima e a entrega nao recebe o sinal.
+                let data = state.data.lock().await;
                 let clients = state.clients.lock().await;
                 let still_same = clients.get(&s.client_id)
                         .and_then(|c| c.presence.voice_channel.as_ref())
@@ -23473,7 +24185,13 @@ async fn handle_event(
                     && clients.get(to)
                         .and_then(|c| c.presence.voice_channel.as_ref())
                         == target_chan.as_ref();
-                if !still_same {
+                let room = my_chan.as_deref().unwrap_or("");
+                let media_blocked = room_media_blocked(
+                        &data, room, &s.name, s.is_owner)
+                    || clients.get(to).map(|c| room_media_blocked(
+                        &data, room, &c.presence.name,
+                        c.presence.is_owner)).unwrap_or(true);
+                if !still_same || media_blocked {
                     return true;
                 }
                 let target = clients.get(to);
@@ -23777,6 +24495,43 @@ async fn handle_event(
             if let Some(msg) = participation_block(state, s, "mudar o perfil").await {
                 send_direct(state, &s.client_id, err_json(&msg));
                 return true;
+            }
+            // item 41: bio/atividade novas passam pelo automod
+            // (valor igual ao atual nao re-barra: palavra que
+            // entrou na lista depois nao tranca o resto do perfil)
+            {
+                let current = {
+                    let data = state.data.lock().await;
+                    data.profiles.get(&profile_key(&s.name))
+                        .map(|p| (p.activity.clone(), p.bio.clone()))
+                        .unwrap_or_default()
+                };
+                if let Some(activity) = v.get("activity")
+                    .and_then(|x| x.as_str()).map(sanitize_activity)
+                {
+                    if activity != current.0 {
+                        if let Some(msg) = automod_short_field_block(
+                            state, s, "a atividade", &activity, true).await
+                        {
+                            send_direct(state, &s.client_id,
+                                err_json(&msg));
+                            return true;
+                        }
+                    }
+                }
+                if let Some(bio) = v.get("bio")
+                    .and_then(|x| x.as_str()).map(sanitize_bio)
+                {
+                    if bio != current.1 {
+                        if let Some(msg) = automod_short_field_block(
+                            state, s, "a bio", &bio, false).await
+                        {
+                            send_direct(state, &s.client_id,
+                                err_json(&msg));
+                            return true;
+                        }
+                    }
+                }
             }
             let (profile, cleared_urls, changed) = {
                 let mut data = state.data.lock().await;
@@ -24276,6 +25031,15 @@ async fn handle_event(
             if s.recent_msgs.len() >= 12 {
                 send_direct(state, &s.client_id, err_json_restore(
                     "Calma aí! Muitas mensagens seguidas.", restore()));
+                return true;
+            }
+            // item 1: teto agregado do IP (48 sessoes nao somam
+            // 48x o teto da sessao); dono nao consome
+            if !s.is_owner && !ip_msg_reserve(
+                &mut lock_std(&state.ip_msg_log), &s.ip, now)
+            {
+                send_direct(state, &s.client_id, err_json_restore(
+                    "Calma aí! Muitas mensagens seguidas desta rede.", restore()));
                 return true;
             }
             let to = match sanitize_name(raw_to) {
@@ -24901,6 +25665,14 @@ async fn handle_event(
                 .trim().chars().filter(|c| !c.is_control())
                 .take(MAX_GAME_NAME).collect();
             let game = game.trim().to_string();
+            // item 41: nome do jogo e presenca publica — automod
+            // (palavra/link); barrado nao aplica nem avisa em
+            // rajada (o cliente reenvia sozinho)
+            if automod_short_field_block(
+                state, s, "o jogo", &game, true).await.is_some()
+            {
+                return true;
+            }
             let changed = {
                 let mut clients = state.clients.lock().await;
                 match clients.get_mut(&s.client_id) {
@@ -25855,9 +26627,37 @@ async fn handle_event(
                                 // item 14: hierarquia/visibilidade/
                                 // destino reconferidos no commit, com
                                 // o alvo e as salas de agora
+                                // item 21: destino reconferido no
+                                // commit TAMBEM p/ o dono — sala
+                                // apagada/virou privada (sem acesso
+                                // do alvo) entre o cheque inicial e
+                                // a aplicacao nao recebe a pessoa
+                                let dest_refusal: Option<String> =
+                                    if action == "move" {
+                                        match commit_data.channels
+                                            .iter()
+                                            .find(|c| c.id == dest)
+                                        {
+                                            Some(ch)
+                                                if ch.kind == "voice"
+                                                && (!ch.private
+                                                    || can_view_channel(
+                                                        &commit_data,
+                                                        ch,
+                                                        &target_name,
+                                                        target_owner)) =>
+                                                None,
+                                            Some(ch)
+                                                if ch.kind == "voice" =>
+                                                Some("Essa sala é privada e a pessoa não tem cargo autorizado para entrar nela.".to_string()),
+                                            _ => Some("Canal de voz de destino inválido.".to_string()),
+                                        }
+                                    } else {
+                                        None
+                                    };
                                 let commit_refusal: Option<String> =
                                     if s.is_owner {
-                                        None
+                                        dest_refusal
                                     } else {
                                         let invisible = |room: &str| {
                                             commit_data.channels.iter()
@@ -26064,7 +26864,13 @@ async fn handle_event(
                     if let Some(room) = call_room_to_end {
                         end_dm_call_room(state, &room, "encerrada").await;
                     }
-                    broadcast_presence(state).await;
+                    // item 21: move/desconectar da voz nao espera
+                    // o coalesce (midia/previa da sala velha)
+                    if matches!(action, "move" | "disconnect_voice") {
+                        broadcast_presence_immediate(state).await;
+                    } else {
+                        broadcast_presence(state).await;
+                    }
                 }
                 "delete_channel" => {
                     let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
@@ -26178,6 +26984,12 @@ async fn handle_event(
                 "rename_channel" => {
                     let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
                     let raw = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                    if let Some(msg) = automod_short_field_block(
+                        state, s, "o nome do canal", raw, false).await
+                    {
+                        send_direct(state, &s.client_id, err_json(&msg));
+                        return true;
+                    }
                     let updated = {
                         let mut data = state.data.lock().await;
                         let kind = data
@@ -26405,6 +27217,15 @@ async fn handle_event(
                     );
                     {
                         let mut data = state.data.lock().await;
+                        // item 20: revogacao reconferida no commit
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         upsert_ban(
                             &mut data,
                             BanRecord {
@@ -26494,6 +27315,15 @@ async fn handle_event(
                         };
                     let removed = {
                         let mut data = state.data.lock().await;
+                        // item 20: revogacao reconferida no commit
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         let removed = remove_ban(&mut data, &target_name, &target_user_id);
                         if removed.is_some() {
                             push_owner_log(
@@ -26556,6 +27386,15 @@ async fn handle_event(
                         online_user_ids_for_name(state, &target_name).await;
                     let removed = {
                         let mut data = state.data.lock().await;
+                        // item 20: revogacao reconferida no commit
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         let had = data
                             .profiles
                             .get_mut(&profile_key(&target_name))
@@ -26642,6 +27481,15 @@ async fn handle_event(
                         online_user_ids_for_name(state, &target_name).await;
                     let result = {
                         let mut data = state.data.lock().await;
+                        // item 20: revogacao reconferida no commit
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         // item 14: apelido que nunca entrou nao
                         // ganha perfil nem liberacao de codigo
                         // (quem estrear com esse nome herdaria)
@@ -26708,7 +27556,23 @@ async fn handle_event(
                         };
                     let removed = {
                         let mut data = state.data.lock().await;
+                        // item 20: revogacao reconferida no commit
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         let had = data.device_secrets.remove(&target_user_id).is_some();
+                        // item 16: lapide + janela de 15 min
+                        // vinculada ao apelido — quem conhece o
+                        // user_id publico nao reivindica antes
+                        // da vitima, nem com outro apelido
+                        grant_device_reclaim(
+                            &mut data, &target_user_id,
+                            &target_name, now_ms());
                         // item 1: push cai junto do segredo —
                         // aparelho resetado nao segue recebendo
                         // previa (volta reinscreve no welcome)
@@ -26762,7 +27626,7 @@ async fn handle_event(
                             "disconnected_sessions": disconnected,
                             "message": if removed {
                                 format!(
-                                    "Segredo do aparelho de {} resetado. Na próxima entrada ele recebe um novo.",
+                                    "Segredo do aparelho de {} resetado. A pessoa tem 15 minutos para entrar de novo com o mesmo apelido e receber um novo; depois disso, resete de novo.",
                                     target_name)
                             } else {
                                 format!(
@@ -26839,6 +27703,11 @@ async fn handle_event(
                         }
                     }
                     let snapshot = build_admin_snapshot(state, &s.name, s.is_owner).await;
+                    // item 38: serializa FORA da trava de dados
+                    // (snapshot grande segurava o chat inteiro);
+                    // a reconferencia de revogacao continua sob
+                    // a trava, no instante de entregar
+                    let snapshot_payload = snapshot.to_string();
                     {
                         let data = state.data.lock().await;
                         if !session_commit_revoked(state, &data, s)
@@ -26846,7 +27715,7 @@ async fn handle_event(
                             &data, &s.name, s.is_owner, action)
                         {
                             send_direct(state, &s.client_id,
-                                snapshot.to_string());
+                                snapshot_payload);
                         } else {
                             send_direct(state, &s.client_id, err_json(
                                 MODERATOR_PERMISSION_LOST));
@@ -26877,6 +27746,18 @@ async fn handle_event(
                         };
                         if let Some(msg) = refusal {
                             send_direct(state, &s.client_id, err_json(&msg));
+                            return true;
+                        }
+                    }
+                    // item 20: revogacao reconferida no commit
+                    {
+                        let data = state.data.lock().await;
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
                             return true;
                         }
                     }
@@ -26936,6 +27817,12 @@ async fn handle_event(
                             return true;
                         }
                     };
+                    if let Some(msg) = automod_short_field_block(
+                        state, s, "o nome do canal", &name, false).await
+                    {
+                        send_direct(state, &s.client_id, err_json(&msg));
+                        return true;
+                    }
                     let channel = {
                         let mut data = state.data.lock().await;
                         // item 14: permissao reconferida no commit
@@ -27030,6 +27917,18 @@ async fn handle_event(
                             return true;
                         }
                     };
+                    // item 20: revogacao reconferida no commit
+                    {
+                        let data = state.data.lock().await;
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
+                    }
                     s.recent_announcements.push(now);
                     let payload = serde_json::json!({
                         "event": "admin_announcement",
@@ -27262,10 +28161,12 @@ async fn handle_event(
                     };
                     {
                         let mut data = state.data.lock().await;
+                        // item 20: revogacao completa no commit
+                        // (epoca + impressoes de codigo/segredo)
                         if (state.senha_epoch.load(Ordering::Relaxed),
                             state.dono_epoch.load(Ordering::Relaxed))
                             != pw_epoch_at_start
-                            || session_revoked(state, &s.client_id)
+                            || session_commit_revoked(state, &data, s)
                         {
                             send_direct(state, &s.client_id, err_json(
                                 "A senha foi trocada em outra sessão enquanto você editava. Confira e tente de novo."));
@@ -27468,6 +28369,15 @@ async fn handle_event(
                     };
                     let result = {
                         let mut data = state.data.lock().await;
+                        // item 20: revogacao reconferida no commit
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         if data.roles.iter().any(|r| r.id != role_id
                             && r.name.eq_ignore_ascii_case(&name)) {
                             Err("Já existe um cargo com esse nome.".to_string())
@@ -27527,6 +28437,15 @@ async fn handle_event(
                     let role_id = v.get("role_id").and_then(|x| x.as_str()).unwrap_or("");
                     let removed = {
                         let mut data = state.data.lock().await;
+                        // item 20: revogacao reconferida no commit
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         let removed = delete_role(&mut data, role_id);
                         if let Some(role) = &removed {
                             push_owner_log(&mut data, owner_log_entry(
@@ -27561,6 +28480,15 @@ async fn handle_event(
                     let role_id = v.get("role_id").and_then(|x| x.as_str()).unwrap_or("");
                     let result = {
                         let mut data = state.data.lock().await;
+                        // item 20: revogacao reconferida no commit
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         if !role_id.is_empty()
                             && !nickname_already_known(&data, &target_name)
                         {
@@ -27623,6 +28551,15 @@ async fn handle_event(
                         .unwrap_or_default();
                     {
                         let mut data = state.data.lock().await;
+                        // item 20: revogacao reconferida no commit
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         data.server.name = name.clone();
                         data.server.subtitle = subtitle;
                         push_owner_log(&mut data, owner_log_entry(
@@ -27640,6 +28577,15 @@ async fn handle_event(
                 "clear_server_icon" => {
                     let old_icon = {
                         let mut data = state.data.lock().await;
+                        // item 20: revogacao reconferida no commit
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         let old_icon = data.server.icon.take();
                         push_owner_log(&mut data, owner_log_entry(
                             s, "clear_server_icon", "", "",
@@ -27671,6 +28617,15 @@ async fn handle_event(
                     let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
                     let result = {
                         let mut data = state.data.lock().await;
+                        // item 20: revogacao reconferida no commit
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         if !channel_id.is_empty()
                             && !data.channels.iter().any(|c| c.id == channel_id && c.kind == "text") {
                             Err("Canal de boas-vindas inválido.".to_string())
@@ -27732,6 +28687,15 @@ async fn handle_event(
                     let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
                     let result = {
                         let mut data = state.data.lock().await;
+                        // item 20: revogacao reconferida no commit
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         if !channel_id.is_empty()
                             && !data.channels.iter().any(|c| c.id == channel_id && c.kind == "voice") {
                             Err("Sala AFK inválida (precisa ser canal de voz).".to_string())
@@ -27781,6 +28745,15 @@ async fn handle_event(
                     let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
                     {
                         let mut data = state.data.lock().await;
+                        // item 20: revogacao reconferida no commit
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         data.server.link_preview_enabled = enabled;
                         push_owner_log(&mut data, owner_log_entry(
                             s, "set_link_preview", "", "",
@@ -27810,6 +28783,12 @@ async fn handle_event(
                         }
                     };
                     let cat_id = v.get("category_id").and_then(|x| x.as_str()).unwrap_or("");
+                    if let Some(msg) = automod_short_field_block(
+                        state, s, "o nome da categoria", &name, false).await
+                    {
+                        send_direct(state, &s.client_id, err_json(&msg));
+                        return true;
+                    }
                     let result = {
                         let mut data = state.data.lock().await;
                         // item 14: permissao reconferida no commit
@@ -27963,6 +28942,12 @@ async fn handle_event(
                 "set_channel_topic" => {
                     let channel_id = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("");
                     let topic = sanitize_topic(v.get("topic").and_then(|x| x.as_str()).unwrap_or(""));
+                    if let Some(msg) = automod_short_field_block(
+                        state, s, "o tópico do canal", &topic, false).await
+                    {
+                        send_direct(state, &s.client_id, err_json(&msg));
+                        return true;
+                    }
                     let updated = {
                         let mut data = state.data.lock().await;
                         // item 14: permissao reconferida no commit
@@ -28032,6 +29017,15 @@ async fn handle_event(
                     }
                     let (version, bumped) = {
                         let mut data = state.data.lock().await;
+                        // item 20: revogacao reconferida no commit
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         // 2.15.0 (item 3): editar o texto NÃO pede
                         // aceite novo; só a caixinha "pedir de novo"
                         // ou religar as regras sobe a versão.
@@ -28504,6 +29498,18 @@ async fn handle_event(
                             return true;
                         }
                     };
+                    // item 20: revogacao reconferida no commit
+                    {
+                        let data = state.data.lock().await;
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
+                    }
                     let notice = serde_json::json!({
                         "event": "owner_notice", "action": "disconnect",
                         "message": format!("{} (dono) derrubou esta conexão. Você pode entrar de novo.", s.name),
@@ -28587,6 +29593,15 @@ async fn handle_event(
                     };
                     {
                         let mut data = state.data.lock().await;
+                        // item 20: revogacao reconferida no commit
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         data.automod = settings.clone();
                         push_owner_log(&mut data, owner_log_entry(
                             s, "set_automod", "", "",
@@ -28610,6 +29625,15 @@ async fn handle_event(
                         .clamp(MIN_UPLOADS_QUOTA_BYTES, MAX_UPLOADS_QUOTA_BYTES);
                     {
                         let mut data = state.data.lock().await;
+                        // item 20: revogacao reconferida no commit
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                MODERATOR_PERMISSION_LOST));
+                            return true;
+                        }
                         data.uploads_quota_bytes = quota;
                         push_owner_log(&mut data, owner_log_entry(
                             s, "set_uploads_quota", "", "",
@@ -28681,6 +29705,11 @@ async fn handle_event(
                             }
                         }
                         mark_dirty_now(state);
+                    }
+                    // item 20: revogado durante a primeira fase
+                    // nao continua apagando na varredura
+                    if session_epoch_revoked(state, s) {
+                        return true;
                     }
                     // varre subpastas atrás de arquivo sem registro:
                     // conhecido é relido DEPOIS da reivindicação; a
@@ -28784,7 +29813,18 @@ async fn handle_event(
                     }).to_string());
                 }
                 "list_pins" => {
-                    let nicks = { pin_nicknames(&*state.data.lock().await) };
+                    // item 20: leitura sensivel reconfere a
+                    // revogacao sob a mesma trava da leitura
+                    let nicks = {
+                        let data = state.data.lock().await;
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            return true;
+                        }
+                        pin_nicknames(&data)
+                    };
                     send_direct(
                         state,
                         &s.client_id,
@@ -28794,7 +29834,16 @@ async fn handle_event(
                 }
                 // --- listas do dono (resposta só para quem pediu) ----------
                 "list_bans" => {
-                    let bans = { state.data.lock().await.bans.clone() };
+                    let bans = {
+                        let data = state.data.lock().await;
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            return true;
+                        }
+                        data.bans.clone()
+                    };
                     send_direct(
                         state,
                         &s.client_id,
@@ -28804,6 +29853,12 @@ async fn handle_event(
                 "owner_log" => {
                     let entries = {
                         let data = state.data.lock().await;
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
+                            &data, &s.name, s.is_owner, action)
+                        {
+                            return true;
+                        }
                         owner_log_for_viewer(
                             &data.owner_log, s.is_owner, &s.name)
                     };
@@ -29424,6 +30479,9 @@ async fn main() {
         push_global_log: std::sync::Mutex::new(Vec::new()),
         link_preview_tasks: AtomicUsize::new(0),
         presence_coalesce: std::sync::Mutex::new((0, false)),
+        presence_broadcast_lock: Mutex::new(()),
+        ip_event_rates: std::sync::Mutex::new(HashMap::new()),
+        ip_msg_log: std::sync::Mutex::new(HashMap::new()),
         snapshot_last: std::sync::Mutex::new(HashMap::new()),
         save_flush_lock: Mutex::new(()),
         http_by_ip: std::sync::Mutex::new(HashMap::new()),
@@ -31240,6 +32298,9 @@ mod tests {
         push_global_log: std::sync::Mutex::new(Vec::new()),
         link_preview_tasks: AtomicUsize::new(0),
         presence_coalesce: std::sync::Mutex::new((0, false)),
+        presence_broadcast_lock: Mutex::new(()),
+        ip_event_rates: std::sync::Mutex::new(HashMap::new()),
+        ip_msg_log: std::sync::Mutex::new(HashMap::new()),
         snapshot_last: std::sync::Mutex::new(HashMap::new()),
         save_flush_lock: Mutex::new(()),
         http_by_ip: std::sync::Mutex::new(HashMap::new()),
@@ -35806,4 +36867,218 @@ mod tests {
         assert_eq!(data.push_subs["bia"].len(), 1);
         assert!(data.push_subs["bia"][0].endpoint.ends_with("/x"));
     }
+    // --- auditoria pos-2.32.0 (servidor) ---
+    #[test]
+    fn teto_agregado_por_ip_eventos_e_mensagens() {
+        // item 1: 48 sessoes do mesmo IP nao multiplicam o teto
+        let mut rates = HashMap::new();
+        for _ in 0..60 * IP_EVENT_RATE_MULTIPLIER {
+            assert!(ip_event_rate_ok(&mut rates, "1.2.3.4", "typing", 1_000));
+        }
+        assert!(!ip_event_rate_ok(&mut rates, "1.2.3.4", "typing", 1_000));
+        // outro IP e outra categoria tem orcamento proprio
+        assert!(ip_event_rate_ok(&mut rates, "5.6.7.8", "typing", 1_000));
+        assert!(ip_event_rate_ok(&mut rates, "1.2.3.4", "message", 1_000));
+        assert!(ip_event_rate_ok(
+            &mut rates, "1.2.3.4", "typing",
+            1_000 + EVENT_RATE_WINDOW_MS));
+        let mut log = HashMap::new();
+        for _ in 0..MAX_MSGS_PER_IP_WINDOW {
+            assert!(ip_msg_reserve(&mut log, "1.2.3.4", 1_000));
+        }
+        assert!(!ip_msg_reserve(&mut log, "1.2.3.4", 1_000));
+        assert!(ip_msg_reserve(&mut log, "5.6.7.8", 1_000));
+        assert!(ip_msg_reserve(
+            &mut log, "1.2.3.4", 1_000 + MSG_IP_WINDOW_MS));
+    }
+
+    #[test]
+    fn campo_futuro_desconhecido_nao_some_em_silencio() {
+        // item 15: topo e aninhado entram em dropped
+        let (_, dropped) = parse_data_partial(
+            r#"{"channels":[],"messages":{},"campo_futuro":123}"#)
+            .unwrap();
+        assert!(dropped.iter().any(|d| d.contains("campo_futuro")),
+            "{:?}", dropped);
+        let (_, dropped) = parse_data_partial(
+            r#"{"channels":[{"id":"geral","name":"geral","type":"text","futuro":{"x":1}}],"messages":{}}"#)
+            .unwrap();
+        assert!(dropped.iter().any(|d| d.contains("futuro")),
+            "{:?}", dropped);
+        // arquivo conhecido nao reporta nada
+        let (_, dropped) = parse_data_partial(
+            r#"{"channels":[],"messages":{}}"#).unwrap();
+        assert!(dropped.is_empty(), "{:?}", dropped);
+    }
+
+    #[test]
+    fn reset_aparelho_janela_vinculada_ao_apelido() {
+        // item 16
+        let mut data = default_data();
+        store_device_secret(&mut data, "uid-bia", "token", 1_000);
+        data.device_secrets.remove("uid-bia");
+        grant_device_reclaim(&mut data, "uid-bia", "Bia", 2_000);
+        assert!(device_identity_tombstoned(&data, "uid-bia"));
+        assert!(!device_claim_blocked(&data, "uid-bia", "Bia", 3_000));
+        // outro apelido nao reivindica, mesmo com a senha
+        assert!(device_claim_blocked(&data, "uid-bia", "Ze", 3_000));
+        // janela vencida: lapide barra de novo
+        assert!(device_claim_blocked(
+            &data, "uid-bia", "Bia",
+            2_000 + PIN_FIRST_GRANT_TTL_MS + 1));
+        // reivindicou: lapide e concessao saem juntas
+        store_device_secret(&mut data, "uid-bia", "novo", 4_000);
+        assert!(!device_identity_tombstoned(&data, "uid-bia"));
+        assert!(data.device_reclaim_grants.is_empty());
+    }
+
+    #[test]
+    fn grant_pin_expirado_nao_bloqueia_fallback() {
+        // item 42
+        let mut data = default_data();
+        remember_known_user(&mut data, "Bia", "u1", 1_000);
+        remember_known_user(&mut data, "Bia", "u2", 2_000);
+        data.profiles.entry("bia".into()).or_default()
+            .pin_first_allowed = true;
+        data.pin_first_grants.insert("bia".into(), PinFirstGrant {
+            expires_at_ms: 1, // vencida ha muito
+            user_ids: vec!["u2".into()],
+        });
+        // aparelho mais antigo volta a poder pelo fallback
+        assert!(can_set_first_pin(&data, "Bia", "u1", false, true));
+        // e a flag legada nao reabre p/ aparelho novo
+        assert!(!can_set_first_pin(&data, "Bia", "u2", false, true));
+        assert!(!can_set_first_pin(&data, "Bia", "u9", false, true));
+    }
+
+    #[test]
+    fn upload_legado_ganha_contexto_no_backfill() {
+        // item 39
+        let mut data = default_data();
+        data.messages.entry("geral".into()).or_default()
+            .push(ChatMessage {
+                id: "m1".into(), channel_id: "geral".into(),
+                author: "Bia".into(), author_id: "u-bia".into(),
+                content: String::new(), timestamp: 0, edited: false,
+                reactions: vec![], reply_to: None,
+                attachment: Some(Attachment {
+                    id: "a1".into(), name: "x.png".into(), size: 1,
+                    mime: "image/png".into(), kind: "image".into(),
+                    url: "/uploads/a1".into(),
+                }),
+                system: false, link_preview: None,
+                mention_everyone: false, mention_role_ids: vec![],
+            });
+        data.uploads.insert("a1".into(), UploadMeta {
+            id: "a1".into(), disk_name: "a1.png".into(),
+            original_name: "x.png".into(), size: 1,
+            mime: "image/png".into(), kind: "image".into(),
+            uploader: "Bia".into(), created_at: 0,
+            context_kind: String::new(), context_id: String::new(),
+            uploader_id: "u-bia".into(),
+        });
+        assert!(backfill_legacy_upload_contexts(&mut data));
+        assert_eq!(data.uploads["a1"].context_kind, "channel");
+        assert_eq!(data.uploads["a1"].context_id, "geral");
+        assert!(!backfill_legacy_upload_contexts(&mut data));
+    }
+
+    #[tokio::test]
+    async fn automod_campo_curto_bio_atividade() {
+        // item 41
+        let mut data = default_data();
+        data.automod.words = vec!["palavrao".into()];
+        data.automod.block_links_no_role = true;
+        let state = test_state(data, "data.json".into());
+        let s = test_session("Bia", "u-bia", false);
+        assert!(automod_short_field_block(
+            &state, &s, "a bio", "oi palavrao", false).await.is_some());
+        // bio com link e uso legitimo (sem regra de link)
+        assert!(automod_short_field_block(
+            &state, &s, "a bio", "meu site exemplo.com", false)
+            .await.is_none());
+        // atividade com link de quem nao tem cargo barra
+        assert!(automod_short_field_block(
+            &state, &s, "a atividade", "entra exemplo.com", true)
+            .await.is_some());
+        assert!(automod_short_field_block(
+            &state, &s, "a atividade", "jogando Rust", true)
+            .await.is_none());
+        // dono isento
+        let dono = test_session("Rafa", "u-rafa", true);
+        assert!(automod_short_field_block(
+            &state, &dono, "a bio", "palavrao", false).await.is_none());
+    }
+
+    #[test]
+    fn pdf_script_em_stream_comprimido_e_apng_quadros() {
+        // item 43: script so dentro do stream FlateDecode
+        use std::io::Write;
+        let mut enc = flate2::write::ZlibEncoder::new(
+            Vec::new(), flate2::Compression::best());
+        enc.write_all(b"<< /JavaScript (app.alert(1)) >>").unwrap();
+        let compressed = enc.finish().unwrap();
+        let mut pdf = Vec::new();
+        pdf.extend(b"1 0 obj << /Filter /FlateDecode >> stream\n");
+        pdf.extend(&compressed);
+        pdf.extend(b"\nendstream endobj");
+        assert!(pdf_compressed_stream_script(&pdf));
+        assert!(!pdf_script_found(&pdf),
+            "script nao esta no texto cru");
+        // stream limpo nao barra
+        let mut enc = flate2::write::ZlibEncoder::new(
+            Vec::new(), flate2::Compression::best());
+        enc.write_all(b"BT (ola) Tj ET").unwrap();
+        let clean = enc.finish().unwrap();
+        let mut pdf2 = Vec::new();
+        pdf2.extend(b"1 0 obj << /Filter /FlateDecode >> stream\n");
+        pdf2.extend(&clean);
+        pdf2.extend(b"\nendstream endobj");
+        assert!(!pdf_compressed_stream_script(&pdf2));
+    }
+
+    #[test]
+    fn apng_soma_pixels_dos_quadros() {
+        // item 43
+        let chunk = |kind: &[u8; 4], data: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend((data.len() as u32).to_be_bytes());
+            out.extend(kind);
+            out.extend(data);
+            let mut crc_input = kind.to_vec();
+            crc_input.extend(data);
+            out.extend(crc32_ieee(&crc_input).to_be_bytes());
+            out
+        };
+        let build = |frames: u32| -> Vec<u8> {
+            let mut png = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10];
+            let mut ihdr = Vec::new();
+            ihdr.extend(7000u32.to_be_bytes());
+            ihdr.extend(7000u32.to_be_bytes());
+            ihdr.extend([8, 6, 0, 0, 0]);
+            png.extend(chunk(b"IHDR", &ihdr));
+            let mut actl = Vec::new();
+            actl.extend(frames.to_be_bytes());
+            actl.extend(0u32.to_be_bytes());
+            png.extend(chunk(b"acTL", &actl));
+            for seq in 0..frames {
+                let mut fctl = Vec::new();
+                fctl.extend(seq.to_be_bytes());
+                fctl.extend(7000u32.to_be_bytes());
+                fctl.extend(7000u32.to_be_bytes());
+                fctl.extend(0u32.to_be_bytes());
+                fctl.extend(0u32.to_be_bytes());
+                fctl.extend([0, 1, 0, 1, 0, 0]);
+                png.extend(chunk(b"fcTL", &fctl));
+            }
+            png.extend(chunk(b"IDAT", &[0]));
+            png.extend(chunk(b"IEND", &[]));
+            png
+        };
+        // 5 quadros de 49M = 245M, dentro do teto
+        assert!(validate_upload_structure("png", &build(5), false).is_ok());
+        // 6 quadros = 294M somados: bomba de quadros
+        assert!(validate_upload_structure("png", &build(6), false).is_err());
+    }
+
 }

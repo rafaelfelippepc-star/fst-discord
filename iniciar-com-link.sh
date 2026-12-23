@@ -328,7 +328,7 @@ preparar_cloudflared() {
       ;;
   esac
   echo "cloudflared $CLOUDFLARED_VERSAO pronto e conferido (SHA-256 ok):"
-  "$BIN_CLOUDFLARED" --version 2>/dev/null | head -n 1 || true
+  env -u FST_SENHA -u FST_DONO_SENHA "$BIN_CLOUDFLARED" --version 2>/dev/null | head -n 1 || true
   return 0
 }
 
@@ -378,6 +378,13 @@ baixar_cloudflared() {
 # ou divergido, nunca leva commit/alteracao local junto e nunca
 # envenena o repo (push falho nao deixa commit local p/ tras).
 # O arquivo local e sempre gravado (o servidor libera o host exato).
+# Git sem as senhas no ambiente (item 13, irmao do cargo/
+# cloudflared): hook/credential helper do repo herdava
+# FST_SENHA/FST_DONO_SENHA a cada publicar/limpar o link.
+git_sem_senha() {
+  env -u FST_SENHA -u FST_DONO_SENHA git "$@"
+}
+
 publicar_link() {
   local novo_link="${1:-}" esperado="${2:-}"
   # Formato conferido (30): link fora do padrao trycloudflare nao
@@ -438,7 +445,7 @@ publicar_link() {
     gravar_local
     return 1
   fi
-  origin_repo=$(git remote get-url origin 2>/dev/null | sed -E \
+  origin_repo=$(git_sem_senha remote get-url origin 2>/dev/null | sed -E \
     's#^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)##; s#\.git$##; s#/$##')
   if [ "$(printf '%s' "$origin_repo" | tr '[:upper:]' '[:lower:]')" \
        != "$(printf '%s' "$conf_repo" | tr '[:upper:]' '[:lower:]')" ]; then
@@ -450,7 +457,7 @@ publicar_link() {
   # push p/ outro repo publicava onde nenhum app le. --all:
   # com varias pushurls o git empurra p/ TODAS.
   local push_urls push_url push_repo
-  push_urls="$(git remote get-url --push --all origin 2>/dev/null)"
+  push_urls="$(git_sem_senha remote get-url --push --all origin 2>/dev/null)"
   if [ -z "$push_urls" ]; then
     echo "[AVISO] Origin sem URL de push; link nao publicado."
     gravar_local
@@ -471,14 +478,14 @@ $push_urls
 EOF
   local _tentativa
   for _tentativa in 1 2; do
-    if ! GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=20 git fetch -q origin main 2>/dev/null; then
+    if ! GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=20 git_sem_senha fetch -q origin main 2>/dev/null; then
       gravar_local
       echo "[AVISO] Sem contato com o GitHub: link gravado local, nao publicado."
       return 1
     fi
     local atual=""
-    if git cat-file -e origin/main:link-atual.txt 2>/dev/null; then
-      atual="$(git show origin/main:link-atual.txt 2>/dev/null | tr -d '[:space:]')"
+    if git_sem_senha cat-file -e origin/main:link-atual.txt 2>/dev/null; then
+      atual="$(git_sem_senha show origin/main:link-atual.txt 2>/dev/null | tr -d '[:space:]')"
     fi
     if [ "$atual" = "$novo_link" ]; then gravar_local; return $?; fi
     # Limpar so o link DESTA ligacao (5/8): esperado vazio nao
@@ -502,20 +509,20 @@ EOF
     # Item 4: quebra de linha DE VERDADE no blob (antes ia o texto
     # literal "\n" colado no link publicado).
     if [ -n "$novo_link" ]; then
-      blob="$(printf '%s\n' "$novo_link" | git hash-object -w --stdin 2>/dev/null)"
+      blob="$(printf '%s\n' "$novo_link" | git_sem_senha hash-object -w --stdin 2>/dev/null)"
     else
-      blob="$(printf '' | git hash-object -w --stdin 2>/dev/null)"
+      blob="$(printf '' | git_sem_senha hash-object -w --stdin 2>/dev/null)"
     fi
     if [ -z "$blob" ] \
-       || ! GIT_INDEX_FILE="$indice_tmp" git read-tree origin/main 2>/dev/null \
-       || ! GIT_INDEX_FILE="$indice_tmp" git update-index --add \
+       || ! GIT_INDEX_FILE="$indice_tmp" git_sem_senha read-tree origin/main 2>/dev/null \
+       || ! GIT_INDEX_FILE="$indice_tmp" git_sem_senha update-index --add \
             --cacheinfo "100644,$blob,link-atual.txt" 2>/dev/null; then
       rm -f "$indice_tmp"
       gravar_local
       echo "[AVISO] Nao consegui preparar o commit do link; amigos colam na mao."
       return 1
     fi
-    arvore="$(GIT_INDEX_FILE="$indice_tmp" git write-tree 2>/dev/null)"
+    arvore="$(GIT_INDEX_FILE="$indice_tmp" git_sem_senha write-tree 2>/dev/null)"
     rm -f "$indice_tmp"
     if [ -z "$arvore" ]; then
       gravar_local
@@ -523,18 +530,18 @@ EOF
       return 1
     fi
     local nome email
-    nome="${GIT_AUTHOR_NAME:-$(git config user.name 2>/dev/null || echo 'FST (link)')}"
-    email="${GIT_AUTHOR_EMAIL:-$(git config user.email 2>/dev/null || echo 'fst-link@localhost')}"
+    nome="${GIT_AUTHOR_NAME:-$(git_sem_senha config user.name 2>/dev/null || echo 'FST (link)')}"
+    email="${GIT_AUTHOR_EMAIL:-$(git_sem_senha config user.email 2>/dev/null || echo 'fst-link@localhost')}"
     commit="$(GIT_AUTHOR_NAME="$nome" GIT_COMMITTER_NAME="${GIT_COMMITTER_NAME:-$nome}" \
       GIT_AUTHOR_EMAIL="$email" GIT_COMMITTER_EMAIL="${GIT_COMMITTER_EMAIL:-$email}" \
-      git commit-tree "$arvore" -p origin/main \
+      git_sem_senha commit-tree "$arvore" -p origin/main \
         -m "link atual do servidor" 2>/dev/null)"
     if [ -z "$commit" ]; then
       gravar_local
       echo "[AVISO] Nao consegui commitar o link; amigos colam o link na mao."
       return 1
     fi
-    if GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=20 git push -q origin "$commit:main" 2>/dev/null; then
+    if GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=20 git_sem_senha push -q origin "$commit:main" 2>/dev/null; then
       if ! gravar_local; then
         echo "[AVISO] Link foi p/ o GitHub, mas o local nao gravou: o servidor pode nao liberar o host ate a proxima tentativa."
         return 1
@@ -656,6 +663,13 @@ main() {
       # aparece na tela/print enquanto digita.
       IFS= read -rsp "Quer definir uma agora? Digite (oculto) e Enter (ou só Enter para pular): " dono_tmp || dono_tmp=""
       echo
+      # So-espacos digitado = vazio (item 26): passava daqui e
+      # o servidor recusava a subida DEPOIS de compilar. Senha
+      # com espacos internos/de borda nao e aparada.
+      if [ -n "$dono_tmp" ] && [ -z "${dono_tmp//[[:space:]]/}" ]; then
+        echo "[AVISO] Senha de dono so tinha espacos; vale como sem dono."
+        dono_tmp=""
+      fi
       if [ -n "$dono_tmp" ]; then
         FST_DONO_SENHA="$dono_tmp"
         export FST_DONO_SENHA
@@ -684,7 +698,10 @@ main() {
   fi
 
   echo "Compilando o servidor (na primeira vez demora alguns minutos)..."
-  if ! cargo build --release --locked; then
+  # Cargo SEM as senhas no ambiente (item 13): build script/
+  # proc-macro herdava FST_SENHA/FST_DONO_SENHA. O servidor
+  # continua recebendo as duas.
+  if ! env -u FST_SENHA -u FST_DONO_SENHA cargo build --release --locked; then
     echo "[ERRO] A compilação falhou. Veja as mensagens acima."
     exit 1
   fi
@@ -696,6 +713,14 @@ main() {
   # ficava publicado apontando p/ nada.
   local link_anterior=""
   [ -f link-atual.txt ] && link_anterior="$(tr -d '[:space:]' < link-atual.txt)"
+  # Link anterior so vale no formato de tunel conhecido (item
+  # 27, irmao do .bat): arquivo editado/adulterado nao vira
+  # esperado de limpeza nem endereco anunciado.
+  if [ -n "$link_anterior" ] && ! printf '%s' "$link_anterior" | grep -Eq \
+      '^https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$|^https://[a-z0-9-]+\.(ngrok-free\.app|ngrok\.app|ngrok\.io)$'; then
+    echo "[AVISO] link-atual.txt nao tinha um link de tunel valido; ignorando o link anterior."
+    link_anterior=""
+  fi
   # Link velho nao vale nesta ligacao (56): limpa o arquivo local ja
   # (o servidor nao libera host antigo); o publicado e trocado/limpo
   # quando o tunel sobe ou falha.
@@ -804,7 +829,8 @@ main() {
     : > "$LOG_TUNEL"
     # 127.0.0.1, nao localhost (30): servidor escuta so IPv4
     # loopback e localhost pode resolver ::1 primeiro.
-    "$BIN_CLOUDFLARED" tunnel --url "http://127.0.0.1:$PORTA" --no-autoupdate \
+    # Tunel SEM as senhas no ambiente (item 13).
+    env -u FST_SENHA -u FST_DONO_SENHA "$BIN_CLOUDFLARED" tunnel --url "http://127.0.0.1:$PORTA" --no-autoupdate \
       >>"$LOG_TUNEL" 2>&1 &
     pid_tunel=$!
     echo "Abrindo o túnel HTTPS (pode levar alguns segundos)..."

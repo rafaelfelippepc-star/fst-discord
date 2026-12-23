@@ -221,7 +221,6 @@ body {
 .spacer { flex: 1; }
 .muted { color: var(--text-dim); font-size: 13px; }
 button { font-family: inherit; cursor: pointer; }
-::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 5px; border: 2px solid transparent; background-clip: padding-box; }
 
 #app { display: flex; height: 100vh; height: 100dvh; }
@@ -331,7 +330,6 @@ button { font-family: inherit; cursor: pointer; }
   background: var(--yt-red); color: var(--on-accent); border: none; border-radius: 4px;
   padding: 6px 12px; font-size: 13px; font-weight: 600;
 }
-.head-btn:hover { background: var(--yt-red-hover); }
 .head-btn.neutral { background: var(--bg-3); color: var(--text); }
 .head-btn.neutral:hover { background: var(--bg-active); }
 .head-btn.neutral.on { background: var(--accent); color: var(--on-accent); }
@@ -358,7 +356,6 @@ button { font-family: inherit; cursor: pointer; }
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   margin-bottom: 8px; flex-shrink: 0;
 }
-#voice-count { color: var(--text-dim); font-size: 13px; }
 .quality-label { font-size: 13px; color: var(--text-dim); display: flex; align-items: center; gap: 6px; }
 .quality-label select {
   background: var(--bg-3); color: var(--text); border: 1px solid var(--border);
@@ -513,8 +510,6 @@ button { font-family: inherit; cursor: pointer; }
 .msg .avatar { margin-top: 2px; }
 .msg-body { flex: 1; min-width: 0; }
 .msg-head { display: flex; align-items: baseline; gap: 8px; }
-.msg-author { font-weight: 600; font-size: 15px; }
-.msg-time { color: var(--text-faint); font-size: 11px; }
 .msg-content { font-size: var(--msg-font-size, 15px); line-height: 1.4; word-wrap: break-word; white-space: pre-wrap; }
 .msg-content .mention {
   background: var(--mention-bg); color: var(--mention-text); border-radius: 3px;
@@ -707,9 +702,6 @@ button { font-family: inherit; cursor: pointer; }
   display: inline-block; width: 9px; height: 9px; border-radius: 50%;
   background: var(--text-faint); flex-shrink: 0; vertical-align: middle;
 }
-.quality-dot.good { background: #23a55a; }
-.quality-dot.warn { background: #f0b232; }
-.quality-dot.bad { background: #ed4245; }
 .occupant .quality-dot { margin-left: 2px; }
 .tile-foot .quality-dot { box-shadow: 0 0 0 1px rgba(0,0,0,.6); }
 
@@ -946,7 +938,6 @@ button { font-family: inherit; cursor: pointer; }
 }
 #admin-banner.hidden { display: none; }
 #admin-banner-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-#admin-modal { z-index: 130; }
 .modal.admin-modal {
   max-width: 1080px; width: 100%; height: min(92vh, 860px);
   text-align: left; padding: 18px;
@@ -1028,9 +1019,6 @@ button { font-family: inherit; cursor: pointer; }
 .ping-indicator { display: inline-flex; align-items: flex-end; gap: 2px; flex-shrink: 0; cursor: default; margin-left: auto; padding-left: 8px; }
 .ping-indicator .ping-bar { width: 3px; border-radius: 1px; background: var(--text-dim); opacity: .35; }
 .ping-indicator .ping-bar.on { opacity: 1; }
-.ping-indicator.good .ping-bar.on { background: #23a55a; }
-.ping-indicator.warn .ping-bar.on { background: #f0b232; }
-.ping-indicator.bad .ping-bar.on { background: #f23f43; }
 .ping-indicator .ping-ms { font-size: 11px; color: var(--text-dim); margin-left: 3px; white-space: nowrap; }
 
 /* Cargos (só visual), sala AFK e mensagem do sistema */
@@ -1200,7 +1188,6 @@ body.reduce-motion *, body.reduce-motion *::before, body.reduce-motion *::after 
 .quota-bar > div { height: 100%; background: var(--accent, #5865f2); }
 
 /* Chamada direta pela DM (acima do admin: ligação não fica escondida) */
-#call-modal { z-index: 140; }
 .call-modal { text-align: center; max-width: 360px; }
 .call-avatar {
   width: 84px; height: 84px; border-radius: 50%; margin: 8px auto 12px;
@@ -3298,7 +3285,6 @@ body.reduce-motion *::after {
   grid-column: 1 / -1; text-align: center; color: var(--text-dim);
   padding: 14px 18px; font-size: 14px;
 }
-.plain-name { color: inherit; }
 body.members-overlay-open #member-list { /* idem members-mobile-open */ }
 
 /* =====================================================================
@@ -3687,7 +3673,6 @@ body.members-overlay-open #member-list,
 #context-menu { z-index: 160; }
 #emoji-panel { z-index: 165; }
 #call-modal { z-index: 170; }
-#toast { z-index: 200; }
 [data-tip]::after { z-index: 30; }
 @media (max-width: 760px) {
   #sidebar { z-index: 120; }
@@ -4770,9 +4755,6 @@ body { -webkit-tap-highlight-color: transparent; }
   min-width: 0; flex: 1 1 auto;
 }
 .settings-mobile-who small { color: var(--text-dim); }
-.settings-mobile-who small.status-online { color: var(--green); }
-.settings-mobile-who small.status-away { color: var(--yellow); }
-.settings-mobile-who small.status-busy { color: var(--red); }
 .settings-mobile-who small.status-invisible,
 .settings-mobile-who small.status-offline { color: var(--text-faint); }
 .login-logo, #nick-modal .login-logo { border-radius: 50%; }
@@ -5704,3 +5686,98 @@ body.kb-open #input-area {
 [data-theme="areia"] .timeout-tag, [data-theme="rosa-pastel"] .timeout-tag {
   background: rgba(255,255,255,.45);
 }
+
+/* =====================================================================
+   Auditoria pós-2.32.0 — cliente web (itens 6, 18, 32). Só correções:
+   Ônix padrão e desenho do desktop intactos.
+   ===================================================================== */
+/* --- 6: controles do palco cabem em 320/360/390 sem rolar ---
+   Causa: 7 botões × 44px + 6 gaps de 6px + padding 16px = 360px
+   exatos; em 320px rolava de lado sem pista (scrollbar escondida) e
+   em 360px qualquer safe-area lateral estourava. Igual ao cabeçalho
+   do celular/YouTube: altura de toque fica 44px, a LARGURA desce em
+   degrau via flex (teto 44px). Conta (gap 4px, padding 8px/lado):
+   320px → (304−24)/7 = 40px/botão; 360px → teto 44px, sobram 12px
+   p/ safe-area; 390px → teto 44px, sobram 42px. Safe-area maior que
+   a sobra encolhe a largura, nunca volta a rolar nem esconde ação.
+   @container vale p/ palco estreito no desktop; @media é a reserva. */
+@container (max-width: 430px) {
+  #stage-controls {
+    gap: 4px; overflow-x: hidden;
+    padding-inline: max(8px, var(--safe-left)) max(8px, var(--safe-right));
+  }
+  #stage-controls .vc-btn.big {
+    flex: 1 1 0; width: auto; min-width: 0; max-width: 44px;
+    height: 44px; min-height: 44px;
+  }
+  #stage-controls .vc-btn.big.leave-pill {
+    min-width: 0; width: auto; padding: 0;
+  }
+  #stage-controls .leave-pill span { display: none; }
+  #stage-controls .spacer { display: none; }
+}
+@media (max-width: 430px) {
+  #stage-controls {
+    gap: 4px; overflow-x: hidden;
+    padding-inline: max(8px, var(--safe-left)) max(8px, var(--safe-right));
+  }
+  #stage-controls .vc-btn.big {
+    flex: 1 1 0; width: auto; min-width: 0; max-width: 44px;
+    height: 44px; min-height: 44px;
+  }
+  #stage-controls .vc-btn.big.leave-pill {
+    min-width: 0; width: auto; padding: 0;
+  }
+  #stage-controls .leave-pill span { display: none; }
+  #stage-controls .spacer { display: none; }
+}
+
+/* --- 18: quadro de voz — grupo com botão de focar de verdade ---
+   O quadro era role=group focável com Enter (grupo não anuncia ação)
+   e botões dentro. Agora o grupo só agrupa; quem foca no centro é
+   um botão transparente sobre o quadro (mesma área do clique de
+   antes), e nome/Assistir/Parar/⋯ continuam botões próprios acima
+   dele. Foco visível contorna o quadro inteiro. */
+.tile-focus-btn {
+  position: absolute; inset: 0; z-index: 1;
+  background: transparent; border: 0; padding: 0; margin: 0;
+  cursor: pointer; border-radius: inherit;
+}
+.tile-focus-btn:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: -2px;
+}
+.tile .tile-foot, .tile .live-badge, .tile .tile-badge,
+.tile .ice-warn, .tile .watch-again { z-index: 2; }
+
+/* --- 18: perfil do celular fora da tablist das configurações ---
+   O perfil era filho do role=tablist com role=presentation (texto
+   sumia do leitor e a tablist tinha filho que não é aba). Agora é
+   irmão da lista: no celular, coluna perfil → abas (rolam) ou
+   página; no desktop continua escondido (display:none de sempre). */
+@media (max-width: 760px) {
+  #settings-modal .settings-layout {
+    display: flex; flex-direction: column; height: 100%;
+  }
+  #settings-modal .settings-mobile-profile { flex: none; }
+  #settings-modal.settings-mobile-page .settings-mobile-profile {
+    display: none;
+  }
+  #settings-modal .settings-nav {
+    flex: 1 1 auto; min-height: 0; height: auto;
+  }
+  #settings-modal .settings-content {
+    flex: 1 1 auto; min-height: 0; height: auto;
+  }
+}
+
+/* --- 37 (parcial): removidas 18 regras inteiras comprovadamente
+   mortas (mesmo seletor/contexto sobrescrito depois: scrollbar,
+   .head-btn:hover, #voice-count, .msg-author/.msg-time, pontos de
+   qualidade/ping, z-index de admin/chamada/toast, .plain-name,
+   status do perfil mobile). Sem duplicata exata nem classe órfã
+   (status-* é gerada no JS); o resto das camadas é fallback
+   (dvh/color-mix/container) ou tema — não mexer sem prova visual. */
+
+/* --- 32: spoiler revelado recolhe no clique/toque/teclado --- */
+.md-spoiler { cursor: pointer; }
+.md-spoiler.revealed { cursor: pointer; }

@@ -107,6 +107,18 @@ read_secret() {
       echo "Senha vazia nao pode. Tente de novo."
       continue
     fi
+    # So-espacos = vazia (item 26): passava daqui, ia p/ o .env
+    # e o servidor recusava a subida no fim da instalacao.
+    # Senha com espacos internos/de borda nao e aparada.
+    if [ -n "$first" ] && [ -z "${first//[[:space:]]/}" ]; then
+      if [ "$allow_empty" = "vazia-ok" ]; then
+        echo "Senha so tinha espacos; vale como vazia (sem dono)."
+        REPLY_SECRET=""
+        return 0
+      fi
+      echo "Senha so com espacos nao pode. Tente de novo."
+      continue
+    fi
     if [ -z "$first" ]; then
       REPLY_SECRET=""
       return 0
@@ -284,8 +296,13 @@ validar_env_existente() {
   fi
   senha="$(env_get FST_SENHA)"
   dono="$(env_get FST_DONO_SENHA)"
-  if [ -z "$senha" ]; then
-    echo "ERRO: FST_SENHA vazia no .env."
+  if [ -z "$senha" ] || [ -z "${senha//[[:space:]]/}" ]; then
+    echo "ERRO: FST_SENHA vazia/so-espacos no .env."
+    exit 1
+  fi
+  if [ -n "$dono" ] && [ -z "${dono//[[:space:]]/}" ]; then
+    echo "ERRO: FST_DONO_SENHA so-espacos no .env (apague a linha"
+    echo "p/ ficar sem dono, ou defina uma senha de verdade)."
     exit 1
   fi
   # Placeholder de exemplo nao e senha (item 40).
@@ -607,8 +624,21 @@ fi
 # so quem instalava por aqui entrava no grupo). Sem grupo, todo
 # comando manual precisa de sudo. Aviso honesto: grupo docker =
 # acesso equivalente a root nesta maquina.
-# Sem USER no ambiente (cron/systemd) o set -u derrubava aqui.
-usuario_docker="${SUDO_USER:-${USER:-$(id -un)}}"
+# Quem recebe o grupo: o usuario REAL que chamou (item 29).
+# SUDO_USER herdado de outra sessao/automacao direcionava a
+# concessao (grupo docker = root) p/ outra pessoa, inclusive
+# fora de TTY com FST_GRUPO_DOCKER=sim. SUDO_USER so vale com
+# prova de sudo de verdade: processo root + SUDO_UID numerico
+# batendo com o UID daquele usuario. Sem isso, vale quem esta
+# rodando (id -un, nao o $USER editavel do ambiente); root sem
+# sudo provado nao concede p/ ninguem.
+usuario_docker="$(id -un)"
+if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ] \
+   && [ "$SUDO_USER" != "root" ] \
+   && case "${SUDO_UID:-}" in ''|*[!0-9]*) false;; *) true;; esac \
+   && [ "$(id -u "$SUDO_USER" 2>/dev/null || echo -1)" = "$SUDO_UID" ]; then
+  usuario_docker="$SUDO_USER"
+fi
 if [ "$usuario_docker" != "root" ] && id "$usuario_docker" >/dev/null 2>&1; then
   getent group docker >/dev/null 2>&1 || sudo groupadd docker
   case " $(id -nG "$usuario_docker") " in
@@ -654,21 +684,65 @@ fi
 # --external-ip): metadata da Oracle primeiro, servico publico
 # depois. Sem IP detectado, pede na mao (nunca sobe anunciando IP
 # interno em silencio).
-detectar_ip_publico() {
+# IP da metadata da nuvem = PROVA: e o publicIp da VNIC desta
+# maquina, endereco de entrada de verdade do relay.
+detectar_ip_metadata() {
   local ip=""
   ip="$(curl -q -fsS --noproxy '*' --max-time 3 -H 'Authorization: Bearer Oracle' \
     http://169.254.169.254/opc/v2/vnics/ 2>/dev/null \
     | grep -Eo '"publicIp"[^,]*' | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' \
     | head -n 1 || true)"
   # Metadata pode devolver IP PRIVADO (VNIC sem publico, outra
-  # nuvem imitando o endpoint): privado nao serve de external-ip
-  # e nao pode bloquear o fallback (item 26).
-  if ! ipv4_publico_valido "$ip"; then
-    # -4 forcado (29): sem ele, maquina dual-stack pode devolver
-    # IPv6 e o TURN anunciaria endereco que o relay nao usa.
-    ip="$(curl -q -4 -fsS --noproxy '*' --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+  # nuvem imitando o endpoint): privado nao serve de external-ip.
+  if ipv4_publico_valido "$ip"; then
+    printf '%s' "$ip" | tr -d '[:space:]'
   fi
-  printf '%s' "$ip" | tr -d '[:space:]'
+}
+# IP de SAIDA (ipify) NAO e prova (item 24): atras de VPN/NAT/
+# proxy ele e o endereco de saida, nao o de entrada do relay —
+# trocar o TURN_EXTERNAL_IP por ele anunciava relay errado e
+# a voz de fora morria com o instalador dizendo sucesso. So
+# vira configuracao com confirmacao de quem instalou.
+detectar_ip_saida() {
+  local ip=""
+  # -4 forcado (29): sem ele, maquina dual-stack pode devolver
+  # IPv6 e o TURN anunciaria endereco que o relay nao usa.
+  ip="$(curl -q -4 -fsS --noproxy '*' --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+  if ipv4_publico_valido "$ip"; then
+    printf '%s' "$ip" | tr -d '[:space:]'
+  fi
+}
+# Escolha inicial do TURN_EXTERNAL_IP (sem configurado ainda):
+# metadata usa direto; saida so com confirmacao; senao, manual.
+escolher_turn_external_ip() {
+  TURN_EXTERNAL_IP="$(detectar_ip_metadata)"
+  if [ -n "$TURN_EXTERNAL_IP" ]; then
+    echo "IP publico do TURN (metadata da nuvem): $TURN_EXTERNAL_IP"
+    return 0
+  fi
+  local ip_saida confirma_ip=""
+  ip_saida="$(detectar_ip_saida)"
+  if [ -n "$ip_saida" ]; then
+    echo "[AVISO] IP de saida detectado: $ip_saida"
+    echo "        Ele pode ser de VPN/NAT/proxy, nao o endereco"
+    echo "        de entrada desta maquina (relay anunciaria errado)."
+    if [ -t 0 ]; then
+      read -rp "Usar $ip_saida como IP publico do TURN? [s/N] " confirma_ip
+      case "$confirma_ip" in
+        s|S|sim|SIM) TURN_EXTERNAL_IP="$ip_saida" ;;
+      esac
+    else
+      echo "ERRO: sem metadata da nuvem e sem terminal p/ confirmar"
+      echo "o IP de saida ($ip_saida). Rode interativo ou defina"
+      echo "TURN_EXTERNAL_IP no .env com o IP publico de entrada."
+      exit 1
+    fi
+  fi
+  while ! ipv4_publico_valido "$TURN_EXTERNAL_IP"; do
+    read -rp "IP publico desta maquina (p/ o TURN/voz): " TURN_EXTERNAL_IP
+    TURN_EXTERNAL_IP="$(aparar_bordas "$TURN_EXTERNAL_IP")"
+  done
+  echo "IP publico do TURN: $TURN_EXTERNAL_IP"
 }
 
 # Grava TURN_EXTERNAL_IP no .env substituindo a linha (nunca
@@ -695,28 +769,58 @@ gravar_turn_external_ip() {
 # (IP_NAO_CONFERIDO), sem apagar um IP que pode estar certo.
 IP_NAO_CONFERIDO=0
 reconferir_turn_external_ip() {
-  local ip_gravado ip_atual
+  local ip_gravado ip_metadata ip_saida confirma_ip=""
   ip_gravado="$(env_get TURN_EXTERNAL_IP)"
-  ip_atual="$(detectar_ip_publico)"
-  if ipv4_publico_valido "$ip_atual"; then
-    if [ "$ip_atual" != "$ip_gravado" ]; then
+  ip_metadata="$(detectar_ip_metadata)"
+  if [ -n "$ip_metadata" ]; then
+    # Prova da nuvem: trocou de verdade, atualiza (item 7).
+    if [ "$ip_metadata" != "$ip_gravado" ]; then
       echo "[AVISO] O IP publico desta maquina mudou"
-      echo "        ($ip_gravado -> $ip_atual): atualizando o"
-      echo "        TURN_EXTERNAL_IP do .env; o coturn sera"
-      echo "        recriado p/ anunciar o IP novo no relay."
-      gravar_turn_external_ip "$ip_atual"
+      echo "        ($ip_gravado -> $ip_metadata, metadata da nuvem):"
+      echo "        atualizando o TURN_EXTERNAL_IP do .env; o"
+      echo "        coturn sera recriado p/ anunciar o IP novo."
+      gravar_turn_external_ip "$ip_metadata"
     else
-      echo "IP publico do TURN reconferido: $ip_atual (sem mudanca)."
+      echo "IP publico do TURN reconferido: $ip_metadata (sem mudanca)."
     fi
-  else
-    IP_NAO_CONFERIDO=1
-    echo "[AVISO] Nao consegui reconferir o IP publico agora"
-    echo "        (metadata/servico de IP nao responderam):"
-    echo "        mantendo TURN_EXTERNAL_IP=$ip_gravado do .env."
-    echo "        Se esse IP estiver velho, o relay anuncia um"
-    echo "        endereco morto e a voz de fora nao conecta;"
-    echo "        rode de novo com a rede de pe p/ reconferir."
+    return 0
   fi
+  ip_saida="$(detectar_ip_saida)"
+  if [ -n "$ip_saida" ] && [ "$ip_saida" = "$ip_gravado" ]; then
+    echo "IP publico do TURN reconferido: $ip_saida (sem mudanca)."
+    return 0
+  fi
+  if [ -n "$ip_saida" ]; then
+    # Saida diferente NAO troca sozinha (item 24): VPN/NAT faz
+    # a saida ser outro endereco e o relay passaria a anunciar
+    # IP que nao recebe nada. Mantem o configurado; so troca
+    # com confirmacao no terminal.
+    echo "[AVISO] O IP de SAIDA detectado ($ip_saida) difere do"
+    echo "        TURN_EXTERNAL_IP configurado ($ip_gravado)."
+    echo "        Saida pode ser VPN/NAT/proxy: NAO troquei sozinho."
+    if [ -t 0 ]; then
+      read -rp "Trocar o IP do TURN p/ $ip_saida? [s/N] " confirma_ip
+      case "$confirma_ip" in
+        s|S|sim|SIM)
+          gravar_turn_external_ip "$ip_saida"
+          echo "TURN_EXTERNAL_IP atualizado p/ $ip_saida (confirmado)."
+          return 0
+          ;;
+      esac
+    fi
+    IP_NAO_CONFERIDO=1
+    echo "        Mantendo $ip_gravado. Se o IP de entrada mudou"
+    echo "        de verdade, confirme na proxima rodada ou edite"
+    echo "        o TURN_EXTERNAL_IP no .env."
+    return 0
+  fi
+  IP_NAO_CONFERIDO=1
+  echo "[AVISO] Nao consegui reconferir o IP publico agora"
+  echo "        (metadata/servico de IP nao responderam):"
+  echo "        mantendo TURN_EXTERNAL_IP=$ip_gravado do .env."
+  echo "        Se esse IP estiver velho, o relay anuncia um"
+  echo "        endereco morto e a voz de fora nao conecta;"
+  echo "        rode de novo com a rede de pe p/ reconferir."
 }
 
 if [ ! -f .env ]; then
@@ -764,12 +868,7 @@ if [ ! -f .env ]; then
     exit 1
   fi
 
-  TURN_EXTERNAL_IP="$(detectar_ip_publico)"
-  while ! ipv4_publico_valido "$TURN_EXTERNAL_IP"; do
-    read -rp "IP publico desta maquina (p/ o TURN/voz): " TURN_EXTERNAL_IP
-    TURN_EXTERNAL_IP="$(aparar_bordas "$TURN_EXTERNAL_IP")"
-  done
-  echo "IP publico do TURN: $TURN_EXTERNAL_IP"
+  escolher_turn_external_ip
 
   # mktemp cria 600; umask aqui vazava p/ o resto do script (40)
   tmp_env="$(mktemp .env.tmp.XXXXXX)"
@@ -805,11 +904,7 @@ else
   normalizar_env
   validar_env_existente
   if ! grep -Eq '^TURN_EXTERNAL_IP=.+' .env; then
-    TURN_EXTERNAL_IP="$(detectar_ip_publico)"
-    while ! ipv4_publico_valido "$TURN_EXTERNAL_IP"; do
-      read -rp "IP publico desta maquina (p/ o TURN/voz): " TURN_EXTERNAL_IP
-      TURN_EXTERNAL_IP="$(aparar_bordas "$TURN_EXTERNAL_IP")"
-    done
+    escolher_turn_external_ip
     gravar_turn_external_ip "$TURN_EXTERNAL_IP"
     echo "TURN_EXTERNAL_IP gravado no .env ($TURN_EXTERNAL_IP)."
     unset TURN_EXTERNAL_IP
@@ -832,11 +927,36 @@ fi
 # DOCKER-USER/FORWARD desta maquina. Se voce restringiu
 # DOCKER-USER/FORWARD na mao, libere 80/443 tcp e 443 udp la;
 # este script nao mexe nessas chains (o Docker as recria).
+# INPUT so p/ o coturn (network host): 3478 tcp/udp + relay
+# udp. 80/443 tcp e 443 udp sao do Caddy via Docker (DNAT ->
+# FORWARD/DOCKER-USER, nunca INPUT): abrir INPUT p/ elas nao
+# liberava o site e ainda expunha qualquer servico local que
+# um dia escutasse nessas portas no host (item 23).
 regras_fst=(
-  "-p tcp --dport 80" "-p tcp --dport 443" "-p tcp --dport 3478"
-  "-p udp --dport 443" "-p udp --dport 3478"
+  "-p tcp --dport 3478"
+  "-p udp --dport 3478"
   "-p udp --dport 49152:65535"
 )
+# Regras que versoes antigas abriam em INPUT sem necessidade:
+# removidas ao vivo e do persistido (sao as linhas exatas que
+# este instalador gravava; o Caddy segue pelo Docker).
+regras_remover=(
+  "-p tcp --dport 80" "-p tcp --dport 443" "-p udp --dport 443"
+)
+for regra in "${regras_remover[@]}"; do
+  # shellcheck disable=SC2086
+  while sudo iptables -C INPUT $regra -j ACCEPT 2>/dev/null; do
+    # shellcheck disable=SC2086
+    sudo iptables -D INPUT $regra -j ACCEPT 2>/dev/null || break
+  done
+  if command -v ip6tables >/dev/null 2>&1; then
+    # shellcheck disable=SC2086
+    while sudo ip6tables -C INPUT $regra -j ACCEPT 2>/dev/null; do
+      # shellcheck disable=SC2086
+      sudo ip6tables -D INPUT $regra -j ACCEPT 2>/dev/null || break
+    done
+  fi
+done
 for regra in "${regras_fst[@]}"; do
   # shellcheck disable=SC2086
   sudo iptables -C INPUT $regra -j ACCEPT 2>/dev/null || sudo iptables -I INPUT $regra -j ACCEPT
@@ -910,11 +1030,20 @@ persistir_regras_fst() {
   # /etc/iptables era previsivel p/ symlink de outro processo).
   local perm_antes
   perm_antes="$(sudo stat -c '%a' "$arquivo" 2>/dev/null || echo 644)"
+  # Linhas antigas de 80/443 em INPUT (item 23) saem do
+  # persistido junto: senao voltavam no reboot mesmo com a
+  # regra ao vivo removida acima.
+  local linhas_remover=""
+  for regra in "${regras_remover[@]}"; do
+    linhas_remover="${linhas_remover:+$linhas_remover|}-A INPUT $regra -j ACCEPT"
+  done
   for regra in "${regras_fst[@]}"; do
     local linha="-A INPUT $regra -j ACCEPT"
     local tmp_regras
     tmp_regras="$(sudo mktemp "$arquivo.tmp-fst.XXXXXX")"
-    sudo awk -v linha="$linha" '
+    sudo awk -v linha="$linha" -v remover="$linhas_remover" '
+      BEGIN { qtd = split(remover, partes, "|")
+              for (k = 1; k <= qtd; k++) remover_set[partes[k]] = 1 }
       { linhas[++n] = $0 }
       END {
         # Localiza a tabela *filter e a declaracao :INPUT dela.
@@ -938,7 +1067,7 @@ persistir_regras_fst() {
         for (i = 1; i <= n; i++) {
           l = linhas[i]
           sub(/\r$/, "", l)
-          if (l == linha) continue
+          if (l == linha || (l in remover_set)) continue
           print linhas[i]
           if (!inserida && decl_input && i == decl_input) {
             print linha; inserida = 1

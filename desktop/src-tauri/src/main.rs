@@ -768,8 +768,7 @@ fn soltar_ptt_preventivo(app: &AppHandle, motivo: &str) {
     let _trava = PTT_DISPATCH_TRAVA
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    PTT_MOUSE_GERACAO.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    PTT_MOUSE_APERTADO.store(false, std::sync::atomic::Ordering::SeqCst);
+    ptt_mouse_soltar_geracao();
     *PTT_MOUSE_APERTADO_DESDE
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
@@ -852,12 +851,36 @@ static APP_GLOBAL: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 /// Botão configurado no padrão do navegador: 1=meio, 2=direito, 3=voltar,
 /// 4=avançar, 0=nenhum.
 static PTT_MOUSE_BTN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// O botão do PTT está considerado apertado agora (transições só).
-static PTT_MOUSE_APERTADO: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-/// Geração dos eventos do mouse: soltar preventivo incrementa, e evento
-/// enfileirado de geração antiga é descartado (ver soltar_ptt_preventivo).
-static PTT_MOUSE_GERACAO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Estado do PTT de mouse EMPACOTADO num atomico so:
+/// (geracao << 1) | apertado. Geracao e apertado separados tinham
+/// corrida estreita: o hook marcava apertado, o soltar preventivo
+/// zerava e subia a geracao, e o hook lia a geracao NOVA e
+/// enfileirava "apertou" dela — o soltar fisico depois nao era
+/// transicao e o microfone ficava aberto ate o teto de 10 min.
+/// Com um atomico so, transicao+geracao sao o MESMO CAS: ou o
+/// apertou nasce na geracao velha (descartado na fila pelo
+/// preventivo que veio depois), ou nasce depois do preventivo com
+/// o estado apertado coerente (o soltar fisico e transicao e
+/// fecha). Soltar preventivo incrementa a geracao e zera o
+/// apertado no mesmo passo; evento de geracao antiga e descartado
+/// na fila (ver soltar_ptt_preventivo).
+static PTT_MOUSE_ESTADO: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn ptt_mouse_apertado() -> bool {
+    PTT_MOUSE_ESTADO.load(std::sync::atomic::Ordering::SeqCst) & 1 == 1
+}
+fn ptt_mouse_geracao() -> u64 {
+    PTT_MOUSE_ESTADO.load(std::sync::atomic::Ordering::SeqCst) >> 1
+}
+/// Soltar preventivo: geracao nova + apertado zerado, atomico.
+fn ptt_mouse_soltar_geracao() {
+    let _ = PTT_MOUSE_ESTADO.fetch_update(
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+        |estado| Some(((estado >> 1).wrapping_add(1)) << 1),
+    );
+}
 /// Serializa injetar PTT do mouse na página vs. soltar preventivo.
 static PTT_DISPATCH_TRAVA: Mutex<()> = Mutex::new(());
 /// Desde quando o PTT do mouse está apertado (vigia anti-preso).
@@ -885,15 +908,14 @@ fn aplicar_ptt_mouse(texto: &str) {
     // entre o soltar preventivo de quem chamou e esta troca): o
     // "soltou" do botão antigo não casa mais com o novo e nunca
     // chegaria — solta agora p/ não ficar preso falando.
-    if antigo != btn && PTT_MOUSE_APERTADO.load(std::sync::atomic::Ordering::SeqCst) {
+    if antigo != btn && ptt_mouse_apertado() {
         #[cfg(windows)]
         if let Some(app) = APP_GLOBAL.get() {
             soltar_ptt_preventivo(app, "troca do botão do mouse com ele apertado");
             return;
         }
         // Sem app/hook ainda (início): só zera o estado e invalida a fila.
-        PTT_MOUSE_GERACAO.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        PTT_MOUSE_APERTADO.store(false, std::sync::atomic::Ordering::SeqCst);
+        ptt_mouse_soltar_geracao();
         *PTT_MOUSE_APERTADO_DESDE
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
@@ -980,7 +1002,13 @@ unsafe extern "system" fn mouse_hook_proc(
             // = clique sintetico (SendInput, macro, outro programa).
             // PTT so com o botao fisico; injetado nem mexe no estado
             // (soltar injetado nao solta apertar fisico e vice-versa).
-            let injetado = btn != 0 && btn == btn_alvo && {
+            // Injetado conferido p/ QUALQUER botao, nao so o alvo:
+            // o soltar injetado do Mouse2 (macro/SendInput) com
+            // outro botao configurado consumia a supressao do
+            // apertar fisico suprimido, e o soltar fisico depois
+            // abria o menu de contexto que a supressao existe p/
+            // evitar.
+            let injetado = btn != 0 && {
                 let info = &*(lparam as *const MSLLHOOKSTRUCT);
                 info.flags & 0x3 != 0
             };
@@ -1005,23 +1033,65 @@ unsafe extern "system" fn mouse_hook_proc(
             if suprimir_mouse2 && pressed {
                 MOUSE2_SUPRIMIDO.store(true, Ordering::SeqCst);
             }
+            // So o soltar FISICO do Mouse2 consome a supressao:
+            // injetado nao consome nem suprime.
             let suprimir = suprimir_mouse2
-                || (btn == 2 && !pressed
+                || (btn == 2 && !pressed && !injetado
                     && MOUSE2_SUPRIMIDO.swap(false, Ordering::SeqCst));
-            if !injetado && btn == btn_alvo
-                && PTT_MOUSE_APERTADO.swap(pressed, Ordering::SeqCst) != pressed
-            {
+            // Transicao no estado empacotado (geracao+apertado num
+            // CAS so): a geracao do evento e a do instante da
+            // transicao, nunca uma lida depois de um soltar
+            // preventivo no meio. CAS que perde p/ o preventivo
+            // rele: apertar que comecou antes dele e so processou
+            // depois nasce na geracao nova COM o estado apertado
+            // (o soltar fisico fecha); soltar sem transicao nao
+            // enfileira nada.
+            let mut transicao: Option<u64> = None;
+            if !injetado && btn == btn_alvo {
+                let alvo_bit = u64::from(pressed);
+                let mut estado = PTT_MOUSE_ESTADO.load(Ordering::SeqCst);
+                loop {
+                    if estado & 1 == alvo_bit {
+                        break;
+                    }
+                    match PTT_MOUSE_ESTADO.compare_exchange_weak(
+                        estado,
+                        (estado & !1) | alvo_bit,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => {
+                            transicao = Some(estado >> 1);
+                            break;
+                        }
+                        Err(atual) => {
+                            estado = atual;
+                            std::hint::spin_loop();
+                        }
+                    }
+                }
+            }
+            if let Some(geracao) = transicao {
                 // Corrida (44): o botao trocou entre ler o alvo e o
-                // swap — desfaz e nao enfileira apertar do botao
-                // antigo (o soltar dele nunca casaria com o novo).
+                // CAS — desfaz (so se ninguem mexeu no estado desde
+                // entao) e nao enfileira apertar do botao antigo (o
+                // soltar dele nunca casaria com o novo). A supressao
+                // do Mouse2 continua valendo neste retorno.
                 if PTT_MOUSE_BTN.load(Ordering::SeqCst) != btn_alvo {
                     if pressed {
-                        PTT_MOUSE_APERTADO.store(false, Ordering::SeqCst);
+                        let _ = PTT_MOUSE_ESTADO.compare_exchange(
+                            (geracao << 1) | 1,
+                            geracao << 1,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                    }
+                    if suprimir {
+                        return 1;
                     }
                     return CallNextHookEx(
                         std::ptr::null_mut(), code, wparam, lparam);
                 }
-                let geracao = PTT_MOUSE_GERACAO.load(Ordering::SeqCst);
                 if let Some(tx) = MOUSE_TX.get() {
                     if tx.try_send(EventoMouse { pressed, geracao }).is_err() {
                         MOUSE_DESCARTADOS.fetch_add(1, Ordering::Relaxed);
@@ -1071,7 +1141,7 @@ fn processar_eventos_mouse(rx: std::sync::mpsc::Receiver<EventoMouse>) {
                     let _trava = PTT_DISPATCH_TRAVA
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if evento.geracao == PTT_MOUSE_GERACAO.load(Ordering::SeqCst) {
+                    if evento.geracao == ptt_mouse_geracao() {
                         *PTT_MOUSE_APERTADO_DESDE
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) = if evento.pressed {
@@ -1108,8 +1178,8 @@ fn processar_eventos_mouse(rx: std::sync::mpsc::Receiver<EventoMouse>) {
         }
         if MOUSE_SOLTAR_PENDENTE.swap(false, Ordering::SeqCst)
             && MOUSE_SOLTAR_PENDENTE_GERACAO.load(Ordering::SeqCst)
-                == PTT_MOUSE_GERACAO.load(Ordering::SeqCst)
-            && !PTT_MOUSE_APERTADO.load(Ordering::SeqCst)
+                == ptt_mouse_geracao()
+            && !ptt_mouse_apertado()
         {
             soltar_ptt_preventivo(app, "\"soltou\" do mouse descartado por fila cheia");
         }
@@ -1220,12 +1290,15 @@ fn registrar_hwnds(app: &AppHandle) {
 
 /// Bandeja apos o Explorer reiniciar (pos-2.29.0 item 27):
 /// quando o explorer.exe cai e volta, ele manda a mensagem
-/// registrada "TaskbarCreated" p/ todas as janelas de topo e
-/// os icones de bandeja somem ate o dono readicionar. Janela
-/// message-only propria escuta isso e forca o icone a voltar
-/// (esconde+mostra, tooltip restaurado). Sem isto, fechar p/
-/// bandeja depois de um restart do Explorer deixava o app
-/// rodando sem icone nenhum p/ reabrir.
+/// registrada "TaskbarCreated" em BROADCAST p/ as janelas de
+/// TOPO e os icones de bandeja somem ate o dono readicionar.
+/// A janela vigia tem que ser top-level (oculta, toolwindow,
+/// sem ativar, tamanho zero, nunca mostrada): janela
+/// message-only NAO recebe broadcast — a versao anterior
+/// escutava numa message-only e o icone nao voltava apos o
+/// restart do Explorer, com o app escondido na bandeja sem
+/// jeito de reabrir. Ao receber, forca o icone a voltar
+/// (esconde+mostra, tooltip restaurado).
 #[cfg(windows)]
 fn vigiar_bandeja_explorer(app: AppHandle) {
     static INICIADO: std::sync::atomic::AtomicBool =
@@ -1283,15 +1356,25 @@ fn vigiar_bandeja_explorer(app: AppHandle) {
         if RegisterClassW(&classe) == 0 {
             return;
         }
+        // Top-level OCULTA (sem WS_VISIBLE, nunca ShowWindow):
+        // WS_POPUP + TOOLWINDOW/NOACTIVATE = fora da barra de
+        // tarefas e do Alt-Tab, sem roubar foco; pai nulo e o
+        // que a coloca na lista de broadcast do TaskbarCreated.
         let hwnd = CreateWindowExW(
-            0, nome_classe.as_ptr(), std::ptr::null(),
-            0, 0, 0, 0, 0,
-            HWND_MESSAGE, std::ptr::null_mut(),
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            nome_classe.as_ptr(), std::ptr::null(),
+            WS_POPUP, 0, 0, 0, 0,
+            std::ptr::null_mut(), std::ptr::null_mut(),
             classe.hInstance, std::ptr::null(),
         );
         if hwnd.is_null() {
             return;
         }
+        // App elevado x Explorer nao: sem liberar a mensagem no
+        // filtro UIPI, o broadcast do Explorer (integridade
+        // menor) nao atravessa p/ esta janela.
+        ChangeWindowMessageFilterEx(
+            hwnd, msg_taskbar, MSGFLT_ALLOW, std::ptr::null_mut());
         // Vive enquanto o processo viver (nunca liberado).
         let dados = Box::leak(Box::new((app, msg_taskbar)));
         SetWindowLongPtrW(
@@ -1966,6 +2049,55 @@ const DOWNLOADS_TETO_SIMULTANEOS: u32 = 4;
 static DOWNLOADS_DESTINOS: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
 static DOWNLOADS_RECUSADOS: Mutex<Vec<(u64, std::time::Instant)>> =
     Mutex::new(Vec::new());
+/// Teto de tamanho por download (http/blob; data: ja tinha o
+/// mesmo teto na URL): anexo do servidor tem no maximo 10 MB e
+/// backup e JSON de metadados — 64 MiB e folga larga. Sem teto,
+/// servidor salvo comprometido (ou blob gigante da pagina dele)
+/// enchia o disco ate acabar, 4 downloads de cada vez. O
+/// Tauri/wry nao expoe progresso nem cancelamento de download
+/// (so Requested/Finished), entao quem impoe o teto DURANTE e
+/// um vigia por download: passou do teto, marca estourado e
+/// trunca o arquivo a cada conferencia (o disco fica limitado
+/// ao que chega entre conferencias); no Finished o arquivo
+/// estourado e apagado e vira falha avisada, nunca "concluido".
+/// Download rapido que pula o vigia cai na conferencia final
+/// de tamanho. Limite honesto: se o WebView travar o
+/// compartilhamento e o truncar falhar, o arquivo so sai no
+/// Finished — o teto final continua valendo.
+const DOWNLOAD_TETO_BYTES: u64 = 64 * 1024 * 1024;
+static DOWNLOADS_ESTOURADOS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn vigiar_teto_download(destino: PathBuf) {
+    std::thread::spawn(move || {
+        let prazo = std::time::Instant::now()
+            + std::time::Duration::from_secs(12 * 60 * 60);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let reservado = DOWNLOADS_DESTINOS
+                .lock().unwrap_or_else(|e| e.into_inner())
+                .iter().any(|(d, _)| *d == destino);
+            if !reservado || std::time::Instant::now() > prazo {
+                return;
+            }
+            let tamanho = std::fs::metadata(&destino)
+                .map(|m| m.len()).unwrap_or(0);
+            if tamanho > DOWNLOAD_TETO_BYTES {
+                {
+                    let mut lista = DOWNLOADS_ESTOURADOS
+                        .lock().unwrap_or_else(|e| e.into_inner());
+                    if !lista.contains(&destino) {
+                        lista.push(destino.clone());
+                    }
+                }
+                if let Ok(arquivo) = std::fs::OpenOptions::new()
+                    .write(true).open(&destino)
+                {
+                    let _ = arquivo.set_len(0);
+                }
+            }
+        }
+    });
+}
 
 /// Hash curto da URL p/ casar Requested x Finished sem guardar a
 /// URL (data: tem MBs): tamanho + comeco + fim.
@@ -2454,6 +2586,7 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                     .lock().unwrap_or_else(|e| e.into_inner())
                     .push((destination.clone(),
                         hash_url_download(&url)));
+                vigiar_teto_download(destination.clone());
                 log_diag(&handle_dl, &format!("download iniciado: {}", destination.display()));
                 true
             }
@@ -2469,6 +2602,16 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                 // de gravar) — recusa registrada tem prioridade
                 // sobre o casamento sem caminho.
                 let hash = hash_url_download(&url);
+                let destino_reservado = DOWNLOADS_DESTINOS
+                    .lock().unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .find(|(d, h)| match &path {
+                        Some(caminho) => d == caminho
+                            || (*h == hash
+                                && d.file_name() == caminho.file_name()),
+                        None => *h == hash,
+                    })
+                    .map(|(d, _)| d.clone());
                 let reservado = {
                     let mut achou = false;
                     {
@@ -2524,10 +2667,38 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                     return true;
                 }
                 liberar_download(&DOWNLOADS_ATIVOS);
+                // Teto estourado (vigia durante, ou tamanho final):
+                // apaga e conta como falha, mesmo com success do
+                // WebView — arquivo truncado/gigante nao fica em
+                // Downloads como se fosse o anexo.
+                let estourou = {
+                    let mut lista = DOWNLOADS_ESTOURADOS
+                        .lock().unwrap_or_else(|e| e.into_inner());
+                    let antes = lista.len();
+                    lista.retain(|d| {
+                        Some(d) != path.as_ref()
+                            && Some(d) != destino_reservado.as_ref()
+                    });
+                    lista.len() != antes
+                } || path.as_ref()
+                    .and_then(|c| std::fs::metadata(c).ok())
+                    .map(|m| m.len() > DOWNLOAD_TETO_BYTES)
+                    .unwrap_or(false);
+                if estourou {
+                    if let Some(caminho) = &path {
+                        let _ = std::fs::remove_file(caminho);
+                    }
+                    if let Some(destino) = &destino_reservado {
+                        let _ = std::fs::remove_file(destino);
+                    }
+                }
+                let sucesso = success && !estourou;
                 log_diag(
                     &handle_dl,
                     &format!("download {}: {} -> {path:?}",
-                        if success { "concluído" } else { "falhou" },
+                        if sucesso { "concluído" }
+                        else if estourou { "recusado (teto de tamanho)" }
+                        else { "falhou" },
                         url_sem_token(&url)),
                 );
                 {
@@ -2537,7 +2708,7 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                         .and_then(|p| p.file_name())
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "arquivo".into());
-                    if success {
+                    if sucesso {
                         let _ = handle_dl
                             .notification()
                             .builder()
@@ -2560,8 +2731,13 @@ fn criar_janela_principal(app: &AppHandle) -> Result<WebviewWindow, String> {
                             .notification()
                             .builder()
                             .title("FST — download falhou")
-                            .body(format!(
-                                "{nome} nao foi baixado. Tente de novo; nenhum arquivo vazio ficou na pasta de downloads."))
+                            .body(if estourou {
+                                format!(
+                                    "{nome} passou do teto de 64 MiB e foi apagado (anexo do FST tem no maximo 10 MB).")
+                            } else {
+                                format!(
+                                    "{nome} nao foi baixado. Tente de novo; nenhum arquivo vazio ficou na pasta de downloads.")
+                            })
                             .show();
                     }
                 }

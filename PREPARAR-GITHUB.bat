@@ -99,7 +99,13 @@ rem Pos-2.28.0 item 31: pasta da chave com ACL RESTRITA (so este
 rem usuario + SYSTEM, sem heranca). Pasta pre-criada com ACL larga
 rem (ou perfil compartilhado) deixava outro usuario local ler a
 rem chave privada. Falha aqui PARA antes de gerar/copiar chave.
-icacls "%CHAVE_DIR%" /inheritance:r /grant:r "%USERDOMAIN%\%USERNAME%:(OI)(CI)F" /grant:r "SYSTEM:(OI)(CI)F" >nul
+rem ACE EXPLICITA ampla antiga tambem sai (item 3):
+rem /inheritance:r + /grant:r nao removem concessao explicita
+rem pre-existente p/ Everyone/Users/etc. — ela continuava dando
+rem leitura da chave a outro usuario local. Remocao por SID
+rem (nome localizado nao importa): Everyone, Authenticated
+rem Users, INTERACTIVE, NETWORK, Anonymous Logon, Users, Guests.
+icacls "%CHAVE_DIR%" /inheritance:r /grant:r "%USERDOMAIN%\%USERNAME%:(OI)(CI)F" /grant:r "SYSTEM:(OI)(CI)F" /remove:g *S-1-1-0 /remove:g *S-1-5-11 /remove:g *S-1-5-4 /remove:g *S-1-5-2 /remove:g *S-1-5-7 /remove:g *S-1-5-32-545 /remove:g *S-1-5-32-546 >nul
 if errorlevel 1 (
   echo [ERRO] Nao consegui restringir as permissoes de %CHAVE_DIR%
   echo        ^(so o seu usuario deveria ler a chave^). Nada foi gerado
@@ -158,13 +164,24 @@ if errorlevel 1 (
 
 rem Arquivos da chave tambem restritos (item 31), gerados agora ou
 rem reusados de rodada antiga com ACL larga.
-icacls "%CHAVE_DIR%\updater.key" /inheritance:r /grant:r "%USERDOMAIN%\%USERNAME%:F" /grant:r "SYSTEM:F" >nul
+icacls "%CHAVE_DIR%\updater.key" /inheritance:r /grant:r "%USERDOMAIN%\%USERNAME%:F" /grant:r "SYSTEM:F" /remove:g *S-1-1-0 /remove:g *S-1-5-11 /remove:g *S-1-5-4 /remove:g *S-1-5-2 /remove:g *S-1-5-7 /remove:g *S-1-5-32-545 /remove:g *S-1-5-32-546 >nul
 if errorlevel 1 (
   echo [ERRO] Nao consegui restringir as permissoes da chave privada.
   echo        Nada foi enviado nem copiado. Confira %CHAVE_DIR% e rode de novo.
   pause & exit /b 1
 )
-if exist "%CHAVE_DIR%\updater.key.pub" icacls "%CHAVE_DIR%\updater.key.pub" /inheritance:r /grant:r "%USERDOMAIN%\%USERNAME%:F" /grant:r "SYSTEM:F" >nul
+if exist "%CHAVE_DIR%\updater.key.pub" icacls "%CHAVE_DIR%\updater.key.pub" /inheritance:r /grant:r "%USERDOMAIN%\%USERNAME%:F" /grant:r "SYSTEM:F" /remove:g *S-1-1-0 /remove:g *S-1-5-11 /remove:g *S-1-5-4 /remove:g *S-1-5-2 /remove:g *S-1-5-7 /remove:g *S-1-5-32-545 /remove:g *S-1-5-32-546 >nul
+rem Conferencia final da ACL (item 3): se alguma ACE ampla de
+rem permissao SOBROU na pasta ou na chave privada (remocao nao
+rem pegou), para aqui em vez de seguir com a chave legivel p/
+rem outro usuario local. So nomeia o caminho, nunca a chave.
+powershell -NoProfile -Command "$amplos=@('S-1-1-0','S-1-5-11','S-1-5-4','S-1-5-2','S-1-5-7','S-1-5-32-545','S-1-5-32-546'); foreach ($c in @($env:USERPROFILE + '\.fst', $env:USERPROFILE + '\.fst\updater.key')) { $acl=Get-Acl -LiteralPath $c; foreach ($regra in $acl.Access) { if ($regra.AccessControlType -eq 'Allow') { try { $sid=$regra.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { $sid='' }; if ($amplos -contains $sid) { Write-Host ('[ERRO] ACE ampla (' + $sid + ') sobrou em ' + $c); exit 1 } } } }; exit 0"
+if errorlevel 1 (
+  echo [ERRO] A pasta/chave continua acessivel a grupo amplo.
+  echo        Nada foi enviado nem copiado. Restrinja %CHAVE_DIR%
+  echo        ^(so o seu usuario + SYSTEM^) e rode de novo.
+  pause & exit /b 1
+)
 
 rem --- grava chave publica + endereco do GitHub no app ---
 rem Item 5: SEMPRE atualiza (repo/chave trocados nao ficam velhos),

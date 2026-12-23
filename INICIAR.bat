@@ -164,6 +164,16 @@ if not defined FST_SENHA (
     exit /b 1
   )
   set "SENHA_TMP=!SENHA_TMP:~3!"
+  rem So-espacos digitado = vazio (item 26): passava daqui e o
+  rem servidor recusava a subida DEPOIS de compilar. Senha com
+  rem espacos internos/de borda e de verdade nao e aparada.
+  if defined SENHA_TMP (
+    powershell -NoProfile -Command "if ($env:SENHA_TMP.Trim().Length -eq 0) { exit 1 } else { exit 0 }"
+    if errorlevel 1 (
+      echo [AVISO] Senha so tinha espacos; vale como sem senha.
+      set "SENHA_TMP="
+    )
+  )
   if defined SENHA_TMP (
     set "FST_SENHA=!SENHA_TMP!"
     set "SENHA_TMP="
@@ -214,8 +224,11 @@ if defined FST_DONO_SENHA (
 rem Compila e roda o exe DIRETO (32): cargo run era um processo
 rem no meio — Ctrl+C/fechar a janela podia matar o cargo e deixar
 rem o fst.exe orfao segurando a porta.
-rem call (item 31): shim .bat do cargo sem call nao voltava.
-call cargo build --release --locked
+rem Cargo SEM as senhas no ambiente (item 13): build script/
+rem proc-macro herdava FST_SENHA/FST_DONO_SENHA. Sub-rotina
+rem com setlocal apaga so p/ o filho; o servidor recebe as
+rem senhas deste ambiente.
+call :cargo_sem_senha
 if errorlevel 1 (
   echo [ERRO] A compilacao falhou. Veja as mensagens acima.
   pause
@@ -236,6 +249,16 @@ echo.
 echo O servidor foi encerrado (codigo %CODIGO_SAIDA%).
 pause
 exit /b %CODIGO_SAIDA%
+
+rem --- sub-rotina: cargo sem as senhas no ambiente (item 13) ---
+:cargo_sem_senha
+setlocal
+set "FST_SENHA="
+set "FST_DONO_SENHA="
+rem call (item 31): shim .bat do cargo sem call nao voltava.
+call cargo build --release --locked
+set "CARGO_CODIGO=%ERRORLEVEL%"
+endlocal & exit /b %CARGO_CODIGO%
 
 rem --- sub-rotina: le a senha da LAN oculta p/ SENHA_TMP (item 8) ---
 rem Delayed expansion DESLIGADA so nesta captura: o %%S com !...! na

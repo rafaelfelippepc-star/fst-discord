@@ -203,12 +203,14 @@ try {
           <button class="vc-btn big" id="vc-cam" data-tip="Ligar câmera" aria-label="Ligar câmera" aria-pressed="false" title="Ligar câmera"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="6" width="13" height="12" rx="2.5"/><path d="m15.5 10.5 6-3.5v10l-6-3.5"/></svg></button>
           <button class="vc-btn big" id="vc-screen" data-tip="Compartilhar tela" aria-label="Compartilhar tela" aria-pressed="false" title="Compartilhar tela"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M9 20.5h6M12 16.5v4"/></svg></button>
           <button class="vc-btn big" id="vc-soundboard" aria-expanded="false" aria-controls="soundboard-panel" data-tip="Soundboard" aria-label="Soundboard" title="Soundboard (sons para toda a sala)"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="7" x2="19" y2="7"/><circle cx="9" cy="7" r="2.2"/><line x1="5" y1="12" x2="19" y2="12"/><circle cx="15" cy="12" r="2.2"/><line x1="5" y1="17" x2="19" y2="17"/><circle cx="7" cy="17" r="2.2"/></svg></button>
-          <button class="vc-btn big stage-more-btn" id="vc-more" data-tip="Mais opções" aria-label="Mais opções do palco" aria-haspopup="true" aria-expanded="false" aria-controls="stage-more-menu" title="Mais opções (qualidade e áudio da tela, configurações)"><svg class="ic " viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><circle cx="5" cy="12" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="19" cy="12" r="1.9"/></svg></button>
+          <button class="vc-btn big stage-more-btn" id="vc-more" data-tip="Mais opções" aria-label="Mais opções do palco" aria-haspopup="dialog" aria-expanded="false" aria-controls="stage-more-menu" title="Mais opções (qualidade e áudio da tela, configurações)"><svg class="ic " viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><circle cx="5" cy="12" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="19" cy="12" r="1.9"/></svg></button>
           <button class="vc-btn big danger leave-pill" id="vc-leave" title="Desconectar da voz" data-tip="Desconectar da voz" aria-label="Desconectar da voz"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h4l1.5 4.5L8 10a12 12 0 0 0 6 6l1.5-2.5L20 15v4a2 2 0 0 1-2.2 2A17.5 17.5 0 0 1 3 6.2 2 2 0 0 1 5 4z"/></svg><span>Sair</span></button>
           <span class="spacer"></span>
           <span class="stage-hint">clique num quadro p/ focar · Esc volta</span>
         </div>
-      <div id="stage-more-menu" class="stage-more-menu hidden" role="menu" aria-label="Mais opções do palco">
+      <!-- select/checkbox dentro: é diálogo não-modal, não role=menu
+     (menu só admite menuitem/menuitemcheckbox/separador) -->
+      <div id="stage-more-menu" class="stage-more-menu hidden" role="dialog" aria-label="Mais opções do palco">
           <label class="quality-label stage-more-item" title="Qualidade da transmissão de tela">
             Tela:
             <select id="screen-quality" aria-label="Qualidade da transmissão de tela">
@@ -878,7 +880,9 @@ try {
   </div>
 </div>
 
-<div id="toast" class="hidden"><span id="toast-text" role="status" aria-live="polite"></span><button type="button" id="toast-close" aria-label="Fechar aviso" title="Fechar aviso">✕</button></div>
+<!-- visual e live region separados: progresso de download atualiza
+     só o visual; o leitor ouve início/marco/fim (app.js) -->
+<div id="toast" class="hidden"><span id="toast-text" aria-hidden="true"></span><span id="toast-live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span><button type="button" id="toast-close" aria-label="Fechar aviso" title="Fechar aviso">✕</button></div>
 <div id="live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 <div id="live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
 </body>

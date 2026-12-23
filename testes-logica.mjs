@@ -813,7 +813,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
 {
   const css = fs.readFileSync(path.join(dir, "web", "style.css"), "utf8");
   check("css: chamada acima do admin e acoes em foco/toque",
-    css.includes("#call-modal { z-index: 140; }") &&
+    css.includes("#call-modal { z-index: 170; }") &&
     css.includes(".msg:focus-within .msg-actions") &&
     css.includes("@media (hover: none)"));
 }
@@ -3478,7 +3478,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     appA.includes('nav.setAttribute("role", "tablist");') &&
     appA.includes('painel.setAttribute("role", "tabpanel");') &&
     // pos-2.29 (24): aria-live no span do texto + botao fechar
-    htmlA.includes('<div id="toast" class="hidden"><span id="toast-text" role="status" aria-live="polite"></span><button type="button" id="toast-close" aria-label="Fechar aviso"'));
+    htmlA.includes('<span id="toast-text" aria-hidden="true"></span><span id="toast-live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>'));
   // 69: safe-area + theme-color
   check("Etapa A (69) safe-area paisagem e theme-color por tema",
     !appA.includes("const THEME_COLORS = {") && appA.includes("--theme-color") &&
@@ -4844,7 +4844,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   // 28 .env duplicado + grupo docker
   check("pos-2.21.2 (28) .env duplicado recusa; grupo docker sempre",
     cloudSh.includes("chave duplicada") &&
-    cloudSh.includes('usuario_docker="${SUDO_USER:-${USER:-$(id -un)}}"') &&
+    cloudSh.includes('usuario_docker="$SUDO_USER"') &&
+    cloudSh.includes('"$SUDO_UID"') &&
     cloudSh.includes("usermod -aG docker"));
   // 29 limpeza link/orfaos/release/temporario
   check("pos-2.21.2 (29) limpeza tmp/orfaos/release/corrompido",
@@ -5847,10 +5848,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("pos-2.29 (12) link sh grava local antes de publicar host",
     linkSh229.includes("gravar_local() {") &&
     linkSh229.includes("publicacao marcada como falhada") &&
-    linkSh229.includes('conferido="$(tr -d \'[:space:]\' < link-atual.txt') &&
+    linkSh229.includes('conferido="$(tr -d \'[:space:]\' < link-atual.txt 2>/dev/null)"') &&
     linkSh229.includes('if [ "$conferido" != "$novo_link" ]; then') &&
     gateLocal > -1 &&
-    gateLocal < linkSh229.indexOf('git push -q origin "$commit:main"') &&
+    gateLocal < linkSh229.indexOf('push -q origin "$commit:main"') &&
     linkSh229.includes(
       "Link NAO publicado: sem gravar o link-atual.txt local") &&
     linkSh229.includes('if [ "$atual" = "$novo_link" ]; then gravar_local; return $?; fi') &&
@@ -5971,7 +5972,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     vigia229.includes("if ($Subida -and -not $paiVivo) {") &&
     vigia229.includes("Encerrar-Orfao 0 'ferramentas\\cloudflared.exe' ''") &&
     vigia229.includes("Encerrar-Orfao 0 'target\\release\\fst.exe' ''") &&
-    vigia229.includes("$limiar = if ($Subida) { 1800 } else { 180 }") &&
+    vigia229.includes("$limiar = if ($Subida) { 90 } else { 180 }") &&
     vigia229.includes("Limpar-Link-ComRetry"));
 
   // (27) desktop: download da config recusado, data: com origem,
@@ -6308,7 +6309,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     linkBat230.includes("ligar-diagnostico.log") &&
     linkBat230.includes('delims=;') &&
     !linkBat230.includes("$avo|$ticks") &&
-    norm230("PUBLICAR-LINK.ps1").includes("heartbeat fresco prova a janela viva"));
+    norm230("PUBLICAR-LINK.ps1").includes("Heartbeat fresco prova a janela viva"));
   check("pos-2.30 (23) preparar nao cai na sub-rotina, carimbo aplicado",
     preparar230.includes("Fim do fluxo principal (pos-2.30.1 item 23)") &&
     cloud230.includes("Carimbo = config APLICADA (pos-2.30.1 item 23)"));
@@ -6392,6 +6393,54 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     wf231.includes("SHELLCHECK_SHA256:") &&
     wf231.includes("previous_filename") &&
     !wf231.includes("docker compose up"));
+}
+
+// Pos-2.32.0 (43 itens): servidor/cliente/desktop-infra.
+{
+  const norm232 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const rs232 = norm232("src/main.rs");
+  const app232 = norm232("web/app.js");
+  const css232 = norm232("web/style.css");
+  const html232 = norm232("web/index.html");
+  const sw232 = norm232("web/sw.js");
+  const desk232 = norm232("desktop/src-tauri/src/main.rs");
+  const pub232 = norm232("PUBLICAR-VERSAO.mjs");
+  const ps232 = norm232("PUBLICAR-LINK.ps1");
+  const bat232 = norm232("INICIAR-COM-LINK.bat");
+  const prep232 = norm232("PREPARAR-GITHUB.bat");
+  const cloud232 = norm232("instalar-na-nuvem.sh");
+  const compose232 = norm232("docker-compose.yml");
+  check("pos-2.32 servidor teto IP/campo futuro/reclaim/presenca",
+    rs232.includes("MAX_MSGS_PER_IP_WINDOW: usize = 90") &&
+    rs232.includes("deny_unknown_fields") &&
+    rs232.includes("device_reclaim_grants") &&
+    rs232.includes("presence_broadcast_lock"));
+  check("pos-2.32 cliente palco320/dialogo/foco/spoiler/sw",
+    app232.includes("dialogQueue") &&
+    app232.includes("jumpMessageAriaLabel") &&
+    app232.includes("announceHoldMs") &&
+    app232.includes("downloadMilestone") &&
+    app232.includes("toggleSpoilerEl") &&
+    app232.includes("syncAutocompleteSelection") &&
+    app232.includes("captureLayoutFocus") &&
+    html232.includes('id="toast-live"') &&
+    css232.includes("safe-area") &&
+    sw232.includes("acked"));
+  check("pos-2.32 desktop bandeja/ptt/download",
+    !desk232.includes("HWND_MESSAGE") &&
+    desk232.includes("ChangeWindowMessageFilterEx") &&
+    desk232.includes("ptt_mouse_apertado") &&
+    desk232.includes("DOWNLOAD_TETO_BYTES"));
+  check("pos-2.32 infra vigia/publicacao/acl/nuvem/faixas",
+    ps232.includes("$limiar = if ($Subida) { 90 } else { 180 }") &&
+    pub232.includes("conferirLinkRepo") &&
+    prep232.includes("S-1-1-0") &&
+    cloud232.includes("SUDO_UID") &&
+    compose232.includes("192.31.196.0-192.31.196.255") &&
+    compose232.includes("3fff::/20") &&
+    !compose232.includes("--denied-peer-ip=2001::-2001:ffff") &&
+    bat232.includes("git_sem_senha") === false);
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

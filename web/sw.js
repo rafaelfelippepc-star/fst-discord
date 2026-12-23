@@ -180,10 +180,26 @@ self.addEventListener("fetch", (event) => {
             ]);
           } catch { resp = null; } finally { clearTimeout(timer); }
         }
-        if (!resp) {
+        // Auditoria pós-2.32.0 (34): preload que responde 5xx
+        // (túnel morto no instante do preload, servidor voltando
+        // logo depois) também tenta o fetch de reserva com o tempo
+        // que sobrou do teto — antes caía direto na tela offline.
+        if (!resp || (!resp.ok && resp.status >= 500)) {
+          if (resp && resp.body) {
+            try { resp.body.cancel(); } catch { /* corpo do 5xx */ }
+          }
           const remaining = deadline - Date.now();
-          if (remaining <= 0) return offlinePage();
-          resp = await fetchComPrazo(req, remaining);
+          if (remaining <= 0) {
+            if (!resp) return offlinePage();
+          } else {
+            try {
+              const reserva = await fetchComPrazo(req, remaining);
+              if (reserva) resp = reserva;
+            } catch {
+              if (!resp) return offlinePage();
+              // reserva falhou e o preload era 5xx: offline abaixo
+            }
+          }
         }
         // Túnel morto costuma responder 5xx (ex.: 530 do Cloudflare):
         // trata como fora do ar em vez de mostrar a página de erro
@@ -259,18 +275,26 @@ function isAppWindowClient(client) {
   } catch { return false; }
 }
 function postOpenDestAndWaitAck(client, url) {
-  return new Promise((resolve) => {
+  // Auditoria pós-2.32.0 (35): o ack pode chegar DEPOIS do prazo
+  // (página ocupada) — o estado fica observável p/ quem chamou
+  // conferir de novo antes de abrir janela nova e duplicar o app.
+  const state = { acked: false };
+  state.promise = new Promise((resolve) => {
     let done = false;
     const finish = (ok) => { if (!done) { done = true; resolve(ok); } };
     try {
       const channel = new MessageChannel();
-      channel.port1.onmessage = (e) =>
-        finish(!!(e.data && e.data.type === "fst-open-dest-ack"));
-      setTimeout(() => finish(false), 1000);
+      channel.port1.onmessage = (e) => {
+        if (e.data && e.data.type === "fst-open-dest-ack")
+          state.acked = true;
+        finish(state.acked);
+      };
+      setTimeout(() => finish(false), 1500);
       client.postMessage({ type: "fst-open-dest", url },
         [channel.port2]);
     } catch { finish(false); }
   });
+  return state;
 }
 
 self.addEventListener("notificationclick", (event) => {
@@ -286,6 +310,7 @@ self.addEventListener("notificationclick", (event) => {
       .sort((a, b) =>
         ((b.visibilityState === "visible") - (a.visibilityState === "visible")) ||
         ((b.focused === true) - (a.focused === true)));
+    const ackStates = [];
     for (const client of appWindows) {
       try {
         // Etapa B (74): focus() pode rejeitar (janela sem permissão/
@@ -296,7 +321,16 @@ self.addEventListener("notificationclick", (event) => {
       // item 70: aberto só focava — agora navega para a conversa.
       // (12) sem ack (página offline/versão antiga sem listener),
       // não conta como entregue: segue p/ próxima/abrir nova
-      if (await postOpenDestAndWaitAck(client, url)) return;
+      const ack = postOpenDestAndWaitAck(client, url);
+      ackStates.push(ack);
+      if (await ack.promise) return;
+    }
+    // (35) janela focada com ack atrasado: última conferência com
+    // graça curta antes de abrir outra — ack tardio = já entregue,
+    // nada de janela duplicada. Sem janela focada, abre já.
+    if (ackStates.length) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      if (ackStates.some((a) => a.acked)) return;
     }
     // fechado (ou nenhuma janela do app confirmou): abre no destino
     if (self.clients.openWindow) {

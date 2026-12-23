@@ -265,15 +265,24 @@ let toastStartedAt = 0;
 // pós-2.31.1 (13): pausa por hover/foco tem teto — cursor parado
 // sobre o aviso não o prende na tela (cobrindo o rodapé) p/ sempre
 let toastPauseCapTimer = null;
+let toastReturnFocus = null; // foco de antes de entrar no toast (9)
 function clearToastPauseCap() {
   clearTimeout(toastPauseCapTimer);
   toastPauseCapTimer = null;
+}
+function toastHasFocus() {
+  const el = $("toast");
+  return !!(el && el.contains(document.activeElement));
 }
 function armToastTimer() {
   clearTimeout(toastTimer);
   toastTimer = null;
   clearToastPauseCap();
   if (toastRemainingMs <= 0) return;
+  // Auditoria pós-2.32.0 (9): com o foco dentro (ex.: "Fechar
+  // aviso"), o prazo NÃO corre — expirar escondia o botão focado e
+  // derrubava o foco p/ o body. Retoma no focusout (resume).
+  if (toastHasFocus()) return;
   // 61: aba oculta nao consome o prazo — pausa e retoma ao voltar,
   // senao o aviso expirava sem ninguem ver
   if (toastExpiryPlan(document.hidden, toastRemainingMs).action === "pause")
@@ -302,16 +311,20 @@ let toastShownAt = 0;
 // none: nem selecionar nem fechar). Passar o mouse/focar pausa o
 // prazo p/ não sumir no meio da seleção/leitura.
 function pauseToastTimer(opts = {}) {
+  // (9) foco dentro derruba até o teto do hover já armado
+  if (opts.focus) clearToastPauseCap();
   if (!toastTimer) return;
   toastRemainingMs = Math.max(0,
     toastRemainingMs - (Date.now() - toastStartedAt));
   clearTimeout(toastTimer);
   toastTimer = null;
-  // (13) só hover/foco ganham teto; aba oculta continua pausada
-  // sem prazo (ninguém está vendo o aviso p/ ele expirar)
+  // (13) só o HOVER ganha teto (cursor parado não prende o aviso);
+  // foco dentro nunca expira (9) e aba oculta continua pausada sem
+  // prazo (ninguém está vendo o aviso p/ ele expirar)
   if (opts.cap && !document.hidden && !toastPauseCapTimer) {
     toastPauseCapTimer = setTimeout(() => {
       toastPauseCapTimer = null;
+      if (toastHasFocus()) return; // (9) foco chegou: não some
       advanceToastQueue(); // teto vencido: some mesmo sob o cursor
     }, 12000);
   }
@@ -330,7 +343,12 @@ function wireToastOnce(el) {
   el.querySelector("#toast-close")
     ?.addEventListener("click", dismissToast);
   el.addEventListener("mouseenter", () => pauseToastTimer({ cap: true }));
-  el.addEventListener("focusin", () => pauseToastTimer({ cap: true }));
+  el.addEventListener("focusin", (e) => {
+    // (9) guarda de onde o foco veio p/ devolver ao fechar
+    if (e.relatedTarget && !el.contains(e.relatedTarget))
+      toastReturnFocus = e.relatedTarget;
+    pauseToastTimer({ focus: true });
+  });
   const resume = () => {
     if (toastCurrent && !toastTimer &&
         !el.contains(document.activeElement) &&
@@ -350,15 +368,22 @@ function showToastItem(item) {
   wireToastOnce(el);
   el.classList.toggle("toast-important", !!item.important);
   // Etapa A (68): aria-live so anuncia se o texto entra com a
-  // regiao ja visivel — limpa, mostra e preenche no proximo frame
+  // regiao ja visivel — limpa, mostra e preenche no proximo frame.
+  // Auditoria pós-2.32.0 (8): visual (#toast-text, aria-hidden) e
+  // live region (#toast-live) separados — progresso de download
+  // atualiza só o visual e não fala a cada 500ms.
   const textEl = $("toast-text") || el;
+  const liveEl = $("toast-live");
   textEl.textContent = "";
+  if (liveEl) liveEl.textContent = "";
   el.classList.remove("hidden");
   requestAnimationFrame(() => {
-    if (generation === toastGeneration) textEl.textContent = item.msg;
+    if (generation !== toastGeneration) return;
+    textEl.textContent = item.msg;
+    if (liveEl) liveEl.textContent = item.msg;
   });
   toastRemainingMs = item.ms;
-  armToastTimer();
+  armToastTimer(); // (9) com foco dentro, não arma
 }
 function advanceToastQueue() {
   const next = toastQueue.shift() || null;
@@ -366,25 +391,67 @@ function advanceToastQueue() {
   toastCurrent = null;
   toastRemainingMs = 0;
   clearToastPauseCap();
-  $("toast").classList.add("hidden");
+  const el = $("toast");
+  const hadFocus = el.contains(document.activeElement);
+  el.classList.add("hidden");
+  // (9) fechar com o foco no ✕ devolve o foco p/ onde ele estava
+  // (se ainda existir e estiver visível), nunca p/ o body/invisível
+  if (hadFocus) {
+    const back = toastReturnFocus;
+    toastReturnFocus = null;
+    if (back && document.contains(back) && back.focus &&
+        typeof isVisibleFocusable === "function" &&
+        isVisibleFocusable(back))
+      back.focus({ preventScroll: true });
+    else if (document.activeElement === document.body ||
+        el.contains(document.activeElement))
+      $("msg-input")?.focus({ preventScroll: true });
+  }
 }
 // Pós-2.30.1 (12): progresso de download atualiza o toast que
 // já está na tela (marcado com downloadName) em vez de enfileirar
 // um aviso por pedaço; se outro aviso importante está na tela,
 // não rouba — o próximo progresso (ou o fim) avisa.
-function updateDownloadToast(name, text) {
+// Auditoria pós-2.32.0 (8): o progresso mexe só no texto VISUAL;
+// a live region só ouve início, marcos de 25/50/75% (milestone),
+// fim e erro — nada de percentual/bytes a cada 500ms.
+function updateDownloadToast(name, text, milestone = 0) {
   if (toastCurrent && toastCurrent.downloadName === name) {
     toastCurrent.msg = text;
     const textEl = $("toast-text");
     if (textEl) textEl.textContent = text;
+    if (milestone &&
+        milestone > (toastCurrent.downloadMilestone || 0)) {
+      toastCurrent.downloadMilestone = milestone;
+      const liveEl = $("toast-live");
+      if (liveEl) liveEl.textContent = text;
+    }
     toastRemainingMs = Math.max(toastRemainingMs, 8000);
     if (!document.hidden) armToastTimer();
     return;
   }
   if (!toastCurrent) {
-    toast(text, 8000);
-    if (toastCurrent) toastCurrent.downloadName = name;
+    toast(text, 8000); // início: anunciado uma vez
+    if (toastCurrent) {
+      toastCurrent.downloadName = name;
+      toastCurrent.downloadMilestone = milestone || 0;
+    }
   }
+}
+// (8) fim/erro substituem o toast de progresso na hora (antes
+// enfileiravam atrás dele por até 8s); outro aviso na tela não é
+// roubado — o fim entra na fila normal.
+function finishDownloadToast(name, text, ms = 4200) {
+  if (toastCurrent && toastCurrent.downloadName === name) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+    clearToastPauseCap();
+    showToastItem({ msg: String(text ?? ""),
+      ms: Math.max(1200, Number(ms) || 4200),
+      important: toastIsImportant(text, ms) });
+    return;
+  }
+  toast(text, ms);
 }
 function toast(msg, ms = 4200) {
   const item = { msg: String(msg ?? ""), ms: Math.max(1200, Number(ms) || 4200),
@@ -405,9 +472,11 @@ function toast(msg, ms = 4200) {
 // Etapa B (29): pergunta de texto em modal próprio. O prompt nativo não
 // funciona no WebView do app de PC (renomear canal/categoria,
 // castigo, modo lento, privacidade e motivo do ban eram função
-// morta lá). Devolve Promise<string|null> (null = cancelou), com
-// fila se outra pergunta já estiver aberta.
-let askTextQueue = Promise.resolve();
+// morta lá). Devolve Promise<string|null> (null = cancelou).
+// Auditoria pós-2.32.0 (17): UMA fila p/ pergunta E confirmação —
+// filas separadas deixavam as duas abertas/sobrepostas e a que
+// fechava devolvia o foco p/ trás da outra (ou p/ invisível).
+let dialogQueue = Promise.resolve();
 let activeAskCancel = null; // (1) fechar por fora também resolve
 function askText(title, initial = "", hint = "") {
   const run = () => new Promise((resolve) => {
@@ -434,8 +503,13 @@ function askText(title, initial = "", hint = "") {
       box.onclick = null;
       box.onkeydown = null;
       input.onkeydown = null;
+      // (17) só devolve p/ elemento ainda visível (o de origem pode
+      // ter sumido com layout/painel enquanto o diálogo estava aberto)
       if (returnFocus && document.contains(returnFocus) &&
-          returnFocus.focus) returnFocus.focus();
+          returnFocus.focus &&
+          typeof isVisibleFocusable === "function" &&
+          isVisibleFocusable(returnFocus))
+        returnFocus.focus({ preventScroll: true });
       resolve(value);
     };
     const cancel = () => done(null);
@@ -459,16 +533,15 @@ function askText(title, initial = "", hint = "") {
     input.focus();
     input.select();
   });
-  const result = askTextQueue.then(run, run);
-  askTextQueue = result.catch(() => {});
+  const result = dialogQueue.then(run, run);
+  dialogQueue = result.catch(() => {});
   return result;
 }
 
 // Pós-2.27.0 (cliente): confirmação em modal próprio no lugar do
 // confirm nativo (quebra o visual, não existe direito no WebView
 // do app e não dá p/ focar o Cancelar em ação destrutiva).
-// Promise<boolean>, com fila igual à do askText.
-let askConfirmQueue = Promise.resolve();
+// Promise<boolean>, na MESMA fila do askText (17).
 let activeConfirmCancel = null; // (1) idem p/ confirmação
 const askConfirmPending = new Map();
 function askConfirm(text, opts = {}) {
@@ -499,8 +572,13 @@ function askConfirm(text, opts = {}) {
       box.classList.add("hidden");
       ok.onclick = null; cancel.onclick = null; box.onclick = null;
       box.onkeydown = null;
+      // (17) só devolve p/ elemento ainda visível (o de origem pode
+      // ter sumido com layout/painel enquanto o diálogo estava aberto)
       if (returnFocus && document.contains(returnFocus) &&
-          returnFocus.focus) returnFocus.focus();
+          returnFocus.focus &&
+          typeof isVisibleFocusable === "function" &&
+          isVisibleFocusable(returnFocus))
+        returnFocus.focus({ preventScroll: true });
       resolve(value);
     };
     const cancelActive = () => done(false);
@@ -515,8 +593,8 @@ function askConfirm(text, opts = {}) {
     };
     (plan.focusCancel && !opts.neutral ? cancel : ok).focus();
   });
-  const result = askConfirmQueue.then(run, run);
-  askConfirmQueue = result.catch(() => {});
+  const result = dialogQueue.then(run, run);
+  dialogQueue = result.catch(() => {});
   askConfirmPending.set(key, result);
   result.finally(() => {
     if (askConfirmPending.get(key) === result)
@@ -897,6 +975,22 @@ function messageAriaLabel(m, author, reactions, opts = {}) {
   }
   if (msg.edited) parts.push("editada");
   if (opts.pinned) parts.push("fixada");
+  return parts.join(". ");
+}
+// Auditoria pós-2.32.0 (19): botão "ir até" de menções/fixadas/busca
+// anunciava só o autor — canal, horário e prévia (que a tela mostra)
+// ficavam fora do nome acessível. Prévia sempre mascarada
+// (spoilerSafeText: spoiler nunca vaza) e cortada em 120.
+function jumpMessageAriaLabel(opts = {}) {
+  const parts = ["Ir até a mensagem de " + (opts.author || "?")];
+  if (opts.context) parts.push(String(opts.context));
+  if (opts.timeLabel) parts.push(String(opts.timeLabel));
+  const preview = spoilerSafeText(opts.content)
+    .replace(/\s+/g, " ").trim();
+  if (preview) parts.push(cutText(preview, 120));
+  else if (opts.attachmentName)
+    parts.push("anexo: " + opts.attachmentName);
+  else if (opts.hasAttachment) parts.push("anexo");
   return parts.join(". ");
 }
 // Fronteira de grafema em/antes de um índice (janela do
@@ -4462,6 +4556,25 @@ function toastExpiryPlan(hidden, remainingMs) {
 function toastIsImportant(msg, ms) {
   return Number(ms) >= 7000 || /^[⚠🔐📞]/.test(String(msg || ""));
 }
+// Auditoria pós-2.32.0 (30): fila de anúncios liberava o próximo
+// após 900ms fixos — anúncio longo era cortado no meio pelo próximo.
+// Prazo proporcional ao tamanho (~45ms/caractere, piso p/ anúncio
+// curto e teto p/ a fila não travar atrás de um texto enorme).
+function announceHoldMs(message) {
+  const len = String(message ?? "").length;
+  return Math.min(10000, Math.max(1400, 700 + len * 45));
+}
+// Auditoria pós-2.32.0 (8): marco de download p/ leitor de tela —
+// só 25/50/75% (início/fim/erro são toasts próprios); sem total,
+// nenhum marco (bytes a cada pedaço era o defeito).
+function downloadMilestone(received, total, announced) {
+  const all = Number(total) || 0;
+  if (all <= 0) return 0;
+  const pct = Math.min(100,
+    Math.floor(Math.max(0, Number(received) || 0) / all * 100));
+  const milestone = pct >= 75 ? 75 : pct >= 50 ? 50 : pct >= 25 ? 25 : 0;
+  return milestone > (Number(announced) || 0) ? milestone : 0;
+}
 function toastEnqueue(queue, item, maxQueue = 4) {
   const q = Array.isArray(queue) ? queue.slice() : [];
   if (!item || !String(item.msg || "").trim()) return q;
@@ -5224,10 +5337,12 @@ function pumpAnnounceQueue() {
   el.textContent = "";
   setTimeout(() => {
     el.textContent = item.message;
+    // Auditoria pós-2.32.0 (30): espera proporcional ao tamanho —
+    // 900ms fixos cortavam anúncio longo pelo próximo da fila
     setTimeout(() => {
       announceBusy = false;
       pumpAnnounceQueue();
-    }, 900);
+    }, announceHoldMs(item.message));
   }, 60);
 }
 function announce(message, assertive = false) {
@@ -5273,6 +5388,50 @@ function isVisibleFocusable(el) {
     return false;
   return el.offsetParent !== null || style.position === "fixed" ||
     el === document.activeElement;
+}
+// Auditoria pós-2.32.0 (10): mudança de layout (updateLayout) e a
+// movimentação de nós do menu ⋯ escondiam/moviam o elemento focado
+// e o foco caía p/ o body. Captura antes, restaura depois: mesmo
+// elemento se ele continua visível (mover nó derruba o foco), ou o
+// primeiro substituto visível da lista se ele sumiu.
+function elementVisibleForFocus(el) {
+  if (!el || el.disabled || !document.contains(el)) return false;
+  if (el.closest && el.closest(".hidden")) return false;
+  if (el.getAttribute && el.getAttribute("aria-hidden") === "true")
+    return false;
+  let node = el;
+  while (node && node !== document.body) {
+    const style = getComputedStyle(node);
+    if (style.display === "none") return false;
+    if (node === el && style.visibility === "hidden") return false;
+    node = node.parentElement;
+  }
+  return el.offsetParent !== null ||
+    getComputedStyle(el).position === "fixed";
+}
+function captureLayoutFocus() {
+  const ae = document.activeElement;
+  return ae && ae !== document.body ? ae : null;
+}
+function restoreLayoutFocus(captured, fallbacks = []) {
+  if (!captured) return;
+  const ae = document.activeElement;
+  if (elementVisibleForFocus(captured)) {
+    // continua visível: só repõe se o foco caiu (nó movido)
+    if (!ae || ae === document.body)
+      captured.focus({ preventScroll: true });
+    return;
+  }
+  // sumiu: se o foco já foi p/ outro elemento visível, não mexe
+  if (ae && ae !== document.body && ae !== captured &&
+      elementVisibleForFocus(ae))
+    return;
+  for (const el of fallbacks) {
+    if (el && el !== captured && elementVisibleForFocus(el)) {
+      el.focus({ preventScroll: true });
+      return;
+    }
+  }
 }
 function focusablesIn(root, includeRoving = false) {
   if (!root) return [];
@@ -5579,7 +5738,8 @@ function rovingItems(container, itemSelector) {
        el.classList.contains("tile")));
 }
 function rovingPrimary(row) {
-  return row.querySelector(":scope > .row-primary") ||
+  return row.querySelector(":scope > .tile-focus-btn") ||
+    row.querySelector(":scope > .row-primary") ||
     row.querySelector(".row-primary") ||
     row.querySelector(":scope > button[data-create], " +
       ":scope > button.chan-new-cat") || row;
@@ -6125,6 +6285,7 @@ function setMobileStageChat(view) {
   setChatOpen(view === "chat");
 }
 function updateLayout() {
+  const layoutFocus = captureLayoutFocus(); // (10) foco sobrevive
   const active = stageIsActive();
   const alternate = isStageChatAlternateWidth();
   const view = mobileStageChatView(
@@ -6252,6 +6413,26 @@ function updateLayout() {
   const ytHint = $("yt-empty-hint");
   if (ytHint) ytHint.textContent = ytEmptyHint(window.innerWidth || 1024) +
     " — toca para todo mundo, sincronizado.";
+  // (10) elemento focado escondido/movido pelo layout: repõe nele
+  // ou no substituto visível mais próximo do contexto dele
+  if (layoutFocus) {
+    const inMembers = layoutFocus.closest &&
+      layoutFocus.closest("#member-list");
+    const inStageMenu = layoutFocus.closest &&
+      (layoutFocus.closest(".stage-more-menu") ||
+       ["screen-quality", "screen-audio", "vc-settings"]
+         .includes(layoutFocus.id));
+    const inSoundboard = layoutFocus.closest &&
+      layoutFocus.closest("#soundboard-panel");
+    restoreLayoutFocus(layoutFocus, [
+      inMembers ? $("btn-members") : null,
+      inStageMenu ? $("vc-more") : null,
+      inSoundboard ? $("vc-soundboard") : null,
+      view === "stage" ? $("seg-palco") : $("seg-chat"),
+      $("vc-mic"), $("btn-chat"), $("msg-input"), $("btn-members"),
+      $("seg-palco"), $("seg-chat"),
+    ]);
+  }
 }
 
 // Item 10: qualidade/áudio da tela no menu ⋯ do celular; no desktop
@@ -6264,7 +6445,8 @@ function stageMoreMenuEl() {
   if (!menu) {
     menu = document.createElement("div");
     menu.className = "stage-more-menu hidden";
-    menu.setAttribute("role", "menu");
+    // (18) select/checkbox dentro: diálogo, não menu
+    menu.setAttribute("role", "dialog");
     menu.setAttribute("aria-label", "Mais opções do palco");
     const wrap = $("stage-wrap");
     if (wrap) wrap.appendChild(menu);
@@ -6281,7 +6463,7 @@ function stageMoreBtnEl() {
     btn.textContent = "⋯";
     btn.dataset.tip = "Mais opções";
     btn.setAttribute("aria-label", "Mais opções do palco");
-    btn.setAttribute("aria-haspopup", "menu");
+    btn.setAttribute("aria-haspopup", "dialog");
     btn.setAttribute("aria-expanded", "false");
     const leave = $("vc-leave");
     if (leave && leave.parentNode) leave.parentNode.insertBefore(btn, leave);
@@ -6291,11 +6473,16 @@ function stageMoreBtnEl() {
 }
 function closeStageMoreMenu() {
   const menu = document.querySelector(".stage-more-menu");
+  const hadFocus = !!(menu && menu.contains(document.activeElement));
   if (menu) menu.classList.add("hidden");
   const btn = $("vc-more");
   if (btn) btn.setAttribute("aria-expanded", "false");
+  // (10) fechar com o foco dentro devolve p/ o ⋯ (se visível)
+  if (hadFocus && btn && elementVisibleForFocus(btn))
+    btn.focus({ preventScroll: true });
 }
 function syncStageMoreMenu() {
+  const layoutFocus = captureLayoutFocus(); // (10) mover nó ≠ perder foco
   const controls = $("stage-controls");
   if (!controls) return;
   const btn = stageMoreBtnEl();
@@ -6379,6 +6566,10 @@ function syncStageMoreMenu() {
         closeStageMoreMenu();
     });
   }
+  // (10) qualidade/áudio/configurações mudaram de pai: repõe o foco
+  // neles se continuam visíveis, ou no ⋯ se foram p/ o menu fechado
+  restoreLayoutFocus(layoutFocus,
+    [btn, $("vc-mic"), $("msg-input")]);
 }
 // Item 10 (desktop): a faixa reservada embaixo do palco só existe
 // com os controles visíveis (hover/foco/toque); escondidos, o palco
@@ -6807,6 +6998,15 @@ function connect() {
     // 35: anexo enviado sem ack pode ou nao ter postado
     for (const e of pendingAttachmentSends.values())
       if (e.state === "sent") e.state = "uncertain";
+    // Auditoria pós-2.32.0 (7): inscrição de push enviada sem
+    // confirmação morre com o socket — limpa pendência e marcador
+    // p/ o próximo welcome reenviar (cura automática), em vez de
+    // ficar não confirmada até recarregar a página.
+    if (pendingPush) {
+      clearTimeout(pendingPush.timer);
+      pendingPush = null;
+      pushSyncAttemptedFor = "";
+    }
     lastWatchSent = ""; // sessão nova precisa receber o watch_state de novo
     clearHistoryRequests(); // pedidos em voo morreram com o socket (58)
     if (pendingPinUpdate !== null) finishPinUpdate(false); // sem confirmação, não grava
@@ -9330,12 +9530,16 @@ function renderContent(content) {
 }
 // 2.20.0 (16): revelar spoiler também fora da mensagem (regras/bio):
 // clique/Enter revela e só então o texto sai do aria-hidden.
+// Auditoria pós-2.32.0 (32): revelado RECOLHE no mesmo gesto
+// (aria-expanded volta a false e o texto volta ao aria-hidden) —
+// antes era só ida. Sem aria-label no revelado: o nome acessível é
+// o próprio conteúdo; o title avisa que clicar oculta de novo.
 function revealSpoilerEl(sp) {
   if (!sp) return;
   sp.classList.add("revealed");
   sp.setAttribute("aria-expanded", "true");
   sp.removeAttribute("aria-label");
-  sp.removeAttribute("title");
+  sp.setAttribute("title", "Spoiler — clique para ocultar");
   sp.querySelector(".md-spoiler-text")?.removeAttribute("aria-hidden");
 }
 function unrevealSpoilerEl(sp) {
@@ -9346,11 +9550,27 @@ function unrevealSpoilerEl(sp) {
   sp.setAttribute("title", "Spoiler — clique para revelar");
   sp.querySelector(".md-spoiler-text")?.setAttribute("aria-hidden", "true");
 }
+// Devolve true se ficou revelado. Seleção de texto em andamento
+// dentro do spoiler não alterna (arrastar p/ copiar não oculta).
+function toggleSpoilerEl(sp) {
+  if (!sp) return false;
+  const sel = typeof window !== "undefined" && window.getSelection
+    ? window.getSelection() : null;
+  if (sel && !sel.isCollapsed && sel.anchorNode &&
+      sp.contains(sel.anchorNode))
+    return sp.classList.contains("revealed");
+  if (sp.classList.contains("revealed")) {
+    unrevealSpoilerEl(sp);
+    return false;
+  }
+  revealSpoilerEl(sp);
+  return true;
+}
 function wireSpoilers(root) {
   if (!root) return;
   root.querySelectorAll("[data-spoiler]").forEach((sp) => {
     sp.tabIndex = 0;
-    sp.addEventListener("click", () => revealSpoilerEl(sp));
+    sp.addEventListener("click", () => toggleSpoilerEl(sp));
   });
 }
 
@@ -9620,12 +9840,17 @@ function wireMessagesDelegation() {
     if ((el = closest("[data-spoiler]"))) {
       const spoilers = [...div.querySelectorAll("[data-spoiler]")];
       const ctx = msgContext(div);
-      revealSpoilerEl(el);
+      // (32) alterna: recolher também sai do conjunto de revelados,
+      // senão o próximo render revelava de novo sozinho
+      const revealed = toggleSpoilerEl(el);
       if (ctx) {
-        revealedSpoilers.add(
-          spoilerKey(ctx.m.id, spoilers.indexOf(el), el.textContent));
-        while (revealedSpoilers.size > 500)
-          revealedSpoilers.delete(revealedSpoilers.values().next().value);
+        const key = spoilerKey(
+          ctx.m.id, spoilers.indexOf(el), el.textContent);
+        if (revealed) {
+          revealedSpoilers.add(key);
+          while (revealedSpoilers.size > 500)
+            revealedSpoilers.delete(revealedSpoilers.values().next().value);
+        } else revealedSpoilers.delete(key);
       }
       return;
     }
@@ -10936,7 +11161,16 @@ function renderMentionsPanel() {
           const mutedChan = channelNotifyMode(state.notifyPrefs, item.channel_id) === "muted";
           return `
       <div class="panel-item ${mentionIsUnread(item, readState) ? "mention-unread-item" : ""}${mutedChan ? " mention-muted-item" : ""}" title="Ir até a mensagem — ${escapeHtml(item.author)} em #${escapeHtml(item.channel_name)}: ${escapeHtml(spoilerSafeText(item.content) || "[anexo]")}">
-        <button type="button" class="row-primary" tabindex="-1" data-mention-jump="${escapeHtml(item.message_id)}" aria-label="Ir até a mensagem de ${escapeHtml(item.author)}">${avatarHtml(item.author)}
+        <button type="button" class="row-primary" tabindex="-1" data-mention-jump="${escapeHtml(item.message_id)}" aria-label="${escapeHtml(jumpMessageAriaLabel({
+            author: item.author,
+            context: (isReply ? "respondeu você" :
+              item.kind === "everyone" ? "mencionou @todos" :
+              item.kind === "role" ? "mencionou seu cargo" :
+              "mencionou você") + " em " +
+              (item.channel_kind === "voice" ? "sala de voz " : "#") +
+              item.channel_name,
+            timeLabel: formatTime(item.timestamp),
+            content: item.content, hasAttachment: true }))}">${avatarHtml(item.author)}
         <div class="p-body">
           <div class="p-head"><b>${escapeHtml(item.author)}</b> ${isReply ? "respondeu você" : item.kind === "everyone" ? "mencionou @todos" : item.kind === "role" ? "mencionou seu cargo" : "mencionou você"} em ${item.channel_kind === "voice" ? "🔊" : "#"}${escapeHtml(item.channel_name)} · ${formatTime(item.timestamp)}${isReply ? ' <span class="mention-kind">↩ resposta</span>' : ""}${mutedChan ? ' <span class="mention-kind" title="Canal silenciado para você">🔕</span>' : ""}${mentionIsUnread(item, readState) ? ' <span class="mention-new">nova</span>' : ""}</div>
           <div class="p-text">${escapeHtml(spoilerSafeText(item.content) || "[anexo]")}</div>
@@ -11016,7 +11250,14 @@ function renderPinsPanel() {
   panel.innerHTML = `<h4>${title}</h4>` +
     (items.length ? items.map(({ id, message: m }) => m ? `
       <div class="panel-item" title="Ir até a mensagem de ${escapeHtml(messageAuthorName(m))}">
-        <button type="button" class="row-primary" tabindex="-1" data-jump="${escapeHtml(m.id)}" aria-label="Ir até a mensagem de ${escapeHtml(messageAuthorName(m))}">${avatarHtml(messageAuthorName(m))}
+        <button type="button" class="row-primary" tabindex="-1" data-jump="${escapeHtml(m.id)}" aria-label="${escapeHtml(jumpMessageAriaLabel({
+            author: messageAuthorName(m),
+            context: isDm ? "na conversa com @" + state.dmCurrent
+              : "em #" + (chan ? chan.name : ""),
+            timeLabel: formatTime(m.timestamp),
+            content: m.content,
+            attachmentName: m.attachment ? m.attachment.name : "",
+            hasAttachment: !!m.attachment }))}">${avatarHtml(messageAuthorName(m))}
         <div class="p-body">
           <div class="p-head"><b>${escapeHtml(messageAuthorName(m))}</b> · ${formatTime(m.timestamp)}</div>
           <div class="p-text" title="${escapeHtml(spoilerSafeText(m.content) || (m.attachment ? "[anexo: " + m.attachment.name + "]" : ""))}">${escapeHtml(spoilerSafeText(m.content) || (m.attachment ? "[anexo: " + m.attachment.name + "]" : ""))}</div>
@@ -11156,7 +11397,13 @@ function renderSearchPanel(forceRefresh = false) {
       `<h4>🔍 ${results.length} resultado(s) na conversa com @${escapeHtml(state.dmCurrent)}</h4>` +
       (results.length ? results.map((m) => `
         <div class="panel-item" title="Ir até a mensagem de ${escapeHtml(messageAuthorName(m))}">
-          <button type="button" class="row-primary" tabindex="-1" data-jump="${escapeHtml(m.id)}" aria-label="Ir até a mensagem de ${escapeHtml(messageAuthorName(m))}">${avatarHtml(messageAuthorName(m))}
+          <button type="button" class="row-primary" tabindex="-1" data-jump="${escapeHtml(m.id)}" aria-label="${escapeHtml(jumpMessageAriaLabel({
+              author: messageAuthorName(m),
+              context: "na conversa com @" + state.dmCurrent,
+              timeLabel: formatTime(m.timestamp),
+              content: m.content,
+              attachmentName: m.attachment ? m.attachment.name : "",
+              hasAttachment: !!m.attachment }))}">${avatarHtml(messageAuthorName(m))}
           <div class="p-body">
             <div class="p-head"><b>${escapeHtml(messageAuthorName(m))}</b> · ${formatTime(m.timestamp)}</div>
             <div class="p-text">${m.content ? highlightSnippet(m.content, query)
@@ -11184,7 +11431,13 @@ function renderSearchPanel(forceRefresh = false) {
   panel.innerHTML = `<h4>🔍 ${results.length} resultado(s) em #${escapeHtml(chan ? chan.name : "")}</h4>` + scopeNote +
     (results.length ? results.map((m) => `
       <div class="panel-item" title="Ir até a mensagem de ${escapeHtml(messageAuthorName(m))}">
-        <button type="button" class="row-primary" tabindex="-1" data-jump="${escapeHtml(m.id)}" aria-label="Ir até a mensagem de ${escapeHtml(m.author)}">${avatarHtml(m.author)}
+        <button type="button" class="row-primary" tabindex="-1" data-jump="${escapeHtml(m.id)}" aria-label="${escapeHtml(jumpMessageAriaLabel({
+            author: m.author,
+            context: "em #" + (chan ? chan.name : ""),
+            timeLabel: formatTime(m.timestamp),
+            content: m.content,
+            attachmentName: m.attachment ? m.attachment.name : "",
+            hasAttachment: !!m.attachment }))}">${avatarHtml(m.author)}
         <div class="p-body">
           <div class="p-head"><b>${escapeHtml(m.author)}</b> · ${formatTime(m.timestamp)}</div>
           <div class="p-text">${highlightSnippet(m.content, query)}</div>
@@ -11978,6 +12231,24 @@ function applyAutocomplete(index) {
   resizeComposer();
   onTypingInput();
 }
+// Auditoria pós-2.32.0 (31): seta só move a seleção nas opções que
+// já estão na tela (antes reconstruía a lista e refazia listeners a
+// cada seta, e o leitor de tela relia a lista inteira).
+function syncAutocompleteSelection() {
+  if (!autocomplete) return;
+  const box = $("autocomplete-box");
+  const input = $("msg-input");
+  if (!box || !input) return;
+  box.querySelectorAll("[data-ac]").forEach((el, i) => {
+    const active = i === autocomplete.index;
+    el.classList.toggle("active", active);
+    el.setAttribute("aria-selected", active ? "true" : "false");
+    if (active && el.scrollIntoView)
+      el.scrollIntoView({ block: "nearest" });
+  });
+  input.setAttribute("aria-activedescendant",
+    "ac-option-" + autocomplete.index);
+}
 // Teclas do autocompletar: true = consumiu a tecla.
 function autocompleteKeydown(e) {
   if (!autocomplete) return false;
@@ -11985,10 +12256,17 @@ function autocompleteKeydown(e) {
     e.preventDefault();
     const n = autocomplete.items.length;
     autocomplete.index = (autocomplete.index + (e.key === "ArrowDown" ? 1 : -1) + n) % n;
-    updateAutocomplete();
+    syncAutocompleteSelection(); // (31) sem reconstruir as opções
     return true;
   }
-  if (e.key === "Enter" || e.key === "Tab") {
+  // (31) Tab NÃO é capturado: fecha a lista e o foco anda p/ o
+  // próximo controle (aceitar é Enter/clique) — capturar o Tab
+  // prendia quem navega por teclado na caixa de mensagem.
+  if (e.key === "Tab") {
+    closeAutocomplete();
+    return false;
+  }
+  if (e.key === "Enter") {
     e.preventDefault();
     applyAutocomplete();
     return true;
@@ -12086,6 +12364,7 @@ function openProfileCard(name) {
 }
 
 // --- regras do servidor (aceite na primeira entrada) ---
+let rulesRenderedKey = null; // (33) assinatura do texto já montado
 function maybeShowRules() {
   const modal = $("rules-modal");
   if (!modal) return;
@@ -12102,9 +12381,55 @@ function maybeShowRules() {
   if (!show) { modal.classList.add("hidden"); return false; }
   closeDrawerForOverlay("rules");
   $("rules-title").textContent = "📜 Regras do " + (srv.name || "servidor");
-  $("rules-text").innerHTML = renderContent(srv.rules_text);
-  wireSpoilers($("rules-text"));
-  modal.classList.remove("hidden");
+  // Auditoria pós-2.32.0 (33): reconstruir com o modal aberto
+  // resetava rolagem, spoiler revelado e foco a cada atualização
+  // do servidor. Texto igual = não reconstrói; texto novo preserva
+  // rolagem, spoilers revelados (pelo conteúdo) e o foco.
+  const rulesKey = String(srv.name || "") + "\n" +
+    String(srv.rules_text || "");
+  const textEl = $("rules-text");
+  if (rulesKey !== rulesRenderedKey) {
+    const wasOpen = !modal.classList.contains("hidden");
+    const scrollTop = wasOpen ? textEl.scrollTop : 0;
+    const revealed = wasOpen
+      ? [...textEl.querySelectorAll("[data-spoiler].revealed")]
+          .map((sp) => sp.textContent)
+      : [];
+    const ae = document.activeElement;
+    const focusSpoilerIdx = wasOpen && ae &&
+        textEl.contains(ae) && ae.hasAttribute("data-spoiler")
+      ? [...textEl.querySelectorAll("[data-spoiler]")].indexOf(ae)
+      : -1;
+    const focusAccept = wasOpen && ae === $("rules-accept");
+    rulesRenderedKey = rulesKey;
+    textEl.innerHTML = renderContent(srv.rules_text);
+    wireSpoilers(textEl);
+    if (revealed.length)
+      textEl.querySelectorAll("[data-spoiler]").forEach((sp) => {
+        const at = revealed.indexOf(sp.textContent);
+        if (at >= 0) { revealed.splice(at, 1); revealSpoilerEl(sp); }
+      });
+    modal.classList.remove("hidden");
+    if (wasOpen) {
+      textEl.scrollTop = scrollTop;
+      if (focusSpoilerIdx >= 0) {
+        const sp = textEl.querySelectorAll("[data-spoiler]")
+          [focusSpoilerIdx];
+        if (sp) sp.focus({ preventScroll: true });
+        else $("rules-accept")?.focus({ preventScroll: true });
+      } else if (focusAccept)
+        $("rules-accept")?.focus({ preventScroll: true });
+    }
+  } else {
+    // reabertura (estava fechado): spoiler/rolagem voltam ao início,
+    // igual à reconstrução de antes; aberto, nada é tocado (33)
+    if (modal.classList.contains("hidden")) {
+      textEl.querySelectorAll("[data-spoiler].revealed")
+        .forEach(unrevealSpoilerEl);
+      textEl.scrollTop = 0;
+    }
+    modal.classList.remove("hidden");
+  }
   return true;
 }
 
@@ -12196,7 +12521,12 @@ function openContextMenu(x, y, headHtml, items, opts = {}) {
   contextMenuState = opts.rebuild
     ? { rebuild: opts.rebuild, x, y } : null;
   menu.className = opts.className || ""; // estilo e pelo #context-menu
-  menu.setAttribute("role", "menu");
+  // Auditoria pós-2.32.0 (18): menu só admite menuitem/separador.
+  // Com slider/checkbox dentro, o contêiner é um diálogo não-modal
+  // (os controles mantêm o papel nativo); só ações = menu de verdade.
+  const hasFormControl = items.some((it) => it.slider || it.checkbox);
+  menu.setAttribute("role", hasFormControl ? "dialog" : "menu");
+  menu.setAttribute("aria-label", opts.label || "Opções");
   menu.innerHTML = headHtml + items.map((it, i) =>
     it.sep ? `<div class="ctx-sep" role="separator"></div>`
       : it.slider ? `<label class="ctx-slider"><span>${escapeHtml(it.slider.label)}</span><input type="range" min="0" max="200" step="5" value="${clampUserVolume(it.slider.value)}" data-ctx-slider="${i}" data-unit="%" aria-valuetext="${clampUserVolume(it.slider.value)}%" aria-label="${escapeHtml(String(it.slider.label).replace(/^[^\wÀ-ÿ]+/, ""))}"><b data-ctx-slider-label="${i}">${clampUserVolume(it.slider.value)}%</b></label>`
@@ -16545,14 +16875,27 @@ function createTileEl(c, shape, shapeKey) {
   // pós-2.28.0 (39): grupo já nasce rotulado (não só no update)
   el.setAttribute("aria-label",
     `${c.name}${c.kind === "screen" ? " — transmissão de tela" : c.kind === "cam" ? " — câmera" : " — na voz"}`);
-  el.addEventListener("keydown", (e) => {
-    if (e.target !== el) return;
-    if (e.key !== "Enter" && e.key !== " ") return;
-    e.preventDefault();
-    el.click();
-  });
+  // Auditoria pós-2.32.0 (18): o grupo não é mais o controle —
+  // focar no centro é um botão de verdade sobre o quadro (mesma
+  // área do clique), com aria-pressed do estado focado. Nome/
+  // Assistir/Parar/⋯ seguem botões próprios acima dele (CSS).
+  const focusBtn = document.createElement("button");
+  focusBtn.type = "button";
+  focusBtn.className = "tile-focus-btn";
+  focusBtn.tabIndex = -1;
+  focusBtn.setAttribute("aria-pressed", "false");
+  focusBtn.setAttribute("aria-label", "Focar " + c.name + " no centro");
+  el.prepend(focusBtn);
   el.addEventListener("click", (e) => {
-    if (e.target.closest("input,button,.tname") || el.classList.contains("not-watching")) return;
+    if (e.target.closest("input,button:not(.tile-focus-btn),.tname"))
+      return;
+    if (el.classList.contains("not-watching")) {
+      // (18) botão de focar sem assistir leva ao Assistir/cancelar,
+      // não é um botão morto
+      if (e.target.closest(".tile-focus-btn"))
+        el.querySelector("[data-watch],[data-cancel-watch]")?.focus();
+      return;
+    }
     // expandido em tela cheia: clicar no quadro volta ao normal
     if (document.fullscreenElement === el) { toggleFullscreen(el); return; }
     setFocused(layout.focusedKey === el.dataset.key ? null : el.dataset.key);
@@ -16638,13 +16981,18 @@ function updateTileEl(el, c, shape) {
     : spot ? "Clique para voltar à grade" : "Clique para focar no centro";
   el.setAttribute("aria-label",
     `${c.name}${c.kind === "screen" ? " — transmissão de tela" : c.kind === "cam" ? " — câmera" : " — na voz"}` +
-    (voiceStateLabel(c) ? ". " + voiceStateLabel(c) : "") +
-    // pós-2.29.0 (23): quadro já focado anuncia a ação real do
-    // Enter/clique (voltar), não "foca no centro" de novo
-    (shape === "not" || shape === "pending"
-      ? ". Use o botão Assistir para ver."
-      : spot ? ". Focado no centro. Enter volta à grade."
-      : ". Enter foca no centro."));
+    (voiceStateLabel(c) ? ". " + voiceStateLabel(c) : ""));
+  // (18) ação e estado moram no botão de focar (pós-2.29.0 item 23:
+  // já focado anuncia voltar, não "foca no centro" de novo)
+  const focusBtn = el.querySelector(".tile-focus-btn");
+  if (focusBtn) {
+    focusBtn.setAttribute("aria-pressed", spot ? "true" : "false");
+    focusBtn.setAttribute("aria-label",
+      shape === "not" || shape === "pending"
+        ? c.name + " — transmissão. Use o botão Assistir para ver."
+        : spot ? "Voltar à grade (" + c.name + " focado no centro)"
+        : "Focar " + c.name + " no centro");
+  }
   // vídeo: só troca srcObject se o stream mudou de verdade
   const video = el.querySelector("video");
   if (video) video.setAttribute("aria-label",
@@ -17676,7 +18024,24 @@ if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
 // Enumera SEM pedir permissão (39): rótulos podem vir vazios e o
 // aparelho escolhido pode não aparecer — deviceOptionsPlan preserva
 // a escolha como opção, p/ salvar outra coisa não apagá-la.
-async function populateDevices(keepDomSelection = false) {
+// Auditoria pós-2.32.0 (36): chamadas concorrentes (abrir
+// configurações + rótulos + devicechange) resolviam fora de ordem
+// e a resposta velha sobrescrevia seleção/status mais novos.
+// Serializa: cada uma enumera na sua vez, a última a pedir é a
+// última a aplicar, com a lista mais fresca.
+let populateDevicesChain = Promise.resolve();
+function populateDevices(keepDomSelection = false) {
+  const run = () => populateDevicesNow(keepDomSelection);
+  const result = populateDevicesChain.then(run, run);
+  populateDevicesChain = result.catch(() => {});
+  return result;
+}
+async function populateDevicesNow(keepDomSelection = false) {
+  // (36) seleção que a pessoa trocar DURANTE a enumeração vence a
+  // salva — a resposta assíncrona não volta o campo p/ trás
+  const selectionAtStart = {};
+  for (const id of ["set-mic-id", "set-speaker-id", "set-camera-id"])
+    selectionAtStart[id] = $(id) ? $(id).value : null;
   let devices = [];
   try { devices = await navigator.mediaDevices.enumerateDevices(); } catch {}
   if (devices.some((d) => d.label)) deviceLabelsKnown = true;
@@ -17684,7 +18049,10 @@ async function populateDevices(keepDomSelection = false) {
     const sel = $(selectId);
     if (!sel) // configurações ainda no template (pós-2.23.0 item 15)
       return devices.filter((d) => d.kind === kind && d.deviceId);
-    const wanted = keepDomSelection && sel.value ? sel.value : (current || "");
+    const userChanged = selectionAtStart[selectId] !== null &&
+      sel.value !== selectionAtStart[selectId];
+    const wanted = (keepDomSelection || userChanged) && sel.value
+      ? sel.value : (current || "");
     const options = deviceOptionsPlan(devices, kind, wanted, fallbackLabel);
     sel.innerHTML = options.map((o) =>
       `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`
@@ -17712,22 +18080,32 @@ async function populateDevices(keepDomSelection = false) {
 // categorias a esquerda, conteudo a direita. Monta uma vez a partir
 // dos <h4> existentes, sem mexer nos campos nem nos ids.
 let settingsNavPronta = false;
+let preencherSobreGen = 0; // (36) resposta velha não sobrescreve
 async function preencherSobre() {
+  const gen = ++preencherSobreGen;
   const appEl = document.getElementById("about-app-version");
   const srvEl = document.getElementById("about-server-version");
   if (appEl) {
     try {
       const v = window.__TAURI__ && window.__TAURI__.app
         ? await window.__TAURI__.app.getVersion() : null;
+      if (gen !== preencherSobreGen) return;
       appEl.textContent = v ? "v" + v : "navegador (sem aplicativo)";
-    } catch { appEl.textContent = "não consegui ler"; }
+    } catch {
+      if (gen === preencherSobreGen)
+        appEl.textContent = "não consegui ler";
+    }
   }
   if (srvEl) {
     try {
       const { data: j } = await fetchJsonComPrazo(
         "/api/health", { cache: "no-store" }, "health");
+      if (gen !== preencherSobreGen) return;
       srvEl.textContent = j.version ? "v" + j.version : "desconhecida";
-    } catch { srvEl.textContent = "não consegui ler"; }
+    } catch {
+      if (gen === preencherSobreGen)
+        srvEl.textContent = "não consegui ler";
+    }
   }
 }
 
@@ -17888,8 +18266,10 @@ function montarNavConfiguracoesInner(scroll) {
   const perfilMobile = document.createElement("div");
   perfilMobile.id = "settings-mobile-profile";
   perfilMobile.className = "settings-mobile-profile";
-  perfilMobile.setAttribute("role", "presentation"); // não é aba
-  nav.appendChild(perfilMobile);
+  // Auditoria pós-2.32.0 (18): perfil FORA da tablist (era filho
+  // com role=presentation: texto sumia do leitor e a tablist tinha
+  // filho que não é aba). Entra como irmão, antes da lista — o
+  // layout.append abaixo monta perfil → nav → conteúdo.
   categorias.forEach(([rotulo, titulos, icone, resumo], i) => {
     const painel = document.createElement("section");
     painel.className = "settings-pane" + (i === 0 ? "" : " hidden");
@@ -17984,7 +18364,7 @@ function montarNavConfiguracoesInner(scroll) {
     });
     nav.appendChild(btn);
   });
-  layout.append(nav, conteudo);
+  layout.append(perfilMobile, nav, conteudo);
   scroll.replaceChildren(layout);
   // 2.20.0 (54): setas andam; no celular só movem o foco na lista
   // (Enter abre a página), no desktop ativam a aba.
@@ -18918,6 +19298,7 @@ function sendPushSubscribe(sub, announce) {
   pendingPush.timer = setTimeout(() => {
     if (!pendingPush || pendingPush.endpoint !== sub.endpoint) return;
     pendingPush = null;
+    pushSyncAttemptedFor = ""; // (7) sem confirmação: pode tentar de novo
     toast("🔔 O servidor não confirmou as notificações — elas NÃO estão ativadas ainda. Confira a conexão e toque em Ativar de novo.", 8000);
     refreshPushStatus();
   }, 10000);
@@ -18947,15 +19328,18 @@ async function freshPushSubscription(reg) {
   }
   return sub;
 }
+let pushStatusGen = 0; // (36) status velho não sobrescreve o novo
 async function refreshPushStatus() {
   const el = $("push-status");
   if (!el) return;
+  const gen = ++pushStatusGen;
   if (!pushSupported()) {
     el.textContent = "Este navegador/aparelho não suporta notificações push. No iPhone, instale o FST na tela inicial e ative por lá; no Android, use o Chrome.";
     return;
   }
   try {
     const sub = await currentPushSubscription();
+    if (gen !== pushStatusGen) return; // (36) outra leitura venceu
     if (sub && pushSubKeyState(sub) === "mismatch") {
       el.textContent = "⚠️ A inscrição deste aparelho é de uma chave antiga do servidor (ex.: backup restaurado) e NÃO recebe notificações. Toque em Ativar para refazer a inscrição.";
       return;
@@ -18974,14 +19358,18 @@ async function refreshPushStatus() {
       off: "Notificações ainda não ativadas neste aparelho.",
     }[plan] || "Não consegui verificar as notificações deste aparelho.";
   } catch {
-    el.textContent = "Não consegui verificar as notificações deste aparelho.";
+    if (gen === pushStatusGen)
+      el.textContent = "Não consegui verificar as notificações deste aparelho.";
   }
 }
 // Ao entrar (welcome): inscrição existente sem confirmação para este
 // apelido é reenviada uma vez — cura ativação sem conexão, rotação
 // com o app fechado e troca de apelido no mesmo aparelho.
+let pushSyncInFlight = false;
 async function syncPushSubscription() {
-  if (!pushSupported() || !state.authed || pendingPush) return;
+  if (!pushSupported() || !state.authed || pendingPush ||
+      pushSyncInFlight) return;
+  pushSyncInFlight = true;
   try {
     let sub = await currentPushSubscription();
     if (!sub) return;
@@ -19002,9 +19390,15 @@ async function syncPushSubscription() {
     const attemptKey = state.name.toLowerCase() + "\n" + sub.endpoint +
       "\n" + (state.vapidPublicKey || "");
     if (pushSyncAttemptedFor === attemptKey) return;
-    pushSyncAttemptedFor = attemptKey;
-    sendPushSubscribe(sub, false);
+    // Auditoria pós-2.32.0 (7): o socket pode cair entre o welcome
+    // e o envio (a busca da inscrição é assíncrona) — reconfere a
+    // conexão e só marca a tentativa DEPOIS que ela saiu de verdade.
+    // Tentativa que nem saiu não bloqueia a cura no próximo welcome.
+    if (!state.authed) return;
+    if (sendPushSubscribe(sub, false))
+      pushSyncAttemptedFor = attemptKey;
   } catch { /* sem push neste aparelho: segue */ }
+  finally { pushSyncInFlight = false; }
 }
 async function enablePush() {
   if (!pushSupported()) {
@@ -19741,6 +20135,7 @@ function init() {
         const chunks = [];
         let received = 0;
         let lastProgressAt = 0;
+        let announcedMilestone = 0; // (8) marco já falado
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -19750,8 +20145,12 @@ function init() {
           const now = Date.now();
           if (now - lastProgressAt >= 500) {
             lastProgressAt = now;
+            // visual a cada 500ms; live só nos marcos 25/50/75%
+            const milestone = downloadMilestone(
+              received, total, announcedMilestone);
+            if (milestone) announcedMilestone = milestone;
             updateDownloadToast(name,
-              downloadProgressText(name, received, total));
+              downloadProgressText(name, received, total), milestone);
           }
         }
         blob = new Blob(chunks, {
@@ -19807,8 +20206,10 @@ function init() {
       link.click();
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 4000);
-      toast("⬇️ " + name + " baixado — confira a pasta Downloads.");
-    }).catch(() => toast("Não consegui baixar " + name +
+      finishDownloadToast(name,
+        "⬇️ " + name + " baixado — confira a pasta Downloads.");
+    }).catch(() => finishDownloadToast(name,
+      "Não consegui baixar " + name +
       ". Confira a conexão e tente de novo.", 6000))
       .finally(() => downloadsInFlight.delete(a.href));
   });
@@ -20447,14 +20848,17 @@ if ("serviceWorker" in navigator) {
   navigator.serviceWorker.addEventListener("message", (e) => {
     const data = e.data || {};
     if (data.type === "fst-open-dest") {
-      applyPushDest(parsePushDest(data.url));
       // pós-2.31.1 (12): confirma o recebimento p/ o SW saber
       // que esta janela é o app (anexo/página offline da mesma
-      // origem não respondem e ele abre a conversa de verdade)
+      // origem não respondem e ele abre a conversa de verdade).
+      // Auditoria pós-2.32.0 (35): ack ANTES de aplicar o destino —
+      // aplicar pode demorar (render/voz) e o ack atrasado fazia o
+      // SW abrir uma segunda janela duplicada.
       try {
         if (e.ports && e.ports[0])
           e.ports[0].postMessage({ type: "fst-open-dest-ack" });
       } catch { /* porta fechada: SW abre janela nova */ }
+      applyPushDest(parsePushDest(data.url));
     } else if (data.type === "fst-push-rotated") {
       // item 41: inscrição rodou — reenvia a nova p/ o servidor
       pushSyncAttemptedFor = "";

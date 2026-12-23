@@ -229,14 +229,28 @@ services:
       - "--denied-peer-ip=192.0.0.0-192.0.0.255"
       - "--denied-peer-ip=192.168.0.0-192.168.255.255"
       - "--denied-peer-ip=192.0.2.0-192.0.2.255"
+      # Especiais IANA que faltavam: AS112-v4, AMT, 6to4 relay
+      # deprecado e Direct Delegation AS112 — anycast de
+      # infraestrutura, nunca peer WebRTC legitimo; relay p/
+      # eles so serve de ponte/amplificacao.
+      - "--denied-peer-ip=192.31.196.0-192.31.196.255"
+      - "--denied-peer-ip=192.52.193.0-192.52.193.255"
+      - "--denied-peer-ip=192.88.99.0-192.88.99.255"
+      - "--denied-peer-ip=192.175.48.0-192.175.48.255"
       - "--denied-peer-ip=198.18.0.0-198.19.255.255"
       - "--denied-peer-ip=198.51.100.0-198.51.100.255"
       - "--denied-peer-ip=203.0.113.0-203.0.113.255"
+      # Multicast v4 explicito (alem do --no-multicast-peers).
+      - "--denied-peer-ip=224.0.0.0-239.255.255.255"
       - "--denied-peer-ip=240.0.0.0-255.255.255.255"
       - "--denied-peer-ip=::"
       - "--denied-peer-ip=::1"
       - "--denied-peer-ip=64:ff9b::-64:ff9b:ffff:ffff:ffff:ffff:ffff:ffff"
+      # NAT64 local-use 64:ff9b:1::/48 (embute IPv4 igual).
+      - "--denied-peer-ip=64:ff9b:1::-64:ff9b:1:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=100::-100:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+      # Dummy IPv6 100:0:0:1::/64.
+      - "--denied-peer-ip=100:0:0:1::-100:0:0:1:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=2001:db8::-2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"
       # Transicao/especial v6 (pos-2.29.0 item 31): Teredo
       # 2001:0000::/32, benchmarking 2001:2::/48, ORCHIDv2
@@ -253,9 +267,21 @@ services:
       - "--denied-peer-ip=2001:10::-2001:1f:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=2001:20::-2001:2f:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=2002::-2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+      # 2001::/23 inteiro (atribuicoes especiais IETF: Teredo,
+      # benchmarking, ORCHID, AMT, AS112, DETs...): SO o /23 —
+      # 2001:4860:: e o resto de 2001::/16 publico legitimo
+      # continuam fora (o erro da faixa /16 nao volta).
+      - "--denied-peer-ip=2001::-2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff"
+      # Direct Delegation AS112 v6 2620:4f:8000::/48.
+      - "--denied-peer-ip=2620:4f:8000::-2620:4f:8000:ffff:ffff:ffff:ffff:ffff"
+      # Documentacao 3fff::/20 e SRv6 SIDs 5f00::/16.
+      - "--denied-peer-ip=3fff::-3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff"
+      - "--denied-peer-ip=5f00::-5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=::ffff:0:0-::ffff:ffff:ffff"
       - "--denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+      # Multicast v6 explicito (alem do --no-multicast-peers).
+      - "--denied-peer-ip=ff00::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--no-multicast-peers"
     # Healthcheck STUN de verdade (item 38): binding request UDP
     # e resposta 0x0101, nao so TCP aberto (coturn travado com a

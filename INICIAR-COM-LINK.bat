@@ -187,6 +187,18 @@ echo [passo 3/6] preparando vigia de subida...
 echo [%DATE% %TIME%] passo 3 vigia subida>> "ferramentas\ligar-diagnostico.log"
 set "LINK_ANTERIOR="
 if exist link-atual.txt for /f "delims=" %%L in (link-atual.txt) do set "LINK_ANTERIOR=%%L"
+rem Link anterior so vale no formato de tunel conhecido (item
+rem 27): arquivo editado/adulterado com aspas quebrava a linha
+rem do vigia de subida (-LinkEsperado "!LINK_ANTERIOR!" dentro
+rem do for /f) e o vigia nao subia sem erro visivel. Fora do
+rem formato = descartado com aviso, nunca interpolado cru.
+if defined LINK_ANTERIOR (
+  powershell -NoProfile -Command "if ($env:LINK_ANTERIOR -match '^https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$' -or $env:LINK_ANTERIOR -match '^https://[a-z0-9-]+\.(ngrok-free\.app|ngrok\.app|ngrok\.io)$') { exit 0 } else { exit 1 }"
+  if errorlevel 1 (
+    echo [AVISO] link-atual.txt nao tinha um link de tunel valido; ignorando o link anterior.
+    set "LINK_ANTERIOR="
+  )
+)
 type nul > link-atual.txt
 if not exist "ferramentas" mkdir "ferramentas"
 rem Sufixo de log sem colisao (item 29): GUID curto no lugar de
@@ -196,7 +208,13 @@ for /f "delims=" %%G in ('powershell -NoProfile -Command "[Guid]::NewGuid().ToSt
 if not defined LOG_SUFIXO set "LOG_SUFIXO=!RANDOM!-!RANDOM!-!RANDOM!"
 set "PAI_PID="
 set "PAI_CRIADO="
-for /f "tokens=1,2 delims=;" %%P in ('powershell -NoProfile -Command "$pai=(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId; $avo=(Get-CimInstance Win32_Process -Filter \"ProcessId=$pai\").ParentProcessId; $proc=Get-Process -Id $avo -ErrorAction SilentlyContinue; if ($proc) { $ticks=''; try { $ticks=$proc.StartTime.Ticks } catch { }; \"$avo;$ticks\" }"') do ( set "PAI_PID=%%P" & set "PAI_CRIADO=%%Q" )
+rem PAI_PID e o cmd que roda este .bat (pai do powershell da
+rem captura), NAO o avo (explorer/terminal, item 4): fechar a
+rem janela mata o cmd na hora e o vigia limpa em segundos;
+rem com o avo, ele seguia vivo e a limpeza esperava o limiar
+rem de heartbeat (ate ~30 min na subida). Cmd /k que fica
+rem aberto apos o .bat e coberto pelo heartbeat+filho do vigia.
+for /f "tokens=1,2 delims=;" %%P in ('powershell -NoProfile -Command "$pai=(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId; $proc=Get-Process -Id $pai -ErrorAction SilentlyContinue; if ($proc) { $ticks=''; try { $ticks=$proc.StartTime.Ticks } catch { }; \"$pai;$ticks\" }"') do ( set "PAI_PID=%%P" & set "PAI_CRIADO=%%Q" )
 set "HEARTBEAT=ferramentas\fst-vigia-heartbeat-!LOG_SUFIXO!.txt"
 echo vivo !PAI_PID!> "!HEARTBEAT!"
 if errorlevel 1 echo [AVISO] Nao consegui gravar o heartbeat do vigia em !HEARTBEAT! ^(disco/permissao^); fechar a janela pode nao limpar o link.
@@ -216,6 +234,7 @@ rem Senha do servidor: exigida neste modo; gera uma forte e legivel se nao
 rem houver: 6 palavras de uma lista de 128 + numero de 4 digitos
 rem (128^6 x 9000 = ~55 bits de entropia), sorteados com o RNG
 rem criptografico do .NET (RandomNumberGenerator), nao com Get-Random.
+echo vivo !PAI_PID!> "!HEARTBEAT!"
 echo [passo 4/6] conferindo as senhas...
 echo [%DATE% %TIME%] passo 4 senhas>> "ferramentas\ligar-diagnostico.log"
 set "SENHA_GERADA=0"
@@ -255,6 +274,16 @@ if not defined FST_DONO_SENHA (
     exit /b 1
   )
   set "DONO_TMP=!DONO_TMP:~3!"
+  rem So-espacos digitado = vazio (item 26): passava daqui e o
+  rem servidor recusava a subida DEPOIS de compilar. Senha com
+  rem espacos internos/de borda e de verdade nao e aparada.
+  if defined DONO_TMP (
+    powershell -NoProfile -Command "if ($env:DONO_TMP.Trim().Length -eq 0) { exit 1 } else { exit 0 }"
+    if errorlevel 1 (
+      echo [AVISO] Senha de dono so tinha espacos; vale como sem dono.
+      set "DONO_TMP="
+    )
+  )
   if defined DONO_TMP (
     set "FST_DONO_SENHA=!DONO_TMP!"
     set "DONO_TMP="
@@ -287,12 +316,15 @@ if defined FST_DONO_SENHA (
   if errorlevel 1 echo [AVISO] A senha de DONO tem menos de 12 caracteres ^(poderes de moderacao^). Considere uma senha longa e diferente da do servidor.
 )
 
+echo vivo !PAI_PID!> "!HEARTBEAT!"
 echo [passo 5/6] compilando...
 echo [%DATE% %TIME%] passo 5 compilando>> "ferramentas\ligar-diagnostico.log"
 echo Compilando o servidor ^(na primeira vez demora alguns minutos^)...
-rem call (item 31): cargo como shim .bat no PATH sem call
-rem transferia o controle e nunca voltava p/ este script.
-call cargo build --release --locked
+rem Cargo SEM as senhas no ambiente (item 13): build script/
+rem proc-macro de dependencia herdava FST_SENHA/FST_DONO_SENHA.
+rem Sub-rotina com setlocal apaga so p/ o filho; o servidor
+rem continua recebendo as senhas deste ambiente.
+call :cargo_sem_senha
 if errorlevel 1 (
   echo [ERRO] A compilacao falhou. Veja as mensagens acima.
   pause
@@ -319,7 +351,7 @@ rem sufixo unico e nada apagava — ferramentas\ crescia p/ sempre.
 rem Velho (>7 dias) ou grande e nao-recente (>5 MB e >1 dia) sai;
 rem log de ligacao concorrente viva e recente e fica (arquivo
 rem aberto nem apaga no Windows, o SilentlyContinue cobre).
-powershell -NoProfile -Command "Get-ChildItem 'ferramentas' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(cloudflared|servidor|fst-vigia-heartbeat)-.*\.(log|txt)$' -and ($_.LastWriteTime -lt (Get-Date).AddDays(-7) -or ($_.Length -gt 5MB -and $_.LastWriteTime -lt (Get-Date).AddDays(-1))) } | Remove-Item -Force -ErrorAction SilentlyContinue"
+powershell -NoProfile -Command "Get-ChildItem 'ferramentas' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(cloudflared|servidor|vigia|fst-vigia-heartbeat)-.*\.(log|txt)$' -and ($_.LastWriteTime -lt (Get-Date).AddDays(-7) -or ($_.Length -gt 5MB -and $_.LastWriteTime -lt (Get-Date).AddDays(-1))) } | Remove-Item -Force -ErrorAction SilentlyContinue"
 set "TUNEL_OK=1"
 if "!TUNEL_ARQ_OK!"=="0" (
   echo [AVISO] Windows %PROCESSOR_ARCHITECTURE%: cloudflared fixado e amd64,
@@ -372,7 +404,7 @@ if "!TUNEL_OK!"=="0" (
       echo        gravar em ferramentas\cloudflared.exe ^(em uso/disco^).
     ) else (
       echo cloudflared !CF_VERSAO! baixado e conferido ^(SHA-256 ok^):
-      "ferramentas\cloudflared.exe" --version
+      call :cloudflared_versao_sem_senha
     )
   ) else (
     if exist "ferramentas\cloudflared.exe.tmp" del "ferramentas\cloudflared.exe.tmp"
@@ -479,7 +511,9 @@ if "!TUNEL_OK!"=="1" (
   powershell -NoProfile -Command "$exe=[IO.Path]::GetFullPath('ferramentas\cloudflared.exe'); Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.ExecutablePath -eq $exe -and $_.CommandLine -like '*tunnel --url http://127.0.0.1:%PORTA% *' } | ForEach-Object { $pr=Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if ($pr) { $null=$pr.CloseMainWindow(); if (-not $pr.WaitForExit(3000)) { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } } }"
   rem Log unico desta ligacao (item 15): outra ligacao nao
   rem trunca/le o log do tunel alheio.
-  start "FST tunel" /min /b ferramentas\cloudflared.exe tunnel --url http://127.0.0.1:%PORTA% --no-autoupdate > "ferramentas\cloudflared-!LOG_SUFIXO!.log" 2> "ferramentas\cloudflared-erro-!LOG_SUFIXO!.log"
+  rem Tunel SEM as senhas no ambiente (item 13): o cloudflared
+  rem nao precisa delas e ficava com as duas a sessao inteira.
+  call :sobe_tunel_sem_senha
   rem PID do tunel: executavel exato + linha de comando desta porta,
   rem o mais novo (56) - nunca o primeiro cloudflared qualquer.
   rem Tenta por ate ~10s (6): 1s so as vezes nao achava e o tunel
@@ -879,6 +913,36 @@ for /f "delims=" %%P in ('powershell -NoProfile -Command "$exe=[IO.Path]::GetFul
     taskkill /PID %%P /T /F >nul 2>nul
   )
 )
+goto :eof
+
+rem --- sub-rotinas: filhos sem as senhas no ambiente (item 13) ---
+rem setlocal apaga so dentro da sub-rotina; quem chama mantem
+rem FST_SENHA/FST_DONO_SENHA p/ o servidor. O codigo de saida
+rem atravessa o endlocal pela expansao %VAR% da mesma linha.
+:cargo_sem_senha
+setlocal
+set "FST_SENHA="
+set "FST_DONO_SENHA="
+rem call (item 31): cargo como shim .bat no PATH sem call
+rem transferia o controle e nunca voltava p/ este script.
+call cargo build --release --locked
+set "CARGO_CODIGO=%ERRORLEVEL%"
+endlocal & exit /b %CARGO_CODIGO%
+
+:cloudflared_versao_sem_senha
+setlocal
+set "FST_SENHA="
+set "FST_DONO_SENHA="
+"ferramentas\cloudflared.exe" --version
+endlocal
+goto :eof
+
+:sobe_tunel_sem_senha
+setlocal
+set "FST_SENHA="
+set "FST_DONO_SENHA="
+start "FST tunel" /min /b ferramentas\cloudflared.exe tunnel --url http://127.0.0.1:%PORTA% --no-autoupdate > "ferramentas\cloudflared-!LOG_SUFIXO!.log" 2> "ferramentas\cloudflared-erro-!LOG_SUFIXO!.log"
+endlocal
 goto :eof
 
 rem --- sub-rotina: le a senha de dono oculta p/ DONO_TMP (item 8) ---
