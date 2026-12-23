@@ -4,6 +4,7 @@
 //   node PUBLICAR-VERSAO.mjs versao 2.19.1
 //   node PUBLICAR-VERSAO.mjs validar-updater [dono/repo]
 //   node PUBLICAR-VERSAO.mjs preparar-github <url-do-repo> <arquivo .pub>
+//   node PUBLICAR-VERSAO.mjs validar-chave-privada <arquivo updater.key>
 //   node PUBLICAR-VERSAO.mjs guardas
 //   node PUBLICAR-VERSAO.mjs adicionar-publicaveis
 //   node PUBLICAR-VERSAO.mjs conferir-publicacao 2.19.1
@@ -109,7 +110,16 @@ function conteudoSuspeito(rel, buf) {
       ((buf[0] === 0xff && buf[1] === 0xfe) ||
        (buf[0] === 0xfe && buf[1] === 0xff) ||
        buf.subarray(0, Math.min(buf.length, 512)).includes(0))) {
+    // LE e BE (item 21): UTF-16BE decodificado como LE virava
+    // ideograma e o segredo escapava. As duas leituras entram;
+    // a errada e lixo sem padrao de segredo.
     texto += "\n" + buf.toString("utf16le").replace(/\0/g, "");
+    const trocado = Buffer.alloc(buf.length);
+    for (let i = 0; i + 1 < buf.length; i += 2) {
+      trocado[i] = buf[i + 1];
+      trocado[i + 1] = buf[i];
+    }
+    texto += "\n" + trocado.toString("utf16le").replace(/\0/g, "");
   }
   if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(texto)) {
     return "cabecalho de chave privada";
@@ -133,10 +143,16 @@ function conteudoSuspeito(rel, buf) {
     return "valor de TAURI_SIGNING_PRIVATE_KEY gravado";
   }
   // TURN dummy do CI (64 zeros no workflow) nao e segredo; valor
-  // hex de verdade continua barrado.
-  const turn = texto.match(
-    /(?:static-auth-secret\s*=\s*|(?:TURN_PASS|FST_TURN_SECRET)\s*[:=]\s*["']?)([0-9a-f]{32,})\b/i);
-  if (turn && !/^0+$/.test(turn[1])) {
+  // literal de verdade barra em QUALQUER formato (item 21: so
+  // hex era barrado e segredo base64/texto passava). Expansao,
+  // formato printf, regex/codigo e placeholder nao contam.
+  for (const m of texto.matchAll(
+      /(?:static-auth-secret\s*=\s*|(?:TURN_PASS|FST_TURN_SECRET)\s*[:=]\s*["']?)([^\s"'#,;]+)/gi)) {
+    const valor = m[1].replace(/["'),;]+$/, "");
+    if (valor.length < 12 || /^0+$/.test(valor)) continue;
+    if (/^[\$%!{<]/.test(valor) || /[\[\]{}()|^$\\]/.test(valor)) continue;
+    if (/^(seu|your|exemplo|example|placeholder|troque|segredo|valor)/i
+        .test(valor)) continue;
     return "segredo do TURN gravado em arquivo";
   }
   if (/\b(?:ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})\b/.test(texto)) {
@@ -174,7 +190,11 @@ function conteudoSuspeito(rel, buf) {
   for (const m of texto.matchAll(
       /\bBearer\s+([A-Za-z0-9._~+/=-]{24,})/g)) {
     const tok = m[1];
-    if (/^[A-Za-z]+$/.test(tok)) continue; // palavra comum
+    // So-letras NAO pula mais (item 21): token de 24+ letras
+    // depois de Bearer e credencial, nao palavra comum (palavra
+    // comum nao tem 24 letras coladas). Repeticao de uma letra
+    // so e placeholder de documentacao.
+    if (/^([A-Za-z])\1+$/.test(tok)) continue;
     if (/^(seu|your|exemplo|example|placeholder|token)/i.test(tok)) continue;
     return "token Bearer gravado em arquivo";
   }
@@ -247,7 +267,7 @@ function conteudoSuspeito(rel, buf) {
   // de proposito — so este padrao e pulado nele (chave/token nao).
   if (!/^testes-[a-z0-9-]+\.mjs$/.test(rel)) {
     for (const m of texto.matchAll(
-      /(?:^|[\s;{,])(?:set\s+|export\s+|\$env:)?["']?FST_(?:DONO_)?SENHA["']?\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|([^\s;"',}]+))/gm)) {
+      /(?:^|[\s;{,])(?:set\s+|export\s+|\$env:)?["']?FST_(?:DONO_)?SENHA["']?[ \t]*[:=][ \t]*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s;"',}]+))/gm)) {
       const valor = m[1] ?? m[2] ?? m[3] ?? "";
       // So expansao DE VERDADE pula (item 11): senha literal
       // comecando com !, % ou $ ("!minhasenha", "%abc", "$abc-def"
@@ -673,6 +693,15 @@ const GIT_ENV_FORA = [
   "GIT_ASKPASS", "SSH_ASKPASS", "GIT_EXTERNAL_DIFF",
   "GIT_PAGER", "PAGER", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR",
   "GIT_MERGE_AUTOEDIT", "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE",
+  // Restante (item 22): proxy que executa programa, identidade
+  // herdada (autor/committer fora da config), ssh/ssl/trace.
+  "GIT_PROXY_COMMAND", "GIT_SSH_VARIANT", "GIT_CONFIG_PARAMETERS",
+  "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
+  "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+  "GIT_SSL_NO_VERIFY", "GIT_SSL_CERT", "GIT_SSL_KEY",
+  "GIT_SSL_CAINFO", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR",
+  "GIT_TRACE", "GIT_TRACE_PACKET", "GIT_TRACE_CURL",
+  "GIT_CURL_VERBOSE",
 ];
 function ambienteGit() {
   const env = { ...process.env };
@@ -823,6 +852,21 @@ const ARQUIVOS_OBRIGATORIOS = [
   "INICIAR.bat", "INICIAR-COM-LINK.bat", "iniciar.sh",
   "iniciar-com-link.sh", "instalar-na-nuvem.sh",
   "PUBLICAR-VERSAO.mjs", "PUBLICAR-LINK.ps1", "link-atual.txt",
+  // Item 19: .bat principais, .gitattributes e icones tambem
+  // sao obrigatorios (apagar e publicar saia quebrado/sem icone).
+  "PREPARAR-GITHUB.bat", "PUBLICAR-ATUALIZACAO.bat",
+  "PUBLICAR-VERSAO.ps1", "desktop/COMPILAR-APP.bat",
+  ".gitattributes", ".gitignore",
+  "desktop/src-tauri/icons/32x32.png",
+  "desktop/src-tauri/icons/128x128.png",
+  "desktop/src-tauri/icons/128x128@2x.png",
+  "desktop/src-tauri/icons/icon.ico",
+  "desktop/src-tauri/icons/icon.png",
+  "desktop/src/logo.png", "desktop/src/style.css",
+  "web/manifest.webmanifest", "web/logo.png",
+  "web/apple-touch-icon.png", "web/icon-192.png",
+  "web/icon-512.png", "web/icon-maskable-512.png",
+  "web/style.css",
 ];
 function guardas() {
   const problemas = [];
@@ -975,7 +1019,12 @@ function guardas() {
     // tambem vai p/ o GitHub no push e nao era varrida.
     const tags = gitBuffer(["for-each-ref", "refs/tags",
       "--format=%(refname:short)%x1f%(taggername) <%(taggeremail)>%n%(contents)%x1e"]);
-    if (tags) {
+    if (!tags) {
+      // Fail-closed (item 22): for-each-ref falhou nao e "sem
+      // tag" — mensagem/tagger sem conferir nao publica.
+      problemas.push("tags locais (nao consegui ler p/ varrer; " +
+        "nao publica)");
+    } else {
       for (const registro of tags.toString("utf8").split("\x1e")) {
         const sep = registro.indexOf("\x1f");
         if (sep < 0) continue;
@@ -1539,6 +1588,59 @@ function verificarAssinaturaMinisign(pubkey, assinatura, bytes, instalador) {
   }
 }
 
+// Chave privada do updater reusada (item 20): arquivo vazio ou
+// corrompido era reusado sem conferir e so quebrava no secret/
+// assinatura, longe da causa. Formato do Tauri signer: base64 do
+// arquivo minisign cifrado (cabecalho "untrusted comment:" da
+// chave cifrada + blob base64 de 118 bytes Ed/Sc/B2).
+// Aceita tambem o arquivo minisign cru (2 linhas). NUNCA ecoa o
+// conteudo: erro diz so o que esta errado no formato.
+function validarChavePrivada(caminho) {
+  if (!caminho || !fs.existsSync(caminho)) {
+    throw new Error("Chave privada do updater nao encontrada " +
+      `em ${caminho || "(sem caminho)"}. Nada foi gravado nem enviado.`);
+  }
+  const bruto = fs.readFileSync(caminho, "utf8").trim();
+  const erro = (msg) => {
+    throw new Error(`Chave privada do updater invalida: ${msg}. ` +
+      "Nao apague sem certeza (chave nova = apps antigos sem " +
+      "atualizacao automatica); confira a pasta .fst/backup e " +
+      "rode o PREPARAR-GITHUB de novo.");
+  };
+  if (!bruto) erro("arquivo vazio");
+  let textoChave = bruto;
+  if (!bruto.includes("untrusted comment:")) {
+    // Forma do Tauri: uma linha base64 do arquivo minisign.
+    const compacto = bruto.replace(/\s+/g, "");
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compacto)) {
+      erro("nao e o base64 da chave gerada pelo Tauri signer");
+    }
+    textoChave = Buffer.from(compacto, "base64").toString("utf8");
+  }
+  const linhas = textoChave.split(/\r?\n/)
+    .map((l) => l.trim()).filter(Boolean);
+  if (linhas.length !== 2 ||
+      !/^untrusted comment: minisign encrypted secret ke[y](?:: [0-9A-Fa-f]+)?$/
+        .test(linhas[0])) {
+    erro("cabecalho minisign cifrado ausente/inesperado");
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(linhas[1])) {
+    erro("blob da chave nao e base64");
+  }
+  const blob = Buffer.from(linhas[1], "base64");
+  // Estrutura minisign: "Ed" + "Sc" (KDF) + "B2" (checksum) +
+  // salt/limites/chave cifrada = 118 bytes no total.
+  if (blob.length !== 118 ||
+      blob.subarray(0, 2).toString("latin1") !== "Ed" ||
+      blob.subarray(2, 4).toString("latin1") !== "Sc" ||
+      blob.subarray(4, 6).toString("latin1") !== "B2") {
+    erro("blob da chave com tamanho/algoritmo inesperado " +
+      "(arquivo truncado ou de outra ferramenta)");
+  }
+  console.log("Chave privada do updater conferida (formato " +
+    "minisign cifrado ok; conteudo nao mostrado).");
+}
+
 // PREPARAR-GITHUB (item 5): sempre atualiza endpoint + pubkey.
 function prepararGithub(urlRepo, caminhoPub) {
   // Dono do GitHub: letra/numero/hifen (sem _ nem ponto); repo:
@@ -1721,6 +1823,8 @@ try {
     console.log(`Updater ok: chave publica valida, endpoint ${destino.dono}/${destino.repo}, link atual no mesmo repo.`);
   } else if (modo === "preparar-github") {
     prepararGithub(a1, a2);
+  } else if (modo === "validar-chave-privada") {
+    validarChavePrivada(a1);
   } else if (modo === "sincronizar-origin") {
     sincronizarComOrigin();
     console.log("Sincronizado com o GitHub (origin/main), sem perder alteracao local.");

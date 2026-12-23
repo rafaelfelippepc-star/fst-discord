@@ -23,10 +23,23 @@ unset _fst_script _fst_dir
 # contrario. Vazia = apagada aqui, com aviso honesto; quem
 # quer senha define uma de verdade (ou responde ao pedido).
 for _fst_var in FST_SENHA FST_BIND FST_LAN FST_PORT FST_DONO_SENHA; do
-  if [ -n "${!_fst_var+x}" ] && [ -z "${!_fst_var}" ]; then
-    echo "[AVISO] $_fst_var estava definida mas VAZIA no ambiente; ignorando (vale como nao definida)."
-    unset "$_fst_var"
-  fi
+  # Senha so-espacos tambem e recusada pelo servidor (item 8);
+  # FST_BIND/FST_LAN so-espacos ja tem tratamento proprio abaixo
+  # (aparar + aviso), entao aqui so a vazia mesmo p/ eles.
+  case "$_fst_var" in
+    FST_SENHA|FST_DONO_SENHA|FST_PORT)
+      if [ -n "${!_fst_var+x}" ] && [ -z "${!_fst_var//[[:space:]]/}" ]; then
+        echo "[AVISO] $_fst_var estava definida mas VAZIA/so-espacos no ambiente; ignorando (vale como nao definida)."
+        unset "$_fst_var"
+      fi
+      ;;
+    *)
+      if [ -n "${!_fst_var+x}" ] && [ -z "${!_fst_var}" ]; then
+        echo "[AVISO] $_fst_var estava definida mas VAZIA no ambiente; ignorando (vale como nao definida)."
+        unset "$_fst_var"
+      fi
+      ;;
+  esac
 done
 unset _fst_var
 # CARGO_TARGET_DIR herdado (pos-2.29.0 item 16): o cargo
@@ -245,7 +258,19 @@ fi
 echo "=================================================="
 echo "  FST — Discord caseiro v2 (no ar, confirmado)"
 echo "  Você:           http://localhost:$PORTA"
-[ "$LAN_ABERTA" = "1" ] && echo "  Amigos na rede: http://$LAN_ENDERECO:$PORTA"
+if [ "$LAN_ABERTA" = "1" ]; then
+  # IPv6 especifico na URL exige colchetes (item 24):
+  # http://fe80::1:3000 nao e endereco valido p/ colar.
+  case "$LAN_ENDERECO" in
+    *:*)
+      case "$LAN_ENDERECO" in
+        \[*) ;;
+        *) LAN_ENDERECO="[$LAN_ENDERECO]" ;;
+      esac
+      ;;
+  esac
+  echo "  Amigos na rede: http://$LAN_ENDERECO:$PORTA"
+fi
 echo "  Deixe este terminal aberto. Encerrar: Ctrl+C"
 echo "=================================================="
 if command -v xdg-open >/dev/null 2>&1; then

@@ -42,6 +42,16 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
+# Senhas fora daqui (item 18): o vigia escondido herdava
+# FST_SENHA/FST_DONO_SENHA do .bat e ficava com elas no ambiente
+# a sessao inteira (visivel p/ processo filho/inspecao). Este
+# script nunca usa senha: apaga ja na entrada, antes de relancar
+# o vigia escondido — o filho nasce limpo. Nao afeta o .bat nem
+# o servidor (processos separados, ambiente proprio).
+foreach ($chaveSenha in @('FST_SENHA','FST_DONO_SENHA',
+    'FST_TURN_SECRET','FST_TURN_PASS','TURN_PASS')) {
+  Remove-Item "Env:$chaveSenha" -ErrorAction SilentlyContinue
+}
 $env:GIT_TERMINAL_PROMPT = '0'
 # Ambiente Git herdado neutralizado (pos-2.29.0 item 28/29):
 # GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE e cia. apontavam os
@@ -54,7 +64,16 @@ foreach ($chaveGit in @('GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE',
     'GIT_CEILING_DIRECTORIES','GIT_DISCOVERY_ACROSS_FILESYSTEM',
     'GIT_CONFIG','GIT_CONFIG_GLOBAL','GIT_CONFIG_SYSTEM',
     'GIT_CONFIG_COUNT','GIT_SSH','GIT_SSH_COMMAND','GIT_ASKPASS',
-    'SSH_ASKPASS','GIT_EXTERNAL_DIFF','GIT_PAGER','PAGER')) {
+    'SSH_ASKPASS','GIT_EXTERNAL_DIFF','GIT_PAGER','PAGER',
+    # Restante (item 22): proxy que executa programa, identidade
+    # herdada, ssh/ssl/trace/config.
+    'GIT_PROXY_COMMAND','GIT_SSH_VARIANT','GIT_CONFIG_PARAMETERS',
+    'GIT_AUTHOR_NAME','GIT_AUTHOR_EMAIL','GIT_AUTHOR_DATE',
+    'GIT_COMMITTER_NAME','GIT_COMMITTER_EMAIL','GIT_COMMITTER_DATE',
+    'GIT_SSL_NO_VERIFY','GIT_SSL_CERT','GIT_SSL_KEY',
+    'GIT_SSL_CAINFO','GIT_EXEC_PATH','GIT_TEMPLATE_DIR',
+    'GIT_TRACE','GIT_TRACE_PACKET','GIT_TRACE_CURL',
+    'GIT_CURL_VERBOSE','GIT_MERGE_AUTOEDIT')) {
   Remove-Item "Env:$chaveGit" -ErrorAction SilentlyContinue
 }
 Get-ChildItem Env: | Where-Object {
@@ -484,6 +503,7 @@ function PaiVivo {
   return $true
 }
 $tunelAvisado = $false
+$tunelNaoConfirmadoAvisado = $false
 $linkMortoN = 0
 $linkConfirmado = $false
 $ciclosSaudeLink = 0
@@ -605,7 +625,8 @@ while ($true) {
     }
     exit 0
   }
-  # Link morto sem PID do tunel (pos-2.30.1 item 18): com
+  # Link morto sem PID do tunel ou com PID nao confirmado
+  # (pos-2.30.1 item 18 + item 7): com
   # TunelPid=0 o vigia nao tinha como saber que o tunel morreu
   # e o link morto ficava publicado ate a janela fechar. A
   # cada ~30s confere o health EXATO do link esperado; falhas
@@ -613,7 +634,29 @@ while ($true) {
   # limpam o publicado com o mesmo backoff. O .bat faz o mesmo
   # na supervisao e avisa na tela; aqui e a rede de seguranca
   # se a supervisao travar. Compare-e-limpa protege link novo.
-  if (-not $Subida -and $TunelPid -le 0 -and -not $tunelAvisado -and
+  # Tunel existe mas nao confirmou caminho/ticks (item 7, mesma
+  # guarda do servidor): divergencia de formato nao condena o
+  # link vivo. O health abaixo e quem decide (falhas seguidas
+  # limpam, igual ao TunelPid=0); caminho de OUTRO programa
+  # (PID reutilizado de verdade) nao entra na guarda.
+  $tunelExisteNaoConfirmado = $false
+  if (-not $Subida -and $TunelPid -gt 0 -and -not $tunelAvisado -and
+      -not (ProcessoNosso $TunelPid 'ferramentas\cloudflared.exe' $TunelCriado)) {
+    $procTunel = Get-Process -Id $TunelPid -ErrorAction SilentlyContinue
+    if ($procTunel) {
+      $caminhoTunel = ''
+      try { $caminhoTunel = $procTunel.Path } catch { }
+      if (-not $caminhoTunel -or
+          $caminhoTunel -eq (CaminhoExe 'ferramentas\cloudflared.exe')) {
+        $tunelExisteNaoConfirmado = $true
+        if (-not $tunelNaoConfirmadoAvisado) {
+          $tunelNaoConfirmadoAvisado = $true
+          Log-Vigia 'tunel existe mas nao confirmou caminho/ticks; nao vou limpar o link por isso (health decide)'
+        }
+      }
+    }
+  }
+  if (-not $Subida -and ($TunelPid -le 0 -or $tunelExisteNaoConfirmado) -and -not $tunelAvisado -and
       $LinkEsperado -match '^https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$') {
     $ciclosSaudeLink++
     if ($ciclosSaudeLink -ge 15) {
@@ -658,6 +701,7 @@ while ($true) {
     }
   }
   if (-not $Subida -and $TunelPid -gt 0 -and
+      -not $tunelExisteNaoConfirmado -and
       -not (ProcessoNosso $TunelPid 'ferramentas\cloudflared.exe' $TunelCriado) -and
       -not $tunelAvisado -and (Get-Date) -ge $proximaLimpeza) {
     # So marca avisado quando limpar de verdade; falhou, tenta de

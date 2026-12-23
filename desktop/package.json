@@ -1,6 +1,6 @@
 {
   "name": "fst-desktop",
-  "version": "2.31.2",
+  "version": "2.32.0",
   "private": true,
   "description": "FST — aplicativo de PC (Tauri v2). Frontend da tela de configuração é HTML/JS puro em src/, sem bundler.",
   "scripts": {

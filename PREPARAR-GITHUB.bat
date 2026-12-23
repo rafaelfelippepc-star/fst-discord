@@ -17,6 +17,12 @@ set "GIT_TERMINAL_PROMPT=0"
 rem Rede travada nao pendura ls-remote/fetch/push p/ sempre (30)
 set "GIT_HTTP_LOW_SPEED_LIMIT=1"
 set "GIT_HTTP_LOW_SPEED_TIME=20"
+rem Ambiente Git herdado neutralizado (item 22): GIT_DIR e cia.
+rem apontavam git/publicar p/ outro repo; GIT_PROXY_COMMAND e
+rem GIT_SSH_COMMAND executam programa herdado; autor/committer
+rem do ambiente furavam a identidade da config. Tudo fora aqui
+rem (identidade legitima vem da config do git).
+for %%V in (GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE GIT_PREFIX GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_CONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_PROXY_COMMAND GIT_SSH GIT_SSH_COMMAND GIT_SSH_VARIANT GIT_ASKPASS SSH_ASKPASS GIT_EXTERNAL_DIFF GIT_PAGER PAGER GIT_EDITOR GIT_SEQUENCE_EDITOR GIT_MERGE_AUTOEDIT GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_COMMITTER_DATE GIT_SSL_NO_VERIFY GIT_SSL_CERT GIT_SSL_KEY GIT_SSL_CAINFO GIT_EXEC_PATH GIT_TEMPLATE_DIR GIT_TRACE GIT_TRACE_PACKET GIT_TRACE_CURL GIT_CURL_VERBOSE) do set "%%V="
 
 echo ==================================================
 echo   FST no GitHub + atualizacao automatica do app
@@ -136,6 +142,18 @@ if not exist "%CHAVE_DIR%\updater.key" (
   )
 ) else (
   echo Chave de assinatura ja existe em %CHAVE_DIR%\updater.key - reusando.
+)
+rem Formato da chave conferido (item 20): reusar updater.key vazio
+rem ou corrompido so quebrava no secret/assinatura, longe da
+rem causa. Conferencia de formato sem mostrar a chave.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-VERSAO.ps1" -Modo validar-chave-privada -Versao "%CHAVE_DIR%\updater.key"
+if errorlevel 1 (
+  echo [ERRO] A chave de assinatura em %CHAVE_DIR%\updater.key nao
+  echo        confere o formato ^(vazia/corrompida^). Nada foi
+  echo        gravado nem enviado. Confira a pasta .fst/backup;
+  echo        nao apague sem certeza ^(chave nova = apps antigos
+  echo        sem atualizacao automatica^).
+  pause & exit /b 1
 )
 
 rem Arquivos da chave tambem restritos (item 31), gerados agora ou

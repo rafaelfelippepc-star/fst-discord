@@ -2398,7 +2398,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("70 cliente+sw+servidor: postMessage, abertura no destino, url no push",
     appB.includes('data.type === "fst-open-dest"') &&
     appB.includes("function applyPushDest(dest)") &&
-    swB.includes('client.postMessage({ type: "fst-open-dest", url })') &&
+    swB.includes('client.postMessage({ type: "fst-open-dest", url },') &&
+    swB.includes('"fst-open-dest-ack"') &&
     swB.includes("self.clients.openWindow(url)") &&
     rsB.includes("push_dest_url_channel(id)") &&
     rsB.includes("push_dest_url_dm(&author)"));
@@ -2645,10 +2646,11 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     // pos-2.29 (24): toast deixou de atravessar o clique de
     // proposito — texto selecionavel/copiavel e X dispensa,
     // mouse/foco pausa o prazo (antes pointer-events:none)
-    css213.includes("#toast {\n  pointer-events: auto;\n  user-select: text;") &&
+    css213.includes("bottom: calc(112px + var(--safe-bottom, 0px) +") &&
+    css213.includes("pointer-events: auto") &&
     app213.includes("function dismissToast()") &&
     app213.includes('el.querySelector("#toast-close")') &&
-    app213.includes('el.addEventListener("mouseenter", pauseToastTimer)'));
+    app213.includes('el.addEventListener("mouseenter", () => pauseToastTimer({ cap: true }))'));
   check("2.13.0 membros sobreposto, busca lupa, status (9)",
     app213.includes('classList.toggle("members-overlay"') && html213.includes('id="members-veil"') &&
     app213.includes("isMembersOverlayWidth()") && css213.includes(".members-overlay"));
@@ -3215,10 +3217,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     desk218.includes("register_shortcuts(&handle, &cfg, None)"));
   // item 38: serializacao e migracao de hash fora da trava de dados
   check("2.18.0 trava: serializa sem clone, Argon2 da migracao fora (38)",
-    main218.includes("serializa SOB a trava de dados, sem o") &&
-    // pos-2.29 (21): to_writer em buffer pre-dimensionado pelo
-    // save anterior (sem clone e sem copias de crescimento)
-    main218.includes("serde_json::to_writer(&mut buf, &*data)") &&
+    // pos-2.31.1 (28): snapshot clonado sob a trava (uma passada)
+    // e serializacao JSON fora dela em spawn_blocking
+    main218.includes("serializacao JSON FORA dela") &&
+    main218.includes("serde_json::to_writer(&mut buf, &snapshot)") &&
     main218.includes("Vec::with_capacity(") &&
     main218.includes("last_serialized_bytes") &&
     !main218.includes("serde_json::to_string(&*data)") &&
@@ -4286,8 +4288,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("pos-2.20 (30-53) workflow release sem corrida nem rebaixar latest",
     workflow.includes("'fst-release'") &&
     // pos-2.29 (32): shellcheck pinado por imagem, nao o do runner
-    workflow.includes("SHELLCHECK_IMAGE: koalaman/shellcheck:v0.10.0") &&
-    workflow.includes('"$SHELLCHECK_IMAGE" -S warning') &&
+    workflow.includes("SHELLCHECK_SHA256:") &&
+    workflow.includes('"$shellcheck_bin" -S warning') &&
     !workflow.includes("command -v shellcheck") &&
     workflow.includes('FST_${versao}_x64-setup.exe') &&
     workflow.includes("nao rebaixo") &&
@@ -4316,8 +4318,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   // Docker/compose/coturn/Caddy/instalador
   check("pos-2.20 infra coturn sem cli/tls, caddy admin local, health porta",
     // 2.22.1: flags antigas removidas no coturn 4.19 (desconhecidas)
-    !compose.includes("--no-cli") && !compose.includes("--no-dtls") &&
-    !compose.includes("--no-loopback-peers") &&
+    // pos-2.31.1 (27): comentario cita as flags removidas; o que
+    // nao pode e elas como argumento do comando
+    !compose.includes('"--no-cli"') && !compose.includes('"--no-dtls"') &&
+    !compose.includes('"--no-loopback-peers"') &&
     compose.includes("--no-tls") && compose.includes("--no-multicast-peers") &&
     compose.includes("::ffff:0:0-::ffff:ffff:ffff") &&
     caddy.includes("admin localhost:2019") &&
@@ -5051,7 +5055,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     !wf.includes("docker compose up") && !wf.includes("[int]$Matches") &&
     wf.includes("LASTEXITCODE"));
   check("2.26.0 (12/13/14/39) desktop timeout/download/mouse/strip",
-    desk.includes(".timeout(std::time::Duration::from_secs(180))") &&
+    desk.includes(".timeout(std::time::Duration::from_secs(600))") &&
     desk.includes("info.flags & 0x3 != 0") && desk.includes('"CONIN$"') &&
     desk.includes('"appref-ms"') && deskCargo.includes("strip = true"));
   check("2.26.0 (15/16) lancador vigia e instalador ip/firewall",
@@ -5918,8 +5922,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
       "for _fst_var in FST_SENHA FST_BIND FST_LAN FST_PORT FST_DONO_SENHA; do") &&
     linkSh229.includes("for _fst_var in FST_SENHA FST_DONO_SENHA FST_PORT; do") &&
     [iniciarSh229, linkSh229].every((t) =>
-      t.includes('[ -n "${!_fst_var+x}" ] && [ -z "${!_fst_var}" ]') &&
-      t.includes("estava definida mas VAZIA no ambiente") &&
+      t.includes('[ -n "${!_fst_var+x}" ]') &&
+      (t.includes('[ -z "${!_fst_var}" ]') ||
+        t.includes('[ -z "${!_fst_var//[[:space:]]/}" ]')) &&
+      t.includes("estava definida mas VAZIA") &&
       t.includes('unset "$_fst_var"')) &&
     iniciarSh229.indexOf("VAZIA no ambiente") <
       iniciarSh229.indexOf('PORTA="${FST_PORT:-3000}"') &&
@@ -6104,8 +6110,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
       '"--denied-peer-ip=2001:20::-2001:2f:ffff:ffff:ffff:ffff:ffff:ffff"') &&
     compose229.includes(
       '"--denied-peer-ip=2002::-2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff"') &&
-    wf229.includes('"2001::/32", "2001:2::/48", "2001:20::/28",') &&
-    wf229.includes('"2002::/16"]') &&
+    compose229.includes(
+      '"--denied-peer-ip=2001:10::-2001:1f:ffff:ffff:ffff:ffff:ffff:ffff"') &&
+    wf229.includes('"2001::/32", "2001:2::/48", "2001:10::/28",') &&
+    wf229.includes('"2001:20::/28", "2002::/16"]') &&
     caddy229.includes("\t\t\tidle 5m") &&
     caddy229.includes("ping WS de 30s mantem viva") &&
     compose229.includes("tr -d '[:space:]'") &&
@@ -6125,7 +6133,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     wf229.indexOf("Tag do dispatch invalida") <
       wf229.indexOf("arquivos=\"\"") &&
     wf229.includes("node-version: 20.19.0") &&
-    wf229.includes("SHELLCHECK_IMAGE: koalaman/shellcheck:v0.10.0") &&
+    wf229.includes("SHELLCHECK_SHA256:") &&
     !wf229.includes("docker compose up"));
 
   // (33) README: secao pos-2.29 descreve o que foi feito (sem
@@ -6284,8 +6292,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     linkSh230.includes("Link morto com o processo vivo (pos-2.30.1 item 18"));
   check("pos-2.30 (19/20) CI bundle unico/dependabot/pin shellcheck",
     wf230.includes("So-link/so-docs/so-dependabot pula a suite (pos-2.30.1") &&
-    wf230.includes("SHELLCHECK_IMAGE: koalaman/shellcheck:v0.10.0") &&
-    wf230.includes("Pin manual (pos-2.30.1 item 20)") &&
+    wf230.includes("SHELLCHECK_SHA256:") &&
+    wf230.includes("Pin manual (pos-2.30.1 item 20") &&
     !wf230.includes("docker compose up"));
   check("pos-2.30 (21) guarda conhece token tunel cloudflare",
     pub230.includes("Token de tunel da Cloudflare (pos-2.30.1 item 21)") &&
@@ -6354,6 +6362,36 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("correcao-2.31.2 CI repete integracao uma vez",
     wf312.includes("repetindo uma vez (flake x falha real)") &&
     wf312.includes("falharam nas duas tentativas"));
+}
+
+// Pos-2.31.1 (31 itens): servidor/cliente/infra.
+{
+  const norm231 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const rs231 = norm231("src/main.rs");
+  const app231 = norm231("web/app.js");
+  const css231 = norm231("web/style.css");
+  const sw231 = norm231("web/sw.js");
+  const pub231 = norm231("PUBLICAR-VERSAO.mjs");
+  const wf231 = norm231(".github/workflows/publicar-app.yml");
+  const linkSh231 = norm231("iniciar-com-link.sh");
+  const linkBat231 = norm231("INICIAR-COM-LINK.bat");
+  check("pos-2.31 servidor revogacao/push/upload/pin/commit",
+    rs231.includes("pin_first_grants") &&
+    rs231.includes("session_commit_revoked") &&
+    rs231.includes("serializacao JSON FORA dela"));
+  check("pos-2.31 cliente foco/wakelock/toast/push-ack",
+    app231.includes("focusModalInitial") &&
+    app231.includes("releaseVoiceWakeLock") &&
+    css231.includes("bottom: calc(112px") &&
+    sw231.includes('"fst-open-dest-ack"'));
+  check("pos-2.31 infra link/vigia/git/shellcheck/coturn",
+    linkSh231.includes("GIT_PROXY_COMMAND") &&
+    linkBat231.includes(":pid_caminho_exato") &&
+    pub231.includes("validar-chave-privada") &&
+    wf231.includes("SHELLCHECK_SHA256:") &&
+    wf231.includes("previous_filename") &&
+    !wf231.includes("docker compose up"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

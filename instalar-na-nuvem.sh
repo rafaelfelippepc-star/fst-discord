@@ -460,8 +460,13 @@ gerar_coturn_conf() {
   fi
   # Formato conferido (pos-2.28.0 item 30): uma linha so,
   # static-auth-secret=<64 hex> igual ao TURN_PASS do .env.
-  # grep -qxF com o valor esperado, sem ecoar segredo nenhum.
-  if ! sudo grep -qxF "static-auth-secret=$turn" coturn.conf; then
+  # Comparacao no shell (item 26): o grep com o segredo no
+  # argumento aparecia no ps de qualquer usuario da maquina.
+  # sudo cat nao leva segredo no argv; o valor vive so na
+  # variavel deste processo.
+  local conteudo_conf
+  conteudo_conf="$(sudo cat coturn.conf 2>/dev/null || true)"
+  if [ "$conteudo_conf" != "static-auth-secret=$turn" ]; then
     echo "ERRO: coturn.conf gerado nao confere o formato esperado"
     echo "(static-auth-secret do TURN_PASS). Voz nao subiria certa."
     exit 1
@@ -655,7 +660,10 @@ detectar_ip_publico() {
     http://169.254.169.254/opc/v2/vnics/ 2>/dev/null \
     | grep -Eo '"publicIp"[^,]*' | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' \
     | head -n 1 || true)"
-  if [ -z "$ip" ]; then
+  # Metadata pode devolver IP PRIVADO (VNIC sem publico, outra
+  # nuvem imitando o endpoint): privado nao serve de external-ip
+  # e nao pode bloquear o fallback (item 26).
+  if ! ipv4_publico_valido "$ip"; then
     # -4 forcado (29): sem ele, maquina dual-stack pode devolver
     # IPv6 e o TURN anunciaria endereco que o relay nao usa.
     ip="$(curl -q -4 -fsS --noproxy '*' --max-time 5 https://api.ipify.org 2>/dev/null || true)"
@@ -1087,7 +1095,7 @@ coturn_cmd="$(sudo docker inspect \
   --format '{{json .Config.Cmd}}' \
   "$(sudo docker compose ps -q coturn 2>/dev/null)" 2>/dev/null || true)"
 case "$coturn_cmd" in
-  *"--external-ip=$turn_ip_env"*) ;;
+  *'"--external-ip='"$turn_ip_env"'"'*) ;;
   *)
     echo "coturn rodando sem --external-ip=$turn_ip_env (IP do"
     echo ".env); recriando p/ o relay anunciar o IP certo."
@@ -1096,7 +1104,7 @@ case "$coturn_cmd" in
       --format '{{json .Config.Cmd}}' \
       "$(sudo docker compose ps -q coturn 2>/dev/null)" 2>/dev/null || true)"
     case "$coturn_cmd" in
-      *"--external-ip=$turn_ip_env"*) ;;
+      *'"--external-ip='"$turn_ip_env"'"'*) ;;
       *)
         echo "ERRO: o coturn nao subiu com --external-ip=$turn_ip_env."
         echo "Sem isso o relay anuncia IP errado/morto e a voz de"

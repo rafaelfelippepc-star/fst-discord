@@ -42,14 +42,17 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 env:
   TAG_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-  # Pin manual (pos-2.30.1 item 20): o Dependabot nao enxerga
-  # imagem citada so no workflow (docker = Dockerfile,
-  # docker-compose = compose). Fonte UNICA aqui, listada na
-  # revisao manual do .github/dependabot.yml; o job
-  # testes-linux confere que o --version da imagem bate com a
-  # tag daqui. Atualizar = trocar a tag aqui de proposito e
-  # rodar a suite (lint novo pode apontar aviso novo nos .sh).
-  SHELLCHECK_IMAGE: koalaman/shellcheck:v0.10.0
+  # Pin manual (pos-2.30.1 item 20 + item 31): shellcheck pelo
+  # tarball oficial da release, pinado por SHA-256 (a imagem
+  # Docker era citada so por tag, sem digest: tag re-apontada
+  # mudava o lint sem mudanca nossa). Fonte UNICA aqui, listada
+  # na revisao manual do .github/dependabot.yml; o job
+  # testes-linux confere o hash ANTES de rodar e o --version
+  # contra a versao daqui. Atualizar = trocar versao+hash juntos
+  # de proposito e rodar a suite (lint novo pode apontar aviso
+  # novo nos .sh).
+  SHELLCHECK_VERSAO: v0.10.0
+  SHELLCHECK_SHA256: 6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87
 jobs:
   # Pos-2.23.0 item 1: publicar empurra main+tag no MESMO commit
   # (push atomico) e a suite rodava duas vezes inteiras (main e
@@ -110,9 +113,12 @@ jobs:
             fi
             case "$base_cmp" in
               ""|0000000000000000000000000000000000000000) ;;
+              # previous_filename tambem (item 23): rename de
+              # src/main.rs p/ docs.md so trazia o nome NOVO e a
+              # suite pulava como se fosse so-docs.
               *) arquivos="$(gh api --paginate \
                    "repos/$GITHUB_REPOSITORY/compare/$base_cmp...$head_cmp" \
-                   --jq '.files[].filename' 2>/dev/null || true)"
+                   --jq '.files[] | .filename, (.previous_filename // empty)' 2>/dev/null || true)"
                  if [ "$(printf '%s\n' "$arquivos" | wc -l)" -ge 300 ]; then
                    arquivos=""
                  fi ;;
@@ -467,22 +473,26 @@ jobs:
         run: |
           set -euo pipefail
           bash -n iniciar.sh iniciar-com-link.sh instalar-na-nuvem.sh
-          # Shellcheck PINADO por imagem (item 32), fonte unica
-          # no env SHELLCHECK_IMAGE (item 20): o do runner
-          # flutuava de versao e o lint mudava sem mudanca nossa.
-          # --version conferido contra a tag: imagem re-apontada
-          # p/ outra versao nao passa em silencio.
-          versao_esperada="${SHELLCHECK_IMAGE##*:}"
-          versao_esperada="${versao_esperada#v}"
-          saida_versao="$(docker run --rm "$SHELLCHECK_IMAGE" --version)"
+          # Shellcheck PINADO por SHA-256 (item 31), fonte unica
+          # no env SHELLCHECK_VERSAO/SHELLCHECK_SHA256: tarball
+          # oficial da release, hash conferido antes de rodar
+          # (o do runner flutuava e a imagem era so tag).
+          sc_tmp="$(mktemp -d)"
+          curl -q -fsSL --retry 3 --max-time 120 -o "$sc_tmp/sc.tar.xz" \
+            "https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK_VERSAO/shellcheck-$SHELLCHECK_VERSAO.linux.x86_64.tar.xz"
+          echo "$SHELLCHECK_SHA256  $sc_tmp/sc.tar.xz" | sha256sum -c -
+          tar -xJf "$sc_tmp/sc.tar.xz" -C "$sc_tmp"
+          shellcheck_bin="$sc_tmp/shellcheck-$SHELLCHECK_VERSAO/shellcheck"
+          versao_esperada="${SHELLCHECK_VERSAO#v}"
+          saida_versao="$("$shellcheck_bin" --version)"
           printf '%s\n' "$saida_versao" | head -n 2
           printf '%s\n' "$saida_versao" | grep -Eq "^version: v?${versao_esperada}([[:space:]-]|$)" || {
-            echo "shellcheck da imagem nao e a versao pinada $versao_esperada"
+            echo "shellcheck baixado nao e a versao pinada $versao_esperada"
             exit 1
           }
-          docker run --rm -v "$PWD:/mnt" -w /mnt \
-            "$SHELLCHECK_IMAGE" -S warning \
+          "$shellcheck_bin" -S warning \
             iniciar.sh iniciar-com-link.sh instalar-na-nuvem.sh
+          rm -rf "$sc_tmp"
           # Toolchain x Dockerfile (item 20): rust-toolchain.toml
           # e a fonte; o rust: do Dockerfile (Dependabot docker)
           # nao pode divergir em silencio.
@@ -686,6 +696,12 @@ jobs:
                   confere(re.search(r"(?<![a-z0-9-])" + re.escape(arg) +
                           r"(?![a-z0-9-])", ajuda) is not None,
                           f"opcao fora do --help da imagem: {arg}")
+          # DTLS/CLI sao opt-in no coturn 4.19 (item 27): o
+          # comando nao pode ligar nenhum dos dois (--dtls,
+          # --cli-*); a prova de runtime vem no passo seguinte.
+          for nome in flags:
+              confere(nome != "dtls" and not nome.startswith("cli"),
+                      f"flag opt-in ligada no comando: --{nome}")
           obrigatorias = ["realm", "external-ip", "use-auth-secret",
               "lt-cred-mech", "fingerprint", "no-tls", "min-port",
               "max-port", "user-quota", "total-quota", "max-bps",
@@ -740,8 +756,9 @@ jobs:
               "::1/128", "fc00::/7", "fe80::/10", "2001:db8::/32",
               "100::/64", "64:ff9b::/96",
               # Pos-2.29.0 item 31: transicao/benchmarking/ORCHID
-              "2001::/32", "2001:2::/48", "2001:20::/28",
-              "2002::/16"]
+              # (v1 2001:10::/28 e v2 2001:20::/28, item 31)
+              "2001::/32", "2001:2::/48", "2001:10::/28",
+              "2001:20::/28", "2002::/16"]
           for rede_txt in exigidas:
               rede = ipaddress.ip_network(rede_txt)
               confere(any(a.version == rede.version and
@@ -788,6 +805,82 @@ jobs:
               sys.exit(1)
           print("Coturn renderizado confere: flags, valores, faixas e conf.")
           PYEOF
+      # Prova de runtime (item 27): a afirmacao "DTLS/CLI
+      # desligados por padrao" era so comentario e o CI so lia o
+      # --help. Aqui a imagem pinada roda SOZINHA (docker run do
+      # coturn com o comando renderizado — NUNCA compose-up da
+      # pilha fst+coturn, proibido desde 2.22.3) e as portas
+      # provam: 3478 responde STUN, 5766 (CLI) e 5349 (TLS/DTLS)
+      # fechadas. Segredo dummy de zeros, conf 644 so p/ leitura
+      # do usuario da imagem (nao e segredo de verdade).
+      - name: Coturn sozinho prova CLI/DTLS desligados (sem compose-up)
+        timeout-minutes: 5
+        env:
+          DOMAIN: fst.exemplo.invalid
+          TURN_PASS: "0000000000000000000000000000000000000000000000000000000000000000"
+          TURN_EXTERNAL_IP: 203.0.113.10
+        run: |
+          set -euo pipefail
+          imagem="$(python3 -c 'import json,os; print(json.load(open(os.environ["RUNNER_TEMP"]+"/compose.json"))["services"]["coturn"]["image"])')"
+          mapfile -t args_coturn < <(python3 -c 'import json,os; [print(a) for a in json.load(open(os.environ["RUNNER_TEMP"]+"/compose.json"))["services"]["coturn"]["command"]]')
+          cp "$RUNNER_TEMP/coturn.conf" "$RUNNER_TEMP/coturn-ci.conf"
+          chmod 644 "$RUNNER_TEMP/coturn-ci.conf"
+          docker rm -f fst-coturn-ci >/dev/null 2>&1 || true
+          trap 'docker rm -f fst-coturn-ci >/dev/null 2>&1 || true' EXIT
+          docker run -d --name fst-coturn-ci --network host \
+            -v "$RUNNER_TEMP/coturn-ci.conf:/etc/coturn/turnserver.conf:ro" \
+            --entrypoint turnserver "$imagem" "${args_coturn[@]}" >/dev/null
+          if ! python3 - <<'PYEOF2'
+          import socket, sys, time
+          # 3478 UDP tem que responder STUN binding (coturn de pe).
+          pedido = bytes.fromhex("000100002112a442") + b"fstfstfstfst"
+          ok = False
+          for _ in range(30):
+              try:
+                  s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                  s.settimeout(2)
+                  s.sendto(pedido, ("127.0.0.1", 3478))
+                  dados, _ = s.recvfrom(2048)
+                  if dados[:2] == b"\x01\x01":
+                      ok = True
+                      break
+              except OSError:
+                  time.sleep(1)
+          if not ok:
+              print("coturn nao respondeu STUN em 3478/udp")
+              sys.exit(1)
+          print("STUN 3478/udp respondeu (coturn de pe).")
+          # CLI (5766/tcp) e TLS (5349/tcp) fechadas.
+          for porta, nome in [(5766, "CLI"), (5349, "TLS")]:
+              try:
+                  c = socket.create_connection(("127.0.0.1", porta), 2)
+                  c.close()
+                  print(f"porta {porta}/tcp ({nome}) ABERTA: opt-in ligado?")
+                  sys.exit(1)
+              except OSError:
+                  print(f"porta {porta}/tcp ({nome}) fechada, como esperado.")
+          # DTLS (5349/udp): ClientHello nao pode ter resposta.
+          hello = bytes.fromhex(
+              "16feff0000000000000000002b0100001d0000"
+              "0000000000000000000000000000000000000000")
+          try:
+              s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+              s.settimeout(2)
+              s.connect(("127.0.0.1", 5349))
+              s.send(hello)
+              dados = s.recv(2048)
+              print(f"DTLS 5349/udp respondeu ({len(dados)} bytes): opt-in ligado?")
+              sys.exit(1)
+          except OSError:
+              print("DTLS 5349/udp sem resposta, como esperado.")
+          PYEOF2
+          then
+            echo "Prova do coturn falhou; logs do container:"
+            docker logs --tail 50 fst-coturn-ci || true
+            exit 1
+          fi
+          test "$(docker inspect -f '{{.State.Running}}' fst-coturn-ci)" = "true"
+          echo "Coturn sozinho: STUN ok, CLI/TLS/DTLS desligados provados."
   compilar:
     # Build da release: SEM segredo de assinatura neste job.
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'

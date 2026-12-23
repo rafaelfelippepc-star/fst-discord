@@ -119,6 +119,11 @@ const MAX_ANNOUNCEMENT: usize = 500;
 const MIN_PANEL_PASSWORD: usize = 6;
 const MAX_PANEL_PASSWORD: usize = 128;
 const BACKUP_TOKEN_TTL_MS: i64 = 5 * 60 * 1000;
+/// Item 3 (pos-2.31.1): liberacao do primeiro codigo pessoal
+/// (resgate/allow_pin) vale so esta janela curta — antes era
+/// sem expiracao e quem soubesse a senha do servidor entrava
+/// antes da pessoa, definia o codigo e trancava o apelido.
+const PIN_FIRST_GRANT_TTL_MS: i64 = 15 * 60 * 1000;
 /// Cargos (só visual/organização, sem permissões) e identidade do servidor.
 const MAX_ROLES: usize = 50;
 const MAX_ROLE_NAME: usize = 24;
@@ -1036,6 +1041,29 @@ struct PersistedData {
     /// entra com identidade nova. Não vai no backup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     device_secret_tombstones: Vec<String>,
+    /// Item 3 (pos-2.31.1): liberacao do primeiro codigo pessoal
+    /// com expiracao curta e vinculo de aparelho (user_ids
+    /// conhecidos/online no instante da liberacao; lista vazia =
+    /// sem vinculo conhecido, vale so a janela). A flag legada
+    /// Profile.pin_first_allowed continua existindo (data.json
+    /// antigo/testes), mas concessao nova sempre grava aqui e e
+    /// esta que manda quando presente. Nao vai no backup.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pin_first_grants: HashMap<String, PinFirstGrant>,
+}
+
+/// Concessao de primeiro codigo pessoal (item 3): expira em
+/// PIN_FIRST_GRANT_TTL_MS e, havendo aparelhos conhecidos/online
+/// do apelido na liberacao, so um deles (com segredo de aparelho
+/// provado) consome. Pessoa em aparelho novo entra primeiro e o
+/// dono libera de novo com ela online — a nova concessao amarra
+/// o aparelho dela.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PinFirstGrant {
+    #[serde(default)]
+    expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    user_ids: Vec<String>,
 }
 fn is_zero_u64(v: &u64) -> bool { *v == 0 }
 
@@ -1565,6 +1593,16 @@ struct PendingSession {
     revoke_epoch: u64,
     senha_epoch: u64,
     dono_epoch: u64,
+    /// Item 4 (pos-2.31.1): depois do welcome o registro fica
+    /// como ficha da sessao viva (epocas + impressoes do codigo/
+    /// segredo no login) p/ o commit de cada evento reconferir
+    /// revogacao — antes so o inicio do evento conferia e acao
+    /// em voo (convite, token de backup, edicao...) concluía
+    /// atras da revogacao. disconnect_pending_where ignora
+    /// authed (sessao viva cai pelo caminho dos clientes).
+    authed: bool,
+    pin_fingerprint: String,
+    device_fingerprint: String,
 }
 
 struct AppState {
@@ -5543,7 +5581,20 @@ fn can_set_first_pin(
         return true;
     }
     let key = profile_key(name);
+    // item 3 (pos-2.31.1): concessao nova manda — janela curta e,
+    // havendo vinculo, so aparelho conhecido/online na liberacao
+    // com segredo provado consome. Expirada nao vale mesmo com a
+    // flag legada ainda ligada (a poda limpa as duas juntas).
+    if let Some(grant) = data.pin_first_grants.get(&key) {
+        return grant.expires_at_ms > now_ms()
+            && (grant.user_ids.is_empty()
+                || (device_verified
+                    && grant.user_ids.iter().any(|id| id == user_id)));
+    }
     if data.profiles.get(&key).map(|p| p.pin_first_allowed).unwrap_or(false) {
+        // flag legada sem concessao (data.json antigo e migrado na
+        // subida p/ concessao com prazo; aqui so resta dado em
+        // memoria/teste) — comportamento anterior
         return true;
     }
     if !nickname_already_known(data, name) {
@@ -5558,6 +5609,74 @@ fn can_set_first_pin(
     // um arbitrario: o aparelho errado podia definir o primeiro
     // codigo e o certo era barrado. Ambiguo = so com liberacao do dono.
     oldest_device_user_id(data, &key) == Some(user_id)
+}
+
+/// Item 3: concede (ou renova/re-amarra) a liberacao do primeiro
+/// codigo: expira em PIN_FIRST_GRANT_TTL_MS e amarra os aparelhos
+/// conhecidos do apelido + os online agora (extra_user_ids — a
+/// pessoa em aparelho novo que ja entrou e foi liberada com ela
+/// online). Sem nenhum aparelho conhecido/online, vale so a
+/// janela. Devolve true se ja havia concessao ativa.
+fn grant_pin_first(
+    data: &mut PersistedData,
+    name: &str,
+    extra_user_ids: &[String],
+    now: i64,
+) -> bool {
+    let key = profile_key(name);
+    let already = data.pin_first_grants.get(&key)
+        .map(|g| g.expires_at_ms > now).unwrap_or(false)
+        || data.profiles.get(&key)
+            .map(|p| p.pin_first_allowed).unwrap_or(false);
+    let mut user_ids: Vec<String> = Vec::new();
+    for id in data.known_users.values()
+        .filter(|u| profile_key(&u.name) == key)
+        .map(|u| u.user_id.clone())
+        .chain(extra_user_ids.iter().cloned())
+    {
+        if valid_user_id(&id) && !user_ids.contains(&id) {
+            user_ids.push(id);
+        }
+        if user_ids.len() >= 16 {
+            break;
+        }
+    }
+    data.profiles.entry(key.clone()).or_default()
+        .pin_first_allowed = true;
+    data.pin_first_grants.insert(key, PinFirstGrant {
+        expires_at_ms: now + PIN_FIRST_GRANT_TTL_MS,
+        user_ids,
+    });
+    already
+}
+
+/// Item 3: consome/cancela a concessao junto da flag legada —
+/// nunca sobra flag ligada sem concessao p/ reabrir a janela.
+fn clear_pin_first_grant(data: &mut PersistedData, name: &str) {
+    let key = profile_key(name);
+    data.pin_first_grants.remove(&key);
+    if let Some(p) = data.profiles.get_mut(&key) {
+        p.pin_first_allowed = false;
+    }
+}
+
+/// Aparelhos online agora com este apelido (vinculo da concessao).
+async fn online_user_ids_for_name(
+    state: &SharedState,
+    name: &str,
+) -> Vec<String> {
+    let key = profile_key(name);
+    let clients = state.clients.lock().await;
+    let mut out: Vec<String> = Vec::new();
+    for c in clients.values() {
+        if profile_key(&c.presence.name) == key
+            && valid_user_id(&c.presence.user_id)
+            && !out.contains(&c.presence.user_id)
+        {
+            out.push(c.presence.user_id.clone());
+        }
+    }
+    out
 }
 
 /// Sala de voz reaproveitável como AFK sem criar canal novo?
@@ -7367,6 +7486,7 @@ fn default_data() -> PersistedData {
         uploads_total_bytes: 0,
         uploads_total_files: 0,
         device_secret_tombstones: Vec::new(),
+        pin_first_grants: HashMap::new(),
     }
 }
 
@@ -7732,6 +7852,7 @@ fn parse_data_partial(text: &str) -> Option<(PersistedData, Vec<String>)> {
     salvage_plain!("uploads_total_bytes", u64);
     salvage_plain!("uploads_total_files", u64);
     salvage_plain!("device_secret_tombstones", Vec<String>);
+    salvage_map_struct!("pin_first_grants", PinFirstGrant);
     // Item 22 (pós-2.29.0): o que sobrou no objeto é campo que
     // esta versão não conhece — antes sumia em silêncio na
     // próxima gravação. Agora entra no relatório de descartados:
@@ -8069,6 +8190,11 @@ fn estimated_data_bytes(data: &PersistedData) -> usize {
     }
     total = total.saturating_add(
         json_string_list_bytes(&data.device_secret_tombstones));
+    for (key, grant) in &data.pin_first_grants {
+        total = total.saturating_add(
+            json_string_bytes(key) + 96
+                + json_string_list_bytes(&grant.user_ids));
+    }
     for (key, p) in &data.notify_prefs {
         total = total.saturating_add(
             json_string_bytes(key) + 128
@@ -8488,6 +8614,74 @@ fn normalize_data(data: &mut PersistedData, now: i64) -> bool {
         changed |= devices.len() != before;
     }
     data.known_devices.retain(|_, d| !d.is_empty());
+    rekey!(data.pin_first_grants);
+    {
+        // item 3: concessao adulterada nao vira janela eterna —
+        // prazo saneado p/ no maximo uma janela a partir de agora,
+        // vinculo so com user_id valido e teto; expirada ou de
+        // apelido que ja tem codigo sai junto da flag legada.
+        let keys: Vec<String> =
+            data.pin_first_grants.keys().cloned().collect();
+        for key in keys {
+            let has_pin = data.profiles.get(&key)
+                .map(|p| p.pin_hash.is_some()).unwrap_or(false);
+            let drop_it = match data.pin_first_grants.get_mut(&key) {
+                Some(grant) => {
+                    let cap = now + PIN_FIRST_GRANT_TTL_MS;
+                    if grant.expires_at_ms > cap {
+                        grant.expires_at_ms = cap;
+                        changed = true;
+                    }
+                    let before = grant.user_ids.len();
+                    let mut seen: HashSet<String> = HashSet::new();
+                    grant.user_ids.retain(|id| {
+                        valid_user_id(id) && seen.insert(id.clone())
+                    });
+                    grant.user_ids.truncate(16);
+                    changed |= grant.user_ids.len() != before;
+                    has_pin || grant.expires_at_ms <= now
+                }
+                None => false,
+            };
+            if drop_it {
+                data.pin_first_grants.remove(&key);
+                if let Some(p) = data.profiles.get_mut(&key) {
+                    if p.pin_first_allowed {
+                        p.pin_first_allowed = false;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        // flag legada sem concessao (data.json anterior ao item 3):
+        // migra p/ concessao com prazo curto e vinculo dos
+        // aparelhos conhecidos — nao fica liberacao eterna.
+        let legacy: Vec<String> = data.profiles.iter()
+            .filter(|(k, p)| p.pin_first_allowed
+                && p.pin_hash.is_none()
+                && !data.pin_first_grants.contains_key(*k))
+            .map(|(k, _)| k.clone()).collect();
+        for key in legacy {
+            let mut user_ids: Vec<String> = Vec::new();
+            for u in data.known_users.values()
+                .filter(|u| profile_key(&u.name) == key)
+            {
+                if valid_user_id(&u.user_id)
+                    && !user_ids.contains(&u.user_id)
+                {
+                    user_ids.push(u.user_id.clone());
+                }
+                if user_ids.len() >= 16 {
+                    break;
+                }
+            }
+            data.pin_first_grants.insert(key, PinFirstGrant {
+                expires_at_ms: now + PIN_FIRST_GRANT_TTL_MS,
+                user_ids,
+            });
+            changed = true;
+        }
+    }
     rekey!(data.push_subs);
     rekey!(data.timeouts);
     for t in data.timeouts.values_mut() {
@@ -9272,7 +9466,7 @@ async fn flush_save_inner(state: &SharedState, final_flush: bool) {
     // flush final. Agora cada tentativa tem número e o rename é
     // conferido sob a trava do save_state contra o selo final.
     let _flush_guard = state.save_flush_lock.lock().await;
-    let (generation, attempt, capacity_hint) = {
+    let (attempt, capacity_hint) = {
         let mut s = lock_std(&state.save_state);
         if !final_flush
             && (s.dirty_since_ms.is_none() || s.sealed_attempt != 0)
@@ -9282,21 +9476,45 @@ async fn flush_save_inner(state: &SharedState, final_flush: bool) {
         s.save_attempt += 1;
         let attempt = s.save_attempt;
         if final_flush {
+            // selo ANTES de qualquer decisao: save destacado mais
+            // velho nao renomeia depois daqui, nem no caminho
+            // limpo abaixo (item 17)
             s.sealed_attempt = attempt;
         }
-        (s.generation, attempt, s.last_serialized_bytes)
+        (attempt, s.last_serialized_bytes)
     };
-    // Item 44 (pós-2.23.0): serializa SOB a trava de dados, sem o
-    // clone integral do banco a cada flush (antes: clone profundo
-    // de tudo + serializar o clone = duas passadas e o dobro de
-    // memória a cada salvamento). A serialização roda em
-    // spawn_blocking (worker do Tokio livre) com blocking_lock;
-    // a trava é solta ANTES de escrever/fsync no disco. Troca
-    // consciente: quem espera a trava de dados espera a
-    // serialização (uma passada) em vez do clone (também uma
-    // passada, com alocação por string) — CPU/memória totais
-    // caem; a escrita continua fora da trava. Mudança que chega
-    // durante a escrita mantém o "sujo" pela geração, como antes.
+    // Item 28 (pos-2.31.1): snapshot consistente clonado sob a
+    // trava de dados (uma passada) e serializacao JSON FORA dela
+    // — antes a serializacao inteira segurava a trava e todo
+    // commit esperava dezenas/centenas de ms a cada salvamento,
+    // alargando as janelas dos itens 4/15. A geracao e lida sob
+    // save_state ainda com a trava de dados segurada (ordem
+    // dados -> save_state, a mesma do mark_dirty), entao o
+    // snapshot e a geracao casam: mudanca posterior mantem o
+    // sujo e o proximo ciclo regrava. Troca consciente: pico de
+    // memoria sobe (clone + texto) e o clone ainda segura a
+    // trava por uma passada — mas sem escape JSON/UTF-8 nela.
+    let (snapshot, generation) = {
+        let data = state.data.lock().await;
+        let generation = {
+            let s = lock_std(&state.save_state);
+            // Item 17: flush final LIMPO so sela e sai — sem
+            // reserializar/regravar o banco inteiro no shutdown
+            // (a geracao vigente ja esta no disco: escrita
+            // anterior renomeou e nada sujou depois).
+            if final_flush
+                && s.dirty_since_ms.is_none()
+                && s.generation == s.written_generation
+                && s.renamed_attempt != 0
+            {
+                return;
+            }
+            s.generation
+        };
+        (data.clone(), generation)
+    };
+    // Serializacao do snapshot em spawn_blocking, sem trava de
+    // dados (item 28); escrita/fsync/rename guardado como antes.
     // Resultado distinguível: recusar pelo teto de tamanho NÃO é
     // falha de disco comum — o dono precisa saber na tela (antes
     // era só eprintln, o servidor seguia sem gravar e o restart
@@ -9306,16 +9524,14 @@ async fn flush_save_inner(state: &SharedState, final_flush: bool) {
     let state_blocking = state.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let text = {
-            let data = state_blocking.data.blocking_lock();
             // item 21 (pós-2.29.0): buffer pré-dimensionado pelo
-            // tamanho do save anterior — serializar sob a trava
-            // sem as cópias de crescimento do String (to_string
-            // dobra a capacidade várias vezes com histórico grande)
+            // tamanho do save anterior, sem as cópias de
+            // crescimento do String
             let hint = capacity_hint
                 .min(MAX_DATA_FILE_BYTES as usize);
             let mut buf = Vec::with_capacity(
                 hint.saturating_add(hint / 16));
-            match serde_json::to_writer(&mut buf, &*data)
+            match serde_json::to_writer(&mut buf, &snapshot)
                 .ok()
                 .and_then(|_| String::from_utf8(buf).ok())
             {
@@ -11393,6 +11609,20 @@ fn known_user_key(name: &str, user_id: &str) -> String {
 /// apelido novo (custo só quando algum mapa passou do teto).
 fn prune_persisted_maps(data: &mut PersistedData, now: i64) -> bool {
     let mut changed = false;
+    // item 3: concessao de primeiro codigo expirada sai junto da
+    // flag legada (flag sozinha reabriria a janela)
+    {
+        let expired: Vec<String> = data.pin_first_grants.iter()
+            .filter(|(_, g)| g.expires_at_ms <= now)
+            .map(|(k, _)| k.clone()).collect();
+        for key in expired {
+            data.pin_first_grants.remove(&key);
+            if let Some(p) = data.profiles.get_mut(&key) {
+                p.pin_first_allowed = false;
+            }
+            changed = true;
+        }
+    }
     // castigos vencidos não precisam morar no arquivo
     let before = data.timeouts.len();
     data.timeouts.retain(|_, t| t.until_ms > now);
@@ -11620,6 +11850,7 @@ fn sanitize_backup_copy(copy: &mut PersistedData) {
     copy.known_devices.clear();
     copy.device_secrets.clear(); // hash de segredo de aparelho não vai no backup
     copy.device_secret_tombstones.clear(); // lápides também não (45)
+    copy.pin_first_grants.clear(); // concessão de código não vai (item 3)
     copy.notify_prefs.clear(); // quem silenciou quem é assunto de cada um (2.7.0)
     copy.invites.clear(); // convites (hash/código) nunca vão no backup (2.8.0)
     copy.uploads_total_bytes = 0; // contador é medida local (item 43)
@@ -13796,8 +14027,12 @@ async fn build_admin_snapshot(
             .map(|c| c.presence.clone())
             .filter(|u| !u.name.is_empty())
             .collect();
-        // aba Sessões: só o dono recebe (filtrado no fim do snapshot)
-        let mut rows: Vec<serde_json::Value> = clients
+        // Item 29 (pos-2.31.1): aba Sessoes so MONTA p/ dono —
+        // moderador recebia [] na saida, mas IP mascarado,
+        // aparelho resumido e user_id eram montados antes.
+        let mut rows: Vec<serde_json::Value> = if !requester_is_owner {
+            Vec::new()
+        } else { clients
             .values()
             .filter(|c| !c.presence.name.is_empty())
             .map(|c| serde_json::json!({
@@ -13813,7 +14048,7 @@ async fn build_admin_snapshot(
                     || !c.presence.permissions.is_empty(),
                 "permissions": c.presence.permissions,
             }))
-            .collect();
+            .collect() };
         rows.sort_by_key(|r| r["connected_at_ms"].as_i64().unwrap_or(0));
         (presences, rows)
     };
@@ -13822,9 +14057,17 @@ async fn build_admin_snapshot(
         map.retain(|_, k| k.until_ms > now);
         map.values().cloned().collect()
     };
-    let senha = current_senha(state).await;
-    let dono = current_dono_senha(state).await;
-    let data_file_bytes = std::fs::metadata(&state.data_file).map(|m| m.len()).unwrap_or(0);
+    // item 29: credencial vigente e tamanho do arquivo so
+    // aparecem p/ dono — nem busca/clona p/ moderador
+    let senha = if requester_is_owner {
+        current_senha(state).await
+    } else { None };
+    let dono = if requester_is_owner {
+        current_dono_senha(state).await
+    } else { None };
+    let data_file_bytes = if requester_is_owner {
+        std::fs::metadata(&state.data_file).map(|m| m.len()).unwrap_or(0)
+    } else { 0 };
 
     // Item 53: copia só o necessário sob a trava (sem mensagens/DMs
     // inteiras) e monta o snapshot FORA dela — abrir o painel não
@@ -13900,8 +14143,13 @@ async fn build_admin_snapshot(
                     &data.owner_log, false, requester_name)
             },
             known_users: data.known_users.clone(),
-            server_password_hash: data.server_password_hash.clone(),
-            owner_password_hash: data.owner_password_hash.clone(),
+            // item 29: hash de senha nem clona p/ moderador
+            server_password_hash: if requester_is_owner {
+                data.server_password_hash.clone()
+            } else { None },
+            owner_password_hash: if requester_is_owner {
+                data.owner_password_hash.clone()
+            } else { None },
             roles: data.roles.clone(),
             user_roles: data.user_roles.clone(),
             server: data.server.clone(),
@@ -13929,6 +14177,7 @@ async fn build_admin_snapshot(
             uploads_total_bytes: data.uploads_total_bytes,
             uploads_total_files: data.uploads_total_files,
             device_secret_tombstones: Vec::new(),
+            pin_first_grants: HashMap::new(),
         };
         let device_secret_ids: HashSet<String> = if requester_is_owner {
             data.device_secrets.keys().cloned().collect()
@@ -14470,6 +14719,9 @@ fn pending_begin_hello(state: &SharedState, client_id: &str, name: &str, user_id
     p.user_id = user_id.to_string();
     p.invite_hash = String::new();
     p.is_owner_candidate = false;
+    p.authed = false;
+    p.pin_fingerprint = String::new();
+    p.device_fingerprint = String::new();
     p.revoke_epoch = r;
     p.senha_epoch = s;
     p.dono_epoch = d;
@@ -14499,7 +14751,11 @@ where
     let ids: Vec<String> = {
         let map = lock_std(&state.pending_sessions);
         map.iter()
-            .filter(|(id, p)| id.as_str() != except_client_id && affected(p))
+            // item 4: ficha de sessao viva nao e pendente — ela
+            // cai pelo caminho dos clientes, sem aviso/contagem
+            // duplicados aqui
+            .filter(|(id, p)| id.as_str() != except_client_id
+                && !p.authed && affected(p))
             .map(|(id, _)| id.clone())
             .collect()
     };
@@ -16031,7 +16287,18 @@ async fn send_push_to_name_filtered(
 ) -> usize {
     let key = profile_key(name);
     let subs: Vec<PushSub> = {
-        let data = state.data.lock().await;
+        let mut data = state.data.lock().await;
+        // item 1: defesa no envio — inscricao que sobrou de
+        // apelido banido (registro antigo/caminho novo) nao
+        // recebe previa e sai do cadastro agora.
+        if data.bans.iter()
+            .any(|b| profile_key(&b.name) == key)
+        {
+            if data.push_subs.remove(&key).is_some() {
+                mark_dirty(state);
+            }
+            return 0;
+        }
         data.push_subs.get(&key).cloned().unwrap_or_default()
             .into_iter()
             .filter(|sub| !owner_only || sub.owner_proven)
@@ -16212,6 +16479,49 @@ fn push_group_finish(
 /// o campo (vazio) e segue aceito como antes.
 fn push_vapid_accepted(client_key: &str, current_key: &str) -> bool {
     client_key.trim().is_empty() || client_key.trim() == current_key
+}
+/// Item 1 (pos-2.31.1): revogacao corta o push junto — inscricao
+/// e credencial do aparelho e seguia recebendo previa de
+/// DM/mencao/canal privado depois de reset de codigo/segredo ou
+/// troca de senha. Quem volta legitimamente reinscreve no welcome.
+fn cut_push_for_name(data: &mut PersistedData, name: &str) -> bool {
+    data.push_subs.remove(&profile_key(name)).is_some()
+}
+/// Idem p/ identidade (apelido + apelidos conhecidos do aparelho).
+fn cut_push_for_identity(
+    data: &mut PersistedData,
+    name: &str,
+    user_id: &str,
+) -> bool {
+    let mut keys: Vec<String> = vec![profile_key(name)];
+    if !user_id.is_empty() {
+        for u in data.known_users.values() {
+            if u.user_id == user_id {
+                let key = profile_key(&u.name);
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+    }
+    let mut cut = false;
+    for key in &keys {
+        cut |= data.push_subs.remove(key).is_some();
+    }
+    cut
+}
+/// Troca da senha de dono: so inscricao provada de dono cai
+/// (owner_proven guardado nao continua valendo com a senha nova);
+/// inscricao comum do mesmo apelido nao era privilegio de dono.
+fn cut_push_owner_proven(data: &mut PersistedData) -> bool {
+    let mut cut = false;
+    for list in data.push_subs.values_mut() {
+        let before = list.len();
+        list.retain(|sub| !sub.owner_proven);
+        cut |= list.len() != before;
+    }
+    data.push_subs.retain(|_, list| !list.is_empty());
+    cut
 }
 fn upsert_push_sub(data: &mut PersistedData, name: &str, sub: PushSub) -> usize {
     // Etapa C (47): endpoint já inscrito para OUTRO apelido só muda
@@ -16725,6 +17035,18 @@ fn upload_commit_refusal(
                 "Você foi expulso pelo dono e ainda não pode voltar."));
         }
     }
+    // item 2: avatar/banner sem prova de aparelho nem de codigo
+    // nao commita (identidade montada fora do upload_identity)
+    if matches!(context_kind, "avatar" | "banner")
+        && identity.device_fingerprint
+            == hex_encode(&sha256(b""))
+        && identity.pin_fingerprint
+            == hex_encode(&sha256(b""))
+        && !identity.dono_proven
+    {
+        return Some((StatusCode::UNAUTHORIZED,
+            "Este aparelho ainda não provou ser o dono deste apelido. Entre de novo pelo app e tente outra vez."));
+    }
     if context_kind == "channel" {
         let allowed = data.channels.iter()
             .find(|c| c.id == context_id)
@@ -16751,6 +17073,13 @@ async fn upload_identity(
     state: &SharedState,
     headers: &HeaderMap,
     ip: &str,
+    // item 2 (pos-2.31.1): upload comum (anexo/avatar/banner)
+    // exige prova de aparelho OU codigo pessoal — sem segredo
+    // registrado (resetado/evictado/nunca reivindicado) e sem
+    // codigo, so a senha do servidor + user_id publico da vitima
+    // trocava avatar/banner dela. Icone do servidor prova a
+    // senha de dono em seguida e nao passa por aqui.
+    require_device_or_pin: bool,
 ) -> Result<UploadIdentity, (StatusCode, Json<serde_json::Value>)> {
     // item 3: geracoes capturadas ANTES de conferir — troca de
     // senha durante a conferencia/leitura do corpo invalida o commit
@@ -16759,6 +17088,8 @@ async fn upload_identity(
     let mut invite_hash = String::new();
     let mut proven_pin_hash = String::new();
     let mut proven_device_hash = String::new();
+    let mut device_proven = false;
+    let mut pin_proven = false;
     let name = sanitize_name(&pct_decode(&header_str(headers, "x-fst-name")))
         .ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "Apelido inválido."))?;
     let user_id = header_str(headers, "x-fst-user-id");
@@ -16785,6 +17116,7 @@ async fn upload_identity(
         if let Some(hash) = stored {
             let given = header_str(headers, "x-fst-device-secret");
             proven_device_hash = hash.clone();
+            device_proven = true;
             if !verify_device_secret(&hash, &given) {
                 return Err(json_error(
                     StatusCode::UNAUTHORIZED,
@@ -16887,6 +17219,7 @@ async fn upload_identity(
             return Err(json_error(StatusCode::UNAUTHORIZED, &msg));
         }
         reservation.succeed();
+        pin_proven = true;
         // migracao de formato nao e troca de codigo: o fingerprint
         // do commit e o do hash que ficou gravado
         proven_pin_hash = upgrade_pin_hash(state, ip, &name, &given, &stored)
@@ -16939,6 +17272,17 @@ async fn upload_identity(
                 "Você foi expulso pelo dono e ainda não pode voltar.",
             ));
         }
+    }
+    // item 2: janela sem registro fechada — lapide de segredo
+    // resetado/evictado e ausencia de registro valem igual aqui:
+    // sem prova de aparelho e sem codigo pessoal, nao sobe nada
+    // como este apelido (entrar pelo app emite/reivindica o
+    // segredo e o upload seguinte ja prova).
+    if require_device_or_pin && !device_proven && !pin_proven {
+        return Err(json_error(
+            StatusCode::UNAUTHORIZED,
+            "Este aparelho ainda não provou ser o dono deste apelido (segredo de aparelho). Entre de novo pelo app e tente outra vez.",
+        ));
     }
     Ok(UploadIdentity {
         name,
@@ -17265,7 +17609,7 @@ async fn handle_upload_kind(
         return json_error(StatusCode::FORBIDDEN, "Origem não permitida.");
     }
     // autentica ANTES de ler o corpo (item 42)
-    let identity = match upload_identity(state, headers, ip).await {
+    let identity = match upload_identity(state, headers, ip, true).await {
         Ok(x) => x,
         Err(e) => return e,
     };
@@ -17600,7 +17944,7 @@ async fn upload_server_icon(
     if !request_origin_ok(&headers) {
         return json_error(StatusCode::FORBIDDEN, "Origem não permitida.");
     }
-    let mut identity = match upload_identity(&state, &headers, &ip).await {
+    let mut identity = match upload_identity(&state, &headers, &ip, false).await {
         Ok(x) => x,
         Err(e) => return e,
     };
@@ -19730,7 +20074,11 @@ async fn handle_invite_create(state: &SharedState, s: &Session, v: &serde_json::
     let code = generate_invite_code();
     let result = {
         let mut data = state.data.lock().await;
-        match create_invite(&mut data, label, &s.name, &code,
+        // item 4: sessao de dono revogada no meio (troca de
+        // senha de dono) nao cria convite atras da revogacao
+        if !s.is_owner || session_commit_revoked(state, &data, s) {
+            Err("Sua sessão de dono foi revogada. Entre de novo.".to_string())
+        } else { match create_invite(&mut data, label, &s.name, &code,
                             expires_in_hours, max_uses, now) {
             Ok(invite) => {
                 // sem o rótulo no registro: o log vai no backup e
@@ -19747,10 +20095,28 @@ async fn handle_invite_create(state: &SharedState, s: &Session, v: &serde_json::
                 Ok(invite)
             }
             Err(msg) => Err(msg),
-        }
+        } }
     };
     match result {
         Ok(invite) => {
+            if session_epoch_revoked(state, s) {
+                // item 4: o codigo nao sai p/ sessao revogada e o
+                // convite recem-criado nao fica vivo sem dono saber
+                let mut data = state.data.lock().await;
+                if let Some(inv) = data.invites.iter_mut()
+                    .find(|i| i.id == invite.id)
+                {
+                    inv.revoked = true;
+                    mark_dirty_now(state);
+                }
+                drop(data);
+                if let Some(request_id) = &request_id {
+                    let key = format!("{}\n{}",
+                        profile_key(&s.name), request_id);
+                    lock_std(&state.invite_create_requests).remove(&key);
+                }
+                return;
+            }
             if let Some(request_id) = &request_id {
                 let key = format!("{}\n{}", profile_key(&s.name), request_id);
                 lock_std(&state.invite_create_requests)
@@ -19789,6 +20155,10 @@ async fn handle_invite_revoke(state: &SharedState, s: &Session, v: &serde_json::
     let now = now_ms();
     let result = {
         let mut data = state.data.lock().await;
+        // item 4: sessao de dono revogada nao revoga atras dela
+        if session_commit_revoked(state, &data, s) {
+            return;
+        }
         match data.invites.iter_mut().find(|i| i.id == id) {
             None => None,
             Some(invite) => {
@@ -19797,6 +20167,19 @@ async fn handle_invite_revoke(state: &SharedState, s: &Session, v: &serde_json::
                 let bound = invite.bound_user_ids.clone();
                 let code_hash = invite.code_hash.clone();
                 let shown = invite_public_json(invite, now);
+                // item 1: push dos aparelhos vinculados cai junto
+                // (revogar de novo tenta de novo, igual as sessoes)
+                let mut push_cut = false;
+                let bound_names: Vec<String> = data.known_users
+                    .values()
+                    .filter(|u| bound.iter().any(|id| id == &u.user_id))
+                    .map(|u| u.name.clone()).collect();
+                for bound_name in &bound_names {
+                    push_cut |= cut_push_for_name(&mut data, bound_name);
+                }
+                if push_cut {
+                    mark_dirty_now(state);
+                }
                 if !already {
                     push_owner_log(&mut data, owner_log_entry(
                         s, "invite_revoke", "", "",
@@ -19901,6 +20284,132 @@ fn register_hello_arrival(
 }
 fn session_revoked(state: &SharedState, client_id: &str) -> bool {
     lock_std(&state.revoked_clients).contains(client_id)
+}
+
+/// Item 4 (pos-2.31.1): a sessao foi revogada desde o login?
+/// Conferencia de COMMIT (sob a trava de dados que aplica a
+/// acao): conjunto de revogadas, epocas de senha (troca no meio
+/// do evento), impressoes de codigo/segredo (reset/troca no
+/// meio), banimento/expulsao vigentes e convite revogado/
+/// expirado/desvinculado. Dono provado nao cai por ban/expulsao/
+/// convite (regra de sempre), mas cai por epoca/impressao.
+/// Sem ficha (teste/sessao antiga em memoria), so o conjunto.
+fn session_commit_revoked(
+    state: &SharedState,
+    data: &PersistedData,
+    s: &Session,
+) -> bool {
+    if session_revoked(state, &s.client_id) {
+        return true;
+    }
+    let record = lock_std(&state.pending_sessions)
+        .get(&s.client_id).cloned();
+    if let Some(p) = record.filter(|p| p.authed) {
+        if p.senha_epoch
+            != state.senha_epoch.load(Ordering::Relaxed)
+        {
+            return true;
+        }
+        if s.is_owner
+            && p.dono_epoch
+                != state.dono_epoch.load(Ordering::Relaxed)
+        {
+            return true;
+        }
+        let (pin, device) =
+            upload_session_fingerprints(data, &s.name, &s.user_id);
+        if pin != p.pin_fingerprint
+            || device != p.device_fingerprint
+        {
+            return true;
+        }
+    }
+    if s.is_owner {
+        return false;
+    }
+    if find_ban(data, &s.name, &s.user_id).is_some() {
+        return true;
+    }
+    {
+        let mut kicked = lock_std(&state.kicked);
+        if active_kick(&mut kicked, &s.name, &s.user_id, now_ms())
+            .is_some()
+        {
+            return true;
+        }
+    }
+    if !s.invite_hash.is_empty() {
+        let now = now_ms();
+        let invite_ok = data.invites.iter().any(|i| {
+            stored_hash_eq(&i.code_hash, &s.invite_hash)
+                && !i.revoked
+                && (i.expires_at == 0 || i.expires_at > now)
+                && i.bound_user_ids.iter().any(|id| id == &s.user_id)
+        });
+        if !invite_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Item 4/14: castigo/regras pendentes aplicados no meio do
+/// evento barram o commit (participation_block do inicio nao
+/// basta). Sob a trava de dados que aplica a acao.
+fn participation_commit_blocked(
+    data: &PersistedData,
+    s: &Session,
+) -> bool {
+    !s.is_owner
+        && (s.rules_pending.load(Ordering::Relaxed)
+            || timeout_of_identity(data, &s.name, &s.user_id, now_ms())
+                .is_some())
+}
+
+/// Item 4: versao sem dados (commit fora da trava de dados —
+/// YouTube/chamada/soundboard/token): revogadas + epocas.
+fn session_epoch_revoked(state: &SharedState, s: &Session) -> bool {
+    if session_revoked(state, &s.client_id) {
+        return true;
+    }
+    let record = lock_std(&state.pending_sessions)
+        .get(&s.client_id).cloned();
+    match record.filter(|p| p.authed) {
+        Some(p) => {
+            p.senha_epoch
+                != state.senha_epoch.load(Ordering::Relaxed)
+                || (s.is_owner
+                    && p.dono_epoch
+                        != state.dono_epoch.load(Ordering::Relaxed))
+        }
+        None => false,
+    }
+}
+
+/// Item 4: grava/atualiza a ficha da sessao viva (welcome,
+/// owner_login, quem trocou a propria senha/codigo continua com
+/// a ficha nova; as outras sessoes ficam com a velha e caem no
+/// commit, alem do aviso de desconexao).
+fn refresh_session_record(
+    state: &SharedState,
+    s: &Session,
+    data: &PersistedData,
+) {
+    let (pin, device) =
+        upload_session_fingerprints(data, &s.name, &s.user_id);
+    let (r, senha, dono) = pending_epochs(state);
+    pending_update(state, &s.client_id, |p| {
+        p.name = s.name.clone();
+        p.user_id = s.user_id.clone();
+        p.invite_hash = s.invite_hash.clone();
+        p.is_owner_candidate = s.is_owner;
+        p.revoke_epoch = r;
+        p.senha_epoch = senha;
+        p.dono_epoch = dono;
+        p.authed = true;
+        p.pin_fingerprint = pin;
+        p.device_fingerprint = device;
+    });
 }
 
 async fn handle_event(
@@ -21280,9 +21789,25 @@ async fn handle_event(
                 }
             }
         }
+        // item 4: a pendente vira ficha da sessao viva (epocas/
+        // impressoes) p/ commit de evento reconferir revogacao —
+        // so se nada revogou entre o commit do hello e o welcome
+        // (senao a ficha nova abencoaria a credencial trocada).
+        {
+            let (_, senha_now, dono_now) = pending_epochs(state);
+            let cred_ok = !session_revoked(state, &s.client_id)
+                && (is_owner || senha_now == hello_senha_epoch)
+                && (!is_owner || dono_now == hello_dono_epoch)
+                && data_guard.profiles.get(&profile_key(&s.name))
+                    .and_then(|p| p.pin_hash.clone())
+                    == hello_pin_hash;
+            if cred_ok && !welcome_revoked {
+                refresh_session_record(state, s, &data_guard);
+            } else {
+                clear_pending(state, &s.client_id);
+            }
+        }
         drop(data_guard);
-        // pendente só sai depois do welcome enfileirado (item 21)
-        clear_pending(state, &s.client_id);
         if welcome_revoked {
             {
                 let mut clients = state.clients.lock().await;
@@ -21448,7 +21973,7 @@ async fn handle_event(
                 clients.get(&s.client_id)
                     .and_then(|c| c.presence.voice_channel.clone())
             };
-            if session_revoked(state, &s.client_id) {
+            if session_commit_revoked(state, &data, s) {
                 return false;
             }
             let channel = data.channels.iter()
@@ -21783,6 +22308,15 @@ async fn handle_event(
             // não existe); Err(json) recusa com erro p/ mostrar
             let result: Result<Option<ChatMessage>, String> = {
                 let mut data = state.data.lock().await;
+                if session_commit_revoked(state, &data, s) {
+                    return false;
+                }
+                if participation_commit_blocked(&data, s) {
+                    send_direct(state, &s.client_id, err_json_edit(
+                        "Você não pode editar mensagens agora (regras pendentes ou castigo).",
+                        channel_id, message_id));
+                    return true;
+                }
                 let chan = data.channels.iter().find(|c| c.id == channel_id).cloned();
                 let can = chan.as_ref()
                     .map(|c| can_view_channel(&data, c, &s.name, s.is_owner))
@@ -21872,6 +22406,14 @@ async fn handle_event(
             let mut mod_deleted_other: Option<String> = None;
             {
                 let mut data = state.data.lock().await;
+                if session_commit_revoked(state, &data, s) {
+                    return false;
+                }
+                if participation_commit_blocked(&data, s) {
+                    send_direct(state, &s.client_id, err_json(
+                        "Você não pode apagar mensagens agora (regras pendentes ou castigo)."));
+                    return true;
+                }
                 let can = data.channels.iter().find(|c| c.id == channel_id)
                     .map(|c| can_view_channel(&data, c, &s.name, s.is_owner))
                     .unwrap_or(false);
@@ -21991,6 +22533,14 @@ async fn handle_event(
                 return true;
             }
             let mut data = state.data.lock().await;
+            if session_commit_revoked(state, &data, s) {
+                return false;
+            }
+            if participation_commit_blocked(&data, s) {
+                send_direct(state, &s.client_id, err_json(
+                    "Você não pode reagir agora (regras pendentes ou castigo)."));
+                return true;
+            }
             // item 22: visibilidade reconferida SOB a mesma trava
             // que aplica — canal que virou privado (ou cargo que
             // perdeu acesso) entre a primeira conferência e o
@@ -22043,6 +22593,14 @@ async fn handle_event(
                 return true;
             }
             let mut data = state.data.lock().await;
+            if session_commit_revoked(state, &data, s) {
+                return false;
+            }
+            if participation_commit_blocked(&data, s) {
+                send_direct(state, &s.client_id, err_json(
+                    "Você não pode fixar mensagens agora (regras pendentes ou castigo)."));
+                return true;
+            }
             let channel = data.channels.iter().find(|c| c.id == channel_id).cloned();
             let can = channel.as_ref()
                 .map(|c| can_view_channel(&data, c, &s.name, s.is_owner))
@@ -22188,8 +22746,13 @@ async fn handle_event(
                 }
             };
             let mut data = state.data.lock().await;
-            if session_revoked(state, &s.client_id) {
+            if session_commit_revoked(state, &data, s) {
                 return false;
+            }
+            if participation_commit_blocked(&data, s) {
+                send_direct(state, &s.client_id, err_json(
+                    "Você não pode criar canal agora (regras pendentes ou castigo)."));
+                return true;
             }
             // transição: enquanto nenhum cargo tem manage_channels,
             // qualquer pessoa cria canal como antes
@@ -22403,7 +22966,7 @@ async fn handle_event(
                             .map(|c| c.presence.voice_channel.is_some())
                             .unwrap_or(false));
                     let mut refusal: Option<String> = None;
-                    if session_revoked(state, &s.client_id) {
+                    if session_commit_revoked(state, &data, s) {
                         refusal = Some(
                             "Sua sessão foi revogada. Entre de novo."
                                 .to_string());
@@ -22989,6 +23552,17 @@ async fn handle_event(
             };
             let (item_id, item_video_id) = (item.id.clone(), item.video_id.clone());
             {
+                // item 4: commit sob dados->yt — revogacao/
+                // castigo no meio nao aplica atras
+                let data_guard = state.data.lock().await;
+                if session_commit_revoked(state, &data_guard, s) {
+                    return false;
+                }
+                if participation_commit_blocked(&data_guard, s) {
+                    send_direct(state, &s.client_id, err_json(
+                        "Você não pode controlar o YouTube agora (regras pendentes ou castigo)."));
+                    return true;
+                }
                 let mut yt = state.yt.lock().await;
                 // clique duplo em "colocar na fila": mesmo vídeo+autor
                 // em ~2s é o mesmo pedido (play_now não dedupa: é ordem
@@ -23024,6 +23598,17 @@ async fn handle_event(
             let position = v.get("position_secs").and_then(|x| x.as_f64());
             let now = now_ms();
             {
+                // item 4: commit sob dados->yt — revogacao/
+                // castigo no meio nao aplica atras
+                let data_guard = state.data.lock().await;
+                if session_commit_revoked(state, &data_guard, s) {
+                    return false;
+                }
+                if participation_commit_blocked(&data_guard, s) {
+                    send_direct(state, &s.client_id, err_json(
+                        "Você não pode controlar o YouTube agora (regras pendentes ou castigo)."));
+                    return true;
+                }
                 let mut yt = state.yt.lock().await;
                 if yt.current.is_none() {
                     return true;
@@ -23076,6 +23661,17 @@ async fn handle_event(
             let item_id = v.get("item_id").and_then(|x| x.as_str());
             let now = now_ms();
             {
+                // item 4: commit sob dados->yt — revogacao/
+                // castigo no meio nao aplica atras
+                let data_guard = state.data.lock().await;
+                if session_commit_revoked(state, &data_guard, s) {
+                    return false;
+                }
+                if participation_commit_blocked(&data_guard, s) {
+                    send_direct(state, &s.client_id, err_json(
+                        "Você não pode controlar o YouTube agora (regras pendentes ou castigo)."));
+                    return true;
+                }
                 let mut yt = state.yt.lock().await;
                 let should_skip = match item_id {
                     Some(id) if !id.is_empty() => yt.current_matches(Some(id), ""),
@@ -23096,6 +23692,17 @@ async fn handle_event(
             }
             let item_id = v.get("item_id").and_then(|x| x.as_str()).unwrap_or("");
             {
+                // item 4: commit sob dados->yt — revogacao/
+                // castigo no meio nao aplica atras
+                let data_guard = state.data.lock().await;
+                if session_commit_revoked(state, &data_guard, s) {
+                    return false;
+                }
+                if participation_commit_blocked(&data_guard, s) {
+                    send_direct(state, &s.client_id, err_json(
+                        "Você não pode controlar o YouTube agora (regras pendentes ou castigo)."));
+                    return true;
+                }
                 let mut yt = state.yt.lock().await;
                 yt.queue.retain(|i| i.id != item_id);
             }
@@ -23114,6 +23721,14 @@ async fn handle_event(
             let item_id = v.get("item_id").and_then(|x| x.as_str());
             let now = now_ms();
             let advanced = {
+                // item 4: idem, silencioso como o inicio
+                let data_guard = state.data.lock().await;
+                if session_commit_revoked(state, &data_guard, s) {
+                    return false;
+                }
+                if participation_commit_blocked(&data_guard, s) {
+                    return true;
+                }
                 let mut yt = state.yt.lock().await;
                 if yt.current_matches(item_id, video_id) {
                     yt.advance(now);
@@ -23135,6 +23750,17 @@ async fn handle_event(
             }
             let now = now_ms();
             {
+                // item 4: commit sob dados->yt — revogacao/
+                // castigo no meio nao aplica atras
+                let data_guard = state.data.lock().await;
+                if session_commit_revoked(state, &data_guard, s) {
+                    return false;
+                }
+                if participation_commit_blocked(&data_guard, s) {
+                    send_direct(state, &s.client_id, err_json(
+                        "Você não pode controlar o YouTube agora (regras pendentes ou castigo)."));
+                    return true;
+                }
                 let mut yt = state.yt.lock().await;
                 yt.current = None;
                 yt.queue.clear();
@@ -23154,6 +23780,14 @@ async fn handle_event(
             }
             let (profile, cleared_urls, changed) = {
                 let mut data = state.data.lock().await;
+                if session_commit_revoked(state, &data, s) {
+                    return false;
+                }
+                if participation_commit_blocked(&data, s) {
+                    send_direct(state, &s.client_id, err_json(
+                        "Você não pode mudar o perfil agora (regras pendentes ou castigo)."));
+                    return true;
+                }
                 let before = data.profiles
                     .get(&profile_key(&s.name)).cloned();
                 let profile = data.profiles.entry(profile_key(&s.name)).or_default();
@@ -23360,6 +23994,23 @@ async fn handle_event(
             };
             {
                 let mut data = state.data.lock().await;
+                // item 4: revogacao durante o Argon2 nao grava
+                // codigo atras dela
+                if session_commit_revoked(state, &data, s) {
+                    return false;
+                }
+                // item 3: concessao do primeiro codigo reconferida
+                // no commit — expirou/foi consumida durante o
+                // Argon2, nao define mais
+                if stored.is_none() && has_pin
+                    && !can_set_first_pin(&data, &s.name, &s.user_id,
+                                          s.is_owner, s.device_verified)
+                {
+                    send_direct(state, &s.client_id, err_json_code(
+                        "A liberação para definir o primeiro código expirou ou não vale para este aparelho. Peça ao dono para liberar de novo com você já dentro do servidor.",
+                        "pin_first_needs_owner", None));
+                    return true;
+                }
                 // Etapa C (39): corrida na troca — se o código mudou
                 // entre conferir o atual e gravar (outro aparelho
                 // trocou no meio), NÃO sobrescreve: pede p/ conferir
@@ -23375,10 +24026,16 @@ async fn handle_event(
                 }
                 let profile = data.profiles.entry(profile_key(&s.name)).or_default();
                 profile.pin_hash = new_hash;
-                if has_pin {
-                    profile.pin_first_allowed = false;
-                }
+                // item 3: concessao consumida/cancelada junto
+                clear_pin_first_grant(&mut data, &s.name);
+                // item 1: push do apelido cai na troca/remocao do
+                // codigo (aparelho com codigo velho nao recebe
+                // previa; quem volta reinscreve no welcome)
+                cut_push_for_name(&mut data, &s.name);
                 mark_dirty(state);
+                // item 4: quem trocou continua com ficha nova;
+                // as outras sessoes ficam com a impressao velha
+                refresh_session_record(state, s, &data);
             }
             // definiu código: permissões do cargo passam a valer já
             // nesta sessão (18) — presença atualizada p/ todo mundo
@@ -23526,6 +24183,18 @@ async fn handle_event(
                             if remember_owner_name(&mut data, &s.name) {
                                 mark_dirty(state);
                             }
+                            // item 4: ficha passa a dono com a
+                            // epoca conferida no commit (troca
+                            // depois disso derruba e o commit dos
+                            // proximos eventos barra)
+                            if state.dono_epoch
+                                    .load(Ordering::Relaxed)
+                                    == dono_epoch_at_start
+                                && !session_revoked(state, &s.client_id)
+                            {
+                                refresh_session_record(
+                                    state, s, &data);
+                            }
                         }
                         let (bans, owner_log, owner_pins) = {
                             let data = state.data.lock().await;
@@ -23653,7 +24322,7 @@ async fn handle_event(
             };
             let msg = {
                 let mut data = state.data.lock().await;
-                if session_revoked(state, &s.client_id) {
+                if session_commit_revoked(state, &data, s) {
                     return false;
                 }
                 let key = dm_key(&s.name, &to);
@@ -23838,6 +24507,9 @@ async fn handle_event(
             }
             let updated = {
                 let mut data = state.data.lock().await;
+                if session_commit_revoked(state, &data, s) {
+                    return false;
+                }
                 // calculado antes do empréstimo mutável; o erro só
                 // sai depois de confirmar que é participante
                 let timed_out = !s.is_owner
@@ -23931,6 +24603,15 @@ async fn handle_event(
             }
             let updated = {
                 let mut data = state.data.lock().await;
+                if session_commit_revoked(state, &data, s) {
+                    return false;
+                }
+                if participation_commit_blocked(&data, s) {
+                    send_direct(state, &s.client_id, err_json_dm_edit(
+                        "Você não pode editar mensagens agora (regras pendentes ou castigo).",
+                        message_id));
+                    return true;
+                }
                 let key = dm_key(&s.name, &to);
                 let Some(conv) = data.dms.get_mut(&key) else { return true };
                 let Some((mine, other)) = dm_participants(conv, &s.name) else {
@@ -23983,6 +24664,14 @@ async fn handle_event(
             let mut attachment_to_delete: Option<UploadMeta> = None;
             {
                 let mut data = state.data.lock().await;
+                if session_commit_revoked(state, &data, s) {
+                    return false;
+                }
+                if participation_commit_blocked(&data, s) {
+                    send_direct(state, &s.client_id, err_json(
+                        "Você não pode apagar mensagens agora (regras pendentes ou castigo)."));
+                    return true;
+                }
                 let key = dm_key(&s.name, &to);
                 let Some(conv) = data.dms.get_mut(&key) else { return true };
                 let Some((mine, other)) = dm_participants(conv, &s.name) else {
@@ -24063,6 +24752,14 @@ async fn handle_event(
             }
             let changed = {
                 let mut data = state.data.lock().await;
+                if session_commit_revoked(state, &data, s) {
+                    return false;
+                }
+                if participation_commit_blocked(&data, s) {
+                    send_direct(state, &s.client_id, err_json(
+                        "Você não pode fixar mensagens agora (regras pendentes ou castigo)."));
+                    return true;
+                }
                 let key = dm_key(&s.name, &to);
                 let Some(conv) = data.dms.get_mut(&key) else { return true };
                 let Some((mine, other)) = dm_participants(conv, &s.name) else {
@@ -24257,6 +24954,11 @@ async fn handle_event(
             let endpoint_now = endpoint.clone();
             let count = {
                 let mut data = state.data.lock().await;
+                // item 4: sessao revogada no meio (ensure_vapid
+                // espera) nao reinscreve o aparelho cortado
+                if session_commit_revoked(state, &data, s) {
+                    return false;
+                }
                 let count = upsert_push_sub(&mut data, &s.name, PushSub {
                     endpoint, p256dh, auth, created_at: now_ms(),
                     owner_proven: s.is_owner,
@@ -24328,6 +25030,9 @@ async fn handle_event(
                         "Teste de notificação já enviado há pouco. Aguarde {}s para testar de novo.", secs),
                 }).to_string());
                 return true;
+            }
+            if session_epoch_revoked(state, s) {
+                return false;
             }
             let state2 = state.clone();
             let name = s.name.clone();
@@ -24412,6 +25117,18 @@ async fn handle_event(
                 return true;
             }
             let call = {
+                // item 4: commit sob dados->calls
+                let data_guard = state.data.lock().await;
+                if session_commit_revoked(state, &data_guard, s) {
+                    return false;
+                }
+                if participation_commit_blocked(&data_guard, s) {
+                    send_direct(state, &s.client_id, err_json_code_fields(
+                        "Você não pode ligar agora (regras pendentes ou castigo).",
+                        "dm_call_refused", serde_json::json!({
+                            "client_call_id": client_call_id })));
+                    return true;
+                }
                 let mut calls = state.calls.lock().await;
                 let busy = calls.values().any(|c| {
                     profile_key(&c.from) == profile_key(&s.name)
@@ -24513,6 +25230,17 @@ async fn handle_event(
                 }
             };
             let accepted = {
+                let data_guard = state.data.lock().await;
+                if session_commit_revoked(state, &data_guard, s) {
+                    return false;
+                }
+                if participation_commit_blocked(&data_guard, s) {
+                    send_direct(state, &s.client_id, err_json_code_fields(
+                        "Você não pode atender agora (regras pendentes ou castigo).",
+                        "dm_call_refused", serde_json::json!({
+                            "call_id": call_id })));
+                    return true;
+                }
                 let mut calls = state.calls.lock().await;
                 match calls.get_mut(&call_id) {
                     Some(call) if !call.active && caller_online
@@ -24598,27 +25326,50 @@ async fn handle_event(
                 return true;
             }
             let now = now_ms();
-            let afk_rooms = {
+            // Item 16 (pos-2.31.1): speak_blocked/AFK calculados
+            // FRESCOS dos dados no commit — a presenca coalescida
+            // (150 ms) podia liberar som de quem acabou de perder
+            // a permissao de falar (ou calar quem acabou de
+            // ganhar). Mute/timeout da presenca sao aplicados
+            // direto nela e seguem valendo. Item 4 junto:
+            // revogacao/timeout reconferidos aqui.
+            let (afk_rooms, room, silenced_by_owner, in_afk,
+                 speak_blocked) = {
                 let data = state.data.lock().await;
-                data.channels.iter()
+                if session_commit_revoked(state, &data, s) {
+                    return false;
+                }
+                if participation_commit_blocked(&data, s) {
+                    return true;
+                }
+                let afk_rooms: HashSet<String> = data.channels
+                    .iter()
                     .filter(|c| is_afk_room(&data, &c.id))
                     .map(|c| c.id.clone())
-                    .collect::<HashSet<String>>()
-            };
-            let (room, silenced_by_owner, in_afk, speak_blocked) = {
+                    .collect();
                 let clients = state.clients.lock().await;
-                match clients.get(&s.client_id) {
-                    Some(c) => (
-                        c.presence.voice_channel.clone(),
-                        c.presence.server_muted || c.presence.server_deafened
-                            || c.presence.timeout_until_ms > now,
-                        c.presence.voice_channel.as_deref()
-                            .map(|chan| afk_rooms.contains(chan))
-                            .unwrap_or(false),
-                        c.presence.speak_blocked,
-                    ),
-                    None => (None, false, false, false),
-                }
+                let (room, silenced, in_afk) =
+                    match clients.get(&s.client_id) {
+                        Some(c) => (
+                            c.presence.voice_channel.clone(),
+                            c.presence.server_muted
+                                || c.presence.server_deafened
+                                || c.presence.timeout_until_ms > now,
+                            c.presence.voice_channel.as_deref()
+                                .map(|chan| afk_rooms.contains(chan))
+                                .unwrap_or(false),
+                        ),
+                        None => (None, false, false),
+                    };
+                let speak_blocked = match room.as_deref() {
+                    Some(chan_id) => data.channels.iter()
+                        .find(|c| c.id == chan_id)
+                        .map(|chan| !can_speak_channel(
+                            &data, chan, &s.name, s.is_owner))
+                        .unwrap_or(true),
+                    None => false,
+                };
+                (afk_rooms, room, silenced, in_afk, speak_blocked)
             };
             if speak_blocked {
                 send_direct(
@@ -24683,16 +25434,32 @@ async fn handle_event(
             })
             .to_string();
             let payload: Arc<String> = Arc::new(payload);
+            // entrega reconfere: remetente continua na sala e a
+            // sessao nao revogou no meio (cooldown); AFK do
+            // destinatario pela sala atual, nao pela presenca
+            // coalescida (item 16)
+            if session_epoch_revoked(state, s) {
+                return false;
+            }
             let room_is_afk = afk_rooms.contains(&room);
             let clients = state.clients.lock().await;
-            for c in clients.values() {
-                if soundboard_recipient_ok(
-                    &room,
-                    c.presence.voice_channel.as_deref(),
-                    room_is_afk,
-                ) && !c.presence.afk_muted
-                {
-                    let _ = c.sender().enqueue(payload.clone());
+            let sender_still_there = clients.get(&s.client_id)
+                .and_then(|c| c.presence.voice_channel.as_deref())
+                == Some(room.as_str());
+            if sender_still_there {
+                for c in clients.values() {
+                    let recipient_afk = c.presence.voice_channel
+                        .as_deref()
+                        .map(|chan| afk_rooms.contains(chan))
+                        .unwrap_or(false);
+                    if soundboard_recipient_ok(
+                        &room,
+                        c.presence.voice_channel.as_deref(),
+                        room_is_afk,
+                    ) && !recipient_afk
+                    {
+                        let _ = c.sender().enqueue(payload.clone());
+                    }
                 }
             }
         }
@@ -24871,6 +25638,16 @@ async fn handle_event(
 
         "owner_action" => {
             let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
+            // item 4/14: sessao revogada (senha/codigo/segredo
+            // trocado, ban/expulsao/convite) nao executa acao de
+            // dono/moderador atras da revogacao; os commits de
+            // cada acao reconferem de novo sob a trava que aplica
+            {
+                let data = state.data.lock().await;
+                if session_commit_revoked(state, &data, s) {
+                    return false;
+                }
+            }
             // dono pode tudo; moderador só o que a permissão do cargo
             // libera (permission_for_action); resto é só dono — senhas,
             // backup, cargos, automod, sessões e configurações nunca
@@ -25012,7 +25789,8 @@ async fn handle_event(
                     // sao os de AGORA, e revogar o cargo no meio nao
                     // atravessa a aplicacao.
                     let commit_data = state.data.lock().await;
-                    if !moderator_action_allowed(
+                    if session_commit_revoked(state, &commit_data, s)
+                            || !moderator_action_allowed(
                         &commit_data, &s.name, s.is_owner, action)
                     {
                         send_direct(state, &s.client_id, err_json(
@@ -25301,7 +26079,8 @@ async fn handle_event(
                             None => return true,
                         };
                         // item 14: permissao reconferida no commit
-                        if !moderator_action_allowed(
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
                             &data, &s.name, s.is_owner, action)
                         {
                             send_direct(state, &s.client_id, err_json(
@@ -25411,7 +26190,8 @@ async fn handle_event(
                             None => return true,
                         };
                         // item 14: permissao reconferida no commit
-                        if !moderator_action_allowed(
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
                             &data, &s.name, s.is_owner, action)
                         {
                             send_direct(state, &s.client_id, err_json(
@@ -25510,8 +26290,9 @@ async fn handle_event(
                         // hierarquia conferidas sob a mesma trava
                         // que registra a expulsao (desconectar depois
                         // e consequencia do commit, nao outra acao)
-                        let data = state.data.lock().await;
-                        if !moderator_action_allowed(
+                        let mut data = state.data.lock().await;
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
                             &data, &s.name, s.is_owner, action)
                         {
                             send_direct(state, &s.client_id, err_json(
@@ -25527,6 +26308,13 @@ async fn handle_event(
                                     err_json(&msg));
                                 return true;
                             }
+                        }
+                        // item 1: expulso nao segue recebendo
+                        // previa no celular (volta reinscreve)
+                        if cut_push_for_identity(
+                            &mut data, &target_name, &target_user_id)
+                        {
+                            mark_dirty(state);
                         }
                         let mut kicked = lock_std(&state.kicked);
                         kicked.insert(
@@ -25762,22 +26550,27 @@ async fn handle_event(
                             return true;
                         }
                     };
+                    // item 3: vinculo captura quem esta online
+                    // agora (antes de derrubar as sessoes)
+                    let online_ids =
+                        online_user_ids_for_name(state, &target_name).await;
                     let removed = {
                         let mut data = state.data.lock().await;
                         let had = data
                             .profiles
                             .get_mut(&profile_key(&target_name))
-                            .map(|p| {
-                                let had = p.pin_hash.take().is_some();
-                                if had {
-                                    // resgate do dono = confirmação:
-                                    // pode definir um código novo
-                                    p.pin_first_allowed = true;
-                                }
-                                had
-                            })
+                            .map(|p| p.pin_hash.take().is_some())
                             .unwrap_or(false);
                         if had {
+                            // resgate do dono = confirmação com
+                            // prazo curto e vinculo (item 3): pode
+                            // definir um código novo na janela
+                            grant_pin_first(&mut data, &target_name,
+                                            &online_ids, now_ms());
+                            // item 1: push do apelido cai junto —
+                            // aparelho com o codigo velho nao segue
+                            // recebendo previa de DM/mencao
+                            cut_push_for_name(&mut data, &target_name);
                             push_owner_log(
                                 &mut data,
                                 owner_log_entry(
@@ -25823,7 +26616,7 @@ async fn handle_event(
                                 "target_name": target_name,
                                 "disconnected_sessions": disconnected,
                                 "message": format!(
-                                    "Código pessoal de {} removido. A pessoa já pode entrar sem código.",
+                                    "Código pessoal de {} removido. A pessoa já pode entrar sem código e definir um novo nos próximos 15 minutos (no aparelho dela).",
                                     target_name
                                 ),
                             })
@@ -25845,6 +26638,8 @@ async fn handle_event(
                             return true;
                         }
                     };
+                    let online_ids =
+                        online_user_ids_for_name(state, &target_name).await;
                     let result = {
                         let mut data = state.data.lock().await;
                         // item 14: apelido que nunca entrou nao
@@ -25853,19 +26648,27 @@ async fn handle_event(
                         if !nickname_already_known(&data, &target_name) {
                             Err("Esse apelido ainda não entrou neste servidor. Libere o código depois que a pessoa entrar uma vez.")
                         } else {
-                        let profile = data.profiles
-                            .entry(profile_key(&target_name)).or_default();
-                        if profile.pin_hash.is_some() {
+                        let has_pin = data.profiles
+                            .get(&profile_key(&target_name))
+                            .map(|p| p.pin_hash.is_some())
+                            .unwrap_or(false);
+                        if has_pin {
                             Err("Esse apelido já tem código pessoal. Para trocar, a pessoa usa o código atual ou você remove o código (resgate).")
                         } else {
-                            let already = profile.pin_first_allowed;
-                            profile.pin_first_allowed = true;
+                            // item 3: liberar de novo renova a
+                            // janela e re-amarra os aparelhos
+                            // conhecidos/online agora (pessoa em
+                            // aparelho novo entra primeiro, dono
+                            // libera com ela online)
+                            let already = grant_pin_first(
+                                &mut data, &target_name,
+                                &online_ids, now_ms());
                             if !already {
                                 push_owner_log(&mut data, owner_log_entry(
                                     s, "allow_pin", &target_name, "",
                                     "dono liberou definir o primeiro código pessoal"));
-                                mark_dirty_now(state);
                             }
+                            mark_dirty_now(state);
                             Ok(already)
                         }
                         }
@@ -25882,7 +26685,7 @@ async fn handle_event(
                                 "target_name": target_name,
                                 "duplicate": already,
                                 "message": format!(
-                                    "Código pessoal liberado para {}. A pessoa já pode definir o código dela em Configurações.",
+                                    "Código pessoal liberado para {} por 15 minutos. A pessoa já pode definir o código dela em Configurações (no aparelho dela, já dentro do servidor).",
                                     target_name),
                             }).to_string());
                         }
@@ -25906,6 +26709,11 @@ async fn handle_event(
                     let removed = {
                         let mut data = state.data.lock().await;
                         let had = data.device_secrets.remove(&target_user_id).is_some();
+                        // item 1: push cai junto do segredo —
+                        // aparelho resetado nao segue recebendo
+                        // previa (volta reinscreve no welcome)
+                        cut_push_for_identity(
+                            &mut data, &target_name, &target_user_id);
                         push_owner_log(&mut data, owner_log_entry(
                             s, "reset_device_secret", &target_name,
                             &target_user_id,
@@ -26021,7 +26829,8 @@ async fn handle_event(
                     // trava, no instante de entregar.
                     if !s.is_owner {
                         let data = state.data.lock().await;
-                        if !moderator_action_allowed(
+                        if session_commit_revoked(state, &data, s)
+                            || !moderator_action_allowed(
                             &data, &s.name, false, action)
                         {
                             send_direct(state, &s.client_id, err_json(
@@ -26032,7 +26841,8 @@ async fn handle_event(
                     let snapshot = build_admin_snapshot(state, &s.name, s.is_owner).await;
                     {
                         let data = state.data.lock().await;
-                        if moderator_action_allowed(
+                        if !session_commit_revoked(state, &data, s)
+                            && moderator_action_allowed(
                             &data, &s.name, s.is_owner, action)
                         {
                             send_direct(state, &s.client_id,
@@ -26129,7 +26939,8 @@ async fn handle_event(
                     let channel = {
                         let mut data = state.data.lock().await;
                         // item 14: permissao reconferida no commit
-                        if !moderator_action_allowed(
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
                             &data, &s.name, s.is_owner, action)
                         {
                             send_direct(state, &s.client_id, err_json(
@@ -26434,8 +27245,55 @@ async fn handle_event(
                             "A senha foi trocada em outra sessão enquanto você editava. Confira e tente de novo."));
                         return true;
                     }
+                    // Item 15 (pos-2.31.1): epoca, credencial
+                    // vigente e hash gravado mudam sob as MESMAS
+                    // travas (credencial -> dados) — antes o hash
+                    // gravava primeiro e a epoca so subia depois,
+                    // janela p/ credencial antiga passar no
+                    // commit de evento em voo. Commit sob a trava
+                    // de dados ve ou tudo velho (antes da troca) ou
+                    // a epoca nova (revogado), nunca o meio.
+                    let mut cred_guard = if env_manda {
+                        None
+                    } else if is_owner_password {
+                        Some(state.dono_senha.lock().await)
+                    } else {
+                        Some(state.senha.lock().await)
+                    };
                     {
                         let mut data = state.data.lock().await;
+                        if (state.senha_epoch.load(Ordering::Relaxed),
+                            state.dono_epoch.load(Ordering::Relaxed))
+                            != pw_epoch_at_start
+                            || session_revoked(state, &s.client_id)
+                        {
+                            send_direct(state, &s.client_id, err_json(
+                                "A senha foi trocada em outra sessão enquanto você editava. Confira e tente de novo."));
+                            return true;
+                        }
+                        if let Some(guard) = cred_guard.as_mut() {
+                            if is_owner_password {
+                                state.dono_epoch
+                                    .fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                state.senha_epoch
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            **guard = hash.clone()
+                                .map(Credential::from_panel_hash);
+                            // item 1: push cai com a credencial —
+                            // senha de entrada: todas as inscricoes;
+                            // senha de dono: as provadas de dono.
+                            // Quem volta reinscreve no welcome.
+                            if is_owner_password {
+                                cut_push_owner_proven(&mut data);
+                            } else {
+                                data.push_subs.clear();
+                            }
+                            // token de backup emitido antes da
+                            // troca nao baixa atras dela
+                            lock_std(&state.backup_tokens).clear();
+                        }
                         if is_owner_password {
                             data.owner_password_hash = hash.clone();
                         } else {
@@ -26456,17 +27314,12 @@ async fn handle_event(
                             ),
                         );
                         mark_dirty_now(state);
-                    }
-                    if !env_manda {
-                        let new_cred = hash.map(Credential::from_panel_hash);
-                        if is_owner_password {
-                            *state.dono_senha.lock().await = new_cred;
-                            state.dono_epoch.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            *state.senha.lock().await = new_cred;
-                            state.senha_epoch.fetch_add(1, Ordering::Relaxed);
+                        if cred_guard.is_some() {
+                            // quem trocou continua com ficha nova
+                            refresh_session_record(state, s, &data);
                         }
                     }
+                    drop(cred_guard);
                     // Troca efetiva derruba as sessões afetadas (2.6.0):
                     // senha do servidor -> todas as outras sessões;
                     // senha de dono -> as outras sessões de dono.
@@ -26542,7 +27395,18 @@ async fn handle_event(
                         return true;
                     }
                     s.recent_admin.push(now);
+                    // item 4: token so nasce p/ sessao de dono
+                    // vigente no commit (sob a trava de dados) e
+                    // so e entregue se ela continua vigente depois
+                    // do registro — revogada no meio, token morre
+                    // sem nunca ter sido mostrado.
                     let token = {
+                        let data = state.data.lock().await;
+                        if !s.is_owner
+                            || session_commit_revoked(state, &data, s)
+                        {
+                            return false;
+                        }
                         let mut map = lock_std(&state.backup_tokens);
                         issue_backup_token(&mut map, now)
                     };
@@ -26551,6 +27415,11 @@ async fn handle_event(
                         owner_log_entry(s, "backup", "", "", "backup baixado pelo painel (sem hashes)"),
                     )
                     .await;
+                    if session_epoch_revoked(state, s) {
+                        lock_std(&state.backup_tokens)
+                            .remove(&backup_token_hash(&token));
+                        return false;
+                    }
                     send_direct(
                         state,
                         &s.client_id,
@@ -26944,7 +27813,8 @@ async fn handle_event(
                     let result = {
                         let mut data = state.data.lock().await;
                         // item 14: permissao reconferida no commit
-                        if !moderator_action_allowed(
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
                             &data, &s.name, s.is_owner, action)
                         {
                             send_direct(state, &s.client_id, err_json(
@@ -26996,7 +27866,8 @@ async fn handle_event(
                     let removed = {
                         let mut data = state.data.lock().await;
                         // item 14: permissao reconferida no commit
-                        if !moderator_action_allowed(
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
                             &data, &s.name, s.is_owner, action)
                         {
                             send_direct(state, &s.client_id, err_json(
@@ -27033,7 +27904,8 @@ async fn handle_event(
                     let ok = {
                         let mut data = state.data.lock().await;
                         // item 14: permissao reconferida no commit
-                        if !moderator_action_allowed(
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
                             &data, &s.name, s.is_owner, action)
                         {
                             send_direct(state, &s.client_id, err_json(
@@ -27070,7 +27942,8 @@ async fn handle_event(
                     {
                         let mut data = state.data.lock().await;
                         // item 14: permissao reconferida no commit
-                        if !moderator_action_allowed(
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
                             &data, &s.name, s.is_owner, action)
                         {
                             send_direct(state, &s.client_id, err_json(
@@ -27093,7 +27966,8 @@ async fn handle_event(
                     let updated = {
                         let mut data = state.data.lock().await;
                         // item 14: permissao reconferida no commit
-                        if !moderator_action_allowed(
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
                             &data, &s.name, s.is_owner, action)
                         {
                             send_direct(state, &s.client_id, err_json(
@@ -27210,7 +28084,8 @@ async fn handle_event(
                     let result = {
                         let mut data = state.data.lock().await;
                         // item 14: permissao reconferida no commit
-                        if !moderator_action_allowed(
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
                             &data, &s.name, s.is_owner, action)
                         {
                             send_direct(state, &s.client_id, err_json(
@@ -27300,7 +28175,8 @@ async fn handle_event(
                     let result = {
                         let mut data = state.data.lock().await;
                         // item 14: permissao reconferida no commit
-                        if !moderator_action_allowed(
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
                             &data, &s.name, s.is_owner, action)
                         {
                             send_direct(state, &s.client_id, err_json(
@@ -27362,7 +28238,8 @@ async fn handle_event(
                     let result = {
                         let mut data = state.data.lock().await;
                         // item 14: permissao reconferida no commit
-                        if !moderator_action_allowed(
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
                             &data, &s.name, s.is_owner, action)
                         {
                             send_direct(state, &s.client_id, err_json(
@@ -27457,7 +28334,8 @@ async fn handle_event(
                         let removed = {
                             let mut data = state.data.lock().await;
                             // item 14: permissao no commit
-                            if !moderator_action_allowed(
+                            if session_commit_revoked(state, &data, s)
+                                    || !moderator_action_allowed(
                                 &data, &s.name, s.is_owner, action)
                             {
                                 send_direct(state, &s.client_id,
@@ -27513,7 +28391,8 @@ async fn handle_event(
                     {
                         let mut data = state.data.lock().await;
                         // item 14: permissao no commit
-                        if !moderator_action_allowed(
+                        if session_commit_revoked(state, &data, s)
+                                || !moderator_action_allowed(
                             &data, &s.name, s.is_owner, action)
                         {
                             send_direct(state, &s.client_id,
@@ -27760,6 +28639,10 @@ async fn handle_event(
                     // perde o registro SEM tocar no caminho apontado.
                     let claimed: Vec<UploadMeta> = {
                         let mut data = state.data.lock().await;
+                        // item 4: dono revogado no meio nao apaga
+                        if session_commit_revoked(state, &data, s) {
+                            return false;
+                        }
                         let now = now_ms();
                         let ids: Vec<String> = eligible_orphan_uploads(&data, now)
                             .iter().map(|m| m.id.clone()).collect();
@@ -28657,7 +29540,7 @@ async fn main() {
     // conectou entra como ConnectInfo (limite de tentativas de
     // senha; atrás do túnel, ver client_ip). Ctrl+C/SIGTERM para de
     // aceitar, espera as conexões por até 5s e grava o pendente.
-    {
+    let shutdown_started = {
         use hyper_util::rt::{TokioIo, TokioTimer};
         use hyper::server::conn::http1::Builder as ConnBuilder;
         use hyper_util::service::TowerToHyperService;
@@ -28766,17 +29649,23 @@ async fn main() {
         //    handle_event/http_guard/ws_handler);
         // 2) espera o que já estava em voo terminar (evento no
         //    meio, upload registrando) p/ entrar no flush final.
-        //    Teto de 8 s: trabalho travado não segura o
-        //    encerramento p/ sempre (docker stop mata em ~10 s) —
-        //    o que passar disso é cortado e não entra, em vez de
-        //    entrar depois do flush e se perder em silêncio;
+        //    Orcamento total gracioso (item 17, pos-2.31.1):
+        //    prazos relativos ao inicio do encerramento —
+        //    trabalho em voo ate ~4 s, conexoes ate ~5 s,
+        //    save_loop ate ~6 s — reservando o resto p/ o flush
+        //    final. Antes eram 8+2+5 s empilhados + flush sem
+        //    teto: o docker (mata em ~10 s) podia matar no meio
+        //    da escrita final. Flush final sujo NAO ganha teto
+        //    que abandone dados: disco muito lento ainda pode
+        //    passar do orcamento, mas nao perde o que mudou;
+        //    flush limpo so sela e sai (flush_save_inner).
         // 3) fecha as sessões WS (send/recv são tarefas destacadas,
         //    fora do JoinSet das conexões: antes elas seguiam
         //    processando durante e depois do flush final);
         // 4) corta as conexões HTTP que restarem.
         afk_task.abort();
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_secs(8);
+        let shutdown_started = tokio::time::Instant::now();
+        let deadline = shutdown_started + Duration::from_secs(4);
         while inflight_count(&state_shutdown) > 0
             && tokio::time::Instant::now() < deadline
         {
@@ -28792,17 +29681,23 @@ async fn main() {
         for sender in senders {
             sender.close();
         }
-        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        let conns_budget = (shutdown_started
+            + Duration::from_secs(5))
+            .saturating_duration_since(tokio::time::Instant::now());
+        let _ = tokio::time::timeout(conns_budget, async {
             while conns.join_next().await.is_some() {}
         }).await;
         conns.abort_all();
-    }
+        shutdown_started
+    };
     // item 23+2: save_loop sai sozinho ao ver a flag; se ele estiver
     // no meio de um flush, espera — e se passar do teto e abortar,
     // o spawn_blocking destacado NÃO renomeia depois do selo do
     // flush final (guarda de tentativa no rename).
     state_shutdown.save_notify.notify_waiters();
-    if tokio::time::timeout(Duration::from_secs(5), &mut save_task)
+    let save_budget = (shutdown_started + Duration::from_secs(6))
+        .saturating_duration_since(tokio::time::Instant::now());
+    if tokio::time::timeout(save_budget, &mut save_task)
         .await.is_err()
     {
         save_task.abort();

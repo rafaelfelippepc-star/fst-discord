@@ -262,9 +262,17 @@ function refreshRoleColors() {
 let toastTimer = null;
 let toastRemainingMs = 0;
 let toastStartedAt = 0;
+// pós-2.31.1 (13): pausa por hover/foco tem teto — cursor parado
+// sobre o aviso não o prende na tela (cobrindo o rodapé) p/ sempre
+let toastPauseCapTimer = null;
+function clearToastPauseCap() {
+  clearTimeout(toastPauseCapTimer);
+  toastPauseCapTimer = null;
+}
 function armToastTimer() {
   clearTimeout(toastTimer);
   toastTimer = null;
+  clearToastPauseCap();
   if (toastRemainingMs <= 0) return;
   // 61: aba oculta nao consome o prazo — pausa e retoma ao voltar,
   // senao o aviso expirava sem ninguem ver
@@ -278,6 +286,7 @@ function armToastTimer() {
 }
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
+    clearToastPauseCap();
     pauseToastTimer();
   } else if (toastRemainingMs > 0 &&
       !$("toast").classList.contains("hidden")) {
@@ -292,17 +301,26 @@ let toastShownAt = 0;
 // ser selecionado/copiado e o ✕ fecha já (antes pointer-events:
 // none: nem selecionar nem fechar). Passar o mouse/focar pausa o
 // prazo p/ não sumir no meio da seleção/leitura.
-function pauseToastTimer() {
+function pauseToastTimer(opts = {}) {
   if (!toastTimer) return;
   toastRemainingMs = Math.max(0,
     toastRemainingMs - (Date.now() - toastStartedAt));
   clearTimeout(toastTimer);
   toastTimer = null;
+  // (13) só hover/foco ganham teto; aba oculta continua pausada
+  // sem prazo (ninguém está vendo o aviso p/ ele expirar)
+  if (opts.cap && !document.hidden && !toastPauseCapTimer) {
+    toastPauseCapTimer = setTimeout(() => {
+      toastPauseCapTimer = null;
+      advanceToastQueue(); // teto vencido: some mesmo sob o cursor
+    }, 12000);
+  }
 }
 function dismissToast() {
   if (!toastCurrent) return;
   clearTimeout(toastTimer);
   toastTimer = null;
+  clearToastPauseCap();
   toastGeneration++; // frame pendente não repõe o texto
   advanceToastQueue();
 }
@@ -311,8 +329,8 @@ function wireToastOnce(el) {
   el.dataset.wired = "1";
   el.querySelector("#toast-close")
     ?.addEventListener("click", dismissToast);
-  el.addEventListener("mouseenter", pauseToastTimer);
-  el.addEventListener("focusin", pauseToastTimer);
+  el.addEventListener("mouseenter", () => pauseToastTimer({ cap: true }));
+  el.addEventListener("focusin", () => pauseToastTimer({ cap: true }));
   const resume = () => {
     if (toastCurrent && !toastTimer &&
         !el.contains(document.activeElement) &&
@@ -347,6 +365,7 @@ function advanceToastQueue() {
   if (next) { showToastItem(next); return; }
   toastCurrent = null;
   toastRemainingMs = 0;
+  clearToastPauseCap();
   $("toast").classList.add("hidden");
 }
 // Pós-2.30.1 (12): progresso de download atualiza o toast que
@@ -453,7 +472,11 @@ let askConfirmQueue = Promise.resolve();
 let activeConfirmCancel = null; // (1) idem p/ confirmação
 const askConfirmPending = new Map();
 function askConfirm(text, opts = {}) {
-  const key = String(text || "");
+  // pós-2.31.1 (30): dedup não é só pelo texto — mesmo texto com
+  // rótulo/neutralidade diferentes é outra pergunta (antes a
+  // segunda chamada recebia a resposta da primeira sem ver a tela)
+  const key = [String(text || ""), opts.okLabel || "",
+    opts.cancelLabel || "", opts.neutral ? "1" : "0"].join("\u0000");
   if (askConfirmPending.has(key)) return askConfirmPending.get(key);
   const run = () => new Promise((resolve) => {
     const box = $("confirm-modal");
@@ -5384,11 +5407,22 @@ function focusModalInitial(modal) {
     focusModalContainer(modal);
     return;
   }
-  const preferred = modal.querySelector("[data-autofocus]") ||
-    modal.querySelector("input:not([type=hidden]):not([disabled])") ||
-    modal.querySelector(".btn-primary:not([disabled])") ||
-    modalFocusables(modal)[0];
-  if (preferred) { preferred.focus(); return; }
+  // pós-2.31.1 (5): só candidato VISÍVEL de verdade — o primeiro
+  // input das Configurações é o arquivo oculto do avatar e o do
+  // admin pode ser a busca de painel escondido; focar elemento
+  // display:none não faz nada e o foco ficava atrás do modal
+  // (teclado/leitor de tela fora) até o primeiro Tab.
+  const candidates = [
+    ...modal.querySelectorAll("[data-autofocus]"),
+    ...modal.querySelectorAll(
+      "input:not([type=hidden]):not([disabled])"),
+    ...modal.querySelectorAll(".btn-primary:not([disabled])"),
+    ...modalFocusables(modal),
+  ].filter(isVisibleFocusable);
+  for (const el of candidates) {
+    el.focus();
+    if (document.activeElement === el) return;
+  }
   focusModalContainer(modal);
 }
 let modalObserver = null;
@@ -11703,6 +11737,10 @@ function openLightbox(url, caption) {
   const cap = $("lightbox-caption");
   if (cap) {
     cap.textContent = caption || "";
+    // pós-2.31.1 (30): legenda longa é cortada com reticências
+    // (CSS) — o title mostra o nome inteiro ao passar o mouse
+    if (caption) cap.title = caption;
+    else cap.removeAttribute("title");
     cap.classList.toggle("hidden", !caption);
   }
   if (!lightboxReturnFocus || !document.contains(lightboxReturnFocus))
@@ -11723,7 +11761,7 @@ function closeLightbox() {
     delete img.dataset.animatedSrc;
   }
   const cap = $("lightbox-caption");
-  if (cap) cap.textContent = "";
+  if (cap) { cap.textContent = ""; cap.removeAttribute("title"); }
   if (lightboxReturnFocus && document.contains(lightboxReturnFocus) &&
       lightboxReturnFocus.offsetParent !== null)
     lightboxReturnFocus.focus();
@@ -14379,6 +14417,12 @@ function updateMicGate() {
 // (play/pause = desmutar/mutar, stop = sair) onde existir. Onde não
 // dá (Safari/iPhone sem tela, suspensão ao bloquear), avisa claro.
 let voiceWakeLock = null;
+// pós-2.31.1 (9): geração do pedido — sair da voz com o request
+// ainda pendente invalidava nada e o lock chegava depois, com a
+// tela acesa fora da voz. releaseVoiceWakeLock sobe a geração e
+// o pedido tardio se solta sozinho ao resolver.
+let voiceWakeLockGen = 0;
+let voiceWakeLockPendingGen = 0;
 let mobileVoiceWarned = false;
 function currentMobileSupport() {
   return mobileVoiceSupport({
@@ -14392,13 +14436,32 @@ function currentMobileSupport() {
 }
 async function acquireVoiceWakeLock() {
   const support = currentMobileSupport();
-  if (!support.hasWakeLock || voiceWakeLock || document.hidden) return;
+  if (!support.hasWakeLock || voiceWakeLock ||
+      voiceWakeLockPendingGen || document.hidden) return;
+  const gen = ++voiceWakeLockGen;
+  voiceWakeLockPendingGen = gen;
   try {
-    voiceWakeLock = await navigator.wakeLock.request("screen");
-    voiceWakeLock.addEventListener("release", () => { voiceWakeLock = null; });
-  } catch { voiceWakeLock = null; /* sem permissão/bateria: segue sem */ }
+    const lock = await navigator.wakeLock.request("screen");
+    if (gen !== voiceWakeLockGen || !voice.channelId ||
+        document.hidden) {
+      // (9) saiu da voz (ou escondeu a aba) com o pedido em voo:
+      // solta já em vez de segurar a tela fora da voz
+      try { lock.release(); } catch {}
+      return;
+    }
+    voiceWakeLock = lock;
+    lock.addEventListener("release", () => {
+      if (voiceWakeLock === lock) voiceWakeLock = null;
+    });
+  } catch {
+    if (gen === voiceWakeLockGen) voiceWakeLock = null;
+    /* sem permissão/bateria: segue sem */
+  } finally {
+    if (voiceWakeLockPendingGen === gen) voiceWakeLockPendingGen = 0;
+  }
 }
 function releaseVoiceWakeLock() {
+  voiceWakeLockGen++; // (9) pedido pendente não ressuscita o lock
   if (voiceWakeLock) {
     try { voiceWakeLock.release(); } catch {}
     voiceWakeLock = null;
@@ -16778,9 +16841,15 @@ window.addEventListener("auxclick", (e) => {
   }
 }, true);
 window.addEventListener("contextmenu", (e) => {
+  // pós-2.31.1 (10): Mouse 2 de atalho só suprime o menu NA voz
+  // (onde segurar o botão é falar/mutar) e fora de campo de texto
+  // (colar/corretor). Fora da voz o menu de contexto — do app e
+  // do navegador — volta ao normal em vez de sumir sem aviso.
+  const mouse2Shortcut = settings.muteCode === "Mouse2" ||
+    settings.deafenCode === "Mouse2" ||
+    (settings.mode === "ptt" && pttMouseButton() === 2);
   if (capturingShortcut || Date.now() < pttSuppressNavUntil ||
-      settings.muteCode === "Mouse2" || settings.deafenCode === "Mouse2" ||
-      (settings.mode === "ptt" && pttMouseButton() === 2)) {
+      (mouse2Shortcut && voice.channelId && !isTypingTarget(e))) {
     e.preventDefault();
     // Auditoria (39): preventDefault sozinho não bastava — o menu
     // PRÓPRIO do app (canal/DM) abria mesmo com o Mouse 2 de PTT,
@@ -16974,8 +17043,14 @@ function renderYtPlayPause() {
   const btn = $("yt-playpause");
   if (!btn) return;
   const has = !!(yt.server && yt.server.current);
-  btn.classList.toggle("hidden", !has);
   const playing = !!(has && yt.server.playing);
+  // pós-2.31.1 (30): chamada a cada segundo pelo relógio de
+  // sincronização — sem mudança de estado, não reescreve o DOM
+  // (textContent/data-tip/aria-label) à toa
+  const sig = (has ? "1" : "0") + (playing ? "1" : "0");
+  if (btn.dataset.ytSig === sig) return;
+  btn.dataset.ytSig = sig;
+  btn.classList.toggle("hidden", !has);
   btn.textContent = playing ? "⏸" : "▶";
   const label = playing ? "Pausar para todos" : "Tocar para todos";
   setTip(btn, label); // data-tip sem title junto (item 12/13)
@@ -17524,16 +17599,15 @@ async function ensureDeviceLabels() {
     if (plan !== "request") return;
     if (!$("settings-modal") || $("settings-modal").classList.contains("hidden")) return; // fechou no meio
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+    // pós-2.31.1 (14): rótulos pedem SÓ o microfone — pedir
+    // câmera junto acendia o LED/prompt de vídeo de quem só
+    // abriu a aba de dispositivos. Nome da câmera aparece
+    // quando ela for testada/ligada de verdade.
     try {
       const tmp = await navigator.mediaDevices
-        .getUserMedia({ audio: true, video: true });
+        .getUserMedia({ audio: true });
       tmp.getTracks().forEach((t) => t.stop());
-    } catch {
-      try {
-        const tmp = await navigator.mediaDevices.getUserMedia({ audio: true });
-        tmp.getTracks().forEach((t) => t.stop());
-      } catch { deviceLabelsDenied = true; return; }
-    }
+    } catch { deviceLabelsDenied = true; return; }
     await populateDevices(true); // agora com nomes
   })();
   try { return await deviceLabelsRequesting; }
@@ -20374,6 +20448,13 @@ if ("serviceWorker" in navigator) {
     const data = e.data || {};
     if (data.type === "fst-open-dest") {
       applyPushDest(parsePushDest(data.url));
+      // pós-2.31.1 (12): confirma o recebimento p/ o SW saber
+      // que esta janela é o app (anexo/página offline da mesma
+      // origem não respondem e ele abre a conversa de verdade)
+      try {
+        if (e.ports && e.ports[0])
+          e.ports[0].postMessage({ type: "fst-open-dest-ack" });
+      } catch { /* porta fechada: SW abre janela nova */ }
     } else if (data.type === "fst-push-rotated") {
       // item 41: inscrição rodou — reenvia a nova p/ o servidor
       pushSyncAttemptedFor = "";

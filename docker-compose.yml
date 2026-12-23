@@ -193,9 +193,13 @@ services:
     # credencial e temporaria (HMAC 12h) e o relay e UDP/TCP 3478.
     volumes:
       - ./coturn.conf:/etc/coturn/turnserver.conf:ro
-    # coturn 4.19: DTLS, CLI e loopback-peer ja sao desligados
-    # por padrao; as flags antigas de desligar viraram opcao
-    # desconhecida/depreciada e derrubavam o coturn (2.22.0).
+    # coturn 4.19: DTLS e CLI sao OPT-IN (--dtls/--cli-* ligam;
+    # sem eles, desligados) e loopback-peer idem; as flags
+    # antigas de desligar (--no-dtls/--no-cli) foram removidas e
+    # derrubavam o coturn (2.22.0). Nao e so comentario (item
+    # 27): o CI (coturn-flags) roda a imagem pinada SOZINHA com
+    # este comando e prova 3478 respondendo STUN com 5766 (CLI)
+    # e 5349 (TLS/DTLS) fechadas, sem compose-up da pilha.
     # command em LISTA (2.22.2): na forma texto (>) o comentario
     # dentro do bloco virava argumento e o ";" de "padrao;"
     # truncava o comando no compose — min-port/quotas/
@@ -246,6 +250,7 @@ services:
       # segundo grupo 0000 fixo nos dois extremos.
       - "--denied-peer-ip=2001:0::-2001:0:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=2001:2:0::-2001:2:0:ffff:ffff:ffff:ffff:ffff"
+      - "--denied-peer-ip=2001:10::-2001:1f:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=2001:20::-2001:2f:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=2002::-2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
       - "--denied-peer-ip=::ffff:0:0-::ffff:ffff:ffff"

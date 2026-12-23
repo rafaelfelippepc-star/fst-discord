@@ -3,6 +3,9 @@ chcp 65001 >nul
 title FST - Fracos e sem talento (Discord caseiro)
 cd /d "%~dp0"
 setlocal EnableDelayedExpansion
+rem FST_PORT definida mas vazia (item 8, irmao das senhas):
+rem "if not defined" nao dispara e a validacao recusava a subida.
+if defined FST_PORT if "!FST_PORT!"=="" set "FST_PORT="
 if not defined FST_PORT set "FST_PORT=3000"
 echo !FST_PORT!| findstr /R "^[0-9][0-9]*$" >nul
 if errorlevel 1 ( echo [ERRO] FST_PORT invalida: "!FST_PORT!" ^(numero 1-65535^). & pause & exit /b 1 )
@@ -32,6 +35,26 @@ if errorlevel 1 (
   echo        Ele e necessario p/ este script funcionar direito.
   pause
   exit /b 1
+)
+rem Senha definida mas VAZIA/so-espacos (item 8): "if not defined"
+rem nao dispara p/ variavel vazia herdada e o servidor recusa a
+rem subida. Vazia/so-espacos = nao definida (gera/oferece de novo),
+rem igual aos .sh. Senha de verdade nao e aparada nem alterada:
+rem so some se for SO espaco/tab. Conferencia no PowerShell pelo
+rem ambiente, sem ecoar a senha.
+if defined FST_SENHA (
+  powershell -NoProfile -Command "if ($env:FST_SENHA.Trim().Length -eq 0) { exit 1 } else { exit 0 }"
+  if errorlevel 1 (
+    echo [AVISO] FST_SENHA estava definida mas vazia/so-espacos; ignorando ^(vale como nao definida^).
+    set FST_SENHA=
+  )
+)
+if defined FST_DONO_SENHA (
+  powershell -NoProfile -Command "if ($env:FST_DONO_SENHA.Trim().Length -eq 0) { exit 1 } else { exit 0 }"
+  if errorlevel 1 (
+    echo [AVISO] FST_DONO_SENHA estava definida mas vazia/so-espacos; ignorando ^(vale como nao definida^).
+    set FST_DONO_SENHA=
+  )
 )
 rem CARGO_TARGET_DIR herdado (item 16): compilava p/ outra pasta
 rem e executava o binario VELHO de target\release.
@@ -114,6 +137,12 @@ if defined FST_BIND (
   if /i "!FST_LAN!"=="sim" set "LAN_ABERTA=1"
   if /i "!FST_LAN!"=="yes" set "LAN_ABERTA=1"
 )
+rem URL LAN IPv6 com colchetes (item 24): endereco especifico
+rem tipo fe80::1 sem colchetes nao e URL valida p/ colar.
+if "!LAN_ABERTA!"=="1" if defined FST_BIND if "!LAN_ENDERECO!"=="!FST_BIND!" (
+  echo !FST_BIND!| findstr /C:":" >nul
+  if not errorlevel 1 if not "!LAN_ENDERECO:~0,1!"=="[" set "LAN_ENDERECO=[!LAN_ENDERECO!]"
+)
 if "!LAN_ABERTA!"=="1" echo [AVISO] Rede local ABERTA neste modo ^(amigos no Wi-Fi/cabo entram pelo IP local, HTTP puro^). Para amigos de fora, use o INICIAR-COM-LINK.bat ^(HTTPS, rede local fechada^).
 if defined FST_BIND if "!LAN_ABERTA!"=="0" echo [AVISO] FST_BIND=!FST_BIND! herdado do ambiente: rede local FECHADA ^(so este PC^), mesmo neste modo. Apague FST_BIND p/ abrir a LAN.
 rem Senha da LAN (64): sem FST_SENHA, qualquer um no Wi-Fi entra so
@@ -185,7 +214,8 @@ if defined FST_DONO_SENHA (
 rem Compila e roda o exe DIRETO (32): cargo run era um processo
 rem no meio — Ctrl+C/fechar a janela podia matar o cargo e deixar
 rem o fst.exe orfao segurando a porta.
-cargo build --release --locked
+rem call (item 31): shim .bat do cargo sem call nao voltava.
+call cargo build --release --locked
 if errorlevel 1 (
   echo [ERRO] A compilacao falhou. Veja as mensagens acima.
   pause
@@ -224,8 +254,10 @@ rem --- sub-rotina: apara espacos das bordas de %1 (item 17) ---
 set "APARA_TMP=!%~1!"
 :apara_ini
 if "!APARA_TMP:~0,1!"==" " ( set "APARA_TMP=!APARA_TMP:~1!" & goto apara_ini )
+if "!APARA_TMP:~0,1!"=="	" ( set "APARA_TMP=!APARA_TMP:~1!" & goto apara_ini )
 :apara_fim
 if "!APARA_TMP:~-1!"==" " ( set "APARA_TMP=!APARA_TMP:~0,-1!" & goto apara_fim )
+if "!APARA_TMP:~-1!"=="	" ( set "APARA_TMP=!APARA_TMP:~0,-1!" & goto apara_fim )
 set "%~1=!APARA_TMP!"
 set "APARA_TMP="
 goto :eof

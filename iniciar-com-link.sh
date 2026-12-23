@@ -35,8 +35,8 @@ unset _fst_script _fst_dir
 # herdados seguiam p/ o servidor/compilacao como erro ou
 # valor torto. Vazia = apagada, com aviso (ver iniciar.sh).
 for _fst_var in FST_SENHA FST_DONO_SENHA FST_PORT; do
-  if [ -n "${!_fst_var+x}" ] && [ -z "${!_fst_var}" ]; then
-    echo "[AVISO] $_fst_var estava definida mas VAZIA no ambiente; ignorando (vale como nao definida)."
+  if [ -n "${!_fst_var+x}" ] && [ -z "${!_fst_var//[[:space:]]/}" ]; then
+    echo "[AVISO] $_fst_var estava definida mas VAZIA/so-espacos no ambiente; ignorando (vale como nao definida)."
     unset "$_fst_var"
   fi
 done
@@ -53,7 +53,23 @@ fi
 # indice temporario do publicar_link e definido por comando.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
   GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE \
-  GIT_PREFIX GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM
+  GIT_PREFIX GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM \
+  GIT_CONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT \
+  GIT_CONFIG_PARAMETERS GIT_PROXY_COMMAND GIT_SSH GIT_SSH_COMMAND \
+  GIT_SSH_VARIANT GIT_ASKPASS SSH_ASKPASS GIT_EXTERNAL_DIFF \
+  GIT_PAGER PAGER GIT_EDITOR GIT_SEQUENCE_EDITOR GIT_MERGE_AUTOEDIT \
+  GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE \
+  GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_COMMITTER_DATE \
+  GIT_SSL_NO_VERIFY GIT_SSL_CERT GIT_SSL_KEY GIT_SSL_CAINFO \
+  GIT_EXEC_PATH GIT_TEMPLATE_DIR GIT_TRACE GIT_TRACE_PACKET \
+  GIT_TRACE_CURL GIT_CURL_VERBOSE
+# GIT_CONFIG_KEY_n/VALUE_n herdados injetam config (hook/helper).
+for _fst_var in $(compgen -e); do
+  case "$_fst_var" in
+    GIT_CONFIG_KEY_*|GIT_CONFIG_VALUE_*) unset "$_fst_var" ;;
+  esac
+done
+unset _fst_var
 # HOME ausente (cron/systemd) nao derruba com set -u (item 40).
 [ -n "${HOME:-}" ] && export PATH="$HOME/.cargo/bin:$PATH"
 
@@ -871,6 +887,12 @@ main() {
       if publicar_link "" "$link"; then
         link_publicado=1
         link=""
+      else
+        # Limpeza falhou (rede fora): marca NAO publicado p/ o
+        # retry de ~30s abaixo repetir ate limpar (item 6);
+        # sem isto o link morto ficava publicado a sessao toda.
+        link_publicado=0
+        link_retry=0
       fi
     fi
     # Link morto com o processo vivo (pos-2.30.1 item 18,

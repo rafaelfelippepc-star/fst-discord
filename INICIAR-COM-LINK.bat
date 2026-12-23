@@ -8,6 +8,12 @@ set "GIT_TERMINAL_PROMPT=0"
 rem Rede travada nao pendura fetch/push do link p/ sempre (30)
 set "GIT_HTTP_LOW_SPEED_LIMIT=1"
 set "GIT_HTTP_LOW_SPEED_TIME=20"
+rem Ambiente Git herdado neutralizado (item 22): GIT_DIR e cia.
+rem apontavam git/publicar p/ outro repo; GIT_PROXY_COMMAND e
+rem GIT_SSH_COMMAND executam programa herdado; autor/committer
+rem do ambiente furavam a identidade da config. Tudo fora aqui
+rem (identidade legitima vem da config do git).
+for %%V in (GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE GIT_PREFIX GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_CONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_PROXY_COMMAND GIT_SSH GIT_SSH_COMMAND GIT_SSH_VARIANT GIT_ASKPASS SSH_ASKPASS GIT_EXTERNAL_DIFF GIT_PAGER PAGER GIT_EDITOR GIT_SEQUENCE_EDITOR GIT_MERGE_AUTOEDIT GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_COMMITTER_DATE GIT_SSL_NO_VERIFY GIT_SSL_CERT GIT_SSL_KEY GIT_SSL_CAINFO GIT_EXEC_PATH GIT_TEMPLATE_DIR GIT_TRACE GIT_TRACE_PACKET GIT_TRACE_CURL GIT_CURL_VERBOSE) do set "%%V="
 
 rem ============================================================
 rem  FST - MODO LINK: servidor + tunel HTTPS em 1 clique
@@ -39,6 +45,9 @@ rem mesmo arquivo; erro fatal do trecho interno volta p/ ca,
 rem mostra o codigo e SEGURA a janela com pause (nunca fecha
 rem em silencio). Saida normal longa nao pausa de novo.
 if not exist "ferramentas" mkdir "ferramentas"
+rem Teto do diagnostico (item 31): o log so crescia a cada
+rem ligacao. Acima de 1 MB gira p/ .1 (um so, sobrescreve).
+powershell -NoProfile -Command "try { $f=Get-Item 'ferramentas\ligar-diagnostico.log' -ErrorAction Stop; if ($f.Length -gt 1048576) { Move-Item -LiteralPath $f.FullName -Destination 'ferramentas\ligar-diagnostico.log.1' -Force } } catch { }"
 if not defined FST_LIGAR_WRAPPER (
   set "FST_LIGAR_WRAPPER=1"
   set "LIGAR_INICIO=0"
@@ -72,6 +81,33 @@ if errorlevel 1 (
   echo        Ele e necessario p/ senha, tunel e vigia do link.
   pause
   exit /b 1
+)
+rem Senha definida mas VAZIA/so-espacos (item 8): "if not defined"
+rem nao dispara p/ variavel vazia herdada e o servidor recusa a
+rem subida. Vazia/so-espacos = nao definida (gera/oferece de novo),
+rem igual aos .sh. Senha de verdade nao e aparada nem alterada:
+rem so some se for SO espaco/tab. Conferencia no PowerShell pelo
+rem ambiente, sem ecoar a senha.
+if defined FST_SENHA (
+  powershell -NoProfile -Command "if ($env:FST_SENHA.Trim().Length -eq 0) { exit 1 } else { exit 0 }"
+  if errorlevel 1 (
+    echo [AVISO] FST_SENHA estava definida mas vazia/so-espacos; ignorando ^(vale como nao definida^).
+    set FST_SENHA=
+  )
+)
+if defined FST_DONO_SENHA (
+  powershell -NoProfile -Command "if ($env:FST_DONO_SENHA.Trim().Length -eq 0) { exit 1 } else { exit 0 }"
+  if errorlevel 1 (
+    echo [AVISO] FST_DONO_SENHA estava definida mas vazia/so-espacos; ignorando ^(vale como nao definida^).
+    set FST_DONO_SENHA=
+  )
+)
+if defined FST_PORT (
+  powershell -NoProfile -Command "if ($env:FST_PORT.Trim().Length -eq 0) { exit 1 } else { exit 0 }"
+  if errorlevel 1 (
+    echo [AVISO] FST_PORT estava definida mas vazia/so-espacos; ignorando ^(vale 3000^).
+    set "FST_PORT="
+  )
 )
 rem CARGO_TARGET_DIR herdado (item 16): compilava p/ outra pasta
 rem e o script executava o fst.exe VELHO de target\release.
@@ -254,7 +290,9 @@ if defined FST_DONO_SENHA (
 echo [passo 5/6] compilando...
 echo [%DATE% %TIME%] passo 5 compilando>> "ferramentas\ligar-diagnostico.log"
 echo Compilando o servidor ^(na primeira vez demora alguns minutos^)...
-cargo build --release --locked
+rem call (item 31): cargo como shim .bat no PATH sem call
+rem transferia o controle e nunca voltava p/ este script.
+call cargo build --release --locked
 if errorlevel 1 (
   echo [ERRO] A compilacao falhou. Veja as mensagens acima.
   pause
@@ -589,7 +627,21 @@ if !CONFERE_PID_N! GEQ 5 (
   if errorlevel 1 goto servidor_caiu
   if defined TUNEL_PID (
     call :pid_nosso !TUNEL_PID! "ferramentas\cloudflared.exe" "!TUNEL_CRIADO!"
-    if errorlevel 1 set "TUNEL_PID_REUSADO=1"
+    if errorlevel 1 (
+      rem Guarda do tunel (item 7, igual a do vigia): PID existe
+      rem com o caminho EXATO mas ticks divergente nao condena o
+      rem link vivo (formato pode divergir); quem decide e o
+      rem health. Caminho de outro programa = PID reutilizado.
+      call :pid_caminho_exato !TUNEL_PID! "ferramentas\cloudflared.exe"
+      if errorlevel 1 (
+        set "TUNEL_NAO_CONFIRMADO="
+        set "TUNEL_PID_REUSADO=1"
+      ) else (
+        set "TUNEL_NAO_CONFIRMADO=1"
+      )
+    ) else (
+      set "TUNEL_NAO_CONFIRMADO="
+    )
   )
 )
 set /a HEARTBEAT_N+=1
@@ -684,7 +736,12 @@ if defined LINK (
       set "LINK_MORTO_LIMITE=6"
       if "!LINK_CONFIRMADO!"=="1" set "LINK_MORTO_LIMITE=3"
       if !LINK_MORTO_N! GEQ !LINK_MORTO_LIMITE! (
-        if defined TUNEL_PID (
+        rem Tunel nao confirmado (item 7): health falhando
+        rem repetido limpa, igual tunel sem PID; confirmado vivo
+        rem so avisa (pode estar reconectando).
+        set "TUNEL_CONFIRMADO_VIVO="
+        if defined TUNEL_PID if not defined TUNEL_NAO_CONFIRMADO set "TUNEL_CONFIRMADO_VIVO=1"
+        if defined TUNEL_CONFIRMADO_VIVO (
           if "!LINK_MORTO_AVISADO!"=="0" (
             set "LINK_MORTO_AVISADO=1"
             echo [AVISO] O link nao responde ha varias conferencias, mas o
@@ -802,6 +859,13 @@ rem PID ainda e o nosso processo? %1=PID %2=exe relativo
 rem %3=instante de criacao (Ticks, pode ser vazio).
 :pid_nosso
 powershell -NoProfile -Command "try { $exe=[IO.Path]::GetFullPath('%~2'); $p=Get-Process -Id %~1 -ErrorAction SilentlyContinue; $ticks=''; if ($p) { try { $ticks=$p.StartTime.Ticks.ToString() } catch { } }; if ($p -and $p.Path -eq $exe -and ('%~3' -eq '' -or $ticks -eq '' -or $ticks -eq '%~3')) { exit 0 } else { exit 1 } } catch { exit 1 }"
+goto :eof
+
+rem PID existe e e exatamente este exe? %1=PID %2=exe relativo.
+rem Sem conferir ticks: e a guarda "existe mas nao confirmou"
+rem do tunel (item 7). Path ilegivel nao condena sozinho.
+:pid_caminho_exato
+powershell -NoProfile -Command "try { $exe=[IO.Path]::GetFullPath('%~2'); $p=Get-Process -Id %~1 -ErrorAction SilentlyContinue; if (-not $p) { exit 1 }; $caminho=''; try { $caminho=$p.Path } catch { }; if (-not $caminho -or $caminho -eq $exe) { exit 0 } else { exit 1 } } catch { exit 1 }"
 goto :eof
 
 rem Encerra fst.exe desta ligacao (nao estavam na foto inicial)

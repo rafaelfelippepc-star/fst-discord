@@ -2362,8 +2362,10 @@ check("uploads de teste limpos", !fs.existsSync(uploadsDir));
     },
     body: JPG220,
   });
+  // pos-2.31.1 (2): sem prova de aparelho/codigo o avatar e
+  // recusado ja na autenticacao (401), antes do apelido conhecido
   check("2.20.0 avatar de apelido inventado recusado (9)",
-    avInv.status === 403, String(avInv.status));
+    avInv.status === 401, String(avInv.status));
 
   // 70: download com Range (206) e fora do arquivo (416)
   const up220 = await fetchT("http://127.0.0.1:3222/api/upload", {

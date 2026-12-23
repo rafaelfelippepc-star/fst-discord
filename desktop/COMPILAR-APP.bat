@@ -111,7 +111,8 @@ rem da plataforma presente na mesma versao, shim .bin apontando
 rem p/ @tauri-apps/cli, arvore valida no npm ls e --version
 rem dizendo a versao esperada. Qualquer duvida = npm ci de novo.
 if defined LOCK_HASH if "!LOCK_HASH!"=="!LOCK_CACHE!" if exist "node_modules\.bin\tauri.cmd" if exist "node_modules\@tauri-apps\cli\package.json" (
-  node -e "const fs=require('fs');const lock=require('./package-lock.json');const pkg=require('./package.json');const cli=require('./node_modules/@tauri-apps/cli/package.json');const esperada=lock.packages['node_modules/@tauri-apps/cli'].version;const plat='cli-win32-'+process.arch+'-msvc';let platV='';try{platV=require('./node_modules/@tauri-apps/'+plat+'/package.json').version}catch{}const shim=fs.readFileSync('node_modules/.bin/tauri.cmd','utf8');process.exit(cli.version===esperada&&pkg.devDependencies['@tauri-apps/cli']===esperada&&platV===esperada&&shim.includes('@tauri-apps')?0:1)"
+  rem call (item 31): node como shim .bat sem call nao voltava.
+  call node -e "const fs=require('fs');const lock=require('./package-lock.json');const pkg=require('./package.json');const cli=require('./node_modules/@tauri-apps/cli/package.json');const esperada=lock.packages['node_modules/@tauri-apps/cli'].version;const plat='cli-win32-'+process.arch+'-msvc';let platV='';try{platV=require('./node_modules/@tauri-apps/'+plat+'/package.json').version}catch{}const shim=fs.readFileSync('node_modules/.bin/tauri.cmd','utf8');process.exit(cli.version===esperada&&pkg.devDependencies['@tauri-apps/cli']===esperada&&platV===esperada&&shim.includes('@tauri-apps')?0:1)"
   if not errorlevel 1 (
     call npm ls --depth=0 --ignore-scripts >nul 2>nul
     if not errorlevel 1 (
@@ -198,6 +199,7 @@ rem anunciar antes escondia instalador velho/ausente.
 for /f "delims=" %%V in ('powershell -NoProfile -Command "(Get-Content -Raw 'src-tauri\tauri.conf.json' | ConvertFrom-Json).version"') do set "VERSAO_APP=%%V"
 set "INSTALADOR=src-tauri\target\release\bundle\nsis\FST_!VERSAO_APP!_x64-setup.exe"
 if not exist "!INSTALADOR!" (
+  del "!MARCA_INICIO!" >nul 2>nul
   echo [ERRO] O instalador da versao !VERSAO_APP! nao apareceu:
   echo        !INSTALADOR!
   echo        Instalador de versao velha na pasta nao vale.

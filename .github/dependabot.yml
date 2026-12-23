@@ -19,9 +19,10 @@
 #   docker abaixo e o CI barra se divergir do .toml);
 # - node-version do workflow/.nvmrc;
 # - cloudflared (versao+SHA nos INICIAR-COM-LINK.bat/.sh);
-# - imagem do shellcheck (env SHELLCHECK_IMAGE no
-#   publicar-app.yml; pos-2.30.1 item 20 — revisar junto com
-#   os outros pins manuais, o CI confere o --version x tag).
+# - shellcheck (env SHELLCHECK_VERSAO + SHELLCHECK_SHA256 no
+#   publicar-app.yml; item 31 — tarball oficial pinado por
+#   hash, revisar junto com os outros pins manuais; o CI
+#   confere o SHA-256 e o --version x versao).
 version: 2
 updates:
   - package-ecosystem: github-actions

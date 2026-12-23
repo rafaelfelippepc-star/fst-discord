@@ -245,6 +245,34 @@ self.addEventListener("push", (event) => {
   event.waitUntil(self.registration.showNotification(title, options));
 });
 
+// pós-2.31.1 (12): janela da mesma origem nem sempre é o app —
+// anexo/upload aberto em aba (/uploads/...) ou a página "fora do
+// ar" (servida em /) recebiam o foco e a conversa nunca abria.
+// Só a casca do app ("/" ou "/index.html") é candidata, e ela
+// precisa CONFIRMAR o recebimento (ack por MessageChannel):
+// sem ack em 1s, tenta a próxima e, no fim, abre janela nova.
+function isAppWindowClient(client) {
+  try {
+    const u = new URL(client.url);
+    return u.origin === self.location.origin &&
+      (u.pathname === "/" || u.pathname === "/index.html");
+  } catch { return false; }
+}
+function postOpenDestAndWaitAck(client, url) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ok) => { if (!done) { done = true; resolve(ok); } };
+    try {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = (e) =>
+        finish(!!(e.data && e.data.type === "fst-open-dest-ack"));
+      setTimeout(() => finish(false), 1000);
+      client.postMessage({ type: "fst-open-dest", url },
+        [channel.port2]);
+    } catch { finish(false); }
+  });
+}
+
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   if (event.action === "dismiss") return; // (24) só dispensa
@@ -252,21 +280,25 @@ self.addEventListener("notificationclick", (event) => {
     event.notification.data && event.notification.data.url);
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    for (const client of windows) {
-      if (!("focus" in client)) continue;
+    // (12) só janelas do app; visível/focada primeiro
+    const appWindows = windows
+      .filter((c) => "focus" in c && isAppWindowClient(c))
+      .sort((a, b) =>
+        ((b.visibilityState === "visible") - (a.visibilityState === "visible")) ||
+        ((b.focused === true) - (a.focused === true)));
+    for (const client of appWindows) {
       try {
         // Etapa B (74): focus() pode rejeitar (janela sem permissão/
         // fechando) — tenta a próxima e, no fim, abre uma nova em
         // vez de o toque na notificação não fazer nada
         await client.focus();
       } catch { continue; }
-      // item 70: aberto só focava — agora navega para a conversa
-      try {
-        client.postMessage({ type: "fst-open-dest", url });
-      } catch { /* janela antiga sem listener: só o foco */ }
-      return;
+      // item 70: aberto só focava — agora navega para a conversa.
+      // (12) sem ack (página offline/versão antiga sem listener),
+      // não conta como entregue: segue p/ próxima/abrir nova
+      if (await postOpenDestAndWaitAck(client, url)) return;
     }
-    // fechado (ou nenhuma janela focável): abre já no destino
+    // fechado (ou nenhuma janela do app confirmou): abre no destino
     if (self.clients.openWindow) {
       try { await self.clients.openWindow(url); } catch { /* sem janela */ }
     }

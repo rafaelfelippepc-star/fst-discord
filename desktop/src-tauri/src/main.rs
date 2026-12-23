@@ -2801,9 +2801,18 @@ fn save_config_blocking(
     let aviso_atalhos = resultado.err().unwrap_or_default();
     // item 37: atalho novo ocupado manteve o antigo — a config que
     // vale (e fica gravada) e a efetiva, nao a pedida
+    let mut aviso_efetiva = String::new();
     let config = if atalhos_diferem(&efetiva, &config) {
         if let Err(e) = save_config_file(&app, &efetiva) {
+            // Item 25: so no log, o atalho antigo valia nesta
+            // sessao e se perdia ao reabrir (o arquivo tinha o
+            // pedido que nao registrou) sem o usuario saber.
             log_diag(&app, &format!("config efetiva nao gravada: {e}"));
+            aviso_efetiva = format!(
+                "o atalho antigo foi mantido nesta sessão, mas não \
+                 consegui gravar isso no disco ({e}); ao reabrir o \
+                 app ele pode voltar ao atalho pedido, que não \
+                 registrou");
         }
         guardar_config_app(&app, efetiva.clone());
         efetiva
@@ -2819,7 +2828,8 @@ fn save_config_blocking(
         &app,
         &format!("configuração salva (mesclada); PTT mouse = {:?}", config.ptt_mouse),
     );
-    Ok([aviso_atalhos, aviso_autostart.unwrap_or_default()]
+    Ok([aviso_atalhos, aviso_efetiva,
+        aviso_autostart.unwrap_or_default()]
         .into_iter().filter(|a| !a.is_empty())
         .collect::<Vec<_>>().join("; "))
 }
@@ -3301,9 +3311,18 @@ fn aplicar_global_shortcuts(
     guardar_config_app(app, cfg.clone());
     let (efetiva, resultado_atalhos) = register_shortcuts(app, &cfg, Some(&antigo));
     // item 37: grava a config efetiva (antigo mantido) se diferir
+    let mut aviso_efetiva: Option<String> = None;
     let cfg = if atalhos_diferem(&efetiva, &cfg) {
         if let Err(e) = save_config_file(app, &efetiva) {
+            // Item 25: aviso visivel na pagina (toast do Err),
+            // nao so log — senao o atalho antigo se perde ao
+            // reabrir sem ninguem saber.
             log_diag(app, &format!("config efetiva nao gravada: {e}"));
+            aviso_efetiva = Some(format!(
+                "o atalho antigo foi mantido nesta sessão, mas não \
+                 consegui gravar isso no disco ({e}); ao reabrir o \
+                 app ele pode voltar ao atalho pedido, que não \
+                 registrou"));
         }
         guardar_config_app(app, efetiva.clone());
         efetiva
@@ -3318,13 +3337,22 @@ fn aplicar_global_shortcuts(
             cfg.ptt_shortcut, cfg.ptt_mouse, cfg.mute_shortcut, cfg.deafen_shortcut
         ),
     );
-    match (invalidos.is_empty(), resultado_atalhos) {
-        (true, r) => r,
-        (false, Ok(())) => Err(format!(
+    let mut avisos: Vec<String> = Vec::new();
+    if !invalidos.is_empty() {
+        avisos.push(format!(
             "atalho(s) não registrado(s): {}. Os demais atalhos foram mantidos.",
-            invalidos.join("; ")
-        )),
-        (false, Err(e)) => Err(format!("{}; {}", invalidos.join("; "), e)),
+            invalidos.join("; ")));
+    }
+    if let Err(e) = resultado_atalhos {
+        avisos.push(e);
+    }
+    if let Some(aviso) = aviso_efetiva {
+        avisos.push(aviso);
+    }
+    if avisos.is_empty() {
+        Ok(())
+    } else {
+        Err(avisos.join("; "))
     }
 }
 
@@ -4141,11 +4169,12 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
     }
     // Timeout explicito (item 12): sem ele, check/download
     // pendurados seguravam a trava de verificacao p/ sempre e
-    // nenhuma verificacao nova (nem manual) rodava. 180s cobre
-    // download em conexao lenta; estourado, libera a trava e a
-    // proxima verificacao tenta de novo.
+    // nenhuma verificacao nova (nem manual) rodava. 600s (item
+    // 31: 180s falhava o download do instalador em conexao
+    // lenta, ~1 Mbps); estourado, libera a trava e a proxima
+    // verificacao tenta de novo.
     let updater = match app.updater_builder()
-        .timeout(std::time::Duration::from_secs(180))
+        .timeout(std::time::Duration::from_secs(600))
         .build()
     {
         Ok(u) => u,
@@ -4739,7 +4768,24 @@ fn main() {
             // janela mesmo com "minimizado" ligado).
             // Sempre sincroniza (item 75): ligado re-registra com
             // --minimized; desligado remove entrada orfa se sobrou.
-            let _ = aplicar_autostart(&handle, &cfg);
+            // Item 25: erro aqui era so log — o usuario achava que
+            // o app abria no boot e nao abria. Dialogo visivel em
+            // thread separada (nao trava a abertura nem a bandeja).
+            if let Some(aviso) = aplicar_autostart(&handle, &cfg) {
+                let handle_aviso = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(
+                        std::time::Duration::from_millis(1500));
+                    use tauri_plugin_dialog::DialogExt;
+                    handle_aviso.dialog()
+                        .message(format!(
+                            "Aviso: {aviso}. Confira em Configurações \
+                             (iniciar com o Windows) ou abra o app \
+                             manualmente no próximo boot."))
+                        .title("FST — iniciar com o Windows")
+                        .blocking_show();
+                });
+            }
             // Janela principal em codigo (handlers do item 29; o
             // tauri.conf nao declara janela nenhuma). Etapa E: conf
             // antigo (pre-2.19.0, com a janela declarada e a chave do
