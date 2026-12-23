@@ -1669,6 +1669,9 @@ static CAPABILITY_REGISTRO: Mutex<()> = Mutex::new(());
 /// o add_capability passava a falhar p/ sempre com id duplicado.
 static CAPABILITY_CONTADOR: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+/// Origens cujo registro ja falhou/panicou nesta sessao
+/// (2.35.2): nao tenta de novo a cada abrir/conectar.
+static CAPABILITY_RECUSADAS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Origem textual p/ a capability: IPv6 sempre entre colchetes,
 /// porta padrao omitida.
@@ -1684,6 +1687,41 @@ fn origem_capability(scheme: &str, host: &str, porta: u16) -> String {
     } else {
         format!("{scheme}://{host_fmt}:{porta}")
     }
+}
+
+/// Padrao remote da capability (2.35.2, app nao abria):
+/// o Tauri resolve o padrao com UrlPattern e PANICA em
+/// padrao invalido (resolve_command: panic!("invalid URL
+/// pattern...")), com a trava do ACL segurada — um padrao
+/// ruim no setup matava o processo antes de janela/bandeja
+/// e envenenava o IPC. IPv6 literal cru ("http://[::1]:3000/*")
+/// e invalido no UrlPattern (reproduzido com a crate
+/// urlpattern 0.6: "invalid name"); a forma escapada
+/// ("http://\\[\\:\\:1\\]:3000/*") parseia. Host fora do
+/// alfabeto esperado nao vira padrao: devolve None e o
+/// registro pula (log), nunca entrega lixo ao add_capability.
+fn padrao_remote_capability(scheme: &str, host: &str, porta: u16) -> Option<String> {
+    if !matches!(scheme, "http" | "https") || host.is_empty() {
+        return None;
+    }
+    let padrao = if scheme == "https" { 443 } else { 80 };
+    let porta_txt = if porta == padrao {
+        String::new()
+    } else {
+        format!(":{porta}")
+    };
+    if host.contains(':') {
+        // IPv6 literal: so hex, dois-pontos e ponto (v4 embutido).
+        if !host.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.')) {
+            return None;
+        }
+        let escapado = host.replace(':', "\\:");
+        return Some(format!("{scheme}://\\[{escapado}\\]{porta_txt}/*"));
+    }
+    if !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')) {
+        return None;
+    }
+    Some(format!("{scheme}://{host}{porta_txt}/*"))
 }
 
 /// Item 6 + pos-2.34.1 item 10: capability remota p/ a origem
@@ -1737,6 +1775,21 @@ fn registrar_capability_servidor(app: &AppHandle, url: &tauri::Url) {
         .lock().unwrap_or_else(|e| e.into_inner());
     for host in hosts_capability(&host) {
         let origem = origem_capability(&scheme, &host, porta);
+        // 2.35.2: padrao validado ANTES (IPv6 escapado; host
+        // estranho nao vira padrao) — padrao invalido faz o
+        // Tauri panicar dentro do add_capability, nao devolver
+        // Err, e no setup isso matava o app sem janela/bandeja.
+        let Some(padrao) = padrao_remote_capability(&scheme, &host, porta)
+        else {
+            log_diag(app, &format!(
+                "capability nao registrada p/ {origem}: host fora do padrao aceito"));
+            continue;
+        };
+        {
+            let recusadas = CAPABILITY_RECUSADAS
+                .lock().unwrap_or_else(|e| e.into_inner());
+            if recusadas.contains(&origem) { continue; }
+        }
         {
             let mut lista = CAPABILITY_ORIGENS
                 .lock().unwrap_or_else(|e| e.into_inner());
@@ -1748,17 +1801,22 @@ fn registrar_capability_servidor(app: &AppHandle, url: &tauri::Url) {
         let capability = tauri::ipc::CapabilityBuilder::new(id)
             .local(false)
             .window("main")
-            .remote(format!("{origem}/*"))
+            .remote(padrao)
             .permission("allow-set-global-shortcuts")
             .permission("allow-avisar-bandeja")
             .permission("allow-verificar-atualizacao-agora")
             .permission("allow-set-game-presence")
             .permission("allow-set-voice-state")
             .permission("core:app:allow-version");
-        match app.add_capability(capability) {
-            Ok(()) => log_diag(app, &format!(
+        // Ultima defesa (2.35.2): mesmo validado, panic do
+        // Tauri aqui nao derruba o app; a origem entra na
+        // lista de recusadas e nao tenta de novo nesta sessao.
+        let resultado = std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(|| app.add_capability(capability)));
+        match resultado {
+            Ok(Ok(())) => log_diag(app, &format!(
                 "capability remota registrada p/ o servidor salvo {origem}")),
-            Err(e) => {
+            Ok(Err(e)) => {
                 // Item 27: falha NAO marca a origem como liberada — tira
                 // da lista p/ a proxima chamada (conectar/salvar/abrir)
                 // tentar de novo, em vez de nunca mais registrar nesta
@@ -1768,6 +1826,16 @@ fn registrar_capability_servidor(app: &AppHandle, url: &tauri::Url) {
                     .retain(|o| o != &origem);
                 log_diag(app, &format!(
                     "não consegui registrar capability p/ {origem}: {e} (tento de novo na próxima)"));
+            }
+            Err(_) => {
+                CAPABILITY_ORIGENS
+                    .lock().unwrap_or_else(|e| e.into_inner())
+                    .retain(|o| o != &origem);
+                CAPABILITY_RECUSADAS
+                    .lock().unwrap_or_else(|e| e.into_inner())
+                    .push(origem.clone());
+                log_diag(app, &format!(
+                    "capability p/ {origem} panicou no Tauri e foi recusada nesta sessao; app segue aberto"));
             }
         }
     }
@@ -4710,6 +4778,9 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> bool 
     // verificacao tenta de novo.
     let updater = match app.updater_builder()
         .timeout(std::time::Duration::from_secs(600))
+        // 2.35.2: marca a relancada pos-atualizacao p/ nao
+        // herdar --minimized da sessao antiga (ver main).
+        .installer_arg("--atualizado")
         .build()
     {
         Ok(u) => u,
@@ -5194,13 +5265,91 @@ fn pasta_config_sem_app() -> Option<PathBuf> {
     }
 }
 
+/// Bandeja do sistema (2.35.2: extraida do setup p/ nascer
+/// cedo e erro aqui nao matar o app — quem chama loga e
+/// mantem a janela visivel).
+fn criar_bandeja(app: &AppHandle) -> Result<(), String> {
+    let erro = |e: tauri::Error| e.to_string();
+    let abrir = MenuItem::with_id(app, "abrir", "Abrir FST", true, None::<&str>).map_err(erro)?;
+    let config_item =
+        MenuItem::with_id(app, "config", "Configurações…", true, None::<&str>).map_err(erro)?;
+    let mutar = MenuItem::with_id(app, "mutar", "Mutar / desmutar", true, None::<&str>).map_err(erro)?;
+    let ensurdecer = MenuItem::with_id(
+        app,
+        "ensurdecer",
+        "Ensurdecer / desensurdecer",
+        true,
+        None::<&str>,
+    ).map_err(erro)?;
+    let atualizar =
+        MenuItem::with_id(app, "atualizar", "Verificar atualização", true, None::<&str>).map_err(erro)?;
+    let sair = MenuItem::with_id(app, "sair", "Sair", true, None::<&str>).map_err(erro)?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &abrir,
+            &config_item,
+            &PredefinedMenuItem::separator(app).map_err(erro)?,
+            &mutar,
+            &ensurdecer,
+            &atualizar,
+            &PredefinedMenuItem::separator(app).map_err(erro)?,
+            &sair,
+        ],
+    ).map_err(erro)?;
+    let mut tray = TrayIconBuilder::with_id("fst-tray")
+        .tooltip(TOOLTIP_BANDEJA)
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "abrir" => show_main(app),
+            "config" => {
+                let _ = open_config_window(app);
+            }
+            "mutar" => dispatch_to_page(
+                app,
+                "window.dispatchEvent(new CustomEvent('fst-global-mute'))",
+            ),
+            "ensurdecer" => dispatch_to_page(
+                app,
+                "window.dispatchEvent(new CustomEvent('fst-global-deafen'))",
+            ),
+            "atualizar" => verificar_atualizacao(app.clone(), true),
+            "sair" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app).map_err(erro)?;
+    Ok(())
+}
+
 fn main() {
     instalar_hook_panic();
     // Veio do autostart (--minimized na entrada de início com o
     // Windows): marca já, antes de qualquer conexão automática poder
     // pipocar a janela. O setup confirma com a configuração
     // (autostart_minimized) se a janela nasce escondida ou não.
-    if std::env::args().any(|a| a == "--minimized") {
+    // 2.35.2: o updater repassa os args atuais ao relancar
+    // (/ARGS) — sessao vinda do autostart (--minimized)
+    // reabria escondida apos atualizar e parecia que nao
+    // abriu. O instalador ganha --atualizado (installer_arg
+    // no updater_builder) e ele vence o --minimized herdado.
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--minimized")
+        && !args.iter().any(|a| a == "--atualizado")
+    {
         ABERTURA_MINIMIZADA.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     tauri::Builder::default()
@@ -5222,7 +5371,9 @@ fn main() {
         // Exceção: segunda abertura vinda do autostart (--minimized)
         // não traz nada p/ frente — ligar o PC não pipoca janela.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if args.iter().any(|a| a == "--minimized") {
+            if args.iter().any(|a| a == "--minimized")
+                && !args.iter().any(|a| a == "--atualizado")
+            {
                 log_diag(app, "abertura do autostart com o app já aberto; segue na bandeja");
                 return;
             }
@@ -5299,6 +5450,71 @@ fn main() {
             app.manage(AppState {
                 config: Mutex::new(cfg.clone()),
             });
+            // 2.35.2 (app nao abria): log de abertura separa
+            // "exe nem executou" de "morreu no setup", e
+            // janela+bandeja nascem ANTES de qualquer passo
+            // que pode falhar/panicar (atalhos, hook, autostart,
+            // capability, updater). Erro neles vira log/dialogo,
+            // nunca processo morto sem janela nem bandeja.
+            log_diag(&handle, &format!(
+                "abrindo FST desktop v{} (args: {})",
+                env!("CARGO_PKG_VERSION"),
+                std::env::args().skip(1).collect::<Vec<_>>().join(" ")));
+            let minimizado = ABERTURA_MINIMIZADA
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && cfg.autostart_minimized;
+            if handle.get_webview_window("main").is_some() {
+                log_diag(&handle, "janela principal veio do tauri.conf antigo (sem handlers de download/navegacao); publique/compile de novo p/ migrar o conf");
+            } else if let Err(e) = criar_janela_principal(&handle) {
+                log_diag(&handle, &format!(
+                    "nao consegui criar a janela principal: {e}; tentando janela simples"));
+                // Reserva simples: sem posicao/tamanho salvos nem
+                // handlers, visivel de cara. Se nem ela nascer,
+                // a bandeja (abaixo) mantem o app alcancavel e
+                // Abrir tenta de novo (show_main recria).
+                let reserva = WebviewWindowBuilder::new(
+                    &handle, "main", WebviewUrl::App("index.html".into()))
+                    .title("FST - Discord caseiro")
+                    .initialization_script(SHIM_TAURI)
+                    .inner_size(1280.0, 800.0)
+                    .visible(!minimizado)
+                    .build();
+                if let Err(e2) = reserva {
+                    log_diag(&handle, &format!(
+                        "janela simples tambem falhou: {e2}"));
+                    let handle_aviso = handle.clone();
+                    std::thread::spawn(move || {
+                        use tauri_plugin_dialog::DialogExt;
+                        handle_aviso.dialog()
+                            .message(format!(
+                                "O FST nao conseguiu abrir a janela ({e2}). Confira o Microsoft Edge WebView2 Runtime (Configuracoes do Windows > Aplicativos > reparar) e abra de novo pelo icone da bandeja."))
+                            .title("FST — janela nao abriu")
+                            .blocking_show();
+                    });
+                }
+            }
+            if minimizado {
+                log_diag(&handle, "abertura do autostart: janela escondida na bandeja");
+            } else {
+                ABERTURA_MINIMIZADA.store(false, std::sync::atomic::Ordering::SeqCst);
+                if let Some(main) = handle.get_webview_window("main") {
+                    let _ = main.show();
+                    let _ = main.set_focus();
+                }
+            }
+            if let Err(e) = criar_bandeja(&handle) {
+                log_diag(&handle, &format!(
+                    "nao consegui criar a bandeja: {e}; janela fica visivel"));
+                if let Some(main) = handle.get_webview_window("main") {
+                    let _ = main.show();
+                    let _ = main.set_focus();
+                }
+            }
+            #[cfg(windows)]
+            {
+                registrar_hwnds(&handle);
+                vigiar_bandeja_explorer(handle.clone());
+            }
             if let Err(e) = register_shortcuts(&handle, &cfg, None).1 {
                 log_diag(&handle, &format!("registro de atalhos no início falhou: {e}"));
                 eprintln!("FST desktop: {e}");
@@ -5307,15 +5523,6 @@ fn main() {
             iniciar_presenca_jogo(handle.clone());
             #[cfg(windows)]
             iniciar_hook_mouse(&handle);
-            // Autostart ligado: re-registra a entrada p/ ela ganhar o
-            // argumento --minimized (entradas criadas por versões
-            // antigas não tinham; sem isto o próximo boot abriria a
-            // janela mesmo com "minimizado" ligado).
-            // Sempre sincroniza (item 75): ligado re-registra com
-            // --minimized; desligado remove entrada orfa se sobrou.
-            // Item 25: erro aqui era so log — o usuario achava que
-            // o app abria no boot e nao abria. Dialogo visivel em
-            // thread separada (nao trava a abertura nem a bandeja).
             if let Some(aviso) = aplicar_autostart(&handle, &cfg) {
                 let handle_aviso = handle.clone();
                 std::thread::spawn(move || {
@@ -5331,21 +5538,6 @@ fn main() {
                         .blocking_show();
                 });
             }
-            // Janela principal em codigo (handlers do item 29; o
-            // tauri.conf nao declara janela nenhuma). Etapa E: conf
-            // antigo (pre-2.19.0, com a janela declarada e a chave do
-            // updater preenchida) criaria o label "main" antes e o
-            // builder falharia, derrubando a abertura do app. Nesse
-            // caso reusa a janela do conf (sem os handlers nesta
-            // abertura) e registra; o PUBLICAR/COMPILAR migra o conf
-            // p/ "windows": [] preservando chave/endereco.
-            if handle.get_webview_window("main").is_some() {
-                log_diag(&handle, "janela principal veio do tauri.conf antigo (sem handlers de download/navegacao); publique/compile de novo p/ migrar o conf");
-            } else {
-                criar_janela_principal(&handle)
-                    .map_err(|e| e.to_string())?;
-            }
-
             // Já tem servidor salvo: conecta direto na abertura — exceto
             // link de túnel (trycloudflare/ngrok), que muda a cada
             // ligação: nesse caso a página local detecta o link atual
@@ -5428,104 +5620,13 @@ fn main() {
                 }
             }
 
-            // A janela nasce escondida (visible:false no tauri.conf,
-            // sem piscar na tela): abertura normal mostra agora;
-            // abertura do autostart com "minimizado" ligado fica só na
-            // bandeja (a página conecta sozinha por trás, sem pipocar).
-            let minimizado = ABERTURA_MINIMIZADA
-                .load(std::sync::atomic::Ordering::SeqCst)
-                && cfg.autostart_minimized;
-            if minimizado {
-                log_diag(&handle, "abertura do autostart: janela escondida na bandeja");
-            } else {
-                ABERTURA_MINIMIZADA.store(false, std::sync::atomic::Ordering::SeqCst);
-                if let Some(main) = handle.get_webview_window("main") {
-                    let _ = main.show();
-                    let _ = main.set_focus();
-                }
-            }
-
-            // Só depois de decidir mostrar/esconder: a checagem
-            // automática adia o aviso se a janela estiver na bandeja.
             verificar_atualizacao(handle.clone(), false);
-            // Re-verifica a cada 30 minutos com o app aberto: se sair
-            // versao nova, o aviso aparece sozinho (adiado se estiver
-            // em voz/na bandeja), sem fechar o app.
             {
                 let handle_periodico = handle.clone();
                 std::thread::spawn(move || loop {
                     std::thread::sleep(std::time::Duration::from_secs(30 * 60));
                     verificar_atualizacao(handle_periodico.clone(), false);
                 });
-            }
-
-            // Bandeja do sistema.
-            let abrir = MenuItem::with_id(app, "abrir", "Abrir FST", true, None::<&str>)?;
-            let config_item =
-                MenuItem::with_id(app, "config", "Configurações…", true, None::<&str>)?;
-            let mutar = MenuItem::with_id(app, "mutar", "Mutar / desmutar", true, None::<&str>)?;
-            let ensurdecer = MenuItem::with_id(
-                app,
-                "ensurdecer",
-                "Ensurdecer / desensurdecer",
-                true,
-                None::<&str>,
-            )?;
-            let atualizar =
-                MenuItem::with_id(app, "atualizar", "Verificar atualização", true, None::<&str>)?;
-            let sair = MenuItem::with_id(app, "sair", "Sair", true, None::<&str>)?;
-            let menu = Menu::with_items(
-                app,
-                &[
-                    &abrir,
-                    &config_item,
-                    &PredefinedMenuItem::separator(app)?,
-                    &mutar,
-                    &ensurdecer,
-                    &atualizar,
-                    &PredefinedMenuItem::separator(app)?,
-                    &sair,
-                ],
-            )?;
-            let mut tray = TrayIconBuilder::with_id("fst-tray")
-                .tooltip(TOOLTIP_BANDEJA)
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id().as_ref() {
-                    "abrir" => show_main(app),
-                    "config" => {
-                        let _ = open_config_window(app);
-                    }
-                    "mutar" => dispatch_to_page(
-                        app,
-                        "window.dispatchEvent(new CustomEvent('fst-global-mute'))",
-                    ),
-                    "ensurdecer" => dispatch_to_page(
-                        app,
-                        "window.dispatchEvent(new CustomEvent('fst-global-deafen'))",
-                    ),
-                    "atualizar" => verificar_atualizacao(app.clone(), true),
-                    "sair" => app.exit(0),
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        show_main(tray.app_handle());
-                    }
-                });
-            if let Some(icon) = app.default_window_icon() {
-                tray = tray.icon(icon.clone());
-            }
-            tray.build(app)?;
-            #[cfg(windows)]
-            {
-                registrar_hwnds(&handle);
-                vigiar_bandeja_explorer(handle.clone());
             }
             Ok(())
         })
@@ -5612,7 +5713,38 @@ fn main() {
             avisar_bandeja
         ])
         .build(tauri::generate_context!())
-        .expect("erro ao montar o aplicativo FST")
+        .unwrap_or_else(|e| {
+            // 2.35.2: montar o app falhando nao some em
+            // silencio (sem console, expect era morte muda):
+            // log em arquivo + caixa visivel com o erro.
+            eprintln!("FST desktop: erro ao montar o aplicativo: {e}");
+            if let Some(dir) = pasta_config_sem_app() {
+                let _ = std::fs::create_dir_all(&dir);
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true).append(true)
+                    .open(dir.join("fst-desktop.log"))
+                {
+                    let _ = writeln!(f,
+                        "ERRO ao montar o aplicativo FST: {e}");
+                }
+            }
+            #[cfg(windows)]
+            unsafe {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    MessageBoxW, MB_ICONERROR, MB_OK,
+                };
+                let titulo: Vec<u16> = "FST — nao abriu\0"
+                    .encode_utf16().collect();
+                let texto: Vec<u16> = format!(
+                    "O FST nao conseguiu abrir: {e}\n\nConfira o Microsoft Edge WebView2 Runtime (reparar em Configuracoes > Aplicativos) e tente de novo. O log esta em %APPDATA%\\com.fst.discordcaseiro\\fst-desktop.log\0")
+                    .encode_utf16().collect();
+                MessageBoxW(
+                    std::ptr::null_mut(), texto.as_ptr(),
+                    titulo.as_ptr(), MB_OK | MB_ICONERROR);
+            }
+            std::process::exit(1);
+        })
         .run(|app, event| {
             // Encerrando (Sair da bandeja, fechar sem bandeja, reinício
             // p/ atualizar): solta o PTT antes de sair, p/ nunca deixar
@@ -5879,6 +6011,27 @@ mod testes {
             vec!["192.168.0.10".to_string()]);
         assert_eq!(hosts_capability("2001:db8::1"),
             vec!["2001:db8::1".to_string()]);
+        // 2.35.2 (app nao abria): padrao remote IPv6 cru e
+        // invalido no UrlPattern do Tauri e o add_capability
+        // PANICA (nao devolve Err) — no setup, com servidor
+        // salvo em loopback, matava o processo antes de
+        // janela/bandeja. Padrao sai escapado e host estranho
+        // nao vira padrao nenhum.
+        assert_eq!(
+            padrao_remote_capability("http", "::1", 3000).as_deref(),
+            Some("http://\\[\\:\\:1\\]:3000/*"));
+        assert_eq!(
+            padrao_remote_capability("https", "2001:db8::1", 443).as_deref(),
+            Some("https://\\[2001\\:db8\\:\\:1\\]/*"));
+        assert_eq!(
+            padrao_remote_capability("https", "abc.trycloudflare.com", 443).as_deref(),
+            Some("https://abc.trycloudflare.com/*"));
+        assert_eq!(
+            padrao_remote_capability("https", "abc.trycloudflare.com.", 443).as_deref(),
+            Some("https://abc.trycloudflare.com./*"));
+        assert_eq!(padrao_remote_capability("http", "host com espaco", 3000), None);
+        assert_eq!(padrao_remote_capability("http", "host/*", 3000), None);
+        assert_eq!(padrao_remote_capability("ftp", "exemplo.com", 21), None);
         // server_url validado (75)
         assert_eq!(validar_server_url(" https://x.ngrok-free.app/ ").unwrap(),
                    "https://x.ngrok-free.app");

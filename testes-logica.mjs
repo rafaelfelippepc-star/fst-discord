@@ -6600,5 +6600,26 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     wf235.includes("cronjob"));
 }
 
+// Pos-2.35.1 (2.35.2, app nao abria): capability IPv6 escapada,
+// setup janela/bandeja antes do que pode falhar, --atualizado.
+{
+  const desk252 = fs.readFileSync(path.join(dir,
+    "desktop/src-tauri/src/main.rs"), "utf8").replace(/\r\n/g, "\n");
+  const setup252 = desk252.slice(desk252.indexOf(".setup(|app| {"));
+  check("pos-2.35.2 app abre: padrao IPv6 escapado, catch_unwind, janela/bandeja cedo",
+    desk252.includes("fn padrao_remote_capability") &&
+    desk252.includes("CAPABILITY_RECUSADAS") &&
+    desk252.includes("catch_unwind") &&
+    desk252.includes("abrindo FST desktop v") &&
+    desk252.includes("fn criar_bandeja") &&
+    desk252.includes('"--atualizado"') &&
+    desk252.includes('.installer_arg("--atualizado")') &&
+    !desk252.includes('.expect("erro ao montar o aplicativo FST")') &&
+    setup252.indexOf("criar_bandeja(&handle)") <
+      setup252.indexOf("registrar_capability_servidor(&handle, &url)") &&
+    setup252.indexOf("criar_janela_principal(&handle)") <
+      setup252.indexOf("aplicar_autostart(&handle, &cfg)"));
+}
+
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);
