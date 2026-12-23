@@ -51,6 +51,7 @@ const PUBLICAVEIS_EXATOS = new Set([
   "INICIAR-COM-LINK.bat", "INICIAR.bat", "PREPARAR-GITHUB.bat",
   "PUBLICAR-ATUALIZACAO.bat", "PUBLICAR-LINK.ps1",
   "PUBLICAR-VERSAO.mjs", "PUBLICAR-VERSAO.ps1", "README.md",
+  "conferir-ci-local.mjs",
   "docker-compose.yml", "iniciar-com-link.sh", "iniciar.sh",
   "instalar-na-nuvem.sh", "link-atual.txt", "rust-toolchain.toml",
   "desktop/.gitignore", "desktop/COMPILAR-APP.bat", "desktop/README.md",
@@ -1369,7 +1370,7 @@ const ARQUIVOS_OBRIGATORIOS = [
   ".github/dependabot.yml", ".github/scripts/smoke-instalador.ps1",
   ".github/scripts/smoke-updater-e2e.ps1", "NOVIDADES.md",
   "desktop/.gitignore",
-  "desktop/README.md", "testes-logica.mjs",
+  "desktop/README.md", "testes-logica.mjs", "conferir-ci-local.mjs",
   "testes-integracao.mjs", "web/rnnoise-worklet.js",
   "web/rnnoise.wasm", "web/rnnoise-LICENSE.txt",
 ];

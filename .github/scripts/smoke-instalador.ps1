@@ -402,7 +402,10 @@ function Conferir-Instalado([string]$Etapa) {
   if ($reg.DisplayVersion -ne $Versao) {
     Falhar "${Etapa}: DisplayVersion $($reg.DisplayVersion) != $Versao"
   }
-  $pasta = $reg.InstallLocation
+  # Template NSIS do Tauri grava InstallLocation ENTRE
+  # ASPAS ("C:\..."): sem tirar, Test-Path/StartsWith
+  # falham e o smoke morre em segundos (tag v2.38.1 #134).
+  $pasta = ([string]$reg.InstallLocation).Trim().Trim('"')
   if (-not $pasta -or -not (Test-Path $pasta)) {
     Falhar "${Etapa}: InstallLocation ausente/inexistente ($pasta)"
   }

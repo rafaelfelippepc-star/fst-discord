@@ -13521,7 +13521,7 @@ fn main() {
             // nunca processo morto sem janela nem bandeja.
             log_diag(&handle, &format!(
                 "abrindo FST desktop v{} (args: {})",
-                env!("CARGO_PKG_VERSION"),
+                handle.package_info().version,
                 sanitizar_args_log(
                     &std::env::args().skip(1).collect::<Vec<_>>())));
             let minimizado = ABERTURA_MINIMIZADA

@@ -7040,7 +7040,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     html238.includes("Cancelar download da atualização") &&
     html238.includes("dá para cancelar pelo menu da bandeja"));
   check("pos-2.37.1 frenteA (22) notes reais do NOVIDADES.md",
-    nov238.includes("## v2.38.1") &&
+    nov238.includes("## v2.38.2") &&
     pub238.includes("function novidadesDaVersao") &&
     pub238.includes("notes: novidadesDaVersao(versao, true)") &&
     pub238.includes("novidadesDaVersao(versao, true);") &&
@@ -7245,6 +7245,20 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     desk238.includes("#[cfg(windows)]\nfn vigiar_bandeja_explorer") &&
     desk238.includes("trim_start_matches(['\\\\', '/'])") &&
     !desk238.includes("#[cfg(windows)]\n/// Espera entre respawns"));
+  // Correcao GitHub v2.38.2 tag #134: InstallLocation do
+  // NSIS vem ENTRE ASPAS e o smoke morria em 7s; log de
+  // abertura usava CARGO_PKG_VERSION (E2E nunca provava a
+  // variante B); prevencao estrutural conferir-ci-local.
+  const ciLocal = norm238("conferir-ci-local.mjs");
+  check("pos-2.38.1 correcao tag134 InstallLocation+versao log+CI local",
+    smoke238.includes("Trim().Trim('\"')") &&
+    desk238.includes("handle.package_info().version") &&
+    !desk238.includes('env!("CARGO_PKG_VERSION")') &&
+    ciLocal.includes("cargo test desktop") &&
+    ciLocal.includes("x86_64-pc-windows-gnu") &&
+    ciLocal.includes("copia CRLF") &&
+    ciLocal.includes("SO no Windows/GitHub") &&
+    pub238.includes('"conferir-ci-local.mjs"'));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

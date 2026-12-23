@@ -6,7 +6,7 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
-## v2.38.1
+## v2.38.2
 
 - O aviso de atualização mostra as novidades de verdade.
 - Atualizar não descarta alterações não salvas das
