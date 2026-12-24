@@ -161,16 +161,16 @@ function CaminhoExe([string]$ExeRelativo) {
   return [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $ExeRelativo))
 }
 function Encerrar-Gracioso([int]$ProcessoPid) {
-  # Gracioso antes de forcar (item 29): pede p/ fechar, espera
-  # ate 3s, so entao forca. Quem chama ja conferiu que o PID
-  # e o nosso executavel.
+  # NUNCA CloseMainWindow (2.40.2): servidor/tunel sobem com
+  # start /b na MESMA janela de console do cmd; WM_CLOSE na
+  # janela principal deles fecha o terminal inteiro (o
+  # LIGAR-FST "fechando" ao relancar com vigia orfao). Encerra
+  # so o PID conferido por quem chama, sem tocar na janela.
   try {
     $proc = Get-Process -Id $ProcessoPid -ErrorAction SilentlyContinue
     if (-not $proc) { return }
-    $null = $proc.CloseMainWindow()
-    if (-not $proc.WaitForExit(3000)) {
-      Stop-Process -Id $ProcessoPid -Force -ErrorAction SilentlyContinue
-    }
+    Stop-Process -Id $ProcessoPid -Force -ErrorAction SilentlyContinue
+    $null = $proc.WaitForExit(3000)
   } catch {
     Stop-Process -Id $ProcessoPid -Force -ErrorAction SilentlyContinue
   }
@@ -406,21 +406,31 @@ function ProcessoNosso([int]$ProcessoPid, [string]$ExeRelativo,
 }
 function LigacaoAindaNossa {
   # Sem token/marcador (chamada antiga) = comportamento de
-  # antes. Marcador ilegivel/ausente nao condena (a ligacao
-  # nova grava o dela antes de subir qualquer processo; se o
-  # arquivo sumiu, nao ha prova de outra ligacao). Marcador
-  # com OUTRO token = outra ligacao assumiu esta porta/pasta:
-  # este vigia nao mata nem limpa nada dela.
+  # antes. Com token, marcador vazio/ilegivel/ausente e
+  # FAIL-CLOSED (2.40.2): a ligacao nova grava o marcador
+  # antes de subir o vigia, entao marcador sumido nao prova
+  # que ainda e nossa -- orfao nao mata nem limpa nada (so
+  # sai). Leitura tenta 3x (antivirus travando o arquivo na
+  # troca nao derruba o vigia legitimo).
   if (-not $TokenLigacao -or -not $MarcadorLigacao) { return $true }
-  try {
-    $atual = (Get-Content -Raw -LiteralPath $MarcadorLigacao `
-      -ErrorAction Stop).Trim()
-  } catch { return $true }
-  if (-not $atual) { return $true }
-  return ($atual -eq $TokenLigacao.Trim())
+  for ($tentativa = 0; $tentativa -lt 3; $tentativa++) {
+    try {
+      $atual = (Get-Content -Raw -LiteralPath $MarcadorLigacao `
+        -ErrorAction Stop).Trim()
+      if ($atual) { return ($atual -eq $TokenLigacao.Trim()) }
+    } catch { }
+    if ($tentativa -lt 2) { Start-Sleep -Milliseconds 300 }
+  }
+  return $false
 }
 function Encerrar-Orfao([int]$ProcessoPid, [string]$ExeRelativo,
     [string]$Criado = '') {
+  # Token reconferido antes de QUALQUER morte (2.40.2): orfao
+  # de ligacao anterior nao mata nem pelo PID conhecido.
+  if (-not (LigacaoAindaNossa)) {
+    Log-Vigia 'outra ligacao assumiu (token trocado/ilegivel); nao mato processo nenhum'
+    return
+  }
   # So mata se o PID ainda for exatamente o nosso executavel
   # (PID reutilizado por outro programa nunca e morto).
   if (ProcessoNosso $ProcessoPid $ExeRelativo $Criado) {
@@ -526,6 +536,10 @@ function PaiTemFilhoTrabalhando {
           $filho.ProcessId -eq $TunelPid) { continue }
       if ($filho.ExecutablePath -eq $exeServidor -or
           $filho.ExecutablePath -eq $exeTunel) { continue }
+      # Console classico: conhost/OpenConsole e filho do cmd
+      # ocioso e nao prova trabalho (2.40.2).
+      if ($filho.Name -eq 'conhost.exe' -or
+          $filho.Name -eq 'OpenConsole.exe') { continue }
       return $true
     }
     return $false

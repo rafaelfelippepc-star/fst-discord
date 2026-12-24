@@ -339,47 +339,44 @@ set "TRAVA_DIR_DONO=%TRAVA_DIR%\dono.txt"
 if not exist "ferramentas" mkdir "ferramentas" 2>nul
 set "TRAVA_DONO="
 for /f "tokens=1,2,3 delims=;" %%P in ('powershell -NoProfile -Command "$pai=(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId; $proc=Get-Process -Id $pai -ErrorAction SilentlyContinue; if ($proc) { $ticks=''; try { $ticks=$proc.StartTime.Ticks } catch { $ticks=0 }; \"$pai;$ticks;\" + [Guid]::NewGuid().ToString('N') }"') do set "TRAVA_DONO=%%P;%%Q;%%R"
-if not defined TRAVA_DONO ( set "TRAVA_ERRO=1" & exit /b 0 )
+if defined TRAVA_DONO goto trava_dono_ok
+set "TRAVA_ERRO=1"
+goto :eof
+:trava_dono_ok
 set "TRAVA_TENT=0"
 :trava_tenta
 set /a TRAVA_TENT+=1
 mkdir "%TRAVA_DIR%" 2>nul
-if not errorlevel 1 (
-  >"%TRAVA_DIR%\dono.txt" echo !TRAVA_DONO!
-  if errorlevel 1 (
-    rmdir /s /q "%TRAVA_DIR%" 2>nul
-    set "TRAVA_ERRO=1"
-    exit /b 0
-  )
-  set "TRAVA_OK=1"
-  exit /b 0
-)
-rem Ocupada ou velha? (2.40.1: porta livre mas "ja tem ligacao"
-rem p/ sempre.) Dono = cmd do terminal: Ctrl+C/fechar o servidor
-rem nao mata o cmd, que fica ocioso no prompt segurando a trava
-rem com a porta livre. Velha tambem quando: dono ausente/
-rem corrompido com trava antiga e porta livre; PID reutilizado
-rem por outro programa; ou cmd dono vivo mas SEM filho (fora a
-rem cadeia de quem confere) em duas amostras, porta livre e
-rem trava com mais de 15s -- ligacao viva tem filho (cargo,
-rem servidor, timeout) ou escuta na porta. Dono ilegivel com
-rem trava nova continua ocupada (pode estar gravando agora).
+if not errorlevel 1 goto trava_pegou
+rem Ocupada ou velha? (2.40.1) Sem bloco parentizado nem salto
+rem em bloco (2.40.2: fechava a janela sem pausa ao
+rem relancar com lock presente). PowerShell simplificado:
+rem sem pipe, sem paren fora de aspas, sem sequencia quote-paren.
 set "TRAVA_ESTADO="
 set "TRAVA_PORTA=%~1"
-for /f "delims=" %%E in ('powershell -NoProfile -Command "try { $idade=((Get-Date)-(Get-Item $env:TRAVA_DIR -ErrorAction Stop).LastWriteTime).TotalSeconds; $ouvindo=[bool](Get-NetTCPConnection -LocalPort ([int]$env:TRAVA_PORTA) -State Listen -ErrorAction SilentlyContinue); $d=$null; try { $d=(Get-Content -Raw $env:TRAVA_DIR_DONO -ErrorAction Stop).Trim().Split(';') } catch { }; if (-not $d -or $d.Count -lt 2 -or $d[0] -notmatch '^\d+$') { if (-not $ouvindo -and $idade -gt 15) { 'velha' } else { 'ocupada' }; return }; $p=Get-CimInstance Win32_Process -Filter \"ProcessId=$($d[0])\" -ErrorAction SilentlyContinue; if (-not $p) { 'velha'; return }; if ($p.Name -ne 'cmd.exe') { 'velha'; return }; if ($d[1] -and $d[1] -ne '0') { $atual=''; try { $atual=(Get-Process -Id ([int]$d[0]) -ErrorAction Stop).StartTime.Ticks.ToString() } catch { }; if ($atual -and $atual -ne $d[1]) { 'velha'; return } }; if ($ouvindo -or $idade -le 15) { 'ocupada'; return }; $excluir=@{}; $cur=[int]$PID; while ($cur -gt 0 -and -not $excluir.ContainsKey($cur)) { $excluir[$cur]=$true; $pr=Get-CimInstance Win32_Process -Filter \"ProcessId=$cur\" -ErrorAction SilentlyContinue; if (-not $pr) { break }; $cur=[int]$pr.ParentProcessId }; for ($i=0; $i -lt 2; $i++) { $filhos=@(Get-CimInstance Win32_Process -Filter \"ParentProcessId=$($d[0])\" -ErrorAction SilentlyContinue | Where-Object { -not $excluir.ContainsKey([int]$_.ProcessId) }); if ($filhos.Count -gt 0) { 'ocupada'; return }; if ($i -eq 0) { Start-Sleep -Seconds 3 } }; 'velha' } catch { 'ocupada' }"') do set "TRAVA_ESTADO=%%E"
-if "!TRAVA_ESTADO!"=="velha" if !TRAVA_TENT! LSS 6 (
-  set "TRAVA_VELHA=fst-ligacao-%~1.lock.velha-!RANDOM!-!RANDOM!"
-  ren "%TRAVA_DIR%" "!TRAVA_VELHA!" 2>nul
-  if not errorlevel 1 (
-    rmdir /s /q "ferramentas\!TRAVA_VELHA!" 2>nul
-    echo [AVISO] Trava de uma ligacao anterior liberada ^(porta livre, sem FST rodando^).
-    goto trava_tenta
-  )
-  rem ren pode falhar com antivirus varrendo a pasta: espera e
-  rem confere de novo, em vez de desistir na primeira.
-  timeout /t 1 /nobreak >nul
-  goto trava_tenta
-)
+for /f "delims=" %%E in ('powershell -NoProfile -Command "try { $idade=((Get-Date)-(Get-Item $env:TRAVA_DIR -ErrorAction Stop).LastWriteTime).TotalSeconds; $ouvindo=[bool](Get-NetTCPConnection -LocalPort ([int]$env:TRAVA_PORTA) -State Listen -ErrorAction SilentlyContinue); $d=$null; try { $d=(Get-Content -Raw $env:TRAVA_DIR_DONO -ErrorAction Stop).Trim().Split([char]59) } catch { }; $pidDono=0; $pidOk=$d -and $d.Count -ge 2 -and [int]::TryParse($d[0],[ref]$pidDono); if (-not $pidOk) { if (-not $ouvindo -and $idade -gt 15) { 'velha' } else { 'ocupada' }; return }; $f='ProcessId='+$d[0]; $p=Get-CimInstance Win32_Process -Filter $f -ErrorAction SilentlyContinue; if (-not $p) { 'velha'; return }; if ($p.Name -ne 'cmd.exe') { 'velha'; return }; if ($d[1] -and $d[1] -ne '0') { $atual=''; try { $atual=(Get-Process -Id $pidDono -ErrorAction Stop).StartTime.Ticks.ToString() } catch { }; if ($atual -and $atual -ne $d[1]) { 'velha'; return } }; if ($ouvindo -or $idade -le 15) { 'ocupada'; return }; $excluir=@{}; $cur=[int]$PID; while ($cur -gt 0 -and -not $excluir.ContainsKey($cur)) { $excluir[$cur]=$true; $fc='ProcessId='+$cur; $pr=Get-CimInstance Win32_Process -Filter $fc -ErrorAction SilentlyContinue; if (-not $pr) { break }; $cur=[int]$pr.ParentProcessId }; $ff='ParentProcessId='+$d[0]; for ($i=0; $i -lt 2; $i++) { $trabalhando=$false; foreach ($filho in @(Get-CimInstance Win32_Process -Filter $ff -ErrorAction SilentlyContinue)) { if (-not $excluir.ContainsKey([int]$filho.ProcessId) -and $filho.Name -ne 'conhost.exe' -and $filho.Name -ne 'OpenConsole.exe') { $trabalhando=$true } }; if ($trabalhando) { 'ocupada'; return }; if ($i -eq 0) { Start-Sleep -Seconds 3 } }; 'velha' } catch { 'ocupada' }"') do set "TRAVA_ESTADO=%%E"
+echo [%DATE% %TIME%] trava tentativa=!TRAVA_TENT! estado=!TRAVA_ESTADO!>> "ferramentas\ligar-diagnostico.log"
+if not "!TRAVA_ESTADO!"=="velha" goto :eof
+if !TRAVA_TENT! GEQ 6 goto :eof
+set "TRAVA_VELHA=fst-ligacao-%~1.lock.velha-!RANDOM!-!RANDOM!"
+ren "%TRAVA_DIR%" "!TRAVA_VELHA!" 2>nul
+if errorlevel 1 goto trava_espera
+rmdir /s /q "ferramentas\!TRAVA_VELHA!" 2>nul
+echo [AVISO] Trava de uma ligacao anterior liberada ^(porta livre, sem FST rodando^).
+goto trava_tenta
+:trava_espera
+rem ren pode falhar com antivirus varrendo a pasta: espera e
+rem confere de novo, em vez de desistir na primeira.
+timeout /t 1 /nobreak >nul
+goto trava_tenta
+:trava_pegou
+>"%TRAVA_DIR%\dono.txt" echo !TRAVA_DONO!
+if not errorlevel 1 goto trava_ok
+rmdir /s /q "%TRAVA_DIR%" 2>nul
+set "TRAVA_ERRO=1"
+goto :eof
+:trava_ok
+set "TRAVA_OK=1"
 goto :eof
 
 rem --- sub-rotina: libera a trava se ela ainda e nossa ---

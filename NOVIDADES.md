@@ -6,6 +6,12 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.2
+
+- Ligar o FST de novo nao fecha mais a janela: a limpeza de
+  uma ligacao anterior nao encerra mais o terminal junto, e
+  vigia de ligacao antiga nao mata nem limpa nada da nova.
+
 ## v2.40.1
 
 - Ligar o FST não fica mais preso em "já tem uma ligação na

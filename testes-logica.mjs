@@ -6133,7 +6133,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     vigia229.includes("function CaminhoExe([string]$ExeRelativo)") &&
     vigia229.includes("return [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $ExeRelativo))") &&
     vigia229.includes("function Encerrar-Gracioso([int]$ProcessoPid)") &&
-    vigia229.includes("$null = $proc.CloseMainWindow()") &&
+    !vigia229.includes(".CloseMainWindow()") &&
     prepararBat229.includes("Symlink/junction recusado (pos-2.29.0 item 29)") &&
     prepararBat229.includes("[IO.FileAttributes]::ReparsePoint") &&
     prepararBat229.includes("Confere o que ficou na area (item 29)") &&
@@ -7478,11 +7478,11 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("v2.40.1 trava velha reclamada nos dois .bat",
     bats401.every((b) =>
       b.includes("Get-NetTCPConnection -LocalPort") &&
-      b.includes("ParentProcessId=$($d[0])") &&
+      b.includes("ParentProcessId='+$d[0]") &&
       b.includes("$idade -gt 15") &&
       b.includes("$p.Name -ne 'cmd.exe'") &&
       b.includes("Trava de uma ligacao anterior liberada") &&
-      b.includes("TRAVA_TENT! LSS 6") &&
+      b.includes("TRAVA_TENT! GEQ 6") &&
       b.includes(".lock e clique de novo")));
   const shs401 = ["iniciar.sh", "iniciar-com-link.sh"].map(norm401);
   check("v2.40.1 trava orfa sem dono reclamada nos .sh",
@@ -7490,6 +7490,31 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
       s.includes("stat -f %m") && s.includes("-le 15")));
   check("v2.40.1 novidades presentes",
     norm401("NOVIDADES.md").includes("## v2.40.1"));
+}
+
+// v2.40.2: LIGAR-FST fechando ao relancar (vigia orfao +
+// CloseMainWindow no console compartilhado).
+{
+  const norm402 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const bats402 = ["INICIAR.bat", "INICIAR-COM-LINK.bat"].map(norm402);
+  const vigia402 = norm402("PUBLICAR-LINK.ps1");
+  check("v2.40.2 sem CloseMainWindow em bat/ps1",
+    bats402.every((b) => !b.includes(".CloseMainWindow()")) &&
+    !vigia402.includes(".CloseMainWindow()"));
+  check("v2.40.2 token fail-closed e reconferido antes de matar",
+    vigia402.includes("FAIL-CLOSED (2.40.2)") &&
+    vigia402.includes("Token reconferido antes de QUALQUER morte") &&
+    vigia402.includes("conhost.exe"));
+  check("v2.40.2 trava exclui conhost/OpenConsole",
+    bats402.every((b) => b.includes("$filho.Name -ne 'conhost.exe'") &&
+      b.includes("$filho.Name -ne 'OpenConsole.exe'")));
+  check("v2.40.2 trava sem bloco/goto-em-bloco",
+    bats402.every((b) => b.includes(":trava_pegou") &&
+      b.includes(":trava_espera") &&
+      !b.includes("ParentProcessId=$($d[0])")));
+  check("v2.40.2 novidades presentes",
+    norm402("NOVIDADES.md").includes("## v2.40.2"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
