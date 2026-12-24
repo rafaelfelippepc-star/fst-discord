@@ -974,7 +974,7 @@ function Tentar-DowngradeInterativo {
   }
   $proc = $null
   $prazo = (Get-Date).AddSeconds(120)
-  $preferidos = '^&?(Instalar|Install|Avançar|Avancar|Next|Concluir|Finish|Fechar|Close|Sim|Yes|OK|Reinstalar|Reinstall)\b'
+  $preferidos = '^&?(Instalar|Install|Avançar|Avancar|Next|Concluir|Finish|Fechar|Close|Sim|Yes|OK|Reinstalar|Reinstall|Desinstalar|Uninstall)\b'
   try {
     $proc = Start-Process $Instalador -PassThru
     while ((Get-Date) -lt $prazo) {
@@ -1109,9 +1109,16 @@ function Limpeza-Local {
     if ($reg -and $script:PastaInstalacao) {
       $desinstalador = Join-Path $script:PastaInstalacao 'uninstall.exe'
       if (Test-Path $desinstalador) {
-        $des = Start-Process $desinstalador -PassThru -ArgumentList `
-          '/S', "`"_?=$($script:PastaInstalacao)`""
+        # Sem _?= (2.38.4): copia temp apaga a pasta toda.
+        $des = Start-Process $desinstalador -PassThru `
+          -ArgumentList '/S'
         [void]$des.WaitForExit(120000)
+        $prazoLimpeza = (Get-Date).AddSeconds(60)
+        while ((Get-Date) -lt $prazoLimpeza -and
+            (Test-Path (Join-Path $script:PastaInstalacao `
+              'fst-desktop.exe'))) {
+          Start-Sleep -Milliseconds 500
+        }
       }
     }
   } catch { Write-Host "Smoke: limpeza (desinstalar): $_" }
@@ -1331,14 +1338,20 @@ try {
   if (-not (Test-Path $desinstalador)) {
     Falhar "uninstall.exe nao encontrado em $($script:PastaInstalacao)"
   }
-  # _?= mantem o desinstalador no lugar (sem ele o NSIS se
-  # copia p/ temp e o processo pai sai antes de terminar).
-  $des = Start-Process $desinstalador -PassThru -ArgumentList `
-    '/S', "`"_?=$($script:PastaInstalacao)`""
+  # SEM _?= (2.38.4, tag #141 cenario seguinte): com _?= o
+  # uninstall.exe em execucao nao se apaga e sobra residuo
+  # na pasta (assert abaixo reprovaria sempre). Sem _?= o
+  # NSIS se copia p/ temp, o pai sai cedo e quem prova o
+  # fim e o poll completo (exe/registro/Run/atalhos -- o
+  # DeleteRegValue do Run vem depois do registro).
+  $des = Start-Process $desinstalador -PassThru -ArgumentList '/S'
   Esperar-Processo $des 180 'desinstalador silencioso'
-  $prazo = (Get-Date).AddSeconds(30)
+  $prazo = (Get-Date).AddSeconds(60)
   while ((Get-Date) -lt $prazo -and
-      ((Test-Path $script:ExeApp) -or (Registro-Desinstalacao))) {
+      ((Test-Path $script:ExeApp) -or (Registro-Desinstalacao) -or
+       @(Entradas-Autostart).Count -gt 0 -or
+       @($atalhosAntes | Where-Object {
+         Test-Path $_.Caminho }).Count -gt 0)) {
     Start-Sleep -Milliseconds 500
   }
   if (Test-Path $script:ExeApp) { Falhar 'desinstalar: exe continua na pasta' }

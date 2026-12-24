@@ -500,10 +500,17 @@ http.createServer((req, res) => {
       $desinstalador = Join-Path $script:PastaInstalacao `
         'uninstall.exe'
       if (Test-Path $desinstalador) {
+        # Sem _?= (2.38.4): copia temp apaga a pasta toda;
+        # pai sai cedo, poll ate o exe sumir.
         $des = Start-Process $desinstalador -PassThru `
-          -ArgumentList '/S', `
-            "`"_?=$($script:PastaInstalacao)`""
+          -ArgumentList '/S'
         [void]$des.WaitForExit(120000)
+        $prazoLimpeza = (Get-Date).AddSeconds(60)
+        while ((Get-Date) -lt $prazoLimpeza -and
+            (Test-Path (Join-Path $script:PastaInstalacao `
+              'fst-desktop.exe'))) {
+          Start-Sleep -Milliseconds 500
+        }
       }
     }
   } catch { }

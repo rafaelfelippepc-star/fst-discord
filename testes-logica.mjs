@@ -7040,7 +7040,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     html238.includes("Cancelar download da atualização") &&
     html238.includes("dá para cancelar pelo menu da bandeja"));
   check("pos-2.37.1 frenteA (22) notes reais do NOVIDADES.md",
-    nov238.includes("## v2.38.3") &&
+    nov238.includes("## v2.38.4") &&
     pub238.includes("function novidadesDaVersao") &&
     pub238.includes("notes: novidadesDaVersao(versao, true)") &&
     pub238.includes("novidadesDaVersao(versao, true);") &&
@@ -7268,6 +7268,19 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     desk238.includes("for tentativa in 0..10") &&
     desk238.includes("LOG_TETO_BYTES - 16 * 1024") &&
     smoke238.includes("window_phys_w - 920.0"));
+  // Correcao GitHub v2.38.3 tag #141: autostart criado so
+  // no HKLM (plugin Dynamic em processo elevado no runner)
+  // e o smoke exigia HKCU. App grava HKCU direto e limpa a
+  // duplicada HKLM; assert do smoke continua HKCU.
+  check("pos-2.38.3 correcao tag141 autostart HKCU direto",
+    desk238.includes("fn gravar_autostart_hkcu") &&
+    desk238.includes("gravar_autostart_hkcu(&exe)") &&
+    desk238.includes('entrada.hive == "HKCU" && entrada.atual(exe)') &&
+    desk238.includes("hkcu_atual && e.hive") &&
+    smoke238.includes("$_.Hive -eq 'HKCU'") &&
+    smoke238.includes("Desinstalar|Uninstall") &&
+    !smoke238.includes('"_?=') &&
+    !e2e238.includes('"_?='));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

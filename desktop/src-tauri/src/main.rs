@@ -7968,10 +7968,22 @@ impl EntradasAutostart {
     }
     /// Entradas DO APP (REG_SZ) que nao sao este exe com
     /// --minimized: so essas sao apagaveis como velhas.
+    /// 2.38.4: atual no HKLM COM atual no HKCU tambem e
+    /// sobra (duplicada de todos os usuarios; a canonica
+    /// e a do HKCU) — entra p/ a pos-conferencia avisar
+    /// se a limpeza nao conseguiu apagar sem elevacao.
     fn velhas(&self, exe: &str) -> Vec<&EntradaAutostart> {
+        let hkcu_atual = self
+            .lista
+            .iter()
+            .any(|e| e.hive == "HKCU" && e.atual(exe));
         self.lista
             .iter()
-            .filter(|e| !e.manual() && !e.atual(exe))
+            .filter(|e| {
+                !e.manual()
+                    && (!e.atual(exe)
+                        || (hkcu_atual && e.hive == "HKLM"))
+            })
             .collect()
     }
     /// Entradas manuais (nao REG_SZ) que nao sao a atual:
@@ -8105,6 +8117,95 @@ fn apagar_entrada_autostart(_entrada: &EntradaAutostart) -> bool {
     false
 }
 
+/// Grava a entrada de autostart SEMPRE no HKCU (2.38.4):
+/// o plugin (auto-launch Dynamic) grava no HKLM quando o
+/// processo roda elevado — instalacao currentUser com
+/// entrada de todos os usuarios: desinstalar nao remove
+/// (orfao no boot) e desligar sem elevacao nao apaga. O
+/// smoke da 2.38.3 pegou isso no runner (elevado): entrada
+/// so no HKLM. Aqui a gravacao e direta no HKCU, com o
+/// StartupApproved ligado igual ao plugin (so se a chave
+/// ja existe; sem ela o Windows trata como ligado).
+#[cfg(windows)]
+fn gravar_autostart_hkcu(exe: &str) -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegSetValueExW,
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_BINARY, REG_SZ,
+    };
+    let comando: Vec<u16> = format!("\"{exe}\" --minimized\0")
+        .encode_utf16()
+        .collect();
+    let nome_w: Vec<u16> = "FST\0".encode_utf16().collect();
+    let subchave: Vec<u16> =
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\0"
+            .encode_utf16()
+            .collect();
+    unsafe {
+        let mut chave: windows_sys::Win32::System::Registry::HKEY =
+            std::ptr::null_mut();
+        // Run sempre existe; RegCreateKeyExW exigiria a
+        // feature Win32_Security do windows-sys.
+        let r = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subchave.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut chave,
+        );
+        if r != 0 {
+            return Err(format!("abrir Run do HKCU falhou ({r})"));
+        }
+        let r = RegSetValueExW(
+            chave,
+            nome_w.as_ptr(),
+            0,
+            REG_SZ,
+            comando.as_ptr() as *const u8,
+            (comando.len() * 2) as u32,
+        );
+        RegCloseKey(chave);
+        if r != 0 {
+            return Err(format!("gravar Run do HKCU falhou ({r})"));
+        }
+        // StartupApproved ligado (mesmo valor do plugin):
+        // religar explicito vence o desligado no Gerenciador
+        // de Tarefas. Chave ausente = ligado por padrao.
+        let aprovada: Vec<u16> = concat!(
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\",
+            "Explorer\\StartupApproved\\Run\0"
+        )
+        .encode_utf16()
+        .collect();
+        let mut chave2: windows_sys::Win32::System::Registry::HKEY =
+            std::ptr::null_mut();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            aprovada.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut chave2,
+        ) == 0
+        {
+            let ligado: [u8; 12] =
+                [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let _ = RegSetValueExW(
+                chave2,
+                nome_w.as_ptr(),
+                0,
+                REG_BINARY,
+                ligado.as_ptr(),
+                ligado.len() as u32,
+            );
+            RegCloseKey(chave2);
+        }
+    }
+    Ok(())
+}
+#[cfg(not(windows))]
+fn gravar_autostart_hkcu(_exe: &str) -> Result<(), String> {
+    Err("autostart HKCU so no Windows".to_string())
+}
+
 /// Limpa entradas velhas (item 17) depois de enable/disable:
 /// desejado ligado, sai tudo que nao e este exe; desligado,
 /// sai qualquer sobra. Falha (HKLM sem elevacao) fica p/ a
@@ -8117,7 +8218,11 @@ fn limpar_entradas_autostart_velhas(app: &AppHandle, exe: &str, desejado: bool) 
         if entrada.manual() {
             continue;
         }
-        if desejado && entrada.atual(exe) {
+        // 2.38.4: so a atual do HKCU fica. Atual no HKLM
+        // (sessao elevada antiga/plugin Dynamic) e duplicada
+        // de todos os usuarios: sai junto (elevado apaga;
+        // sem elevacao a pos-conferencia avisa a sobra).
+        if desejado && entrada.hive == "HKCU" && entrada.atual(exe) {
             continue;
         }
         if apagar_entrada_autostart(entrada) {
@@ -8296,7 +8401,16 @@ fn aplicar_autostart(
         #[cfg(not(windows))]
         let precisa = true;
         if precisa {
-            if let Err(e) = autolaunch.enable() {
+            // 2.38.4: no Windows grava direto no HKCU (o
+            // enable() do plugin, modo Dynamic, grava no
+            // HKLM se o processo estiver elevado — smoke
+            // 2.38.3). Fora do Windows, plugin como antes.
+            #[cfg(windows)]
+            let resultado = gravar_autostart_hkcu(&exe);
+            #[cfg(not(windows))]
+            let resultado =
+                autolaunch.enable().map_err(|e| e.to_string());
+            if let Err(e) = resultado {
                 log_diag(app, &format!("autostart não aplicado: {e}"));
                 return Some(format!(
                     "iniciar com o Windows não foi aplicado ({e}); a opção ficou salva, mas o app pode não abrir sozinho no próximo boot"));
@@ -14975,6 +15089,19 @@ mod testes {
             true, Some(true), &com_velha, "C:\\Apps\\FST.exe")
             .expect("divergencia velha");
         assert!(aviso.contains("HKLM/fst-desktop"), "{aviso}");
+        // 2.38.4 (tag #141): atual nas DUAS hives = duplicada
+        // de todos os usuarios sobrando (limpeza sem elevacao
+        // nao apagou o HKLM): avisa, nao passa em silencio.
+        let duplicada = EntradasAutostart { lista: vec![
+            entrada("HKCU", "FST",
+                "\"C:\\Apps\\FST.exe\" --minimized"),
+            entrada("HKLM", "FST",
+                "\"C:\\Apps\\FST.exe\" --minimized"),
+        ]};
+        let aviso = divergencia_autostart(
+            true, Some(true), &duplicada, "C:\\Apps\\FST.exe")
+            .expect("divergencia duplicada");
+        assert!(aviso.contains("HKLM/FST"), "{aviso}");
         // Ligado, entrada existe mas StartupApproved desligou.
         let aviso = divergencia_autostart(
             true, Some(false), &so_hklm, "C:\\FST\\fst.exe")
