@@ -7954,6 +7954,15 @@ struct EntradasAutostart {
     lista: Vec<EntradaAutostart>,
 }
 impl EntradasAutostart {
+    /// Entrada canonica (2.38.6): HKCU/FST atual. So ela
+    /// conta como "ligado certo" -- HKLM atual sozinho e
+    /// orfao de sessao elevada e nome antigo sozinho e
+    /// sobra; os dois passavam como sucesso.
+    fn tem_canonica(&self, exe: &str) -> bool {
+        self.lista.iter().any(|e| {
+            e.hive == "HKCU" && e.nome == "FST" && e.atual(exe)
+        })
+    }
     fn alguma(&self) -> bool {
         !self.lista.is_empty()
     }
@@ -7973,16 +7982,15 @@ impl EntradasAutostart {
     /// e a do HKCU) — entra p/ a pos-conferencia avisar
     /// se a limpeza nao conseguiu apagar sem elevacao.
     fn velhas(&self, exe: &str) -> Vec<&EntradaAutostart> {
-        let hkcu_atual = self
-            .lista
-            .iter()
-            .any(|e| e.hive == "HKCU" && e.atual(exe));
+        let canonica = self.tem_canonica(exe);
         self.lista
             .iter()
             .filter(|e| {
                 !e.manual()
                     && (!e.atual(exe)
-                        || (hkcu_atual && e.hive == "HKLM"))
+                        || (canonica
+                            && !(e.hive == "HKCU"
+                                && e.nome == "FST")))
             })
             .collect()
     }
@@ -8129,8 +8137,9 @@ fn apagar_entrada_autostart(_entrada: &EntradaAutostart) -> bool {
 #[cfg(windows)]
 fn gravar_autostart_hkcu(exe: &str) -> Result<(), String> {
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegSetValueExW,
-        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_BINARY, REG_SZ,
+        RegCloseKey, RegCreateKeyW, RegOpenKeyExW,
+        RegSetValueExW, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_BINARY, REG_SZ,
     };
     let comando: Vec<u16> = format!("\"{exe}\" --minimized\0")
         .encode_utf16()
@@ -8143,13 +8152,12 @@ fn gravar_autostart_hkcu(exe: &str) -> Result<(), String> {
     unsafe {
         let mut chave: windows_sys::Win32::System::Registry::HKEY =
             std::ptr::null_mut();
-        // Run sempre existe; RegCreateKeyExW exigiria a
-        // feature Win32_Security do windows-sys.
-        let r = RegOpenKeyExW(
+        // 2.38.6: CRIA a chave Run se faltar (perfil novo
+        // nem sempre tem HKCU\\...\\Run; abrir so
+        // devolvia erro 2 e o autostart nao ligava).
+        let r = RegCreateKeyW(
             HKEY_CURRENT_USER,
             subchave.as_ptr(),
-            0,
-            KEY_SET_VALUE,
             &mut chave,
         );
         if r != 0 {
@@ -8222,7 +8230,8 @@ fn limpar_entradas_autostart_velhas(app: &AppHandle, exe: &str, desejado: bool) 
         // (sessao elevada antiga/plugin Dynamic) e duplicada
         // de todos os usuarios: sai junto (elevado apaga;
         // sem elevacao a pos-conferencia avisa a sobra).
-        if desejado && entrada.hive == "HKCU" && entrada.atual(exe) {
+        if desejado && entrada.hive == "HKCU"
+            && entrada.nome == "FST" && entrada.atual(exe) {
             continue;
         }
         if apagar_entrada_autostart(entrada) {
@@ -8301,7 +8310,13 @@ fn divergencia_autostart(
     };
     if desejado {
         match registrado {
-            Some(true) if velhas.is_empty() => None,
+            // 2.38.6: ligado certo exige a canonica
+            // HKCU/FST atual; so HKLM/nome antigo nao passa.
+            Some(true) if velhas.is_empty()
+                && entradas.tem_canonica(exe) => None,
+            Some(true) if velhas.is_empty() => Some(
+                "iniciar com o Windows ficou registrado fora do lugar certo (sem a entrada do seu usuario); ele pode nao abrir no boot ou abrir p/ todos os usuarios. Salve as configuracoes de novo ou remova o FST em Configuracoes do Windows > Aplicativos > Inicializacao"
+                    .to_string()),
             Some(true) => Some(aviso_velha(
                 "iniciar com o Windows esta ligado")),
             Some(false) if entradas.alguma() => Some(
@@ -8391,7 +8406,10 @@ fn aplicar_autostart(
                 "iniciar com o Windows esta registrado, mas desativado no Gerenciador de Tarefas (Inicializacao) — respeitei e nao religuei. Ative o FST la, ou salve as configuracoes do app p/ religar"
                     .to_string());
         }
-        let precisa = !ja_atual || !entradas.tem_hkcu()
+        // 2.38.6: precisa da canonica HKCU/FST; nome
+        // antigo/HKLM atual nao bastam (deadlock: nunca
+        // criava a canonica e acusava Gerenciador).
+        let precisa = !entradas.tem_canonica(&exe)
             || autolaunch.is_enabled().ok() == Some(false);
         if desativado_no_windows && explicito {
             religou_explicito = true;
@@ -15074,9 +15092,17 @@ mod testes {
         assert!(divergencia_autostart(
             false, Some(false), &EntradasAutostart::default(),
             "C:\\FST\\fst.exe").is_none());
-        // Ligado e registrado: sem aviso.
+        // 2.38.6: ligado so no HKLM NAO e sucesso (orfao
+        // de sessao elevada); canonica HKCU/FST e.
         assert!(divergencia_autostart(
-            true, Some(true), &so_hklm, "C:\\FST\\fst.exe").is_none());
+            true, Some(true), &so_hklm, "C:\\FST\\fst.exe").is_some());
+        let canonica = EntradasAutostart { lista: vec![
+            entrada("HKCU", "FST",
+                "\"C:\\FST\\fst.exe\" --minimized"),
+        ]};
+        assert!(divergencia_autostart(
+            true, Some(true), &canonica,
+            "C:\\FST\\fst.exe").is_none());
         // Item 17: atual no HKCU + velha no HKLM com nome
         // antigo: ligado, mas avisa a sobra (antes passava).
         let com_velha = EntradasAutostart { lista: vec![

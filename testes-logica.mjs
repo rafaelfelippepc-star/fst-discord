@@ -7275,12 +7275,24 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("pos-2.38.3 correcao tag141 autostart HKCU direto",
     desk238.includes("fn gravar_autostart_hkcu") &&
     desk238.includes("gravar_autostart_hkcu(&exe)") &&
-    desk238.includes('entrada.hive == "HKCU" && entrada.atual(exe)') &&
-    desk238.includes("hkcu_atual && e.hive") &&
+    desk238.includes('entrada.nome == "FST" && entrada.atual(exe)') &&
+    desk238.includes("tem_canonica") &&
     smoke238.includes("$_.Hive -eq 'HKCU'") &&
     smoke238.includes("Desinstalar|Uninstall") &&
     !smoke238.includes('"_?=') &&
     !e2e238.includes('"_?='));
+  // pos-2.38.4 tag144: smoke tardio (16m) -- Matar-App
+  // matava uninstall.exe e nao rematava relancado, UIA
+  // transitoria matava instalador, poll desinstalar sem
+  // pasta vazia, hash upgrade x relancamento.
+  check("pos-2.38.4 tag144 smoke tardio+autostart canonico",
+    smoke238.includes("$_.Path -eq $script:ExeApp") &&
+    smoke238.includes("quietoDesde") &&
+    smoke238.includes("ultimoProgresso") &&
+    smoke238.includes("AddSeconds(180)") &&
+    smoke238.includes("reinstalar p/ downgrade") &&
+    desk238.includes("RegCreateKeyW") &&
+    desk238.includes("tem_canonica(&exe)"));
   // Prevencao pos-2.38.4 (auditoria cenarios nunca
   // rodados + conferir local): E2E tinha o MESMO
   // InstallLocation com aspas da tag 2.38.1 (morte certa

@@ -467,30 +467,39 @@ function Conferir-Instalado([string]$Etapa) {
   Write-Host "Smoke: $Etapa ok (exe $($exes[0].Name), versao $Versao, hive HKCU, pasta local, atalhos: $($atalhos.Caminho -join '; '))."
 }
 function Processos-App {
-  if (-not $script:PastaInstalacao) { return @() }
+  # 2.38.6: so o exe do app -- uninstall.exe na mesma
+  # pasta NAO e alvo (Matar-App matava desinstalador vivo).
+  if (-not $script:ExeApp) { return @() }
   return @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
-    try { $_.Path -and $_.Path.StartsWith($script:PastaInstalacao) }
+    try { $_.Path -and $_.Path -eq $script:ExeApp }
     catch { $false }
   })
 }
 function Matar-App {
-  # Filhos (WebView2) primeiro, depois o app; so processos
-  # cujo exe esta na pasta de instalacao sao alvo direto.
-  foreach ($proc in @(Processos-App)) {
-    $filhos = @(Get-CimInstance Win32_Process `
-      -Filter "ParentProcessId = $($proc.Id)" -ErrorAction SilentlyContinue)
-    foreach ($filho in $filhos) {
-      Stop-Process -Id $filho.ProcessId -Force -ErrorAction SilentlyContinue
-    }
-    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-  }
-  $prazo = (Get-Date).AddSeconds(20)
+  # 2.38.6: loop de matar ate QUIETO (3s sem processo do
+  # app): app relancado pelo instalador depois da primeira
+  # enumeracao nao fica vivo p/ contaminar o cenario
+  # seguinte (single-instance) nem travar arquivo.
+  $prazo = (Get-Date).AddSeconds(45)
+  $quietoDesde = $null
   while ((Get-Date) -lt $prazo) {
-    if (@(Processos-App).Count -eq 0) {
-      # Item 4 (2.38.0): o proxy morto fica ate o app
-      # fechar de verdade; so agora restaura.
-      Restaurar-Proxy
-      return
+    $procs = @(Processos-App)
+    if ($procs.Count -eq 0) {
+      if (-not $quietoDesde) { $quietoDesde = Get-Date }
+      if (((Get-Date) - $quietoDesde).TotalSeconds -ge 3) {
+        Restaurar-Proxy
+        return
+      }
+    } else {
+      $quietoDesde = $null
+      foreach ($proc in $procs) {
+        $filhos = @(Get-CimInstance Win32_Process `
+          -Filter "ParentProcessId = $($proc.Id)" -ErrorAction SilentlyContinue)
+        foreach ($filho in $filhos) {
+          Stop-Process -Id $filho.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+      }
     }
     Start-Sleep -Milliseconds 500
   }
@@ -688,6 +697,10 @@ function Conferir-Renderizado($Processo, [string]$Cenario) {
 # aberto e segunda abertura); sem ele, mata ao fim.
 function Abrir-App([string]$Cenario, $ServerUrl,
     [hashtable]$Opcoes = @{}) {
+  # 2.38.6: nenhum app vivo antes de semear config
+  # (relancado por instalador contaminava o cenario).
+  if (@(Processos-App).Count -gt 0) { Matar-App }
+  Write-Host "Smoke: cenario $Cenario ($(Get-Date -Format HH:mm:ss))."
   if ($Opcoes.ContainsKey('ConfigCompleta')) {
     Semear-ConfigCompleta $ServerUrl ([bool]$Opcoes.Autostart)
   } else {
@@ -927,9 +940,17 @@ function Abrir-Configuracoes($Aberto, [string]$Cenario) {
     }
     $trecho = Trecho-LogDesde $marcador
     Conferir-SemPanic $trecho $Cenario
+    # Titulo montado por codigo (arquivo sem BOM: sob
+    # PowerShell 5.1 o literal acentuado vira mojibake).
+    $tituloConfig = 'FST ' + [char]0x2014 +
+      ' Configura' + [char]0xE7 + [char]0xF5 +
+      'es do aplicativo'
     $hwnd = [FstSmokeWin32]::JanelaDoProcesso(
-      $Aberto.Processo.Id, 'FST — Configurações do aplicativo')
-    $logOk = $trecho -match [regex]::Escape(
+      $Aberto.Processo.Id, $tituloConfig)
+    # Janela config pre-criada oculta pode ter inicializado
+    # na abertura do app, antes deste marcador.
+    $trechoTudo = Trecho-LogDesde $Aberto.Marcador
+    $logOk = $trechoTudo -match [regex]::Escape(
       "tela local inicializou (janela config, versao $Versao)")
     if ($hwnd -ne 0 -and
         [FstSmokeWin32]::IsWindowVisible($hwnd) -and $logOk) {
@@ -950,6 +971,10 @@ function Abrir-Configuracoes($Aberto, [string]$Cenario) {
   Write-Host "Smoke: cenario $Cenario ok (Configuracoes abertas, tela local config v$Versao no log)."
 }
 function Adulterar-DisplayVersion([string]$Valor) {
+  # 2.38.6: chave FRESCA (interativo pode recriar a chave
+  # em outro caminho; a velha derrubava o smoke).
+  $reg = Registro-Desinstalacao
+  if ($reg) { $script:ChaveRegistro = $reg.SmokeChave }
   if (-not $script:ChaveRegistro) {
     Falhar 'sem chave de registro conhecida p/ adulterar DisplayVersion'
   }
@@ -976,12 +1001,18 @@ function Tentar-DowngradeInterativo {
     return $false
   }
   $proc = $null
-  $prazo = (Get-Date).AddSeconds(120)
-  $preferidos = '^&?(Instalar|Install|Avançar|Avancar|Next|Concluir|Finish|Fechar|Close|Sim|Yes|OK|Reinstalar|Reinstall|Desinstalar|Uninstall)\b'
+  $prazo = (Get-Date).AddSeconds(180)
+  $ultimoProgresso = Get-Date
+  $preferidos = '^&?(Instalar|Install|Next|Concluir|Finish|Fechar|Close|Sim|Yes|OK|Reinstalar|Reinstall|Desinstalar|Uninstall|I Agree|Concordo|Aceito|Retry|Run anyway)\b'
   try {
     $proc = Start-Process $Instalador -PassThru
     while ((Get-Date) -lt $prazo) {
       if ($proc.HasExited) { break }
+      if (((Get-Date) - $ultimoProgresso).TotalSeconds -gt 45) {
+        Write-Warning 'Smoke: downgrade interativo sem progresso ha 45s; provando o caminho silencioso.'
+        Matar-Arvore $proc
+        return $false
+      }
       $condicao = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::ProcessIdProperty,
         $proc.Id)
@@ -1004,12 +1035,36 @@ function Tentar-DowngradeInterativo {
       $janelas = @($janelas) + $porTitulo
       $clicou = $false
       foreach ($janela in $janelas) {
+       try {
+        # Desmarca "executar ao concluir"/"apagar dados"
+        # se vierem marcados (relancaria o app/apagaria a
+        # config no meio do smoke).
+        $caixas = $janela.FindAll(
+          [System.Windows.Automation.TreeScope]::Descendants,
+          [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::CheckBox))
+        foreach ($caixa in $caixas) {
+          try {
+            if ($caixa.Current.Name -match 'Run|Executar|Delete app data|Apagar') {
+              $tog = $null
+              if ($caixa.TryGetCurrentPattern(
+                  [System.Windows.Automation.TogglePattern]::Pattern,
+                  [ref]$tog) -and
+                  $tog.Current.ToggleState -eq
+                    [System.Windows.Automation.ToggleState]::On) {
+                $tog.Toggle()
+              }
+            }
+          } catch { }
+        }
         $botoes = $janela.FindAll(
           [System.Windows.Automation.TreeScope]::Descendants,
           [System.Windows.Automation.PropertyCondition]::new(
             [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
             [System.Windows.Automation.ControlType]::Button))
         foreach ($botao in $botoes) {
+         try {
           $nome = $botao.Current.Name
           if ($nome -match $preferidos -and
               $nome -notmatch 'Cancelar|Cancel' -and
@@ -1021,16 +1076,19 @@ function Tentar-DowngradeInterativo {
               Write-Host "Smoke: downgrade interativo: clicando '$nome'."
               $padrao.Invoke()
               $clicou = $true
+              $ultimoProgresso = Get-Date
               break
             }
           }
+         } catch { }
         }
         if ($clicou) { break }
+       } catch { }
       }
       Start-Sleep -Milliseconds 900
     }
     if (-not $proc.HasExited) {
-      Write-Warning 'Smoke: downgrade interativo nao completou em 120s; matando o instalador (arvore) e provando o caminho silencioso.'
+      Write-Warning 'Smoke: downgrade interativo nao completou no prazo; matando o instalador (arvore) e provando o caminho silencioso.'
       # Item 13 (2.38.0): arvore inteira -- o NSIS relanca
       # como filho e matar so o pai deixava o filho vivo.
       Matar-Arvore $proc
@@ -1040,6 +1098,10 @@ function Tentar-DowngradeInterativo {
       Write-Warning "Smoke: instalador interativo saiu com codigo $($proc.ExitCode); provando o caminho silencioso."
       return $false
     }
+    # Pai NSIS sai cedo; filho pode seguir instalando.
+    # Espera registro estavel + nenhum app vivo.
+    Start-Sleep -Seconds 3
+    if (@(Processos-App).Count -gt 0) { Matar-App }
     $reg = Registro-Desinstalacao
     if ($reg -and $reg.DisplayVersion -eq $Versao) {
       Write-Host 'Smoke: downgrade manual INTERATIVO completou (setup sem /S, botoes clicados).'
@@ -1257,14 +1319,19 @@ try {
   # 4. Upgrade simulado + downgrade manual (item 6), com a
   # config completa intacta (hash conferido).
   Semear-ConfigCompleta 'http://localhost:3000' $false
-  $hashAntes = (Get-FileHash $ArquivoConfig -Algorithm SHA256).Hash
   Adulterar-DisplayVersion '0.0.1'
   Instalar-Silencioso @('/S', '/UPDATE') `
     'upgrade simulado (/S /UPDATE sobre 0.0.1)'
+  if (@(Processos-App).Count -gt 0) { Matar-App }
   Conferir-Instalado 'upgrade simulado'
-  if ((Get-FileHash $ArquivoConfig -Algorithm SHA256).Hash -ne
-      $hashAntes) {
-    Falhar 'upgrade simulado alterou o config.json'
+  # Conteudo, nao hash: /UPDATE pode relancar o app e ele
+  # regrava a config com outra serializacao (mesma regra
+  # do downgrade).
+  $cfg = Config-Atual
+  if ($cfg.server_url -ne 'http://localhost:3000' -or
+      $cfg.ptt_shortcut -ne 'F13' -or
+      $cfg.autostart -ne $false) {
+    Falhar "upgrade simulado alterou a config ($($cfg | ConvertTo-Json -Compress -Depth 5))"
   }
   Adulterar-DisplayVersion '999.0.0'
   $interativoOk = Tentar-DowngradeInterativo
@@ -1274,8 +1341,15 @@ try {
     # adulterada ou meia-instalacao: o silencioso manual
     # (sem /UPDATE) e o caminho do setup baixado na mao.
     $reg = Registro-Desinstalacao
-    if (-not $reg -or $reg.DisplayVersion -ne '999.0.0') {
-      if ($reg) { Adulterar-DisplayVersion '999.0.0' }
+    if (-not $reg) {
+      # Interativo desinstalou tudo: reinstala p/ o
+      # silencioso provar downgrade de verdade, nao
+      # instalacao nova.
+      Instalar-Silencioso @('/S') 'reinstalar p/ downgrade'
+      $reg = Registro-Desinstalacao
+    }
+    if ($reg.DisplayVersion -ne '999.0.0') {
+      Adulterar-DisplayVersion '999.0.0'
     }
     Instalar-Silencioso @('/S') `
       'downgrade manual silencioso (/S sobre 999.0.0)'
@@ -1305,6 +1379,7 @@ try {
   # aqui so afeta o ambiente/registro do smoke e do setup;
   # o processo do app ja herdou o ambiente morto.
   Restaurar-Proxy
+  Adulterar-DisplayVersion '0.0.1'
   Instalar-Silencioso @('/S', '/UPDATE') `
     'instalador por cima com app aberto (/S /UPDATE)'
   Conferir-Instalado 'instalacao com app aberto'
@@ -1354,12 +1429,18 @@ try {
   # DeleteRegValue do Run vem depois do registro).
   $des = Start-Process $desinstalador -PassThru -ArgumentList '/S'
   Esperar-Processo $des 180 'desinstalador silencioso'
-  $prazo = (Get-Date).AddSeconds(60)
+  # 2.38.6: poll COMPLETO (incl. pasta vazia/ausente) --
+  # assert de residuo logo apos poll parcial reprova por
+  # corrida com o filho do desinstalador ainda apagando.
+  $prazo = (Get-Date).AddSeconds(180)
   while ((Get-Date) -lt $prazo -and
       ((Test-Path $script:ExeApp) -or (Registro-Desinstalacao) -or
        @(Entradas-Autostart).Count -gt 0 -or
        @($atalhosAntes | Where-Object {
-         Test-Path $_.Caminho }).Count -gt 0)) {
+         Test-Path $_.Caminho }).Count -gt 0 -or
+       ((Test-Path $script:PastaInstalacao) -and
+        @(Get-ChildItem $script:PastaInstalacao -Recurse `
+          -Force -ErrorAction SilentlyContinue).Count -gt 0))) {
     Start-Sleep -Milliseconds 500
   }
   if (Test-Path $script:ExeApp) { Falhar 'desinstalar: exe continua na pasta' }
