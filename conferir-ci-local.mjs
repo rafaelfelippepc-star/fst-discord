@@ -261,6 +261,11 @@ print("yaml ok")`,
     if (codigo.includes("MainWindowHandle"))
       problemas.push(`${nome}: MainWindowHandle (vigia ` +
         "-siw no lugar da principal escondida)");
+    // Tag #156: falha sem anotacao ::error (excecao fora
+    // do Falhar ou anotacao longa descartada).
+    if (!codigo.includes("Substring(0, 900)"))
+      problemas.push(`${nome}: anotacao ::error sem ` +
+        "truncamento (longa demais pode ser descartada)");
   }
   // Contrato de invocacao: parametros do param() x
   // argumentos que o workflow passa.

@@ -129,7 +129,9 @@ public static class FstE2EWin32 {
 }
 
 function Falhar([string]$Mensagem) {
-  $esc = $Mensagem -replace '%', '%25' -replace "`r", '%0D' `
+  $curta = if ($Mensagem.Length -gt 900) {
+    $Mensagem.Substring(0, 900) + '...' } else { $Mensagem }
+  $esc = $curta -replace '%', '%25' -replace "`r", '%0D' `
     -replace "`n", '%0A'
   Write-Host "::error title=Smoke updater E2E FST::$esc"
   throw "Smoke updater E2E: $Mensagem"
@@ -476,6 +478,18 @@ http.createServer((req, res) => {
   $sucesso = $true
   Write-Host "Smoke updater E2E OK: check local, download assinado (requireSignedVersion), instalacao NSIS e relancamento --atualizado provados (v$Versao -> v$VersaoB ficticia, chave sintetica)."
 } catch {
+  if ($_.Exception.Message -notlike 'Smoke updater E2E:*') {
+    $linha = ''
+    if ($_.InvocationInfo) {
+      $linha = " (linha $($_.InvocationInfo.ScriptLineNumber))"
+    }
+    $msg = "$($_.Exception.Message)$linha"
+    $curta = if ($msg.Length -gt 900) {
+      $msg.Substring(0, 900) + '...' } else { $msg }
+    $esc = $curta -replace '%', '%25' -replace "`r", '%0D' `
+      -replace "`n", '%0A'
+    Write-Host "::error title=Smoke updater E2E FST::$esc"
+  }
   try {
     New-Item -ItemType Directory -Force `
       -Path $PastaDiagnostico | Out-Null

@@ -148,6 +148,10 @@ $script:WebView2Antes = $null
 $script:ProxySalvo = $null
 $script:DiagnosticoColetado = $false
 $script:AmbienteLimpo = $false
+# Etapa corrente p/ a anotacao de falha nomear ONDE parou
+# mesmo quando a excecao nao passa pelo Falhar (tag #156:
+# nenhuma anotacao ::error saiu e a causa ficou ilegivel).
+$script:EtapaAtual = 'inicio'
 # Formas reais de panic no log do app (item 1): o hook grava
 # "PANIC em <local>: <msg>", executar_sem_panico grava
 # "<passo> panicou na abertura", a montagem grava "panic
@@ -252,13 +256,26 @@ function Ler-ArquivoCompartilhado([string]$Caminho) {
   # (sharing violation) e o .1 nunca nasce (tag v2.38.2
   # #137: log de 1,36 MB sem girar). ReadWrite sozinho nao
   # permite renomear/apagar com o handle aberto.
-  $fluxo = [IO.File]::Open($Caminho, [IO.FileMode]::Open,
-    [IO.FileAccess]::Read,
-    [IO.FileShare]'ReadWrite, Delete')
-  try {
-    $leitor = [IO.StreamReader]::new($fluxo, [Text.Encoding]::UTF8)
-    return $leitor.ReadToEnd()
-  } finally { $fluxo.Dispose() }
+  # Retry curto: lido a cada 500ms nos loops, o log pode
+  # estar no meio da rotacao/rename do app -- IOException
+  # crua aqui derrubava o smoke sem anotacao (tag #156).
+  for ($tentativa = 0; $tentativa -lt 5; $tentativa++) {
+    try {
+      $fluxo = [IO.File]::Open($Caminho, [IO.FileMode]::Open,
+        [IO.FileAccess]::Read,
+        [IO.FileShare]'ReadWrite, Delete')
+      try {
+        $leitor = [IO.StreamReader]::new($fluxo,
+          [Text.Encoding]::UTF8)
+        return $leitor.ReadToEnd()
+      } finally { $fluxo.Dispose() }
+    } catch [IO.IOException] {
+      Start-Sleep -Milliseconds 200
+    } catch [UnauthorizedAccessException] {
+      Start-Sleep -Milliseconds 200
+    }
+  }
+  return ''
 }
 function Mostrar-Log {
   foreach ($arq in $ArquivoLogAntigo, $ArquivoLog) {
@@ -281,7 +298,13 @@ function Falhar([string]$Mensagem) {
   # sem isto a API so mostrava "exit code 1" e o motivo ficava
   # preso no artefato de diagnostico (login p/ baixar), rodada
   # apos rodada sem nomear o cenario que falhou.
-  $esc = $Mensagem -replace '%', '%25' -replace "`r", '%0D' `
+  # Trunca: anotacao longa demais (residuo com dezenas de
+  # arquivos, config inteira) pode ser descartada pelo
+  # runner e a causa some de novo. O texto completo segue
+  # no throw/diagnostico.
+  $curta = if ($Mensagem.Length -gt 900) {
+    $Mensagem.Substring(0, 900) + '...' } else { $Mensagem }
+  $esc = $curta -replace '%', '%25' -replace "`r", '%0D' `
     -replace "`n", '%0A'
   Write-Host "::error title=Smoke instalador FST::$esc"
   Mostrar-Log
@@ -615,8 +638,20 @@ function Semear-ConfigCompleta([string]$ServerUrl, [bool]$Autostart) {
     [Text.UTF8Encoding]::new($false))
 }
 function Config-Atual {
-  if (-not (Test-Path $ArquivoConfig)) { return $null }
-  return (Get-Content -Raw $ArquivoConfig | ConvertFrom-Json)
+  # Retry: o app grava a config de forma atomica, mas ler
+  # no meio da troca/morte do processo pode pegar arquivo
+  # parcial ou travado -- excecao crua sem anotacao.
+  for ($tentativa = 0; $tentativa -lt 5; $tentativa++) {
+    if (-not (Test-Path $ArquivoConfig)) { return $null }
+    try {
+      $texto = Ler-ArquivoCompartilhado $ArquivoConfig
+      if (-not $texto) { throw 'config vazia na leitura' }
+      return ($texto | ConvertFrom-Json)
+    } catch {
+      Start-Sleep -Milliseconds 300
+    }
+  }
+  return $null
 }
 # Marcador unico no log antes de abrir (item 1): o trecho
 # novo e tudo depois dele em log.1+log (ordem cronologica),
@@ -624,8 +659,16 @@ function Config-Atual {
 function Marcar-Log {
   New-Item -ItemType Directory -Force -Path $PastaConfig | Out-Null
   $marcador = "SMOKE-MARCADOR-$([guid]::NewGuid().ToString('N'))"
-  [IO.File]::AppendAllText($ArquivoLog, "$marcador`n",
-    [Text.UTF8Encoding]::new($false))
+  for ($tentativa = 0; ; $tentativa++) {
+    try {
+      [IO.File]::AppendAllText($ArquivoLog, "$marcador`n",
+        [Text.UTF8Encoding]::new($false))
+      break
+    } catch {
+      if ($tentativa -ge 4) { throw }
+      Start-Sleep -Milliseconds 300
+    }
+  }
   return $marcador
 }
 function Trecho-LogDesde([string]$Marcador) {
@@ -710,6 +753,7 @@ function Abrir-App([string]$Cenario, $ServerUrl,
     [hashtable]$Opcoes = @{}) {
   # 2.38.6: nenhum app vivo antes de semear config
   # (relancado por instalador contaminava o cenario).
+  $script:EtapaAtual = "cenario $Cenario"
   if (@(Processos-App).Count -gt 0) { Matar-App }
   Write-Host "Smoke: cenario $Cenario ($(Get-Date -Format HH:mm:ss))."
   if ($Opcoes.ContainsKey('ConfigCompleta')) {
@@ -890,6 +934,7 @@ function Abrir-App([string]$Cenario, $ServerUrl,
 # reagir (mostrar ou continuar escondida).
 function Segunda-Abertura($Aberto, [string[]]$Argumentos,
     [bool]$DeveMostrar, [string]$Cenario) {
+  $script:EtapaAtual = "cenario $Cenario"
   $marcador = Marcar-Log
   # Item 4 (2.38.0): proxy morto mantido (idempotente) --
   # a instancia original segue aberta sob ele; restaurar
@@ -939,6 +984,7 @@ function Segunda-Abertura($Aberto, [string[]]$Argumentos,
 # nunca abria Configuracoes e um main.js quebrado so nela
 # passava verde.
 function Abrir-Configuracoes($Aberto, [string]$Cenario) {
+  $script:EtapaAtual = "cenario $Cenario"
   $marcador = Marcar-Log
   Ativar-ProxyMorto
   $segundo = Start-Process $script:ExeApp `
@@ -994,6 +1040,7 @@ function Adulterar-DisplayVersion([string]$Valor) {
   Write-Host "Smoke: DisplayVersion adulterado p/ $Valor (simulacao de versao instalada)."
 }
 function Instalar-Silencioso([string[]]$Argumentos, [string]$Oque) {
+  $script:EtapaAtual = $Oque
   $inicioInst = Get-Date
   $inst = Start-Process $Instalador -ArgumentList $Argumentos -PassThru
   Esperar-Processo $inst 240 $Oque
@@ -1033,6 +1080,7 @@ function Instalar-Silencioso([string[]]$Argumentos, [string]$Oque) {
 # limite fica registrado, sem travar o CI numa UI que o
 # runner nao deixou automatizar.
 function Tentar-DowngradeInterativo {
+  $script:EtapaAtual = 'downgrade interativo'
   try {
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
@@ -1463,6 +1511,7 @@ try {
   if (@(Entradas-Autostart).Count -eq 0) {
     Falhar 'pre-desinstalacao: entrada Run nao existia (teste do orfao sem sentido)'
   }
+  $script:EtapaAtual = 'desinstalar'
   $atalhosAntes = @(Atalhos-FST)
   $desinstalador = Join-Path $script:PastaInstalacao 'uninstall.exe'
   if (-not (Test-Path $desinstalador)) {
@@ -1489,9 +1538,11 @@ try {
   while ((Get-Date) -lt $prazo) {
     $arquivos = @()
     if (Test-Path $script:PastaInstalacao) {
-      $arquivos = @(Get-ChildItem $script:PastaInstalacao -Recurse `
-        -Force -File -ErrorAction SilentlyContinue |
-        ForEach-Object { $_.FullName })
+      try {
+        $arquivos = @(Get-ChildItem $script:PastaInstalacao `
+          -Recurse -Force -File -ErrorAction SilentlyContinue |
+          ForEach-Object { $_.FullName })
+      } catch { $arquivos = @() }
     }
     $pendencias = @()
     if (Test-Path $script:ExeApp) { $pendencias += 'exe' }
@@ -1536,6 +1587,22 @@ try {
   $sucesso = $true
   Write-Host "Smoke do instalador OK: instala (HKCU/local/atalhos/WebView2 $($script:WebView2Antes)), abre visivel e renderizado (vazia/localhost+rotacao/tunel/config completa [::1]), updater reportou, upgrade simulado, downgrade manual$(if ($interativoOk) { ' interativo' } else { ' silencioso (interativo nao completou, ver aviso)' }), instala com app aberto, --minimized/--atualizado, desinstala sem residuo/autostart orfao preservando a config (v$Versao)."
 } catch {
+  # Tag #156: excecao fora do Falhar nao emitia anotacao
+  # nenhuma e a API so mostrava "exit code 1". Agora TODA
+  # falha sai nomeada (etapa + excecao + linha), truncada.
+  if ($_.Exception.Message -notlike 'SMOKE FALHOU:*') {
+    $linha = ''
+    if ($_.InvocationInfo) {
+      $linha = " (linha $($_.InvocationInfo.ScriptLineNumber))"
+    }
+    $msg = "etapa $($script:EtapaAtual): " +
+      "$($_.Exception.Message)$linha"
+    $curta = if ($msg.Length -gt 900) {
+      $msg.Substring(0, 900) + '...' } else { $msg }
+    $esc = $curta -replace '%', '%25' -replace "`r", '%0D' `
+      -replace "`n", '%0A'
+    Write-Host "::error title=Smoke instalador FST::$esc"
+  }
   Coletar-Diagnostico $_.Exception.Message
   throw
 } finally {

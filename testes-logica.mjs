@@ -7331,6 +7331,17 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     smoke238.includes("-Force -File") &&
     smoke238.includes("[char]0xF3") &&
     smoke238.includes("levou "));
+  // Tag 2.38.8 #156: nenhuma anotacao ::error saiu (so
+  // exit 1) -- excecao fora do Falhar (corrida de leitura
+  // de log/config) ou anotacao longa demais descartada.
+  // Catch global nomeia etapa+excecao+linha, Falhar
+  // trunca a anotacao e as leituras tem retry.
+  check("pos-2.38.8 tag156 catch anotacao+retry leitura",
+    smoke238.includes("EtapaAtual") &&
+    smoke238.includes("SMOKE FALHOU:*") &&
+    smoke238.includes("Substring(0, 900)") &&
+    e2e238.includes("Substring(0, 900)") &&
+    smoke238.includes("catch [IO.IOException]"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
