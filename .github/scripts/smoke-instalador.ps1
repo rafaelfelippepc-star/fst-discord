@@ -184,9 +184,10 @@ public static class FstSmokeWin32 {
   public static extern bool EnumWindows(EnumProc cb, IntPtr p);
   [DllImport("user32.dll")]
   public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-  // MainWindowHandle do .NET so enxerga janela VISIVEL: a
-  // janela escondida na bandeja (--minimized) precisa ser
-  // achada por PID+titulo enumerando as top-level.
+  // O handle principal do .NET so enxerga janela VISIVEL
+  // (e devolve a vigia -siw com a principal escondida): a
+  // janela da bandeja (--minimized) precisa ser achada
+  // por PID+titulo enumerando as top-level.
   public static IntPtr JanelaDoProcesso(int pidAlvo, string titulo) {
     IntPtr achada = IntPtr.Zero;
     EnumWindows(delegate(IntPtr h, IntPtr p) {
@@ -647,12 +648,15 @@ function Conferir-SemPanic([string]$Trecho, [string]$Cenario) {
   }
 }
 function Info-Janela($Processo) {
-  $Processo.Refresh()
-  $hwnd = $Processo.MainWindowHandle
-  if ($hwnd -eq 0) {
-    $hwnd = [FstSmokeWin32]::JanelaDoProcesso(
-      $Processo.Id, 'FST - Discord caseiro')
-  }
+  # 2.38.8 (tag #152): NUNCA o handle principal do .NET.
+  # Com a principal escondida na bandeja (--minimized), ele
+  # devolve a janela vigia de instancia unica
+  # (com.fst.discordcaseiro-siw, 16x16, visivel) e o
+  # cenario reprovava em 60s com o app certo. Titulo exato
+  # enumerando as top-level acha a principal visivel OU
+  # escondida, e so ela.
+  $hwnd = [FstSmokeWin32]::JanelaDoProcesso(
+    $Processo.Id, 'FST - Discord caseiro')
   if ($hwnd -eq 0) { return $null }
   $rect = [FstSmokeWin32+RECT]::new()
   [void][FstSmokeWin32]::GetWindowRect($hwnd, [ref]$rect)

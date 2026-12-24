@@ -256,6 +256,11 @@ print("yaml ok")`,
         "(bloqueia rotacao)");
     if (!codigo.includes("taskkill"))
       problemas.push(`${nome}: matar app sem taskkill /T`);
+    // Tag #152: handle principal do .NET devolve a vigia
+    // -siw com a principal escondida (--minimized).
+    if (codigo.includes("MainWindowHandle"))
+      problemas.push(`${nome}: MainWindowHandle (vigia ` +
+        "-siw no lugar da principal escondida)");
   }
   // Contrato de invocacao: parametros do param() x
   // argumentos que o workflow passa.

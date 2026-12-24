@@ -6770,7 +6770,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     smoke237.includes("tunel salvo") &&
     smoke237.includes("'/S', '/UPDATE'") &&
     smoke237.includes("config.json nao foi preservada") &&
-    smoke237.includes("MainWindowHandle") &&
+    smoke237.includes("JanelaDoProcesso") &&
+    !smoke237.includes("MainWindowHandle") &&
     smoke237.includes("abrindo FST desktop v") &&
     // chamado no bundle de teste E na release, antes do upload
     (wf237.match(/smoke-instalador\.ps1/g) || []).length >= 3 &&
