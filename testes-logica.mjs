@@ -6764,7 +6764,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   const conf237 = JSON.parse(norm237("desktop/src-tauri/tauri.conf.json"));
   const smoke237 = norm237(".github/scripts/smoke-instalador.ps1");
   const readme237 = norm237("desktop/README.md");
-  check("pos-2.36 frente2 (1) smoke CI instala/abre/por cima/desinstala",
+  check("pos-2.36 frente2 (1) script smoke intacto, fora do CI (2.39.0)",
     smoke237.includes("config vazia (primeira abertura)") &&
     smoke237.includes("localhost sem servidor") &&
     smoke237.includes("tunel salvo") &&
@@ -6773,12 +6773,12 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     smoke237.includes("JanelaDoProcesso") &&
     !smoke237.includes("MainWindowHandle") &&
     smoke237.includes("abrindo FST desktop v") &&
-    // chamado no bundle de teste E na release, antes do upload
-    (wf237.match(/smoke-instalador\.ps1/g) || []).length >= 3 &&
-    wf237.indexOf("Smoke do instalador da release") <
-      wf237.indexOf("Subir instalador p/ release DRAFT") &&
-    wf237.indexOf("Bundle de teste NSIS") <
-      wf237.indexOf("Smoke do instalador (instala, abre") &&
+    // v2.39.0 (decisao do Rafael): nenhum passo do workflow
+    // chama o smoke; bundle de teste e upload seguem.
+    !wf237.includes("smoke-instalador.ps1") &&
+    !wf237.includes("Smoke do instalador") &&
+    wf237.includes("Bundle de teste NSIS") &&
+    wf237.includes("Subir instalador p/ release DRAFT") &&
     !wf237.includes("docker compose up") &&
     pub237.includes('".github/scripts/smoke-instalador.ps1"'));
   check("pos-2.36 frente2 (1/25) recuperacao manual x updater x webview2",
@@ -6842,7 +6842,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("pos-2.36 frente2 (36/37) README adiamento e needs irmaos",
     readme237.includes("o botão padrão é o") &&
     readme237.includes("adia aquela versão por algumas horas") &&
-    readme237.includes("**Smoke no CI**") &&
+    readme237.includes("**Sem smoke no CI**") &&
     wf237.includes(
       "needs: [testes, testes-linux, docker-nuvem, coturn-flags]"));
 }
@@ -6932,8 +6932,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     smoke237.includes("PANIC em") && smoke237.includes("EnumWindows") &&
     smoke237.includes("PastaDiagnostico") &&
     smoke237.includes("[::1]:3000") &&
-    wf237.includes("upload-artifact") &&
-    wf237.includes("smoke-instalador") &&
+    !wf237.includes("upload-artifact") &&
+    !wf237.includes("smoke-instalador.ps1") &&
     pub237.includes("notas-release") &&
     cap237.includes("core:app:allow-version") &&
     pub237.includes('"core:app:allow-version"'));
@@ -6986,12 +6986,14 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     e2e238.includes("--atualizado") &&
     e2e238.includes("Get-FileHash") &&
     !e2e238.includes("secrets.") &&
-    wf238.includes("smoke-updater-e2e.ps1") &&
+    !wf238.includes("smoke-updater-e2e.ps1") &&
     pub238.includes('".github/scripts/smoke-updater-e2e.ps1"'));
-  check("pos-2.37.1 frenteA (2) retomada ja_publicada com smoke do asset",
-    wf238.includes("Smoke do instalador ja publicado") &&
-    wf238.includes("release-estado/FST_${versao}_x64-setup.exe") &&
-    wf238.includes("steps.estado.outputs.ja_publicada == 'true'") &&
+  check("pos-2.37.1 frenteA (2) retomada ja_publicada confere e promove (sem smoke, 2.39.0)",
+    !wf238.includes("Smoke do instalador ja publicado") &&
+    wf238.includes("--dir release-estado --clobber") &&
+    wf238.includes("conferir-release $versao") &&
+    wf238.includes("steps.estado.outputs.ja_publicada != 'true'") &&
+    wf238.includes("needs.compilar.outputs.ja_publicada == 'true'") &&
     !wf238.includes("Retomada ja_publicada pula"));
   check("pos-2.37.1 frenteA (3) tela local viva e Configuracoes",
     desk238.includes("tela local inicializou (janela") &&
@@ -7311,7 +7313,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     e2e238.includes("taskkill.exe /PID") &&
     smoke238.includes("IsOffscreen") &&
     smoke238.includes("$porTitulo") &&
-    (wfPrev238.match(/timeout-minutes: 180/g) || []).length >= 2 &&
+    (wfPrev238.match(/timeout-minutes: 120/g) || []).length >= 2 &&
+    !wfPrev238.includes("timeout-minutes: 180") &&
     ciLocal.includes("--permitir-avisos") &&
     ciLocal.includes("avisos sem --permitir-avisos") &&
     ciLocal.includes("asserts estaticos dos smoke") &&
@@ -7342,6 +7345,32 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     smoke238.includes("Substring(0, 900)") &&
     e2e238.includes("Substring(0, 900)") &&
     smoke238.includes("catch [IO.IOException]"));
+}
+
+// v2.39.0 (decisao do Rafael): smoke do instalador e do
+// updater E2E fora do CI, publicar direto como antes.
+// Trava a remocao E o que ficou: testes, bundle, assinatura,
+// conferencia/promocao e retomada ja_publicada intactos.
+{
+  const norm239 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const wf239 = norm239(".github/workflows/publicar-app.yml");
+  const nov239 = norm239("NOVIDADES.md");
+  const ci239 = norm239("conferir-ci-local.mjs");
+  check("v2.39.0 sem smoke no CI, resto intacto",
+    !wf239.includes("smoke-instalador.ps1") &&
+    !wf239.includes("smoke-updater-e2e.ps1") &&
+    !wf239.includes("Smoke do") &&
+    !wf239.includes("smoke-fst-diagnostico") &&
+    !wf239.includes("upload-artifact") &&
+    wf239.includes("Bundle de teste NSIS (sem assinar, sem publicar)") &&
+    wf239.includes("Compilar instalador NSIS (sem assinar)") &&
+    wf239.includes("Assinar instalador (segredo so neste passo)") &&
+    wf239.includes("Conferir release completa e promover a latest") &&
+    wf239.includes("needs: [testes, testes-linux, docker-nuvem, coturn-flags]") &&
+    wf239.includes("ja_publicada") &&
+    nov239.includes("## v2.39.0") &&
+    ci239.includes("Sem smoke no CI desde a v2.39.0"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

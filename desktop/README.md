@@ -188,42 +188,15 @@ invoke("verificar_atualizacao_agora")                 // botão do Sobre
   versão maior, com assinatura amarrada à versão
   (`requireSignedVersion`); nenhum manifesto faz o app voltar
   sozinho para uma versão antiga.
-- **Smoke no CI**: cada instalador compilado (bundle de teste e o da
-  release, antes de assinar/promover) é instalado e aberto no runner
-  Windows — janela visível com título/retângulo/conteúdo renderizado
-  conferidos (não só processo vivo), config vazia, `localhost` (com
-  rotação do log forçada), túnel e config completa semeada
-  (geometria/atalhos/autostart/`[::1]:3000` com prova de leitura),
-  tudo hermético (proxy morto até o app fechar, inclusive com ele
-  mantido aberto; resposta de rede apesar do proxy morto falha o
-  smoke), tela local provada no log (janela principal e
-  Configurações abertas de verdade, com a versão), metadados do
-  executável conferidos, upgrade
-  simulado, downgrade manual (tentativa interativa clicando nos
-  botões; se a UI não completar no runner, o caminho silencioso é
-  provado e o limite fica registrado no log), instalação com o app
-  aberto, `--minimized` × `--atualizado` e desinstalação sem resíduo
-  nem autostart órfão, conferindo a config preservada. Retomada de
-  release já completa roda o smoke no instalador baixado antes de
-  promover (sem prova, não promove). E o **updater ponta a ponta**
-  roda no CI com chave sintética descartável e endpoint local:
-  compila a versão atual e uma fictícia maior do mesmo código, assina
-  a maior, serve `latest.json` + instalador localmente, instala a
-  atual, clica **Atualizar agora** no diálogo de verdade e prova
-  download assinado (`requireSignedVersion`), instalação e
-  relançamento `--atualizado` — sem tocar no segredo real, que só
-  entra no passo de assinar. Mudar o
-  script do smoke dispara bundle+smoke no CI. Falha do smoke sobe
-  resumo/log/config como artefato do job. Compilar verde não basta:
-  tem que abrir. Limites do smoke, sem fingimento: não há instalador
-  antigo no job (baixar um quebraria o hermético), então
-  upgrade/downgrade provam a **decisão** do instalador diante da
-  versão registrada, não um binário antigo de verdade; e o caminho
-  do bootstrapper do WebView2 (baixar o runtime) não é exercitado —
-  exigiria remover o runtime do runner. O smoke registra a versão
-  do runtime presente (≥ mínimo) antes/depois e prova que a
-  instalação com ele presente não o altera.
-
+- **Sem smoke no CI** (desde a v2.39.0, decisão do Rafael):
+  o CI roda os testes, compila o instalador NSIS (bundle de
+  teste em push/PR e o da release em tag), assina e confere
+  a release antes de promover — mas **não instala nem abre
+  o app no runner**, e o updater ponta a ponta também não
+  roda mais lá. Limite honesto: compilar verde não prova
+  que o app abre. Os scripts `.github/scripts/smoke-*.ps1`
+  continuam no repo para rodar manualmente no Windows
+  quando quiser essa prova.
 ## Limites honestos
 
 - **PTT de mouse é só no Windows** (hook `WH_MOUSE_LL`); fora dele, só

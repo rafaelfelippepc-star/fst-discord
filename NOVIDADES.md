@@ -6,6 +6,12 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.39.0
+
+- Processo de publicação simplificado: as atualizações
+  voltam a sair direto, sem o teste automático do
+  instalador/atualizador que vinha travando as releases.
+
 ## v2.38.9
 
 - Correções internas no teste automático do instalador e no

@@ -10,10 +10,13 @@
 //     lint Node/PowerShell/shell, YAML, copia CRLF)
 //   --rapido: sem integracao nem build release
 // O que SO roda no Windows/GitHub (declarado no fim, nunca
-// fingido): bundle NSIS, smoke do instalador, smoke do
-// updater E2E, cargo test MSVC, docker/coturn do CI,
-// assinar/promover release. Ferramenta ausente aqui (pwsh,
-// shellcheck) vira AVISO nomeado, nao silencio.
+// fingido): bundle NSIS, cargo test MSVC, docker/coturn do
+// CI, assinar/promover release. Smoke do instalador/updater
+// fora do CI desde a v2.39.0 (decisao do Rafael): abertura
+// do app nao e provada no CI nem aqui; os asserts estaticos
+// abaixo so guardam os scripts que ficaram no repo.
+// Ferramenta ausente aqui (pwsh, shellcheck) vira AVISO
+// nomeado, nao silencio.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -238,6 +241,14 @@ print("yaml ok")`,
   const desk = ler("desktop/src-tauri/src/main.rs");
   const conf = ler("desktop/src-tauri/tauri.conf.json");
   const problemas = [];
+  // v2.39.0: smoke fora do CI -- workflow nao pode voltar a
+  // chamar os scripts nem subir artefato de diagnostico.
+  for (const proibido of ["smoke-instalador.ps1",
+      "smoke-updater-e2e.ps1", "Smoke do",
+      "smoke-fst-diagnostico", "upload-artifact"]) {
+    if (wf.includes(proibido))
+      problemas.push(`workflow voltou a ter smoke: ${proibido}`);
+  }
   for (const [nome, codigo] of [["smoke", smoke],
       ["e2e", e2e]]) {
     if (/= \$reg\.InstallLocation\s*$/m.test(codigo))
@@ -411,8 +422,9 @@ if (avisos.length && !permitirAvisos) {
     "nao e verde)");
 }
 console.log("SO no Windows/GitHub (nao provado aqui): bundle " +
-  "NSIS, smoke do instalador, smoke do updater E2E, cargo " +
-  "test MSVC, docker/coturn do CI, assinar/promover.");
+  "NSIS, cargo test MSVC, docker/coturn do CI, " +
+  "assinar/promover. Sem smoke no CI desde a v2.39.0: " +
+  "abertura do app nao e provada no CI.");
 if (falhas.length) {
   console.log(`FALHOU: ${falhas.join("; ")}`);
   process.exit(1);
