@@ -410,10 +410,13 @@ if [ "$LAN_ABERTA" = "1" ]; then
 fi
 echo "  Deixe este terminal aberto. Encerrar: Ctrl+C"
 echo "=================================================="
-if command -v xdg-open >/dev/null 2>&1; then
-  xdg-open "http://${HEALTH_HOSTS%% *}:$PORTA" >/dev/null 2>&1 || true
-elif command -v open >/dev/null 2>&1; then
-  open "http://${HEALTH_HOSTS%% *}:$PORTA" >/dev/null 2>&1 || true
+# 2.40.4: navegador so com FST_ABRIR_NAVEGADOR=1 (cliente e o app)
+if [ "${FST_ABRIR_NAVEGADOR:-}" = "1" ]; then
+  if command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "http://${HEALTH_HOSTS%% *}:$PORTA" >/dev/null 2>&1 || true
+  elif command -v open >/dev/null 2>&1; then
+    open "http://${HEALTH_HOSTS%% *}:$PORTA" >/dev/null 2>&1 || true
+  fi
 fi
 
 wait "$pid_servidor"

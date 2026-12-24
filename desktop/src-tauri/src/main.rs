@@ -13513,11 +13513,12 @@ fn verificar_atualizacao(app: AppHandle, manual: bool) {
 /// Botão "Verificar atualização" (Sobre/configurações):
 /// assíncrono de propósito — a promessa no cliente só
 /// resolve quando a verificação e o diálogo terminam.
-/// Pos-2.37.0 itens 9/30: quem chama da PAGINA do servidor
-/// nao e "manual" — pagina (mesmo a salva) nao traz janela
-/// p/ frente, nao fura o "Depois" de 4h nem o adiamento em
-/// voz, e tem orcamento proprio de checks (1/10 min); so a
-/// tela local do app (configuracoes) e manual de verdade.
+/// Pos-2.37.0 itens 9/30: invoke programatico da PAGINA do
+/// servidor nao e "manual" (orcamento proprio 1/10 min, nao
+/// fura "Depois"/adiamento). 2.40.4: clique de verdade no
+/// Sobre E manual igual a bandeja/tela local — gesto confiado
+/// recente (shim isTrusted + registro explicito do botao)
+/// promove a verificacao e o dialogo de instalar aparece.
 /// Devolve o codigo de status honesto (StatusVerificacao),
 /// nao bool: rate-limit/falha/pendente/adiada sao coisas
 /// diferentes na tela.
@@ -13539,6 +13540,14 @@ async fn verificar_atualizacao_agora(
         return Ok(StatusVerificacao::Falha.codigo().into());
     }
     renovar_prova_voz();
+    if gesto_recente() {
+        if !comando_rate_ok("verificar_atualizacao_manual", 5000) {
+            return Ok(
+                StatusVerificacao::RateLimitCurto.codigo().into());
+        }
+        let status = executar_verificacao_atualizacao(app, true).await;
+        return Ok(status.codigo().into());
+    }
     // Orcamento da pagina (item 9 + 12): check de rede da
     // pagina no maximo 1/10 min, alem do balde global.
     if !orcamento_pagina_ok(10.0)

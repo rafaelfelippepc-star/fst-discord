@@ -6,6 +6,26 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.4
+
+- A bolinha de ping ao lado do nome na sala não estica mais
+  virando um oval verde: ela volta a ser uma bolinha.
+- Quando a pessoa para a transmissão, a tela congelada some
+  do palco em vez de ficar parada com botão Parar.
+- Quem assiste ganha o controle de volume da transmissão
+  direto no quadro, sem precisar abrir o menu.
+- Verificar atualização pelo Sobre agora mostra o aviso de
+  instalar igual ao menu da bandeja, em vez de só responder
+  um texto e respeitar adiamento.
+- Ligar o servidor não abre mais uma aba do navegador junto:
+  o cliente é o aplicativo. Quem quiser a aba define
+  FST_ABRIR_NAVEGADOR=1.
+- Aviso de eco corrigido: com áudio do sistema, a voz da
+  sala pode voltar como eco mesmo de fone e mesmo
+  compartilhando só a janela do jogo, porque o Windows
+  captura o som do PC inteiro. Compartilhar uma aba do
+  navegador não tem esse problema.
+
 ## v2.40.3
 
 - A foto de perfil volta a aparecer embaixo, no painel do

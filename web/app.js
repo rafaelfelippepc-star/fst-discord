@@ -2452,10 +2452,18 @@ function watchListsFor(users, myId, roomId, notWatchingKeys, afkMuted) {
 function canHearSoundboard({ enabled, volume, deafened, afkMuted }) {
   return !!(enabled && Number(volume) > 0 && !deafened && !afkMuted);
 }
-// Aviso de eco ao compartilhar tela com áudio do sistema (item 36).
-function screenEchoWarning(hasSystemAudio) {
+// Aviso de eco ao compartilhar com áudio (item 36; verificado
+// 2.40.4): aba do navegador captura só o áudio daquela aba, mas
+// janela/monitor no Windows captura o áudio do SISTEMA inteiro
+// (loopback digital) — inclui a voz da sala saindo no seu PC,
+// mesmo de fone e mesmo compartilhando só a janela do jogo. Não
+// há API web p/ excluir o FST dessa captura; as saídas reais são
+// desligar o áudio da tela, compartilhar uma aba, ou ouvir a sala
+// num aparelho de saída diferente do padrão capturado.
+function screenEchoWarning(hasSystemAudio, displaySurface) {
   if (!hasSystemAudio) return "";
-  return "⚠️ Áudio do sistema ligado: se a tela/janela compartilhada tiver a voz da sala (ou o som sair na caixinha), a transmissão pode capturar a voz da galera e devolver eco. Use fone ou compartilhe só a janela do jogo/vídeo.";
+  if (displaySurface === "browser") return "";
+  return "⚠️ Áudio do sistema ligado: no Windows ele captura o som do PC inteiro, incluindo a voz da sala — mesmo de fone e mesmo compartilhando só a janela do jogo — e devolve eco para quem assiste. Para evitar: desligue o áudio da tela, compartilhe uma aba do navegador, ou ouça a sala num aparelho de saída diferente do padrão.";
 }
 // Card de castigos do painel (item 16): o servidor manda
 // active_timeouts; o nome antigo (timeouts) é só reserva.
@@ -4343,7 +4351,7 @@ function dmCallRingingPlan(msg = {}, call = {}, cancelledClientIds = []) {
 // quadro de quem assiste tela+câmera sumia (stream velho virava
 // "desconhecido"). Se o anúncio diz que há câmera/tela mas nenhum
 // stream vivo tem aquele id, o anterior vivo continua sendo ele.
-function classifyRemoteVideoStreams(videos, streamKinds, prev = {}) {
+function classifyRemoteVideoStreams(videos, streamKinds, prev = {}, opts = {}) {
   const kinds = streamKinds || {};
   const alive = (videos || []).filter((v) => v && v.id && v.alive);
   let camId = null, screenId = null;
@@ -4365,6 +4373,13 @@ function classifyRemoteVideoStreams(videos, streamKinds, prev = {}) {
   if (!camId) camId = keepPrev(prev.camId, "camera");
   if (!screenId && screenId !== prev.screenId)
     screenId = keepPrev(prev.screenId, "screen");
+  // 2.40.4: anúncio recebido e stream fora dele = transmissão que
+  // acabou. removeTrack do outro lado só MUDA a trilha remota
+  // (readyState segue "live", quadro congelado), nunca encerra:
+  // sem isto ela virava "desconhecida" e o palco a reexibia como
+  // câmera congelada com botão Parar. Antes do 1º anúncio, o
+  // desconhecido continua guardado (pode ser a live chegando).
+  if (opts.announced) unknownIds.length = 0;
   return { camId, screenId, unknownIds };
 }
 // Etapa B (28): qualidade de tela pedida x a que a captura entrega
@@ -17133,7 +17148,8 @@ function reclassifyRemoteStreams(peer) {
   for (const s of videos) if (!byId.has(s.id)) byId.set(s.id, s);
   const classified = classifyRemoteVideoStreams(
     [...byId.values()].map((s) => ({ id: s.id, alive: aliveVideo(s) })),
-    peer.streamKinds, { camId: prevCamId, screenId: prevScreenId });
+    peer.streamKinds, { camId: prevCamId, screenId: prevScreenId },
+    { announced: peer.streamsAnnounced });
   peer.remote.camStream = byId.get(classified.camId) || null;
   peer.remote.screenStream = byId.get(classified.screenId) || null;
   peer.remote.unknownVideo = classified.unknownIds
@@ -17142,11 +17158,17 @@ function reclassifyRemoteStreams(peer) {
   if (peer.remote.camStream) layout.pendingCameraWatch.delete(peer.id);
   const audios = [peer.remote.micStream, peer.remote.screenAudioStream,
     ...(peer.remote.unknownAudio || [])].filter(Boolean);
+  const prevScreenAudioId = peer.remote.screenAudioStream &&
+    peer.remote.screenAudioStream.id;
   peer.remote.micStream = null; peer.remote.screenAudioStream = null;
   peer.remote.unknownAudio = [];
   for (const s of audios) {
     if (!aliveAudio(s)) continue;
     const kind = peer.streamKinds[s.id];
+    // 2.40.4 (irmão do vídeo): áudio da tela que acabou não vira
+    // microfone — a trilha remota só fica muda e o anúncio novo
+    // não traz mais o id dela como tela.
+    if (s.id === prevScreenAudioId && kind !== "screen") continue;
     if (kind === "screen") {
       peer.remote.screenAudioStream = s;
       attachAudio(peer, "screen", s);
@@ -17159,6 +17181,22 @@ function reclassifyRemoteStreams(peer) {
     } else {
       peer.remote.unknownAudio.push(s);
     }
+  }
+  if (!peer.remote.screenAudioStream) detachAudio(peer, "screen");
+  if (!peer.remote.micStream) detachAudio(peer, "mic");
+}
+function detachAudio(peer, which) {
+  const key = which === "screen" ? "screenAudioEl" : "audioEl";
+  const el = peer[key];
+  if (el && el.srcObject) {
+    try { el.pause(); } catch {}
+    el.srcObject = null;
+  }
+  const g = peer.gainNodes && peer.gainNodes[which];
+  if (g) {
+    try { g.source.disconnect(); } catch {}
+    try { g.gain.disconnect(); } catch {}
+    peer.gainNodes[which] = null;
   }
 }
 
@@ -17631,6 +17669,10 @@ async function toggleScreen() {
   let stream;
   try {
     stream = await navigator.mediaDevices.getDisplayMedia({
+      // 2.40.4: a própria aba do FST fora do seletor (compartilhar
+      // ela capturaria a voz da sala direto); onde o navegador não
+      // conhece a opção, ela é ignorada.
+      selfBrowserSurface: "exclude",
       video: {
         width: { ideal: preset.width, max: preset.width },
         height: { ideal: preset.height, max: preset.height },
@@ -17669,7 +17711,8 @@ async function toggleScreen() {
   toast(`Transmitindo tela em ${$("screen-quality").value.replace("p", "p · ")}fps. Só recebe o vídeo quem clicar Assistir (a sala vê a prévia); cada espectador consome seu upload. ` +
     screenBarHint(), 9000);
   const echoWarning = screenEchoWarning(
-    voice.screenStream.getAudioTracks().length > 0);
+    voice.screenStream.getAudioTracks().length > 0,
+    vtrack.getSettings ? vtrack.getSettings().displaySurface : "");
   // depois do toast de início (9s, com a dica da barrinha)
   if (echoWarning) setTimeout(() => toast(echoWarning, 9000), 9500);
 }
@@ -17874,7 +17917,11 @@ function renderVoiceTiles() {
         layout.notWatching.add(`${t.peerId}:cam:pending`);
       }
     }
-    if (!hasVideo && t.unknown) addVideo(t.unknown, "cam", "📹", "câmera");
+    // 2.40.4: desconhecido só vira quadro se a presença diz que a
+    // pessoa transmite; sem presença é resíduo de live encerrada
+    // (trilha muda, quadro congelado) e o quadro volta p/ avatar.
+    if (!hasVideo && t.unknown && (t.presenceScreen || t.presenceCamera))
+      addVideo(t.unknown, "cam", "📹", "câmera");
     if (!hasVideo) cards.push({ ...t, stream: null, kind: "avatar", key: `${t.peerId}:avatar` });
   }
 
@@ -18038,9 +18085,13 @@ function createTileEl(c, shape, shapeKey) {
     ? `<span class="live-badge" title="Transmissão de tela ao vivo">AO VIVO <span class="viewers" title="Espectadores"></span></span>
        <span class="bitrate-note hidden"></span>`
     : shape === "video" ? `<span class="tile-badge">${escapeHtml(c.badge)}</span>` : "";
-  // item 5: pílula só nome + parar (quando há) + ⋯ — volumes,
-  // diagnóstico e tela cheia moram no menu da pessoa (.tile-menu)
-  const foot = `<div class="tile-foot"><button type="button" class="tname" tabindex="-1" aria-haspopup="menu" aria-label="Opções de ${escapeHtml(c.name)}"></button>${
+  // item 5: pílula nome + parar + ⋯; diagnóstico/tela cheia no
+  // menu. 2.40.4: volume da transmissão visível no quadro de
+  // quem assiste (antes só escondido no ⋯), mesmo ajuste do menu.
+  const volHtml = shape === "video" && c.kind === "screen" && !c.isMe
+    ? `<label class="screen-volume-control" title="Volume da transmissão de ${escapeHtml(c.name)} (só para você)">${icon("vol", "ic-inline")}<input type="range" min="0" max="200" step="5" value="${screenVolumeFor(c.peerId)}" data-screen-volume data-unit="%" tabindex="-1" aria-label="Volume da transmissão de ${escapeHtml(c.name)}" aria-valuetext="${screenVolumeFor(c.peerId)}%"><b data-screen-volume-label>${screenVolumeFor(c.peerId)}%</b></label>`
+    : "";
+  const foot = `<div class="tile-foot"><button type="button" class="tname" tabindex="-1" aria-haspopup="menu" aria-label="Opções de ${escapeHtml(c.name)}"></button>${volHtml}${
     shape === "video" && !c.isMe
       ? `<button class="watch-btn" tabindex="-1" data-unwatch title="Parar de assistir (só para você; dá para reabrir)" aria-label="Parar de assistir ${escapeHtml(c.name)}">${icon("stop", "ic-inline")} Parar</button>` : ""
   }${
@@ -18144,6 +18195,12 @@ function createTileEl(c, shape, shapeKey) {
     updateLayout();
     renderVoiceTiles();
   });
+  const screenVol = el.querySelector("[data-screen-volume]");
+  if (screenVol) screenVol.addEventListener("input", () => {
+    setScreenVolume(el.dataset.peer, clampUserVolume(screenVol.value));
+    const lbl = el.querySelector("[data-screen-volume-label]");
+    if (lbl) lbl.textContent = clampUserVolume(screenVol.value) + "%";
+  });
   const stopBtn = el.querySelector("[data-stop-live]");
   if (stopBtn) stopBtn.addEventListener("click", () => stopScreen(true));
   const openMenuFrom = (anchor) => {
@@ -18233,6 +18290,14 @@ function updateTileEl(el, c, shape) {
     // Assistir e o rótulo continuam dizendo que está transmitindo)
     const liveBadge = el.querySelector(".live-badge");
     if (liveBadge) liveBadge.classList.toggle("hidden", !fresh);
+  }
+  const screenVol = el.querySelector("[data-screen-volume]");
+  if (screenVol && document.activeElement !== screenVol) {
+    const v = screenVolumeFor(c.peerId);
+    if (Number(screenVol.value) !== v) screenVol.value = String(v);
+    screenVol.setAttribute("aria-valuetext", v + "%");
+    const lbl = el.querySelector("[data-screen-volume-label]");
+    if (lbl && lbl.textContent !== v + "%") lbl.textContent = v + "%";
   }
   const viewers = el.querySelector(".live-badge .viewers");
   if (viewers) viewers.innerHTML =
@@ -19664,8 +19729,13 @@ function montarNavConfiguracoesInner(scroll) {
         checkBtn.disabled = true;
         st.textContent = "Verificando…";
         try {
-          // o comando responde um código de estado honesto (item 30):
-          // página não é clique manual do app, respeita adiamento/Depois
+          // 2.40.4: registra o clique ANTES (sem corrida com o
+          // shim) p/ o app tratar como verificação manual igual
+          // à bandeja e mostrar o diálogo de instalar; o comando
+          // responde um código de estado honesto (item 30).
+          await inv("registrar_gesto_usuario", {
+            intencaoDownload: false, longa: false,
+          }).catch(() => {});
           const estado = await inv("verificar_atualizacao_agora");
           st.textContent = {
             "ja-aberta": "Já tem uma verificação aberta — feche o aviso para verificar de novo.",

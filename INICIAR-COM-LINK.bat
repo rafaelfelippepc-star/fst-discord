@@ -696,7 +696,9 @@ rem fecha-parentese dos Ticks fechava o bloco no meio e o resto da
 rem linha vazava como comando do cmd ("foi inesperado").
 if defined VIGIA_SUBIDA_PID call :mata_vigia_subida
 
-start "" "http://localhost:%PORTA%"
+rem 2.40.4: o cliente e o app de PC; navegador so se pedir
+rem explicitamente (FST_ABRIR_NAVEGADOR=1), senao sobra aba.
+if "%FST_ABRIR_NAVEGADOR%"=="1" start "" "http://localhost:%PORTA%"
 
 rem --- supervisiona: servidor morreu = encerra o tunel junto ---
 set "TUNEL_AVISADO=0"

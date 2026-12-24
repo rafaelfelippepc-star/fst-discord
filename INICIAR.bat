@@ -287,7 +287,11 @@ rem parecido de outro servico abria o navegador. Agora o corpo
 rem inteiro e comparado com -ceq, igual ao INICIAR-COM-LINK.bat,
 rem no endereco do bind (item 12). --noproxy: health local
 rem nunca vai pelo proxy do ambiente.
+rem 2.40.4: navegador so com FST_ABRIR_NAVEGADOR=1 (o cliente
+rem e o app de PC; abrir aba junto so sobrava janela).
+if not "%FST_ABRIR_NAVEGADOR%"=="1" goto sem_navegador_inicio
 start "" /min powershell -NoProfile -Command "for ($i=0; $i -lt 30; $i++) { try { $c=& curl.exe -q -fs --noproxy '*' --connect-timeout 2 --max-time 2 'http://!HEALTH_HOST!:%FST_PORT%/api/health' 2>$null; if ($LASTEXITCODE -eq 0 -and ([string]$c).Trim() -ceq ('{' + [char]34 + 'status' + [char]34 + ':' + [char]34 + 'ok' + [char]34 + '}')) { Start-Process 'http://!HEALTH_HOST!:%FST_PORT%'; break } } catch { }; Start-Sleep -Seconds 2 }"
+:sem_navegador_inicio
 target\release\fst.exe
 set "CODIGO_SAIDA=%ERRORLEVEL%"
 

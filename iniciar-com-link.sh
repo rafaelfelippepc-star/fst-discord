@@ -322,7 +322,8 @@ conferir_trava_ligacao() {
 }
 
 abrir_navegador() {
-  [ "${FST_LINK_SEM_NAVEGADOR:-}" = "1" ] && return 0
+  # 2.40.4: opt-in igual aos outros lancadores (cliente e o app)
+  [ "${FST_ABRIR_NAVEGADOR:-}" = "1" ] || return 0
   if command -v xdg-open >/dev/null 2>&1; then
     xdg-open "$1" >/dev/null 2>&1 || true
   elif command -v open >/dev/null 2>&1; then

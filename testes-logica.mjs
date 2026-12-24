@@ -7527,5 +7527,63 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     norm402("NOVIDADES.md").includes("## v2.40.2"));
 }
 
+// v2.40.4: ping oval, tela congelada apos parar, volume visivel
+// da transmissao e aviso de eco correto por superficie.
+{
+  const norm404 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const app404 = norm404("web/app.js");
+  const css404 = norm404("web/style.css");
+  // parar a tela: anuncio sem tela + trilha remota muda ("live")
+  const clsStop = classifyRemoteVideoStreams(
+    [{ id: "tela", alive: true }], {},
+    { camId: null, screenId: "tela" }, { announced: true });
+  const clsPre = classifyRemoteVideoStreams(
+    [{ id: "tela", alive: true }], {},
+    { camId: null, screenId: null }, { announced: false });
+  const clsCamStop = classifyRemoteVideoStreams(
+    [{ id: "cam", alive: true }, { id: "tela", alive: true }],
+    { tela: "screen" }, { camId: "cam", screenId: "tela" },
+    { announced: true });
+  check("v2.40.4 tela parada nao vira quadro congelado",
+    clsStop.screenId === null && clsStop.unknownIds.length === 0 &&
+    clsPre.unknownIds.join() === "tela" &&
+    clsCamStop.screenId === "tela" && clsCamStop.camId === null &&
+    clsCamStop.unknownIds.length === 0 &&
+    app404.includes("t.presenceScreen || t.presenceCamera") &&
+    app404.includes("prevScreenAudioId") &&
+    app404.includes("detachAudio(peer, \"screen\")"));
+  check("v2.40.4 bolinha de ping nao estica no ocupante",
+    css404.includes(":not(.quality-dot)") &&
+    css404.includes(".occupant > .quality-dot { flex: 0 0 9px;") &&
+    !css404.includes(
+      ".occupant > span:not(.occ-icons):not(.occ-ice-warn) {"));
+  check("v2.40.4 volume da transmissao visivel p/ quem assiste",
+    app404.includes("data-screen-volume") &&
+    app404.includes("screen-volume-control") &&
+    app404.includes("setScreenVolume(el.dataset.peer") &&
+    css404.includes(".tile-foot .screen-volume-control"));
+  check("v2.40.4 eco: sistema inteiro x aba, sem promessa falsa",
+    screenEchoWarning(true, "monitor").includes("PC inteiro") &&
+    screenEchoWarning(true, "window").includes("mesmo de fone") &&
+    screenEchoWarning(true, "browser") === "" &&
+    screenEchoWarning(false, "monitor") === "" &&
+    app404.includes('selfBrowserSurface: "exclude"') &&
+    app404.includes("displaySurface"));
+  const desk404 = norm404("desktop/src-tauri/src/main.rs");
+  check("v2.40.4 Sobre verifica manual igual a bandeja",
+    desk404.includes("if gesto_recente() {") &&
+    desk404.includes(
+      "executar_verificacao_atualizacao(app, true).await") &&
+    app404.includes('inv("registrar_gesto_usuario"'));
+  const lanc404 = ["INICIAR.bat", "INICIAR-COM-LINK.bat",
+    "iniciar.sh", "iniciar-com-link.sh"].map(norm404);
+  check("v2.40.4 lancador nao abre navegador sem opt-in",
+    lanc404.every((b) => b.includes("FST_ABRIR_NAVEGADOR")) &&
+    !lanc404[1].includes('\nstart "" "http://localhost:%PORTA%"'));
+  check("v2.40.4 novidades presentes",
+    norm404("NOVIDADES.md").includes("## v2.40.4"));
+}
+
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);
