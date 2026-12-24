@@ -678,7 +678,10 @@ jobs:
     needs: preparar
     if: needs.preparar.outputs.rodar == 'true'
     runs-on: windows-2022
-    timeout-minutes: 120
+    # 180: bundle+smoke instalador+E2E somam ate 135 nos
+    # tetos de passo; 120 matava o job no meio do E2E sem
+    # diagnostico (auditoria pos-2.38.4).
+    timeout-minutes: 180
     steps:
       # Pos-2.21.2 item 6: workflow_dispatch testa a TAG do input
       # (a que compilar/assinar publicam), nao a branch escolhida
@@ -1368,7 +1371,10 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: [testes, testes-linux, docker-nuvem, coturn-flags]
     runs-on: windows-2022
-    timeout-minutes: 120
+    # 180: bundle+smoke instalador+E2E somam ate 135 nos
+    # tetos de passo; 120 matava o job no meio do E2E sem
+    # diagnostico (auditoria pos-2.38.4).
+    timeout-minutes: 180
     permissions:
       contents: write
     outputs:

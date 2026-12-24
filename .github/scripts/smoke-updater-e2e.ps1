@@ -132,14 +132,17 @@ function Falhar([string]$Mensagem) {
   throw "Smoke updater E2E: $Mensagem"
 }
 function Registro-FST {
-  foreach ($hive in 'HKCU:', 'HKLM:') {
+  foreach ($hive in 'HKCU:', 'HKLM:',
+      'HKLM:\Software\WOW6432Node') {
+    $base = if ($hive -like '*WOW6432Node') { $hive }
+      else { "$hive\Software" }
     $chaves = Get-ChildItem `
-      "$hive\Software\Microsoft\Windows\CurrentVersion\Uninstall" `
+      "$base\Microsoft\Windows\CurrentVersion\Uninstall" `
       -ErrorAction SilentlyContinue
     foreach ($chave in $chaves) {
       $reg = Get-ItemProperty $chave.PSPath `
         -ErrorAction SilentlyContinue
-      if ($reg -and $reg.DisplayName -eq 'FST') { return $reg }
+      if ($reg -and $reg.DisplayName -match '^FST(\s|$)') { return $reg }
     }
   }
   return $null
@@ -167,13 +170,9 @@ function Matar-AppE2E {
       } catch { $false }
     })
   foreach ($proc in $procs) {
-    $filhos = @(Get-CimInstance Win32_Process `
-      -Filter "ParentProcessId = $($proc.Id)" `
-      -ErrorAction SilentlyContinue)
-    foreach ($filho in $filhos) {
-      Stop-Process -Id $filho.ProcessId -Force `
-        -ErrorAction SilentlyContinue
-    }
+    # Arvore inteira (neto WebView2 segura arquivo); igual
+    # ao Matar-Arvore do smoke do instalador.
+    & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null
     Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
   }
 }
@@ -367,7 +366,11 @@ http.createServer((req, res) => {
   if (-not $reg -or $reg.DisplayVersion -ne $Versao) {
     Falhar "variante A instalada com DisplayVersion $($reg.DisplayVersion), esperado $Versao"
   }
-  $script:PastaInstalacao = $reg.InstallLocation
+  # InstallLocation do NSIS vem ENTRE ASPAS (tag v2.38.1
+  # #134 no outro smoke; irmao aqui achado na auditoria
+  # pos-2.38.4: sem tirar as aspas o Get-ChildItem morria
+  # e a limpeza nao desinstalava a variante A).
+  $script:PastaInstalacao = ([string]$reg.InstallLocation).Trim().Trim('"')
   $exe = @(Get-ChildItem $script:PastaInstalacao -Filter '*.exe' |
     Where-Object { $_.Name -notlike 'uninstall*' })[0].FullName
   Write-Host "Smoke E2E: variante A v$Versao instalada; abrindo (endpoint local 127.0.0.1:$porta)..."
@@ -380,7 +383,9 @@ http.createServer((req, res) => {
   # janela visivel e dispara a pendente).
   Add-Type -AssemblyName UIAutomationClient
   Add-Type -AssemblyName UIAutomationTypes
-  $prazoDialogo = (Get-Date).AddSeconds(420)
+  # 600s: check adiado (janela fora de foco) + minimo de
+  # 5 min entre checks pode empurrar o dialogo p/ ~5-6 min.
+  $prazoDialogo = (Get-Date).AddSeconds(600)
   $ultimoEstimulo = Get-Date
   $clicou = $false
   while ((Get-Date) -lt $prazoDialogo) {
@@ -430,7 +435,7 @@ http.createServer((req, res) => {
     Start-Sleep -Milliseconds 900
   }
   if (-not $clicou) {
-    Falhar 'dialogo de atualizacao nao apareceu/clicou em 420s (ver log no diagnostico)'
+    Falhar 'dialogo de atualizacao nao apareceu/clicou em 600s (ver log no diagnostico)'
   }
 
   # Download + instalacao + relancamento: prova pelo log do
@@ -482,8 +487,9 @@ http.createServer((req, res) => {
     }
     Write-Host "::group::Smoke updater E2E diagnostico"
     Write-Host $_.Exception.Message
-    if (Test-Path $ArquivoLog) {
-      Get-Content $ArquivoLog -Tail 60 |
+    $logDiag = Ler-Log
+    if ($logDiag) {
+      ($logDiag -split "`n" | Select-Object -Last 60) |
         ForEach-Object { Write-Host $_ }
     }
     Write-Host '::endgroup::'
@@ -507,8 +513,8 @@ http.createServer((req, res) => {
         [void]$des.WaitForExit(120000)
         $prazoLimpeza = (Get-Date).AddSeconds(60)
         while ((Get-Date) -lt $prazoLimpeza -and
-            (Test-Path (Join-Path $script:PastaInstalacao `
-              'fst-desktop.exe'))) {
+            ((Test-Path (Join-Path $script:PastaInstalacao `
+              'fst-desktop.exe')) -or (Registro-FST))) {
           Start-Sleep -Milliseconds 500
         }
       }

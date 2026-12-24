@@ -7281,6 +7281,31 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     smoke238.includes("Desinstalar|Uninstall") &&
     !smoke238.includes('"_?=') &&
     !e2e238.includes('"_?='));
+  // Prevencao pos-2.38.4 (auditoria cenarios nunca
+  // rodados + conferir local): E2E tinha o MESMO
+  // InstallLocation com aspas da tag 2.38.1 (morte certa
+  // no primeiro E2E), downgrade interativo nunca clicava
+  // o desinstalador filho (120s queimados), prazo do
+  // dialogo curto p/ check adiado, timeouts de job
+  // menores que a soma dos passos, e o conferir local
+  // dava verde com aviso (lint PowerShell sem rodar).
+  const wfPrev238 = norm238(".github/workflows/publicar-app.yml");
+  check("pos-2.38.4 prevencao E2E aspas+interativo+conferir fail-closed",
+    e2e238.includes("([string]$reg.InstallLocation).Trim().Trim") &&
+    !/= \$reg\.InstallLocation\s*$/m.test(e2e238) &&
+    e2e238.includes("AddSeconds(600)") &&
+    e2e238.includes("WOW6432Node") &&
+    e2e238.includes("taskkill.exe /PID") &&
+    smoke238.includes("IsOffscreen") &&
+    smoke238.includes("$porTitulo") &&
+    (wfPrev238.match(/timeout-minutes: 180/g) || []).length >= 2 &&
+    ciLocal.includes("--permitir-avisos") &&
+    ciLocal.includes("avisos sem --permitir-avisos") &&
+    ciLocal.includes("asserts estaticos dos smoke") &&
+    ciLocal.includes("web/rnnoise-worklet.js") &&
+    ciLocal.includes("blocos pwsh inline") &&
+    ciLocal.includes("cargo check servidor alvo Windows") &&
+    ciLocal.includes("npm ci --dry-run"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

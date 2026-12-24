@@ -263,7 +263,10 @@ function Mostrar-Log {
   foreach ($arq in $ArquivoLogAntigo, $ArquivoLog) {
     if (Test-Path $arq) {
       Write-Host "--- $arq (ultimas 60 linhas) ---"
-      Get-Content $arq -Tail 60 -ErrorAction SilentlyContinue |
+      # Leitura compartilhada (FileShare Delete): nem o
+      # diagnostico bloqueia a rotacao do log do app.
+      ((Ler-ArquivoCompartilhado $arq) -split "`n" |
+        Select-Object -Last 60) |
         ForEach-Object { Write-Host $_ }
       Write-Host '--- fim do log ---'
     }
@@ -984,16 +987,21 @@ function Tentar-DowngradeInterativo {
         $proc.Id)
       $janelas = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
         [System.Windows.Automation.TreeScope]::Children, $condicao)
-      if ($janelas.Count -eq 0) {
-        # NSIS pode relancar como processo filho: procura a
-        # janela do instalador pelo titulo (nunca a do app).
-        $todas = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
-          [System.Windows.Automation.TreeScope]::Children,
-          [System.Windows.Automation.Condition]::TrueCondition)
-        $janelas = @($todas | Where-Object {
-          $_.Current.Name -match 'FST' -and
-          $_.Current.Name -ne 'FST - Discord caseiro' })
-      }
+      # NSIS relanca como filho e o downgrade interativo
+      # chama o DESINSTALADOR interativo como outro processo
+      # escondendo a propria janela (auditoria pos-2.38.4:
+      # buscar titulo so com Count 0 nunca achava a janela
+      # de confirmacao e queimava os 120s sempre). Mescla
+      # sempre: janelas do PID + janelas FST visiveis de
+      # qualquer PID (nunca a do app, nunca offscreen).
+      $todas = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+        [System.Windows.Automation.TreeScope]::Children,
+        [System.Windows.Automation.Condition]::TrueCondition)
+      $porTitulo = @($todas | Where-Object {
+        $_.Current.Name -match 'FST' -and
+        $_.Current.Name -ne 'FST - Discord caseiro' -and
+        -not $_.Current.IsOffscreen })
+      $janelas = @($janelas) + $porTitulo
       $clicou = $false
       foreach ($janela in $janelas) {
         $botoes = $janela.FindAll(
