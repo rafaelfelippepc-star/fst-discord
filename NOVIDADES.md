@@ -6,7 +6,7 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
-## v2.38.6
+## v2.38.7
 
 - Correções internas no teste automático do instalador e no
   "iniciar com o Windows" (entrada sempre do seu usuário),

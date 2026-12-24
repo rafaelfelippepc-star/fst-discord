@@ -7318,6 +7318,18 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     ciLocal.includes("blocos pwsh inline") &&
     ciLocal.includes("cargo check servidor alvo Windows") &&
     ciLocal.includes("npm ci --dry-run"));
+  // Tag 2.38.6 #149: smoke tardio de novo (16m20) e a API
+  // so mostrava exit 1 -- causa presa no artefato. Falhar
+  // vira anotacao ::error, instalacao espera estabilizar
+  // (pai NSIS x filho), residuo estavel falha nomeando.
+  check("pos-2.38.6 tag149 smoke anotacao+estavel+residuo",
+    smoke238.includes("::error title=Smoke instalador FST::") &&
+    e2e238.includes("::error title=Smoke updater E2E FST::") &&
+    smoke238.includes("instalacao nao estabilizou") &&
+    smoke238.includes("residuo estavel ha 45s") &&
+    smoke238.includes("-Force -File") &&
+    smoke238.includes("[char]0xF3") &&
+    smoke238.includes("levou "));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

@@ -129,6 +129,9 @@ public static class FstE2EWin32 {
 }
 
 function Falhar([string]$Mensagem) {
+  $esc = $Mensagem -replace '%', '%25' -replace "`r", '%0D' `
+    -replace "`n", '%0A'
+  Write-Host "::error title=Smoke updater E2E FST::$esc"
   throw "Smoke updater E2E: $Mensagem"
 }
 function Registro-FST {

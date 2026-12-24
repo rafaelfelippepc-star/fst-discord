@@ -276,6 +276,13 @@ function Mostrar-Log {
   }
 }
 function Falhar([string]$Mensagem) {
+  # 2.38.7: a causa sai como anotacao do GitHub (::error) --
+  # sem isto a API so mostrava "exit code 1" e o motivo ficava
+  # preso no artefato de diagnostico (login p/ baixar), rodada
+  # apos rodada sem nomear o cenario que falhou.
+  $esc = $Mensagem -replace '%', '%25' -replace "`r", '%0D' `
+    -replace "`n", '%0A'
+  Write-Host "::error title=Smoke instalador FST::$esc"
   Mostrar-Log
   throw "SMOKE FALHOU: $Mensagem"
 }
@@ -493,11 +500,11 @@ function Matar-App {
     } else {
       $quietoDesde = $null
       foreach ($proc in $procs) {
-        $filhos = @(Get-CimInstance Win32_Process `
-          -Filter "ParentProcessId = $($proc.Id)" -ErrorAction SilentlyContinue)
-        foreach ($filho in $filhos) {
-          Stop-Process -Id $filho.ProcessId -Force -ErrorAction SilentlyContinue
-        }
+        # 2.38.7: arvore inteira (WebView2/vigia filhos seguravam
+        # arquivo e o cenario seguinte falhava longe da causa).
+        try {
+          & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null
+        } catch { }
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
       }
     }
@@ -983,8 +990,37 @@ function Adulterar-DisplayVersion([string]$Valor) {
   Write-Host "Smoke: DisplayVersion adulterado p/ $Valor (simulacao de versao instalada)."
 }
 function Instalar-Silencioso([string[]]$Argumentos, [string]$Oque) {
+  $inicioInst = Get-Date
   $inst = Start-Process $Instalador -ArgumentList $Argumentos -PassThru
   Esperar-Processo $inst 240 $Oque
+  Write-Host "Smoke: $Oque levou $([int]((Get-Date) - $inicioInst).TotalSeconds)s."
+  # 2.38.7: o pai NSIS pode sair antes do filho terminar de
+  # gravar registro/exe (relancamento p/ temp/elevacao): conferir
+  # logo em seguida lia DisplayVersion adulterado/ausente e
+  # reprovava por corrida, longe da causa. Espera a instalacao
+  # ESTAVEL (registro na versao + exe presente, duas leituras
+  # iguais) antes de qualquer assert.
+  $prazo = (Get-Date).AddSeconds(120)
+  $estavel = 0
+  while ((Get-Date) -lt $prazo) {
+    $reg = Registro-Desinstalacao
+    if ($reg -and $reg.DisplayVersion -eq $Versao -and
+        $script:ExeApp -and (Test-Path $script:ExeApp)) {
+      $estavel++
+      if ($estavel -ge 2) { return }
+    } else {
+      # Primeira instalacao: ExeApp ainda nao conhecido; o
+      # Conferir-Instalado descobre. Estavel = registro certo.
+      if ($reg -and $reg.DisplayVersion -eq $Versao -and
+          -not $script:ExeApp) {
+        $estavel++
+        if ($estavel -ge 2) { return }
+      } else { $estavel = 0 }
+    }
+    Start-Sleep -Milliseconds 700
+  }
+  $reg = Registro-Desinstalacao
+  Falhar "${Oque}: instalacao nao estabilizou em 120s (DisplayVersion=$($reg.DisplayVersion), esperado $Versao)"
 }
 # Downgrade manual INTERATIVO (item 6): lanca o setup sem
 # /S e clica nos botoes via UI Automation. Devolve $true
@@ -1003,7 +1039,14 @@ function Tentar-DowngradeInterativo {
   $proc = $null
   $prazo = (Get-Date).AddSeconds(180)
   $ultimoProgresso = Get-Date
-  $preferidos = '^&?(Instalar|Install|Next|Concluir|Finish|Fechar|Close|Sim|Yes|OK|Reinstalar|Reinstall|Desinstalar|Uninstall|I Agree|Concordo|Aceito|Retry|Run anyway)\b'
+  # 2.38.7: o instalador e so PortugueseBR -- o botao Next
+  # do MUI e "Proximo" com acento; sem ele o interativo
+  # nunca clicava na pagina Welcome e queimava 45s sempre.
+  # Acentos via [char] (arquivo sem BOM, PS 5.1 mojibake).
+  $proximo = 'Pr' + [char]0xF3 + 'ximo'
+  $avancar = 'Avan' + [char]0xE7 + 'ar'
+  $preferidos = '^&?(Instalar|Install|Next|' + $proximo + '|' +
+    $avancar + '|Seguinte|Concluir|Finish|Fechar|Close|Sim|Yes|OK|Reinstalar|Reinstall|Desinstalar|Uninstall|I Agree|Concordo|Aceito|Retry|Run anyway)\b'
   try {
     $proc = Start-Process $Instalador -PassThru
     while ((Get-Date) -lt $prazo) {
@@ -1182,8 +1225,8 @@ function Limpeza-Local {
         # Sem _?= (2.38.4): copia temp apaga a pasta toda.
         $des = Start-Process $desinstalador -PassThru `
           -ArgumentList '/S'
-        [void]$des.WaitForExit(120000)
-        $prazoLimpeza = (Get-Date).AddSeconds(60)
+        [void]$des.WaitForExit(60000)
+        $prazoLimpeza = (Get-Date).AddSeconds(30)
         while ((Get-Date) -lt $prazoLimpeza -and
             (Test-Path (Join-Path $script:PastaInstalacao `
               'fst-desktop.exe'))) {
@@ -1432,15 +1475,36 @@ try {
   # 2.38.6: poll COMPLETO (incl. pasta vazia/ausente) --
   # assert de residuo logo apos poll parcial reprova por
   # corrida com o filho do desinstalador ainda apagando.
+  # 2.38.7: poll com assinatura estavel -- residuo que nao muda
+  # por 45s com o desinstalador ja fora nao vai sumir sozinho;
+  # falhar nomeando o residuo em vez de queimar 180s calado.
+  # Pasta vazia (so diretorios) nao e residuo.
   $prazo = (Get-Date).AddSeconds(180)
-  while ((Get-Date) -lt $prazo -and
-      ((Test-Path $script:ExeApp) -or (Registro-Desinstalacao) -or
-       @(Entradas-Autostart).Count -gt 0 -or
-       @($atalhosAntes | Where-Object {
-         Test-Path $_.Caminho }).Count -gt 0 -or
-       ((Test-Path $script:PastaInstalacao) -and
-        @(Get-ChildItem $script:PastaInstalacao -Recurse `
-          -Force -ErrorAction SilentlyContinue).Count -gt 0))) {
+  $assinatura = ''
+  $estavelDesde = Get-Date
+  while ((Get-Date) -lt $prazo) {
+    $arquivos = @()
+    if (Test-Path $script:PastaInstalacao) {
+      $arquivos = @(Get-ChildItem $script:PastaInstalacao -Recurse `
+        -Force -File -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.FullName })
+    }
+    $pendencias = @()
+    if (Test-Path $script:ExeApp) { $pendencias += 'exe' }
+    if (Registro-Desinstalacao) { $pendencias += 'registro' }
+    foreach ($e in @(Entradas-Autostart)) {
+      $pendencias += "autostart $($e.Hive)/$($e.Nome)=$($e.Comando)"
+    }
+    foreach ($a in @($atalhosAntes | Where-Object {
+        Test-Path $_.Caminho })) { $pendencias += "atalho $($a.Caminho)" }
+    foreach ($f in $arquivos) { $pendencias += "arquivo $f" }
+    if ($pendencias.Count -eq 0) { break }
+    $atual = $pendencias -join '|'
+    if ($atual -ne $assinatura) {
+      $assinatura = $atual; $estavelDesde = Get-Date
+    } elseif (((Get-Date) - $estavelDesde).TotalSeconds -gt 45) {
+      Falhar "desinstalar: residuo estavel ha 45s: $($pendencias -join '; ')"
+    }
     Start-Sleep -Milliseconds 500
   }
   if (Test-Path $script:ExeApp) { Falhar 'desinstalar: exe continua na pasta' }
@@ -1455,7 +1519,7 @@ try {
   }
   if (Test-Path $script:PastaInstalacao) {
     $residuo = @(Get-ChildItem $script:PastaInstalacao -Recurse `
-      -Force -ErrorAction SilentlyContinue)
+      -Force -File -ErrorAction SilentlyContinue)
     if ($residuo.Count -gt 0) {
       Falhar "desinstalar: residuo na pasta de instalacao ($($residuo.FullName -join '; '))"
     }
