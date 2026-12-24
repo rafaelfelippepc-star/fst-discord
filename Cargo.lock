@@ -441,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "fst"
-version = "2.40.8"
+version = "2.40.9"
 dependencies = [
  "aes-gcm",
  "argon2",

@@ -17,6 +17,7 @@ const api = new Function(
   " shortcutConflict, SOUND_PATTERNS, soundGate, foldText, searchMessages," +
   " highlightSnippet, countWatchers, validateUploadFile, formatBytes," +
   " statusLabel, EMOJI_CATEGORIES, SOUNDBOARD_SOUNDS, mungeOpusStereo," +
+  " normalizeCustomSounds, customSoundCheck, soundboardLabel," +
   " parseGlobalShortcut, createGlobalShortcutHandler," +
   " screenBitrateForWatchers, CAMERA_MAX_BITRATE_BPS, iceRestartDelayMs," +
   " ICE_RESTART_MAX_ATTEMPTS, normalizeBans, normalizeOwnerLog," +
@@ -88,7 +89,7 @@ const api = new Function(
   " restoreDestPlan, tooltipPlacement, pickTopModal," +
   " removedChannelIds, normalizeScreenQuality, typingLabel," +
   " normalizeSettings, voiceJoinRefusalMatches, dmCallRingingPlan," +
-  " classifyRemoteVideoStreams, screenQualityEffective," +
+  " classifyRemoteVideoStreams, screenQualityEffective, offerDecision, pendingWatchRecoveryPlan, gpuCodecOrder," +
   " signalQueuePlan, enterAttemptAllowed, enterClickPlan, trimUrlTail," +
   " requestNotificationPermissionSafe, safeMediaUrl, fullscreenPlan," +
   " MESSAGE_MEMORY_MAX, MESSAGE_DOM_MAX, MESSAGE_DOM_INITIAL," +
@@ -115,6 +116,7 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   SOUND_PATTERNS, soundGate, searchMessages, highlightSnippet, countWatchers,
   escapeHtml, validateUploadFile, formatBytes, statusLabel,
   EMOJI_CATEGORIES, SOUNDBOARD_SOUNDS, mungeOpusStereo,
+  normalizeCustomSounds, customSoundCheck, soundboardLabel,
   parseGlobalShortcut, createGlobalShortcutHandler,
   screenBitrateForWatchers, CAMERA_MAX_BITRATE_BPS, iceRestartDelayMs,
   ICE_RESTART_MAX_ATTEMPTS, normalizeBans, normalizeOwnerLog,
@@ -184,6 +186,7 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   removedChannelIds, normalizeScreenQuality, typingLabel,
   normalizeSettings, voiceJoinRefusalMatches, dmCallRingingPlan,
   classifyRemoteVideoStreams, screenQualityEffective,
+  offerDecision, pendingWatchRecoveryPlan, gpuCodecOrder,
   signalQueuePlan, enterAttemptAllowed, enterClickPlan, trimUrlTail,
   requestNotificationPermissionSafe, safeMediaUrl, fullscreenPlan,
   MESSAGE_MEMORY_MAX, MESSAGE_DOM_MAX, MESSAGE_DOM_INITIAL,
@@ -2137,7 +2140,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     peerRecreateDelayMs(0) === 5000 && peerRecreateDelayMs(1) === 15000 &&
     peerRecreateDelayMs(2) === 45000 && peerRecreateDelayMs(9) === 45000);
   check("59 cliente: recria preservando assistir, conectado renova orcamento",
-    appA.includes("function recreatePeer(peer)") &&
+    appA.includes("function recreatePeer(peer, force = false)") &&
     appA.includes("const fresh = ensurePeer(peer.id, carry);") &&
     appA.includes("syncOutgoingVideo(fresh); // assistir/tela/câmera como estavam") &&
     appA.includes("peer.recreations = 0; // conectou: orçamento de recriação renova (59)") &&
@@ -7754,6 +7757,92 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     app408.includes("O servidor não respondeu. Reconectando…"));
   check("v2.40.8 novidades presentes",
     norm408("NOVIDADES.md").includes("## v2.40.8"));
+}
+
+
+// v2.40.9: Assistir preso em "conectando" (4 contas no mesmo PC),
+// clique que as vezes nao fazia nada e opcao sempre usar GPU.
+{
+  const norm409 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const app409 = norm409("web/app.js");
+  const html409 = norm409("web/index.html");
+  const css409 = norm409("web/style.css");
+  // oferta fora de stable entra na fila (nao colide consigo mesma)
+  check("v2.40.9 oferta serializada por peer",
+    offerDecision({ makingOffer: false, signalingState: "stable" }) === "offer" &&
+    offerDecision({ makingOffer: true, signalingState: "stable" }) === "queue" &&
+    offerDecision({ makingOffer: false, signalingState: "have-local-offer" }) === "queue" &&
+    app409.includes("function queueOffer(peer)") &&
+    app409.includes("peer.negotiationPending = true") &&
+    app409.includes('setLocalDescription({ type: "rollback" })'));
+  // pendente recupera em degraus, nunca conectando p/ sempre
+  check("v2.40.9 assistir pendente recupera em degraus",
+    pendingWatchRecoveryPlan({ pendingMs: 1000, hasStream: false, sinceRecreateMs: 999999 }) === "request" &&
+    pendingWatchRecoveryPlan({ pendingMs: 7000, hasStream: false, sinceRecreateMs: 999999 }) === "force-request" &&
+    pendingWatchRecoveryPlan({ pendingMs: 13000, hasStream: false, sinceRecreateMs: 999999 }) === "recreate" &&
+    pendingWatchRecoveryPlan({ pendingMs: 13000, hasStream: false, sinceRecreateMs: 1000 }) === "force-request" &&
+    pendingWatchRecoveryPlan({ pendingMs: 99999, hasStream: true, sinceRecreateMs: 999999 }) === "none" &&
+    app409.includes("recreatePeer(peer, true)") &&
+    app409.includes("force: true"));
+  // trilha com id que nao casa com o anuncio nao e descartada
+  const clsMismatch = classifyRemoteVideoStreams(
+    [{ id: "sintetico", alive: true }], { anunciado: "screen" },
+    { camId: null, screenId: null }, { announced: true });
+  const clsMismatchCam = classifyRemoteVideoStreams(
+    [{ id: "sintetico", alive: true }], { anunciado: "camera" },
+    { camId: null, screenId: null }, { announced: true });
+  check("v2.40.9 trilha sem id casado vira a tela anunciada",
+    clsMismatch.screenId === "sintetico" &&
+    clsMismatchCam.camId === "sintetico");
+  // clique: watch_state antes do pedido + pointerdown com dedupe
+  const idxSync = app409.indexOf("layout.pendingWatch.add(el.dataset.peer);");
+  const trecho = app409.slice(idxSync, idxSync + 600);
+  check("v2.40.9 clique sinaliza assistir antes de pedir trilha",
+    trecho.indexOf("syncWatchState();") >= 0 &&
+    trecho.indexOf("syncWatchState();") <
+      trecho.indexOf("requestStreamsFrom(el.dataset.peer, true);") &&
+    app409.includes('watchBtn.addEventListener("pointerdown"') &&
+    app409.includes("layout.lastWatchActionAt") &&
+    css409.includes(".tile.not-watching .tile-avatar-slot"));
+  // GPU: desligado por padrao, H.264 na frente so quando ligado
+  const codecs = [
+    { mimeType: "video/VP8" }, { mimeType: "video/rtx" },
+    { mimeType: "video/H264" }, { mimeType: "video/VP9" },
+  ];
+  check("v2.40.9 GPU desligado por padrao, H.264 primeiro ligado",
+    gpuCodecOrder(codecs, false).map((c) => c.mimeType).join() ===
+      "video/VP8,video/rtx,video/H264,video/VP9" &&
+    gpuCodecOrder(codecs, true)[0].mimeType === "video/H264" &&
+    gpuCodecOrder(codecs, true).length === 4 &&
+    app409.includes("alwaysGpu: false") &&
+    app409.includes("applyGpuCodecPreferencesAll(true)") &&
+    html409.includes('id="set-always-gpu"') &&
+    html409.includes("Sempre usar GPU"));
+  // soundboard: sons proprios so do dono, todos ouvem
+  const normSounds = normalizeCustomSounds([
+    { id: "abc-1", name: " Meu som ", url: "/uploads/up-1" },
+    { id: "abc-1", name: "dup", url: "/uploads/up-2" },
+    { id: "x", name: "mau", url: "https://evil.example/a.mp3" },
+    { id: "../x", name: "mau2", url: "/uploads/up-3" },
+    null,
+  ]);
+  check("v2.40.9 sons proprios normalizados sem url externa",
+    normSounds.length === 1 && normSounds[0].name === "Meu som" &&
+    customSoundCheck({ name: "a.mp3", size: 1000 }, 3).ok &&
+    !customSoundCheck({ name: "a.wav", size: 1000 }, 3).ok &&
+    !customSoundCheck({ name: "a.mp3", size: 3 * 1024 * 1024 }, 3).ok &&
+    !customSoundCheck({ name: "a.mp3", size: 1000 }, 11).ok &&
+    soundboardLabel("custom:abc-1", normSounds) === "🎵 Meu som" &&
+    soundboardLabel("buzina", normSounds).includes("Buzina") &&
+    app409.includes('action: "add_sound"') &&
+    app409.includes('action: "remove_sound"') &&
+    app409.includes("createDynamicsCompressor") &&
+    html409.includes('id="sb-add"') &&
+    norm409("src/main.rs").includes('"add_sound" =>') &&
+    norm409("src/main.rs").includes("custom_sounds"));
+  check("v2.40.9 novidades presentes",
+    norm409("NOVIDADES.md").includes("## v2.40.9"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

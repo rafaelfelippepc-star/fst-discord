@@ -188,6 +188,11 @@ try {
             <span class="spacer"></span>
             <button class="vc-btn" id="sb-close" title="Fechar o soundboard" data-tip="Fechar" aria-label="Fechar"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/></svg></button></div>
           <div id="soundboard-grid"></div>
+          <div id="sb-admin" class="sb-admin hidden">
+            <button class="btn-small" id="sb-add" type="button">＋ Adicionar som meu (MP3)</button>
+            <span class="muted">só você, dono, adiciona — até 2 MB e 10 segundos; toca para toda a sala</span>
+            <input type="file" id="sb-file" accept=".mp3,audio/mpeg" class="hidden">
+          </div>
           <div class="sb-foot muted" id="sb-last" aria-live="polite"></div>
         </div>
 
@@ -497,6 +502,9 @@ try {
       <h4>Tela compartilhada</h4>
       <label class="set-check"><input id="set-screen-preview" type="checkbox" checked> Mostrar prévia da minha transmissão
         <small class="set-sub">Quem ainda não clicou em Assistir vê uma miniatura atualizada a cada ~4 segundos, para saber o que está passando antes de entrar. Custa ~10–40 KB por miniatura para cada pessoa vendo a prévia (bem menos que a live) e quem só vê a prévia não conta como espectador. Desligue se não quiser mostrar nada antes do clique.</small>
+      </label>
+      <label class="set-check"><input id="set-always-gpu" type="checkbox"> Sempre usar GPU (H.264 acelerado)
+        <small class="set-sub">Desligado por padrão. Ligando, tela e câmera (enviando e recebendo) preferem H.264, que o Chrome/WebView2 codifica e decodifica na placa de vídeo, aliviando o processador. Se o aparelho da outra pessoa não tiver H.264, cai para os outros codecs sem quebrar a chamada. Pode usar um pouco mais de internet que VP9/AV1. Vale na hora e fica salvo no seu perfil.</small>
       </label>
       <label class="set-label">Qualidade padrão da transmissão de tela
         <select id="set-screen-quality">

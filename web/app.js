@@ -660,6 +660,7 @@ const defaultSettings = {
   screenAudioStereo: false,          // modo música: áudio da tela estéreo
   screenAudioBitrateKbps: 192,       // 128/192/256
   screenPreview: true,               // miniatura de prévia da minha tela
+  alwaysGpu: false,                  // 2.40.9: sempre GPU (H.264 1o); padrao desligado
   fontSize: 15,                      // fonte das mensagens (12–20px)
   density: "confortavel",            // "confortavel" | "compacta"
   reduceMotion: false,               // reduzir animações
@@ -1546,6 +1547,53 @@ const EMOJI_CATEGORIES = [
   { id: "simbolos", label: "Símbolos", emojis: ["🔥", "⭐", "⚡", "💥", "🎉", "🎊", "✅", "❌", "⚠️", "❓", "❗", "💤", "🔴", "🟢", "👑", "💎"] },
 ];
 // Sons do soundboard (ids iguais aos que o servidor aceita).
+// 2.40.9: sons proprios (MP3 do dono) vem do servidor em
+// state.customSounds; so o dono adiciona/remove, todos ouvem.
+const CUSTOM_SOUND_MAX_BYTES = 2 * 1024 * 1024;
+const CUSTOM_SOUND_MAX_SECS = 10;
+function normalizeCustomSounds(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [], seen = new Set();
+  for (const x of list) {
+    const id = String((x && x.id) || "");
+    const name = String((x && x.name) || "").trim().slice(0, 40);
+    const url = String((x && x.url) || "");
+    if (!/^[A-Za-z0-9-]{1,64}$/.test(id) || !name ||
+        !/^\/uploads\/[A-Za-z0-9-]{1,64}$/.test(url) || seen.has(id))
+      continue;
+    seen.add(id);
+    out.push({ id, name, url });
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+function customSoundCheck(file, durationSecs) {
+  const name = String((file && file.name) || "");
+  if (!/\.mp3$/i.test(name))
+    return { ok: false, error: "O som precisa ser um arquivo MP3." };
+  const size = Number(file && file.size) || 0;
+  if (!size) return { ok: false, error: "Esse arquivo está vazio." };
+  if (size > CUSTOM_SOUND_MAX_BYTES)
+    return { ok: false, error: "MP3 grande demais: o limite é 2 MB." };
+  if (durationSecs != null &&
+      (!Number.isFinite(durationSecs) || durationSecs <= 0 ||
+       durationSecs > CUSTOM_SOUND_MAX_SECS))
+    return { ok: false,
+      error: "Som longo demais: o limite é 10 segundos." };
+  return { ok: true };
+}
+function soundboardLabel(sound, customSounds, serverLabel) {
+  const meta = SOUNDBOARD_SOUNDS.find((x) => x.id === sound);
+  if (meta) return meta.label;
+  if (typeof sound === "string" && sound.startsWith("custom:")) {
+    const found = (customSounds || [])
+      .find((x) => x.id === sound.slice(7));
+    if (found) return "🎵 " + found.name;
+    if (serverLabel) return "🎵 " + String(serverLabel).slice(0, 40);
+    return "🎵 Som próprio";
+  }
+  return String(sound || "");
+}
 const SOUNDBOARD_SOUNDS = [
   { id: "buzina", label: "📯 Buzina" },
   { id: "palmas", label: "👏 Palmas" },
@@ -4436,7 +4484,7 @@ function normalizeSettings(saved, defaults) {
   out.fontSize = Math.round(Number(out.fontSize) || 15);
   for (const k of ["echo", "noise", "agc", "duckingEnabled",
       "notifications", "soundsEnabled", "soundboardEnabled",
-      "voiceStereo", "screenAudioStereo", "screenPreview",
+      "voiceStereo", "screenAudioStereo", "screenPreview", "alwaysGpu",
       "reduceMotion", "noiseStrong", "noiseStrongDefault405", "gamePresence",
       "ytCaptions"]) bool(k);
   pick("mode", ["vad", "ptt"]);
@@ -4509,6 +4557,15 @@ function classifyRemoteVideoStreams(videos, streamKinds, prev = {}, opts = {}) {
   if (!camId) camId = keepPrev(prev.camId, "camera");
   if (!screenId && screenId !== prev.screenId)
     screenId = keepPrev(prev.screenId, "screen");
+  // 2.40.9: anuncio diz que ha tela/camera mas nenhum stream vivo
+  // tem aquele id (ev.streams vazio gera id sintetico, replaceTrack
+  // troca o id): se sobrou UM desconhecido vivo, ele e a trilha
+  // anunciada. Sem isto ele era descartado abaixo e o ontrack nao
+  // refire — Assistir ficava conectando p/ sempre.
+  if (unknownIds.length === 1) {
+    if (!screenId && announced("screen")) screenId = unknownIds.shift();
+    else if (!camId && announced("camera")) camId = unknownIds.shift();
+  }
   // 2.40.4: anúncio recebido e stream fora dele = transmissão que
   // acabou. removeTrack do outro lado só MUDA a trilha remota
   // (readyState segue "live", quadro congelado), nunca encerra:
@@ -4517,6 +4574,43 @@ function classifyRemoteVideoStreams(videos, streamKinds, prev = {}, opts = {}) {
   // desconhecido continua guardado (pode ser a live chegando).
   if (opts.announced) unknownIds.length = 0;
   return { camId, screenId, unknownIds };
+}
+// 2.40.9: oferta WebRTC nunca colide consigo mesma. AddTrack
+// durante have-local-offer (ex.: presenca watching chegando logo
+// depois do request_streams) disparava uma 2a oferta por cima da
+// 1a; a resposta da 1a nao casava com a 2a (m-lines a mais) e a
+// negociacao travava em have-local-offer p/ sempre — quadro preso
+// em "Conectando a transmissao..." mesmo com contador subindo.
+// Agora oferta fora de stable entra na fila e sai quando estabiliza.
+function offerDecision({ makingOffer, signalingState }) {
+  return (!makingOffer && signalingState === "stable") ? "offer" : "queue";
+}
+// 2.40.9: Assistir pendente se recupera sozinho em degraus:
+// pede reanuncio, depois pede recriacao das trilhas no
+// transmissor (force) e por fim recria o peer local. Antes o
+// pedido simples repetia p/ sempre sem nunca destravar.
+function pendingWatchRecoveryPlan({ pendingMs, hasStream, sinceRecreateMs }) {
+  if (hasStream) return "none";
+  const pending = Number(pendingMs) || 0;
+  if (pending < 6000) return "request";
+  if (pending < 12000) return "force-request";
+  return (Number(sinceRecreateMs) || 0) >= 25000
+    ? "recreate" : "force-request";
+}
+// 2.40.9: "sempre usar GPU" (Configuracoes, desligado por
+// padrao): H.264 na frente dos codecs de video — e o codec com
+// encode/decode acelerado por GPU no Chrome/WebView2 (VP9/AV1
+// costumam cair na CPU). Os demais ficam na lista: se o outro
+// lado nao tiver H.264, negocia o proximo sem quebrar a chamada.
+// RTX do H.264 acompanha ele (associacao apt=).
+function gpuCodecOrder(codecs, alwaysGpu) {
+  const list = [...(codecs || [])];
+  if (!alwaysGpu) return list;
+  const mime = (c) => String((c && c.mimeType) || "").toLowerCase();
+  const h264 = list.filter((c) => mime(c) === "video/h264");
+  if (!h264.length) return list;
+  const rest = list.filter((c) => mime(c) !== "video/h264");
+  return [...h264, ...rest];
 }
 // Etapa B (28): qualidade de tela pedida x a que a captura entrega
 // de verdade (applyConstraints acima da captura original não sobe
@@ -5207,6 +5301,7 @@ function refreshSettingsFormFromSettings(prev) {
   set("set-soundboard", settings.soundboardEnabled);
   set("set-soundboard-vol", settings.soundboardVolume);
   set("set-screen-preview", settings.screenPreview !== false);
+  set("set-always-gpu", !!settings.alwaysGpu);
   set("set-font-size", settings.fontSize);
   set("set-density", settings.density);
   set("set-reduce-motion", settings.reduceMotion);
@@ -5281,6 +5376,7 @@ function applyExternalSettings(prev) {
   }
   if (changed("gamePresence") || changed("gameExtra"))
     syncGamePresenceToApp();
+  if (changed("alwaysGpu")) applyGpuCodecPreferencesAll(true);
   refreshSettingsFormFromSettings(prev);
 }
 window.addEventListener("storage", (e) => {
@@ -5373,6 +5469,7 @@ const state = {
   voiceChatChannel: null, // chat de texto da sala de voz aberto (id)
   profiles: {}, profile: null, // apelido(minúsc.) -> perfil; meu perfil
   isOwner: false, donoEnabled: false,
+  customSounds: [], // sons proprios do soundboard (2.40.9)
   myPermissions: [], myTimeout: null, // permissões do meu cargo / castigo
   donoSenha: fstStorage.getItem("fst-dono-senha") || fstSessionStorage.getItem("fst-dono-senha") || "", // 2.40.5: lembrada neste aparelho
   dmCurrent: null, dms: {}, dmUnread: {}, dmTyping: {}, // DM 1x1 por apelido
@@ -5445,6 +5542,8 @@ const layout = {
   seenScreens: new Set(),// transmissões de tela já vistas (live nova não abre sozinha)
   pendingWatch: new Set(),// peerIds: cliquei Assistir, trilha ainda não chegou
   pendingCameraWatch: new Set(),// peerIds: voltei a assistir a câmera, trilha a caminho
+  pendingWatchRecovery: new Map(),// peerId -> {since,lastRecreate} (2.40.9)
+  lastWatchActionAt: new Map(),// peerId -> ms do clique Assistir/cancelar (dedupe)
   ytWatching: false,     // 2.40.5: vídeo de outro não abre direto; eu clico Assistir
   ytPanelOpen: false,    // painel do YouTube aberto no palco
   chatOpen: true,
@@ -5461,6 +5560,7 @@ function resetLiveWatchState() {
   layout.notWatching.clear();
   layout.pendingWatch.clear();
   layout.pendingCameraWatch.clear();
+  layout.pendingWatchRecovery.clear();
   layout.previews = {};
 }
 
@@ -8133,6 +8233,8 @@ function handleServerEvent(msg) {
         if (!state.dms[nick]) state.dms[nick] = [];
       }
       state.isOwner = !!msg.is_owner;
+      state.customSounds = normalizeCustomSounds(msg.soundboard_sounds);
+      renderSoundboard();
       state.myPermissions = Array.isArray(msg.my_permissions) ? msg.my_permissions : [];
       state.myTimeout = msg.my_timeout || null;
       // castigo vigente ao (re)entrar: câmera/tela/prévia não voltam (36)
@@ -9054,7 +9156,12 @@ function handleServerEvent(msg) {
     }
     case "soundboard":
       if (!voice.afkMuted)
-        playSoundboard(msg.sound, msg.from_name, msg.from_id === state.clientId);
+        playSoundboard(msg.sound, msg.from_name,
+          msg.from_id === state.clientId, msg.label, msg.url);
+      break;
+    case "soundboard_sounds":
+      state.customSounds = normalizeCustomSounds(msg.sounds);
+      renderSoundboard();
       break;
     case "owner_ok":
       refreshUploadSession(msg.upload_session_token);
@@ -9067,6 +9174,7 @@ function handleServerEvent(msg) {
         if (donoField) donoField.value = "";
       }
       state.isOwner = true;
+      renderSoundboard(); // mostra adicionar/remover som proprio
       state.myPermissions = PERMISSION_DEFS.map(([id]) => id);
       if (Array.isArray(msg.bans)) state.bans = normalizeBans(msg.bans);
       if (Array.isArray(msg.owner_log)) state.ownerLog = normalizeOwnerLog(msg.owner_log);
@@ -14312,7 +14420,38 @@ function openChannelMenu(channelId, x, y) {
 }
 
 // --- soundboard: sons sintetizados (WebAudio, sem arquivos) ---
-function playSoundboard(sound, fromName, isMe) {
+// 2.40.9: receitas mais ricas (harmonicos, ruido filtrado, estereo)
+// com compressor no master p/ nao estourar; e sons proprios em MP3
+// (so o dono adiciona, todo mundo na sala ouve).
+let customSoundAudio = null;
+function playCustomSound(url) {
+  if (!/^\/uploads\/[A-Za-z0-9-]{1,64}$/.test(String(url || ""))) return;
+  try {
+    if (customSoundAudio) { customSoundAudio.pause(); }
+    const audio = new Audio(url);
+    customSoundAudio = audio;
+    audio.volume = Math.min(1, Math.max(0,
+      (settings.soundboardVolume / 100) * 0.9));
+    // mesma saida escolhida p/ a voz, quando o navegador deixa
+    const sink = state.effectiveSpeakerId || settings.speakerId;
+    if (sink && typeof audio.setSinkId === "function")
+      audio.setSinkId(sink).catch(() => {});
+    audio.addEventListener("ended", () => {
+      if (customSoundAudio === audio) customSoundAudio = null;
+    });
+    // teto de seguranca: som proprio nunca passa de ~11s tocando
+    setTimeout(() => {
+      if (customSoundAudio === audio) {
+        try { audio.pause(); } catch {}
+        customSoundAudio = null;
+      }
+    }, 11000);
+    audio.play().catch(() => {
+      toast("Não consegui tocar esse som aqui.", 2600);
+    });
+  } catch {}
+}
+function playSoundboard(sound, fromName, isMe, serverLabel, serverUrl) {
   // no AFK não ouve soundboard (o servidor nem entrega; trava local
   // cobre a corrida de cair no AFK com o evento a caminho)
   if (!canHearSoundboard({
@@ -14320,41 +14459,73 @@ function playSoundboard(sound, fromName, isMe) {
     volume: settings.soundboardVolume,
     deafened: voice.deafened, afkMuted: voice.afkMuted,
   })) return;
-  const meta = SOUNDBOARD_SOUNDS.find((x) => x.id === sound);
-  $("sb-last").textContent = `${fromName} tocou ${meta ? meta.label : sound}`;
-  if (!isMe) toast(`🎛️ ${fromName} tocou ${meta ? meta.label : sound}`, 2600);
-  if (!settings.soundboardEnabled || settings.soundboardVolume <= 0) return;
-  if (voice.deafened) return; // ensurdecido não ouve o soundboard
+  const label = soundboardLabel(sound, state.customSounds, serverLabel);
+  $("sb-last").textContent = `${fromName} tocou ${label}`;
+  if (!isMe) toast(`🎛️ ${fromName} tocou ${label}`, 2600);
+  if (typeof sound === "string" && sound.startsWith("custom:")) {
+    const found = state.customSounds.find((x) => x.id === sound.slice(7));
+    playCustomSound((found && found.url) || serverUrl);
+    return;
+  }
   const ctx = ensureSoundCtx();
   if (!ctx) return;
+  // master com compressor: varios harmonicos juntos nao clipam
+  const comp = ctx.createDynamicsCompressor();
+  comp.threshold.value = -18; comp.knee.value = 18;
+  comp.ratio.value = 8; comp.attack.value = 0.003;
+  comp.release.value = 0.18;
   const master = ctx.createGain();
-  master.gain.value = (settings.soundboardVolume / 100) * 0.5;
-  master.connect(ctx.destination);
+  master.gain.value = (settings.soundboardVolume / 100) * 0.55;
+  master.connect(comp); comp.connect(ctx.destination);
   const t0 = ctx.currentTime + 0.02;
   let lastEnd = t0;
-  const tone = (type, f0, f1, start, dur, vol = 0.9) => {
+  const out = (pan) => {
+    if (pan && typeof ctx.createStereoPanner === "function") {
+      const p = ctx.createStereoPanner();
+      p.pan.value = Math.max(-1, Math.min(1, pan));
+      p.connect(master);
+      return p;
+    }
+    return master;
+  };
+  const tone = (type, f0, f1, start, dur, vol = 0.9, pan = 0) => {
     lastEnd = Math.max(lastEnd, start + dur + 0.05);
     const o = ctx.createOscillator(), g = ctx.createGain();
     o.type = type;
     o.frequency.setValueAtTime(f0, start);
-    if (f1 && f1 !== f0) o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), start + dur);
+    if (f1 && f1 !== f0)
+      o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), start + dur);
     g.gain.setValueAtTime(0, start);
     g.gain.linearRampToValueAtTime(vol, start + 0.015);
+    g.gain.setValueAtTime(vol, start + Math.max(0.02, dur * 0.55));
     g.gain.exponentialRampToValueAtTime(0.001, start + dur);
-    o.connect(g); g.connect(master);
+    o.connect(g); g.connect(out(pan));
     o.onended = () => { try { o.disconnect(); } catch {} try { g.disconnect(); } catch {} };
     o.start(start); o.stop(start + dur + 0.05);
   };
-  const noise = (start, dur, vol = 0.7, freq = 1800) => {
+  // nota com harmonicos (timbre menos "seno puro")
+  const rich = (type, f0, f1, start, dur, vol = 0.8, pan = 0) => {
+    tone(type, f0, f1, start, dur, vol, pan);
+    tone("sine", f0 * 2, f1 ? f1 * 2 : f0 * 2, start, dur * 0.8, vol * 0.35, pan);
+    tone("sine", f0 * 3, f1 ? f1 * 3 : f0 * 3, start, dur * 0.55, vol * 0.16, pan);
+  };
+  const noise = (start, dur, vol = 0.7, freq = 1800, pan = 0, q = 0.9) => {
     lastEnd = Math.max(lastEnd, start + dur + 0.05);
     const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
-    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-    const d = buf.getChannelData(0);
-    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const buf = ctx.createBuffer(2, len, ctx.sampleRate);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = buf.getChannelData(ch);
+      for (let i = 0; i < len; i++)
+        d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    }
     const src = ctx.createBufferSource(); src.buffer = buf;
-    const filter = ctx.createBiquadFilter(); filter.type = "bandpass"; filter.frequency.value = freq;
-    const g = ctx.createGain(); g.gain.value = vol;
-    src.connect(filter); filter.connect(g); g.connect(master);
+    const filter = ctx.createBiquadFilter();
+    filter.type = "bandpass"; filter.frequency.value = freq;
+    filter.Q.value = q;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(vol, start);
+    g.gain.exponentialRampToValueAtTime(0.001, start + dur);
+    src.connect(filter); filter.connect(g); g.connect(out(pan));
     src.onended = () => {
       try { src.disconnect(); } catch {}
       try { filter.disconnect(); } catch {}
@@ -14363,71 +14534,158 @@ function playSoundboard(sound, fromName, isMe) {
     src.start(start);
   };
   switch (sound) {
-    case "buzina": // duas notas de buzina de carro
-      tone("sawtooth", 370, 370, t0, 0.55, 0.5);
-      tone("sawtooth", 466, 466, t0, 0.55, 0.5);
-      break;
-    case "palmas":
-      for (let i = 0; i < 7; i++) noise(t0 + i * 0.13 + Math.random() * 0.03, 0.07, 0.8, 1500);
-      break;
-    case "vaia": // "buuu" descendente
-      tone("sawtooth", 220, 130, t0, 0.9, 0.55);
-      tone("sawtooth", 226, 134, t0, 0.9, 0.4);
-      noise(t0, 0.9, 0.12, 500);
-      break;
-    case "sininho":
-      tone("sine", 1568, 1568, t0, 0.7, 0.8);
-      tone("sine", 2093, 2093, t0 + 0.12, 0.6, 0.5);
-      break;
-    case "erro": // buzzer de resposta errada
-      tone("square", 140, 140, t0, 0.45, 0.6);
-      tone("square", 147, 147, t0, 0.45, 0.4);
-      break;
-    case "tambor":
-      tone("sine", 160, 48, t0, 0.35, 1);
-      noise(t0, 0.08, 0.5, 900);
-      tone("sine", 160, 48, t0 + 0.22, 0.3, 0.8);
-      break;
-    case "apito": {
-      const o = ctx.createOscillator(), g = ctx.createGain(), lfo = ctx.createOscillator(), lg = ctx.createGain();
-      o.type = "sine"; o.frequency.value = 2200;
-      lfo.frequency.value = 28; lg.gain.value = 180;
-      lfo.connect(lg); lg.connect(o.frequency);
-      g.gain.setValueAtTime(0, t0);
-      g.gain.linearRampToValueAtTime(0.5, t0 + 0.03);
-      g.gain.setValueAtTime(0.5, t0 + 0.45);
-      g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.6);
-      o.connect(g); g.connect(master);
-      lastEnd = Math.max(lastEnd, t0 + 0.7);
-      o.onended = () => {
-        try { o.disconnect(); } catch {}
-        try { lfo.disconnect(); } catch {}
-        try { lg.disconnect(); } catch {}
-        try { g.disconnect(); } catch {}
-      };
-      o.start(t0); lfo.start(t0); o.stop(t0 + 0.65); lfo.stop(t0 + 0.65);
+    case "buzina": { // buzina de carro: dois tons + harmonicos + clique
+      noise(t0, 0.03, 0.25, 2400);
+      rich("sawtooth", 370, 366, t0, 0.6, 0.42, -0.12);
+      rich("sawtooth", 466, 461, t0, 0.6, 0.42, 0.12);
+      rich("sawtooth", 185, 183, t0, 0.6, 0.2, 0);
       break;
     }
-    case "risada": // "ha ha ha" sintetizado: chirps descendentes
-      for (let i = 0; i < 5; i++)
-        tone("triangle", 700 - i * 45, 430 - i * 30, t0 + i * 0.16, 0.13, 0.85);
+    case "palmas": // palmas espalhadas no estereo, duas camadas
+      for (let i = 0; i < 11; i++) {
+        const at = t0 + i * 0.11 + Math.random() * 0.035;
+        const pan = Math.random() * 1.4 - 0.7;
+        noise(at, 0.055, 0.75, 1500 + Math.random() * 700, pan, 1.4);
+        noise(at + 0.018, 0.04, 0.4, 2600, -pan, 1.6);
+      }
+      break;
+    case "vaia": // "buuu" de torcida: formante descendo + ruido grave
+      rich("sawtooth", 196, 118, t0, 1.0, 0.4, -0.25);
+      rich("sawtooth", 208, 126, t0 + 0.04, 0.96, 0.36, 0.25);
+      rich("sawtooth", 233, 140, t0 + 0.09, 0.9, 0.3, 0);
+      noise(t0, 1.0, 0.16, 420, 0, 0.6);
+      break;
+    case "sininho": // sino: parciais inarmonicos decaindo
+      for (const [f, v, d] of [[1568, 0.7, 0.9], [2093, 0.45, 0.75],
+          [2637, 0.3, 0.55], [3520, 0.18, 0.4], [784, 0.35, 1.0]])
+        tone("sine", f, f, t0, d, v, 0.1);
+      tone("sine", 2093, 2093, t0 + 0.16, 0.7, 0.4, -0.15);
+      tone("sine", 3136, 3136, t0 + 0.16, 0.45, 0.2, -0.15);
+      break;
+    case "erro": // buzzer de resposta errada, dois toques
+      rich("square", 138, 138, t0, 0.28, 0.42);
+      rich("square", 146, 146, t0, 0.28, 0.3);
+      rich("square", 138, 132, t0 + 0.34, 0.42, 0.46);
+      rich("square", 146, 140, t0 + 0.34, 0.42, 0.32);
+      break;
+    case "tambor": // bumbo + caixa + bumbo
+      tone("sine", 165, 46, t0, 0.38, 1);
+      noise(t0, 0.05, 0.35, 3200, 0, 0.7);
+      noise(t0 + 0.24, 0.14, 0.65, 1900, 0.15, 0.8);
+      tone("sine", 196, 150, t0 + 0.24, 0.1, 0.35, 0.15);
+      tone("sine", 165, 44, t0 + 0.48, 0.45, 1);
+      noise(t0 + 0.48, 0.05, 0.35, 3200, 0, 0.7);
+      break;
+    case "apito": { // apito de juiz com tremolo e harmonico
+      const o = ctx.createOscillator(), g = ctx.createGain(),
+        lfo = ctx.createOscillator(), lg = ctx.createGain(),
+        harm = ctx.createOscillator(), hg = ctx.createGain();
+      o.type = "sine"; o.frequency.value = 2350;
+      harm.type = "sine"; harm.frequency.value = 4700;
+      lfo.frequency.value = 32; lg.gain.value = 220;
+      lfo.connect(lg); lg.connect(o.frequency);
+      g.gain.setValueAtTime(0, t0);
+      g.gain.linearRampToValueAtTime(0.42, t0 + 0.03);
+      g.gain.setValueAtTime(0.42, t0 + 0.5);
+      g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.68);
+      hg.gain.value = 0.12;
+      o.connect(g); g.connect(master);
+      harm.connect(hg); hg.connect(g);
+      noise(t0, 0.6, 0.08, 5200, 0, 0.5);
+      lastEnd = Math.max(lastEnd, t0 + 0.78);
+      o.onended = () => {
+        for (const n of [o, lfo, lg, g, harm, hg])
+          try { n.disconnect(); } catch {}
+      };
+      o.start(t0); lfo.start(t0); harm.start(t0);
+      o.stop(t0 + 0.72); lfo.stop(t0 + 0.72); harm.stop(t0 + 0.72);
+      break;
+    }
+    case "risada": // "ha ha ha": chirps com formante e ar
+      for (let i = 0; i < 6; i++) {
+        const at = t0 + i * 0.15;
+        const f = 720 - i * 42;
+        rich("triangle", f, f * 0.62, at, 0.125, 0.7,
+          i % 2 ? 0.18 : -0.18);
+        noise(at, 0.07, 0.14, 1100, 0, 0.8);
+      }
       break;
   }
-  // item 75: ganho master do soundboard desliga ao fim do som
-  setTimeout(() => { try { master.disconnect(); } catch {} },
-    Math.max(50, (lastEnd - ctx.currentTime) * 1000 + 100));
+  // ganho master desliga ao fim do som
+  setTimeout(() => {
+    try { master.disconnect(); } catch {}
+    try { comp.disconnect(); } catch {}
+  }, Math.max(50, (lastEnd - ctx.currentTime) * 1000 + 100));
 }
 function renderSoundboard() {
+  const admin = $("sb-admin");
+  if (admin) admin.classList.toggle("hidden", !state.isOwner);
+  const custom = state.customSounds.map((x) =>
+    `<span class="sb-custom"><button data-sb="custom:${x.id}">🎵 ${escapeHtml(x.name)}</button>` +
+    (state.isOwner
+      ? `<button class="sb-remove" data-sb-remove="${x.id}" title="Remover este som" aria-label="Remover ${escapeHtml(x.name)}">✕</button>`
+      : "") + `</span>`).join("");
   if (!setInnerHtmlIfChanged($("soundboard-grid"),
       SOUNDBOARD_SOUNDS.map((x) =>
-        `<button data-sb="${x.id}">${x.label}</button>`).join("")))
+        `<button data-sb="${x.id}">${x.label}</button>`).join("") + custom))
     return; // grade igual: botões e ouvintes ficam
   $("soundboard-grid").querySelectorAll("[data-sb]").forEach((btn) =>
     btn.addEventListener("click", () => {
       if (!voice.channelId) { toast("Entre num canal de voz para usar o soundboard."); return; }
       send({ event: "soundboard", sound: btn.dataset.sb });
     }));
+  $("soundboard-grid").querySelectorAll("[data-sb-remove]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      const found = state.customSounds
+        .find((x) => x.id === btn.dataset.sbRemove);
+      if (!found) return;
+      if (!await askConfirm(
+          `Remover o som “${found.name}” do soundboard?`)) return;
+      send({ event: "owner_action", action: "remove_sound",
+        sound_id: found.id });
+    }));
   wireRovingGrid($("soundboard-grid"), "[data-sb]");
+}
+// Adicionar som proprio: so dono (botao so aparece p/ ele e o
+// servidor confere de novo). MP3 ate 2 MB e 10 segundos.
+async function addCustomSoundFile(file) {
+  if (!state.isOwner) { toast("Só o dono adiciona sons."); return; }
+  let check = customSoundCheck(file, null);
+  if (!check.ok) { toast("🎛️ " + check.error, 5000); return; }
+  const url = URL.createObjectURL(file);
+  try {
+    const duration = await new Promise((resolve) => {
+      const audio = new Audio();
+      const timer = setTimeout(() => resolve(NaN), 5000);
+      audio.addEventListener("loadedmetadata", () => {
+        clearTimeout(timer); resolve(audio.duration);
+      });
+      audio.addEventListener("error", () => {
+        clearTimeout(timer); resolve(NaN);
+      });
+      audio.src = url;
+    });
+    check = customSoundCheck(file, duration);
+    if (!check.ok) { toast("🎛️ " + check.error, 5000); return; }
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  const suggested = file.name.replace(/\.mp3$/i, "")
+    .replace(/[_-]+/g, " ").trim().slice(0, 40);
+  const name = await askText("Nome do som:", suggested,
+    "Aparece no soundboard para todo mundo da sala.");
+  if (name === null) return;
+  const clean = name.trim().slice(0, 40);
+  if (!clean) { toast("Dê um nome ao som."); return; }
+  try {
+    toast("🎛️ Enviando o som…");
+    const up = await uploadBlob(file, file.name);
+    send({ event: "owner_action", action: "add_sound",
+      name: clean, upload_id: up.id });
+  } catch (e) {
+    toast("🎛️ " + (e && e.message ? e.message
+      : "Não consegui enviar o som."), 6000);
+  }
 }
 
 // --- foto de perfil: recorta quadrado e reduz p/ 256px no navegador ---
@@ -16873,10 +17131,19 @@ function announceStreamsToAll() {
 // É o caminho de volta de quem saiu e retornou (ou entrou com a live
 // já rolando) e a trilha não chegou/classificou: sem isso, o quadro
 // ficava sem acesso à tela até o transmissor reiniciar a live.
-function requestStreamsFrom(peerId, force = false) {
+function requestStreamsFrom(peerId, force = false, hard = false) {
   const peer = voice.peers.get(peerId);
   if (!peer || !voice.channelId) return;
   const now = Date.now();
+  if (hard) {
+    // 2.40.9: pedido forte (pendente ha 6s+): transmissor recria
+    // os senders de video e oferta de novo; freio proprio de 8s
+    if (now - (peer.lastHardStreamRequestAt || 0) < 8000) return;
+    peer.lastHardStreamRequestAt = now;
+    peer.lastStreamRequestAt = now;
+    send({ event: "signal", to: peerId, type: "request_streams", force: true });
+    return;
+  }
   if (now - peer.lastStreamRequestAt < (force ? 1000 : 5000)) return;
   peer.lastStreamRequestAt = now;
   send({ event: "signal", to: peerId, type: "request_streams" });
@@ -16884,9 +17151,11 @@ function requestStreamsFrom(peerId, force = false) {
 // Lado do transmissor: garante trilhas locais no peer, reanuncia e
 // renegocia (com freio anti-rajada). Quem já assiste não é afetado:
 // é o mesmo peer, só uma oferta nova com as mesmas trilhas.
-async function renegotiateWithPeer(peer) {
+async function renegotiateWithPeer(peer, force = false) {
   const now = Date.now();
-  if (now - peer.lastRenegotiateAt < 2500) { announceStreams(peer); return; }
+  if (now - peer.lastRenegotiateAt < (force ? 1000 : 2500)) {
+    announceStreams(peer); return;
+  }
   peer.lastRenegotiateAt = now;
   let added = false;
   const ensureSender = (key, track, stream, apply) => {
@@ -16900,20 +17169,16 @@ async function renegotiateWithPeer(peer) {
   };
   ensureSender("mic", voice.processedTrack, voice.processedStream,
     () => applyAudioBitrates(peer));
-  // vídeo só p/ quem assiste: pedir reanúncio não fura o Assistir
-  if (syncOutgoingVideo(peer)) added = true;
+  // vídeo só p/ quem assiste: pedir reanúncio não fura o Assistir.
+  // 2.40.9 force: remove e readiciona os senders de vídeo p/ o
+  // outro lado receber ontrack novo (trilha presa sem classificar)
+  if (syncOutgoingVideo(peer, force)) added = true;
   announceStreams(peer);
   // addTrack já dispara negotiationneeded; sem trilha nova, oferta
-  // explícita para o outro lado receber ontrack/classificação de novo
-  if (!added && !peer.makingOffer && peer.pc.signalingState === "stable") {
-    try {
-      peer.makingOffer = true;
-      await peer.pc.setLocalDescription();
-      send({ event: "signal", to: peer.id, type: "description",
-        description: outgoingDescription(peer.pc.localDescription) });
-    } catch (e) { console.warn("renegotiate", e); }
-    finally { peer.makingOffer = false; }
-  }
+  // explícita p/ o outro lado receber ontrack/classificação de
+  // novo — sempre pela fila serializada (2.40.9), nunca por cima
+  // de uma oferta em voo
+  if (!added || force) queueOffer(peer);
 }
 
 // Sem conexão direta persistente (CGNAT/firewall de um dos lados):
@@ -16960,13 +17225,15 @@ function onIceStuck(peer) {
     }, 8000);
   }, plan.delayMs);
 }
-function recreatePeer(peer) {
+function recreatePeer(peer, force = false) {
   if (voice.peers.get(peer.id) !== peer) return;
   if (!voice.channelId || !state.authed || state.entryBlocked) return;
   const other = userById(peer.id);
   if (!other || other.voice_channel !== voice.channelId) return;
   const st = peer.pc.iceConnectionState;
-  if (st === "connected" || st === "completed") return;
+  // 2.40.9: force = Assistir preso conectando com ICE conectado
+  // (negociacao travada, trilha nunca chegou): recria mesmo assim
+  if (!force && (st === "connected" || st === "completed")) return;
   const carry = {
     recreations: (peer.recreations || 0) + 1,
     lastRecreateAt: Date.now(),
@@ -17055,6 +17322,60 @@ function applyCameraBitrate(sender) {
   } catch {}
 }
 
+// 2.40.9: uma oferta por vez por peer. Pedido fora de stable fica
+// pendente e sai assim que a negociacao estabiliza (resposta
+// processada/rollback) — addTrack no meio de uma oferta nao
+// gera mais a 2a oferta que travava o Assistir em conectando.
+async function queueOffer(peer) {
+  if (!peer || voice.peers.get(peer.id) !== peer) return;
+  if (offerDecision({ makingOffer: peer.makingOffer,
+      signalingState: peer.pc.signalingState }) === "queue") {
+    peer.negotiationPending = true;
+    return;
+  }
+  peer.negotiationPending = false;
+  peer.makingOffer = true;
+  try {
+    await peer.pc.setLocalDescription();
+    if (voice.peers.get(peer.id) !== peer) return;
+    send({ event: "signal", to: peer.id, type: "description",
+      description: outgoingDescription(peer.pc.localDescription) });
+  } catch (e) {
+    console.warn("offer", e);
+    peer.negotiationPending = true; // tenta de novo ao estabilizar
+  } finally {
+    peer.makingOffer = false;
+  }
+  if (peer.negotiationPending &&
+      peer.pc.signalingState === "stable") queueOffer(peer);
+}
+// 2.40.9: aplica a preferencia de GPU nos transceivers de video
+// do peer (enviar tela/camera e receber). Desligado = lista
+// vazia = ordem padrao do navegador.
+function applyGpuCodecPreferences(peer) {
+  if (!peer || !peer.pc.getTransceivers) return;
+  let caps = null;
+  try {
+    caps = (window.RTCRtpSender &&
+      RTCRtpSender.getCapabilities &&
+      RTCRtpSender.getCapabilities("video")) || null;
+  } catch {}
+  for (const tr of peer.pc.getTransceivers()) {
+    const kind = (tr.sender && tr.sender.track && tr.sender.track.kind) ||
+      (tr.receiver && tr.receiver.track && tr.receiver.track.kind);
+    if (kind !== "video" || !tr.setCodecPreferences) continue;
+    try {
+      tr.setCodecPreferences(settings.alwaysGpu && caps
+        ? gpuCodecOrder(caps.codecs, true) : []);
+    } catch {}
+  }
+}
+function applyGpuCodecPreferencesAll(renegotiate = false) {
+  for (const peer of voice.peers.values()) {
+    applyGpuCodecPreferences(peer);
+    if (renegotiate && voice.channelId) queueOffer(peer);
+  }
+}
 function ensurePeer(peerId, carry = null) {
   const existing = voice.peers.get(peerId);
   if (existing && existing.pc.connectionState !== "closed" &&
@@ -17065,7 +17386,7 @@ function ensurePeer(peerId, carry = null) {
     id: peerId,
     pc,
     polite: state.clientId > peerId, // desempate determinístico anti-glare
-    makingOffer: false, ignoreOffer: false,
+    makingOffer: false, ignoreOffer: false, negotiationPending: false,
     senders: { mic: null, cam: null, screen: null, screenAudio: null },
     remote: { micStream: null, camStream: null, screenStream: null,
       screenAudioStream: null, unknownVideo: [], unknownAudio: [] },
@@ -17086,14 +17407,7 @@ function ensurePeer(peerId, carry = null) {
   };
   voice.peers.set(peerId, peer);
 
-  pc.onnegotiationneeded = async () => {
-    try {
-      peer.makingOffer = true;
-      await pc.setLocalDescription();
-      send({ event: "signal", to: peerId, type: "description", description: outgoingDescription(pc.localDescription) });
-    } catch (e) { console.warn("negotiationneeded", e); }
-    finally { peer.makingOffer = false; }
-  };
+  pc.onnegotiationneeded = () => queueOffer(peer);
   pc.onicecandidate = ({ candidate }) => {
     if (candidate) send({ event: "signal", to: peerId, type: "candidate", candidate });
   };
@@ -17134,6 +17448,7 @@ function ensurePeer(peerId, carry = null) {
   // quem assiste (syncOutgoingVideo, pela presença dele)
   if (voice.processedTrack) peer.senders.mic = pc.addTrack(voice.processedTrack, voice.processedStream);
   syncOutgoingVideo(peer);
+  applyGpuCodecPreferences(peer);
   applyAudioBitrates(peer);
   announceStreams(peer);
   return peer;
@@ -17145,7 +17460,7 @@ function ensurePeer(peerId, carry = null) {
 // áudio da tela) — só a prévia miniatura, que continua p/ a sala.
 // 0 assistindo = 0 envio de vídeo. Quem clica depois entra na
 // presença (watching/watching_cameras) e recebe na hora, aqui.
-function syncOutgoingVideo(peer) {
+function syncOutgoingVideo(peer, forceReadd = false) {
   if (!peer || peer.pc.signalingState === "closed") return false;
   const viewer = userById(peer.id);
   const plan = outgoingVideoPlan({
@@ -17158,7 +17473,7 @@ function syncOutgoingVideo(peer) {
   const syncSender = (key, want, track, stream, apply) => {
     const cur = peer.senders[key];
     if (want && track && track.readyState === "live") {
-      if (cur && cur.track === track) return;
+      if (cur && cur.track === track && !forceReadd) return;
       if (cur) { try { peer.pc.removeTrack(cur); } catch {} }
       announceStreams(peer); // classifica antes de a trilha chegar
       peer.senders[key] = peer.pc.addTrack(track, stream);
@@ -17184,6 +17499,7 @@ function syncOutgoingVideo(peer) {
     peer.screenGoodStreak = 0;
     peer.screenStatsTotals = null;
   }
+  if (changed) applyGpuCodecPreferences(peer);
   return changed;
 }
 function syncOutgoingVideoAll() {
@@ -17277,7 +17593,7 @@ async function handleSignalNow(peer, msg) {
   const from = peer.id;
   const pc = peer.pc;
   if (msg.type === "request_streams") {
-    await renegotiateWithPeer(peer);
+    await renegotiateWithPeer(peer, !!msg.force);
     return;
   }
   if (msg.type === "streams") {
@@ -17295,12 +17611,33 @@ async function handleSignalNow(peer, msg) {
       (peer.makingOffer || pc.signalingState !== "stable");
     peer.ignoreOffer = !peer.polite && collision;
     if (peer.ignoreOffer) return;
-    await pc.setRemoteDescription(desc);
+    if (desc.type === "offer" && collision) {
+      // polite com oferta minha em voo: rollback explicito antes
+      // de aceitar a dele; minhas trilhas novas ofertam depois
+      try { await pc.setLocalDescription({ type: "rollback" }); }
+      catch {}
+      peer.negotiationPending = true;
+    }
+    try {
+      await pc.setRemoteDescription(desc);
+    } catch (e) {
+      // resposta que nao casa com a oferta local (m-lines
+      // mudaram no meio): rollback e oferta nova limpa em vez
+      // de travar em have-local-offer p/ sempre (2.40.9)
+      console.warn("setRemoteDescription", e);
+      try { await pc.setLocalDescription({ type: "rollback" }); }
+      catch {}
+      peer.negotiationPending = true;
+      if (pc.signalingState === "stable") queueOffer(peer);
+      return;
+    }
     if (desc.type === "offer") {
       await pc.setLocalDescription();
       send({ event: "signal", to: from, type: "description", description: outgoingDescription(pc.localDescription) });
       applyAudioBitrates(peer);
     }
+    if (peer.negotiationPending && pc.signalingState === "stable")
+      queueOffer(peer);
   } else if (msg.type === "candidate" && msg.candidate) {
     try { await pc.addIceCandidate(msg.candidate); }
     catch (e) { if (!peer.ignoreOffer) console.warn("addIceCandidate", e); }
@@ -17308,6 +17645,7 @@ async function handleSignalNow(peer, msg) {
 }
 
 function handleRemoteTrack(peer, ev) {
+  applyGpuCodecPreferences(peer); // transceiver novo herda a GPU
   const stream = ev.streams[0] || new MediaStream([ev.track]);
   if (ev.track.kind === "audio") {
     const known = [peer.remote.micStream, peer.remote.screenAudioStream,
@@ -17658,11 +17996,39 @@ setInterval(async () => {
   const statsGen = statsGate.tryBegin();
   if (!statsGen) return; // ciclo anterior ainda medindo
   try {
-  // cliquei Assistir e a trilha não veio: repete o pedido (com freio)
+  // cliquei Assistir e a trilha não veio: recupera em degraus
+  // (2.40.9) — pedido simples, pedido forte (transmissor recria
+  // senders) e recriacao do peer; nunca conectando p/ sempre
   for (const id of layout.pendingWatch) {
     const peer = voice.peers.get(id);
-    if (peer && !peer.remote.screenStream) requestStreamsFrom(id);
+    if (!peer) continue;
+    if (peer.remote.screenStream) {
+      layout.pendingWatchRecovery.delete(id);
+      continue;
+    }
+    const now = Date.now();
+    let rec = layout.pendingWatchRecovery.get(id);
+    if (!rec) {
+      rec = { since: now, lastRecreate: 0 };
+      layout.pendingWatchRecovery.set(id, rec);
+    }
+    const plan = pendingWatchRecoveryPlan({
+      pendingMs: now - rec.since, hasStream: false,
+      sinceRecreateMs: rec.lastRecreate ? now - rec.lastRecreate : 999999,
+    });
+    if (plan === "recreate") {
+      rec.lastRecreate = now;
+      rec.since = now;
+      recreatePeer(peer, true);
+    } else if (plan === "force-request") {
+      requestStreamsFrom(id, true, true);
+    } else {
+      requestStreamsFrom(id);
+    }
   }
+  for (const id of [...layout.pendingWatchRecovery.keys()])
+    if (!layout.pendingWatch.has(id))
+      layout.pendingWatchRecovery.delete(id);
   for (const peer of [...voice.peers.values()]) {
     try {
       const report = await peer.pc.getStats();
@@ -18375,47 +18741,78 @@ function createTileEl(c, shape, shapeKey) {
     if (document.fullscreenElement === el) { toggleFullscreen(el); return; }
     setFocused(layout.focusedKey === el.dataset.key ? null : el.dataset.key);
   });
+  // 2.40.9: Assistir/cancelar agem no pointerdown (o quadro pode
+  // ser recriado/mover entre apertar e soltar — previa vencendo,
+  // presenca redesenhando — e o click se perdia: "cliquei e nada
+  // aconteceu"). O click seguinte (e o de teclado) cai no dedupe
+  // por peer, inclusive o click que pousa no botao novo de
+  // cancelar que nasceu no mesmo lugar.
+  const watchActionOnce = () => {
+    const now = Date.now();
+    if (now - (layout.lastWatchActionAt.get(el.dataset.peer) || 0) < 800)
+      return false;
+    layout.lastWatchActionAt.set(el.dataset.peer, now);
+    return true;
+  };
   const watchBtn = el.querySelector("[data-watch]");
-  if (watchBtn) watchBtn.addEventListener("click", () => {
-    layout.notWatching.delete(el.dataset.key);
-    const peer = voice.peers.get(el.dataset.peer);
-    if (peer) applyPeerVolume(peer); // áudio da tela volta junto
-    if (el.dataset.kind === "cam") {
-      // volto a ver o quadro: sinalizo watching_cameras e o
-      // transmissor passa a me enviar a câmera na hora
-      for (const k of [...layout.notWatching])
-        if (k.startsWith(el.dataset.peer + ":cam:")) layout.notWatching.delete(k);
-      if (!peer || !peer.remote.camStream) {
-        layout.pendingCameraWatch.add(el.dataset.peer);
-        requestStreamsFrom(el.dataset.peer, true);
+  if (watchBtn) {
+    const actWatch = () => {
+      if (!watchActionOnce()) return;
+      layout.notWatching.delete(el.dataset.key);
+      const peer = voice.peers.get(el.dataset.peer);
+      if (peer) applyPeerVolume(peer); // áudio da tela volta junto
+      if (el.dataset.kind === "cam") {
+        // volto a ver o quadro: sinalizo watching_cameras ANTES
+        // de pedir reanuncio (2.40.9: pedido antes da presenca
+        // fazia o transmissor ofertar sem a trilha e colidir)
+        for (const k of [...layout.notWatching])
+          if (k.startsWith(el.dataset.peer + ":cam:")) layout.notWatching.delete(k);
+        const needCam = !peer || !peer.remote.camStream;
+        if (needCam) layout.pendingCameraWatch.add(el.dataset.peer);
+        syncWatchState();
+        if (needCam) requestStreamsFrom(el.dataset.peer, true);
+        renderVoiceTiles();
+        return;
       }
-      syncWatchState();
-      renderVoiceTiles();
-      return;
-    }
-    if (!peer || !peer.remote.screenStream) {
-      // trilha ainda não chegou: fico pendente, conto como
-      // espectador e peço reanúncio/renegociação ao transmissor
-      layout.pendingWatch.add(el.dataset.peer);
-      requestStreamsFrom(el.dataset.peer, true);
-      syncWatchState();
-      renderVoiceTiles();
-      return;
-    }
-    syncWatchState();                // volto a contar como espectador
-    setFocused(el.dataset.key);      // reabre já focado no centro
-  });
+      if (!peer || !peer.remote.screenStream) {
+        // trilha ainda não chegou: fico pendente e conto como
+        // espectador ANTES de pedir reanúncio (2.40.9) — o
+        // transmissor ja sabe que assisto quando o pedido chega
+        layout.pendingWatch.add(el.dataset.peer);
+        layout.pendingWatchRecovery.set(el.dataset.peer,
+          { since: Date.now(), lastRecreate: 0 });
+        syncWatchState();
+        requestStreamsFrom(el.dataset.peer, true);
+        renderVoiceTiles();
+        return;
+      }
+      syncWatchState();                // volto a contar como espectador
+      setFocused(el.dataset.key);      // reabre já focado no centro
+    };
+    watchBtn.addEventListener("pointerdown", (e) => {
+      if (e.button === 0) actWatch();
+    });
+    watchBtn.addEventListener("click", actWatch);
+  }
   const cancelWatchBtn = el.querySelector("[data-cancel-watch]");
-  if (cancelWatchBtn) cancelWatchBtn.addEventListener("click", () => {
-    // desfaz o Assistir pendente: volta p/ prévia e sai da contagem
-    layout.pendingWatch.delete(el.dataset.peer);
-    layout.pendingCameraWatch.delete(el.dataset.peer);
-    layout.notWatching.add(el.dataset.key);
-    const peer = voice.peers.get(el.dataset.peer);
-    if (peer) applyPeerVolume(peer);
-    syncWatchState();
-    renderVoiceTiles();
-  });
+  if (cancelWatchBtn) {
+    const actCancel = () => {
+      if (!watchActionOnce()) return;
+      // desfaz o Assistir pendente: volta p/ prévia e sai da contagem
+      layout.pendingWatch.delete(el.dataset.peer);
+      layout.pendingCameraWatch.delete(el.dataset.peer);
+      layout.pendingWatchRecovery.delete(el.dataset.peer);
+      layout.notWatching.add(el.dataset.key);
+      const peer = voice.peers.get(el.dataset.peer);
+      if (peer) applyPeerVolume(peer);
+      syncWatchState();
+      renderVoiceTiles();
+    };
+    cancelWatchBtn.addEventListener("pointerdown", (e) => {
+      if (e.button === 0) actCancel();
+    });
+    cancelWatchBtn.addEventListener("click", actCancel);
+  }
   const unwatchBtn = el.querySelector("[data-unwatch]");
   if (unwatchBtn) unwatchBtn.addEventListener("click", () => {
     if (el.dataset.kind === "screen") layout.pendingWatch.delete(el.dataset.peer);
@@ -20086,6 +20483,7 @@ async function openSettings() {
   refreshAvatarPreview();
   refreshBannerPreview();
   $("set-screen-preview").checked = settings.screenPreview !== false;
+  $("set-always-gpu").checked = !!settings.alwaysGpu;
   $("set-font-size").value = clamp(Number(settings.fontSize) || 15, 12, 20);
   $("set-font-size-label").textContent = $("set-font-size").value + "px";
   $("set-density").value = settings.density === "compacta" ? "compacta" : "confortavel";
@@ -20403,6 +20801,7 @@ async function saveAndApplySettings(opts = {}) {
   settings.soundboardEnabled = $("set-soundboard").checked;
   settings.soundboardVolume = Number($("set-soundboard-vol").value);
   settings.screenPreview = $("set-screen-preview").checked;
+  settings.alwaysGpu = $("set-always-gpu").checked;
   settings.fontSize = clamp(Number($("set-font-size").value) || 15, 12, 20);
   settings.density = $("set-density").value === "compacta" ? "compacta" : "confortavel";
   settings.reduceMotion = $("set-reduce-motion").checked;
@@ -20446,6 +20845,9 @@ async function saveAndApplySettings(opts = {}) {
     if (settings.screenPreview && voice.screenStream) startPreviewLoop();
     else stopPreviewLoop();
   }
+  // 2.40.9: GPU vale na hora (renegocia o codec com a sala)
+  if (prev.alwaysGpu !== settings.alwaysGpu)
+    applyGpuCodecPreferencesAll(true);
 
   // aplica de verdade, sem reconectar quando possível
   if (voice.inputGain) voice.inputGain.gain.value = settings.inputVol / 100;
@@ -22041,6 +22443,13 @@ function init() {
   $("vc-soundboard").addEventListener("click", () =>
     setSoundboardOpen($("soundboard-panel").classList.contains("hidden")));
   $("sb-close").addEventListener("click", () => setSoundboardOpen(false));
+  // 2.40.9: adicionar som proprio (botao so p/ dono; servidor confere)
+  $("sb-add").addEventListener("click", () => $("sb-file").click());
+  $("sb-file").addEventListener("change", (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (file) addCustomSoundFile(file);
+  });
   // regras: aceitar libera a conversa (registrado no servidor)
   $("rules-accept").addEventListener("click", () => {
     if (!send({ event: "rules_accept" }))

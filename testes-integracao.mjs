@@ -584,6 +584,36 @@ R.send({ event: "owner_login", senha: "dono123" });
 check("owner_login senha certa vira dono", !!(await R.waitFor(m => m.event === "owner_ok" && m.is_owner)));
 check("dono aparece na presenca com is_owner", !!(await B2.waitFor(m => m.event === "presence" &&
   m.users.some(u => u.id === wR.client_id && u.is_owner))));
+// soundboard proprio: so dono adiciona, todos na sala tocam/ouvem
+B2.clear();
+B2.send({ event: "owner_action", action: "add_sound", name: "Invasor", upload_id: "x" });
+check("2.40.9 nao-dono nao adiciona som", !!(await B2.waitFor(m => m.event === "error")));
+const mp3Frame = Buffer.alloc(417); mp3Frame.set([0xff, 0xfb, 0x90, 0x00]);
+const upSom = await doUpload("/api/upload", { filename: "meu-som.mp3", type: "audio/mpeg",
+  body: Buffer.concat([mp3Frame, mp3Frame, mp3Frame, mp3Frame]) });
+check("2.40.9 upload mp3 do som aceito", upSom.status === 200 && !!upSom.data.id, JSON.stringify(upSom));
+B2.clear(); R.clear();
+R.send({ event: "owner_action", action: "add_sound", name: "Meu som", upload_id: upSom.data.id });
+const listaSons = await B2.waitFor(m => m.event === "soundboard_sounds" &&
+  m.sounds.some(x => x.name === "Meu som"));
+check("2.40.9 dono adiciona e todos recebem a lista", !!listaSons);
+const somProprio = listaSons?.sounds.find(x => x.name === "Meu som");
+check("2.40.9 som proprio baixa p/ amigo autenticado",
+  !!somProprio && (await fetchT(`http://127.0.0.1:3202${somProprio.url}`,
+    { headers: { Cookie: cookieB2.cookie } })).ok);
+await settle(2100); // cooldown do soundboard
+R.clear(); B2.clear();
+B2.send({ event: "soundboard", sound: "custom:" + somProprio.id });
+check("2.40.9 amigo toca som proprio p/ sala",
+  !!(await R.waitFor(m => m.event === "soundboard" && m.label === "Meu som" && m.url === somProprio.url)));
+B2.clear();
+R.send({ event: "owner_action", action: "remove_sound", sound_id: somProprio.id });
+check("2.40.9 dono remove e lista esvazia p/ todos",
+  !!(await B2.waitFor(m => m.event === "soundboard_sounds" && m.sounds.length === 0)));
+await settle(300);
+check("2.40.9 som removido nao baixa mais",
+  (await fetchT(`http://127.0.0.1:3202${somProprio.url}`,
+    { headers: { Cookie: cookieB2.cookie } })).status === 404);
 // mutar forçado: alvo não desmuta sozinho
 B2.clear();
 R.send({ event: "owner_action", action: "server_mute", target_id: wB2.client_id });

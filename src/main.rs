@@ -79,6 +79,11 @@ const SOUNDBOARD_ROOM_MAX: usize = 12; // por sala, em 10 segundos
 const SOUNDBOARD_IDS: [&str; 8] = [
     "buzina", "palmas", "vaia", "sininho", "erro", "tambor", "apito", "risada",
 ];
+/// Sons proprios do soundboard (2.40.9): so o dono adiciona/remove,
+/// todo mundo na sala ouve. Teto p/ nao virar biblioteca de musica.
+const MAX_CUSTOM_SOUNDS: usize = 24;
+const MAX_CUSTOM_SOUND_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CUSTOM_SOUND_NAME: usize = 40;
 const MAX_OWNER_LOG: usize = 200; // teto do registro de ações do dono
 const MAX_LOGIN_HISTORY: usize = 200; // teto do registro de entradas (painel)
 const MAX_KNOWN_DEVICES: usize = 10; // aparelhos lembrados por apelido
@@ -629,6 +634,20 @@ pub struct UploadMeta {
     pub uploader_id: String,
 }
 
+/// Som proprio do soundboard (2.40.9): MP3 subido pelo dono,
+/// guardado em uploads/ como qualquer anexo. So o dono adiciona e
+/// remove; quem esta na sala de voz toca e ouve.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomSound {
+    pub id: String,
+    pub name: String,
+    pub upload_id: String,
+    #[serde(default)]
+    pub added_by: String,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
 /// Perfil por apelido (identidade é o apelido, sem conta — documentado).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
@@ -1021,6 +1040,9 @@ struct PersistedData {
     /// id do upload -> metadados do arquivo em uploads/
     #[serde(default)]
     uploads: HashMap<String, UploadMeta>,
+    /// sons proprios do soundboard (2.40.9; data antigo abre sem)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    custom_sounds: Vec<CustomSound>,
     /// banidos pelo dono (campo novo; data.json antigo abre sem ele)
     #[serde(default)]
     bans: Vec<BanRecord>,
@@ -5449,6 +5471,29 @@ fn session_affected_by_password_change(
 
 /// Quem ouve o soundboard (2.6.0): só quem está na MESMA sala e a
 /// sala não é a AFK — quem está no AFK não ouve som da sala.
+/// Nome do som proprio: sem controle, espacos colapsados, teto.
+fn sanitize_sound_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let name = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() || name.chars().count() > MAX_CUSTOM_SOUND_NAME {
+        return None;
+    }
+    Some(name)
+}
+
+/// Lista publica dos sons proprios (id/nome/url) p/ welcome e
+/// broadcast: nenhum metadado do upload vaza junto.
+fn custom_sounds_json(data: &PersistedData) -> serde_json::Value {
+    serde_json::Value::Array(data.custom_sounds.iter().map(|c| {
+        serde_json::json!({
+            "id": c.id, "name": c.name,
+            "url": format!("/uploads/{}", c.upload_id),
+        })
+    }).collect())
+}
+
 fn soundboard_recipient_ok(room: &str, recipient_room: Option<&str>, room_is_afk: bool) -> bool {
     !room_is_afk && recipient_room == Some(room)
 }
@@ -7992,6 +8037,11 @@ fn referenced_upload_id_refs<'a>(
     {
         out.insert(id);
     }
+    for c in &data.custom_sounds {
+        if !c.upload_id.is_empty() && c.upload_id.len() <= 64 {
+            out.insert(c.upload_id.as_str());
+        }
+    }
     out
 }
 /// Este upload ainda é referenciado em algum lugar? Consulta
@@ -8024,6 +8074,9 @@ fn upload_is_referenced(data: &PersistedData, id: &str) -> bool {
         }) {
             return true;
         }
+    }
+    if data.custom_sounds.iter().any(|c| c.upload_id == id) {
+        return true;
     }
     false
 }
@@ -8634,6 +8687,7 @@ fn default_data() -> PersistedData {
         profiles: HashMap::new(),
         dms: HashMap::new(),
         uploads: HashMap::new(),
+        custom_sounds: Vec::new(),
         bans: Vec::new(),
         owner_log: Vec::new(),
         known_users: HashMap::new(),
@@ -12479,6 +12533,24 @@ async fn broadcast_owner_log(state: &SharedState) {
 
 /// Cargos para todo mundo (nome/cor no chat e na lista) + presença com
 /// o role_id atualizado de quem está online.
+/// Sons proprios mudaram: lista nova p/ todo mundo conectado.
+async fn broadcast_soundboard_sounds(state: &SharedState) {
+    let payload = {
+        let data = state.data.lock().await;
+        serde_json::json!({
+            "event": "soundboard_sounds",
+            "sounds": custom_sounds_json(&data),
+        }).to_string()
+    };
+    let payload: Arc<String> = Arc::new(payload);
+    let clients = state.clients.lock().await;
+    for c in clients.values() {
+        if !c.presence.name.is_empty() {
+            let _ = c.sender().enqueue(payload.clone());
+        }
+    }
+}
+
 async fn broadcast_roles(state: &SharedState) {
     let online: Vec<(String, String, bool)> = {
         let clients = state.clients.lock().await;
@@ -15694,6 +15766,7 @@ async fn build_admin_snapshot(
                 })
             }).collect(),
             dms: HashMap::new(),
+            custom_sounds: data.custom_sounds.clone(),
             // item 22: uploads NÃO são clonados p/ o lite (até
             // 100 mil registros sob a trava); contadores/órfãos/
             // por-tipo são calculados na extração, abaixo
@@ -21117,6 +21190,7 @@ fn upload_uploader_matches(meta: &UploadMeta, session: &UploadSession) -> bool {
 fn download_disposition(meta: &UploadMeta) -> String {
     if matches!(meta.kind.as_str(),
         "image" | "avatar" | "banner" | "server_icon")
+        || meta.context_kind == "soundboard"
     {
         return "inline".to_string();
     }
@@ -21183,6 +21257,12 @@ fn upload_authorized(
             profile_referenced() || mine || session.is_owner
         }
         "server_icon" => session.is_owner,
+        // som proprio do soundboard: qualquer sessao autenticada
+        // (banido ja caiu acima) baixa p/ tocar na sala
+        "soundboard" => {
+            data.custom_sounds.iter().any(|c| c.upload_id == meta.id)
+                || mine || session.is_owner
+        }
         "channel" => {
             let referenced = data.messages.get(&meta.context_id)
                 .map(|list| list.iter().any(|m| {
@@ -24759,6 +24839,7 @@ async fn handle_event(
         // de espera atrás dele. Privatizar depois do enqueue é o
         // caminho normal (channels_updated tira o canal do cliente).
         let data_guard = state.data.lock().await;
+        welcome["soundboard_sounds"] = custom_sounds_json(&data_guard);
         let visible_now: HashSet<String> =
             visible_channels(&data_guard, &s.name, s.is_owner)
                 .iter().map(|c| c.id.clone()).collect();
@@ -28936,7 +29017,8 @@ async fn handle_event(
                 return true;
             }
             let sound = v.get("sound").and_then(|x| x.as_str()).unwrap_or("");
-            if !SOUNDBOARD_IDS.contains(&sound) {
+            let custom_id = sound.strip_prefix("custom:");
+            if custom_id.is_none() && !SOUNDBOARD_IDS.contains(&sound) {
                 return true;
             }
             let now = now_ms();
@@ -28948,7 +29030,7 @@ async fn handle_event(
             // direto nela e seguem valendo. Item 4 junto:
             // revogacao/timeout reconferidos aqui.
             let (afk_rooms, room, silenced_by_owner, in_afk,
-                 speak_blocked) = {
+                 speak_blocked, custom_info) = {
                 let data = state.data.lock().await;
                 if session_commit_revoked(state, &data, s) {
                     return false;
@@ -28983,8 +29065,17 @@ async fn handle_event(
                         .unwrap_or(true),
                     None => false,
                 };
-                (afk_rooms, room, silenced, in_afk, speak_blocked)
+                let custom_info = custom_id.and_then(|cid| {
+                    data.custom_sounds.iter().find(|c| c.id == cid)
+                        .map(|c| (c.name.clone(),
+                                  format!("/uploads/{}", c.upload_id)))
+                });
+                (afk_rooms, room, silenced, in_afk, speak_blocked,
+                 custom_info)
             };
+            if custom_id.is_some() && custom_info.is_none() {
+                return true; // som removido/inexistente: silencio
+            }
             if speak_blocked {
                 send_direct(
                     state,
@@ -29040,13 +29131,17 @@ async fn handle_event(
             // só quem está na mesma sala ouve (quem disparou também);
             // quem está no AFK não ouve soundboard (2.6.0) — o servidor
             // nem entrega, não depende do cliente calar
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "event": "soundboard",
                 "sound": sound,
                 "from_id": s.client_id,
                 "from_name": s.name,
-            })
-            .to_string();
+            });
+            if let Some((label, url)) = &custom_info {
+                payload["label"] = serde_json::json!(label);
+                payload["url"] = serde_json::json!(url);
+            }
+            let payload = payload.to_string();
             let payload: Arc<String> = Arc::new(payload);
             // entrega reconfere: remetente continua na sala e a
             // sessao nao revogou no meio (cooldown); AFK do
@@ -32746,6 +32841,117 @@ async fn handle_event(
                             .to_string(),
                     );
                 }
+                // sons proprios do soundboard (2.40.9): so dono —
+                // permission_for_action nao libera p/ moderador.
+                // Todo mundo na sala toca e ouve.
+                "add_sound" => {
+                    let name = match v.get("name").and_then(|x| x.as_str())
+                        .and_then(sanitize_sound_name) {
+                        Some(n) => n,
+                        None => {
+                            send_direct(state, &s.client_id, err_json(
+                                "Dê um nome ao som (até 40 caracteres)."));
+                            return true;
+                        }
+                    };
+                    let upload_id = v.get("upload_id")
+                        .and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let result = {
+                        let mut data = state.data.lock().await;
+                        if session_commit_revoked(state, &data, s)
+                                || !s.is_owner {
+                            Err(MODERATOR_PERMISSION_LOST.to_string())
+                        } else if data.custom_sounds.len() >= MAX_CUSTOM_SOUNDS {
+                            Err(format!(
+                                "Limite de {} sons próprios. Remova um antes de adicionar outro.",
+                                MAX_CUSTOM_SOUNDS))
+                        } else if data.custom_sounds.iter().any(|c|
+                            c.name.to_lowercase() == name.to_lowercase()) {
+                            Err("Já existe um som com esse nome.".to_string())
+                        } else {
+                            // arquivo precisa ser MP3 recem-subido
+                            // pelo proprio dono, sem outro contexto
+                            // nem referencia (anexo de DM/canal nao
+                            // vira som publico da sala)
+                            let meta_ok = data.uploads.get(&upload_id)
+                                .map(|m| m.mime == "audio/mpeg"
+                                    && m.size > 0
+                                    && m.size <= MAX_CUSTOM_SOUND_BYTES
+                                    && m.context_kind.is_empty()
+                                    && (m.uploader_id == s.user_id
+                                        || (!m.uploader.is_empty()
+                                            && profile_key(&m.uploader)
+                                                == profile_key(&s.name))))
+                                .unwrap_or(false);
+                            if !meta_ok || upload_is_referenced(&data, &upload_id) {
+                                Err("Arquivo inválido para som: envie um MP3 de até 2 MB.".to_string())
+                            } else {
+                                let id = Uuid::new_v4().to_string();
+                                if let Some(m) = data.uploads.get_mut(&upload_id) {
+                                    m.context_kind = "soundboard".to_string();
+                                    m.context_id = id.clone();
+                                }
+                                data.custom_sounds.push(CustomSound {
+                                    id, name: name.clone(),
+                                    upload_id: upload_id.clone(),
+                                    added_by: s.name.clone(),
+                                    created_at: now_ms(),
+                                });
+                                push_owner_log(&mut data, owner_log_entry(
+                                    s, "add_sound", &name, "",
+                                    "som próprio adicionado ao soundboard"));
+                                mark_dirty_now(state);
+                                Ok(())
+                            }
+                        }
+                    };
+                    match result {
+                        Ok(()) => {
+                            broadcast_soundboard_sounds(state).await;
+                            broadcast_owner_log(state).await;
+                            send_direct(state, &s.client_id, serde_json::json!({
+                                "event": "owner_action_ok", "action": action,
+                                "message": format!("Som \u{201c}{}\u{201d} adicionado ao soundboard.", name),
+                            }).to_string());
+                        }
+                        Err(msg) => send_direct(state, &s.client_id, err_json(&msg)),
+                    }
+                }
+                "remove_sound" => {
+                    let sound_id = v.get("sound_id")
+                        .and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let removed = {
+                        let mut data = state.data.lock().await;
+                        if session_commit_revoked(state, &data, s)
+                                || !s.is_owner {
+                            None
+                        } else if let Some(pos) = data.custom_sounds
+                            .iter().position(|c| c.id == sound_id) {
+                            let gone = data.custom_sounds.remove(pos);
+                            push_owner_log(&mut data, owner_log_entry(
+                                s, "remove_sound", &gone.name, "",
+                                "som próprio removido do soundboard"));
+                            mark_dirty_now(state);
+                            Some(gone)
+                        } else {
+                            None
+                        }
+                    };
+                    match removed {
+                        Some(gone) => {
+                            broadcast_soundboard_sounds(state).await;
+                            remove_upload_if_unreferenced(
+                                state, &gone.upload_id).await;
+                            broadcast_owner_log(state).await;
+                            send_direct(state, &s.client_id, serde_json::json!({
+                                "event": "owner_action_ok", "action": action,
+                                "message": format!("Som \u{201c}{}\u{201d} removido.", gone.name),
+                            }).to_string());
+                        }
+                        None => send_direct(state, &s.client_id, err_json(
+                            "Som não encontrado (ou sem permissão).")),
+                    }
+                }
                 // convites também pelo owner_action (só dono: a
                 // permission_for_action não libera p/ moderador)
                 "invite_create" => {
@@ -35984,6 +36190,57 @@ mod tests {
         assert!(session_affected_by_password_change(true, true, false));
         assert!(!session_affected_by_password_change(true, false, false));
         assert!(!session_affected_by_password_change(true, true, true));
+    }
+
+    #[test]
+    fn soundboard_som_proprio_so_dono_adiciona_e_todos_baixam() {
+        // nome saneado com teto
+        assert_eq!(sanitize_sound_name("  meu   som\n").as_deref(),
+            Some("meu som"));
+        assert!(sanitize_sound_name("   ").is_none());
+        assert!(sanitize_sound_name(&"x".repeat(41)).is_none());
+        // moderador nao adiciona/remove: so dono
+        let mut data = default_data();
+        assert!(!moderator_action_allowed(&data, "Mod", false, "add_sound"));
+        assert!(!moderator_action_allowed(&data, "Mod", false, "remove_sound"));
+        assert!(moderator_action_allowed(&data, "Dono", true, "add_sound"));
+        // som referenciado nao vira orfao e qualquer sessao baixa
+        data.custom_sounds.push(CustomSound {
+            id: "s1".into(), name: "Meu som".into(),
+            upload_id: "up1".into(), added_by: "Dono".into(),
+            created_at: 1,
+        });
+        assert!(upload_is_referenced(&data, "up1"));
+        assert!(referenced_upload_id_refs(&data).contains("up1"));
+        let meta = UploadMeta {
+            id: "up1".into(), disk_name: "up1.mp3".into(),
+            original_name: "som.mp3".into(), size: 10,
+            mime: "audio/mpeg".into(), kind: "file".into(),
+            uploader: "Dono".into(), created_at: 1,
+            context_kind: "soundboard".into(), context_id: "s1".into(),
+            uploader_id: "u-dono".into(),
+        };
+        let session = UploadSession {
+            name: "Amigo".into(), user_id: "u-amigo".into(),
+            is_owner: false, invite_hash: String::new(),
+            expires_at_ms: i64::MAX, senha_epoch: 0, dono_epoch: 0,
+            pin_fingerprint: String::new(),
+            device_fingerprint: String::new(),
+        };
+        assert!(upload_authorized(&data, &meta, Some(&session)));
+        assert!(!upload_authorized(&data, &meta, None));
+        // removido da lista: terceiro nao baixa mais
+        data.custom_sounds.clear();
+        assert!(!upload_authorized(&data, &meta, Some(&session)));
+        // lista publica sem metadado do upload
+        data.custom_sounds.push(CustomSound {
+            id: "s1".into(), name: "Meu som".into(),
+            upload_id: "up1".into(), added_by: "Dono".into(),
+            created_at: 1,
+        });
+        let json = custom_sounds_json(&data);
+        assert_eq!(json[0]["url"], "/uploads/up1");
+        assert!(json[0].get("added_by").is_none());
     }
 
     #[test]

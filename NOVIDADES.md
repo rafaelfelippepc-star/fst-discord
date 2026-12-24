@@ -6,6 +6,28 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.9
+
+- Assistir transmissão não fica mais preso em "Conectando…":
+  antes, principalmente com várias contas no mesmo PC, a
+  negociação podia travar e a tela nunca abria (o contador
+  AO VIVO subia, mas o quadro não). Agora o clique sinaliza
+  antes de pedir a tela, as ofertas não colidem mais e, se
+  a tela demorar, o FST se recupera sozinho em degraus.
+- Clicar em Assistir agora sempre funciona: antes o clique
+  podia se perder quando o quadro se redesenhava entre
+  apertar e soltar o mouse.
+- Nova opção em Configurações → Tela compartilhada:
+  "Sempre usar GPU (H.264 acelerado)", desligada por
+  padrão. Ligando, tela e câmera preferem o codec que a
+  placa de vídeo codifica/decodifica, aliviando o
+  processador. Fica salva no seu perfil.
+- Soundboard melhorado: os 8 sons ficaram mais ricos e
+  limpos. E agora o dono pode adicionar sons próprios em
+  MP3 (até 2 MB e 10 segundos) pelo botão no soundboard —
+  só o dono adiciona/remove, e todo mundo na sala toca e
+  ouve.
+
 ## v2.40.8
 
 - Clicar em Entrar na janela de login agora sempre age ou
