@@ -5415,6 +5415,16 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
       "reserva" &&
     imageFallbackPlan({ imgRemove: "1" }, "x") === "remover" &&
     imageFallbackPlan({}, "/uploads/1.png") === "tentar-upload" &&
+    // 2.40.3: foto do rodape em /uploads/ tenta de novo apos o
+    // cookie de sessao antes de virar inicial (welcome desenha
+    // antes da troca assincrona terminar)
+    imageFallbackPlan({ avatarInitial: "R" }, "/uploads/foto.png") ===
+      "tentar-upload" &&
+    imageFallbackPlan(
+      { avatarInitial: "R", fstUploadRetry: "1" }, "/uploads/foto.png") ===
+      "inicial" &&
+    imageFallbackPlan({ imgRemove: "1" }, "/uploads/banner.png") ===
+      "tentar-upload" &&
     imageFallbackPlan({}, "https://x/y.png") === "ocultar" &&
     cssC.includes(".img-broken { visibility: hidden; }"));
   // confirm proprio, sem confirm nativo

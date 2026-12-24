@@ -6,6 +6,13 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.3
+
+- A foto de perfil volta a aparecer embaixo, no painel do
+  usuario: ela era desenhada antes da sessao de anexos ficar
+  pronta, falhava uma vez e ficava so a inicial colorida,
+  mesmo com a foto aparecendo no palco e na lista.
+
 ## v2.40.2
 
 - Ligar o FST de novo nao fecha mais a janela: a limpeza de

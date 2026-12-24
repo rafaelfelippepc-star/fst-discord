@@ -4769,12 +4769,18 @@ function keyboardInsetPx(innerHeight, vvHeight, vvOffsetTop, vvScale) {
 // Imagem reserva: o que fazer quando um <img> falha, por marcação.
 function imageFallbackPlan(marks, src) {
   const m = marks || {};
+  // 2.40.3: anexo exige cookie de sessao, trocado de forma
+  // assincrona no welcome. O rodape desenha a foto nesse mesmo
+  // instante e ela pode tomar 404 antes do cookie existir —
+  // tentar de novo apos a troca vem ANTES da inicial/reserva,
+  // senao a foto some ate o proximo redesenho (o rodape nao
+  // redesenha sozinho; palco/lista redesenham e se curavam).
+  if (String(src || "").startsWith("/uploads/") && !m.fstUploadRetry)
+    return "tentar-upload";
   if (m.avatarInitial !== undefined) return "inicial";
   if (m.imgFallbackSrc && !String(src || "").endsWith(m.imgFallbackSrc))
     return "reserva";
   if (m.imgRemove) return "remover";
-  if (String(src || "").startsWith("/uploads/") && !m.fstUploadRetry)
-    return "tentar-upload";
   return "ocultar"; // nunca ícone quebrado (link preview, thumb, anexo)
 }
 // Confirmação própria: ação destrutiva ganha botão vermelho e foco
@@ -7574,32 +7580,37 @@ document.addEventListener("error", (ev) => {
   // logo no lugar do ícone, ou some (banner) — nunca ícone quebrado.
   // Pós-2.27.0: decisão pura (imageFallbackPlan) e img sem marcação
   // nenhuma também some em vez de mostrar o ícone quebrado.
-  const plan = imageFallbackPlan(el.dataset, el.getAttribute("src") || "");
-  if (plan === "ocultar") {
+  const src = el.getAttribute("src") || "";
+  const plan = imageFallbackPlan(el.dataset, src);
+  const aplicarReserva = () => {
+    if (el.dataset.avatarInitial !== undefined && el.parentElement) {
+      const pai = el.parentElement;
+      if (el.dataset.avatarColor) pai.style.background = el.dataset.avatarColor;
+      pai.textContent = el.dataset.avatarInitial;
+      return;
+    }
+    if (el.dataset.imgFallbackSrc &&
+        !(el.getAttribute("src") || "").endsWith(el.dataset.imgFallbackSrc)) {
+      el.src = el.dataset.imgFallbackSrc;
+      return;
+    }
+    if (el.dataset.imgRemove) { el.remove(); return; }
     el.classList.add("img-broken");
     el.removeAttribute("src");
+  };
+  // 2.40.3: foto de perfil em /uploads/ que falhou antes do
+  // cookie de sessao existir tenta de novo apos a troca; so se
+  // a troca falhar (ou a nova tentativa falhar) entra a reserva.
+  if (plan === "tentar-upload" && uploadSessionReady) {
+    el.dataset.fstUploadRetry = "1";
+    uploadSessionReady.then((ok) => {
+      if (!el.isConnected) return;
+      if (ok) el.src = src + (src.includes("?") ? "&" : "?") + "fst_retry=1";
+      else aplicarReserva();
+    });
     return;
   }
-  if (el.dataset.avatarInitial !== undefined && el.parentElement) {
-    const pai = el.parentElement;
-    if (el.dataset.avatarColor) pai.style.background = el.dataset.avatarColor;
-    pai.textContent = el.dataset.avatarInitial;
-    return;
-  }
-  if (el.dataset.imgFallbackSrc &&
-      !(el.getAttribute("src") || "").endsWith(el.dataset.imgFallbackSrc)) {
-    el.src = el.dataset.imgFallbackSrc;
-    return;
-  }
-  if (el.dataset.imgRemove) { el.remove(); return; }
-  if (!uploadSessionReady) return;
-  const src = el.getAttribute("src") || "";
-  if (!src.startsWith("/uploads/") || el.dataset.fstUploadRetry) return;
-  el.dataset.fstUploadRetry = "1";
-  uploadSessionReady.then((ok) => {
-    if (ok && el.isConnected)
-      el.src = src + (src.includes("?") ? "&" : "?") + "fst_retry=1";
-  });
+  aplicarReserva();
 }, true);
 
 async function loadConfig() {
