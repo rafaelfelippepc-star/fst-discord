@@ -6,6 +6,34 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.5
+
+- Passar o mouse pelo palco não encolhe mais a tela: os
+  controles aparecem e somem sem mudar o tamanho do quadro,
+  que fica parado.
+- Transmitir uma janela não devolve mais a voz da sala como
+  eco para quem assiste: a captura pede só o áudio daquela
+  janela e exclui o som do próprio FST (em aparelho antigo
+  que não suporta, o aviso de eco continua aparecendo).
+- A supressão forte de ruído (RNNoise) já vem ligada para
+  todo mundo; quem preferir pode desligar nas Configurações.
+- Clicar no ícone do YouTube juntos não faz mais a
+  transmissão sumir/encolher: ele abre ao lado do palco.
+- O painel do admin agora abre direto na Visão geral.
+- A setinha ao lado do nome FST agora abre o menu do
+  servidor (YouTube juntos, configurações e painel do admin
+  para quem é dono), em vez de não fazer nada.
+- Link de playlist do YouTube agora reconhece as várias
+  músicas: elas entram na fila na ordem e a próxima toca
+  sozinha quando a atual acaba.
+- Vídeo do YouTube colocado por outra pessoa não abre mais
+  direto na sua tela: aparece o aviso e você escolhe se quer
+  assistir. Se já estava assistindo, a fila continua normal.
+- Apelido, senha e senha de dono ficam lembrados neste
+  aparelho: não precisa digitar toda vez que abre o app.
+- Clicar nos três pontinhos do quadro focado abre o menu de
+  primeira, sem voltar para a grade antes.
+
 ## v2.40.4
 
 - A bolinha de ping ao lado do nome na sala não estica mais

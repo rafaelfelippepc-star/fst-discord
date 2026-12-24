@@ -2422,6 +2422,140 @@ fn parse_youtube_url(raw: &str) -> Option<(String, f64)> {
     None
 }
 
+/// 2.40.5: id da playlist num link do YouTube (list=...), se houver.
+/// Mesmo cuidado de host do parse_youtube_url; id validado por
+/// charset/tamanho antes de virar URL de busca (host fixo).
+fn parse_youtube_playlist_id(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let lower_prefix = s.get(..8).unwrap_or("").to_ascii_lowercase();
+    let rest = if lower_prefix.starts_with("https://") {
+        &s[8..]
+    } else if lower_prefix.starts_with("http://") {
+        &s[7..]
+    } else if let Some(rest) = s.strip_prefix("//") {
+        rest
+    } else {
+        s
+    };
+    let (hostport, path_query) = match rest.find(['/', '?', '#']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let host = hostport.rsplit('@').next().unwrap_or("");
+    let mut host = host.split(':').next().unwrap_or("").to_lowercase();
+    if host.ends_with('.') {
+        host.pop();
+    }
+    if !matches!(
+        host.as_str(),
+        "youtube.com" | "www.youtube.com" | "m.youtube.com"
+            | "music.youtube.com" | "youtube-nocookie.com"
+            | "www.youtube-nocookie.com"
+    ) {
+        return None;
+    }
+    let query = path_query.split(['?', '#']).nth(1).unwrap_or("");
+    let id = query.split(['&', '#']).find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if k == "list" { Some(v.to_string()) } else { None }
+    })?;
+    let id: String = id.chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if (10..=64).contains(&id.len()) {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// 2.40.5: vídeos+títulos do RSS público da playlist
+/// (feeds/videos.xml?playlist_id=...). Puro/testável: extrai
+/// <yt:videoId> e o <title> seguinte de cada <entry>, na ordem,
+/// sem repetir o mesmo vídeo em sequência.
+fn parse_yt_playlist_feed(body: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut rest = body;
+    while let Some(pos) = rest.find("<yt:videoId>") {
+        let after = &rest[pos + "<yt:videoId>".len()..];
+        let Some(end) = after.find("</yt:videoId>") else { break };
+        let video_id = after[..end].trim().to_string();
+        let tail = &after[end..];
+        let title = tail.find("<title>")
+            .and_then(|p| {
+                let a = &tail[p + "<title>".len()..];
+                a.find("</title>").map(|e| a[..e].to_string())
+            })
+            .unwrap_or_default();
+        let title = title
+            .replace("&amp;", "&").replace("&lt;", "<")
+            .replace("&gt;", ">").replace("&quot;", "\"")
+            .replace("&#39;", "'");
+        let title: String = title.split_whitespace()
+            .collect::<Vec<_>>().join(" ")
+            .chars().take(MAX_YT_TITLE_CHARS).collect();
+        if valid_video_id(&video_id)
+            && out.last().map(|(id, _)| id != &video_id).unwrap_or(true)
+        {
+            out.push((video_id, title));
+        }
+        if out.len() >= MAX_YT_QUEUE {
+            break;
+        }
+        rest = tail;
+    }
+    out
+}
+
+/// 2.40.5: busca a playlist (host fixo, curl do sistema, sem
+/// redirect, teto de bytes). Falha = lista vazia; quem chamou
+/// decide o aviso/reserva.
+fn fetch_yt_playlist_blocking(playlist_id: &str) -> Vec<(String, String)> {
+    use std::io::Read;
+    if playlist_id.len() < 10 || playlist_id.len() > 64
+        || !playlist_id.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Vec::new();
+    }
+    let url = format!(
+        "https://www.youtube.com/feeds/videos.xml?playlist_id={}",
+        playlist_id
+    );
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-q", "--globoff", "-sS", "--max-time", "8",
+        "--connect-timeout", "3", "--noproxy", "*",
+        "--proto", "=https", "--max-redirs", "0",
+        "-A", "FST-YouTubePlaylist/2.40 (Discord caseiro; fila juntos)",
+        "-H", "Accept: application/atom+xml",
+        "--", &url,
+    ]);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::null());
+    let Ok(mut child) = cmd.spawn() else { return Vec::new() };
+    let mut out = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut buf = [0u8; 8192];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    if out.len() > 512 * 1024 {
+                        let _ = child.kill();
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    let _ = child.wait();
+    parse_yt_playlist_feed(&String::from_utf8_lossy(&out))
+}
+
 /// "90" -> 90, "1m30s" -> 90, "1h2m3s" -> 3723, "2m" -> 120.
 /// Etapa C (43): teto de 24h já aqui — número gigante devolve None
 /// em vez de posição absurda para a fila.
@@ -26682,26 +26816,74 @@ async fn handle_event(
                 return true;
             }
             let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
-            let (video_id, start) = match parse_youtube_url(url) {
+            let single = parse_youtube_url(url);
+            // 2.40.5: link de playlist reconhece as várias músicas:
+            // busca a lista e enfileira na ordem (próxima automática
+            // pela fila que já existe). Watch+list começa no vídeo
+            // do link; playlist pura começa do primeiro.
+            let playlist_videos = match parse_youtube_playlist_id(url) {
+                Some(pid) => {
+                    let fetched = tokio::task::spawn_blocking(move || {
+                        fetch_yt_playlist_blocking(&pid)
+                    }).await.unwrap_or_default();
+                    if fetched.is_empty() && single.is_none() {
+                        send_direct(
+                            state,
+                            &s.client_id,
+                            err_json("Não consegui ler essa playlist do YouTube (privada ou vazia?). Cole um link de vídeo ou de playlist pública."),
+                        );
+                        return true;
+                    }
+                    fetched
+                }
+                None => Vec::new(),
+            };
+            let (video_id, start) = match single {
                 Some(x) => x,
+                None if !playlist_videos.is_empty() => {
+                    (playlist_videos[0].0.clone(), 0.0)
+                }
                 None => {
                     send_direct(
                         state,
                         &s.client_id,
-                        err_json("Link do YouTube não reconhecido. Cole um link youtube.com/watch, youtu.be, shorts ou live."),
+                        err_json("Link do YouTube não reconhecido. Cole um link youtube.com/watch, youtu.be, shorts, live ou playlist."),
                     );
                     return true;
                 }
             };
             let now = now_ms();
+            // itens da playlist a partir do vídeo do link (se ele
+            // estiver na lista); sem playlist, só o vídeo único
+            let mut playlist_items: Vec<YtItem> = Vec::new();
+            if playlist_videos.len() > 1 {
+                let from = playlist_videos.iter()
+                    .position(|(id, _)| *id == video_id).unwrap_or(0);
+                for (vid, title) in playlist_videos.iter().skip(from + 1) {
+                    playlist_items.push(YtItem {
+                        id: Uuid::new_v4().to_string(),
+                        video_id: vid.clone(),
+                        added_by: s.name.clone(),
+                        added_at_ms: now,
+                        title: title.clone(),
+                    });
+                }
+            }
+            let first_title = playlist_videos.iter()
+                .find(|(id, _)| *id == video_id)
+                .map(|(_, title)| title.clone()).unwrap_or_default();
             let item = YtItem {
                 id: Uuid::new_v4().to_string(),
                 video_id,
                 added_by: s.name.clone(),
                 added_at_ms: now,
-                title: String::new(),
+                title: first_title,
             };
             let (item_id, item_video_id) = (item.id.clone(), item.video_id.clone());
+            let mut title_spawns: Vec<(String, String)> = Vec::new();
+            if item.title.is_empty() {
+                title_spawns.push((item_id.clone(), item_video_id.clone()));
+            }
             {
                 // item 4: commit sob dados->yt — revogacao/
                 // castigo no meio nao aplica atras
@@ -26727,8 +26909,17 @@ async fn handle_event(
                 }
                 if event == "yt_play_now" || yt.current.is_none() {
                     yt.set_current(item, start, now);
+                    // playlist: o resto entra na frente da fila,
+                    // próxima automática na ordem da playlist
+                    let room = MAX_YT_QUEUE.saturating_sub(yt.queue.len());
+                    let mut rest: Vec<YtItem> = playlist_items
+                        .into_iter().take(room).collect();
+                    rest.append(&mut yt.queue);
+                    yt.queue = rest;
                 } else if yt.queue.len() < MAX_YT_QUEUE {
                     yt.queue.push(item);
+                    let room = MAX_YT_QUEUE.saturating_sub(yt.queue.len());
+                    yt.queue.extend(playlist_items.into_iter().take(room));
                 } else {
                     send_direct(state, &s.client_id, err_json("A fila do YouTube está cheia."));
                     return true;
@@ -26736,7 +26927,9 @@ async fn handle_event(
             }
             broadcast_yt(state).await;
             // título em segundo plano; quando chegar, yt_state novo
-            spawn_yt_title(state, item_id, item_video_id);
+            for (tid, tvid) in title_spawns {
+                spawn_yt_title(state, tid, tvid);
+            }
         }
 
         "yt_control" => {
@@ -33480,6 +33673,31 @@ mod tests {
         assert!(parse_youtube_url("não é um link").is_none());
         assert!(parse_youtube_url("").is_none());
         assert!(parse_youtube_url("https://www.youtube.com/watch?v=curto").is_none());
+    }
+
+    #[test]
+    fn youtube_playlist_reconhecida_e_feed_parseado() {
+        assert_eq!(
+            parse_youtube_playlist_id(
+                "https://www.youtube.com/playlist?list=PLabcDEF123_-xyz"
+            ).as_deref(),
+            Some("PLabcDEF123_-xyz")
+        );
+        assert_eq!(
+            parse_youtube_playlist_id(
+                "https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=OLAK5uy_abc123"
+            ).as_deref(),
+            Some("OLAK5uy_abc123")
+        );
+        assert!(parse_youtube_playlist_id(
+            "https://example.com/playlist?list=PLabcDEF123_-xyz").is_none());
+        assert!(parse_youtube_playlist_id(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ").is_none());
+        let feed = "<feed><title>Playlist</title>            <entry><yt:videoId>aaaaaaaaaaa</yt:videoId><title>Um &amp; Dois</title></entry>            <entry><yt:videoId>bbbbbbbbbbb</yt:videoId><title>Três</title></entry>            <entry><yt:videoId>curto</yt:videoId><title>Lixo</title></entry></feed>";
+        let videos = parse_yt_playlist_feed(feed);
+        assert_eq!(videos.len(), 2);
+        assert_eq!(videos[0], ("aaaaaaaaaaa".to_string(), "Um & Dois".to_string()));
+        assert_eq!(videos[1].0, "bbbbbbbbbbb");
     }
 
     #[test]

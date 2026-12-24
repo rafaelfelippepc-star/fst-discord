@@ -647,7 +647,7 @@ const defaultSettings = {
   density: "confortavel",            // "confortavel" | "compacta"
   reduceMotion: false,               // reduzir animações
   collapsedCats: {},                 // categoria dobrada (só para mim)
-  noiseStrong: false,                // RNNoise local (desligado por padrão)
+  noiseStrong: true,                 // RNNoise local (ligado por padrão, 2.40.5)
   gamePresence: false,               // mostrar jogo (só app de PC; desligado)
   gameExtra: "",                     // jogos extras "Nome=processo.exe"
 };
@@ -656,6 +656,14 @@ try {
   const saved = JSON.parse(fstStorage.getItem(SETTINGS_KEY) || "{}");
   // Etapa B (13): normalização completa (ver normalizeSettings)
   settings = normalizeSettings(saved, defaultSettings);
+  // 2.40.5: RNNoise forte vira o padrão p/ todo mundo — quem já
+  // tinha configuração salva (com ele desligado pelo padrão antigo)
+  // liga uma vez; desligar depois nas Configurações é respeitado.
+  if (!saved.noiseStrongDefault405) {
+    settings.noiseStrong = true;
+    settings.noiseStrongDefault405 = true;
+    try { fstStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch {}
+  }
 } catch { /* usa padrão */ }
 // fotografia do último settings GRAVADO: é o que permite saber o
 // que esta aba mexeu e ainda não gravou (slider adiado) quando a
@@ -2463,7 +2471,7 @@ function canHearSoundboard({ enabled, volume, deafened, afkMuted }) {
 function screenEchoWarning(hasSystemAudio, displaySurface) {
   if (!hasSystemAudio) return "";
   if (displaySurface === "browser") return "";
-  return "⚠️ Áudio do sistema ligado: no Windows ele captura o som do PC inteiro, incluindo a voz da sala — mesmo de fone e mesmo compartilhando só a janela do jogo — e devolve eco para quem assiste. Para evitar: desligue o áudio da tela, compartilhe uma aba do navegador, ou ouça a sala num aparelho de saída diferente do padrão.";
+  return "⚠️ Se quem assiste ouvir eco da voz da sala: neste aparelho o áudio da tela ainda captura o som do PC inteiro — mesmo de fone e mesmo compartilhando só a janela do jogo. Para evitar: desligue o áudio da tela, compartilhe uma aba do navegador, ou ouça a sala num aparelho de saída diferente do padrão.";
 }
 // Card de castigos do painel (item 16): o servidor manda
 // active_timeouts; o nome antigo (timeouts) é só reserva.
@@ -4301,7 +4309,7 @@ function normalizeSettings(saved, defaults) {
   for (const k of ["echo", "noise", "agc", "duckingEnabled",
       "notifications", "soundsEnabled", "soundboardEnabled",
       "voiceStereo", "screenAudioStereo", "screenPreview",
-      "reduceMotion", "noiseStrong", "gamePresence",
+      "reduceMotion", "noiseStrong", "noiseStrongDefault405", "gamePresence",
       "ytCaptions"]) bool(k);
   pick("mode", ["vad", "ptt"]);
   pick("density", ["confortavel", "compacta"]);
@@ -5224,7 +5232,7 @@ const state = {
   profiles: {}, profile: null, // apelido(minúsc.) -> perfil; meu perfil
   isOwner: false, donoEnabled: false,
   myPermissions: [], myTimeout: null, // permissões do meu cargo / castigo
-  donoSenha: fstSessionStorage.getItem("fst-dono-senha") || "",
+  donoSenha: fstStorage.getItem("fst-dono-senha") || fstSessionStorage.getItem("fst-dono-senha") || "", // 2.40.5: lembrada neste aparelho
   dmCurrent: null, dms: {}, dmUnread: {}, dmTyping: {}, // DM 1x1 por apelido
   dmPins: {}, // apelido do outro -> [messageId] fixados na DM (2.7.0)
   pinMessages: {}, // channelId -> [mensagem] conteúdo das fixadas (66)
@@ -5295,7 +5303,7 @@ const layout = {
   seenScreens: new Set(),// transmissões de tela já vistas (live nova não abre sozinha)
   pendingWatch: new Set(),// peerIds: cliquei Assistir, trilha ainda não chegou
   pendingCameraWatch: new Set(),// peerIds: voltei a assistir a câmera, trilha a caminho
-  ytWatching: true,      // false = ocultei o vídeo do YouTube só para mim
+  ytWatching: false,     // 2.40.5: vídeo de outro não abre direto; eu clico Assistir
   ytPanelOpen: false,    // painel do YouTube aberto no palco
   chatOpen: true,
   chatUnread: 0,
@@ -7076,7 +7084,7 @@ function updateLayout() {
   if (ytCurrent && !layout.ytWatching) {
     const ytPh = $("yt-placeholder-title");
     ytPh.textContent =
-      "▶ YouTube juntos tocando (fechado só para você, sem consumir rede/CPU aqui) — " +
+      "▶ Vídeo no YouTube juntos — só abre se você clicar em Assistir (sem consumir rede/CPU até lá) — " +
       (ytItemLabel(yt.server.current) ? ytItemLabel(yt.server.current) + " · " : "") +
       "colocado por " + yt.server.current.added_by;
     ytPh.title = ytPh.textContent;
@@ -7333,23 +7341,21 @@ function syncStageMoreMenu() {
   restoreLayoutFocus(layoutFocus,
     [btn, $("vc-mic"), $("msg-input")]);
 }
-// Item 10 (desktop): a faixa reservada embaixo do palco só existe
-// com os controles visíveis (hover/foco/toque); escondidos, o palco
-// usa a altura toda. No celular os controles são permanentes.
+// 2.40.5: a faixa reservada embaixo do palco é CONSTANTE enquanto
+// estiver em voz. Antes ela só existia com os controles visíveis:
+// passar o mouse fazia a reserva crescer, a tela encolhia e o
+// rodapé do quadro subia no meio do clique (o ⋯ errava o alvo e
+// desfocava a grade); tirar o mouse devolvia o tamanho. Os
+// controles continuam aparecendo/sumindo no hover — só o layout
+// fica parado.
 function syncStageControlsReserve() {
   const wrap = $("stage-wrap"), controls = $("stage-controls");
   if (!wrap || !controls) return;
   syncStageMoreMenu();
-  const menu = document.querySelector(".stage-more-menu");
-  const soundboard = $("soundboard-panel");
-  const visible = !controls.classList.contains("hidden") &&
-    (isMobileWidth() || stageControlsVisible ||
-     controls.contains(document.activeElement) ||
-     (menu && !menu.classList.contains("hidden")) ||
-     (soundboard && !soundboard.classList.contains("hidden")));
   const h = controls.classList.contains("hidden") ? 0 : controls.offsetHeight;
   wrap.style.setProperty("--stage-controls-full-h", h + "px");
-  wrap.style.setProperty("--stage-controls-h", (visible ? h : 0) + "px");
+  // 2.40.5: reserva sempre a altura cheia (hover não mexe no layout)
+  wrap.style.setProperty("--stage-controls-h", h + "px");
   if (!voice.channelId) closeStageMoreMenu();
 }
 function setFocused(key) {
@@ -7863,7 +7869,7 @@ function handleServerEvent(msg) {
           }
           if (plan.pin !== undefined) storeSavedPin(plan.nick, plan.pin);
           if (plan.donoSenha !== undefined) {
-            try { fstSessionStorage.setItem("fst-dono-senha", plan.donoSenha); } catch {}
+            try { fstStorage.setItem("fst-dono-senha", plan.donoSenha); } catch {}
           }
         }
         pendingLogin = null;
@@ -8074,7 +8080,7 @@ function handleServerEvent(msg) {
       if (plan.clearDonoSenha) {
         state.donoSenha = "";
         state.isOwner = false;
-        try { fstSessionStorage.removeItem("fst-dono-senha"); } catch {}
+        try { fstStorage.removeItem("fst-dono-senha"); fstSessionStorage.removeItem("fst-dono-senha"); } catch {}
         $("dono-input").value = "";
       }
       if (plan.clearPin) {
@@ -8173,7 +8179,7 @@ function handleServerEvent(msg) {
           (msg.code === "wrong_password" || msg.code === "rate_limited")) {
         pendingOwnerLogin = null;
         try {
-          state.donoSenha = fstSessionStorage.getItem("fst-dono-senha") || "";
+          state.donoSenha = fstStorage.getItem("fst-dono-senha") || "";
         } catch { state.donoSenha = ""; }
       }
       // item 62: link do YouTube recusado (não reconhecido/fila
@@ -8866,7 +8872,7 @@ function handleServerEvent(msg) {
       refreshUploadSession(msg.upload_session_token);
       if (pendingOwnerLogin !== null) {
         state.donoSenha = pendingOwnerLogin;
-        try { fstSessionStorage.setItem("fst-dono-senha", pendingOwnerLogin); } catch {}
+        try { fstStorage.setItem("fst-dono-senha", pendingOwnerLogin); } catch {}
         pendingOwnerLogin = null;
         const donoField = $("set-dono-senha");
         if (donoField) donoField.value = "";
@@ -8898,7 +8904,7 @@ function handleServerEvent(msg) {
       }
       if (msg.action === "set_owner_password" && pendingOwnerPassword !== null) {
         state.donoSenha = pendingOwnerPassword;
-        try { fstSessionStorage.setItem("fst-dono-senha", state.donoSenha); } catch {}
+        try { fstStorage.setItem("fst-dono-senha", state.donoSenha); } catch {}
         pendingOwnerPassword = null;
         clearAdminPasswordFields();
       }
@@ -14484,7 +14490,9 @@ function openAdmin(tab) {
   updateAdminScrollHint = attachScrollHint(
     document.querySelector(".admin-content"),
     document.querySelector(".admin-layout"));
-  if (tab) setAdminTab(tab);
+  // 2.40.5: abrir o painel sempre cai na Visão geral (antes o
+  // clique passava o evento como "aba" e nenhuma aba casava)
+  setAdminTab(typeof tab === "string" && tab ? tab : "overview");
   requestAnimationFrame(updateAdminTabsHint);
   renderAdmin();
   requestAdminSnapshot();
@@ -17673,6 +17681,12 @@ async function toggleScreen() {
       // ela capturaria a voz da sala direto); onde o navegador não
       // conhece a opção, ela é ignorada.
       selfBrowserSurface: "exclude",
+      // 2.40.5: janela compartilhada captura só o áudio DAQUELA
+      // janela (Chrome/WebView2 141+), não o PC inteiro — sem
+      // isso a voz da sala voltava como eco p/ quem assiste.
+      // Navegador antigo ignora a dica e cai no áudio do sistema
+      // (o aviso de eco abaixo continua valendo nesse caso).
+      ...(wantAudio ? { windowAudio: "window" } : {}),
       video: {
         width: { ideal: preset.width, max: preset.width },
         height: { ideal: preset.height, max: preset.height },
@@ -17680,6 +17694,9 @@ async function toggleScreen() {
       },
       audio: wantAudio
         ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false,
+            // 2.40.5: exclui o áudio do próprio FST da captura do
+            // sistema (monitor/janela) — a voz da sala não ecoa
+            restrictOwnAudio: true,
             ...(settings.screenAudioStereo ? { channelCount: { ideal: 2 } } : {}) }
         : false,
     });
@@ -18129,7 +18146,9 @@ function createTileEl(c, shape, shapeKey) {
   focusBtn.setAttribute("aria-label", "Focar " + c.name + " no centro");
   el.prepend(focusBtn);
   el.addEventListener("click", (e) => {
-    if (e.target.closest("input,button:not(.tile-focus-btn),.tname"))
+    // 2.40.5: o rodapé inteiro (nome, volume, Parar, ⋯ e os vãos
+    // entre eles) nunca foca/desfoca a grade — só o quadro foca
+    if (e.target.closest(".tile-foot,input,button:not(.tile-focus-btn),.tname"))
       return;
     if (el.classList.contains("not-watching")) {
       // (18) botão de focar sem assistir leva ao Assistir/cancelar,
@@ -18898,7 +18917,7 @@ function applyYtState(s, force, fromServer = false) {
     yt.playedKey = null;
     yt.localSuspended = false;
     hideYtTapPlay(); hideYtApiError(); renderYtPlayPause();
-    layout.ytWatching = true; // próximo vídeo aparece de novo
+    layout.ytWatching = false; // 2.40.5: próximo vídeo de outro pede Assistir de novo
     if (layout.focusedKey === "yt") layout.focusedKey = null;
     $("yt-empty").classList.remove("hidden");
     $("yt-now").textContent = "";
@@ -18909,6 +18928,14 @@ function applyYtState(s, force, fromServer = false) {
   $("yt-empty").classList.add("hidden");
   const isNewVideo = s.current.video_id !== prevVideoId;
   if (isNewVideo) { yt.pendingSeek = null; yt.playedKey = null; }
+  // 2.40.5: vídeo colocado por OUTRA pessoa não abre direto aqui:
+  // fica o aviso com "Assistir YouTube" e eu escolho. Se eu já
+  // estava assistindo a sessão, a fila continua sem interromper;
+  // vídeo meu abre (eu coloquei). Fechado por mim continua fechado.
+  if (isNewVideo && !prevVideoId &&
+      String(s.current.added_by || "").toLowerCase() !==
+        String(state.name || "").toLowerCase())
+    layout.ytWatching = false;
   if (!s.playing) hideYtTapPlay(); // pausado p/ todos: sem aviso (61)
   renderYtPlayPause();
   const itemKey = s.current.id || s.current.video_id;
@@ -21725,7 +21752,32 @@ function init() {
     if (state.name) openProfileCard(state.name);
   });
   // painel do admin
-  $("btn-admin").addEventListener("click", openAdmin);
+  $("btn-admin").addEventListener("click", () => openAdmin("overview"));
+  // 2.40.5: a setinha ao lado do FST tinha função nenhuma —
+  // agora o cabeçalho do servidor abre o menu dele (igual Discord)
+  {
+    const openServerMenu = () => {
+      const el = $("server-name");
+      const r = el.getBoundingClientRect();
+      const items = [
+        { label: "▶️ YouTube juntos", fn: () => $("btn-yt").click() },
+        { label: "⚙️ Configurações", fn: () => openSettings() },
+      ];
+      if (!$("btn-admin").classList.contains("hidden"))
+        items.push({ label: "👑 Painel do admin", fn: () => openAdmin() });
+      openContextMenu(r.left, r.bottom + 4,
+        `<div class="ctx-head">${escapeHtml(state.server.name || "FST")}</div>` +
+        `<div class="ctx-sub">${escapeHtml(state.server.subtitle || "")}</div>`,
+        items, { focusFirst: true });
+    };
+    $("server-name").addEventListener("click", openServerMenu);
+    $("server-name").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        openServerMenu();
+      }
+    });
+  }
   $("admin-banner-close").addEventListener("click", () =>
     $("admin-banner").classList.add("hidden"));
   // caixa multilinha (2.7.0): Enter envia, Shift+Enter quebra linha,
@@ -22160,20 +22212,22 @@ function init() {
     if (replyingTo) { clearReply(true); return; }
     if (layout.focusedKey) setFocused(null);
   });
-  // YouTube: botão sempre (re)abre e foca; ✕ oculta só para mim
-  const openYt = () => {
+  // YouTube: botão (re)abre; ✕ oculta só para mim. 2.40.5:
+  // clicar no ícone não rouba o foco do palco — a transmissão
+  // não some/encolhe; só o "Assistir YouTube" foca no centro.
+  const openYt = (focusCenter = false) => {
     layout.ytPanelOpen = true;
     layout.ytWatching = true;
-    layout.focusedKey = "yt";
+    if (focusCenter || !voice.channelId) layout.focusedKey = "yt";
     if (isStageChatAlternateWidth()) layout.chatOpen = false; // aba Palco
     closeDrawer();
     updateLayout();
     loadYtApi(true); // gesto: recria o player/API se falhou (62)
     if (yt.server) applyYtState(yt.server, true); // já sincronizado
   };
-  $("btn-yt").addEventListener("click", openYt);
-  $("btn-yt-bar").addEventListener("click", openYt);
-  $("yt-watch-again").addEventListener("click", openYt);
+  $("btn-yt").addEventListener("click", () => openYt(false));
+  $("btn-yt-bar").addEventListener("click", () => openYt(false));
+  $("yt-watch-again").addEventListener("click", () => openYt(true));
   $("yt-focus").addEventListener("click", () =>
     setFocused(layout.focusedKey === "yt" ? null : "yt"));
   // clicar no cabeçalho do YouTube (título/área livre) foca direto,

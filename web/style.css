@@ -5941,3 +5941,14 @@ body.reduce-motion #lightbox img { transition: none; }
   .tile-foot .screen-volume-control b { display: none; }
   .tile-foot .screen-volume-control input[type="range"] { width: 48px; flex-basis: 48px; }
 }
+
+/* 2.40.5: rodapé do quadro sempre acima do botão de focar que
+   cobre o quadro inteiro — nome/volume/Parar/⋯ recebem o clique,
+   nunca o foco da grade. E a reserva dos controles do palco é
+   constante (JS), então hover não encolhe a tela. */
+.tile > .tile-foot { z-index: 6; }
+.tile-foot button, .tile-foot input { position: relative; z-index: 1; }
+
+/* 2.40.5: cabeçalho do servidor clicável (menu da setinha) */
+#server-name { cursor: pointer; }
+#server-name:hover { background: var(--bg-hover); }

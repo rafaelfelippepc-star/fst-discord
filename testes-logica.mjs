@@ -1808,7 +1808,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("2.9.3 cliente: mede a barra, aria-expanded, clique fora e sair da voz fecha",
     ["function setSoundboardOpen(open)",
      "new ResizeObserver(syncStageControlsHeight).observe(stageControlsEl)",
-     'setProperty("--stage-controls-h", (visible ? h : 0) + "px")',
+     'setProperty("--stage-controls-h", h + "px")',
      'if (!e.target.closest("#soundboard-panel, #vc-soundboard"))',
      '$("vc-soundboard").setAttribute("aria-expanded", "false");']
       .every((n) => app293.includes(n)) &&
@@ -2244,7 +2244,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     appB.includes("const plan = loginPersistPlan(pendingLogin,") &&
     // irmao: senha de dono nas configuracoes so grava apos owner_ok
     appB.includes("pendingOwnerLogin = senha;") &&
-    appB.includes('fstSessionStorage.setItem("fst-dono-senha", pendingOwnerLogin)'));
+    appB.includes('fstStorage.setItem("fst-dono-senha", pendingOwnerLogin)'));
 
   // item 64: rascunho/leitura por apelido + migracao
   check("64 rascunho: separado por apelido, antigo migra p/ salvo",
@@ -7583,6 +7583,55 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     !lanc404[1].includes('\nstart "" "http://localhost:%PORTA%"'));
   check("v2.40.4 novidades presentes",
     norm404("NOVIDADES.md").includes("## v2.40.4"));
+}
+
+// v2.40.5: hover no palco nao encolhe a tela; ⋯ do quadro
+// focado abre o menu sem desfocar a grade.
+{
+  const norm405 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const app405 = norm405("web/app.js");
+  const css405 = norm405("web/style.css");
+  check("v2.40.5 reserva dos controles constante no hover",
+    app405.includes('setProperty("--stage-controls-h", h + "px")') &&
+    !app405.includes("(visible ? h : 0)") &&
+    app405.includes("reserva sempre a altura cheia"));
+  check("v2.40.5 rodape do quadro nao foca/desfoca a grade",
+    app405.includes('closest(".tile-foot,input,button:not(.tile-focus-btn),.tname")') &&
+    css405.includes(".tile > .tile-foot { z-index: 6; }"));
+  check("v2.40.5 janela sem eco da voz da sala",
+    app405.includes('windowAudio: "window"') &&
+    app405.includes("restrictOwnAudio: true") &&
+    screenEchoWarning(true, "window").includes("mesmo de fone") &&
+    screenEchoWarning(true, "browser") === "" &&
+    screenEchoWarning(false, "window") === "");
+  check("v2.40.5 RNNoise forte padrao ligado p/ todos",
+    app405.includes("noiseStrong: true,") &&
+    app405.includes("noiseStrongDefault405") &&
+    app405.includes("settings.noiseStrong = true;"));
+  check("v2.40.5 login lembrado neste aparelho",
+    app405.includes('fstStorage.getItem("fst-dono-senha")') &&
+    app405.includes('fstStorage.setItem("fst-dono-senha", plan.donoSenha)') &&
+    !app405.includes('fstSessionStorage.setItem("fst-dono-senha"'));
+  check("v2.40.5 YouTube de outro nao abre direto",
+    app405.includes("ytWatching: false,") &&
+    app405.includes("isNewVideo && !prevVideoId") &&
+    app405.includes("só abre se você clicar em Assistir"));
+  check("v2.40.5 playlist do YouTube na fila",
+    norm405("src/main.rs").includes("parse_youtube_playlist_id") &&
+    norm405("src/main.rs").includes("parse_yt_playlist_feed") &&
+    norm405("src/main.rs").includes("feeds/videos.xml?playlist_id="));
+  check("v2.40.5 setinha do FST abre menu do servidor",
+    app405.includes("openServerMenu") &&
+    norm405("web/index.html").includes('aria-label="Menu do servidor"'));
+  check("v2.40.5 painel admin abre na visao geral",
+    app405.includes('openAdmin("overview")') &&
+    app405.includes('typeof tab === "string"'));
+  check("v2.40.5 icone YouTube nao some a tela",
+    app405.includes("openYt(false)") &&
+    app405.includes("focusCenter || !voice.channelId"));
+  check("v2.40.5 novidades presentes",
+    norm405("NOVIDADES.md").includes("## v2.40.5"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
