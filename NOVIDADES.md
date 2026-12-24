@@ -6,6 +6,28 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.6
+
+- Clicar em Assistir transmissão agora abre de primeira:
+  antes o primeiro clique só conectava e voltava para o
+  botão, e só o segundo clique abria a tela.
+- Quem ainda não clicou Assistir não conta mais como
+  espectador no contador AO VIVO.
+- A lista de quem está no canal de voz não mostra mais a
+  bolinha de online/offline no avatar.
+- Assistir YouTube agora toca de verdade ao clicar, e o
+  botão YouTube juntos abre e fecha a aba (clicar de novo
+  fecha).
+- Bio e atividade do perfil salvam ao sair do campo e ao
+  fechar as Configurações — não precisa lembrar de clicar
+  em Salvar.
+- Trocar de sala de voz não fecha mais a sua transmissão
+  para quem está assistindo.
+- Colar imagem com Ctrl+V no chat mostra a prévia e pede
+  confirmação antes de enviar.
+- A setinha ao lado do FST abre o menu do servidor de
+  verdade (antes o menu fechava no mesmo clique).
+
 ## v2.40.5
 
 - Passar o mouse pelo palco não encolhe mais a tela: os

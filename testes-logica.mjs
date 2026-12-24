@@ -763,6 +763,38 @@ check("cliente: assistir pendente cancelavel e camera sem pendingWatch",
   ["data-cancel-watch", 'el.dataset.kind === "cam"',
    'if (el.dataset.kind === "screen") layout.pendingWatch.delete']
     .every((n) => app.includes(n)));
+// 2.40.6: 1o clique em Assistir so conectava e voltava p/ o
+// botao (reclassify apagava o pendente antes do render, que
+// tratava a live como nova sem clique). Pendente e consumido
+// no render, abrindo focado de primeira.
+check("2.40.6 assistir abre de primeira (pendente consumido no render)",
+  !app.includes("if (peer.remote.screenStream) layout.pendingWatch.delete") &&
+  !app.includes("if (peer.remote.camStream) layout.pendingCameraWatch.delete") &&
+  app.includes("layout.pendingWatch.delete(c.peerId);") &&
+  app.includes("trilha chegou p/ quem clicou Assistir") &&
+  app.includes("syncWatchState();"));
+check("2.40.6 assistir YouTube religa player suspenso e botao alterna",
+  app.includes("yt.localSuspended = false;") &&
+  app.includes("const toggleYt = () => {") &&
+  app.includes('$("btn-yt").addEventListener("click", toggleYt)') &&
+  app.includes('$("btn-yt-bar").addEventListener("click", toggleYt)'));
+check("2.40.6 perfil salva ao sair do campo e ao fechar configuracoes",
+  app.includes('opts.fromId !== "set-activity"') &&
+  app.includes('opts.fromId !== "set-bio"') &&
+  app.includes("Perfil salvo.") &&
+  !app.includes('"set-nick", "set-activity", "set-bio"'));
+check("2.40.6 trocar de sala nao fecha transmissao (join declara tela)",
+  app.includes("camera: !!voice.camStream, screen: !!voice.screenStream"));
+check("2.40.6 ctrl+v imagem com previa e confirmacao antes de enviar",
+  app.includes("Enviar a imagem colada") &&
+  app.includes("imageUrl: previewUrl") &&
+  app.includes('id="confirm-image"') === false);
+check("2.40.6 setinha FST abre menu sem fechar no mesmo clique",
+  app.includes("#context-menu, #server-name, [data-member]") &&
+  app.includes('label: "Menu do servidor"'));
+check("2.40.6 canal de voz sem bolinha online/offline no ocupante",
+  app.includes('<span class="avatar-wrap">${avatarHtml(u.name, "avatar", u.avatar)}</span>') &&
+  (app.match(/avatarWithStatusHtml\(u\)/g) || []).length === 1);
 check("cliente: join com geracao, camera/tela com trava e conferencia pos-await",
   ["voice.joinGen", "gen !== voice.joinGen", "voice.camOpening",
    "voice.screenOpening", "voice.joinGen !== gen"]

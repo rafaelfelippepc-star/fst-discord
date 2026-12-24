@@ -5453,6 +5453,9 @@ button.is-disabled, button[aria-disabled="true"].is-disabled {
   background: color-mix(in srgb, var(--red) 64%, #000);
 }
 .confirm-modal p { line-height: 1.5; }
+#confirm-image { display: block; max-width: 100%; max-height: 46vh;
+  margin: 10px auto; border-radius: 8px; object-fit: contain; }
+#confirm-image.hidden { display: none; }
 /* teclado do celular: app e modais encolhem pela altura do teclado */
 #app { height: calc(100dvh - var(--kb-inset)); }
 #confirm-modal { z-index: 180; } /* acima de configurações/admin */

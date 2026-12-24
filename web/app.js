@@ -557,13 +557,25 @@ function askConfirm(text, opts = {}) {
   // rótulo/neutralidade diferentes é outra pergunta (antes a
   // segunda chamada recebia a resposta da primeira sem ver a tela)
   const key = [String(text || ""), opts.okLabel || "",
-    opts.cancelLabel || "", opts.neutral ? "1" : "0"].join("\u0000");
+    opts.cancelLabel || "", opts.neutral ? "1" : "0",
+    opts.imageUrl || ""].join("\u0000");
   if (askConfirmPending.has(key)) return askConfirmPending.get(key);
   const run = () => new Promise((resolve) => {
     const box = $("confirm-modal");
     if (!box) { resolve(false); return; } // sem modal: não confirma nada
     const plan = confirmDialogPlan(text);
     $("confirm-text").textContent = String(text || "");
+    // 2.40.6: previa da imagem colada (Ctrl+V) no dialogo
+    const confirmImg = $("confirm-image");
+    if (confirmImg) {
+      if (opts.imageUrl) {
+        confirmImg.src = opts.imageUrl;
+        confirmImg.classList.remove("hidden");
+      } else {
+        confirmImg.removeAttribute("src");
+        confirmImg.classList.add("hidden");
+      }
+    }
     const ok = $("confirm-ok"), cancel = $("confirm-cancel");
     ok.textContent = opts.okLabel || plan.okLabel;
     ok.classList.toggle("btn-danger", plan.danger && !opts.neutral);
@@ -578,6 +590,11 @@ function askConfirm(text, opts = {}) {
       if (activeConfirmCancel === cancelActive)
         activeConfirmCancel = null;
       box.classList.add("hidden");
+      const confirmImg = $("confirm-image");
+      if (confirmImg) {
+        confirmImg.removeAttribute("src");
+        confirmImg.classList.add("hidden");
+      }
       ok.onclick = null; cancel.onclick = null; box.onclick = null;
       box.onkeydown = null;
       // (17) só devolve p/ elemento ainda visível (o de origem pode
@@ -1101,7 +1118,7 @@ function adminChannelsOrdered(channels, categories) {
 // cada tecla), então aplicar-na-hora não publica texto meio
 // digitado; fechar com o campo ainda focado grava no closeSettings.
 const SETTINGS_INSTANT_EXCLUDED = new Set([
-  "set-nick", "set-activity", "set-bio",
+  "set-nick",
   "set-dono-senha", "set-pin-current", "set-pin-new",
   "set-avatar-input", "set-banner-input",
 ]);
@@ -9384,7 +9401,7 @@ function renderChannels() {
         // pós-2.29.0 (23): eu mesmo não sou botão
         ? `<div class="occupant is-self" data-occupant="${escapeHtml(u.id)}" title="${escapeHtml(u.name)} (você)">`
         : `<div class="occupant" data-occupant="${escapeHtml(u.id)}" tabindex="-1" role="button" aria-haspopup="menu" aria-label="Opções de ${escapeHtml(u.name)} — ${escapeHtml(statusLabel(u.status))}${voiceStateLabel(u) ? ", " + escapeHtml(voiceStateLabel(u)) : ""}" title="${escapeHtml(u.name)} — clique para opções">`) + `
-          ${avatarWithStatusHtml(u)}
+          <span class="avatar-wrap">${avatarHtml(u.name, "avatar", u.avatar)}</span>
           <span class="occ-name" title="${escapeHtml(u.name)}">${nameHtml(u.name, u.is_owner)}${u.id === state.clientId ? " (você)" : ""}</span>
           ${voice.channelId === c.id && u.id !== state.clientId ? qualityDotHtml(u.id) : ""}
           ${voice.channelId === c.id && voice.peers.get(u.id)?.iceWarn ? `<span class="occ-ice-warn" title="${escapeHtml(iceWarnText(u.name))}">⚠️ sem conexão direta</span>` : ""}
@@ -16198,7 +16215,7 @@ async function joinVoice(channelId) {
   $("voice-channel-name").title = roomName;
   $("vs-channel").textContent = roomName;
   $("vs-channel").title = roomName;
-  if (!send({ event: "voice_join", channel_id: channelId, join_id: joinId, muted: voice.muted, deafened: voice.deafened })) {
+  if (!send({ event: "voice_join", channel_id: channelId, join_id: joinId, muted: voice.muted, deafened: voice.deafened, camera: !!voice.camStream, screen: !!voice.screenStream })) {
     // socket caiu no meio: sem envio não há entrada — desfaz já
     // (a reconexão volta p/ sala anterior pelo wantVoiceChannel
     // gravado no fechamento, se houver)
@@ -17162,8 +17179,11 @@ function reclassifyRemoteStreams(peer) {
   peer.remote.screenStream = byId.get(classified.screenId) || null;
   peer.remote.unknownVideo = classified.unknownIds
     .map((id) => byId.get(id)).filter(Boolean);
-  if (peer.remote.screenStream) layout.pendingWatch.delete(peer.id);
-  if (peer.remote.camStream) layout.pendingCameraWatch.delete(peer.id);
+  // 2.40.6: pendingWatch/pendingCameraWatch NÃO são apagados
+  // aqui. Quem consome é o renderVoiceTiles logo em seguida:
+  // apagar antes fazia o render tratar a live que acabou de
+  // chegar como "nova sem clique" e voltar p/ o botão Assistir
+  // (1º clique só conectava, só o 2º abria).
   const audios = [peer.remote.micStream, peer.remote.screenAudioStream,
     ...(peer.remote.unknownAudio || [])].filter(Boolean);
   const prevScreenAudioId = peer.remote.screenAudioStream &&
@@ -17952,6 +17972,20 @@ function renderVoiceTiles() {
       const peer = voice.peers.get(c.peerId);
       if (peer) applyPeerVolume(peer); // áudio da tela fica mudo até assistir
     }
+    // 2.40.6: trilha chegou p/ quem clicou Assistir (pendente):
+    // abre focado de primeira e consome o pendente aqui — mesmo
+    // se a chave já era conhecida (trilha que voltou).
+    if (c.kind === "screen" && !c.isMe && c.stream &&
+        layout.pendingWatch.has(c.peerId)) {
+      layout.pendingWatch.delete(c.peerId);
+      layout.notWatching.delete(c.key);
+      layout.focusedKey = c.key;
+      const peer = voice.peers.get(c.peerId);
+      if (peer) applyPeerVolume(peer); // áudio da tela volta junto
+    }
+    if (c.kind === "cam" && !c.isMe && c.stream &&
+        layout.pendingCameraWatch.has(c.peerId))
+      layout.pendingCameraWatch.delete(c.peerId);
   }
   // limpa estado velho: foco/“não assistir” de transmissão que já acabou
   const liveKeys = new Set(cards.map((c) => c.key));
@@ -18024,6 +18058,11 @@ function renderVoiceTiles() {
   updateLayout();
   restoreTileFocus(grid, tileFocusCap); // item 4: depois do layout
   updateSpeakingUi();
+  // 2.40.6: o render é quem marca live nova como "não assistir";
+  // sincronizar aqui evita o servidor contar espectador (e o
+  // transmissor enviar a tela) p/ quem ainda não clicou Assistir
+  // — a presença sincronizava antes do render agendado rodar.
+  syncWatchState();
 }
 
 // Item 5: menu da pessoa do quadro — volumes, diagnóstico e tela
@@ -19919,6 +19958,32 @@ function closeSettings() {
       toast("🎮 Outros jogos salvos.");
     }
   }
+  // 2.40.6: fechar as Configuracoes sem clicar Salvar grava o
+  // perfil (status/atividade/bio) em vez de esquecer o digitado
+  if (modal && !modal.classList.contains("hidden") && state.authed &&
+      state.name) {
+    if (!state.profile)
+      state.profile = { avatar: null, status: "online", activity: "" };
+    const st = $("set-status") ? $("set-status").value
+      : (state.profile.status || "online");
+    const act = $("set-activity")
+      ? cutText($("set-activity").value.trim(), 60)
+      : (state.profile.activity || "");
+    const bio = $("set-bio")
+      ? cutText($("set-bio").value.trim(), 300)
+      : (state.profile.bio || "");
+    if (state.profile.status !== st ||
+        (state.profile.activity || "") !== act ||
+        (state.profile.bio || "") !== bio) {
+      state.profile.status = st;
+      state.profile.activity = act;
+      state.profile.bio = bio;
+      state.profiles[state.name.toLowerCase()] = state.profile;
+      send({ event: "profile_update", status: st, activity: act, bio });
+      updateMyPanel();
+      toast("👤 Perfil salvo.");
+    }
+  }
   modal?.classList.add("hidden");
   stopTestStreams();
   if (capturingShortcut) finishShortcutCapture();
@@ -20175,10 +20240,14 @@ async function saveAndApplySettings(opts = {}) {
   if (!state.profile) state.profile = { avatar: null, status: "online", activity: "" };
   const newStatus = instant && opts.fromId !== "set-status"
     ? (state.profile.status || "online") : $("set-status").value;
-  const newActivity = instant
+  // 2.40.6: bio/atividade publicam ao sair do proprio campo
+  // (change) e no Salvar; instant de OUTRO campo nao publica
+  // texto meio digitado. Fechar sem salvar tambem grava
+  // (closeSettings) — pessoa nao precisa lembrar do botao.
+  const newActivity = instant && opts.fromId !== "set-activity"
     ? (state.profile.activity || "")
     : cutText($("set-activity").value.trim(), 60);
-  const newBio = instant
+  const newBio = instant && opts.fromId !== "set-bio"
     ? (state.profile.bio || "")
     : cutText($("set-bio").value.trim(), 300);
   if (state.profile.status !== newStatus || state.profile.activity !== newActivity ||
@@ -21490,7 +21559,7 @@ function init() {
     sendFiles(e.target.files);
     e.target.value = "";
   });
-  document.addEventListener("paste", (e) => {
+  document.addEventListener("paste", async (e) => {
     const files = [...(e.clipboardData ? e.clipboardData.files : [])];
     if (!files.length || !state.authed) return;
     // foco em modal ou outro campo: o colar é dele, não vira anexo
@@ -21512,6 +21581,23 @@ function init() {
         insertAtCursor(input, pastedText);
         saveDraft(); resizeComposer(); onTypingInput();
         updateAutocomplete();
+      }
+    }
+    // 2.40.6: Ctrl+V com imagem mostra previa e pede
+    // confirmacao antes de enviar (colar sem querer nao posta)
+    const pastedImage = files.find((f) =>
+      f.type && f.type.startsWith("image/"));
+    if (pastedImage) {
+      const previewUrl = URL.createObjectURL(pastedImage);
+      try {
+        const extra = files.length > 1
+          ? ` (+${files.length - 1} arquivo(s))` : "";
+        const ok = await askConfirm(
+          `Enviar a imagem colada${extra} para esta conversa?`,
+          { okLabel: "Enviar", neutral: true, imageUrl: previewUrl });
+        if (!ok) return;
+      } finally {
+        URL.revokeObjectURL(previewUrl);
       }
     }
     sendFiles(files);
@@ -21701,7 +21787,7 @@ function init() {
   });
   document.addEventListener("click", (e) => {
     if (!e.target.closest("#emoji-panel, #emoji-btn, [data-react-more]")) closeEmojiPanel();
-    if (!e.target.closest("#context-menu, [data-member], [data-occupant], [data-chan-menu], [data-tile-menu], .tile .tname"))
+    if (!e.target.closest("#context-menu, #server-name, [data-member], [data-occupant], [data-chan-menu], [data-tile-menu], .tile .tname"))
       closeContextMenu();
     // soundboard é painel flutuante: clicar fora dele (e fora do botão
     // que abre) fecha, igual ao Discord
@@ -21757,6 +21843,16 @@ function init() {
   // agora o cabeçalho do servidor abre o menu dele (igual Discord)
   {
     const openServerMenu = () => {
+      // 2.40.6: setinha continuava sem funcao — o clique que
+      // abria o menu borbulhava ate o documento e fechava na
+      // hora (#server-name fora da exclusao). Agora abre, e
+      // clicar de novo fecha (toggle).
+      const menu = $("context-menu");
+      if (menu && !menu.classList.contains("hidden") &&
+          menu.getAttribute("aria-label") === "Menu do servidor") {
+        closeContextMenu();
+        return;
+      }
       const el = $("server-name");
       const r = el.getBoundingClientRect();
       const items = [
@@ -21768,7 +21864,7 @@ function init() {
       openContextMenu(r.left, r.bottom + 4,
         `<div class="ctx-head">${escapeHtml(state.server.name || "FST")}</div>` +
         `<div class="ctx-sub">${escapeHtml(state.server.subtitle || "")}</div>`,
-        items, { focusFirst: true });
+        items, { focusFirst: true, label: "Menu do servidor" });
     };
     $("server-name").addEventListener("click", openServerMenu);
     $("server-name").addEventListener("keydown", (e) => {
@@ -22218,6 +22314,10 @@ function init() {
   const openYt = (focusCenter = false) => {
     layout.ytPanelOpen = true;
     layout.ytWatching = true;
+    // 2.40.6: Assistir YouTube nao funcionava — o player nascia
+    // suspenso (cue sem tocar) porque localSuspended ficou ligado
+    // enquanto o aviso estava na tela e nada religava ao abrir.
+    yt.localSuspended = false;
     if (focusCenter || !voice.channelId) layout.focusedKey = "yt";
     if (isStageChatAlternateWidth()) layout.chatOpen = false; // aba Palco
     closeDrawer();
@@ -22225,8 +22325,16 @@ function init() {
     loadYtApi(true); // gesto: recria o player/API se falhou (62)
     if (yt.server) applyYtState(yt.server, true); // já sincronizado
   };
-  $("btn-yt").addEventListener("click", () => openYt(false));
-  $("btn-yt-bar").addEventListener("click", () => openYt(false));
+  // 2.40.6: botao YouTube juntos alterna (abre/fecha a aba);
+  // com o aviso Assistir na tela, ele abre (nao fecha o aviso)
+  const toggleYt = () => {
+    const panelVisible = layout.ytPanelOpen &&
+      (layout.ytWatching || !(yt.server && yt.server.current));
+    if (panelVisible) $("yt-close").click();
+    else openYt(false);
+  };
+  $("btn-yt").addEventListener("click", toggleYt);
+  $("btn-yt-bar").addEventListener("click", toggleYt);
   $("yt-watch-again").addEventListener("click", () => openYt(true));
   $("yt-focus").addEventListener("click", () =>
     setFocused(layout.focusedKey === "yt" ? null : "yt"));

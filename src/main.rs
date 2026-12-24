@@ -26233,8 +26233,28 @@ async fn handle_event(
                             c.presence.deafened = v.get("deafened")
                                 .and_then(|x| x.as_bool()).unwrap_or(false)
                                 || c.presence.server_deafened;
-                            c.presence.camera = false;
-                            c.presence.screen = false;
+                            // 2.40.6: trocar de sala nao fecha a
+                            // transmissao — camera/tela que o
+                            // cliente declara no join continuam
+                            // (fora do AFK e com permissao de
+                            // tela da sala nova). Antes zerava e
+                            // a presenca seguinte republicava:
+                            // p/ quem assistia a live fechava e
+                            // voltava p/ o botao Assistir.
+                            let want_camera = v.get("camera")
+                                .and_then(|x| x.as_bool()).unwrap_or(false);
+                            let want_screen = v.get("screen")
+                                .and_then(|x| x.as_bool()).unwrap_or(false);
+                            let screen_ok = chan
+                                .map(|ch| role_list_allows(
+                                    &data, &c.presence.name,
+                                    c.presence.is_owner,
+                                    &ch.screen_role_ids))
+                                .unwrap_or(true);
+                            c.presence.camera =
+                                want_camera && !room_is_afk_now;
+                            c.presence.screen = want_screen
+                                && !room_is_afk_now && screen_ok;
                             c.presence.watching.clear();
                             c.presence.watching_cameras.clear();
                             // relógio do AFK: entrou mudo, conta agora
@@ -26242,11 +26262,28 @@ async fn handle_event(
                             refresh_muted_since(
                                 c, afk_id.as_deref(), now_ms());
                         }
-                        // trocou de sala / reentrou sem tela: quem
-                        // assistia a minha tela sai da contagem
-                        purge_watching(
-                            &mut clients,
-                            std::slice::from_ref(&s.client_id));
+                        // quem assistia sai da contagem so do que
+                        // realmente fechou (tela/camera preservadas
+                        // na troca continuam com espectadores)
+                        {
+                            let (keep_screen, keep_camera) = clients
+                                .get(&s.client_id)
+                                .map(|c| (c.presence.screen,
+                                          c.presence.camera))
+                                .unwrap_or((false, false));
+                            if !keep_screen || !keep_camera {
+                                for c in clients.values_mut() {
+                                    if !keep_screen {
+                                        c.presence.watching
+                                            .retain(|w| w != &s.client_id);
+                                    }
+                                    if !keep_camera {
+                                        c.presence.watching_cameras
+                                            .retain(|w| w != &s.client_id);
+                                    }
+                                }
+                            }
+                        }
                     }
                     refusal
                 };
