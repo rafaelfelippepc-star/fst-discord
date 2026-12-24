@@ -68,7 +68,8 @@ const api = new Function(
   " normalizePushConfirmed, pushConfirmedMatches, pushStatusPlan," +
   " pushKeyState, clientErrorPlan," +
   " historyRetryDelayMs, HISTORY_RESPONSE_TIMEOUT_MS," +
-  " loginPersistPlan, ownerKeyOf, normalizeDraftsByOwner," +
+  " loginPersistPlan, loginAppRestorePlan, confirmedLoginSavePlan," +
+  " ownerKeyOf, normalizeDraftsByOwner," +
   " draftsForOwner, withOwnerDrafts, normalizeReadStateByOwner," +
   " readStateForOwner, withOwnerReadState, deleteUnreadPlan," +
   " DM_SEARCH_TIMEOUT_MS, DM_SEARCH_MAX_ATTEMPTS, dmSearchRetryPlan," +
@@ -163,7 +164,8 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   fetchTimeoutFor, fetchErrorText, normalizePushConfirmed,
   pushConfirmedMatches, pushStatusPlan, pushKeyState, clientErrorPlan,
   historyRetryDelayMs,
-  loginPersistPlan, normalizeDraftsByOwner, draftsForOwner,
+  loginPersistPlan, loginAppRestorePlan, confirmedLoginSavePlan,
+  normalizeDraftsByOwner, draftsForOwner,
   withOwnerDrafts, normalizeReadStateByOwner, readStateForOwner,
   withOwnerReadState, deleteUnreadPlan, dmSearchRetryPlan,
   restorePostedPlan, messageCharCount,
@@ -7664,6 +7666,67 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     app405.includes("focusCenter || !voice.channelId"));
   check("v2.40.5 novidades presentes",
     norm405("NOVIDADES.md").includes("## v2.40.5"));
+}
+
+// v2.40.7: login lembrado pelo aplicativo (link do tunel
+// roda a cada ligacao e o localStorage da origem nova nasce
+// vazio — nome/senha/dono eram digitados toda vez).
+{
+  const norm407 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const app407 = norm407("web/app.js");
+  const desk407 = norm407("desktop/src-tauri/src/main.rs");
+  // link novo: tudo local vazio, o do app completa
+  const restaurado = loginAppRestorePlan(
+    { nick: "", senha: "", donoSenha: "", pin: "" },
+    { nick: "rfl", senha: "s1", donoSenha: "d1", pin: "1234" });
+  check("v2.40.7 link novo restaura nome/senha/dono do app",
+    restaurado.nick === "rfl" && restaurado.senha === "s1" &&
+    restaurado.donoSenha === "d1" && restaurado.pin === "1234");
+  // mesmo apelido local sem senha: completa so o que falta
+  const parcial = loginAppRestorePlan(
+    { nick: "RFL", senha: "", donoSenha: "local", pin: "" },
+    { nick: "rfl", senha: "s1", donoSenha: "d1", pin: "" });
+  check("v2.40.7 mesmo apelido completa campo vazio sem atropelar",
+    parcial.senha === "s1" && parcial.donoSenha === "local");
+  // apelido local diferente manda; app vazio nao restaura
+  check("v2.40.7 apelido local diferente nao e atropelado",
+    loginAppRestorePlan({ nick: "bia", senha: "x" },
+      { nick: "rfl", senha: "s1" }) === null &&
+    loginAppRestorePlan({ nick: "" }, { nick: "" }) === null &&
+    loginAppRestorePlan({ nick: "" }, null) === null);
+  // welcome confirmado: dono so grava se entrou como dono;
+  // dono recusado limpa; sem pin no apelido, pin guardado sai
+  const donoOk = confirmedLoginSavePlan(
+    { name: "rfl", isOwner: true, hasPin: true,
+      senhaRequired: true, donoEnabled: true },
+    { senha: "s1", donoSenha: "d1", pinCode: "1234" }, null);
+  check("v2.40.7 welcome de dono grava nome/senha/dono/pin",
+    donoOk.nick === "rfl" && donoOk.senha === "s1" &&
+    donoOk.donoSenha === "d1" && donoOk.pin === "1234");
+  const donoRecusado = confirmedLoginSavePlan(
+    { name: "rfl", isOwner: false, hasPin: false,
+      senhaRequired: false, donoEnabled: true },
+    { senha: "velha", donoSenha: "errada", pinCode: "9999" }, null);
+  check("v2.40.7 dono recusado limpa e senha nao confirmada nao mexe",
+    donoRecusado.donoSenha === "" && donoRecusado.pin === "" &&
+    donoRecusado.senha === null);
+  check("v2.40.7 pagina restaura antes do hello e grava no welcome",
+    app407.includes("appLoginRestorePending") &&
+    app407.includes('invoke("get_login_salvo"') &&
+    app407.includes('invoke("save_login_salvo"') &&
+    app407.includes("saveLoginNoApp(confirmedLoginSavePlan(") &&
+    app407.includes('if (state.donoSenha) $("dono-input").value'));
+  check("v2.40.7 app guarda login fora da origem, amarrado ao servidor",
+    desk407.includes("login-salvo.json") &&
+    desk407.includes("fn mesclar_login_salvo") &&
+    desk407.includes("allow-get-login-salvo") &&
+    desk407.includes("allow-save-login-salvo") &&
+    desk407.includes("login_app_permitido") &&
+    norm407("desktop/src-tauri/build.rs")
+      .includes('"get_login_salvo"'));
+  check("v2.40.7 novidades presentes",
+    norm407("NOVIDADES.md").includes("## v2.40.7"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

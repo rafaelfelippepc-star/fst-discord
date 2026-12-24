@@ -1179,6 +1179,219 @@ fn save_config_file(app: &AppHandle, cfg: &Config) -> Result<(), String> {
     escrever_atomico(&path, &text)
 }
 
+/// Login lembrado pelo APLICATIVO (2.40.7): apelido, senha do
+/// servidor, senha de dono e codigo pessoal confirmados no
+/// welcome ficam num arquivo proprio na pasta de configuracao
+/// do app — NAO no localStorage da pagina. O link do tunel
+/// (trycloudflare) muda a cada ligacao do servidor e o
+/// localStorage e por ORIGEM: cada link novo nascia vazio e a
+/// pessoa digitava nome/senha/dono de novo, mesmo com o
+/// "lembrado neste aparelho" da 2.40.5 (que so valia enquanto
+/// o link nao rodava). Arquivo separado do config.json p/ o
+/// get_config da tela local nunca devolver senha nenhuma.
+/// `servidor_chave` e a chave PUBLICA VAPID do servidor
+/// (estavel enquanto o data.json dele viver): o login so e
+/// entregue de volta p/ pagina do mesmo servidor, nunca p/
+/// outro endereco que o app venha a abrir. Fica em texto
+/// claro neste PC, igual ao localStorage de antes: quem tem
+/// acesso ao usuario do Windows tem acesso a ele.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+struct LoginSalvo {
+    servidor_chave: String,
+    nick: String,
+    senha: String,
+    dono_senha: String,
+    pin: String,
+}
+
+fn login_salvo_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|e| format!("pasta de configuração indisponível: {e}"))?;
+    Ok(dir.join("login-salvo.json"))
+}
+
+/// Le o login salvo; qualquer problema (ausente, link
+/// simbolico plantado, gigante, JSON quebrado) = vazio, sem
+/// logar conteudo nenhum. A pagina cai no comportamento de
+/// sempre (digitar uma vez e o welcome regrava).
+fn ler_login_salvo(app: &AppHandle) -> LoginSalvo {
+    let Ok(path) = login_salvo_path(app) else {
+        return LoginSalvo::default();
+    };
+    let eh_link = std::fs::symlink_metadata(&path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if eh_link {
+        log_diag_limitado(app, "login-salvo-link",
+            "login-salvo.json e um link simbolico; ignorado");
+        return LoginSalvo::default();
+    }
+    let grande = std::fs::metadata(&path)
+        .map(|m| m.len() > 16 * 1024)
+        .unwrap_or(false);
+    if grande {
+        log_diag_limitado(app, "login-salvo-grande",
+            "login-salvo.json grande demais; ignorado");
+        return LoginSalvo::default();
+    }
+    match std::fs::read_to_string(&path) {
+        Ok(texto) => serde_json::from_str(&texto).unwrap_or_default(),
+        Err(_) => LoginSalvo::default(),
+    }
+}
+
+/// Chave do servidor valida? E a publica VAPID em base64url
+/// (~87 chars); teto e alfabeto fechados p/ arquivo/payload
+/// adulterado nao gravar lixo gigante.
+fn servidor_chave_valida(chave: &str) -> bool {
+    (20..=200).contains(&chave.len())
+        && chave.bytes().all(|b| b.is_ascii_alphanumeric()
+            || b == b'-' || b == b'_' || b == b'=')
+}
+
+/// Mescla o que a pagina confirmou sobre o login salvo.
+/// Campo ausente (None) = nao mexe; presente (inclusive "")
+/// = vale o novo (limpeza de senha trocada/revogada). Chave
+/// de OUTRO servidor substitui o registro inteiro: senha do
+/// servidor antigo nunca carrega p/ o novo. Apelido vazio
+/// limpa as credenciais junto. Pura p/ teste.
+fn mesclar_login_salvo(
+    atual: &LoginSalvo,
+    servidor_chave: &str,
+    nick: Option<String>,
+    senha: Option<String>,
+    dono_senha: Option<String>,
+    pin: Option<String>,
+) -> Result<LoginSalvo, String> {
+    if !servidor_chave_valida(servidor_chave) {
+        return Err("chave do servidor invalida".into());
+    }
+    for (nome, valor, teto) in [
+        ("apelido", &nick, 64usize),
+        ("senha", &senha, 256),
+        ("senha de dono", &dono_senha, 256),
+        ("codigo pessoal", &pin, 64),
+    ] {
+        if let Some(v) = valor {
+            if v.chars().count() > teto
+                || v.chars().any(|c| c.is_control())
+            {
+                return Err(format!("{nome} invalido p/ salvar"));
+            }
+        }
+    }
+    let mut novo = if atual.servidor_chave == servidor_chave {
+        atual.clone()
+    } else {
+        LoginSalvo {
+            servidor_chave: servidor_chave.to_string(),
+            ..Default::default()
+        }
+    };
+    if let Some(v) = nick {
+        if v.trim().is_empty() {
+            novo.nick.clear();
+            novo.senha.clear();
+            novo.dono_senha.clear();
+            novo.pin.clear();
+            return Ok(novo);
+        }
+        novo.nick = v;
+    }
+    if let Some(v) = senha { novo.senha = v; }
+    if let Some(v) = dono_senha { novo.dono_senha = v; }
+    if let Some(v) = pin { novo.pin = v; }
+    Ok(novo)
+}
+
+/// O login do app so vale p/ servidor de tunel (link que
+/// roda a cada ligacao — onde o localStorage nao sobrevive)
+/// ou loopback (servidor na propria maquina). Endereco fixo
+/// de terceiro tem origem estavel e o localStorage dele ja
+/// lembra; entregar credencial salva la seria vazamento.
+fn login_app_permitido(app: &AppHandle) -> bool {
+    let salvo = server_url_do_app(app);
+    let Ok(url) = salvo.trim().parse::<tauri::Url>() else {
+        return false;
+    };
+    if eh_host_tunel(&url) {
+        return true;
+    }
+    matches!(origem_de(&url).map(|(_, h, _)| h).as_deref(),
+        Some("localhost" | "127.0.0.1" | "::1"))
+}
+
+/// Pagina do servidor salvo pede o login lembrado deste
+/// servidor (2.40.7). Chave diferente/ausente = vazio, sem
+/// dizer se existe login de outro servidor guardado.
+#[tauri::command]
+async fn get_login_salvo(
+    app: AppHandle,
+    window: WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+    servidor_chave: String,
+) -> Result<LoginSalvo, String> {
+    pagina_do_servidor_salvo(&app, &window, &request)?;
+    if !login_app_permitido(&app)
+        || !servidor_chave_valida(&servidor_chave)
+    {
+        return Ok(LoginSalvo::default());
+    }
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let salvo = ler_login_salvo(&app2);
+        if salvo.servidor_chave == servidor_chave {
+            salvo
+        } else {
+            LoginSalvo::default()
+        }
+    })
+    .await
+    .map_err(|e| format!("ler login salvo falhou: {e}"))
+}
+
+/// Pagina grava o login CONFIRMADO (welcome/owner_ok/troca
+/// de senha): so o que o servidor aceitou chega aqui — a
+/// pagina nunca manda tentativa recusada. Identico ao
+/// valendo = no-op sem escrita nem rate.
+#[tauri::command]
+async fn save_login_salvo(
+    app: AppHandle,
+    window: WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+    servidor_chave: String,
+    nick: Option<String>,
+    senha: Option<String>,
+    dono_senha: Option<String>,
+    pin: Option<String>,
+) -> Result<(), String> {
+    pagina_do_servidor_salvo(&app, &window, &request)?;
+    if !login_app_permitido(&app) {
+        return Ok(()); // endereco fixo: localStorage dele basta
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let _escrita = travar_escrita_config();
+        let atual = ler_login_salvo(&app);
+        let novo = mesclar_login_salvo(
+            &atual, &servidor_chave, nick, senha, dono_senha, pin)?;
+        if novo == atual {
+            return Ok(());
+        }
+        if !comando_rate_ok("save_login_salvo", 500) {
+            return Err("salvando login rapido demais; tente de novo".into());
+        }
+        let path = login_salvo_path(&app)?;
+        let texto = serde_json::to_string_pretty(&novo)
+            .map_err(|e| e.to_string())?;
+        escrever_atomico(&path, &texto)
+    })
+    .await
+    .map_err(|e| format!("salvar login falhou: {e}"))?
+}
+
 /// Atalhos que NÓS registramos e estão valendo agora (textos acelerador).
 /// Serve para registrar os novos ANTES de soltar os antigos e para não
 /// tentar registrar de novo uma tecla que já é nossa (o plugin recusa
@@ -5538,6 +5751,8 @@ fn registrar_capability_servidor(app: &AppHandle, url: &tauri::Url) {
             .permission("allow-confirmar-ptt-pagina")
             .permission("allow-suspender-atalhos-globais")
             .permission("allow-registrar-gesto-usuario")
+            .permission("allow-get-login-salvo")
+            .permission("allow-save-login-salvo")
             .permission("core:app:allow-version");
         // Ultima defesa (2.35.2): mesmo validado, panic do
         // Tauri aqui nao derruba o app; a origem entra na
@@ -5856,10 +6071,11 @@ fn orcamento_escrita_ok() -> bool {
 /// foco, captura, salvar) fica muito abaixo do refill.
 fn custo_comando_ipc(comando: &str) -> f64 {
     match comando {
-        "get_config" | "set_voice_state"
+        "get_config" | "get_login_salvo" | "set_voice_state"
         | "confirmar_ptt_pagina" | "registrar_gesto_usuario" => 1.0,
         "suspender_atalhos_globais" | "avisar_bandeja" => 2.0,
-        "set_global_shortcuts" | "set_game_presence" => 3.0,
+        "set_global_shortcuts" | "set_game_presence"
+        | "save_login_salvo" => 3.0,
         "verificar_atualizacao_agora" => 10.0,
         "save_config" | "connect" => 20.0,
         _ => 5.0,
@@ -10514,7 +10730,7 @@ fn payload_extra_valido(extra: &[GameDef]) -> bool {
 fn teto_payload_ipc(comando: &str) -> usize {
     // +128 do campo __fstToken (item 9).
     128 + match comando {
-        "get_config" | "set_voice_state"
+        "get_config" | "get_login_salvo" | "set_voice_state"
         | "verificar_atualizacao_agora"
         | "confirmar_ptt_pagina"
         | "registrar_gesto_usuario"
@@ -10523,6 +10739,7 @@ fn teto_payload_ipc(comando: &str) -> usize {
         "connect" => 4096,
         "avisar_bandeja" => 4096,
         "save_config" => 8192,
+        "save_login_salvo" => 4096,
         "set_game_presence" => 32 * 1024,
         _ => 4096,
     }
@@ -14833,7 +15050,9 @@ fn main() {
                 avisar_bandeja,
                 suspender_atalhos_globais,
                 confirmar_ptt_pagina,
-                registrar_gesto_usuario
+                registrar_gesto_usuario,
+                get_login_salvo,
+                save_login_salvo
             ];
             move |invoke| {
                 // 2.40.0 item 9: sem token do frame
@@ -15076,6 +15295,43 @@ mod testes {
         assert_eq!(cfg.ptt_shortcut, "F9");
         assert!(!cfg.update_defer_voice);
         assert_eq!(cfg.deafen_shortcut, "F11");
+    }
+
+    #[test]
+    fn login_salvo_mescla_e_nao_carrega_p_outro_servidor() {
+        let chave_a = "A".repeat(87);
+        let chave_b = "B".repeat(87);
+        let vazio = LoginSalvo::default();
+        let salvo = mesclar_login_salvo(&vazio, &chave_a,
+            Some("rfl".into()), Some("senha1".into()),
+            Some("dono1".into()), Some("1234".into())).unwrap();
+        assert_eq!(salvo.nick, "rfl");
+        assert_eq!(salvo.dono_senha, "dono1");
+        // campo ausente nao mexe; presente vazio limpa (revogada)
+        let limpo = mesclar_login_salvo(&salvo, &chave_a,
+            None, Some(String::new()), None, None).unwrap();
+        assert_eq!(limpo.senha, "");
+        assert_eq!(limpo.nick, "rfl");
+        assert_eq!(limpo.dono_senha, "dono1");
+        // outro servidor: registro novo, nada do antigo carrega
+        let outro = mesclar_login_salvo(&salvo, &chave_b,
+            Some("bia".into()), None, None, None).unwrap();
+        assert_eq!(outro.nick, "bia");
+        assert_eq!(outro.senha, "");
+        assert_eq!(outro.dono_senha, "");
+        // chave lixo / campo gigante / controle recusam
+        assert!(mesclar_login_salvo(&vazio, "curta",
+            None, None, None, None).is_err());
+        assert!(mesclar_login_salvo(&vazio, &chave_a,
+            Some("x".repeat(65)), None, None, None).is_err());
+        assert!(mesclar_login_salvo(&vazio, &chave_a,
+            None, Some("a\nb".into()), None, None).is_err());
+        // apelido vazio limpa credenciais junto
+        let zerado = mesclar_login_salvo(&salvo, &chave_a,
+            Some(String::new()), None, None, None).unwrap();
+        assert_eq!(zerado.nick, "");
+        assert_eq!(zerado.senha, "");
+        assert_eq!(zerado.dono_senha, "");
     }
 
     #[test]

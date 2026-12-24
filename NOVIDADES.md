@@ -6,6 +6,16 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.7
+
+- Apelido, senha e senha de dono agora ficam lembrados de
+  verdade no aplicativo: o link do servidor muda a cada
+  vez que ele é ligado e, antes, cada link novo pedia tudo
+  de novo. Agora o aplicativo guarda o login confirmado e
+  entra sozinho no link novo. Na primeira abertura depois
+  de atualizar, digite uma última vez; daí em diante fica
+  salvo neste aparelho.
+
 ## v2.40.6
 
 - Clicar em Assistir transmissão agora abre de primeira:

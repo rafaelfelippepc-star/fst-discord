@@ -13,6 +13,8 @@ fn main() {
                 "suspender_atalhos_globais",
                 "confirmar_ptt_pagina",
                 "registrar_gesto_usuario",
+                "get_login_salvo",
+                "save_login_salvo",
             ]),
         ),
     )

@@ -286,7 +286,7 @@ try {
       <summary>Entrar como dono (opcional)</summary>
       <label class="field-label" id="dono-label" for="dono-input">Senha de dono (opcional)</label>
       <input id="dono-input" name="owner-password" type="password" placeholder="Senha de dono" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go">
-      <small class="set-sub">Só funciona se o servidor foi iniciado com FST_DONO_SENHA. A senha fica só nesta aba (sessionStorage), nunca salva de forma permanente.</small>
+      <small class="set-sub">Só funciona se o servidor tem senha de dono. Apelido, senha e senha de dono ficam lembrados neste aparelho (no aplicativo, mesmo quando o link do servidor muda) — só grave em aparelho seu.</small>
     </details>
     <p id="login-error" class="login-error hidden" role="alert"></p>
     <button class="btn-primary" id="nick-save" type="submit">Entrar</button>
@@ -515,7 +515,7 @@ try {
       </label>
       <div class="set-test">
         <button class="btn-small" id="set-owner-login">Entrar como dono</button>
-        <small class="set-sub">A senha fica só nesta aba (sessionStorage) e é enviada ao servidor para conferir; nunca é salva de forma permanente neste navegador.</small>
+        <small class="set-sub">A senha é enviada ao servidor para conferir e fica lembrada neste aparelho (no aplicativo, mesmo quando o link do servidor muda) — só grave em aparelho seu.</small>
       </div>
       <div class="set-test hidden" id="owner-panel-row">
         <button class="btn-small" id="btn-open-admin">👑 Abrir painel do admin</button>

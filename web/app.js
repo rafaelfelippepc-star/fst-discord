@@ -752,6 +752,82 @@ function syncGlobalShortcuts(origemCaptura = false) {
   } catch {}
 }
 
+// 2.40.7: login lembrado pelo APLICATIVO de PC, fora do
+// localStorage da origem. O link do tunel muda a cada ligacao
+// do servidor e localStorage e por origem: cada link novo
+// nascia sem apelido/senha/dono e a pessoa digitava tudo de
+// novo (o "lembrado" da 2.40.5 so valia com o mesmo link).
+// O app guarda o login CONFIRMADO (welcome/owner_ok) num
+// arquivo dele, amarrado a chave publica do servidor, e a
+// pagina restaura antes do hello automatico. No navegador
+// comum nao ha app: segue o localStorage de sempre.
+let appLoginRestorePending = false;
+function appInvoke() {
+  try {
+    return (window.__TAURI__ && window.__TAURI__.core &&
+      window.__TAURI__.core.invoke) || null;
+  } catch { return null; }
+}
+function saveLoginNoApp(campos) {
+  const invoke = appInvoke();
+  if (!invoke || !state.vapidPublicKey || !campos) return;
+  try {
+    invoke("save_login_salvo", {
+      servidorChave: state.vapidPublicKey,
+      nick: campos.nick ?? null,
+      senha: campos.senha ?? null,
+      donoSenha: campos.donoSenha ?? null,
+      pin: campos.pin ?? null,
+    }).catch(() => {});
+  } catch {}
+}
+async function restoreLoginDoApp() {
+  const invoke = appInvoke();
+  if (!invoke || !state.vapidPublicKey) return;
+  let salvo = null;
+  try {
+    salvo = await Promise.race([
+      invoke("get_login_salvo",
+        { servidorChave: state.vapidPublicKey }),
+      new Promise((r) => setTimeout(() => r(null), 3000)),
+    ]);
+  } catch { return; }
+  if (!salvo || state.authed || pendingLogin) return;
+  const plan = loginAppRestorePlan(
+    { nick: settings.nick, senha: state.senha,
+      donoSenha: state.donoSenha, pin: state.pinCode },
+    { nick: salvo.nick, senha: salvo.senha,
+      donoSenha: salvo.dono_senha, pin: salvo.pin });
+  if (!plan) return;
+  // nao sobrescreve o que a pessoa ja digitou enquanto buscava
+  const digitado = $("nick-input").value.trim();
+  if (digitado && digitado !== (settings.nick || "")) return;
+  if ($("senha-input").value && $("senha-input").value !== state.senha)
+    return;
+  if ($("dono-input").value && $("dono-input").value !== state.donoSenha)
+    return;
+  settings.nick = plan.nick;
+  saveSettings();
+  state.name = plan.nick;
+  state.senha = plan.senha;
+  state.donoSenha = plan.donoSenha;
+  state.pinCode = plan.pin;
+  try {
+    if (plan.senha) fstStorage.setItem("fst-senha", plan.senha);
+    if (plan.donoSenha)
+      fstStorage.setItem("fst-dono-senha", plan.donoSenha);
+  } catch {}
+  if (plan.pin) storeSavedPin(plan.nick, plan.pin);
+  $("nick-input").value = plan.nick;
+  if (plan.senha) $("senha-input").value = plan.senha;
+  if (plan.donoSenha) $("dono-input").value = plan.donoSenha;
+  if (plan.pin) {
+    $("pin-input").value = plan.pin;
+    $("pin-input").classList.remove("hidden");
+    $("pin-label")?.classList.remove("hidden");
+  }
+}
+
 /* === lógica pura (testável) — início ===
    Funções sem DOM/rede: o harness testes-logica.mjs extrai este bloco
    do app.js e testa direto. Não usar document/window/localStorage aqui. */
@@ -3686,6 +3762,41 @@ function loginPersistPlan(pending, welcome) {
     pin: pending.pin !== undefined ? pending.pin : undefined,
     donoSenha: pending.donoSenha && welcome.isOwner
       ? pending.donoSenha : undefined,
+  };
+}
+// 2.40.7: restaurar o login guardado no aplicativo sobre o
+// desta origem. Apelido local DIFERENTE manda (foi o ultimo
+// usado nesta origem; o do app nao atropela). Mesmo apelido
+// (ou nenhum local): campo vazio completa com o do app — e
+// o caso do link novo, onde tudo local nasce vazio.
+function loginAppRestorePlan(local, appLogin) {
+  if (!appLogin || !appLogin.nick) return null;
+  const localNick = String((local && local.nick) || "");
+  if (localNick &&
+      ownerKeyOf(localNick) !== ownerKeyOf(appLogin.nick))
+    return null;
+  return {
+    nick: localNick || String(appLogin.nick),
+    senha: String((local && local.senha) || appLogin.senha || ""),
+    donoSenha: String((local && local.donoSenha) ||
+      appLogin.donoSenha || ""),
+    pin: String((local && local.pin) || appLogin.pin || ""),
+  };
+}
+// 2.40.7: o que o welcome CONFIRMOU e pode gravar no app.
+// null = nao mexe no guardado. Dono enviado e recusado
+// (entrou sem ser dono com dono ligado) limpa o guardado —
+// senha de dono trocada nao fica tentando a cada abertura.
+// Sem codigo pessoal no apelido, o pin guardado sai.
+function confirmedLoginSavePlan(welcome, atual, plan) {
+  if (!welcome || !welcome.name) return null;
+  return {
+    nick: String(welcome.name),
+    senha: plan && plan.senha !== undefined ? plan.senha
+      : (welcome.senhaRequired ? String(atual.senha || "") : null),
+    donoSenha: welcome.isOwner ? String(atual.donoSenha || "")
+      : (welcome.donoEnabled && atual.donoSenha ? "" : null),
+    pin: welcome.hasPin ? String(atual.pinCode || "") : "",
   };
 }
 // Pós-2.26.0 (3): código pessoal lembrado é POR APELIDO. Antes era
@@ -7757,7 +7868,11 @@ function connect() {
     state.connected = true;
     state.lastWsMsgAt = Date.now();
     state.pingSentAt = 0;
-    if (state.name && !state.entryBlocked) {
+    // 2.40.7: no app, o hello automatico espera restaurar o
+    // login guardado (link novo: sem ele, ia sem senha e era
+    // recusado antes da restauracao chegar)
+    if (state.name && !state.entryBlocked &&
+        !appLoginRestorePending) {
       sendHello();
     }
     clearInterval(state.pingTimer);
@@ -7871,11 +7986,13 @@ function handleServerEvent(msg) {
       refreshUploadSession(msg.upload_session_token);
       lastWatchSent = ""; // watch_state vai de novo para a sessão nova
       ensureOwnerState(msg.name); // rascunho/leitura deste apelido (64)
+      let loginPlan = null;
       if (pendingLogin) {
         // item 63: entrada confirmada — agora sim grava apelido,
         // senha e código digitados; dono só se entrou como dono
         const plan = loginPersistPlan(pendingLogin,
           { name: msg.name, isOwner: !!msg.is_owner });
+        loginPlan = plan;
         if (plan) {
           if (plan.nick) { settings.nick = plan.nick; saveSettings(); }
           if (plan.senha !== undefined) {
@@ -7895,6 +8012,20 @@ function handleServerEvent(msg) {
         storeSavedPin(msg.name, pendingLoginPin);
         pendingLoginPin = null;
       }
+      // 2.40.7: entrada confirmada grava/migra o login no
+      // aplicativo (sobrevive a troca do link do tunel); a
+      // chave do servidor pode vir so no welcome (config
+      // lento/falhou e a entrada foi manual)
+      if (msg.vapid_public_key)
+        state.vapidPublicKey = msg.vapid_public_key;
+      saveLoginNoApp(confirmedLoginSavePlan(
+        { name: msg.name, isOwner: !!msg.is_owner,
+          hasPin: !!msg.has_pin,
+          senhaRequired: state.senhaRequired,
+          donoEnabled: !!msg.dono_enabled },
+        { senha: state.senha, donoSenha: state.donoSenha,
+          pinCode: state.pinCode },
+        loginPlan));
       state.entryBlocked = false;
       state.reconnectDelay = 1000; // backoff zera só com entrada aceita
       resumeLocalTracks();
@@ -8065,6 +8196,7 @@ function handleServerEvent(msg) {
       // Limpa a credencial guardada que venceu e mostra a entrada
       // com o motivo — sem reconectar em loop com a senha velha.
       const plan = sessionRevokedPlan(msg.code);
+      const senhaEraConvite = /^FST-/i.test(state.senha || "");
       if (plan.clearInviteSenha) {
         // 2.18.0 (item 45): so o codigo de convite (FST-...) sai;
         // senha do servidor salva de verdade nao e apagada
@@ -8108,6 +8240,15 @@ function handleServerEvent(msg) {
         $("pin-label")?.classList.remove("hidden");
         $("pin-hint").classList.remove("hidden");
       }
+      // 2.40.7: limpeza espelhada no login do aplicativo,
+      // senao a credencial vencida voltava no link seguinte
+      saveLoginNoApp({
+        senha: plan.clearSenha ||
+          (plan.clearInviteSenha && senhaEraConvite)
+          ? "" : null,
+        donoSenha: plan.clearDonoSenha ? "" : null,
+        pin: plan.clearPin ? "" : null,
+      });
       state.entryBlocked = true;
       state.authed = false;
       pendingLogin = null;
@@ -8143,7 +8284,10 @@ function handleServerEvent(msg) {
           if (/^FST-/i.test(fstSessionStorage.getItem("fst-senha") || ""))
             fstSessionStorage.removeItem("fst-senha");
         } catch {}
-        if (/^FST-/i.test(state.senha || "")) state.senha = "";
+        if (/^FST-/i.test(state.senha || "")) {
+          state.senha = "";
+          saveLoginNoApp({ senha: "" }); // 2.40.7: idem no app
+        }
       }
       // 2.15.0 (item 4): QUALQUER recusa do voice_join (regras,
       // rate-limit, lotação, permissão, sala sumida) desfaz a
@@ -8280,6 +8424,7 @@ function handleServerEvent(msg) {
       } else if (!state.hasPin) {
         state.pinCode = "";
         storeSavedPin(state.name, "");
+        saveLoginNoApp({ pin: "" }); // 2.40.7: idem no app
       }
       updatePinSettingsUi();
       if (msg.message) toast(msg.message, 6000);
@@ -8890,6 +9035,7 @@ function handleServerEvent(msg) {
       if (pendingOwnerLogin !== null) {
         state.donoSenha = pendingOwnerLogin;
         try { fstStorage.setItem("fst-dono-senha", pendingOwnerLogin); } catch {}
+        saveLoginNoApp({ donoSenha: pendingOwnerLogin }); // 2.40.7
         pendingOwnerLogin = null;
         const donoField = $("set-dono-senha");
         if (donoField) donoField.value = "";
@@ -8917,12 +9063,14 @@ function handleServerEvent(msg) {
           else fstStorage.removeItem("fst-senha");
         } catch {}
         pendingServerPassword = null;
+        saveLoginNoApp({ senha: state.senha }); // 2.40.7
         clearAdminPasswordFields();
       }
       if (msg.action === "set_owner_password" && pendingOwnerPassword !== null) {
         state.donoSenha = pendingOwnerPassword;
         try { fstStorage.setItem("fst-dono-senha", state.donoSenha); } catch {}
         pendingOwnerPassword = null;
+        saveLoginNoApp({ donoSenha: state.donoSenha }); // 2.40.7
         clearAdminPasswordFields();
       }
       requestOwnerAdmin();
@@ -15646,6 +15794,7 @@ function finishPinUpdate(confirmed) {
   if (confirmed && next !== null) {
     state.pinCode = next;
     storeSavedPin(state.name, next);
+    saveLoginNoApp({ pin: next }); // 2.40.7: idem no app
     const cur = $("set-pin-current"), novo = $("set-pin-new");
     if (cur) cur.value = "";
     if (novo) novo.value = "";
@@ -20433,6 +20582,7 @@ let pendingLogin = null; // {nick, senha?, pin?, donoSenha?}
 let enterConfirming = false;
 let pendingOwnerLogin = null; // senha de dono aguardando owner_ok (63)
 async function enter() {
+  appLoginRestorePending = false; // entrada manual manda (2.40.7)
   const nick = $("nick-input").value.trim();
   if (!nick) { toast("Escolha um apelido para entrar."); return; }
   // Etapa B (78): Enter duplo/clique repetido enquanto a primeira
@@ -21513,6 +21663,7 @@ function init() {
   $("yt-volume").value = settings.ytVolume;
   $("nick-input").value = settings.nick || "";
   if (state.senha) $("senha-input").value = state.senha;
+  if (state.donoSenha) $("dono-input").value = state.donoSenha;
   if (state.pinCode) {
     $("pin-input").value = state.pinCode;
     $("pin-input").classList.remove("hidden");
@@ -22470,8 +22621,13 @@ function init() {
   // abria depois do /api/config responder — túnel lento somava os
   // dois tempos). O hello automático continua esperando a config,
   // que diz se precisa de senha.
+  // 2.40.7: no app, segura o hello automatico ate restaurar
+  // o login guardado nele (a chave do servidor vem no config)
+  appLoginRestorePending = !!appInvoke();
   connect();
-  loadConfig().then(() => {
+  loadConfig().then(async () => {
+    await restoreLoginDoApp();
+    appLoginRestorePending = false;
     if (settings.nick && (!state.senhaRequired || state.senha)) {
       // já tem apelido salvo: entra direto (o modal some no welcome)
       state.name = settings.nick;
