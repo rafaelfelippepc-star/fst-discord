@@ -58,6 +58,7 @@ const PUBLICAVEIS_EXATOS = new Set([
   "desktop/package-lock.json", "desktop/package.json",
   "desktop/src-tauri/Cargo.lock", "desktop/src-tauri/Cargo.toml",
   "desktop/src-tauri/build.rs", "desktop/src-tauri/src/main.rs",
+  "desktop/src-tauri/installer-hooks.nsh",
   "desktop/src-tauri/tauri.conf.json",
   "src/main.rs",
 ]);
@@ -494,7 +495,7 @@ const TAURI_CHAVES = {
     "publisher", "copyright", "windows"],
   bundleWindows: ["webviewInstallMode", "allowDowngrades",
     "minimumWebview2Version", "nsis"],
-  nsis: ["installMode", "languages"],
+  nsis: ["installMode", "languages", "installerHooks"],
   plugins: ["updater"],
   updater: ["pubkey", "endpoints", "requireSignedVersion",
     "allowDowngrades"],
@@ -660,6 +661,30 @@ function validarSegurancaTauri(j) {
         JSON.stringify(["PortugueseBR"])) {
     erro("nsis divergente (installMode currentUser + " +
       "languages [\"PortugueseBR\"])");
+  }
+  // 2.40.0 item 3: installerHooks pinado (espera o exe
+  // liberar na atualizacao passiva). Valor exato + conteudo
+  // conferido por hash: hook trocado nao publica.
+  if (nsis.installerHooks !== "installer-hooks.nsh") {
+    erro("nsis.installerHooks divergente de " +
+      "\"installer-hooks.nsh\" (espera do exe na atualizacao)");
+  }
+  try {
+    const baseHook = typeof raiz !== "undefined"
+      ? raiz : process.cwd();
+    const conteudo = fs.readFileSync(path.join(baseHook,
+      "desktop/src-tauri/installer-hooks.nsh"), "utf8")
+      .replace(/\r\n/g, "\n");
+    const hash = crypto.createHash("sha256")
+      .update(conteudo).digest("hex");
+    if (hash !==
+        "3e4cb0e3af9c9522d4ab40c83d3d1a8dc959179227142b1e9276a832bd7a6957") {
+      erro("installer-hooks.nsh com conteudo divergente do " +
+        "pinado (hook do instalador nao muda sem revisao)");
+    }
+  } catch (e) {
+    if (String(e.message).includes("installer-hooks")) throw e;
+    erro("installer-hooks.nsh nao encontrado/legivel");
   }
 }
 // Conteudo das capabilities conferido (item 5): arquivo novo em
@@ -966,6 +991,7 @@ function tauriMigrado() {
   win.nsis = {
     installMode: "currentUser",
     languages: ["PortugueseBR"],
+    installerHooks: "installer-hooks.nsh",
   };
   j.bundle.windows = win;
   if (pubAntes && j.plugins?.updater?.pubkey !== pubAntes) {
@@ -1341,6 +1367,7 @@ const ARQUIVOS_OBRIGATORIOS = [
   "desktop/src-tauri/Cargo.toml", "desktop/src-tauri/Cargo.lock",
   "desktop/src-tauri/src/main.rs", "desktop/src-tauri/build.rs",
   "desktop/src-tauri/tauri.conf.json",
+  "desktop/src-tauri/installer-hooks.nsh",
   "desktop/src-tauri/capabilities/default.json",
   "INICIAR.bat", "INICIAR-COM-LINK.bat", "iniciar.sh",
   "iniciar-com-link.sh", "instalar-na-nuvem.sh",

@@ -42,9 +42,8 @@ use tauri::{
     AppHandle, Manager, RunEvent, State, UserAttentionType, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
-use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent};
+use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -134,6 +133,22 @@ struct Config {
     config_x: Option<f64>,
     #[serde(default)]
     config_y: Option<f64>,
+    /// Modo apertar-para-falar ligado na pagina (2.40.0
+    /// item 1): sem isto o app registrava a tecla salva do
+    /// PTT (padrao "V") mesmo em VAD e sequestrava a letra
+    /// no Windows inteiro. Default false = migracao segura:
+    /// config antiga abre sem PTT global ate a pagina
+    /// sincronizar o modo de verdade.
+    #[serde(default)]
+    ptt_ativo: bool,
+    /// Atalhos ajustados na mao na janelinha (2.40.0
+    /// item 7): sincronizacao comum da pagina nao reverte;
+    /// so captura explicita na pagina limpa a marca.
+    #[serde(default)]
+    atalhos_manuais: bool,
+    /// Janela de configuracoes maximizada (2.40.0 item 30).
+    #[serde(default)]
+    config_maximized: bool,
 }
 
 /// Um jogo detectável pelo nome do processo.
@@ -180,6 +195,9 @@ impl Default for Config {
             config_height: None,
             config_x: None,
             config_y: None,
+            ptt_ativo: false,
+            atalhos_manuais: false,
+            config_maximized: false,
         }
     }
 }
@@ -678,7 +696,11 @@ fn sanitizar_log(msg: &str) -> String {
             if c.is_control()
                 || matches!(c, '\u{202a}'..='\u{202e}'
                 | '\u{2066}'..='\u{2069}'
-                | '\u{200b}'..='\u{200f}' | '\u{feff}')
+                | '\u{200b}'..='\u{200f}' | '\u{feff}'
+                | '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{e0100}'..='\u{e01ef}')
             {
                 ' '
             } else {
@@ -804,8 +826,18 @@ fn mascarar_log(msg: &str) -> String {
         ".ngrok.app", ".ngrok.io"]
     {
         loop {
-            let Some(pos) = saida.to_lowercase().find(sufixo)
-            else { break };
+            // Busca ASCII case-insensitive por bytes (2.40.0
+            // item 10): to_lowercase() muda o tamanho de
+            // Unicode (ex.: 'İ') e o indice na copia nao
+            // valia na original — vazava o subdominio.
+            let pos = {
+                let bytes = saida.as_bytes();
+                let alvo = sufixo.as_bytes();
+                bytes.windows(alvo.len()).position(|janela| {
+                    janela.eq_ignore_ascii_case(alvo)
+                })
+            };
+            let Some(pos) = pos else { break };
             // Inicio do rotulo do subdominio: anda p/ tras
             // enquanto for caractere de host.
             let bytes = saida.as_bytes();
@@ -885,13 +917,16 @@ fn girar_log(dir: &std::path::Path) -> bool {
     // FileShare.Delete -- tag v2.38.2 #137: log de 1,36 MB
     // nao girou). Retenta por ~1s antes de desistir; quem
     // chama ja adia a proxima tentativa se mesmo assim falhar.
-    for tentativa in 0..10 {
+    // 2.40.0 item 19: retry curto (2x50ms) — segurar a
+    // trava do log ~1s bloqueava quem chamava; quem chama
+    // ja adia a proxima tentativa se falhar.
+    for tentativa in 0..3 {
         if std::fs::rename(&caminho, &antigo).is_ok() {
             return true;
         }
-        if tentativa < 9 {
+        if tentativa < 2 {
             std::thread::sleep(
-                std::time::Duration::from_millis(100));
+                std::time::Duration::from_millis(50));
         }
     }
     false
@@ -999,6 +1034,27 @@ fn escrever_log_dir(dir: &std::path::Path, linha: &str) {
     }
 }
 
+/// Timestamp legivel UTC (2.40.0 item 28): epoch puro nao
+/// correlaciona com a tela. Conversao civil pura, sem
+/// dependencia nova.
+fn timestamp_legivel(secs: u64) -> String {
+    let dias = (secs / 86400) as i64;
+    let resto = secs % 86400;
+    let (h, mi, seg) = (resto / 3600, (resto % 3600) / 60, resto % 60);
+    // Algoritmo civil-from-days (Howard Hinnant).
+    let z = dias + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let ano = if m <= 2 { y + 1 } else { y };
+    format!("{ano:04}-{m:02}-{d:02} {h:02}:{mi:02}:{seg:02} UTC")
+}
+
 fn log_diag(app: &AppHandle, msg: &str) {
     // Trava envenenada não pode derrubar quem chamou (hook do mouse etc.):
     // segue com o conteúdo mesmo assim, é só um log.
@@ -1012,7 +1068,7 @@ fn log_diag(app: &AppHandle, msg: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let linha = format!("[{secs}] {msg}\n");
+    let linha = format!("[{}] {msg}\n", timestamp_legivel(secs));
     let Ok(dir) = app.path().app_config_dir() else {
         return;
     };
@@ -1133,6 +1189,7 @@ static ATALHOS_REGISTRADOS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// mantém o ANTIGO da mesma função valendo, se ele estava registrado
 /// e nenhuma outra função já pegou aquela tecla. Antes o antigo era
 /// desregistrado junto e a função ficava sem atalho nenhum.
+#[allow(dead_code)]
 fn fallback_atalho(
     antigo_texto: &str,
     antigo_id: Option<u32>,
@@ -1180,95 +1237,29 @@ fn decidir_reversao_atalho(
     Some(texto_antigo.to_string())
 }
 
-/// Registra os atalhos globais da configuração de forma robusta:
-/// - os novos são registrados ANTES de soltar os antigos que saíram;
-/// - se um falhar (tecla ocupada por outro programa, inválida ou repetida
-///   entre duas funções), os demais continuam valendo — nada de perder
-///   todos por causa de um;
-/// - 2.18.0 (item 37): a função cujo atalho novo falhou MANTÉM o
-///   antigo registrado (config efetiva volta p/ ele e quem chama
-///   grava a efetiva), em vez de ficar sem atalho;
-/// - devolve (config efetiva, Err com mensagem legível do que falhou).
-/// Atenção: mesmo com Err, os atalhos que funcionaram JÁ estão valendo.
-/// Na abertura `antigo` é None: nada estava registrado, a config fica
-/// como está e a próxima abertura tenta de novo.
+/// 2.40.0 (itens 1/2): atalho de teclado NAO usa mais
+/// RegisterHotKey (plugin global-shortcut) — ele CONSUMIA a
+/// tecla no Windows inteiro: o padrao "V" em VAD fazia a
+/// letra V sumir de qualquer programa, e em PTT nao dava
+/// p/ digitar a tecla nem no chat do FST. Agora um hook
+/// WH_KEYBOARD_LL so OBSERVA (sempre CallNextHookEx, nunca
+/// consome), igual ao hook do mouse: a letra digita normal
+/// e a acao dispara junto, como no Discord. Registrar =
+/// validar (duplicado por VK, tecla reservada) + publicar
+/// os VKs vigentes + garantir o hook instalado se houver
+/// tecla valendo. Tecla "ocupada" nao existe mais: hook
+/// observador convive com qualquer programa.
+/// PTT so vale com ptt_ativo (modo PTT na pagina); mutar/
+/// ensurdecer valem sempre. Devolve (config efetiva, Err
+/// com o que nao valeu). Na abertura `antigo` e None.
 fn register_shortcuts(
     app: &AppHandle,
     cfg: &Config,
     antigo: Option<&Config>,
 ) -> (Config, Result<(), String>) {
-    // REGISTRO serializa com o unregister da suspensao (item 2):
-    // a conferencia de suspenso abaixo e o registro no sistema
-    // sao atomicos contra suspender/restaurar. Quem chama ja
-    // soltou CONFIG_ESCRITA (salvar/sincronizar/restaurar).
     let _registro = travar_registro_atalhos();
-    // Captura de atalho em andamento (pos-2.35.2 item 6):
-    // salvar/sincronizar durante a suspensao so atualiza o que
-    // VAI valer; registrar no sistema agora desfaria a
-    // suspensao e a tecla atual dispararia na captura. A
-    // restauracao registra a config vigente e reporta falha.
-    if ATALHOS_SUSPENSOS.load(std::sync::atomic::Ordering::SeqCst) {
-        // Pos-2.37.0 item 13: salvar/sincronizar durante a
-        // captura NAO anuncia "ja valendo" sem registrar —
-        // antes devolvia Ok, a tela dizia valendo e a falha
-        // (tecla ocupada) so aparecia ao desfocar/terminar a
-        // captura, quando ninguem mais olhava. Agora: valida
-        // o que da p/ validar sem registrar (parse/duplicado),
-        // MANTEM a lista dos registrados antigos (o fallback
-        // da restauracao precisa dela p/ manter o antigo se o
-        // novo estiver ocupado) e devolve aviso de pendencia.
-        // O registro de verdade acontece na restauracao, que
-        // reporta a falha p/ quem pediu restaurar.
-        let mut falhas: Vec<String> = Vec::new();
-        let mut ids: Vec<u32> = Vec::new();
-        for (nome, texto) in [
-            ("apertar para falar", cfg.ptt_shortcut.trim()),
-            ("mutar", cfg.mute_shortcut.trim()),
-            ("ensurdecer", cfg.deafen_shortcut.trim()),
-        ] {
-            if texto.is_empty() {
-                continue;
-            }
-            match Shortcut::from_str(texto) {
-                Ok(shortcut) if ids.contains(&shortcut.id()) => {
-                    falhas.push(format!(
-                        "{nome} (\"{texto}\") usa a mesma tecla de outra função"));
-                }
-                Ok(shortcut) => ids.push(shortcut.id()),
-                Err(_) => falhas.push(format!(
-                    "{nome} (\"{texto}\") é um atalho inválido")),
-            }
-        }
-        if !falhas.is_empty() {
-            return (cfg.clone(), Err(format!(
-                "atalho(s) não registrado(s): {}. Os demais atalhos foram mantidos.",
-                falhas.join("; "))));
-        }
-        // Item 19 (frente B): atalhos INALTERADOS durante a
-        // suspensao (ex.: Enter no campo de endereco salva
-        // so o endereco) nao geram aviso espurio de "captura
-        // em andamento" — nada novo p/ registrar, a
-        // restauracao registra os mesmos de antes.
-        let inalterados = antigo.map(|a| {
-            a.ptt_shortcut.trim() == cfg.ptt_shortcut.trim()
-                && a.mute_shortcut.trim() == cfg.mute_shortcut.trim()
-                && a.deafen_shortcut.trim()
-                    == cfg.deafen_shortcut.trim()
-        }).unwrap_or(false);
-        if inalterados {
-            return (cfg.clone(), Ok(()));
-        }
-        // Atalho mudou durante a captura: ocupado so se
-        // descobre registrando na restauracao. Marca a
-        // pendencia p/ a falha real ser MOSTRADA la (dialogo),
-        // nao so logada (item 19).
-        ATALHOS_PENDENTE_VALIDACAO.store(
-            true, std::sync::atomic::Ordering::SeqCst);
-        return (cfg.clone(), Err(
-            "atalho(s) salvo(s) durante a captura: eles só registram ao terminar a captura — se a tecla estiver ocupada por outro programa, o aviso aparece na restauração e o atalho antigo é mantido"
-                .to_string()));
-    }
-    let gs = app.global_shortcut();
+    let mut efetiva = cfg.clone();
+    let mut falhas: Vec<String> = Vec::new();
     let desejados: [(&str, &str, &str); 3] = [
         ("apertar para falar", cfg.ptt_shortcut.trim(),
          antigo.map(|c| c.ptt_shortcut.trim()).unwrap_or("")),
@@ -1277,193 +1268,100 @@ fn register_shortcuts(
         ("ensurdecer", cfg.deafen_shortcut.trim(),
          antigo.map(|c| c.deafen_shortcut.trim()).unwrap_or("")),
     ];
-    let antigos = ATALHOS_REGISTRADOS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let antigos_ids: Vec<u32> = antigos
-        .iter()
-        .filter_map(|t| Shortcut::from_str(t).ok().map(|s| s.id()))
-        .collect();
-
-    let mut efetiva = cfg.clone();
-    let mut falhas: Vec<String> = Vec::new();
-    let mut valendo: Vec<String> = Vec::new();
-    let mut valendo_ids: Vec<u32> = Vec::new();
-    // Duas passadas (item 44): primeiro TODOS os desejados; so
-    // depois o fallback do antigo. Numa passada so, o fallback de
-    // uma funcao podia ficar com a tecla que outra funcao pediu
-    // (duplicando/conflitando) e a outra perdia sem necessidade.
-    let mut pendentes_fallback: Vec<(usize, String)> = Vec::new();
-    for (i, (nome, texto, _texto_antigo)) in desejados.iter().enumerate() {
+    // Suspenso p/ captura: valida sem publicar (a tecla
+    // atual nao dispara no meio da captura) e mantem a
+    // pendencia p/ a restauracao mostrar falha real.
+    let suspenso = ATALHOS_SUSPENSOS
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let mut vks_valendo: Vec<i32> = Vec::new();
+    for (i, (nome, texto, texto_antigo)) in desejados.iter().enumerate() {
         if texto.is_empty() {
-            continue; // limpar o atalho é escolha: antigo sai mesmo
+            continue;
         }
-        let resultado: Result<Shortcut, String> = match Shortcut::from_str(texto) {
-            Err(_) => Err(format!("{nome} (\"{texto}\") é um atalho inválido")),
-            Ok(shortcut) if valendo_ids.contains(&shortcut.id()) => Err(format!(
-                "{nome} (\"{texto}\") usa a mesma tecla de outra função"
-            )),
-            // So pula o registro se estiver registrado DE VERDADE
-            // (21): a lista interna podia dizer que sim apos um
-            // unregister que liberou no sistema mas falhou aqui —
-            // atalho morto em silencio, "ocupado" p/ os outros.
-            Ok(shortcut) if antigos_ids.contains(&shortcut.id())
-                && gs.is_registered(shortcut) => {
-                Ok(shortcut)
-            }
-            Ok(shortcut) => match gs.register(shortcut) {
-                Ok(()) => {
-                    log_diag(app, &format!("atalho registrado: {nome} = {texto}"));
-                    Ok(shortcut)
-                }
-                Err(e) => {
-                    log_diag(app, &format!("FALHA ao registrar {nome} = {texto}: {e}"));
-                    Err(format!(
-                        "{nome} (\"{texto}\") — tecla provavelmente ocupada por outro programa"
-                    ))
-                }
-            },
+        let vk = if atalho_acelerador_valido(texto) {
+            vk_do_acelerador(texto)
+        } else {
+            None
         };
-        match resultado {
-            Ok(shortcut) => {
-                valendo.push(texto.to_string());
-                valendo_ids.push(shortcut.id());
+        let falha = match vk {
+            None => Some(format!(
+                "{nome} (\"{texto}\") é um atalho inválido ou reservado")),
+            Some(v) if vks_valendo.contains(&v) => Some(format!(
+                "{nome} (\"{texto}\") usa a mesma tecla de outra função")),
+            Some(v) => {
+                vks_valendo.push(v);
+                None
             }
-            Err(falha) => pendentes_fallback.push((i, falha)),
-        }
-    }
-    for (i, falha) in pendentes_fallback {
-        let (nome, texto, texto_antigo) = desejados[i];
-        let antigo_id = Shortcut::from_str(texto_antigo)
-            .ok().map(|s| s.id());
-        match fallback_atalho(
-            texto_antigo, antigo_id, &antigos_ids, &valendo_ids,
-        ) {
-            Some(mantido) => {
-                // Antigo da lista mas fora do sistema (21): registra
-                // de novo; se nem isso der, nao finge que manteve.
-                let antigo_shortcut = Shortcut::from_str(&mantido).ok();
-                let registrado = antigo_shortcut
-                    .map(|s| gs.is_registered(s)
-                        || gs.register(s).is_ok())
-                    .unwrap_or(false);
-                if !registrado {
-                    // Item 20 (frente B): nem o antigo
-                    // registrou — efetiva reverte p/ ele em
-                    // vez de gravar o novo morto.
-                    if let Some(revertido) = decidir_reversao_atalho(
-                        texto, texto_antigo, antigo_id,
-                        &valendo_ids, antigo.is_some())
-                    {
-                        match i {
-                            0 => efetiva.ptt_shortcut = revertido,
-                            1 => efetiva.mute_shortcut = revertido,
-                            _ => efetiva.deafen_shortcut = revertido,
+        };
+        if let Some(falha) = falha {
+            // Sem fallback de registro: reverte p/ o anterior
+            // (ou limpa) p/ nao gravar atalho morto.
+            match decidir_reversao_atalho(
+                texto, texto_antigo,
+                vk_do_acelerador(texto_antigo).map(|v| v as u32),
+                &vks_valendo.iter().map(|v| *v as u32)
+                    .collect::<Vec<_>>(),
+                antigo.is_some())
+            {
+                Some(revertido) => {
+                    if let Some(v) = vk_do_acelerador(&revertido) {
+                        if !vks_valendo.contains(&v) {
+                            vks_valendo.push(v);
                         }
+                    }
+                    match i {
+                        0 => efetiva.ptt_shortcut = revertido.clone(),
+                        1 => efetiva.mute_shortcut = revertido.clone(),
+                        _ => efetiva.deafen_shortcut = revertido.clone(),
                     }
                     falhas.push(format!(
-                        "{falha}; o atalho antigo \"{mantido}\" tambem nao registrou"));
-                    continue;
-                }
-                log_diag(app, &format!(
-                    "atalho novo de {nome} falhou; mantido o antigo {mantido}"));
-                valendo_ids.push(antigo_id.unwrap());
-                valendo.push(mantido.clone());
-                match i {
-                    0 => efetiva.ptt_shortcut = mantido.clone(),
-                    1 => efetiva.mute_shortcut = mantido.clone(),
-                    _ => efetiva.deafen_shortcut = mantido.clone(),
-                }
-                falhas.push(format!(
-                    "{falha}; mantido o atalho antigo \"{mantido}\""));
-            }
-            None => {
-                // Item 20 (frente B): sem fallback, reverte
-                // p/ o anterior (ou limpa) — mutar/ensurdecer/
-                // PTT nao fica gravado morto em silencio; a
-                // falha segue devolvida p/ quem chamou avisar.
-                match decidir_reversao_atalho(
-                    texto, texto_antigo, antigo_id,
-                    &valendo_ids, antigo.is_some())
-                {
-                    Some(revertido) => {
-                        let aviso = if revertido.is_empty() {
-                            format!(
-                                "{falha}; sem atalho anterior p/ manter, {nome} ficou sem atalho em vez de gravado morto")
+                        "{falha}; {}",
+                        if revertido.is_empty() {
+                            format!("{nome} ficou sem atalho")
                         } else {
                             format!(
-                                "{falha}; revertido p/ o atalho anterior \"{revertido}\"")
-                        };
-                        match i {
-                            0 => efetiva.ptt_shortcut = revertido,
-                            1 => efetiva.mute_shortcut = revertido,
-                            _ => efetiva.deafen_shortcut = revertido,
-                        }
-                        falhas.push(aviso);
-                    }
-                    None => falhas.push(falha),
+                                "mantido o atalho antigo \"{revertido}\"")
+                        }));
                 }
+                None => falhas.push(falha),
             }
         }
     }
-
-    // Só agora solta os antigos que não estão mais valendo (os novos
-    // e os mantidos já valem; sem janela sem atalho nenhum).
-    // Pos-2.21.2 item 30: antigo que NAO liberou continua na lista
-    // de registrados — antes ele sumia da lista mas seguia
-    // registrado no sistema (tecla presa p/ outros programas) e
-    // registrar de novo falhava como "ocupada" sem retry possivel.
-    let mut nao_liberados: Vec<String> = Vec::new();
-    for texto in &antigos {
-        match Shortcut::from_str(texto) {
-            Ok(shortcut) => {
-                if valendo_ids.contains(&shortcut.id()) {
-                    continue;
-                }
-                // Ja fora do sistema = liberado (21), mesmo que a
-                // lista interna ainda o tivesse.
-                if !gs.is_registered(shortcut) {
-                    continue;
-                }
-                match gs.unregister(shortcut) {
-                    Ok(()) => log_diag(app, &format!("atalho antigo liberado: {texto}")),
-                    Err(e) => {
-                        if gs.is_registered(shortcut) {
-                            // Segue capturando a tecla no sistema:
-                            // mantem na lista p/ tentar de novo E
-                            // avisa quem chamou (21) — antes o
-                            // sucesso era anunciado com a tecla
-                            // antiga ainda presa.
-                            log_diag(app, &format!(
-                                "não consegui liberar {texto}: {e} (tento de novo no próximo registro)"));
-                            nao_liberados.push(texto.clone());
-                            falhas.push(format!(
-                                "nao consegui liberar o atalho antigo \"{texto}\" (ele segue capturando a tecla; tento de novo no proximo salvamento)"));
-                        } else {
-                            log_diag(app, &format!(
-                                "atalho antigo liberado apesar do erro: {texto} ({e})"));
-                        }
-                    }
-                }
-            }
-            Err(_) => {
-                nao_liberados.push(texto.clone());
-                falhas.push(format!(
-                    "atalho antigo \"{texto}\" ilegivel; nao consegui liberar"));
-            }
+    if suspenso {
+        let inalterados = antigo.map(|a| {
+            a.ptt_shortcut.trim() == cfg.ptt_shortcut.trim()
+                && a.mute_shortcut.trim() == cfg.mute_shortcut.trim()
+                && a.deafen_shortcut.trim()
+                    == cfg.deafen_shortcut.trim()
+        }).unwrap_or(false);
+        if !falhas.is_empty() {
+            return (efetiva, Err(format!(
+                "atalho(s) não registrado(s): {}. Os demais atalhos foram mantidos.",
+                falhas.join("; "))));
         }
-    }
-    for texto in nao_liberados {
-        if !valendo.contains(&texto) {
-            valendo.push(texto);
+        if inalterados {
+            return (efetiva, Ok(()));
         }
+        ATALHOS_PENDENTE_VALIDACAO.store(
+            true, std::sync::atomic::Ordering::SeqCst);
+        return (efetiva, Err(
+            "atalho(s) salvo(s) durante a captura: eles só valem ao terminar a captura"
+                .to_string()));
     }
     *ATALHOS_REGISTRADOS
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = valendo;
-
+        .unwrap_or_else(|e| e.into_inner()) = [
+            efetiva.ptt_shortcut.trim(),
+            efetiva.mute_shortcut.trim(),
+            efetiva.deafen_shortcut.trim(),
+        ]
+        .iter()
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_string())
+        .collect();
     atualizar_ids_atalhos(&efetiva);
+    #[cfg(windows)]
+    sincronizar_hook_teclado(app);
     let resultado = if falhas.is_empty() {
         Ok(())
     } else {
@@ -1475,38 +1373,96 @@ fn register_shortcuts(
     (efetiva, resultado)
 }
 
-/// IDs dos atalhos valendo (ptt/mutar/ensurdecer), p/ o handler
-/// global comparar sem clonar a config inteira nem reparsear os
-/// tres aceleradores a CADA evento — inclusive auto-repeat com a
-/// tecla segurada (item 41). Atualizado em register_shortcuts,
-/// unico caminho que muda o que esta registrado.
-static ATALHO_IDS: Mutex<(Option<u32>, Option<u32>, Option<u32>)> =
-    Mutex::new((None, None, None));
+/// VKs vigentes (ptt/mutar/ensurdecer; 0 = sem tecla) p/ o
+/// hook observador comparar sem alocar nem travar.
+static ATALHO_VK_PTT: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+static ATALHO_VK_MUTAR: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+static ATALHO_VK_ENSURDECER: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+/// Modo PTT ligado na pagina (gate do item 1).
+static PTT_ATIVO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn atualizar_ids_atalhos(cfg: &Config) {
-    let id = |texto: &str| {
-        let t = texto.trim();
-        if t.is_empty() {
-            None
-        } else {
-            Shortcut::from_str(t).ok().map(|s| s.id())
-        }
+    use std::sync::atomic::Ordering;
+    PTT_ATIVO.store(cfg.ptt_ativo, Ordering::SeqCst);
+    // PTT fora do modo PTT nao vale (item 1): VK zerado, o
+    // hook nem ve a tecla e o vigia fisico nao decide.
+    let vk_ptt = if cfg.ptt_ativo {
+        vk_do_acelerador(cfg.ptt_shortcut.trim()).unwrap_or(0)
+    } else {
+        0
     };
-    *ATALHO_IDS.lock().unwrap_or_else(|e| e.into_inner()) = (
-        id(&cfg.ptt_shortcut),
-        id(&cfg.mute_shortcut),
-        id(&cfg.deafen_shortcut),
-    );
-    // VK da tecla do PTT p/ o vigia fisico (item 7); 0 =
-    // sem tecla/ilegivel (vigia nao decide).
-    let vk = Shortcut::from_str(cfg.ptt_shortcut.trim())
-        .ok()
-        .and_then(|s| vk_do_codigo_tecla(&format!("{:?}", s.key)))
-        .unwrap_or(0);
-    PTT_TECLA_VK.store(vk, std::sync::atomic::Ordering::SeqCst);
-    // Item 24: conjunto registrado trocou — evento que entrou
-    // no handler com o conjunto antigo nao age com o novo.
+    ATALHO_VK_PTT.store(vk_ptt, Ordering::SeqCst);
+    ATALHO_VK_MUTAR.store(
+        vk_do_acelerador(cfg.mute_shortcut.trim()).unwrap_or(0),
+        Ordering::SeqCst);
+    ATALHO_VK_ENSURDECER.store(
+        vk_do_acelerador(cfg.deafen_shortcut.trim()).unwrap_or(0),
+        Ordering::SeqCst);
+    PTT_TECLA_VK.store(vk_ptt, Ordering::SeqCst);
     virar_epoca_atalhos();
+}
+
+/// Texto acelerador ("V", "F9", "Num1", "-", "NumpadAdd")
+/// -> virtual-key do Windows. None = invalido/reservado/
+/// combo (2.40.0 itens 5/6/13: combo com modificador,
+/// Tab/Enter/Espaco/setas/CapsLock/NumpadEqual nao valem
+/// como atalho global — defesa em profundidade no Rust,
+/// alinhada com pagina e janelinha). Pura p/ teste.
+fn vk_do_acelerador(texto: &str) -> Option<i32> {
+    let texto = texto.trim();
+    if texto.is_empty() || texto.contains('+') {
+        return None;
+    }
+    if texto.len() == 1 {
+        let c = texto.chars().next().unwrap();
+        if c.is_ascii_alphanumeric() {
+            return Some(c.to_ascii_uppercase() as i32);
+        }
+        return match c {
+            '-' => Some(0xBD),
+            '=' => Some(0xBB),
+            '[' => Some(0xDB),
+            ']' => Some(0xDD),
+            ';' => Some(0xBA),
+            '\'' => Some(0xDE),
+            ',' => Some(0xBC),
+            '.' => Some(0xBE),
+            '/' => Some(0xBF),
+            '\\' => Some(0xDC),
+            '`' => Some(0xC0),
+            _ => None,
+        };
+    }
+    if let Some(f) = texto.strip_prefix('F') {
+        if let Ok(n) = f.parse::<i32>() {
+            return (1..=24).contains(&n).then_some(0x70 + n - 1);
+        }
+    }
+    if let Some(num) = texto.strip_prefix("Num") {
+        if num.len() == 1 {
+            if let Ok(n) = num.parse::<i32>() {
+                return Some(0x60 + n);
+            }
+        }
+    }
+    match texto {
+        "Pause" => Some(0x13),
+        "ScrollLock" => Some(0x91),
+        "Delete" => Some(0x2E),
+        "Backspace" => Some(0x08),
+        "NumLock" => Some(0x90),
+        "PrintScreen" => Some(0x2C),
+        "NumpadAdd" => Some(0x6B),
+        "NumpadSubtract" => Some(0x6D),
+        "NumpadMultiply" => Some(0x6A),
+        "NumpadDivide" => Some(0x6F),
+        "NumpadDecimal" => Some(0x6E),
+        _ => None,
+    }
 }
 
 /// Nome do Code (keyboard_types, via Debug) -> virtual-key do
@@ -2024,26 +1980,9 @@ fn sincronizar_suspensao(app: &AppHandle, motivo: &str) -> Result<(), String> {
         // restauracao que ja passou nao e desfeita por um
         // unregister atrasado (FLUXO ja impede, a reconferencia
         // e a rede de seguranca).
-        let _registro = travar_registro_atalhos();
-        if estado_suspensao().suspenso {
-            let gs = app.global_shortcut();
-            let registrados = ATALHOS_REGISTRADOS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            for texto in &registrados {
-                if let Ok(shortcut) = Shortcut::from_str(texto) {
-                    if gs.is_registered(shortcut) {
-                        if let Err(e) = gs.unregister(shortcut) {
-                            // Handler global tambem confere a flag:
-                            // mesmo se o unregister falhar, nao dispara.
-                            log_diag(app, &format!(
-                                "suspensao de atalhos: nao consegui desregistrar {texto}: {e} (handler ignora enquanto suspenso)"));
-                        }
-                    }
-                }
-            }
-        }
+        // 2.40.0: hook observador nao desregistra nada no
+        // sistema; a flag ATALHOS_SUSPENSOS faz o callback
+        // ignorar a tecla durante a captura.
         log_diag(app, &format!(
             "atalhos globais suspensos ({motivo}); restauram ao terminar a captura, fechar a janela ou em {ATALHOS_SUSPENSAO_TETO_SECS}s"));
         Ok(())
@@ -2510,6 +2449,33 @@ fn dispatch_to_page(app: &AppHandle, js: &str) -> bool {
 /// destruida), Mutar/Ensurdecer era clique morto em
 /// silencio. Agora abre a janela e avisa; com pagina,
 /// despacha e falha de eval tambem avisa.
+static ITEM_BANDEJA_MUTAR: Mutex<Option<MenuItem<tauri::Wry>>> =
+    Mutex::new(None);
+static ITEM_BANDEJA_ENSURDECER: Mutex<Option<MenuItem<tauri::Wry>>> =
+    Mutex::new(None);
+fn atualizar_rotulos_bandeja_voz(
+    muted: Option<bool>, deafened: Option<bool>,
+) {
+    if let Some(item) = ITEM_BANDEJA_MUTAR
+        .lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+    {
+        let _ = item.set_text(match muted {
+            Some(true) => "Desmutar microfone",
+            Some(false) => "Mutar microfone",
+            None => "Mutar / desmutar",
+        });
+    }
+    if let Some(item) = ITEM_BANDEJA_ENSURDECER
+        .lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+    {
+        let _ = item.set_text(match deafened {
+            Some(true) => "Desensurdecer",
+            Some(false) => "Ensurdecer",
+            None => "Ensurdecer / desensurdecer",
+        });
+    }
+}
+
 fn acao_voz_bandeja(app: &AppHandle, evento: &str, rotulo: &str) {
     let na_pagina = app.get_webview_window("main")
         .and_then(|w| w.url().ok())
@@ -2521,6 +2487,17 @@ fn acao_voz_bandeja(app: &AppHandle, evento: &str, rotulo: &str) {
                     .unwrap_or(false)
         })
         .unwrap_or(false);
+    // 2.40.0 item 31: fora de voz nao alterna "no escuro"
+    // p/ surpreender na proxima call.
+    if na_pagina && em_voz() != Some(true) {
+        use tauri_plugin_notification::NotificationExt;
+        let _ = app.notification().builder()
+            .title("FST — fora de voz")
+            .body(format!(
+                "{rotulo} só funciona dentro de uma sala de voz. Entre numa sala e tente de novo."))
+            .show();
+        return;
+    }
     if !na_pagina {
         log_diag(app, &format!(
             "{rotulo} pela bandeja sem pagina do servidor aberta; abrindo a janela"));
@@ -2662,7 +2639,16 @@ fn garantir_vigia_ptt_tecla(app: &AppHandle) {
             .unwrap_or_else(|e| e.into_inner())
             .map(|desde| desde.elapsed().as_secs())
             .unwrap_or(0);
-        if vigia_deve_soltar_ptt(
+        // 2.40.0 item 32: teto de apertado continuo igual
+        // ao mouse (10 min) — tecla fisicamente presa nao
+        // mantem o mic aberto p/ sempre.
+        if ptt_tecla_apertado() && apertado_ha >= 10 * 60 {
+            soltar_ptt_preventivo_fonte(
+                &app,
+                "tecla do PTT apertada alem do teto (presa?)",
+                FontePtt::Tecla,
+            );
+        } else if vigia_deve_soltar_ptt(
             ptt_tecla_apertado(),
             apertado_ha,
             ptt_tecla_fisica_apertada(),
@@ -2988,6 +2974,297 @@ fn toggle_global_aceito(estado: &Mutex<ToggleGlobal>, pressed: bool) -> bool {
     aceito
 }
 
+/// Evento de tecla global ja filtrado pelo hook observador
+/// (2.40.0 itens 1/2): mesma semantica do handler antigo
+/// do plugin (epoca/geracao/suspensao/dedupe), sem consumir
+/// a tecla. Roda na thread processadora, nunca no callback.
+fn tratar_tecla_global(app: &AppHandle, vk: i32, pressed: bool) {
+    use std::sync::atomic::Ordering;
+    let epoca_entrada = ATALHOS_EPOCA.load(Ordering::SeqCst);
+    let geracao_entrada = ptt_tecla_geracao();
+    if ATALHOS_SUSPENSOS.load(Ordering::SeqCst) {
+        // Soltar durante a captura ainda fecha o PTT.
+        if !pressed && vk == ATALHO_VK_PTT.load(Ordering::SeqCst)
+            && vk != 0 && ptt_tecla_apertado()
+        {
+            let _trava = PTT_DISPATCH_TRAVA
+                .lock().unwrap_or_else(|e| e.into_inner());
+            if ptt_tecla_transicao(false) {
+                sincronizar_ptt_pagina_com_trava(app);
+            }
+        }
+        return;
+    }
+    let vk_ptt = ATALHO_VK_PTT.load(Ordering::SeqCst);
+    let vk_mutar = ATALHO_VK_MUTAR.load(Ordering::SeqCst);
+    let vk_ensurdecer = ATALHO_VK_ENSURDECER.load(Ordering::SeqCst);
+    let _trava = PTT_DISPATCH_TRAVA
+        .lock().unwrap_or_else(|e| e.into_inner());
+    if ATALHOS_EPOCA.load(Ordering::SeqCst) != epoca_entrada
+        || ATALHOS_SUSPENSOS.load(Ordering::SeqCst)
+    {
+        return;
+    }
+    if vk != 0 && vk == vk_ptt {
+        if pressed && geracao_entrada != ptt_tecla_geracao() {
+            return;
+        }
+        if !ptt_tecla_transicao(pressed) {
+            return;
+        }
+        if pressed {
+            renovar_prova_voz();
+            garantir_vigia_ptt_tecla(app);
+        }
+        sincronizar_ptt_pagina_com_trava(app);
+    } else if vk != 0 && vk == vk_mutar {
+        if toggle_global_aceito(&TOGGLE_MUTAR, pressed) {
+            renovar_prova_voz();
+            dispatch_to_page(
+                app,
+                "window.dispatchEvent(new CustomEvent('fst-global-mute'))",
+            );
+        }
+    } else if vk != 0 && vk == vk_ensurdecer {
+        if toggle_global_aceito(&TOGGLE_ENSURDECER, pressed) {
+            renovar_prova_voz();
+            dispatch_to_page(
+                app,
+                "window.dispatchEvent(new CustomEvent('fst-global-deafen'))",
+            );
+        }
+    }
+}
+
+/// Hook de teclado observador (WH_KEYBOARD_LL): so existe
+/// com alguma tecla valendo; callback instantaneo, ignora
+/// injetado, enfileira (vk, pressed) e SEMPRE chama o
+/// proximo hook — a tecla nunca e consumida.
+#[cfg(windows)]
+static TECLADO_TX: std::sync::OnceLock<
+    std::sync::mpsc::SyncSender<(i32, bool)>,
+> = std::sync::OnceLock::new();
+#[cfg(windows)]
+static TECLADO_DESEJADO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static TECLADO_TRAVA: Mutex<()> = Mutex::new(());
+#[cfg(windows)]
+static TECLADO_ACORDAR: std::sync::Condvar = std::sync::Condvar::new();
+#[cfg(windows)]
+static TECLADO_THREAD_ID: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+#[cfg(windows)]
+static TECLADO_GERENTE_INICIADA: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+const WM_FST_PARAR_HOOK_TECLADO: u32 = 0x8000 + 0x466;
+
+#[cfg(windows)]
+fn hook_teclado_necessario() -> bool {
+    use std::sync::atomic::Ordering;
+    ATALHO_VK_PTT.load(Ordering::SeqCst) != 0
+        || ATALHO_VK_MUTAR.load(Ordering::SeqCst) != 0
+        || ATALHO_VK_ENSURDECER.load(Ordering::SeqCst) != 0
+}
+
+#[cfg(windows)]
+fn sincronizar_hook_teclado(app: &AppHandle) {
+    use std::sync::atomic::Ordering;
+    let _ = APP_GLOBAL.set(app.clone());
+    let desejado = hook_teclado_necessario();
+    {
+        let _trava = TECLADO_TRAVA
+            .lock().unwrap_or_else(|e| e.into_inner());
+        TECLADO_DESEJADO.store(desejado, Ordering::SeqCst);
+        TECLADO_ACORDAR.notify_all();
+    }
+    if desejado {
+        iniciar_hook_teclado(app);
+    } else {
+        let tid = TECLADO_THREAD_ID.load(Ordering::SeqCst);
+        if tid != 0 {
+            use windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+            unsafe {
+                PostThreadMessageW(
+                    tid, WM_FST_PARAR_HOOK_TECLADO, 0, 0);
+            }
+        }
+        // Sem tecla valendo, PTT nao fica apertado orfao.
+        if ptt_tecla_apertado() {
+            soltar_ptt_preventivo_fonte(
+                app, "sem atalho de teclado valendo",
+                FontePtt::Tecla);
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn teclado_hook_proc(
+    code: i32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if code >= 0 {
+        let info = &*(lparam as *const KBDLLHOOKSTRUCT);
+        // LLKHF_INJECTED (0x10) / LOWER_IL (0x02): sintetico
+        // nao vale, igual ao mouse.
+        if info.flags & 0x12 == 0 {
+            let vk = info.vkCode as i32;
+            let pressed = matches!(
+                wparam as u32, 0x0100 | 0x0104); // KEYDOWN/SYSKEYDOWN
+            let released = matches!(
+                wparam as u32, 0x0101 | 0x0105); // KEYUP/SYSKEYUP
+            if (pressed || released)
+                && vk != 0
+                && (vk == ATALHO_VK_PTT.load(Ordering::Relaxed)
+                    || vk == ATALHO_VK_MUTAR.load(Ordering::Relaxed)
+                    || vk == ATALHO_VK_ENSURDECER
+                        .load(Ordering::Relaxed))
+            {
+                if let Some(tx) = TECLADO_TX.get() {
+                    let _ = tx.try_send((vk, pressed));
+                }
+            }
+        }
+    }
+    // NUNCA consome: a tecla segue p/ o programa em foco.
+    CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+}
+
+#[cfg(windows)]
+fn iniciar_hook_teclado(app: &AppHandle) {
+    use std::sync::atomic::Ordering;
+    let _ = APP_GLOBAL.set(app.clone());
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(i32, bool)>(64);
+    if TECLADO_TX.set(tx).is_ok() {
+        std::thread::spawn(move || {
+            while let Ok((vk, pressed)) = rx.recv() {
+                if let Some(app) = APP_GLOBAL.get() {
+                    tratar_tecla_global(app, vk, pressed);
+                }
+            }
+        });
+    }
+    {
+        let _trava = TECLADO_TRAVA
+            .lock().unwrap_or_else(|e| e.into_inner());
+        TECLADO_DESEJADO.store(
+            hook_teclado_necessario(), Ordering::SeqCst);
+        TECLADO_ACORDAR.notify_all();
+    }
+    if TECLADO_GERENTE_INICIADA.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| unsafe {
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        extern "system" {
+            fn GetCurrentThreadId() -> u32;
+        }
+        TECLADO_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
+        loop {
+            {
+                let mut trava = TECLADO_TRAVA
+                    .lock().unwrap_or_else(|e| e.into_inner());
+                while !TECLADO_DESEJADO.load(Ordering::SeqCst) {
+                    let (nova, _) = TECLADO_ACORDAR
+                        .wait_timeout(
+                            trava,
+                            std::time::Duration::from_secs(60))
+                        .unwrap_or_else(|e| e.into_inner());
+                    trava = nova;
+                }
+            }
+            let esperas = [1u64, 2, 5, 15, 60, 300];
+            let mut tentativa = 0usize;
+            while TECLADO_DESEJADO.load(Ordering::SeqCst) {
+                let hook = SetWindowsHookExW(
+                    WH_KEYBOARD_LL,
+                    Some(teclado_hook_proc),
+                    GetModuleHandleW(std::ptr::null()),
+                    0,
+                );
+                if hook.is_null() {
+                    let erro = GetLastError();
+                    if let Some(app) = APP_GLOBAL.get() {
+                        log_diag(app, &format!(
+                            "FALHA ao instalar o hook observador do teclado (erro {erro})"));
+                        soltar_ptt_preventivo_fonte(
+                            app, "hook do teclado nao instalou",
+                            FontePtt::Tecla);
+                    }
+                } else {
+                    if let Some(app) = APP_GLOBAL.get() {
+                        log_diag(app,
+                            "hook observador do teclado instalado (tecla nao e consumida)");
+                    }
+                    let instalado_em = std::time::Instant::now();
+                    let mut msg: MSG = std::mem::zeroed();
+                    let mut retorno = 1;
+                    let mut parada_pedida = false;
+                    loop {
+                        retorno = GetMessageW(
+                            &mut msg, std::ptr::null_mut(), 0, 0);
+                        if retorno <= 0 {
+                            break;
+                        }
+                        if msg.message == WM_FST_PARAR_HOOK_TECLADO {
+                            if !TECLADO_DESEJADO
+                                .load(Ordering::SeqCst)
+                            {
+                                parada_pedida = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    UnhookWindowsHookEx(hook);
+                    if parada_pedida
+                        || !TECLADO_DESEJADO.load(Ordering::SeqCst)
+                    {
+                        if let Some(app) = APP_GLOBAL.get() {
+                            log_diag(app,
+                                "hook observador do teclado desinstalado (sem tecla valendo)");
+                        }
+                        break;
+                    }
+                    if instalado_em.elapsed()
+                        > std::time::Duration::from_secs(60)
+                    {
+                        tentativa = 0;
+                    }
+                    if let Some(app) = APP_GLOBAL.get() {
+                        log_diag(app, &format!(
+                            "hook observador do teclado encerrou (GetMessageW={retorno}); vou reinstalar"));
+                        soltar_ptt_preventivo_fonte(
+                            app, "hook do teclado encerrou",
+                            FontePtt::Tecla);
+                    }
+                }
+                if !TECLADO_DESEJADO.load(Ordering::SeqCst) {
+                    break;
+                }
+                let espera = esperas[tentativa.min(esperas.len() - 1)];
+                tentativa = tentativa.saturating_add(1);
+                let mut restante = espera.saturating_mul(2);
+                while restante > 0
+                    && TECLADO_DESEJADO.load(Ordering::SeqCst)
+                {
+                    std::thread::sleep(
+                        std::time::Duration::from_millis(500));
+                    restante -= 1;
+                }
+            }
+        }
+    });
+}
+
 // --- PTT global por botão do mouse (Windows) ---
 // O plugin oficial de atalhos só aceita teclado; para o mouse usamos um
 // hook global de baixo nível (WH_MOUSE_LL) do próprio Windows, que enxerga
@@ -3177,8 +3454,10 @@ fn decidir_reconciliacao_mouse(
     (true, fisico != Some(false))
 }
 
-fn aplicar_ptt_mouse(texto: &str) {
-    let btn = botao_mouse_numero(texto);
+fn aplicar_ptt_mouse(texto: &str, ptt_ativo: bool) {
+    // 2.40.0 item 8: em VAD o botao nao vale nem suprime
+    // Mouse2, e o hook desinstala (config preservada).
+    let btn = if ptt_ativo { botao_mouse_numero(texto) } else { 0 };
     let antigo = PTT_MOUSE_BTN.swap(btn, std::sync::atomic::Ordering::SeqCst);
     // Item 1/11: sem Mouse2 configurado, nenhum "apertar
     // suprimido" fica pendente p/ consumir um soltar futuro
@@ -5590,9 +5869,24 @@ static ORCAMENTO_COMANDOS: Mutex<BaldeFichas> = Mutex::new(BaldeFichas {
     fichas: 300.0,
     ultimo: None,
 });
+/// 2.40.0 item 24: balde separado p/ comandos da tela
+/// local — churn da pagina remota nao recusa salvar/
+/// conectar/verificar da janelinha.
+static ORCAMENTO_COMANDOS_LOCAIS: Mutex<BaldeFichas> =
+    Mutex::new(BaldeFichas { fichas: 300.0, ultimo: None });
+fn comando_local(comando: &str) -> bool {
+    matches!(comando,
+        "get_config" | "save_config" | "connect"
+        | "verificar_atualizacao_agora")
+}
 fn orcamento_comando_ok(comando: &str) -> bool {
-    balde_tentar(&ORCAMENTO_COMANDOS,
-        custo_comando_ipc(comando), 300.0, 50.0)
+    if comando_local(comando) {
+        balde_tentar(&ORCAMENTO_COMANDOS_LOCAIS,
+            custo_comando_ipc(comando), 300.0, 50.0)
+    } else {
+        balde_tentar(&ORCAMENTO_COMANDOS,
+            custo_comando_ipc(comando), 300.0, 50.0)
+    }
 }
 
 /// Valida/normaliza o endereco do servidor (item 75): http/https com
@@ -5662,8 +5956,12 @@ fn atalho_duplicado(
             if texto_a.is_empty() || texto_b.is_empty() {
                 continue;
             }
-            let id_a = Shortcut::from_str(texto_a).ok().map(|s| s.id());
-            let id_b = Shortcut::from_str(texto_b).ok().map(|s| s.id());
+            // 2.40.0 item 13: duplicidade pelo VK — Enter e
+            // NumpadEnter (mesmo VK) colidem de verdade.
+            let id_a = vk_do_acelerador(texto_a)
+                .or_else(|| vk_do_codigo_tecla(texto_a));
+            let id_b = vk_do_acelerador(texto_b)
+                .or_else(|| vk_do_codigo_tecla(texto_b));
             let igual = match (id_a, id_b) {
                 (Some(a), Some(b)) => a == b,
                 _ => texto_a.eq_ignore_ascii_case(texto_b),
@@ -5678,41 +5976,8 @@ fn atalho_duplicado(
 
 fn atalho_acelerador_valido(texto: &str) -> bool {
     let texto = texto.trim();
-    if texto.is_empty() {
-        return true;
-    }
-    if texto.len() > 40 {
-        return false;
-    }
-    let partes: Vec<&str> = texto.split('+').collect();
-    let (tecla, mods) = partes.split_last().unwrap();
-    if tecla.is_empty()
-        || !mods
-            .iter()
-            .all(|m| matches!(*m, "Ctrl" | "Alt" | "Shift" | "Super" | "Command"))
-    {
-        return false;
-    }
-    // mesma lista de teclas que a pagina sabe mandar, no formato
-    // acelerador (letra, digito, F1-F24, nomeadas, pontuacao)
-    let tecla_ok = (tecla.len() == 1
-        && tecla.chars().all(|c| c.is_ascii_alphanumeric()
-            || "-=[];',./\\`".contains(c)))
-        || (tecla.starts_with('F')
-            && tecla[1..].parse::<u32>().map(|n| (1..=24).contains(&n)).unwrap_or(false))
-        || (tecla.starts_with("Num")
-            && tecla[3..].len() == 1
-            && tecla[3..].chars().all(|c| c.is_ascii_digit()))
-        || matches!(
-            *tecla,
-            "Space" | "Enter" | "Tab" | "CapsLock" | "Home" | "End"
-                | "PageUp" | "PageDown" | "Insert" | "Pause" | "ScrollLock"
-                | "Up" | "Down" | "Left" | "Right" | "Delete" | "Backspace"
-                | "Escape" | "NumLock" | "PrintScreen" | "NumpadAdd"
-                | "NumpadSubtract" | "NumpadMultiply" | "NumpadDivide"
-                | "NumpadDecimal" | "NumpadEnter" | "NumpadEqual"
-        );
-    tecla_ok && Shortcut::from_str(texto).is_ok()
+    texto.is_empty()
+        || (texto.len() <= 40 && vk_do_acelerador(texto).is_some())
 }
 
 /// Botao do mouse do PTT: so os conhecidos (ou vazio).
@@ -5742,8 +6007,8 @@ static GESTO_ULTIMO: Mutex<Option<std::time::Instant>> =
 static GESTO_INTENCOES_DOWNLOAD: Mutex<Vec<std::time::Instant>> =
     Mutex::new(Vec::new());
 const GESTO_JANELA_SECS: u64 = 15;
-const INTENCAO_DOWNLOAD_LONGA_SECS: u64 = 600;
-const INTENCAO_DOWNLOAD_IMEDIATA_SECS: u64 = 120;
+const INTENCAO_DOWNLOAD_LONGA_SECS: u64 = 180;
+const INTENCAO_DOWNLOAD_IMEDIATA_SECS: u64 = 60;
 const INTENCOES_DOWNLOAD_TETO: usize = 8;
 
 fn gesto_recente() -> bool {
@@ -5875,6 +6140,16 @@ fn externo_rate_ok() -> bool {
 }
 
 fn abrir_externo(app: &AppHandle, url: &tauri::Url) {
+    // 2.40.0 item 23: userinfo embutido (phishing
+    // https://banco@evil) e URL gigante nao abrem.
+    if url.as_str().len() > 2048
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        log_diag_limitado(app, "externo-recusado",
+            "link externo recusado (userinfo embutido ou longo demais)");
+        return;
+    }
     if !matches!(url.scheme(), "http" | "https" | "mailto" | "tel") {
         log_diag_limitado(app, "externo-recusado",
             &format!("link externo recusado (esquema {}): {}", url.scheme(), url_sem_token(url)));
@@ -6082,7 +6357,12 @@ const DOWNLOADS_TETO_SIMULTANEOS: u32 = 4;
 /// Finished com caminho normalizado diferente.
 struct RegistroDownload {
     id: u64,
+    /// Arquivo PARCIAL (.fst-parcial-<id>-<nome>): o nome
+    /// final so aparece no Finished com sucesso (2.40.0
+    /// item 20 — app morrendo no meio nao deixa parcial
+    /// com nome final).
     destino: PathBuf,
+    destino_final: PathBuf,
     nome_pedido: String,
     hash_url: u64,
     inicio: std::time::Instant,
@@ -6229,7 +6509,7 @@ fn iniciar_vigia_downloads() {
             espera_ms = if maior > DOWNLOAD_TETO_BYTES / 2 {
                 200
             } else {
-                1000
+                5000
             };
         }
     });
@@ -6299,21 +6579,16 @@ fn escolher_registro_download(
     path: Option<&std::path::Path>,
 ) -> Option<usize> {
     if let Some(caminho) = path {
-        if let Some(pos) = registros.iter().position(|r| r.destino == caminho) {
-            return Some(pos);
-        }
-        let nome = caminho.file_name();
-        if let Some(pos) = registros
-            .iter()
-            .position(|r| r.hash_url == hash && r.destino.file_name() == nome)
-        {
-            return Some(pos);
-        }
+        // 2.40.0 item 21: caminho reportado so vale se for
+        // EXATAMENTE o parcial reservado (caixa ignorada no
+        // Windows). Nome/hash parecidos nao casam: path
+        // estranho nao entra em tamanho nem apagamento.
         return registros.iter().position(|r| {
-            r.hash_url == hash
-                && nome
-                    .map(|n| n.to_string_lossy() == r.nome_pedido)
-                    .unwrap_or(false)
+            r.destino == caminho
+                || (cfg!(windows)
+                    && r.destino.to_string_lossy()
+                        .eq_ignore_ascii_case(
+                            &caminho.to_string_lossy()))
         });
     }
     registros.iter().position(|r| r.hash_url == hash)
@@ -6676,7 +6951,11 @@ fn extensao_perigosa_download(nome: &str) -> bool {
             | "provisionprofile" | "ahk" | "au3" | "ps2" | "psc2"
             | "vba" | "class" | "dex" | "swf" | "shtml" | "xht"
             | "svgz" | "xsl" | "xslt" | "elf" | "ko" | "so"
-            | "dylib" | "ax" | "nupkg" | "mof" | "pol")
+            | "dylib" | "ax" | "nupkg" | "mof" | "pol"
+            // 2.40.0 item 22: lacunas da lista.
+            | "cab" | "asx" | "msh" | "msh1" | "msh2" | "mshxml"
+            | "msh1xml" | "msh2xml" | "vb" | "wmd" | "wmz" | "xnk"
+            | "csh" | "ksh" | "tcsh" | "action" | "terminal")
     };
     // Sem ponto nao ha extensao (o rsplit devolve o nome inteiro).
     (base.contains('.') && perigosa(&ext))
@@ -6730,6 +7009,14 @@ const invocarInterno = (cmd, args) => {
     return Promise.reject(
       new Error('ponte do aplicativo indisponivel'));
   }
+  // Token de sessao do frame principal (2.40.0 item 9):
+  // iframe de origem antiga com capability acumulada nao
+  // tem o token (script so roda no frame principal) e o
+  // Rust recusa o comando dele.
+  if (!cmd.startsWith('plugin:')) {
+    args = Object.assign({}, args || {},
+      { __fstToken: '__FST_TOKEN_SESSAO__' });
+  }
   return internos.invoke(cmd, args);
 };
 Object.defineProperty(window, '__TAURI__', { value: Object.freeze({
@@ -6782,9 +7069,11 @@ window.addEventListener('keydown', gestoGenerico, true);
 window.addEventListener('click', (e) => {
   if (!e.isTrusted || !e.target || !e.target.closest) return;
   ultimoGestoEm = Date.now();
-  if (e.target.closest(
-      'a[download], button, input[type="button"], ' +
-      'input[type="submit"], [role="button"]')) {
+  // 2.40.0 item 15: intencao de download so de link de
+  // download (longa) ou link comum (imediata). Botao
+  // generico (mutar etc.) e so gesto, sem armar download.
+  // Backup pede intencao explicita no codigo da pagina.
+  if (e.target.closest('a[download]')) {
     registrarGesto(true, true);
   } else if (e.target.closest('a[href]')) {
     registrarGesto(true, false);
@@ -6797,6 +7086,79 @@ window.addEventListener('contextmenu', (e) => {
 }, true);
 }
 "#;
+
+/// Token de sessao do frame principal (2.40.0 item 9):
+/// aleatorio por processo, embutido so no script do frame
+/// principal; o wrapper IPC exige ele em todo comando do
+/// app. Iframe de origem antiga (capability acumulada)
+/// chamando __TAURI_INTERNALS__ direto nao tem o token.
+static TOKEN_SESSAO: std::sync::OnceLock<String> =
+    std::sync::OnceLock::new();
+
+fn token_sessao() -> &'static str {
+    TOKEN_SESSAO.get_or_init(|| {
+        let mut bytes = [0u8; 32];
+        let mut ok = false;
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Security::Cryptography::{
+                BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            };
+            ok = unsafe {
+                BCryptGenRandom(
+                    std::ptr::null_mut(),
+                    bytes.as_mut_ptr(),
+                    bytes.len() as u32,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                ) >= 0
+            };
+        }
+        #[cfg(not(windows))]
+        {
+            use std::io::Read;
+            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                ok = f.read_exact(&mut bytes).is_ok();
+            }
+        }
+        if !ok {
+            // Ultimo recurso (nunca so tempo/pid): mistura
+            // nanos, pid e endereco de pilha em xorshift.
+            let mut estado = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9e3779b97f4a7c15)
+                ^ (std::process::id() as u64) << 32
+                ^ (&bytes as *const _ as u64);
+            for b in bytes.iter_mut() {
+                estado ^= estado << 13;
+                estado ^= estado >> 7;
+                estado ^= estado << 17;
+                *b = estado as u8;
+            }
+        }
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    })
+}
+
+fn shim_tauri() -> String {
+    SHIM_TAURI.replace("__FST_TOKEN_SESSAO__", token_sessao())
+}
+
+/// Payload traz o token do frame principal? Pura p/ teste.
+fn token_ipc_ok(corpo: &tauri::ipc::InvokeBody, token: &str) -> bool {
+    match corpo {
+        tauri::ipc::InvokeBody::Json(valor) => valor
+            .get("__fstToken")
+            .and_then(|v| v.as_str())
+            .map(|t| {
+                t.len() == token.len()
+                    && t.bytes().zip(token.bytes())
+                        .fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+            })
+            .unwrap_or(false),
+        tauri::ipc::InvokeBody::Raw(_) => false,
+    }
+}
 
 /// Posicao salva dentro da area VISIVEL (19): work area dos
 /// monitores (sem barra de tarefas/dock), nao o monitor inteiro,
@@ -7092,6 +7454,26 @@ fn areas_monitores(
 /// perdia o piso do layout. Chamado em Moved/ScaleFactorChanged;
 /// cache evita set_min_size a cada pixel do arrasto.
 fn ajustar_minimo_janela(window: &WebviewWindow) {
+    // 2.40.0 item 35: arrasto nao consulta monitor a cada
+    // pixel — no maximo a cada 100ms por janela.
+    {
+        static ULTIMO: Mutex<Vec<(String, std::time::Instant)>> =
+            Mutex::new(Vec::new());
+        let agora = std::time::Instant::now();
+        let mut lista = ULTIMO.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, ultimo)) =
+            lista.iter_mut().find(|(l, _)| l == window.label())
+        {
+            if agora.duration_since(*ultimo)
+                < std::time::Duration::from_millis(100)
+            {
+                return;
+            }
+            *ultimo = agora;
+        } else {
+            lista.push((window.label().to_string(), agora));
+        }
+    }
     let (base_w, base_h) = match window.label() {
         "main" => (800.0, 560.0),
         "config" => (420.0, 520.0),
@@ -7264,10 +7646,40 @@ fn criar_janela_principal_com(
             }
         }
     }
+    let handle_perm = app.clone();
     let mut builder = WebviewWindowBuilder::new(
         app, "main", WebviewUrl::App("index.html".into()))
         .title("FST - Discord caseiro")
-        .initialization_script(SHIM_TAURI)
+        .initialization_script(shim_tauri())
+        // 2.40.0 item 17: zoom por teclado/pinca acessivel.
+        .zoom_hotkeys_enabled(true)
+        // 2.40.0 item 16: sem autofill de senha/cartao e
+        // autoplay so apos gesto no documento.
+        .additional_browser_args(
+            "--disable-features=AutofillServerCommunication,PasswordManagerOnboarding --autoplay-policy=document-user-activation-required")
+        // 2.40.0 item 16: politica explicita — mic/camera/
+        // tela/notificacao/clipboard so na pagina do
+        // servidor salvo (ou tela local); resto negado.
+        .on_permission_request(move |webview, kind| {
+            let na_pagina = webview.url().map(|url| {
+                url_local_do_app(&url)
+                    || server_url_do_app(&handle_perm).trim()
+                        .parse::<tauri::Url>()
+                        .map(|salvo| mesma_origem(&url, &salvo))
+                        .unwrap_or(false)
+            }).unwrap_or(false);
+            if na_pagina && matches!(kind,
+                PermissionKind::Microphone
+                | PermissionKind::Camera
+                | PermissionKind::DisplayCapture
+                | PermissionKind::Notifications
+                | PermissionKind::ClipboardRead)
+            {
+                PermissionResponse::Allow
+            } else {
+                PermissionResponse::Deny
+            }
+        })
         // Fundo escuro desde o nascimento (item 23): sem
         // isto a janela piscava branca antes da pagina
         // pintar (Onix/tela local sao escuros).
@@ -7432,7 +7844,21 @@ fn criar_janela_principal_com(
                     log_diag_limitado(&handle_dl, "download-pasta",
                         &format!("nao consegui criar a pasta de destino ({pasta_tipo}): {e}"));
                 }
-                match destino_download_unico(&pasta, &nome_pedido) {
+                let destino_final_reservado =
+                    destino_download_unico(&pasta, &nome_pedido);
+                match destino_final_reservado
+                    .as_ref()
+                    .and_then(|final_| {
+                        let nome_final = final_
+                            .file_name()
+                            .map(|n| n.to_string_lossy()
+                                .into_owned())
+                            .unwrap_or_else(|| "download".into());
+                        destino_download_unico(
+                            &pasta,
+                            &format!(
+                                ".fst-parcial-{id_download}-{nome_final}"))
+                    }) {
                     Some(destino) => *destination = destino,
                     None => {
                         registrar_recusa_download(&url, &nome_pedido);
@@ -7456,6 +7882,8 @@ fn criar_janela_principal_com(
                     .push(RegistroDownload {
                         id: id_download,
                         destino: destination.clone(),
+                        destino_final: destino_final_reservado
+                            .clone().unwrap_or_else(|| destination.clone()),
                         nome_pedido: nome_pedido.clone(),
                         hash_url: hash_url_download(&url),
                         inicio: std::time::Instant::now(),
@@ -7529,6 +7957,18 @@ fn criar_janela_principal_com(
                     liberar_download(&DOWNLOADS_ATIVOS);
                 }
                 let destino_reservado = registro.destino.clone();
+                let destino_final = registro.destino_final.clone();
+                // 2.40.0 item 21: path reportado estranho e
+                // ignorado por completo (nem tamanho, nem
+                // apagamento) — so o parcial reservado conta.
+                let path = path.filter(|c| {
+                    *c == destino_reservado
+                        || (cfg!(windows)
+                            && c.to_string_lossy()
+                                .eq_ignore_ascii_case(
+                                    &destino_reservado
+                                        .to_string_lossy()))
+                });
                 // Teto estourado (vigia durante, por id, ou
                 // tamanho final conferido no destino E no path
                 // reportado): apaga e conta como falha, mesmo
@@ -7573,7 +8013,43 @@ fn criar_janela_principal_com(
                     } else {
                         tamanho_real
                     });
-                let sucesso = success && !estourou && arquivo_presente;
+                let mut sucesso = success && !estourou && arquivo_presente;
+                // 2.40.0 item 20: nome final so agora, com
+                // arquivo conferido. Se o nome final foi
+                // ocupado no meio, escolhe outro unico.
+                let mut nome_final_exibicao = destino_final.clone();
+                if sucesso {
+                    let alvo = if destino_final.exists()
+                        && std::fs::metadata(&destino_final)
+                            .map(|m| m.len() > 0)
+                            .unwrap_or(false)
+                    {
+                        destino_final.parent()
+                            .and_then(|pasta| {
+                                destino_download_unico(
+                                    pasta,
+                                    &destino_final.file_name()
+                                        .map(|n| n.to_string_lossy()
+                                            .into_owned())
+                                        .unwrap_or_else(
+                                            || "download".into()))
+                            })
+                            .unwrap_or_else(|| destino_final.clone())
+                    } else {
+                        // Placeholder vazio reservado sai p/ o
+                        // rename nao falhar no Windows.
+                        let _ = std::fs::remove_file(&destino_final);
+                        destino_final.clone()
+                    };
+                    match std::fs::rename(&destino_reservado, &alvo) {
+                        Ok(()) => nome_final_exibicao = alvo,
+                        Err(e) => {
+                            log_diag(&handle_dl, &format!(
+                                "download conferido mas nao consegui dar o nome final: {e}"));
+                            sucesso = false;
+                        }
+                    }
+                }
                 // Falha (pos-2.34.1 item 29): limpa destino
                 // reservado E path reportado (parcial de
                 // download falho nao e o anexo) e a notificacao
@@ -7582,10 +8058,13 @@ fn criar_janela_principal_com(
                 let mut falhou_apagar = false;
                 if !sucesso {
                     let mut alvos = vec![destino_reservado.clone()];
-                    if let Some(caminho) = &path {
-                        if !alvos.contains(caminho) {
-                            alvos.push(caminho.clone());
-                        }
+                    // Placeholder do nome final (vazio, nosso):
+                    // sai junto p/ nao sobrar arquivo vazio.
+                    if std::fs::metadata(&destino_final)
+                        .map(|m| m.len() == 0)
+                        .unwrap_or(false)
+                    {
+                        alvos.push(destino_final.clone());
                     }
                     for alvo in alvos {
                         if alvo.exists()
@@ -7615,7 +8094,7 @@ fn criar_janela_principal_com(
                     // Item 40/42: nome seguro/curto e destino
                     // real (fallback nao mente "downloads").
                     let nome = nome_download_exibicao(
-                        &destino_reservado.file_name()
+                        &nome_final_exibicao.file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "arquivo".into()));
                     let onde = texto_pasta_download(registro.pasta_tipo);
@@ -7685,12 +8164,21 @@ fn criar_janela_principal_com(
                         &areas_fisicas, delta_w, delta_h,
                         (delta_w / 2.0).max(0.0))
                 {
-                    let _ = janela.set_position(
+                    if let Err(e) = janela.set_position(
                         tauri::PhysicalPosition::new(
-                            ax.round() as i32, ay.round() as i32));
-                    let _ = janela.set_size(tauri::PhysicalSize::new(
-                        aw.round().max(1.0) as u32,
-                        ah.round().max(1.0) as u32));
+                            ax.round() as i32, ay.round() as i32))
+                    {
+                        log_diag(app, &format!(
+                            "geometria fisica: posicao falhou: {e}"));
+                    }
+                    if let Err(e) = janela.set_size(
+                        tauri::PhysicalSize::new(
+                            aw.round().max(1.0) as u32,
+                            ah.round().max(1.0) as u32))
+                    {
+                        log_diag(app, &format!(
+                            "geometria fisica: tamanho falhou: {e}"));
+                    }
                 }
             }
         }
@@ -7791,7 +8279,15 @@ fn open_config_window(app: &AppHandle) -> Result<(), String> {
     let mut builder_config =
         WebviewWindowBuilder::new(app, "config", WebviewUrl::App("index.html".into()))
         .title("FST — Configurações do aplicativo")
-        .initialization_script(SHIM_TAURI)
+        .initialization_script(shim_tauri())
+        .zoom_hotkeys_enabled(true)
+        .additional_browser_args(
+            "--disable-features=AutofillServerCommunication,PasswordManagerOnboarding --autoplay-policy=document-user-activation-required")
+        // Tela local nao pede mic/camera/localizacao: tudo
+        // negado explicitamente (item 16).
+        .on_permission_request(|_webview, _kind| {
+            PermissionResponse::Deny
+        })
         // Configuracoes e tela local: link externo abre no navegador,
         // a janela nunca navega p/ fora (item 29, irmao da principal)
         .on_navigation(move |url| {
@@ -7831,6 +8327,15 @@ fn open_config_window(app: &AppHandle) -> Result<(), String> {
         }
         None => builder_config.center(),
     };
+    if cfg_salva.config_maximized {
+        builder_config = builder_config.maximized(true);
+    }
+    // 2.40.0 itens 16/29: perfil WebView2 separado p/ a
+    // tela local (nao mistura com origens do servidor).
+    if let Ok(dir) = app.path().app_config_dir() {
+        builder_config = builder_config
+            .data_directory(dir.join("webview-config"));
+    }
     builder_config
         .build()
         .map_err(|e| format!("não consegui abrir as configurações: {e}"))?;
@@ -8572,6 +9077,10 @@ fn save_config_blocking(
     }
     let antigo = config_do_app(&app);
     let mut config = mesclar_config_janela(&antigo, &config);
+    if atalhos_mexidos {
+        // 2.40.0 item 7: fonte manual ate captura na pagina.
+        config.atalhos_manuais = true;
+    }
     // Item 75/6: endereco e atalhos validados antes de gravar/aplicar
     config.server_url = validar_server_url(&config.server_url)?;
     for (nome, campo) in [
@@ -8649,7 +9158,7 @@ fn save_config_blocking(
     let desligou_adiamento =
         antigo.update_defer_voice && !config.update_defer_voice;
     let aviso_autostart = aplicar_autostart(&app, &config, true);
-    aplicar_ptt_mouse(&config.ptt_mouse);
+    aplicar_ptt_mouse(&config.ptt_mouse, config.ptt_ativo);
     if let Ok(url) = config.server_url.trim().parse::<tauri::Url>() {
         registrar_capability_servidor(&app, &url);
     }
@@ -9433,12 +9942,14 @@ fn acelerador_de_codigo(code: &str) -> Option<String> {
             return Some(format!("Num{num}"));
         }
     }
+    // 2.40.0 itens 5/6/13: reservadas (Tab/Enter/Espaco/
+    // setas/Home/End/PageUp/PageDown/Insert/Escape),
+    // CapsLock e NumpadEqual nao viram atalho global.
     let simples = [
-        "Space", "Enter", "Tab", "CapsLock", "Home", "End", "PageUp",
-        "PageDown", "Insert", "Pause", "ScrollLock", "Delete",
-        "Backspace", "Escape", "NumLock", "PrintScreen",
+        "Pause", "ScrollLock", "Delete",
+        "Backspace", "NumLock", "PrintScreen",
         "NumpadAdd", "NumpadSubtract", "NumpadMultiply",
-        "NumpadDivide", "NumpadDecimal", "NumpadEnter", "NumpadEqual",
+        "NumpadDivide", "NumpadDecimal",
     ];
     if simples.contains(&code)
         || (code.starts_with('F')
@@ -9447,10 +9958,6 @@ fn acelerador_de_codigo(code: &str) -> Option<String> {
         return Some(code.to_string());
     }
     match code {
-        "ArrowUp" => Some("Up".into()),
-        "ArrowDown" => Some("Down".into()),
-        "ArrowLeft" => Some("Left".into()),
-        "ArrowRight" => Some("Right".into()),
         "Minus" => Some("-".into()),
         "Equal" => Some("=".into()),
         "BracketLeft" => Some("[".into()),
@@ -9472,7 +9979,7 @@ fn acelerador_de_codigo(code: &str) -> Option<String> {
 /// Se alguma tecla estiver ocupada, as outras valem e o comando rejeita
 /// com mensagem listando o que falhou (p/ a pagina avisar o usuario).
 /// Última sincronização de atalhos aguardando o rate limit (45).
-static ATALHOS_PENDENTES: Mutex<Option<(String, String, String, String)>> =
+static ATALHOS_PENDENTES: Mutex<Option<(String, String, String, String, bool, bool)>> =
     Mutex::new(None);
 /// Uma thread de espera por vez (item 7): rajada de chamadas no
 /// rate limit so troca o pendente, nao spawna mil threads dormindo.
@@ -9498,6 +10005,11 @@ async fn set_global_shortcuts(
     ptt: String,
     mute: String,
     deafen: String,
+    // 2.40.0 itens 1/7: modo PTT da pagina + se a chamada
+    // veio de captura explicita (limpa a fonte manual).
+    // Option: pagina antiga sem os campos = VAD/sem captura.
+    ptt_ativo: Option<bool>,
+    origem_captura: Option<bool>,
 ) -> Result<(), String> {
     // Item 6: so a pagina do servidor SALVO sincroniza atalho global
     pagina_do_servidor_salvo(&app, &window, &request)?;
@@ -9509,11 +10021,17 @@ async fn set_global_shortcuts(
     // estourado, o estado final coalesce no pendente em vez
     // de enfileirar thread por chamada em churn.
     if !orcamento_pagina_ok(3.0) {
-        enfileirar_atalhos_pendentes(&app, ptt, mute, deafen);
+        enfileirar_atalhos_pendentes(
+            &app, ptt, mute, deafen,
+            ptt_ativo.unwrap_or(false),
+            origem_captura.unwrap_or(false));
         return Ok(());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        set_global_shortcuts_blocking(&app, ptt, mute, deafen)
+        set_global_shortcuts_blocking(
+            &app, ptt, mute, deafen,
+            ptt_ativo.unwrap_or(false),
+            origem_captura.unwrap_or(false))
     })
     .await
     .map_err(|e| format!("sincronizar atalhos falhou: {e}"))?
@@ -9524,6 +10042,8 @@ fn set_global_shortcuts_blocking(
     ptt: String,
     mute: String,
     deafen: String,
+    ptt_ativo: bool,
+    origem_captura: bool,
 ) -> Result<(), String> {
     if ptt.len() > 40 || mute.len() > 40 || deafen.len() > 40 {
         return Err("atalho longo demais".into());
@@ -9548,7 +10068,9 @@ fn set_global_shortcuts_blocking(
             && acelerador_de_codigo(deafen.trim())
                 .map(|a| a == atual.deafen_shortcut.trim())
                 .unwrap_or(deafen.trim().is_empty() && atual.deafen_shortcut.is_empty());
-        if mesmos {
+        if mesmos && atual.ptt_ativo == ptt_ativo
+            && !(origem_captura && atual.atalhos_manuais)
+        {
             // Estado mais novo ja e o valendo: pendente antigo
             // diferente nao pode aplicar depois (item 8).
             invalidar_atalhos_pendentes();
@@ -9559,24 +10081,30 @@ fn set_global_shortcuts_blocking(
         // Estado final não é descartado (45 + item 12): aplica
         // quando o rate/orcamento de escrita liberar, se
         // nenhuma sincronização mais nova chegar antes.
-        enfileirar_atalhos_pendentes(app, ptt, mute, deafen);
+        enfileirar_atalhos_pendentes(
+            app, ptt, mute, deafen, ptt_ativo, origem_captura);
         return Ok(());
     }
     invalidar_atalhos_pendentes();
     let servidor = server_url_do_app(app);
-    aplicar_global_shortcuts(app, ptt, mute, deafen, None, Some(&servidor))
+    aplicar_global_shortcuts(
+        app, ptt, mute, deafen, ptt_ativo, origem_captura,
+        None, Some(&servidor))
 }
 
 /// Guarda o estado final de atalhos p/ aplicar quando o rate
 /// limit/orcamento de escrita liberar (45 + item 12). Uma
 /// thread so; pendente mais novo substitui o antigo.
-fn enfileirar_atalhos_pendentes(app: &AppHandle, ptt: String, mute: String, deafen: String) {
+fn enfileirar_atalhos_pendentes(
+    app: &AppHandle, ptt: String, mute: String, deafen: String,
+    ptt_ativo: bool, origem_captura: bool,
+) {
     ATALHOS_GERACAO.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // Item 20: servidor salvo capturado — pendente de um
     // servidor nao aplica depois de conectar em outro.
     let servidor = server_url_do_app(app);
     *ATALHOS_PENDENTES.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some((ptt, mute, deafen, servidor));
+        Some((ptt, mute, deafen, servidor, ptt_ativo, origem_captura));
     if ATALHOS_THREAD_ATIVA.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
@@ -9597,9 +10125,11 @@ fn enfileirar_atalhos_pendentes(app: &AppHandle, ptt: String, mute: String, deaf
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
             match pendente {
-                Some((ptt, mute, deafen, servidor)) => {
+                Some((ptt, mute, deafen, servidor,
+                      ptt_ativo, origem_captura)) => {
                     if let Err(e) = aplicar_global_shortcuts(
                         &app2, ptt, mute, deafen,
+                        ptt_ativo, origem_captura,
                         Some(geracao_atual), Some(&servidor))
                     {
                         log_diag(&app2, &format!("atalhos pendentes não aplicados: {e}"));
@@ -9628,6 +10158,8 @@ fn aplicar_global_shortcuts(
     ptt: String,
     mute: String,
     deafen: String,
+    ptt_ativo: bool,
+    origem_captura: bool,
     geracao_esperada: Option<u64>,
     servidor_esperado: Option<&str>,
 ) -> Result<(), String> {
@@ -9655,6 +10187,31 @@ fn aplicar_global_shortcuts(
     }
     let antigo = config_do_app(app);
     let mut cfg = antigo.clone();
+    cfg.ptt_ativo = ptt_ativo;
+    // 2.40.0 item 7: ajuste manual na janelinha nao e
+    // revertido por sincronizacao comum/reconexao da
+    // pagina; so o modo PTT atualiza. Captura explicita
+    // na pagina volta a mandar e limpa a marca.
+    if antigo.atalhos_manuais && !origem_captura {
+        if antigo.ptt_ativo == ptt_ativo {
+            return Ok(());
+        }
+        let cfg = {
+            let _escrita = travar_escrita_config();
+            let mut atual = config_do_app(app);
+            atual.ptt_ativo = ptt_ativo;
+            save_config_file(app, &atual)?;
+            guardar_config_app(app, atual.clone());
+            atual
+        };
+        if !ptt_ativo {
+            soltar_ptt_preventivo(app, "modo PTT desligado (VAD)");
+        }
+        let _ = register_shortcuts(app, &cfg, Some(&antigo));
+        aplicar_ptt_mouse(&cfg.ptt_mouse, cfg.ptt_ativo);
+        return Ok(());
+    }
+    cfg.atalhos_manuais = false;
     // Item 73: código que não vira atalho global (modificador
     // sozinho, tecla exótica, mouse em mutar/ensurdecer) NÃO some em
     // silêncio: entra na lista de falhas devolvida p/ a página avisar.
@@ -9745,6 +10302,8 @@ fn aplicar_global_shortcuts(
     // Pendente que ja e o estado valendo (coalescido no
     // orcamento, item 12) nao reescreve config nem re-registra.
     if invalidos.is_empty()
+        && cfg.ptt_ativo == antigo.ptt_ativo
+        && cfg.atalhos_manuais == antigo.atalhos_manuais
         && cfg.ptt_shortcut == antigo.ptt_shortcut
         && cfg.ptt_mouse == antigo.ptt_mouse
         && cfg.mute_shortcut == antigo.mute_shortcut
@@ -9780,6 +10339,8 @@ fn aplicar_global_shortcuts(
         atual.ptt_mouse = cfg.ptt_mouse.clone();
         atual.mute_shortcut = cfg.mute_shortcut.clone();
         atual.deafen_shortcut = cfg.deafen_shortcut.clone();
+        atual.ptt_ativo = cfg.ptt_ativo;
+        atual.atalhos_manuais = cfg.atalhos_manuais;
         save_config_file(app, &atual)?;
         guardar_config_app(app, atual.clone());
         atual
@@ -9800,7 +10361,7 @@ fn aplicar_global_shortcuts(
     } else {
         cfg
     };
-    aplicar_ptt_mouse(&cfg.ptt_mouse);
+    aplicar_ptt_mouse(&cfg.ptt_mouse, cfg.ptt_ativo);
     // Item 38: log nao afirma sincronizacao limpa quando
     // houve invalido/ocupado/config nao gravada.
     let limpo = invalidos.is_empty()
@@ -9951,7 +10512,8 @@ fn payload_extra_valido(extra: &[GameDef]) -> bool {
 /// segunda desserializacao + clone/armazenamento sem teto.
 /// Tetos com folga larga sobre o uso legitimo de cada um.
 fn teto_payload_ipc(comando: &str) -> usize {
-    match comando {
+    // +128 do campo __fstToken (item 9).
+    128 + match comando {
         "get_config" | "set_voice_state"
         | "verificar_atualizacao_agora"
         | "confirmar_ptt_pagina"
@@ -10343,8 +10905,12 @@ fn processos_abertos() -> Option<Vec<String>> {
             }
             sessao
         };
+        // 2.40.0 item 18: filtro de sessao no proprio
+        // tasklist e sem /v — nao coleta titulo de janela
+        // nem usuario de sessao nenhuma.
+        let filtro_sessao = format!("SESSION eq {sessao_propria}");
         let mut filho = match std::process::Command::new(&exe)
-            .args(["/v", "/fo", "csv", "/nh"])
+            .args(["/fo", "csv", "/nh", "/fi", &filtro_sessao])
             .creation_flags(CREATE_NO_WINDOW)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -11028,6 +11594,119 @@ enum ResultadoInstalarPendente {
     Falha,
 }
 
+/// Marcador persistente de tentativa de instalacao
+/// (2.40.0 item 4): NSIS abortando depois do app fechar
+/// era invisivel — proxima abertura reoferecia sem dizer
+/// que falhou. Grava versao alvo+hora antes de instalar;
+/// ao abrir na antiga com marcador, avisa; na nova, limpa.
+fn caminho_marcador_atualizacao(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_config_dir().ok()
+        .map(|d| d.join("atualizacao-tentativa.json"))
+}
+fn gravar_marcador_atualizacao(app: &AppHandle, versao: &str) {
+    if let Some(caminho) = caminho_marcador_atualizacao(app) {
+        let texto = serde_json::json!({
+            "versao": versao,
+            "quando": agora_unix_secs(),
+        }).to_string();
+        if let Err(e) = escrever_atomico(&caminho, &texto) {
+            log_diag(app, &format!(
+                "updater: nao consegui gravar marcador de tentativa: {e}"));
+        }
+    }
+}
+fn limpar_marcador_atualizacao(app: &AppHandle) {
+    if let Some(caminho) = caminho_marcador_atualizacao(app) {
+        let _ = std::fs::remove_file(caminho);
+    }
+}
+/// Confere o marcador na abertura. Devolve a versao que
+/// falhou, se o app segue na antiga.
+fn conferir_marcador_atualizacao(app: &AppHandle) -> Option<String> {
+    let caminho = caminho_marcador_atualizacao(app)?;
+    let texto = std::fs::read_to_string(&caminho).ok()?;
+    let valor: serde_json::Value =
+        serde_json::from_str(&texto).ok()?;
+    let alvo = valor.get("versao")?.as_str()?.to_string();
+    let atual = app.package_info().version.to_string();
+    if versao_maior_que(&alvo, &atual) == Some(true) {
+        Some(alvo)
+    } else {
+        let _ = std::fs::remove_file(&caminho);
+        limpar_cache_atualizacao(app);
+        None
+    }
+}
+
+/// Cache do instalador baixado (2.40.0 item 33): fechar
+/// antes de sair da voz nao baixa tudo de novo. Bytes +
+/// meta (versao/tamanho/hash) na pasta de config; a
+/// assinatura continua conferida pelo install do plugin
+/// e a versao precisa casar com a anunciada no check.
+fn caminho_cache_atualizacao(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_config_dir().ok()
+        .map(|d| d.join("atualizacao-baixada.bin"))
+}
+fn salvar_cache_atualizacao(
+    app: &AppHandle, versao: &str, bytes: &[u8],
+) {
+    let Some(caminho) = caminho_cache_atualizacao(app) else {
+        return;
+    };
+    let meta = caminho.with_extension("json");
+    let tmp = caminho.with_extension("bin.tmp");
+    if std::fs::write(&tmp, bytes).is_ok()
+        && std::fs::rename(&tmp, &caminho).is_ok()
+    {
+        let texto = serde_json::json!({
+            "versao": versao,
+            "tamanho": bytes.len(),
+            "hash": hash_bytes_download(bytes),
+        }).to_string();
+        let _ = escrever_atomico(&meta, &texto);
+    }
+}
+fn ler_cache_atualizacao(
+    app: &AppHandle, versao: &str,
+) -> Option<Vec<u8>> {
+    let caminho = caminho_cache_atualizacao(app)?;
+    let meta_texto =
+        std::fs::read_to_string(caminho.with_extension("json"))
+            .ok()?;
+    let meta: serde_json::Value =
+        serde_json::from_str(&meta_texto).ok()?;
+    if meta.get("versao")?.as_str()? != versao {
+        return None;
+    }
+    let bytes = std::fs::read(&caminho).ok()?;
+    if meta.get("tamanho")?.as_u64()? != bytes.len() as u64
+        || meta.get("hash")?.as_u64()?
+            != hash_bytes_download(&bytes)
+        || bytes.len() as u64 > 512 * 1024 * 1024
+    {
+        return None;
+    }
+    Some(bytes)
+}
+fn limpar_cache_atualizacao(app: &AppHandle) {
+    if let Some(caminho) = caminho_cache_atualizacao(app) {
+        let _ = std::fs::remove_file(caminho.with_extension("json"));
+        let _ = std::fs::remove_file(caminho);
+    }
+}
+
+/// Limpeza pre-saida p/ instalar (2.40.0 item 11): o
+/// install() do plugin lanca o instalador e sai com
+/// exit(0) sem ExitRequested — solta PTT/atalhos e grava
+/// geometria ANTES, sem depender da limpeza do SO.
+fn preparar_saida_para_instalar(app: &AppHandle, versao: &str) {
+    gravar_marcador_atualizacao(app, versao);
+    salvar_geometria_janela(app);
+    soltar_ptt_preventivo(app, "instalando atualizacao");
+    log_diag(app, &format!(
+        "updater: instalando a {versao} (instalador abre, app fecha e reabre ao terminar)"));
+}
+
 /// Instala a atualização pendente (baixada em voz), se houver.
 /// Windows: install() encerra o app e o instalador reabre na
 /// versão nova. Fora do Windows: instala e reinicia aqui.
@@ -11083,11 +11762,7 @@ fn instalar_pendente(app: &AppHandle) -> ResultadoInstalarPendente {
     }
     // Geometria gravada antes de o instalador fechar o app
     // (item 22: install no Windows encerra sem ExitRequested).
-    salvar_geometria_janela(app);
-    log_diag(
-        app,
-        &format!("updater: instalando a {} agora (fora de voz)", update.version),
-    );
+    preparar_saida_para_instalar(app, &update.version);
     match update.install(&bytes) {
         Ok(()) => {
             #[cfg(not(windows))]
@@ -11095,6 +11770,7 @@ fn instalar_pendente(app: &AppHandle) -> ResultadoInstalarPendente {
             ResultadoInstalarPendente::Instalando
         }
         Err(e) => {
+            limpar_marcador_atualizacao(app);
             log_diag(app, &format!("falha ao instalar atualização pendente: {e}"));
             // Item 10: falha nao e silenciosa (so log nao avisa
             // ninguem); a proxima verificacao oferece de novo.
@@ -11449,6 +12125,8 @@ async fn set_voice_state(
     window: WebviewWindow,
     request: tauri::ipc::Request<'_>,
     in_voice: bool,
+    muted: Option<bool>,
+    deafened: Option<bool>,
 ) -> Result<(), String> {
     // Item 21: async = fora da thread principal (comando
     // sincrono rodava nela, parse de origem incluso, a cada
@@ -11458,6 +12136,9 @@ async fn set_voice_state(
     if pagina_do_servidor_salvo(&app, &window, &request).is_err() {
         return Ok(());
     }
+    atualizar_rotulos_bandeja_voz(
+        if in_voice { muted } else { None },
+        if in_voice { deafened } else { None });
     // Item 3: aviso da pagina e a prova mais forte — renova
     // mesmo repetido/heartbeat, antes do dedupe abaixo.
     if in_voice {
@@ -12399,11 +13080,11 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
                 texto.push_str(&format!("\n{notas}"));
             }
             if cfg.update_defer_voice {
-                texto.push_str("\nAtualizar agora? O app reinicia sozinho — se você estiver em voz, baixa agora e só instala quando você sair da voz.");
+                texto.push_str("\nAtualizar agora? Baixa agora; ao instalar, a janela do instalador abre, o app fecha e reabre na versão nova — se você estiver em voz, só instala quando você sair da voz.");
             } else if em_voz() == Some(true) {
                 texto.push_str("\nAtualizar agora? Você está em voz e o adiamento está desligado: o app fecha e reinicia agora, cortando a call.");
             } else {
-                texto.push_str("\nAtualizar agora? O app reinicia sozinho.");
+                texto.push_str("\nAtualizar agora? Ao instalar, a janela do instalador abre, o app fecha e reabre na versão nova.");
             }
             texto.push_str("\nAceitando, o download começa na hora; dá para cancelar pelo menu da bandeja (Cancelar download da atualização). Se houver alterações não salvas nas Configurações, pergunto antes de instalar.");
             texto.push_str("\n\"Depois\" adia o aviso por algumas horas (a bandeja mostra a versão esperando; Verificar atualização oferece na hora). Sem resposta em 10 minutos, fecho este aviso, adio e ofereço de novo ao abrir a janela.");
@@ -12471,7 +13152,7 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
                                 update.version)
                         } else {
                             format!(
-                                "Baixando a versão {}… o progresso fica no ícone da bandeja; ao terminar, instala e reinicia o app. Para cancelar, menu da bandeja → Cancelar download da atualização.",
+                                "Baixando a versão {}… o progresso fica no ícone da bandeja; ao terminar, abre o instalador, fecha e reabre na versão nova. Para cancelar, menu da bandeja → Cancelar download da atualização.",
                                 update.version)
                         })
                         .show();
@@ -12499,6 +13180,23 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
                 // aqui); reqwest corta a requisicao em 600s.
                 update_download.timeout =
                     Some(std::time::Duration::from_secs(600));
+                // 2.40.0 item 33: instalador ja baixado em
+                // sessao anterior (mesma versao, hash ok)
+                // nao baixa de novo.
+                let mut estourou_teto = false;
+                let mut expirou_download = false;
+                let mut cancelado_download = false;
+                let inicio_download = std::time::Instant::now();
+                let cache_bytes =
+                    ler_cache_atualizacao(&app, &update.version);
+                let resultado_download = if let Some(bytes) =
+                    cache_bytes
+                {
+                    log_diag(&app, &format!(
+                        "updater: usando instalador em cache da {} ({} bytes)",
+                        update.version, bytes.len()));
+                    Ok(bytes)
+                } else {
                 let tarefa_download = tauri::async_runtime::spawn(async move {
                     update_download.download(
                         move |chunk, total| {
@@ -12534,13 +13232,9 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
                         || {},
                     ).await
                 });
-                let mut estourou_teto = false;
-                let mut expirou_download = false;
-                let mut cancelado_download = false;
-                let inicio_download = std::time::Instant::now();
                 let mut ultimo_progresso = inicio_download;
                 let mut baixado_anterior = 0u64;
-                let resultado_download = loop {
+                loop {
                     if DOWNLOAD_CANCELAR
                         .load(std::sync::atomic::Ordering::SeqCst)
                     {
@@ -12585,6 +13279,7 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
                         };
                     }
                     dormir_async(100).await;
+                }
                 };
                 DOWNLOAD_EM_ANDAMENTO.store(
                     false, std::sync::atomic::Ordering::SeqCst);
@@ -12605,6 +13300,8 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
                         log_diag(&app, &format!(
                             "updater: download concluido ({} bytes)",
                             bytes.len()));
+                        salvar_cache_atualizacao(
+                            &app, &update.version, &bytes);
                         // Pos-2.28.0 item 23: rele a preferencia
                         // AGORA, nao a foto de antes do dialogo/
                         // download — desligar o adiamento durante
@@ -12678,7 +13375,8 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
                                         update.version));
                                 return StatusVerificacao::BaixadaAguardando;
                             }
-                            salvar_geometria_janela(&app);
+                            preparar_saida_para_instalar(
+                                &app, &update.version);
                             match update.install(&bytes) {
                                 Ok(()) => {
                                     status_final =
@@ -12687,6 +13385,7 @@ async fn executar_verificacao_atualizacao(app: AppHandle, manual: bool) -> Statu
                                     app.restart();
                                 }
                                 Err(e) => {
+                                    limpar_marcador_atualizacao(&app);
                                     definir_aviso_atualizacao_tooltip(&app, &format!(
                                         "atualização {} disponível (não instalou; verifique de novo)",
                                         update.version));
@@ -12987,6 +13686,18 @@ fn salvar_geometria_config_snapshot(
     app: &AppHandle, foto: GeometriaJanela,
 ) {
     if foto.maximizada {
+        // 2.40.0 item 30: maximizada persiste como marca
+        // (tamanho de restauracao fica o anterior).
+        let _escrita = travar_escrita_config();
+        let mut cfg = config_do_app(app);
+        if !cfg.config_maximized {
+            cfg.config_maximized = true;
+            match save_config_file(app, &cfg) {
+                Ok(()) => guardar_config_app(app, cfg),
+                Err(e) => log_diag(app, &format!(
+                    "configuracoes maximizadas nao gravadas: {e}")),
+            }
+        }
         return;
     }
     let escala = if foto.escala > 0.0 { foto.escala } else { 1.0 };
@@ -13000,13 +13711,15 @@ fn salvar_geometria_config_snapshot(
     );
     let _escrita = travar_escrita_config();
     let mut cfg = config_do_app(app);
-    if cfg.config_width == Some(largura)
+    if !cfg.config_maximized
+        && cfg.config_width == Some(largura)
         && cfg.config_height == Some(altura)
         && cfg.config_x == Some(pos_x)
         && cfg.config_y == Some(pos_y)
     {
         return;
     }
+    cfg.config_maximized = false;
     cfg.config_width = Some(largura);
     cfg.config_height = Some(altura);
     cfg.config_x = Some(pos_x);
@@ -13064,10 +13777,11 @@ fn instalar_hook_panic() {
         } else {
             "panic sem mensagem".into()
         };
-        let msg: String = sanitizar_log(&msg)
+        let msg: String = mascarar_log(&sanitizar_log(&msg))
             .chars().take(1000).collect();
         eprintln!("FST desktop: PANIC em {local}: {msg}");
-        escrever_log_sem_app(&format!("[{secs}] PANIC em {local}: {msg}"));
+        escrever_log_sem_app(&format!(
+            "[{}] PANIC em {local}: {msg}", timestamp_legivel(secs)));
         padrao(info);
     }));
 }
@@ -13077,7 +13791,8 @@ fn log_sem_app(msg: &str) {
     let secs = agora_unix_secs();
     let msg = mascarar_log(&sanitizar_log(msg));
     eprintln!("FST desktop: {msg}");
-    escrever_log_sem_app(&format!("[{secs}] {msg}"));
+    escrever_log_sem_app(&format!(
+        "[{}] {msg}", timestamp_legivel(secs)));
 }
 
 /// Escrita do log sem AppHandle (item 31): mesma sanitizacao,
@@ -13102,6 +13817,13 @@ fn escrever_log_sem_app(linha: &str) {
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(false)
             {
+                return;
+            }
+            // Teto mesmo sem trava (item 28): arquivo ja
+            // gigante nao cresce no fallback do panic.
+            let tamanho = std::fs::metadata(&caminho)
+                .map(|m| m.len()).unwrap_or(0);
+            if tamanho > 4 * 1024 * 1024 {
                 return;
             }
             if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -13272,6 +13994,11 @@ fn criar_bandeja(app: &AppHandle) -> Result<(), String> {
         true,
         None::<&str>,
     ).map_err(erro)?;
+    *ITEM_BANDEJA_MUTAR.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(mutar.clone());
+    *ITEM_BANDEJA_ENSURDECER
+        .lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(ensurdecer.clone());
     let atualizar =
         MenuItem::with_id(app, "atualizar", "Verificar atualização", true, None::<&str>).map_err(erro)?;
     // Cancelar download da atualizacao (item 14): nasce
@@ -13567,90 +14294,6 @@ fn main() {
             MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
-        .plugin(
-            tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, shortcut, event| {
-                    // Item 24: epoca + geracao do PTT capturadas
-                    // AO ENTRAR, antes de qualquer espera. Antes
-                    // a geracao era lida depois da conferencia de
-                    // suspensao e o apertou que entrou antes de
-                    // suspender (esperando a trava enquanto o
-                    // soltar preventivo passava) reapertava no
-                    // meio da captura; mutar/ensurdecer nem
-                    // geracao tinham.
-                    let epoca_entrada = ATALHOS_EPOCA
-                        .load(std::sync::atomic::Ordering::SeqCst);
-                    let geracao_entrada = ptt_tecla_geracao();
-                    // Captura de atalho (item 6): suspenso nao
-                    // dispara, mesmo se um unregister falhou.
-                    if ATALHOS_SUSPENSOS
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                    {
-                        return;
-                    }
-                    // Item 75: sem log por evento de atalho (I/O a
-                    // cada apertar/soltar); registro/falha ja logam.
-                    // Item 41: so compara IDs cacheados — nada de
-                    // clonar config/reparsear por evento/auto-repeat.
-                    let (id_ptt, id_mutar, id_ensurdecer) = *ATALHO_IDS
-                        .lock().unwrap_or_else(|e| e.into_inner());
-                    let pressed =
-                        event.state() == ShortcutState::Pressed;
-                    // Sob a trava de dispatch (a mesma do mouse e
-                    // do virar de epoca): conferir epoca/
-                    // suspensao e agir sao atomicos contra
-                    // suspender/restaurar/trocar o conjunto.
-                    let _trava = PTT_DISPATCH_TRAVA
-                        .lock().unwrap_or_else(|e| e.into_inner());
-                    if ATALHOS_EPOCA
-                            .load(std::sync::atomic::Ordering::SeqCst)
-                            != epoca_entrada
-                        || ATALHOS_SUSPENSOS
-                            .load(std::sync::atomic::Ordering::SeqCst)
-                    {
-                        return;
-                    }
-                    if id_ptt == Some(shortcut.id()) {
-                        if pressed
-                            && geracao_entrada != ptt_tecla_geracao()
-                        {
-                            return;
-                        }
-                        // Auto-repeat do sistema nao redispara (86):
-                        // so transicoes apertou/soltou vao p/ a pagina.
-                        if !ptt_tecla_transicao(pressed) {
-                            return;
-                        }
-                        if pressed {
-                            renovar_prova_voz();
-                            garantir_vigia_ptt_tecla(app);
-                        }
-                        sincronizar_ptt_pagina_com_trava(app);
-                    } else if id_mutar == Some(shortcut.id()) {
-                        // Alternância com anti auto-repeat: Pressed
-                        // repetido com a tecla segurada não alterna em
-                        // rajada (ver toggle_global_aceito).
-                        if toggle_global_aceito(&TOGGLE_MUTAR, pressed) {
-                            renovar_prova_voz();
-                            dispatch_to_page(
-                                app,
-                                "window.dispatchEvent(new CustomEvent('fst-global-mute'))",
-                            );
-                        }
-                    } else if id_ensurdecer == Some(shortcut.id()) {
-                        if toggle_global_aceito(
-                            &TOGGLE_ENSURDECER, pressed)
-                        {
-                            renovar_prova_voz();
-                            dispatch_to_page(
-                                app,
-                                "window.dispatchEvent(new CustomEvent('fst-global-deafen'))",
-                            );
-                        }
-                    }
-                })
-                .build(),
-        )
         .setup(|app| {
             let handle = app.handle().clone();
             let leitura = load_config(&handle);
@@ -13743,6 +14386,26 @@ fn main() {
             }
             // Item 3: vigia/heartbeat do estado de voz.
             iniciar_vigia_voz(handle.clone());
+            // 2.40.0 item 4: instalacao anterior falhou
+            // depois do app fechar? Avisa e reoferece.
+            if let Some(alvo) =
+                conferir_marcador_atualizacao(&handle)
+            {
+                log_diag(&handle, &format!(
+                    "updater: tentativa anterior de instalar a {alvo} nao concluiu (app segue na antiga)"));
+                *ATUALIZACAO_PENDENTE
+                    .lock().unwrap_or_else(|e| e.into_inner()) =
+                    alvo.clone();
+                definir_aviso_atualizacao_tooltip(&handle,
+                    &format!(
+                        "atualização {alvo} não instalou da última vez; Verificar atualização tenta de novo"));
+                use tauri_plugin_notification::NotificationExt;
+                let _ = handle.notification().builder()
+                    .title("FST — atualização não instalou")
+                    .body(format!(
+                        "A instalação da versão {alvo} não concluiu da última vez. Use Verificar atualização (bandeja ou Configurações) para tentar de novo."))
+                    .show();
+            }
             // Item 7: daqui p/ frente, nada derruba o app —
             // janela+bandeja ja existem e cada passo falivel
             // roda sob catch_unwind com log.
@@ -13776,7 +14439,7 @@ fn main() {
                 }
             });
             executar_sem_panico(&handle, "PTT de mouse/hook", || {
-                aplicar_ptt_mouse(&cfg.ptt_mouse);
+                aplicar_ptt_mouse(&cfg.ptt_mouse, cfg.ptt_ativo);
                 #[cfg(windows)]
                 iniciar_hook_mouse(&handle);
             });
@@ -14164,6 +14827,16 @@ fn main() {
                 registrar_gesto_usuario
             ];
             move |invoke| {
+                // 2.40.0 item 9: sem token do frame
+                // principal, comando nao despacha (iframe
+                // de origem antiga com capability velha).
+                if !token_ipc_ok(
+                    invoke.message.payload(), token_sessao())
+                {
+                    invoke.resolver.reject(
+                        "comando sem token da janela principal");
+                    return true;
+                }
                 if !payload_ipc_ok(
                     invoke.message.command(),
                     invoke.message.payload(),
@@ -14357,6 +15030,9 @@ mod testes {
             config_height: None,
             config_x: None,
             config_y: None,
+            ptt_ativo: false,
+            atalhos_manuais: false,
+            config_maximized: false,
         }
     }
 
@@ -14615,7 +15291,8 @@ mod testes {
         assert!(validar_server_url("https://x.example/com espaco").is_err());
         // atalho validado (6): formato conhecido, lixo nao
         assert!(atalho_acelerador_valido("F9"));
-        assert!(atalho_acelerador_valido("Ctrl+Shift+M"));
+        // 2.40.0: combo nao e atalho (nunca rouba Ctrl+V).
+        assert!(!atalho_acelerador_valido("Ctrl+Shift+M"));
         assert!(atalho_acelerador_valido("V"));
         assert!(!atalho_acelerador_valido("Ctrl+"));
         assert!(!atalho_acelerador_valido("Win+V"));
@@ -15337,6 +16014,7 @@ mod testes {
         let registro = |id: u64, destino: &str, nome: &str, hash: u64| {
             RegistroDownload {
                 id, destino: PathBuf::from(destino),
+                destino_final: PathBuf::from(destino),
                 nome_pedido: nome.into(), hash_url: hash,
                 inicio: std::time::Instant::now(),
                 vaga_ocupada: true,
@@ -15351,8 +16029,10 @@ mod testes {
         ];
         assert_eq!(escolher_registro_download(&registros, 20,
             Some(std::path::Path::new("/dl/foto (1).png"))), Some(1));
+        // 2.40.0 item 21: caminho estranho com nome/hash
+        // iguais NAO casa mais — so o reservado exato.
         assert_eq!(escolher_registro_download(&registros, 20,
-            Some(std::path::Path::new("/outra/foto.png"))), Some(1));
+            Some(std::path::Path::new("/outra/foto.png"))), None);
         assert_eq!(escolher_registro_download(&registros, 99,
             Some(std::path::Path::new("/dl/outra.png"))), None);
         assert_eq!(escolher_registro_download(&registros, 10, None),
@@ -15374,8 +16054,10 @@ mod testes {
     #[test]
     fn payload_ipc_teto_por_comando_29() {
         // Item 29: teto por comando, profundidade e nos.
-        assert_eq!(teto_payload_ipc("set_voice_state"), 1024);
-        assert_eq!(teto_payload_ipc("set_game_presence"), 32 * 1024);
+        // 2.40.0 item 9: +128 pelo campo do token de sessao.
+        assert_eq!(teto_payload_ipc("set_voice_state"), 1152);
+        assert_eq!(teto_payload_ipc("set_game_presence"),
+            32 * 1024 + 128);
         let pequeno = serde_json::json!({"inVoice": true});
         assert!(tamanho_json_limitado(&pequeno, 1024).is_some());
         let gigante = serde_json::json!({"titulo": "x".repeat(5000)});
@@ -15895,5 +16577,45 @@ mod testes {
         }
         assert!(custo_comando_ipc("save_config")
             > custo_comando_ipc("get_config"));
+    }
+
+    #[test]
+    fn v240_vk_acelerador_sem_combo_nem_reservada() {
+        assert_eq!(vk_do_acelerador("V"), Some(0x56));
+        assert_eq!(vk_do_acelerador("v"), Some(0x56));
+        assert_eq!(vk_do_acelerador("F9"), Some(0x78));
+        assert_eq!(vk_do_acelerador("Num1"), Some(0x61));
+        assert_eq!(vk_do_acelerador("Delete"), Some(0x2E));
+        for recusado in ["Ctrl+V", "Space", "Enter", "Tab",
+            "Escape", "CapsLock", "NumpadEqual", "ArrowUp",
+            "Home", "Insert", "F25", ""] {
+            assert_eq!(vk_do_acelerador(recusado), None,
+                "{recusado}");
+        }
+        // Enter x NumpadEnter colidem por VK (item 13).
+        assert!(atalho_duplicado("Enter", "NumpadEnter", "")
+            .is_some());
+    }
+
+    #[test]
+    fn v240_timestamp_token_mascara() {
+        assert_eq!(timestamp_legivel(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(timestamp_legivel(1767225600),
+            "2026-01-01 00:00:00 UTC");
+        let token = token_sessao();
+        assert_eq!(token.len(), 64);
+        let corpo = tauri::ipc::InvokeBody::Json(
+            serde_json::json!({ "__fstToken": token }));
+        assert!(token_ipc_ok(&corpo, token));
+        let sem = tauri::ipc::InvokeBody::Json(
+            serde_json::json!({}));
+        assert!(!token_ipc_ok(&sem, token));
+        let errado = tauri::ipc::InvokeBody::Json(
+            serde_json::json!({ "__fstToken": "errado" }));
+        assert!(!token_ipc_ok(&errado, token));
+        // Unicode que encolhe no lowercase nao vaza tunel.
+        let mascarado = mascarar_log(
+            "https://\u{130}abc-def-ghi.trycloudflare.com/x");
+        assert!(!mascarado.contains("abc-def-ghi"), "{mascarado}");
     }
 }

@@ -691,10 +691,15 @@ function notifyAppVoiceState(inVoice) {
   try {
     const invoke = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
     if (!invoke) return;
-    invoke("set_voice_state", { inVoice: !!inVoice }).catch(() => {});
+    // 2.40.0 item 31: estado mutado/ensurdecido p/ a
+    // bandeja mostrar o rotulo certo.
+    invoke("set_voice_state", { inVoice: !!inVoice,
+      muted: typeof voice !== "undefined" ? !!voice.muted : null,
+      deafened: typeof voice !== "undefined" ? !!voice.deafened : null,
+    }).catch(() => {});
   } catch {}
 }
-function syncGlobalShortcuts() {
+function syncGlobalShortcuts(origemCaptura = false) {
   try {
     const invoke = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
     if (!invoke) return;
@@ -706,6 +711,12 @@ function syncGlobalShortcuts() {
       ptt: globalCode(settings.pttCode),
       mute: globalCode(settings.muteCode),
       deafen: globalCode(settings.deafenCode),
+      // 2.40.0 item 1: PTT global so vale no modo PTT;
+      // em VAD a tecla salva nao sequestra nada.
+      pttAtivo: settings.mode === "ptt",
+      // Item 7: captura explicita limpa a fonte manual
+      // da janelinha; sincronizacao comum nao reverte.
+      origemCaptura: !!origemCaptura,
     }).catch((e) => {
       const msg = String(e && e.message ? e.message : e);
       if (msg && msg !== syncGlobalShortcuts._ultimoAviso) {
@@ -3959,10 +3970,13 @@ function globalShortcutSupportedCode(code) {
   if (/^Key[A-Z]$/.test(c) || /^Digit[0-9]$/.test(c) ||
       /^Numpad[0-9]$/.test(c)) return true;
   if (/^F([1-9]|1[0-9]|2[0-4])$/.test(c)) return true;
+  // 2.40.0 itens 5/6/13: reservadas, CapsLock, setas e
+  // NumpadEqual fora — alinhado com Rust e janelinha.
   return [
-    "Space", "Enter", "Tab", "CapsLock", "Home", "End", "PageUp",
-    "PageDown", "Insert", "Pause", "ScrollLock", "ArrowUp",
-    "ArrowDown", "ArrowLeft", "ArrowRight", "Minus", "Equal",
+    "Pause", "ScrollLock", "Delete", "Backspace", "NumLock",
+    "PrintScreen", "NumpadAdd", "NumpadSubtract",
+    "NumpadMultiply", "NumpadDivide", "NumpadDecimal",
+    "Minus", "Equal",
     "BracketLeft", "BracketRight", "Semicolon", "Quote", "Comma",
     "Period", "Slash", "Backslash", "Backquote",
   ].includes(c);
@@ -3973,8 +3987,28 @@ function globalShortcutSupportedCode(code) {
 const SHORTCUT_RESERVED_CODES = [
   "Tab", "Enter", "NumpadEnter", "Space", "ArrowUp", "ArrowDown",
   "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown",
-  "Insert", "Escape",
+  "Insert", "Escape", "CapsLock", "NumpadEqual",
 ];
+// 2.40.0 item 5: tecla comum (letra/digito/pontuacao) vale
+// no PC inteiro — continua digitando (hook so observa),
+// mas a acao dispara tambem digitando em outro programa.
+function shortcutCommonKeyWarning(kind, code) {
+  const c = String(code || "");
+  const comum = /^Key[A-Z]$/.test(c) || /^Digit[0-9]$/.test(c) ||
+    ["Minus", "Equal", "BracketLeft", "BracketRight",
+     "Semicolon", "Quote", "Comma", "Period", "Slash",
+     "Backslash", "Backquote"].includes(c);
+  if (!comum) return "";
+  return kind === "ptt"
+    ? "Tecla comum como apertar-para-falar: ela continua " +
+      "digitando normalmente, mas o microfone abre sempre " +
+      "que voce apertar ela em qualquer programa (no modo " +
+      "apertar para falar). F1–F24 evitam isso."
+    : "Tecla comum de atalho: ela continua digitando " +
+      "normalmente, mas a acao dispara sempre que voce " +
+      "apertar ela em qualquer programa, inclusive " +
+      "digitando. F1–F24 evitam isso.";
+}
 function shortcutCapturePlan(opts = {}) {
   const code = String(opts.code || "");
   const kind = String(opts.kind || "ptt");
@@ -4010,6 +4044,7 @@ function shortcutCapturePlan(opts = {}) {
         " — ou Esc para cancelar." };
   const key = String(opts.key || "");
   return { ok: true, keepCapturing: false, reason: "", code,
+    warning: shortcutCommonKeyWarning(kind, code),
     label: key.length === 1 ? key.toUpperCase() : (key || code) };
 }
 // Item 73 (mouse): botão do mouse global só existe p/ o PTT; mutar/
@@ -14487,6 +14522,15 @@ async function downloadAdminBackup(token) {
       }
       return r.blob();
     });
+    // 2.40.0 item 15: botao generico nao arma download no
+    // app; o backup pede a intencao explicitamente.
+    try {
+      const invoke = window.__TAURI__ && window.__TAURI__.core &&
+        window.__TAURI__.core.invoke;
+      if (invoke) await invoke("registrar_gesto_usuario", {
+        intencaoDownload: true, longa: true,
+      }).catch(() => {});
+    } catch {}
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -16425,6 +16469,7 @@ function setMuted(m) {
   if (changed) playSound(m ? "mute" : "unmute", { force: true });
   updateMicGate(); sendVoiceState(); updateSpeakingUi(); reflectOwnVoiceState();
   updateMediaSession();
+  notifyAppVoiceState(!!voice.channelId);
 }
 // Botão/atalho do mic: ensurdecido, o clique desensurdece (e
 // desmuta) em vez de só inverter o mudo por baixo do headset.
@@ -16453,6 +16498,7 @@ function setDeafened(d) {
   if (changed && !d) playSound("undeafen", { force: true });
   for (const peer of voice.peers.values()) applyPeerVolume(peer);
   updateMicGate(); sendVoiceState(); updateSpeakingUi(); reflectOwnVoiceState();
+  notifyAppVoiceState(!!voice.channelId);
 }
 
 // Indicador de ping (barrinhas + ms) ao lado dos botoes do painel
@@ -18264,7 +18310,7 @@ window.addEventListener("keydown", (e) => {
       SHORTCUT_RESERVED_CODES.includes(e.code)) return;
   if (isTypingTarget(e) || capturingShortcut) return;
   e.preventDefault();
-  pttPress();
+  pttPressLocal();
 });
 // Atalhos de mutar/ensurdecer (tecla): não disparam digitando no chat,
 // nem repetindo com a tecla segurada.
@@ -18288,7 +18334,7 @@ window.addEventListener("keydown", (e) => {
 window.addEventListener("keyup", (e) => {
   if (settings.mode !== "ptt" || pttMouseButton() !== null) return;
   if (e.code !== settings.pttCode) return;
-  pttRelease();
+  pttReleaseLocal();
 });
 // Mouse: mousedown abre, mouseup fecha (com o atraso). preventDefault nos
 // botões laterais/meio/direito para o navegador não voltar/avançar de página,
@@ -18356,23 +18402,48 @@ window.addEventListener("mousemove", (e) => {
   if (!voice.pttDown || settings.mode !== "ptt") return;
   const btn = pttMouseButton();
   if (btn === null) return;
-  if (!(e.buttons & PTT_BUTTONS_BIT[btn])) pttRelease();
+  if (!(e.buttons & PTT_BUTTONS_BIT[btn])) pttReleaseLocal();
 });
 
 // Atalhos globais do aplicativo de PC (desktop/): funcionam com o jogo em
 // foco porque quem escuta a tecla é o app (Tauri), que injeta estes
 // CustomEvents aqui. PTT abre/fecha com o mesmo atraso ao soltar do
 // atalho local (pttPress/pttRelease); mutar/ensurdecer alternam.
+// 2.40.0 itens 2/14: PTT global segurado e fonte separada
+// do local — blur da pagina nao solta o global, e digitar
+// no chat do FST nao dispara acao global.
+let globalPttDown = false;
+let localPttDown = false;
+const pttPressLocal = () => { localPttDown = true; pttPress(); };
+const pttReleaseLocal = () => {
+  localPttDown = false;
+  if (!globalPttDown) pttRelease();
+};
 const handleGlobalShortcut = createGlobalShortcutHandler({
   isPttMode: () => settings.mode === "ptt" && !capturingShortcut,
-  pttPress, pttRelease,
+  pttPress: () => { globalPttDown = true; pttPress(); },
+  pttRelease: () => {
+    globalPttDown = false;
+    if (!localPttDown) pttRelease();
+  },
   toggleMute: () => toggleMute(),
   toggleDeafen: () => setDeafened(!voice.deafened),
 });
 syncGlobalShortcuts();
 for (const nome of ["fst-global-ptt", "fst-global-mute", "fst-global-deafen", "fst-global-shortcut"])
   window.addEventListener(nome, (e) => {
-    handleGlobalShortcut(nome, e.detail);
+    // Digitando no proprio FST: tecla comum nao abre mic
+    // nem alterna mutar (a letra digita normal). Soltar
+    // PTT sempre passa p/ nao prender o microfone.
+    const digitando = document.activeElement &&
+      (document.activeElement.tagName === "INPUT" ||
+       document.activeElement.tagName === "TEXTAREA" ||
+       document.activeElement.tagName === "SELECT" ||
+       document.activeElement.isContentEditable);
+    const soltandoPtt = nome === "fst-global-ptt" &&
+      e.detail && e.detail.pressed === false;
+    if (!digitando || soltandoPtt)
+      handleGlobalShortcut(nome, e.detail);
     // Item 9 (frente B): confirma o PTT p/ o app — sem ack
     // ele reenvia o estado desejado (soltou perdido nao
     // deixa a pagina falando). Ack mesmo fora do modo PTT:
@@ -18390,8 +18461,11 @@ for (const nome of ["fst-global-ptt", "fst-global-mute", "fst-global-deafen", "f
   });
 
 window.addEventListener("blur", () => {
-  // perdeu o foco com a tecla/botão apertado: fecha após o atraso
-  pttRelease();
+  // 2.40.0 item 14: blur solta so o PTT LOCAL; o global
+  // segurado continua (soltar fisico fecha depois).
+  pttReleaseLocal();
+  // Item 12: captura esquecida cancela no blur.
+  if (capturingShortcut) finishShortcutCapture();
 });
 
 // ---------------------------------------------------------------------------
@@ -19147,9 +19221,16 @@ function suspendAppShortcuts(suspender) {
     invoke("suspender_atalhos_globais", { suspender: !!suspender }).catch(() => {});
   } catch {}
 }
+let shortcutCaptureRenewTimer = null;
 function startShortcutCapture(kind) {
   capturingShortcut = kind;
   suspendAppShortcuts(true);
+  // 2.40.0 item 12: renova a suspensao enquanto captura
+  // (o app restaura sozinho em 180s sem renovacao).
+  clearInterval(shortcutCaptureRenewTimer);
+  shortcutCaptureRenewTimer = setInterval(() => {
+    if (capturingShortcut) suspendAppShortcuts(true);
+  }, 60000);
   const btn = $(SHORTCUTS[kind].btnId);
   btn.textContent = shortcutCaptureLabel(kind);
   btn.classList.add("capturing");
@@ -19157,6 +19238,8 @@ function startShortcutCapture(kind) {
 }
 function finishShortcutCapture() {
   capturingShortcut = null;
+  clearInterval(shortcutCaptureRenewTimer);
+  shortcutCaptureRenewTimer = null;
   suspendAppShortcuts(false);
   refreshShortcutButtons();
 }
@@ -19174,7 +19257,7 @@ function assignShortcut(kind, code, label) {
   settings[SHORTCUTS[kind].codeKey] = code;
   settings[SHORTCUTS[kind].labelKey] = label;
   saveSettings();
-  syncGlobalShortcuts();
+  syncGlobalShortcuts(true);
   return true;
 }
 let testMicStream = null, testCamStream = null, testMeterTimer = null;
@@ -20915,7 +20998,7 @@ function wireSettingsModal() {
       settings[SHORTCUTS[kind].codeKey] = "";
       settings[SHORTCUTS[kind].labelKey] = "";
       saveSettings();
-      syncGlobalShortcuts();
+      syncGlobalShortcuts(true);
       finishShortcutCapture();
       return;
     }
@@ -20934,7 +21017,9 @@ function wireSettingsModal() {
       btn.classList.add("capturing");
       return;
     }
-    assignShortcut(kind, plan.code, plan.label);
+    if (assignShortcut(kind, plan.code, plan.label) &&
+        plan.warning)
+      toast("⚠️ " + plan.warning, 9000);
     finishShortcutCapture();
   }, true);
   // captura de botão do mouse: meio (Mouse 3) e laterais (Mouse 4/5), e o

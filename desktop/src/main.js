@@ -303,6 +303,18 @@ function ligarTelas() {
   else mostrarConfig({ foco: false });
 }
 ligarTelas();
+// 2.40.0 item 26: erro inesperado da tela local aparece no
+// status (com o detalhe), nunca tela morta em silencio.
+window.addEventListener("error", (e) => {
+  setStatus("Erro inesperado na tela do aplicativo: " +
+    (e.message || e.error || "desconhecido") +
+    ". Se continuar, feche e abra o FST.", true);
+});
+window.addEventListener("unhandledrejection", (e) => {
+  setStatus("Erro inesperado na tela do aplicativo: " +
+    (e.reason && e.reason.message || e.reason || "desconhecido") +
+    ". Se continuar, feche e abra o FST.", true);
+});
 
 // Nome acessivel de cada atalho (pos-2.28.0 item 13): o texto do
 // botao e so o valor ("F9"/"nenhum") e o rotulo da linha nao era
@@ -1259,6 +1271,13 @@ async function enderecoSalvoAindaVale(linkProposto) {
 
 async function tentarLinkAutomatico(geracao, tentativa) {
   if (geracao !== buscaLinkGeracao) return;
+  // 2.40.0 item 25: janela escondida (bandeja) nao consome
+  // rede procurando link; retoma ao reaparecer (focus/visivel
+  // reagendam pelo mesmo ciclo).
+  if (document.hidden) {
+    agendarBusca(geracao, tentativa);
+    return;
+  }
   buscaLinkAtiva = true;
   setStatus("Procurando o servidor… tentativa " + tentativa +
     ". Pode deixar aberto: conecto sozinho quando ele ligar " +
@@ -1497,7 +1516,10 @@ async function reprovarServidorFixo(tentativa) {
         reprovaFixoAtiva = false;
         atualizarTituloSujo();
         return;
-      } catch { /* segue reprova */ }
+      } catch (e) {
+        setStatus("O servidor respondeu, mas conectar falhou: " +
+          e + " Tentando de novo em breve…", true);
+      }
     }
   }
   // Item 27: digitou manual no meio — a reprova pausa, mas apagar
@@ -1519,6 +1541,7 @@ function ligarBotoes() {
   // um em voo por vez, no maximo 1/s, com uma sincronizacao
   // final se o foco voltou durante a espera/em voo.
   let syncConfigEmVoo = null;
+  let syncConfigAvisou = false;
   let syncConfigPendente = false;
   let syncConfigUltimaEm = 0;
   function sincronizarConfigAoFocar() {
@@ -1546,8 +1569,16 @@ function ligarBotoes() {
           atualizarTituloSujo();
           if (!syncConfigPendente) return;
         }
-      } catch { /* mantém o que está na tela */ }
-      finally { syncConfigEmVoo = null; }
+      } catch (e) {
+        // Item 26: tela pode estar desatualizada — avisa uma
+        // vez em vez de fingir que esta valendo.
+        if (!syncConfigAvisou) {
+          syncConfigAvisou = true;
+          setStatus("Não consegui reler a configuração agora (" +
+            e + "): o que está na tela pode estar desatualizado.",
+            true);
+        }
+      } finally { syncConfigEmVoo = null; }
     })();
   }
   window.addEventListener("focus", sincronizarConfigAoFocar);
@@ -1882,7 +1913,11 @@ function ligarBotoes() {
     }
     if (capturingField === "ptt_mouse") return;
     const acelerador = acceleratorFromEvent(e);
-    if (!acelerador) return;
+    if (!acelerador) {
+      const motivo = motivoRecusaCaptura(e);
+      if (motivo) setStatus(motivo, true);
+      return;
+    }
     // Item 20 (frente B): mesma tecla em outra funcao nao
     // captura — duplicado gravado deixava a segunda funcao
     // morta. Avisa e segue capturando (Esc cancela).
@@ -1903,19 +1938,52 @@ function ligarBotoes() {
     config[capturingField] = acelerador;
     marcarMexido(atalhosMexidos, capturingField);
     encerrarCaptura();
+    const comum = /^[A-Za-z0-9\-=\[\];',./\\`]$/.test(acelerador);
     setStatus("Atalho definido: " + acelerador +
-      ". Clique em Salvar para valer.", false, { rolar: true });
+      ". Clique em Salvar para valer." +
+      (comum
+        ? " Atenção: tecla comum continua digitando em qualquer " +
+          "programa e a ação dispara junto, inclusive digitando " +
+          "em outro programa (no chat do FST, não). Para não " +
+          "disparar digitando, prefira F1–F24."
+        : ""), false, { rolar: true });
   }, true);
 }
 
-// Converte o keydown no formato acelerador do Tauri ("F9",
-// "Ctrl+Shift+M"). Devolve null se só um modificador foi apertado.
-function acceleratorFromEvent(e) {
+// 2.40.0 itens 6/13: mesma regra da pagina e do Rust — uma
+// tecla so, sem combo, sem reservada/navegacao. Devolve null
+// p/ modificador sozinho e p/ tecla recusada (motivoRecusaCaptura
+// explica). Enter/NumpadEnter nao sao atalho (colidiam).
+const CAPTURA_RESERVADAS = new Set([
+  "Space", "Enter", "NumpadEnter", "Tab", "Escape", "CapsLock",
+  "NumpadEqual", "ArrowUp", "ArrowDown", "ArrowLeft",
+  "ArrowRight", "Home", "End", "PageUp", "PageDown", "Insert",
+  "ControlLeft", "ControlRight", "ShiftLeft", "ShiftRight",
+  "AltLeft", "AltRight", "MetaLeft", "MetaRight",
+]);
+function motivoRecusaCaptura(e) {
   const code = e.code || "";
   if (["ControlLeft", "ControlRight", "ShiftLeft", "ShiftRight",
        "AltLeft", "AltRight", "MetaLeft", "MetaRight"].includes(code)) {
-    return null;
+    return null; // so modificador: segue esperando a tecla
   }
+  if (e.ctrlKey || e.altKey || e.shiftKey || e.metaKey) {
+    return "Atalho do FST é uma tecla só, sem Ctrl/Alt/Shift/Win " +
+      "(assim ele nunca rouba o Ctrl+V/C/X/Z/A/S dos programas). " +
+      "Solte o modificador e aperte só a tecla — ou Esc cancela.";
+  }
+  if (CAPTURA_RESERVADAS.has(code)) {
+    return "Essa tecla não pode ser atalho do FST (espaço, Enter, " +
+      "Tab, setas, Caps Lock e navegação ficam de fora). Aperte " +
+      "outra tecla — F1–F24 funcionam bem — ou Esc cancela.";
+  }
+  return "Essa tecla não é suportada como atalho do FST. Aperte " +
+    "outra — letra, número, pontuação ou F1–F24 — ou Esc cancela.";
+}
+function acceleratorFromEvent(e) {
+  const code = e.code || "";
+  if (CAPTURA_RESERVADAS.has(code)) return null;
+  if (e.ctrlKey || e.altKey || e.shiftKey || e.metaKey) return null;
   let tecla = null;
   if (/^Key[A-Z]$/.test(code)) tecla = code.slice(3);
   else if (/^Digit[0-9]$/.test(code)) tecla = code.slice(5);
@@ -1923,30 +1991,25 @@ function acceleratorFromEvent(e) {
   else if (/^Numpad[0-9]$/.test(code)) tecla = "Num" + code.slice(6);
   else {
     const mapa = {
-      Space: "Space", Enter: "Enter", Tab: "Tab", CapsLock: "CapsLock",
-      ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right",
-      Home: "Home", End: "End", PageUp: "PageUp", PageDown: "PageDown",
-      Insert: "Insert", Pause: "Pause", ScrollLock: "ScrollLock",
-      Delete: "Delete", Backspace: "Backspace", Escape: "Escape",
+      Pause: "Pause", ScrollLock: "ScrollLock",
+      Delete: "Delete", Backspace: "Backspace",
       NumLock: "NumLock", PrintScreen: "PrintScreen",
       NumpadAdd: "NumpadAdd", NumpadSubtract: "NumpadSubtract",
       NumpadMultiply: "NumpadMultiply", NumpadDivide: "NumpadDivide",
-      NumpadDecimal: "NumpadDecimal", NumpadEnter: "NumpadEnter",
-      NumpadEqual: "NumpadEqual",
+      NumpadDecimal: "NumpadDecimal",
       Minus: "-", Equal: "=", BracketLeft: "[", BracketRight: "]",
       Semicolon: ";", Quote: "'", Comma: ",", Period: ".", Slash: "/",
       Backslash: "\\", Backquote: "`",
     };
     tecla = mapa[code] || null;
   }
-  if (!tecla) return null;
-  const partes = [];
-  if (e.ctrlKey) partes.push("Ctrl");
-  if (e.altKey) partes.push("Alt");
-  if (e.shiftKey) partes.push("Shift");
-  if (e.metaKey) partes.push("Super");
-  partes.push(tecla);
-  return partes.join("+");
+  return tecla;
 }
 
-document.addEventListener("DOMContentLoaded", init);
+document.addEventListener("DOMContentLoaded", () => {
+  init().catch((e) => {
+    setStatus("Não consegui iniciar a tela do aplicativo: " + e +
+      " Feche e abra o FST; se continuar, confira o log.", true);
+    mostrarConfig({ foco: false });
+  });
+});

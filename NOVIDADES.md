@@ -6,6 +6,35 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.0
+
+- A tecla do apertar-para-falar não some mais: com o FST
+  aberto (inclusive minimizado ou na bandeja), a letra volta
+  a digitar normalmente em qualquer programa, e fora do modo
+  apertar-para-falar ela nem dispara. Tecla comum continua
+  digitando e a ação dispara junto em outro programa — no
+  chat do FST, não dispara; F1–F24 evitam isso.
+- Atualizar não aborta mais com "Permissões insuficientes
+  para fechar FST": o instalador espera o app fechar. Se
+  mesmo assim não instalar, o app avisa na próxima abertura
+  em vez de sumir em silêncio, e a atualização já baixada
+  não baixa de novo.
+- Atalho definido nas Configurações do aplicativo não é
+  mais revertido pela página, e as duas telas aceitam as
+  mesmas teclas (espaço, Enter, Tab, setas e combinações
+  com Ctrl/Alt/Shift ficam de fora, para nunca roubar o
+  Ctrl+V dos programas).
+- Bandeja mostra Mutar/Desmutar e Ensurdecer/Desensurdecer
+  conforme o estado, e fora de voz avisa em vez de alternar
+  escondido. Zoom por teclado voltou, permissões do
+  navegador interno ficaram explícitas e a janela de
+  Configurações lembra se estava maximizada.
+- Correções de segurança e estabilidade: downloads só
+  ganham o nome final completos, comandos internos exigem
+  o token da janela principal, presença não coleta títulos
+  de janela e erros da tela local aparecem em vez de
+  deixar a tela morta.
+
 ## v2.39.0
 
 - Processo de publicação simplificado: as atualizações

@@ -1,6 +1,6 @@
 [package]
 name = "fst-desktop"
-version = "2.39.0"
+version = "2.40.0"
 edition = "2021"
 description = "FST — aplicativo de PC (Tauri): janela própria + atalhos globais de teclado + bandeja"
 license = "MIT"
@@ -15,7 +15,6 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 # Tauri v2 + plugins oficiais v2 (mesma geração, compatíveis entre si).
 tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-global-shortcut = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-dialog = "2"
@@ -51,6 +50,8 @@ windows-sys = { version = "0.59", features = [
   # ProcessIdToSessionId (pos-2.37.1 frente C item 41:
   # presenca so da sessao do proprio usuario).
   "Win32_System_RemoteDesktop",
+  # BCryptGenRandom (token de sessao IPC, 2.40.0 item 9).
+  "Win32_Security_Cryptography",
 ] }
 
 [profile.release]

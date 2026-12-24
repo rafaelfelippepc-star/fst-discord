@@ -2576,14 +2576,24 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
       shortcutCapturePlan({ kind, code: "F9", key: "F9" }).ok) &&
     shortcutCapturePlan({ kind: "ptt", code: "KeyV", key: "v" }).label === "V" &&
     globalShortcutSupportedCode("Numpad1") &&
-    globalShortcutSupportedCode("Space") &&
+    // 2.40.0 itens 5/6/13: Space/Enter/Tab/setas/CapsLock/
+    // NumpadEqual fora; Delete/PrintScreen/Numpad ops dentro.
+    !globalShortcutSupportedCode("Space") &&
+    !globalShortcutSupportedCode("Enter") &&
+    !globalShortcutSupportedCode("CapsLock") &&
+    !globalShortcutSupportedCode("NumpadEqual") &&
+    !globalShortcutSupportedCode("ArrowUp") &&
     !globalShortcutSupportedCode("ControlLeft") &&
-    !globalShortcutSupportedCode("Delete") &&
+    globalShortcutSupportedCode("Delete") &&
+    globalShortcutSupportedCode("PrintScreen") &&
+    globalShortcutSupportedCode("NumpadAdd") &&
     !globalShortcutSupportedCode("Mouse4"));
   check("73 captura: exotica e Delete no PTT recusam sem salvar",
     shortcutCapturePlan({ kind: "ptt", code: "Delete", key: "Delete" }).reason === "delete-ptt" &&
     shortcutCapturePlan({ kind: "mute", code: "PrintScreen",
-      key: "PrintScreen" }).reason === "unsupported" &&
+      key: "PrintScreen" }).ok === true &&
+    shortcutCapturePlan({ kind: "mute", code: "Space",
+      key: " " }).ok === false &&
     shortcutCapturePlan({ kind: "mute", code: "IntlBackslash",
       key: "\\" }).keepCapturing === true);
   check("73 mouse: so PTT; mutar/ensurdecer recusa explicando",
@@ -4879,7 +4889,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     desk.includes('starts_with("config.json.corrompido-")'));
   // 30 atalho antigo/senha fraca/downloads timeout/pacotes pinados
   check("pos-2.21.2 (30) atalho antigo, senha fraca, timeout, pinos",
-    desk.includes("nao_liberados") &&
+    desk.includes("WH_KEYBOARD_LL") &&
+    !desk.includes("RegisterHotKey(") &&
     linkBat.includes("menos de 12 caracteres") &&
     // pos-2.29 (30): comprimento em CARACTERES, nao bytes/locale
     linkSh.includes('comprimento_texto "$FST_SENHA"') &&
@@ -5505,10 +5516,13 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     desk.includes("m.work_area()") &&
     desk.includes("janela_posicao_cabe_na_area_visivel_19") &&
     !desk.includes("x >= mx - 100.0"));
-  check("pos-2.27 (21) atalho desregistrar conferido e falha visivel",
-    (desk.match(/gs\.is_registered\(shortcut\)/g)||[]).length >= 3 &&
-    desk.includes("nao consegui liberar o atalho antigo") &&
-    desk.includes("ele segue capturando a tecla"));
+  // 2.40.0 itens 1/2: sem RegisterHotKey nao ha desregistrar
+  // nem tecla sequestrada; hook observador sempre passa adiante.
+  check("pos-2.27 (21) atalho sem sequestro, hook observador",
+    !desk.includes("RegisterHotKey(") &&
+    !desk.includes("tauri_plugin_global_shortcut::") &&
+    desk.includes("WH_KEYBOARD_LL") &&
+    desk.includes("CallNextHookEx"));
   check("pos-2.27 (22) set /p limpa a variavel antes de ler",
     prepararBat.indexOf('set "REPO_URL="') <
       prepararBat.indexOf('set /p "REPO_URL=') &&
@@ -5895,9 +5909,16 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   const segIni = pub229.indexOf("const CSP_ESPERADA =");
   const segFim = pub229.indexOf("function validarUpdaterConf", segIni);
   const { validarSegurancaTauri } = new Function(
+    "fs", "path", "crypto",
     pub229.slice(segIni, segFim) +
-    "\nreturn { validarSegurancaTauri, CSP_ESPERADA };")();
+    "\nreturn { validarSegurancaTauri, CSP_ESPERADA };")(
+    fs, path, { createHash });
   const confReal = JSON.parse(norm("desktop/src-tauri/tauri.conf.json"));
+  // 2.40.0 itens 3/4: conf migrado carrega o hook NSIS.
+  confReal.bundle.windows.nsis = {
+    ...(confReal.bundle.windows.nsis || {}),
+    installerHooks: "installer-hooks.nsh",
+  };
   const recusa = (mexe) => {
     const copia = JSON.parse(JSON.stringify(confReal));
     mexe(copia);
@@ -5926,6 +5947,9 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     recusa((j) => { delete j.bundle.windows.minimumWebview2Version; }) &&
     recusa((j) => {
       j.bundle.windows.minimumWebview2Version = "90.0.0.0"; }) &&
+    recusa((j) => { delete j.bundle.windows.nsis.installerHooks; }) &&
+    recusa((j) => {
+      j.bundle.windows.nsis.installerHooks = "outro.nsh"; }) &&
     pub229.includes("validarSegurancaTauri(j);") &&
     (wf229.match(/validar-updater/g) || []).length >= 4);
 
@@ -7268,7 +7292,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("pos-2.38.2 correcao tag137 FileShare.Delete+retry girar",
     smoke238.includes("[IO.FileShare]'ReadWrite, Delete'") &&
     e2e238.includes("[IO.FileShare]'ReadWrite, Delete'") &&
-    desk238.includes("for tentativa in 0..10") &&
+    // 2.40.0 item 19: retry curto (3 tentativas), nao 0,9s.
+    desk238.includes("for tentativa in 0..3") &&
     desk238.includes("LOG_TETO_BYTES - 16 * 1024") &&
     smoke238.includes("window_phys_w - 920.0"));
   // Correcao GitHub v2.38.3 tag #141: autostart criado so
@@ -7371,6 +7396,76 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     wf239.includes("ja_publicada") &&
     nov239.includes("## v2.39.0") &&
     ci239.includes("Sem smoke no CI desde a v2.39.0"));
+}
+
+
+// v2.40.0: auditoria pos-2.39.0, 35 itens do app de PC.
+{
+  const norm240 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const desk240 = norm240("desktop/src-tauri/src/main.rs");
+  const cargo240 = norm240("desktop/src-tauri/Cargo.toml");
+  const hook240 = norm240("desktop/src-tauri/installer-hooks.nsh");
+  const pub240 = norm240("PUBLICAR-VERSAO.mjs");
+  const app240 = norm240("web/app.js");
+  const idx240 = norm240("web/index.html");
+  const main240 = norm240("desktop/src/main.js");
+  const css240 = norm240("desktop/src/style.css");
+  const html240 = norm240("desktop/src/index.html");
+  const wf240 = norm240(".github/workflows/publicar-app.yml");
+  const nov240 = norm240("NOVIDADES.md");
+  check("v2.40.0 (1/2/5-8) teclado observador, VAD sem PTT",
+    !desk240.includes("RegisterHotKey(") &&
+    !cargo240.includes("global-shortcut") &&
+    desk240.includes("WH_KEYBOARD_LL") &&
+    desk240.includes("ptt_ativo") &&
+    desk240.includes("aplicar_ptt_mouse") &&
+    idx240.includes("continua digitando normalmente em qualquer programa") &&
+    app240.includes("shortcutCommonKeyWarning") &&
+    app240.includes("pttAtivo: settings.mode"));
+  check("v2.40.0 (3/4/11/33/34) instalador espera+marcador+cache",
+    hook240.includes("NSIS_HOOK_PREINSTALL") &&
+    hook240.includes("PassiveMode") &&
+    hook240.includes("IfFileExists") &&
+    pub240.includes('"installer-hooks.nsh"') &&
+    pub240.includes("3e4cb0e3af9c9522d4ab40c83d3d1a8dc959179227142b1e9276a832bd7a6957") &&
+    desk240.includes("atualizacao-tentativa.json") &&
+    desk240.includes("atualizacao-baixada.bin") &&
+    desk240.includes("preparar_saida_para_instalar") &&
+    !desk240.includes("reinicia sozinho"));
+  check("v2.40.0 (9/10/15/20-24) token, mascara, download, IPC",
+    desk240.includes("__FST_TOKEN_SESSAO__") &&
+    desk240.includes("token_ipc_ok") &&
+    desk240.includes("eq_ignore_ascii_case") &&
+    desk240.includes(".fst-parcial-") &&
+    desk240.includes("ORCAMENTO_COMANDOS_LOCAIS") &&
+    desk240.includes('"cab"') && desk240.includes('"xnk"') &&
+    desk240.includes("url.username()"));
+  check("v2.40.0 (6/7/12-14/26/27) janelinha e pagina alinhadas",
+    main240.includes("CAPTURA_RESERVADAS") &&
+    main240.includes("motivoRecusaCaptura") &&
+    main240.includes("unhandledrejection") &&
+    desk240.includes("atalhos_manuais") &&
+    app240.includes("shortcutCaptureRenewTimer") &&
+    app240.includes("localPttDown") &&
+    app240.includes("globalPttDown") &&
+    css240.includes("forced-colors") &&
+    html240.includes('id="carregando-detalhe" aria-live="polite"'));
+  check("v2.40.0 (16-19/25/28-32/35) webview, presenca, bandeja",
+    desk240.includes("on_permission_request") &&
+    desk240.includes("zoom_hotkeys_enabled(true)") &&
+    desk240.includes("webview-config") &&
+    desk240.includes("SESSION eq") &&
+    !desk240.includes('"/v", "/fo"') &&
+    desk240.includes("timestamp_legivel") &&
+    desk240.includes("config_maximized") &&
+    desk240.includes("ITEM_BANDEJA_MUTAR") &&
+    desk240.includes("fora de voz") &&
+    main240.includes("document.hidden"));
+  check("v2.40.0 sem smoke no CI e novidades presentes",
+    !wf240.includes("smoke-instalador.ps1") &&
+    !wf240.includes("smoke-updater-e2e.ps1") &&
+    nov240.includes("## v2.40.0"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
