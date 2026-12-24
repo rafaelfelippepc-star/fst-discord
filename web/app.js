@@ -4557,6 +4557,20 @@ function enterAttemptAllowed(pending, nowMs) {
   const at = Number(pending.at) || 0;
   return !at || (Number(nowMs) || 0) - at >= 10000;
 }
+// 2.40.8: clique manual em "Entrar" NUNCA morre em silencio.
+// Antes: socket aberto com hello automatico ja mandado
+// (helloSent) fazia sendHello(false) devolver false e nada
+// acontecia — janela preenchida, clique sem efeito, sem
+// aviso; socket CONNECTING tambem nao fazia nada visivel.
+// Plano: sem socket/fechando/fechado = conectar; conectando
+// = esperar o onopen (com aviso na tela); aberto e ainda nao
+// autenticado = (re)mandar o hello com o que esta digitado.
+function enterClickPlan(readyState, authed) {
+  if (authed) return "none";
+  if (readyState === 0) return "wait";
+  if (readyState === 1) return "hello";
+  return "connect";
+}
 
 // --- auditoria pos-2.19.2: cliente web (16, 29-35, 55-68) ---
 // 16: Safari antigo: requestPermission() devolve undefined (forma
@@ -7862,6 +7876,15 @@ function connect() {
   const ws = new WebSocket(`${proto}//${location.host}/ws`);
   state.ws = ws;
   setConnStatus(false, "● conectando…");
+  // 2.40.8: CONNECTING nao tem prazo proprio — tunel travado
+  // deixava "conectando…" para sempre e o clique em Entrar
+  // nao fazia nada. Fecha apos 15s: o onclose agenda a
+  // reconexao (com nome) ou libera p/ clicar de novo.
+  setTimeout(() => {
+    if (state.ws === ws && ws.readyState === WebSocket.CONNECTING) {
+      try { ws.close(); } catch {}
+    }
+  }, 15000);
 
   ws.onopen = () => {
     if (state.ws !== ws) return; // socket velho substituído
@@ -7872,7 +7895,7 @@ function connect() {
     // login guardado (link novo: sem ele, ia sem senha e era
     // recusado antes da restauracao chegar)
     if (state.name && !state.entryBlocked &&
-        !appLoginRestorePending) {
+        (!appLoginRestorePending || pendingLogin)) {
       sendHello();
     }
     clearInterval(state.pingTimer);
@@ -8008,6 +8031,7 @@ function handleServerEvent(msg) {
         }
         pendingLogin = null;
         pendingLoginPin = null;
+        setEnterBusy(false, "");
       } else if (pendingLoginPin !== null) {
         storeSavedPin(msg.name, pendingLoginPin);
         pendingLoginPin = null;
@@ -8252,6 +8276,7 @@ function handleServerEvent(msg) {
       state.entryBlocked = true;
       state.authed = false;
       pendingLogin = null;
+      setEnterBusy(false);
       // revogado em voz (36): sai local já — captura/prévia param, o
       // palco fecha e nenhum "quero voltar" sobra p/ o próximo login
       state.wantVoiceChannel = null;
@@ -8392,6 +8417,7 @@ function handleServerEvent(msg) {
           // local (rascunho/leitura) volta ao apelido salvo
           pendingLogin = null;
           pendingLoginPin = null;
+          setEnterBusy(false);
           if (settings.nick) {
             ensureOwnerState(settings.nick);
             restoreDraft();
@@ -20580,6 +20606,24 @@ function openChannelModal(kind, categoryId = "") {
 // ou o apelido não sobrescreve o que estava salvo e funcionando.
 let pendingLogin = null; // {nick, senha?, pin?, donoSenha?}
 let enterConfirming = false;
+// 2.40.8: feedback visivel da entrada — clique em Entrar
+// mostra "Entrando…" no botao e o estado na janela; erro,
+// welcome e prazo restauram. Nada de clique mudo.
+function setEnterBusy(busy, statusText) {
+  const btn = $("nick-save");
+  if (btn) {
+    btn.disabled = !!busy;
+    btn.textContent = busy ? "Entrando…" :
+      "Entrar no " + ((state.server && state.server.name) || "FST");
+  }
+  if (statusText !== undefined) {
+    const el = $("login-error");
+    if (el) {
+      el.textContent = statusText || "";
+      el.classList.toggle("hidden", !statusText);
+    }
+  }
+}
 let pendingOwnerLogin = null; // senha de dono aguardando owner_ok (63)
 async function enter() {
   appLoginRestorePending = false; // entrada manual manda (2.40.7)
@@ -20589,7 +20633,10 @@ async function enter() {
   // tentativa aguarda o welcome não sobrescreve o pendingLogin
   // (apelido/senha/código de tentativas diferentes se misturavam)
   if (enterConfirming) return; // modal de troca de apelido aberto
-  if (!enterAttemptAllowed(pendingLogin, Date.now())) return;
+  if (!enterAttemptAllowed(pendingLogin, Date.now())) {
+    setEnterBusy(true, "Entrando… aguardando o servidor responder.");
+    return;
+  }
   // Apelido diferente do salvo neste aparelho = pessoa nova (item
   // 29): confirma antes de trocar a identidade guardada aqui.
   const enterWarning = nickChangeWarning(settings.nick, nick);
@@ -20603,7 +20650,6 @@ async function enter() {
     state.pendingNotifyPrefs = null;
     state.notifyPrefs = normalizeNotifyPrefs(null);
   }
-  const wasBlocked = state.entryBlocked;
   state.entryBlocked = false; // tentativa manual nova
   state.name = nick;
   ensureOwnerState(nick); // rascunho/leitura são deste apelido (64)
@@ -20629,16 +20675,34 @@ async function enter() {
     state.donoSenha = dono;
     pendingLogin.donoSenha = dono; // grava só se entrar como dono (63)
   }
-  $("login-error").classList.add("hidden");
+  setEnterBusy(true, "Entrando…");
   if (settings.notifications && "Notification" in window &&
       Notification.permission === "default") {
     // 16: nunca bloqueia nem lanca (Safari antigo sem Promise);
     // a entrada segue na linha seguinte de qualquer jeito
     void requestNotificationPermissionSafe(window.Notification);
   }
-  if (!state.ws || state.ws.readyState > WebSocket.OPEN) connect();
-  else if (state.ws.readyState === WebSocket.OPEN)
-    sendHello(wasBlocked); // sem duplicar; após recusa, tenta de novo
+  // 2.40.8: ver enterClickPlan — clique manual sempre age
+  // ou avisa; hello automatico anterior nao bloqueia mais.
+  const plan = enterClickPlan(
+    state.ws ? state.ws.readyState : null, state.authed);
+  if (plan === "connect") connect();
+  else if (plan === "hello") sendHello(true);
+  else if (plan === "wait")
+    setEnterBusy(true, "Conectando ao servidor…");
+  // Prazo da tentativa: sem welcome/erro em 15s, destrava a
+  // janela, avisa e fecha o socket p/ reconectar limpo (o
+  // onclose agenda e o hello automatico tenta de novo).
+  const minhaTentativa = pendingLogin;
+  setTimeout(() => {
+    if (pendingLogin !== minhaTentativa || state.authed) return;
+    pendingLogin = null;
+    pendingLoginPin = null;
+    setEnterBusy(false,
+      "O servidor não respondeu. Reconectando… se não entrar " +
+      "sozinho, confira se ele está ligado e clique em Entrar de novo.");
+    if (state.ws) try { state.ws.close(); } catch {}
+  }, 15000);
 }
 
 // ---------------------------------------------------------------------------
@@ -22626,7 +22690,7 @@ function init() {
   appLoginRestorePending = !!appInvoke();
   connect();
   loadConfig().then(async () => {
-    await restoreLoginDoApp();
+    try { await restoreLoginDoApp(); } catch {}
     appLoginRestorePending = false;
     if (settings.nick && (!state.senhaRequired || state.senha)) {
       // já tem apelido salvo: entra direto (o modal some no welcome)

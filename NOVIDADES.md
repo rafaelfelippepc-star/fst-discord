@@ -6,6 +6,15 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.8
+
+- Clicar em Entrar na janela de login agora sempre age ou
+  avisa: antes, com a conexão já aberta ou ainda
+  conectando, o clique podia não fazer nada e nada
+  acontecia. O botão mostra "Entrando…", a janela mostra o
+  estado e, se o servidor não responder em 15 segundos,
+  ela avisa e reconecta sozinha.
+
 ## v2.40.7
 
 - Apelido, senha e senha de dono agora ficam lembrados de

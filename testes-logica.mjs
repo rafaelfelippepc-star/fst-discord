@@ -89,7 +89,7 @@ const api = new Function(
   " removedChannelIds, normalizeScreenQuality, typingLabel," +
   " normalizeSettings, voiceJoinRefusalMatches, dmCallRingingPlan," +
   " classifyRemoteVideoStreams, screenQualityEffective," +
-  " signalQueuePlan, enterAttemptAllowed, trimUrlTail," +
+  " signalQueuePlan, enterAttemptAllowed, enterClickPlan, trimUrlTail," +
   " requestNotificationPermissionSafe, safeMediaUrl, fullscreenPlan," +
   " MESSAGE_MEMORY_MAX, MESSAGE_DOM_MAX, MESSAGE_DOM_INITIAL," +
   " trimMessageList, messageWindowPlan, uploadFocusPlan," +
@@ -184,7 +184,7 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   removedChannelIds, normalizeScreenQuality, typingLabel,
   normalizeSettings, voiceJoinRefusalMatches, dmCallRingingPlan,
   classifyRemoteVideoStreams, screenQualityEffective,
-  signalQueuePlan, enterAttemptAllowed, trimUrlTail,
+  signalQueuePlan, enterAttemptAllowed, enterClickPlan, trimUrlTail,
   requestNotificationPermissionSafe, safeMediaUrl, fullscreenPlan,
   MESSAGE_MEMORY_MAX, MESSAGE_DOM_MAX, MESSAGE_DOM_INITIAL,
   trimMessageList, messageWindowPlan, uploadFocusPlan,
@@ -3726,7 +3726,16 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     appB2.includes("pruneMapToSize(state.historyWarned, 100)") &&
     enterAttemptAllowed(null, 1000) === true &&
     enterAttemptAllowed({ at: 1000 }, 5000) === false &&
-    enterAttemptAllowed({ at: 1000 }, 11000) === true);
+    enterAttemptAllowed({ at: 1000 }, 11000) === true &&
+    // 2.40.8: clique em Entrar nunca mudo (hello ja mandado
+    // nao bloqueia; conectando espera avisando; sem socket
+    // conecta; autenticado nao remanda)
+    enterClickPlan(1, false) === "hello" &&
+    enterClickPlan(0, false) === "wait" &&
+    enterClickPlan(null, false) === "connect" &&
+    enterClickPlan(2, false) === "connect" &&
+    enterClickPlan(3, false) === "connect" &&
+    enterClickPlan(1, true) === "none");
   // 79: lógica pura
   check("Etapa B (79) NaN, jogo com =, link com parenteses, bytes",
     classifyQuality(NaN, NaN) === null &&
@@ -7727,6 +7736,24 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
       .includes('"get_login_salvo"'));
   check("v2.40.7 novidades presentes",
     norm407("NOVIDADES.md").includes("## v2.40.7"));
+}
+
+// v2.40.8: clicar em Entrar com a janela preenchida nao
+// fazia nada (hello automatico ja mandado bloqueava o
+// clique; socket conectando sem prazo deixava janela morta).
+{
+  const norm408 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const app408 = norm408("web/app.js");
+  check("v2.40.8 clique Entrar sempre age ou avisa",
+    enterClickPlan(1, false) === "hello" &&
+    enterClickPlan(0, false) === "wait" &&
+    enterClickPlan(null, false) === "connect" &&
+    app408.includes("sendHello(true)") &&
+    app408.includes('setEnterBusy(true, "Conectando ao servidor…")') &&
+    app408.includes("O servidor não respondeu. Reconectando…"));
+  check("v2.40.8 novidades presentes",
+    norm408("NOVIDADES.md").includes("## v2.40.8"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
