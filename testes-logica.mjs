@@ -7468,5 +7468,29 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     nov240.includes("## v2.40.0"));
 }
 
+// v2.40.1: trava presa com porta livre (cmd do terminal ocioso
+// apos Ctrl+C, dono ausente/corrompido, PID reutilizado).
+{
+  const norm401 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const bats401 = ["INICIAR.bat", "INICIAR-COM-LINK.bat"]
+    .map(norm401);
+  check("v2.40.1 trava velha reclamada nos dois .bat",
+    bats401.every((b) =>
+      b.includes("Get-NetTCPConnection -LocalPort") &&
+      b.includes("ParentProcessId=$($d[0])") &&
+      b.includes("$idade -gt 15") &&
+      b.includes("$p.Name -ne 'cmd.exe'") &&
+      b.includes("Trava de uma ligacao anterior liberada") &&
+      b.includes("TRAVA_TENT! LSS 6") &&
+      b.includes(".lock e clique de novo")));
+  const shs401 = ["iniciar.sh", "iniciar-com-link.sh"].map(norm401);
+  check("v2.40.1 trava orfa sem dono reclamada nos .sh",
+    shs401.every((s) =>
+      s.includes("stat -f %m") && s.includes("-le 15")));
+  check("v2.40.1 novidades presentes",
+    norm401("NOVIDADES.md").includes("## v2.40.1"));
+}
+
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
 process.exit(failed ? 1 : 0);

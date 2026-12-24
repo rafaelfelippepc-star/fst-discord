@@ -6,6 +6,14 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.1
+
+- Ligar o FST não fica mais preso em "já tem uma ligação na
+  porta 3000" com nada aberto: trava de uma ligação anterior
+  encerrada no terminal (Ctrl+C) é reconhecida e liberada
+  sozinha quando a porta está livre e nenhum FST está
+  rodando. Ligação viva continua protegida.
+
 ## v2.40.0
 
 - A tecla do apertar-para-falar não some mais: com o FST

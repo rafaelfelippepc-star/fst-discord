@@ -199,8 +199,9 @@ if not defined TRAVA_OK (
     echo        janela aberta, compilando ou no ar^). Nao vou tocar
     echo        no servidor nem no link dela. Feche a outra ligacao
     echo        ou defina outra porta antes: set FST_PORT=3001
-    echo        Se nao tem FST aberto, feche a outra janela dele e
-    echo        tente de novo.
+    echo        Se nao tem FST aberto, aguarde alguns segundos e
+    echo        tente de novo; se insistir, apague a pasta
+    echo        ferramentas\fst-ligacao-%PORTA%.lock e clique de novo.
   )
   pause
   exit /b 1
@@ -909,8 +910,9 @@ rem matava o servidor da primeira. A trava (pasta criada com
 rem mkdir, atomico) e pega ANTES de senha/compilacao/link: a
 rem segunda avisa, pausa e sai sem tocar em servidor/link.
 rem Dono = este cmd (PID + instante de criacao + token): janela
-rem fechada a forca deixa trava velha, reclamada so se o dono
-rem morreu ou o PID foi reutilizado (ticks divergente).
+rem fechada a forca deixa trava velha, reclamada se o dono
+rem morreu, o PID foi reutilizado ou o cmd ficou ocioso no
+rem terminal com a porta livre (2.40.1, ver conferencia abaixo).
 :pega_trava_ligacao
 set "TRAVA_OK="
 set "TRAVA_ERRO="
@@ -934,17 +936,31 @@ if not errorlevel 1 (
   set "TRAVA_OK=1"
   exit /b 0
 )
-rem Ocupada ou velha? Dono ilegivel = ocupada (fail-closed: a
-rem outra ligacao pode estar gravando o dono agora).
+rem Ocupada ou velha? (2.40.1: porta livre mas "ja tem ligacao"
+rem p/ sempre.) Dono = cmd do terminal: Ctrl+C/fechar o servidor
+rem nao mata o cmd, que fica ocioso no prompt segurando a trava
+rem com a porta livre. Velha tambem quando: dono ausente/
+rem corrompido com trava antiga e porta livre; PID reutilizado
+rem por outro programa; ou cmd dono vivo mas SEM filho (fora a
+rem cadeia de quem confere) em duas amostras, porta livre e
+rem trava com mais de 15s -- ligacao viva tem filho (cargo,
+rem servidor, timeout) ou escuta na porta. Dono ilegivel com
+rem trava nova continua ocupada (pode estar gravando agora).
 set "TRAVA_ESTADO="
-for /f "delims=" %%E in ('powershell -NoProfile -Command "try { $d=(Get-Content -Raw $env:TRAVA_DIR_DONO -ErrorAction Stop).Trim().Split(';'); $p=Get-Process -Id ([int]$d[0]) -ErrorAction SilentlyContinue; if (-not $p) { 'velha' } else { $ticks=''; try { $ticks=$p.StartTime.Ticks.ToString() } catch { }; if ($d[1] -eq '' -or $d[1] -eq '0' -or $ticks -eq '' -or $ticks -eq $d[1]) { 'ocupada' } else { 'velha' } } } catch { 'ocupada' }"') do set "TRAVA_ESTADO=%%E"
-if "!TRAVA_ESTADO!"=="velha" if !TRAVA_TENT! LSS 3 (
+set "TRAVA_PORTA=%~1"
+for /f "delims=" %%E in ('powershell -NoProfile -Command "try { $idade=((Get-Date)-(Get-Item $env:TRAVA_DIR -ErrorAction Stop).LastWriteTime).TotalSeconds; $ouvindo=[bool](Get-NetTCPConnection -LocalPort ([int]$env:TRAVA_PORTA) -State Listen -ErrorAction SilentlyContinue); $d=$null; try { $d=(Get-Content -Raw $env:TRAVA_DIR_DONO -ErrorAction Stop).Trim().Split(';') } catch { }; if (-not $d -or $d.Count -lt 2 -or $d[0] -notmatch '^\d+$') { if (-not $ouvindo -and $idade -gt 15) { 'velha' } else { 'ocupada' }; return }; $p=Get-CimInstance Win32_Process -Filter \"ProcessId=$($d[0])\" -ErrorAction SilentlyContinue; if (-not $p) { 'velha'; return }; if ($p.Name -ne 'cmd.exe') { 'velha'; return }; if ($d[1] -and $d[1] -ne '0') { $atual=''; try { $atual=(Get-Process -Id ([int]$d[0]) -ErrorAction Stop).StartTime.Ticks.ToString() } catch { }; if ($atual -and $atual -ne $d[1]) { 'velha'; return } }; if ($ouvindo -or $idade -le 15) { 'ocupada'; return }; $excluir=@{}; $cur=[int]$PID; while ($cur -gt 0 -and -not $excluir.ContainsKey($cur)) { $excluir[$cur]=$true; $pr=Get-CimInstance Win32_Process -Filter \"ProcessId=$cur\" -ErrorAction SilentlyContinue; if (-not $pr) { break }; $cur=[int]$pr.ParentProcessId }; for ($i=0; $i -lt 2; $i++) { $filhos=@(Get-CimInstance Win32_Process -Filter \"ParentProcessId=$($d[0])\" -ErrorAction SilentlyContinue | Where-Object { -not $excluir.ContainsKey([int]$_.ProcessId) }); if ($filhos.Count -gt 0) { 'ocupada'; return }; if ($i -eq 0) { Start-Sleep -Seconds 3 } }; 'velha' } catch { 'ocupada' }"') do set "TRAVA_ESTADO=%%E"
+if "!TRAVA_ESTADO!"=="velha" if !TRAVA_TENT! LSS 6 (
   set "TRAVA_VELHA=fst-ligacao-%~1.lock.velha-!RANDOM!-!RANDOM!"
   ren "%TRAVA_DIR%" "!TRAVA_VELHA!" 2>nul
   if not errorlevel 1 (
     rmdir /s /q "ferramentas\!TRAVA_VELHA!" 2>nul
+    echo [AVISO] Trava de uma ligacao anterior liberada ^(porta livre, sem FST rodando^).
     goto trava_tenta
   )
+  rem ren pode falhar com antivirus varrendo a pasta: espera e
+  rem confere de novo, em vez de desistir na primeira.
+  timeout /t 1 /nobreak >nul
+  goto trava_tenta
 )
 goto :eof
 

@@ -109,9 +109,20 @@ pegar_trava_ligacao() {
       read -r dono_pid _ < "$dir/dono" || dono_pid=""
     fi
     case "$dono_pid" in
-      ''|*[!0-9]*) return 1 ;;
+      ''|*[!0-9]*)
+        # Dono ausente/corrompido (2.40.1): trava nova pode estar
+        # gravando o dono; antiga (>15s) e orfa, reclama abaixo.
+        mtime="$(stat -f %m "$dir" 2>/dev/null \
+          || stat -c %Y "$dir" 2>/dev/null || echo 0)"
+        agora="$(date +%s 2>/dev/null || echo 0)"
+        case "$mtime$agora" in *[!0-9]*) return 1 ;; esac
+        if [ "$mtime" -le 0 ] || [ $((agora - mtime)) -le 15 ]; then
+          return 1
+        fi
+        dono_pid=""
+        ;;
     esac
-    if kill -0 "$dono_pid" 2>/dev/null; then
+    if [ -n "$dono_pid" ] && kill -0 "$dono_pid" 2>/dev/null; then
       cmd_dono="$(ps -p "$dono_pid" -o command= 2>/dev/null || true)"
       case "$cmd_dono" in
         *iniciar*.sh*|'') return 1 ;;
