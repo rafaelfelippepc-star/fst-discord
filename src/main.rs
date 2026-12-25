@@ -674,6 +674,15 @@ pub struct Profile {
     /// bio curta do cartão de perfil
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bio: String,
+    /// 2.40.10: opções escolhidas pela pessoa (modo/tecla do
+    /// apertar-para-falar, volumes, tema…), guardadas no perfil
+    /// do servidor: o localStorage é por endereço e o link do
+    /// túnel muda a cada ligação, então opção salva só no
+    /// aparelho sumia no link novo. Formato {v, updated_at,
+    /// values}; só a própria pessoa recebe (profile_for_others
+    /// apaga p/ os outros).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<serde_json::Value>,
 }
 impl Default for Profile {
     fn default() -> Self {
@@ -685,6 +694,7 @@ impl Default for Profile {
             pin_first_allowed: false,
             banner: None,
             bio: String::new(),
+            settings: None,
         }
     }
 }
@@ -6460,6 +6470,9 @@ fn profile_for_others(p: &Profile, is_self: bool) -> Profile {
     let mut p = p.clone();
     p.pin_hash = None; // hash do código pessoal nunca sai do servidor
     p.pin_first_allowed = false;
+    if !is_self {
+        p.settings = None; // opções são só da própria pessoa
+    }
     if p.status == "invisible" && !is_self {
         p.status = "offline".to_string();
         p.activity = String::new();
@@ -8321,6 +8334,75 @@ fn sanitize_topic(raw: &str) -> String {
 fn sanitize_bio(raw: &str) -> String {
     raw.trim().chars().filter(|c| !c.is_control() || *c == '\n')
         .take(MAX_BIO).collect::<String>().trim().to_string()
+}
+/// 2.40.10: opções da pessoa guardadas no perfil. Só chaves
+/// conhecidas do cliente entram (apelido NÃO: identidade é a
+/// sessão), tipos simples, mapas com teto e tamanho total com
+/// teto — cliente mexido não enche o data.json nem guarda
+/// segredo aqui. O cliente normaliza de novo ao aplicar
+/// (normalizeSettings), então valor fora da faixa não quebra.
+fn sanitize_profile_settings(raw: &serde_json::Value)
+    -> Option<serde_json::Value>
+{
+    const KEYS: &[&str] = &[
+        "micId", "speakerId", "cameraId", "inputVol", "outputVol",
+        "echo", "noise", "agc", "mode", "pttCode", "pttLabel",
+        "pttDelayMs", "vadSensitivity", "screenQuality",
+        "userVolumes", "screenVolumes", "duckingEnabled",
+        "duckingIntensity", "ytVolume", "ytCaptions",
+        "notifications", "theme", "soundsEnabled", "soundsVolume",
+        "muteCode", "muteLabel", "deafenCode", "deafenLabel",
+        "soundboardEnabled", "soundboardVolume", "voiceBitrateKbps",
+        "voiceStereo", "screenAudioStereo", "screenAudioBitrateKbps",
+        "screenPreview", "alwaysGpu", "fontSize", "density",
+        "reduceMotion", "collapsedCats", "noiseStrong",
+        "noiseStrongDefault405", "gamePresence", "gameExtra",
+    ];
+    let values = raw.get("values")?.as_object()?;
+    let mut out = serde_json::Map::new();
+    for key in KEYS {
+        let Some(v) = values.get(*key) else { continue };
+        let clean = match v {
+            serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+                Some(v.clone())
+            }
+            serde_json::Value::String(t) => Some(serde_json::json!(
+                t.chars().filter(|c| !c.is_control())
+                    .take(600).collect::<String>())),
+            serde_json::Value::Object(map)
+                if matches!(*key,
+                    "userVolumes" | "screenVolumes" | "collapsedCats") => {
+                let mut m = serde_json::Map::new();
+                for (k, val) in map.iter().take(200) {
+                    if k.is_empty() || k.chars().count() > 80 {
+                        continue;
+                    }
+                    if val.is_number() || val.is_boolean() {
+                        m.insert(k.clone(), val.clone());
+                    }
+                }
+                Some(serde_json::Value::Object(m))
+            }
+            _ => None,
+        };
+        if let Some(clean) = clean {
+            out.insert(key.to_string(), clean);
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    let updated_at = raw.get("updated_at")
+        .and_then(|x| x.as_i64()).unwrap_or(0).max(0);
+    let wrapped = serde_json::json!({
+        "v": 1, "updated_at": updated_at,
+        "values": serde_json::Value::Object(out),
+    });
+    if serde_json::to_string(&wrapped)
+        .map(|t| t.len() > 32 * 1024).unwrap_or(true) {
+        return None;
+    }
+    Some(wrapped)
 }
 fn sanitize_rules(raw: &str) -> String {
     raw.trim().chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
@@ -15763,6 +15845,7 @@ async fn build_admin_snapshot(
                     pin_hash: p.pin_hash.as_ref()
                         .map(|_| "presente".to_string()),
                     pin_first_allowed: p.pin_first_allowed,
+                    settings: None,
                 })
             }).collect(),
             dms: HashMap::new(),
@@ -27364,6 +27447,40 @@ async fn handle_event(
             broadcast_presence(state).await;
         }
 
+
+        // --- 2.40.10: opções da pessoa no perfil (modo/tecla do
+        // apertar-para-falar, volumes, tema…) — o localStorage é
+        // por endereço e o link muda a cada ligação; guardado no
+        // servidor pelo apelido, volta em qualquer link/aparelho.
+        // Sem broadcast: opção é só da própria pessoa.
+        "settings_update" => {
+            let Some(clean) = v.get("settings")
+                .and_then(sanitize_profile_settings) else {
+                return true; // inválido/vazio: ignora em silêncio
+            };
+            let mut data = state.data.lock().await;
+            if session_commit_revoked(state, &data, s) {
+                return false;
+            }
+            let before = data.profiles
+                .get(&profile_key(&s.name)).cloned();
+            if !identity_entry_allowed(
+                    s.identity_persisted, s.is_owner,
+                    before.is_some())
+                || (before.is_none()
+                    && data.profiles.len() >= MAX_PROFILES
+                    && !s.is_owner)
+            {
+                return true;
+            }
+            let profile = data.profiles
+                .entry(profile_key(&s.name)).or_default();
+            if profile.settings.as_ref() != Some(&clean) {
+                profile.settings = Some(clean);
+                mark_dirty(state);
+            }
+        }
+
         // --- código pessoal do meu apelido (definir/trocar/remover) -------
         // new_code vazio = remover. Se já tem código, trocar/remover exige
         // o código atual (quem entrou provou que sabe; a conferência de
@@ -34116,9 +34233,49 @@ mod tests {
         assert!(!valid_status("offline") && !valid_status("dormindo"));
         assert_eq!(sanitize_activity("  jogando Rust  "), "jogando Rust");
         assert_eq!(sanitize_activity(&"x".repeat(200)).chars().count(), MAX_ACTIVITY);
-        let p = Profile { avatar: None, status: "invisible".into(), activity: "segredo".into(), pin_hash: None, pin_first_allowed: false, banner: None, bio: String::new() };
+        let p = Profile { avatar: None, status: "invisible".into(), activity: "segredo".into(), pin_hash: None, pin_first_allowed: false, banner: None, bio: String::new(), settings: None };
         assert_eq!(profile_for_others(&p, false).status, "offline");
         assert_eq!(profile_for_others(&p, true).status, "invisible");
+    }
+
+#[test]
+    fn perfil_opcoes_saneadas_e_privadas() {
+        // 2.40.10: modo/tecla do PTT e volume do soundboard
+        // guardados no perfil; chave desconhecida/apelido fora,
+        // mapa com teto, e outro nao recebe as opcoes.
+        let raw = serde_json::json!({
+            "v": 1, "updated_at": 123,
+            "values": {
+                "mode": "ptt", "pttCode": "F9", "pttLabel": "F9",
+                "soundboardVolume": 35, "nick": "outro",
+                "senha": "nunca", "desconhecida": true,
+                "userVolumes": {"u1": 150, "u2": "x"},
+                "theme": {"aninhado": true},
+            },
+        });
+        let clean = sanitize_profile_settings(&raw).unwrap();
+        assert_eq!(clean["values"]["mode"], "ptt");
+        assert_eq!(clean["values"]["pttCode"], "F9");
+        assert_eq!(clean["values"]["soundboardVolume"], 35);
+        assert!(clean["values"].get("nick").is_none());
+        assert!(clean["values"].get("senha").is_none());
+        assert!(clean["values"].get("desconhecida").is_none());
+        assert!(clean["values"].get("theme").is_none());
+        assert_eq!(clean["values"]["userVolumes"]["u1"], 150);
+        assert!(clean["values"]["userVolumes"].get("u2").is_none());
+        assert!(sanitize_profile_settings(
+            &serde_json::json!({"values": {}})).is_none());
+        assert!(sanitize_profile_settings(
+            &serde_json::json!("lixo")).is_none());
+        let mut p = Profile::default();
+        p.settings = Some(clean);
+        assert!(profile_for_others(&p, false).settings.is_none());
+        assert!(profile_for_others(&p, true).settings.is_some());
+        // data antigo sem o campo abre igual
+        let old: Profile = serde_json::from_str(
+            r#"{"avatar":null,"status":"online","activity":""}"#)
+            .unwrap();
+        assert!(old.settings.is_none());
     }
 
     #[test]

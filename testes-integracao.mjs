@@ -528,6 +528,33 @@ check("invisivel continua se vendo", !!presC2 && presC2.users.some(u => u.id ===
 C2.send({ event: "profile_update", status: "online", activity: "" });
 await settle(200);
 
+// 2.40.10: opcoes escolhidas ficam no perfil do servidor e
+// voltam no welcome de uma sessao nova (link novo), sem vazar
+// p/ os outros
+R.send({ event: "settings_update", settings: { v: 1, updated_at: 123,
+  values: { mode: "ptt", pttCode: "F9", pttLabel: "F9",
+    soundboardVolume: 35, nick: "outro", senha: "nunca" } } });
+await settle(300);
+check("2.40.10 opcoes nao vazam p/ outros",
+  !JSON.stringify(B2.msgs).includes("soundboardVolume"));
+const Ragain = new Client(3202, "Rafa", "user-r2"); await Ragain.open();
+Ragain.send({ event: "hello", name: "Rafa", user_id: "user-r2" });
+const wRagain = await Ragain.waitFor(m => m.event === "welcome");
+check("2.40.10 opcoes voltam no welcome (PTT + volume)",
+  wRagain?.profile?.settings?.values?.mode === "ptt" &&
+  wRagain?.profile?.settings?.values?.pttCode === "F9" &&
+  wRagain?.profile?.settings?.values?.soundboardVolume === 35 &&
+  !("nick" in (wRagain?.profile?.settings?.values || {})) &&
+  !("senha" in (wRagain?.profile?.settings?.values || {})),
+  JSON.stringify(wRagain?.profile?.settings || null));
+check("2.40.10 opcoes dos outros nao vem no meu welcome",
+  !Object.values(wRagain?.profiles || {})
+    .some(p => p && p.settings && p !== wRagain.profile &&
+      JSON.stringify(p.settings).includes("F9")) ||
+  Object.entries(wRagain?.profiles || {})
+    .every(([k, p]) => k === "rafa" || !p.settings));
+Ragain.close();
+
 // DM: só os dois, digitando, anexo
 B2.clear(); C2.clear();
 R.send({ event: "dm_message", to: "Bia", content: "oi, segredo" });

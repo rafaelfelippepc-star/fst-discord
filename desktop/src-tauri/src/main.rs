@@ -2666,6 +2666,139 @@ static ITEM_BANDEJA_MUTAR: Mutex<Option<MenuItem<tauri::Wry>>> =
     Mutex::new(None);
 static ITEM_BANDEJA_ENSURDECER: Mutex<Option<MenuItem<tauri::Wry>>> =
     Mutex::new(None);
+/// Estado de voz mostrado na bandeja (2.40.10): igual ao
+/// Discord, o icone ganha selo vermelho com microfone
+/// riscado (mutado) ou fone riscado (ensurdecido, que
+/// manda quando os dois). Fora de voz volta ao normal.
+static BANDEJA_VOZ_ESTADO: Mutex<(Option<bool>, Option<bool>)> =
+    Mutex::new((None, None));
+
+/// Desenha o selo sobre o RGBA do icone (puro, testavel).
+/// Sem mute/deafen devolve o original intacto.
+fn icone_bandeja_com_estado(
+    rgba: &[u8], largura: u32, altura: u32,
+    muted: Option<bool>, deafened: Option<bool>,
+) -> Vec<u8> {
+    let mut saida = rgba.to_vec();
+    let ensurdecido = deafened == Some(true);
+    if !ensurdecido && muted != Some(true) {
+        return saida;
+    }
+    let (w, h) = (largura as f32, altura as f32);
+    if w < 16.0 || h < 16.0 || saida.len() < (largura * altura * 4) as usize {
+        return saida;
+    }
+    let cx = w * 0.71;
+    let cy = h * 0.71;
+    let r = w.min(h) * 0.27;
+    let pintar = |saida: &mut Vec<u8>, x: i32, y: i32, cor: [u8; 4]| {
+        if x >= 0 && y >= 0 && (x as u32) < largura && (y as u32) < altura {
+            let i = ((y as u32 * largura + x as u32) * 4) as usize;
+            saida[i..i + 4].copy_from_slice(&cor);
+        }
+    };
+    let vermelho = [237u8, 66, 69, 255];
+    let branco = [255u8, 255, 255, 255];
+    // Selo: circulo vermelho com anel branco de separacao.
+    for y in 0..altura as i32 {
+        for x in 0..largura as i32 {
+            let d = ((x as f32 + 0.5 - cx).powi(2)
+                + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+            if d <= r {
+                pintar(&mut saida, x, y, vermelho);
+            } else if d <= r * 1.14 {
+                pintar(&mut saida, x, y, branco);
+            }
+        }
+    }
+    // Segmento grosso (distancia ponto-segmento).
+    let segmento = |saida: &mut Vec<u8>,
+                    x1: f32, y1: f32, x2: f32, y2: f32,
+                    espessura: f32, cor: [u8; 4]| {
+        let (dx, dy) = (x2 - x1, y2 - y1);
+        let comp2 = dx * dx + dy * dy;
+        for y in 0..altura as i32 {
+            for x in 0..largura as i32 {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let t = if comp2 > 0.0 {
+                    (((px - x1) * dx + (py - y1) * dy) / comp2)
+                        .clamp(0.0, 1.0)
+                } else { 0.0 };
+                let d = ((px - (x1 + t * dx)).powi(2)
+                    + (py - (y1 + t * dy)).powi(2)).sqrt();
+                if d <= espessura {
+                    pintar(saida, x, y, cor);
+                }
+            }
+        }
+    };
+    let u = r / 10.0; // unidade do desenho dentro do selo
+    if ensurdecido {
+        // Fone: arco + duas almofadas.
+        for y in 0..altura as i32 {
+            for x in 0..largura as i32 {
+                let (px, py) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let d = (px * px + py * py).sqrt();
+                if py <= u * 1.5 && (d - u * 5.2).abs() <= u * 1.15 {
+                    pintar(&mut saida, x, y, branco);
+                }
+                let almofada = |lado: f32| {
+                    (px - lado * u * 5.2).abs() <= u * 1.7
+                        && (py - u * 2.6).abs() <= u * 3.0
+                };
+                if almofada(-1.0) || almofada(1.0) {
+                    pintar(&mut saida, x, y, branco);
+                }
+            }
+        }
+    } else {
+        // Microfone: capsula + arco de suporte + haste.
+        for y in 0..altura as i32 {
+            for x in 0..largura as i32 {
+                let (px, py) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let capsula = px.abs() <= u * 2.1
+                    && py >= -u * 5.6 && py <= u * 0.8;
+                let d = (px * px + (py - u * 0.4).powi(2)).sqrt();
+                let arco = py >= u * 0.4 && (d - u * 4.4).abs() <= u * 1.1;
+                if capsula || arco {
+                    pintar(&mut saida, x, y, branco);
+                }
+            }
+        }
+        segmento(&mut saida, cx, cy + u * 4.6, cx, cy + u * 6.6, u * 1.1, branco);
+    }
+    // Risco diagonal por cima do desenho.
+    segmento(&mut saida,
+        cx - u * 6.4, cy + u * 6.4, cx + u * 6.4, cy - u * 6.4,
+        u * 1.35, branco);
+    saida
+}
+
+/// Aplica o icone da bandeja conforme mute/deafen (so
+/// quando muda; heartbeat repetido nao redesenha).
+fn aplicar_icone_bandeja_voz(
+    app: &AppHandle, muted: Option<bool>, deafened: Option<bool>,
+) {
+    {
+        let mut estado = BANDEJA_VOZ_ESTADO
+            .lock().unwrap_or_else(|e| e.into_inner());
+        if *estado == (muted, deafened) {
+            return;
+        }
+        *estado = (muted, deafened);
+    }
+    let Some(tray) = app.tray_by_id("fst-tray") else { return };
+    let Some(base) = app.default_window_icon() else { return };
+    let rgba = icone_bandeja_com_estado(
+        base.rgba(), base.width(), base.height(), muted, deafened);
+    let icone = tauri::image::Image::new_owned(
+        rgba, base.width(), base.height());
+    if let Err(e) = tray.set_icon(Some(icone)) {
+        log_diag_limitado(app, "icone-bandeja-voz",
+            &format!("icone da bandeja (mute/deafen) nao aplicado: {e}"));
+    }
+}
+
 fn atualizar_rotulos_bandeja_voz(
     muted: Option<bool>, deafened: Option<bool>,
 ) {
@@ -12356,6 +12489,9 @@ async fn set_voice_state(
     atualizar_rotulos_bandeja_voz(
         if in_voice { muted } else { None },
         if in_voice { deafened } else { None });
+    aplicar_icone_bandeja_voz(&app,
+        if in_voice { muted } else { None },
+        if in_voice { deafened } else { None });
     // Item 3: aviso da pagina e a prova mais forte — renova
     // mesmo repetido/heartbeat, antes do dedupe abaixo.
     if in_voice {
@@ -14298,7 +14434,12 @@ fn criar_bandeja(app: &AppHandle) -> Result<(), String> {
             }
         });
     if let Some(icon) = app.default_window_icon() {
-        tray = tray.icon(icon.clone());
+        let (muted, deafened) = *BANDEJA_VOZ_ESTADO
+            .lock().unwrap_or_else(|e| e.into_inner());
+        let rgba = icone_bandeja_com_estado(
+            icon.rgba(), icon.width(), icon.height(), muted, deafened);
+        tray = tray.icon(tauri::image::Image::new_owned(
+            rgba, icon.width(), icon.height()));
     }
     tray.build(app).map_err(erro)?;
     Ok(())
@@ -16882,5 +17023,40 @@ mod testes {
         let mascarado = mascarar_log(
             "https://\u{130}abc-def-ghi.trycloudflare.com/x");
         assert!(!mascarado.contains("abc-def-ghi"), "{mascarado}");
+    }
+
+    #[test]
+    fn v24010_icone_bandeja_mute_deafen() {
+        let base = vec![10u8, 20, 30, 255].repeat(64 * 64);
+        // Sem mute/deafen: intacto.
+        assert_eq!(icone_bandeja_com_estado(
+            &base, 64, 64, Some(false), Some(false)), base);
+        assert_eq!(icone_bandeja_com_estado(
+            &base, 64, 64, None, None), base);
+        let px = |img: &[u8], x: usize, y: usize| {
+            let i = (y * 64 + x) * 4;
+            [img[i], img[i + 1], img[i + 2], img[i + 3]]
+        };
+        // Mutado: selo vermelho no canto inferior direito,
+        // desenho/risco branco, resto do icone intacto.
+        let mudo = icone_bandeja_com_estado(
+            &base, 64, 64, Some(true), Some(false));
+        assert_eq!(px(&mudo, 2, 2), [10, 20, 30, 255]);
+        let vermelhos = mudo.chunks_exact(4)
+            .filter(|p| *p == [237, 66, 69, 255]).count();
+        let brancos = mudo.chunks_exact(4)
+            .filter(|p| *p == [255, 255, 255, 255]).count();
+        assert!(vermelhos > 200, "vermelhos={vermelhos}");
+        assert!(brancos > 100, "brancos={brancos}");
+        // Ensurdecido manda sobre mutado e difere do mudo.
+        let surdo = icone_bandeja_com_estado(
+            &base, 64, 64, Some(true), Some(true));
+        assert_ne!(surdo, mudo);
+        assert_eq!(surdo, icone_bandeja_com_estado(
+            &base, 64, 64, Some(false), Some(true)));
+        // Icone pequeno demais nao quebra nem altera.
+        let mini = vec![1u8, 2, 3, 255].repeat(8 * 8);
+        assert_eq!(icone_bandeja_com_estado(
+            &mini, 8, 8, Some(true), None), mini);
     }
 }

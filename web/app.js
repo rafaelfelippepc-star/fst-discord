@@ -687,12 +687,93 @@ try {
 // que esta aba mexeu e ainda não gravou (slider adiado) quando a
 // outra aba grava por cima (item 26, mergeExternalSettings)
 let lastSavedSettings = JSON.parse(JSON.stringify(settings));
+// 2.40.10: opções no PERFIL do servidor (pelo apelido). O
+// localStorage é por endereço e o link do túnel muda a cada
+// ligação: modo/tecla do apertar-para-falar e qualquer outra
+// opção escolhida sumiam no link novo. Agora toda gravação
+// também sobe p/ o perfil (com carimbo de hora) e o welcome
+// traz de volta — vale em qualquer link e aparelho.
+let settingsLocalUpdatedAt = 0;
+try {
+  settingsLocalUpdatedAt = Number(
+    fstStorage.getItem("fst-settings-updated-at")) || 0;
+} catch {}
+let settingsProfileSyncTimer = null;
+let settingsApplyingFromProfile = false;
+function scheduleProfileSettingsSync() {
+  if (settingsApplyingFromProfile) return;
+  clearTimeout(settingsProfileSyncTimer);
+  settingsProfileSyncTimer = setTimeout(() => {
+    settingsProfileSyncTimer = null;
+    try {
+      if (typeof state === "undefined" || !state.authed ||
+          !state.name) return;
+      send({ event: "settings_update",
+        settings: profileSettingsPayload(
+          settings, settingsLocalUpdatedAt) });
+    } catch {}
+  }, 600);
+}
 function saveSettings() {
   clearTimeout(saveSettingsTimer); saveSettingsTimer = null;
+  // carimbo/sync só quando uma OPÇÃO muda de verdade: gravar só
+  // o apelido (welcome) não pode fingir que as opções deste
+  // aparelho são mais novas que as do perfil e sobrescrevê-las
+  const optionsChanged = JSON.stringify(
+      profileSettingsPayload(settings, 0).values) !==
+    JSON.stringify(
+      profileSettingsPayload(lastSavedSettings, 0).values);
+  if (!settingsApplyingFromProfile && optionsChanged) {
+    settingsLocalUpdatedAt = Date.now();
+    try {
+      fstStorage.setItem("fst-settings-updated-at",
+        String(settingsLocalUpdatedAt));
+    } catch {}
+  }
   try {
     fstStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
     lastSavedSettings = JSON.parse(JSON.stringify(settings));
   } catch {}
+  if (optionsChanged) scheduleProfileSettingsSync();
+}
+// Welcome: perfil com opções mais novas (ou iguais) aplica por
+// cima do aparelho; mudança local mais nova que a do servidor
+// (feita sem conexão) sobe em vez de ser revertida; perfil sem
+// opções recebe as deste aparelho uma vez (migração).
+function applyProfileSettingsFromWelcome(profile) {
+  const server = profile && profile.settings;
+  const plan = profileSettingsWelcomePlan(
+    server, settingsLocalUpdatedAt);
+  if (plan === "upload") {
+    if (!settingsLocalUpdatedAt) {
+      settingsLocalUpdatedAt = Date.now();
+      try {
+        fstStorage.setItem("fst-settings-updated-at",
+          String(settingsLocalUpdatedAt));
+      } catch {}
+    }
+    scheduleProfileSettingsSync();
+    return;
+  }
+  if (plan !== "apply") return;
+  const prev = settings;
+  settings = normalizeSettings(
+    { ...(server.values || {}), nick: settings.nick },
+    defaultSettings);
+  settingsLocalUpdatedAt = Number(server.updated_at) || 0;
+  try {
+    fstStorage.setItem("fst-settings-updated-at",
+      String(settingsLocalUpdatedAt));
+  } catch {}
+  settingsApplyingFromProfile = true;
+  try { saveSettings(); } finally {
+    settingsApplyingFromProfile = false;
+  }
+  try { applyExternalSettings(prev); } catch {}
+  syncGlobalShortcuts();
+  if (typeof refreshShortcutButtons === "function")
+    refreshShortcutButtons();
+  syncSoundboardVolumeUi();
 }
 // Pós-2.26.0 (28): slider arrastando disparava JSON+localStorage a
 // cada tick (volume da pessoa/transmissão/YouTube; os das
@@ -4426,6 +4507,25 @@ function normalizeScreenQuality(value) {
 // quebravam ao dobrar. Regra: campo inválido volta ao padrão,
 // número fora da faixa é limitado, mapa só aceita objeto simples
 // com valores válidos e teto de entradas, chave desconhecida sai.
+// 2.40.10: payload das opções p/ o perfil do servidor — tudo
+// que a pessoa escolheu, menos o apelido (identidade é a
+// sessão) e com carimbo p/ não reverter mudança mais nova.
+function profileSettingsPayload(settings, updatedAt) {
+  const values = { ...(settings || {}) };
+  delete values.nick;
+  return { v: 1, updated_at: Number(updatedAt) || 0, values };
+}
+// "apply" = servidor manda; "upload" = aparelho manda (perfil
+// ainda sem opções, ou mudança local mais nova que a dele).
+function profileSettingsWelcomePlan(server, localUpdatedAt) {
+  if (!server || typeof server !== "object" ||
+      !server.values || typeof server.values !== "object" ||
+      Array.isArray(server.values) ||
+      !Object.keys(server.values).length)
+    return "upload";
+  return (Number(server.updated_at) || 0) >=
+    (Number(localUpdatedAt) || 0) ? "apply" : "upload";
+}
 function normalizeSettings(saved, defaults) {
   const d = defaults || {};
   const src = saved && typeof saved === "object" && !Array.isArray(saved)
@@ -4589,6 +4689,20 @@ function offerDecision({ makingOffer, signalingState }) {
 // pede reanuncio, depois pede recriacao das trilhas no
 // transmissor (force) e por fim recria o peer local. Antes o
 // pedido simples repetia p/ sempre sem nunca destravar.
+// 2.40.10: assistindo mas tela preta (trilha muda/sem quadro):
+// recupera em degraus sem largar o Assistir — pedido forte ao
+// transmissor e, se continuar preto, recria o peer. Antes o
+// quadro preto ficava para sempre (pending ja consumido) e o
+// flicker voltava p/ a previa a cada soluco do stream.
+function blackScreenRecoveryPlan({ blackMs, sinceActionMs }) {
+  const black = Number(blackMs) || 0;
+  if (black < 6000) return "none";
+  if (black < 15000)
+    return (Number(sinceActionMs) || 0) >= 8000
+      ? "force-request" : "none";
+  return (Number(sinceActionMs) || 0) >= 20000
+    ? "recreate" : "none";
+}
 function pendingWatchRecoveryPlan({ pendingMs, hasStream, sinceRecreateMs }) {
   if (hasStream) return "none";
   const pending = Number(pendingMs) || 0;
@@ -5543,6 +5657,8 @@ const layout = {
   pendingWatch: new Set(),// peerIds: cliquei Assistir, trilha ainda não chegou
   pendingCameraWatch: new Set(),// peerIds: voltei a assistir a câmera, trilha a caminho
   pendingWatchRecovery: new Map(),// peerId -> {since,lastRecreate} (2.40.9)
+  watchingScreens: new Set(),// peerIds: cliquei Assistir (intencao sobrevive a soluco/troca do stream, 2.40.10)
+  blackScreenRecovery: new Map(),// peerId -> {since,lastAction} tela preta assistindo
   lastWatchActionAt: new Map(),// peerId -> ms do clique Assistir/cancelar (dedupe)
   ytWatching: false,     // 2.40.5: vídeo de outro não abre direto; eu clico Assistir
   ytPanelOpen: false,    // painel do YouTube aberto no palco
@@ -5561,6 +5677,8 @@ function resetLiveWatchState() {
   layout.pendingWatch.clear();
   layout.pendingCameraWatch.clear();
   layout.pendingWatchRecovery.clear();
+  layout.watchingScreens.clear();
+  layout.blackScreenRecovery.clear();
   layout.previews = {};
 }
 
@@ -5590,7 +5708,7 @@ function restoreSoundboardFocus() {
   const panel = $("soundboard-panel");
   const ae = document.activeElement;
   if (!panel || !ae || !panel.contains(ae)) return;
-  const target = [$("vc-soundboard"), $("vc-mic")]
+  const target = [$("vc-soundboard"), $("btn-mic")]
     .find((el) => el && elementVisibleForFocus(el));
   if (target) target.focus({ preventScroll: true });
 }
@@ -5603,7 +5721,67 @@ function closeSoundboardPanel() {
   syncStageControlsReserve();
   restoreSoundboardFocus(); // item 11
 }
+// 2.40.10: setinhas do mic/headset (igual Discord): aparelho +
+// volume sem abrir as Configuracoes; salva no perfil como o resto.
+let deviceOptionsKind = "";
+function closeDeviceOptions() {
+  const panel = $("device-options-panel");
+  if (panel) panel.classList.add("hidden");
+  for (const id of ["btn-mic-options", "btn-deafen-options"]) {
+    const b = $(id);
+    if (b) b.setAttribute("aria-expanded", "false");
+  }
+  deviceOptionsKind = "";
+}
+async function openDeviceOptions(kind, anchor) {
+  const panel = $("device-options-panel");
+  if (!panel) return;
+  if (deviceOptionsKind === kind &&
+      !panel.classList.contains("hidden")) {
+    closeDeviceOptions();
+    return;
+  }
+  closeStageMoreMenu();
+  closeSoundboardPanel();
+  closeContextMenu();
+  deviceOptionsKind = kind;
+  const mic = kind === "mic";
+  $("device-options-title").textContent =
+    mic ? "Microfone" : "Fone / saída de áudio";
+  $("device-options-device-label").textContent =
+    mic ? "Aparelho de entrada" : "Aparelho de saída";
+  $("device-options-vol-label").textContent =
+    mic ? "Volume de entrada" : "Volume de saída";
+  const vol = $("device-options-vol");
+  vol.max = mic ? "150" : "100";
+  vol.value = mic ? settings.inputVol : settings.outputVol;
+  $("device-options-vol-value").textContent = vol.value + "%";
+  for (const id of ["btn-mic-options", "btn-deafen-options"]) {
+    const b = $(id);
+    if (b) b.setAttribute("aria-expanded",
+      (id === "btn-mic-options") === mic ? "true" : "false");
+  }
+  const rect = anchor.getBoundingClientRect();
+  positionFloating(panel, rect.left, rect.top,
+    { preferAbove: true });
+  // nomes dos aparelhos (sem pedir permissao nova: enumera e
+  // reaproveita as opcoes das Configuracoes)
+  try { await populateDevices(); } catch {}
+  if (deviceOptionsKind !== kind) return;
+  const fonte = $(mic ? "set-mic-id" : "set-speaker-id");
+  const sel = $("device-options-select");
+  if (fonte && sel) {
+    sel.innerHTML = fonte.innerHTML;
+    sel.value = mic ? settings.micId : settings.speakerId;
+    if (sel.value !== (mic ? settings.micId : settings.speakerId))
+      sel.value = "";
+  }
+  const rect2 = anchor.getBoundingClientRect();
+  positionFloating(panel, rect2.left, rect2.top,
+    { preferAbove: true });
+}
 function closeTransientPanels() {
+  closeDeviceOptions();
   closeContextMenu({ restoreFocus: false });
   closeEmojiPanel({ restoreFocus: false });
   closeStageMoreMenu();
@@ -7310,8 +7488,7 @@ function updateLayout() {
   // (visibility:hidden no CSS), sem vazar controle sobre as mensagens
   $("stage-wrap").classList.toggle("hidden", !active);
   $("voice-stage").classList.toggle("hidden", !voice.channelId);
-  $("stage-controls").classList.toggle("hidden", !voice.channelId);
-  // 2.9.3: fora da voz o soundboard não fica flutuando sobre o chat
+    // 2.9.3: fora da voz o soundboard não fica flutuando sobre o chat
   if (!voice.channelId) {
     $("soundboard-panel").classList.add("hidden");
     $("vc-soundboard").setAttribute("aria-expanded", "false");
@@ -7439,7 +7616,7 @@ function updateLayout() {
       inStageMenu ? $("vc-more") : null,
       inSoundboard ? $("vc-soundboard") : null,
       view === "stage" ? $("seg-palco") : $("seg-chat"),
-      $("vc-mic"), $("btn-chat"), $("msg-input"), $("btn-members"),
+      $("btn-mic"), $("btn-chat"), $("msg-input"), $("btn-members"),
       $("seg-palco"), $("seg-chat"),
     ]);
   }
@@ -7477,9 +7654,8 @@ function stageMoreBtnEl() {
     btn.setAttribute("aria-label", "Mais opções do palco");
     btn.setAttribute("aria-haspopup", "dialog");
     btn.setAttribute("aria-expanded", "false");
-    const leave = $("vc-leave");
+    const leave = $("vs-leave");
     if (leave && leave.parentNode) leave.parentNode.insertBefore(btn, leave);
-    else if ($("stage-controls")) $("stage-controls").appendChild(btn);
   }
   return btn;
 }
@@ -7494,64 +7670,26 @@ function closeStageMoreMenu() {
     btn.focus({ preventScroll: true });
 }
 function syncStageMoreMenu() {
+  // 2.40.10: sem barra embaixo do palco (igual Discord, tudo no
+  // painel de voz da lateral): qualidade/áudio/configurações
+  // moram sempre no menu ⋯ do painel de voz.
   const layoutFocus = captureLayoutFocus(); // (10) mover nó ≠ perder foco
-  const controls = $("stage-controls");
-  if (!controls) return;
   const btn = stageMoreBtnEl();
   const menu = stageMoreMenuEl();
   if (!btn || !menu) return;
+  btn.classList.remove("hidden");
   const quality = $("screen-quality");
   const audio = $("screen-audio");
-  const qualityLabel = quality && quality.closest("label");
-  const audioLabel = audio && audio.closest("label");
-  // 2.14.0 (2): qualidade/áudio E o botão Configurações (#vc-settings,
-  // o mesmo elemento, listener intacto) mudam de lugar juntos.
-  // Celular: os três moram no menu ⋯ (que fica fora da barra, senão a
-  // regra mobile que esconde .quality-label na barra alcançava os
-  // rótulos dentro do menu). Desktop: os três voltam p/ a fileira —
-  // Configurações não fica mais preso no menu oculto.
-  const settingsBtn = $("vc-settings");
-  // 2.15.0 (item 7): na faixa alternada (761–900px) o palco é
-  // estreito demais p/ a fileira inteira — qualidade/áudio/
-  // configurações moram no menu ⋯ igual ao celular.
-  // Etapa A (4): o mesmo vale p/ palco estreito no desktop
-  // (901-1600px com chat aberto): decide a largura DO PALCO,
-  // nao a da janela — senao a fileira transborda e corta.
-  const stageWrap = $("stage-wrap");
-  const stageNarrow = !!(stageWrap && stageWrap.clientWidth > 0 &&
-    stageWrap.clientWidth < 760);
-  if (isStageChatAlternateWidth() || stageNarrow) {
-    btn.classList.remove("hidden");
-    for (const label of [qualityLabel, audioLabel]) {
-      if (label) {
-        label.classList.add("stage-more-row", "stage-more-item");
-        if (label.parentNode !== menu) menu.appendChild(label);
-      }
-    }
-    if (settingsBtn && settingsBtn.parentNode !== menu)
-      menu.appendChild(settingsBtn);
-  } else {
-    closeStageMoreMenu();
-    btn.classList.add("hidden");
-    const mic = $("vc-mic");
-    for (const label of [qualityLabel, audioLabel]) {
-      if (label) {
-        // na faixa do desktop o rótulo é item inline da fileira:
-        // sem as classes do menu (stage-more-item tem width:100% e
-        // quebrava a barra em linhas empilhadas à esquerda)
-        label.classList.remove("stage-more-row", "stage-more-item");
-        if (label.parentNode !== controls) {
-          if (mic) controls.insertBefore(label, mic);
-          else controls.appendChild(label);
-        }
-      }
-    }
-    if (settingsBtn && settingsBtn.parentNode !== controls) {
-      const leave = $("vc-leave");
-      if (leave) controls.insertBefore(settingsBtn, leave);
-      else controls.appendChild(settingsBtn);
+  for (const label of [quality && quality.closest("label"),
+                       audio && audio.closest("label")]) {
+    if (label) {
+      label.classList.add("stage-more-row", "stage-more-item");
+      if (label.parentNode !== menu) menu.appendChild(label);
     }
   }
+  const settingsBtn = $("vc-settings");
+  if (settingsBtn && settingsBtn.parentNode !== menu)
+    menu.appendChild(settingsBtn);
   if (!stageMoreWired) {
     stageMoreWired = true;
     btn.addEventListener("click", (e) => {
@@ -7561,16 +7699,13 @@ function syncStageMoreMenu() {
       closeContextMenu();
       closeEmojiPanel();
       closeSoundboardPanel();
+      closeDeviceOptions();
       menu.style.position = "fixed";
-      // 2.15.0 (item 9): sem z-index inline — o menu obedece à
-      // pilha do CSS (40) e nunca flutua sobre modal/admin/chamada
       menu.style.zIndex = "";
       const rect = btn.getBoundingClientRect();
       positionFloating(menu, rect.right, rect.top,
         { alignRight: true, preferAbove: true });
       btn.setAttribute("aria-expanded", "true");
-      stageControlsVisible = true;
-      syncStageControlsReserve();
     });
     document.addEventListener("click", (e) => {
       if (!menu.classList.contains("hidden") &&
@@ -7578,10 +7713,8 @@ function syncStageMoreMenu() {
         closeStageMoreMenu();
     });
   }
-  // (10) qualidade/áudio/configurações mudaram de pai: repõe o foco
-  // neles se continuam visíveis, ou no ⋯ se foram p/ o menu fechado
   restoreLayoutFocus(layoutFocus,
-    [btn, $("vc-mic"), $("msg-input")]);
+    [btn, $("btn-mic"), $("msg-input")]);
 }
 // 2.40.5: a faixa reservada embaixo do palco é CONSTANTE enquanto
 // estiver em voz. Antes ela só existia com os controles visíveis:
@@ -7591,10 +7724,10 @@ function syncStageMoreMenu() {
 // controles continuam aparecendo/sumindo no hover — só o layout
 // fica parado.
 function syncStageControlsReserve() {
-  const wrap = $("stage-wrap"), controls = $("stage-controls");
-  if (!wrap || !controls) return;
+  const wrap = $("stage-wrap");
+  if (!wrap) return;
   syncStageMoreMenu();
-  const h = controls.classList.contains("hidden") ? 0 : controls.offsetHeight;
+  const h = 0; // 2.40.10: sem barra de controles embaixo do palco
   wrap.style.setProperty("--stage-controls-full-h", h + "px");
   // 2.40.5: reserva sempre a altura cheia (hover não mexe no layout)
   wrap.style.setProperty("--stage-controls-h", h + "px");
@@ -8188,6 +8321,7 @@ function handleServerEvent(msg) {
       if (Array.isArray(msg.owner_pins)) state.ownerPins = msg.owner_pins.map(String);
       state.hasPin = !!msg.has_pin;
       state.profile = msg.profile || null;
+      applyProfileSettingsFromWelcome(state.profile);
       state.dms = msg.dms || {};
       for (const nick of Object.keys(state.dms))
         state.dms[nick] = trimMessageList(
@@ -14617,7 +14751,18 @@ function playSoundboard(sound, fromName, isMe, serverLabel, serverUrl) {
     try { comp.disconnect(); } catch {}
   }, Math.max(50, (lastEnd - ctx.currentTime) * 1000 + 100));
 }
+// 2.40.10: volume dentro do proprio soundboard (o mesmo das
+// Configuracoes, salvo no perfil como qualquer opcao).
+function syncSoundboardVolumeUi() {
+  const slider = $("sb-volume");
+  if (!slider) return;
+  if (document.activeElement !== slider)
+    slider.value = settings.soundboardVolume;
+  const label = $("sb-volume-label");
+  if (label) label.textContent = settings.soundboardVolume + "%";
+}
 function renderSoundboard() {
+  syncSoundboardVolumeUi();
   const admin = $("sb-admin");
   if (admin) admin.classList.toggle("hidden", !state.isOwner);
   const custom = state.customSounds.map((x) =>
@@ -17002,7 +17147,7 @@ function updatePingIndicator() {
 }
 
 function updateVoiceButtons() {
-  for (const id of ["btn-mic", "vc-mic"]) {
+  for (const id of ["btn-mic"]) {
     const el = $(id);
     el.classList.toggle("off", voice.muted || voice.deafened || voice.serverMuted || voice.serverDeafened || voice.afkMuted || voice.speakBlocked || voice.micLost);
     el.innerHTML = voice.muted || voice.deafened || voice.serverMuted || voice.serverDeafened || voice.afkMuted || voice.speakBlocked || voice.micLost ? ICON_MIC_OFF : ICON_MIC;
@@ -17016,7 +17161,7 @@ function updateVoiceButtons() {
       ? "Mutado pelo dono (só ele libera)"
       : voice.muted ? "Desmutar microfone" : "Mutar microfone");
   }
-  for (const id of ["btn-deafen", "vc-deafen"]) {
+  for (const id of ["btn-deafen"]) {
     const el = $(id);
     el.classList.toggle("off", voice.deafened || voice.afkMuted);
     el.innerHTML = voice.deafened || voice.afkMuted ? ICON_HEADSET_OFF : ICON_HEADSET;
@@ -17024,7 +17169,7 @@ function updateVoiceButtons() {
       ? "Mutado no AFK (volte para outra sala para ouvir)"
       : voice.deafened ? "Desensurdecer" : "Ensurdecer");
   }
-  for (const id of ["vc-cam", "vs-cam"]) {
+  for (const id of ["vs-cam"]) {
     const el = $(id);
     el.classList.toggle("on", !!voice.camStream);
     el.setAttribute("aria-pressed", voice.camStream ? "true" : "false");
@@ -17032,7 +17177,7 @@ function updateVoiceButtons() {
   }
   const canScreen = !voice.channelId || voice.channelId.startsWith("call:") ||
     iCanInChannel(channelById(voice.channelId), "screen");
-  for (const id of ["vc-screen", "vs-screen"]) {
+  for (const id of ["vs-screen"]) {
     const el = $(id);
     el.classList.toggle("on", !!voice.screenStream);
     el.setAttribute("aria-pressed", voice.screenStream ? "true" : "false");
@@ -18029,6 +18174,42 @@ setInterval(async () => {
   for (const id of [...layout.pendingWatchRecovery.keys()])
     if (!layout.pendingWatch.has(id))
       layout.pendingWatchRecovery.delete(id);
+  // 2.40.10: assistindo com tela preta (trilha muda ou video
+  // sem quadro) recupera sem largar o Assistir/foco
+  for (const id of layout.watchingScreens) {
+    const peer = voice.peers.get(id);
+    if (!peer || !peer.remote.screenStream) continue;
+    const track = peer.remote.screenStream.getVideoTracks()[0];
+    const tile = document.querySelector(
+      `.tile[data-peer="${CSS.escape(id)}"][data-kind="screen"] video`);
+    const black = !track || track.muted ||
+      (tile && tile.readyState < 2 && !tile.videoWidth);
+    if (!black) {
+      layout.blackScreenRecovery.delete(id);
+      continue;
+    }
+    const now = Date.now();
+    let rec = layout.blackScreenRecovery.get(id);
+    if (!rec) {
+      rec = { since: now, lastAction: 0 };
+      layout.blackScreenRecovery.set(id, rec);
+    }
+    const plan = blackScreenRecoveryPlan({
+      blackMs: now - rec.since,
+      sinceActionMs: rec.lastAction ? now - rec.lastAction : 999999,
+    });
+    if (plan === "force-request") {
+      rec.lastAction = now;
+      requestStreamsFrom(id, true, true);
+    } else if (plan === "recreate") {
+      rec.lastAction = now;
+      rec.since = now;
+      layout.pendingWatch.add(id);
+      layout.pendingWatchRecovery.set(id,
+        { since: now, lastRecreate: now });
+      recreatePeer(peer, true);
+    }
+  }
   for (const peer of [...voice.peers.values()]) {
     try {
       const report = await peer.pc.getStats();
@@ -18412,7 +18593,7 @@ function restoreTileFocus(grid, cap) {
     menu: "[data-tile-menu], .tile-focus-btn",
   };
   const target = (tile && tile.querySelector(selectors[cap.control])) ||
-    $("vc-mic");
+    $("btn-mic");
   if (target && elementVisibleForFocus(target))
     target.focus({ preventScroll: true });
 }
@@ -18477,7 +18658,11 @@ function renderVoiceTiles() {
       cards.push({ ...t, stream: null, kind: "screen", badge: "🖥️ TELA",
         label: "transmissão de tela", key: `${t.peerId}:screen:pending` });
       hasVideo = true;
-      if (!layout.pendingWatch.has(t.peerId))
+      // 2.40.10: quem ja clicou Assistir nao volta p/ "nao
+      // assistindo" num soluco do stream — isso fazia o
+      // transmissor parar de enviar e a tela piscar/preto
+      if (!layout.pendingWatch.has(t.peerId) &&
+          !layout.watchingScreens.has(t.peerId))
         layout.notWatching.add(`${t.peerId}:screen:pending`);
     }
     if (t.cam) addVideo(t.cam, "cam", "📹 CÂMERA", "câmera");
@@ -18508,7 +18693,14 @@ function renderVoiceTiles() {
   for (const c of cards) {
     if (c.kind === "screen" && !c.isMe && c.stream && !layout.seenScreens.has(c.key)) {
       layout.seenScreens.add(c.key);
-      if (!layout.pendingWatch.has(c.peerId)) layout.notWatching.add(c.key);
+      if (layout.watchingScreens.has(c.peerId)) {
+        // stream voltou/trocou de id: continua assistindo
+        layout.notWatching.delete(c.key);
+        if (layout.pendingWatch.has(c.peerId) ||
+            (layout.focusedKey &&
+             layout.focusedKey.startsWith(c.peerId + ":screen:")))
+          layout.focusedKey = c.key;
+      } else if (!layout.pendingWatch.has(c.peerId)) layout.notWatching.add(c.key);
       else layout.focusedKey = c.key; // cliquei Assistir: abre focado ao chegar
       const peer = voice.peers.get(c.peerId);
       if (peer) applyPeerVolume(peer); // áudio da tela fica mudo até assistir
@@ -18540,6 +18732,13 @@ function renderVoiceTiles() {
   for (const id of [...layout.pendingCameraWatch])
     if (!cards.some((c) => c.peerId === id && c.kind === "cam"))
       layout.pendingCameraWatch.delete(id);
+  for (const id of [...layout.watchingScreens])
+    if (!cards.some((c) => c.peerId === id && c.kind === "screen" &&
+        (c.presenceScreen || c.stream)))
+      layout.watchingScreens.delete(id);
+  for (const id of [...layout.blackScreenRecovery.keys()])
+    if (!layout.watchingScreens.has(id))
+      layout.blackScreenRecovery.delete(id);
 
   // Reconciliação: reaproveita o elemento de cada quadro pela chave —
   // o <video> NÃO é recriado nem tem o srcObject trocado quando o
@@ -18555,7 +18754,8 @@ function renderVoiceTiles() {
     const shape = c.kind === "screen"
       ? screenCardShape({ isMe: c.isMe, presenceScreen: c.presenceScreen,
           hasStream: !!c.stream, notWatching: layout.notWatching.has(c.key),
-          pending: layout.pendingWatch.has(c.peerId) })
+          pending: layout.pendingWatch.has(c.peerId) ||
+            layout.watchingScreens.has(c.peerId) })
       : c.kind === "cam" && !c.stream && !c.isMe
         ? (layout.pendingCameraWatch.has(c.peerId) ? "pending" : "not")
       : c.stream && !c.isMe && layout.notWatching.has(c.key)
@@ -18694,6 +18894,8 @@ function createTileEl(c, shape, shapeKey) {
   }${
     shape === "video" && c.isMe && c.kind === "screen"
       ? `<button class="watch-btn stop-live" tabindex="-1" data-stop-live title="Encerrar sua transmissão de tela para todo mundo" aria-label="Parar transmissão">${icon("stop", "ic-inline")} Parar</button>` : ""
+  }${shape === "video"
+      ? `<button class="tile-more-btn tile-fs-btn" tabindex="-1" data-fs data-tip="Tela cheia" title="Tela cheia" aria-label="Tela cheia" aria-pressed="false">⛶</button>` : ""
   }<button class="tile-more-btn tile-menu-btn" tabindex="-1" data-tile-menu aria-label="Opções de ${escapeHtml(c.name)}" aria-haspopup="menu">⋯</button></div>`;
   const iceHtml = `<div class="ice-warn hidden"></div>`;
   if (shape === "not" || shape === "pending") {
@@ -18706,6 +18908,12 @@ function createTileEl(c, shape, shapeKey) {
       ${iceHtml}${foot}`;
   } else if (shape === "video") {
     el.innerHTML = `<video autoplay playsinline muted></video>${badgeHtml}${iceHtml}${foot}`;
+    const vid = el.querySelector("video");
+    if (vid) vid.addEventListener("canplay", () => {
+      // quadro chegou: play de novo (nascido pausado/preto nao fica)
+      if (vid.paused && stageVideoShouldDecode(vid))
+        vid.play().catch(() => {});
+    });
   } else {
     el.innerHTML = `<span class="tile-avatar-slot"></span>${iceHtml}${foot}`;
   }
@@ -18726,6 +18934,11 @@ function createTileEl(c, shape, shapeKey) {
   focusBtn.setAttribute("aria-label", "Focar " + c.name + " no centro");
   el.prepend(focusBtn);
   el.addEventListener("click", (e) => {
+    // 2.40.10: o click que sobra do pointerdown no Assistir pode
+    // pousar no quadro novo (focado) e desfocar na hora: pisca e
+    // volta. Dentro da janela do dedupe, clique no quadro ignora.
+    if (Date.now() - (layout.lastWatchActionAt.get(el.dataset.peer) || 0) < 800)
+      return;
     // 2.40.5: o rodapé inteiro (nome, volume, Parar, ⋯ e os vãos
     // entre eles) nunca foca/desfoca a grade — só o quadro foca
     if (e.target.closest(".tile-foot,input,button:not(.tile-focus-btn),.tname"))
@@ -18758,6 +18971,8 @@ function createTileEl(c, shape, shapeKey) {
   if (watchBtn) {
     const actWatch = () => {
       if (!watchActionOnce()) return;
+      if (el.dataset.kind === "screen")
+        layout.watchingScreens.add(el.dataset.peer);
       layout.notWatching.delete(el.dataset.key);
       const peer = voice.peers.get(el.dataset.peer);
       if (peer) applyPeerVolume(peer); // áudio da tela volta junto
@@ -18802,6 +19017,8 @@ function createTileEl(c, shape, shapeKey) {
       layout.pendingWatch.delete(el.dataset.peer);
       layout.pendingCameraWatch.delete(el.dataset.peer);
       layout.pendingWatchRecovery.delete(el.dataset.peer);
+      layout.watchingScreens.delete(el.dataset.peer);
+      layout.blackScreenRecovery.delete(el.dataset.peer);
       layout.notWatching.add(el.dataset.key);
       const peer = voice.peers.get(el.dataset.peer);
       if (peer) applyPeerVolume(peer);
@@ -18815,7 +19032,11 @@ function createTileEl(c, shape, shapeKey) {
   }
   const unwatchBtn = el.querySelector("[data-unwatch]");
   if (unwatchBtn) unwatchBtn.addEventListener("click", () => {
-    if (el.dataset.kind === "screen") layout.pendingWatch.delete(el.dataset.peer);
+    if (el.dataset.kind === "screen") {
+      layout.pendingWatch.delete(el.dataset.peer);
+      layout.watchingScreens.delete(el.dataset.peer);
+      layout.blackScreenRecovery.delete(el.dataset.peer);
+    }
     if (el.dataset.kind === "cam") layout.pendingCameraWatch.delete(el.dataset.peer);
     layout.notWatching.add(el.dataset.key);
     if (layout.focusedKey === el.dataset.key) layout.focusedKey = null;
@@ -18833,6 +19054,11 @@ function createTileEl(c, shape, shapeKey) {
   });
   const stopBtn = el.querySelector("[data-stop-live]");
   if (stopBtn) stopBtn.addEventListener("click", () => stopScreen(true));
+  const fsBtn = el.querySelector("[data-fs]");
+  if (fsBtn) fsBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleFullscreen(el);
+  });
   const openMenuFrom = (anchor) => {
     const r = anchor.getBoundingClientRect();
     openTileMenu(el, r.right, r.top);
@@ -19510,7 +19736,7 @@ function ytExpectedPosition(s) {
   return Math.max(0, s.position_secs + (serverNow - s.server_time_ms) / 1000);
 }
 
-function applyYtState(s, force, fromServer = false) {
+function applyYtState(s, force, fromServer = false, userOpened = false) {
   if (fromServer) {
     unlockYtActions(false); // estado novo libera; foco é do render
     yt.pendingSubmit = null; // servidor refletiu o envio (62)
@@ -19543,7 +19769,11 @@ function applyYtState(s, force, fromServer = false) {
   // fica o aviso com "Assistir YouTube" e eu escolho. Se eu já
   // estava assistindo a sessão, a fila continua sem interromper;
   // vídeo meu abre (eu coloquei). Fechado por mim continua fechado.
-  if (isNewVideo && !prevVideoId &&
+  // 2.40.10: clique em Assistir YouTube chama applyYtState p/
+  // sincronizar; sem userOpened, o "video novo de outro" acima
+  // desfazia o clique na hora (prevVideoId era null porque o
+  // player nunca carregou) e o botao parecia morto.
+  if (isNewVideo && !prevVideoId && !userOpened &&
       String(s.current.added_by || "").toLowerCase() !==
         String(state.name || "").toLowerCase())
     layout.ytWatching = false;
@@ -20739,7 +20969,8 @@ function applySliderLive(id, rawValue) {
       settings.duckingIntensity = Math.min(90, Math.max(0, value));
       updateDucking(); break;
     case "set-soundboard-vol":
-      settings.soundboardVolume = value; break;
+      settings.soundboardVolume = value;
+      syncSoundboardVolumeUi(); break;
     default:
       return false;
   }
@@ -22065,34 +22296,6 @@ function init() {
       focusModalInitial(login);
   }
   // item 13: anel de foco da caixa e do CSS (#input-box:focus-within)
-  // item 10 (desktop): controles do palco aparecem no hover/foco/
-  // toque e a faixa reservada acompanha; somem ao sair
-  {
-    const wrap = $("stage-wrap"), controls = $("stage-controls");
-    if (wrap && controls) {
-      const show = () => {
-        if (!stageControlsVisible) {
-          stageControlsVisible = true;
-          syncStageControlsReserve();
-        }
-      };
-      const hide = () => {
-        if (controls.contains(document.activeElement)) return;
-        const menu = document.querySelector(".stage-more-menu");
-        if (menu && !menu.classList.contains("hidden")) return;
-        if (stageControlsVisible) {
-          stageControlsVisible = false;
-          syncStageControlsReserve();
-        }
-      };
-      wrap.addEventListener("pointerenter", show);
-      wrap.addEventListener("pointermove", show);
-      wrap.addEventListener("pointerleave", hide);
-      wrap.addEventListener("focusin", show);
-      wrap.addEventListener("focusout", () => setTimeout(hide, 0));
-      wrap.addEventListener("touchstart", show, { passive: true });
-    }
-  }
   // itens 6/9/10: girar/redimensionar fecha ou reposiciona flutuantes
   onResizeCoalesced(() => {
     safeInsetsCache = null; // orientação nova, safe-area nova
@@ -22421,9 +22624,7 @@ function init() {
   // linhas em janela estreita/celular) vira --stage-controls-h; o CSS
   // usa esse valor para reservar o rodapé do palco e para o painel do
   // soundboard flutuar acima da barra, sem cobrir nem ser coberto.
-  const stageControlsEl = $("stage-controls");
   const syncStageControlsHeight = () => syncStageControlsReserve();
-  if (window.ResizeObserver) new ResizeObserver(syncStageControlsHeight).observe(stageControlsEl);
   onResizeCoalesced(syncStageControlsHeight);
   syncStageControlsHeight();
   function setSoundboardOpen(open) {
@@ -22443,6 +22644,17 @@ function init() {
   $("vc-soundboard").addEventListener("click", () =>
     setSoundboardOpen($("soundboard-panel").classList.contains("hidden")));
   $("sb-close").addEventListener("click", () => setSoundboardOpen(false));
+  $("sb-volume").addEventListener("input", (e) => {
+    settings.soundboardVolume =
+      Math.min(100, Math.max(0, Number(e.target.value) || 0));
+    syncSoundboardVolumeUi();
+    const vol = $("set-soundboard-vol");
+    if (vol) vol.value = settings.soundboardVolume;
+    const volLabel = $("set-soundboard-vol-label");
+    if (volLabel)
+      volLabel.textContent = settings.soundboardVolume + "%";
+    saveSettingsDebounced(); // grava + sobe p/ o perfil
+  });
   // 2.40.9: adicionar som proprio (botao so p/ dono; servidor confere)
   $("sb-add").addEventListener("click", () => $("sb-file").click());
   $("sb-file").addEventListener("change", (e) => {
@@ -22648,20 +22860,70 @@ function init() {
   const micToggle = () => toggleMute();
   const deafenToggle = () => setDeafened(!voice.deafened);
   $("btn-mic").addEventListener("click", micToggle);
-  $("vc-mic").addEventListener("click", micToggle);
   $("btn-deafen").addEventListener("click", deafenToggle);
-  $("vc-deafen").addEventListener("click", deafenToggle);
-  $("vc-cam").addEventListener("click", toggleCamera);
   $("vs-cam").addEventListener("click", toggleCamera);
   $("btn-voice-chat").addEventListener("click", () => {
     if (voice.channelId) selectVoiceChat(voice.channelId);
   });
-  $("vc-screen").addEventListener("click", toggleScreen);
   $("vs-screen").addEventListener("click", toggleScreen);
-  $("vc-leave").addEventListener("click", () => leaveVoice(true));
   $("vs-leave").addEventListener("click", () => leaveVoice(true));
   $("screen-quality").addEventListener("change", onScreenQualityChange);
 
+  $("btn-mic-options").addEventListener("click", (e) => {
+    e.stopPropagation();
+    openDeviceOptions("mic", e.currentTarget);
+  });
+  $("btn-deafen-options").addEventListener("click", (e) => {
+    e.stopPropagation();
+    openDeviceOptions("speaker", e.currentTarget);
+  });
+  $("device-options-select").addEventListener("change", async (e) => {
+    const value = e.target.value;
+    if (deviceOptionsKind === "mic") {
+      if (settings.micId === value) return;
+      settings.micId = value;
+      const fonte = $("set-mic-id");
+      if (fonte) fonte.value = value;
+      saveSettingsDebounced();
+      if (voice.channelId) {
+        try { await reacquireMicAndReplace(); } catch {}
+      }
+    } else if (deviceOptionsKind === "speaker") {
+      if (settings.speakerId === value) return;
+      settings.speakerId = value;
+      state.effectiveSpeakerId = value || "";
+      const fonte = $("set-speaker-id");
+      if (fonte) fonte.value = value;
+      saveSettingsDebounced();
+      applySpeakerEverywhere();
+    }
+  });
+  $("device-options-vol").addEventListener("input", (e) => {
+    const value = Number(e.target.value) || 0;
+    $("device-options-vol-value").textContent = value + "%";
+    if (deviceOptionsKind === "mic") {
+      applySliderLive("set-input-vol", value);
+      const f = $("set-input-vol");
+      if (f) f.value = value;
+      const l = $("set-input-vol-label");
+      if (l) l.textContent = value + "%";
+    } else if (deviceOptionsKind === "speaker") {
+      applySliderLive("set-output-vol", value);
+      const f = $("set-output-vol");
+      if (f) f.value = value;
+      const l = $("set-output-vol-label");
+      if (l) l.textContent = value + "%";
+    }
+  });
+  $("device-options-settings").addEventListener("click", () => {
+    closeDeviceOptions();
+    openSettings();
+  });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(
+        "#device-options-panel, #btn-mic-options, #btn-deafen-options"))
+      closeDeviceOptions();
+  });
   $("btn-settings").addEventListener("click", openSettings);
   $("btn-dm-call").addEventListener("click", () => startDmCall(state.dmCurrent));
   $("call-accept").addEventListener("click", () => acceptDmCall(false));
@@ -22947,7 +23209,7 @@ function init() {
     closeDrawer();
     updateLayout();
     loadYtApi(true); // gesto: recria o player/API se falhou (62)
-    if (yt.server) applyYtState(yt.server, true); // já sincronizado
+    if (yt.server) applyYtState(yt.server, true, false, true); // já sincronizado
   };
   // 2.40.6: botao YouTube juntos alterna (abre/fecha a aba);
   // com o aviso Assistir na tela, ele abre (nao fecha o aviso)

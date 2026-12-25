@@ -6,6 +6,33 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.10
+
+- Suas opções agora ficam salvas no seu perfil: modo e tecla
+  do apertar-para-falar, volumes, tema e o resto das
+  Configurações voltam sozinhos mesmo quando o link do
+  servidor muda ou você entra de outro aparelho. Antes elas
+  ficavam só no aparelho/endereço e sumiam no link novo.
+- O soundboard ganhou o controle de volume dentro dele
+  mesmo, sem precisar abrir as Configurações — e o volume
+  escolhido fica salvo no perfil como qualquer opção.
+- Assistir YouTube funciona de primeira: antes o clique era
+  desfeito na hora e o botão parecia morto. E o Assistir
+  transmissão não pisca e volta mais.
+- Botão de tela cheia (⛶) ao lado do Parar no quadro da
+  transmissão/câmera, sem precisar abrir o menu ⋯.
+- Painel de voz igual ao Discord: soundboard e ⋯ foram para
+  o painel da lateral, mic e fone ganharam a setinha de
+  opções (aparelho e volume sem abrir as Configurações) e a
+  barra de controles de baixo do palco saiu.
+- Ícone da bandeja igual ao Discord: mutado ganha selo
+  vermelho com microfone riscado; ensurdecido, fone
+  riscado; fora de voz volta ao ícone normal.
+- Assistir transmissão não volta mais para a prévia nem
+  fica em tela preta piscando: se o stream soluça ou troca,
+  você continua assistindo focado; se a tela ficar preta
+  sem quadro, o FST se recupera sozinho em degraus.
+
 ## v2.40.9
 
 - Assistir transmissão não fica mais preso em "Conectando…":

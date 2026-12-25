@@ -872,6 +872,10 @@ button { font-family: inherit; cursor: pointer; }
 }
 #soundboard-grid button:hover { background: var(--bg-active); }
 .sb-foot { margin-top: 8px; min-height: 16px; }
+.sb-volume-row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.sb-volume-row label { font-weight: 600; white-space: nowrap; }
+.sb-volume-row input[type="range"] { flex: 1; min-width: 80px; }
+.sb-volume-row span { min-width: 44px; text-align: right; color: var(--text-dim); }
 #owner-login-box { margin-top: 10px; text-align: left; font-size: 14px; color: var(--text-dim); }
 #owner-login-box summary { cursor: pointer; }
 #owner-login-box input { width: 100%; margin-top: 8px; box-sizing: border-box; }
@@ -5979,3 +5983,27 @@ body.reduce-motion #lightbox img { transition: none; }
   margin-top: 10px; font-size: 12px;
 }
 .sb-admin.hidden { display: none; }
+
+/* 2.40.10: painel de voz igual Discord — soundboard e ⋯ na
+   lateral, setinhas de opcoes no mic/headset, sem barra embaixo
+   do palco. */
+#user-panel { gap: 2px; }
+#user-panel .who { margin-right: 4px; }
+#user-panel .icon-btn { width: 30px; }
+#user-panel .chevron-btn { width: 16px; margin-left: -4px; }
+#user-panel .chev-ic { width: 12px; height: 12px; }
+#user-panel .chevron-btn[aria-expanded="true"] { color: var(--text); background: var(--bg-active); }
+.vs-actions .vc-btn { min-height: 36px; }
+#device-options-panel {
+  position: fixed; z-index: 45; width: min(300px, calc(100vw - 24px));
+  background: var(--modal-bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: 12px;
+  padding: 12px 14px; box-shadow: 0 18px 48px rgba(0,0,0,.55);
+  display: flex; flex-direction: column; gap: 8px; font-size: 14px;
+}
+#device-options-panel.hidden { display: none; }
+#device-options-panel select { width: 100%; }
+.device-options-label { color: var(--text-dim); font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; }
+.device-options-label span:last-child { color: var(--text); }
+#device-options-vol { width: 100%; }
+#voice-status #vc-more { display: inline-flex !important; }

@@ -88,7 +88,7 @@ const api = new Function(
   " rulesLiveDecision, voiceJoinRefusal, dmCallRefusal," +
   " restoreDestPlan, tooltipPlacement, pickTopModal," +
   " removedChannelIds, normalizeScreenQuality, typingLabel," +
-  " normalizeSettings, voiceJoinRefusalMatches, dmCallRingingPlan," +
+  " normalizeSettings, profileSettingsPayload, profileSettingsWelcomePlan, blackScreenRecoveryPlan, voiceJoinRefusalMatches, dmCallRingingPlan," +
   " classifyRemoteVideoStreams, screenQualityEffective, offerDecision, pendingWatchRecoveryPlan, gpuCodecOrder," +
   " signalQueuePlan, enterAttemptAllowed, enterClickPlan, trimUrlTail," +
   " requestNotificationPermissionSafe, safeMediaUrl, fullscreenPlan," +
@@ -184,7 +184,7 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   rulesLiveDecision, voiceJoinRefusal, dmCallRefusal,
   restoreDestPlan, tooltipPlacement, pickTopModal,
   removedChannelIds, normalizeScreenQuality, typingLabel,
-  normalizeSettings, voiceJoinRefusalMatches, dmCallRingingPlan,
+  normalizeSettings, profileSettingsPayload, profileSettingsWelcomePlan, blackScreenRecoveryPlan, voiceJoinRefusalMatches, dmCallRingingPlan,
   classifyRemoteVideoStreams, screenQualityEffective,
   offerDecision, pendingWatchRecoveryPlan, gpuCodecOrder,
   signalQueuePlan, enterAttemptAllowed, enterClickPlan, trimUrlTail,
@@ -766,7 +766,7 @@ check("cliente: YT seek pendente + controle otimista + trava skip/remove",
     .every((n) => app.includes(n)));
 check("cliente: assistir pendente cancelavel e camera sem pendingWatch",
   ["data-cancel-watch", 'el.dataset.kind === "cam"',
-   'if (el.dataset.kind === "screen") layout.pendingWatch.delete']
+   'layout.watchingScreens.delete(el.dataset.peer)']
     .every((n) => app.includes(n)));
 // 2.40.6: 1o clique em Assistir so conectava e voltava p/ o
 // botao (reclassify apagava o pendente antes do render, que
@@ -1844,7 +1844,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     css293.includes("#soundboard-grid button { min-height: 52px; }"));
   check("2.9.3 cliente: mede a barra, aria-expanded, clique fora e sair da voz fecha",
     ["function setSoundboardOpen(open)",
-     "new ResizeObserver(syncStageControlsHeight).observe(stageControlsEl)",
+     "const h = 0; // 2.40.10: sem barra de controles embaixo do palco",
      'setProperty("--stage-controls-h", h + "px")',
      'if (!e.target.closest("#soundboard-panel, #vc-soundboard"))',
      '$("vc-soundboard").setAttribute("aria-expanded", "false");']
@@ -2743,7 +2743,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     css2131.includes("#stage-controls {\n  flex-wrap: nowrap; justify-content: center;") &&
     css2131.includes("#stage-controls .vc-btn.big.leave-pill") &&
     css2131.includes("#stage-controls > .quality-label") &&
-    app2131.includes('label.classList.remove("stage-more-row", "stage-more-item")'));
+    app2131.includes('label.classList.add("stage-more-row", "stage-more-item")'));
   check("2.13.1 tooltip pilula horizontal + ancora nas bordas",
     css2131.includes("[data-tip]::after {\n  width: max-content;") &&
     app2131.includes('el.classList.toggle("tip-left"') &&
@@ -2853,10 +2853,10 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     css214.includes("@media (min-width: 1101px)") &&
     css214.includes("body.members-overlay-open #member-list,"));
   check("2.14.0 menu palco: fora da barra, configuracoes vai e volta (2)",
-    html214.indexOf('id="stage-more-menu"') > html214.indexOf('id="vc-leave"') &&
+    html214.indexOf('id="stage-more-menu"') > html214.indexOf('id="vs-leave"') &&
     app214.includes('const settingsBtn = $("vc-settings");') &&
     app214.includes("menu.appendChild(settingsBtn)") &&
-    app214.includes("controls.insertBefore(settingsBtn, leave)") &&
+    !html214.includes('id="stage-controls"') &&
     css214.includes("#stage-more-menu .stage-more-settings {") &&
     css214.includes("#stage-controls > #vc-settings .stage-more-settings-label { display: none; }") &&
     css214.includes("#vc-more { display: none !important; }"));
@@ -2973,7 +2973,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     css215.includes("@media (min-width: 761px) and (max-width: 900px)") &&
     css215.includes("body.mobile-chat-view #chat-panel {\n    width: 100%; flex: 1;") &&
     app215.includes('const STAGE_CHAT_MQ = "(max-width: 900px)";') &&
-    app215.includes("if (isStageChatAlternateWidth() || stageNarrow) {") && // Etapa A (4): palco estreito idem
+    app215.includes("sem barra embaixo do palco (igual Discord") && // 2.40.10
     !css215.includes("@media (min-width: 761px) {\n  #vc-more"));
 
   // item 9: pilha coerente, sem 320 inline, transitorios fecham, safe-area
@@ -3396,7 +3396,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     etapaA.includes("@container (max-width: 580px)") &&
     etapaA.includes("minmax(min(168px, 100%), 1fr)") &&
     etapaA.includes("#yt-body { flex-direction: column; gap: 10px; }") &&
-    appA.includes("stageWrap.clientWidth < 760") &&
+    appA.includes("function syncStageMoreMenu()") &&
     etapaA.includes("#vc-more { display: inline-flex !important; }"));
   // conta do palco em 1101px com os degraus novos (servidores 60 +
   // canais 200 + chat 284, membros sobrepostos): sobra > 500px
@@ -3406,7 +3406,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("Etapa A (5) controles celular: safe center, mic alcancavel",
     etapaA.includes("justify-content: safe center;") &&
     etapaA.includes("#stage-controls .leave-pill span { display: none; }") &&
-    htmlA.includes('id="vc-leave" title="Desconectar da voz" data-tip="Desconectar da voz" aria-label="Desconectar da voz"'));
+    htmlA.includes('id="vs-leave" title="Desconectar da voz" data-tip="Desconectar da voz" aria-label="Desconectar da voz"'));
   // 14: nome sem cargo / cargo / pilula + contraste por matiz
   check("Etapa A (14) sem cargo sem hsl inline; cargo via --role-color",
     !appA.includes("style=\"color:${authorColor}\"") &&
@@ -3647,6 +3647,24 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     !("b" in vols.userVolumes) &&
     normalizeSettings(null, defaultsB).mode === "vad" &&
     normalizeSettings("x", defaultsB).outputVol === 100);
+  // 2.40.10: opcoes no perfil (PTT/volume nao somem no link novo)
+  const payload24010 = profileSettingsPayload(
+    { nick: "Rafa", mode: "ptt", pttCode: "F9", soundboardVolume: 35 }, 123);
+  check("2.40.10 opcoes do perfil: payload sem apelido + plano welcome",
+    payload24010.updated_at === 123 &&
+    payload24010.values.mode === "ptt" &&
+    payload24010.values.pttCode === "F9" &&
+    payload24010.values.soundboardVolume === 35 &&
+    !("nick" in payload24010.values) &&
+    profileSettingsWelcomePlan(null, 0) === "upload" &&
+    profileSettingsWelcomePlan(payload24010, 0) === "apply" &&
+    profileSettingsWelcomePlan(payload24010, 999) === "upload" &&
+    profileSettingsWelcomePlan({ values: {} }, 0) === "upload");
+  check("2.40.10 tela preta assistindo recupera em degraus",
+    blackScreenRecoveryPlan({ blackMs: 1000, sinceActionMs: 99999 }) === "none" &&
+    blackScreenRecoveryPlan({ blackMs: 7000, sinceActionMs: 99999 }) === "force-request" &&
+    blackScreenRecoveryPlan({ blackMs: 7000, sinceActionMs: 1000 }) === "none" &&
+    blackScreenRecoveryPlan({ blackMs: 20000, sinceActionMs: 99999 }) === "recreate");
   // 22: push com prazo
   check("Etapa B (22) serviceWorker.ready com prazo",
     appB2.includes("function serviceWorkerReady(timeoutMs = 8000)") &&
@@ -7843,6 +7861,54 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     norm409("src/main.rs").includes("custom_sounds"));
   check("v2.40.9 novidades presentes",
     norm409("NOVIDADES.md").includes("## v2.40.9"));
+}
+
+// v2.40.10: opcoes no perfil, volume no soundboard, tela preta
+{
+  const norm410 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const app410 = norm410("web/app.js");
+  const html410 = norm410("web/index.html");
+  check("v2.40.10 opcoes salvas no perfil do servidor",
+    app410.includes('event: "settings_update"') &&
+    app410.includes("applyProfileSettingsFromWelcome(state.profile)") &&
+    app410.includes("scheduleProfileSettingsSync()") &&
+    norm410("src/main.rs").includes('"settings_update" =>') &&
+    norm410("src/main.rs").includes("sanitize_profile_settings"));
+  check("v2.40.10 volume dentro do soundboard",
+    html410.includes('id="sb-volume"') &&
+    html410.includes("Volume do soundboard") &&
+    app410.includes('syncSoundboardVolumeUi()') &&
+    app410.includes('$("sb-volume").addEventListener("input"'));
+  check("v2.40.10 assistir sobrevive a soluco e tela preta recupera",
+    app410.includes("layout.watchingScreens.add(el.dataset.peer)") &&
+    app410.includes("blackScreenRecoveryPlan({") &&
+    app410.includes('vid.addEventListener("canplay"'));
+  check("v2.40.10 icone bandeja mute deafen",
+    norm410("desktop/src-tauri/src/main.rs")
+      .includes("icone_bandeja_com_estado")
+    && norm410("desktop/src-tauri/src/main.rs")
+      .includes("aplicar_icone_bandeja_voz(&app,"));
+  check("v2.40.10 painel voz discord setinhas sem barra baixo",
+    html410.includes('id="btn-mic-options"') &&
+    html410.includes('id="btn-deafen-options"') &&
+    html410.includes('id="device-options-panel"') &&
+    !html410.includes('id="stage-controls"') &&
+    html410.indexOf('id="vc-soundboard"') <
+      html410.indexOf('id="user-panel"') &&
+    app410.includes("openDeviceOptions(\"mic\"") &&
+    app410.includes("openDeviceOptions(\"speaker\""));
+  check("v2.40.10 tela cheia ao lado do Parar",
+    app410.includes('class="tile-more-btn tile-fs-btn"') &&
+    app410.includes('el.querySelector("[data-fs]")') &&
+    app410.indexOf("data-unwatch") <
+      app410.indexOf("tile-fs-btn"));
+  check("v2.40.10 assistir youtube nao desfaz clique + pisca volta",
+    app410.includes("userOpened = false") &&
+    app410.includes("applyYtState(yt.server, true, false, true)") &&
+    app410.includes("o click que sobra do pointerdown no Assistir"));
+  check("v2.40.10 novidades presentes",
+    norm410("NOVIDADES.md").includes("## v2.40.10"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

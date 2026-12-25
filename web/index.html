@@ -74,6 +74,8 @@ try {
       <div class="vs-actions">
         <button class="vc-btn" id="vs-cam" title="Ligar câmera" data-tip="Ligar câmera" aria-label="Ligar câmera" aria-pressed="false"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="6" width="13" height="12" rx="2.5"/><path d="m15.5 10.5 6-3.5v10l-6-3.5"/></svg></button>
         <button class="vc-btn" id="vs-screen" title="Compartilhar tela" data-tip="Compartilhar tela" aria-label="Compartilhar tela"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M9 20.5h6M12 16.5v4"/></svg></button>
+        <button class="vc-btn" id="vc-soundboard" aria-expanded="false" aria-controls="soundboard-panel" data-tip="Soundboard" aria-label="Soundboard" title="Soundboard (sons para toda a sala)"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="7" x2="19" y2="7"/><circle cx="9" cy="7" r="2.2"/><line x1="5" y1="12" x2="19" y2="12"/><circle cx="15" cy="12" r="2.2"/><line x1="5" y1="17" x2="19" y2="17"/><circle cx="7" cy="17" r="2.2"/></svg></button>
+        <button class="vc-btn stage-more-btn" id="vc-more" data-tip="Mais opções" aria-label="Mais opções da voz" aria-haspopup="dialog" aria-expanded="false" aria-controls="stage-more-menu" title="Mais opções (qualidade e áudio da tela, configurações)"><svg class="ic " viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><circle cx="5" cy="12" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="19" cy="12" r="1.9"/></svg></button>
         <button class="vc-btn danger" id="vs-leave" title="Desconectar da voz" data-tip="Desconectar da voz" aria-label="Desconectar da voz"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h4l1.5 4.5L8 10a12 12 0 0 0 6 6l1.5-2.5L20 15v4a2 2 0 0 1-2.2 2A17.5 17.5 0 0 1 3 6.2 2 2 0 0 1 5 4z"/></svg></button>
       </div>
     </div>
@@ -81,8 +83,18 @@ try {
       <span class="avatar-wrap"><div class="avatar clickable-profile" id="my-avatar" tabindex="0" role="button" aria-haspopup="dialog" aria-label="Ver meu perfil" title="Ver meu perfil">?</div><span class="status-dot online" id="my-status-dot"></span></span>
       <div class="who"><b id="my-name">Convidado</b><span id="my-status">Online</span></div>
       <button class="icon-btn" id="btn-mic" title="Mutar microfone" data-tip="Mutar microfone" aria-label="Mutar microfone"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><line x1="12" y1="17.5" x2="12" y2="21"/></svg></button>
+      <button class="icon-btn chevron-btn" id="btn-mic-options" data-tip="Opções do microfone" aria-label="Opções do microfone" aria-haspopup="dialog" aria-expanded="false" aria-controls="device-options-panel" title="Opções do microfone (aparelho e volume)"><svg class="ic chev-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg></button>
       <button class="icon-btn" id="btn-deafen" title="Ensurdecer" data-tip="Ensurdecer" aria-label="Ensurdecer"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="2.5" y="14" width="4.5" height="7" rx="1.8"/><rect x="17" y="14" width="4.5" height="7" rx="1.8"/></svg></button>
+      <button class="icon-btn chevron-btn" id="btn-deafen-options" data-tip="Opções do fone" aria-label="Opções do fone" aria-haspopup="dialog" aria-expanded="false" aria-controls="device-options-panel" title="Opções do fone (aparelho e volume)"><svg class="ic chev-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg></button>
       <button class="icon-btn" id="btn-settings" title="Configurações" data-tip="Configurações" aria-label="Configurações"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.51 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.24.6.86 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg></button>
+    </div>
+    <div id="device-options-panel" class="hidden" role="dialog" aria-label="Opções de dispositivo">
+      <b id="device-options-title">Microfone</b>
+      <label class="device-options-label" id="device-options-device-label">Aparelho</label>
+      <select id="device-options-select" aria-label="Aparelho"></select>
+      <label class="device-options-label"><span id="device-options-vol-label">Volume</span> <span id="device-options-vol-value">100%</span></label>
+      <input id="device-options-vol" type="range" min="0" max="100" value="100" aria-label="Volume">
+      <button class="btn-small" id="device-options-settings" type="button">Abrir configurações de voz</button>
     </div>
   </aside>
 
@@ -187,6 +199,11 @@ try {
           <div class="sb-head"><b>Soundboard</b><span class="muted">toca para toda a sala de voz</span>
             <span class="spacer"></span>
             <button class="vc-btn" id="sb-close" title="Fechar o soundboard" data-tip="Fechar" aria-label="Fechar"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/></svg></button></div>
+          <div class="sb-volume-row">
+            <label for="sb-volume">🔊 Volume do soundboard</label>
+            <input id="sb-volume" type="range" min="0" max="100" value="80" aria-label="Volume do soundboard">
+            <span id="sb-volume-label">80%</span>
+          </div>
           <div id="soundboard-grid"></div>
           <div id="sb-admin" class="sb-admin hidden">
             <button class="btn-small" id="sb-add" type="button">＋ Adicionar som meu (MP3)</button>
@@ -196,23 +213,6 @@ try {
           <div class="sb-foot muted" id="sb-last" aria-live="polite"></div>
         </div>
 
-        <!-- Controles sempre visíveis, fixos embaixo do palco -->
-        <div id="stage-controls" class="hidden">
-          <!-- Item 10: uma fileira só de controles; qualidade/áudio da
-               tela e configurações moram no menu ⋯ (#vc-more abre/fecha
-               #stage-more-menu). Ids screen-quality/screen-audio/
-               vc-settings intactos p/ o JS. -->
-          <span class="spacer"></span>
-          <button class="vc-btn big" id="vc-mic" data-tip="Mutar microfone" aria-label="Mutar microfone" title="Mutar microfone"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><line x1="12" y1="17.5" x2="12" y2="21"/></svg></button>
-          <button class="vc-btn big" id="vc-deafen" data-tip="Ensurdecer" aria-label="Ensurdecer" title="Ensurdecer"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="2.5" y="14" width="4.5" height="7" rx="1.8"/><rect x="17" y="14" width="4.5" height="7" rx="1.8"/></svg></button>
-          <button class="vc-btn big" id="vc-cam" data-tip="Ligar câmera" aria-label="Ligar câmera" aria-pressed="false" title="Ligar câmera"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="6" width="13" height="12" rx="2.5"/><path d="m15.5 10.5 6-3.5v10l-6-3.5"/></svg></button>
-          <button class="vc-btn big" id="vc-screen" data-tip="Compartilhar tela" aria-label="Compartilhar tela" aria-pressed="false" title="Compartilhar tela"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M9 20.5h6M12 16.5v4"/></svg></button>
-          <button class="vc-btn big" id="vc-soundboard" aria-expanded="false" aria-controls="soundboard-panel" data-tip="Soundboard" aria-label="Soundboard" title="Soundboard (sons para toda a sala)"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="7" x2="19" y2="7"/><circle cx="9" cy="7" r="2.2"/><line x1="5" y1="12" x2="19" y2="12"/><circle cx="15" cy="12" r="2.2"/><line x1="5" y1="17" x2="19" y2="17"/><circle cx="7" cy="17" r="2.2"/></svg></button>
-          <button class="vc-btn big stage-more-btn" id="vc-more" data-tip="Mais opções" aria-label="Mais opções do palco" aria-haspopup="dialog" aria-expanded="false" aria-controls="stage-more-menu" title="Mais opções (qualidade e áudio da tela, configurações)"><svg class="ic " viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><circle cx="5" cy="12" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="19" cy="12" r="1.9"/></svg></button>
-          <button class="vc-btn big danger leave-pill" id="vc-leave" title="Desconectar da voz" data-tip="Desconectar da voz" aria-label="Desconectar da voz"><svg class="ic " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h4l1.5 4.5L8 10a12 12 0 0 0 6 6l1.5-2.5L20 15v4a2 2 0 0 1-2.2 2A17.5 17.5 0 0 1 3 6.2 2 2 0 0 1 5 4z"/></svg><span>Sair</span></button>
-          <span class="spacer"></span>
-          <span class="stage-hint">clique num quadro p/ focar · Esc volta</span>
-        </div>
       <!-- select/checkbox dentro: é diálogo não-modal, não role=menu
      (menu só admite menuitem/menuitemcheckbox/separador) -->
       <div id="stage-more-menu" class="stage-more-menu hidden" role="dialog" aria-label="Mais opções do palco">
