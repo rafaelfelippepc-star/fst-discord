@@ -27475,10 +27475,33 @@ async fn handle_event(
             }
             let profile = data.profiles
                 .entry(profile_key(&s.name)).or_default();
-            if profile.settings.as_ref() != Some(&clean) {
-                profile.settings = Some(clean);
-                mark_dirty(state);
-            }
+            // 2.40.11: envio VELHO (sessao com opcoes padrao de
+            // outro link/aparelho) nao sobrescreve escolha mais
+            // nova ja guardada — era um caminho p/ o
+            // apertar-para-falar no Mouse 5 voltar sozinho p/
+            // atividade de voz. E toda gravacao CONFIRMA p/
+            // quem mandou (settings_saved): sem confirmacao o
+            // cliente mantem a pendencia e tenta de novo no
+            // proximo welcome, em vez de perder em silencio.
+            let clean_at = clean.get("updated_at")
+                .and_then(|x| x.as_i64()).unwrap_or(0);
+            let saved_at = profile.settings.as_ref()
+                .and_then(|old| old.get("updated_at"))
+                .and_then(|x| x.as_i64()).unwrap_or(0);
+            let ack_at = if clean_at < saved_at {
+                saved_at // velho: perfil fica, confirma o vigente
+            } else {
+                if profile.settings.as_ref() != Some(&clean) {
+                    profile.settings = Some(clean);
+                    mark_dirty(state);
+                }
+                clean_at
+            };
+            drop(data);
+            send_direct(state, &s.client_id, serde_json::json!({
+                "event": "settings_saved",
+                "updated_at": ack_at,
+            }).to_string());
         }
 
         // --- código pessoal do meu apelido (definir/trocar/remover) -------

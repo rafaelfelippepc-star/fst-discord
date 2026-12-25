@@ -6,6 +6,18 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.11
+
+- A opção que você escolhe fica salva no seu perfil de
+  verdade: apertar-para-falar no Mouse 5 (e qualquer outra
+  opção) não volta mais sozinho para atividade de voz ao
+  entrar de novo. Antes, fechar o app ou cair a conexão
+  logo depois de escolher podia perder a escolha em
+  silêncio, e uma sessão com opções padrão podia
+  sobrescrever o perfil. Agora a escolha só é dada como
+  salva quando o servidor confirma; sem confirmação, ela
+  sobe na próxima entrada em vez de ser apagada.
+
 ## v2.40.10
 
 - Suas opções agora ficam salvas no seu perfil: modo e tecla

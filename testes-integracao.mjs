@@ -553,6 +553,30 @@ check("2.40.10 opcoes dos outros nao vem no meu welcome",
       JSON.stringify(p.settings).includes("F9")) ||
   Object.entries(wRagain?.profiles || {})
     .every(([k, p]) => k === "rafa" || !p.settings));
+// 2.40.11: servidor confirma o salvamento (settings_saved) e
+// envio velho nao sobrescreve escolha mais nova do perfil
+R.clear();
+R.send({ event: "settings_update", settings: { v: 1,
+  updated_at: 2000, values: { mode: "ptt", pttCode: "Mouse5",
+    pttLabel: "Mouse 5 (lateral)" } } });
+const ack24011 = await R.waitFor(m => m.event === "settings_saved");
+check("2.40.11 settings_saved confirma o salvamento",
+  ack24011?.updated_at === 2000, JSON.stringify(ack24011));
+R.clear();
+R.send({ event: "settings_update", settings: { v: 1,
+  updated_at: 1000, values: { mode: "vad", pttCode: "KeyV" } } });
+const ackVelho = await R.waitFor(m =>
+  m.event === "settings_saved" && m.updated_at === 2000);
+check("2.40.11 envio velho confirma o vigente sem sobrescrever",
+  !!ackVelho);
+const Ragain2 = new Client(3202, "Rafa", "user-r3"); await Ragain2.open();
+Ragain2.send({ event: "hello", name: "Rafa", user_id: "user-r3" });
+const wRagain2 = await Ragain2.waitFor(m => m.event === "welcome");
+check("2.40.11 PTT Mouse5 fica no perfil apos envio velho",
+  wRagain2?.profile?.settings?.values?.mode === "ptt" &&
+  wRagain2?.profile?.settings?.values?.pttCode === "Mouse5",
+  JSON.stringify(wRagain2?.profile?.settings || null));
+Ragain2.close();
 Ragain.close();
 
 // DM: só os dois, digitando, anexo

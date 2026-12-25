@@ -700,19 +700,46 @@ try {
 } catch {}
 let settingsProfileSyncTimer = null;
 let settingsApplyingFromProfile = false;
+// 2.40.11: mudanca de opcao ainda NAO confirmada pelo servidor.
+// Antes o envio era "dispara e esquece" com atraso de 600ms:
+// fechar o app, cair a conexao ou o socket estar fechando na
+// hora perdia a escolha (ex.: apertar-para-falar no Mouse 5
+// voltava p/ atividade de voz na entrada seguinte) e ninguem
+// tentava de novo. Agora a pendencia fica gravada neste
+// aparelho ate o servidor confirmar (settings_saved); sem
+// confirmacao, o proximo welcome sobe a escolha em vez de
+// aplicar a opcao velha do perfil por cima dela.
+let settingsProfileDirtyAt = 0;
+try {
+  settingsProfileDirtyAt = Number(
+    fstStorage.getItem("fst-settings-dirty-at")) || 0;
+} catch {}
+function setSettingsProfileDirty(at) {
+  settingsProfileDirtyAt = Number(at) || 0;
+  try {
+    if (settingsProfileDirtyAt)
+      fstStorage.setItem("fst-settings-dirty-at",
+        String(settingsProfileDirtyAt));
+    else fstStorage.removeItem("fst-settings-dirty-at");
+  } catch {}
+}
+function flushProfileSettingsSync() {
+  clearTimeout(settingsProfileSyncTimer);
+  settingsProfileSyncTimer = null;
+  if (settingsApplyingFromProfile) return false;
+  try {
+    if (typeof state === "undefined" || !state.authed ||
+        !state.name) return false;
+    return send({ event: "settings_update",
+      settings: profileSettingsPayload(
+        settings, settingsLocalUpdatedAt) });
+  } catch { return false; }
+}
 function scheduleProfileSettingsSync() {
   if (settingsApplyingFromProfile) return;
   clearTimeout(settingsProfileSyncTimer);
-  settingsProfileSyncTimer = setTimeout(() => {
-    settingsProfileSyncTimer = null;
-    try {
-      if (typeof state === "undefined" || !state.authed ||
-          !state.name) return;
-      send({ event: "settings_update",
-        settings: profileSettingsPayload(
-          settings, settingsLocalUpdatedAt) });
-    } catch {}
-  }, 600);
+  settingsProfileSyncTimer = setTimeout(
+    flushProfileSettingsSync, 600);
 }
 function saveSettings() {
   clearTimeout(saveSettingsTimer); saveSettingsTimer = null;
@@ -729,6 +756,8 @@ function saveSettings() {
       fstStorage.setItem("fst-settings-updated-at",
         String(settingsLocalUpdatedAt));
     } catch {}
+    // pendente ate o servidor confirmar (2.40.11)
+    setSettingsProfileDirty(settingsLocalUpdatedAt);
   }
   try {
     fstStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
@@ -743,7 +772,7 @@ function saveSettings() {
 function applyProfileSettingsFromWelcome(profile) {
   const server = profile && profile.settings;
   const plan = profileSettingsWelcomePlan(
-    server, settingsLocalUpdatedAt);
+    server, settingsLocalUpdatedAt, settingsProfileDirtyAt);
   if (plan === "upload") {
     if (!settingsLocalUpdatedAt) {
       settingsLocalUpdatedAt = Date.now();
@@ -752,7 +781,11 @@ function applyProfileSettingsFromWelcome(profile) {
           String(settingsLocalUpdatedAt));
       } catch {}
     }
-    scheduleProfileSettingsSync();
+    if (!settingsProfileDirtyAt)
+      setSettingsProfileDirty(settingsLocalUpdatedAt);
+    // sobe JA (sem esperar o atraso): e a escolha da pessoa
+    // esperando confirmacao, nao um slider arrastando
+    flushProfileSettingsSync();
     return;
   }
   if (plan !== "apply") return;
@@ -765,6 +798,7 @@ function applyProfileSettingsFromWelcome(profile) {
     fstStorage.setItem("fst-settings-updated-at",
       String(settingsLocalUpdatedAt));
   } catch {}
+  setSettingsProfileDirty(0);
   settingsApplyingFromProfile = true;
   try { saveSettings(); } finally {
     settingsApplyingFromProfile = false;
@@ -4515,16 +4549,29 @@ function profileSettingsPayload(settings, updatedAt) {
   delete values.nick;
   return { v: 1, updated_at: Number(updatedAt) || 0, values };
 }
-// "apply" = servidor manda; "upload" = aparelho manda (perfil
-// ainda sem opções, ou mudança local mais nova que a dele).
-function profileSettingsWelcomePlan(server, localUpdatedAt) {
+// "apply" = servidor manda; "upload" = aparelho manda.
+// 2.40.11: so sobe quem tem mudanca PENDENTE de confirmacao
+// (dirtyAt) ou perfil ainda sem opcoes (migracao). Antes,
+// carimbo local mais novo que o do servidor bastava p/ subir
+// — uma sessao neste aparelho com opcoes padrao (link novo,
+// outro navegador) e carimbo recente sobrescrevia o perfil
+// inteiro, apagando ex. o apertar-para-falar no Mouse 5.
+function profileSettingsWelcomePlan(server, localUpdatedAt,
+    dirtyAt) {
+  if (Number(dirtyAt) > 0) return "upload";
   if (!server || typeof server !== "object" ||
       !server.values || typeof server.values !== "object" ||
       Array.isArray(server.values) ||
       !Object.keys(server.values).length)
     return "upload";
-  return (Number(server.updated_at) || 0) >=
-    (Number(localUpdatedAt) || 0) ? "apply" : "upload";
+  return "apply";
+}
+// Confirmacao do servidor limpa a pendencia se cobre a
+// mudanca enviada; confirmacao velha (de envio anterior) nao
+// apaga uma escolha mais nova ainda nao confirmada.
+function settingsAckClearsDirty(dirtyAt, ackUpdatedAt) {
+  return Number(dirtyAt) > 0 &&
+    (Number(ackUpdatedAt) || 0) >= Number(dirtyAt);
 }
 function normalizeSettings(saved, defaults) {
   const d = defaults || {};
@@ -9091,6 +9138,13 @@ function handleServerEvent(msg) {
       }
       renderChannels();
       applyChannelLimitsUi(); // limite/bitrate/permissões novos valem já
+      break;
+    }
+    case "settings_saved": {
+      // 2.40.11: servidor confirmou as opcoes no perfil
+      if (settingsAckClearsDirty(settingsProfileDirtyAt,
+          msg.updated_at))
+        setSettingsProfileDirty(0);
       break;
     }
     case "profile_updated": {
@@ -20788,6 +20842,7 @@ function closeSettings() {
     }
   }
   modal?.classList.add("hidden");
+  flushProfileSettingsSync(); // 2.40.11: confirma ja no perfil
   stopTestStreams();
   if (capturingShortcut) finishShortcutCapture();
   else refreshShortcutButtons();
@@ -22785,6 +22840,9 @@ function init() {
   });
   const flushLocalState = () => {
     saveDraft(); flushDrafts(); flushSettingsSave();
+    // 2.40.11: escolha feita agora nao espera o atraso de
+    // sincronizacao p/ fechar a aba/app nao perde-la
+    flushProfileSettingsSync();
   };
   window.addEventListener("beforeunload", flushLocalState);
   // pós-2.27.0: no celular a aba morre em segundo plano sem

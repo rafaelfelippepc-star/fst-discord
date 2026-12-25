@@ -88,7 +88,7 @@ const api = new Function(
   " rulesLiveDecision, voiceJoinRefusal, dmCallRefusal," +
   " restoreDestPlan, tooltipPlacement, pickTopModal," +
   " removedChannelIds, normalizeScreenQuality, typingLabel," +
-  " normalizeSettings, profileSettingsPayload, profileSettingsWelcomePlan, blackScreenRecoveryPlan, voiceJoinRefusalMatches, dmCallRingingPlan," +
+  " normalizeSettings, profileSettingsPayload, profileSettingsWelcomePlan, settingsAckClearsDirty, blackScreenRecoveryPlan, voiceJoinRefusalMatches, dmCallRingingPlan," +
   " classifyRemoteVideoStreams, screenQualityEffective, offerDecision, pendingWatchRecoveryPlan, gpuCodecOrder," +
   " signalQueuePlan, enterAttemptAllowed, enterClickPlan, trimUrlTail," +
   " requestNotificationPermissionSafe, safeMediaUrl, fullscreenPlan," +
@@ -184,7 +184,7 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   rulesLiveDecision, voiceJoinRefusal, dmCallRefusal,
   restoreDestPlan, tooltipPlacement, pickTopModal,
   removedChannelIds, normalizeScreenQuality, typingLabel,
-  normalizeSettings, profileSettingsPayload, profileSettingsWelcomePlan, blackScreenRecoveryPlan, voiceJoinRefusalMatches, dmCallRingingPlan,
+  normalizeSettings, profileSettingsPayload, profileSettingsWelcomePlan, settingsAckClearsDirty, blackScreenRecoveryPlan, voiceJoinRefusalMatches, dmCallRingingPlan,
   classifyRemoteVideoStreams, screenQualityEffective,
   offerDecision, pendingWatchRecoveryPlan, gpuCodecOrder,
   signalQueuePlan, enterAttemptAllowed, enterClickPlan, trimUrlTail,
@@ -3658,7 +3658,16 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     !("nick" in payload24010.values) &&
     profileSettingsWelcomePlan(null, 0) === "upload" &&
     profileSettingsWelcomePlan(payload24010, 0) === "apply" &&
-    profileSettingsWelcomePlan(payload24010, 999) === "upload" &&
+    // 2.40.11: carimbo local novo sem pendencia NAO sobrescreve
+    // o perfil (sessao com padrao nao apaga o PTT no Mouse 5);
+    // pendencia de confirmacao sobe; ack velho nao limpa nova
+    profileSettingsWelcomePlan(payload24010, 999) === "apply" &&
+    profileSettingsWelcomePlan(payload24010, 0, 555) === "upload" &&
+    profileSettingsWelcomePlan(null, 0, 555) === "upload" &&
+    settingsAckClearsDirty(555, 555) === true &&
+    settingsAckClearsDirty(555, 900) === true &&
+    settingsAckClearsDirty(555, 100) === false &&
+    settingsAckClearsDirty(0, 900) === false &&
     profileSettingsWelcomePlan({ values: {} }, 0) === "upload");
   check("2.40.10 tela preta assistindo recupera em degraus",
     blackScreenRecoveryPlan({ blackMs: 1000, sinceActionMs: 99999 }) === "none" &&
@@ -7909,6 +7918,23 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     app410.includes("o click que sobra do pointerdown no Assistir"));
   check("v2.40.10 novidades presentes",
     norm410("NOVIDADES.md").includes("## v2.40.10"));
+}
+
+// v2.40.11: opcao escolhida (PTT Mouse 5) nao se perde —
+// pendencia persistida + confirmacao do servidor + envio
+// velho nao sobrescreve o perfil
+{
+  const norm411 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const app411 = norm411("web/app.js");
+  check("v2.40.11 opcoes com pendencia e confirmacao",
+    app411.includes("fst-settings-dirty-at") &&
+    app411.includes('case "settings_saved"') &&
+    app411.includes("flushProfileSettingsSync()") &&
+    norm411("src/main.rs").includes('"settings_saved"') &&
+    norm411("src/main.rs").includes("clean_at < saved_at"));
+  check("v2.40.11 novidades presentes",
+    norm411("NOVIDADES.md").includes("## v2.40.11"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
