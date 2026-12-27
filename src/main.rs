@@ -6470,14 +6470,56 @@ fn profile_for_others(p: &Profile, is_self: bool) -> Profile {
     let mut p = p.clone();
     p.pin_hash = None; // hash do código pessoal nunca sai do servidor
     p.pin_first_allowed = false;
-    if !is_self {
-        p.settings = None; // opções são só da própria pessoa
-    }
+    // 2.40.12: opções NUNCA vão em perfil difundido — nem p/
+    // outra sessão com o mesmo apelido. Elas só saem no
+    // welcome/pin_updated/owner_ok da sessão que provou o
+    // código pessoal (ou a senha de dono).
+    p.settings = None;
     if p.status == "invisible" && !is_self {
         p.status = "offline".to_string();
         p.activity = String::new();
     }
     p
+}
+
+/// 2.40.12 (item 5): código pessoal para todo mundo, sem
+/// trancar a turma de uma vez. Quem ainda não tem código
+/// entra, conversa e usa a voz normalmente; só as OPÇÕES do
+/// perfil (PTT, volumes, tema…) ficam trancadas no servidor
+/// até definir o código — assim ninguém recebe nem sobrescreve
+/// as opções de um apelido só por digitar o nome dele. Dono
+/// provado pela senha de dono destrava as próprias opções
+/// mesmo sem código (recuperação continua no painel).
+fn profile_settings_unlocked(has_pin: bool, is_owner: bool) -> bool {
+    has_pin || is_owner
+}
+
+/// Nome de exibição do dono p/ o botão de diagnóstico (item 7):
+/// o dono mais recente conhecido, diferente de quem pede.
+/// owner_names guarda a chave canônica; o nome como a pessoa
+/// digita vem de known_users. Sem dono conhecido, None — o
+/// cliente oferece copiar/baixar em vez de chutar destino.
+fn diagnostic_owner_name(
+    data: &PersistedData,
+    exclude_name: &str,
+) -> Option<String> {
+    let exclude = profile_key(exclude_name);
+    for key in data.owner_names.iter().rev() {
+        if *key == exclude {
+            continue;
+        }
+        let display = data.known_users.values()
+            .filter(|u| profile_key(&u.name) == *key)
+            .max_by_key(|u| u.last_seen_at)
+            .map(|u| u.name.clone())
+            .or_else(|| sanitize_name(key));
+        if let Some(name) = display {
+            if profile_key(&name) != exclude {
+                return Some(name);
+            }
+        }
+    }
+    None
 }
 
 /// Registro do dono como cada um vê: dono recebe completo; moderador
@@ -24292,7 +24334,8 @@ async fn handle_event(
                  my_permissions, my_timeout, channel_access, notify_prefs,
                  role_needs, hist_meta, unread_chans, unread_dms,
                  mention_candidates, mention_role_id,
-                 profile_keys, known_light, dm_others) = {
+                 profile_keys, known_light, dm_others,
+                 diag_owner) = {
                 let data = state.data.lock().await;
                 let profile = data
                     .profiles
@@ -24426,7 +24469,19 @@ async fn handle_event(
                     messages,
                     pins,
                     pin_messages,
-                    profile_for_others(&profile, true),
+                    {
+                        // 2.40.12: sem codigo pessoal (e sem ser
+                        // dono provado), as opcoes do perfil nao
+                        // saem no welcome — entra normal, mas nao
+                        // recebe as escolhas do dono do apelido.
+                        let mut shown =
+                            profile_for_others(&profile, true);
+                        if profile_settings_unlocked(
+                            has_pin, s.is_owner) {
+                            shown.settings = profile.settings.clone();
+                        }
+                        shown
+                    },
                     my_dms,
                     bans,
                     owner_log,
@@ -24451,6 +24506,7 @@ async fn handle_event(
                     profile_keys,
                     known_light,
                     dm_others,
+                    diagnostic_owner_name(&data, &s.name),
                 )
             };
             // --- fora da trava global ---
@@ -24551,6 +24607,7 @@ async fn handle_event(
                     known,
                     dm_summaries(&lite, &s.name),
                     role_needs,
+                    diag_owner,
                 ),
                 hist_meta,
                 unread_json,
@@ -24859,6 +24916,12 @@ async fn handle_event(
             "user_roles": user_roles,
             "server": server_public,
             "has_pin": has_pin,
+            // 2.40.12 item 5: sem codigo, entra normal mas
+            // opcoes do perfil ficam trancadas ate definir
+            "pin_setup_needed": !profile_settings_unlocked(has_pin, s.is_owner),
+            "settings_locked": !profile_settings_unlocked(has_pin, s.is_owner),
+            // 2.40.12 item 7: destino do diagnostico (dono)
+            "owner_name": welcome_extra.7,
             // Etapa C (18): cargo com permissão sem código pessoal
             // = permissões suspensas até definir o código
             "role_needs_pin": welcome_extra.6,
@@ -27464,6 +27527,23 @@ async fn handle_event(
             }
             let before = data.profiles
                 .get(&profile_key(&s.name)).cloned();
+            // 2.40.12 item 5: sem codigo pessoal (e sem ser
+            // dono provado) nao grava opcao no perfil de
+            // ninguem — nem no proprio apelido ainda sem
+            // codigo. Sem settings_saved de proposito: a
+            // pendencia do cliente continua e sobe sozinha
+            // depois que a pessoa definir o codigo.
+            let has_pin = before.as_ref()
+                .map(|p| p.pin_hash.is_some()).unwrap_or(false);
+            if !profile_settings_unlocked(has_pin, s.is_owner) {
+                drop(data);
+                send_direct(state, &s.client_id, serde_json::json!({
+                    "event": "settings_locked",
+                    "pin_setup_needed": true,
+                    "message": "Defina seu código pessoal em Configurações → Meu perfil para salvar suas opções no perfil. Chat e voz continuam normais.",
+                }).to_string());
+                return true;
+            }
             if !identity_entry_allowed(
                     s.identity_persisted, s.is_owner,
                     before.is_some())
@@ -27661,7 +27741,7 @@ async fn handle_event(
             } else {
                 None
             };
-            {
+            let unlocked_settings = {
                 let mut data = state.data.lock().await;
                 // item 4: revogacao durante o Argon2 nao grava
                 // codigo atras dela
@@ -27708,6 +27788,13 @@ async fn handle_event(
                 }
                 let profile = data.profiles.entry(profile_key(&s.name)).or_default();
                 profile.pin_hash = new_hash;
+                // 2.40.12: definiu o codigo, as opcoes guardadas
+                // destravam nesta sessao (cliente aplica ou sobe
+                // a pendencia dele); removeu, voltam a trancar.
+                let unlocked = if profile_settings_unlocked(
+                    has_pin, s.is_owner) {
+                    profile.settings.clone()
+                } else { None };
                 // item 3: concessao consumida/cancelada junto
                 clear_pin_first_grant(&mut data, &s.name);
                 // item 1: push do apelido cai na troca/remocao do
@@ -27718,7 +27805,8 @@ async fn handle_event(
                 // item 4: quem trocou continua com ficha nova;
                 // as outras sessoes ficam com a impressao velha
                 refresh_session_record(state, s, &data);
-            }
+                unlocked
+            };
             // definiu código: permissões do cargo passam a valer já
             // nesta sessão (18) — presença atualizada p/ todo mundo
             refresh_presence_permissions(state).await;
@@ -27751,6 +27839,9 @@ async fn handle_event(
                     "event": "pin_updated",
                     "upload_session_token": upload_token,
                     "has_pin": has_pin,
+                    "settings_locked": !profile_settings_unlocked(has_pin, s.is_owner),
+                    "pin_setup_needed": !profile_settings_unlocked(has_pin, s.is_owner),
+                    "profile_settings": unlocked_settings,
                     "message": if has_pin {
                         "🔐 Código pessoal definido. A partir de agora, entrar com seu apelido pede o código."
                     } else {
@@ -27891,12 +27982,18 @@ async fn handle_event(
                                     state, s, &data);
                             }
                         }
-                        let (bans, owner_log, owner_pins) = {
+                        let (bans, owner_log, owner_pins,
+                             unlocked_settings) = {
                             let data = state.data.lock().await;
                             (
                                 data.bans.clone(),
                                 data.owner_log.clone(),
                                 pin_nicknames(&data),
+                                // 2.40.12: dono provado destrava as
+                                // proprias opcoes mesmo sem codigo
+                                data.profiles
+                                    .get(&profile_key(&s.name))
+                                    .and_then(|p| p.settings.clone()),
                             )
                         };
                         let upload_token = issue_upload_session_token(
@@ -27921,6 +28018,9 @@ async fn handle_event(
                                 "bans": bans,
                                 "owner_log": owner_log,
                                 "owner_pins": owner_pins,
+                                "settings_locked": false,
+                                "pin_setup_needed": false,
+                                "profile_settings": unlocked_settings,
                             })
                             .to_string(),
                         );
@@ -34293,12 +34393,36 @@ mod tests {
         let mut p = Profile::default();
         p.settings = Some(clean);
         assert!(profile_for_others(&p, false).settings.is_none());
-        assert!(profile_for_others(&p, true).settings.is_some());
+        // 2.40.12: nem sessao com o mesmo apelido recebe opcoes
+        // por perfil difundido; so welcome/pin/owner destravado
+        assert!(profile_for_others(&p, true).settings.is_none());
+        assert!(!profile_settings_unlocked(false, false));
+        assert!(profile_settings_unlocked(true, false));
+        assert!(profile_settings_unlocked(false, true));
         // data antigo sem o campo abre igual
         let old: Profile = serde_json::from_str(
             r#"{"avatar":null,"status":"online","activity":""}"#)
             .unwrap();
         assert!(old.settings.is_none());
+    }
+
+    #[test]
+    fn diagnostico_dono_mais_recente_sem_ser_eu() {
+        let mut data = PersistedData::default();
+        assert_eq!(diagnostic_owner_name(&data, "Bia"), None);
+        data.owner_names = vec!["rafa".into(), "bia".into()];
+        data.known_users.insert("rafa\nu1".into(), KnownUser {
+            name: "Rafa".into(), user_id: "u1".into(),
+            first_seen_at: 1, last_seen_at: 10,
+        });
+        data.known_users.insert("bia\nu2".into(), KnownUser {
+            name: "Bia".into(), user_id: "u2".into(),
+            first_seen_at: 1, last_seen_at: 20,
+        });
+        assert_eq!(diagnostic_owner_name(&data, "Caio").as_deref(),
+            Some("Bia"));
+        assert_eq!(diagnostic_owner_name(&data, "bia").as_deref(),
+            Some("Rafa"));
     }
 
     #[test]

@@ -61,9 +61,16 @@ const fstSessionStorage = makeSafeStorage("sessionStorage");
 // pelo welcome — no máximo 2 reconexões por minuto, p/ um defeito
 // determinístico não virar loop de reconexão.
 const clientErrorTimes = [];
+const recentClientErrors = []; // anel p/ diagnóstico (item 7)
 let clientErrorToastAt = 0;
 function reportClientError(where, err, opts = {}) {
   try { console.error("[FST]", where, err); } catch {}
+  try {
+    recentClientErrors.push(
+      new Date().toLocaleTimeString("pt-BR") + " " + where + ": " +
+      String((err && err.message) || err || "").slice(0, 240));
+    while (recentClientErrors.length > 20) recentClientErrors.shift();
+  } catch {}
   const now = Date.now();
   while (clientErrorTimes.length && now - clientErrorTimes[0] > 60000)
     clientErrorTimes.shift();
@@ -730,6 +737,10 @@ function flushProfileSettingsSync() {
   try {
     if (typeof state === "undefined" || !state.authed ||
         !state.name) return false;
+    // 2.40.12: sem codigo pessoal as opcoes nao sobem (o
+    // servidor tranca tambem); a pendencia fica guardada e
+    // sobe sozinha quando o codigo for definido.
+    if (state.settingsLocked) return false;
     return send({ event: "settings_update",
       settings: profileSettingsPayload(
         settings, settingsLocalUpdatedAt) });
@@ -4573,6 +4584,131 @@ function settingsAckClearsDirty(dirtyAt, ackUpdatedAt) {
   return Number(dirtyAt) > 0 &&
     (Number(ackUpdatedAt) || 0) >= Number(dirtyAt);
 }
+// 2.40.12 item 5: sem codigo pessoal (e sem ser dono provado)
+// a pessoa entra normal, mas as opcoes do perfil ficam
+// trancadas no servidor ate definir o codigo.
+function pinSetupPlan(hasPin, isOwner) {
+  const unlocked = !!hasPin || !!isOwner;
+  return { needed: !unlocked, settingsLocked: !unlocked };
+}
+// 2.40.12 item 7: diagnostico seguro. montarDiagnostico so
+// le campos nomeados (allowlist) — senha/codigo/token que
+// vierem a mais no objeto nunca entram no texto. E o texto
+// final ainda passa pela mascara (link de tunel, caminho com
+// nome do Windows, chave=valor sensivel, token comprido).
+function mascararDiagnostico(texto) {
+  let out = String(texto || "");
+  out = out.replace(/https?:\/\/\S+/gi, "[link removido]");
+  out = out.replace(/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:trycloudflare\.com|ngrok-free\.app|ngrok\.app|ngrok\.io)/gi,
+    "***.tunel");
+  out = out.replace(/([A-Za-z]:\\Users\\)[^\\/\s"']+/g, "$1***");
+  out = out.replace(/(\/home\/)[^/\s"']+/g, "$1***");
+  out = out.replace(/\b(senha|password|passwd|pin_code|pin|token|secret|device_secret|dono_senha|auth|credential|cookie|api_key|apikey|access_token)(\s*[:=]\s*)\S+/gi,
+    "$1$2***");
+  out = out.replace(/\bBearer\s+\S+/gi, "Bearer ***");
+  out = out.replace(/\b[A-Za-z0-9+/=_-]{48,}\b/g, "***");
+  return out;
+}
+function montarDiagnostico(dados) {
+  const d = dados && typeof dados === "object" ? dados : {};
+  const linha = (rotulo, valor) => {
+    if (valor === undefined || valor === null || valor === "")
+      return null;
+    const v = typeof valor === "boolean" ? (valor ? "sim" : "não")
+      : String(valor).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 300);
+    return rotulo + ": " + v;
+  };
+  const secoes = [
+    ["FST — diagnóstico", [
+      linha("Gerado em", d.geradoEm),
+      linha("Apelido", d.apelido),
+      linha("Versão do aplicativo", d.versaoApp),
+      linha("Versão do servidor", d.versaoServidor),
+      linha("Onde está rodando", d.ambiente),
+      linha("Navegador/sistema", d.navegador),
+      linha("Idioma/fuso", d.idiomaFuso),
+      linha("Tela/janela", d.tela),
+    ]],
+    ["Conexão e conta", [
+      linha("Conectado", d.conectado),
+      linha("Entrou no servidor", d.autenticado),
+      linha("É dono nesta sessão", d.ehDono),
+      linha("Tem código pessoal", d.temCodigo),
+      linha("Opções do perfil trancadas", d.opcoesTrancadas),
+      linha("Opções aguardando confirmação", d.opcoesPendentes),
+      linha("Ping (ms)", d.pingMs),
+      linha("Pessoas online", d.online),
+      linha("Armazenamento do aparelho bloqueado", d.storageBloqueado),
+    ]],
+    ["Voz e mídia", [
+      linha("Em sala de voz", d.emVoz),
+      linha("Microfone mutado", d.mutado),
+      linha("Ensordecido", d.ensordecido),
+      linha("Câmera ligada", d.camera),
+      linha("Transmitindo tela", d.telaCompartilhada),
+      linha("Pares de voz conectados", d.pares),
+      linha("Estados dos pares", d.estadosPares),
+      linha("Modo de entrada", d.modoEntrada),
+      linha("Tecla/botão do apertar-para-falar", d.teclaPtt),
+      linha("Supressão de ruído forte", d.ruidoForte),
+      linha("Sempre usar GPU", d.sempreGpu),
+      linha("Qualidade da tela", d.qualidadeTela),
+      linha("Tema", d.tema),
+    ]],
+  ];
+  const partes = [];
+  for (const [titulo, linhas] of secoes) {
+    const validas = linhas.filter(Boolean);
+    if (validas.length)
+      partes.push(titulo + "\n" + validas.join("\n"));
+  }
+  const erros = Array.isArray(d.erros) ? d.erros.slice(-10) : [];
+  if (erros.length) {
+    partes.push("Erros recentes neste aparelho\n" + erros.map((e) =>
+      "- " + String(e || "").replace(/[\u0000-\u001f\u007f]/g, " ")
+        .slice(0, 300)).join("\n"));
+  }
+  let log = typeof d.logApp === "string" ? d.logApp : "";
+  if (log) {
+    const linhasLog = log.split(/\r?\n/).filter((l) => l.trim())
+      .slice(-400);
+    log = linhasLog.join("\n");
+    if (log.length > 120000) log = log.slice(-120000);
+    partes.push("Log do aplicativo (cauda, já mascarado)\n" + log);
+  } else if (d.logIndisponivel) {
+    partes.push("Log do aplicativo\n" + String(d.logIndisponivel)
+      .slice(0, 200));
+  }
+  partes.push("Sem senhas, códigos pessoais, links de acesso nem " +
+    "conteúdo de mensagens neste diagnóstico.");
+  return mascararDiagnostico(partes.join("\n\n") + "\n");
+}
+function donoParaDiagnostico(info) {
+  const d = info && typeof info === "object" ? info : {};
+  if (d.isOwner) return "";
+  const me = String(d.me || "").toLowerCase();
+  const vale = (nome) => {
+    const n = String(nome || "").trim();
+    return n && n.toLowerCase() !== me ? n : "";
+  };
+  const users = Array.isArray(d.users) ? d.users : [];
+  for (const u of users) {
+    if (u && u.is_owner) {
+      const n = vale(u.name);
+      if (n) return n;
+    }
+  }
+  const doWelcome = vale(d.ownerName);
+  if (doWelcome) return doWelcome;
+  const conhecidos = d.knownOwnerNames instanceof Set
+    ? [...d.knownOwnerNames]
+    : Array.isArray(d.knownOwnerNames) ? d.knownOwnerNames : [];
+  for (const nome of conhecidos) {
+    const n = vale(nome);
+    if (n) return n;
+  }
+  return "";
+}
 function normalizeSettings(saved, defaults) {
   const d = defaults || {};
   const src = saved && typeof saved === "object" && !Array.isArray(saved)
@@ -5620,6 +5756,9 @@ const state = {
   senha: fstStorage.getItem("fst-senha") || fstSessionStorage.getItem("fst-senha") || "",
   pinCode: savedPinFor(savedPins, settings.nick), // código lembrado DESTE apelido (3)
   hasPin: false, // meu apelido tem código pessoal (welcome/pin_updated)
+  pinSetupNeeded: false, // 2.40.12: sem código, opções trancadas
+  settingsLocked: false,
+  ownerName: "", // dono p/ diagnóstico (welcome, item 7)
   senhaRequired: false,
   iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
   serverOffsetMs: 0, // server_time - Date.now()
@@ -8367,6 +8506,10 @@ function handleServerEvent(msg) {
       if (Array.isArray(msg.owner_log)) state.ownerLog = normalizeOwnerLog(msg.owner_log);
       if (Array.isArray(msg.owner_pins)) state.ownerPins = msg.owner_pins.map(String);
       state.hasPin = !!msg.has_pin;
+      state.pinSetupNeeded = !!msg.pin_setup_needed;
+      state.settingsLocked = !!msg.settings_locked;
+      if (typeof msg.owner_name === "string" && msg.owner_name)
+        state.ownerName = msg.owner_name;
       state.profile = msg.profile || null;
       applyProfileSettingsFromWelcome(state.profile);
       state.dms = msg.dms || {};
@@ -8438,6 +8581,11 @@ function handleServerEvent(msg) {
       if (msg.server_time_ms) state.serverOffsetMs = msg.server_time_ms - Date.now();
       $("nick-modal").classList.add("hidden");
       updateMyPanel();
+      updatePinSettingsUi();
+      if (state.pinSetupNeeded && !pinPromptShown) {
+        pinPromptShown = true;
+        toast("🔐 Defina seu código pessoal em Configurações → Meu perfil: sem ele, suas opções (apertar-para-falar, volumes, tema) não salvam no perfil. Chat e voz funcionam normal.", 10000);
+      }
       setConnStatus(true, "● conectado");
       if (!channelById(state.currentChannel) || channelById(state.currentChannel).type !== "text") {
         const firstText = state.channels.find((c) => c.type === "text");
@@ -8728,6 +8876,8 @@ function handleServerEvent(msg) {
     case "pin_updated":
       refreshUploadSession(msg.upload_session_token);
       state.hasPin = !!msg.has_pin;
+      state.pinSetupNeeded = !!msg.pin_setup_needed;
+      state.settingsLocked = !!msg.settings_locked;
       if (pendingPinUpdate !== null) {
         finishPinUpdate(true); // confirmação chegou: agora sim grava
       } else if (!state.hasPin) {
@@ -8736,6 +8886,15 @@ function handleServerEvent(msg) {
         saveLoginNoApp({ pin: "" }); // 2.40.7: idem no app
       }
       updatePinSettingsUi();
+      // 2.40.12: definiu o codigo, opcoes destravam — aplica
+      // as guardadas ou sobe a pendencia deste aparelho
+      if (!state.settingsLocked) {
+        pinPromptShown = false;
+        if (msg.profile_settings)
+          applyProfileSettingsFromWelcome(
+            { settings: msg.profile_settings });
+        else flushProfileSettingsSync();
+      }
       if (msg.message) toast(msg.message, 6000);
       break;
     case "ice_servers_updated":
@@ -9140,6 +9299,19 @@ function handleServerEvent(msg) {
       applyChannelLimitsUi(); // limite/bitrate/permissões novos valem já
       break;
     }
+    case "settings_locked": {
+      // 2.40.12: servidor nao gravou (sem codigo pessoal);
+      // pendencia continua guardada neste aparelho
+      state.pinSetupNeeded = true;
+      state.settingsLocked = true;
+      updatePinSettingsUi();
+      if (!pinPromptShown) {
+        pinPromptShown = true;
+        toast(msg.message ||
+          "Defina seu código pessoal para salvar suas opções no perfil.", 9000);
+      }
+      break;
+    }
     case "settings_saved": {
       // 2.40.11: servidor confirmou as opcoes no perfil
       if (settingsAckClearsDirty(settingsProfileDirtyAt,
@@ -9362,11 +9534,17 @@ function handleServerEvent(msg) {
         if (donoField) donoField.value = "";
       }
       state.isOwner = true;
+      state.pinSetupNeeded = false;
+      state.settingsLocked = false;
       renderSoundboard(); // mostra adicionar/remover som proprio
       state.myPermissions = PERMISSION_DEFS.map(([id]) => id);
       if (Array.isArray(msg.bans)) state.bans = normalizeBans(msg.bans);
       if (Array.isArray(msg.owner_log)) state.ownerLog = normalizeOwnerLog(msg.owner_log);
       if (Array.isArray(msg.owner_pins)) state.ownerPins = msg.owner_pins.map(String);
+      if (msg.profile_settings)
+        applyProfileSettingsFromWelcome(
+          { settings: msg.profile_settings });
+      else flushProfileSettingsSync();
       toast("👑 Você entrou como dono do servidor.");
       updateAdminVisibility();
       updateOwnerSettingsUi();
@@ -15526,7 +15704,8 @@ function renderAdminPeople(snap) {
       p.online ? `<span class="admin-tag on">online</span>` : `<span class="admin-tag">offline</span>`,
       personRole ? `<span class="admin-tag"${validRoleColor(personRole.color) ? ` data-role-color-src="${escapeHtml(personRole.color)}" data-role-color-mode="color-border" style="color:${readableRoleColor(personRole.color)};border:1px solid ${readableRoleColor(personRole.color)}"` : ""}>${escapeHtml(personRole.name)}</span>` : "",
       p.is_owner ? `<span class="admin-tag">👑 dono</span>` : "",
-      p.has_pin ? `<span class="admin-tag">🔐 código</span>` : "",
+      p.has_pin ? `<span class="admin-tag">🔐 código</span>`
+        : `<span class="admin-tag bad">🔓 sem código</span>`,
       p.banned ? `<span class="admin-tag bad">banido</span>` : "",
       p.kicked_until_ms ? `<span class="admin-tag bad">expulso até ${escapeHtml(fmtOwnerWhen(p.kicked_until_ms))}</span>` : "",
       p.server_muted ? `<span class="admin-tag bad">${icon("crown", "ic-inline")} mutado pelo dono</span>` : "",
@@ -16266,6 +16445,7 @@ async function submitAdminPassword(kind, remove) {
 // nada e destrava os botões. Idem o código digitado na entrada:
 // só grava após o welcome (pendingLoginPin).
 let pendingPinUpdate = null; // código aguardando confirmação ("" = remover)
+let pinPromptShown = false; // aviso do código: uma vez por abertura
 let pendingPinTimer = null;
 let pendingLoginPin = null;
 let pinInputEdited = false; // campo do código mexido à mão (item 3)
@@ -16288,8 +16468,8 @@ function updatePinSettingsUi() {
   const status = $("pin-status");
   if (!status) return;
   status.textContent = state.hasPin
-    ? "🔐 Seu apelido tem código pessoal: entrar com ele pede o código (lembrado neste navegador/app). Para trocar ou remover, digite o código atual."
-    : "🔓 Seu apelido não tem código pessoal: quem tiver a senha do servidor pode entrar com ele e ler suas mensagens diretas.";
+    ? "🔐 Seu apelido tem código pessoal: entrar com ele pede o código (lembrado neste navegador/app). Suas opções salvam no seu perfil. Para trocar ou remover, digite o código atual."
+    : "🔓 Seu apelido ainda não tem código pessoal — defina um agora: sem ele, suas opções (apertar-para-falar, volumes, tema) ficam só neste aparelho e não salvam no perfil, e quem tiver a senha do servidor pode entrar com seu apelido. Chat e voz continuam normais. Esqueceu um dia? O dono remove em Configurações → Dono do servidor.";
   $("pin-current-row").classList.toggle("hidden", !state.hasPin);
   $("set-pin-remove").classList.toggle("hidden", !state.hasPin);
   $("set-pin-save").textContent = pendingPinUpdate !== null
@@ -20446,6 +20626,206 @@ async function preencherSobre() {
 }
 
 
+
+// 2.40.12 item 7: diagnostico de um clique (Sobre). Junta
+// versoes, conexao, voz, opcoes relevantes, erros recentes e
+// a cauda do log do aplicativo — allowlist em
+// montarDiagnostico, sem senhas/codigos/links/conteudo.
+let diagnosticBusy = false;
+async function gerarDiagnostico() {
+  let versaoApp = "navegador (sem aplicativo)";
+  let logApp = "";
+  let logIndisponivel = "";
+  const inv = window.__TAURI__ && window.__TAURI__.core &&
+    window.__TAURI__.core.invoke;
+  if (inv) {
+    try {
+      const v = window.__TAURI__.app &&
+        await window.__TAURI__.app.getVersion();
+      if (v) versaoApp = "v" + v;
+    } catch {}
+    try {
+      logApp = String(await inv("ler_log_diagnostico") || "");
+      if (!logApp)
+        logIndisponivel = "log do aplicativo vazio ou indisponível";
+    } catch {
+      logIndisponivel =
+        "não consegui ler o log do aplicativo nesta versão";
+    }
+  } else {
+    logIndisponivel = "indisponível no navegador (só no aplicativo)";
+  }
+  let versaoServidor = "desconhecida";
+  try {
+    const { data: j } = await fetchJsonComPrazo(
+      "/api/health", { cache: "no-store" }, "health");
+    if (j.version) versaoServidor = "v" + j.version;
+  } catch {}
+  const estados = {};
+  try {
+    for (const peer of voice.peers.values()) {
+      const st = peer && peer.pc
+        ? (peer.pc.connectionState || peer.pc.iceConnectionState || "?")
+        : "?";
+      estados[st] = (estados[st] || 0) + 1;
+    }
+  } catch {}
+  const texto = montarDiagnostico({
+    geradoEm: new Date().toLocaleString("pt-BR"),
+    apelido: state.name || settings.nick || "",
+    versaoApp, versaoServidor,
+    ambiente: inv ? "aplicativo de PC" : "navegador",
+    navegador: navigator.userAgent || "",
+    idiomaFuso: (navigator.language || "") + " / " +
+      (Intl.DateTimeFormat().resolvedOptions().timeZone || ""),
+    tela: (window.screen ? window.screen.width + "x" +
+      window.screen.height : "") + " janela " +
+      window.innerWidth + "x" + window.innerHeight,
+    conectado: !!state.connected,
+    autenticado: !!state.authed,
+    ehDono: !!state.isOwner,
+    temCodigo: !!state.hasPin,
+    opcoesTrancadas: !!state.settingsLocked,
+    opcoesPendentes: settingsProfileDirtyAt > 0,
+    pingMs: state.pingMs != null ? Math.round(state.pingMs) : "",
+    online: (state.users || []).length,
+    storageBloqueado: !!storageBlocked,
+    emVoz: !!voice.channelId,
+    mutado: !!(voice.muted || voice.serverMuted),
+    ensordecido: !!(voice.deafened || voice.serverDeafened),
+    camera: !!voice.camStream,
+    telaCompartilhada: !!voice.screenStream,
+    pares: voice.peers ? voice.peers.size : 0,
+    estadosPares: Object.entries(estados)
+      .map(([k, v]) => k + "=" + v).join(", "),
+    modoEntrada: settings.mode === "ptt"
+      ? "apertar-para-falar" : "atividade de voz",
+    teclaPtt: settings.pttLabel || settings.pttCode || "",
+    ruidoForte: !!settings.noiseStrong,
+    sempreGpu: !!settings.alwaysGpu,
+    qualidadeTela: settings.screenQuality || "",
+    tema: settings.theme || "",
+    erros: recentClientErrors.slice(),
+    logApp, logIndisponivel,
+  });
+  return { texto, versaoApp, versaoServidor };
+}
+function diagnosticFileName() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return "fst-diagnostico-" + d.getFullYear() + p(d.getMonth() + 1) +
+    p(d.getDate()) + "-" + p(d.getHours()) + p(d.getMinutes()) + ".txt";
+}
+async function diagnosticAction(kind, statusEl, previewEl) {
+  if (diagnosticBusy) return;
+  diagnosticBusy = true;
+  const setStatus = (t) => { if (statusEl) statusEl.textContent = t; };
+  try {
+    setStatus("Gerando diagnóstico…");
+    const { texto, versaoApp, versaoServidor } =
+      await gerarDiagnostico();
+    if (previewEl) {
+      previewEl.value = texto;
+      previewEl.classList.remove("hidden");
+    }
+    if (kind === "copy") {
+      await copyMessageText(texto);
+      setStatus("Diagnóstico copiado — cole onde o Rafael pedir.");
+      return;
+    }
+    if (kind === "download") {
+      try {
+        const invoke = window.__TAURI__ && window.__TAURI__.core &&
+          window.__TAURI__.core.invoke;
+        if (invoke) await invoke("registrar_gesto_usuario", {
+          intencaoDownload: true, longa: true,
+        }).catch(() => {});
+      } catch {}
+      const url = URL.createObjectURL(
+        new Blob([texto], { type: "text/plain;charset=utf-8" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = diagnosticFileName();
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      setStatus("Diagnóstico baixado em .txt.");
+      return;
+    }
+    // enviar: DM com anexo .txt para o dono
+    const dono = donoParaDiagnostico({
+      users: state.users,
+      knownOwnerNames: state.knownOwnerNames,
+      ownerName: state.ownerName,
+      me: state.name,
+      isOwner: state.isOwner,
+    });
+    if (state.isOwner) {
+      setStatus("Você é o dono — copie ou baixe o diagnóstico.");
+      return;
+    }
+    if (!dono) {
+      setStatus("Não identifiquei o dono ainda nesta sessão — copie ou baixe e mande para o Rafael.");
+      return;
+    }
+    if (!state.authed) {
+      setStatus("Você ainda não entrou — aguarde a conexão ou copie/baixe.");
+      return;
+    }
+    if (state.rulesPending) {
+      setStatus("Aceite as regras do servidor para enviar, ou copie/baixe.");
+      return;
+    }
+    const ok = await askConfirm(
+      "Enviar o diagnóstico para " + dono + " por mensagem direta?\n\n" +
+      "Vai um arquivo .txt com versões, conexão, voz, opções, " +
+      "erros recentes e a cauda do log do aplicativo.\n" +
+      "Sem senhas, códigos pessoais, links de acesso nem " +
+      "conteúdo de mensagens. A prévia acima é o texto exato.");
+    if (!ok) { setStatus("Envio cancelado."); return; }
+    setStatus("Enviando diagnóstico para " + dono + "…");
+    const blob = new Blob([texto],
+      { type: "text/plain;charset=utf-8" });
+    const up = await uploadBlob(
+      blob, diagnosticFileName(), false, "", undefined, dono);
+    const content = "🩺 Diagnóstico de " + (state.name || "alguém") +
+      " (app " + versaoApp + ", servidor " + versaoServidor +
+      ") — sem senhas/códigos.";
+    const clientMsgId = newClientMsgId();
+    const payload = { event: "dm_message", to: dono, content,
+      attachment_id: up.id, client_msg_id: clientMsgId };
+    const sent = send(payload);
+    trackAttachmentSend({
+      id: clientMsgId, payload, destKey: "dm:" + dono.toLowerCase(),
+      content, name: diagnosticFileName(),
+      state: sent ? "sent" : "queued", at: Date.now(),
+    });
+    registerPendingSend(clientMsgId, "dm:" + dono.toLowerCase(),
+      content);
+    if (!sent) {
+      setStatus("O arquivo subiu, mas a conexão caiu — o envio retoma sozinho ao reconectar.");
+      return;
+    }
+    setStatus("Diagnóstico enviado para " + dono + " — aguardando confirmação…");
+    const started = Date.now();
+    const timer = setInterval(() => {
+      if (ackedSends.has(clientMsgId)) {
+        clearInterval(timer);
+        setStatus("✅ Diagnóstico entregue para " + dono + ".");
+      } else if (Date.now() - started > 20000) {
+        clearInterval(timer);
+        setStatus("Enviei, mas a confirmação demorou — confira a DM com " + dono + " antes de enviar de novo.");
+      }
+    }, 500);
+  } catch (e) {
+    setStatus("Não consegui: " + (e && e.message ? e.message : e) +
+      " — copie ou baixe o diagnóstico.");
+  } finally {
+    diagnosticBusy = false;
+  }
+}
+
 // Pílula "Mais opções abaixo" (2.9.1): aparece enquanto a área de
 // conteúdo tiver coisa escondida embaixo e some ao chegar no fim.
 // Clicar desce quase uma tela. Usada nas Configurações e no admin.
@@ -20640,9 +21020,26 @@ function montarNavConfiguracoesInner(scroll) {
           <a class="btn-small" style="text-decoration:none" target="_blank" rel="noopener"
              href="https://github.com/rafaelfelippepc-star/fst-discord/releases">Ver versões no GitHub</a>
         </div>
-        <p class="set-sub" id="about-update-status"></p>`;
+        <p class="set-sub" id="about-update-status"></p>
+        <p class="set-label">Diagnóstico para o Rafael</p>
+        <p class="set-sub">Um clique junta versões, conexão, voz, opções, erros recentes e a cauda do log do aplicativo — sem senhas, códigos pessoais, links de acesso nem conteúdo de mensagens. A prévia mostra o texto exato antes de enviar.</p>
+        <div class="set-test">
+          <button class="btn-small" id="about-diag-send">🩺 Enviar diagnóstico para o Rafael</button>
+          <button class="btn-small" id="about-diag-copy">Copiar</button>
+          <button class="btn-small" id="about-diag-download">Baixar .txt</button>
+        </div>
+        <p class="set-sub" id="about-diag-status"></p>
+        <textarea id="about-diag-preview" class="hidden" readonly rows="8" style="width:100%" aria-label="Prévia do diagnóstico"></textarea>`;
       painel.appendChild(div);
       const checkBtn = div.querySelector("#about-check-update");
+      const diagStatus = div.querySelector("#about-diag-status");
+      const diagPreview = div.querySelector("#about-diag-preview");
+      div.querySelector("#about-diag-send").addEventListener(
+        "click", () => diagnosticAction("send", diagStatus, diagPreview));
+      div.querySelector("#about-diag-copy").addEventListener(
+        "click", () => diagnosticAction("copy", diagStatus, diagPreview));
+      div.querySelector("#about-diag-download").addEventListener(
+        "click", () => diagnosticAction("download", diagStatus, diagPreview));
       checkBtn.addEventListener("click", async () => {
         if (checkBtn.disabled) return; // já verificando: não empilha janela
         const st = div.querySelector("#about-update-status");

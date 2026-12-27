@@ -88,7 +88,7 @@ const api = new Function(
   " rulesLiveDecision, voiceJoinRefusal, dmCallRefusal," +
   " restoreDestPlan, tooltipPlacement, pickTopModal," +
   " removedChannelIds, normalizeScreenQuality, typingLabel," +
-  " normalizeSettings, profileSettingsPayload, profileSettingsWelcomePlan, settingsAckClearsDirty, blackScreenRecoveryPlan, voiceJoinRefusalMatches, dmCallRingingPlan," +
+  " normalizeSettings, profileSettingsPayload, profileSettingsWelcomePlan, settingsAckClearsDirty, pinSetupPlan, mascararDiagnostico, montarDiagnostico, donoParaDiagnostico, blackScreenRecoveryPlan, voiceJoinRefusalMatches, dmCallRingingPlan," +
   " classifyRemoteVideoStreams, screenQualityEffective, offerDecision, pendingWatchRecoveryPlan, gpuCodecOrder," +
   " signalQueuePlan, enterAttemptAllowed, enterClickPlan, trimUrlTail," +
   " requestNotificationPermissionSafe, safeMediaUrl, fullscreenPlan," +
@@ -184,7 +184,7 @@ const { classifyQuality, qualityTitle, summarizeStats, shortcutConflict,
   rulesLiveDecision, voiceJoinRefusal, dmCallRefusal,
   restoreDestPlan, tooltipPlacement, pickTopModal,
   removedChannelIds, normalizeScreenQuality, typingLabel,
-  normalizeSettings, profileSettingsPayload, profileSettingsWelcomePlan, settingsAckClearsDirty, blackScreenRecoveryPlan, voiceJoinRefusalMatches, dmCallRingingPlan,
+  normalizeSettings, profileSettingsPayload, profileSettingsWelcomePlan, settingsAckClearsDirty, pinSetupPlan, mascararDiagnostico, montarDiagnostico, donoParaDiagnostico, blackScreenRecoveryPlan, voiceJoinRefusalMatches, dmCallRingingPlan,
   classifyRemoteVideoStreams, screenQualityEffective,
   offerDecision, pendingWatchRecoveryPlan, gpuCodecOrder,
   signalQueuePlan, enterAttemptAllowed, enterClickPlan, trimUrlTail,
@@ -7935,6 +7935,79 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     norm411("src/main.rs").includes("clean_at < saved_at"));
   check("v2.40.11 novidades presentes",
     norm411("NOVIDADES.md").includes("## v2.40.11"));
+}
+
+// v2.40.12 itens 5+7: codigo pessoal p/ todo mundo (opcoes
+// trancadas sem codigo, sem barrar entrada) + diagnostico
+// seguro de um clique
+{
+  const norm412 = (f) => fs.readFileSync(path.join(dir, f), "utf8")
+    .replace(/\r\n/g, "\n");
+  const app412 = norm412("web/app.js");
+  const srv412 = norm412("src/main.rs");
+  const desk412 = norm412("desktop/src-tauri/src/main.rs");
+  check("v2.40.12 plano codigo pessoal/opcoes trancadas",
+    pinSetupPlan(false, false).needed === true &&
+    pinSetupPlan(false, false).settingsLocked === true &&
+    pinSetupPlan(true, false).needed === false &&
+    pinSetupPlan(false, true).needed === false &&
+    app412.includes('case "settings_locked"') &&
+    app412.includes("state.settingsLocked") &&
+    srv412.includes("profile_settings_unlocked") &&
+    srv412.includes('"pin_setup_needed"') &&
+    srv412.includes('"settings_locked"'));
+  const diag = montarDiagnostico({
+    geradoEm: "27/12/2026 12:00", apelido: "Bia",
+    versaoApp: "v2.40.12", versaoServidor: "v2.40.12",
+    ambiente: "aplicativo de PC", conectado: true,
+    autenticado: true, temCodigo: true, opcoesTrancadas: false,
+    emVoz: true, pares: 2, estadosPares: "connected=2",
+    modoEntrada: "apertar-para-falar", teclaPtt: "Mouse 5",
+    erros: ["falhou senha=segredo123 em https://abc.trycloudflare.com/x"],
+    logApp: "linha ok\ncapability https://palavra.trycloudflare.com C:\\Users\\bia\\Downloads",
+    // plantados: allowlist nao pode deixar passar
+    senha: "segredo123", pinCode: "meucodigo", donoSenha: "dono123",
+    deviceSecret: "tokensecreto", iceServers: "turn:u:p@host",
+    micId: "mic-secreto",
+  });
+  check("v2.40.12 diagnostico allowlist sem segredos",
+    diag.includes("Apelido: Bia") &&
+    diag.includes("Mouse 5") &&
+    diag.includes("linha ok") &&
+    !diag.includes("segredo123") &&
+    !diag.includes("meucodigo") &&
+    !diag.includes("dono123") &&
+    !diag.includes("tokensecreto") &&
+    !diag.includes("turn:u:p") &&
+    !diag.includes("mic-secreto") &&
+    !diag.includes("trycloudflare.com/x") &&
+    !diag.includes("palavra") &&
+    !diag.includes("\\bia\\"));
+  check("v2.40.12 mascara diagnostico",
+    !mascararDiagnostico("token=abc123 Bearer xyz789").includes("abc123") &&
+    !mascararDiagnostico("token=abc123 Bearer xyz789").includes("xyz789") &&
+    mascararDiagnostico("versao v2.40.12 ok").includes("v2.40.12"));
+  check("v2.40.12 destino diagnostico dono",
+    donoParaDiagnostico({ users: [{ name: "Rafa", is_owner: true }],
+      me: "Bia", isOwner: false }) === "Rafa" &&
+    donoParaDiagnostico({ users: [], ownerName: "Rafa",
+      me: "Bia", isOwner: false }) === "Rafa" &&
+    donoParaDiagnostico({ users: [{ name: "Rafa", is_owner: true }],
+      me: "Rafa", isOwner: true }) === "" &&
+    donoParaDiagnostico({ users: [], me: "Bia",
+      isOwner: false }) === "");
+  check("v2.40.12 botoes diagnostico + log desktop",
+    app412.includes('id="about-diag-send"') &&
+    app412.includes('id="about-diag-copy"') &&
+    app412.includes('id="about-diag-download"') &&
+    app412.includes("ler_log_diagnostico") &&
+    desk412.includes("fn ler_cauda_log_dir") &&
+    desk412.includes("allow-ler-log-diagnostico") &&
+    norm412("desktop/src-tauri/build.rs")
+      .includes('"ler_log_diagnostico"') &&
+    srv412.includes('"owner_name"'));
+  check("v2.40.12 novidades presentes",
+    norm412("NOVIDADES.md").includes("## v2.40.12"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

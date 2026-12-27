@@ -1075,6 +1075,86 @@ fn log_diag(app: &AppHandle, msg: &str) {
     escrever_log_dir(&dir, &linha);
 }
 
+/// 2.40.12 item 7: cauda do log p/ o diagnostico de um
+/// clique. Le no maximo os ultimos ~96 KB (completando com
+/// o .1 se o atual for curto), nunca segue symlink plantado
+/// e reaplica sanitizar+mascarar linha a linha — o log ja
+/// nasce mascarado, isto e defesa em profundidade p/ linha
+/// antiga/de outra versao. Ausente/ilegivel = vazio.
+fn ler_cauda_log_dir(dir: &std::path::Path) -> String {
+    const TETO_BYTES: usize = 96 * 1024;
+    const TETO_LINHAS: usize = 400;
+    let ler_cauda = |nome: &str, teto: usize| -> Vec<u8> {
+        let caminho = dir.join(nome);
+        if std::fs::symlink_metadata(&caminho)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Vec::new();
+        }
+        let Ok(mut arquivo) = std::fs::File::open(&caminho) else {
+            return Vec::new();
+        };
+        use std::io::{Read, Seek, SeekFrom};
+        let tamanho = arquivo.metadata().map(|m| m.len()).unwrap_or(0);
+        let inicio = tamanho.saturating_sub(teto as u64);
+        if arquivo.seek(SeekFrom::Start(inicio)).is_err() {
+            return Vec::new();
+        }
+        let mut bytes = Vec::new();
+        let _ = arquivo.take(teto as u64).read_to_end(&mut bytes);
+        bytes
+    };
+    let atual = ler_cauda("fst-desktop.log", TETO_BYTES);
+    let mut bytes = if atual.len() < TETO_BYTES {
+        let mut junto = ler_cauda(
+            "fst-desktop.log.1", TETO_BYTES - atual.len());
+        junto.extend_from_slice(&atual);
+        junto
+    } else {
+        atual
+    };
+    if bytes.len() > TETO_BYTES {
+        bytes.drain(..bytes.len() - TETO_BYTES);
+    }
+    let texto = String::from_utf8_lossy(&bytes);
+    let linhas: Vec<String> = texto.lines()
+        .map(|l| mascarar_log(&sanitizar_log(l)))
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let inicio = linhas.len().saturating_sub(TETO_LINHAS);
+    linhas[inicio..].join("\n")
+}
+
+/// Pagina do servidor salvo pede a cauda do log p/ montar o
+/// diagnostico (item 7). Mesma trava dos outros comandos da
+/// pagina: janela principal + origem exata do servidor salvo
+/// + capability dinamica. Rate curto p/ nao virar leitura em
+/// rajada.
+#[tauri::command]
+async fn ler_log_diagnostico(
+    app: AppHandle,
+    window: WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    pagina_do_servidor_salvo(&app, &window, &request)?;
+    if !comando_rate_ok("ler_log_diagnostico", 3000) {
+        return Err(
+            "diagnostico pedido rapido demais; tente de novo".into());
+    }
+    let dir = app.path().app_config_dir()
+        .map_err(|e| format!("pasta de configuracao indisponivel: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        // Segura a trava do log p/ nao ler no meio de uma
+        // escrita/rotacao.
+        let _trava = LOG_TRAVA.lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ler_cauda_log_dir(&dir)
+    })
+    .await
+    .map_err(|e| format!("ler log do diagnostico falhou: {e}"))
+}
+
 /// Args de abertura p/ o log (pos-2.37.0 item 37): so as
 /// flags conhecidas do app vao inteiras; qualquer outro arg
 /// (caminho, --chave=valor, token colado por engano) vira
@@ -5886,6 +5966,7 @@ fn registrar_capability_servidor(app: &AppHandle, url: &tauri::Url) {
             .permission("allow-registrar-gesto-usuario")
             .permission("allow-get-login-salvo")
             .permission("allow-save-login-salvo")
+            .permission("allow-ler-log-diagnostico")
             .permission("core:app:allow-version");
         // Ultima defesa (2.35.2): mesmo validado, panic do
         // Tauri aqui nao derruba o app; a origem entra na
@@ -6208,7 +6289,7 @@ fn custo_comando_ipc(comando: &str) -> f64 {
         | "confirmar_ptt_pagina" | "registrar_gesto_usuario" => 1.0,
         "suspender_atalhos_globais" | "avisar_bandeja" => 2.0,
         "set_global_shortcuts" | "set_game_presence"
-        | "save_login_salvo" => 3.0,
+        | "save_login_salvo" | "ler_log_diagnostico" => 3.0,
         "verificar_atualizacao_agora" => 10.0,
         "save_config" | "connect" => 20.0,
         _ => 5.0,
@@ -15193,7 +15274,8 @@ fn main() {
                 confirmar_ptt_pagina,
                 registrar_gesto_usuario,
                 get_login_salvo,
-                save_login_salvo
+                save_login_salvo,
+                ler_log_diagnostico
             ];
             move |invoke| {
                 // 2.40.0 item 9: sem token do frame
@@ -16938,6 +17020,33 @@ mod testes {
             "destino C:\\Users\\rafael\\Downloads\\foto.png");
         assert!(!normal.contains("rafael"));
         assert!(normal.contains("Downloads"));
+    }
+
+    #[test]
+    fn v24012_cauda_log_diagnostico_mascarada_com_teto() {
+        let dir = std::env::temp_dir().join(format!(
+            "fst-diag-log-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos()).unwrap_or(0)));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Ausente = vazio, sem erro.
+        assert_eq!(ler_cauda_log_dir(&dir), "");
+        std::fs::write(dir.join("fst-desktop.log.1"),
+            "linha antiga\n").unwrap();
+        let mut atual = String::new();
+        for i in 0..600 {
+            atual.push_str(&format!(
+                "linha {i} https://segredo-{i}.trycloudflare.com\n"));
+        }
+        std::fs::write(dir.join("fst-desktop.log"), atual).unwrap();
+        let cauda = ler_cauda_log_dir(&dir);
+        assert!(!cauda.contains("segredo-"));
+        assert!(cauda.contains("***.trycloudflare.com"));
+        assert!(cauda.lines().count() <= 400);
+        assert!(cauda.contains("linha 599"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

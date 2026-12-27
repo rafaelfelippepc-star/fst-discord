@@ -6,6 +6,23 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.12
+
+- Código pessoal para todo mundo, sem trancar ninguém de
+  uma vez: quem ainda não tem código entra, conversa e usa
+  a voz normalmente, mas as opções do perfil (apertar-para-
+  falar, volumes, tema…) só salvam no servidor depois de
+  definir o código em Configurações → Meu perfil. Assim
+  ninguém recebe nem apaga as opções de outra pessoa só por
+  digitar o apelido dela. Quem esquecer o código pede para
+  o dono remover no painel, como antes.
+- Botão de diagnóstico em Configurações → Sobre: um clique
+  junta versões, conexão, voz, opções, erros recentes e a
+  cauda do log do aplicativo, mostra a prévia e envia para
+  o Rafael por mensagem direta — ou copia/baixa em .txt.
+  Sem senhas, códigos pessoais, links de acesso nem
+  conteúdo de mensagens.
+
 ## v2.40.11
 
 - A opção que você escolhe fica salva no seu perfil de

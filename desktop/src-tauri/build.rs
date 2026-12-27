@@ -15,6 +15,7 @@ fn main() {
                 "registrar_gesto_usuario",
                 "get_login_salvo",
                 "save_login_salvo",
+                "ler_log_diagnostico",
             ]),
         ),
     )

@@ -442,13 +442,14 @@ check("senha de dono errada no hello nao vira dono (mas entra)", !!wR && wR.is_o
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC", "base64") // PNG 1x1 válido (Etapa C 83);
 const JPG = Buffer.from("/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AvwH/2Q==", "base64"); // JPEG 1x1 válido (Etapa C 83)
 async function doUpload(pathname, { name = "Rafa", userId = "user-r", filename, type, body,
-    deviceSecret = wR?.device_secret || "" }) {
+    deviceSecret = wR?.device_secret || "", pinCode = "" }) {
   const r = await fetchT(`http://127.0.0.1:3202${pathname}`, {
     method: "POST",
     headers: {
       "X-FST-Name": encodeURIComponent(name),
       "X-FST-User-Id": userId,
       "X-FST-Device-Secret": deviceSecret,
+      "X-FST-Pin": encodeURIComponent(pinCode),
       "X-FST-Filename": encodeURIComponent(filename),
       "Content-Type": type,
     },
@@ -531,14 +532,40 @@ await settle(200);
 // 2.40.10: opcoes escolhidas ficam no perfil do servidor e
 // voltam no welcome de uma sessao nova (link novo), sem vazar
 // p/ os outros
+// 2.40.12 item 5: sem codigo pessoal entra normal, mas as
+// opcoes do perfil ficam trancadas (nao grava, sem ack)
+check("2.40.12 welcome sem codigo pede codigo e tranca opcoes",
+  wR?.pin_setup_needed === true && wR?.settings_locked === true &&
+  !wR?.profile?.settings, JSON.stringify(wR?.profile || null));
+R.clear();
 R.send({ event: "settings_update", settings: { v: 1, updated_at: 123,
   values: { mode: "ptt", pttCode: "F9", pttLabel: "F9",
     soundboardVolume: 35, nick: "outro", senha: "nunca" } } });
+const locked412 = await R.waitFor(m => m.event === "settings_locked");
+check("2.40.12 sem codigo nao grava opcoes no perfil",
+  !!locked412 && locked412.pin_setup_needed === true &&
+  !R.msgs.some(m => m.event === "settings_saved"),
+  JSON.stringify(locked412));
+// definiu o codigo: destrava e a mesma escolha sobe
+R.clear();
+R.send({ event: "pin_update", current_code: "", new_code: "rafa123" });
+const pin412 = await R.waitFor(m => m.event === "pin_updated");
+check("2.40.12 definir codigo destrava opcoes",
+  pin412?.has_pin === true && pin412?.settings_locked === false,
+  JSON.stringify(pin412));
+R.clear();
+R.send({ event: "settings_update", settings: { v: 1, updated_at: 123,
+  values: { mode: "ptt", pttCode: "F9", pttLabel: "F9",
+    soundboardVolume: 35, nick: "outro", senha: "nunca" } } });
+const ack412 = await R.waitFor(m => m.event === "settings_saved");
+check("2.40.12 com codigo opcoes salvam com confirmacao",
+  ack412?.updated_at === 123, JSON.stringify(ack412));
 await settle(300);
 check("2.40.10 opcoes nao vazam p/ outros",
   !JSON.stringify(B2.msgs).includes("soundboardVolume"));
 const Ragain = new Client(3202, "Rafa", "user-r2"); await Ragain.open();
-Ragain.send({ event: "hello", name: "Rafa", user_id: "user-r2" });
+Ragain.send({ event: "hello", name: "Rafa", user_id: "user-r2",
+  pin_code: "rafa123" });
 const wRagain = await Ragain.waitFor(m => m.event === "welcome");
 check("2.40.10 opcoes voltam no welcome (PTT + volume)",
   wRagain?.profile?.settings?.values?.mode === "ptt" &&
@@ -570,7 +597,8 @@ const ackVelho = await R.waitFor(m =>
 check("2.40.11 envio velho confirma o vigente sem sobrescrever",
   !!ackVelho);
 const Ragain2 = new Client(3202, "Rafa", "user-r3"); await Ragain2.open();
-Ragain2.send({ event: "hello", name: "Rafa", user_id: "user-r3" });
+Ragain2.send({ event: "hello", name: "Rafa", user_id: "user-r3",
+  pin_code: "rafa123" });
 const wRagain2 = await Ragain2.waitFor(m => m.event === "welcome");
 check("2.40.11 PTT Mouse5 fica no perfil apos envio velho",
   wRagain2?.profile?.settings?.values?.mode === "ptt" &&
@@ -578,6 +606,14 @@ check("2.40.11 PTT Mouse5 fica no perfil apos envio velho",
   JSON.stringify(wRagain2?.profile?.settings || null));
 Ragain2.close();
 Ragain.close();
+const Rimp = new Client(3202, "Rafa", "user-rimp"); await Rimp.open();
+Rimp.send({ event: "hello", name: "Rafa", user_id: "user-rimp" });
+const impErr = await Rimp.waitFor(m => m.event === "error");
+check("2.40.12 apelido com codigo sem codigo nao entra nem ve opcoes",
+  !!impErr && !Rimp.msgs.some(m => m.event === "welcome") &&
+  !JSON.stringify(Rimp.msgs).includes("soundboardVolume"),
+  JSON.stringify(impErr));
+Rimp.close();
 
 // DM: só os dois, digitando, anexo
 B2.clear(); C2.clear();
@@ -590,7 +626,7 @@ R.send({ event: "dm_typing", to: "Bia" });
 check("digitando na DM", !!(await B2.waitFor(m => m.event === "dm_typing" && m.from === "Rafa")));
 await settle(200);
 check("digitando DM nao vaza", !C2.msgs.some(m => m.event === "dm_typing"));
-const upTxt = await doUpload("/api/upload", { filename: "nota.txt", type: "text/plain", body: Buffer.from("anotacao") });
+const upTxt = await doUpload("/api/upload", { filename: "nota.txt", type: "text/plain", body: Buffer.from("anotacao"), pinCode: "rafa123" });
 B2.clear();
 R.send({ event: "dm_message", to: "Bia", content: "", attachment_id: upTxt.data.id });
 check("DM com anexo", !!(await B2.waitFor(m => m.event === "dm_message" && m.message.attachment?.name === "nota.txt")));
@@ -635,12 +671,34 @@ R.send({ event: "owner_login", senha: "dono123" });
 check("owner_login senha certa vira dono", !!(await R.waitFor(m => m.event === "owner_ok" && m.is_owner)));
 check("dono aparece na presenca com is_owner", !!(await B2.waitFor(m => m.event === "presence" &&
   m.users.some(u => u.id === wR.client_id && u.is_owner))));
+// 2.40.12 item 7: welcome diz quem e o dono (destino do
+// diagnostico) e a DM com .txt chega nele
+const Cdiag = new Client(3202, "Caio", "user-cdiag"); await Cdiag.open();
+Cdiag.send({ event: "hello", name: "Caio", user_id: "user-cdiag" });
+const wCdiag = await Cdiag.waitFor(m => m.event === "welcome");
+check("2.40.12 welcome traz owner_name p/ diagnostico",
+  wCdiag?.owner_name === "Rafa", JSON.stringify(wCdiag?.owner_name));
+const upDiag = await doUpload("/api/upload", {
+  name: "Caio", userId: "user-cdiag",
+  deviceSecret: wCdiag?.device_secret || "",
+  filename: "fst-diagnostico.txt", type: "text/plain",
+  body: Buffer.from("FST diagnostico sem segredos") });
+R.clear();
+Cdiag.send({ event: "dm_message", to: wCdiag.owner_name,
+  content: "Diagnostico de Caio", attachment_id: upDiag.data.id,
+  client_msg_id: "diag-412" });
+const dmDiag = await R.waitFor(m => m.event === "dm_message" &&
+  m.message.attachment?.name === "fst-diagnostico.txt");
+check("2.40.12 diagnostico .txt chega ao dono por DM",
+  !!dmDiag && dmDiag.message.from === "Caio",
+  JSON.stringify(dmDiag?.message || null));
+Cdiag.close();
 // soundboard proprio: so dono adiciona, todos na sala tocam/ouvem
 B2.clear();
 B2.send({ event: "owner_action", action: "add_sound", name: "Invasor", upload_id: "x" });
 check("2.40.9 nao-dono nao adiciona som", !!(await B2.waitFor(m => m.event === "error")));
 const mp3Frame = Buffer.alloc(417); mp3Frame.set([0xff, 0xfb, 0x90, 0x00]);
-const upSom = await doUpload("/api/upload", { filename: "meu-som.mp3", type: "audio/mpeg",
+const upSom = await doUpload("/api/upload", { filename: "meu-som.mp3", type: "audio/mpeg", pinCode: "rafa123",
   body: Buffer.concat([mp3Frame, mp3Frame, mp3Frame, mp3Frame]) });
 check("2.40.9 upload mp3 do som aceito", upSom.status === 200 && !!upSom.data.id, JSON.stringify(upSom));
 B2.clear(); R.clear();
@@ -736,7 +794,7 @@ const proc5 = spawnServer(3202,
   { FST_DONO_SENHA: "dono123", FST_UPLOADS_DIR: uploadsDir }, s4.dataFile);
 check("servidor reinicia", await waitHealth(3202));
 const R2 = new Client(3202, "Rafa", "user-r"); await R2.open();
-R2.send({ event: "hello", name: "Rafa", user_id: "user-r", dono_senha: "dono123" });
+R2.send({ event: "hello", name: "Rafa", user_id: "user-r", dono_senha: "dono123", pin_code: "rafa123" });
 const wR2 = await R2.waitFor(m => m.event === "welcome");
 check("apos reinicio: dono, perfil e atividade persistem",
   !!wR2 && wR2.is_owner === true && wR2.profile.avatar === av.data.url &&
