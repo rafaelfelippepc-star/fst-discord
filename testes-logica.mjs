@@ -5175,8 +5175,8 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     link.includes("fst-vigia-heartbeat-!LOG_SUFIXO!.txt") &&
     // 2.31.1: lancamento direto -IniciarVigia (sem
     // Start-Process -ArgumentList), subida e definitivo
-    (link.match(/-Porta "%PORTA%"/g) || []).length >= 2 && // 2.40.14: numericos entre aspas
-    link.includes("-Modo vigia -IniciarVigia -Subida"));
+    (link.match(/-Porta "%PORTA%"/g) || []).length >= 1 && // 2.40.16: lancador unico
+    link.includes('set "LV_SUBIDA_ARG=-Subida"'));
 }
 
 // Pós-2.26.0 cliente: itens 3,4,5,16,17,18,19,20,21,28,29,30
@@ -6111,7 +6111,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   // (18) vigia de subida: sobe antes de senha/build/tunel, limpa
   // orfao+link se a janela fechar no meio; principal assume depois.
   check("pos-2.29 (18) vigia de subida nao deixa orfao nem link",
-    linkBat229.includes("-Modo vigia -IniciarVigia -Subida") &&
+    linkBat229.includes('set "LV_SUBIDA_ARG=-Subida"') &&
     linkBat229.indexOf("VIGIA_SUBIDA_PID") <
       linkBat229.indexOf("Senha do servidor: exigida") &&
     linkBat229.includes("Vigia de subida cumprido: encerra") &&
@@ -6207,7 +6207,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
       t.includes("O PowerShell nao foi encontrado")) &&
     linkBat229.includes("Vigia principal CONFERIDO (item 29)") &&
     linkBat229.includes("call :pid_vivo !VIGIA_PID!") &&
-    linkBat229.includes("[Guid]::NewGuid().ToString('N').Substring(0,12)") &&
+    linkBat229.includes('set "LOG_SUFIXO=!RANDOM!-!RANDOM!-!RANDOM!-!RANDOM!"') &&
     linkBat229.includes("Teto de log na sessao (item 29)") &&
     linkBat229.includes("$_.Length -gt 20MB") &&
     linkBat229.includes("Itera TODOS os listeners (item 29)") &&
@@ -6479,7 +6479,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   const bat311 = norm311("INICIAR-COM-LINK.bat");
   const ps311 = norm311("PUBLICAR-LINK.ps1");
   check("correcao-2.31.1 vigia sobe via -IniciarVigia sem ArgumentList",
-    (bat311.match(/-Modo vigia -IniciarVigia/g) || []).length === 2 &&
+    (bat311.match(/-Modo vigia -IniciarVigia/g) || []).length === 1 && // 2.40.16: sub-rotina unica
     !bat311.includes("Start-Process powershell -ArgumentList") &&
     ps311.includes("[switch]$IniciarVigia") &&
     ps311.includes("System.Diagnostics.ProcessStartInfo") &&
@@ -8022,7 +8022,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     vigia413.includes("SetError") &&
     vigia413.includes("ERRO FATAL") &&
     linkBat413.includes("vigia-lancar-") &&
-    linkBat413.includes("TryParse($env:VIGIA_PID") &&
+    linkBat413.includes('call :saneia_pid LV_PID') &&
     linkBat413.includes("LINK_CURL_ERRO") &&
     linkBat413.includes("DNS DESTE PC") &&
     norm412("NOVIDADES.md").includes("## v2.40.13"));
@@ -8041,12 +8041,12 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     vigia414.includes("[string]$Porta") &&
     vigia414.includes("TryParse($brutoPid.Trim()") &&
     !vigia414.includes("[int]$PaiPid") &&
-    linkBat414.includes('TryParse($env:PAI_PID') &&
-    linkBat414.includes('TryParse($env:SERVIDOR_PID') &&
-    linkBat414.includes('TryParse($env:TUNEL_PID') &&
+    linkBat414.includes('call :saneia_pid PAI_PID') &&
+    linkBat414.includes('call :saneia_pid SERVIDOR_PID') &&
+    linkBat414.includes('call :saneia_pid TUNEL_PID') &&
     linkBat414.includes('-PaiPid "!PAI_PID_ARG!"') &&
-    linkBat414.includes('-ServidorPid "!SERVIDOR_PID_ARG!"') &&
-    linkBat414.includes('-TunelPid "!TUNEL_PID_ARG!"') &&
+    linkBat414.includes('-ServidorPid "!LV_SERVIDOR_PID!"') &&
+    linkBat414.includes('-TunelPid "!LV_TUNEL_PID!"') &&
     linkBat414.includes("paiPidArg=") &&
     norm412("NOVIDADES.md").includes("## v2.40.14"));
   // v2.40.15: ligacao travada no passo 3/6 - filho escondido
@@ -8058,9 +8058,36 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     vigia414.includes("RedirectStandardError = $true") &&
     vigia414.includes("RedirectStandardInput = $true") &&
     vigia414.includes("SetOut($script:SaidaVigia)") &&
-    linkBat414.includes("CreateToolhelp32Snapshot") &&
+    !linkBat414.includes("CreateToolhelp32Snapshot") &&
     !linkBat414.includes("Get-WmiObject") &&
     norm412("NOVIDADES.md").includes("## v2.40.15"));
+  // v2.40.16: passo 3 travou de novo com a 2.40.15 - a
+  // hipotese do cano nao bastava; toda chamada PowerShell
+  // sincrona do passo 3 (GUID, captura do pai, saneamento,
+  // lancamento via for /f) era travamento sem timeout.
+  // Agora: passo 3 sem PowerShell sincrono, lancador em
+  // segundo plano com resultado em arquivo e TIMEOUT DURO
+  // de 20s no .bat (mata a arvore e degrada sem vigia de
+  // subida, seguindo a ligacao); captura do pai dentro do
+  // lancador; link pelo ambiente e validado no .ps1.
+  const bat416 = norm412("INICIAR-COM-LINK.bat");
+  const ps416 = norm412("PUBLICAR-LINK.ps1");
+  const passo3 = bat416.slice(bat416.indexOf("[passo 3/6]"),
+    bat416.indexOf("[passo 4/6]"));
+  check("v2.40.16 passo 3 timeout duro e degrada sem vigia",
+    !passo3.includes("for /f \"delims=\" %%P in ('powershell") &&
+    !passo3.includes("CreateToolhelp32Snapshot") &&
+    !passo3.includes("NewGuid") &&
+    bat416.includes(":lanca_vigia_timeout") &&
+    bat416.includes("LV_ESPERA! GEQ 20") &&
+    bat416.includes("TIMEOUT 20s") &&
+    bat416.includes("seguindo sem ele") &&
+    bat416.includes("-ResultadoArquivo") &&
+    ps416.includes("[string]$ResultadoArquivo") &&
+    ps416.includes("Gravar-Resultado") &&
+    ps416.includes("FST_LINK_ESPERADO_ENV") &&
+    ps416.includes("captura do pai falhou") &&
+    norm412("NOVIDADES.md").includes("## v2.40.16"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

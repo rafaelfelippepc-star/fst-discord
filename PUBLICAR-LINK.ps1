@@ -47,7 +47,13 @@ param(
   # link da ligacao nova — antes ele matava os processos novos
   # e adotava o link-atual.txt recem-publicado p/ limpar.
   [string]$TokenLigacao = '',
-  [string]$MarcadorLigacao = ''
+  [string]$MarcadorLigacao = '',
+  # Resultado do lancamento em arquivo (2.40.16): o .bat lanca
+  # em segundo plano e espera com timeout duro; aqui grava
+  # '<pidFilho>;<paiPid>;<paiTicks>' ou 'erro;...'. O arquivo
+  # '<resultado>.lancador' leva o PID deste lancador p/ o .bat
+  # matar a arvore se estourar o prazo.
+  [string]$ResultadoArquivo = ''
 )
 # PIDs/porta tolerantes (2.40.14): chegam como texto e viram
 # numero aqui; vazio/sujo vira 0 (vigia degradado pelo
@@ -63,6 +69,19 @@ foreach ($nomePid in @('PaiPid','ServidorPid','TunelPid','Porta')) {
   } else {
     Set-Variable $nomePid 0
   }
+}
+# Link esperado pelo ambiente (2.40.16) + formato conferido:
+# o .bat nao interpola link-atual.txt na linha de comando
+# (aspas no arquivo quebravam o lancamento) e link fora do
+# formato de tunel conhecido e descartado, nunca usado cru.
+if (-not $LinkEsperado -and $env:FST_LINK_ESPERADO_ENV) {
+  $LinkEsperado = $env:FST_LINK_ESPERADO_ENV
+}
+Remove-Item Env:FST_LINK_ESPERADO_ENV -ErrorAction SilentlyContinue
+if ($LinkEsperado -and
+    $LinkEsperado -notmatch '^https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$' -and
+    $LinkEsperado -notmatch '^https://[a-z0-9-]+\.(ngrok-free\.app|ngrok\.app|ngrok\.io)$') {
+  $LinkEsperado = ''
 }
 # Sinal de vida NA PRIMEIRA linha executavel (2.40.13): em
 # 27-28/12/2026 o vigia "nao subiu" duas ligacoes seguidas e
@@ -202,17 +221,23 @@ function Lancar-VigiaFilho([bool]$Visivel) {
     $psi.RedirectStandardError = $true
     $psi.RedirectStandardInput = $true
   }
-  return [System.Diagnostics.Process]::Start($psi)
+  $procFilho = [System.Diagnostics.Process]::Start($psi)
+  if (-not $Visivel) {
+    # Fecha a entrada do filho ja: ele nao le stdin e cano
+    # aberto a mais e so risco de segurar alguem (2.40.16).
+    try { $procFilho.StandardInput.Close() } catch { }
+  }
+  return $procFilho
 }
 function Confirmar-VigiaFilho($Filho) {
   # Lancamento CONFIRMADO (2.40.13): nao basta o processo
   # existir no instante do Start - em 27-28/12 ele morria em
   # seguida sem log e o .bat so dizia "nao subiu". Espera o
-  # sinal "processo comecou pid=<filho>" no log (ate ~8s,
+  # sinal "processo comecou pid=<filho>" no log (ate ~5s,
   # folga p/ antivirus varrendo o script) ou a morte dele.
   # Vivo sem sinal no prazo = devolve vivo mesmo assim (lento
   # nao e morto); morto = devolve o codigo de saida.
-  $prazo = (Get-Date).AddSeconds(8)
+  $prazo = (Get-Date).AddSeconds(5)
   while ((Get-Date) -lt $prazo) {
     if ($Filho.HasExited) {
       return @{ Vivo = $false; Codigo = $Filho.ExitCode }
@@ -233,8 +258,50 @@ function Confirmar-VigiaFilho($Filho) {
   }
   return @{ Vivo = $true; Codigo = 0 }
 }
-if ($IniciarVigia) {
+function Gravar-Resultado([string]$Valor) {
+  # Escrita atomica (2.40.16): temporario + Move, o .bat nunca
+  # le resultado pela metade e degrada com o vigia no ar.
+  if (-not $ResultadoArquivo) { return }
   try {
+    Set-Content -LiteralPath "$ResultadoArquivo.tmp" `
+      -Value $Valor -Encoding ascii -ErrorAction Stop
+    Move-Item -LiteralPath "$ResultadoArquivo.tmp" `
+      -Destination $ResultadoArquivo -Force -ErrorAction Stop
+  } catch { }
+}
+if ($IniciarVigia) {
+  # PID do lancador p/ o timeout duro do .bat (2.40.16).
+  if ($ResultadoArquivo) {
+    try {
+      Set-Content -LiteralPath "$ResultadoArquivo.lancador.tmp" `
+        -Value $PID -Encoding ascii -ErrorAction Stop
+      Move-Item -LiteralPath "$ResultadoArquivo.lancador.tmp" `
+        -Destination "$ResultadoArquivo.lancador" -Force `
+        -ErrorAction Stop
+    } catch { }
+  }
+  try {
+    # Captura do cmd pai AQUI (2.40.16): pai deste lancador e
+    # o cmd da janela de ligacao. Antes o .bat capturava com
+    # chamada sincrona sem timeout no passo 3 e travava a
+    # ligacao inteira; agora quem trava e so este lancador, e
+    # o .bat mata a arvore no prazo e degrada sem vigia.
+    if ($PaiPid -le 0) {
+      try {
+        $eu = Get-CimInstance Win32_Process `
+          -Filter "ProcessId=$PID" -ErrorAction Stop
+        $paiCandidato = [int]$eu.ParentProcessId
+        $procPai = Get-Process -Id $paiCandidato `
+          -ErrorAction SilentlyContinue
+        if ($procPai -and $procPai.ProcessName -eq 'cmd') {
+          $PaiPid = $paiCandidato
+          try { $PaiCriado = $procPai.StartTime.Ticks.ToString() }
+          catch { $PaiCriado = '' }
+        }
+      } catch {
+        Log-Vigia ("iniciar-vigia: captura do pai falhou: {0}" -f $_.Exception.Message)
+      }
+    }
     $filho = Lancar-VigiaFilho $false
     Log-Vigia ("iniciar-vigia: filho pid={0} subida={1}" -f $filho.Id, [bool]$Subida)
     $conf = Confirmar-VigiaFilho $filho
@@ -257,13 +324,16 @@ if ($IniciarVigia) {
         Get-Content -LiteralPath "$Log.erro" -Tail 10 `
           -ErrorAction SilentlyContinue | Write-Host
       }
+      Gravar-Resultado ("erro;{0};{1}" -f $PaiPid, $PaiCriado)
       exit 1
     }
+    Gravar-Resultado ("{0};{1};{2}" -f $filho.Id, $PaiPid, $PaiCriado)
     Write-Output $filho.Id
     exit 0
   } catch {
     Log-Vigia ("iniciar-vigia FALHOU: {0}" -f $_.Exception.Message)
     Write-Host ("[AVISO] Nao consegui iniciar o vigia do link: {0}" -f $_.Exception.Message)
+    Gravar-Resultado ("erro;{0};{1}" -f $PaiPid, $PaiCriado)
     exit 1
   }
 }
@@ -745,10 +815,12 @@ while ($true) {
       (Test-Path $Heartbeat)) {
     try {
       $conteudoHb = Get-Content -Raw $Heartbeat -ErrorAction Stop
-      if ($conteudoHb -match 'vivo\s+(\d+)' -and
+      # PaiPid pode vir vazio no heartbeat inicial (2.40.16:
+      # captura dentro do lancador); token continua conferido.
+      if ($conteudoHb -match 'vivo\s+(\d+)\s' -and
           [int]$Matches[1] -ne $PaiPid) { $paiVivo = $false }
       if ($TokenLigacao -and
-          $conteudoHb -match 'vivo\s+\d+\s+(\S+)' -and
+          $conteudoHb -match 'vivo\s+\d*\s+(\S+)' -and
           $Matches[1] -ne $TokenLigacao.Trim()) { $paiVivo = $false }
     } catch { }
   }

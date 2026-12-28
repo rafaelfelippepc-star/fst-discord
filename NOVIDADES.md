@@ -6,6 +6,14 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.16
+
+- Correção da ligação travada no passo 3 de 6 ("preparando
+  vigia de subida"), que voltou mesmo depois da 2.40.15:
+  agora esse passo tem prazo máximo de 20 segundos. Se o
+  vigia não responder, a ligação segue sem ele em vez de
+  ficar presa, e o vigia principal tenta de novo no fim.
+
 ## v2.40.15
 
 - Correção da ligação travada no passo 3 de 6 ("preparando
