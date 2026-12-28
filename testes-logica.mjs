@@ -8088,6 +8088,11 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     ps416.includes("FST_LINK_ESPERADO_ENV") &&
     ps416.includes("captura do pai falhou") &&
     norm412("NOVIDADES.md").includes("## v2.40.16"));
+  const bat417 = norm412("INICIAR-COM-LINK.bat");
+  check("v2.40.17 tunel http2 tcp e borda ipv4",
+    bat417.includes("--protocol http2 --edge-ip-version 4") &&
+    bat417.includes("for /L %%i in (1,1,30)") &&
+    norm412("NOVIDADES.md").includes("## v2.40.17"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

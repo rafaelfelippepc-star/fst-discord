@@ -6,6 +6,14 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.17
+
+- Correção do link que era gerado mas não confirmava por
+  fora e não conectava no app, com o servidor local no ar:
+  o túnel agora usa o caminho TCP (http2) em vez do UDP
+  padrão, que operadora e antivírus costumam bloquear, e
+  a conferência do link espera mais antes de desistir.
+
 ## v2.40.16
 
 - Correção da ligação travada no passo 3 de 6 ("preparando

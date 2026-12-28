@@ -627,7 +627,7 @@ rem dele. Publicar e commit isolado sobre o origin/main (item 8):
 rem nao exige branch/atraso limpo e nunca leva commit alheio.
 if defined LINK (
   rem Confirma o link por fora antes de anunciar (64)
-  for /L %%i in (1,1,15) do (
+  for /L %%i in (1,1,30) do (
     if "!LINK_OK!"=="0" (
       rem Health EXATO + sem proxy (32): o link nao vaza p/ proxy
       rem do ambiente nem confirma por corpo parecido.
@@ -641,7 +641,7 @@ if defined LINK (
       if "!LINK_OK!"=="0" timeout /t 1 /nobreak >nul
     )
   )
-  if "!LINK_OK!"=="0" echo [AVISO] Link gerado, mas ainda nao confirmou por fora; pode ser propagacao do tunel.
+  if "!LINK_OK!"=="0" echo [AVISO] Link gerado, mas ainda nao confirmou por fora; pode ser propagacao do tunel. Detalhes: ferramentas\cloudflared-erro-!LOG_SUFIXO!.log
   call :publica_link
 ) else (
   call :publica_link
@@ -1181,11 +1181,13 @@ set "FST_DONO_SENHA="
 endlocal
 goto :eof
 
+rem 2.40.17: http2 (TCP 443) em vez de QUIC (UDP 7844 bloqueado
+rem por operadora/CGNAT/antivirus) e borda IPv4 (PC sem IPv6).
 :sobe_tunel_sem_senha
 setlocal
 set "FST_SENHA="
 set "FST_DONO_SENHA="
-start "FST tunel" /min /b ferramentas\cloudflared.exe tunnel --url http://127.0.0.1:%PORTA% --no-autoupdate > "ferramentas\cloudflared-!LOG_SUFIXO!.log" 2> "ferramentas\cloudflared-erro-!LOG_SUFIXO!.log"
+start "FST tunel" /min /b ferramentas\cloudflared.exe tunnel --url http://127.0.0.1:%PORTA% --protocol http2 --edge-ip-version 4 --no-autoupdate > "ferramentas\cloudflared-!LOG_SUFIXO!.log" 2> "ferramentas\cloudflared-erro-!LOG_SUFIXO!.log"
 endlocal
 goto :eof
 
