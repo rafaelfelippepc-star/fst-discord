@@ -6,6 +6,14 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.18
+
+- Correção do vigia do link que não subia com o aviso
+  "arquivo já está sendo usado por outro processo": cada
+  lançamento do vigia agora usa arquivos próprios e o vigia
+  reconhece o servidor pela porta se o número dele não
+  vier, em vez de achar que o servidor morreu.
+
 ## v2.40.17
 
 - Correção do link que era gerado mas não confirmava por

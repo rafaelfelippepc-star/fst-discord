@@ -682,9 +682,9 @@ if errorlevel 1 (
       echo Ultimas linhas do erro do vigia ^(ferramentas\vigia-!LOG_SUFIXO!.log.erro^):
       powershell -NoProfile -Command "Get-Content 'ferramentas\vigia-!LOG_SUFIXO!.log.erro' -Tail 10 -ErrorAction SilentlyContinue"
     )
-    if exist "ferramentas\vigia-lancar-!LOG_SUFIXO!.log" (
-      echo Ultimas linhas do lancamento do vigia ^(ferramentas\vigia-lancar-!LOG_SUFIXO!.log^):
-      powershell -NoProfile -Command "Get-Content 'ferramentas\vigia-lancar-!LOG_SUFIXO!.log' -Tail 10 -ErrorAction SilentlyContinue"
+    if exist "!LV_LANCAR_LOG!" (
+      echo Ultimas linhas do lancamento do vigia ^(!LV_LANCAR_LOG!^):
+      powershell -NoProfile -Command "Get-Content '!LV_LANCAR_LOG!' -Tail 10 -ErrorAction SilentlyContinue"
     )
   )
 )
@@ -1038,11 +1038,19 @@ rem nenhum segura a ligacao/supervisao p/ sempre.
 :lanca_vigia_timeout
 set "LV_PID="
 set "LV_TIMEOUT="
-set "LV_RESULTADO=ferramentas\vigia-resultado-!LOG_SUFIXO!.txt"
-del /q "!LV_RESULTADO!" "!LV_RESULTADO!.lancador" 2>nul
+rem Arquivos UNICOS por lancamento (2.40.18): o vigia de
+rem subida herdava os handles de saida/erro/resultado do
+rem lancador dele; reusar os mesmos nomes no vigia principal
+rem dava "O arquivo ja esta sendo usado por outro processo"
+rem e o principal nunca subia (servidorPid=0 no log era o de
+rem subida, nao o principal). Cada tentativa tem os seus.
+set "LV_LANCAMENTO=!RANDOM!-!RANDOM!-!RANDOM!"
+set "LV_RESULTADO=ferramentas\vigia-resultado-!LOG_SUFIXO!-!LV_LANCAMENTO!.txt"
+set "LV_LANCAR_LOG=ferramentas\vigia-lancar-!LOG_SUFIXO!-!LV_LANCAMENTO!.log"
+set "LV_LANCAR_OUT=ferramentas\vigia-lancar-out-!LOG_SUFIXO!-!LV_LANCAMENTO!.log"
 call :saneia_pid PAI_PID PAI_PID_ARG
 set "FST_LINK_ESPERADO_ENV=!LV_LINK!"
-start "FST vigia lancador" /b powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -IniciarVigia !LV_SUBIDA_ARG! -PaiPid "!PAI_PID_ARG!" -PaiCriado "!PAI_CRIADO!" -ServidorPid "!LV_SERVIDOR_PID!" -TunelPid "!LV_TUNEL_PID!" -ServidorCriado "!LV_SERVIDOR_CRIADO!" -TunelCriado "!LV_TUNEL_CRIADO!" -Heartbeat "%~dp0!HEARTBEAT!" -Log "%~dp0ferramentas\vigia-!LOG_SUFIXO!.log" -TokenLigacao "!LOG_SUFIXO!" -MarcadorLigacao "%~dp0ferramentas\ligacao-atual-%PORTA%.txt" -Porta "%PORTA%" -ResultadoArquivo "%~dp0!LV_RESULTADO!" > "ferramentas\vigia-lancar-out-!LOG_SUFIXO!.log" 2>>"ferramentas\vigia-lancar-!LOG_SUFIXO!.log"
+start "FST vigia lancador" /b powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -IniciarVigia !LV_SUBIDA_ARG! -PaiPid "!PAI_PID_ARG!" -PaiCriado "!PAI_CRIADO!" -ServidorPid "!LV_SERVIDOR_PID!" -TunelPid "!LV_TUNEL_PID!" -ServidorCriado "!LV_SERVIDOR_CRIADO!" -TunelCriado "!LV_TUNEL_CRIADO!" -Heartbeat "%~dp0!HEARTBEAT!" -Log "%~dp0ferramentas\vigia-!LOG_SUFIXO!.log" -TokenLigacao "!LOG_SUFIXO!" -MarcadorLigacao "%~dp0ferramentas\ligacao-atual-%PORTA%.txt" -Porta "%PORTA%" -ResultadoArquivo "%~dp0!LV_RESULTADO!" > "!LV_LANCAR_OUT!" 2>>"!LV_LANCAR_LOG!"
 set "FST_LINK_ESPERADO_ENV="
 set "LV_ESPERA=0"
 :lv_espera

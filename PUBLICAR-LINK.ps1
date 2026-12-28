@@ -98,13 +98,18 @@ if ($Log) {
   } catch { }
   if ($Modo -eq 'vigia' -and -not $IniciarVigia) {
     try {
-      $script:ErroVigia = New-Object System.IO.StreamWriter("$Log.erro", $true)
+      # Compartilhado (2.40.18): vigia de subida e principal
+      # coexistem por instantes; abrir .erro/.saida sem
+      # FileShare fazia o segundo falhar ("arquivo em uso").
+      $fluxoErro = New-Object System.IO.FileStream("$Log.erro", [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+      $script:ErroVigia = New-Object System.IO.StreamWriter($fluxoErro)
       $script:ErroVigia.AutoFlush = $true
       [Console]::SetError($script:ErroVigia)
       # Saida padrao tambem p/ arquivo (2.40.15): o filho nao
       # pode segurar o cano de saida do lancador (ver
       # Lancar-VigiaFilho) nem escrever num cano ja fechado.
-      $script:SaidaVigia = New-Object System.IO.StreamWriter("$Log.saida", $true)
+      $fluxoSaida = New-Object System.IO.FileStream("$Log.saida", [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+      $script:SaidaVigia = New-Object System.IO.StreamWriter($fluxoSaida)
       $script:SaidaVigia.AutoFlush = $true
       [Console]::SetOut($script:SaidaVigia)
     } catch { }
@@ -164,8 +169,31 @@ function Log-Vigia([string]$Mensagem) {
         -ErrorAction SilentlyContinue
     }
     $linha = '[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Mensagem
-    Add-Content -LiteralPath $Log -Value $linha -Encoding utf8 -ErrorAction Stop
+    # Dois vigias no mesmo log por instantes (2.40.18):
+    # colisao momentanea tenta de novo, nao perde a linha.
+    for ($tentLog = 0; $tentLog -lt 3; $tentLog++) {
+      try {
+        Add-Content -LiteralPath $Log -Value $linha -Encoding utf8 -ErrorAction Stop
+        break
+      } catch {
+        if ($tentLog -eq 2) { throw }
+        Start-Sleep -Milliseconds 100
+      }
+    }
   } catch { }
+}
+function Ler-TextoCompartilhado([string]$Caminho) {
+  # Le sem travar quem escreve (2.40.18): Get-Content -Raw do
+  # heartbeat/marcador segurava o arquivo e o echo do .bat
+  # falhava com "arquivo ja esta sendo usado". FileShare
+  # ReadWrite+Delete deixa truncar/renomear durante a leitura.
+  $fluxo = New-Object System.IO.FileStream($Caminho,
+    [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read,
+    ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+  try {
+    $leitor = New-Object System.IO.StreamReader($fluxo)
+    try { return $leitor.ReadToEnd() } finally { $leitor.Dispose() }
+  } finally { $fluxo.Dispose() }
 }
 function Citar-Arg([string]$Valor) {
   # Citacao padrao do Windows p/ a linha de comando do filho:
@@ -263,9 +291,9 @@ function Gravar-Resultado([string]$Valor) {
   # le resultado pela metade e degrada com o vigia no ar.
   if (-not $ResultadoArquivo) { return }
   try {
-    Set-Content -LiteralPath "$ResultadoArquivo.tmp" `
+    Set-Content -LiteralPath "$ResultadoArquivo.tmp$PID" `
       -Value $Valor -Encoding ascii -ErrorAction Stop
-    Move-Item -LiteralPath "$ResultadoArquivo.tmp" `
+    Move-Item -LiteralPath "$ResultadoArquivo.tmp$PID" `
       -Destination $ResultadoArquivo -Force -ErrorAction Stop
   } catch { }
 }
@@ -273,9 +301,9 @@ if ($IniciarVigia) {
   # PID do lancador p/ o timeout duro do .bat (2.40.16).
   if ($ResultadoArquivo) {
     try {
-      Set-Content -LiteralPath "$ResultadoArquivo.lancador.tmp" `
+      Set-Content -LiteralPath "$ResultadoArquivo.lancador.tmp$PID" `
         -Value $PID -Encoding ascii -ErrorAction Stop
-      Move-Item -LiteralPath "$ResultadoArquivo.lancador.tmp" `
+      Move-Item -LiteralPath "$ResultadoArquivo.lancador.tmp$PID" `
         -Destination "$ResultadoArquivo.lancador" -Force `
         -ErrorAction Stop
     } catch { }
@@ -606,8 +634,7 @@ function LigacaoAindaNossa {
   if (-not $TokenLigacao -or -not $MarcadorLigacao) { return $true }
   for ($tentativa = 0; $tentativa -lt 3; $tentativa++) {
     try {
-      $atual = (Get-Content -Raw -LiteralPath $MarcadorLigacao `
-        -ErrorAction Stop).Trim()
+      $atual = (Ler-TextoCompartilhado $MarcadorLigacao).Trim()
       if ($atual) { return ($atual -eq $TokenLigacao.Trim()) }
     } catch { }
     if ($tentativa -lt 2) { Start-Sleep -Milliseconds 300 }
@@ -777,6 +804,28 @@ function PaiVivo {
   }
   return $true
 }
+function Adotar-ServidorPorPorta {
+  # ServidorPid=0/errado no vigia principal (2.40.18) nao
+  # pode virar "servidor morreu": quem escuta na porta e e
+  # exatamente o nosso fst.exe E o servidor desta ligacao
+  # (token ja conferido no laco). Adota PID+criacao e loga.
+  if ($Porta -le 0) { return $false }
+  try {
+    $exe = CaminhoExe 'target\release\fst.exe'
+    foreach ($conexao in @(Get-NetTCPConnection -LocalPort $Porta `
+        -State Listen -ErrorAction SilentlyContinue)) {
+      $proc = Get-Process -Id $conexao.OwningProcess `
+        -ErrorAction SilentlyContinue
+      if ($proc -and $proc.Path -eq $exe) {
+        $script:ServidorPid = $proc.Id
+        $script:ServidorCriado = CriadoTicks $proc
+        Log-Vigia ("servidor adotado pela porta {0}: pid={1}" -f $Porta, $proc.Id)
+        return $true
+      }
+    }
+  } catch { }
+  return $false
+}
 $tunelAvisado = $false
 $tunelNaoConfirmadoAvisado = $false
 $servidorNaoConfirmadoAvisado = $false
@@ -814,7 +863,7 @@ while ($true) {
   if ($paiVivo -and $PaiPid -gt 0 -and $Heartbeat -and
       (Test-Path $Heartbeat)) {
     try {
-      $conteudoHb = Get-Content -Raw $Heartbeat -ErrorAction Stop
+      $conteudoHb = Ler-TextoCompartilhado $Heartbeat
       # PaiPid pode vir vazio no heartbeat inicial (2.40.16:
       # captura dentro do lancador); token continua conferido.
       if ($conteudoHb -match 'vivo\s+(\d+)\s' -and
@@ -853,10 +902,14 @@ while ($true) {
   }
   # Servidor/tunel vivos = PID ainda e o NOSSO executavel (PID
   # reutilizado por outro programa nao segura o link no ar).
+  if (-not $Subida -and
+      -not (ProcessoNosso $ServidorPid 'target\release\fst.exe' $ServidorCriado)) {
+    $null = Adotar-ServidorPorPorta
+  }
   $servidorVivo = ProcessoNosso $ServidorPid 'target\release\fst.exe' $ServidorCriado
   if ($primeiroCiclo) {
     $primeiroCiclo = $false
-    Log-Vigia ("primeiro ciclo: paiVivo={0} servidorVivo={1}" -f $paiVivo, $servidorVivo)
+    Log-Vigia ("primeiro ciclo: paiVivo={0} servidorVivo={1} subida={2} servidorPid={3} tunelPid={4}" -f $paiVivo, $servidorVivo, [bool]$Subida, $ServidorPid, $TunelPid)
   }
   # Servidor existe mas nao confirmou caminho/ticks (2.31.1):
   # divergencia de FORMATO nao e prova de morte — mas PID

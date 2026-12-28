@@ -8093,6 +8093,16 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     bat417.includes("--protocol http2 --edge-ip-version 4") &&
     bat417.includes("for /L %%i in (1,1,30)") &&
     norm412("NOVIDADES.md").includes("## v2.40.17"));
+  const ps418 = norm412("PUBLICAR-LINK.ps1");
+  check("v2.40.18 vigia arquivos unicos e servidor pela porta",
+    bat417.includes("LV_LANCAMENTO=!RANDOM!") &&
+    bat417.includes("vigia-resultado-!LOG_SUFIXO!-!LV_LANCAMENTO!") &&
+    !bat417.includes('> "ferramentas\\vigia-lancar-out-!LOG_SUFIXO!.log"') &&
+    ps418.includes("function Adotar-ServidorPorPorta") &&
+    ps418.includes("servidor adotado pela porta") &&
+    ps418.includes("function Ler-TextoCompartilhado") &&
+    ps418.includes("FileShare]::ReadWrite") &&
+    norm412("NOVIDADES.md").includes("## v2.40.18"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
