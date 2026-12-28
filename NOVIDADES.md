@@ -6,6 +6,14 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.14
+
+- Correção do vigia do link: ele morria na largada com erro
+  de parâmetro (PaiPid) e não subia. Agora o lançamento
+  confere e limpa os números antes de chamar, e mesmo se a
+  captura falhar o vigia sobe e continua vigiando pelo sinal
+  da janela, em vez de não subir.
+
 ## v2.40.13
 
 - O vigia do link (quem limpa o link publicado ao fechar a

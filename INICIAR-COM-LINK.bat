@@ -247,6 +247,10 @@ rem com o avo, ele seguia vivo e a limpeza esperava o limiar
 rem de heartbeat (ate ~30 min na subida). Cmd /k que fica
 rem aberto apos o .bat e coberto pelo heartbeat+filho do vigia.
 for /f "tokens=1,2 delims=;" %%P in ('powershell -NoProfile -Command "$pai=(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId; $proc=Get-Process -Id $pai -ErrorAction SilentlyContinue; if ($proc) { $ticks=''; try { $ticks=$proc.StartTime.Ticks } catch { }; \"$pai;$ticks\" }"') do ( set "PAI_PID=%%P" & set "PAI_CRIADO=%%Q" )
+rem Reserva da captura (2.40.14): CIM bloqueado/lento deixava
+rem PAI_PID vazio e o vigia morria no parametro. WMI e o
+rem caminho antigo do mesmo dado; so roda se o CIM nao deu.
+if not defined PAI_PID for /f "tokens=1,2 delims=;" %%P in ('powershell -NoProfile -Command "$pai=(Get-WmiObject Win32_Process -Filter \"ProcessId=$PID\" -ErrorAction SilentlyContinue).ParentProcessId; $proc=Get-Process -Id $pai -ErrorAction SilentlyContinue; if ($proc) { $ticks=''; try { $ticks=$proc.StartTime.Ticks } catch { }; \"$pai;$ticks\" }"') do ( set "PAI_PID=%%P" & set "PAI_CRIADO=%%Q" )
 set "HEARTBEAT=ferramentas\fst-vigia-heartbeat-!LOG_SUFIXO!.txt"
 rem Token desta ligacao (pos-2.34.1 item 6): o sufixo GUID vira
 rem o token gravado no marcador da porta ANTES do vigia subir.
@@ -277,8 +281,18 @@ if not "!MARCADOR_LIDO!"=="!LOG_SUFIXO!" (
 set "MARCADOR_LIDO="
 echo vivo !PAI_PID! !LOG_SUFIXO!> "!HEARTBEAT!"
 if errorlevel 1 echo [AVISO] Nao consegui gravar o heartbeat do vigia em !HEARTBEAT! ^(disco/permissao^); fechar a janela pode nao limpar o link.
+rem PID do pai SANEADO (2.40.14): em 28/12 o -PaiPid chegou
+rem sem valor utilizavel e o PowerShell recusou o parametro
+rem inteiro ("Falta um argumento para o parametro PaiPid"),
+rem matando o vigia nas duas tentativas. So digitos entram;
+rem captura vazia/suja vira 0 e o vigia sobe degradado pelo
+rem heartbeat, nunca morto na largada. Valor no log p/ prova.
 set "PAI_PID_ARG=0"
-if defined PAI_PID set "PAI_PID_ARG=!PAI_PID!"
+if defined PAI_PID (
+  powershell -NoProfile -Command "$n=0; if ([int]::TryParse($env:PAI_PID, [ref]$n) -and $n -gt 0) { exit 0 } else { exit 1 }"
+  if not errorlevel 1 set "PAI_PID_ARG=!PAI_PID!"
+)
+echo [%DATE% %TIME%] vigia subida paiPidArg=!PAI_PID_ARG!>> "ferramentas\ligar-diagnostico.log"
 set "VIGIA_SUBIDA_PID="
 rem Lancamento do vigia (2.31.1): o .bat chama o PUBLICAR-LINK.ps1
 rem direto com -IniciarVigia e ele se relanca escondido e imprime
@@ -286,7 +300,7 @@ rem o PID. Antes era Start-Process -ArgumentList com aspas
 rem escapadas dentro de -Command dentro de for /f: o vigia
 rem nao subia (argumento chegava com aspas literais / -File nao
 rem achava o script) e o erro ficava escondido na janela oculta.
-for /f "delims=" %%P in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -IniciarVigia -Subida -PaiPid !PAI_PID_ARG! -PaiCriado "!PAI_CRIADO!" -LinkEsperado "!LINK_ANTERIOR!" -Heartbeat "%~dp0!HEARTBEAT!" -Log "%~dp0ferramentas\vigia-!LOG_SUFIXO!.log" -TokenLigacao "!LOG_SUFIXO!" -MarcadorLigacao "%~dp0ferramentas\ligacao-atual-%PORTA%.txt" -Porta %PORTA% 2^>^>"ferramentas\vigia-lancar-!LOG_SUFIXO!.log"') do set "VIGIA_SUBIDA_PID=%%P"
+for /f "delims=" %%P in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -IniciarVigia -Subida -PaiPid "!PAI_PID_ARG!" -PaiCriado "!PAI_CRIADO!" -LinkEsperado "!LINK_ANTERIOR!" -Heartbeat "%~dp0!HEARTBEAT!" -Log "%~dp0ferramentas\vigia-!LOG_SUFIXO!.log" -TokenLigacao "!LOG_SUFIXO!" -MarcadorLigacao "%~dp0ferramentas\ligacao-atual-%PORTA%.txt" -Porta "%PORTA%" 2^>^>"ferramentas\vigia-lancar-!LOG_SUFIXO!.log"') do set "VIGIA_SUBIDA_PID=%%P"
 if defined VIGIA_SUBIDA_PID for /f "delims=" %%C in ('powershell -NoProfile -Command "try { (Get-Process -Id !VIGIA_SUBIDA_PID! -ErrorAction Stop).StartTime.Ticks } catch { }"') do set "VIGIA_SUBIDA_CRIADO=%%C"
 
 rem Senha do servidor: exigida neste modo; gera uma forte e legivel se nao
@@ -664,7 +678,10 @@ rem escrita avisada, nao silenciosa.
 echo vivo !PAI_PID! !LOG_SUFIXO!> "!HEARTBEAT!"
 if errorlevel 1 echo [AVISO] Nao consegui gravar o heartbeat do vigia; fechar a janela pode nao limpar o link.
 set "TUNEL_PID_ARG=0"
-if defined TUNEL_PID set "TUNEL_PID_ARG=!TUNEL_PID!"
+if defined TUNEL_PID (
+  powershell -NoProfile -Command "$n=0; if ([int]::TryParse($env:TUNEL_PID, [ref]$n) -and $n -gt 0) { exit 0 } else { exit 1 }"
+  if not errorlevel 1 set "TUNEL_PID_ARG=!TUNEL_PID!"
+)
 set "LINK_VIGIA=!LINK!"
 if not defined LINK_VIGIA set "LINK_VIGIA=!LINK_ANTERIOR!"
 rem Vigia principal CONFERIDO (item 29): captura o PID, espera
@@ -1007,7 +1024,26 @@ rem o erro padrao do lancador fica em vigia-lancar-*.log em
 rem vez de sumir, e so linha numerica vira PID (aviso capturado
 rem pelo for /f nao pode virar "PID" de texto).
 set "VIGIA_PID="
-for /f "delims=" %%P in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -IniciarVigia -PaiPid !PAI_PID_ARG! -PaiCriado "!PAI_CRIADO!" -ServidorPid !SERVIDOR_PID! -TunelPid !TUNEL_PID_ARG! -ServidorCriado "!SERVIDOR_CRIADO!" -TunelCriado "!TUNEL_CRIADO!" -LinkEsperado "!LINK_VIGIA!" -Heartbeat "%~dp0!HEARTBEAT!" -Log "%~dp0ferramentas\vigia-!LOG_SUFIXO!.log" -TokenLigacao "!LOG_SUFIXO!" -MarcadorLigacao "%~dp0ferramentas\ligacao-atual-%PORTA%.txt" -Porta %PORTA% 2^>^>"ferramentas\vigia-lancar-!LOG_SUFIXO!.log"') do set "VIGIA_PID=%%P"
+rem Recomputa os PIDs saneados aqui (2.40.14): nao confia em
+rem variavel setada la atras; qualquer PID vazio/sujo vira 0
+rem e o vigia sobe degradado em vez de morrer no parametro.
+set "PAI_PID_ARG=0"
+if defined PAI_PID (
+  powershell -NoProfile -Command "$n=0; if ([int]::TryParse($env:PAI_PID, [ref]$n) -and $n -gt 0) { exit 0 } else { exit 1 }"
+  if not errorlevel 1 set "PAI_PID_ARG=!PAI_PID!"
+)
+set "SERVIDOR_PID_ARG=0"
+if defined SERVIDOR_PID (
+  powershell -NoProfile -Command "$n=0; if ([int]::TryParse($env:SERVIDOR_PID, [ref]$n) -and $n -gt 0) { exit 0 } else { exit 1 }"
+  if not errorlevel 1 set "SERVIDOR_PID_ARG=!SERVIDOR_PID!"
+)
+set "TUNEL_PID_ARG=0"
+if defined TUNEL_PID (
+  powershell -NoProfile -Command "$n=0; if ([int]::TryParse($env:TUNEL_PID, [ref]$n) -and $n -gt 0) { exit 0 } else { exit 1 }"
+  if not errorlevel 1 set "TUNEL_PID_ARG=!TUNEL_PID!"
+)
+echo [%DATE% %TIME%] vigia principal paiPidArg=!PAI_PID_ARG! servidorPidArg=!SERVIDOR_PID_ARG! tunelPidArg=!TUNEL_PID_ARG!>> "ferramentas\ligar-diagnostico.log"
+for /f "delims=" %%P in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -IniciarVigia -PaiPid "!PAI_PID_ARG!" -PaiCriado "!PAI_CRIADO!" -ServidorPid "!SERVIDOR_PID_ARG!" -TunelPid "!TUNEL_PID_ARG!" -ServidorCriado "!SERVIDOR_CRIADO!" -TunelCriado "!TUNEL_CRIADO!" -LinkEsperado "!LINK_VIGIA!" -Heartbeat "%~dp0!HEARTBEAT!" -Log "%~dp0ferramentas\vigia-!LOG_SUFIXO!.log" -TokenLigacao "!LOG_SUFIXO!" -MarcadorLigacao "%~dp0ferramentas\ligacao-atual-%PORTA%.txt" -Porta "%PORTA%" 2^>^>"ferramentas\vigia-lancar-!LOG_SUFIXO!.log"') do set "VIGIA_PID=%%P"
 powershell -NoProfile -Command "$n=0; if ([int]::TryParse($env:VIGIA_PID, [ref]$n) -and $n -gt 0) { exit 0 } else { exit 1 }"
 if errorlevel 1 set "VIGIA_PID="
 goto :eof

@@ -15,15 +15,15 @@
 param(
   [Parameter(Mandatory = $true)][ValidateSet('publicar', 'vigia')][string]$Modo,
   [string]$Link = '',
-  [int]$PaiPid = 0,
+  [string]$PaiPid = '0',
   [string]$PaiCriado = '', 
-  [int]$ServidorPid = 0,
-  [int]$TunelPid = 0,
+  [string]$ServidorPid = '0',
+  [string]$TunelPid = '0',
   [string]$ServidorCriado = '',
   [string]$TunelCriado = '',
   [string]$LinkEsperado = '',
   [string]$Heartbeat = '',
-  [int]$Porta = 0,
+  [string]$Porta = '0',
   # Lancamento do vigia (2.31.1): o .bat chama este script com
   # -IniciarVigia; ele se relanca escondido (sem o switch),
   # imprime o PID do filho e sai. Substitui o Start-Process
@@ -49,6 +49,21 @@ param(
   [string]$TokenLigacao = '',
   [string]$MarcadorLigacao = ''
 )
+# PIDs/porta tolerantes (2.40.14): chegam como texto e viram
+# numero aqui; vazio/sujo vira 0 (vigia degradado pelo
+# heartbeat) em vez de o PowerShell recusar o parametro
+# inteiro e matar o vigia na largada, como em 28/12
+# ("Falta um argumento para o parametro PaiPid").
+foreach ($nomePid in @('PaiPid','ServidorPid','TunelPid','Porta')) {
+  $nPid = 0
+  $brutoPid = [string](Get-Variable $nomePid -ValueOnly)
+  if ([int]::TryParse($brutoPid.Trim(), [ref]$nPid) -and
+      $nPid -gt 0) {
+    Set-Variable $nomePid $nPid
+  } else {
+    Set-Variable $nomePid 0
+  }
+}
 # Sinal de vida NA PRIMEIRA linha executavel (2.40.13): em
 # 27-28/12/2026 o vigia "nao subiu" duas ligacoes seguidas e
 # nem o log existia p/ mostrar o motivo - o filho morria (ou
@@ -146,8 +161,9 @@ function Lancar-VigiaFilho([bool]$Visivel) {
     '-WindowStyle', $(if ($Visivel) { 'Minimized' } else { 'Hidden' }),
     '-File', (Citar-Arg $PSCommandPath),
     '-Modo', 'vigia',
-    '-PaiPid', "$PaiPid", '-PaiCriado', (Citar-Arg $PaiCriado),
-    '-ServidorPid', "$ServidorPid", '-TunelPid', "$TunelPid",
+    '-PaiPid', (Citar-Arg "$PaiPid"), '-PaiCriado', (Citar-Arg $PaiCriado),
+    '-ServidorPid', (Citar-Arg "$ServidorPid"),
+    '-TunelPid', (Citar-Arg "$TunelPid"),
     '-ServidorCriado', (Citar-Arg $ServidorCriado),
     '-TunelCriado', (Citar-Arg $TunelCriado),
     '-LinkEsperado', (Citar-Arg $LinkEsperado),
@@ -155,7 +171,7 @@ function Lancar-VigiaFilho([bool]$Visivel) {
     '-Log', (Citar-Arg $Log),
     '-TokenLigacao', (Citar-Arg $TokenLigacao),
     '-MarcadorLigacao', (Citar-Arg $MarcadorLigacao),
-    '-Porta', "$Porta")
+    '-Porta', (Citar-Arg "$Porta"))
   if ($Subida) { $partes += '-Subida' }
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = 'powershell.exe'

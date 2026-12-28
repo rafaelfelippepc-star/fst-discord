@@ -5175,7 +5175,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     link.includes("fst-vigia-heartbeat-!LOG_SUFIXO!.txt") &&
     // 2.31.1: lancamento direto -IniciarVigia (sem
     // Start-Process -ArgumentList), subida e definitivo
-    (link.match(/-Porta %PORTA%/g) || []).length >= 2 &&
+    (link.match(/-Porta "%PORTA%"/g) || []).length >= 2 && // 2.40.14: numericos entre aspas
     link.includes("-Modo vigia -IniciarVigia -Subida"));
 }
 
@@ -8026,6 +8026,30 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     linkBat413.includes("LINK_CURL_ERRO") &&
     linkBat413.includes("DNS DESTE PC") &&
     norm412("NOVIDADES.md").includes("## v2.40.13"));
+  // v2.40.14: -PaiPid sem valor utilizavel matava o vigia
+  // nas duas tentativas (28/12). PIDs saneados no .bat
+  // (TryParse via ambiente, 0 se vazio/sujo, entre aspas,
+  // recomputados no :sobe_vigia) e tolerantes no .ps1
+  // (texto -> numero, 0 se invalido, nunca recusa o
+  // parametro inteiro).
+  const vigia414 = norm412("PUBLICAR-LINK.ps1");
+  const linkBat414 = norm412("INICIAR-COM-LINK.bat");
+  check("v2.40.14 vigia PaiPid saneado e tolerante",
+    vigia414.includes("[string]$PaiPid") &&
+    vigia414.includes("[string]$ServidorPid") &&
+    vigia414.includes("[string]$TunelPid") &&
+    vigia414.includes("[string]$Porta") &&
+    vigia414.includes("TryParse($brutoPid.Trim()") &&
+    !vigia414.includes("[int]$PaiPid") &&
+    linkBat414.includes('TryParse($env:PAI_PID') &&
+    linkBat414.includes('TryParse($env:SERVIDOR_PID') &&
+    linkBat414.includes('TryParse($env:TUNEL_PID') &&
+    linkBat414.includes('-PaiPid "!PAI_PID_ARG!"') &&
+    linkBat414.includes('-ServidorPid "!SERVIDOR_PID_ARG!"') &&
+    linkBat414.includes('-TunelPid "!TUNEL_PID_ARG!"') &&
+    linkBat414.includes("Get-WmiObject Win32_Process") &&
+    linkBat414.includes("paiPidArg=") &&
+    norm412("NOVIDADES.md").includes("## v2.40.14"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
