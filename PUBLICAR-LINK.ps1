@@ -82,6 +82,12 @@ if ($Log) {
       $script:ErroVigia = New-Object System.IO.StreamWriter("$Log.erro", $true)
       $script:ErroVigia.AutoFlush = $true
       [Console]::SetError($script:ErroVigia)
+      # Saida padrao tambem p/ arquivo (2.40.15): o filho nao
+      # pode segurar o cano de saida do lancador (ver
+      # Lancar-VigiaFilho) nem escrever num cano ja fechado.
+      $script:SaidaVigia = New-Object System.IO.StreamWriter("$Log.saida", $true)
+      $script:SaidaVigia.AutoFlush = $true
+      [Console]::SetOut($script:SaidaVigia)
     } catch { }
   }
 }
@@ -185,6 +191,16 @@ function Lancar-VigiaFilho([bool]$Visivel) {
   } else {
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
+    # NUNCA herdar os canos do lancador (2.40.15): o .bat
+    # captura a saida do lancador com for /f, que so termina
+    # quando TODOS os donos do cano fecham. Filho escondido
+    # herdando o stdout segurava o cano a sessao inteira e a
+    # ligacao travava no passo 3/6 por minutos, mesmo com o
+    # vigia ja no ar. Canos proprios redirecionados: o filho
+    # troca Console.Out/Error p/ arquivo na largada.
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.RedirectStandardInput = $true
   }
   return [System.Diagnostics.Process]::Start($psi)
 }

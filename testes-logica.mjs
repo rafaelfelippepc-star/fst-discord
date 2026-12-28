@@ -8047,9 +8047,20 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     linkBat414.includes('-PaiPid "!PAI_PID_ARG!"') &&
     linkBat414.includes('-ServidorPid "!SERVIDOR_PID_ARG!"') &&
     linkBat414.includes('-TunelPid "!TUNEL_PID_ARG!"') &&
-    linkBat414.includes("Get-WmiObject Win32_Process") &&
     linkBat414.includes("paiPidArg=") &&
     norm412("NOVIDADES.md").includes("## v2.40.14"));
+  // v2.40.15: ligacao travada no passo 3/6 - filho escondido
+  // herdava o stdout do lancador e o for /f esperava o cano
+  // fechar (sessao inteira); captura do pai via CIM/WMI sem
+  // timeout travava igual com WMI engasgado.
+  check("v2.40.15 passo 3 nao trava (cano do filho + sem CIM/WMI)",
+    vigia414.includes("RedirectStandardOutput = $true") &&
+    vigia414.includes("RedirectStandardError = $true") &&
+    vigia414.includes("RedirectStandardInput = $true") &&
+    vigia414.includes("SetOut($script:SaidaVigia)") &&
+    linkBat414.includes("CreateToolhelp32Snapshot") &&
+    !linkBat414.includes("Get-WmiObject") &&
+    norm412("NOVIDADES.md").includes("## v2.40.15"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

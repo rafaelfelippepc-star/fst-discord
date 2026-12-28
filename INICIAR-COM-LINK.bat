@@ -246,11 +246,11 @@ rem janela mata o cmd na hora e o vigia limpa em segundos;
 rem com o avo, ele seguia vivo e a limpeza esperava o limiar
 rem de heartbeat (ate ~30 min na subida). Cmd /k que fica
 rem aberto apos o .bat e coberto pelo heartbeat+filho do vigia.
-for /f "tokens=1,2 delims=;" %%P in ('powershell -NoProfile -Command "$pai=(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId; $proc=Get-Process -Id $pai -ErrorAction SilentlyContinue; if ($proc) { $ticks=''; try { $ticks=$proc.StartTime.Ticks } catch { }; \"$pai;$ticks\" }"') do ( set "PAI_PID=%%P" & set "PAI_CRIADO=%%Q" )
-rem Reserva da captura (2.40.14): CIM bloqueado/lento deixava
-rem PAI_PID vazio e o vigia morria no parametro. WMI e o
-rem caminho antigo do mesmo dado; so roda se o CIM nao deu.
-if not defined PAI_PID for /f "tokens=1,2 delims=;" %%P in ('powershell -NoProfile -Command "$pai=(Get-WmiObject Win32_Process -Filter \"ProcessId=$PID\" -ErrorAction SilentlyContinue).ParentProcessId; $proc=Get-Process -Id $pai -ErrorAction SilentlyContinue; if ($proc) { $ticks=''; try { $ticks=$proc.StartTime.Ticks } catch { }; \"$pai;$ticks\" }"') do ( set "PAI_PID=%%P" & set "PAI_CRIADO=%%Q" )
+rem Captura SEM CIM/WMI (2.40.15): a consulta antiga
+rem travam por minutos quando o servico WMI engasga, e o for /f
+rem espera sem timeout - ligacao presa no passo 3/6 em 28/12.
+rem Toolhelp32 (kernel32) le pai/filho direto, sem servico.
+for /f "tokens=1,2 delims=;" %%P in ('powershell -NoProfile -Command "Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public static class FstPai{[DllImport(\"kernel32.dll\")]static extern IntPtr CreateToolhelp32Snapshot(uint f,uint p);[DllImport(\"kernel32.dll\")]static extern bool Process32First(IntPtr s,ref E e);[DllImport(\"kernel32.dll\")]static extern bool Process32Next(IntPtr s,ref E e);[DllImport(\"kernel32.dll\")]static extern bool CloseHandle(IntPtr h);[StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]public struct E{public uint dwSize;public uint cntUsage;public uint th32ProcessID;public IntPtr th32DefaultHeapID;public uint th32ModuleID;public uint cntThreads;public uint th32ParentProcessID;public int pcPriClassBase;public uint dwFlags;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=260)]public string szExeFile;}public static uint Pai(uint pid){IntPtr s=CreateToolhelp32Snapshot(2,0);if(s==new IntPtr(-1))return 0;try{E e=new E();e.dwSize=(uint)Marshal.SizeOf(e);if(Process32First(s,ref e)){do{if(e.th32ProcessID==pid)return e.th32ParentProcessID;}while(Process32Next(s,ref e));}return 0;}finally{CloseHandle(s);}}}'; $pai=[FstPai]::Pai([uint32]$PID); $proc=Get-Process -Id $pai -ErrorAction SilentlyContinue; if ($proc) { $ticks=''; try { $ticks=$proc.StartTime.Ticks } catch { }; \"$pai;$ticks\" }"') do ( set "PAI_PID=%%P" & set "PAI_CRIADO=%%Q" )
 set "HEARTBEAT=ferramentas\fst-vigia-heartbeat-!LOG_SUFIXO!.txt"
 rem Token desta ligacao (pos-2.34.1 item 6): o sufixo GUID vira
 rem o token gravado no marcador da porta ANTES do vigia subir.

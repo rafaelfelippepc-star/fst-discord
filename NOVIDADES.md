@@ -6,6 +6,14 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.15
+
+- Correção da ligação travada no passo 3 de 6 ("preparando
+  vigia de subida"): o vigia escondido segurava a janela de
+  ligação esperando, mesmo já tendo subido. Agora ele sobe
+  sem segurar a ligação, e a conferência da janela não
+  depende mais do serviço que travava.
+
 ## v2.40.14
 
 - Correção do vigia do link: ele morria na largada com erro
