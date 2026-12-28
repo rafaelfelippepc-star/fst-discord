@@ -8008,6 +8008,24 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     srv412.includes('"owner_name"'));
   check("v2.40.12 novidades presentes",
     norm412("NOVIDADES.md").includes("## v2.40.12"));
+  // v2.40.13: vigia nao subia sem log (27-28/12) e link nao
+  // respondia sem causa. Sinal na primeira linha, lancamento
+  // confirmado, reserva visivel, erro capturado, DNS x resto.
+  const vigia413 = norm412("PUBLICAR-LINK.ps1");
+  const linkBat413 = norm412("INICIAR-COM-LINK.bat");
+  check("v2.40.13 vigia sinal de vida + confirmado + reserva",
+    vigia413.includes("processo comecou pid=") &&
+    vigia413.indexOf("processo comecou pid=") <
+      vigia413.indexOf("$ErrorActionPreference") &&
+    vigia413.includes("Confirmar-VigiaFilho") &&
+    vigia413.includes("Lancar-VigiaFilho $true") &&
+    vigia413.includes("SetError") &&
+    vigia413.includes("ERRO FATAL") &&
+    linkBat413.includes("vigia-lancar-") &&
+    linkBat413.includes("TryParse($env:VIGIA_PID") &&
+    linkBat413.includes("LINK_CURL_ERRO") &&
+    linkBat413.includes("DNS DESTE PC") &&
+    norm412("NOVIDADES.md").includes("## v2.40.13"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

@@ -49,6 +49,27 @@ param(
   [string]$TokenLigacao = '',
   [string]$MarcadorLigacao = ''
 )
+# Sinal de vida NA PRIMEIRA linha executavel (2.40.13): em
+# 27-28/12/2026 o vigia "nao subiu" duas ligacoes seguidas e
+# nem o log existia p/ mostrar o motivo - o filho morria (ou
+# era morto) antes do primeiro Log-Vigia, que so vinha depois
+# da limpeza de ambiente e das definicoes. Agora o processo
+# grava que comecou antes de qualquer outra coisa, e o erro
+# padrao do filho escondido vai p/ <log>.erro em vez de sumir
+# com a janela oculta. Quem lanca confere este sinal.
+if ($Log) {
+  try {
+    Add-Content -LiteralPath $Log -Encoding utf8 -ErrorAction Stop `
+      -Value ('[{0}] processo comecou pid={1} modo={2} iniciarVigia={3} subida={4}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $PID, $Modo, [bool]$IniciarVigia, [bool]$Subida)
+  } catch { }
+  if ($Modo -eq 'vigia' -and -not $IniciarVigia) {
+    try {
+      $script:ErroVigia = New-Object System.IO.StreamWriter("$Log.erro", $true)
+      $script:ErroVigia.AutoFlush = $true
+      [Console]::SetError($script:ErroVigia)
+    } catch { }
+  }
+}
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 # Senhas fora daqui (item 18): o vigia escondido herdava
@@ -114,30 +135,98 @@ function Citar-Arg([string]$Valor) {
   $v = $v -replace '(\\+)$', '$1$1'
   return '"' + $v + '"'
 }
-if ($IniciarVigia) {
-  try {
-    $partes = @('-NoProfile', '-ExecutionPolicy', 'Bypass',
-      '-WindowStyle', 'Hidden', '-File', (Citar-Arg $PSCommandPath),
-      '-Modo', 'vigia',
-      '-PaiPid', "$PaiPid", '-PaiCriado', (Citar-Arg $PaiCriado),
-      '-ServidorPid', "$ServidorPid", '-TunelPid', "$TunelPid",
-      '-ServidorCriado', (Citar-Arg $ServidorCriado),
-      '-TunelCriado', (Citar-Arg $TunelCriado),
-      '-LinkEsperado', (Citar-Arg $LinkEsperado),
-      '-Heartbeat', (Citar-Arg $Heartbeat),
-      '-Log', (Citar-Arg $Log),
-      '-TokenLigacao', (Citar-Arg $TokenLigacao),
-      '-MarcadorLigacao', (Citar-Arg $MarcadorLigacao),
-      '-Porta', "$Porta")
-    if ($Subida) { $partes += '-Subida' }
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = 'powershell.exe'
-    $psi.Arguments = ($partes -join ' ')
+trap {
+  # Erro fatal nunca some com a janela escondida (2.40.13):
+  # fica no log com a mensagem antes de sair.
+  Log-Vigia ("ERRO FATAL pid={0}: {1}" -f $PID, $_.Exception.Message)
+  exit 1
+}
+function Lancar-VigiaFilho([bool]$Visivel) {
+  $partes = @('-NoProfile', '-ExecutionPolicy', 'Bypass',
+    '-WindowStyle', $(if ($Visivel) { 'Minimized' } else { 'Hidden' }),
+    '-File', (Citar-Arg $PSCommandPath),
+    '-Modo', 'vigia',
+    '-PaiPid', "$PaiPid", '-PaiCriado', (Citar-Arg $PaiCriado),
+    '-ServidorPid', "$ServidorPid", '-TunelPid', "$TunelPid",
+    '-ServidorCriado', (Citar-Arg $ServidorCriado),
+    '-TunelCriado', (Citar-Arg $TunelCriado),
+    '-LinkEsperado', (Citar-Arg $LinkEsperado),
+    '-Heartbeat', (Citar-Arg $Heartbeat),
+    '-Log', (Citar-Arg $Log),
+    '-TokenLigacao', (Citar-Arg $TokenLigacao),
+    '-MarcadorLigacao', (Citar-Arg $MarcadorLigacao),
+    '-Porta', "$Porta")
+  if ($Subida) { $partes += '-Subida' }
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = 'powershell.exe'
+  $psi.Arguments = ($partes -join ' ')
+  $psi.WorkingDirectory = $PSScriptRoot
+  if ($Visivel) {
+    # Reserva visivel: janela minimizada propria (conhost via
+    # UseShellExecute), nao herda a janela do .bat.
+    $psi.UseShellExecute = $true
+    $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Minimized
+  } else {
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
-    $psi.WorkingDirectory = $PSScriptRoot
-    $filho = [System.Diagnostics.Process]::Start($psi)
+  }
+  return [System.Diagnostics.Process]::Start($psi)
+}
+function Confirmar-VigiaFilho($Filho) {
+  # Lancamento CONFIRMADO (2.40.13): nao basta o processo
+  # existir no instante do Start - em 27-28/12 ele morria em
+  # seguida sem log e o .bat so dizia "nao subiu". Espera o
+  # sinal "processo comecou pid=<filho>" no log (ate ~8s,
+  # folga p/ antivirus varrendo o script) ou a morte dele.
+  # Vivo sem sinal no prazo = devolve vivo mesmo assim (lento
+  # nao e morto); morto = devolve o codigo de saida.
+  $prazo = (Get-Date).AddSeconds(8)
+  while ((Get-Date) -lt $prazo) {
+    if ($Filho.HasExited) {
+      return @{ Vivo = $false; Codigo = $Filho.ExitCode }
+    }
+    if ($Log -and (Test-Path -LiteralPath $Log)) {
+      try {
+        $cauda = Get-Content -LiteralPath $Log -Tail 20 `
+          -ErrorAction Stop
+        if ($cauda -match ("processo comecou pid={0} " -f $Filho.Id)) {
+          return @{ Vivo = $true; Codigo = 0 }
+        }
+      } catch { }
+    }
+    Start-Sleep -Milliseconds 250
+  }
+  if ($Filho.HasExited) {
+    return @{ Vivo = $false; Codigo = $Filho.ExitCode }
+  }
+  return @{ Vivo = $true; Codigo = 0 }
+}
+if ($IniciarVigia) {
+  try {
+    $filho = Lancar-VigiaFilho $false
     Log-Vigia ("iniciar-vigia: filho pid={0} subida={1}" -f $filho.Id, [bool]$Subida)
+    $conf = Confirmar-VigiaFilho $filho
+    if (-not $conf.Vivo) {
+      # Filho escondido morreu na largada (antivirus/protecao
+      # costuma matar powershell oculto gerando powershell
+      # oculto): tenta UMA vez com janela minimizada visivel,
+      # que nao e o padrao bloqueado e mostra o erro se cair.
+      Log-Vigia ("iniciar-vigia: filho escondido morreu (codigo {0}); tentando janela minimizada visivel" -f $conf.Codigo)
+      Write-Host "[AVISO] O vigia escondido nao subiu; tentando com janela minimizada visivel (pode minimizar, nao feche)."
+      $filho = Lancar-VigiaFilho $true
+      Log-Vigia ("iniciar-vigia: filho visivel pid={0} subida={1}" -f $filho.Id, [bool]$Subida)
+      $conf = Confirmar-VigiaFilho $filho
+    }
+    if (-not $conf.Vivo) {
+      Log-Vigia ("iniciar-vigia FALHOU: filho morreu na largada (codigo {0})" -f $conf.Codigo)
+      Write-Host ("[AVISO] Nao consegui iniciar o vigia do link (filho morreu na largada, codigo {0})." -f $conf.Codigo)
+      if ($Log -and (Test-Path -LiteralPath "$Log.erro")) {
+        Write-Host 'Ultimas linhas do erro do vigia:'
+        Get-Content -LiteralPath "$Log.erro" -Tail 10 `
+          -ErrorAction SilentlyContinue | Write-Host
+      }
+      exit 1
+    }
     Write-Output $filho.Id
     exit 0
   } catch {

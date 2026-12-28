@@ -286,7 +286,7 @@ rem o PID. Antes era Start-Process -ArgumentList com aspas
 rem escapadas dentro de -Command dentro de for /f: o vigia
 rem nao subia (argumento chegava com aspas literais / -File nao
 rem achava o script) e o erro ficava escondido na janela oculta.
-for /f "delims=" %%P in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -IniciarVigia -Subida -PaiPid !PAI_PID_ARG! -PaiCriado "!PAI_CRIADO!" -LinkEsperado "!LINK_ANTERIOR!" -Heartbeat "%~dp0!HEARTBEAT!" -Log "%~dp0ferramentas\vigia-!LOG_SUFIXO!.log" -TokenLigacao "!LOG_SUFIXO!" -MarcadorLigacao "%~dp0ferramentas\ligacao-atual-%PORTA%.txt" -Porta %PORTA%') do set "VIGIA_SUBIDA_PID=%%P"
+for /f "delims=" %%P in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -IniciarVigia -Subida -PaiPid !PAI_PID_ARG! -PaiCriado "!PAI_CRIADO!" -LinkEsperado "!LINK_ANTERIOR!" -Heartbeat "%~dp0!HEARTBEAT!" -Log "%~dp0ferramentas\vigia-!LOG_SUFIXO!.log" -TokenLigacao "!LOG_SUFIXO!" -MarcadorLigacao "%~dp0ferramentas\ligacao-atual-%PORTA%.txt" -Porta %PORTA% 2^>^>"ferramentas\vigia-lancar-!LOG_SUFIXO!.log"') do set "VIGIA_SUBIDA_PID=%%P"
 if defined VIGIA_SUBIDA_PID for /f "delims=" %%C in ('powershell -NoProfile -Command "try { (Get-Process -Id !VIGIA_SUBIDA_PID! -ErrorAction Stop).StartTime.Ticks } catch { }"') do set "VIGIA_SUBIDA_CRIADO=%%C"
 
 rem Senha do servidor: exigida neste modo; gera uma forte e legivel se nao
@@ -672,18 +672,24 @@ rem e confere vivo; morreu na largada, tenta mais uma vez e
 rem avisa (antes era start cego: vigia morto = orfao + link).
 set "VIGIA_PID="
 call :sobe_vigia
-timeout /t 2 /nobreak >nul
 call :pid_vivo !VIGIA_PID!
 if errorlevel 1 (
   echo [AVISO] O vigia do link nao subiu; tentando de novo...
   call :sobe_vigia
-  timeout /t 2 /nobreak >nul
   call :pid_vivo !VIGIA_PID!
   if errorlevel 1 (
     echo [AVISO] Vigia do link nao subiu: fechar esta janela pode deixar o link publicado e processos orfaos. Encerre com Ctrl+C e confira o link.
     if exist "ferramentas\vigia-!LOG_SUFIXO!.log" (
       echo Ultimas linhas do log do vigia ^(ferramentas\vigia-!LOG_SUFIXO!.log^):
       powershell -NoProfile -Command "Get-Content 'ferramentas\vigia-!LOG_SUFIXO!.log' -Tail 10 -ErrorAction SilentlyContinue"
+    )
+    if exist "ferramentas\vigia-!LOG_SUFIXO!.log.erro" (
+      echo Ultimas linhas do erro do vigia ^(ferramentas\vigia-!LOG_SUFIXO!.log.erro^):
+      powershell -NoProfile -Command "Get-Content 'ferramentas\vigia-!LOG_SUFIXO!.log.erro' -Tail 10 -ErrorAction SilentlyContinue"
+    )
+    if exist "ferramentas\vigia-lancar-!LOG_SUFIXO!.log" (
+      echo Ultimas linhas do lancamento do vigia ^(ferramentas\vigia-lancar-!LOG_SUFIXO!.log^):
+      powershell -NoProfile -Command "Get-Content 'ferramentas\vigia-lancar-!LOG_SUFIXO!.log' -Tail 10 -ErrorAction SilentlyContinue"
     )
   )
 )
@@ -833,6 +839,13 @@ if defined LINK (
       set "LINK_MORTO_AVISADO=0"
       set "LINK_CONFIRMADO=1"
     ) else (
+      rem 2.40.13: classifica a falha (curl 6 = DNS nao resolveu
+      rem AQUI; 7/28 = nao conectou/timeout). Em 27-28/12 o link
+      rem "nao respondia" com tunel vivo e servidor local ok: sem
+      rem o tipo da falha nao da p/ saber se e DNS local (link
+      rem pode funcionar p/ os amigos) ou tunel morto de verdade.
+      curl -q -s --noproxy "*" --max-time 3 -o nul "!LINK!/api/health" 2>nul
+      set "LINK_CURL_ERRO=!errorlevel!"
       set /a LINK_MORTO_N+=1
       set "LINK_MORTO_LIMITE=6"
       if "!LINK_CONFIRMADO!"=="1" set "LINK_MORTO_LIMITE=3"
@@ -845,10 +858,19 @@ if defined LINK (
         if defined TUNEL_CONFIRMADO_VIVO (
           if "!LINK_MORTO_AVISADO!"=="0" (
             set "LINK_MORTO_AVISADO=1"
-            echo [AVISO] O link nao responde ha varias conferencias, mas o
-            echo         processo do tunel segue vivo ^(pode estar
-            echo         reconectando^). Servidor local continua em
-            echo         http://localhost:%PORTA%.
+            if "!LINK_CURL_ERRO!"=="6" (
+              echo [AVISO] O link nao resolve no DNS DESTE PC ha varias
+              echo         conferencias, mas o tunel segue vivo: pode ser
+              echo         propagacao/DNS da operadora e o link pode
+              echo         funcionar para os amigos. Servidor local em
+              echo         http://localhost:%PORTA%.
+            ) else (
+              echo [AVISO] O link nao responde ha varias conferencias
+              echo         ^(erro curl !LINK_CURL_ERRO!^), mas o processo
+              echo         do tunel segue vivo ^(pode estar
+              echo         reconectando^). Servidor local continua em
+              echo         http://localhost:%PORTA%.
+            )
           )
           set "LINK_MORTO_N=0"
         ) else (
@@ -979,14 +1001,21 @@ rem da subida, sem o rotulo :sobe_vigia e com :publica_link
 rem duplicado - call p/ rotulo inexistente encerra o .bat na
 rem hora e a janela fechava sem mensagem, derrubando o FST.)
 :sobe_vigia
+rem 2.40.13: o lancamento ja confirma o filho vivo com sinal
+rem no log (e tenta janela minimizada se o escondido morrer);
+rem o erro padrao do lancador fica em vigia-lancar-*.log em
+rem vez de sumir, e so linha numerica vira PID (aviso capturado
+rem pelo for /f nao pode virar "PID" de texto).
 set "VIGIA_PID="
-for /f "delims=" %%P in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -IniciarVigia -PaiPid !PAI_PID_ARG! -PaiCriado "!PAI_CRIADO!" -ServidorPid !SERVIDOR_PID! -TunelPid !TUNEL_PID_ARG! -ServidorCriado "!SERVIDOR_CRIADO!" -TunelCriado "!TUNEL_CRIADO!" -LinkEsperado "!LINK_VIGIA!" -Heartbeat "%~dp0!HEARTBEAT!" -Log "%~dp0ferramentas\vigia-!LOG_SUFIXO!.log" -TokenLigacao "!LOG_SUFIXO!" -MarcadorLigacao "%~dp0ferramentas\ligacao-atual-%PORTA%.txt" -Porta %PORTA%') do set "VIGIA_PID=%%P"
+for /f "delims=" %%P in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -IniciarVigia -PaiPid !PAI_PID_ARG! -PaiCriado "!PAI_CRIADO!" -ServidorPid !SERVIDOR_PID! -TunelPid !TUNEL_PID_ARG! -ServidorCriado "!SERVIDOR_CRIADO!" -TunelCriado "!TUNEL_CRIADO!" -LinkEsperado "!LINK_VIGIA!" -Heartbeat "%~dp0!HEARTBEAT!" -Log "%~dp0ferramentas\vigia-!LOG_SUFIXO!.log" -TokenLigacao "!LOG_SUFIXO!" -MarcadorLigacao "%~dp0ferramentas\ligacao-atual-%PORTA%.txt" -Porta %PORTA% 2^>^>"ferramentas\vigia-lancar-!LOG_SUFIXO!.log"') do set "VIGIA_PID=%%P"
+powershell -NoProfile -Command "$n=0; if ([int]::TryParse($env:VIGIA_PID, [ref]$n) -and $n -gt 0) { exit 0 } else { exit 1 }"
+if errorlevel 1 set "VIGIA_PID="
 goto :eof
 
 rem --- sub-rotina: PID %1 ainda vivo? ---
 :pid_vivo
 if "%~1"=="" exit /b 1
-powershell -NoProfile -Command "if (Get-Process -Id %~1 -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"
+powershell -NoProfile -Command "$n=0; if ([int]::TryParse('%~1', [ref]$n) -and (Get-Process -Id $n -ErrorAction SilentlyContinue)) { exit 0 } else { exit 1 }"
 goto :eof
 
 rem --- sub-rotina: encerra o vigia de subida (PID+criacao) ---

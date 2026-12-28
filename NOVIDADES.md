@@ -6,6 +6,18 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.13
+
+- O vigia do link (quem limpa o link publicado ao fechar a
+  janela) agora confirma que subiu de verdade: se o processo
+  escondido morrer na largada, ele tenta de novo com janela
+  minimizada visível e o motivo fica gravado em log, em vez
+  de só avisar que não subiu.
+- Quando o link não responde nas conferências com o túnel
+  vivo, o aviso agora diz o tipo da falha: se for o DNS
+  deste PC que não resolve, o link pode funcionar para os
+  amigos mesmo assim.
+
 ## v2.40.12
 
 - Código pessoal para todo mundo, sem trancar ninguém de
