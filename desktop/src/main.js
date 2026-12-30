@@ -691,7 +691,9 @@ async function detectarLinkAtual() {
     const texto = (await fetchTextoComTimeout(
       LINK_ATUAL_URL + "?t=" + Date.now(), 10000)).trim();
     return (/^https:\/\/[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$/.test(texto) ||
-      /^https:\/\/[a-z0-9-]+\.(ngrok-free\.app|ngrok\.app|ngrok\.io)$/.test(texto))
+      /^https:\/\/[a-z0-9-]+\.(ngrok-free\.app|ngrok\.app|ngrok\.io)$/.test(texto) ||
+      /^https:\/\/[a-z0-9-]+\.[a-z]+\.pinggy\.link$/.test(texto) ||
+      /^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)?\.lhr\.life$/.test(texto))
       ? texto : null;
   } catch {
     return null;
@@ -706,7 +708,8 @@ function usaLinkDeTunel(url) {
   try {
     const host = new URL(url).hostname.toLowerCase();
     return [".trycloudflare.com", ".ngrok-free.app", ".ngrok.app",
-      ".ngrok.io"].some((sufixo) => host.endsWith(sufixo));
+      ".ngrok.io", ".pinggy.link", ".lhr.life"]
+      .some((sufixo) => host.endsWith(sufixo));
   } catch {
     return false;
   }

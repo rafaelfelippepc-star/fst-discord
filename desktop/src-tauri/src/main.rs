@@ -823,7 +823,7 @@ fn coalescer_log(msg: &str) -> Option<String> {
 fn mascarar_log(msg: &str) -> String {
     let mut saida = msg.to_string();
     for sufixo in [".trycloudflare.com", ".ngrok-free.app",
-        ".ngrok.app", ".ngrok.io"]
+        ".ngrok.app", ".ngrok.io", ".pinggy.link", ".lhr.life"]
     {
         loop {
             // Busca ASCII case-insensitive por bytes (2.40.0
@@ -5707,7 +5707,8 @@ fn url_navegacao_interna(url: &tauri::Url, salvo: Option<&tauri::Url>) -> bool {
 fn eh_host_tunel(url: &tauri::Url) -> bool {
     let Some(host) = url.host_str() else { return false };
     let host = host.trim_end_matches('.').to_lowercase();
-    [".trycloudflare.com", ".ngrok-free.app", ".ngrok.app", ".ngrok.io"]
+    [".trycloudflare.com", ".ngrok-free.app", ".ngrok.app", ".ngrok.io",
+     ".pinggy.link", ".lhr.life"]
         .iter()
         .any(|sufixo| host.ends_with(sufixo))
 }
@@ -15838,6 +15839,9 @@ mod testes {
         // item 5: padrao sem servidor = busca o link, nao localhost
         assert_eq!(Config::default().server_url, "");
         assert!(url_eh_tunel("https://abc-def-ghi.trycloudflare.com"));
+        assert!(url_eh_tunel("https://abc-1-2-3-4.a.free.pinggy.link"));
+        assert!(url_eh_tunel("https://abc123.lhr.life"));
+        assert!(!url_eh_tunel("https://pinggy.link.evil.example"));
         assert!(!url_eh_tunel("https://meu-servidor.example.com/trycloudflare.com"));
         assert!(!url_eh_tunel("https://trycloudflare.com.evil.example"));
         assert!(!url_eh_tunel("https://192.168.0.10:3000"));

@@ -553,6 +553,8 @@ set "LINK_OK=0"
 set "LINK_PUBLICADO=0"
 set "LINK_ESPERADO=!LINK_ANTERIOR!"
 set "TUNEL_PID="
+set "TUNEL_TIPO=cloudflare"
+set "TUNEL_EXE_REL=ferramentas\cloudflared.exe"
 if "!TUNEL_OK!"=="1" (
   rem Re-hash IMEDIATAMENTE antes de rodar (10): binario trocado
   rem depois da conferencia inicial nao roda.
@@ -575,7 +577,7 @@ rem sem loop infinito. Se nenhuma confirmar, fica o ultimo
 rem link com aviso (pode propagar depois) e o local segue.
 set "TUNEL_TENTATIVA=0"
 set "TUNEL_LOG_SUFIXO=!LOG_SUFIXO!"
-if not "!TUNEL_OK!"=="1" goto tunel_pronto
+if not "!TUNEL_OK!"=="1" goto tunel_reserva
 :tunel_tenta
 set /a TUNEL_TENTATIVA+=1
 set "TUNEL_LOG_SUFIXO=!LOG_SUFIXO!-t!TUNEL_TENTATIVA!"
@@ -609,24 +611,58 @@ if not defined LINK goto tunel_sem_confirmar
 rem Confirma por fora ANTES de anunciar/publicar (64/2.40.19):
 rem health EXATO, sem proxy. 20 tentativas por tunel; DNS
 rem que nao resolve falha rapido e recria logo.
-for /L %%i in (1,1,20) do (
-  if "!LINK_OK!"=="0" (
-    set "HEALTH_TMP="
-    for /f "delims=" %%H in ('curl -q -fs --noproxy "*" --max-time 2 "!LINK!/api/health" 2^>nul') do set "HEALTH_TMP=%%H"
-    if defined HEALTH_TMP (
-      powershell -NoProfile -Command "$e='{' + [char]34 + 'status' + [char]34 + ':' + [char]34 + 'ok' + [char]34 + '}'; if ($env:HEALTH_TMP.Trim() -ceq $e) { exit 0 } else { exit 1 }"
-      if not errorlevel 1 set "LINK_OK=1"
-    )
-    set "HEALTH_TMP="
-    echo vivo !PAI_PID! !LOG_SUFIXO!> "!HEARTBEAT!"
-    if "!LINK_OK!"=="0" timeout /t 1 /nobreak >nul
-  )
-)
+call :confirma_link 20
 if "!LINK_OK!"=="1" goto tunel_pronto
 :tunel_sem_confirmar
-if !TUNEL_TENTATIVA! GEQ 4 goto tunel_pronto
+if !TUNEL_TENTATIVA! GEQ 4 goto tunel_reserva
 echo [AVISO] O link da tentativa !TUNEL_TENTATIVA! nao confirmou por fora; recriando o tunel ^(o servidor continua de pe^)...
 goto tunel_tenta
+rem --- tunel RESERVA (pos-2.40.19, local) ---
+rem Cloudflare nao confirmou (4x) ou nem subiu: tenta tunel
+rem SSH gratuito sem conta pelo ssh.exe do proprio Windows.
+rem Ordem: Pinggy (porta 443, rapido, mas expira em ~60 min
+rem e o nome carrega o IP publico) e depois localhost.run
+rem (sem prazo curto conhecido, mas velocidade bem limitada
+rem no gratis). Serveo anonimo dura so 10 min e mostra aviso
+rem no navegador; bore e TCP puro, sem HTTPS: fora. So vale
+rem link CONFIRMADO no health; se a reserva falhar inteira,
+rem volta o ultimo link da Cloudflare com o aviso de antes.
+:tunel_reserva
+set "LINK_CF=!LINK!"
+set "TUNEL_PID_CF=!TUNEL_PID!"
+set "TUNEL_CRIADO_CF=!TUNEL_CRIADO!"
+set "SSH_EXE=C:\Windows\System32\OpenSSH\ssh.exe"
+if not exist "!SSH_EXE!" set "SSH_EXE="
+if not defined SSH_EXE for /f "delims=" %%S in ('where ssh 2^>nul') do if not defined SSH_EXE set "SSH_EXE=%%S"
+if not defined SSH_EXE (
+  echo [AVISO] ssh.exe do Windows nao encontrado; sem tunel reserva.
+  goto reserva_falhou
+)
+echo [AVISO] Cloudflare nao confirmou; abrindo tunel reserva gratuito ^(Pinggy^)...
+set "TUNEL_TIPO=pinggy"
+set "TUNEL_LOG_SUFIXO=!LOG_SUFIXO!-reserva-pinggy"
+call :tenta_reserva
+if "!LINK_OK!"=="1" goto reserva_ok
+echo [AVISO] Pinggy nao confirmou; tentando localhost.run...
+set "TUNEL_TIPO=localhostrun"
+set "TUNEL_LOG_SUFIXO=!LOG_SUFIXO!-reserva-localhostrun"
+call :tenta_reserva
+if "!LINK_OK!"=="1" goto reserva_ok
+:reserva_falhou
+set "LINK=!LINK_CF!"
+set "LINK_OK=0"
+set "TUNEL_TIPO=cloudflare"
+set "TUNEL_EXE_REL=ferramentas\cloudflared.exe"
+set "TUNEL_PID=!TUNEL_PID_CF!"
+set "TUNEL_CRIADO=!TUNEL_CRIADO_CF!"
+goto tunel_pronto
+:reserva_ok
+rem Reserva confirmada: o cloudflared nao confirmado sai p/
+rem nao ficar orfao nem brigar com o link publicado.
+call :mata_tunel_orfao
+set "TUNEL_EXE_REL=!SSH_EXE!"
+set "TUNEL_OK=1"
+echo Tunel reserva confirmado: !LINK!
 :tunel_pronto
 
 echo.
@@ -641,6 +677,8 @@ if defined LINK (
     echo   Senha: a que voce definiu em FST_SENHA
   )
   echo.
+  if "!TUNEL_TIPO!"=="pinggy" echo   [AVISO] Tunel reserva Pinggy: expira em ~60 minutos; depois religue p/ um link novo.
+  if "!TUNEL_TIPO!"=="localhostrun" echo   [AVISO] Tunel reserva localhost.run: velocidade limitada no gratis; pode demorar p/ carregar.
   echo   No navegador: abrem o link e digitam a senha.
   echo   No app: ele detecta o link novo sozinho ao abrir.
   echo   O link MUDA a cada vez que voce ligar neste modo.
@@ -658,7 +696,7 @@ rem O arquivo local e sempre gravado: o servidor libera o host EXATO
 rem dele. Publicar e commit isolado sobre o origin/main (item 8):
 rem nao exige branch/atraso limpo e nunca leva commit alheio.
 if defined LINK (
-  if "!LINK_OK!"=="0" echo [AVISO] Nenhum link confirmou por fora em 4 tentativas; mantive o ultimo ^(pode ser propagacao^). Detalhes: ferramentas\cloudflared-erro-!TUNEL_LOG_SUFIXO!.log
+  if "!LINK_OK!"=="0" echo [AVISO] Nenhum link confirmou por fora ^(Cloudflare 4x + reserva^); mantive o ultimo da Cloudflare ^(pode ser propagacao^). Detalhes: ferramentas\cloudflared-erro-!LOG_SUFIXO!-t4.log e ferramentas\reserva-erro-!LOG_SUFIXO!-reserva-pinggy.log
   call :publica_link
 ) else (
   call :publica_link
@@ -745,13 +783,13 @@ if !CONFERE_PID_N! GEQ 5 (
   call :pid_nosso %SERVIDOR_PID% "target\release\fst.exe" "!SERVIDOR_CRIADO!"
   if errorlevel 1 goto servidor_caiu
   if defined TUNEL_PID (
-    call :pid_nosso !TUNEL_PID! "ferramentas\cloudflared.exe" "!TUNEL_CRIADO!"
+    call :pid_nosso !TUNEL_PID! "!TUNEL_EXE_REL!" "!TUNEL_CRIADO!"
     if errorlevel 1 (
       rem Guarda do tunel (item 7, igual a do vigia): PID existe
       rem com o caminho EXATO mas ticks divergente nao condena o
       rem link vivo (formato pode divergir); quem decide e o
       rem health. Caminho de outro programa = PID reutilizado.
-      call :pid_caminho_exato !TUNEL_PID! "ferramentas\cloudflared.exe"
+      call :pid_caminho_exato !TUNEL_PID! "!TUNEL_EXE_REL!"
       if errorlevel 1 (
         set "TUNEL_NAO_CONFIRMADO="
         set "TUNEL_PID_REUSADO=1"
@@ -920,16 +958,17 @@ echo [ERRO] O servidor encerrou. Fechando o tunel tambem.
 rem So mata o tunel se o PID ainda for o nosso cloudflared (56:
 rem PID reutilizado por outro programa nunca e morto)
 if defined TUNEL_PID (
-  powershell -NoProfile -Command "$exe=[IO.Path]::GetFullPath('ferramentas\cloudflared.exe'); $p=Get-Process -Id !TUNEL_PID! -ErrorAction SilentlyContinue; if ($p -and $p.Path -eq $exe) { exit 0 } else { exit 1 }"
+  powershell -NoProfile -Command "$exe=[IO.Path]::GetFullPath($env:TUNEL_EXE_REL); $p=Get-Process -Id !TUNEL_PID! -ErrorAction SilentlyContinue; if ($p -and $p.Path -eq $exe) { exit 0 } else { exit 1 }"
   if not errorlevel 1 (
     "!TASKKILL_EXE!" /PID !TUNEL_PID! /T >nul 2>nul
     timeout /t 2 /nobreak >nul
     "!TASKKILL_EXE!" /PID !TUNEL_PID! /T /F >nul 2>nul
   )
 ) else if "!TUNEL_OK!"=="1" (
-  rem Sem PID conhecido (item 9): encerra o orfao pelo executavel
-  rem exato + linha de comando desta porta, nunca cloudflared alheio.
-  powershell -NoProfile -Command "$exe=[IO.Path]::GetFullPath('ferramentas\cloudflared.exe'); Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.ExecutablePath -eq $exe -and $_.CommandLine -like '*tunnel --url http://127.0.0.1:%PORTA% *' } | ForEach-Object { $pr=Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if ($pr) { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }"
+  rem Sem PID conhecido (item 9): encerra os orfaos desta porta
+  rem (cloudflared e ssh reserva), nunca processo alheio.
+  call :mata_tunel_orfao
+  call :mata_reserva_orfao
 )
 set "LINK="
 call :publica_link
@@ -1027,6 +1066,7 @@ set "LV_SERVIDOR_PID=!SERVIDOR_PID_ARG!"
 set "LV_TUNEL_PID=!TUNEL_PID_ARG!"
 set "LV_SERVIDOR_CRIADO=!SERVIDOR_CRIADO!"
 set "LV_TUNEL_CRIADO=!TUNEL_CRIADO!"
+set "LV_TUNEL_EXE=!TUNEL_EXE_REL!"
 call :lanca_vigia_timeout
 set "VIGIA_PID=!LV_PID!"
 goto :eof
@@ -1067,7 +1107,7 @@ set "LV_LANCAR_LOG=ferramentas\vigia-lancar-!LOG_SUFIXO!-!LV_LANCAMENTO!.log"
 set "LV_LANCAR_OUT=ferramentas\vigia-lancar-out-!LOG_SUFIXO!-!LV_LANCAMENTO!.log"
 call :saneia_pid PAI_PID PAI_PID_ARG
 set "FST_LINK_ESPERADO_ENV=!LV_LINK!"
-start "FST vigia lancador" /b powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -IniciarVigia !LV_SUBIDA_ARG! -PaiPid "!PAI_PID_ARG!" -PaiCriado "!PAI_CRIADO!" -ServidorPid "!LV_SERVIDOR_PID!" -TunelPid "!LV_TUNEL_PID!" -ServidorCriado "!LV_SERVIDOR_CRIADO!" -TunelCriado "!LV_TUNEL_CRIADO!" -Heartbeat "%~dp0!HEARTBEAT!" -Log "%~dp0ferramentas\vigia-!LOG_SUFIXO!.log" -TokenLigacao "!LOG_SUFIXO!" -MarcadorLigacao "%~dp0ferramentas\ligacao-atual-%PORTA%.txt" -Porta "%PORTA%" -ResultadoArquivo "%~dp0!LV_RESULTADO!" > "!LV_LANCAR_OUT!" 2>>"!LV_LANCAR_LOG!"
+start "FST vigia lancador" /b powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0PUBLICAR-LINK.ps1" -Modo vigia -IniciarVigia !LV_SUBIDA_ARG! -PaiPid "!PAI_PID_ARG!" -PaiCriado "!PAI_CRIADO!" -ServidorPid "!LV_SERVIDOR_PID!" -TunelPid "!LV_TUNEL_PID!" -ServidorCriado "!LV_SERVIDOR_CRIADO!" -TunelCriado "!LV_TUNEL_CRIADO!" -TunelExe "!LV_TUNEL_EXE!" -Heartbeat "%~dp0!HEARTBEAT!" -Log "%~dp0ferramentas\vigia-!LOG_SUFIXO!.log" -TokenLigacao "!LOG_SUFIXO!" -MarcadorLigacao "%~dp0ferramentas\ligacao-atual-%PORTA%.txt" -Porta "%PORTA%" -ResultadoArquivo "%~dp0!LV_RESULTADO!" > "!LV_LANCAR_OUT!" 2>>"!LV_LANCAR_LOG!"
 set "FST_LINK_ESPERADO_ENV="
 set "LV_ESPERA=0"
 :lv_espera
@@ -1154,6 +1194,10 @@ if defined LINK (
 rem Redescobre o PID do tunel (item 9): executavel exato + linha
 rem de comando desta porta, o mais novo.
 :descobre_tunel
+if not "!TUNEL_TIPO!"=="cloudflare" (
+  call :descobre_reserva
+  goto :eof
+)
 for /f "delims=" %%P in ('powershell -NoProfile -Command "$exe=[IO.Path]::GetFullPath('ferramentas\cloudflared.exe'); Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.ExecutablePath -eq $exe -and $_.CommandLine -like '*tunnel --url http://127.0.0.1:%PORTA% *' } | Sort-Object CreationDate -Descending | Select-Object -First 1 -ExpandProperty ProcessId"') do set "TUNEL_PID=%%P"
 if defined TUNEL_PID for /f "delims=" %%C in ('powershell -NoProfile -Command "try { (Get-Process -Id !TUNEL_PID! -ErrorAction Stop).StartTime.Ticks } catch { }"') do set "TUNEL_CRIADO=%%C"
 goto :eof
@@ -1219,6 +1263,86 @@ set "FST_SENHA="
 set "FST_DONO_SENHA="
 start "FST tunel" /min /b ferramentas\cloudflared.exe tunnel --url http://127.0.0.1:%PORTA% --protocol http2 --edge-ip-version 4 --no-autoupdate > "ferramentas\cloudflared-!TUNEL_LOG_SUFIXO!.log" 2> "ferramentas\cloudflared-erro-!TUNEL_LOG_SUFIXO!.log"
 endlocal
+goto :eof
+
+
+rem --- sub-rotina: confirma LINK no health EXATO (2.40.19) ---
+rem %1 = tentativas. Saida: LINK_OK=1 se confirmou.
+:confirma_link
+set "LINK_OK=0"
+for /L %%i in (1,1,%~1) do (
+  if "!LINK_OK!"=="0" (
+    set "HEALTH_TMP="
+    for /f "delims=" %%H in ('curl -q -fs --noproxy "*" --max-time 2 "!LINK!/api/health" 2^>nul') do set "HEALTH_TMP=%%H"
+    if defined HEALTH_TMP (
+      powershell -NoProfile -Command "$e='{' + [char]34 + 'status' + [char]34 + ':' + [char]34 + 'ok' + [char]34 + '}'; if ($env:HEALTH_TMP.Trim() -ceq $e) { exit 0 } else { exit 1 }"
+      if not errorlevel 1 set "LINK_OK=1"
+    )
+    set "HEALTH_TMP="
+    echo vivo !PAI_PID! !LOG_SUFIXO!> "!HEARTBEAT!"
+    if "!LINK_OK!"=="0" timeout /t 1 /nobreak >nul
+  )
+)
+goto :eof
+
+rem --- tunel reserva SSH sem conta (pos-2.40.19) ---
+rem TUNEL_TIPO=pinggy|localhostrun. Sem senhas no ambiente,
+rem sem oferecer chave do usuario (IdentitiesOnly, sem
+rem identidade = nenhuma), BatchMode p/ nunca travar em
+rem prompt, host key fixada no 1o uso em ferramentas\.
+:tenta_reserva
+set "LINK="
+set "LINK_OK=0"
+set "TUNEL_PID="
+set "TUNEL_CRIADO="
+call :mata_reserva_orfao
+call :sobe_reserva_sem_senha
+for /L %%i in (1,1,10) do (
+  if not defined TUNEL_PID (
+    call :descobre_reserva
+    if not defined TUNEL_PID timeout /t 1 /nobreak >nul
+  )
+)
+if defined TUNEL_PID for /f "delims=" %%C in ('powershell -NoProfile -Command "try { (Get-Process -Id !TUNEL_PID! -ErrorAction Stop).StartTime.Ticks } catch { }"') do set "TUNEL_CRIADO=%%C"
+for /L %%i in (1,1,30) do (
+  if not defined LINK (
+    if "!TUNEL_TIPO!"=="pinggy" (
+      for /f "delims=" %%U in ('powershell -NoProfile -Command "$m = Select-String -Path 'ferramentas\reserva-!TUNEL_LOG_SUFIXO!.log','ferramentas\reserva-erro-!TUNEL_LOG_SUFIXO!.log' -Pattern 'https://[a-z0-9-]+\.[a-z]+\.pinggy\.link' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($m) { $m.Matches[0].Value }"') do set "LINK=%%U"
+    ) else (
+      for /f "delims=" %%U in ('powershell -NoProfile -Command "$m = Select-String -Path 'ferramentas\reserva-!TUNEL_LOG_SUFIXO!.log','ferramentas\reserva-erro-!TUNEL_LOG_SUFIXO!.log' -Pattern 'https://[a-z0-9-]+(\.[a-z0-9-]+)?\.lhr\.life' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($m) { $m.Matches[0].Value }"') do set "LINK=%%U"
+    )
+    echo vivo !PAI_PID! !LOG_SUFIXO!> "!HEARTBEAT!"
+    if not defined LINK timeout /t 1 /nobreak >nul
+  )
+)
+if defined LINK call :confirma_link 15
+if "!LINK_OK!"=="0" call :mata_reserva_orfao
+goto :eof
+
+:sobe_reserva_sem_senha
+setlocal
+set "FST_SENHA="
+set "FST_DONO_SENHA="
+if "!TUNEL_TIPO!"=="pinggy" (
+  start "FST tunel reserva" /min /b "!SSH_EXE!" -T -p 443 -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=ferramentas\ssh-known-hosts.txt -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ConnectTimeout=15 -R0:127.0.0.1:%PORTA% x:https+free@a.pinggy.io > "ferramentas\reserva-!TUNEL_LOG_SUFIXO!.log" 2> "ferramentas\reserva-erro-!TUNEL_LOG_SUFIXO!.log"
+) else (
+  start "FST tunel reserva" /min /b "!SSH_EXE!" -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=ferramentas\ssh-known-hosts.txt -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ConnectTimeout=15 -R 80:127.0.0.1:%PORTA% nokey@localhost.run > "ferramentas\reserva-!TUNEL_LOG_SUFIXO!.log" 2> "ferramentas\reserva-erro-!TUNEL_LOG_SUFIXO!.log"
+)
+endlocal
+goto :eof
+
+rem PID do ssh reserva desta porta (exe exato + destino).
+:descobre_reserva
+set "RESERVA_DESTINO=a.pinggy.io"
+if "!TUNEL_TIPO!"=="localhostrun" set "RESERVA_DESTINO=nokey@localhost.run"
+for /f "delims=" %%P in ('powershell -NoProfile -Command "$exe=$env:SSH_EXE; Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'ssh.exe' -and $_.ExecutablePath -eq $exe -and $_.CommandLine -like ('*' + $env:RESERVA_DESTINO + '*') -and $_.CommandLine -like '*127.0.0.1:%PORTA%*' } | Sort-Object CreationDate -Descending | Select-Object -First 1 -ExpandProperty ProcessId"') do set "TUNEL_PID=%%P"
+if defined TUNEL_PID for /f "delims=" %%C in ('powershell -NoProfile -Command "try { (Get-Process -Id !TUNEL_PID! -ErrorAction Stop).StartTime.Ticks } catch { }"') do set "TUNEL_CRIADO=%%C"
+goto :eof
+
+rem Encerra ssh reserva nosso (destinos conhecidos + porta).
+:mata_reserva_orfao
+if not defined SSH_EXE goto :eof
+powershell -NoProfile -Command "$exe=$env:SSH_EXE; Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'ssh.exe' -and $_.ExecutablePath -eq $exe -and ($_.CommandLine -like '*a.pinggy.io*' -or $_.CommandLine -like '*nokey@localhost.run*') -and $_.CommandLine -like '*127.0.0.1:%PORTA%*' } | ForEach-Object { $pr=Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if ($pr) { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }"
 goto :eof
 
 rem --- sub-rotina: le a senha de dono oculta p/ DONO_TMP (item 8) ---

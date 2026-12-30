@@ -4599,7 +4599,7 @@ function pinSetupPlan(hasPin, isOwner) {
 function mascararDiagnostico(texto) {
   let out = String(texto || "");
   out = out.replace(/https?:\/\/\S+/gi, "[link removido]");
-  out = out.replace(/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:trycloudflare\.com|ngrok-free\.app|ngrok\.app|ngrok\.io)/gi,
+  out = out.replace(/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:trycloudflare\.com|ngrok-free\.app|ngrok\.app|ngrok\.io|pinggy\.link|lhr\.life)/gi,
     "***.tunel");
   out = out.replace(/([A-Za-z]:\\Users\\)[^\\/\s"']+/g, "$1***");
   out = out.replace(/(\/home\/)[^/\s"']+/g, "$1***");

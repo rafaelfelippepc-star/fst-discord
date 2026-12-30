@@ -8091,7 +8091,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   const bat417 = norm412("INICIAR-COM-LINK.bat");
   check("v2.40.17 tunel http2 tcp e borda ipv4",
     bat417.includes("--protocol http2 --edge-ip-version 4") &&
-    bat417.includes("for /L %%i in (1,1,20)") &&
+    bat417.includes("call :confirma_link 20") &&
     norm412("NOVIDADES.md").includes("## v2.40.17"));
   const ps418 = norm412("PUBLICAR-LINK.ps1");
   check("v2.40.18 vigia arquivos unicos e servidor pela porta",
@@ -8114,6 +8114,22 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     bat419.indexOf('if "!LINK_OK!"=="1" goto tunel_pronto') <
       bat419.indexOf("MANDE PARA OS AMIGOS") &&
     norm412("NOVIDADES.md").includes("## v2.40.19"));
+  const psReserva = norm412("PUBLICAR-LINK.ps1");
+  const deskReserva = norm412("desktop/src/main.js");
+  check("pos-2.40.19 tunel reserva pinggy/localhost.run",
+    bat419.includes(":tunel_reserva") &&
+    bat419.includes("x:https+free@a.pinggy.io") &&
+    bat419.includes("nokey@localhost.run") &&
+    bat419.includes("IdentitiesOnly=yes") &&
+    bat419.includes("call :confirma_link 15") &&
+    bat419.includes("goto reserva_falhou") &&
+    bat419.indexOf("TUNEL_TENTATIVA! GEQ 4 goto tunel_reserva") <
+      bat419.indexOf("MANDE PARA OS AMIGOS") &&
+    psReserva.includes("[string]$TunelExe") &&
+    psReserva.includes("pinggy\\.link") &&
+    psReserva.includes("lhr\\.life") &&
+    deskReserva.includes(".pinggy.link") &&
+    deskReserva.includes(".lhr.life"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

@@ -112,7 +112,7 @@ function offlinePage() {
       .then(function (r) { return r.ok ? r.text() : ""; })
       .then(function (texto) {
         var link = (texto || "").trim();
-        if (/^https:\\/\\/[a-z0-9-]+\\.(trycloudflare\\.com|ngrok-free\\.app|ngrok\\.app|ngrok\\.io)\\/?$/i.test(link) &&
+        if (/^https:\\/\\/[a-z0-9-]+(\\.[a-z0-9-]+)*\\.(trycloudflare\\.com|ngrok-free\\.app|ngrok\\.app|ngrok\\.io|pinggy\\.link|lhr\\.life)\\/?$/i.test(link) &&
             link.replace(/\\/$/, "") !== location.origin) {
           msg.textContent = "Achei o link novo. Abrindo…";
           location.replace(link);

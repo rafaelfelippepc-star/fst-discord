@@ -488,7 +488,7 @@ publicar_link() {
     # Padrao estrito (item 40), igual ao PUBLICAR-LINK.ps1:
     # palavra-palavra-palavra.trycloudflare.com, nada alem.
     if ! printf '%s' "$novo_link" | grep -Eq \
-        '^https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$'; then
+        '^https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$|^https://[a-z0-9-]+\.[a-z]+\.pinggy\.link$|^https://[a-z0-9-]+(\.[a-z0-9-]+)?\.lhr\.life$'; then
       echo "[AVISO] Link fora do padrao esperado; nao publico: $novo_link"
       return 1
     fi
@@ -814,7 +814,7 @@ main() {
   # 27, irmao do .bat): arquivo editado/adulterado nao vira
   # esperado de limpeza nem endereco anunciado.
   if [ -n "$link_anterior" ] && ! printf '%s' "$link_anterior" | grep -Eq \
-      '^https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$|^https://[a-z0-9-]+\.(ngrok-free\.app|ngrok\.app|ngrok\.io)$'; then
+      '^https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$|^https://[a-z0-9-]+\.(ngrok-free\.app|ngrok\.app|ngrok\.io)$|^https://[a-z0-9-]+\.[a-z]+\.pinggy\.link$|^https://[a-z0-9-]+(\.[a-z0-9-]+)?\.lhr\.life$'; then
     echo "[AVISO] link-atual.txt nao tinha um link de tunel valido; ignorando o link anterior."
     link_anterior=""
   fi

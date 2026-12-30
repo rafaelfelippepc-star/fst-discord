@@ -53,7 +53,10 @@ param(
   # '<pidFilho>;<paiPid>;<paiTicks>' ou 'erro;...'. O arquivo
   # '<resultado>.lancador' leva o PID deste lancador p/ o .bat
   # matar a arvore se estourar o prazo.
-  [string]$ResultadoArquivo = ''
+  [string]$ResultadoArquivo = '',
+  # Executavel do tunel (pos-2.40.19): cloudflared ou o
+  # ssh.exe do Windows (tunel reserva Pinggy/localhost.run).
+  [string]$TunelExe = 'ferramentas\cloudflared.exe'
 )
 # PIDs/porta tolerantes (2.40.14): chegam como texto e viram
 # numero aqui; vazio/sujo vira 0 (vigia degradado pelo
@@ -70,6 +73,12 @@ foreach ($nomePid in @('PaiPid','ServidorPid','TunelPid','Porta')) {
     Set-Variable $nomePid 0
   }
 }
+# TunelExe so aceita os dois conhecidos (nunca caminho cru
+# vindo de fora virando alvo de Encerrar-Orfao).
+if ($TunelExe -ne 'ferramentas\cloudflared.exe' -and
+    $TunelExe -notlike '*\OpenSSH\ssh.exe') {
+  $TunelExe = 'ferramentas\cloudflared.exe'
+}
 # Link esperado pelo ambiente (2.40.16) + formato conferido:
 # o .bat nao interpola link-atual.txt na linha de comando
 # (aspas no arquivo quebravam o lancamento) e link fora do
@@ -80,7 +89,9 @@ if (-not $LinkEsperado -and $env:FST_LINK_ESPERADO_ENV) {
 Remove-Item Env:FST_LINK_ESPERADO_ENV -ErrorAction SilentlyContinue
 if ($LinkEsperado -and
     $LinkEsperado -notmatch '^https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$' -and
-    $LinkEsperado -notmatch '^https://[a-z0-9-]+\.(ngrok-free\.app|ngrok\.app|ngrok\.io)$') {
+    $LinkEsperado -notmatch '^https://[a-z0-9-]+\.(ngrok-free\.app|ngrok\.app|ngrok\.io)$' -and
+    $LinkEsperado -notmatch '^https://[a-z0-9-]+\.[a-z]+\.pinggy\.link$' -and
+    $LinkEsperado -notmatch '^https://[a-z0-9-]+(\.[a-z0-9-]+)?\.lhr\.life$') {
   $LinkEsperado = ''
 }
 # Sinal de vida NA PRIMEIRA linha executavel (2.40.13): em
@@ -224,7 +235,8 @@ function Lancar-VigiaFilho([bool]$Visivel) {
     '-Log', (Citar-Arg $Log),
     '-TokenLigacao', (Citar-Arg $TokenLigacao),
     '-MarcadorLigacao', (Citar-Arg $MarcadorLigacao),
-    '-Porta', (Citar-Arg "$Porta"))
+    '-Porta', (Citar-Arg "$Porta"),
+    '-TunelExe', (Citar-Arg $TunelExe))
   if ($Subida) { $partes += '-Subida' }
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = 'powershell.exe'
@@ -377,6 +389,9 @@ function CaminhoExe([string]$ExeRelativo) {
   # Resolve-Path lancava se o exe foi movido/renomeado com o
   # servidor rodando, e o vigia concluia "morreu" e limpava o
   # link com o servidor vivo. GetFullPath nao toca o disco.
+  if ([IO.Path]::IsPathRooted($ExeRelativo)) {
+    return [IO.Path]::GetFullPath($ExeRelativo)
+  }
   return [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $ExeRelativo))
 }
 function Encerrar-Gracioso([int]$ProcessoPid) {
@@ -452,7 +467,9 @@ function Publicar-Link([string]$NovoLink, [string]$Esperado = '') {
   if ($NovoLink -and $NovoLink -notmatch
       '^https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$' -and
       $NovoLink -notmatch
-      '^https://[a-z0-9-]+\.(ngrok-free\.app|ngrok\.app|ngrok\.io)$') {
+      '^https://[a-z0-9-]+\.(ngrok-free\.app|ngrok\.app|ngrok\.io)$' -and
+      $NovoLink -notmatch '^https://[a-z0-9-]+\.[a-z]+\.pinggy\.link$' -and
+      $NovoLink -notmatch '^https://[a-z0-9-]+(\.[a-z0-9-]+)?\.lhr\.life$') {
     Write-Host '[AVISO] Link em formato desconhecido; nao publico.'
     return $false
   }
@@ -673,6 +690,20 @@ function Encerrar-Orfao([int]$ProcessoPid, [string]$ExeRelativo,
         ForEach-Object { Encerrar-Gracioso $_.ProcessId }
     } catch { }
   }
+  # Tunel reserva SSH sem PID: exe exato + destino conhecido
+  # + porta na linha de comando (nunca ssh alheio).
+  if ($ProcessoPid -le 0 -and $Porta -gt 0 -and
+      $ExeRelativo -like '*\OpenSSH\ssh.exe') {
+    try {
+      $exe = CaminhoExe $ExeRelativo
+      Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" |
+        Where-Object { $_.ExecutablePath -eq $exe -and
+          ($_.CommandLine -like '*a.pinggy.io*' -or
+           $_.CommandLine -like '*nokey@localhost.run*') -and
+          $_.CommandLine -like "*127.0.0.1:$Porta*" } |
+        ForEach-Object { Encerrar-Gracioso $_.ProcessId }
+    } catch { }
+  }
   # Vigia de subida sem PID do servidor (item 18): quem escuta
   # na porta e e o nosso fst.exe e orfao da subida interrompida.
   # Listener alheio na frente nao esconde o nosso (item 29:
@@ -746,7 +777,7 @@ function PaiTemFilhoTrabalhando {
   # 1800s da guarda principal continua valendo).
   try {
     $exeServidor = CaminhoExe 'target\release\fst.exe'
-    $exeTunel = CaminhoExe 'ferramentas\cloudflared.exe'
+    $exeTunel = CaminhoExe $TunelExe
     $filhos = @(Get-CimInstance Win32_Process `
       -Filter "ParentProcessId=$PaiPid" -ErrorAction Stop)
     foreach ($filho in $filhos) {
@@ -963,6 +994,7 @@ while ($true) {
     # isto, fechar na compilacao/download deixava orfao e/ou
     # link publicado apontando p/ nada.
     Encerrar-Orfao 0 'ferramentas\cloudflared.exe' ''
+    Encerrar-Orfao 0 'C:\Windows\System32\OpenSSH\ssh.exe' ''
     Encerrar-Orfao 0 'target\release\fst.exe' ''
     try {
       $localSubida = Get-Content -Raw `
@@ -983,7 +1015,7 @@ while ($true) {
     # Janela fechada / Ctrl+C matou o .bat: encerra orfaos e limpa
     # o link publicado (antes ele ficava no ar apontando p/ nada).
     Log-Vigia 'saindo: janela fechou; encerrando orfaos e limpando o link'
-    Encerrar-Orfao $TunelPid 'ferramentas\cloudflared.exe' $TunelCriado
+    Encerrar-Orfao $TunelPid $TunelExe $TunelCriado
     Encerrar-Orfao $ServidorPid 'target\release\fst.exe' $ServidorCriado
     Limpar-Link-ComRetry
     if ($Heartbeat) {
@@ -993,7 +1025,7 @@ while ($true) {
   }
   if (-not $Subida -and -not $servidorVivo) {
     Log-Vigia 'saindo: servidor morreu; encerrando tunel e limpando o link'
-    Encerrar-Orfao $TunelPid 'ferramentas\cloudflared.exe' $TunelCriado
+    Encerrar-Orfao $TunelPid $TunelExe $TunelCriado
     Limpar-Link-ComRetry
     if ($Heartbeat) {
       Remove-Item $Heartbeat -Force -ErrorAction SilentlyContinue
@@ -1016,13 +1048,13 @@ while ($true) {
   # (PID reutilizado de verdade) nao entra na guarda.
   $tunelExisteNaoConfirmado = $false
   if (-not $Subida -and $TunelPid -gt 0 -and -not $tunelAvisado -and
-      -not (ProcessoNosso $TunelPid 'ferramentas\cloudflared.exe' $TunelCriado)) {
+      -not (ProcessoNosso $TunelPid $TunelExe $TunelCriado)) {
     $procTunel = Get-Process -Id $TunelPid -ErrorAction SilentlyContinue
     if ($procTunel) {
       $caminhoTunel = ''
       try { $caminhoTunel = $procTunel.Path } catch { }
       if (-not $caminhoTunel -or
-          $caminhoTunel -eq (CaminhoExe 'ferramentas\cloudflared.exe')) {
+          $caminhoTunel -eq (CaminhoExe $TunelExe)) {
         $tunelExisteNaoConfirmado = $true
         if (-not $tunelNaoConfirmadoAvisado) {
           $tunelNaoConfirmadoAvisado = $true
@@ -1036,7 +1068,9 @@ while ($true) {
   # link ngrok morto sem PID do tunel ficava publicado p/ sempre.
   if (-not $Subida -and ($TunelPid -le 0 -or $tunelExisteNaoConfirmado) -and -not $tunelAvisado -and
       ($LinkEsperado -match '^https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com$' -or
-       $LinkEsperado -match '^https://[a-z0-9-]+\.(ngrok-free\.app|ngrok\.app|ngrok\.io)$')) {
+       $LinkEsperado -match '^https://[a-z0-9-]+\.(ngrok-free\.app|ngrok\.app|ngrok\.io)$' -or
+       $LinkEsperado -match '^https://[a-z0-9-]+\.[a-z]+\.pinggy\.link$' -or
+       $LinkEsperado -match '^https://[a-z0-9-]+(\.[a-z0-9-]+)?\.lhr\.life$')) {
     $ciclosSaudeLink++
     if ($ciclosSaudeLink -ge 15) {
       $ciclosSaudeLink = 0
@@ -1082,7 +1116,7 @@ while ($true) {
   }
   if (-not $Subida -and $TunelPid -gt 0 -and
       -not $tunelExisteNaoConfirmado -and
-      -not (ProcessoNosso $TunelPid 'ferramentas\cloudflared.exe' $TunelCriado) -and
+      -not (ProcessoNosso $TunelPid $TunelExe $TunelCriado) -and
       -not $tunelAvisado -and (Get-Date) -ge $proximaLimpeza) {
     # So marca avisado quando limpar de verdade; falhou, tenta de
     # novo com backoff (item 30: git fetch a cada 2s com o tunel

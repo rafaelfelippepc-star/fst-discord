@@ -6,6 +6,14 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.20
+
+- Túnel reserva automático: se o link principal não
+  confirmar por fora mesmo depois das tentativas, a ligação
+  abre sozinha um túnel reserva gratuito e só anuncia o
+  link que responder de verdade. O app também passa a
+  reconhecer e conectar sozinho nesses links reserva.
+
 ## v2.40.19
 
 - Correção do link que era gerado mas não funcionava fora
