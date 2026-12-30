@@ -30,7 +30,7 @@ serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
 # Hook global de mouse (WH_MOUSE_LL) para PTT com botão do mouse no jogo.
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_System_LibraryLoader",
   "Win32_UI_WindowsAndMessaging",
