@@ -6,6 +6,15 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.19
+
+- Correção do link que era gerado mas não funcionava fora
+  (o túnel subia "saudável" e o endereço não resolvia):
+  agora a ligação confere o link antes de anunciar e, se
+  não confirmar, recria o túnel sozinha até 4 vezes, sem
+  derrubar o servidor. Só anuncia/publica link confirmado
+  (ou o último, com aviso, se nenhum confirmar).
+
 ## v2.40.18
 
 - Correção do vigia do link que não subia com o aviso

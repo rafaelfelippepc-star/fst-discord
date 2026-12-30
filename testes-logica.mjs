@@ -8091,7 +8091,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   const bat417 = norm412("INICIAR-COM-LINK.bat");
   check("v2.40.17 tunel http2 tcp e borda ipv4",
     bat417.includes("--protocol http2 --edge-ip-version 4") &&
-    bat417.includes("for /L %%i in (1,1,30)") &&
+    bat417.includes("for /L %%i in (1,1,20)") &&
     norm412("NOVIDADES.md").includes("## v2.40.17"));
   const ps418 = norm412("PUBLICAR-LINK.ps1");
   check("v2.40.18 vigia arquivos unicos e servidor pela porta",
@@ -8103,6 +8103,17 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     ps418.includes("function Ler-TextoCompartilhado") &&
     ps418.includes("FileShare]::ReadWrite") &&
     norm412("NOVIDADES.md").includes("## v2.40.18"));
+  const bat419 = norm412("INICIAR-COM-LINK.bat");
+  check("v2.40.19 tunel nao confirmado recria ate 4x",
+    bat419.includes(":tunel_tenta") &&
+    bat419.includes("TUNEL_TENTATIVA! GEQ 4") &&
+    bat419.includes("goto tunel_tenta") &&
+    bat419.includes("TUNEL_LOG_SUFIXO=!LOG_SUFIXO!-t!TUNEL_TENTATIVA!") &&
+    bat419.includes("call :mata_tunel_orfao") &&
+    bat419.includes("recriando o tunel") &&
+    bat419.indexOf('if "!LINK_OK!"=="1" goto tunel_pronto') <
+      bat419.indexOf("MANDE PARA OS AMIGOS") &&
+    norm412("NOVIDADES.md").includes("## v2.40.19"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

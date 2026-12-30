@@ -566,36 +566,68 @@ if "!TUNEL_OK!"=="1" (
     set "TUNEL_OK=0"
   )
 )
-if "!TUNEL_OK!"=="1" (
-  rem Tunel orfao de ligacao anterior (mesmo exe+porta) e encerrado
-  rem antes, p/ o PID novo nao ser confundido com o velho (46).
-  powershell -NoProfile -Command "$exe=[IO.Path]::GetFullPath('ferramentas\cloudflared.exe'); Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.ExecutablePath -eq $exe -and $_.CommandLine -like '*tunnel --url http://127.0.0.1:%PORTA% *' } | ForEach-Object { $pr=Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if ($pr) { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }"
-  rem Log unico desta ligacao (item 15): outra ligacao nao
-  rem trunca/le o log do tunel alheio.
-  rem Tunel SEM as senhas no ambiente (item 13): o cloudflared
-  rem nao precisa delas e ficava com as duas a sessao inteira.
-  call :sobe_tunel_sem_senha
-  rem PID do tunel: executavel exato + linha de comando desta porta,
-  rem o mais novo (56) - nunca o primeiro cloudflared qualquer.
-  rem Tenta por ate ~10s (6): 1s so as vezes nao achava e o tunel
-  rem ficava orfao, fora da supervisao e do vigia.
-  for /L %%i in (1,1,10) do (
-    if not defined TUNEL_PID (
-      for /f "delims=" %%P in ('powershell -NoProfile -Command "$exe=[IO.Path]::GetFullPath('ferramentas\cloudflared.exe'); Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.ExecutablePath -eq $exe -and $_.CommandLine -like '*tunnel --url http://127.0.0.1:%PORTA% *' } | Sort-Object CreationDate -Descending | Select-Object -First 1 -ExpandProperty ProcessId"') do set "TUNEL_PID=%%P"
-      if not defined TUNEL_PID timeout /t 1 /nobreak >nul
-    )
-  )
-  set "TUNEL_CRIADO="
-  if defined TUNEL_PID for /f "delims=" %%C in ('powershell -NoProfile -Command "try { (Get-Process -Id !TUNEL_PID! -ErrorAction Stop).StartTime.Ticks } catch { }"') do set "TUNEL_CRIADO=%%C"
-  echo Abrindo o tunel HTTPS ^(pode levar alguns segundos^)...
-  for /L %%i in (1,1,45) do (
-    if not defined LINK (
-      for /f "delims=" %%U in ('powershell -NoProfile -Command "$m = Select-String -Path 'ferramentas\cloudflared-!LOG_SUFIXO!.log','ferramentas\cloudflared-erro-!LOG_SUFIXO!.log' -Pattern 'https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($m) { $m.Matches[0].Value }"') do set "LINK=%%U"
-      echo vivo !PAI_PID! !LOG_SUFIXO!> "!HEARTBEAT!"
-      if not defined LINK timeout /t 1 /nobreak >nul
-    )
+rem 2.40.19: quick tunnel pode registrar "healthy" e mesmo
+rem assim o nome nao resolver fora (dois seguidos em
+rem 30/12/2026, servidor local ok). Nao anuncia nem publica
+rem link nao confirmado: recria o tunel (servidor fica de
+rem pe) ate confirmar por fora, no maximo 4 tentativas -
+rem sem loop infinito. Se nenhuma confirmar, fica o ultimo
+rem link com aviso (pode propagar depois) e o local segue.
+set "TUNEL_TENTATIVA=0"
+set "TUNEL_LOG_SUFIXO=!LOG_SUFIXO!"
+if not "!TUNEL_OK!"=="1" goto tunel_pronto
+:tunel_tenta
+set /a TUNEL_TENTATIVA+=1
+set "TUNEL_LOG_SUFIXO=!LOG_SUFIXO!-t!TUNEL_TENTATIVA!"
+set "LINK="
+set "LINK_OK=0"
+set "TUNEL_PID="
+set "TUNEL_CRIADO="
+rem Tunel orfao/anterior (mesmo exe+porta) encerrado antes,
+rem p/ o PID/link novos nao serem confundidos com o velho.
+call :mata_tunel_orfao
+if !TUNEL_TENTATIVA! GTR 1 timeout /t 2 /nobreak >nul
+rem Log unico por tentativa: reler o log anterior achava o
+rem link velho primeiro. Tunel SEM senhas no ambiente (13).
+call :sobe_tunel_sem_senha
+for /L %%i in (1,1,10) do (
+  if not defined TUNEL_PID (
+    for /f "delims=" %%P in ('powershell -NoProfile -Command "$exe=[IO.Path]::GetFullPath('ferramentas\cloudflared.exe'); Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.ExecutablePath -eq $exe -and $_.CommandLine -like '*tunnel --url http://127.0.0.1:%PORTA% *' } | Sort-Object CreationDate -Descending | Select-Object -First 1 -ExpandProperty ProcessId"') do set "TUNEL_PID=%%P"
+    if not defined TUNEL_PID timeout /t 1 /nobreak >nul
   )
 )
+if defined TUNEL_PID for /f "delims=" %%C in ('powershell -NoProfile -Command "try { (Get-Process -Id !TUNEL_PID! -ErrorAction Stop).StartTime.Ticks } catch { }"') do set "TUNEL_CRIADO=%%C"
+echo Abrindo o tunel HTTPS ^(tentativa !TUNEL_TENTATIVA! de 4, pode levar alguns segundos^)...
+for /L %%i in (1,1,45) do (
+  if not defined LINK (
+    for /f "delims=" %%U in ('powershell -NoProfile -Command "$m = Select-String -Path 'ferramentas\cloudflared-!TUNEL_LOG_SUFIXO!.log','ferramentas\cloudflared-erro-!TUNEL_LOG_SUFIXO!.log' -Pattern 'https://[a-z]+(-[a-z]+){2,}\.trycloudflare\.com' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($m) { $m.Matches[0].Value }"') do set "LINK=%%U"
+    echo vivo !PAI_PID! !LOG_SUFIXO!> "!HEARTBEAT!"
+    if not defined LINK timeout /t 1 /nobreak >nul
+  )
+)
+if not defined LINK goto tunel_sem_confirmar
+rem Confirma por fora ANTES de anunciar/publicar (64/2.40.19):
+rem health EXATO, sem proxy. 20 tentativas por tunel; DNS
+rem que nao resolve falha rapido e recria logo.
+for /L %%i in (1,1,20) do (
+  if "!LINK_OK!"=="0" (
+    set "HEALTH_TMP="
+    for /f "delims=" %%H in ('curl -q -fs --noproxy "*" --max-time 2 "!LINK!/api/health" 2^>nul') do set "HEALTH_TMP=%%H"
+    if defined HEALTH_TMP (
+      powershell -NoProfile -Command "$e='{' + [char]34 + 'status' + [char]34 + ':' + [char]34 + 'ok' + [char]34 + '}'; if ($env:HEALTH_TMP.Trim() -ceq $e) { exit 0 } else { exit 1 }"
+      if not errorlevel 1 set "LINK_OK=1"
+    )
+    set "HEALTH_TMP="
+    echo vivo !PAI_PID! !LOG_SUFIXO!> "!HEARTBEAT!"
+    if "!LINK_OK!"=="0" timeout /t 1 /nobreak >nul
+  )
+)
+if "!LINK_OK!"=="1" goto tunel_pronto
+:tunel_sem_confirmar
+if !TUNEL_TENTATIVA! GEQ 4 goto tunel_pronto
+echo [AVISO] O link da tentativa !TUNEL_TENTATIVA! nao confirmou por fora; recriando o tunel ^(o servidor continua de pe^)...
+goto tunel_tenta
+:tunel_pronto
 
 echo.
 echo ==================================================
@@ -619,29 +651,14 @@ if defined LINK (
   echo     http://localhost:%PORTA%
   if "!SENHA_GERADA!"=="1" echo   Senha gerada para esta ligacao: !FST_SENHA!
   echo   Confira sua internet e clique de novo para o link.
-  echo   Detalhes do tunel em: ferramentas\cloudflared-erro-!LOG_SUFIXO!.log
+  echo   Detalhes do tunel em: ferramentas\cloudflared-erro-!TUNEL_LOG_SUFIXO!.log
 )
 rem --- publica o link atual (ou limpa o velho) ---
 rem O arquivo local e sempre gravado: o servidor libera o host EXATO
 rem dele. Publicar e commit isolado sobre o origin/main (item 8):
 rem nao exige branch/atraso limpo e nunca leva commit alheio.
 if defined LINK (
-  rem Confirma o link por fora antes de anunciar (64)
-  for /L %%i in (1,1,30) do (
-    if "!LINK_OK!"=="0" (
-      rem Health EXATO + sem proxy (32): o link nao vaza p/ proxy
-      rem do ambiente nem confirma por corpo parecido.
-      set "HEALTH_TMP="
-      for /f "delims=" %%H in ('curl -q -fs --noproxy "*" --max-time 3 "!LINK!/api/health" 2^>nul') do set "HEALTH_TMP=%%H"
-      if defined HEALTH_TMP (
-        powershell -NoProfile -Command "$e='{' + [char]34 + 'status' + [char]34 + ':' + [char]34 + 'ok' + [char]34 + '}'; if ($env:HEALTH_TMP.Trim() -ceq $e) { exit 0 } else { exit 1 }"
-        if not errorlevel 1 set "LINK_OK=1"
-      )
-      set "HEALTH_TMP="
-      if "!LINK_OK!"=="0" timeout /t 1 /nobreak >nul
-    )
-  )
-  if "!LINK_OK!"=="0" echo [AVISO] Link gerado, mas ainda nao confirmou por fora; pode ser propagacao do tunel. Detalhes: ferramentas\cloudflared-erro-!LOG_SUFIXO!.log
+  if "!LINK_OK!"=="0" echo [AVISO] Nenhum link confirmou por fora em 4 tentativas; mantive o ultimo ^(pode ser propagacao^). Detalhes: ferramentas\cloudflared-erro-!TUNEL_LOG_SUFIXO!.log
   call :publica_link
 ) else (
   call :publica_link
@@ -762,7 +779,7 @@ set /a LOG_N+=1
 if !LOG_N! GEQ 15 (
   set "LOG_N=0"
   if not defined LOG_AVISADO (
-    powershell -NoProfile -Command "if (Get-ChildItem 'ferramentas\servidor-!LOG_SUFIXO!.log','ferramentas\servidor-erro-!LOG_SUFIXO!.log','ferramentas\cloudflared-!LOG_SUFIXO!.log','ferramentas\cloudflared-erro-!LOG_SUFIXO!.log' -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 20MB }) { exit 1 } else { exit 0 }"
+    powershell -NoProfile -Command "if (Get-ChildItem 'ferramentas\servidor-!LOG_SUFIXO!.log','ferramentas\servidor-erro-!LOG_SUFIXO!.log','ferramentas\cloudflared-!TUNEL_LOG_SUFIXO!.log','ferramentas\cloudflared-erro-!TUNEL_LOG_SUFIXO!.log' -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 20MB }) { exit 1 } else { exit 0 }"
     if errorlevel 1 (
       set "LOG_AVISADO=1"
       echo [AVISO] Um log desta ligacao passou de 20 MB em ferramentas\. Ele nao gira com o processo aberto; ao encerrar, a limpeza de logs velhos remove.
@@ -1191,11 +1208,16 @@ goto :eof
 
 rem 2.40.17: http2 (TCP 443) em vez de QUIC (UDP 7844 bloqueado
 rem por operadora/CGNAT/antivirus) e borda IPv4 (PC sem IPv6).
+rem Encerra tunel nosso (exe exato + porta) p/ recriar (2.40.19)
+:mata_tunel_orfao
+powershell -NoProfile -Command "$exe=[IO.Path]::GetFullPath('ferramentas\cloudflared.exe'); Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.ExecutablePath -eq $exe -and $_.CommandLine -like '*tunnel --url http://127.0.0.1:%PORTA% *' } | ForEach-Object { $pr=Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if ($pr) { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }"
+goto :eof
+
 :sobe_tunel_sem_senha
 setlocal
 set "FST_SENHA="
 set "FST_DONO_SENHA="
-start "FST tunel" /min /b ferramentas\cloudflared.exe tunnel --url http://127.0.0.1:%PORTA% --protocol http2 --edge-ip-version 4 --no-autoupdate > "ferramentas\cloudflared-!LOG_SUFIXO!.log" 2> "ferramentas\cloudflared-erro-!LOG_SUFIXO!.log"
+start "FST tunel" /min /b ferramentas\cloudflared.exe tunnel --url http://127.0.0.1:%PORTA% --protocol http2 --edge-ip-version 4 --no-autoupdate > "ferramentas\cloudflared-!TUNEL_LOG_SUFIXO!.log" 2> "ferramentas\cloudflared-erro-!TUNEL_LOG_SUFIXO!.log"
 endlocal
 goto :eof
 
