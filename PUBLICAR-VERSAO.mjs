@@ -51,6 +51,7 @@ const PUBLICAVEIS_EXATOS = new Set([
   "INICIAR-COM-LINK.bat", "INICIAR.bat", "PREPARAR-GITHUB.bat",
   "PUBLICAR-ATUALIZACAO.bat", "PUBLICAR-LINK.ps1",
   "PUBLICAR-VERSAO.mjs", "PUBLICAR-VERSAO.ps1", "README.md",
+  "acha-tailscale.ps1",
   "conferir-ci-local.mjs",
   "docker-compose.yml", "iniciar-com-link.sh", "iniciar.sh",
   "instalar-na-nuvem.sh", "link-atual.txt", "rust-toolchain.toml",
@@ -1371,7 +1372,8 @@ const ARQUIVOS_OBRIGATORIOS = [
   "desktop/src-tauri/capabilities/default.json",
   "INICIAR.bat", "INICIAR-COM-LINK.bat", "iniciar.sh",
   "iniciar-com-link.sh", "instalar-na-nuvem.sh",
-  "PUBLICAR-VERSAO.mjs", "PUBLICAR-LINK.ps1", "link-atual.txt",
+  "PUBLICAR-VERSAO.mjs", "PUBLICAR-LINK.ps1", "acha-tailscale.ps1",
+  "link-atual.txt",
   // Item 19: .bat principais, .gitattributes e icones tambem
   // sao obrigatorios (apagar e publicar saia quebrado/sem icone).
   "PREPARAR-GITHUB.bat", "PUBLICAR-ATUALIZACAO.bat",

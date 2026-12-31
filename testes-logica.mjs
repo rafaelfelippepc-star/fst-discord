@@ -8172,13 +8172,24 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
   check("2.40.24 Tailscale sem silencio e sem link nao confirmado",
     bat419.includes("Conferindo o Tailscale") &&
     bat419.includes('C:\\Program Files\\Tailscale\\tailscale.exe') &&
-    bat419.includes("Win32_Service") &&
-    bat419.includes("tailscale-ipn.exe") &&
+    norm412("acha-tailscale.ps1").includes("Win32_Service") &&
+    norm412("acha-tailscale.ps1").includes("tailscale-ipn.exe") &&
     bat419.includes("Tailscale nao encontrado") &&
     bat419.includes("login\\.tailscale\\.com") &&
     bat419.includes('if defined LINK if not "!LINK_OK!"=="1" set "LINK="') &&
     !bat419.includes('set "LINK=!LINK_CF!"') &&
     norm412("NOVIDADES.md").includes("## v2.40.24"));
+  const achaTs = norm412("acha-tailscale.ps1");
+  check("2.40.25 cmd nao quebra no Tailscale e janela nao fecha calada",
+    bat419.includes('cmd /c call "%~f0" %*') &&
+    bat419.includes('if not "!LIGAR_COD!"=="0"') &&
+    bat419.includes("call :acha_tailscale_ps") &&
+    bat419.includes('-File "acha-tailscale.ps1"') &&
+    !bat419.includes("-replace '^\\\"") &&
+    achaTs.includes("Win32_Service") &&
+    achaTs.includes("tailscale-ipn.exe") &&
+    (norm412("PUBLICAR-VERSAO.mjs").match(/"acha-tailscale\.ps1"/g) || []).length >= 2 &&
+    norm412("NOVIDADES.md").includes("## v2.40.25"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

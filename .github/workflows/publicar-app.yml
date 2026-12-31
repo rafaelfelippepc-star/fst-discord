@@ -801,7 +801,7 @@ jobs:
             node --check $js
             if ($LASTEXITCODE -ne 0) { throw "node --check falhou: $js" }
           }
-          foreach ($f in 'PUBLICAR-VERSAO.ps1','PUBLICAR-LINK.ps1') {
+          foreach ($f in 'PUBLICAR-VERSAO.ps1','PUBLICAR-LINK.ps1','acha-tailscale.ps1') {
             $erros = $null
             [void][System.Management.Automation.PSParser]::Tokenize(
               (Get-Content -Raw $f), [ref]$erros)

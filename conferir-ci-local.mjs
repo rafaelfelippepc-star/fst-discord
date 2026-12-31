@@ -124,7 +124,8 @@ for (const f of ["PUBLICAR-VERSAO.mjs", "testes-logica.mjs",
 // Lint PowerShell (parse, igual ao workflow).
 const ps1 = [".github/scripts/smoke-instalador.ps1",
   ".github/scripts/smoke-updater-e2e.ps1",
-  "PUBLICAR-LINK.ps1", "PUBLICAR-VERSAO.ps1"];
+  "PUBLICAR-LINK.ps1", "PUBLICAR-VERSAO.ps1",
+  "acha-tailscale.ps1"];
 const pwsh = pwshBin();
 function parsePs(arquivo) {
   // Parse AST completo (Tokenize deixava gramatica passar).

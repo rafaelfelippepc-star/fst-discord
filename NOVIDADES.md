@@ -6,6 +6,14 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.25
+
+- Correção da ligação que fechava sozinha ao conferir
+  o Tailscale ("-replace foi inesperado"): a busca do
+  Tailscale saiu da linha que quebrava o lançador e,
+  se algo falhar, a janela agora fica aberta mostrando
+  o erro e o log, em vez de fechar sem dizer nada.
+
 ## v2.40.24
 
 - Correção do endereço fixo: a ligação podia pular o

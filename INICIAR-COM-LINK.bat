@@ -63,16 +63,19 @@ if not defined FST_LIGAR_WRAPPER (
   set "LIGAR_INICIO=0"
   for /f "delims=" %%T in ('powershell -NoProfile -Command "[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()"') do set "LIGAR_INICIO=%%T"
   echo [%DATE% %TIME%] inicio wrapper>> "ferramentas\ligar-diagnostico.log"
-  call "%~f0" %*
+  rem Filho em cmd separado: erro de sintaxe do cmd no corpo
+  rem mata so o filho; este wrapper sobrevive, loga e pausa
+  rem (2.40.25: "-replace foi inesperado" fechava tudo).
+  cmd /c call "%~f0" %*
   set "LIGAR_COD=!errorlevel!"
   set "LIGAR_FIM=!LIGAR_INICIO!"
   for /f "delims=" %%T in ('powershell -NoProfile -Command "[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()"') do set "LIGAR_FIM=%%T"
   set /a LIGAR_DUR=!LIGAR_FIM!-!LIGAR_INICIO!
   echo [%DATE% %TIME%] fim wrapper codigo=!LIGAR_COD! duracao=!LIGAR_DUR!s>> "ferramentas\ligar-diagnostico.log"
   if !LIGAR_DUR! LSS 0 set "LIGAR_DUR=0"
-  if !LIGAR_DUR! LSS 90 (
+  if not "!LIGAR_COD!"=="0" (
     echo.
-    echo [ERRO] O FST parou logo no comeco ^(codigo !LIGAR_COD!, !LIGAR_DUR!s^).
+    echo [ERRO] O FST parou ^(codigo !LIGAR_COD!, !LIGAR_DUR!s^). ^(codigo !LIGAR_COD!, !LIGAR_DUR!s^).
     echo        O ultimo [passo] acima e onde parou. Log:
     echo        ferramentas\ligar-diagnostico.log
     echo        Mande um print desta janela.
@@ -1368,6 +1371,28 @@ rem pagina de habilitar e espera/re-tenta.
 rem Sem senhas no ambiente dos filhos. funnel --bg
 rem persiste no servico; ao fechar, o vigia limpa o link
 rem publicado e o servidor local sai.
+rem Descoberta reserva do tailscale.exe (registro/servico/
+rem processo/PATH) via acha-tailscale.ps1: stdout vira o
+rem caminho, stderr vai p/ o log. Falha aqui NUNCA fecha a
+rem janela: avisa, loga e segue sem Tailscale.
+:acha_tailscale_ps
+set "TS_ACHADO=ferramentas\tailscale-achado-!LOG_SUFIXO!.log"
+set "TS_ACHADO_ERRO=ferramentas\tailscale-achado-erro-!LOG_SUFIXO!.log"
+if not exist "acha-tailscale.ps1" (
+  echo [AVISO] acha-tailscale.ps1 nao encontrado; seguindo sem a busca reserva do Tailscale.
+  echo acha-tailscale.ps1 ausente>> "!TS_LOG!"
+  goto :eof
+)
+powershell -NoProfile -ExecutionPolicy Bypass -File "acha-tailscale.ps1" > "!TS_ACHADO!" 2> "!TS_ACHADO_ERRO!"
+if errorlevel 1 (
+  echo [AVISO] A busca do Tailscale falhou; seguindo sem ele. Detalhes: !TS_ACHADO_ERRO!
+  type "!TS_ACHADO_ERRO!" >> "!TS_LOG!" 2>nul
+  goto :eof
+)
+if exist "!TS_ACHADO!" for /f "delims=" %%S in (!TS_ACHADO!) do set "TS_EXE=%%S"
+goto :eof
+
+
 :tenta_tailscale
 set "LINK="
 set "LINK_OK=0"
@@ -1381,7 +1406,11 @@ if not defined TS_EXE if defined ProgramFiles if exist "!ProgramFiles!\Tailscale
 if not defined TS_EXE if exist "C:\Program Files (x86)\Tailscale\tailscale.exe" set "TS_EXE=C:\Program Files (x86)\Tailscale\tailscale.exe"
 if not defined TS_EXE if exist "C:\Program Files\Tailscale IPN\tailscale.exe" set "TS_EXE=C:\Program Files\Tailscale IPN\tailscale.exe"
 if not defined TS_EXE if exist "C:\Program Files (x86)\Tailscale IPN\tailscale.exe" set "TS_EXE=C:\Program Files (x86)\Tailscale IPN\tailscale.exe"
-if not defined TS_EXE for /f "delims=" %%S in ('powershell -NoProfile -Command "$c=@(); foreach ($r in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*') { Get-ItemProperty $r -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'Tailscale*' -and $_.InstallLocation } | ForEach-Object { $c += (Join-Path $_.InstallLocation 'tailscale.exe') } }; $sv=Get-CimInstance Win32_Service -Filter \"Name='Tailscale'\" -ErrorAction SilentlyContinue; if ($sv -and $sv.PathName) { $d=Split-Path (($sv.PathName -replace '^\"([^\"]+)\".*','$1') -replace '^(.*\.exe).*$','$1') -Parent; if ($d) { $c += (Join-Path $d 'tailscale.exe') } }; Get-CimInstance Win32_Process -Filter \"Name='tailscale-ipn.exe' OR Name='tailscaled.exe'\" -ErrorAction SilentlyContinue | ForEach-Object { if ($_.ExecutablePath) { $c += (Join-Path (Split-Path $_.ExecutablePath -Parent) 'tailscale.exe') } }; $g=Get-Command tailscale.exe -ErrorAction SilentlyContinue; if ($g) { $c += $g.Source }; $c | Where-Object { $_ -and (Test-Path -LiteralPath $_) -and -not $_.StartsWith((Get-Location).Path + '\', [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1"') do set "TS_EXE=%%S"
+rem 2.40.25: descoberta em .ps1 proprio - a linha inline
+rem com aspas escapadas quebrava o parse do cmd
+rem ("-replace foi inesperado") e fechava a janela,
+rem mesmo com o exe ja achado em Program Files.
+if not defined TS_EXE call :acha_tailscale_ps
 if not defined TS_EXE (
   echo [AVISO] Tailscale nao encontrado neste PC ^(procurei em Program Files, registro, servico e PATH^); seguindo sem ele. Detalhes: !TS_LOG!
   echo nao encontrado>> "!TS_LOG!"
