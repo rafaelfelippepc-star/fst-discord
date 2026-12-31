@@ -823,7 +823,7 @@ fn coalescer_log(msg: &str) -> Option<String> {
 fn mascarar_log(msg: &str) -> String {
     let mut saida = msg.to_string();
     for sufixo in [".trycloudflare.com", ".ngrok-free.app",
-        ".ngrok.app", ".ngrok.io", ".pinggy.link", ".lhr.life"]
+        ".ngrok.app", ".ngrok.io", ".pinggy.link", ".lhr.life", ".ts.net"]
     {
         loop {
             // Busca ASCII case-insensitive por bytes (2.40.0
@@ -5708,7 +5708,7 @@ fn eh_host_tunel(url: &tauri::Url) -> bool {
     let Some(host) = url.host_str() else { return false };
     let host = host.trim_end_matches('.').to_lowercase();
     [".trycloudflare.com", ".ngrok-free.app", ".ngrok.app", ".ngrok.io",
-     ".pinggy.link", ".lhr.life"]
+     ".pinggy.link", ".lhr.life", ".ts.net"]
         .iter()
         .any(|sufixo| host.ends_with(sufixo))
 }

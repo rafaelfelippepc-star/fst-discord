@@ -6,6 +6,14 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.23
+
+- Endereço fixo com Tailscale: se o Tailscale estiver
+  instalado e logado no PC do servidor, a ligação usa
+  o endereço fixo ts.net e não depende mais do link
+  temporário que falhou. Sem Tailscale, tudo segue
+  como antes, com os túneis reserva.
+
 ## v2.40.22
 
 - Correção urgente: a 2.40.21 quebrava na tela

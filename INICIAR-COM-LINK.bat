@@ -575,6 +575,11 @@ rem link nao confirmado: recria o tunel (servidor fica de
 rem pe) ate confirmar por fora, no maximo 4 tentativas -
 rem sem loop infinito. Se nenhuma confirmar, fica o ultimo
 rem link com aviso (pode propagar depois) e o local segue.
+rem 2.40.23: Tailscale Funnel primeiro (endereco FIXO
+rem ts.net, sem depender do quick tunnel). So usa se
+rem instalado E logado; senao cai no fluxo de sempre.
+call :tenta_tailscale
+if "!LINK_OK!"=="1" goto tunel_pronto
 set "TUNEL_TENTATIVA=0"
 set "TUNEL_LOG_SUFIXO=!LOG_SUFIXO!"
 if not "!TUNEL_OK!"=="1" goto tunel_reserva
@@ -681,7 +686,7 @@ if defined LINK (
   if "!TUNEL_TIPO!"=="localhostrun" echo   [AVISO] Tunel reserva localhost.run: velocidade limitada no gratis; pode demorar p/ carregar.
   echo   No navegador: abrem o link e digitam a senha.
   echo   No app: ele detecta o link novo sozinho ao abrir.
-  echo   O link MUDA a cada vez que voce ligar neste modo.
+  if "!TUNEL_TIPO!"=="tailscale" (echo   Endereco FIXO do Tailscale: nao muda ao religar.) else (echo   O link MUDA a cada vez que voce ligar neste modo.)
 ) else (
   echo   [AVISO] Nao consegui abrir o tunel HTTPS ^(sem internet,
   echo   download falhou ou a Cloudflare nao respondeu^).
@@ -1194,6 +1199,7 @@ if defined LINK (
 rem Redescobre o PID do tunel (item 9): executavel exato + linha
 rem de comando desta porta, o mais novo.
 :descobre_tunel
+if "!TUNEL_TIPO!"=="tailscale" goto :eof
 if not "!TUNEL_TIPO!"=="cloudflare" (
   call :descobre_reserva
   goto :eof
@@ -1343,6 +1349,45 @@ rem Encerra ssh reserva nosso (destinos conhecidos + porta).
 :mata_reserva_orfao
 if not defined SSH_EXE goto :eof
 powershell -NoProfile -Command "$exe=$env:SSH_EXE; Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'ssh.exe' -and $_.ExecutablePath -eq $exe -and ($_.CommandLine -like '*a.pinggy.io*' -or $_.CommandLine -like '*nokey@localhost.run*') -and $_.CommandLine -like '*127.0.0.1:%PORTA%*' } | ForEach-Object { $pr=Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if ($pr) { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }"
+goto :eof
+
+rem --- Tailscale Funnel: endereco fixo ts.net (2.40.23) ---
+rem Sem senhas no ambiente. funnel --bg persiste no servico
+rem do Tailscale; ao fechar, o vigia limpa o link publicado
+rem e o servidor local sai, entao o endereco para de
+rem responder. Primeira vez pode exigir habilitar Funnel
+rem na conta (link no log); nesse caso cai no fluxo normal.
+:tenta_tailscale
+set "LINK="
+set "LINK_OK=0"
+set "TS_EXE="
+if exist "%ProgramFiles%\Tailscale\tailscale.exe" set "TS_EXE=%ProgramFiles%\Tailscale\tailscale.exe"
+if not defined TS_EXE for /f "delims=" %%S in ('where tailscale 2^>nul') do if not defined TS_EXE set "TS_EXE=%%S"
+if not defined TS_EXE goto :eof
+set "TS_DNS="
+for /f "delims=" %%D in ('powershell -NoProfile -Command "try { $j = (& $env:TS_EXE status --json 2>$null | ConvertFrom-Json); if ($j.BackendState -eq 'Running' -and $j.Self.DNSName) { $j.Self.DNSName.TrimEnd('.') } } catch { }"') do set "TS_DNS=%%D"
+if not defined TS_DNS (
+  echo [AVISO] Tailscale instalado mas nao logado/rodando; seguindo sem ele.
+  goto :eof
+)
+echo Abrindo o endereco fixo do Tailscale Funnel...
+setlocal
+set "FST_SENHA="
+set "FST_DONO_SENHA="
+"!TS_EXE!" funnel --bg %PORTA% > "ferramentas\tailscale-!LOG_SUFIXO!.log" 2>&1
+endlocal
+set "LINK=https://!TS_DNS!"
+call :confirma_link 20
+if "!LINK_OK!"=="1" (
+  set "TUNEL_TIPO=tailscale"
+  set "TUNEL_OK=1"
+  set "TUNEL_PID="
+  set "TUNEL_CRIADO="
+  echo Endereco fixo confirmado: !LINK!
+) else (
+  echo [AVISO] Tailscale Funnel nao confirmou ^(habilite o Funnel na conta se for a 1a vez; detalhes em ferramentas\tailscale-!LOG_SUFIXO!.log^); seguindo no fluxo normal.
+  set "LINK="
+)
 goto :eof
 
 rem --- sub-rotina: le a senha de dono oculta p/ DONO_TMP (item 8) ---

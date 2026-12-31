@@ -708,7 +708,7 @@ function usaLinkDeTunel(url) {
   try {
     const host = new URL(url).hostname.toLowerCase();
     return [".trycloudflare.com", ".ngrok-free.app", ".ngrok.app",
-      ".ngrok.io", ".pinggy.link", ".lhr.life"]
+      ".ngrok.io", ".pinggy.link", ".lhr.life", ".ts.net"]
       .some((sufixo) => host.endsWith(sufixo));
   } catch {
     return false;

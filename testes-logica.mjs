@@ -8162,6 +8162,13 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     provaReservaOk && provaNormalOk && provaInvalidaOk &&
     !deskReserva.includes("const hostProva = parsed.hostname") &&
     norm412("NOVIDADES.md").includes("## v2.40.22"));
+  check("2.40.23 Tailscale Funnel endereco fixo com fallback",
+    bat419.includes("call :tenta_tailscale") &&
+    bat419.includes("funnel --bg %PORTA%") &&
+    bat419.includes("BackendState -eq 'Running'") &&
+    bat419.indexOf("call :tenta_tailscale") < bat419.indexOf(":tunel_tenta") &&
+    deskReserva.includes('".ts.net"]') &&
+    norm412("NOVIDADES.md").includes("## v2.40.23"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
