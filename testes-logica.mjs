@@ -5767,7 +5767,7 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     wf228.includes("--draft=false --latest=false") &&
     wf228.includes("gh release edit $env:TAG_RELEASE --latest=false"));
   check("pos-2.28 (4/19/33) identidade, probe e localhost ponto",
-    shellJs.includes("icon-512") && shellJs.includes("apple-touch") &&
+    shellJs.includes("icon-192") && shellJs.includes("apple-touch") &&
     desk228.includes("url_local_do_app") && desk228.includes("tauri.localhost."));
   check("pos-2.28 (5/27/28/35) instalador carimbo firewall env gpg",
     nuvem228.includes("--force-recreate") &&
@@ -8130,6 +8130,11 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     psReserva.includes("lhr\\.life") &&
     deskReserva.includes(".pinggy.link") &&
     deskReserva.includes(".lhr.life"));
+  check("2.40.21 prova leve e prazo do tunel reserva",
+    deskReserva.includes("tunelReserva ? 60000 : 12000") &&
+    deskReserva.includes('["/icon-192.png", 192], ["/apple-touch-icon.png", 180]') &&
+    !deskReserva.includes('["/icon-maskable-512.png", 512]') &&
+    norm412("NOVIDADES.md").includes("## v2.40.21"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

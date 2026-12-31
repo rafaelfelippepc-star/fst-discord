@@ -6,6 +6,15 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.21
+
+- Correção do link reserva: o app conferia o servidor
+  baixando ícones pesados com prazo curto, e no túnel
+  reserva (que é lento) a conferência estourava o prazo
+  mesmo com o servidor no ar — o "Salvar e conectar"
+  não conectava. Agora a conferência é leve e o prazo
+  acompanha a lentidão do túnel reserva.
+
 ## v2.40.20
 
 - Túnel reserva automático: se o link principal não

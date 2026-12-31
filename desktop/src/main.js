@@ -1028,7 +1028,7 @@ async function servidorResponde(link, { completa = true } = {}) {
   // Rafael (um subdominio de tunel morto reusado por terceiro
   // pode servir copias exatas). O que a prova COMPLETA faz e
   // exigir TODOS os sinais consistentes ao mesmo tempo —
-  // health exato quando legivel E os cinco icones com dimensao
+  // health exato quando legivel E os icones leves com dimensao
   // exata — em vez de aceitar o primeiro sinal fraco que
   // aparecer. A protecao contra promover origem errada em
   // silencio esta em quem chama: link so vira servidor salvo
@@ -1047,7 +1047,7 @@ async function servidorResponde(link, { completa = true } = {}) {
   // Prova LEVE (pos-2.35.2 item 17, completa=false): health +
   // UM icone (logo) com cache-bust. E so o portao das
   // tentativas repetidas (servidor fora a noite toda baixava
-  // os 5 icones com cache-bust a cada tentativa atras de uma
+  // os icones com cache-bust a cada tentativa atras de uma
   // pagina de erro do tunel que responde opaca): leve sozinha
   // NUNCA conecta nem promove origem — quem chama roda a
   // completa antes de conectar (servidorRespondeParaConectar)
@@ -1067,7 +1067,14 @@ async function servidorResponde(link, { completa = true } = {}) {
   } catch {
     return false;
   }
-  const prazo = Date.now() + 12000;
+  // Tunel reserva gratuito (localhost.run/Pinggy) e MUITO
+  // lento (medido 30/12: logo.png de 24 KB levou 8,3 s no
+  // lhr.life): prazo de 12 s condenava servidor vivo e o
+  // Salvar e conectar nunca conectava. Reserva ganha 60 s.
+  const hostProva = parsed.hostname.toLowerCase();
+  const tunelReserva = hostProva.endsWith(".lhr.life") ||
+    hostProva.endsWith(".pinggy.link");
+  const prazo = Date.now() + (tunelReserva ? 60000 : 12000);
   const resta = () => Math.max(0, prazo - Date.now());
   const health = origem + "/api/health";
   let healthLegivelOk = false;
@@ -1075,7 +1082,7 @@ async function servidorResponde(link, { completa = true } = {}) {
   if (!origemSemCorsConhecida(origem, "/api/health")) {
     try {
       const resultado = await comPrazoFetch(health,
-        { redirect: "follow" }, Math.min(5000, resta()),
+        { redirect: "follow" }, Math.min(tunelReserva ? 15000 : 5000, resta()),
         async (r) => {
           if (!urlFinalConfere(r, origem, "/api/health") || !r.ok) {
             cancelarCorpo(r);
@@ -1108,7 +1115,7 @@ async function servidorResponde(link, { completa = true } = {}) {
     try {
       const r = await fetchComTimeout(health,
         { mode: "no-cors", redirect: "manual" },
-        Math.min(4000, resta()));
+        Math.min(tunelReserva ? 15000 : 4000, resta()));
       cancelarCorpo(r);
       if (r.type === "opaqueredirect") return false;
       if (r.type !== "opaque" && !r.ok) return false;
@@ -1121,21 +1128,25 @@ async function servidorResponde(link, { completa = true } = {}) {
   // Icone-portao (item 17): o logo com dimensao exata e
   // cache-bust decide a prova leve e barra a completa cedo —
   // pagina de erro do tunel/servico qualquer morre aqui com
-  // UM icone, nao cinco.
+  // UM icone, nao todos.
   const logoOk = await iconeProva(
     origem + "/logo.png?t=" + Date.now(), resta(), origem,
     "/logo.png", 256);
   if (!logoOk) return false;
   if (!completa) return true;
   if (!resta()) return false;
-  // Prova completa (item 11 + 4): os outros QUATRO icones que
+  // Prova completa (item 11 + 4): os outros DOIS icones leves que
   // o FST serve (o logo acabou de provar acima), dimensoes
   // exatas, todos ao mesmo tempo dentro do prazo. Um servico
   // qualquer com logo.png nao passa; copia completa dos
   // assets publicos ainda passa (limite acima).
+  // So os icones LEVES (192 + apple, ~26 KB): os dois 512
+  // somam ~102 KB e, no tunel reserva lento, a prova
+  // estourava o prazo mesmo com o servidor vivo (30/12).
+  // Health exato + logo + estes dois, dimensoes exatas,
+  // seguem exigindo todos os sinais consistentes.
   const provas = [
-    ["/icon-192.png", 192], ["/icon-512.png", 512],
-    ["/icon-maskable-512.png", 512], ["/apple-touch-icon.png", 180],
+    ["/icon-192.png", 192], ["/apple-touch-icon.png", 180],
   ];
   // Sequencial, nao paralelo (frente C item 16): quatro
   // decodes opacos ao mesmo tempo multiplicavam a memoria
