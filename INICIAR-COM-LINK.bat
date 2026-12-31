@@ -573,11 +573,12 @@ rem assim o nome nao resolver fora (dois seguidos em
 rem 30/12/2026, servidor local ok). Nao anuncia nem publica
 rem link nao confirmado: recria o tunel (servidor fica de
 rem pe) ate confirmar por fora, no maximo 4 tentativas -
-rem sem loop infinito. Se nenhuma confirmar, fica o ultimo
-rem link com aviso (pode propagar depois) e o local segue.
-rem 2.40.23: Tailscale Funnel primeiro (endereco FIXO
+rem sem loop infinito. Se nenhuma confirmar (2.40.24),
+rem NENHUM link e anunciado/publicado: so o local segue.
+rem 2.40.23/24: Tailscale Funnel primeiro (endereco FIXO
 rem ts.net, sem depender do quick tunnel). So usa se
-rem instalado E logado; senao cai no fluxo de sempre.
+rem instalado E logado; senao cai no fluxo de sempre,
+rem SEMPRE dizendo o motivo (nada de pular em silencio).
 call :tenta_tailscale
 if "!LINK_OK!"=="1" goto tunel_pronto
 set "TUNEL_TENTATIVA=0"
@@ -654,12 +655,18 @@ set "TUNEL_LOG_SUFIXO=!LOG_SUFIXO!-reserva-localhostrun"
 call :tenta_reserva
 if "!LINK_OK!"=="1" goto reserva_ok
 :reserva_falhou
-set "LINK=!LINK_CF!"
+rem 2.40.24: link nao confirmado NAO e anunciado nem
+rem publicado (antes o ultimo trycloudflare saia como se
+rem valesse). Encerra o cloudflared nao confirmado e
+rem segue so com o servidor local.
+call :mata_tunel_orfao
+set "LINK="
 set "LINK_OK=0"
 set "TUNEL_TIPO=cloudflare"
 set "TUNEL_EXE_REL=ferramentas\cloudflared.exe"
-set "TUNEL_PID=!TUNEL_PID_CF!"
-set "TUNEL_CRIADO=!TUNEL_CRIADO_CF!"
+set "TUNEL_PID="
+set "TUNEL_CRIADO="
+set "TUNEL_OK=0"
 goto tunel_pronto
 :reserva_ok
 rem Reserva confirmada: o cloudflared nao confirmado sai p/
@@ -672,6 +679,7 @@ echo Tunel reserva confirmado: !LINK!
 
 echo.
 echo ==================================================
+if defined LINK if not "!LINK_OK!"=="1" set "LINK="
 if defined LINK (
   echo   MANDE PARA OS AMIGOS:
   echo.
@@ -688,8 +696,9 @@ if defined LINK (
   echo   No app: ele detecta o link novo sozinho ao abrir.
   if "!TUNEL_TIPO!"=="tailscale" (echo   Endereco FIXO do Tailscale: nao muda ao religar.) else (echo   O link MUDA a cada vez que voce ligar neste modo.)
 ) else (
-  echo   [AVISO] Nao consegui abrir o tunel HTTPS ^(sem internet,
-  echo   download falhou ou a Cloudflare nao respondeu^).
+  echo   [AVISO] Nenhum tunel confirmou por fora ^(Tailscale,
+  echo   Cloudflare e reserva^): nao vou anunciar link que
+  echo   nao responde. Confira o Tailscale/log e religue.
   echo   O servidor LOCAL continua no ar para voce:
   echo     http://localhost:%PORTA%
   if "!SENHA_GERADA!"=="1" echo   Senha gerada para esta ligacao: !FST_SENHA!
@@ -700,12 +709,9 @@ rem --- publica o link atual (ou limpa o velho) ---
 rem O arquivo local e sempre gravado: o servidor libera o host EXATO
 rem dele. Publicar e commit isolado sobre o origin/main (item 8):
 rem nao exige branch/atraso limpo e nunca leva commit alheio.
-if defined LINK (
-  if "!LINK_OK!"=="0" echo [AVISO] Nenhum link confirmou por fora ^(Cloudflare 4x + reserva^); mantive o ultimo da Cloudflare ^(pode ser propagacao^). Detalhes: ferramentas\cloudflared-erro-!LOG_SUFIXO!-t4.log e ferramentas\reserva-erro-!LOG_SUFIXO!-reserva-pinggy.log
-  call :publica_link
-) else (
-  call :publica_link
-)
+rem So link CONFIRMADO publica; sem confirmacao, limpa o
+rem link anterior p/ o app nao tentar endereco morto.
+call :publica_link
 
 echo ==================================================
 echo Deixe esta janela ABERTA. Encerrar tudo: Ctrl+C ou fechar a janela.
@@ -1352,42 +1358,83 @@ powershell -NoProfile -Command "$exe=$env:SSH_EXE; Get-CimInstance Win32_Process
 goto :eof
 
 rem --- Tailscale Funnel: endereco fixo ts.net (2.40.23) ---
-rem Sem senhas no ambiente. funnel --bg persiste no servico
-rem do Tailscale; ao fechar, o vigia limpa o link publicado
-rem e o servidor local sai, entao o endereco para de
-rem responder. Primeira vez pode exigir habilitar Funnel
-rem na conta (link no log); nesse caso cai no fluxo normal.
+rem 2.40.24: a 2.40.23 pulava em SILENCIO quando nao achava
+rem o exe (so %ProgramFiles% + PATH: variavel ausente/
+rem apontando p/ x86 ou PATH velho da sessao = sem
+rem Tailscale e sem aviso, direto p/ Cloudflare). Agora:
+rem caminhos literais + registro/servico/processo, motivo
+rem SEMPRE na tela e no log, 1a vez do Funnel abre a
+rem pagina de habilitar e espera/re-tenta.
+rem Sem senhas no ambiente dos filhos. funnel --bg
+rem persiste no servico; ao fechar, o vigia limpa o link
+rem publicado e o servidor local sai.
 :tenta_tailscale
 set "LINK="
 set "LINK_OK=0"
 set "TS_EXE="
-if exist "%ProgramFiles%\Tailscale\tailscale.exe" set "TS_EXE=%ProgramFiles%\Tailscale\tailscale.exe"
-if not defined TS_EXE for /f "delims=" %%S in ('where tailscale 2^>nul') do if not defined TS_EXE set "TS_EXE=%%S"
-if not defined TS_EXE goto :eof
-set "TS_DNS="
-for /f "delims=" %%D in ('powershell -NoProfile -Command "try { $j = (& $env:TS_EXE status --json 2>$null | ConvertFrom-Json); if ($j.BackendState -eq 'Running' -and $j.Self.DNSName) { $j.Self.DNSName.TrimEnd('.') } } catch { }"') do set "TS_DNS=%%D"
-if not defined TS_DNS (
-  echo [AVISO] Tailscale instalado mas nao logado/rodando; seguindo sem ele.
+set "TS_LOG=ferramentas\tailscale-!LOG_SUFIXO!.log"
+echo Conferindo o Tailscale ^(endereco fixo^)...
+echo [%DATE% %TIME%] conferindo Tailscale> "!TS_LOG!"
+if exist "C:\Program Files\Tailscale\tailscale.exe" set "TS_EXE=C:\Program Files\Tailscale\tailscale.exe"
+if not defined TS_EXE if defined ProgramW6432 if exist "!ProgramW6432!\Tailscale\tailscale.exe" set "TS_EXE=!ProgramW6432!\Tailscale\tailscale.exe"
+if not defined TS_EXE if defined ProgramFiles if exist "!ProgramFiles!\Tailscale\tailscale.exe" set "TS_EXE=!ProgramFiles!\Tailscale\tailscale.exe"
+if not defined TS_EXE if exist "C:\Program Files (x86)\Tailscale\tailscale.exe" set "TS_EXE=C:\Program Files (x86)\Tailscale\tailscale.exe"
+if not defined TS_EXE if exist "C:\Program Files\Tailscale IPN\tailscale.exe" set "TS_EXE=C:\Program Files\Tailscale IPN\tailscale.exe"
+if not defined TS_EXE if exist "C:\Program Files (x86)\Tailscale IPN\tailscale.exe" set "TS_EXE=C:\Program Files (x86)\Tailscale IPN\tailscale.exe"
+if not defined TS_EXE for /f "delims=" %%S in ('powershell -NoProfile -Command "$c=@(); foreach ($r in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*') { Get-ItemProperty $r -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'Tailscale*' -and $_.InstallLocation } | ForEach-Object { $c += (Join-Path $_.InstallLocation 'tailscale.exe') } }; $sv=Get-CimInstance Win32_Service -Filter \"Name='Tailscale'\" -ErrorAction SilentlyContinue; if ($sv -and $sv.PathName) { $d=Split-Path (($sv.PathName -replace '^\"([^\"]+)\".*','$1') -replace '^(.*\.exe).*$','$1') -Parent; if ($d) { $c += (Join-Path $d 'tailscale.exe') } }; Get-CimInstance Win32_Process -Filter \"Name='tailscale-ipn.exe' OR Name='tailscaled.exe'\" -ErrorAction SilentlyContinue | ForEach-Object { if ($_.ExecutablePath) { $c += (Join-Path (Split-Path $_.ExecutablePath -Parent) 'tailscale.exe') } }; $g=Get-Command tailscale.exe -ErrorAction SilentlyContinue; if ($g) { $c += $g.Source }; $c | Where-Object { $_ -and (Test-Path -LiteralPath $_) -and -not $_.StartsWith((Get-Location).Path + '\', [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1"') do set "TS_EXE=%%S"
+if not defined TS_EXE (
+  echo [AVISO] Tailscale nao encontrado neste PC ^(procurei em Program Files, registro, servico e PATH^); seguindo sem ele. Detalhes: !TS_LOG!
+  echo nao encontrado>> "!TS_LOG!"
   goto :eof
 )
-echo Abrindo o endereco fixo do Tailscale Funnel...
+echo exe: !TS_EXE!>> "!TS_LOG!"
+set "TS_ESTADO="
+set "TS_DNS="
+for /f "tokens=1,2 delims=;" %%A in ('powershell -NoProfile -Command "$env:FST_SENHA=''; $env:FST_DONO_SENHA=''; try { $j=(& $env:TS_EXE status --json 2>$null | Out-String | ConvertFrom-Json); $dns=''; if ($j.Self.DNSName) { $dns=$j.Self.DNSName.TrimEnd('.').ToLower() } elseif ($j.CurrentTailnet.MagicDNSSuffix -and $j.Self.HostName) { $h=($j.Self.HostName.ToLower() -replace '[^a-z0-9-]','-').Trim('-'); $dns=$h + '.' + $j.CurrentTailnet.MagicDNSSuffix.TrimEnd('.').ToLower() }; if ($dns -notmatch '^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$') { $dns='' }; $(if ($j.BackendState) { $j.BackendState } else { 'Erro' }) + ';' + $dns } catch { 'Erro;' }"') do ( set "TS_ESTADO=%%A" & set "TS_DNS=%%B" )
+echo estado: !TS_ESTADO! dns: !TS_DNS!>> "!TS_LOG!"
+if not "!TS_ESTADO!"=="Running" (
+  echo [AVISO] Tailscale encontrado, mas nao esta logado/rodando ^(estado: !TS_ESTADO!^). Abra o icone dele, faca login e religue o FST. Seguindo sem ele por agora.
+  goto :eof
+)
+if not defined TS_DNS (
+  echo [AVISO] Tailscale logado, mas sem nome ts.net ^(MagicDNS desligado na conta?^). Ative MagicDNS/HTTPS na conta e religue. Seguindo sem ele por agora.
+  goto :eof
+)
+echo Abrindo o endereco fixo do Tailscale Funnel: https://!TS_DNS!
+set "TS_TENTATIVA=0"
+:ts_funnel_tenta
+set /a TS_TENTATIVA+=1
 setlocal
 set "FST_SENHA="
 set "FST_DONO_SENHA="
-"!TS_EXE!" funnel --bg %PORTA% > "ferramentas\tailscale-!LOG_SUFIXO!.log" 2>&1
+powershell -NoProfile -Command "$o='ferramentas\tailscale-saida-!LOG_SUFIXO!.log'; $e='ferramentas\tailscale-erro-!LOG_SUFIXO!.log'; $p=Start-Process -FilePath $env:TS_EXE -ArgumentList @('funnel','--bg','%PORTA%') -NoNewWindow -PassThru -RedirectStandardOutput $o -RedirectStandardError $e; if (-not $p.WaitForExit(45000)) { try { $p.Kill() } catch { }; 'timeout' | Add-Content $e }; exit 0"
 endlocal
+type "ferramentas\tailscale-saida-!LOG_SUFIXO!.log" >> "!TS_LOG!" 2>nul
+type "ferramentas\tailscale-erro-!LOG_SUFIXO!.log" >> "!TS_LOG!" 2>nul
 set "LINK=https://!TS_DNS!"
 call :confirma_link 20
-if "!LINK_OK!"=="1" (
-  set "TUNEL_TIPO=tailscale"
-  set "TUNEL_OK=1"
-  set "TUNEL_PID="
-  set "TUNEL_CRIADO="
-  echo Endereco fixo confirmado: !LINK!
-) else (
-  echo [AVISO] Tailscale Funnel nao confirmou ^(habilite o Funnel na conta se for a 1a vez; detalhes em ferramentas\tailscale-!LOG_SUFIXO!.log^); seguindo no fluxo normal.
-  set "LINK="
+if "!LINK_OK!"=="1" goto ts_ok
+set "TS_URL="
+for /f "delims=" %%U in ('powershell -NoProfile -Command "$m=Select-String -Path 'ferramentas\tailscale-saida-!LOG_SUFIXO!.log','ferramentas\tailscale-erro-!LOG_SUFIXO!.log' -Pattern 'https://login\.tailscale\.com/\S+' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($m) { $m.Matches[0].Value.TrimEnd('.',',',')') }"') do set "TS_URL=%%U"
+if defined TS_URL if !TS_TENTATIVA! LSS 7 (
+  echo [AVISO] Falta habilitar o Funnel na conta ^(so na 1a vez^). Abrindo a pagina: !TS_URL!
+  echo Clique em habilitar/aprovar la; espero e tento de novo sozinho...
+  start "" "!TS_URL!"
+  for /L %%i in (1,1,10) do ( echo vivo !PAI_PID! !LOG_SUFIXO!> "!HEARTBEAT!" & timeout /t 1 /nobreak >nul )
+  goto ts_funnel_tenta
 )
+echo [AVISO] Tailscale Funnel nao confirmou por fora; seguindo no fluxo normal. Ultimas linhas do log ^(!TS_LOG!^):
+powershell -NoProfile -Command "Get-Content '!TS_LOG!' -Tail 6 -ErrorAction SilentlyContinue"
+set "LINK="
+set "LINK_OK=0"
+goto :eof
+:ts_ok
+set "TUNEL_TIPO=tailscale"
+set "TUNEL_OK=1"
+set "TUNEL_PID="
+set "TUNEL_CRIADO="
+set "TUNEL_EXE_REL=!TS_EXE!"
+echo Endereco fixo confirmado: !LINK!
 goto :eof
 
 rem --- sub-rotina: le a senha de dono oculta p/ DONO_TMP (item 8) ---

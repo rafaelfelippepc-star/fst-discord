@@ -6,6 +6,15 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.24
+
+- Correção do endereço fixo: a ligação podia pular o
+  Tailscale em silêncio e cair no link temporário.
+  Agora ela procura o Tailscale em vários lugares,
+  sempre diz o motivo se não usar, abre a página de
+  habilitar o Funnel na primeira vez e nunca anuncia
+  link que não confirmou por fora.
+
 ## v2.40.23
 
 - Endereço fixo com Tailscale: se o Tailscale estiver

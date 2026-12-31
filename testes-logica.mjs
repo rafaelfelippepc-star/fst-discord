@@ -8164,11 +8164,21 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     norm412("NOVIDADES.md").includes("## v2.40.22"));
   check("2.40.23 Tailscale Funnel endereco fixo com fallback",
     bat419.includes("call :tenta_tailscale") &&
-    bat419.includes("funnel --bg %PORTA%") &&
-    bat419.includes("BackendState -eq 'Running'") &&
+    bat419.includes("'funnel','--bg','%PORTA%'") &&
+    bat419.includes('if not "!TS_ESTADO!"=="Running"') &&
     bat419.indexOf("call :tenta_tailscale") < bat419.indexOf(":tunel_tenta") &&
     deskReserva.includes('".ts.net"]') &&
     norm412("NOVIDADES.md").includes("## v2.40.23"));
+  check("2.40.24 Tailscale sem silencio e sem link nao confirmado",
+    bat419.includes("Conferindo o Tailscale") &&
+    bat419.includes('C:\\Program Files\\Tailscale\\tailscale.exe') &&
+    bat419.includes("Win32_Service") &&
+    bat419.includes("tailscale-ipn.exe") &&
+    bat419.includes("Tailscale nao encontrado") &&
+    bat419.includes("login\\.tailscale\\.com") &&
+    bat419.includes('if defined LINK if not "!LINK_OK!"=="1" set "LINK="') &&
+    !bat419.includes('set "LINK=!LINK_CF!"') &&
+    norm412("NOVIDADES.md").includes("## v2.40.24"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);
