@@ -1059,11 +1059,13 @@ async function servidorResponde(link, { completa = true } = {}) {
   // a tela — cada camada recebe so o tempo que resta, e a leitura
   // do corpo tambem esta dentro do prazo.
   let origem;
+  let hostProva;
   try {
     const parsed = new URL(link);
     if (parsed.protocol !== "http:" &&
         parsed.protocol !== "https:") return false;
     origem = parsed.origin;
+    hostProva = parsed.hostname.toLowerCase();
   } catch {
     return false;
   }
@@ -1071,7 +1073,6 @@ async function servidorResponde(link, { completa = true } = {}) {
   // lento (medido 30/12: logo.png de 24 KB levou 8,3 s no
   // lhr.life): prazo de 12 s condenava servidor vivo e o
   // Salvar e conectar nunca conectava. Reserva ganha 60 s.
-  const hostProva = parsed.hostname.toLowerCase();
   const tunelReserva = hostProva.endsWith(".lhr.life") ||
     hostProva.endsWith(".pinggy.link");
   const prazo = Date.now() + (tunelReserva ? 60000 : 12000);

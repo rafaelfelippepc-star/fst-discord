@@ -8135,6 +8135,33 @@ check("cliente: teste mic/camera com trava e geracao, admin fecha settings",
     deskReserva.includes('["/icon-192.png", 192], ["/apple-touch-icon.png", 180]') &&
     !deskReserva.includes('["/icon-maskable-512.png", 512]') &&
     norm412("NOVIDADES.md").includes("## v2.40.21"));
+  // Regressao 2.40.22: hostProva usava `parsed` fora do try
+  // (ReferenceError na tela procurando servidor). Executa a
+  // funcao real extraida, com dependencias dubladas.
+  const iniProva = deskReserva.indexOf("function corpoHealthOk");
+  const fimProva = deskReserva.indexOf("// Portao das tentativas repetidas");
+  let provaReservaOk = false, provaNormalOk = false, provaInvalidaOk = false;
+  try {
+    const fabricaProva = new Function(
+      "origemSemCorsConhecida", "comPrazoFetch", "urlFinalConfere",
+      "cancelarCorpo", "lerTextoComTeto", "origensSemCors",
+      "fetchComTimeout", "marcarOrigemSemCors", "iconeProva",
+      deskReserva.slice(iniProva, fimProva) +
+        "\nreturn servidorResponde;");
+    const prova = fabricaProva(
+      () => true, async () => false, () => true, () => {},
+      async () => "{}", new Set(),
+      async () => ({ type: "opaque", ok: false }), () => {},
+      async () => true);
+    provaReservaOk = await prova("https://abc.app.lhr.life");
+    provaNormalOk = await prova("https://abc.trycloudflare.com");
+    provaInvalidaOk = (await prova("nao-e-url")) === false;
+  } catch { /* ReferenceError cai aqui e reprova abaixo */ }
+  check("2.40.22 servidorResponde sem parsed fora do try",
+    iniProva >= 0 && fimProva > iniProva &&
+    provaReservaOk && provaNormalOk && provaInvalidaOk &&
+    !deskReserva.includes("const hostProva = parsed.hostname") &&
+    norm412("NOVIDADES.md").includes("## v2.40.22"));
 }
 
 console.log(`\nRESULTADO: ${passed} passaram, ${failed} falharam`);

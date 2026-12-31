@@ -6,6 +6,14 @@ nova primeiro. Escreva em linguagem do usuário, sem detalhe interno:
 o `PUBLICAR-VERSAO.mjs` exige a seção da versão antes de publicar e
 confere que o `latest.json` leva exatamente este texto.
 
+## v2.40.22
+
+- Correção urgente: a 2.40.21 quebrava na tela
+  "procurando o servidor" com erro interno e não
+  conectava. Agora a conferência do servidor roda
+  até o fim e o app conecta normalmente, inclusive
+  no link reserva.
+
 ## v2.40.21
 
 - Correção do link reserva: o app conferia o servidor
