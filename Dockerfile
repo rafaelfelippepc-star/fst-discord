@@ -2,7 +2,7 @@
 # digest nao) e build
 # --locked (Cargo.lock manda; lock desatualizado = erro, nao surpresa).
 # Atualizar = trocar as versoes aqui de proposito e testar.
-FROM rust:1.100.1-slim@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS build
+FROM rust:1.101.0-slim@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS build
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
